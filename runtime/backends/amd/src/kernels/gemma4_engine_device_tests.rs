@@ -329,6 +329,7 @@ impl TestPool {
             keys: self.keys.clone(),
             values: self.values.clone(),
             row_bytes: self.row_bytes,
+            codes: false,
         }
     }
 }
@@ -1280,6 +1281,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
             None,
             None,
             false,
+            crate::kernels::catalogue::CacheStreams::HALF,
         )
     };
     for (on_card, table_in_host) in [

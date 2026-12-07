@@ -1523,6 +1523,19 @@ fn model_default(models: &[ModelClass]) -> (Option<Resolved>, bool) {
     }
 }
 
+/// **The lineage every model of a set declares**, where they agree on one ([`model_default`]'s answer).
+fn declared_lineage(models: &[ModelClass]) -> Option<&'static PrecisionLineage> {
+    model_default(models)
+        .0
+        .and(models.first().and_then(|model| model.default_precision()))
+}
+
+/// **Whether the models' declared FP8 cache is a whole card's and goes with their prompt** (Gemma 4 31B's,
+/// ADR-0050 amendment of 2026-12-07): a tensor group keeps the half-precision cache there.
+pub(crate) fn declared_cache_goes_with_prompt(models: &[ModelClass]) -> bool {
+    declared_lineage(models).is_some_and(|lineage| lineage.cache_with_prompt)
+}
+
 /// **Resolves the options against the models a process serves.**
 ///
 /// `takes_precision` is false for every command but `serve` and `run` (and for a backend that
@@ -1646,6 +1659,14 @@ pub(crate) fn resolve(
     };
     if let Some(prompt) = options.prompt {
         resolved.prompt = (prompt, Chooser::Option);
+        // **a model's cache that goes with its FP8 prompt goes back with it** (Gemma 4 31B, ADR-0050 amendment of
+        // 2026-12-07): a written exact prompt keeps the exact cache too, unless `--kv-cache` is written
+        if prompt == Prompt::Exact
+            && resolved.kv_cache == (KvCache::Fp8, Chooser::Model)
+            && declared_lineage(models).is_some_and(|lineage| lineage.cache_with_prompt)
+        {
+            resolved.kv_cache = (KvCache::F16, Chooser::Model);
+        }
     }
     if let Some(decode) = options.decode {
         resolved.decode = (decode, Chooser::Option);
@@ -3494,6 +3515,48 @@ mod tests {
         Ok(options)
     }
 
+    /// **Gemma 4 31B's FP8 cache goes with its FP8 prompt** (ADR-0050 amendment of 2026-12-07): its declared default is
+    /// the FP8 prompt and the FP8 cache, both chosen by the model; a written `--prompt-precision exact` takes the cache
+    /// back with it, a written `--kv-cache f16` the cache alone, and a written `--kv-cache fp8` beside an exact prompt
+    /// keeps the cache. Qwen's declared cache stays where an exact prompt is written.
+    ///
+    /// **Mutation caught:** the cache left FP8 under an exact prompt, or Qwen's cache taken with its prompt.
+    #[test]
+    fn gemma4_31bs_cache_goes_with_its_prompt() {
+        let gemma = tenta_serving::model::ModelClass {
+            class_prompt_computed: true,
+            ..crate::backend::release_classes::GEMMA4_31B_Q40
+        };
+        let resolved = |words: &[(&str, &str)], model| {
+            let got = resolve(&options(words).expect("options"), &[model], true, false)
+                .expect("resolved");
+            (got.prompt.0, got.kv_cache)
+        };
+        assert_eq!(
+            resolved(&[], gemma),
+            (Prompt::Fp8, (KvCache::Fp8, Chooser::Model))
+        );
+        assert_eq!(
+            resolved(&[("--prompt-precision", "exact")], gemma),
+            (Prompt::Exact, (KvCache::F16, Chooser::Model))
+        );
+        assert_eq!(
+            resolved(&[("--kv-cache", "f16")], gemma),
+            (Prompt::Fp8, (KvCache::F16, Chooser::Option))
+        );
+        assert_eq!(
+            resolved(
+                &[("--prompt-precision", "exact"), ("--kv-cache", "fp8")],
+                gemma
+            ),
+            (Prompt::Exact, (KvCache::Fp8, Chooser::Option))
+        );
+        assert_eq!(
+            resolved(&[("--prompt-precision", "exact")], MXFP4),
+            (Prompt::Exact, (KvCache::Fp8, Chooser::Model))
+        );
+    }
+
     /// **`auto` is what the model declares**: the W4A4 MXFP4 model's 62-problem profiles admitted
     /// the FP8 prompt products, the FP8 decode head and the FP8 cache, so it resolves to them *by
     /// the model*; every other model declares nothing and resolves to the exact path by default.
@@ -3668,6 +3731,7 @@ mod tests {
             prompt_fp8: false,
             decode_level: 0,
             cache_fp8: false,
+            cache_with_prompt: false,
             ..*MXFP4.default_precision().expect("declared")
         };
         // a declaration of the exact path is no lossy default, so it agrees with none

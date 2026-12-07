@@ -812,6 +812,96 @@ pub fn write_gemma4_shared_attention(shape: Gemma4Attention) -> String {
     emit_mode(shape.geometry(), false, true, true)
 }
 
+/// **A key operand of Gemma 4's FP8 cache widened in place** (ADR-0050 amendment of 2026-12-07): the lane's eight
+/// codes in the top two of the operand's four registers at `slot` become its eight halves in order, the lowest first,
+/// each register of codes read before the halves overwrite it; `temporary` and the one after it hold the single
+/// precision in between. Exact: every E4M3 value is a half-precision value.
+fn widen_key_operand(out: &mut Source, slot: usize, temporary: usize) {
+    for register in 0..4 {
+        out.line(&format!(
+            "v_cvt_pk_f32_fp8 v[{temporary}:{}], v{}{}",
+            temporary + 1,
+            slot + 2 + register / 2,
+            if register % 2 == 1 {
+                " op_sel:[1,0]"
+            } else {
+                ""
+            }
+        ));
+        out.line(&format!(
+            "v_cvt_pk_rtz_f16_f32 v{}, v{temporary}, v{}",
+            slot + register,
+            temporary + 1
+        ));
+    }
+}
+
+/// **A run of 32 value dimensions of Gemma 4's FP8 cache widened into its two operands** (ADR-0050 amendment of
+/// 2026-12-07): a transposed load of the run as sixteen pairs of bytes left in `slot + 4 .. slot + 8` hands register
+/// `j` the bytes `[k d, k d', k+1 d, k+1 d']` of keys `k = 2j, 2j + 1` (past the lane's first) and the lane's
+/// dimensions `d = m` and `d' = m + 16` (the writer's interleave, `gemma4::GEMMA4_FP8_VALUE_RUN`). One permute puts
+/// each dimension's two keys in a half of the register, and their widening is register `j` of the first operand
+/// (`slot + j`) and of the second (`slot + 4 + j`, over the codes once they are read): the half-precision transposed
+/// load's operands of the run's two dimension tiles.
+fn widen_value_run(out: &mut Source, slot: usize, temporary: usize) {
+    for register in 0..4 {
+        let raw = slot + 4 + register;
+        out.line(&format!("v_perm_b32 v{raw}, v{raw}, v{raw}, 0x03010200"));
+        for (half, target) in [(0usize, slot + register), (1, raw)] {
+            out.line(&format!(
+                "v_cvt_pk_f32_fp8 v[{temporary}:{}], v{raw}{}",
+                temporary + 1,
+                if half == 1 { " op_sel:[1,0]" } else { "" }
+            ));
+            out.line(&format!(
+                "v_cvt_pk_rtz_f16_f32 v{target}, v{temporary}, v{}",
+                temporary + 1
+            ));
+        }
+    }
+}
+
+/// **Gemma 4 31B's sliding layers' attention over its FP8 cache** (ADR-0050 amendment of 2026-12-07): the program of
+/// [`write_gemma4_attention`] at [`GEMMA4_SLIDING_FP8_SHAPE`], a pool row of 4,096 bytes.
+pub fn write_gemma4_attention_fp8(shape: Gemma4Attention) -> String {
+    emit_body(shape.geometry(), false, true, false, true)
+}
+
+/// **Gemma 4 31B's full layers' shared walk over its FP8 cache**: the program of [`write_gemma4_shared_attention`]
+/// reading the FP8 cache, each tile widened as it is staged through local memory, so the staged operands and every
+/// read of them are that program's.
+pub fn write_gemma4_shared_attention_fp8(shape: Gemma4Attention) -> String {
+    emit_body(shape.geometry(), false, true, true, true)
+}
+
+/// The kernel-forge name and source file of [`write_gemma4_attention_fp8`].
+pub const GEMMA4_SLIDING_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-tiled-sliding-q32-kv16-fp8",
+    "gemma4_attention_tiled_sliding_q32_kv16_fp8_gfx1201_v1.s",
+);
+
+/// The shape [`GEMMA4_SLIDING_ATTENTION_FP8`] is written for: the 31B's sliding layers.
+pub const GEMMA4_SLIDING_FP8_SHAPE: Gemma4Attention = Gemma4Attention {
+    heads: 32,
+    key_heads: 16,
+    window: Some(1024),
+    kv_row: 4096,
+};
+
+/// The kernel-forge name and source file of [`write_gemma4_shared_attention_fp8`].
+pub const GEMMA4_SHARED_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-shared-full-q32-kv4-fp8",
+    "gemma4_attention_shared_full_q32_kv4_fp8_gfx1201_v1.s",
+);
+
+fn gemma4_sliding_fp8_file(geometry: Geometry) -> &'static str {
+    assert!(
+        geometry == GEMMA4_SLIDING_FP8_SHAPE.geometry(),
+        "the FP8 sliding program is written for the 31B's sliding layers"
+    );
+    GEMMA4_SLIDING_ATTENTION_FP8.1
+}
+
 /// The kernel-forge name and source file of [`write_gemma4_shared_attention`].
 pub const GEMMA4_SHARED_ATTENTION: (&str, &str) = (
     "gemma4-attention-shared-full-q32-kv4",
@@ -980,9 +1070,20 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     emit_mode(geometry, narrow, seats, false)
 }
 
+fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> String {
+    emit_body(geometry, narrow, seats, shared, false)
+}
+
+/// **The body of every program of this module**; `codes` reads Gemma 4's FP8 cache (ADR-0050 amendment of
+/// 2026-12-07): a byte an element, keys the E4M3 codes of `16 · k` read with plain loads and widened to the
+/// half-precision operand in registers (`v_cvt_pk_f32_fp8`, `v_cvt_pk_rtz_f16_f32`: every E4M3 value is a
+/// half-precision value) and each score multiplied by `1 / 16`; values E4M3 codes laid out by
+/// `gemma4::GEMMA4_FP8_VALUE_RUN`, a run of 32 dimensions read by one transposed load and widened into its two
+/// operands. Every product, the softmax and the folds are the half-precision program's: over a cache that holds the
+/// same numbers (keys `16 · k`), a row answers that program's bits.
 // The geometry's fields keep the names the program body has always used for its constants.
 #[allow(clippy::too_many_lines, non_snake_case)]
-fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> String {
+fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes: bool) -> String {
     let Geometry {
         head_dim: HEAD_DIM,
         query_stride: QUERY_STRIDE,
@@ -1041,6 +1142,10 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
     assert!(
         !(far && narrow),
         "a far pool's tile is the half-precision cache's"
+    );
+    assert!(
+        !codes || (tile_out && unit_scale && !narrow && !grouped && !grid),
+        "Gemma 4's FP8 cache is read by its all-seats programs"
     );
     let (keys, values) = if far {
         ("s[36:37]", "s[38:39]")
@@ -1125,12 +1230,14 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
     };
     let tile_shift = TILE.ilog2();
     // a block's bytes as a shift of its number: sixteen positions of a row of halves
-    let block_shift = BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + 1;
+    let block_shift = BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + u32::from(!codes);
     // The score is scaled by one over the square root of the head width, which this width makes an
     // exact power of two.
     let scale = format!(
         "{:#010x}",
-        if unit_scale {
+        if codes {
+            1.0f32 / super::gemma4::GEMMA4_FP8_KEY_SCALE
+        } else if unit_scale {
             1.0f32
         } else {
             1.0f32 / (HEAD_DIM as f32).sqrt()
@@ -1138,7 +1245,28 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         .to_bits()
     );
 
-    let mut out = if shared {
+    let mut out = if codes {
+        Source::new(
+            if shared {
+                GEMMA4_SHARED_ATTENTION_FP8.1
+            } else {
+                gemma4_sliding_fp8_file(geometry)
+            },
+            &format!(
+                "Project-owned gfx1201 causal prompt and decode attention of Gemma 4 over its FP8 cache (ADR-0050 amendment of 2026-12-07) over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key heads, {}, a pool row of {KV_ROW} bytes through the seat's block table. Keys are the E4M3 codes of sixteen times the key, widened to half precision in registers, each score multiplied by one sixteenth; values are E4M3 codes whose runs of 32 dimensions one transposed load reads as sixteen pairs, widened to their two half-precision operands. The products, the softmax, the walk and its folds are the half-precision program's{}, so over a cache of the same numbers a row answers its bits.",
+                HEADS / GROUP,
+                radius.map_or(
+                    "every position up to the query's".to_owned(),
+                    |radius| format!("a key at most {radius} positions behind its query")
+                ),
+                if shared {
+                    ", each key and value tile staged once through local memory for a key head's query heads"
+                } else {
+                    ""
+                }
+            ),
+        )
+    } else if shared {
         Source::new(
             gemma4_shared_attention_file(geometry),
             &format!(
@@ -1567,7 +1695,9 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         out.line(&format!("v_add_u32 v{kbase}, s22, v{kbase}"));
         out.line(&format!("v_lshlrev_b32 v{tmp}, 3, v3"));
         out.line(&format!("v_add_u32 v{kbase}, v{tmp}, v{kbase}"));
-        out.line(&format!("v_lshlrev_b32 v{kbase}, 1, v{kbase}"));
+        if !codes {
+            out.line(&format!("v_lshlrev_b32 v{kbase}, 1, v{kbase}"));
+        }
     }
     out.comment("transposed value operand: donor lane D covers position 8*(D/16) + D mod 8");
     out.comment("and dimension 8*((D/8) mod 2)");
@@ -1581,10 +1711,10 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
     out.line(&format!("v_and_b32 v{tmp}, 1, v{tmp}"));
     out.line(&format!(
         "v_lshlrev_b32 v{tmp}, {}, v{tmp}",
-        if narrow { 4 } else { 3 }
+        if narrow || codes { 4 } else { 3 }
     ));
     out.line(&format!("v_add_u32 v{vbase}, v{tmp}, v{vbase}"));
-    if !narrow {
+    if !narrow && !codes {
         out.line(&format!("v_lshlrev_b32 v{vbase}, 1, v{vbase}"));
     }
     if shared {
@@ -1594,14 +1724,25 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         );
         out.line("s_lshl_b32 s54, s48, 1");
         out.line("s_add_u32 s54, s54, s45");
-        out.line("s_lshl_b32 s54, s54, 6");
+        if codes {
+            out.comment(
+                "(the FP8 cache: 32 bytes a wave, its two operands' sixteen codes a key each)",
+            );
+        }
+        out.line(&format!(
+            "s_lshl_b32 s54, s54, {}",
+            if codes { 5 } else { 6 }
+        ));
         out.line(&format!("v_add_u32 v{kbase}, s54, v{kbase}"));
         out.line(&format!("v_add_u32 v{vbase}, s54, v{vbase}"));
         out.comment(
             "v{vaddr} where the wave stores them: operand 2w at 512 · 2w, the lane's sixteen bytes",
         );
         out.line(&format!("v_lshlrev_b32 v{vaddr}, 4, v1"));
-        out.line("s_lshl_b32 s54, s54, 4");
+        out.line(&format!(
+            "s_lshl_b32 s54, s54, {}",
+            if codes { 5 } else { 4 }
+        ));
         out.line(&format!("v_add_u32 v{vaddr}, s54, v{vaddr}"));
         out.comment("v{kaddr} where it reads its half's sixteen: operand 16 · half + j at 512 · (16 · half + j)");
         out.line(&format!("v_lshlrev_b32 v{kaddr}, 4, v1"));
@@ -1725,9 +1866,9 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
             "the next tile's operands lie past the bases"
         );
         out.comment("the first tile staged before the walk; every later one is loaded behind the tile before it");
-        shared_fetch(&mut out, "s26", pre, kbase, vbase, block_shift);
-        shared_put_keys(&mut out, pre, vaddr);
-        shared_put_values(&mut out, "s26", pre, vaddr, tmp, keyidx, "first");
+        shared_fetch(&mut out, "s26", pre, kbase, vbase, block_shift, codes);
+        shared_put_keys(&mut out, pre, vaddr, codes.then_some(tmp + 4));
+        shared_put_values(&mut out, "s26", pre, vaddr, tmp, keyidx, "first", codes);
         out.line("s_wait_dscnt 0x0");
         out.line("s_barrier_signal -1");
         out.line("s_barrier_wait -1");
@@ -1828,7 +1969,7 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         out.line(&format!("s_lshl_b32 s83, s82, {tile_shift}"));
         out.line("s_cmp_lt_u32 s82, s25");
         out.line("s_cbranch_scc0 .Lno_next");
-        shared_fetch(&mut out, "s83", vbase + 1, kbase, vbase, block_shift);
+        shared_fetch(&mut out, "s83", vbase + 1, kbase, vbase, block_shift, codes);
         out.label(".Lno_next");
     }
     if narrow {
@@ -1876,7 +2017,7 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         }
         out.line("s_load_dword s43, s[40:41], s42");
         out.line("s_waitcnt lgkmcnt(0)");
-        let shift = BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + 1;
+        let shift = block_shift;
         if far {
             out.comment("**the block's bytes in 64 bits**: block · 16 · the row's bytes passes 2^32 past the");
             out.comment("pool's first 2^32 bytes, so the tile's key and value bases are 64-bit sums of their");
@@ -2049,6 +2190,21 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
                 ));
             }
             out.line("s_wait_dscnt 0x0");
+        } else if codes {
+            out.comment("a lane's eight codes of each dimension tile, into the top half of its operand's slot");
+            for slot in 0..stage {
+                let dimension = group * stage + slot;
+                out.line(&format!(
+                    "global_load_dwordx2 v[{}:{}], v{kaddr}, {keys} offset:{}",
+                    kv + 4 * slot + 2,
+                    kv + 4 * slot + 3,
+                    16 * dimension
+                ));
+            }
+            out.line("s_waitcnt vmcnt(0)");
+            for slot in 0..stage {
+                widen_key_operand(&mut out, kv + 4 * slot, tmp + 4);
+            }
         } else {
             for slot in 0..stage {
                 let dimension = group * stage + slot;
@@ -2381,7 +2537,22 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
                 }
             }
         } else {
-            for slot in 0..stage {
+            if codes {
+                out.comment("a run of 32 dimensions a transposed load, into the top half of its two operands' slots");
+                for pair in 0..stage / 2 {
+                    out.line(&format!(
+                        "global_load_tr_b128 v[{}:{}], v{vaddr}, {values} offset:{}",
+                        kv + 8 * pair + 4,
+                        kv + 8 * pair + 7,
+                        16 * (group * stage + 2 * pair)
+                    ));
+                }
+                out.line("s_waitcnt vmcnt(0)");
+                for pair in 0..stage / 2 {
+                    widen_value_run(&mut out, kv + 8 * pair, tmp + 4);
+                }
+            }
+            for slot in 0..if codes { 0 } else { stage } {
                 let dimension = group * stage + slot;
                 if grouped {
                     out.line(&format!(
@@ -2408,7 +2579,7 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
             }
             if grouped || shared {
                 out.line("s_wait_dscnt 0x0");
-            } else {
+            } else if !codes {
                 out.line("s_waitcnt vmcnt(0)");
             }
             if seat_tiles > 1 && !shared {
@@ -2452,7 +2623,7 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         );
         out.line("s_cmp_lt_u32 s82, s25");
         out.line("s_cbranch_scc0 .Lkeys_put");
-        shared_put_keys(&mut out, vbase + 1, vaddr);
+        shared_put_keys(&mut out, vbase + 1, vaddr, codes.then_some(tmp + 4));
         out.label(".Lkeys_put");
         out.comment("every wave has read this tile's values: the next tile's are staged over them, visible behind the");
         out.comment("next tile's exchange");
@@ -2463,7 +2634,16 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         out.line("s_mov_b32 s26, s83");
         out.line("s_cmp_lt_u32 s27, s25");
         out.line("s_cbranch_scc0 .Lwalk_end");
-        shared_put_values(&mut out, "s26", vbase + 1, vaddr, tmp, keyidx, "next");
+        shared_put_values(
+            &mut out,
+            "s26",
+            vbase + 1,
+            vaddr,
+            tmp,
+            keyidx,
+            "next",
+            codes,
+        );
         out.comment(
             "(the stores have read their registers before the next tile's loads land in them)",
         );
@@ -2885,6 +3065,7 @@ fn shared_fetch(
     kbase: usize,
     vbase: usize,
     shift: u32,
+    codes: bool,
 ) {
     out.line(&format!(
         "s_lshr_b32 s42, {position}, {}",
@@ -2899,6 +3080,24 @@ fn shared_fetch(
     out.line("s_addc_u32 s37, s9, s39");
     out.line("s_add_u32 s38, s10, s38");
     out.line("s_addc_u32 s39, s11, s39");
+    if codes {
+        out.comment("the FP8 cache: each key operand's eight codes into the top half of its registers, the value");
+        out.comment("operands' run of 32 dimensions one transposed load into the second's");
+        for operand in 0..2 {
+            out.line(&format!(
+                "global_load_dwordx2 v[{}:{}], v{kbase}, s[36:37] offset:{}",
+                pre + 4 * operand + 2,
+                pre + 4 * operand + 3,
+                16 * operand
+            ));
+        }
+        out.line(&format!(
+            "global_load_tr_b128 v[{}:{}], v{vbase}, s[38:39]",
+            pre + 12,
+            pre + 15
+        ));
+        return;
+    }
     for operand in 0..2 {
         out.line(&format!(
             "global_load_dwordx4 v[{}:{}], v{kbase}, s[36:37] offset:{}",
@@ -2918,8 +3117,13 @@ fn shared_fetch(
 }
 
 /// The fetched tile's two key operands of this wave at their places of the staged tile, once they have landed.
-fn shared_put_keys(out: &mut Source, pre: usize, store: usize) {
+fn shared_put_keys(out: &mut Source, pre: usize, store: usize, widen: Option<usize>) {
     out.line("s_wait_loadcnt 0x0");
+    if let Some(temporary) = widen {
+        for operand in 0..2 {
+            widen_key_operand(out, pre + 4 * operand, temporary);
+        }
+    }
     for operand in 0..2 {
         out.line(&format!(
             "ds_store_b128 v{store}, v[{}:{}] offset:{}",
@@ -2933,6 +3137,7 @@ fn shared_put_keys(out: &mut Source, pre: usize, store: usize) {
 /// The fetched tile's two value operands of this wave at their places of the staged tile, the positions past the seat's
 /// last token cleared first by the per-head program's masks (that program's `s47` and four registers) where the tile at
 /// `position` reaches past it.
+#[allow(clippy::too_many_arguments)]
 fn shared_put_values(
     out: &mut Source,
     position: &str,
@@ -2941,9 +3146,13 @@ fn shared_put_values(
     tmp: usize,
     keyidx: usize,
     label: &str,
+    codes: bool,
 ) {
     let value_masks = tmp;
     out.line("s_wait_loadcnt 0x0");
+    if codes {
+        widen_value_run(out, pre + 8, tmp + 4);
+    }
     out.line(&format!("s_add_u32 s47, {position}, {}", TILE - 1));
     out.line("s_cmp_gt_u32 s47, s46");
     out.line(&format!("s_cbranch_scc0 .Lmasked_{label}"));

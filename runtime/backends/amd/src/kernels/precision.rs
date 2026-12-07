@@ -105,6 +105,8 @@ pub struct Demands {
     pub prompt: bool,
     /// The FP8 decode head was required.
     pub decode: bool,
+    /// The FP8 cache was required (a written `--kv-cache fp8`).
+    pub cache: bool,
 }
 
 /// **What a plan asked of this backend**, before the developer variables have their say.
@@ -139,6 +141,7 @@ impl Planned {
         demands: Demands {
             prompt: false,
             decode: false,
+            cache: false,
         },
         exchange_participants: 0,
         exchange: GroupExchange::Bf16,
@@ -179,6 +182,7 @@ impl ModelPrecision {
         demands: Demands {
             prompt: false,
             decode: false,
+            cache: false,
         },
         exchange_participants: 0,
         exchange: GroupExchange::F32,
@@ -261,6 +265,12 @@ impl ModelPrecision {
     #[must_use]
     pub const fn prompt_demanded(&self) -> bool {
         self.demands.prompt
+    }
+
+    /// **Whether an engine that cannot hold the FP8 cache must refuse**: the plan required it.
+    #[must_use]
+    pub const fn cache_demanded(&self) -> bool {
+        self.demands.cache
     }
 
     /// **Whether an engine that cannot compute the FP8 decode head must refuse**: the plan required

@@ -308,6 +308,9 @@ pub struct PrecisionLineage {
     pub decode_level: u8,
     /// Whether the key and value cache is E4M3.
     pub cache_fp8: bool,
+    /// **Whether the E4M3 cache goes with the FP8 prompt** (Gemma 4 31B's, ADR-0050 amendment of 2026-12-07): a written
+    /// `--prompt-precision exact` takes the model's cache back to `f16` too, where otherwise each part is its own.
+    pub cache_with_prompt: bool,
     /// The quality profile it was admitted under.
     pub quality: PrecisionQualityProfile,
 }
@@ -335,6 +338,7 @@ const MXFP4_ACTIVATION_PRECISION: PrecisionLineage = PrecisionLineage {
     prompt_fp8: true,
     decode_level: 1,
     cache_fp8: true,
+    cache_with_prompt: false,
     quality: PrecisionQualityProfile {
         evaluation: "GSM8K test problems 12, 16 and 30-89 (0-based, 62 problems), zero-shot, \
                      thinking on, greedy, 6,000-token limit, one card, DFlash 2 and prompt lookup",
@@ -354,25 +358,29 @@ const MXFP4_ACTIVATION_PRECISION: PrecisionLineage = PrecisionLineage {
 /// Qwen"; ADR-0016 amendment of 2026-12-07): **the FP8 prompt products alone** — each prompt row's activations rounded
 /// to E4M3 under one `f32` scale `max |x| / 448` a token, multiplied on the eight-bit matrix instruction by the file's
 /// own weights (`Q4_0` codes `q - 8` exact in E4M3, its `f16` block scale applied a 32-block in `f32`; MXFP4 codes with
-/// their E8M0 scales folded in, Qwen's W4A8 product). The prompt pass, the attention, the decode products, the head and
-/// the cache stay the exact road's. Declared by the class (the architecture and its shape, ADR-0070), so every
-/// fine-tune and quantization of the 31B whose products the backend computes inherits it; `--prompt-precision exact`
-/// keeps the exact road.
+/// their E8M0 scales folded in, Qwen's W4A8 product) — **and the E4M3 key and value cache with it**, as Qwen's default
+/// carries its own (ADR-0050 amendment of 2026-12-07: a key stored as the code of `16 · k`, a value as its own code, a
+/// byte an element). The attention's order, the decode products and the head stay the exact road's. Declared by the
+/// class (the architecture and its shape, ADR-0070), so every fine-tune and quantization of the 31B whose products the
+/// backend computes inherits it; `--prompt-precision exact` keeps the exact road, the cache included
+/// (`cache_with_prompt`), and `--kv-cache f16` the exact cache alone.
 pub const GEMMA4_31B_PROMPT_PRECISION: PrecisionLineage = PrecisionLineage {
     prompt_fp8: true,
     decode_level: 0,
-    cache_fp8: false,
+    cache_fp8: true,
+    cache_with_prompt: true,
     quality: PrecisionQualityProfile {
         evaluation: "GSM8K test problems 12, 16 and 30-89 (0-based, 62 problems), eight-shot in one user turn \
                      (every prompt 1,121 tokens or more, so every one is computed by the FP8 waves), thinking off, \
                      greedy, 2,048-token limit, eight requests at once, one AMD card, speculation off, the QAT Q4_0 \
                      file and the Quark MXFP4 release",
-        rule: "the FP8 prompt products join the default only if GSM8K stays within one problem of the exact path \
-               on each file",
+        rule: "the FP8 prompt products, and the FP8 cache beside them, join the default only if GSM8K stays within \
+               one problem of the exact path on each file",
         measured: "Q4_0: exact 61/62, FP8 prompt 61/62 (both miss 12); MXFP4: exact 61/62, FP8 prompt 60/62 \
                    (12, and 87, whose wording the exact paths of both models argue); admitted by the owner \
-                   2026-12-07",
-        evidence: "evidence/TF-P02-104/gemma4-31b-amd-fp8-prompt-20261207.md",
+                   2026-12-07. The FP8 cache beside the FP8 prompt (Q4_0, one card): 60/62 (12 and 85) against \
+                   61/62 (12) with the f16 cache on the same binary",
+        evidence: "evidence/TF-P02-104/gemma4-31b-amd-fp8-cache-20261207.md",
     },
 };
 

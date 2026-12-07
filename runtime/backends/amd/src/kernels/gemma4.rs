@@ -334,6 +334,9 @@ pub(crate) struct Gemma4PoolView {
     pub(crate) keys: Vec<u64>,
     pub(crate) values: Vec<u64>,
     pub(crate) row_bytes: u64,
+    /// **The pool is the FP8 cache** (ADR-0050 amendment of 2026-12-07): a byte an element, written by the norm's codes
+    /// and read by the FP8 programs of the layers' attention ([`Gemma4Kernel::over_codes`]).
+    pub(crate) codes: bool,
 }
 
 impl Gemma4PoolView {
@@ -350,6 +353,7 @@ impl Gemma4PoolView {
                 .ok_or_else(|| refused("a Gemma 4 layer's slot past the pool's arenas"))?,
             row_bytes: self.row_bytes,
             offset: place.offset as u64,
+            codes: self.codes,
         })
     }
 }
@@ -839,6 +843,9 @@ pub(crate) struct Gemma4Engine {
     /// **The FP8 prompt products' buffers** (ADR-0016 amendment of 2026-12-07), `None` where the model's precision
     /// names the exact prompt.
     fp8_prompt: Option<Fp8Prompt>,
+    /// **The largest magnitude a head-normed key can take** (`sqrt(head) · max |w|` over every owning layer's
+    /// `attn_k_norm`): what the FP8 cache's fixed key scale is checked against at the cut ([`Self::key_bound`]).
+    key_bound: f32,
     /// **Whether the step being queued is a prompt word** (set by the dense engine's prompt road around its step): only
     /// a prompt row reads the FP8 prompt products, so a token is a prompt token or a decode token, never both.
     pub(crate) prompt_word: bool,
@@ -1285,6 +1292,48 @@ fn device(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
 /// The little-endian bytes of `values`.
 fn words<T: Copy>(values: &[T], bytes: fn(T) -> [u8; 4]) -> Vec<u8> {
     values.iter().flat_map(|value| bytes(*value)).collect()
+}
+
+/// **The refusal of Gemma 4's FP8 cache for a shape no FP8 attention program is written for** (ADR-0050 amendment of
+/// 2026-12-07): the 31B's sliding and full layers alone.
+pub(crate) const GEMMA4_FP8_CACHE_SHAPE_REFUSED: &str = "a Gemma 4 FP8 cache over a layer no FP8 attention program is \
+     written for: the 31B's thirty-two heads over sixteen sliding key heads and four full ones, a pool row of 4,096";
+
+/// **Whether a Gemma 4 shape's pool may be the FP8 cache** (ADR-0050 amendment of 2026-12-07): every owning layer's
+/// tiled attention, over its pool row as `KvRows` lays it, has a program of the FP8 cache
+/// ([`Gemma4Kernel::over_codes`]: the 31B's). Asked by the plan before a pool is cut, so a model's own FP8 default of
+/// another shape falls back to half precision.
+pub(crate) fn gemma4_fp8_cache_runs(shape: &ModelShape) -> bool {
+    let Some(rows) = KvRows::of(shape) else {
+        return false;
+    };
+    let Ok(row_halves) = u32::try_from(rows.row_elements()) else {
+        return false;
+    };
+    shape.kv_layout.is_some()
+        && (0..shape.layers).all(|layer| {
+            let Some(kv) = shape.layer_kv(layer) else {
+                return true;
+            };
+            if !kv.owns(layer) {
+                return true;
+            }
+            let (Ok(heads), Ok(key_heads), Ok(window)) = (
+                u32::try_from(shape.query_heads),
+                u32::try_from(kv.widths.kv_elements / kv.widths.head_dim.max(1)),
+                kv.widths.window.map(u32::try_from).transpose(),
+            ) else {
+                return false;
+            };
+            tiled_attention(TiledShape {
+                heads,
+                key_heads,
+                window,
+                row_halves,
+            })
+            .and_then(Gemma4Kernel::over_codes)
+            .is_some()
+        })
 }
 
 /// The refusal of a Gemma 4 layer the tiled attention's programs do not hold (kernel-forge's `GEMMA4_ATTENTION_PROGRAMS`:
@@ -1914,6 +1963,7 @@ impl Gemma4Engine {
         };
         let mut layers = Vec::with_capacity(all);
         let (mut sliding_head, mut full_head) = (None, None);
+        let mut key_bound = 0.0_f32;
         for (index, row) in block.layers.iter().enumerate() {
             let name = |suffix: &str| format!("blk.{index}.{suffix}");
             let head = count(row.head_width);
@@ -1931,7 +1981,27 @@ impl Gemma4Engine {
             let values_from_keys = row.values == GEMMA4_VALUES_FROM_KEYS;
             let keys = kv_heads * head;
             let key_value = if owns {
-                Some(sources.vector(&name("attn_k_norm.weight"), head)?)
+                let at = sources.vector(&name("attn_k_norm.weight"), head)?;
+                // (an RMS-normed head is at most `sqrt(head)` in any element, times its weight's largest)
+                let weights = constants
+                    .get(at as usize..at as usize + head * 4)
+                    .ok_or_else(|| invalid("a Gemma 4 key norm past the constants span"))?;
+                let widest = weights
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| f32::from_le_bytes(*word).abs())
+                    .fold(0.0_f32, |most, value| {
+                        if value.is_nan() {
+                            f32::INFINITY
+                        } else {
+                            most.max(value)
+                        }
+                    });
+                #[allow(clippy::cast_precision_loss)]
+                let bound = (head as f32).sqrt() * widest;
+                key_bound = key_bound.max(bound);
+                Some(at)
             } else {
                 None
             };
@@ -2141,10 +2211,17 @@ impl Gemma4Engine {
             group: None,
             frame: None,
             fp8_prompt,
+            key_bound,
             prompt_word: false,
             #[cfg(test)]
             fail_after_waves: None,
         })
+    }
+
+    /// **The largest magnitude a head-normed key of this model can take** (`sqrt(head) · max |w|`): the FP8 cache stores
+    /// `GEMMA4_FP8_KEY_SCALE · k`, which holds inside E4M3's 448 only where this times the scale does.
+    pub(crate) const fn key_bound(&self) -> f32 {
+        self.key_bound
     }
 
     /// The cards of the group this engine is a rank of, one for a whole card.
@@ -2260,7 +2337,12 @@ impl Gemma4Engine {
     fn admit(&self, pool: &Gemma4PoolView, runs: &[Gemma4Run<'_>]) -> io::Result<()> {
         if pool.keys.len() != self.lanes.width()
             || pool.values.len() != self.lanes.width()
-            || pool.row_bytes != (self.rows.row_elements() * 2) as u64
+            || pool.row_bytes != (self.rows.row_elements() * if pool.codes { 1 } else { 2 }) as u64
+            || (pool.codes
+                && self
+                    .layers
+                    .iter()
+                    .any(|layer| layer.attention.over_codes().is_none()))
         {
             return Err(refused(
                 "a Gemma 4 pool not laid out by the model's key/value rows",
@@ -3591,6 +3673,14 @@ impl Gemma4Engine {
             k + (kv_heads * head * 4) as u64
         };
         let pool_place = pool.place(slot, place)?;
+        // (the FP8 cache's program of the layer's attention, ADR-0050 amendment of 2026-12-07; `admit` holds one written)
+        let attention = if pool_place.codes {
+            attention
+                .over_codes()
+                .ok_or_else(|| refused(GEMMA4_FP8_CACHE_SHAPE_REFUSED))?
+        } else {
+            attention
+        };
         // the query's head norm and its rotary
         let queries = NormArguments::new(
             qn,

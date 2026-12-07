@@ -374,6 +374,7 @@ pub(crate) fn resolve_plan(
         && shape.is_some_and(|shape| {
             !crate::kernels::schedule::fp8_cache_runs(shape)
                 && !super::placement::dense_fp8_cache_runs(shape)
+                && !crate::kernels::gemma4::gemma4_fp8_cache_runs(shape)
         });
     if cache_not_in_model {
         for entry in [key, value].into_iter().flatten() {
@@ -427,6 +428,11 @@ pub(crate) fn resolve_plan(
             }),
             decode: named(role::VOCABULARY_HEAD)
                 .is_some_and(|entry| entry.requirement == Role::REQUIRED && head),
+            cache: cache.fp8_keys
+                && [key, value]
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry.requirement == Role::REQUIRED && entry.encoding == FP8_E4M3),
         },
         exchange_participants,
         exchange,

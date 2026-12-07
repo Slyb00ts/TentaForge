@@ -8643,10 +8643,14 @@ impl NativePrefillEngine {
         Ok((key_row.bytes(elements), value_row.bytes(elements)))
     }
 
-    /// Which pair of stream formats this run holds, for the places that count bytes rather than
-    /// choose a program.
+    /// Which pair of stream formats this run holds, as a plan names it: Gemma 4's FP8 cache is the
+    /// plan's FP8 pair (`CacheStreams::GEMMA4_FP8` is its rows on this engine).
     pub(crate) fn cache_streams(&self) -> crate::kernels::catalogue::CacheStreams {
-        self.cache
+        if self.cache.fixed_key_scale {
+            crate::kernels::catalogue::CacheStreams::FP8
+        } else {
+            self.cache
+        }
     }
 
     /// **The block table as the map holds it, and as the buffer the card reads holds it.**
@@ -11426,6 +11430,7 @@ pub(crate) mod tests {
                 int4_keys: int4,
                 fp8_values: fp8,
                 fp8_keys,
+                fixed_key_scale: false,
             };
             let pool = whole / 3;
             let table = BlockTable::pooled(geometry, pool).expect("a pool under the product");
@@ -11449,6 +11454,7 @@ pub(crate) mod tests {
             int4_keys: true,
             fp8_values,
             fp8_keys: false,
+            fixed_key_scale: false,
         };
         let (keys, values) = layer_kv_bytes(
             geometry,
@@ -12206,11 +12212,13 @@ pub(crate) mod tests {
                     int4_keys: false,
                     fp8_values: false,
                     fp8_keys: false,
+                    fixed_key_scale: false,
                 },
                 CacheStreams {
                     int4_keys: true,
                     fp8_values: true,
                     fp8_keys: false,
+                    fixed_key_scale: false,
                 },
             ] {
                 for row in [streams.key_row(), streams.value_row()] {
@@ -12303,11 +12311,13 @@ pub(crate) mod tests {
                     int4_keys: false,
                     fp8_values: false,
                     fp8_keys: false,
+                    fixed_key_scale: false,
                 },
                 CacheStreams {
                     int4_keys: true,
                     fp8_values: true,
                     fp8_keys: false,
+                    fixed_key_scale: false,
                 },
             ] {
                 for row in [streams.key_row(), streams.value_row()] {

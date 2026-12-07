@@ -34,6 +34,11 @@ pub struct CacheStreams {
     /// (ADR-0050 amendment of 2026-11-27, [`Self::dense_rows`]). Set only with
     /// [`Self::fp8_values`] and without [`Self::int4_keys`].
     pub fp8_keys: bool,
+    /// **The FP8 cache's keys under one fixed scale for the whole model and no scale a position**
+    /// (Gemma 4 31B's, ADR-0050 amendment of 2026-12-07): its keys are head-normed by weights the
+    /// file states, so `16 · k` holds inside E4M3's range and both rows are plain codes, a byte an
+    /// element. Set only with [`Self::fp8_keys`].
+    pub fixed_key_scale: bool,
 }
 
 impl CacheStreams {
@@ -42,6 +47,7 @@ impl CacheStreams {
         int4_keys: false,
         fp8_values: false,
         fp8_keys: false,
+        fixed_key_scale: false,
     };
 
     /// The FP8 cache, each engine's own rows of it.
@@ -49,6 +55,14 @@ impl CacheStreams {
         int4_keys: false,
         fp8_values: true,
         fp8_keys: true,
+        fixed_key_scale: false,
+    };
+
+    /// **Gemma 4 31B's FP8 cache** (ADR-0050 amendment of 2026-12-07): what the plan's [`Self::FP8`]
+    /// is on its engine, both rows plain codes ([`Self::fixed_key_scale`]).
+    pub const GEMMA4_FP8: Self = Self {
+        fixed_key_scale: true,
+        ..Self::FP8
     };
 
     /// **Whether this cache keeps a tensor group's attention whole on every card**: the four-bit
@@ -149,7 +163,9 @@ impl CacheStreams {
     /// heads of 256 ([`Self::key_row`], [`Self::value_row`]).
     #[must_use]
     pub const fn dense_rows(self) -> (CacheRow, CacheRow) {
-        if self.fp8_keys {
+        if self.fixed_key_scale {
+            (CacheRow::Fp8Values, CacheRow::Fp8Values)
+        } else if self.fp8_keys {
             (CacheRow::Fp8Keys128, CacheRow::Fp8Values)
         } else {
             (self.key_row(), self.value_row())
@@ -224,6 +240,7 @@ pub const CATALOGUE: [CatalogueEntry; 8] = [
             int4_keys: true,
             fp8_values: false,
             fp8_keys: false,
+            fixed_key_scale: false,
         }),
         position_bytes: 2624,
         note: "",
@@ -235,6 +252,7 @@ pub const CATALOGUE: [CatalogueEntry; 8] = [
             int4_keys: true,
             fp8_values: true,
             fp8_keys: false,
+            fixed_key_scale: false,
         }),
         position_bytes: 1600,
         note: "",

@@ -5368,6 +5368,7 @@ impl RecurrentCache {
                 int4_keys: true,
                 fp8_values: true,
                 fp8_keys: false,
+                fixed_key_scale: false,
             },
             Self::Fp8 => CacheStreams::FP8,
         }

@@ -83,6 +83,10 @@ pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights
      table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
      whole, or all of it but the table";
 
+/// **A Gemma 4 FP8 cache over key norms past its fixed scale** (ADR-0050 amendment of 2026-12-07).
+pub(crate) const GEMMA4_FP8_KEY_BOUND_REFUSED: &str = "a Gemma 4 FP8 cache whose keys, head-normed by the file's \
+     weights and stored at a fixed scale of 16, can pass E4M3's 448: serve it with --kv-cache f16";
+
 impl NativePrefillEngine {
     /// **A dense engine running Gemma 4's text program** (profile kind 16): one card, or a rank of a tensor group
     /// where `share` names it (never a stage of a span); the engine's one pool cut over the model's `KvRows` (a rank's
@@ -107,7 +111,20 @@ impl NativePrefillEngine {
         budget: Option<DenseBudget>,
         share: Option<Gemma4Share>,
         fp8_prompt: bool,
+        cache: crate::kernels::catalogue::CacheStreams,
     ) -> io::Result<Self> {
+        // **the FP8 cache is the 31B's alone, on one card** (ADR-0050 amendment of 2026-12-07): its rows are plain codes
+        // (`CacheStreams::GEMMA4_FP8`), read by the FP8 programs of its layers' attention
+        let streams = if cache == crate::kernels::catalogue::CacheStreams::HALF {
+            cache
+        } else if cache.fp8_keys && share.is_none() {
+            crate::kernels::catalogue::CacheStreams::GEMMA4_FP8
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a Gemma 4 pool holds half precision or, whole on one card, the FP8 cache",
+            ));
+        };
         let CacheExtent {
             regions: sequences,
             positions,
@@ -176,7 +193,6 @@ impl NativePrefillEngine {
                 cut / KV_BLOCK_POSITIONS
             );
         }
-        let streams = crate::kernels::catalogue::CacheStreams::HALF;
         let place = |on_card: WeightsOnCard| {
             place_dense_weights(DenseWeightsAsk {
                 context,
@@ -395,7 +411,7 @@ impl NativePrefillEngine {
                 table: None,
             }
         };
-        part.engine = Some(Gemma4Engine::new(
+        let engine = Gemma4Engine::new(
             &context,
             &part.metadata,
             weights,
@@ -403,7 +419,23 @@ impl NativePrefillEngine {
             self.geometry.positions(),
             part.share.as_ref(),
             part.fp8_prompt,
-        )?);
+        )?;
+        // **the FP8 cache's fixed key scale holds only under the file's key norms** (ADR-0050 amendment of 2026-12-07):
+        // a key stored as `16 · k` must stay inside E4M3's 448, so a fine-tune whose norms reach past it is refused
+        #[allow(clippy::cast_precision_loss)]
+        let bound =
+            engine.key_bound() * crate::emitter::gemma4_program::GEMMA4_FP8_KEY_SCALE as f32;
+        if self.cache.fixed_key_scale
+            && (bound.is_nan() || bound >= crate::emitter::gemma4_program::GEMMA4_FP8_LARGEST)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{GEMMA4_FP8_KEY_BOUND_REFUSED} (its keys reach {bound} at the cache's scale)"
+                ),
+            ));
+        }
+        part.engine = Some(engine);
         Ok(())
     }
 
@@ -645,7 +677,12 @@ impl NativePrefillEngine {
         Gemma4PoolView {
             keys: self.key_cache.iter().map(CacheArena::va).collect(),
             values: self.value_cache.iter().map(CacheArena::va).collect(),
-            row_bytes: (self.geometry.row_elements() * 2) as u64,
+            row_bytes: self
+                .cache
+                .dense_rows()
+                .0
+                .bytes(self.geometry.row_elements()) as u64,
+            codes: self.cache.fixed_key_scale,
         }
     }
 
@@ -1463,7 +1500,8 @@ mod tests {
         // there, and pushed by the reading push)
         let flat = program.split_whitespace().collect::<Vec<_>>().join(" ");
         assert_eq!(flat.matches("Gemma4Kernel::AttentionTiled").count(), 0);
-        assert_eq!(flat.matches("tiled_attention(TiledShape {").count(), 1);
+        // (and once in `gemma4_fp8_cache_runs`, the plan's question whether every layer has an FP8 program)
+        assert_eq!(flat.matches("tiled_attention(TiledShape {").count(), 2);
         assert!(flat.contains(
             "let attention = layer_attention(block, row, rows.row_elements()).ok_or_else(|| refused(TILED_SHAPE_REFUSED))?;"
         ));

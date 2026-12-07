@@ -1531,11 +1531,13 @@ impl Pool {
     }
 }
 
-/// The pool on the card: its keys, its values and its block table.
+/// The pool on the card: its keys, its values and its block table; `codes` where it is the FP8 cache (a byte an
+/// element, [`Pool::coded`]).
 struct PoolCards {
     keys: MemoryBuffer,
     values: MemoryBuffer,
     table: MemoryBuffer,
+    codes: bool,
 }
 
 impl PoolCards {
@@ -1553,7 +1555,64 @@ impl PoolCards {
                     .flat_map(|v| v.to_le_bytes())
                     .collect::<Vec<u8>>(),
             ),
+            codes: false,
         }
+    }
+
+    /// **The FP8 cache of `pool`** (ADR-0050 amendment of 2026-12-07): its keys' and values' codes as
+    /// [`Pool::coded`] answers them, and its block table.
+    fn coded(context: &NativeContext, pool: &Pool, (keys, values): (&[u8], &[u8])) -> Self {
+        Self {
+            keys: buffer(context, keys),
+            values: buffer(context, values),
+            table: buffer(
+                context,
+                &pool
+                    .table
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            ),
+            codes: true,
+        }
+    }
+}
+
+/// **Where element `element` of a pool row lies in the FP8 cache's value row**: each run of
+/// `GEMMA4_FP8_VALUE_RUN` (32) elements interleaved, element `e` of a run at byte `2e` below 16 and `2(e − 16) + 1` from
+/// 16, so one transposing load of a run hands a lane its elements `m` and `m + 16`.
+fn value_byte(element: usize) -> usize {
+    let run = crate::emitter::gemma4_program::GEMMA4_FP8_VALUE_RUN as usize;
+    let (base, at) = (element - element % run, element % run);
+    base + if at < run / 2 {
+        2 * at
+    } else {
+        2 * (at - run / 2) + 1
+    }
+}
+
+impl Pool {
+    /// **This pool as the FP8 cache holds it** (ADR-0050 amendment of 2026-12-07): each key replaced by the half of what
+    /// the code of `16 · k` holds over 16, each value by the half of its own code's, and those codes answered as the
+    /// cache's bytes (keys in order, values interleaved by [`value_byte`]). A half-precision program over the pool and
+    /// an FP8 program over the codes then read the same numbers.
+    fn coded(&mut self) -> (Vec<u8>, Vec<u8>) {
+        use tenta_state::encoding::codec::{e4m3_from_f32, e4m3_to_f32};
+        let scale = crate::emitter::gemma4_program::GEMMA4_FP8_KEY_SCALE as f32;
+        let mut keys = vec![0_u8; self.keys.len()];
+        let mut values = vec![0_u8; self.values.len()];
+        for (at, half) in self.keys.iter_mut().enumerate() {
+            let code = e4m3_from_f32(tenta_quant::fp16_to_f32(*half) * scale);
+            keys[at] = code;
+            *half =
+                tenta_quant::encode::f32_to_fp16(e4m3_to_f32(code).expect("a finite code") / scale);
+        }
+        for (at, half) in self.values.iter_mut().enumerate() {
+            let code = e4m3_from_f32(tenta_quant::fp16_to_f32(*half));
+            values[at - at % self.row + value_byte(at % self.row)] = code;
+            *half = tenta_quant::encode::f32_to_fp16(e4m3_to_f32(code).expect("a finite code"));
+        }
+        (keys, values)
     }
 }
 
@@ -1649,12 +1708,14 @@ fn attention_on_card_by(
         context,
         &vec![0_u8; rows.len().next_multiple_of(16) * width * 2],
     );
-    let arena = reading.place.row as u64 * pool.arena_bytes();
+    let element_bytes = if cards.codes { 1 } else { 2 };
+    let arena = reading.place.row as u64 * pool.arena_bytes() / 2 * element_bytes;
     let place = PoolPlace {
         keys: cards.keys.va() + arena,
         values: cards.values.va() + arena,
-        row_bytes: (pool.row * 2) as u64,
+        row_bytes: pool.row as u64 * element_bytes,
         offset: reading.place.offset as u64,
+        codes: cards.codes,
     };
     let places: Vec<(u64, usize)> = rows
         .iter()
@@ -1695,6 +1756,11 @@ fn attention_on_card_by(
         },
     )
     .expect("a program reads the shape");
+    let kernel = if cards.codes {
+        kernel.over_codes().expect("an FP8 program reads the shape")
+    } else {
+        kernel
+    };
     let kernel = program.unwrap_or(kernel);
     // the spread walks' region, its counters zero
     let spread = buffer(
@@ -2186,6 +2252,7 @@ impl PoolCards {
             keys: side(&pool.keys),
             values: side(&pool.values),
             table: buffer(context, &table),
+            codes: false,
         }
     }
 }
@@ -2674,6 +2741,7 @@ fn a_norms_pool_write_stores_half_rows_at_their_seats_positions() {
             values: cards.values.va() + arena,
             row_bytes: (pool.row * 2) as u64,
             offset: place.offset as u64,
+            codes: false,
         };
         for (out, x, weight, values_side) in [
             (kn.va(), kb.va(), Some(weight.va()), false),
@@ -2871,5 +2939,270 @@ fn the_soft_cap_program_answers_the_host_bits_over_a_stride_of_every_binary32() 
             differing.first()
         );
         assert!(differing.is_empty(), "cap {cap}");
+    }
+}
+
+/// **Gemma 4 31B's FP8 cache is read as the half-precision programs read the numbers it holds** (ADR-0050 amendment of
+/// 2026-12-07): a pool of the 31B's rows (one arena of 960 blocks, three seats reaching 8,100 positions) coded as the
+/// cache holds it ([`Pool::coded`]: a key the code of `16 · k`, a value its own code, interleaved by runs of 32), and
+/// the same pool in half precision holding what the codes hold. The sliding layers' program and the full layers'
+/// shared walk over the codes answer every row's bits of the half-precision programs over the halves, in a batch and
+/// alone: the widening is exact, the key scale a power of two the score's scale takes back, and the values' interleave
+/// hands each lane the elements the half-precision load does.
+///
+/// **Mutation caught:** a key code read unscaled (every score 16 times too large), a value run widened in the row's
+/// order (lanes holding elements `2m` and `2m + 1`), or a block's address shifted as halves.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_fp8_caches_programs_answer_the_half_programs_bits_over_the_numbers_it_holds() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let mut pool = Pool::of_arenas(1, 4096, 960, &[130, 316, 510], 512);
+    let codes = pool.coded();
+    let halves = PoolCards::new(&context, &pool);
+    let coded = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
+    let mut rows: Vec<(usize, usize)> = [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 2047)]
+        .into_iter()
+        .chain([(1, 4095), (1, 5000)])
+        .collect();
+    rows.extend((7980..8100).map(|position| (2, position)));
+    for (name, reading) in [
+        (
+            "sliding",
+            Reading {
+                place: RowPlace {
+                    row: 0,
+                    offset: 0,
+                    width: 4096,
+                },
+                heads: 32,
+                key_heads: 16,
+                head: 256,
+                window: Some(1024),
+            },
+        ),
+        (
+            "full",
+            Reading {
+                place: RowPlace {
+                    row: 0,
+                    offset: 2048,
+                    width: 2048,
+                },
+                heads: 32,
+                key_heads: 4,
+                head: 512,
+                window: None,
+            },
+        ),
+    ] {
+        let width = reading.heads * reading.head;
+        let queries = attention_queries(rows.len(), width, 67);
+        let half = attention_on_card(
+            &context,
+            &mut runner,
+            (&pool, &halves),
+            &queries,
+            &rows,
+            reading,
+        );
+        let fp8 = attention_on_card(
+            &context,
+            &mut runner,
+            (&pool, &coded),
+            &queries,
+            &rows,
+            reading,
+        );
+        let finite = fp8.iter().filter(|value| value.is_finite()).count();
+        let differing = half
+            .iter()
+            .zip(&fp8)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let alone: usize = (0..7)
+            .map(|row| {
+                attention_on_card(
+                    &context,
+                    &mut runner,
+                    (&pool, &coded),
+                    &queries[row * width..(row + 1) * width],
+                    &rows[row..=row],
+                    reading,
+                )
+                .iter()
+                .zip(&fp8[row * width..(row + 1) * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+            })
+            .sum();
+        println!(
+            "gemma4_fp8_cache {name} rows={} finite={finite}/{} against_half={differing} alone_against_batch={alone}",
+            rows.len(),
+            fp8.len()
+        );
+        assert_eq!(finite, fp8.len(), "{name}");
+        assert_eq!(differing, 0, "{name}");
+        assert_eq!(alone, 0, "{name}");
+    }
+}
+
+/// **The norm's FP8 pool write stores each key as the code of `16 · k` and each value as its own code, interleaved**
+/// (ADR-0050 amendment of 2026-12-07): the 31B's sliding keys (sixteen heads of 256 at a row's start) and full keys (four
+/// heads of 512 at its middle), normed at six seats' positions with magnitudes past E4M3's range, a NaN among them, every
+/// byte of the cache the host codec's (`tenta_state`'s nearest code; past 448 the largest; a NaN a NaN code), and every
+/// byte no row names left as it was.
+///
+/// **Mutation caught:** a key stored unscaled, a value stored in the row's order, a code rounded toward zero, a
+/// magnitude past 448 stored as a NaN, or a row's byte address computed as halves.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_norms_fp8_pool_write_stores_the_host_codecs_codes() {
+    use tenta_state::encoding::codec::e4m3_from_f32;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let sites = [
+        (0_usize, 0_usize),
+        (0, 17),
+        (1, 100),
+        (1, 159),
+        (2, 200),
+        (2, 319),
+    ];
+    let pool = Pool::of_arenas(1, 4096, 40, &[8, 10, 20], 24);
+    let filler = |seed: u8| -> Vec<u8> {
+        (0..pool.keys.len())
+            .map(|at| (at as u8).wrapping_mul(29).wrapping_add(seed) & 0x7e)
+            .collect()
+    };
+    for (name, key_heads, head, offset) in [
+        ("sliding", 16_usize, 256_usize, 0_usize),
+        ("full", 4, 512, 2048),
+    ] {
+        let width = key_heads * head;
+        let before = (filler(3), filler(5));
+        let cards = PoolCards::coded(&context, &pool, (&before.0, &before.1));
+        let spread = |seed: u64| -> Vec<f32> {
+            let mut values = activations(sites.len(), width, seed);
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = match index % 7 {
+                    _ if index == width + 6 => f32::NAN,
+                    0 => *value * 2_000.0,
+                    1 => *value * 1e-4,
+                    2 => -0.0,
+                    _ => *value * (1 << (index % 9)) as f32,
+                };
+            }
+            values
+        };
+        let (keys, values) = (spread(91), spread(93));
+        let row_table: Vec<u8> = sites
+            .iter()
+            .flat_map(|(seat, position)| {
+                gemma4_row_entry(
+                    cards.table.va() + (seat * pool.entries * 4) as u64,
+                    *position as u32,
+                )
+            })
+            .collect();
+        let row_table = buffer(&context, &row_table);
+        let (kb, vb) = (
+            buffer(&context, &floats(&keys)),
+            buffer(&context, &floats(&values)),
+        );
+        let (kn, vn) = (
+            buffer(&context, &floats(&vec![0.0; keys.len()])),
+            buffer(&context, &floats(&vec![0.0; values.len()])),
+        );
+        // a weight that takes some normed keys past 448 at the cache's scale
+        let weight: Vec<f32> = activations(1, head, 95).iter().map(|w| w * 4.0).collect();
+        let weight = buffer(&context, &floats(&weight));
+        let pool_place = PoolPlace {
+            keys: cards.keys.va(),
+            values: cards.values.va(),
+            row_bytes: pool.row as u64,
+            offset: offset as u64,
+            codes: true,
+        };
+        for (out, x, weight, values_side) in [
+            (kn.va(), kb.va(), Some(weight.va()), false),
+            (vn.va(), vb.va(), None, true),
+        ] {
+            let args = NormArguments::new(
+                out,
+                x,
+                weight,
+                (sites.len() * key_heads) as u64,
+                head as u64,
+                1e-6,
+            )
+            .and_then(|args| {
+                args.pooling(pool_place, values_side, row_table.va(), key_heads as u64)
+            })
+            .expect("the arguments");
+            run(
+                &mut runner,
+                Gemma4Kernel::Norm,
+                args.workgroups(),
+                &args.kernarg(),
+            );
+        }
+        let (normed_keys, normed_values) = (
+            kn.read_f32(0, keys.len()).expect("read"),
+            vn.read_f32(0, values.len()).expect("read"),
+        );
+        let read = |side: &MemoryBuffer| -> Vec<u8> {
+            let mut bytes = vec![0_u8; pool.keys.len()];
+            side.read(0, &mut bytes).expect("read");
+            bytes
+        };
+        let scale = crate::emitter::gemma4_program::GEMMA4_FP8_KEY_SCALE as f32;
+        let mut want = before.clone();
+        // (a NaN's code is any NaN code: marked here and checked apart)
+        let mut nan_sites = Vec::new();
+        let mut saturated = 0;
+        for (row, (seat, position)) in sites.iter().enumerate() {
+            for element in 0..width {
+                let at = pool.index(0, *seat, *position, offset + element);
+                let base = at - (offset + element);
+                let key = normed_keys[row * width + element] * scale;
+                let value = normed_values[row * width + element];
+                saturated += usize::from(key.abs() > 448.0);
+                want.0[at] = e4m3_from_f32(key);
+                want.1[base + value_byte(offset + element)] = e4m3_from_f32(value);
+                if key.is_nan() {
+                    nan_sites.push((0, at));
+                }
+                if value.is_nan() {
+                    nan_sites.push((1, base + value_byte(offset + element)));
+                }
+            }
+        }
+        let got = (read(&cards.keys), read(&cards.values));
+        let is_nan = |code: u8| code & 0x7f == 0x7f;
+        let nans = nan_sites.len();
+        let nans_held = nan_sites
+            .iter()
+            .filter(|(side, at)| is_nan(if *side == 0 { got.0[*at] } else { got.1[*at] }))
+            .count();
+        let mut differing = 0;
+        for (side, (got, want)) in [(&got.0, &want.0), (&got.1, &want.1)]
+            .into_iter()
+            .enumerate()
+        {
+            differing += got
+                .iter()
+                .zip(want.iter())
+                .enumerate()
+                .filter(|(at, (g, w))| g != w && !nan_sites.contains(&(side, *at)))
+                .count();
+        }
+        println!(
+            "gemma4_norm_fp8_pool {name} width={width} rows={} saturated={saturated} nans={nans} nans_held={nans_held} differing={differing}",
+            sites.len()
+        );
+        assert!(nans > 0 && saturated > 0, "{name}");
+        assert_eq!(nans_held, nans, "{name}");
+        assert_eq!(differing, 0, "{name}");
     }
 }

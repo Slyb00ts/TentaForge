@@ -345,22 +345,32 @@ pub(crate) fn plan_shape(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
 
 /// **A Gemma 4 pool's block** (profile kind 16, AMD's dense engine): `tenta_pool_runtime::KvRows` rows of its widest
 /// owning layer's width (E2B: 9 rows of 512), half precision keys and values, [`KV_BLOCK_POSITIONS`] positions a block
-/// and the dense engine's slack rows, as `NativePrefillEngine::with_gemma4` cuts it. Half precision alone.
+/// and the dense engine's slack rows, as `NativePrefillEngine::with_gemma4` cuts it. Half precision, or where every
+/// layer's attention reads it (the 31B, `gemma4_fp8_cache_runs`) the FP8 cache's plain codes, a byte an element
+/// (ADR-0050 amendment of 2026-12-07).
 fn gemma4_block_bytes(
     shape: &ModelShape,
     key_encoding: u32,
     value_encoding: u32,
 ) -> AmdPluginResult<KvBlockBytesRepr> {
     use KvBlockBytesRepr as Kv;
-    if (key_encoding, value_encoding) != (Kv::ENCODING_FP16, Kv::ENCODING_FP16) {
-        return Err(unanswered(format!(
-            "a Gemma 4 pool is cut in half precision alone on this backend; keys encoded {key_encoding} beside values \
-             encoded {value_encoding} are not read"
-        )));
-    }
+    let element = match (key_encoding, value_encoding) {
+        (Kv::ENCODING_FP16, Kv::ENCODING_FP16) => CacheRow::Half,
+        (Kv::ENCODING_FP8_E4M3, Kv::ENCODING_FP8_E4M3)
+            if crate::kernels::gemma4::gemma4_fp8_cache_runs(shape) =>
+        {
+            CacheRow::Fp8Values
+        }
+        _ => {
+            return Err(unanswered(format!(
+                "a Gemma 4 pool is cut in half precision, or as the FP8 cache where its layers' attention reads it, \
+                 on this backend; keys encoded {key_encoding} beside values encoded {value_encoding} are not read"
+            )));
+        }
+    };
     let rows = tenta_pool_runtime::KvRows::of(shape)
         .ok_or_else(|| unanswered("the Gemma 4 shape states no key/value rows"))?;
-    let row = CacheRow::Half.bytes(rows.row_elements()) as u64;
+    let row = element.bytes(rows.row_elements()) as u64;
     let block = KV_BLOCK_POSITIONS as u64 * row;
     // (a table block is one lane's: a lane holds `rows / lanes` of the rows, so the table's blocks reach `lanes` times
     // fewer bytes than a block of every row)
@@ -866,7 +876,16 @@ fn gemma4_tensor_placement(
     };
     let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(manifest, facts)
         .map_err(|error| refused(error.to_string()))?;
-    let whole = gemma4_block_bytes(&shape, query.key_encoding, query.value_encoding)?;
+    // (a group's ranks cut the half-precision cache where a rank's layers have no FP8 program, ADR-0050 amendment of
+    // 2026-12-07: priced as they are cut; a written FP8 cache is refused by name at the cut)
+    let encodings = match crate::kernels::gemma4::gemma4_rank_shape(&shape, 0, ranks) {
+        Ok(own) if !crate::kernels::gemma4::gemma4_fp8_cache_runs(&own) => (
+            KvBlockBytesRepr::ENCODING_FP16,
+            KvBlockBytesRepr::ENCODING_FP16,
+        ),
+        _ => (query.key_encoding, query.value_encoding),
+    };
+    let whole = gemma4_block_bytes(&shape, encodings.0, encodings.1)?;
     let constants = manifest
         .tensors
         .iter()
@@ -882,7 +901,7 @@ fn gemma4_tensor_placement(
     for rank in 0..ranks {
         let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
             .map_err(|error| refused(error.to_string()))?;
-        let mine = gemma4_block_bytes(&own, query.key_encoding, query.value_encoding)?;
+        let mine = gemma4_block_bytes(&own, encodings.0, encodings.1)?;
         // (the whole program's scratch and tables, its row table a lane of the rank's own pool)
         let working = crate::kernels::gemma4::gemma4_working_set_of(
             &block,
@@ -2618,6 +2637,7 @@ mod tests {
             int4_keys: true,
             fp8_values: true,
             fp8_keys: false,
+            fixed_key_scale: false,
         };
         let report = ModelReport::of(
             crate::kernels::precision::ModelPrecision::EXACT,
@@ -2947,6 +2967,21 @@ mod tests {
                     / lanes
             );
             assert!(lanes > 1, "the rings lay a Gemma 4 pool out by its lanes");
+            // **the FP8 cache is the 31B's alone** (ADR-0050 amendment of 2026-12-07): a byte an element, no scale
+            let fp8 = kv_block_bytes(&repr(&shape), Kv::ENCODING_FP8_E4M3, Kv::ENCODING_FP8_E4M3);
+            assert_eq!(
+                crate::kernels::gemma4::gemma4_fp8_cache_runs(&shape),
+                width == 4096,
+                "{count} rows of {width}"
+            );
+            if width == 4096 {
+                let fp8 = fp8.expect("the 31B's FP8 block");
+                assert_eq!(fp8.key_bytes_per_block, 16 * width as u64);
+                assert_eq!(fp8.value_bytes_per_block, 16 * width as u64);
+                assert_eq!(fp8.most_pool_bytes, block.most_pool_bytes / 2);
+            } else {
+                assert!(matches!(fp8, Err(AmdPluginRefusal::PlacementUnanswered(_))));
+            }
             assert!(matches!(
                 kv_block_bytes(&repr(&shape), Kv::ENCODING_INT4, Kv::ENCODING_FP16),
                 Err(AmdPluginRefusal::PlacementUnanswered(_))
@@ -3101,6 +3136,31 @@ mod tests {
                 None,
             )
             .expect("the pair's placement");
+            // **an FP8 cache asked of a group is priced as its ranks cut it, in half precision** (ADR-0050 amendment of
+            // 2026-12-07: a rank's layers have no FP8 program)
+            let fp8 = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(
+                2,
+                (
+                    KvBlockBytesRepr::ENCODING_FP8_E4M3,
+                    KvBlockBytesRepr::ENCODING_FP8_E4M3,
+                ),
+                4,
+                4096,
+                0,
+            );
+            if crate::kernels::gemma4::gemma4_fp8_cache_runs(shape) {
+                let asked_fp8 = tensor_placement(
+                    &wire,
+                    &manifest.encode().expect("the manifest's bytes"),
+                    hash,
+                    &fp8,
+                    (&[], &crate::kernels::precision::ModelPrecision::EXACT),
+                    0,
+                    None,
+                )
+                .expect("the pair's placement under an FP8 cache");
+                assert_eq!(asked_fp8, answer, "{} layers", shape.layers);
+            }
             // the host admits the answer: E2B's one key head a kind is cached whole on both ranks, every other size's
             // widest kind in shares (a pair's replicated head was a malformed answer on two real cards, 2026-12-07)
             tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
@@ -4518,6 +4578,7 @@ mod tests {
             int4_keys: true,
             fp8_values,
             fp8_keys: false,
+            fixed_key_scale: false,
         };
         for (shape, slack, pairs) in [
             (

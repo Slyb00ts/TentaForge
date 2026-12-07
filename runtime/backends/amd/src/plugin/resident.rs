@@ -8975,6 +8975,11 @@ pub fn resident_bytes_of_manifest(
 const GEMMA4_GROUP_FP8_PROMPT_REFUSED: &str =
     "a Gemma 4 tensor group computes the exact prompt: serve it with --prompt-precision exact";
 
+/// **A written FP8 cache over a Gemma 4 tensor group** (ADR-0050 amendment of 2026-12-07): the FP8 cache's programs read
+/// a whole card's heads; a group's ranks keep half precision, the model's own FP8 default falling back to it.
+const GEMMA4_GROUP_FP8_CACHE_REFUSED: &str = "a Gemma 4 tensor group holds its cache in half precision: the FP8 \
+     cache's attention programs read a whole card's heads (ADR-0050 amendment of 2026-12-07)";
+
 impl PendingLoad {
     /// Admits a manifest and opens a load session. Allocates nothing.
     ///
@@ -9914,9 +9919,12 @@ impl PendingLoad {
     /// **The cut of a Gemma 4 text load** (profile kind 16) on AMD's dense engine
     /// (`NativePrefillEngine::with_gemma4`): one card, half-precision cache, the pool priced by the model's
     /// `KvRows` (`dense_budget_extent` over its rows and their width); or a tensor group in this process, real cards
-    /// or emulated ranks ([`Self::cut_gemma4_ranks`]). A span by layers, a member of a group across processes, a weight
-    /// tier the host set (`set_tiers`: weights streamed from disk) and an FP8 cache are refused by name, as is a
-    /// weights placement that splits past the per-layer token table.
+    /// or emulated ranks ([`Self::cut_gemma4_ranks`]). A span by layers, a member of a group across processes and a
+    /// weight tier the host set (`set_tiers`: weights streamed from disk) are refused by name, as is a weights placement
+    /// that splits past the per-layer token table. **The FP8 cache** (ADR-0050 amendment of 2026-12-07) is cut where
+    /// the model is whole on one card and its layers' attention has FP8 programs (the 31B,
+    /// `kernels::gemma4::gemma4_fp8_cache_runs`): plain codes, `CacheStreams::GEMMA4_FP8`; a group's ranks keep half
+    /// precision, a written FP8 cache there refused by name.
     fn cut_gemma4(&mut self, metadata: ResidentMetadata) -> AmdPluginResult<WeightsDestination> {
         if (!self.span.is_empty() && !self.tensor_span)
             || self.member.is_some()
@@ -9927,16 +9935,28 @@ impl PendingLoad {
                 crate::plugin::placement::GEMMA4_PRICED_BY_ITS_ROWS
             )));
         }
-        let cache = self.precision.cache;
-        if cache != crate::kernels::catalogue::CacheStreams::HALF {
-            return Err(AmdPluginRefusal::ModelManifest(
-                "a Gemma 4 pool is cut in half precision alone on this backend: no FP8 cache"
-                    .to_owned(),
-            ));
-        }
+        let asked = self.precision.cache;
         if self.tensor_group() {
-            return self.cut_gemma4_ranks(metadata, cache);
+            if asked != crate::kernels::catalogue::CacheStreams::HALF
+                && self.precision.cache_demanded()
+            {
+                return Err(AmdPluginRefusal::ModelManifest(
+                    GEMMA4_GROUP_FP8_CACHE_REFUSED.to_owned(),
+                ));
+            }
+            // (the model's own FP8 cache falls back to half precision on a group, as the effective plan reports)
+            self.precision.cache = crate::kernels::catalogue::CacheStreams::HALF;
+            return self.cut_gemma4_ranks(metadata, crate::kernels::catalogue::CacheStreams::HALF);
         }
+        let cache = if asked == crate::kernels::catalogue::CacheStreams::HALF {
+            asked
+        } else if asked.fp8_keys && crate::kernels::gemma4::gemma4_fp8_cache_runs(&metadata.shape) {
+            crate::kernels::catalogue::CacheStreams::GEMMA4_FP8
+        } else {
+            return Err(AmdPluginRefusal::ModelManifest(
+                crate::kernels::gemma4::GEMMA4_FP8_CACHE_SHAPE_REFUSED.to_owned(),
+            ));
+        };
         let rows = tenta_pool_runtime::KvRows::of(&metadata.shape).ok_or_else(|| {
             AmdPluginRefusal::ModelManifest("the Gemma 4 shape states no key/value rows".to_owned())
         })?;
@@ -9959,6 +9979,7 @@ impl PendingLoad {
             budget,
             None,
             self.precision.w4a8(),
+            cache,
         )
         .map_err(|error| load_refusal(&error))?;
         Ok(WeightsDestination::Gemma4 {
@@ -10073,6 +10094,7 @@ impl PendingLoad {
                 }),
                 // (a rank keeps the exact prompt: its partials are the group's sums)
                 false,
+                cache,
             )
             .map_err(|error| load_refusal(&error))?;
             engines.push((Box::new(engine), window));

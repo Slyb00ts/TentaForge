@@ -130,6 +130,23 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION.1,
         ));
     }
+    // **Gemma 4 31B's attention over its FP8 cache** (ADR-0050 amendment of 2026-12-07)
+    if kernel == kernels::attention_flash_wide::GEMMA4_SLIDING_ATTENTION_FP8.0 {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_attention_fp8(
+                kernels::attention_flash_wide::GEMMA4_SLIDING_FP8_SHAPE,
+            ),
+            kernels::attention_flash_wide::GEMMA4_SLIDING_ATTENTION_FP8.1,
+        ));
+    }
+    if kernel == kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION_FP8.0 {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_shared_attention_fp8(
+                kernels::attention_flash_wide::GEMMA4_SHARED_SHAPE,
+            ),
+            kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION_FP8.1,
+        ));
+    }
     Some(match kernel {
         // **The dense engine's share programs** (ADR-0049 S24-7b): one card of a tensor-parallel
         // group holding one to four of its eight key heads and the four query heads each.
@@ -1456,6 +1473,14 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-shared-full-q32-kv4",
         "gemma4_attention_shared_full_q32_kv4",
+    ),
+    (
+        "gemma4-attention-tiled-sliding-q32-kv16-fp8",
+        "gemma4_attention_tiled_sliding_q32_kv16_fp8",
+    ),
+    (
+        "gemma4-attention-shared-full-q32-kv4-fp8",
+        "gemma4_attention_shared_full_q32_kv4_fp8",
     ),
     (
         "gemma4-attention-tiled-sliding-q8-kv4",
@@ -3059,6 +3084,19 @@ struct HostConstant {
 
 fn host_constants() -> Vec<HostConstant> {
     vec![
+        // **Gemma 4 31B's FP8 cache** (ADR-0050 amendment of 2026-12-07): the norm's fixed key scale and its values'
+        // byte run, which the backend checks a model's key norms against and encodes its test pools by.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        HostConstant {
+            generated: kernels::gemma4::GEMMA4_FP8_KEY_SCALE as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_FP8_KEY_SCALE",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::GEMMA4_FP8_VALUE_RUN),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_FP8_VALUE_RUN",
+        },
         // **Gemma 4's programs' geometry** (ADR-0016 amendment of 2026-12-02, slice 5): what the backend's
         // `emitter::gemma4_program` dispatches and cuts its grids by.
         HostConstant {

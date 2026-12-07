@@ -29,6 +29,15 @@ const NORM_BLOCKS: usize = 3;
 /// The norm's arguments (its chain's blocks), its workgroup (one segment) and the widest segment it takes.
 const NORM_KERNARG_BYTES: u16 = (NORM_BLOCK_BYTES * NORM_BLOCKS) as u16;
 pub(crate) const GEMMA4_NORM_THREADS: u64 = 256;
+/// **Gemma 4 31B's FP8 cache** (ADR-0050 amendment of 2026-12-07; kernel-forge's `GEMMA4_FP8_KEY_SCALE` and
+/// `GEMMA4_FP8_VALUE_RUN`): the norm stores a key `k` as the E4M3 code of `16 · k` (the attention reads the scores
+/// `1/16` of the products), a value as its own code, a head's values in runs of 32 bytes with element `e` of a run at
+/// byte `2e` below 16 and `2(e − 16) + 1` from 16.
+pub(crate) const GEMMA4_FP8_KEY_SCALE: u32 = 16;
+#[cfg_attr(not(test), allow(dead_code))] // (the device tests lay their pools out by it)
+pub(crate) const GEMMA4_FP8_VALUE_RUN: u32 = 32;
+/// E4M3's largest finite magnitude: the codes clamp to it.
+pub(crate) const GEMMA4_FP8_LARGEST: f32 = 448.0;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 3840;
 /// The widest segment the wide norm takes (the 31B's hidden row): its own program, so the norm keeps eleven granules.
 pub(crate) const GEMMA4_NORM_WIDE_WIDEST: u64 = 5376;
@@ -162,10 +171,15 @@ pub(crate) enum Gemma4Kernel {
     /// key head and unit of the walk, sixteen waves staging each key and value tile once through local memory, the units'
     /// sums folded in a fixed order (2026-12-07: the switch from the per-head program moved no bit of 209 rows).
     AttentionSharedFullQ32Kv4,
+    /// **The 31B's sliding layers and its full layers' shared walk over its FP8 cache** (ADR-0050 amendment of
+    /// 2026-12-07): the programs above at a pool row of 4,096 bytes, the codes widened to half precision as they are
+    /// read; over a cache that holds the same numbers, their bits.
+    AttentionTiledSlidingQ32Kv16Fp8,
+    AttentionSharedFullQ32Kv4Fp8,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 51] = [
+    pub(crate) const ALL: [Self; 53] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -217,6 +231,8 @@ impl Gemma4Kernel {
         Self::Mxfp4W4a8,
         Self::Q40W4a8,
         Self::AttentionSharedFullQ32Kv4,
+        Self::AttentionTiledSlidingQ32Kv16Fp8,
+        Self::AttentionSharedFullQ32Kv4Fp8,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -283,6 +299,7 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingKv2
             | Self::AttentionTiledSlidingQ16Kv8
             | Self::AttentionTiledSlidingQ32Kv16
+            | Self::AttentionTiledSlidingQ32Kv16Fp8
             | Self::AttentionTiledSlidingQ8Kv4
             | Self::AttentionTiledSlidingQ4Kv1 => {
                 32 * gemma4_walk_rule(GEMMA4_TARGET).sliding_waves as u16
@@ -294,7 +311,7 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
             // a wave each of a key head's query heads' halves
-            Self::AttentionSharedFullQ32Kv4 => 512,
+            Self::AttentionSharedFullQ32Kv4 | Self::AttentionSharedFullQ32Kv4Fp8 => 512,
             // the dense engine's, answered above
             _ => 0,
         }
@@ -351,7 +368,9 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledSlidingQ4Kv1
             | Self::AttentionTiledFullQ4Kv1
-            | Self::AttentionSharedFullQ32Kv4 => TILED_KERNARG_BYTES,
+            | Self::AttentionSharedFullQ32Kv4
+            | Self::AttentionTiledSlidingQ32Kv16Fp8
+            | Self::AttentionSharedFullQ32Kv4Fp8 => TILED_KERNARG_BYTES,
         }
     }
 
@@ -374,12 +393,15 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1 => GEMMA4_FULL_GROUP_SEGMENT,
             // the exchange of partial scores, then one staged tile of keys and values
-            Self::AttentionSharedFullQ32Kv4 => GEMMA4_SHARED_GROUP_SEGMENT,
+            Self::AttentionSharedFullQ32Kv4 | Self::AttentionSharedFullQ32Kv4Fp8 => {
+                GEMMA4_SHARED_GROUP_SEGMENT
+            }
             // the sliding walk's fold
             Self::AttentionTiledSliding
             | Self::AttentionTiledSlidingKv2
             | Self::AttentionTiledSlidingQ16Kv8
             | Self::AttentionTiledSlidingQ32Kv16
+            | Self::AttentionTiledSlidingQ32Kv16Fp8
             | Self::AttentionTiledSlidingQ8Kv4
             | Self::AttentionTiledSlidingQ4Kv1 => GEMMA4_SLIDING_GROUP_SEGMENT,
             _ => 0,
@@ -409,6 +431,8 @@ impl Gemma4Kernel {
             Self::AttentionTiledSlidingQ4Kv1 => b"tf.gemma4.att_s4k1",
             Self::AttentionTiledFullQ4Kv1 => b"tf.gemma4.att_f4k1",
             Self::AttentionSharedFullQ32Kv4 => b"tf.gemma4.att_sf32k4",
+            Self::AttentionTiledSlidingQ32Kv16Fp8 => b"tf.gemma4.as32k16e4",
+            Self::AttentionSharedFullQ32Kv4Fp8 => b"tf.gemma4.asf32k4e4",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -457,6 +481,12 @@ impl Gemma4Kernel {
             }
             Self::AttentionTiledFullQ4Kv1 => emitter.emit_gemma4_attention_tiled_full_q4_kv1(),
             Self::AttentionSharedFullQ32Kv4 => emitter.emit_gemma4_attention_shared_full_q32_kv4(),
+            Self::AttentionTiledSlidingQ32Kv16Fp8 => {
+                emitter.emit_gemma4_attention_tiled_sliding_q32_kv16_fp8()
+            }
+            Self::AttentionSharedFullQ32Kv4Fp8 => {
+                emitter.emit_gemma4_attention_shared_full_q32_kv4_fp8()
+            }
             _ => unreachable!("a dense program is built above"),
         }
     }
@@ -505,7 +535,7 @@ pub(crate) struct NormArguments {
     rotary: Option<(u64, u32, u64)>,
     /// The paged pool the stored segments are also written into, its row's bytes, the place's element offset, `log2`
     /// of the segments a row and the row table, where asked.
-    pool: Option<(u64, u32, u32, u32, u64)>,
+    pool: Option<(u64, u32, u32, u32, u64, u32)>,
     /// The input's segments a row, where its rows carry other segments too (0: back to back).
     input_row: u32,
 }
@@ -674,13 +704,19 @@ impl NormArguments {
             .map_err(|_| Gemma4ArgumentError("a pool place's offset past 32 bits"))?;
         let row_bytes = u32::try_from(pool.row_bytes)
             .map_err(|_| Gemma4ArgumentError("a pool row past 32 bits"))?;
-        if (pool.offset + heads * u64::from(self.width)) * 2 > pool.row_bytes {
+        if (pool.offset + heads * u64::from(self.width)) * pool.element_bytes() > pool.row_bytes {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 norm's pool write past its pool row",
             ));
         }
         let base = if values { pool.values } else { pool.keys };
-        self.pool = Some((base, row_bytes, offset, shift, row_table));
+        // (the FP8 cache's writer, ADR-0050 amendment of 2026-12-07: bit 5 keys, bit 6 values)
+        let codes = match (pool.codes, values) {
+            (false, _) => 0,
+            (true, false) => 1 << 5,
+            (true, true) => 1 << 6,
+        };
+        self.pool = Some((base, row_bytes, offset, shift, row_table, codes));
         Ok(self)
     }
 
@@ -693,7 +729,7 @@ impl NormArguments {
     /// No rotary and no pool to say the segments a row, fewer segments a row than they, or a count past 32 bits.
     pub(crate) fn reading_rows(mut self, segments_a_row: u64) -> Result<Self, Gemma4ArgumentError> {
         let shift = match (self.rotary, self.pool) {
-            (Some((_, shift, _)), _) | (None, Some((_, _, _, shift, _))) => shift,
+            (Some((_, shift, _)), _) | (None, Some((_, _, _, shift, _, _))) => shift,
             (None, None) => {
                 return Err(Gemma4ArgumentError(
                     "a Gemma 4 norm's rows of other segments without a rotary or a pool",
@@ -774,7 +810,8 @@ impl NormArguments {
                 | (u32::from(self.then.is_some()) << 1)
                 | (u32::from(self.rotary.is_some()) << 2)
                 | (u32::from(self.pool.is_some()) << 3)
-                | (u32::from(followed) << 4),
+                | (u32::from(followed) << 4)
+                | self.pool.map_or(0, |(.., codes)| codes),
         );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
@@ -788,7 +825,7 @@ impl NormArguments {
             put_u32(&mut block, 0x58, shift);
             put_u64(&mut block, 0x60, row_table);
         }
-        if let Some((pool, row_bytes, offset, shift, row_table)) = self.pool {
+        if let Some((pool, row_bytes, offset, shift, row_table, _)) = self.pool {
             put_u32(&mut block, 0x58, shift);
             put_u64(&mut block, 0x60, row_table);
             put_u64(&mut block, 0x68, pool);
@@ -1187,13 +1224,22 @@ impl InterleaveArguments {
 
 /// **Where a layer's keys and values lie in the pool** for the attention and the key/value write: the key and value
 /// arenas of its producer's pool row (`KvRows`' place, so a shared layer reads its producer's), a position's row
-/// `row_bytes` apart, the layer's key heads from element `offset`, one head width apart.
+/// `row_bytes` apart, the layer's key heads from element `offset`, one head width apart. `codes`: the pool is the FP8
+/// cache (ADR-0050 amendment of 2026-12-07), a byte an element; otherwise half precision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PoolPlace {
     pub(crate) keys: u64,
     pub(crate) values: u64,
     pub(crate) row_bytes: u64,
     pub(crate) offset: u64,
+    pub(crate) codes: bool,
+}
+
+impl PoolPlace {
+    /// Bytes an element of the pool takes: one for the FP8 cache, two for half precision.
+    pub(crate) const fn element_bytes(&self) -> u64 {
+        if self.codes { 1 } else { 2 }
+    }
 }
 
 /// **Query tiles of sixteen rows one seat's slot of the tiled attention holds** (kernel-forge's
@@ -1355,9 +1401,9 @@ impl TiledAttentionRecord {
             ));
         }
         if !(Gemma4Kernel::ALL.into_iter().any(|kernel| {
-            kernel
-                .tiled_shape()
-                .is_some_and(|shape| u64::from(shape.row_halves) * 2 == place.row_bytes)
+            kernel.tiled_shape().is_some_and(|shape| {
+                u64::from(shape.row_halves) * place.element_bytes() == place.row_bytes
+            })
         })) {
             return Err(Gemma4ArgumentError(
                 "a tiled attention over a pool row a program reads",
@@ -1425,6 +1471,26 @@ pub(crate) struct TiledShape {
 }
 
 impl Gemma4Kernel {
+    /// **The half-precision program a program of the FP8 cache is** (ADR-0050 amendment of 2026-12-07): its shape, its
+    /// walk and its workgroups; every other program is itself.
+    pub(crate) const fn over_half(self) -> Self {
+        match self {
+            Self::AttentionTiledSlidingQ32Kv16Fp8 => Self::AttentionTiledSlidingQ32Kv16,
+            Self::AttentionSharedFullQ32Kv4Fp8 => Self::AttentionSharedFullQ32Kv4,
+            other => other,
+        }
+    }
+
+    /// **The program of the FP8 cache that reads as this half-precision attention**; `None` where none is written
+    /// (every shape but the 31B's).
+    pub(crate) const fn over_codes(self) -> Option<Self> {
+        match self {
+            Self::AttentionTiledSlidingQ32Kv16 => Some(Self::AttentionTiledSlidingQ32Kv16Fp8),
+            Self::AttentionSharedFullQ32Kv4 => Some(Self::AttentionSharedFullQ32Kv4Fp8),
+            _ => None,
+        }
+    }
+
     /// **The shape a tiled attention program computes**, as kernel-forge's table writes it; `None` for every other
     /// program.
     pub(crate) const fn tiled_shape(self) -> Option<TiledShape> {
@@ -1473,6 +1539,8 @@ pub(crate) const fn tiled_attention_workgroups(
     last_rows: u32,
 ) -> u32 {
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
+    // (a program of the FP8 cache dispatches as its half-precision program)
+    let kernel = kernel.over_half();
     let shared = matches!(kernel, Gemma4Kernel::AttentionSharedFullQ32Kv4);
     let shape = if shared {
         Gemma4Kernel::AttentionSharedFullQ32Kv4.tiled_shape()
@@ -1567,6 +1635,7 @@ mod tests {
             values: 0x2000,
             row_bytes: 1024,
             offset: 256,
+            codes: false,
         };
         let record =
             TiledAttentionRecord::new(0x10, 0x20, place, 0x30, 700, 256).expect("a record");

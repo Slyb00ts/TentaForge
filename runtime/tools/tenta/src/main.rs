@@ -21022,6 +21022,15 @@ fn precision_of(
         takes,
         arguments.backend.fp8_is_the_cache_alone(),
     )?;
+    // **Gemma 4 31B's FP8 cache is a whole card's** (ADR-0050 amendment of 2026-12-07): a tensor group's ranks cut the
+    // half-precision cache, so the model's own FP8 default is not asked there and the pool is priced as it is cut (a
+    // written `--kv-cache fp8` stays, and the backend refuses it by name)
+    if arguments.tensor_span
+        && resolved.kv_cache == (precision::KvCache::Fp8, precision::Chooser::Model)
+        && precision::declared_cache_goes_with_prompt(&classes)
+    {
+        resolved.kv_cache = (precision::KvCache::F16, precision::Chooser::Model);
+    }
     // a layout whose W8A8 prompt is its default on this backend takes it where nothing was written: an exact prompt the
     // model declared (`Model`) or the one left when nothing else applies (`Exact`, a model that declares no lossy
     // default), never one an option wrote

@@ -353,6 +353,14 @@ fn norm_rotary(out: &mut Source, layout: NormLayout) {
 /// **The stored segment into the paged pool** (flag bit 3): the address of the segment's row and head in the pool,
 /// each lane's values rounded by `v_cvt_f16_f32` (to nearest, ties to even: `tenta_quant`'s `f32_to_fp16` for every
 /// finite value) and stored as halves.
+///
+/// **Under flag bit 5 or 6 the pool is Gemma 4's FP8 cache** (ADR-0050 amendment of 2026-12-07): a byte an element, the
+/// row's bytes its elements, each value an E4M3 code rounded by `v_cvt_pk_fp8_f32` (to nearest, ties to even) after a
+/// clamp to `±448`, a value that is no finite number the NaN code (`0 · x` added after the clamp). Bit 5 writes keys:
+/// the value times [`GEMMA4_FP8_KEY_SCALE`] (a power of two, exact), element `e` at byte `e`. Bit 6 writes values: the
+/// value as it is, element `e` of each run of 32 at byte `2 · e` of the run for `e < 16` and `2 · (e − 16) + 1`
+/// otherwise, so that a transposed load of a run as sixteen pairs of bytes hands a lane dimension `m` in its pair's
+/// low byte and `m + 16` in its high byte (the run of [`GEMMA4_FP8_VALUE_RUN`] the attention's `widen_value_run` reads).
 fn norm_pool(out: &mut Source, layout: NormLayout) {
     out.line("s_bitcmp1_b32 s15, 3");
     out.line("s_cbranch_scc0 .Ln_pooled");
@@ -370,6 +378,9 @@ fn norm_pool(out: &mut Source, layout: NormLayout) {
     out.line("s_lshl_b32 s50, s50, 2");
     out.line("s_load_dword s51, s[52:53], s50");
     out.line("s_wait_kmcnt 0x0");
+    out.line("s_and_b32 s50, s15, 0x60");
+    out.line("s_cmp_eq_u32 s50, 0");
+    out.line("s_cbranch_scc0 .Ln_pool_codes");
     out.comment("pool row 16 · block + p % 16; its bytes plus the place's and the head's elements, two bytes each");
     out.line("s_and_b32 s50, s54, 15");
     out.line("s_lshl_b32 s51, s51, 4");
@@ -399,8 +410,68 @@ fn norm_pool(out: &mut Source, layout: NormLayout) {
         ));
         out.label(&format!(".Ln_p_done{j}"));
     }
+    out.line("s_branch .Ln_pooled");
+    out.label(".Ln_pool_codes");
+    out.comment("**the FP8 cache**: pool row 16 · block + p % 16; its bytes plus the place's and the head's elements, a byte each");
+    out.line("s_and_b32 s50, s54, 15");
+    out.line("s_lshl_b32 s51, s51, 4");
+    out.line("s_or_b32 s51, s51, s50");
+    out.line("s_mul_i32 s56, s51, s46");
+    out.line("s_mul_hi_u32 s57, s51, s46");
+    out.line("s_mul_i32 s50, s49, s13");
+    out.line("s_add_u32 s50, s50, s47");
+    out.line("s_add_u32 s56, s56, s50");
+    out.line("s_addc_u32 s57, s57, 0");
+    out.line("s_add_u32 s56, s44, s56");
+    out.line("s_addc_u32 s57, s45, s57");
+    out.comment("s59 the factor a code is formed with (keys: the key scale; values: one), s[24:25] the clamp");
+    out.line("s_bitcmp1_b32 s15, 5");
+    out.line(&format!(
+        "s_cselect_b32 s59, {:#010x}, 1.0",
+        GEMMA4_FP8_KEY_SCALE.to_bits()
+    ));
+    out.line(&format!("s_mov_b32 s24, {:#010x}", (-448.0f32).to_bits()));
+    out.line(&format!("s_mov_b32 s25, {:#010x}", 448.0f32.to_bits()));
+    out.comment("v30 the lane's byte in its run of 32: the lane itself for keys, its value run's place for values");
+    out.line("v_mov_b32 v30, v0");
+    out.line("s_bitcmp1_b32 s15, 6");
+    out.line("s_cbranch_scc0 .Ln_pool_placed");
+    out.line("v_and_b32 v40, 15, v0");
+    out.line("v_lshlrev_b32 v40, 1, v40");
+    out.line("v_bfe_u32 v41, v0, 4, 1");
+    out.line(&format!(
+        "v_and_b32 v30, {:#x}, v0",
+        !(GEMMA4_FP8_VALUE_RUN - 1)
+    ));
+    out.line("v_or3_b32 v30, v30, v40, v41");
+    out.label(".Ln_pool_placed");
+    for j in 0..layout.lanes() {
+        out.line(&format!("s_cmp_ge_u32 {j}, s18"));
+        out.line(&format!("s_cbranch_scc1 .Ln_c_done{j}"));
+        out.line(&format!("v_mul_f32 v41, s59, v{}", layout.values + j));
+        out.line("v_med3_num_f32 v42, v41, s24, s25");
+        out.line("v_mul_f32 v43, 0, v41");
+        out.line("v_add_f32 v42, v42, v43");
+        out.line("v_cvt_pk_fp8_f32 v44, v42, v42");
+        out.line(&format!(
+            "global_store_b8 v30, v44, s[56:57] offset:{}",
+            256 * j
+        ));
+        out.label(&format!(".Ln_c_done{j}"));
+    }
     out.label(".Ln_pooled");
 }
+
+/// **The factor Gemma 4's FP8 cache holds a key at** (ADR-0050 amendment of 2026-12-07): a key is stored as the E4M3
+/// code of `16 · k` and the attention multiplies each score by `1 / 16`, both exact. Gemma's keys are root-mean-square
+/// normed heads times the file's `attn_k_norm` weight, so `|k| <= sqrt(W) · max |w|` (the 31B's files: at most 2.1),
+/// and the factor lifts them out of E4M3's subnormal binades without reaching `448`; the backend admits the cache only
+/// where every layer's bound times the factor stays below `448`.
+pub const GEMMA4_FP8_KEY_SCALE: f32 = 16.0;
+
+/// **Elements of one run of Gemma 4's FP8 value row** whose bytes the writer interleaves: a transposed load of 32
+/// bytes as sixteen pairs hands lane `m` dimensions `m` and `m + 16` of the run.
+pub const GEMMA4_FP8_VALUE_RUN: u32 = 32;
 
 /// The lane's weights, in both layouts: above every register the program's other stages hold while the weights are read.
 const NORM_WEIGHTS: u32 = 52;
