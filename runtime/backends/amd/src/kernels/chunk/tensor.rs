@@ -106,9 +106,20 @@ struct LayerShard {
 
 /// A card's share of a tensor-parallel model: everything a step needs beyond the replicated planes
 /// the engine reads as it always did.
-pub(super) struct TensorState {
+///
+/// **Gemma 4's rank holds no shard here** (ADR-0049 amendment of 2026-12-06): its engine cut its planes at the load
+/// (`Gemma4Engine::new` over its share), so its `layers` are empty and its exchanges are counted by `exchange_layers`;
+/// its partials are a wave's rows (`GEMMA4_WAVE_ROWS`) of the model's hidden width. The program is lent this state for
+/// a step ([`Self::frame`] a wave).
+pub(crate) struct TensorState {
     group: TensorRank,
     layers: Vec<LayerShard>,
+    /// **The layers whose two exchanges the bank holds**: the Bielik plan's shards', or Gemma 4's layers.
+    exchange_layers: usize,
+    /// The values a row of a partial holds (the model's hidden width).
+    row_values: usize,
+    /// The bytes one exchange slot, partial or intermediate sum holds: the widest pass's rows of `row_values` in f32.
+    slot_bytes: u64,
     partial_feed: MemoryBuffer,
     /// The rank tree's intermediate sums, one exchange wide each, for a group of more than two
     /// cards (`N − 2` of them); `None` for a pair, whose one add writes the residual.
@@ -534,6 +545,9 @@ impl NativePrefillEngine {
                 "a dense rank of a tensor-parallel group is cut with its shards alone",
             ));
         }
+        if matches!(self.program, ProgramPart::Gemma4(_)) {
+            return self.tensor_prepare_gemma4(group, cards);
+        }
         let layers = self
             .program
             .bielik()?
@@ -686,8 +700,77 @@ impl NativePrefillEngine {
                 attention,
             });
         }
+        self.tensor = Some(self.open_group_state(
+            group,
+            cards,
+            cut,
+            (layers.len(), HIDDEN, EXCHANGE_BYTES as u64),
+        )?);
+        Ok(self.tensor_answer())
+    }
+
+    /// **A Gemma 4 rank's group state** ([`Self::tensor_prepare_in`]): its engine cut its own planes at the load, so
+    /// it holds no shard here; its bank holds two exchanges a layer of the program, and a slot a wave of the hidden
+    /// width.
+    fn tensor_prepare_gemma4(
+        &mut self,
+        group: TensorRank,
+        cards: &GroupCards<'_>,
+    ) -> io::Result<TensorPeer> {
+        let (layers, hidden) = match &self.program {
+            ProgramPart::Gemma4(part) => {
+                let block = part
+                    .metadata
+                    .gemma4
+                    .as_ref()
+                    .ok_or_else(|| refused("a Gemma 4 program with no Gemma 4 block"))?;
+                if part
+                    .engine
+                    .as_ref()
+                    .is_none_or(|engine| engine.ranks() != group.ranks())
+                {
+                    return Err(refused(
+                        "a Gemma 4 rank of a tensor group is an engine cut over its share of that group",
+                    ));
+                }
+                (block.layers.len(), block.hidden as usize)
+            }
+            ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),
+        };
+        let slot_bytes = (crate::kernels::gemma4::GEMMA4_WAVE_ROWS * hidden * 4) as u64;
+        self.tensor =
+            Some(self.open_group_state(group, cards, Vec::new(), (layers, hidden, slot_bytes))?);
+        Ok(self.tensor_answer())
+    }
+
+    /// The addresses this card answers the others once its group state is open.
+    fn tensor_answer(&self) -> TensorPeer {
+        let state = self
+            .tensor
+            .as_ref()
+            .expect("the group state was just opened");
+        TensorPeer {
+            rank: state.group.rank(),
+            signals: state.signals.va(),
+            received: state._received.addresses(),
+            roads: state._received.roads(),
+            logits: 0,
+        }
+    }
+
+    /// **The group state both programs open**: the partial, the rank tree's scratch, the receive slots and the
+    /// handoff bank, `(layers, row values, slot bytes)` its figures, and a member's remote road.
+    fn open_group_state(
+        &mut self,
+        group: TensorRank,
+        cards: &GroupCards<'_>,
+        cut: Vec<LayerShard>,
+        (exchange_layers, row_values, slot_bytes): (usize, usize, u64),
+    ) -> io::Result<TensorState> {
+        let residency =
+            |error: tenta_tensor_parallel::TensorParallelError| refused(error.to_string());
         let context = self.runner.context().clone();
-        let exchange_bytes = EXCHANGE_BYTES as u64;
+        let exchange_bytes = slot_bytes;
         let partial_feed =
             MemoryBuffer::allocate(&context, exchange_bytes, MemoryKind::DeviceData)?;
         // the rank tree's intermediate sums, a group past the pair's alone
@@ -703,17 +786,10 @@ impl NativePrefillEngine {
         let received = ReceiveSlots::open(&context, group, cards, exchange_bytes)?;
         let signals = signal_bank(
             &context,
-            bank_signals(layers.len(), group.pair_peer().is_none()),
+            bank_signals(exchange_layers, group.pair_peer().is_none()),
             group,
             cards,
         )?;
-        let answer = TensorPeer {
-            rank: group.rank(),
-            signals: signals.va(),
-            received: received.addresses(),
-            roads: received.roads(),
-            logits: 0,
-        };
         // **The remote road** (ABI 25): an outbox a remote rank and its proxy bank
         let remote = match cards.link() {
             Some(link) if cards.any_remote() => Some(crate::kernels::remote::RemoteSide::cut(
@@ -721,13 +797,16 @@ impl NativePrefillEngine {
                 group.rank(),
                 exchange_bytes,
                 None,
-                bank_signals(layers.len(), group.pair_peer().is_none()),
+                bank_signals(exchange_layers, group.pair_peer().is_none()),
             )?),
             _ => None,
         };
-        self.tensor = Some(TensorState {
+        Ok(TensorState {
             group,
             layers: cut,
+            exchange_layers,
+            row_values,
+            slot_bytes,
             partial_feed,
             tree,
             adds,
@@ -738,8 +817,7 @@ impl NativePrefillEngine {
             frames: 0,
             exchange: ExchangeChoice::unmeasured(group.ranks()),
             remote,
-        });
-        Ok(answer)
+        })
     }
 
     /// **Connects this card to the others** with the addresses every card answered from
@@ -775,7 +853,7 @@ impl NativePrefillEngine {
         state.map = Some(Arc::new(ExchangeMap::of(
             state.group,
             peers,
-            bank_signals(state.layers.len(), state.group.pair_peer().is_none()),
+            bank_signals(state.exchange_layers, state.group.pair_peer().is_none()),
         )?));
         state.meeting = Some(meeting);
         Ok(())
@@ -792,7 +870,7 @@ impl NativePrefillEngine {
         let (Some(map), Some(meeting)) = (state.map.as_deref(), state.meeting.as_deref()) else {
             return Err(refused("a probe of a group that is not connected"));
         };
-        let layers = state.layers.len();
+        let layers = state.exchange_layers;
         Ok(crate::kernels::group::ProbeCard {
             runner,
             signals: &mut state.signals,
@@ -800,11 +878,11 @@ impl NativePrefillEngine {
             meeting,
             partial: state.partial_feed.va(),
             tree: state.tree.as_ref().map_or(0, MemoryBuffer::va),
-            stride: EXCHANGE_BYTES as u64,
+            stride: state.slot_bytes,
             adds: &state.adds,
             exchanges: layers * 2,
             gathers: state.group.pair_peer().is_none().then_some(layers * 2),
-            slot_bytes: EXCHANGE_BYTES as u64,
+            slot_bytes: state.slot_bytes,
             // a member's all-reduces cross to its remote ranks (ABI 25, ADR-0049 slice S24-13b)
             remote: state
                 .remote
@@ -834,8 +912,9 @@ impl NativePrefillEngine {
         algorithm: ExchangeAlgorithm,
         rounds: usize,
     ) -> io::Result<Option<Duration>> {
+        let values = rows * self.tensor_row_bytes() / 4;
         self.probe_card()?
-            .time_all_reduces(rows * HIDDEN, algorithm, rounds)
+            .time_all_reduces(values, algorithm, rounds)
     }
 
     /// **A timed ping-pong of `rows` rows between ranks `pair`** (ADR-0049 S24-9, the startup link
@@ -852,7 +931,7 @@ impl NativePrefillEngine {
         trips: usize,
         meeting: Option<&TensorMeeting>,
     ) -> io::Result<Option<(usize, Duration)>> {
-        let bytes = rows * HIDDEN * 4;
+        let bytes = rows * self.tensor_row_bytes();
         let mut card = self.probe_card()?;
         // **A member's cards meet alone for a pair of its own** (ADR-0049 slice S24-13b): no
         // remote rank takes part in it
@@ -870,7 +949,7 @@ impl NativePrefillEngine {
     pub fn tensor_two_shot_cuts(&self, rows: usize) -> bool {
         self.tensor.as_ref().is_some_and(|state| {
             state.group.pair_peer().is_none()
-                && TwoShot::of(state.group, rows * HIDDEN).is_ok_and(|two| two.is_some())
+                && TwoShot::of(state.group, rows * state.row_values).is_ok_and(|two| two.is_some())
         })
     }
 
@@ -910,7 +989,7 @@ impl NativePrefillEngine {
         if let Some(state) = self.tensor.as_mut() {
             crate::kernels::group::release_bank(
                 &mut state.signals,
-                bank_signals(state.layers.len(), state.group.pair_peer().is_none()),
+                bank_signals(state.exchange_layers, state.group.pair_peer().is_none()),
                 state.meeting.as_deref(),
             );
             // a member releases every remote peer too (ABI 25)
@@ -923,10 +1002,13 @@ impl NativePrefillEngine {
         }
     }
 
-    /// **The bytes one row of a partial takes** (`f32` of the hidden width): what a startup ping of a
-    /// pair across plugin instances carries a row (ABI 25).
-    pub(crate) const fn tensor_row_bytes(&self) -> usize {
-        HIDDEN * 4
+    /// **The bytes one row of a partial takes** (`f32` of the hidden width, Gemma 4's its model's): what a startup ping
+    /// of a pair across plugin instances carries a row (ABI 25).
+    pub(crate) fn tensor_row_bytes(&self) -> usize {
+        self.tensor
+            .as_ref()
+            .map_or(HIDDEN, |state| state.row_values)
+            * 4
     }
 
     /// This card's rank in a tensor-parallel group, if it is in one.
@@ -1029,13 +1111,48 @@ impl NativePrefillEngine {
         if width > MAX_TENSOR_WIDTH {
             return Ok(None);
         }
+        let layers = state.layers.clone();
+        Ok(Some(TensorStep {
+            layers,
+            frame: state.open_frame(map, meeting, width)?,
+        }))
+    }
+}
+
+impl TensorState {
+    /// **One wave of a Gemma 4 rank's step** (ADR-0049 amendment of 2026-12-06): the frame of a pass of `width` rows,
+    /// once this card's signals are armed and every card has met. The program asks it before the wave's first dispatch.
+    ///
+    /// # Errors
+    ///
+    /// A group that is not connected, a wave past the slots, a broken meeting, or the injected fault.
+    pub(crate) fn frame(&mut self, width: usize) -> io::Result<GroupFrame> {
+        let (Some(map), Some(meeting)) = (self.map.clone(), self.meeting.clone()) else {
+            return Err(refused(
+                "a Gemma 4 rank's step in a group that is not connected",
+            ));
+        };
+        if (width * self.row_values * 4) as u64 > self.slot_bytes {
+            return Err(refused("a Gemma 4 rank's wave past its exchange slots"));
+        }
+        self.open_frame(map, meeting, width)
+    }
+
+    /// Arms this card's signals, meets the others and answers the step's frame of a pass of `width` rows.
+    fn open_frame(
+        &mut self,
+        map: Arc<ExchangeMap>,
+        meeting: Arc<TensorMeeting>,
+        width: usize,
+    ) -> io::Result<GroupFrame> {
+        let state = self;
         // past a pair, the two-shot all-gathers' signals too, once a class runs two-shot (S24-9)
         let gathers = state
             .group
             .pair_peer()
             .is_none()
-            .then(|| state.layers.len() * 2);
-        let count = state.layers.len()
+            .then(|| state.exchange_layers * 2);
+        let count = state.exchange_layers
             * 2
             * if gathers.is_some() && state.exchange.any_two_shot() {
                 2
@@ -1053,28 +1170,27 @@ impl NativePrefillEngine {
         }
         meeting.wait_word(pass_word(width))?;
         crate::kernels::group::count_frame(state.group.rank(), &mut state.frames)?;
-        Ok(Some(TensorStep {
-            layers: state.layers.clone(),
-            frame: GroupFrame::of(FrameParts {
-                rank: state.group.rank(),
-                partial: state.partial_feed.va(),
-                tree: state.tree.as_ref().map_or(0, MemoryBuffer::va),
-                adds: Arc::clone(&state.adds),
-                map,
-                row_values: HIDDEN,
-                slot_bytes: EXCHANGE_BYTES as u64,
-                meeting,
-                algorithm: state.exchange.algorithm(width),
-                gathers,
-                width,
-                remote: state
-                    .remote
-                    .as_ref()
-                    .map(|remote| remote.cuts(state.group.rank())),
-            }),
+        Ok(GroupFrame::of(FrameParts {
+            rank: state.group.rank(),
+            partial: state.partial_feed.va(),
+            tree: state.tree.as_ref().map_or(0, MemoryBuffer::va),
+            adds: Arc::clone(&state.adds),
+            map,
+            row_values: state.row_values,
+            slot_bytes: state.slot_bytes,
+            meeting,
+            algorithm: state.exchange.algorithm(width),
+            gathers,
+            width,
+            remote: state
+                .remote
+                .as_ref()
+                .map(|remote| remote.cuts(state.group.rank())),
         }))
     }
+}
 
+impl NativePrefillEngine {
     /// **One product over a shard**, the way `row_stage` plans a projection but over weights at an
     /// address of their own.
     pub(super) fn shard_stage(

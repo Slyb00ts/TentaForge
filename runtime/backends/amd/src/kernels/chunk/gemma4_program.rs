@@ -433,7 +433,12 @@ impl NativePrefillEngine {
             .engine
             .as_mut()
             .ok_or_else(|| io::Error::other("the Gemma 4 program left this engine"))?;
-        let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws)?;
+        // **a rank's step is its group's** (ADR-0049 amendment of 2026-12-06): the card's group state is lent to the
+        // program for the step, each wave asking it for its frame, and taken back whatever the step answered
+        engine.group = self.tensor.take();
+        let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws);
+        self.tensor = engine.group.take();
+        let answered = answered?;
         // the pass ran: a rise of its seats is owed no more step
         let seats: Vec<usize> = runs
             .iter()

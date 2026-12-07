@@ -396,7 +396,7 @@ pub(crate) use super::group::keep_mapped;
 pub use super::group::{TensorMeeting, TensorPeer};
 pub use pipeline::{PIPELINE_SLOTS, PipelineLink, PipelinePeer, PipelineRole};
 pub(crate) use tensor::{
-    admit_packed_shards, dense_cache_split, dense_facts, dense_widest_row,
+    TensorState, admit_packed_shards, dense_cache_split, dense_facts, dense_widest_row,
     shard_window as tensor_shard_window,
 };
 

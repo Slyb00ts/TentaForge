@@ -27,8 +27,9 @@
 //! one only the rows read go on (a run's last row where it asks for logits); the final norm and the tied `Q6_K` head.
 //! The soft-cap is the pick's, not the engine's: the engine answers the raw head, as the oracle does.
 
+use super::chunk::TensorState;
 use super::chunk::{COPY_QUAD_BYTES, COPY_QUADS_PER_WORKGROUP, dense_geometry_of};
-use super::group::frame::SegmentRoad;
+use super::group::frame::{GroupFrame, SegmentRoad};
 use super::product::{Product, batch_width, matrix_product, q6_tile_column};
 use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
@@ -747,10 +748,26 @@ pub(crate) struct Gemma4Engine {
     /// into, held only where the instrument was on at the load, and the wave being read (none otherwise: no buffer,
     /// no dispatch, no bit of any answer moves).
     layer_rows: Option<(NativeContext, Option<LayerRows>)>,
+    /// **The cards of the group this engine is a rank of** (one for a whole card): a rank's every step is the group's.
+    ranks: usize,
+    /// **The group's exchange state, lent for a step** (ADR-0049 amendment of 2026-12-06): the dense engine's
+    /// [`TensorState`] of this card, which its program hands the engine before a rank's step and takes back after it;
+    /// each wave asks it for its frame ([`TensorState::frame`]).
+    pub(crate) group: Option<TensorState>,
+    /// **The wave's frame**, from its first dispatch to its last segment ([`GroupFrame::finish`]); taken out where a
+    /// layer's all-reduce needs the engine as its road ([`Self::all_reduce`]).
+    frame: Option<GroupFrame>,
     /// The test fault: the wave after this many more fails once its dispatches are queued.
     #[cfg(test)]
     pub(crate) fail_after_waves: Option<usize>,
 }
+
+/// **The refusal of a staged pass in a Gemma 4 group** (ADR-0049 amendment of 2026-12-06): a tier's reads publish their
+/// own gates, which a group wave's marks would run past.
+pub(crate) const GROUP_STAGED_REFUSED: &str = "a Gemma 4 group step with staged reads";
+
+/// The refusal of a rank's step outside its group: a rank's partial sums are its group's.
+pub(crate) const RANK_ALONE_REFUSED: &str = "a Gemma 4 rank's step outside its group";
 
 /// **One wave's rows read layer by layer** (`--diagnostics gemma4-layers`): host memory of `[layer][stage][run][hidden]`
 /// rows, each a copy of a row the wave answers after one of a layer's stages, and the row of the state each run's row
@@ -1693,9 +1710,17 @@ impl Gemma4Engine {
             skip: true,
             layer_rows: tenta_execution_artifact::gemma4_layers::on()
                 .then(|| (context.clone(), None)),
+            ranks,
+            group: None,
+            frame: None,
             #[cfg(test)]
             fail_after_waves: None,
         })
+    }
+
+    /// The cards of the group this engine is a rank of, one for a whole card.
+    pub(crate) const fn ranks(&self) -> usize {
+        self.ranks
     }
 
     fn scratch(
@@ -1897,6 +1922,14 @@ impl Gemma4Engine {
                 "a Gemma 4 step while a chained pass is on the card: its collect comes first",
             ));
         }
+        if self.ranks > 1 {
+            if self.group.is_none() {
+                return Err(refused(RANK_ALONE_REFUSED));
+            }
+            if staged.is_some() {
+                return Err(refused(GROUP_STAGED_REFUSED));
+            }
+        }
         self.admit(pool, runs)?;
         self.runner.stage(staged.is_some());
         let answered = self.waves(pool, runs, staged, draws);
@@ -1936,6 +1969,13 @@ impl Gemma4Engine {
             return Err(refuse(
                 io::ErrorKind::ResourceBusy,
                 "the margin instrument reads every row a pass picks",
+            ));
+        }
+        // a rank's waves are its group's, each met and gated on every card: no pass of one rank chains alone
+        if self.ranks > 1 {
+            return Err(refuse(
+                io::ErrorKind::ResourceBusy,
+                "group 41's chained passes on a rank of a Gemma 4 group",
             ));
         }
         if runs.is_empty()
@@ -2165,8 +2205,9 @@ impl Gemma4Engine {
             ) {
                 Ok(logits) => logits,
                 Err(error) => {
-                    // a wave that failed part way leaves no queued dispatch for the next step's flush
+                    // a wave that failed part way leaves no queued dispatch for the next step's flush, nor a frame
                     self.runner.discard();
+                    self.frame = None;
                     return Err(error);
                 }
             };
@@ -2222,6 +2263,38 @@ impl Gemma4Engine {
         } else {
             self.angles.va() + (self.positions * 2 * self.figures.sliding_half * 4) as u64
         }
+    }
+
+    /// **Ends a wave**: a rank's last segment through its frame ([`GroupFrame::finish`], which publishes the wave
+    /// whole, waits for it and meets every card), a whole card's wave by [`Self::flush`].
+    fn end_wave(&mut self, staged: Option<&mut StagedReads<'_>>) -> io::Result<()> {
+        let Some(mut frame) = self.frame.take() else {
+            return self.flush(staged);
+        };
+        if staged.is_some() {
+            self.runner.discard();
+            return Err(refused(GROUP_STAGED_REFUSED));
+        }
+        frame.finish(self, &[])
+    }
+
+    /// **A layer's all-reduce of the partial a rank's product wrote** (exchange `exchange`) into `output`, `rows` rows
+    /// of the hidden width; nothing on a whole card, whose product wrote `output` itself. The frame is taken out of the
+    /// engine for the call, the engine being its road, and put back.
+    fn all_reduce(&mut self, exchange: usize, output: u64, rows: usize) -> io::Result<()> {
+        let Some(mut frame) = self.frame.take() else {
+            return Ok(());
+        };
+        let parity = frame.next_parity();
+        let reduced = frame.all_reduce(self, &mut Vec::new(), (exchange, parity), output, rows);
+        self.frame = Some(frame);
+        reduced
+    }
+
+    /// **Where a split product writes**: a rank's partial, which [`Self::all_reduce`] sums into `output`; `output` on a
+    /// whole card.
+    fn partial_or(&self, output: u64) -> u64 {
+        self.frame.as_ref().map_or(output, |frame| frame.partial)
     }
 
     /// **Publishes the wave queued so far and waits for it**: as a staged pass where `staged` names the tier's reads.
@@ -2446,6 +2519,17 @@ impl Gemma4Engine {
         chain: Option<&[u32]>,
     ) -> io::Result<Vec<Option<Vec<f32>>>> {
         let count = wave.len();
+        // **a rank's wave is its group's** (ADR-0049 amendment of 2026-12-06): its frame met before its first dispatch
+        // and its wave opened, so no dispatch before the first mark runs ungated
+        if self.ranks > 1 {
+            let frame = self
+                .group
+                .as_mut()
+                .ok_or_else(|| refused(RANK_ALONE_REFUSED))?
+                .frame(count)?;
+            self.runner.open_group()?;
+            self.frame = Some(frame);
+        }
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
         let width = self.layers.len() * per_layer;
@@ -2608,7 +2692,7 @@ impl Gemma4Engine {
             None => {}
         }
         if stopped || deciding.is_empty() {
-            self.flush(staged)?;
+            self.end_wave(staged)?;
             return Ok(Vec::new());
         }
         if !cut {
@@ -2743,7 +2827,7 @@ impl Gemma4Engine {
                 arguments: vec![(0, s(&self.scratch.logits)), (8, head), (16, quads as u64)],
             })?;
         }
-        self.flush(staged)?;
+        self.end_wave(staged)?;
         self.record_layer_rows(deciding.len())?;
         let vocabulary_word = u32::try_from(vocabulary)
             .map_err(|_| io::Error::other("a vocabulary past what a pick can name"))?;
@@ -2949,8 +3033,11 @@ impl Gemma4Engine {
             &tiled_attention_arguments(records, self.spread.va()),
             load,
         )?;
-        // h += rms(O · a) · w_post_attn (the attention wrote a's tile)
-        self.product(output, projected, rows)?;
+        // h += rms(O · a) · w_post_attn (the attention wrote a's tile); a rank's O · a is its heads' partial, summed
+        // over the group (exchange 2l) before the norm reads it
+        let partial = self.partial_or(projected);
+        self.product(output, partial, rows)?;
+        self.all_reduce(2 * ordinal, projected, rows)?;
         // (x' = rms(h) · w_ffn and its tile by the same dispatch, from the h it stores)
         let args = NormArguments::new(
             state,
@@ -2978,7 +3065,10 @@ impl Gemma4Engine {
             .and_then(|args| args.tiling(tile, feed_forward as u64))
             .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
-        self.product(down, projected, rows)?;
+        // (a rank's down product is its share's partial, summed over the group, exchange 2l + 1)
+        let partial = self.partial_or(projected);
+        self.product(down, partial, rows)?;
+        self.all_reduce(2 * ordinal + 1, projected, rows)?;
         self.read_stage(ordinal, 1, projected)?;
         // a model with no per-layer input ends the layer on the feed-forward's sum:
         // h = (h + rms(D · …) · w_post_ffn) · layer_output_scale
