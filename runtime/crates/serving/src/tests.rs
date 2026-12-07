@@ -11067,6 +11067,94 @@ fn the_idle_timer_parks_a_ring_seat_at_its_end_and_never_drops_it() {
     );
 }
 
+/// A ring-seat world with the prefix cache off and an idle timer of thirty minutes written; `parks` gives the device a
+/// store for the ring park.
+fn ring_world_cache_off(parks: bool) -> ConcurrentWorld {
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000)
+        .standing_only_at_their_end()
+        .strictly();
+    if parks {
+        steps = steps.parking();
+    }
+    let mut world = ConcurrentWorld::over(steps.transferring()).expect("a one-seat world");
+    world.runtime = world.runtime.caching_prefixes(false);
+    world.serving = ConcurrentServing::over(
+        ServingEntry::new(
+            AuthenticationGate::new().expect("a gate"),
+            configuration().expect("a configuration"),
+            TenantGovernor::new().with(tenant(), quota().expect("a quota")),
+        ),
+        &world.runtime,
+    )
+    .expect("a serving");
+    world
+        .runtime
+        .open_cache_tiers(crate::prefix_tiers::TierBudgets::default().idling(
+            crate::prefix_tiers::IdleDemotion {
+                to_ram: Some(std::time::Duration::from_secs(30 * 60)),
+                to_disk: None,
+            },
+        ))
+        .expect("the timers are set");
+    world
+}
+
+/// **With the prefix cache off, a written idle timer still parks an idle ring seat at its end**: the timer wakes the idle
+/// wait ([`ExecutorFlowRuntime::next_idle_deadline`]), the pass parks the seat through the device's store and cuts it, and
+/// the next turn restores it whole; with no store in the device the seat stays warm.
+///
+/// **Mutation caught:** `cache_live` gating the seat road again: no deadline, no park.
+#[test]
+fn with_the_cache_off_the_idle_timer_parks_a_ring_seat_at_its_end() {
+    let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+    let first = "Witaj ".repeat(80);
+    let mut world = ring_world_cache_off(true);
+    let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
+    let held = turn.prompt_tokens() + turn.committed_tokens().len() - 1;
+    let deadline = world
+        .runtime
+        .next_idle_deadline()
+        .expect("the seat's timer wakes the idle wait with the cache off");
+    assert!(deadline > std::time::Instant::now() + minutes(29));
+    let used = std::time::Instant::now();
+    let before = world.steps.borrow().seat_log.len();
+    world
+        .runtime
+        .demote_idle_at(used + minutes(31), true)
+        .expect("the quiet idle pass");
+    {
+        let steps = world.steps.borrow();
+        let log = &steps.seat_log[before..];
+        let parked = log.iter().position(|word| *word == ("park", 0, held));
+        let cut = log.iter().position(|word| *word == ("truncate", 0, 0));
+        assert!(
+            matches!((parked, cut), (Some(park), Some(cut)) if park < cut),
+            "the idle ring seat was not parked at its end before its cut: {log:?}"
+        );
+    }
+    let next =
+        run_one(&mut world, &next_turn(&first, turn.committed_tokens())).expect("the next turn");
+    assert_eq!(
+        next.reused_prefix_tokens(),
+        held,
+        "the next turn did not restore the timer's park whole"
+    );
+
+    let mut kept = ring_world_cache_off(false);
+    run_one(&mut kept, &session_turn(&first)).expect("the first turn");
+    let before = kept.steps.borrow().seat_log.len();
+    kept.runtime
+        .demote_idle_at(std::time::Instant::now() + minutes(31), true)
+        .expect("the quiet idle pass");
+    assert!(
+        !kept.steps.borrow().seat_log[before..].contains(&("truncate", 0, 0)),
+        "an idle ring seat no store took was cut with the cache off: {:?}",
+        &kept.steps.borrow().seat_log[before..]
+    );
+}
+
 /// **The watermark parks an idle ring seat at its end before it cuts it** (ADR-0069 amendment of 2026-12-06): an idle
 /// server under its low watermark takes the seat back only once the park landed, and the next turn restores it whole.
 ///

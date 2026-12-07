@@ -2609,9 +2609,10 @@ fn cache_tiers_of(arguments: &Arguments) -> io::Result<tenta_serving::prefix_tie
         return Ok(tenta_serving::prefix_tiers::TierBudgets::default());
     }
     if !arguments.prefix_cache || !arguments.prefix_reuse {
-        // No prefix is published, so no tier is opened; an idle warm seat's park and its move whole need no prefix cache,
-        // so the timers the operator wrote (and the defaults) still run.
-        let idle = idle_demotion_of(arguments)?;
+        // No prefix is published, so no tier is opened. The seat-level idle road needs no prefix cache: a seat that stands
+        // only at its end is parked at its end through the device's own store, so the device timer the operator wrote (or
+        // the default) runs; a seat the device's store cannot keep stays warm.
+        let mut idle = idle_demotion_of(arguments)?;
         // the disk timer moves only the prefix cache's images, and there are none: a written duration would do nothing
         if arguments
             .demote_to_disk_after
@@ -2621,9 +2622,10 @@ fn cache_tiers_of(arguments: &Arguments) -> io::Result<tenta_serving::prefix_tie
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "--demote-to-disk-after was given with the prefix cache off: it moves the prefix cache's images from host \
-                 memory to the disk, and none is kept, so it would never act (--demote-to-ram-after still moves an idle seat)",
+                 memory to the disk, and none is kept, so it would never act (--demote-to-ram-after still parks an idle seat that stands only at its end)",
             ));
         }
+        idle.to_disk = None;
         return Ok(tenta_serving::prefix_tiers::TierBudgets::default().idling(idle));
     }
     let memory = match arguments.prefix_cache_ram.as_deref() {
@@ -37023,7 +37025,10 @@ fn one_budget_applies(",
         // the idle timers do not depend on the cache: the default applies, a written one is kept
         assert_eq!(
             cache_tiers_of(&off).expect("off").idle,
-            tenta_serving::prefix_tiers::IdleDemotion::DEFAULT
+            tenta_serving::prefix_tiers::IdleDemotion {
+                to_disk: None,
+                ..tenta_serving::prefix_tiers::IdleDemotion::DEFAULT
+            }
         );
         let timed = parsed_arguments(words(&[
             "--model",
@@ -37042,6 +37047,7 @@ fn one_budget_applies(",
             Some(std::time::Duration::from_secs(60))
         );
         assert_eq!(idle_after_line(announced.idle.to_ram), "60s");
+        assert_eq!(idle_after_line(announced.idle.to_disk), "off");
         let disk_timer = parsed_arguments(words(&[
             "--model",
             "/dev/null",

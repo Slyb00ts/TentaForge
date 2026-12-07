@@ -20838,7 +20838,8 @@ impl ExecutorFlowRuntime {
     /// **When the next idle timer ends that no pass has judged yet** (the Mac's finding of 2026-11-24: an idle server
     /// blocked in its wait for a connection and no timer ever fired, so "idle 30 minutes" held only while rounds ran):
     /// the earliest of a cached prefix's and a warm seat's last use and `to_ram`, and of a memory image's last use and
-    /// `to_disk`; only the timers that are on, and only where a tier below keeps what leaves. The serve loop's idle wait
+    /// `to_disk`; only the timers that are on, and only where a tier below keeps what leaves (with the prefix cache off, the
+    /// ring seats' timer alone, [`Self::seats_park_without_cache`]). The serve loop's idle wait
     /// wakes at it and runs the pass with nothing seated ([`FlowRuntime::demote_ahead`]).
     ///
     /// **Judged once.** A timer that ended at or before the instant the timers were last judged at
@@ -20853,7 +20854,8 @@ impl ExecutorFlowRuntime {
     /// wait's own move wake while a device's move is. A pass that leaves work with nothing in flight leaves it for good.
     #[must_use]
     pub fn next_idle_deadline(&self) -> Option<std::time::Instant> {
-        if !self.cache_live() {
+        let cached = self.cache_live();
+        if !cached && !self.seats_park_without_cache() {
             return None;
         }
         let idle = self.idle_demotion.get();
@@ -20861,7 +20863,8 @@ impl ExecutorFlowRuntime {
         let (left_on_device, left_in_memory) = self.idle_left.get();
         let moving = self.moves_in_flight();
         let mut shared = self.shared.try_borrow_mut().ok()?;
-        if !shared.below_mut().accepts() {
+        // (with the cache off nothing is cached below: the seats' timers alone are asked)
+        if cached && !shared.below_mut().accepts() {
             return None;
         }
         let now = std::time::Instant::now();
@@ -20959,7 +20962,9 @@ impl ExecutorFlowRuntime {
                     // (a ring seat's park is a synchronous copy that settles every live seat's chained step: never at a
                     // boundary with one live, only on the quiet pass or with none live, ADR-0069 amendment of 2026-12-06)
                     let rings = self.seats_stand_only_at_their_end();
-                    if self.cache_live() && (!rings || quiet || !self.any_seat_live()) {
+                    if (self.cache_live() || self.seats_park_without_cache())
+                        && (!rings || quiet || !self.any_seat_live())
+                    {
                         let _taken = self.take_idle_seat_back(slot, RingPark::Idle)?;
                     }
                 } else if !self.enqueue_seat_spill(slot, crate::tier_moves::MoveClass::Idle)? {
@@ -21140,7 +21145,8 @@ impl ExecutorFlowRuntime {
             .shared
             .try_borrow_mut()
             .is_ok_and(|mut shared| shared.below_mut().accepts());
-        if !accepts || !self.cache_live() {
+        let cached = accepts && self.cache_live();
+        if !cached && !self.seats_park_without_cache() {
             return Ok(());
         }
         // the seats first: an idle seat sharing a prefix's blocks taken back leaves the prefix their last holder
@@ -21169,6 +21175,9 @@ impl ExecutorFlowRuntime {
                     began.elapsed(),
                 );
             }
+        }
+        if !cached {
+            return Ok(());
         }
         let handles = self
             .shared
@@ -23419,6 +23428,17 @@ impl ExecutorFlowRuntime {
             refused.remove(&slot.get());
         }
         stands
+    }
+
+    /// **Whether the idle timer still moves a seat with the prefix cache off**: only a seat that stands only at its end
+    /// ([`ModelStepExecutor::seats_stand_only_at_their_end`]), parked at its end through the device's own group 16 store,
+    /// which needs no prefix cache and no host-tier budget ([`Self::park_ring_seat`]). A seat that rewinds anywhere is
+    /// parked by the cache's tiers, and one that cannot rewind leaves as an image into them: with none, both stay warm.
+    fn seats_park_without_cache(&self) -> bool {
+        !self.cache_live()
+            && self.reusing
+            && self.seats_rewind()
+            && self.seats_stand_only_at_their_end()
     }
 
     /// **Whether a seat of this model is live**: the ring park is a synchronous copy whose word settles every live
