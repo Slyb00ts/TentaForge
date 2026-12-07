@@ -991,6 +991,21 @@ impl ReceiveSlots {
     pub(crate) fn roads(&self) -> Vec<SlotRoad> {
         self.roads.clone()
     }
+
+    /// **The bytes these slots hold in this card's memory**: the slots of a sender on the peer or the local road (a
+    /// host road's and a remote rank's lie in host memory).
+    pub(crate) fn card_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .zip(&self.roads)
+            .map(|(slot, road)| match (slot, road) {
+                (SenderSlots::Held([a, b]), SlotRoad::Peer | SlotRoad::Local) => {
+                    (a.size() + b.size()) as u64
+                }
+                _ => 0,
+            })
+            .sum()
+    }
 }
 
 impl Drop for ReceiveSlots {

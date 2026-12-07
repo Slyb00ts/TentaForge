@@ -3007,7 +3007,7 @@ mod tests {
     #[test]
     fn a_gemma4_groups_placement_is_what_its_ranks_hold() {
         use crate::kernels::gemma4::rank_tests::{manifest_of, metadata_of};
-        use tenta_tensor_parallel::residency::{ShapeFacts, ShardModel};
+        use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine, ShardModel};
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
         for (shape, block) in &closed {
             let metadata = metadata_of(block);
@@ -3025,9 +3025,30 @@ mod tests {
                 0,
             );
             let wire = repr(shape);
-            let facts_of_wire: ShapeFacts = facts;
-            let answer = gemma4_tensor_placement(&wire, &manifest, &facts_of_wire, &query, 2, 0)
-                .expect("the pair's placement");
+            // the wire's facts are the engine's reading (the placement reads the former, the cut the latter)
+            assert_eq!(
+                ShapeFacts::of_abi(
+                    &wire,
+                    ShardEngine::of_schedule_class(tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS)
+                        .expect("the engine")
+                )
+                .expect("the wire's facts"),
+                facts
+            );
+            let hash = tenta_device::plugin::repr::ContentHashRepr::of(
+                &manifest.content_address().expect("an address"),
+            )
+            .expect("a hash");
+            let answer = tensor_placement(
+                &wire,
+                &manifest.encode().expect("the manifest's bytes"),
+                hash,
+                &query,
+                (&[], &crate::kernels::precision::ModelPrecision::EXACT),
+                0,
+                None,
+            )
+            .expect("the pair's placement");
             let whole =
                 kv_block_bytes(&wire, query.key_encoding, query.value_encoding).expect("the block");
             assert_eq!(answer.len(), 2);
@@ -3046,17 +3067,14 @@ mod tests {
                 );
                 let own = crate::kernels::gemma4::gemma4_rank_shape(shape, rank, 2).expect("own");
                 let rows = tenta_pool_runtime::KvRows::of(&own).expect("the rows");
-                // the rank's block over its rows, no less than what its pool caches
-                assert!(
-                    placed.cache_bytes_per_block * whole.cache_layers
-                        >= (rows.rows() * rows.row_elements() * 2 * 2 * 16) as u64,
+                // the rank's own block: its rows' keys and values in half precision a block's positions, stated a row
+                // of the model's word (rounded up)
+                assert_eq!(
+                    placed.cache_bytes_per_block,
+                    ((rows.rows() * rows.row_elements() * 2 * 2 * KV_BLOCK_POSITIONS) as u64)
+                        .div_ceil(whole.cache_layers),
                     "{} rank {rank}",
                     shape.layers
-                );
-                // (no more than one card's: E2B's one key head is replicated on both ranks)
-                assert!(
-                    placed.cache_bytes_per_block
-                        <= whole.key_bytes_per_block + whole.value_bytes_per_block
                 );
                 let constants = metadata
                     .sources
@@ -3073,7 +3091,14 @@ mod tests {
                     0,
                 )
                 .expect("the working set");
-                assert_eq!(placed.working_budgeted, working.budgeted);
+                assert_eq!(
+                    (
+                        placed.working_allocations,
+                        placed.working_bytes,
+                        placed.working_budgeted
+                    ),
+                    (working.allocations, working.bytes, working.budgeted)
+                );
             }
         }
     }

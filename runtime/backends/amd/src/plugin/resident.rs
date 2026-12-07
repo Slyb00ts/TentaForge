@@ -11147,6 +11147,27 @@ impl PendingLoad {
         let image_token = self.decode_metadata().ok().and_then(|metadata| {
             super::image_rows::image_embedding_token(&metadata.architecture_name)
         });
+        // **Gemma 4's weights records** (the weights span, `destination_span` 0): every one must have been written, as a
+        // dense plan's `arena_sources` must (the review of `eb021eace`, L4); a rank's window is a part of them
+        let gemma4_sources = match &self.weights {
+            WeightsDestination::Gemma4 { .. } | WeightsDestination::Gemma4Ranks { .. } => self
+                .decode_metadata()?
+                .sources
+                .iter()
+                .enumerate()
+                .filter(|(_, source)| source.destination_span == 0)
+                .map(|(index, source)| {
+                    Ok(tenta_schedule::manifest::ArenaSource {
+                        index: u32::try_from(index).map_err(|_| {
+                            AmdPluginRefusal::ModelManifest("a record past u32".to_owned())
+                        })?,
+                        offset: source.destination_offset,
+                        length: source.destination_length,
+                    })
+                })
+                .collect::<AmdPluginResult<Vec<_>>>()?,
+            _ => Vec::new(),
+        };
         let Self {
             device,
             physical,
@@ -11214,6 +11235,7 @@ impl PendingLoad {
                     WeightsDestination::Gemma4 {
                         mut engine, shape, ..
                     } => {
+                        covered(&gemma4_sources)?;
                         engine
                             .make_gemma4_resident(&constants.bytes)
                             .map_err(|error| load_refusal(&error))?;
@@ -11303,6 +11325,7 @@ impl PendingLoad {
                         (built, plan.vocabulary, shape)
                     }
                     WeightsDestination::Gemma4Ranks { engines, shape } => {
+                        covered(&gemma4_sources)?;
                         let mut built = Vec::with_capacity(engines.len());
                         let mut vocabulary = 0;
                         for (mut engine, _) in engines {

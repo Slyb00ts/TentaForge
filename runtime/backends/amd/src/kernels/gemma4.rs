@@ -926,13 +926,13 @@ pub(crate) const fn gemma4_exchange_slot_bytes(hidden: usize) -> u64 {
 /// ([`gemma4_exchange_slot_bytes`]) in whole pages; its signal bank lies in host memory.
 #[must_use]
 pub(crate) const fn gemma4_group_state_bytes(hidden: usize, ranks: usize) -> u64 {
-    let slot = gemma4_exchange_slot_bytes(hidden).next_multiple_of(4096);
+    let one = gemma4_exchange_slot_bytes(hidden).next_multiple_of(4096);
     let slots = if ranks < 2 {
         0
     } else {
         1 + 2 * (ranks as u64 - 1) + (ranks as u64).saturating_sub(2)
     };
-    slot * slots
+    one * slots
 }
 
 /// **The residency rule's figures of a Gemma 4 shape**: the dense engine's (ADR-0049 amendment of 2026-12-06, the

@@ -748,8 +748,21 @@ impl NativePrefillEngine {
             ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),
         };
         let slot_bytes = crate::kernels::gemma4::gemma4_exchange_slot_bytes(hidden);
-        self.tensor =
-            Some(self.open_group_state(group, cards, Vec::new(), (layers, hidden, slot_bytes))?);
+        let state =
+            self.open_group_state(group, cards, Vec::new(), (layers, hidden, slot_bytes))?;
+        // **what the state holds on the card is no more than the placement priced** (the review of `eb021eace`, L2):
+        // the partial, the rank tree's sums and the receive slots in the card's memory, read off the buffers
+        // themselves (a slot on the host road holds less, never more)
+        let held = state.partial_feed.size() as u64
+            + state.tree.as_ref().map_or(0, |tree| tree.size() as u64)
+            + state._received.card_bytes();
+        let priced = crate::kernels::gemma4::gemma4_group_state_bytes(hidden, group.ranks());
+        if held > priced {
+            return Err(refused(format!(
+                "a Gemma 4 rank's group state holds {held} bytes on its card past the {priced} its placement priced"
+            )));
+        }
+        self.tensor = Some(state);
         Ok(self.tensor_answer())
     }
 
