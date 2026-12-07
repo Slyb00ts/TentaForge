@@ -9,6 +9,8 @@
         s_load_dwordx2 s[12:13], s[0:1], 0x20
         s_load_dword s14, s[0:1], 0x28
         s_load_dwordx2 s[16:17], s[0:1], 0x30
+        s_load_dwordx2 s[48:49], s[0:1], 0x38
+        s_load_dword s50, s[0:1], 0x40
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
@@ -17,6 +19,30 @@
         v_readfirstlane_b32 s28, v2
         // the workgroup: its row group s18 (first row s19) and its token tile s20 (first token s21)
         s_mov_b32 s15, ttmp9
+        // the split: s51 the parts, s53 this workgroup's part (the number's two lowest bits where it splits)
+        s_lshr_b32 s51, s50, 24
+        s_cmp_gt_u32 s51, 1
+        s_cselect_b32 s52, 2, 0
+        s_bfm_b32 s54, s52, 0
+        s_and_b32 s53, s15, s54
+        s_lshr_b32 s15, s15, s52
+        s_cmp_lt_u32 s53, s51
+        s_cbranch_scc1 .Lpart
+        s_endpgm
+.Lpart:
+        // its steps: s55 the first, s56 past the last
+        s_lshl_b32 s54, s53, 3
+        s_sub_u32 s54, s54, 8
+        s_lshr_b32 s55, s50, s54
+        s_and_b32 s55, s55, 0xff
+        s_cmp_eq_u32 s53, 0
+        s_cselect_b32 s55, 0, s55
+        s_lshl_b32 s54, s53, 3
+        s_lshr_b32 s56, s50, s54
+        s_and_b32 s56, s56, 0xff
+        s_add_u32 s57, s53, 1
+        s_cmp_eq_u32 s57, s51
+        s_cselect_b32 s56, s10, s56
         s_and_b32 s20, s15, s13
         s_lshr_b32 s18, s15, s12
         s_mul_i32 s19, s18, 128
@@ -38,6 +64,9 @@
         v_add_u32 v247, v7, v247
         // an odd block of a slab is loaded from 16 bytes past the slab: its scale, then its codes
         s_lshl_b32 s25, s29, 4
+        v_add_u32 v247, s25, v247
+        // the part's first step
+        s_mul_i32 s25, s55, s23
         v_add_u32 v247, s25, v247
         global_load_dwordx4 v[220:223], v247, s[6:7]
         global_load_dword v224, v247, s[6:7] offset:16
@@ -76,6 +105,10 @@
         s_add_u32 s46, s44, s25
         s_addc_u32 s47, s45, 0
         v_lshlrev_b32 v244, 3, v1
+        s_lshl_b32 s25, s55, 12
+        v_add_u32 v244, s25, v244
+        // the walk over the part's steps (the strides above took the row's)
+        s_mov_b32 s10, s56
         // the lookup tables and the masks
         s_mov_b32 s32, 0x44403800
         s_mov_b32 s33, 0x4e4c4a48
@@ -213,7 +246,7 @@
         v_mov_b32 v133, 0
         v_mov_b32 v134, 0
         v_mov_b32 v135, 0
-        s_mov_b32 s27, 0
+        s_mov_b32 s27, s55
 .Lstep:
         // slab 0: the wave's activation fragments
         global_load_dwordx2 v[168:169], v244, s[40:41] offset:0
@@ -1609,6 +1642,449 @@
         s_add_u32 s27, s27, 1
         s_cmp_lt_u32 s27, s10
         s_cbranch_scc1 .Lstep
+        s_cmp_gt_u32 s51, 1
+        s_cbranch_scc0 .Lwhole
+        // s58 the wave's slot (row group * 8 + wave), s[60:61] its counter, s[62:63] its part 0's sums
+        s_lshl_b32 s58, s18, 3
+        s_add_u32 s58, s58, s28
+        s_lshl_b32 s59, s58, 2
+        s_add_u32 s60, s48, s59
+        s_addc_u32 s61, s49, 0
+        s_mul_i32 s59, s58, s51
+        s_mul_i32 s59, s59, 16384
+        s_add_u32 s59, s59, 65536
+        s_add_u32 s62, s48, s59
+        s_addc_u32 s63, s49, 0
+        // this part's sums, unscaled
+        s_mul_i32 s59, s53, 16384
+        s_add_u32 s64, s62, s59
+        s_addc_u32 s65, s63, 0
+        v_lshlrev_b32 v249, 4, v1
+        global_store_dwordx4 v249, v[8:11], s[64:65] offset:0 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[12:15], s[64:65] offset:512 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[16:19], s[64:65] offset:1024 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[20:23], s[64:65] offset:1536 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[24:27], s[64:65] offset:2048 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[28:31], s[64:65] offset:2560 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[32:35], s[64:65] offset:3072 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[36:39], s[64:65] offset:3584 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[40:43], s[64:65] offset:4096 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[44:47], s[64:65] offset:4608 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[48:51], s[64:65] offset:5120 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[52:55], s[64:65] offset:5632 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[56:59], s[64:65] offset:6144 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[60:63], s[64:65] offset:6656 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[64:67], s[64:65] offset:7168 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[68:71], s[64:65] offset:7680 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[72:75], s[64:65] offset:8192 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[76:79], s[64:65] offset:8704 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[80:83], s[64:65] offset:9216 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[84:87], s[64:65] offset:9728 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[88:91], s[64:65] offset:10240 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[92:95], s[64:65] offset:10752 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[96:99], s[64:65] offset:11264 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[100:103], s[64:65] offset:11776 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[104:107], s[64:65] offset:12288 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[108:111], s[64:65] offset:12800 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[112:115], s[64:65] offset:13312 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[116:119], s[64:65] offset:13824 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[120:123], s[64:65] offset:14336 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[124:127], s[64:65] offset:14848 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[128:131], s[64:65] offset:15360 scope:SCOPE_DEV
+        global_store_dwordx4 v249, v[132:135], s[64:65] offset:15872 scope:SCOPE_DEV
+        // published at device scope, then counted in by the wave's first lane
+        global_wb scope:SCOPE_DEV
+        s_wait_storecnt 0x0
+        v_mov_b32 v230, 0
+        v_mov_b32 v250, 1
+        s_mov_b32 s66, exec_lo
+        s_mov_b32 exec_lo, 1
+        global_atomic_add_u32 v250, v230, v250, s[60:61] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        s_mov_b32 exec_lo, s66
+        v_readfirstlane_b32 s67, v250
+        s_add_u32 s67, s67, 1
+        s_cmp_eq_u32 s67, s51
+        s_cbranch_scc1 .Llast_part
+        s_endpgm
+.Llast_part:
+        // an acquire at device scope; the counter back to zero for the next dispatch
+        global_inv scope:SCOPE_DEV
+        s_mov_b32 exec_lo, 1
+        global_store_dword v230, v230, s[60:61] scope:SCOPE_DEV
+        s_mov_b32 exec_lo, s66
+        // part 0's sums, then each later part's added in part order
+        global_load_dwordx4 v[8:11], v249, s[62:63] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v249, s[62:63] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v249, s[62:63] offset:1024 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v249, s[62:63] offset:1536 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v249, s[62:63] offset:2048 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v249, s[62:63] offset:2560 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v249, s[62:63] offset:3072 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v249, s[62:63] offset:3584 scope:SCOPE_DEV
+        global_load_dwordx4 v[40:43], v249, s[62:63] offset:4096 scope:SCOPE_DEV
+        global_load_dwordx4 v[44:47], v249, s[62:63] offset:4608 scope:SCOPE_DEV
+        global_load_dwordx4 v[48:51], v249, s[62:63] offset:5120 scope:SCOPE_DEV
+        global_load_dwordx4 v[52:55], v249, s[62:63] offset:5632 scope:SCOPE_DEV
+        global_load_dwordx4 v[56:59], v249, s[62:63] offset:6144 scope:SCOPE_DEV
+        global_load_dwordx4 v[60:63], v249, s[62:63] offset:6656 scope:SCOPE_DEV
+        global_load_dwordx4 v[64:67], v249, s[62:63] offset:7168 scope:SCOPE_DEV
+        global_load_dwordx4 v[68:71], v249, s[62:63] offset:7680 scope:SCOPE_DEV
+        global_load_dwordx4 v[72:75], v249, s[62:63] offset:8192 scope:SCOPE_DEV
+        global_load_dwordx4 v[76:79], v249, s[62:63] offset:8704 scope:SCOPE_DEV
+        global_load_dwordx4 v[80:83], v249, s[62:63] offset:9216 scope:SCOPE_DEV
+        global_load_dwordx4 v[84:87], v249, s[62:63] offset:9728 scope:SCOPE_DEV
+        global_load_dwordx4 v[88:91], v249, s[62:63] offset:10240 scope:SCOPE_DEV
+        global_load_dwordx4 v[92:95], v249, s[62:63] offset:10752 scope:SCOPE_DEV
+        global_load_dwordx4 v[96:99], v249, s[62:63] offset:11264 scope:SCOPE_DEV
+        global_load_dwordx4 v[100:103], v249, s[62:63] offset:11776 scope:SCOPE_DEV
+        global_load_dwordx4 v[104:107], v249, s[62:63] offset:12288 scope:SCOPE_DEV
+        global_load_dwordx4 v[108:111], v249, s[62:63] offset:12800 scope:SCOPE_DEV
+        global_load_dwordx4 v[112:115], v249, s[62:63] offset:13312 scope:SCOPE_DEV
+        global_load_dwordx4 v[116:119], v249, s[62:63] offset:13824 scope:SCOPE_DEV
+        global_load_dwordx4 v[120:123], v249, s[62:63] offset:14336 scope:SCOPE_DEV
+        global_load_dwordx4 v[124:127], v249, s[62:63] offset:14848 scope:SCOPE_DEV
+        global_load_dwordx4 v[128:131], v249, s[62:63] offset:15360 scope:SCOPE_DEV
+        global_load_dwordx4 v[132:135], v249, s[62:63] offset:15872 scope:SCOPE_DEV
+        s_cmp_gt_u32 s51, 1
+        s_cbranch_scc0 .Lparts_added
+        s_add_u32 s62, s62, 16384
+        s_addc_u32 s63, s63, 0
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:1024 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:1536 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:2048 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:2560 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:3072 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:3584 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v8, v8, v136
+        v_add_f32 v9, v9, v137
+        v_add_f32 v10, v10, v138
+        v_add_f32 v11, v11, v139
+        v_add_f32 v12, v12, v140
+        v_add_f32 v13, v13, v141
+        v_add_f32 v14, v14, v142
+        v_add_f32 v15, v15, v143
+        v_add_f32 v16, v16, v144
+        v_add_f32 v17, v17, v145
+        v_add_f32 v18, v18, v146
+        v_add_f32 v19, v19, v147
+        v_add_f32 v20, v20, v148
+        v_add_f32 v21, v21, v149
+        v_add_f32 v22, v22, v150
+        v_add_f32 v23, v23, v151
+        v_add_f32 v24, v24, v152
+        v_add_f32 v25, v25, v153
+        v_add_f32 v26, v26, v154
+        v_add_f32 v27, v27, v155
+        v_add_f32 v28, v28, v156
+        v_add_f32 v29, v29, v157
+        v_add_f32 v30, v30, v158
+        v_add_f32 v31, v31, v159
+        v_add_f32 v32, v32, v160
+        v_add_f32 v33, v33, v161
+        v_add_f32 v34, v34, v162
+        v_add_f32 v35, v35, v163
+        v_add_f32 v36, v36, v164
+        v_add_f32 v37, v37, v165
+        v_add_f32 v38, v38, v166
+        v_add_f32 v39, v39, v167
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:4096 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:4608 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:5120 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:5632 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:6144 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:6656 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:7168 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:7680 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v40, v40, v136
+        v_add_f32 v41, v41, v137
+        v_add_f32 v42, v42, v138
+        v_add_f32 v43, v43, v139
+        v_add_f32 v44, v44, v140
+        v_add_f32 v45, v45, v141
+        v_add_f32 v46, v46, v142
+        v_add_f32 v47, v47, v143
+        v_add_f32 v48, v48, v144
+        v_add_f32 v49, v49, v145
+        v_add_f32 v50, v50, v146
+        v_add_f32 v51, v51, v147
+        v_add_f32 v52, v52, v148
+        v_add_f32 v53, v53, v149
+        v_add_f32 v54, v54, v150
+        v_add_f32 v55, v55, v151
+        v_add_f32 v56, v56, v152
+        v_add_f32 v57, v57, v153
+        v_add_f32 v58, v58, v154
+        v_add_f32 v59, v59, v155
+        v_add_f32 v60, v60, v156
+        v_add_f32 v61, v61, v157
+        v_add_f32 v62, v62, v158
+        v_add_f32 v63, v63, v159
+        v_add_f32 v64, v64, v160
+        v_add_f32 v65, v65, v161
+        v_add_f32 v66, v66, v162
+        v_add_f32 v67, v67, v163
+        v_add_f32 v68, v68, v164
+        v_add_f32 v69, v69, v165
+        v_add_f32 v70, v70, v166
+        v_add_f32 v71, v71, v167
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:8192 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:8704 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:9216 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:9728 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:10240 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:10752 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:11264 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:11776 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v72, v72, v136
+        v_add_f32 v73, v73, v137
+        v_add_f32 v74, v74, v138
+        v_add_f32 v75, v75, v139
+        v_add_f32 v76, v76, v140
+        v_add_f32 v77, v77, v141
+        v_add_f32 v78, v78, v142
+        v_add_f32 v79, v79, v143
+        v_add_f32 v80, v80, v144
+        v_add_f32 v81, v81, v145
+        v_add_f32 v82, v82, v146
+        v_add_f32 v83, v83, v147
+        v_add_f32 v84, v84, v148
+        v_add_f32 v85, v85, v149
+        v_add_f32 v86, v86, v150
+        v_add_f32 v87, v87, v151
+        v_add_f32 v88, v88, v152
+        v_add_f32 v89, v89, v153
+        v_add_f32 v90, v90, v154
+        v_add_f32 v91, v91, v155
+        v_add_f32 v92, v92, v156
+        v_add_f32 v93, v93, v157
+        v_add_f32 v94, v94, v158
+        v_add_f32 v95, v95, v159
+        v_add_f32 v96, v96, v160
+        v_add_f32 v97, v97, v161
+        v_add_f32 v98, v98, v162
+        v_add_f32 v99, v99, v163
+        v_add_f32 v100, v100, v164
+        v_add_f32 v101, v101, v165
+        v_add_f32 v102, v102, v166
+        v_add_f32 v103, v103, v167
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:12288 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:12800 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:13312 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:13824 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:14336 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:14848 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:15360 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:15872 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v104, v104, v136
+        v_add_f32 v105, v105, v137
+        v_add_f32 v106, v106, v138
+        v_add_f32 v107, v107, v139
+        v_add_f32 v108, v108, v140
+        v_add_f32 v109, v109, v141
+        v_add_f32 v110, v110, v142
+        v_add_f32 v111, v111, v143
+        v_add_f32 v112, v112, v144
+        v_add_f32 v113, v113, v145
+        v_add_f32 v114, v114, v146
+        v_add_f32 v115, v115, v147
+        v_add_f32 v116, v116, v148
+        v_add_f32 v117, v117, v149
+        v_add_f32 v118, v118, v150
+        v_add_f32 v119, v119, v151
+        v_add_f32 v120, v120, v152
+        v_add_f32 v121, v121, v153
+        v_add_f32 v122, v122, v154
+        v_add_f32 v123, v123, v155
+        v_add_f32 v124, v124, v156
+        v_add_f32 v125, v125, v157
+        v_add_f32 v126, v126, v158
+        v_add_f32 v127, v127, v159
+        v_add_f32 v128, v128, v160
+        v_add_f32 v129, v129, v161
+        v_add_f32 v130, v130, v162
+        v_add_f32 v131, v131, v163
+        v_add_f32 v132, v132, v164
+        v_add_f32 v133, v133, v165
+        v_add_f32 v134, v134, v166
+        v_add_f32 v135, v135, v167
+        s_cmp_gt_u32 s51, 2
+        s_cbranch_scc0 .Lparts_added
+        s_add_u32 s62, s62, 16384
+        s_addc_u32 s63, s63, 0
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:1024 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:1536 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:2048 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:2560 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:3072 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:3584 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v8, v8, v136
+        v_add_f32 v9, v9, v137
+        v_add_f32 v10, v10, v138
+        v_add_f32 v11, v11, v139
+        v_add_f32 v12, v12, v140
+        v_add_f32 v13, v13, v141
+        v_add_f32 v14, v14, v142
+        v_add_f32 v15, v15, v143
+        v_add_f32 v16, v16, v144
+        v_add_f32 v17, v17, v145
+        v_add_f32 v18, v18, v146
+        v_add_f32 v19, v19, v147
+        v_add_f32 v20, v20, v148
+        v_add_f32 v21, v21, v149
+        v_add_f32 v22, v22, v150
+        v_add_f32 v23, v23, v151
+        v_add_f32 v24, v24, v152
+        v_add_f32 v25, v25, v153
+        v_add_f32 v26, v26, v154
+        v_add_f32 v27, v27, v155
+        v_add_f32 v28, v28, v156
+        v_add_f32 v29, v29, v157
+        v_add_f32 v30, v30, v158
+        v_add_f32 v31, v31, v159
+        v_add_f32 v32, v32, v160
+        v_add_f32 v33, v33, v161
+        v_add_f32 v34, v34, v162
+        v_add_f32 v35, v35, v163
+        v_add_f32 v36, v36, v164
+        v_add_f32 v37, v37, v165
+        v_add_f32 v38, v38, v166
+        v_add_f32 v39, v39, v167
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:4096 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:4608 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:5120 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:5632 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:6144 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:6656 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:7168 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:7680 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v40, v40, v136
+        v_add_f32 v41, v41, v137
+        v_add_f32 v42, v42, v138
+        v_add_f32 v43, v43, v139
+        v_add_f32 v44, v44, v140
+        v_add_f32 v45, v45, v141
+        v_add_f32 v46, v46, v142
+        v_add_f32 v47, v47, v143
+        v_add_f32 v48, v48, v144
+        v_add_f32 v49, v49, v145
+        v_add_f32 v50, v50, v146
+        v_add_f32 v51, v51, v147
+        v_add_f32 v52, v52, v148
+        v_add_f32 v53, v53, v149
+        v_add_f32 v54, v54, v150
+        v_add_f32 v55, v55, v151
+        v_add_f32 v56, v56, v152
+        v_add_f32 v57, v57, v153
+        v_add_f32 v58, v58, v154
+        v_add_f32 v59, v59, v155
+        v_add_f32 v60, v60, v156
+        v_add_f32 v61, v61, v157
+        v_add_f32 v62, v62, v158
+        v_add_f32 v63, v63, v159
+        v_add_f32 v64, v64, v160
+        v_add_f32 v65, v65, v161
+        v_add_f32 v66, v66, v162
+        v_add_f32 v67, v67, v163
+        v_add_f32 v68, v68, v164
+        v_add_f32 v69, v69, v165
+        v_add_f32 v70, v70, v166
+        v_add_f32 v71, v71, v167
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:8192 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:8704 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:9216 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:9728 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:10240 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:10752 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:11264 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:11776 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v72, v72, v136
+        v_add_f32 v73, v73, v137
+        v_add_f32 v74, v74, v138
+        v_add_f32 v75, v75, v139
+        v_add_f32 v76, v76, v140
+        v_add_f32 v77, v77, v141
+        v_add_f32 v78, v78, v142
+        v_add_f32 v79, v79, v143
+        v_add_f32 v80, v80, v144
+        v_add_f32 v81, v81, v145
+        v_add_f32 v82, v82, v146
+        v_add_f32 v83, v83, v147
+        v_add_f32 v84, v84, v148
+        v_add_f32 v85, v85, v149
+        v_add_f32 v86, v86, v150
+        v_add_f32 v87, v87, v151
+        v_add_f32 v88, v88, v152
+        v_add_f32 v89, v89, v153
+        v_add_f32 v90, v90, v154
+        v_add_f32 v91, v91, v155
+        v_add_f32 v92, v92, v156
+        v_add_f32 v93, v93, v157
+        v_add_f32 v94, v94, v158
+        v_add_f32 v95, v95, v159
+        v_add_f32 v96, v96, v160
+        v_add_f32 v97, v97, v161
+        v_add_f32 v98, v98, v162
+        v_add_f32 v99, v99, v163
+        v_add_f32 v100, v100, v164
+        v_add_f32 v101, v101, v165
+        v_add_f32 v102, v102, v166
+        v_add_f32 v103, v103, v167
+        global_load_dwordx4 v[136:139], v249, s[62:63] offset:12288 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v249, s[62:63] offset:12800 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v249, s[62:63] offset:13312 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v249, s[62:63] offset:13824 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v249, s[62:63] offset:14336 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v249, s[62:63] offset:14848 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v249, s[62:63] offset:15360 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v249, s[62:63] offset:15872 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v104, v104, v136
+        v_add_f32 v105, v105, v137
+        v_add_f32 v106, v106, v138
+        v_add_f32 v107, v107, v139
+        v_add_f32 v108, v108, v140
+        v_add_f32 v109, v109, v141
+        v_add_f32 v110, v110, v142
+        v_add_f32 v111, v111, v143
+        v_add_f32 v112, v112, v144
+        v_add_f32 v113, v113, v145
+        v_add_f32 v114, v114, v146
+        v_add_f32 v115, v115, v147
+        v_add_f32 v116, v116, v148
+        v_add_f32 v117, v117, v149
+        v_add_f32 v118, v118, v150
+        v_add_f32 v119, v119, v151
+        v_add_f32 v120, v120, v152
+        v_add_f32 v121, v121, v153
+        v_add_f32 v122, v122, v154
+        v_add_f32 v123, v123, v155
+        v_add_f32 v124, v124, v156
+        v_add_f32 v125, v125, v157
+        v_add_f32 v126, v126, v158
+        v_add_f32 v127, v127, v159
+        v_add_f32 v128, v128, v160
+        v_add_f32 v129, v129, v161
+        v_add_f32 v130, v130, v162
+        v_add_f32 v131, v131, v163
+        v_add_f32 v132, v132, v164
+        v_add_f32 v133, v133, v165
+        v_add_f32 v134, v134, v166
+        v_add_f32 v135, v135, v167
+.Lparts_added:
+        s_wait_loadcnt 0x0
+.Lwhole:
         // each value times its token's scale: a lane's eight values are tokens 8 * (lane / 16) + e
         s_lshl_b32 s25, s31, 6
         s_add_u32 s25, s25, s21

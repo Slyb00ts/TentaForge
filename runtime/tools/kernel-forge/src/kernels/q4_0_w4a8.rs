@@ -19,6 +19,13 @@
 //! so a lane's eight results are one weight row's: its block scale is one register a row tile, and the block's adds
 //! are four dual-issued fused multiply-adds a tile.
 //!
+//! **The split** (2026-12-07): a plane whose row groups leave the card's compute units idle (Gemma 4 31B's 5,376-row
+//! planes: 42 groups on 64 units) splits a row's steps into `P` consecutive parts, a workgroup a part
+//! ([`SPLIT_ARGUMENT`]). Each part's sum runs from zero over its own blocks as above; every wave stores its unscaled
+//! sums in the split region and counts itself in, and the last of a wave's `P` parts to arrive adds the parts in part
+//! order, `(acc_0 + acc_1) + acc_2`, before the token's scale. So a row's bits are a function of its plane's split,
+//! which is a function of the plane's rows and the card's units, never of the batch.
+//!
 //! **The weights** are staged a 64-value slab (two 32-blocks) at a time through the group segment in fragment order,
 //! two buffers, one barrier a slab: thread `t` the row `t % 128` and the slab's block `t / 128` (a wave-uniform
 //! parity, so the realignment of an even block's codes, which sit two bytes past a dword, is a branch and not a select).
@@ -47,6 +54,18 @@ const TILE_BYTES: usize = 256;
 pub const TOKEN_SCALES_ARGUMENT: usize = 0x30;
 /// Where it writes the plane's row-group shift (zero row-major, five for groups of 32 rows).
 pub const GROUP_SHIFT_ARGUMENT: usize = 0x28;
+/// Where it writes the split's region: a counter a row group's wave ([`SPLIT_COUNTER_BYTES`]), then each row group's
+/// waves' sums of each part, 16 KiB a wave's part (the backend's `q4_0_w4a8_split_bytes`).
+pub const SPLIT_REGION_ARGUMENT: usize = 0x38;
+/// Where it writes the split: byte 3 the parts `P` (1 to [`MOST_PARTS`]), bytes 0 and 1 the steps parts 1 and 2 start
+/// at (part 0 starts at step 0, the last ends at the row's steps).
+pub const SPLIT_ARGUMENT: usize = 0x40;
+/// The most parts a row's steps are split into.
+pub const MOST_PARTS: usize = 3;
+/// Bytes of the split region's counters (one a row group's wave, 2,048 row groups at most).
+pub const SPLIT_COUNTER_BYTES: usize = 65_536;
+/// Bytes of one wave's partial sums of one part: its 128 accumulators, lane-major in fours.
+const PARTIAL_BYTES: usize = 128 * 32 * 4;
 
 /// The E4M3 codes of `q − 8` for `q` in `8..16` (`0..7`), and for `q` in `0..8` (`−8..−1`), four a dword.
 const POSITIVE: [u32; 2] = [0x4440_3800, 0x4e4c_4a48];
@@ -90,6 +109,10 @@ pub fn write() -> String {
     out.line(&format!(
         "s_load_dwordx2 s[16:17], s[0:1], {TOKEN_SCALES_ARGUMENT:#x}"
     ));
+    out.line(&format!(
+        "s_load_dwordx2 s[48:49], s[0:1], {SPLIT_REGION_ARGUMENT:#x}"
+    ));
+    out.line(&format!("s_load_dword s50, s[0:1], {SPLIT_ARGUMENT:#x}"));
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
@@ -100,6 +123,30 @@ pub fn write() -> String {
         "the workgroup: its row group s18 (first row s19) and its token tile s20 (first token s21)",
     );
     out.line("s_mov_b32 s15, ttmp9");
+    out.comment("the split: s51 the parts, s53 this workgroup's part (the number's two lowest bits where it splits)");
+    out.line("s_lshr_b32 s51, s50, 24");
+    out.line("s_cmp_gt_u32 s51, 1");
+    out.line("s_cselect_b32 s52, 2, 0");
+    out.line("s_bfm_b32 s54, s52, 0");
+    out.line("s_and_b32 s53, s15, s54");
+    out.line("s_lshr_b32 s15, s15, s52");
+    out.line("s_cmp_lt_u32 s53, s51");
+    out.line("s_cbranch_scc1 .Lpart");
+    out.line("s_endpgm");
+    out.label(".Lpart");
+    out.comment("its steps: s55 the first, s56 past the last");
+    out.line("s_lshl_b32 s54, s53, 3");
+    out.line("s_sub_u32 s54, s54, 8");
+    out.line("s_lshr_b32 s55, s50, s54");
+    out.line("s_and_b32 s55, s55, 0xff");
+    out.line("s_cmp_eq_u32 s53, 0");
+    out.line("s_cselect_b32 s55, 0, s55");
+    out.line("s_lshl_b32 s54, s53, 3");
+    out.line("s_lshr_b32 s56, s50, s54");
+    out.line("s_and_b32 s56, s56, 0xff");
+    out.line("s_add_u32 s57, s53, 1");
+    out.line("s_cmp_eq_u32 s57, s51");
+    out.line("s_cselect_b32 s56, s10, s56");
     out.line("s_and_b32 s20, s15, s13");
     out.line("s_lshr_b32 s18, s15, s12");
     out.line(&format!("s_mul_i32 s19, s18, {GROUP_ROWS}"));
@@ -123,6 +170,9 @@ pub fn write() -> String {
         "an odd block of a slab is loaded from 16 bytes past the slab: its scale, then its codes",
     );
     out.line("s_lshl_b32 s25, s29, 4");
+    out.line(&format!("v_add_u32 v{w_off}, s25, v{w_off}"));
+    out.comment("the part's first step");
+    out.line("s_mul_i32 s25, s55, s23");
     out.line(&format!("v_add_u32 v{w_off}, s25, v{w_off}"));
     let mut queue = LoadQueue::default();
     out.line(&format!(
@@ -173,6 +223,13 @@ pub fn write() -> String {
         out.line(&format!("s_addc_u32 s{}, s{}, 0", 41 + 2 * i, 39 + 2 * i));
     }
     out.line(&format!("v_lshlrev_b32 v{a_off}, 3, v1"));
+    out.line(&format!(
+        "s_lshl_b32 s25, s55, {}",
+        (16 * TILE_BYTES).ilog2()
+    ));
+    out.line(&format!("v_add_u32 v{a_off}, s25, v{a_off}"));
+    out.comment("the walk over the part's steps (the strides above took the row's)");
+    out.line("s_mov_b32 s10, s56");
     out.comment("the lookup tables and the masks");
     out.line(&format!("s_mov_b32 s32, {:#010x}", POSITIVE[0]));
     out.line(&format!("s_mov_b32 s33, {:#010x}", POSITIVE[1]));
@@ -189,7 +246,7 @@ pub fn write() -> String {
             }
         }
     }
-    out.line("s_mov_b32 s27, 0");
+    out.line("s_mov_b32 s27, s55");
     out.label(".Lstep");
     for q in 0..4 {
         let buffer = (q % 2) * SLAB_BYTES;
@@ -358,6 +415,7 @@ pub fn write() -> String {
     out.line("s_add_u32 s27, s27, 1");
     out.line("s_cmp_lt_u32 s27, s10");
     out.line("s_cbranch_scc1 .Lstep");
+    split_fold(&mut out, (temp(0), t0, t1, idx));
 
     out.comment(
         "each value times its token's scale: a lane's eight values are tokens 8 * (lane / 16) + e",
@@ -417,6 +475,100 @@ pub fn write() -> String {
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **A split's fold**: the wave's sums stored at its part's place, the wave counted in at its row group's counter, and
+/// the last of its parts to arrive loads every part's sums back in part order and adds them, `(acc_0 + acc_1) + acc_2`,
+/// before the token's scale. One part skips it. Registers: `temp` 32 free from it, `t0`/`t1`/`zero` free.
+fn split_fold(out: &mut Source, (temp, t0, t1, zero): (usize, usize, usize, usize)) {
+    const ACC: usize = 8;
+    out.line("s_cmp_gt_u32 s51, 1");
+    out.line("s_cbranch_scc0 .Lwhole");
+    out.comment("s58 the wave's slot (row group * 8 + wave), s[60:61] its counter, s[62:63] its part 0's sums");
+    out.line("s_lshl_b32 s58, s18, 3");
+    out.line("s_add_u32 s58, s58, s28");
+    out.line("s_lshl_b32 s59, s58, 2");
+    out.line("s_add_u32 s60, s48, s59");
+    out.line("s_addc_u32 s61, s49, 0");
+    out.line("s_mul_i32 s59, s58, s51");
+    out.line(&format!("s_mul_i32 s59, s59, {PARTIAL_BYTES}"));
+    out.line(&format!("s_add_u32 s59, s59, {SPLIT_COUNTER_BYTES}"));
+    out.line("s_add_u32 s62, s48, s59");
+    out.line("s_addc_u32 s63, s49, 0");
+    out.comment("this part's sums, unscaled");
+    out.line(&format!("s_mul_i32 s59, s53, {PARTIAL_BYTES}"));
+    out.line("s_add_u32 s64, s62, s59");
+    out.line("s_addc_u32 s65, s63, 0");
+    out.line(&format!("v_lshlrev_b32 v{t0}, 4, v1"));
+    for quad in 0..32 {
+        out.line(&format!(
+            "global_store_dwordx4 v{t0}, v[{}:{}], s[64:65] offset:{} scope:SCOPE_DEV",
+            ACC + 4 * quad,
+            ACC + 4 * quad + 3,
+            512 * quad
+        ));
+    }
+    out.comment("published at device scope, then counted in by the wave's first lane");
+    out.line("global_wb scope:SCOPE_DEV");
+    out.line("s_wait_storecnt 0x0");
+    out.line(&format!("v_mov_b32 v{zero}, 0"));
+    out.line(&format!("v_mov_b32 v{t1}, 1"));
+    out.line("s_mov_b32 s66, exec_lo");
+    out.line("s_mov_b32 exec_lo, 1");
+    out.line(&format!(
+        "global_atomic_add_u32 v{t1}, v{zero}, v{t1}, s[60:61] th:TH_ATOMIC_RETURN scope:SCOPE_DEV"
+    ));
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_mov_b32 exec_lo, s66");
+    out.line(&format!("v_readfirstlane_b32 s67, v{t1}"));
+    out.line("s_add_u32 s67, s67, 1");
+    out.line("s_cmp_eq_u32 s67, s51");
+    out.line("s_cbranch_scc1 .Llast_part");
+    out.line("s_endpgm");
+    out.label(".Llast_part");
+    out.comment("an acquire at device scope; the counter back to zero for the next dispatch");
+    out.line("global_inv scope:SCOPE_DEV");
+    out.line("s_mov_b32 exec_lo, 1");
+    out.line(&format!(
+        "global_store_dword v{zero}, v{zero}, s[60:61] scope:SCOPE_DEV"
+    ));
+    out.line("s_mov_b32 exec_lo, s66");
+    out.comment("part 0's sums, then each later part's added in part order");
+    for quad in 0..32 {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v{t0}, s[62:63] offset:{} scope:SCOPE_DEV",
+            ACC + 4 * quad,
+            ACC + 4 * quad + 3,
+            512 * quad
+        ));
+    }
+    for part in 1..MOST_PARTS {
+        out.line(&format!("s_cmp_gt_u32 s51, {part}"));
+        out.line("s_cbranch_scc0 .Lparts_added");
+        out.line(&format!("s_add_u32 s62, s62, {PARTIAL_BYTES}"));
+        out.line("s_addc_u32 s63, s63, 0");
+        for round in 0..4 {
+            for quad in 0..8 {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{t0}, s[62:63] offset:{} scope:SCOPE_DEV",
+                    temp + 4 * quad,
+                    temp + 4 * quad + 3,
+                    512 * (8 * round + quad)
+                ));
+            }
+            out.line("s_wait_loadcnt 0x0");
+            for register in 0..32 {
+                out.line(&format!(
+                    "v_add_f32 v{0}, v{0}, v{1}",
+                    ACC + 32 * round + register,
+                    temp + register
+                ));
+            }
+        }
+    }
+    out.label(".Lparts_added");
+    out.line("s_wait_loadcnt 0x0");
+    out.label(".Lwhole");
 }
 
 #[cfg(test)]

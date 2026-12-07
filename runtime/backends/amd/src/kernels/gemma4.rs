@@ -654,7 +654,22 @@ pub(crate) fn gemma4_working_set(
             .sum();
         let rows =
             usize::try_from(rows).map_err(|_| invalid("MXFP4 rows past this platform's word"))?;
-        fp8_prompt_bytes(&Figures::of(block), rows)
+        // the split region of the widest `Q4_0` plane the eight-bit product splits
+        let split = metadata
+            .sources
+            .iter()
+            .filter(|source| {
+                source.destination_span == 0 && source.destination_encoding == Q4_0_SOURCE
+            })
+            .map(|source| {
+                q4_0_w4a8_split_bytes(
+                    source.destination_rows as usize,
+                    source.destination_columns as usize / 256,
+                )
+            })
+            .max()
+            .unwrap_or(0);
+        fp8_prompt_bytes(&Figures::of(block), rows, split)
             .into_iter()
             .filter(|bytes| *bytes > 0)
             .collect()
@@ -839,6 +854,111 @@ pub(crate) struct Gemma4Engine {
 pub(crate) const GEMMA4_FP8_PROMPT_TOKENS: usize = 256;
 /// Rows one workgroup of the `Q4_0` eight-bit product answers (kernel-forge's `q4_0_w4a8::GROUP_ROWS`).
 pub(crate) const Q4_0_W4A8_ROWS: usize = 128;
+/// The most parts the product splits a row's steps into (kernel-forge's `q4_0_w4a8::MOST_PARTS`).
+const Q4_0_W4A8_MOST_PARTS: usize = 3;
+/// Bytes of the split region's counters (kernel-forge's `q4_0_w4a8::SPLIT_COUNTER_BYTES`).
+const Q4_0_W4A8_SPLIT_COUNTER_BYTES: usize = 65_536;
+/// Bytes of one wave's sums of one part (its 128 accumulators over 32 lanes).
+const Q4_0_W4A8_PARTIAL_BYTES: usize = 128 * 32 * 4;
+
+/// **Compute units of the card the product's split is ruled for**, by target (gfx1201: the R9700's 64).
+const fn gemma4_compute_units(target: crate::emitter::gemma4_program::Gemma4Target) -> usize {
+    match target {
+        crate::emitter::gemma4_program::Gemma4Target::Gfx1201 => 64,
+    }
+}
+
+/// **The parts the `Q4_0` eight-bit product splits a row's `steps` (256 values each) into** for a plane of `rows` rows
+/// (2026-12-07): a plane whose row groups fill the card's compute units keeps one part; a narrower one takes the parts,
+/// up to [`Q4_0_W4A8_MOST_PARTS`], whose rounds of workgroups over the units take the least time a part (Gemma 4 31B's
+/// 5,376-row planes: 42 groups, three parts in two rounds where one part left 22 of 64 units idle). Each part has a
+/// step at least, and every part's first step fits a byte. A function of the plane's shape and the card, never of the
+/// batch.
+pub(crate) const fn q4_0_w4a8_parts(rows: usize, steps: usize) -> usize {
+    let units = gemma4_compute_units(crate::emitter::gemma4_program::GEMMA4_TARGET);
+    let groups = rows / Q4_0_W4A8_ROWS;
+    if groups == 0 || groups >= units || steps > 255 {
+        return 1;
+    }
+    let (mut best, mut best_rounds) = (1, groups.div_ceil(units));
+    let mut parts = 2;
+    while parts <= Q4_0_W4A8_MOST_PARTS && parts <= steps {
+        let rounds = (groups * parts).div_ceil(units);
+        // rounds / parts below best_rounds / best
+        if rounds * best < best_rounds * parts {
+            (best, best_rounds) = (parts, rounds);
+        }
+        parts += 1;
+    }
+    best
+}
+
+/// **Bytes of the split region a plane of `rows` rows and `steps` steps takes**: the counters, then each row group's
+/// eight waves' sums of each part; none where the plane keeps one part.
+pub(crate) const fn q4_0_w4a8_split_bytes(rows: usize, steps: usize) -> usize {
+    let parts = q4_0_w4a8_parts(rows, steps);
+    if parts == 1 {
+        return 0;
+    }
+    Q4_0_W4A8_SPLIT_COUNTER_BYTES + rows / Q4_0_W4A8_ROWS * 8 * parts * Q4_0_W4A8_PARTIAL_BYTES
+}
+
+/// **The split's word** (kernel-forge's `q4_0_w4a8::SPLIT_ARGUMENT`): the parts in byte 3, the first steps of parts 1
+/// and 2 in bytes 0 and 1, part `p` starting at `steps · p / parts`.
+const fn q4_0_w4a8_split_word(parts: usize, steps: usize) -> u64 {
+    let mut word = (parts as u64) << 24;
+    let mut part = 1;
+    while part < parts {
+        word |= ((steps * part / parts) as u64) << (8 * (part - 1));
+        part += 1;
+    }
+    word
+}
+
+/// **The `Q4_0` eight-bit product's dispatch** of the plane `dense` (at `weights`) into `output` over the E4M3 tile and
+/// its token scales (`codes`, `scales`), split by [`q4_0_w4a8_parts`] over `split` (the region the load cut for the
+/// widest split plane); `None` where the plane's rows or columns are not whole tiles or a split plane finds no region.
+pub(crate) fn q4_0_w4a8_dispatch(
+    dense: super::resident::Plane,
+    weights: u64,
+    output: u64,
+    (codes, scales): (u64, u64),
+    split: Option<&MemoryBuffer>,
+) -> Option<Dispatch> {
+    if !dense.rows.is_multiple_of(Q4_0_W4A8_ROWS) || !dense.columns.is_multiple_of(256) {
+        return None;
+    }
+    let steps = dense.columns / 256;
+    let parts = q4_0_w4a8_parts(dense.rows, steps);
+    let region = if parts > 1 {
+        let region = split?;
+        if region.size() < q4_0_w4a8_split_bytes(dense.rows, steps) {
+            return None;
+        }
+        region.va()
+    } else {
+        0
+    };
+    // a split's workgroup numbers its part in its two lowest bits
+    let workgroups = dense.rows / Q4_0_W4A8_ROWS * if parts > 1 { 4 } else { 1 };
+    Some(Dispatch {
+        program: Program::Q40W4a8T256,
+        barrier: true,
+        workgroups: u32::try_from(workgroups).ok()?,
+        arguments: vec![
+            (0, output),
+            (8, weights),
+            (16, codes),
+            (24, steps as u64 | ((dense.rows as u64) << 32)),
+            // one 256-token tile: a shift and a mask of zero
+            (32, 0),
+            (40, u64::from(dense.group_shift)),
+            (48, scales),
+            (56, region),
+            (64, q4_0_w4a8_split_word(parts, steps)),
+        ],
+    })
+}
 
 /// **The FP8 prompt products' buffers** (the owner's word of 2026-12-07, "Yes, like Qwen"; ADR-0016 amendment of
 /// 2026-12-07): a prompt wave's activation tile rounded to E4M3 under one `f32` scale a token (`max |x| / 448`), in the
@@ -853,17 +973,21 @@ struct Fp8Prompt {
     references: Option<MemoryBuffer>,
     /// `(the plane's weights on the card, its references' offset in `references`)`, one an MXFP4 plane.
     planes: Vec<(u64, u64)>,
+    /// **The `Q4_0` product's split region** ([`q4_0_w4a8_split_bytes`] of its widest split plane), its counters zero
+    /// (each dispatch's last arrival sets its counter back); `None` where no plane splits.
+    split: Option<MemoryBuffer>,
 }
 
 /// **The FP8 prompt products' bytes on the card** beside a wave's scratch, for `figures` and `mxfp4_rows` rows of MXFP4
 /// planes (their references): the E4M3 tile of a wave's widest input, its token scales and partial maxima.
-fn fp8_prompt_bytes(figures: &Figures, mxfp4_rows: usize) -> [usize; 4] {
+fn fp8_prompt_bytes(figures: &Figures, mxfp4_rows: usize, split: usize) -> [usize; 5] {
     let rows = GEMMA4_FP8_PROMPT_TOKENS;
     [
         rows * figures.widest_input,
         rows * 4,
         rows * super::schedule::W4A8_QUANTIZE_PARTS * 4,
         mxfp4_rows,
+        split,
     ]
 }
 
@@ -884,7 +1008,23 @@ impl Fp8Prompt {
             }
         }
         let rows: usize = mxfp4.iter().map(|plane| plane.rows).sum();
-        let [codes, scales, maxima, references] = fp8_prompt_bytes(figures, rows);
+        let split = planes
+            .iter()
+            .filter(|plane| plane.kind == Kind::Q40)
+            .map(|plane| {
+                let dense = plane.dense();
+                q4_0_w4a8_split_bytes(dense.rows, dense.columns / 256)
+            })
+            .max()
+            .unwrap_or(0);
+        let [codes, scales, maxima, references, split] = fp8_prompt_bytes(figures, rows, split);
+        let split = (split > 0)
+            .then(|| -> io::Result<MemoryBuffer> {
+                let mut buffer = device(context, split)?;
+                buffer.zero()?;
+                Ok(buffer)
+            })
+            .transpose()?;
         let references = (references > 0)
             .then(|| device(context, references))
             .transpose()?;
@@ -913,6 +1053,7 @@ impl Fp8Prompt {
             maxima: device(context, maxima)?,
             references,
             planes: held,
+            split,
         })
     }
 
@@ -936,28 +1077,13 @@ impl Fp8Prompt {
     /// major, a row stride of the plane's rows) over the 256-token E4M3 tile, `None` for a plane whose rows are not whole
     /// 128-row groups (it keeps the half-precision product, the same at every width).
     fn q4_0(plane: Plane, weights: u64, output: u64, fp8: &Self) -> Option<Dispatch> {
-        let dense = plane.dense();
-        if !dense.rows.is_multiple_of(Q4_0_W4A8_ROWS) || !dense.columns.is_multiple_of(256) {
-            return None;
-        }
-        Some(Dispatch {
-            program: Program::Q40W4a8T256,
-            barrier: true,
-            workgroups: u32::try_from(dense.rows / Q4_0_W4A8_ROWS).ok()?,
-            arguments: vec![
-                (0, output),
-                (8, weights),
-                (16, fp8.codes.va()),
-                (
-                    24,
-                    (dense.columns / 256) as u64 | ((dense.rows as u64) << 32),
-                ),
-                // one 256-token tile: a shift and a mask of zero
-                (32, 0),
-                (40, u64::from(dense.group_shift)),
-                (48, fp8.scales.va()),
-            ],
-        })
+        q4_0_w4a8_dispatch(
+            plane.dense(),
+            weights,
+            output,
+            (fp8.codes.va(), fp8.scales.va()),
+            fp8.split.as_ref(),
+        )
     }
 
     /// The references of the plane at `weights`.
@@ -4397,5 +4523,37 @@ mod wave_tests {
         let runs = [run(&quiet, 0, RowsRead::None), run(&one, 3, RowsRead::Last)];
         assert_eq!(wave_ends(&runs, &rows(&runs)), vec![GEMMA4_HEAD_ROWS + 6]);
         assert!(wave_ends(&[], &[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::{q4_0_w4a8_parts, q4_0_w4a8_split_bytes, q4_0_w4a8_split_word};
+
+    /// **Gemma 4 31B's planes split by their rows on gfx1201's 64 units**: the 5,376-row planes (down, a sliding and
+    /// a full layer's O; 42 row groups) in three parts, the wide planes (gate and up, the queries, keys and values) whole;
+    /// a word's starts are `steps · p / 3`, and a plane that keeps one part takes no region.
+    ///
+    /// **Mutation caught.** A rule of two parts (84 groups in two rounds, no gain) or a split of the wide planes moves a
+    /// count; a start off by a step moves the word.
+    #[test]
+    fn the_narrow_planes_split_in_three_and_the_wide_ones_stay_whole() {
+        assert_eq!(q4_0_w4a8_parts(5376, 84), 3);
+        assert_eq!(q4_0_w4a8_parts(5376, 64), 3);
+        assert_eq!(q4_0_w4a8_parts(5376, 32), 3);
+        assert_eq!(q4_0_w4a8_parts(21504, 21), 1);
+        assert_eq!(q4_0_w4a8_parts(16384, 21), 1);
+        assert_eq!(q4_0_w4a8_parts(8192, 21), 1);
+        // a step a part at least
+        assert_eq!(q4_0_w4a8_parts(256, 2), 2);
+        assert_eq!(q4_0_w4a8_parts(256, 1), 1);
+        assert_eq!(q4_0_w4a8_split_word(3, 84), 3 << 24 | 28 | 56 << 8);
+        assert_eq!(q4_0_w4a8_split_word(3, 32), 3 << 24 | 10 | 21 << 8);
+        assert_eq!(q4_0_w4a8_split_word(1, 84), 1 << 24);
+        assert_eq!(q4_0_w4a8_split_bytes(21504, 21), 0);
+        assert_eq!(
+            q4_0_w4a8_split_bytes(5376, 84),
+            65_536 + 42 * 8 * 3 * 16_384
+        );
     }
 }

@@ -4,7 +4,7 @@
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_fp8_prompt_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-use super::gemma4::dense_entry;
+use super::gemma4::{dense_entry, q4_0_w4a8_dispatch, q4_0_w4a8_parts, q4_0_w4a8_split_bytes};
 use super::product::{Product, matrix_product};
 use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
@@ -139,16 +139,26 @@ fn code_of(codes: &[u8], steps: usize, t: usize, c: usize) -> u8 {
     codes[tile * 256 + lane * 8 + c % 8]
 }
 
-/// **The definition**: `s_t · Σ_b fma(W_b, f32(d_b), ·)` in contraction order, `W_b` the block's 32 products summed
-/// exactly (in `f64`, then one rounding: each product has at most eight significant bits).
+/// **The definition**: `s_t · Σ_p acc_p`, the parts added in part order, `acc_p = Σ_b fma(W_b, f32(d_b), ·)` over the
+/// part's blocks in contraction order from zero (part `p` of `P` starting at step `steps · p / P`, `P` the plane's
+/// split, [`q4_0_w4a8_parts`]), `W_b` the block's 32 products summed exactly (in `f64`, then one rounding: each product
+/// has at most eight significant bits).
 fn reference(codes: &[u8], scales: &[f32], plane: &[u8], rows: usize, k: usize) -> Vec<f32> {
     let steps = k / 256;
+    let parts = q4_0_w4a8_parts(rows, steps);
+    let part_of = |block: usize| {
+        (0..parts)
+            .rev()
+            .find(|p| steps * p / parts <= block / 8)
+            .expect("a part")
+    };
     let mut out = vec![0.0_f32; TOKENS * rows];
     for t in 0..TOKENS {
         for r in 0..rows {
             let row = &plane[r * k / 32 * BLOCK..(r + 1) * k / 32 * BLOCK];
-            let mut acc = 0.0_f32;
+            let mut sums = vec![0.0_f32; parts];
             for (b, block) in row.as_chunks::<BLOCK>().0.iter().enumerate() {
+                let acc = &mut sums[part_of(b)];
                 let d = f16_value(u16::from_le_bytes([block[0], block[1]]));
                 let mut sum = 0.0_f64;
                 for (i, byte) in block[2..].iter().enumerate() {
@@ -157,9 +167,10 @@ fn reference(codes: &[u8], scales: &[f32], plane: &[u8], rows: usize, k: usize) 
                     sum += e4m3(code_of(codes, steps, t, 32 * b + i)) * low;
                     sum += e4m3(code_of(codes, steps, t, 32 * b + 16 + i)) * high;
                 }
-                acc = (sum as f32).mul_add(d, acc);
+                *acc = (sum as f32).mul_add(d, *acc);
             }
-            out[t * rows + r] = acc * scales[t];
+            let total = sums[1..].iter().fold(sums[0], |total, part| total + part);
+            out[t * rows + r] = total * scales[t];
         }
     }
     out
@@ -204,6 +215,12 @@ fn run(
     let workgroups = (TOKENS / 16 * parts) as u32;
     let mut plane = Plane::row_major(0, rows, k, Kind::Q40, kernel_block_bytes(Kind::Q40));
     plane.group_shift = group_shift;
+    // the split's region, its counters zero, as the engine cuts it
+    let split = q4_0_w4a8_split_bytes(rows, steps);
+    let mut region =
+        MemoryBuffer::allocate(context, split.max(4096) as u64, MemoryKind::DeviceData)
+            .expect("the split region");
+    region.zero().expect("zeroed");
     let dispatches = [
         Dispatch {
             program: Program::PrefillHalf,
@@ -235,20 +252,14 @@ fn run(
                 (32, maxima.va()),
             ],
         },
-        Dispatch {
-            program: Program::Q40W4a8T256,
-            barrier: true,
-            workgroups: (rows / 128) as u32,
-            arguments: vec![
-                (0, out.va()),
-                (8, weights.va()),
-                (16, codes.va()),
-                (24, steps as u64 | ((rows as u64) << 32)),
-                (32, 0),
-                (40, u64::from(group_shift)),
-                (48, scales.va()),
-            ],
-        },
+        q4_0_w4a8_dispatch(
+            plane,
+            weights.va(),
+            out.va(),
+            (codes.va(), scales.va()),
+            Some(&region),
+        )
+        .expect("a whole tile"),
         matrix_product(Product {
             plane,
             weights: weights.va(),

@@ -5762,7 +5762,7 @@ impl Nvfp4GemmF16T256KernelIr {
 impl Q40W4a8T256KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 56,
+        kernarg_bytes: 72,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
