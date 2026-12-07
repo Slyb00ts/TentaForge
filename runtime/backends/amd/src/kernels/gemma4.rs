@@ -621,11 +621,6 @@ pub(crate) fn gemma4_working_set(
         .gemma4
         .as_ref()
         .ok_or_else(|| invalid("a Gemma 4 image carries the Gemma 4 text block"))?;
-    let figures = Figures::of(block);
-    let width = block.layers.len() * figures.per_layer;
-    let lanes = KvRows::of(&metadata.shape)
-        .map(|rows| gemma4_lanes(&rows).lanes().len())
-        .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
     let constants = metadata
         .sources
         .iter()
@@ -633,6 +628,34 @@ pub(crate) fn gemma4_working_set(
         .map(|source| source.destination_offset + source.destination_length)
         .max()
         .unwrap_or(0);
+    gemma4_working_set_of(
+        block,
+        &metadata.shape,
+        constants,
+        (seats, window),
+        cwsr_size,
+    )
+}
+
+/// [`gemma4_working_set`] of a Gemma 4 `block` and its `shape` whose constants span holds `constants` bytes: what a
+/// group's placement word prices a rank by (a rank's scratch, lanes and tables are the whole model's,
+/// `Gemma4Engine::new`), read off the shape and the manifest where no metadata is at hand.
+///
+/// # Errors
+///
+/// What [`gemma4_working_set`] refuses.
+pub(crate) fn gemma4_working_set_of(
+    block: &Gemma4Metadata,
+    shape: &ModelShape,
+    constants: u64,
+    (seats, window): (usize, usize),
+    cwsr_size: u32,
+) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
+    let figures = Figures::of(block);
+    let width = block.layers.len() * figures.per_layer;
+    let lanes = KvRows::of(shape)
+        .map(|rows| gemma4_lanes(&rows).lanes().len())
+        .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
     let allocated = |bytes: u64| bytes.max(4).next_multiple_of(4096);
     let mut runner = WhisperRunner::<Gemma4Kernel>::card_bytes().to_vec();
     runner.extend(crate::queue::device_buffer_bytes(cwsr_size));
@@ -891,6 +914,27 @@ pub(crate) struct Gemma4Share {
     pub(crate) window: crate::kernels::tiers::StageWindow,
 }
 
+/// **The bytes one exchange slot of a Gemma 4 rank holds**: a wave's rows of the hidden width in `f32` (the partial,
+/// each receive slot and each intermediate sum of the rank tree are one).
+#[must_use]
+pub(crate) const fn gemma4_exchange_slot_bytes(hidden: usize) -> u64 {
+    (GEMMA4_WAVE_ROWS * hidden * 4) as u64
+}
+
+/// **What a Gemma 4 rank's group state holds on its card** (`NativePrefillEngine::tensor_prepare_gemma4`): its partial,
+/// two receive slots a peer, and past a pair the rank tree's `ranks - 2` intermediate sums, each a slot
+/// ([`gemma4_exchange_slot_bytes`]) in whole pages; its signal bank lies in host memory.
+#[must_use]
+pub(crate) const fn gemma4_group_state_bytes(hidden: usize, ranks: usize) -> u64 {
+    let slot = gemma4_exchange_slot_bytes(hidden).next_multiple_of(4096);
+    let slots = if ranks < 2 {
+        0
+    } else {
+        1 + 2 * (ranks as u64 - 1) + (ranks as u64).saturating_sub(2)
+    };
+    slot * slots
+}
+
 /// **The residency rule's figures of a Gemma 4 shape**: the dense engine's (ADR-0049 amendment of 2026-12-06, the
 /// engine of a shape of layer kinds), with the shape's layer kinds, so every layer is cut by its own kind.
 #[must_use]
@@ -931,19 +975,32 @@ pub(crate) fn gemma4_rank_heads(
     rank: usize,
     ranks: usize,
 ) -> io::Result<Vec<AttentionShare>> {
-    let facts = gemma4_facts(shape);
+    rank_heads_of(&gemma4_facts(shape), rank, ranks)
+}
+
+/// [`gemma4_rank_heads`] over the residency's facts of a Gemma 4 shape (the facts the host's placement reads off the
+/// wire, `ShapeFacts::of_abi`), so the placement refuses a share by the rule the engine cuts it by.
+///
+/// # Errors
+///
+/// What [`gemma4_rank_heads`] refuses.
+pub(crate) fn rank_heads_of(
+    facts: &ShapeFacts,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<Vec<AttentionShare>> {
     if facts.layer_kinds.is_none() {
         return Err(invalid("a Gemma 4 shape that states no layer kinds"));
     }
-    let heads = (0..shape.layers)
+    let heads = (0..facts.layers)
         .map(|layer| {
             if ranks < 2 {
                 return Ok(AttentionShare {
-                    query: 0..shape.query_heads,
+                    query: 0..facts.query_heads,
                     key: 0..facts.of_layer(layer).kv_heads,
                 });
             }
-            match layer_attention_split(&facts, layer, ranks, AttentionInputs::default()) {
+            match layer_attention_split(facts, layer, ranks, AttentionInputs::default()) {
                 AttentionSplit::KeyHeads(shares) | AttentionSplit::QueryHeads(shares) => shares
                     .into_iter()
                     .nth(rank)
@@ -957,8 +1014,8 @@ pub(crate) fn gemma4_rank_heads(
     // **a share's query heads are whole groups of its key heads, or read one key head** (the tiled attention maps a
     // local query head to its local key head by the share's own group): an unaligned share (the 31B's full layers over
     // three cards, 10/11/11 of 32 over 4) waits for the programs of any head count
-    let aligned = (0..shape.layers).all(|layer| {
-        let group = shape.query_heads / facts.of_layer(layer).kv_heads.max(1);
+    let aligned = (0..facts.layers).all(|layer| {
+        let group = facts.query_heads / facts.of_layer(layer).kv_heads.max(1);
         let share = &heads[layer];
         share.key.len() == 1
             || (share.query.start.is_multiple_of(group) && share.query.end.is_multiple_of(group))
@@ -1128,14 +1185,12 @@ fn held_columns(
 /// **Rank `rank`'s window of a Gemma 4 image's weights arena in a group of `ranks`**: the arena narrowed to
 /// `ShardModel::rank_ranges` under each layer's own cut (`AttentionCut::Layered`), packed in arena order; the window a
 /// rank's [`Gemma4Share`] reads its planes through. `model` is the one reading of the image the host's ledger prices a
-/// rank by (`ShardModel::of_manifest` over the load's manifest and [`gemma4_facts`]), so the bytes a rank holds are
-/// the bytes the placement answered.
+/// rank by: the plugin's rank cut (`cut_gemma4_ranks`) reads it with `ShardModel::of_manifest` over the load's manifest
+/// and [`gemma4_facts`], so the bytes a rank holds are the bytes the placement answers.
 ///
 /// # Errors
 ///
 /// What the residency rule or the window refuses.
-// (the plugin's rank cut reads it next, item 5 of the group series)
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn gemma4_rank_window(
     model: &tenta_tensor_parallel::residency::ShardModel,
     rank: usize,
@@ -1568,15 +1623,11 @@ impl Gemma4Engine {
         {
             return Err(invalid("a Gemma 4 plane lies outside the weights arena"));
         }
-        // (the scratch, its row table's lanes and the spread region are the whole model's, as `gemma4_working_set`
-        // prices them: a rank's figures are no wider and its lanes are the model's lanes)
+        // (the scratch and the spread region are the whole model's, as `gemma4_working_set_of` prices them: a rank's
+        // figures are no wider; its row table is one table a lane of its own pool, which a rank's shape may lay out in
+        // other lanes than the model's: the 12B's, whose full layers' one key head is on both ranks)
         let figures = Figures::of(whole);
-        let priced_lanes = KvRows::of(&metadata.shape)
-            .map(|rows| gemma4_lanes(&rows).lanes().len())
-            .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
-        if priced_lanes != lanes.lanes().len() {
-            return Err(invalid("a Gemma 4 rank's pool lanes are not the model's"));
-        }
+        let priced_lanes = lanes.lanes().len();
         if (figures.sliding_half, figures.full_half)
             != (sliding_frequencies.len(), full_frequencies.len())
         {
@@ -3217,7 +3268,7 @@ mod refusal_tests {
 }
 
 #[cfg(test)]
-mod rank_tests {
+pub(crate) mod rank_tests {
     use super::{
         Gemma4Share, Kind, Plane, RANK_UNALIGNED_REFUSED, Sources, gemma4_facts, gemma4_rank_heads,
         gemma4_rank_shape, gemma4_rank_window, held, held_columns, kernel_block_bytes,
@@ -3343,7 +3394,7 @@ mod rank_tests {
     }
 
     /// The image metadata of `block`, its sources one after another in name order (no weight bytes).
-    fn metadata_of(block: &Gemma4Metadata) -> ResidentMetadata {
+    pub(crate) fn metadata_of(block: &Gemma4Metadata) -> ResidentMetadata {
         let mut spans = Vec::new();
         let mut at = 0_u64;
         for name in gemma4_source_names(block) {
@@ -3372,6 +3423,17 @@ mod rank_tests {
     /// `TREE_CHUNK_BYTES` of each source, no weight bytes) read by `ShardModel::of_manifest` over the shape's facts, the
     /// one reading the placement prices a rank by and the rank's window is cut from.
     fn model_of(metadata: &ResidentMetadata) -> tenta_tensor_parallel::residency::ShardModel {
+        tenta_tensor_parallel::residency::ShardModel::of_manifest(
+            &manifest_of(metadata),
+            &gemma4_facts(&metadata.shape),
+        )
+        .expect("the model")
+    }
+
+    /// **The image's manifest of `metadata`** (one leaf digest a `TREE_CHUNK_BYTES` of each source, no weight bytes).
+    pub(crate) fn manifest_of(
+        metadata: &ResidentMetadata,
+    ) -> tenta_execution_artifact::ExecutionManifest {
         let profile = tenta_execution_artifact::resident_profiles()
             .expect("the registry")
             .iter()
@@ -3392,14 +3454,8 @@ mod rank_tests {
                 vec![[0_u8; 32]; count as usize]
             })
             .collect();
-        let manifest =
-            tenta_execution_artifact::gemma4_manifest(metadata, &[], profile, &binding, leaves)
-                .expect("the manifest");
-        tenta_tensor_parallel::residency::ShardModel::of_manifest(
-            &manifest,
-            &gemma4_facts(&metadata.shape),
-        )
-        .expect("the model")
+        tenta_execution_artifact::gemma4_manifest(metadata, &[], profile, &binding, leaves)
+            .expect("the manifest")
     }
 
     /// **The whole model's byte at each byte of a rank's packed arena**: a synthetic arena whose every byte is its own

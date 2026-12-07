@@ -8404,6 +8404,13 @@ enum WeightsDestination {
         shape: ModelShape,
         arena_bytes: u64,
     },
+    /// **The ranks of a Gemma 4 tensor group** (ADR-0049 amendment of 2026-12-06): one dense engine running Gemma 4's
+    /// program a rank, each cut on its card over the rank's packed window of the arena; a write lands in every rank
+    /// whose window it touches, as a span's stages' do.
+    Gemma4Ranks {
+        engines: Vec<(Box<NativePrefillEngine>, crate::kernels::tiers::StageWindow)>,
+        shape: ModelShape,
+    },
     /// The mixed engine's arena, **cut and written straight into** (S2d), as the dense one is.
     ///
     /// This was a staged host copy of the whole arena — 17.7 GiB for `qwen38-27b` — copied into
@@ -9592,18 +9599,17 @@ impl PendingLoad {
     /// metadata, so there is nowhere for that byte to go.
     /// **The cut of a Gemma 4 text load** (profile kind 16) on AMD's dense engine
     /// (`NativePrefillEngine::with_gemma4`): one card, half-precision cache, the pool priced by the model's
-    /// `KvRows` (`dense_budget_extent` over its rows and their width). A span, a tensor group (in process, emulated
-    /// or across processes), a weight tier the host set (`set_tiers`: weights streamed from disk) and an FP8 cache
-    /// are refused by name, as is a weights placement that splits past the per-layer token table.
+    /// `KvRows` (`dense_budget_extent` over its rows and their width); or a tensor group in this process, real cards
+    /// or emulated ranks ([`Self::cut_gemma4_ranks`]). A span by layers, a member of a group across processes, a weight
+    /// tier the host set (`set_tiers`: weights streamed from disk) and an FP8 cache are refused by name, as is a
+    /// weights placement that splits past the per-layer token table.
     fn cut_gemma4(&mut self, metadata: ResidentMetadata) -> AmdPluginResult<WeightsDestination> {
-        if !self.span.is_empty()
-            || self.tensor_span
+        if (!self.span.is_empty() && !self.tensor_span)
             || self.member.is_some()
-            || self.emulated.is_some()
             || self.tiers.is_some()
         {
             return Err(AmdPluginRefusal::ModelManifest(format!(
-                "{}; a span, a tensor group or streamed weights were asked",
+                "{}; a span by layers, a member of a group across processes or streamed weights were asked",
                 crate::plugin::placement::GEMMA4_PRICED_BY_ITS_ROWS
             )));
         }
@@ -9613,6 +9619,9 @@ impl PendingLoad {
                 "a Gemma 4 pool is cut in half precision alone on this backend: no FP8 cache"
                     .to_owned(),
             ));
+        }
+        if self.tensor_group() {
+            return self.cut_gemma4_ranks(metadata, cache);
         }
         let rows = tenta_pool_runtime::KvRows::of(&metadata.shape).ok_or_else(|| {
             AmdPluginRefusal::ModelManifest("the Gemma 4 shape states no key/value rows".to_owned())
@@ -9634,6 +9643,7 @@ impl PendingLoad {
             self.policy.kv_in_host,
             self.card.clone(),
             budget,
+            None,
         )
         .map_err(|error| load_refusal(&error))?;
         Ok(WeightsDestination::Gemma4 {
@@ -9643,12 +9653,133 @@ impl PendingLoad {
         })
     }
 
+    /// **The ranks of a Gemma 4 tensor group** (ADR-0049 amendment of 2026-12-06, a layer's own cut): one dense engine
+    /// a rank on its card (each emulated rank on the load's one card), each holding its window of the arena
+    /// (`gemma4_rank_window` over the residency's model of this load's manifest, the reading the host's placement
+    /// prices a rank by) whole on its card, and a pool over its own shape's rows (`gemma4_rank_shape`); the ranks'
+    /// rows agree, so they cut one table under one budget, and they serve one host store.
+    fn cut_gemma4_ranks(
+        &mut self,
+        metadata: ResidentMetadata,
+        cache: crate::kernels::catalogue::CacheStreams,
+    ) -> AmdPluginResult<WeightsDestination> {
+        let span = |error: &dyn std::fmt::Display| AmdPluginRefusal::SpanRefused(error.to_string());
+        let shape = metadata.shape;
+        let stages = self.stage_ranges(shape.layers)?;
+        let ranks = self.tensor_ranks();
+        if stages.len() != ranks {
+            return Err(AmdPluginRefusal::SpanRefused(format!(
+                "a Gemma 4 group of {ranks} ranks over {} cards in this process",
+                stages.len()
+            )));
+        }
+        self.admit_emulated_pool()?;
+        let facts = crate::kernels::gemma4::gemma4_facts(&shape);
+        let model =
+            tenta_tensor_parallel::residency::ShardModel::of_manifest(&self.manifest, &facts)
+                .map_err(|error| span(&error))?;
+        let mut windows = Vec::with_capacity(ranks);
+        let mut rows = Vec::with_capacity(ranks);
+        for rank in 0..ranks {
+            windows.push(
+                crate::kernels::gemma4::gemma4_rank_window(&model, rank, ranks)
+                    .map_err(|error| span(&error))?,
+            );
+            let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
+                .map_err(|error| span(&error))?;
+            rows.push(tenta_pool_runtime::KvRows::of(&own).ok_or_else(|| {
+                AmdPluginRefusal::ModelManifest("a Gemma 4 rank's shape states no rows".to_owned())
+            })?);
+        }
+        // **one table over the ranks** (`one_pool` below): every rank's rows are of one count and width
+        let (count, width) = (rows[0].rows(), rows[0].row_elements());
+        if rows
+            .iter()
+            .any(|own| (own.rows(), own.row_elements()) != (count, width))
+        {
+            return Err(AmdPluginRefusal::SpanRefused(
+                "a Gemma 4 group whose ranks cache rows of different counts or widths".to_owned(),
+            ));
+        }
+        let arena_bytes = tenta_execution_artifact::gemma4_weight_parts(&metadata)
+            .map(|[_, table]| table.offset + table.length)
+            .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+        let cards: Vec<&crate::submit::NativeContext> =
+            stages.iter().map(|(card, _)| card).collect();
+        let extent = super::tensor::reserve_for_shards(
+            self.extent()?,
+            &cards,
+            ranks,
+            arena_bytes,
+            true,
+            true,
+        )
+        .map_err(|error| load_refusal(&error))?;
+        self.promise_move_pool();
+        let (extent, mut budget) = self.dense_budget_extent(extent, &[count], width, cache)?;
+        // **a rank's host store within its share of KFD's system bound** (the dense group's rule)
+        if ranks > 1
+            && let Some(budget) = budget.as_mut()
+            && let Some(room) = crate::memory::system_bound::registrable()
+        {
+            budget.host_store = budget
+                .host_store
+                .min(crate::kernels::schedule::group_store_share(
+                    room,
+                    ranks,
+                    crate::memory::system_bound::promised(),
+                    budget.move_pool,
+                ));
+        }
+        let word_rows = usize::try_from(self.policy.prefill_chunk_tokens).unwrap_or(usize::MAX);
+        let asked = self.weights_on_card()?;
+        let mut engines = Vec::with_capacity(ranks);
+        for (rank, ((card, _), window)) in stages.iter().zip(windows).enumerate() {
+            let engine = NativePrefillEngine::with_gemma4(
+                metadata.clone(),
+                word_rows,
+                extent,
+                asked,
+                self.policy.kv_in_host,
+                Some(card.clone()),
+                budget.clone(),
+                Some(crate::kernels::gemma4::Gemma4Share {
+                    rank,
+                    ranks,
+                    window: window.clone(),
+                }),
+            )
+            .map_err(|error| load_refusal(&error))?;
+            engines.push((Box::new(engine), window));
+        }
+        // **the ranks serve one store and one table** (the dense group's rule)
+        if let Some(least) = engines
+            .iter()
+            .map(|(engine, _)| engine.host_store_chunks())
+            .min()
+        {
+            for (engine, _) in &mut engines {
+                engine
+                    .cut_host_store_to(least)
+                    .map_err(|error| load_refusal(&error))?;
+            }
+        }
+        one_store(
+            engines
+                .iter()
+                .map(|(engine, _)| engine.host_tier().map_or(0, |(_, slots, ..)| slots)),
+        )?;
+        one_pool(engines.iter().map(|(engine, _)| engine.kv_pool().blocks()))?;
+        Ok(WeightsDestination::Gemma4Ranks { engines, shape })
+    }
+
     fn plan_now(&mut self) -> AmdPluginResult<()> {
         match self.weights {
             WeightsDestination::Unplanned => {}
             WeightsDestination::Released => return Err(AmdPluginRefusal::ModelLoadPoisoned),
             WeightsDestination::Dense { .. }
             | WeightsDestination::Gemma4 { .. }
+            | WeightsDestination::Gemma4Ranks { .. }
             | WeightsDestination::Mixed { .. }
             | WeightsDestination::DenseStages { .. }
             | WeightsDestination::MixedStages { .. }
@@ -10779,7 +10910,8 @@ impl PendingLoad {
             WeightsDestination::Dense { plan, .. } => plan.arena_bytes,
             WeightsDestination::Gemma4 { arena_bytes, .. } => *arena_bytes,
             WeightsDestination::Mixed { plan, .. } => plan.arena_bytes,
-            WeightsDestination::DenseStages { engines, .. } => {
+            WeightsDestination::DenseStages { engines, .. }
+            | WeightsDestination::Gemma4Ranks { engines, .. } => {
                 engines.iter().map(|(_, window)| window.bytes()).sum()
             }
             WeightsDestination::MixedStages { cuts, .. } => {
@@ -10931,7 +11063,8 @@ impl PendingLoad {
             WeightsDestination::PostNorm { cut, .. } => cut
                 .place(offset, bytes)
                 .map_err(|error| load_refusal(&error)),
-            WeightsDestination::DenseStages { engines, .. } => {
+            WeightsDestination::DenseStages { engines, .. }
+            | WeightsDestination::Gemma4Ranks { engines, .. } => {
                 let mut outcome = Ok(());
                 for (engine, window) in engines.iter_mut() {
                     if window.touches(offset, bytes.len() as u64) {
@@ -11139,29 +11272,54 @@ impl PendingLoad {
                     images: None,
                 })
             }
-            WeightsDestination::DenseStages {
-                plan,
-                engines,
-                shape,
-            } => {
-                covered(&plan.arena_sources)?;
-                let mut built = Vec::with_capacity(engines.len());
-                for (mut engine, _) in engines {
-                    engine
-                        .build_rotary_table(plan.rope_frequency_base)
-                        .map_err(|error| load_refusal(&error))?;
-                    engine
-                        .make_resident(crate::kernels::chunk::ResidentLayout {
-                            layers: plan.layers.clone(),
-                            head: plan.head,
-                            output_norm: plan.output_norm.clone(),
-                            embedding_offset: plan.embedding_offset,
-                            embedding_row_bytes: plan.embedding_row_bytes,
-                            vocabulary: plan.vocabulary,
-                        })
-                        .map_err(|error| load_refusal(&error))?;
-                    built.push(ResidentEngine::Dense(engine));
-                }
+            // **the dense engine's stages or ranks, whichever program they run**: the Bielik plan made resident on
+            // each, or Gemma 4's program on each rank over the constants span
+            staged @ (WeightsDestination::DenseStages { .. }
+            | WeightsDestination::Gemma4Ranks { .. }) => {
+                let (built, vocabulary, shape) = match staged {
+                    WeightsDestination::DenseStages {
+                        plan,
+                        engines,
+                        shape,
+                    } => {
+                        covered(&plan.arena_sources)?;
+                        let mut built = Vec::with_capacity(engines.len());
+                        for (mut engine, _) in engines {
+                            engine
+                                .build_rotary_table(plan.rope_frequency_base)
+                                .map_err(|error| load_refusal(&error))?;
+                            engine
+                                .make_resident(crate::kernels::chunk::ResidentLayout {
+                                    layers: plan.layers.clone(),
+                                    head: plan.head,
+                                    output_norm: plan.output_norm.clone(),
+                                    embedding_offset: plan.embedding_offset,
+                                    embedding_row_bytes: plan.embedding_row_bytes,
+                                    vocabulary: plan.vocabulary,
+                                })
+                                .map_err(|error| load_refusal(&error))?;
+                            built.push(ResidentEngine::Dense(engine));
+                        }
+                        (built, plan.vocabulary, shape)
+                    }
+                    WeightsDestination::Gemma4Ranks { engines, shape } => {
+                        let mut built = Vec::with_capacity(engines.len());
+                        let mut vocabulary = 0;
+                        for (mut engine, _) in engines {
+                            engine
+                                .make_gemma4_resident(&constants.bytes)
+                                .map_err(|error| load_refusal(&error))?;
+                            vocabulary = engine.vocabulary();
+                            built.push(ResidentEngine::Dense(engine));
+                        }
+                        (built, vocabulary, shape)
+                    }
+                    _ => {
+                        return Err(AmdPluginRefusal::ModelManifest(
+                            "a staged seal of another destination".to_owned(),
+                        ));
+                    }
+                };
                 one_cache(built.iter().map(ResidentEngine::cache_streams))?;
                 let mut built = built.into_iter();
                 let engine = built.next().ok_or_else(|| {
@@ -11171,7 +11329,7 @@ impl PendingLoad {
                     device,
                     physical,
                     snapshot: snapshot.snapshot_hash,
-                    vocabulary: plan.vocabulary,
+                    vocabulary,
                     seats,
                     minimum_prefill_chunk: declared_prefill_chunk(false),
                     window,

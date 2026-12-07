@@ -6,8 +6,8 @@
 
 use super::*;
 use crate::kernels::gemma4::{
-    GEMMA4_WAVE_ROWS, Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Weights, Picked, RowDraw,
-    StepAnswers, gemma4_lanes,
+    GEMMA4_WAVE_ROWS, Gemma4Engine, Gemma4PoolView, Gemma4Run, Gemma4Share, Gemma4Weights, Picked,
+    RowDraw, StepAnswers, gemma4_lanes,
 };
 use tenta_execution_artifact::ResidentMetadata;
 use tenta_pool_runtime::KvRows;
@@ -33,6 +33,9 @@ pub(crate) struct Gemma4Part {
     /// **The pool's lanes as an image names them** (ADR-0013 amendment of 2026-12-05, ring images): one a lane, its
     /// window (zero for full attention), its first layer row and its rows; empty for a pool of one lane.
     pub(super) image_lanes: Vec<(u32, u32, u32)>,
+    /// **The rank of a tensor group this engine is** (ADR-0049 amendment of 2026-12-06), its arena the rank's packed
+    /// window of the model's; `None` for a model whole on its card.
+    pub(super) share: Option<Gemma4Share>,
 }
 
 /// **How Gemma 4's programs address a pool block** (2026-12-06): its tiled attention (`attention_flash_wide`'s `far`
@@ -68,13 +71,20 @@ impl Gemma4Part {
 /// road that wrote a plane's bytes after that (weights streamed into a slot, a stage of a span, a rank's share) would
 /// write the file's row-major rows where the products read interleaved ones, so a road of that kind lays its planes out
 /// the same way before it lifts this refusal; `load_weights` refuses a write into the arena once the program is made.
+/// **The refusal of a Gemma 4 rank whose window the card does not hold whole**: a rank of a tensor group reads every
+/// plane of its share on its card, the per-layer token table included (the program reads no table in host memory on a
+/// rank, `Gemma4Engine::new`).
+pub(crate) const GEMMA4_RANK_OFF_CARD_REFUSED: &str = "a Gemma 4 rank of a tensor group holds its window whole on its card, the per-layer token table included";
+
 pub(crate) const GEMMA4_SPLIT_WEIGHTS_REFUSED: &str = "a Gemma 4 model's weights split past the per-layer token \
      table, or streamed, are not served yet (ADR-0016 amendment of 2026-12-02, slice 5): the card holds the arena \
      whole, or all of it but the table";
 
 impl NativePrefillEngine {
-    /// **A dense engine running Gemma 4's text program** (profile kind 16): one card, never a stage of a span or a rank
-    /// of a group; the engine's one pool cut over the model's `KvRows` (a key and a value arena a row, half precision,
+    /// **A dense engine running Gemma 4's text program** (profile kind 16): one card, or a rank of a tensor group
+    /// where `share` names it (never a stage of a span); the engine's one pool cut over the model's `KvRows` (a rank's
+    /// over its own shape's, `gemma4_rank_shape`, its arena the rank's packed window held whole on its card
+    /// ([`GEMMA4_RANK_OFF_CARD_REFUSED`]), its pool backed whole at the cut as every rank's is) (a key and a value arena a row, half precision,
     /// [`cut_dense_pool`]), under the one byte budget where `budget` names it; the weights arena placed whole on the
     /// card, or with its per-layer token table's part alone in host memory where the card cannot hold it
     /// (`place_gather_part`); anything else refused by name ([`GEMMA4_SPLIT_WEIGHTS_REFUSED`]).
@@ -83,6 +93,7 @@ impl NativePrefillEngine {
     ///
     /// Metadata that is not a Gemma 4 image, a card that cannot be opened, a weights placement that splits or streams
     /// past the table, or the pool's refusal.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_gemma4(
         metadata: ResidentMetadata,
         word_rows: usize,
@@ -91,13 +102,21 @@ impl NativePrefillEngine {
         kv_in_host: u64,
         card: Option<crate::submit::NativeContext>,
         budget: Option<DenseBudget>,
+        share: Option<Gemma4Share>,
     ) -> io::Result<Self> {
         let CacheExtent {
             regions: sequences,
             positions,
             pool,
         } = extent;
-        let rows = KvRows::of(&metadata.shape).ok_or_else(|| {
+        // (a rank's rows are its own shape's: its share's key heads of each kind)
+        let shape = match &share {
+            Some(share) => {
+                crate::kernels::gemma4::gemma4_rank_shape(&metadata.shape, share.rank, share.ranks)?
+            }
+            None => metadata.shape,
+        };
+        let rows = KvRows::of(&shape).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the Gemma 4 shape states no key/value rows",
@@ -110,7 +129,10 @@ impl NativePrefillEngine {
                     format!("the Gemma 4 weights parts: {error}"),
                 )
             })?;
-        let arena_bytes = part.offset + part.length;
+        // (a rank's arena is its packed window of the model's)
+        let arena_bytes = share
+            .as_ref()
+            .map_or(part.offset + part.length, |share| share.window.bytes());
         let runner = match card {
             Some(card) => crate::kernels::qwen::DispatchRunner::open_unprobed_on(card)?,
             None => crate::kernels::qwen::DispatchRunner::open_unprobed()?,
@@ -155,7 +177,7 @@ impl NativePrefillEngine {
             place_dense_weights(DenseWeightsAsk {
                 context,
                 streaming: None,
-                window: None,
+                window: share.as_ref().map(|share| share.window.clone()),
                 bytes: arena_bytes,
                 on_card,
                 started_with,
@@ -170,6 +192,11 @@ impl NativePrefillEngine {
         let mut weights = place(weights_on_card)?;
         let on_card = weights.tiers().card_bytes();
         let mut table_in_host = false;
+        if share.is_some() && on_card < arena_bytes {
+            return Err(io::Error::other(format!(
+                "{GEMMA4_RANK_OFF_CARD_REFUSED} (the card holds {on_card} of its {arena_bytes} bytes)"
+            )));
+        }
         if on_card < arena_bytes {
             let gather = tenta_placement::place_gather_part(
                 arena_bytes,
@@ -227,8 +254,8 @@ impl NativePrefillEngine {
             kv_in_host,
             streams,
             budget,
-            whole_on_one_card: true,
-            rank_of_a_group: false,
+            whole_on_one_card: share.is_none(),
+            rank_of_a_group: share.is_some(),
             weights_stream: false,
             sequences: regions,
             stage_sets,
@@ -257,7 +284,8 @@ impl NativePrefillEngine {
             seat_lanes.hold_rings(table).map_err(io::Error::other)?;
         }
         seat_pool.lay_lanes(seat_lanes).map_err(io::Error::other)?;
-        let engine = Self {
+        let sharded = share.is_some();
+        let mut engine = Self {
             program: ProgramPart::Gemma4(Box::new(Gemma4Part {
                 weights,
                 metadata,
@@ -266,10 +294,11 @@ impl NativePrefillEngine {
                 pending: Vec::new(),
                 rings: tenta_pool_runtime::RingMarks::new(sequences),
                 image_lanes,
+                share,
             })),
             stage: None,
             tensor: None,
-            sharded: false,
+            sharded,
             pipeline: None,
             pass_mode: None,
             // (the Bielik plan's figures: a Gemma 4 program reads none of them)
@@ -306,6 +335,8 @@ impl NativePrefillEngine {
             active_sequence: Seat::admitted(0),
             pool_ledger,
         };
+        // (a rank's pool is backed whole at the cut, as every rank's and stage's is)
+        engine.back_the_whole_pool()?;
         Ok(engine)
     }
 
@@ -334,7 +365,15 @@ impl NativePrefillEngine {
         }
         let (table_offset, table_in_host) = part.table_part;
         let arena_bytes = self.weight_bytes;
-        let card = part.weights.region(0)?;
+        // (the arena's first byte: a rank's is its window's first kept byte of the model's)
+        let first = part
+            .share
+            .as_ref()
+            .map_or(Some(0), |share| {
+                share.window.ranges().next().map(|(start, _)| start)
+            })
+            .ok_or_else(|| io::Error::other("a Gemma 4 rank's window that holds nothing"))?;
+        let card = part.weights.region(first)?;
         let weights = if table_in_host {
             Gemma4Weights {
                 card,
@@ -357,7 +396,7 @@ impl NativePrefillEngine {
             weights,
             constants,
             self.geometry.positions(),
-            None,
+            part.share.as_ref(),
         )?);
         Ok(())
     }
@@ -391,13 +430,12 @@ impl NativePrefillEngine {
         draws: &[RowDraw],
     ) -> io::Result<StepAnswers> {
         let stepped = self.gemma4_prepare(runs)?;
-        // **a rank's step reads no staged pass** (the program's own refusal, made before a pass or a mark is taken)
+        // **a rank's step reads no staged pass** (the program's own refusal, made before a mark is taken; the planned
+        // pass is forgotten, so a later step that stages nothing is not refused by it)
         if self.tensor.is_some()
-            && self
-                .kv_stage
-                .as_ref()
-                .is_some_and(crate::kernels::schedule::kv_stage::KvStage::has_pass)
+            && let Some(stage) = self.kv_stage.as_mut().filter(|stage| stage.has_pass())
         {
+            stage.forget();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 crate::kernels::gemma4::GROUP_STAGED_REFUSED,

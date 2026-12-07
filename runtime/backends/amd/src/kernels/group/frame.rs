@@ -22,7 +22,7 @@
 use super::{ExchangeMap, Gate, TensorMeeting, TwoShot, slot_parity, tree_addresses};
 use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{ElementwiseOp, elementwise_flat};
-use crate::kernels::stage::{copy, copy_list};
+use crate::kernels::stage::{copy_exact, copy_list};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -360,10 +360,11 @@ impl GroupFrame {
             );
         }
         if self.map.group().pair_peer().is_some() {
-            // the pair's one copy
+            // the pair's one copy, exact: a row of a width that is not whole copy workgroups (Gemma 4 E2B's 1,536 values
+            // a row) is copied whole and nothing past it written; whole workgroups are `copy`'s dispatch
             for peer in self.map.group().peers() {
                 let slot = self.map.slot_on[peer][parity];
-                plan.push(copy(slot, self.partial, values * 4));
+                plan.push(copy_exact(slot, self.partial, values * 4));
                 self.wrote(slot, (values * 4, 0, 1))?;
             }
         } else {

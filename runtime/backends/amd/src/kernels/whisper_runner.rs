@@ -487,7 +487,12 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         load: Option<usize>,
     ) -> io::Result<()> {
         if args.len() != usize::from(kernel.kernarg_bytes()) || workgroups == 0 {
-            return Err(invalid("a Whisper dispatch of another argument block"));
+            return Err(invalid(&format!(
+                "a Whisper dispatch of another argument block ({kernel:?}: {} bytes where it takes {}, {workgroups} \
+                 workgroups)",
+                args.len(),
+                kernel.kernarg_bytes()
+            )));
         }
         // (a diagnostic's ablation: a dispatch of a named program is not queued; test builds only)
         #[cfg(test)]

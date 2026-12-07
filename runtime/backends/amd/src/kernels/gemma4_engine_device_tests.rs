@@ -31,14 +31,14 @@ const THIRTY_ONE: &str = "bench/gemma-4-31B_q4_0-it.gguf";
 
 /// **The image a load of the E2B file carries**: its resident metadata (the serving crate's, the `decode-v1` binding)
 /// and its weights and constants spans, every source's bytes copied from the file as stored.
-struct Image {
-    metadata: ResidentMetadata,
-    weights: Vec<u8>,
-    constants: Vec<u8>,
+pub(crate) struct Image {
+    pub(crate) metadata: ResidentMetadata,
+    pub(crate) weights: Vec<u8>,
+    pub(crate) constants: Vec<u8>,
 }
 
 impl Image {
-    fn read(model: &str) -> Self {
+    pub(crate) fn read(model: &str) -> Self {
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
@@ -453,7 +453,7 @@ fn card() -> NativeContext {
 }
 
 /// `count` tokens of the vocabulary from `seed`, below the tokens the file reserves at its top.
-fn tokens(count: usize, seed: u64) -> Vec<u32> {
+pub(crate) fn tokens(count: usize, seed: u64) -> Vec<u32> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..count)
         .map(|_| {
@@ -513,7 +513,7 @@ fn seat_rows(engine: &mut Rig, prompt: &[u32], chunk: usize, decodes: &[u32]) ->
     rows
 }
 
-fn argmax(row: &[f32]) -> usize {
+pub(crate) fn argmax(row: &[f32]) -> usize {
     row.iter()
         .enumerate()
         .fold((0, f32::NEG_INFINITY), |(best, value), (index, held)| {
@@ -529,12 +529,12 @@ fn argmax(row: &[f32]) -> usize {
 /// **The chat-template question the real-text check asks**: `<bos><|turn>user\nWhat is the capital of France?<turn|>\n
 /// <|turn>model\n` as E2B's tokenizer writes it, llama.cpp's and the release's `tokenizers` alike
 /// (`crates/tokenizer/tests/fixtures/gemma4-e2b-chat-corpus-v1.tsv`, `chat/en-user-only`).
-const CAPITAL_OF_FRANCE: [u32; 16] = [
+pub(crate) const CAPITAL_OF_FRANCE: [u32; 16] = [
     2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 7001, 236_881, 106, 107, 105, 4368, 107,
 ];
 
 /// A row's largest difference from `want` over `want`'s largest magnitude.
-fn relative_to(got: &[f32], want: &[f32]) -> f64 {
+pub(crate) fn relative_to(got: &[f32], want: &[f32]) -> f64 {
     let largest = want
         .iter()
         .fold(0.0_f64, |held, value| held.max(f64::from(*value).abs()));
@@ -546,7 +546,7 @@ fn relative_to(got: &[f32], want: &[f32]) -> f64 {
 }
 
 /// The indices of a row's two largest values, the largest first.
-fn top_two(row: &[f32]) -> (usize, usize) {
+pub(crate) fn top_two(row: &[f32]) -> (usize, usize) {
     let (mut first, mut second) = (0, usize::MAX);
     for (index, value) in row.iter().enumerate().skip(1) {
         if *value > row[first] {
@@ -1275,6 +1275,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
             on_card,
             0,
             Some(context.clone()),
+            None,
             None,
         )
     };

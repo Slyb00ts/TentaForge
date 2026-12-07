@@ -153,15 +153,20 @@ fn twin_rows_under(
     if exact {
         host.plan = Some(f32_exchange_plan());
     }
-    let (text, vocabulary, prompts) = try_load_qwen_spanning(
-        &mut host,
-        model,
-        seats,
-        512,
-        group == Group::Pair,
-        crate::kernels::working::CHUNK_TOKENS as u64,
-    )
-    .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let loaded = if is_gemma4(model) {
+        try_load_gemma4_spanning(&mut host, model, seats, 512, group == Group::Pair)
+    } else {
+        try_load_qwen_spanning(
+            &mut host,
+            model,
+            seats,
+            512,
+            group == Group::Pair,
+            crate::kernels::working::CHUNK_TOKENS as u64,
+        )
+    };
+    let (text, vocabulary, prompts) =
+        loaded.unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
     let two_shot_reduces = || {
         crate::kernels::group::frame::TWO_SHOT_REDUCES.load(std::sync::atomic::Ordering::Relaxed)
     };
@@ -689,5 +694,347 @@ fn an_emulated_f32_dense_group_of_three_two_shot_answers_one_shots_rows() {
             two_shot: true,
             digest: Some(BIELIK_F32_THREE_DIGEST),
         },
+    );
+}
+
+/// Whether `model` is a Gemma 4 file (by its name: the twins' loader reads its own snapshot and template).
+fn is_gemma4(model: &std::path::Path) -> bool {
+    model
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("gemma-4-"))
+}
+
+/// **A Gemma 4 file loaded through the words** as the twins' loader loads a decoder (the snapshot Gemma 4's session
+/// plans with, `gemma4_artifact::gemma4_load_snapshot`), and three prompts in its own chat turns.
+fn try_load_gemma4_spanning(
+    host: &mut Host,
+    file: &std::path::Path,
+    seats: u32,
+    context: u64,
+    tensor: bool,
+) -> Result<super::async_card_tests::LoadedQwen, super::async_card_tests::SealRefused> {
+    use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
+    use tenta_serving::ports::{PromptEncoder, PromptText};
+    use tenta_serving::producer::ManifestProducer;
+    let mut original = ModelAdmissionBody::prepare();
+    assert!(
+        AdmittedModel::admit(&mut original, file),
+        "{:?}",
+        original.refusal()
+    );
+    let model = std::rc::Rc::clone(original.model().expect("the admitted model"));
+    let snapshot =
+        tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model).expect("the load snapshot");
+    let vocabulary = snapshot.shape.vocabulary as usize;
+    let schema = ManifestProducer::decoder_binding_schema().expect("the schema");
+    let produced = ManifestProducer::produce(&model, &schema).expect("a manifest");
+    let text = host.try_load_spanning(
+        produced.manifest(),
+        &snapshot,
+        context,
+        vocabulary as u64 * 4,
+        seats,
+        crate::kernels::working::CHUNK_TOKENS as u64,
+        tensor,
+        |write| {
+            produced
+                .upload(&model, |chunk| -> Result<(), Box<dyn std::error::Error>> {
+                    write(chunk.component, chunk.offset, chunk.bytes, chunk.hash)
+                        .map_err(|error| format!("{error:?}"))?;
+                    Ok(())
+                })
+                .expect("every chunk was written");
+            Ok(())
+        },
+    )?;
+    let encoder = model.encoder_without_framing().expect("an encoder");
+    let prompts = [
+        "Explain in two sentences why the sky is blue at noon and red at sunset.",
+        "Write a short poem about a lighthouse keeper who counts the waves every night.",
+        "List three differences between a compiler and an interpreter, briefly.",
+    ]
+    .iter()
+    .map(|question| {
+        encoder
+            .encode(&PromptText::markup(&format!(
+                "<bos><|turn>user\n{question}<turn|>\n<|turn>model\n"
+            )))
+            .expect("encoded")
+    })
+    .collect();
+    Ok((text, vocabulary, prompts))
+}
+
+/// A Gemma 4 file of the test models, by its name there.
+fn gemma4(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(tenta_test_models::path(name))
+}
+
+/// **The lone rows' digest of Gemma 4 E2B's emulated `f32` pair** (gfx1201, frozen on card 0 on 2026-12-07 from finite
+/// rows whose prompts and steps [`an_emulated_f32_gemma4_e2b_pair_answers_the_cpu_oracle`] holds to the CPU oracle's
+/// bound): a numerics change of the group's road moves it.
+const GEMMA4_E2B_F32_PAIR_DIGEST: u64 = 0x67af_2aca_af4e_3876;
+
+/// **A Gemma 4 group of two rank engines emulated on one card answers a row's bits alone and in any batch under the
+/// `f32` exchange** (ADR-0049 amendment of 2026-12-06, (b)'s bar): E2B, each rank holding its window of the arena and a
+/// pool over its own shape's rows, every layer cut by its own rule (E2B's one key head replicated on both ranks, its
+/// query heads halved), the attention's output projection and the down projection summed by the pair's exchange; the
+/// twins of [`twin_rows_under`], its lone rows the golden [`GEMMA4_E2B_F32_PAIR_DIGEST`].
+///
+/// **Mutation caught:** a sum order, a kernel or a tile that depends on the batch or on the other rows of a rank's
+/// pass (the twins), or a numerics change of the group's road (the digest).
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E2B_q4_0-it.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_e2b_pair_answers_a_rows_bits_alone_and_in_any_batch() {
+    twin_rows_under(
+        &gemma4("bench/gemma-4-E2B_q4_0-it.gguf"),
+        Group::Emulated(2),
+        17,
+        &[2, 5, 9, 16],
+        &Twins {
+            exact: true,
+            two_shot: false,
+            digest: Some(GEMMA4_E2B_F32_PAIR_DIGEST),
+        },
+    );
+}
+
+/// **A Gemma 4 group's rows against the CPU oracle** (ADR-0049 amendment of 2026-12-06, (b)'s bar), through the words:
+/// each case's prompt written in chunks of the dense pass (the last deciding) and its decode tokens stepped one a step
+/// on one seat of the group loaded on `group` (`exact`: the `f32` exchange; the BF16 default otherwise), every row held
+/// to the oracle's within twice the oracle's own drift on that row and its greedy token wherever the oracle's top two
+/// are no near-tie: the bar one card's rows are held to (`gemma4_engine_device_tests`). Cases: the chat question of
+/// `CAPITAL_OF_FRANCE` with the oracle's four greedy tokens, 64 random tokens with four decodes, and 530 (past E2B's and
+/// E4B's sliding window of 512 and two passes) with four decodes. Answers how many rows passed the bound and how many
+/// greedy tokens differed off a near-tie; the caller asserts both zero.
+fn gemma4_group_against_oracle(name: &str, group: Group, exact: bool) -> (usize, usize) {
+    use crate::kernels::gemma4_engine_device_tests::{
+        CAPITAL_OF_FRANCE, Image, argmax, relative_to, tokens, top_two,
+    };
+    use tenta_backend_cpu::gemma4_oracle;
+    let image = Image::read(name);
+    let oracle = |prompt: &[u32], decodes: &[u32], flipped: Option<usize>| {
+        let (metadata, constants, weights) = (&image.metadata, &image.constants, &image.weights);
+        match flipped {
+            None => {
+                gemma4_oracle::model_logits(metadata, constants, weights, 2048, prompt, decodes)
+            }
+            Some(draw) => gemma4_oracle::model_logits_drawn(
+                metadata,
+                constants,
+                weights,
+                2048,
+                prompt,
+                decodes,
+                draw,
+                gemma4_oracle::declared_arithmetic_of("amd").expect("amd's declared arithmetic"),
+            ),
+        }
+        .expect("the oracle")
+    };
+    let mut answer = Vec::new();
+    for _ in 0..4 {
+        let rows = oracle(&CAPITAL_OF_FRANCE, &answer, None);
+        answer.push(argmax(rows.last().expect("a row")) as u32);
+    }
+    let cases: [(&str, Vec<u32>, Vec<u32>); 3] = [
+        ("capital-of-france", CAPITAL_OF_FRANCE.to_vec(), answer),
+        ("tokens-64", tokens(64, 3), tokens(4, 5)),
+        ("tokens-530", tokens(530, 3), tokens(4, 5)),
+    ];
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut host = group.host();
+    if exact {
+        host.plan = Some(f32_exchange_plan());
+    }
+    let (text, vocabulary, _) =
+        try_load_gemma4_spanning(&mut host, &gemma4(name), 2, 2048, group == Group::Pair)
+            .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let pass = crate::kernels::working::CHUNK_TOKENS;
+    let (mut past_the_bound, mut greedy_differing, mut near_ties) = (0, 0, 0);
+    for (case, prompt, decodes) in &cases {
+        host.fresh_seat(&text, 0, (prompt.len() + decodes.len() + 8) as u64);
+        let seat = host.seat(&text, 0);
+        let mut got = Vec::new();
+        let mut at = 0;
+        while at < prompt.len() {
+            let end = (at + pass).min(prompt.len());
+            let decides = end == prompt.len();
+            let chunk = [PrefillChunkInput {
+                slot: 0,
+                decides,
+                decode_row: false,
+                first_position: at as u64,
+                tokens: &prompt[at..end],
+                prompt_end: prompt.len() as u64,
+            }];
+            // (a chunk that decides nothing answers no row)
+            let mut row = vec![0.0_f32; vocabulary];
+            let mut rows = [row.as_mut_slice()];
+            host.adapter
+                .prefill_rows(
+                    text.executable,
+                    &seat,
+                    &chunk,
+                    if decides { &mut rows } else { &mut [] },
+                )
+                .expect("the prompt");
+            if decides {
+                got.push(row);
+            }
+            at = end;
+        }
+        for (index, token) in decodes.iter().enumerate() {
+            let mut rows = vec![vec![0.0_f32; vocabulary]];
+            let mut presence = vec![0_u8];
+            {
+                let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+                host.adapter
+                    .step_rows(
+                        text.executable,
+                        &seat,
+                        &[step(0, *token, (prompt.len() + index) as u64)],
+                        &mut views,
+                        &mut presence,
+                    )
+                    .expect("step_rows");
+            }
+            got.extend(rows);
+        }
+        let want = oracle(prompt, decodes, None);
+        let drifted: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
+            .map(|draw| oracle(prompt, decodes, Some(draw)))
+            .collect();
+        assert_eq!(got.len(), want.len(), "{case}");
+        for (row, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                got.iter().all(|value| value.is_finite()),
+                "{case} row {row}"
+            );
+            let (first, second) = top_two(want);
+            let gap = f64::from(want[first]) - f64::from(want[second]);
+            let (drift, gap_change) = drifted.iter().map(|run| &run[row]).fold(
+                (0.0_f64, 0.0_f64),
+                |(drift, change), drifted| {
+                    let moved = f64::from(drifted[first]) - f64::from(drifted[second]);
+                    (
+                        drift.max(relative_to(drifted, want)),
+                        change.max((gap - moved).abs()),
+                    )
+                },
+            );
+            let error = relative_to(got, want);
+            let near_tie = gap < 2.0 * gap_change;
+            println!(
+                "gemma4_group_against_oracle model={name} group={group:?} f32={exact} case={case} row={row} \
+                 relative={error:.3e} oracle_drift={drift:.3e} bound={:.3e} greedy={} oracle_greedy={} \
+                 near_tie={near_tie}",
+                2.0 * drift,
+                argmax(got),
+                argmax(want)
+            );
+            past_the_bound += usize::from(error > 2.0 * drift);
+            if near_tie {
+                near_ties += 1;
+            } else {
+                greedy_differing += usize::from(argmax(got) != argmax(want));
+            }
+        }
+    }
+    println!(
+        "gemma4_group_against_oracle model={name} group={group:?} f32={exact} past_the_bound={past_the_bound} \
+         greedy_differing={greedy_differing} near_ties={near_ties}"
+    );
+    drop(host);
+    executor::reset();
+    (past_the_bound, greedy_differing)
+}
+
+/// **Gemma 4 E2B on an emulated `f32` pair answers the CPU oracle within its tolerance** ([`gemma4_group_against_oracle`]):
+/// the bar one card's rows meet, held by the pair's.
+///
+/// **Mutation caught:** a rank reading another rank's planes, a key head cached on the wrong rank, a partial summed
+/// twice or not at all, or an exchange that drops a row's tail (each moves a row far past the bound).
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E2B_q4_0-it.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_e2b_pair_answers_the_cpu_oracle() {
+    assert_eq!(
+        gemma4_group_against_oracle("bench/gemma-4-E2B_q4_0-it.gguf", Group::Emulated(2), true),
+        (0, 0)
+    );
+}
+
+/// [`an_emulated_f32_gemma4_e2b_pair_answers_a_rows_bits_alone_and_in_any_batch`] on `name`'s pair, its lone rows'
+/// digest printed (frozen once its rows meet the oracle's bound).
+fn gemma4_pair_twins(name: &str, digest: Option<u64>) {
+    twin_rows_under(
+        &gemma4(name),
+        Group::Emulated(2),
+        17,
+        &[2, 5, 9, 16],
+        &Twins {
+            exact: true,
+            two_shot: false,
+            digest,
+        },
+    );
+}
+
+/// **The same on Gemma 4 31B's emulated `f32` pair**: its sliding layers' sixteen key heads eight a rank, its full
+/// layers' four two a rank (key-head shares), its query heads halved.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-31B_q4_0-it.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_31b_pair_answers_a_rows_bits_alone_and_in_any_batch() {
+    gemma4_pair_twins("bench/gemma-4-31B_q4_0-it.gguf", None);
+}
+
+/// **The same on Gemma 4 12B's emulated `f32` pair**: its sliding layers' eight key heads four a rank, its full layers'
+/// one key head replicated on both ranks (query-head shares).
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-12b-it-qat-q4_0.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_12b_pair_answers_a_rows_bits_alone_and_in_any_batch() {
+    gemma4_pair_twins("bench/gemma-4-12b-it-qat-q4_0.gguf", None);
+}
+
+/// **The same on Gemma 4 E4B's emulated `f32` pair**: its two key heads one a rank on every layer.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E4B_q4_0-it.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_e4b_pair_answers_a_rows_bits_alone_and_in_any_batch() {
+    gemma4_pair_twins("bench/gemma-4-E4B_q4_0-it.gguf", None);
+}
+
+/// **Gemma 4 31B on an emulated `f32` pair answers the CPU oracle within its tolerance**.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-31B_q4_0-it.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_31b_pair_answers_the_cpu_oracle() {
+    assert_eq!(
+        gemma4_group_against_oracle("bench/gemma-4-31B_q4_0-it.gguf", Group::Emulated(2), true),
+        (0, 0)
+    );
+}
+
+/// **Gemma 4 12B on an emulated `f32` pair answers the CPU oracle within its tolerance**.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-12b-it-qat-q4_0.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_12b_pair_answers_the_cpu_oracle() {
+    assert_eq!(
+        gemma4_group_against_oracle(
+            "bench/gemma-4-12b-it-qat-q4_0.gguf",
+            Group::Emulated(2),
+            true
+        ),
+        (0, 0)
+    );
+}
+
+/// **Gemma 4 E4B on an emulated `f32` pair answers the CPU oracle within its tolerance**.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-E4B_q4_0-it.gguf; card 0 under its lock; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_gemma4_e4b_pair_answers_the_cpu_oracle() {
+    assert_eq!(
+        gemma4_group_against_oracle("bench/gemma-4-E4B_q4_0-it.gguf", Group::Emulated(2), true),
+        (0, 0)
     );
 }

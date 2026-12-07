@@ -716,7 +716,8 @@ pub(crate) fn tensor_placement(
     // **a Gemma 4 share its engine refuses is refused here first, by the engine's rule** (the review of `463f0f7d7`), so
     // the host never plans a group a rank's cut would refuse
     if facts.layer_kinds.is_some() {
-        admit_gemma4_shares(repr, ranks).map_err(|error| refused(error.to_string()))?;
+        admit_gemma4_shares(&facts, ranks).map_err(|error| refused(error.to_string()))?;
+        return gemma4_tensor_placement(repr, &manifest, &facts, query, ranks, cwsr_size);
     }
     // **the engine the shape reads**, not the class's: a shape of layer kinds is the dense
     // engine's whatever its schedule class names (ADR-0049 amendment of 2026-12-06)
@@ -830,14 +831,96 @@ pub(crate) fn tensor_placement(
     Ok(answer)
 }
 
+/// **Every rank of a Gemma 4 group of `ranks` as its cut holds it** (ADR-0049 amendment of 2026-12-06,
+/// `cut_gemma4_ranks`): its weights the residency's window under each layer's own cut (`AttentionCut::Layered`, the
+/// bytes `gemma4_rank_window` packs), its pool block its own shape's (`gemma4_rank_shape`) over the rows its pool caches,
+/// stated a row of the model's block word (rounded up: the host multiplies by the model's rows), its exchange its group
+/// state on the card (`gemma4_group_state_bytes`: the partial, the receive slots and the rank tree's sums) and its
+/// working set the whole program's over its own pool's lanes (`gemma4_working_set_of`: a rank's scratch and tables are
+/// the model's, its row table one a lane of its pool).
+/// Each layer is cut by its own kind, so the layout is stated as key-head shares of the rank's widest kind.
+fn gemma4_tensor_placement(
+    repr: &ModelShapeRepr,
+    manifest: &tenta_execution_artifact::ExecutionManifest,
+    facts: &tenta_tensor_parallel::residency::ShapeFacts,
+    query: &tenta_device::plugin::repr::TensorPlacementQueryRepr,
+    ranks: usize,
+    cwsr_size: u32,
+) -> AmdPluginResult<Vec<tenta_device::plugin::repr::TensorPlacementRepr>> {
+    use tenta_device::plugin::repr::TensorPlacementRepr as Rank;
+    let refused = |why: String| AmdPluginRefusal::SpanRefused(why);
+    let word = |value: usize| u32::try_from(value).map_err(|_| unanswered("a figure past u32"));
+    let Some((shape, block)) = tenta_pool_runtime::gemma4_of(repr).map_err(unanswered)? else {
+        return Err(unanswered(tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE));
+    };
+    let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(manifest, facts)
+        .map_err(|error| refused(error.to_string()))?;
+    let whole = gemma4_block_bytes(&shape, query.key_encoding, query.value_encoding)?;
+    let constants = manifest
+        .tensors
+        .iter()
+        .filter(|tensor| tensor.span == 1)
+        .map(|tensor| tensor.offset + tensor.length)
+        .max()
+        .unwrap_or(0);
+    let figure = |value: u64| {
+        usize::try_from(value).map_err(|_| unanswered("a figure past this platform's word"))
+    };
+    let exchange = crate::kernels::gemma4::gemma4_group_state_bytes(block.hidden as usize, ranks);
+    let mut answer = Vec::with_capacity(ranks);
+    for rank in 0..ranks {
+        let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
+            .map_err(|error| refused(error.to_string()))?;
+        let mine = gemma4_block_bytes(&own, query.key_encoding, query.value_encoding)?;
+        // (the whole program's scratch and tables, its row table a lane of the rank's own pool)
+        let working = crate::kernels::gemma4::gemma4_working_set_of(
+            &block,
+            &own,
+            constants,
+            (figure(query.seats)?, figure(query.positions)?),
+            cwsr_size,
+        )
+        .map_err(|error| unanswered(error.to_string()))?;
+        // the rank's bytes a block over every row it caches, a row of the model's word
+        let cache_bytes_per_block = ((mine.key_bytes_per_block + mine.value_bytes_per_block)
+            * mine.cache_layers)
+            .div_ceil(whole.cache_layers.max(1));
+        let weight_bytes = model
+            .rank_weight_bytes(
+                rank,
+                ranks,
+                tenta_tensor_parallel::residency::AttentionCut::Layered,
+            )
+            .map_err(|error| refused(error.to_string()))?;
+        answer.push(Rank {
+            struct_size: std::mem::size_of::<Rank>(),
+            rank: word(rank)?,
+            layout: Rank::LAYOUT_KEY_HEADS,
+            whole_reason: 0,
+            cached_key_heads: word(own.kv_heads)?,
+            key_groups: 1,
+            slices: 1,
+            cache_bytes_per_block,
+            weight_bytes,
+            exchange_bytes: exchange,
+            working_allocations: working.allocations,
+            working_bytes: working.bytes,
+            working_budgeted: working.budgeted,
+        });
+    }
+    Ok(answer)
+}
+
 /// **Every rank's heads of a Gemma 4 group of `ranks`, by the rule its engine cuts them by**
-/// (`crate::kernels::gemma4::gemma4_rank_heads`): a share that splits a key head's group over several key heads
+/// (`crate::kernels::gemma4::rank_heads_of`, over the facts the placement read off the wire): a share that splits a key head's group over several key heads
 /// (`RANK_UNALIGNED_REFUSED`: three ranks of E4B, the 12B and the 31B) or a layer the rule keeps whole is refused by the
 /// engine's own sentence.
-fn admit_gemma4_shares(repr: &ModelShapeRepr, ranks: usize) -> std::io::Result<()> {
-    let shape = plan_shape(repr).map_err(|error| std::io::Error::other(error.to_string()))?;
+fn admit_gemma4_shares(
+    facts: &tenta_tensor_parallel::residency::ShapeFacts,
+    ranks: usize,
+) -> std::io::Result<()> {
     for rank in 0..ranks {
-        crate::kernels::gemma4::gemma4_rank_heads(&shape, rank, ranks)?;
+        crate::kernels::gemma4::rank_heads_of(facts, rank, ranks)?;
     }
     Ok(())
 }
@@ -2885,12 +2968,21 @@ mod tests {
     /// pair.
     #[test]
     fn the_group_placement_refuses_the_gemma4_shares_a_rank_refuses() {
+        use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine};
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
         let three: Vec<bool> = closed
             .iter()
             .map(|(shape, _)| {
-                admit_gemma4_shares(&repr(shape), 2).expect("a pair");
-                match admit_gemma4_shares(&repr(shape), 3) {
+                // the facts the placement reads off the wire are the engine's own (the review of `18e2da1fa`, L2)
+                let facts = ShapeFacts::of_abi(
+                    &repr(shape),
+                    ShardEngine::of_schedule_class(tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS)
+                        .expect("the class's engine"),
+                )
+                .expect("the facts");
+                assert_eq!(facts, crate::kernels::gemma4::gemma4_facts(shape));
+                admit_gemma4_shares(&facts, 2).expect("a pair");
+                match admit_gemma4_shares(&facts, 3) {
                     Ok(()) => true,
                     Err(error) => {
                         assert_eq!(
@@ -2903,6 +2995,87 @@ mod tests {
             })
             .collect();
         assert_eq!(three, [true, false, false, false]);
+    }
+
+    /// **A Gemma 4 group's placement is what its ranks' cut holds** (the review of `18e2da1fa`, L2): over every closed
+    /// shape's pair, each rank's weight bytes are its window's (`gemma4_rank_window` over the same image's manifest, the
+    /// bytes `cut_gemma4_ranks` places), its exchange its group state's, its block its own shape's rows stated over the
+    /// model's, and its working set the whole program's.
+    ///
+    /// **Mutation caught:** a rank priced at the model's weights, at the dense engine's exchange bound or at the whole
+    /// model's block, or a window cut by another reading of the model.
+    #[test]
+    fn a_gemma4_groups_placement_is_what_its_ranks_hold() {
+        use crate::kernels::gemma4::rank_tests::{manifest_of, metadata_of};
+        use tenta_tensor_parallel::residency::{ShapeFacts, ShardModel};
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        for (shape, block) in &closed {
+            let metadata = metadata_of(block);
+            let manifest = manifest_of(&metadata);
+            let facts = crate::kernels::gemma4::gemma4_facts(shape);
+            let model = ShardModel::of_manifest(&manifest, &facts).expect("the model");
+            let query = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(
+                2,
+                (
+                    KvBlockBytesRepr::ENCODING_FP16,
+                    KvBlockBytesRepr::ENCODING_FP16,
+                ),
+                4,
+                4096,
+                0,
+            );
+            let wire = repr(shape);
+            let facts_of_wire: ShapeFacts = facts;
+            let answer = gemma4_tensor_placement(&wire, &manifest, &facts_of_wire, &query, 2, 0)
+                .expect("the pair's placement");
+            let whole =
+                kv_block_bytes(&wire, query.key_encoding, query.value_encoding).expect("the block");
+            assert_eq!(answer.len(), 2);
+            for (rank, placed) in answer.iter().enumerate() {
+                let window = crate::kernels::gemma4::gemma4_rank_window(&model, rank, 2)
+                    .expect("the window");
+                assert_eq!(
+                    placed.weight_bytes,
+                    window.bytes(),
+                    "{} rank {rank}",
+                    shape.layers
+                );
+                assert_eq!(
+                    placed.exchange_bytes,
+                    crate::kernels::gemma4::gemma4_group_state_bytes(block.hidden as usize, 2)
+                );
+                let own = crate::kernels::gemma4::gemma4_rank_shape(shape, rank, 2).expect("own");
+                let rows = tenta_pool_runtime::KvRows::of(&own).expect("the rows");
+                // the rank's block over its rows, no less than what its pool caches
+                assert!(
+                    placed.cache_bytes_per_block * whole.cache_layers
+                        >= (rows.rows() * rows.row_elements() * 2 * 2 * 16) as u64,
+                    "{} rank {rank}",
+                    shape.layers
+                );
+                // (no more than one card's: E2B's one key head is replicated on both ranks)
+                assert!(
+                    placed.cache_bytes_per_block
+                        <= whole.key_bytes_per_block + whole.value_bytes_per_block
+                );
+                let constants = metadata
+                    .sources
+                    .iter()
+                    .filter(|source| source.destination_span == 1)
+                    .map(|source| source.destination_offset + source.destination_length)
+                    .max()
+                    .unwrap_or(0);
+                let working = crate::kernels::gemma4::gemma4_working_set_of(
+                    block,
+                    &own,
+                    constants,
+                    (4, 4096),
+                    0,
+                )
+                .expect("the working set");
+                assert_eq!(placed.working_budgeted, working.budgeted);
+            }
+        }
     }
 
     /// **A fine-tune of a closed Gemma 4 shape is priced as the closed shape** (ABI 75, the review of 07c963e22): a file

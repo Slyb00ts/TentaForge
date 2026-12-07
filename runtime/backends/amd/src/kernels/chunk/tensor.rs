@@ -747,7 +747,7 @@ impl NativePrefillEngine {
             }
             ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),
         };
-        let slot_bytes = (crate::kernels::gemma4::GEMMA4_WAVE_ROWS * hidden * 4) as u64;
+        let slot_bytes = crate::kernels::gemma4::gemma4_exchange_slot_bytes(hidden);
         self.tensor =
             Some(self.open_group_state(group, cards, Vec::new(), (layers, hidden, slot_bytes))?);
         Ok(self.tensor_answer())
@@ -1040,10 +1040,20 @@ impl NativePrefillEngine {
     ///
     /// The reason the attention is whole, as an error so a group's layouts collect into one.
     pub fn attention_layout(&self, ranks: usize) -> Result<(usize, usize), &'static str> {
-        // a Gemma 4 program's layers are of its own kinds, which no figure of the Bielik plan's
-        // one-kind geometry below describes (ADR-0049 amendment of 2026-12-06)
-        if self.program.bielik().is_err() {
-            return Err("gemma4-layers-own-cut");
+        // **a Gemma 4 program's layers are of its own kinds**, which no figure of the Bielik plan's one-kind geometry
+        // below describes (ADR-0049 amendment of 2026-12-06): a rank answers the key heads its own shape caches of its
+        // widest kind (each layer cut by its own rule, `gemma4_rank_shape`), one card the layered cut's name
+        if let ProgramPart::Gemma4(part) = &self.program {
+            return match &part.share {
+                Some(share) => crate::kernels::gemma4::gemma4_rank_shape(
+                    &part.metadata.shape,
+                    share.rank,
+                    share.ranks,
+                )
+                .map(|shape| (shape.kv_heads, 1))
+                .map_err(|_| "gemma4-rank-refused"),
+                None => Err("gemma4-layers-own-cut"),
+            };
         }
         if !self.heads.whole() {
             // the dense engine has no grid: one slice
