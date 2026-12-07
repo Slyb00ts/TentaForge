@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tenta_tensor_parallel::partition::{TreeOperand, rank_tree_adds};
 
 use crate::driver::{Arg, Card, DeviceBuffer, Function, LoadedModule, Stream};
-use crate::engine::{EngineError, Exchange};
+use crate::engine::{ColumnField, EngineError, Exchange};
 
 type R<T> = Result<T, EngineError>;
 
@@ -621,7 +621,7 @@ impl ExchangeWire {
     }
 
     /// The wire's word.
-    pub(crate) const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::F32 => "f32",
             Self::Bf16 => "bf16",
@@ -1253,6 +1253,111 @@ fn gather_kernel(rank: usize, ranks: usize, fault: Option<u32>) -> R<String> {
     Ok(ptx)
 }
 
+/// The most arrays one gather by columns moves ([`columns_kernel`]): an attended row's codes, scales and sums.
+const COLUMN_FIELDS: usize = 3;
+
+/// **The gather by columns of rank `rank` of a pair**: up to [`COLUMN_FIELDS`] arrays, each `own{f}` of `n` rows of
+/// `units{f}` sixteen-byte units (the rank's columns, rows packed) and `whole{f}` of `n` rows of `2 units{f}` units;
+/// rank `r`'s columns of a row land at units `r units{f}..(r + 1) units{f}` of that row of `whole{f}` on both ranks. The
+/// rank writes every array's packed rows into its peer's area of level 0, one after another (`own0` is the kernel's
+/// `partial`), and its own columns straight into its own `whole`; raises the gathering step's word, waits for its own,
+/// and copies what it received into its `whole` at the peer's columns. Bytes are moved, never computed. The waits, stop
+/// record, parity and consumed words are the pairwise kernel's, so the epochs it takes interleave with every other
+/// kernel of the exchange. A unit is the same thread of the grid on both ranks ([`units_begin`]), so the block that
+/// raises a step word wrote exactly the units its peer's same block copies.
+///
+/// # Errors
+/// A group other than a pair.
+fn columns_kernel(rank: usize, ranks: usize, fault: Option<u32>) -> R<String> {
+    let steps = pairwise_steps(rank, ranks)?;
+    let [step] = steps.as_slice() else {
+        return Err(EngineError(format!(
+            "a gather by columns of {ranks} ranks: a pair's alone"
+        )));
+    };
+    let mut params: Vec<String> = (1..COLUMN_FIELDS).map(|f| format!(".u64 own{f}")).collect();
+    params.extend((0..COLUMN_FIELDS).map(|f| format!(".u64 whole{f}")));
+    params.extend((0..COLUMN_FIELDS).map(|f| format!(".u32 units{f}")));
+    let params: Vec<&str> = params.iter().map(String::as_str).collect();
+    let mut ptx = prologue(rank, ranks, fault, 40, 72, &params);
+    // `own{f}` in %rd44 + f (own0 is `partial`), `whole{f}` in %rd47 + f, `units{f}` in %r25 + f; `%rd67` a field's
+    // place in the area
+    ptx.push_str("    mov.u64 %rd44, %rd40;\n");
+    for f in 1..COLUMN_FIELDS {
+        let _ = writeln!(ptx, "    ld.param.u64 %rd{}, [own{f}];", 44 + f);
+    }
+    for f in 0..COLUMN_FIELDS {
+        let _ = writeln!(
+            ptx,
+            "    ld.param.u64 %rd{}, [whole{f}];\n    ld.param.u32 %r{}, [units{f}];",
+            47 + f,
+            25 + f
+        );
+    }
+    push_start(&mut ptx, rank, ranks, 1);
+    level_area(&mut ptx, 0);
+    ptx.push_str("    mov.u32 %r15, 0;\n");
+    // the units of field `f` and its place in the area: every row of the fields before it
+    let field = |ptx: &mut String, f: usize| {
+        ptx.push_str("    mov.u64 %rd67, 0;\n");
+        for before in 0..f {
+            let _ = writeln!(
+                ptx,
+                "    mul.lo.u32 %r28, %r4, %r{};\n    mul.wide.u32 %rd68, %r28, 16;\n    add.s64 %rd67, %rd67, %rd68;",
+                25 + before
+            );
+        }
+        let _ = writeln!(
+            ptx,
+            "    mov.u32 %r13, 0;\n    mul.lo.u32 %r14, %r4, %r{};",
+            25 + f
+        );
+    };
+    // `%rd56` := the address in `whole{f}` of unit `%r8` of the packed rows at the columns of rank `columns`
+    let whole_unit = |ptx: &mut String, f: usize, columns: usize| {
+        let _ = writeln!(
+            ptx,
+            "    div.u32 %r29, %r8, %r{units};\n    mul.lo.u32 %r30, %r29, %r{units};\n    sub.u32 %r30, %r8, %r30;\n    \
+             mul.lo.u32 %r31, %r{units}, {columns};\n    add.u32 %r30, %r30, %r31;\n    shl.b32 %r31, %r{units}, 1;\n    \
+             mad.lo.u32 %r30, %r29, %r31, %r30;\n    mul.wide.u32 %rd56, %r30, 16;\n    add.s64 %rd56, %rd{whole}, %rd56;",
+            units = 25 + f,
+            whole = 47 + f
+        );
+    };
+    for f in 0..COLUMN_FIELDS {
+        field(&mut ptx, f);
+        let tag = format!("csend{f}");
+        units_begin(&mut ptx, &tag, 16, 16);
+        let _ = writeln!(
+            ptx,
+            "    add.s64 %rd51, %rd51, %rd67;\n    add.s64 %rd53, %rd{}, %rd52;\n    ld.global.v4.b32 {{%r32, %r33, %r34, %r35}}, [%rd53];\n    \
+             add.s64 %rd54, %rd{}, %rd51;\n    st.global.v4.b32 [%rd54], {{%r32, %r33, %r34, %r35}};",
+            44 + f,
+            10 + step.peer
+        );
+        whole_unit(&mut ptx, f, rank);
+        ptx.push_str("    st.global.v4.b32 [%rd56], {%r32, %r33, %r34, %r35};\n");
+        units_end(&mut ptx, &tag);
+    }
+    signal(&mut ptx, step.peer, GATHER, "csig");
+    wait_step(&mut ptx, rank, ranks, step.peer, GATHER, 0, "cwait");
+    for f in 0..COLUMN_FIELDS {
+        field(&mut ptx, f);
+        let tag = format!("ctake{f}");
+        units_begin(&mut ptx, &tag, 16, 16);
+        let _ = writeln!(
+            ptx,
+            "    add.s64 %rd51, %rd51, %rd67;\n    add.s64 %rd55, %rd{}, %rd51;\n    ld.global.cg.v4.b32 {{%r32, %r33, %r34, %r35}}, [%rd55];",
+            10 + rank
+        );
+        whole_unit(&mut ptx, f, step.peer);
+        ptx.push_str("    st.global.v4.b32 [%rd56], {%r32, %r33, %r34, %r35};\n");
+        units_end(&mut ptx, &tag);
+    }
+    push_end(&mut ptx, rank, ranks);
+    Ok(ptx)
+}
+
 /// **The blocks of a pairwise all-reduce of `elements`**: one a 8,192 quads (two-shot: 16,384, its steps carrying
 /// half and a quarter of the partial) between 8 and [`PUSH_BLOCKS`] (two-shot: 16), and no more than one a 256
 /// quads. More blocks writing at once across the links slow every one of them: on four 3090s the two-shot of 256
@@ -1300,9 +1405,14 @@ const fn inbox_bytes(capacity: usize, ranks: usize) -> usize {
 }
 
 /// The device bytes one rank of a group of `ranks` allocates for its exchange of partials of up to `capacity` f32:
-/// its inbox and its flag block (the kernels' modules are the driver's).
-pub(crate) const fn rank_bytes(capacity: usize, ranks: usize) -> u64 {
-    (inbox_bytes(capacity, ranks) + FLAG_BYTES) as u64
+/// its inbox and its flag block, each at what its allocation takes on a discrete card (`held::held_bytes`: the flag
+/// block a granule; a card that shares the host's memory is its machine's one, so no group runs on one). The kernels'
+/// modules hold nothing the card's free memory shows.
+pub(crate) fn rank_bytes(capacity: usize, ranks: usize) -> u64 {
+    crate::engine::held::held_bytes(
+        [inbox_bytes(capacity, ranks) as u64, FLAG_BYTES as u64],
+        false,
+    )
 }
 
 /// **Which kernels a group's all-reduce runs.** Both add by the rank tree, so the bits are the same.
@@ -1339,6 +1449,8 @@ pub(crate) struct FlagExchange {
     inband: Option<(Function, u32)>,
     /// The reduce-scatter and the gather by rows ([`scatter_kernel`], [`gather_kernel`]): pairwise groups only.
     rows: Option<(Function, Function)>,
+    /// The gather by columns ([`columns_kernel`]): a pair only.
+    columns: Option<Function>,
     /// Rows from which [`Exchange::owned_rows`] answers (see [`scatter_default`]).
     scatter_from: Option<u32>,
     _modules: Vec<Arc<LoadedModule>>,
@@ -1356,7 +1468,7 @@ pub(crate) struct FlagExchange {
 
 /// **What the host reads of a rank's flag block after a step**: its epoch and its stop record (see [`STOPPED`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StopRecord {
+pub struct StopRecord {
     pub(crate) epoch: u32,
     stopped: u32,
     stopped_by: u32,
@@ -1365,6 +1477,18 @@ pub(crate) struct StopRecord {
 }
 
 impl StopRecord {
+    /// The record of an exchange that runs at `epoch` (a host test's rank).
+    #[cfg(test)]
+    pub(crate) const fn running(epoch: u32) -> Self {
+        Self {
+            epoch,
+            stopped: 0,
+            stopped_by: 0,
+            stopped_epoch: 0,
+            stopped_seen: 0,
+        }
+    }
+
     /// Whether this rank's exchange stopped.
     pub(crate) const fn stopped(&self) -> bool {
         self.stopped != 0 || self.stopped_by != 0
@@ -1585,6 +1709,16 @@ pub(super) fn flag_group_with(
                     Some(functions)
                 }
             };
+            let columns = if variant == Variant::Push && ranks == 2 {
+                let module = card
+                    .load_ptx(&columns_kernel(rank, ranks, fault)?)
+                    .map_err(fail)?;
+                let function = module.function("all_reduce").map_err(fail)?;
+                modules.push(module);
+                Some(function)
+            } else {
+                None
+            };
             Ok(FlagExchange {
                 rank,
                 ranks,
@@ -1595,6 +1729,7 @@ pub(super) fn flag_group_with(
                 two_shot: modules[1].function("all_reduce").map_err(fail)?,
                 inband,
                 rows,
+                columns,
                 scatter_from,
                 _modules: modules,
                 _inbox: inbox,
@@ -1814,6 +1949,60 @@ impl Exchange for FlagExchange {
             .map_err(fail)
     }
 
+    fn gather_columns(
+        &mut self,
+        fields: &[ColumnField<'_>],
+        rows: u32,
+        stream: Option<&Stream>,
+    ) -> R<()> {
+        let refused = |why: &str| {
+            EngineError(format!(
+                "a gather by columns of {rows} rows on rank {} of {}: {why}",
+                self.rank, self.ranks
+            ))
+        };
+        let Some(kernel) = self.columns.as_ref() else {
+            return Err(refused("the gather by columns is a pair's"));
+        };
+        let Some(first) = fields.first() else {
+            return Err(refused("no array"));
+        };
+        if fields.len() > COLUMN_FIELDS {
+            return Err(refused("more arrays than the kernel moves"));
+        }
+        let mut units = [0_u32; COLUMN_FIELDS];
+        for (slot, field) in units.iter_mut().zip(fields) {
+            let own = u64::from(rows) * u64::from(field.bytes);
+            if !field.bytes.is_multiple_of(16)
+                || own > field.own.len() as u64
+                || own * self.ranks as u64 > field.whole.len() as u64
+            {
+                return Err(refused(
+                    "a row's columns are not whole sixteen-byte units inside both arrays",
+                ));
+            }
+            *slot = field.bytes / 16;
+        }
+        let total = u64::from(rows) * u64::from(units.iter().sum::<u32>());
+        if total * 16 > 4 * u64::from(self.stride) {
+            return Err(refused("past the exchange's area"));
+        }
+        let mut args = self.arguments(first.own, rows);
+        for f in 1..COLUMN_FIELDS {
+            args.push(Arg::Ptr(fields.get(f).map_or(first.own, |field| field.own)));
+        }
+        for f in 0..COLUMN_FIELDS {
+            args.push(Arg::Ptr(
+                fields.get(f).map_or(first.whole, |field| field.whole),
+            ));
+        }
+        args.extend(units.map(Arg::U32));
+        let blocks = push_blocks(4 * u32::try_from(total).map_err(fail)?, true);
+        kernel
+            .launch([blocks, 1, 1], [EXCHANGE_THREADS, 1, 1], 0, &args, stream)
+            .map_err(fail)
+    }
+
     fn check(&self) -> R<()> {
         match self.record()?.describe(self.rank) {
             None => Ok(()),
@@ -1831,6 +2020,16 @@ mod tests {
     use super::*;
     use crate::driver::Driver;
     use tenta_tensor_parallel::partition::{ExchangeAlgorithm, all_reduce};
+
+    /// **A rank's exchange is priced as its two allocations take the card**: the inbox at its bytes rounded to the 2 MiB
+    /// granule and the flag block a granule. A pair's 1,024-row pass of a 4,096-wide model (4,194,304 partials) holds
+    /// 69,206,016 B, the fall the RTX 3090 measured at the group's exchange (Bielik 7B, 2026-12-07). **Mutation caught:**
+    /// the flag block priced at its 1,280 bytes.
+    #[test]
+    fn a_ranks_exchange_is_priced_as_its_allocations_take() {
+        assert_eq!(inbox_bytes(1024 * 4096, 2), 64 << 20);
+        assert_eq!(rank_bytes(1024 * 4096, 2), (64 << 20) + (2 << 20));
+    }
 
     #[test]
     fn the_kernel_names_every_rank_and_adds_by_the_rank_tree() {
@@ -3042,6 +3241,171 @@ mod tests {
                 opened.len()
             );
         }
+    }
+
+    /// **The gather by columns leaves both ranks of a pair every rank's columns at its place**: three arrays of an
+    /// attended row's shapes (2,048 codes, 256 bytes of scales and 256 of sums a rank a row, Bielik 7B's share), each
+    /// rank's own rows packed, for row counts 1 to 128; both ranks' `whole` arrays are rank 0's columns then rank 1's
+    /// of every row, byte for byte, and bytes past the rows stay untouched. The epochs interleave with all-reduces, so
+    /// the parities and consumed words are the other kernels'; a group past a pair is refused by name.
+    ///
+    /// **Mutation (run):** the received units stored at the rank's own columns (`whole_unit(.., rank)` in the take
+    /// loop): every row's peer columns are missing on both ranks.
+    #[test]
+    #[ignore = "opens cards 1, 3, 4 and 5 (or TENTA_NVIDIA_TP_CARDS; CUDA_DEVICE_ORDER=PCI_BUS_ID)"]
+    fn the_gather_by_columns_places_every_ranks_columns() {
+        let Some(ordinals) = super::super::tests::cards_or_skip(2) else {
+            return;
+        };
+        let driver = Driver::load().expect("libcuda loads");
+        let opened: Vec<Arc<Card>> = ordinals
+            .iter()
+            .map(|&o| driver.open(o).expect("open"))
+            .collect();
+        let cards: Vec<Arc<Card>> = (0..2)
+            .map(|r| Arc::clone(&opened[r % opened.len()]))
+            .collect();
+        let (hidden, most) = (4096usize, 128usize);
+        let mut group = flag_group_with(
+            &cards,
+            most * hidden,
+            EXCHANGE_WAIT_BUDGET_NS,
+            None,
+            Variant::Push,
+            ExchangeWire::F32,
+        )
+        .expect("group");
+        let widths = [2048usize, 256, 256];
+        let own: Vec<Vec<DeviceBuffer>> = cards
+            .iter()
+            .map(|c| widths.iter().map(|w| c.alloc(most * w).unwrap()).collect())
+            .collect();
+        let whole: Vec<Vec<DeviceBuffer>> = cards
+            .iter()
+            .map(|c| {
+                widths
+                    .iter()
+                    .map(|w| c.alloc(most * 2 * w + 64).unwrap())
+                    .collect()
+            })
+            .collect();
+        let partials: Vec<DeviceBuffer> = cards
+            .iter()
+            .map(|c| c.alloc(most * hidden * 4).unwrap())
+            .collect();
+        let fill = |rank: usize, field: usize, epoch: u32, len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    ((i as u32).wrapping_mul(2_654_435_761)
+                        ^ (epoch * 8 + field as u32).wrapping_mul(977)
+                        ^ (rank as u32).wrapping_mul(40_503)) as u8
+                })
+                .collect()
+        };
+        for (epoch, rows) in [1u32, 7, 128, 2, 33, 16, 100, 3].into_iter().enumerate() {
+            let epoch = epoch as u32;
+            let n = rows as usize;
+            for rank in 0..2 {
+                for (field, width) in widths.iter().enumerate() {
+                    own[rank][field]
+                        .write(&fill(rank, field, epoch, most * width))
+                        .unwrap();
+                    whole[rank][field]
+                        .write(&vec![0xa5; most * 2 * width + 64])
+                        .unwrap();
+                }
+            }
+            let data: Vec<Vec<f32>> = (0..2)
+                .map(|r| (0..n * hidden).map(|i| partial(r, epoch, i)).collect())
+                .collect();
+            for (buffer, values) in partials.iter().zip(&data) {
+                buffer.write(&bytes(values)).unwrap();
+            }
+            for card in &opened {
+                card.synchronize().unwrap();
+            }
+            // an all-reduce, the gather, and an all-reduce again on the same exchange
+            on_streams(&mut group, &cards, |rank, exchange, stream| {
+                exchange
+                    .all_reduce(&partials[rank], (n * hidden) as u32, Some(stream))
+                    .unwrap();
+                let fields: Vec<ColumnField<'_>> = (0..3)
+                    .map(|f| ColumnField {
+                        own: &own[rank][f],
+                        whole: &whole[rank][f],
+                        bytes: widths[f] as u32,
+                    })
+                    .collect();
+                exchange
+                    .gather_columns(&fields, rows, Some(stream))
+                    .unwrap();
+                exchange
+                    .all_reduce(&partials[rank], (n * hidden) as u32, Some(stream))
+                    .unwrap();
+            });
+            let records: Vec<StopRecord> = group.iter().map(|x| x.record().unwrap()).collect();
+            assert!(
+                records.iter().all(|r| !r.stopped()),
+                "rows={rows}: an exchange stopped: {records:?}"
+            );
+            for (field, width) in widths.iter().enumerate() {
+                let mut want = vec![0xa5u8; most * 2 * width + 64];
+                let sources: Vec<Vec<u8>> = (0..2)
+                    .map(|rank| fill(rank, field, epoch, most * width))
+                    .collect();
+                for row in 0..n {
+                    for (rank, source) in sources.iter().enumerate() {
+                        want[row * 2 * width + rank * width..][..*width]
+                            .copy_from_slice(&source[row * width..][..*width]);
+                    }
+                }
+                for (rank, buffers) in whole.iter().enumerate() {
+                    let mut got = vec![0u8; want.len()];
+                    buffers[field].read(&mut got).unwrap();
+                    let bad: Vec<usize> = (0..want.len()).filter(|&i| got[i] != want[i]).collect();
+                    assert!(
+                        bad.is_empty(),
+                        "rows={rows} field {field}: rank {rank} holds {} wrong bytes of {}, first at {:?}",
+                        bad.len(),
+                        want.len(),
+                        bad.first()
+                    );
+                }
+            }
+            // the sums of the second all-reduce: twice the reference's (the first left the sum on both)
+            let once = all_reduce(&data, ExchangeAlgorithm::OneShot).unwrap();
+            let twice: Vec<Vec<f32>> = vec![once[0].clone(), once[0].clone()];
+            let want = bytes(&all_reduce(&twice, ExchangeAlgorithm::OneShot).unwrap()[0]);
+            for (rank, buffer) in partials.iter().enumerate() {
+                let mut got = vec![0u8; n * hidden * 4];
+                buffer.read(&mut got).unwrap();
+                assert!(
+                    got == want,
+                    "rows={rows}: rank {rank}'s all-reduce beside the gather differs"
+                );
+            }
+        }
+        // past a pair the kernel is not built
+        let four: Vec<Arc<Card>> = (0..4)
+            .map(|r| Arc::clone(&opened[r % opened.len()]))
+            .collect();
+        let mut wide = flag_group_with(
+            &four,
+            most * hidden,
+            EXCHANGE_WAIT_BUDGET_NS,
+            None,
+            Variant::Push,
+            ExchangeWire::F32,
+        )
+        .expect("a group of four");
+        let field = [ColumnField {
+            own: &own[0][0],
+            whole: &whole[0][0],
+            bytes: 2048,
+        }];
+        let refused = wide[0].gather_columns(&field, 1, None).unwrap_err();
+        assert!(refused.0.contains("a pair's"), "{}", refused.0);
+        eprintln!("the gather by columns places every rank's columns on a pair");
     }
 
     /// **A rank that stops ends the reductions by rows within the budget**: the last rank runs no exchange from

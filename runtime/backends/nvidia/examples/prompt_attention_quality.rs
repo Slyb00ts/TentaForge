@@ -19,13 +19,13 @@ mod real {
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, StepRow},
         loader::GgufFile,
-        tp::ShardedEngine,
+        tp::TensorGroup,
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
     enum Runner {
-        Group(ShardedEngine),
+        Group(TensorGroup<Engine>),
         Hybrid(Box<Engine>),
         Dense(Box<DenseEngine>),
     }
@@ -155,7 +155,8 @@ mod real {
             .collect::<Result<Vec<_>, _>>()?;
         let mut runner = match args[3].as_str() {
             "group" => {
-                let mut g = ShardedEngine::load(&opened, Path::new(&args[1]), limits, None)?;
+                let mut g =
+                    TensorGroup::<Engine>::load(&opened, Path::new(&args[1]), limits, None)?;
                 g.set_table_row(0, &table)?;
                 Runner::Group(g)
             }

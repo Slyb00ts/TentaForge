@@ -846,6 +846,34 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
             .is_some_and(|profile| profile.name == NVIDIA_GEMMA4_PROFILE)
     }
 
+    /// Whether the load's profile runs on the dense decoder ([`NVIDIA_DENSE_PROFILE_NAME`]).
+    pub(crate) fn runs_dense(&self) -> bool {
+        self.profile
+            .is_some_and(|profile| crate::plugin::dense_card_profile(profile.name))
+    }
+
+    /// **The residency rule's model of a dense load's manifest** (`ShardModel::of_manifest` over the snapshot's shape), what
+    /// a dense tensor group's seal cuts the sealed arena by: the sealed model keeps no manifest.
+    ///
+    /// # Errors
+    /// What the rule refuses of the manifest or the shape.
+    pub(crate) fn dense_shard_model(
+        &self,
+    ) -> NvidiaResult<tenta_tensor_parallel::residency::ShardModel> {
+        let refused = |error: tenta_tensor_parallel::error::TensorParallelError| {
+            NvidiaRefusal::NotComputed(format!(
+                "the dense engine's tensor group cannot read the manifest: {error}"
+            ))
+        };
+        let facts = tenta_tensor_parallel::residency::ShapeFacts::of_abi(
+            &self.snapshot.shape,
+            tenta_tensor_parallel::residency::ShardEngine::Dense,
+        )
+        .map_err(refused)?;
+        tenta_tensor_parallel::residency::ShardModel::of_manifest(&self.manifest, &facts)
+            .map_err(refused)
+    }
+
     /// Whether the manifest holds a tensor stored as a K-quant (Q4_K, Q5_K or Q6_K, resident or as ggml's rows).
     pub(crate) fn has_k_quant_weights(&self) -> bool {
         self.manifest.tensors.iter().any(|tensor| {

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: tp_step.rs
 // Description: The whole Qwen 3.8 decode step on one card (`engine::Engine`) or as a tensor group across several
-//              (`tp::ShardedEngine`): `--rows R` seats decode the same prompt, then greedy tokens of seat 0, one row a
+//              (`tp::TensorGroup<Engine>`): `--rows R` seats decode the same prompt, then greedy tokens of seat 0, one row a
 //              seat a step. Prints the top logit of every deciding step and the milliseconds a step; `--dump` writes
 //              the logits of every deciding step's first and last row, `--compare` reads such a file and reports the
 //              largest difference and the bit-identical rows.
@@ -16,14 +16,14 @@ mod real {
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, StepRow},
         loader::{GgufFile, f32_values},
-        tp::ShardedEngine,
+        tp::TensorGroup,
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
     enum Runner {
         One(Box<Engine>),
-        Group(ShardedEngine),
+        Group(TensorGroup<Engine>),
     }
 
     impl Runner {
@@ -119,7 +119,7 @@ mod real {
                 layers_limit,
             )?))
         } else {
-            Runner::Group(ShardedEngine::load(
+            Runner::Group(TensorGroup::<Engine>::load(
                 &opened,
                 Path::new(&args[1]),
                 limits,

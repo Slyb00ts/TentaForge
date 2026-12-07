@@ -474,7 +474,8 @@ fn a_text_model_describes_the_retained_image() {
             })
             .collect();
         let mut group =
-            crate::tp::ShardedEngine::load(&opened, &qwen, limits, None).expect("the tensor group");
+            crate::tp::TensorGroup::<crate::engine::Engine>::load(&opened, &qwen, limits, None)
+                .expect("the tensor group");
         group
             .set_half_prompt_attention(true)
             .expect("half prompt attention");

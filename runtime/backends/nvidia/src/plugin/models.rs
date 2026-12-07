@@ -113,6 +113,9 @@ struct LoadRecord {
     source: SourceOperationContext,
     /// The cards of a tensor group (`span_tensor`, group 25), rank zero this load's; `None` for one card.
     tensor: Option<Vec<Arc<Card>>>,
+    /// **The residency rule's model of a dense group's manifest**, read at `span_tensor` (the sealed model keeps no
+    /// manifest); `None` for one card or the hybrid engine.
+    dense_model: Option<tenta_tensor_parallel::residency::ShardModel>,
     /// Whether a chunk has been written (a span is declared before the first).
     chunked: bool,
     /// How the plan set on this load stores the recurrent state (`f32` unless the plan lowered it).
@@ -1375,6 +1378,7 @@ impl Models {
                 incarnation: context.device_incarnation,
                 source: context.source_operation,
                 tensor: None,
+                dense_model: None,
                 chunked: false,
                 state_store: crate::plugin::precision::default_state(),
                 prompt_attention: crate::plugin::precision::PromptAttention::Default,
@@ -1546,6 +1550,7 @@ impl Models {
         let streamed = record.streamed.take();
         let streams = record.streams;
         let tensor = record.tensor.take();
+        let dense_model = record.dense_model.take();
         // a tensor group computes its state in f32 (a written lower one was refused with the plan)
         let state_format = if tensor.is_some() {
             crate::emitter::kernels::recurrence::StateFormat::F32
@@ -1682,7 +1687,7 @@ impl Models {
         } else {
             crate::plugin::span::seal_engine(
                 &card,
-                tensor.as_deref(),
+                tensor.as_deref().map(|cards| (cards, dense_model.as_ref())),
                 &sealed,
                 limits,
                 state_format,
@@ -1739,6 +1744,9 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::Group(group) => {
                 group.half_prompt_attention()
             }
+            crate::plugin::span::NvidiaResidentEngine::DenseGroup(group) => {
+                group.half_prompt_attention()
+            }
             _ => false,
         };
         if wanted == crate::plugin::precision::PromptAttention::F32 && always_half {
@@ -1762,6 +1770,10 @@ impl Models {
                         group.set_half_prompt_attention(false)?;
                         Err(error)
                     })
+                    .map_err(|error| error.0),
+                // every rank or none ([`crate::tp::TensorGroup::set_half_prompt_attention`])
+                crate::plugin::span::NvidiaResidentEngine::DenseGroup(group) => group
+                    .set_half_prompt_attention(true)
                     .map_err(|error| error.0),
                 crate::plugin::span::NvidiaResidentEngine::Encoder(encoder) => {
                     if encoder.attention() == crate::encoder::EncoderAttention::Half {
@@ -1791,6 +1803,9 @@ impl Models {
             crate::plugin::span::NvidiaResidentEngine::Dense(dense) => dense.split_accumulate(),
             crate::plugin::span::NvidiaResidentEngine::Card(hybrid) => hybrid.split_accumulate(),
             crate::plugin::span::NvidiaResidentEngine::Group(group) => group.split_accumulate(),
+            crate::plugin::span::NvidiaResidentEngine::DenseGroup(group) => {
+                group.split_accumulate()
+            }
             _ => None,
         };
         if let Some((width, true)) = planned_accumulate
@@ -1906,12 +1921,13 @@ impl Models {
                 placement::GEMMA4_ONE_CARD.to_owned(),
             ));
         }
-        crate::plugin::span::admit_weights(
-            record
-                .session
-                .as_ref()
-                .is_some_and(|load| load.has_k_quant_weights()),
-        )?;
+        let session = record
+            .session
+            .as_ref()
+            .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+        let dense = session.runs_dense();
+        crate::plugin::span::admit_weights(session.has_k_quant_weights(), dense)?;
+        let dense_model = dense.then(|| session.dense_shard_model()).transpose()?;
         let tensor = crate::plugin::span::admit_ranks(device, ranks)?;
         // a tensor group's ranks read their shards whole: the load takes a whole arena in host memory
         if record.streams {
@@ -1923,6 +1939,7 @@ impl Models {
             record.streams = false;
         }
         record.tensor = Some(tensor);
+        record.dense_model = dense_model;
         Ok(())
     }
 

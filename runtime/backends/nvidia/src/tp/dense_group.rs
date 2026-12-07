@@ -1,0 +1,451 @@
+// =============================================================================
+// File: dense_group.rs
+// Description: A tensor group of the dense llama engine (`TensorGroup<DenseEngine>`): each rank a `DenseEngine` over
+//              its pieces of the shared residency rule's cut (`dense_shard`), every layer meeting its peers at the
+//              exchange, rank zero answering the logits.
+// Example: let mut group = TensorGroup::<DenseEngine>::load(&cards, path, limits, None, None)?;
+//          group.step(&rows, 1)?; let logits = group.logits(0)?;
+// =============================================================================
+
+//! **What a rank computes.** Rank `r` of `N` holds the key heads the residency rule gives it and the query heads that
+//! read them, its rows of `ffn_gate` and `ffn_up` and its columns of `ffn_down` ([`super::dense_shard`]). Each layer:
+//!
+//! - the attention over its own heads, its rows quantised over its own columns as the output projection reads them;
+//! - on a pair the rule keeps `attn_output` whole, so the ranks gather each other's attended columns (codes, scales and
+//!   sums, 1.25 bytes an element; `Exchange::gather_columns`) and both run the whole projection, whose bits are one
+//!   card's; past a pair each runs its columns' share and the partial sums are all-reduced;
+//! - the feed-forward over its own units, `ffn_down`'s partial sums all-reduced by the rank tree.
+//!
+//! Every rank so holds the whole residual stream, and rank zero alone runs the output norm and the head. A row's bits
+//! are a function of the row alone (each kernel's and the exchange's order is the row's own), so a row answers the same
+//! bits alone and in any batch; they are the group's own, not one card's (the down projection's sum crosses the
+//! wire), and are held to goldens of their own per architecture, group size and wire.
+//!
+//! **What the group does not carry.** No drafter, no E4M3 cache, no one-byte-budget pool (the pools are whole at the
+//! cut, the counted road of the hybrid group), no seat image and no chained step: a step is synchronous on every rank.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_execution_artifact::{
+    COMPONENT_CONSTANTS, COMPONENT_WEIGHTS, ExecutionManifest, ManifestTensorDescriptor,
+    ResidentMetadataSource,
+};
+use tenta_tensor_parallel::residency::{ShapeFacts, ShardEngine, ShardModel};
+
+use super::dense_shard::{DenseCut, DenseShardSource};
+use super::{TensorGroup, exchange, exchange_capacity, fail};
+use crate::dense::{DenseEngine, DenseRankPlace, DenseShape};
+use crate::driver::Card;
+use crate::engine::{EngineError, EngineLimits, EngineShape, GgufSource, StepRow, WeightSource};
+use crate::loader::{GGML_F32, GGML_Q4_K, GGML_Q6_K, GgufFile};
+
+type R<T> = Result<T, EngineError>;
+
+/// **What the ranks of a dense group read their pieces from**: the residency rule's model of the manifest, the records
+/// of the sealed arena (sorted by name) and a reader of the weights span.
+pub(crate) struct DenseWeights<'a> {
+    pub model: &'a ShardModel,
+    pub records: &'a [ResidentMetadataSource],
+    /// Reads bytes at an offset of the weights span.
+    pub read: &'a dyn Fn(u64, &mut [u8]) -> R<()>,
+}
+
+/// **The device bytes one rank of a dense group holds for its exchange** at `limits`: its areas. The dense engine's decode
+/// graphs are priced by no working set, a rank's or one card's.
+pub(crate) fn dense_exchange_bytes(
+    shape: &EngineShape,
+    limits: &EngineLimits,
+    ranks: usize,
+) -> u64 {
+    exchange::rank_bytes(exchange_capacity(shape, limits), ranks)
+}
+
+/// **The residency rule's figures of a dense shape**: one kind of attention layer, no recurrence.
+pub(crate) const fn dense_facts(shape: &DenseShape) -> ShapeFacts {
+    ShapeFacts {
+        engine: ShardEngine::Dense,
+        layers: shape.layers,
+        query_heads: shape.q_heads as usize,
+        kv_heads: shape.kv_heads as usize,
+        head_dim: shape.head_dim as usize,
+        recurrence: None,
+        layer_kinds: None,
+    }
+}
+
+impl TensorGroup<DenseEngine> {
+    /// **The group of a dense model over `cards`** (rank `r` on `cards[r]`, 2 or 4 of them): each rank in turn cut by
+    /// [`DenseCut::of`] over `weights`, its engine cut and filled from its pieces ([`DenseShardSource`] over `inner`, the
+    /// whole model's one-card source) and, where every layer was read (`layers_limit` `None`), held to the residency
+    /// rule's ranges, its loaded bytes then the rule's figure for it ([`DenseCut::rank_weight_bytes`]). The exchange carries the wire [`exchange::wire_for`] answers for `wanted` (`None`: the default).
+    ///
+    /// # Errors
+    /// A shape other than the dense engine's, what [`DenseCut::of`] refuses (an attention the rule keeps whole is refused
+    /// by name), a rank that read another share than the rule's, or what the rank's engine refuses.
+    pub(crate) fn from_source(
+        cards: &[Arc<Card>],
+        shape: EngineShape,
+        weights: &DenseWeights<'_>,
+        inner: &mut dyn WeightSource,
+        (limits, layers_limit): (EngineLimits, Option<usize>),
+        wanted: Option<exchange::ExchangeWire>,
+    ) -> R<Self> {
+        if !shape.is_dense() {
+            return Err(EngineError(
+                "the dense engine's tensor group runs a dense model; this shape is the hybrid engine's".into(),
+            ));
+        }
+        let ranks = cards.len();
+        let wire = exchange::wire_for(ranks, wanted);
+        let exchanges = exchange::flag_group(cards, exchange_capacity(&shape, &limits), wire)?;
+        let mut built = Vec::with_capacity(ranks);
+        for (rank, (card, exchange)) in cards.iter().zip(exchanges).enumerate() {
+            let cut = DenseCut::of(weights.model, rank, ranks)?;
+            let mut source = DenseShardSource {
+                inner: &mut *inner,
+                records: weights.records,
+                read: weights.read,
+                cut: &cut,
+                held: Vec::new(),
+            };
+            let (rank_shape, whole_attention) = cut.rank_shape(&shape.dense())?;
+            let place = DenseRankPlace {
+                exchange: Box::new(exchange),
+                whole_attention,
+                head: rank == 0,
+            };
+            let engine = DenseEngine::cut_rank(
+                card,
+                &rank_shape,
+                &mut source,
+                (limits, layers_limit),
+                place,
+            )?
+            .filled_from(&mut source)?;
+            // a rank that read every layer is held to the rule's ranges and answers the bytes the rule places on it
+            let held = match layers_limit {
+                None => {
+                    source.hold_to_residency()?;
+                    cut.rank_weight_bytes()?
+                }
+                Some(_) => source.held.iter().map(|(start, end)| end - start).sum(),
+            };
+            built.push((engine, held));
+        }
+        Ok(Self::of(shape, built, wire))
+    }
+
+    /// **The group of the llama GGUF at `path`** over `cards`, read as a sealed load reads its arena: the file's offsets
+    /// are the weights span, its K-quant matrices that span's tensors and its `f32` vectors constants
+    /// ([`DenseFile::of`]); `limits`, `layers_limit` and `wanted` as [`Self::from_source`].
+    ///
+    /// # Errors
+    /// A file that does not open, a tensor of a type the dense group does not cut, or what [`Self::from_source`]
+    /// refuses.
+    pub fn load(
+        cards: &[Arc<Card>],
+        path: &Path,
+        limits: EngineLimits,
+        layers_limit: Option<usize>,
+        wanted: Option<exchange::ExchangeWire>,
+    ) -> R<Self> {
+        let mut file = GgufFile::open(path).map_err(fail)?;
+        let shape = DenseShape::of(&file)?;
+        let held = DenseFile::of(&file, &shape)?;
+        let reader = Mutex::new(std::fs::File::open(path).map_err(fail)?);
+        let read = |at: u64, out: &mut [u8]| -> R<()> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = reader.lock().unwrap_or_else(PoisonError::into_inner);
+            file.seek(SeekFrom::Start(at)).map_err(fail)?;
+            file.read_exact(out).map_err(fail)
+        };
+        let weights = DenseWeights {
+            model: &held.model,
+            records: &held.records,
+            read: &read,
+        };
+        Self::from_source(
+            cards,
+            EngineShape::of_dense(&shape),
+            &weights,
+            &mut GgufSource(&mut file),
+            (limits, layers_limit),
+            wanted,
+        )
+    }
+
+    /// Each rank's own shape (its heads and its feed-forward), in rank order.
+    #[must_use]
+    pub fn rank_shapes(&self) -> Vec<EngineShape> {
+        self.ranks
+            .iter()
+            .map(|rank| EngineShape::of_dense(rank.shape()))
+            .collect()
+    }
+
+    /// **The bytes each rank's weights take on its card**, in rank order, as its build counted them
+    /// ([`DenseEngine::held_on_card_bytes`]): the figure its placement answers ([`DenseCut::rank_weights_on_card`]).
+    #[must_use]
+    pub fn weights_on_cards(&self) -> Vec<u64> {
+        self.ranks
+            .iter()
+            .map(|rank| rank.held_on_card_bytes().0)
+            .collect()
+    }
+
+    /// Writes seat `slot`'s block-table row on every rank. The pools are whole at the cut, so a write maps nothing and
+    /// refuses only the limits every rank shares: rank zero refuses before anything is written.
+    ///
+    /// # Errors
+    /// A fenced group, or what [`DenseEngine::set_table_row`] refuses.
+    pub fn set_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
+        self.live()?;
+        self.ranks
+            .iter_mut()
+            .try_for_each(|rank| rank.set_table_row(slot, row))
+    }
+
+    /// Checks seat `slot` against every rank's limits: a dense seat keeps nothing but its table row and its blocks.
+    ///
+    /// # Errors
+    /// A fenced group or a seat outside the limits.
+    pub fn reset_slot(&self, slot: usize) -> R<()> {
+        self.live()?;
+        self.ranks.iter().try_for_each(|rank| rank.check_seat(slot))
+    }
+
+    /// One step of every rank, each on its rank's worker ([`DenseEngine::step`]), returning once every card has finished.
+    ///
+    /// # Errors
+    /// A fenced group, or the first rank's refusal; a step that fails part-way fences the group.
+    pub fn step(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
+        let rows: Arc<[StepRow]> = rows.into();
+        self.together(move |rank| rank.step(&rows, per_seat))
+            .map(drop)
+    }
+
+    /// A prompt chunk on every rank ([`DenseEngine::step_prompt`]); `headless` reads no row (a chunk before a prompt's
+    /// last), so the ranks stop after the last layer's keys and values.
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    pub fn step_prompt(&mut self, rows: &[StepRow], per_seat: usize, headless: bool) -> R<()> {
+        let rows: Arc<[StepRow]> = rows.into();
+        let read = if headless {
+            tenta_schedule::shared_kv::RowsRead::None
+        } else {
+            tenta_schedule::shared_kv::RowsRead::Last
+        };
+        self.together(move |rank| rank.step_reading(&rows, per_seat, read))
+            .map(drop)
+    }
+
+    /// A decode step and its greedy picks: [`Self::step`], then rank zero's [`Self::greedy_picks`].
+    ///
+    /// # Errors
+    /// As [`Self::step`] and [`Self::greedy_picks`].
+    pub fn step_picks(&mut self, rows: &[StepRow]) -> R<Vec<[u32; 4]>> {
+        self.step(rows, 1)?;
+        self.greedy_picks(rows.len())
+    }
+
+    /// Rank zero, which alone runs the head.
+    fn head(&self) -> R<&DenseEngine> {
+        self.live()?;
+        self.ranks
+            .first()
+            .ok_or_else(|| EngineError("a tensor group of no rank".into()))
+    }
+
+    /// Row `row`'s logits of the last step, rank zero's ([`DenseEngine::logits`]).
+    ///
+    /// # Errors
+    /// A fenced group, or what [`DenseEngine::logits`] refuses.
+    pub fn logits(&self, row: usize) -> R<Vec<f32>> {
+        self.head()?.logits(row)
+    }
+
+    /// The logits of the listed rows of the last step into `into`, rank zero's (`StepEngine::logits_rows_into`).
+    ///
+    /// # Errors
+    /// A fenced group, a destination of another width, or what [`DenseEngine::logits`] refuses.
+    pub fn logits_rows_into(&mut self, wanted: &[usize], into: &mut [&mut [f32]]) -> R<()> {
+        self.head()?;
+        crate::plugin::StepEngine::logits_rows_into(&mut self.ranks[0], wanted, into)
+    }
+
+    /// The logits of the first `into.len()` rows of the last step, rank zero's (`StepEngine::logits_into`).
+    ///
+    /// # Errors
+    /// As [`Self::logits_rows_into`].
+    pub fn logits_into(&mut self, into: &mut [&mut [f32]]) -> R<()> {
+        self.head()?;
+        crate::plugin::StepEngine::logits_into(&mut self.ranks[0], into)
+    }
+
+    /// The greedy picks of the first `rows` rows of the last step, rank zero's ([`DenseEngine::greedy_picks`]).
+    ///
+    /// # Errors
+    /// A fenced group, or what [`DenseEngine::greedy_picks`] refuses.
+    pub fn greedy_picks(&self, rows: usize) -> R<Vec<[u32; 4]>> {
+        self.head()?.greedy_picks(rows)
+    }
+
+    /// The sampled picks of the listed rows of the last step, rank zero's ([`DenseEngine::sampled_picks`]).
+    ///
+    /// # Errors
+    /// A fenced group, or what [`DenseEngine::sampled_picks`] refuses.
+    pub fn sampled_picks(
+        &self,
+        picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
+    ) -> R<Vec<[u32; 4]>> {
+        self.head()?.sampled_picks(picks)
+    }
+
+    /// Whether the half-probability prompt attention is on (every rank alike).
+    #[must_use]
+    pub fn half_prompt_attention(&self) -> bool {
+        self.ranks
+            .first()
+            .is_some_and(DenseEngine::half_prompt_attention)
+    }
+
+    /// The width the ranks' split attention accumulates in (rank zero's: every rank runs the same programs).
+    #[must_use]
+    pub fn split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        self.ranks.first().and_then(DenseEngine::split_accumulate)
+    }
+
+    /// Whether every rank's one-row attention is the tensor-core one.
+    #[must_use]
+    pub fn has_flash_decode(&self) -> bool {
+        self.ranks.iter().all(DenseEngine::has_flash_decode)
+    }
+
+    /// Turns the half-probability prompt attention on or off on every rank, or on none: ranks turned on before one
+    /// that refuses go back.
+    ///
+    /// # Errors
+    /// What [`DenseEngine::set_half_prompt_attention`] refuses.
+    pub fn set_half_prompt_attention(&mut self, on: bool) -> R<()> {
+        let before: Vec<bool> = self
+            .ranks
+            .iter()
+            .map(DenseEngine::half_prompt_attention)
+            .collect();
+        for at in 0..self.ranks.len() {
+            if let Err(error) = self.ranks[at].set_half_prompt_attention(on) {
+                for (rank, was) in self.ranks.iter_mut().zip(&before).take(at) {
+                    let _ = rank.set_half_prompt_attention(*was);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// **A llama GGUF read as a sealed dense arena**: a record of every tensor at its file offset (its K-quant matrices
+/// in the weights span as ggml's rows, codes 3 and 4; its `f32` vectors constants) and the residency rule's model of
+/// the manifest those records make.
+struct DenseFile {
+    records: Vec<ResidentMetadataSource>,
+    model: ShardModel,
+}
+
+impl DenseFile {
+    /// The records and the residency model of `file`, of dense shape `shape`.
+    ///
+    /// # Errors
+    /// A tensor of a type the dense group does not cut (it reads `Q4_K`, `Q6_K` and `f32`), or what the residency rule
+    /// refuses of the manifest.
+    fn of(file: &GgufFile, shape: &DenseShape) -> R<Self> {
+        let hash = |schema: &str| -> R<ContentHash> {
+            Ok(ContentHash::new(
+                SchemaId::new(schema, 1).map_err(fail)?,
+                [0; 32],
+            ))
+        };
+        let tensor_hash = hash("tentaforge-model-tensor")?;
+        let mut records = Vec::with_capacity(file.tensors.len());
+        for (name, tensor) in &file.tensors {
+            let elements: u64 = tensor.dims.iter().product();
+            let (span, code, block, length) = match tensor.ty {
+                GGML_F32 => (COMPONENT_CONSTANTS, 0, 4, elements * 4),
+                GGML_Q4_K => (COMPONENT_WEIGHTS, 3, 144, elements / 256 * 144),
+                GGML_Q6_K => (COMPONENT_WEIGHTS, 4, 210, elements / 256 * 210),
+                other => {
+                    return Err(EngineError(format!(
+                        "{name}: the dense engine's tensor group reads Q4_K, Q6_K and f32 tensors, not ggml type {other}"
+                    )));
+                }
+            };
+            let (rows, columns) = match tensor.dims.as_slice() {
+                [k, n] => (*n, *k),
+                _ => (elements, 1),
+            };
+            records.push(ResidentMetadataSource {
+                name: name.clone(),
+                source_artifact_hash: hash("gguf-artifact")?,
+                source_byte_offset: tensor.offset,
+                source_byte_length: length,
+                source_dimensions: tensor.dims.clone(),
+                source_encoding: code,
+                source_content_hash: hash("tentaforge-model-source")?,
+                destination_span: span,
+                destination_offset: tensor.offset,
+                destination_length: length,
+                destination_rows: u32::try_from(rows).map_err(fail)?,
+                destination_columns: u32::try_from(columns).map_err(fail)?,
+                destination_groups: 0,
+                destination_encoding: code,
+                destination_group_shift: 0,
+                destination_row_padding: 0,
+                destination_block_bytes: block,
+                destination_alignment: 1,
+            });
+        }
+        records.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        let profile = tenta_execution_artifact::resident_profiles()
+            .map_err(fail)?
+            .iter()
+            .find(|profile| profile.name == crate::plugin::NVIDIA_DENSE_PROFILE_NAME)
+            .ok_or_else(|| EngineError("no dense resident profile".into()))?
+            .descriptor();
+        let manifest = ExecutionManifest {
+            profile,
+            model_snapshot_hash: hash("model-snapshot")?,
+            binding_schema_id: "decode-v1".to_owned(),
+            binding_schema_version: 1,
+            binding_schema_hash: hash("tentaforge-binding-schema")?,
+            schedule_class: 0,
+            schedule_hash: hash("tentaforge-execution-schedule")?,
+            spans: Vec::new(),
+            tensors: records
+                .iter()
+                .filter(|record| record.destination_span == COMPONENT_WEIGHTS)
+                .map(|record| ManifestTensorDescriptor {
+                    role: 0,
+                    name: record.name.clone(),
+                    dimensions: record.source_dimensions.clone(),
+                    encoding: record.destination_encoding,
+                    span: COMPONENT_WEIGHTS,
+                    offset: record.destination_offset,
+                    length: record.destination_length,
+                    alignment: 1,
+                    chunks: Vec::new(),
+                    hash: tensor_hash.clone(),
+                    provenance: String::new(),
+                })
+                .collect(),
+            sections: Vec::new(),
+            regions: Vec::new(),
+        };
+        let model = ShardModel::of_manifest(&manifest, &dense_facts(shape)).map_err(fail)?;
+        Ok(Self { records, model })
+    }
+}

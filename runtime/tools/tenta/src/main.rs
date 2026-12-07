@@ -10893,6 +10893,23 @@ fn tensor_cards_under_the_ceiling(
             ceiling.describe(available, total),
             ceiling.source(),
         );
+        // **the rank's parts, for its card's post-load `vram_parts` line** (the memory contract's C6), where no road noted
+        // them before (the one byte budget's does): its weights, exchange and pool as answered, its working set whole (a
+        // placement answer names no part of it) and the probe's overhead
+        if memory_ceiling::memory_parts_on(*ordinal).is_none() {
+            memory_ceiling::note_memory_parts(
+                *ordinal,
+                memory_ceiling::MemoryParts {
+                    weights: split.weights,
+                    drafter_fixed: split.drafter,
+                    pass_scratch: split.working_set,
+                    exchange: rank.exchange_bytes,
+                    driver_overhead: host.process_overhead_charged(*ordinal),
+                    p: split.kv_pool,
+                    ..memory_ceiling::MemoryParts::default()
+                },
+            );
+        }
         split
             .admit(ceiling)
             .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal))?;

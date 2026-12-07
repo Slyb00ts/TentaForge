@@ -15,7 +15,7 @@ mod real {
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits},
         loader::GgufFile,
-        tp::ShardedEngine,
+        tp::TensorGroup,
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -54,7 +54,7 @@ mod real {
             // every rank on the one card: each count's graphs of every rank, and the card memory they take together
             let cards = vec![card.clone(); ranks];
             let mut group =
-                ShardedEngine::load(&cards, std::path::Path::new(path), limits, layers)?;
+                TensorGroup::<Engine>::load(&cards, std::path::Path::new(path), limits, layers)?;
             let first = card.free_memory()?;
             let mut before = first;
             for rows in 1..=seats {

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: logits_readback.rs
 // Description: Times what the plugin's step word does after the engine step on one card (`engine::Engine`) or a
-//              tensor group (`tp::ShardedEngine`): the logits rows read a row (and a rank) at a time into a `Vec` and
+//              tensor group (`tp::TensorGroup<Engine>`): the logits rows read a row (and a rank) at a time into a `Vec` and
 //              copied into per-row destinations (the old road), against `logits_into`, one page-locked copy a rank
 //              straight into the destinations. Both are read after the same step and compared bit for bit. Also times
 //              the ahead-of-time recording of the decode graphs (`record_decode_graphs`) and the first step of each
@@ -17,14 +17,14 @@ mod real {
         driver::Driver,
         engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, LOGITS_COPY_THREADS, StepRow},
         loader::GgufFile,
-        tp::ShardedEngine,
+        tp::TensorGroup,
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
     enum Runner {
         One(Box<Engine>),
-        Group(ShardedEngine),
+        Group(TensorGroup<Engine>),
     }
 
     impl Runner {
@@ -133,7 +133,12 @@ mod real {
                 &opened[0], &mut file, limits, None,
             )?))
         } else {
-            Runner::Group(ShardedEngine::load(&opened, Path::new(path), limits, None)?)
+            Runner::Group(TensorGroup::<Engine>::load(
+                &opened,
+                Path::new(path),
+                limits,
+                None,
+            )?)
         };
         for slot in 0..seats {
             let row: Vec<u32> = (0..max_blocks)

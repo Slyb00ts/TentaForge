@@ -524,11 +524,16 @@ pub struct ShardModel {
     pub shape: ShapeFacts,
 }
 
-/// **A split tensor's extent and the runs of it a rank keeps.**
+/// **A split tensor's extent and the runs of it a rank keeps**, and the piece those runs pack
+/// into: `rows` stored rows of `columns` elements a plane (an expert tensor's `experts` planes are
+/// each a piece of that shape, end to end). A row share keeps the tensor's columns, a contraction
+/// share its rows, so a reader of the packed runs takes the piece's shape from here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitRuns {
     pub extent: (u64, u64),
     pub kept: Vec<(u64, u64)>,
+    pub rows: usize,
+    pub columns: usize,
 }
 
 /// **What keeps a pair's attention whole whatever its shape**: the narrow int4/fp8-e4m3 cache,
@@ -1554,13 +1559,18 @@ impl ShardModel {
             AttentionCut::Grid { .. } => true,
         };
         let attention = self.attention_place(rank, ranks, cut)?;
-        let split =
-            |tensor: &ShardTensor, kept: Vec<(u64, u64)>| -> TensorParallelResult<SplitRuns> {
-                Ok(SplitRuns {
-                    extent: (tensor.offset, tensor.end()?),
-                    kept,
-                })
-            };
+        // a split tensor's kept runs and the piece they pack into, `(rows, columns)` a plane
+        let split = |tensor: &ShardTensor,
+                     kept: Vec<(u64, u64)>,
+                     (rows, columns): (usize, usize)|
+         -> TensorParallelResult<SplitRuns> {
+            Ok(SplitRuns {
+                extent: (tensor.offset, tensor.end()?),
+                kept,
+                rows,
+                columns,
+            })
+        };
         for (index, layer) in self.layers.iter().enumerate() {
             let rows = self.feed_forward_rows(layer, rank, ranks)?;
             let steps = rows.start / STEP_COLUMNS..rows.end / STEP_COLUMNS;
@@ -1578,7 +1588,12 @@ impl ShardModel {
                         plane.step_runs(&steps)?
                     });
                 }
-                runs.push(split(tensor, kept)?);
+                let piece = if by_rows {
+                    (rows.len(), tensor.columns)
+                } else {
+                    (tensor.rows, steps.len() * STEP_COLUMNS)
+                };
+                runs.push(split(tensor, kept, piece)?);
             }
             if let (Some(share), Some(mixer), Some(facts)) = (
                 recurrence.as_ref(),
@@ -1593,16 +1608,19 @@ impl ShardModel {
                     mixer
                         .qkv
                         .row_runs(&[0..2 * key, 2 * key + mine.start..2 * key + mine.end])?,
+                    (2 * key + mine.len(), mixer.qkv.columns),
                 )?);
                 runs.push(split(
                     &mixer.gate,
                     mixer.gate.row_runs(std::slice::from_ref(&mine))?,
+                    (mine.len(), mixer.gate.columns),
                 )?);
                 runs.push(split(
                     &mixer.out,
                     mixer
                         .out
                         .step_runs(&(mine.start / STEP_COLUMNS..mine.end / STEP_COLUMNS))?,
+                    (mixer.out.rows, mine.len()),
                 )?);
             }
             // the layer's own place under a layered cut (its kind's heads and width), the model's otherwise
@@ -1626,12 +1644,17 @@ impl ShardModel {
                 runs.push(split(
                     &planes.query,
                     planes.query.row_runs(std::slice::from_ref(&queries))?,
+                    (queries.len(), planes.query.columns),
                 )?);
                 // a key head replicated on several cards is a run of each of them; a layer with no keys or values
                 // of its own (a shared one, or values that are its keys) cuts none of the missing
                 let keys = share.key.start * kv_rows..share.key.end * kv_rows;
                 for plane in [&planes.key, &planes.value].into_iter().flatten() {
-                    runs.push(split(plane, plane.row_runs(std::slice::from_ref(&keys))?)?);
+                    runs.push(split(
+                        plane,
+                        plane.row_runs(std::slice::from_ref(&keys))?,
+                        (keys.len(), plane.columns),
+                    )?);
                 }
                 // past a pair (and on every grid), the output projection's steps over the columns
                 // of the heads this card projects
@@ -1658,6 +1681,7 @@ impl ShardModel {
                         output.step_runs(
                             &(columns.start / STEP_COLUMNS..columns.end / STEP_COLUMNS),
                         )?,
+                        (output.rows, columns.len()),
                     )?);
                 }
             }
@@ -3015,6 +3039,51 @@ mod tests {
         let mut hybrid = qwen38();
         hybrid.layers[0].ffn_up.class = PlaneClass::Q8;
         assert!(hybrid.rank_weight_bytes(0, 2, false).is_err());
+    }
+
+    /// **A split's piece is what its kept runs pack into** ([`SplitRuns::rows`] and
+    /// [`SplitRuns::columns`]): over every split tensor of Qwen 3.8 (MXFP4, its recurrence and
+    /// attention split, the output projection cut past a pair), Bielik 7B (row-major `Q4_K`) and
+    /// OLMoE's 64 expert planes (interleaved `Q4_K`), a rank's kept bytes are its piece's rows of its
+    /// columns' steps, every plane; a row share keeps the tensor's columns, a contraction share its
+    /// rows. Written out for Bielik's pair: rank 1's `ffn_gate` piece is 5,632 rows of 4,096 and its
+    /// `ffn_down` piece 4,096 rows of 5,632.
+    ///
+    /// **Mutation caught:** a contraction share stated in steps rather than columns, a row share
+    /// stated with the tensor's rows, or `attn_qkv`'s replicated query and key rows left out of its
+    /// piece.
+    #[test]
+    fn a_splits_piece_is_what_its_runs_pack_into() {
+        for (model, step, experts, cut) in [
+            (qwen38(), 136_u64, 1_u64, AttentionCut::Split),
+            (bielik(), 144, 1, AttentionCut::Split),
+            (bielik(), 144, 1, AttentionCut::Whole),
+            (olmoe(), 144, 64, AttentionCut::Whole),
+        ] {
+            for ranks in 2..=4 {
+                for rank in 0..ranks {
+                    let Ok(runs) = model.split_runs(rank, ranks, cut) else {
+                        // OLMoE's 1,024 rows are four units, which three cards do not divide
+                        assert_eq!(ranks, 3);
+                        continue;
+                    };
+                    for split in runs {
+                        assert_eq!(
+                            bytes(&split.kept),
+                            experts * (split.rows * split.columns / 256) as u64 * step,
+                            "{:?} rank {rank} of {ranks}",
+                            split.extent
+                        );
+                    }
+                }
+            }
+        }
+        let runs = bielik().split_runs(1, 2, AttentionCut::Split).unwrap();
+        assert_eq!((runs[0].rows, runs[0].columns), (5_632, 4_096));
+        assert_eq!((runs[2].rows, runs[2].columns), (4_096, 5_632));
+        // the pair's query heads: 16 of 128 rows, every column; the output projection stays whole
+        assert_eq!((runs[3].rows, runs[3].columns), (2_048, 4_096));
+        assert_eq!(runs.len(), 6 * 40);
     }
 
     /// **The attention splits only where nothing keeps it whole**: the pair's shape over a

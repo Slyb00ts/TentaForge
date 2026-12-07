@@ -7,13 +7,15 @@
 // Example: let engine = span::seal_engine(&card, Some(&cards), &sealed, limits)?;
 // =============================================================================
 
-//! **What a rank holds is one rule.** The group is `crate::tp::ShardedEngine`: rank `r` of `N` holds the shares the
-//! shared residency rule cuts (`tenta_tensor_parallel::residency::OwnHeadsShape`, the one the host's span ledger and
-//! the planner read): its feed-forward rows, its value heads and the key heads they read, its key/value head of the
-//! attention layers and the query heads that read it, its rows of the vocabulary head, and every replicated tensor.
-//! [`tensor_placement`] answers each rank's weights by that rule before any load; the seal counts the bytes each rank
-//! actually read of the sealed arena and refuses by name a rank whose count is another figure, so the ledger
-//! `get_stage_ledger` answers is the placement the host cut the pool beside.
+//! **What a rank holds is one rule.** The hybrid model's group is `crate::tp::TensorGroup<Engine>`: rank `r` of `N` holds
+//! the shares the shared residency rule cuts (`tenta_tensor_parallel::residency::OwnHeadsShape`, the one the host's span
+//! ledger and the planner read): its feed-forward rows, its value heads and the key heads they read, its key/value head
+//! of the attention layers and the query heads that read it, its rows of the vocabulary head, and every replicated
+//! tensor. A dense model's group is `crate::tp::TensorGroup<DenseEngine>`, each rank its pieces of the rule's runs over
+//! the manifest (`ShardModel`, read at `span_tensor`). [`tensor_placement`] and [`dense_tensor_placement`] answer each
+//! rank's weights by that rule before any load; the seal counts the bytes each rank actually read of the sealed arena
+//! and refuses by name a rank whose count is another figure, so the ledger `get_stage_ledger` answers is the placement
+//! the host cut the pool beside.
 //!
 //! **What is refused, by name** (`span_tensor`, before any card is touched): fewer than two or more than four ranks
 //! (the model's four key/value heads, one a rank), three ranks (a rank holds whole pieces of the canonical eight),
@@ -25,6 +27,7 @@
 
 use std::sync::Arc;
 
+use crate::dense::DenseEngine;
 use crate::driver::Card;
 use crate::engine::{
     Engine, EngineError, EngineLimits, EngineShape, PassImages, SpeculativeRun, StepRow,
@@ -37,7 +40,7 @@ use crate::plugin::models::models;
 use crate::plugin::placement;
 use crate::plugin::resident_weights::ResidentWeights;
 use crate::plugin::serving::{SnapshotCopy, StepEngine};
-use crate::tp::ShardedEngine;
+use crate::tp::{GroupRank, TensorGroup};
 use tenta_device::plugin::api::{DeviceSpanApi, TensorSpanApi};
 use tenta_device::plugin::ffi as core_ffi;
 use tenta_device::plugin::groups::GroupFunction;
@@ -57,18 +60,19 @@ fn refused(why: String) -> NvidiaRefusal {
     NvidiaRefusal::NotComputed(why)
 }
 
-/// **The weights a tensor group serves**: the group's weight source cuts MXFP4 and BF16 tensors by rank, so a model whose
-/// manifest holds K-quant tensors (the Q4_K_M / Q6_K files, under any profile) is refused when the span is declared,
-/// before a byte of weights is written, instead of failing at the seal on its embedding.
+/// **The weights a tensor group serves**: the dense engine's group cuts the K-quants of its profile by the residency
+/// rule's runs; the hybrid engine's group cuts MXFP4 and BF16 tensors by rank, so a hybrid model whose manifest holds
+/// K-quant tensors (the Q4_K_M / Q6_K files) is refused when the span is declared, before a byte of weights is written,
+/// instead of failing at the seal on its embedding.
 ///
 /// # Errors
 /// The refusal names the reason.
-pub(crate) fn admit_weights(k_quant: bool) -> NvidiaResult<()> {
-    if k_quant {
+pub(crate) fn admit_weights(k_quant: bool, dense: bool) -> NvidiaResult<()> {
+    if k_quant && !dense {
         return Err(refused(
-            "a tensor group over a model with K-quant (Q4_K/Q5_K/Q6_K) tensors: the group cuts MXFP4 and BF16 tensors \
-             by rank and has no K-quant cut (token_embd.weight would fail at the seal); serve this model on one card \
-             or in the MXFP4 form"
+            "a tensor group of the hybrid engine over a model with K-quant (Q4_K/Q5_K/Q6_K) tensors: the hybrid \
+             group cuts MXFP4 and BF16 tensors by rank and has no K-quant cut (token_embd.weight would fail at the \
+             seal); serve this model on one card or in the MXFP4 form"
                 .to_owned(),
         ));
     }
@@ -206,10 +210,11 @@ fn next_order(items: &mut [usize]) -> bool {
     true
 }
 
-/// A tensor group as a sealed model holds it: the engine, its cards in rank order, the host's index of each rank's
-/// card, the limits it was cut with, what each rank read and the links its seal measured.
-pub(crate) struct NvidiaTensorGroup {
-    engine: ShardedEngine,
+/// A tensor group as a sealed model holds it: the engine (its ranks the hybrid [`Engine`] or the [`DenseEngine`]), its
+/// cards in rank order, the host's index of each rank's card, the limits it was cut with, what each rank read and the
+/// links its seal measured.
+pub(crate) struct NvidiaTensorGroup<E: GroupRank = Engine> {
+    engine: TensorGroup<E>,
     cards: Vec<Arc<Card>>,
     /// `host_ranks[r]`: the index in the host's list of the card rank `r` runs on ([`rank_order`]); every figure the
     /// host reads by rank (a stage's ledger, a link) is answered at the host's index.
@@ -220,11 +225,48 @@ pub(crate) struct NvidiaTensorGroup {
     fence_told: bool,
 }
 
-impl NvidiaTensorGroup {
+impl<E: GroupRank> NvidiaTensorGroup<E> {
+    /// Runs a group call; the first call that fences the group says why on standard error (the refusal that crosses
+    /// the ABI names only the call: the host sees a lost device and ends the model's requests).
+    fn told<T>(
+        &mut self,
+        call: impl FnOnce(&mut TensorGroup<E>) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let answer = call(&mut self.engine);
+        if !self.fence_told
+            && let Some(why) = self.engine.fenced()
+        {
+            eprintln!("tenta-backend-nvidia {why}");
+            self.fence_told = true;
+        }
+        answer
+    }
+}
+
+impl NvidiaTensorGroup<DenseEngine> {
+    /// Whether every rank takes the half-probability attention for every row.
+    pub(crate) fn half_prompt_attention(&self) -> bool {
+        self.engine.has_flash_decode()
+    }
+
+    /// The width the ranks' split attention accumulates in; `None` without split attention.
+    pub(crate) fn split_accumulate(
+        &self,
+    ) -> Option<crate::emitter::kernels::paged_flash::AttentionAccumulate> {
+        self.engine.split_accumulate()
+    }
+
+    /// Turns the half-probability prompt attention on every rank on or off.
+    pub(crate) fn set_half_prompt_attention(&mut self, on: bool) -> Result<(), EngineError> {
+        self.engine.set_half_prompt_attention(on)
+    }
+}
+
+impl NvidiaTensorGroup<Engine> {
     /// A group as a test builds one from an engine loaded directly.
     #[cfg(test)]
     pub(crate) fn of_engine(
-        engine: ShardedEngine,
+        engine: TensorGroup<Engine>,
         cards: Vec<Arc<Card>>,
         limits: EngineLimits,
     ) -> Self {
@@ -241,13 +283,13 @@ impl NvidiaTensorGroup {
 
     /// The group's engine, as a test reads its ranks.
     #[cfg(test)]
-    pub(crate) const fn sharded(&self) -> &ShardedEngine {
+    pub(crate) const fn sharded(&self) -> &TensorGroup<Engine> {
         &self.engine
     }
 
     /// The group's engine, as a test sets its ranks.
     #[cfg(test)]
-    pub(crate) const fn sharded_mut(&mut self) -> &mut ShardedEngine {
+    pub(crate) const fn sharded_mut(&mut self) -> &mut TensorGroup<Engine> {
         &mut self.engine
     }
 
@@ -268,12 +310,12 @@ impl NvidiaTensorGroup {
         self.engine.set_half_prompt_attention(on)
     }
 
-    /// [`ShardedEngine::spill_blocks`].
+    /// [`TensorGroup::<Engine>::spill_blocks`].
     fn spill_blocks(&mut self, moves: &[(u32, u32)]) -> Result<(), EngineError> {
         self.engine.spill_blocks(moves)
     }
 
-    /// [`ShardedEngine::enable_streaming`], with the group's own pool cut to the same blocks.
+    /// [`TensorGroup::<Engine>::enable_streaming`], with the group's own pool cut to the same blocks.
     fn enable_streaming(
         &mut self,
         total_blocks: usize,
@@ -284,22 +326,6 @@ impl NvidiaTensorGroup {
             .enable_streaming(total_blocks, ring_slots, part_rows)?;
         self.limits.pool_blocks = total_blocks;
         Ok(())
-    }
-
-    /// Runs a group call; the first call that fences the group says why on standard error (the refusal that crosses
-    /// the ABI names only the call: the host sees a lost device and ends the model's requests).
-    fn told<T>(
-        &mut self,
-        call: impl FnOnce(&mut ShardedEngine) -> Result<T, EngineError>,
-    ) -> Result<T, EngineError> {
-        let answer = call(&mut self.engine);
-        if !self.fence_told
-            && let Some(why) = self.engine.fenced()
-        {
-            eprintln!("tenta-backend-nvidia {why}");
-            self.fence_told = true;
-        }
-        answer
     }
 }
 
@@ -317,6 +343,8 @@ pub(crate) enum NvidiaResidentEngine {
     /// The Qwen3-VL vision tower (`qwen3vl-vision-tower`): image windows into a seat's region of rows, no decoder.
     Vision(Box<crate::vision::NvidiaVisionEngine>),
     Group(Box<NvidiaTensorGroup>),
+    /// A tensor group of the dense engine: no drafter, no image, no chained step, its pools whole at the cut.
+    DenseGroup(Box<NvidiaTensorGroup<DenseEngine>>),
 }
 
 /// **The cut a seal takes of a host KV store of `granted` bytes**: [`crate::plugin::placement::kv_host_store_cut`] of
@@ -721,8 +749,6 @@ fn one_card_only<A: NvidiaArena>(sealed: &NvidiaSealedModel<A>) -> Option<&'stat
         Some("the post-norm encoder runs on one card; a tensor group of it is not built")
     } else if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&name) {
         Some("the encoder runs on one card; a tensor group of it is not built")
-    } else if sealed.shape.is_dense() {
-        Some("the dense engine runs on one card; a tensor group of it is not built")
     } else {
         None
     }
@@ -927,16 +953,20 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
 
 #[allow(clippy::too_many_arguments)]
 /// **The engine of a sealed model, its weights read whole from the sealed arena**: on `card` alone ([`cut_engine`],
-/// then filled), or, when the load was spanned, a tensor group over `cards` (the host's list, rank zero `card`), its
-/// ranks placed on the cards by [`rank_order`] and named on standard error, each rank built from its shards of the sealed
-/// arena, held to its placement, and every link timed.
+/// then filled), or, when the load was spanned, a tensor group over `group`'s cards (the host's list, rank zero `card`),
+/// its ranks placed on the cards by [`rank_order`] and named on standard error, each rank built from its shards of the
+/// sealed arena, held to its placement, and every link timed. A dense model's group cuts its ranks by `group`'s
+/// residency model of the manifest, which its span read ([`seal_dense_group`]).
 ///
 /// # Errors
 /// What the engine refuses (crossing as `NotComputed` with its message), a rank that read another figure than its
 /// placement, or a driver refusal while timing the links.
 pub(crate) fn seal_engine<A: NvidiaArena>(
     card: &Arc<Card>,
-    cards: Option<&[Arc<Card>]>,
+    group: Option<(
+        &[Arc<Card>],
+        Option<&tenta_tensor_parallel::residency::ShardModel>,
+    )>,
     sealed: &NvidiaSealedModel<A>,
     limits: EngineLimits,
     state_format: crate::emitter::kernels::recurrence::StateFormat,
@@ -949,12 +979,12 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
     // **Gemma 4's text program on the dense engine** (profile kind 16, ADR-0016 amendment of 2026-12-02) runs on one
     // card ([`cut_engine`] cuts it, its records read whole and in place one at a time)
-    if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE && cards.is_some() {
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE && group.is_some() {
         return Err(NvidiaRefusal::NotComputed(
             placement::GEMMA4_ONE_CARD.to_owned(),
         ));
     }
-    let Some(cards) = cards else {
+    let Some((cards, dense_model)) = group else {
         let (cut, pull) = cut_engine(
             card,
             sealed,
@@ -984,11 +1014,139 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
                 .to_owned(),
         ));
     }
+    if sealed.shape.is_dense() {
+        let model = dense_model.ok_or_else(|| {
+            refused(
+                "a dense tensor group's seal reads the residency model its span read, and this load's span read none"
+                    .to_owned(),
+            )
+        })?;
+        return seal_dense_group(cards, sealed, model, limits, exchange_wire);
+    }
     let mut weights = ResidentWeights::of(sealed);
     let expected =
         crate::tp::rank_weight_bytes(&sealed.shape, cards.len()).map_err(not_computed)?;
     let shapes = crate::tp::rank_shapes(&sealed.shape, cards.len()).map_err(not_computed)?;
-    let levels = ranks_alike(&shapes, &expected)
+    let (host_ranks, names) = placed_ranks(cards, &shapes, &expected);
+    let cards: Vec<Arc<Card>> = host_ranks
+        .iter()
+        .map(|&host| Arc::clone(&cards[host]))
+        .collect();
+    let cards = &cards[..];
+    let engine = TensorGroup::<Engine>::from_source(
+        cards,
+        sealed.shape,
+        &mut weights,
+        limits,
+        None,
+        exchange_wire,
+    )
+    .map_err(not_computed)?;
+    hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
+    let links = links_of(
+        &crate::tp::measure_links(cards).map_err(not_computed)?,
+        &host_ranks,
+    );
+    Ok(NvidiaResidentEngine::Group(Box::new(NvidiaTensorGroup {
+        engine,
+        cards: cards.to_vec(),
+        host_ranks,
+        limits,
+        links,
+        fence_told: false,
+    })))
+}
+
+/// **A dense model's tensor group, sealed** ([`seal_engine`]): its ranks placed on `cards` by [`rank_order`], each cut by
+/// the residency rule's `model` of the manifest (`crate::tp::TensorGroup::<DenseEngine>::from_source`) from the sealed
+/// arena's weights span, read in place, its bytes held to the rule's ranges and to its placement, and every link timed.
+///
+/// # Errors
+/// What the group refuses (an attention the rule keeps whole is refused by name), a rank that read another figure than
+/// its placement, or a driver refusal.
+fn seal_dense_group<A: NvidiaArena>(
+    cards: &[Arc<Card>],
+    sealed: &NvidiaSealedModel<A>,
+    model: &tenta_tensor_parallel::residency::ShardModel,
+    limits: EngineLimits,
+    exchange_wire: Option<crate::tp::ExchangeWire>,
+) -> NvidiaResult<NvidiaResidentEngine> {
+    let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    let ranks = cards.len();
+    let cuts = (0..ranks)
+        .map(|rank| crate::tp::DenseCut::of(model, rank, ranks))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(not_computed)?;
+    let expected = cuts
+        .iter()
+        .map(crate::tp::DenseCut::rank_weight_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(not_computed)?;
+    let shapes = cuts
+        .iter()
+        .map(|cut| {
+            cut.rank_shape(&sealed.shape.dense())
+                .map(|(shape, _)| EngineShape::of_dense(&shape))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(not_computed)?;
+    let (host_ranks, names) = placed_ranks(cards, &shapes, &expected);
+    let cards: Vec<Arc<Card>> = host_ranks
+        .iter()
+        .map(|&host| Arc::clone(&cards[host]))
+        .collect();
+    let (base, length) = sealed.weights_span;
+    let read = |at: u64, out: &mut [u8]| -> Result<(), EngineError> {
+        if at
+            .checked_add(out.len() as u64)
+            .is_none_or(|end| end > length)
+        {
+            return Err(EngineError("a read past the weights span".into()));
+        }
+        sealed
+            .arena
+            .read_at(base + at, out)
+            .map_err(|refusal| EngineError(format!("the sealed arena: {refusal:?}")))
+    };
+    let weights = crate::tp::DenseWeights {
+        model,
+        records: &sealed.metadata.sources,
+        read: &read,
+    };
+    let engine = TensorGroup::<DenseEngine>::from_source(
+        &cards,
+        sealed.shape,
+        &weights,
+        &mut ResidentWeights::of(sealed),
+        (limits, None),
+        exchange_wire,
+    )
+    .map_err(not_computed)?;
+    hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
+    let links = links_of(
+        &crate::tp::measure_links(&cards).map_err(not_computed)?,
+        &host_ranks,
+    );
+    Ok(NvidiaResidentEngine::DenseGroup(Box::new(
+        NvidiaTensorGroup {
+            engine,
+            cards,
+            host_ranks,
+            limits,
+            links,
+            fence_told: false,
+        },
+    )))
+}
+
+/// **Which card each rank of a group runs on** ([`rank_order`], over the PCI levels where ranks 1.. hold alike) and the
+/// cards' names in rank order, said on standard error.
+fn placed_ranks(
+    cards: &[Arc<Card>],
+    shapes: &[EngineShape],
+    expected: &[u64],
+) -> (Vec<usize>, Vec<String>) {
+    let levels = ranks_alike(shapes, expected)
         .then(|| {
             crate::driver::nvml_topology_levels(
                 &cards
@@ -1002,13 +1160,9 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         })
         .flatten();
     let host_ranks = rank_order(cards.len(), levels.as_deref());
-    let cards: Vec<Arc<Card>> = host_ranks
+    let names: Vec<String> = host_ranks
         .iter()
-        .map(|&host| Arc::clone(&cards[host]))
-        .collect();
-    let names: Vec<String> = cards
-        .iter()
-        .map(|card| crate::tp::card_name(card))
+        .map(|&host| crate::tp::card_name(&cards[host]))
         .collect();
     eprintln!(
         "tenta-backend-nvidia tensor_ranks order={} cards={}",
@@ -1019,29 +1173,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
             .join(","),
         names.join(",")
     );
-    let cards = &cards[..];
-    let engine = ShardedEngine::from_source(
-        cards,
-        sealed.shape,
-        &mut weights,
-        limits,
-        None,
-        exchange_wire,
-    )
-    .map_err(not_computed)?;
-    hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
-    let links = links_of(
-        &ShardedEngine::measure_links(cards).map_err(not_computed)?,
-        &host_ranks,
-    );
-    Ok(NvidiaResidentEngine::Group(Box::new(NvidiaTensorGroup {
-        engine,
-        cards: cards.to_vec(),
-        host_ranks,
-        limits,
-        links,
-        fence_told: false,
-    })))
+    (host_ranks, names)
 }
 
 impl NvidiaResidentEngine {
@@ -1059,6 +1191,11 @@ impl NvidiaResidentEngine {
                 group.engine.shape().hidden,
                 group.engine.exchange_wire(),
             ),
+            Self::DenseGroup(group) => crate::plugin::composition::of_group(
+                group.engine.ranks() as u32,
+                group.engine.shape().hidden,
+                group.engine.exchange_wire(),
+            ),
         }
     }
 
@@ -1066,6 +1203,7 @@ impl NvidiaResidentEngine {
     pub(crate) fn exchange_wire(&self) -> Option<crate::tp::ExchangeWire> {
         match self {
             Self::Group(group) => Some(group.engine.exchange_wire()),
+            Self::DenseGroup(group) => Some(group.engine.exchange_wire()),
             _ => None,
         }
     }
@@ -1080,6 +1218,7 @@ impl NvidiaResidentEngine {
             | Self::Whisper(_)
             | Self::Vision(_) => &[],
             Self::Group(group) => &group.links,
+            Self::DenseGroup(group) => &group.links,
         }
     }
 
@@ -1090,30 +1229,62 @@ impl NvidiaResidentEngine {
     /// # Errors
     /// A figure past 64 bits or a card that reports no memory.
     pub(crate) fn rank_ledger(&self, stage: u32) -> NvidiaResult<Option<PlacementLedgerRepr>> {
-        let Self::Group(group) = self else {
-            return Ok(None);
-        };
-        let Some(rank) = group
+        match self {
+            Self::Group(group) => group.rank_ledger(
+                stage,
+                |rank| {
+                    group
+                        .engine
+                        .rank_shape(rank)
+                        .map_err(|error| refused(error.0))
+                },
+                group.engine.loaded_weight_bytes(),
+            ),
+            // a dense rank's weights as its card holds them, the figure its placement answers
+            Self::DenseGroup(group) => group.rank_ledger(
+                stage,
+                |rank| {
+                    group
+                        .engine
+                        .rank_shapes()
+                        .get(rank)
+                        .copied()
+                        .ok_or_else(|| refused(format!("no rank {rank}")))
+                },
+                &group.engine.weights_on_cards(),
+            ),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl<E: GroupRank> NvidiaTensorGroup<E> {
+    /// **Stage `stage`'s ledger** ([`NvidiaResidentEngine::rank_ledger`]): the rank on the host's card `stage`, over its own
+    /// shape (`shape_of`), its weights (`weights`, in rank order) and its card; `None` for a stage past the group.
+    ///
+    /// # Errors
+    /// A figure past 64 bits or a card that reports no memory.
+    fn rank_ledger(
+        &self,
+        stage: u32,
+        shape_of: impl Fn(usize) -> NvidiaResult<EngineShape>,
+        weights: &[u64],
+    ) -> NvidiaResult<Option<PlacementLedgerRepr>> {
+        let Some(rank) = self
             .host_ranks
             .iter()
             .position(|&host| host == stage as usize)
         else {
             return Ok(None);
         };
-        let (Some(card), Some(weights)) = (
-            group.cards.get(rank),
-            group.engine.loaded_weight_bytes().get(rank),
-        ) else {
+        let (Some(card), Some(weights)) = (self.cards.get(rank), weights.get(rank)) else {
             return Ok(None);
         };
-        let shape = group
-            .engine
-            .rank_shape(rank)
-            .map_err(|error| refused(error.0))?;
+        let shape = shape_of(rank)?;
         let report = placement::report(&crate::plugin::card::CardFacts::of_card(card))?;
         crate::plugin::seats::placement_ledger(
             &shape,
-            &group.limits,
+            &self.limits,
             *weights,
             report.device_total,
             report.device_free,
@@ -1206,6 +1377,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Vision(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Group(group) => group.engine.set_table_row(slot, row),
+            Self::DenseGroup(group) => group.engine.set_table_row(slot, row),
         }
     }
 
@@ -1232,6 +1404,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Vision(engine) => StepEngine::reset_slot(&**engine, slot),
             Self::Group(group) => group.engine.reset_slot(slot),
+            Self::DenseGroup(group) => group.engine.reset_slot(slot),
         }
     }
 
@@ -1244,6 +1417,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Vision(engine) => StepEngine::step(&mut **engine, rows, per_seat),
             Self::Group(group) => group.told(|engine| engine.step(rows, per_seat)),
+            Self::DenseGroup(group) => group.told(|engine| engine.step(rows, per_seat)),
         }
     }
 
@@ -1257,6 +1431,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => StepEngine::step_prompt(&mut **engine, rows, per_seat, headless),
             Self::Card(engine) => StepEngine::step_prompt(&mut **engine, rows, per_seat, headless),
             Self::Group(group) => group.told(|engine| engine.step_prompt(rows, per_seat, headless)),
+            Self::DenseGroup(group) => {
+                group.told(|engine| engine.step_prompt(rows, per_seat, headless))
+            }
             _ if headless => StepEngine::step_headless(self, rows, per_seat),
             _ => StepEngine::step(self, rows, per_seat),
         }
@@ -1299,6 +1476,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Vision(engine) => StepEngine::step_headless(&mut **engine, rows, per_seat),
             Self::Group(group) => group.told(|engine| engine.step_headless(rows, per_seat)),
+            Self::DenseGroup(group) => {
+                group.told(|engine| engine.step_prompt(rows, per_seat, true))
+            }
         }
     }
 
@@ -1367,6 +1547,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::logits(&**engine, row),
             Self::Vision(engine) => StepEngine::logits(&**engine, row),
             Self::Group(group) => group.engine.logits(row),
+            Self::DenseGroup(group) => group.engine.logits(row),
         }
     }
 
@@ -1376,6 +1557,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::Vision(engine) => StepEngine::step_picks(&mut **engine, rows),
             Self::Group(group) => group.told(|engine| engine.step_picks(rows)).map(Some),
+            Self::DenseGroup(group) => group.told(|engine| engine.step_picks(rows)).map(Some),
             _ => {
                 StepEngine::step(self, rows, 1)?;
                 Ok(None)
@@ -1389,6 +1571,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::Vision(engine) => StepEngine::greedy_picks(&mut **engine, rows),
             Self::Group(group) => group.engine.greedy_picks(rows).map(Some),
+            Self::DenseGroup(group) => group.engine.greedy_picks(rows).map(Some),
             _ => Ok(None),
         }
     }
@@ -1401,6 +1584,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::sampled_picks(&mut **engine, picks),
             Self::Dense(engine) => StepEngine::sampled_picks(&mut **engine, picks),
             Self::Group(group) => group.told(|engine| engine.sampled_picks(picks)),
+            Self::DenseGroup(group) => group.engine.sampled_picks(picks).map(Some),
             _ => Ok(None),
         }
     }
@@ -1413,6 +1597,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::Group(group) => group.engine.logits_rows_into(wanted, into),
+            Self::DenseGroup(group) => group.engine.logits_rows_into(wanted, into),
             Self::Dense(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::Encoder(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
             Self::PostNorm(engine) => StepEngine::logits_rows_into(&mut **engine, wanted, into),
@@ -1510,6 +1695,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Vision(engine) => StepEngine::logits_into(&mut **engine, into),
             Self::Group(group) => group.engine.logits_into(into),
+            Self::DenseGroup(group) => group.engine.logits_into(into),
         }
     }
 
@@ -1523,6 +1709,8 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Vision(engine) => StepEngine::record_decode_graphs(&mut **engine, rows),
             // a rank records its own counts (`engine::group_warm_counts`), which reach past a card's
             Self::Group(group) => group.engine.record_decode_graphs(usize::MAX),
+            // a dense rank records a decode graph at its first step of a row count
+            Self::DenseGroup(_) => Ok(0),
         }
     }
 
@@ -1535,7 +1723,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             Self::Vision(engine) => StepEngine::kv_image_bytes(&**engine, blocks),
             // a group keeps its cache in pieces on its cards and exports none of it
-            Self::Group(_) => 0,
+            Self::Group(_) | Self::DenseGroup(_) => 0,
         }
     }
 
@@ -1569,7 +1757,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::PostNorm(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Whisper(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
             Self::Vision(engine) => StepEngine::export_blocks(&**engine, blocks, start, window),
-            Self::Group(_) => Err(EngineError(
+            Self::Group(_) | Self::DenseGroup(_) => Err(EngineError(
                 "a tensor group does not export its key/value blocks".into(),
             )),
         }
@@ -1737,6 +1925,8 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Vision(engine) => StepEngine::snapshot_page_bytes(&**engine),
             Self::Group(group) => group.engine.snapshot_page_bytes(),
+            // a dense seat keeps nothing but its table row and its blocks
+            Self::DenseGroup(_) => 0,
         }
     }
 
@@ -1858,6 +2048,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Vision(engine) => StepEngine::snapshot_slot(&**engine, slot),
             Self::Group(group) => group.engine.snapshot_slot(slot),
+            Self::DenseGroup(group) => group.engine.reset_slot(slot).map(|()| Vec::new()),
         }
     }
 
@@ -1885,6 +2076,10 @@ impl StepEngine for NvidiaResidentEngine {
                 StepEngine::snapshot_slot_window(&**engine, slot, offset, window)
             }
             Self::Group(group) => group.engine.snapshot_slot_window(slot, offset, window),
+            Self::DenseGroup(group) => {
+                group.engine.reset_slot(slot)?;
+                crate::plugin::empty_page_window(offset, window)
+            }
         }
     }
 
@@ -1897,6 +2092,14 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Vision(engine) => StepEngine::restore_slot(&**engine, slot, page),
             Self::Group(group) => group.engine.restore_slot(slot, page),
+            Self::DenseGroup(group) => {
+                group.engine.reset_slot(slot)?;
+                if page.is_empty() {
+                    Ok(())
+                } else {
+                    Err(EngineError("a snapshot page of another size".into()))
+                }
+            }
         }
     }
 
@@ -1924,6 +2127,8 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Vision(engine) => StepEngine::enable_verify(&mut **engine, lanes),
             Self::Group(group) => group.told(|engine| engine.enable_verify(lanes)),
+            // nothing to allocate: a verify pass is the ordinary decode step over the proposed rows
+            Self::DenseGroup(_) => Ok(()),
         }
     }
 
@@ -1936,6 +2141,19 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Vision(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Group(group) => group.told(|engine| engine.verify_step(runs)),
+            Self::DenseGroup(group) => {
+                let rows: Vec<StepRow> = runs
+                    .iter()
+                    .flat_map(|run| {
+                        run.tokens.iter().enumerate().map(|(i, &token)| StepRow {
+                            slot: run.slot,
+                            token,
+                            position: run.first + i as u32,
+                        })
+                    })
+                    .collect();
+                group.told(|engine| engine.step(&rows, 1))
+            }
         }
     }
 
@@ -1948,6 +2166,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Vision(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Group(group) => group.told(|engine| engine.commit_verified(commits)),
+            Self::DenseGroup(group) => commits
+                .iter()
+                .try_for_each(|&(slot, _)| group.engine.reset_slot(slot as usize)),
         }
     }
 
@@ -1960,6 +2181,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Vision(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Group(group) => group.engine.cancel_verify(slot),
+            Self::DenseGroup(_) => {}
         }
     }
 
@@ -1972,6 +2194,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Vision(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Group(group) => group.engine.attach_dflash(shape, image),
+            Self::DenseGroup(_) => Err(EngineError(
+                "a tensor group of the dense engine carries no drafter".into(),
+            )),
         }
     }
 
@@ -1992,6 +2217,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Vision(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Group(group) => group.engine.dflash_can_draft(slot, positions),
+            Self::DenseGroup(_) => false,
         }
     }
 
@@ -2004,6 +2230,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::dflash_block(&**engine),
             Self::Vision(engine) => StepEngine::dflash_block(&**engine),
             Self::Group(group) => group.engine.dflash_block(),
+            Self::DenseGroup(_) => 0,
         }
     }
 
@@ -2119,6 +2346,9 @@ impl StepEngine for NvidiaResidentEngine {
                 StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
             }
             Self::Group(group) => group.engine.dflash_draft_one(seat, anchor, want),
+            Self::DenseGroup(_) => Err(EngineError(
+                "a tensor group of the dense engine carries no drafter".into(),
+            )),
         }
     }
 
@@ -2301,7 +2531,8 @@ impl StepEngine for NvidiaResidentEngine {
             | Self::PostNorm(_)
             | Self::Whisper(_)
             | Self::Vision(_)
-            | Self::Group(_) => None,
+            | Self::Group(_)
+            | Self::DenseGroup(_) => None,
         }
     }
 
@@ -2377,6 +2608,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn lost(&self) -> Option<String> {
         match self {
             Self::Group(group) => group.engine.fenced(),
+            Self::DenseGroup(group) => group.engine.fenced(),
             _ => None,
         }
     }
@@ -2576,6 +2808,111 @@ pub(crate) fn tensor_placement_with(
             },
         )
         .collect())
+}
+
+/// **What every rank of a dense model's group of `query.ranks` holds** (`get_tensor_placement` of a dense shape), by the
+/// residency rule over the model's `manifest` (the figures the group's seal holds its ranks to): each rank's key-head
+/// share and the query heads that read it, its pool block over its own key heads, its weights as its card holds them
+/// ([`crate::tp::DenseCut::rank_weights_on_card`] on a card that shares the host's memory or not, `integrated`), its
+/// exchange's areas and its own shape's working set at the query's seats, positions and pass. The `Err` is the reason
+/// the group is not run: a size other than 2 or 4, a cache other than f16, a pass past the engine's, or an attention the
+/// rule keeps whole (named), which crosses `UNSUPPORTED`. Beside them each rank's working set carries the rounding of
+/// the one allocation its pools are cut from ([`crate::dense::POOL_ARENA_ROUNDING`]).
+pub(crate) fn dense_tensor_placement(
+    shape: &ModelShapeRepr,
+    manifest: &tenta_execution_artifact::ExecutionManifest,
+    query: &TensorPlacementQueryRepr,
+    verify_lanes: Option<u64>,
+    (card_total, compute_capability, integrated): (Option<u64>, Option<(u32, u32)>, bool),
+) -> Result<Vec<TensorPlacementRepr>, String> {
+    let ranks = query.ranks as usize;
+    if !matches!(ranks, 2 | 4) {
+        return Err(format!(
+            "a tensor group of {ranks} ranks: the dense engine's group runs over 2 or 4 cards"
+        ));
+    }
+    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
+        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
+    {
+        return Err(
+            "the dense engine's tensor group holds f16 keys beside f16 values and no other pair"
+                .to_owned(),
+        );
+    }
+    if query.chunk_tokens > placement::NVIDIA_LONGEST_PROMPT_PASS {
+        return Err(format!(
+            "a prompt pass of {} rows: the engine's pass is at most {}",
+            query.chunk_tokens,
+            placement::NVIDIA_LONGEST_PROMPT_PASS
+        ));
+    }
+    let whole = placement::engine_shape(shape).map_err(|e| e.to_string())?;
+    let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(
+        manifest,
+        &crate::tp::dense_facts(&whole.dense()),
+    )
+    .map_err(|e| e.to_string())?;
+    let rows = placement::packed_prompt_rows(
+        &whole,
+        card_total,
+        compute_capability,
+        u64::from(query.ranks),
+    );
+    let limits = placement::engine_limits_rows(
+        query.seats,
+        query.positions,
+        query.chunk_tokens,
+        rows,
+        verify_lanes,
+    )
+    .map_err(|e| e.to_string())?;
+    let exchange = crate::tp::dense_exchange_bytes(&whole, &limits, ranks);
+    (0..ranks)
+        .map(|rank| {
+            let cut = crate::tp::DenseCut::of(&model, rank, ranks).map_err(|e| e.0)?;
+            let (own, _) = cut.rank_shape(&whole.dense()).map_err(|e| e.0)?;
+            let weight_bytes = cut
+                .rank_weights_on_card(&manifest.profile.name, &manifest.tensors, integrated)
+                .map_err(|e| e.0)?;
+            // the rank's working set is one card's of its own shape
+            let own_repr = ModelShapeRepr {
+                query_heads: u64::from(own.q_heads),
+                kv_heads: u64::from(own.kv_heads),
+                kv_elements: u64::from(own.kv_heads * own.head_dim),
+                feed_forward: u64::from(own.feed_forward),
+                ..*shape
+            };
+            let working = placement::working_set_in_mode(
+                tenta_cache::one_budget::PoolMode::Seats,
+                &own_repr,
+                (query.seats, query.positions, query.chunk_tokens),
+                4,
+                verify_lanes,
+                card_total,
+                compute_capability,
+                None,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            // and the rounding of the one allocation its pools are cut from (`dense::dense_pools`)
+            let pool_rounding = crate::dense::POOL_ARENA_ROUNDING;
+            Ok(TensorPlacementRepr {
+                struct_size: std::mem::size_of::<TensorPlacementRepr>(),
+                rank: rank as u32,
+                layout: TensorPlacementRepr::LAYOUT_KEY_HEADS,
+                whole_reason: 0,
+                cached_key_heads: own.kv_heads,
+                key_groups: 1,
+                slices: 1,
+                cache_bytes_per_block: EngineShape::of_dense(&own).kv_block_bytes_per_layer(),
+                weight_bytes,
+                exchange_bytes: exchange,
+                working_allocations: working.allocations,
+                working_bytes: working.bytes + pool_rounding,
+                working_budgeted: working.budgeted + pool_rounding,
+            })
+        })
+        .collect()
 }
 
 /// The working set's record as group 18 answers one card's (for the tests' comparison with a rank's).
@@ -2815,14 +3152,52 @@ extern "C" fn get_tensor_placement(
         {
             return Status::INVALID;
         }
-        let (card_total, capability) = match executor::backend().model_device(device, function) {
-            Ok(model_device) => (
-                Some(model_device.card.info().total_memory),
-                Some(model_device.card.info().compute_capability),
-            ),
-            Err(refusal) => return refusal.cross(),
-        };
-        let answered = if planned {
+        let (card_total, capability, integrated) =
+            match executor::backend().model_device(device, function) {
+                Ok(model_device) => (
+                    Some(model_device.card.info().total_memory),
+                    Some(model_device.card.info().compute_capability),
+                    model_device.card.info().integrated,
+                ),
+                Err(refusal) => return refusal.cross(),
+            };
+        // a dense model's ranks are the residency rule's cut of its manifest
+        let dense = tenta_pool_runtime::gemma4_of(&shape).is_ok_and(|gemma| gemma.is_none())
+            && placement::engine_shape(&shape).is_ok_and(|engine| engine.is_dense());
+        let answered = if dense {
+            let roles = if planned {
+                match core_ffi::with_slice_bounded(
+                    function,
+                    plan,
+                    tenta_device::plugin::repr::PRECISION_PLAN_MAX_ROLES,
+                    |borrowed| Ok(borrowed.to_vec()),
+                ) {
+                    Ok(roles) => roles,
+                    Err(_) => return Status::INVALID,
+                }
+            } else {
+                Vec::new()
+            };
+            tenta_execution_artifact::ExecutionManifest::decode(bytes)
+                .map_err(|error| format!("the manifest: {error}"))
+                .and_then(|manifest| {
+                    // beside a plan the host names no pass: the working set is sized for the plan's
+                    dense_tensor_placement(
+                        &shape,
+                        &manifest,
+                        &TensorPlacementQueryRepr {
+                            chunk_tokens: if planned {
+                                crate::plugin::precision::prompt_pass(&roles)
+                            } else {
+                                query.chunk_tokens
+                            },
+                            ..query
+                        },
+                        crate::plugin::precision::verify_lanes(&roles),
+                        (card_total, capability, integrated),
+                    )
+                })
+        } else if planned {
             let roles = core_ffi::with_slice_bounded(
                 function,
                 plan,
@@ -3104,12 +3479,16 @@ mod tests {
         assert_eq!(sorted, (0..8).collect::<Vec<_>>());
     }
 
+    /// The hybrid engine's group refuses K-quant weights by name, naming its engine; the dense engine's group cuts them.
     #[test]
-    fn a_tensor_group_refuses_k_quant_weights_by_name_and_serves_the_others() {
-        let why = admit_weights(true).expect_err("K-quant weights are refused");
+    fn a_hybrid_tensor_group_refuses_k_quant_weights_by_name_and_the_dense_group_cuts_them() {
+        let why = admit_weights(true, false).expect_err("K-quant weights are refused");
         assert!(why.to_string().contains("K-quant"), "{why}");
+        assert!(why.to_string().contains("hybrid engine"), "{why}");
         assert!(why.to_string().contains("token_embd.weight"), "{why}");
-        assert!(admit_weights(false).is_ok());
+        assert!(admit_weights(false, false).is_ok());
+        assert!(admit_weights(true, true).is_ok());
+        assert!(admit_weights(false, true).is_ok());
     }
 
     fn qwen38_27b() -> ModelShapeRepr {
@@ -3262,7 +3641,8 @@ mod tests {
                 block.key_bytes_per_block + block.value_bytes_per_block
             );
             assert_eq!(placed.weight_bytes, 6_687_228_416);
-            assert_eq!(placed.exchange_bytes, 16 * rows * 5120 + 1280 + graphs);
+            // the inbox and the flag block, which takes a granule
+            assert_eq!(placed.exchange_bytes, 16 * rows * 5120 + (2 << 20) + graphs);
             assert!(placed.working_bytes < one_card.bytes);
             // the rank's own allocations and the split workspace's one
             assert_eq!(placed.working_allocations, rank_allocations + 1);

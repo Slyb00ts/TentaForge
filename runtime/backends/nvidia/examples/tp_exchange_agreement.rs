@@ -16,8 +16,8 @@ mod real {
 
     use tenta_backend_nvidia::{
         driver::Driver,
-        engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, MixedRun, StepRow},
-        tp::{ExchangeWire, ShardedEngine},
+        engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, MixedRun, StepRow},
+        tp::{ExchangeWire, TensorGroup},
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -120,14 +120,14 @@ mod real {
             .find(|w| w[0] == "--wire")
             .map_or("bf16", |w| w[1].as_str())
             .to_owned();
-        let load = |wire: &str| -> R<ShardedEngine> {
+        let load = |wire: &str| -> R<TensorGroup<Engine>> {
             let wanted = match wire {
                 "f32" | "exact" => ExchangeWire::F32,
                 "f16" => ExchangeWire::F16,
                 _ => ExchangeWire::Bf16,
             };
             let mut group =
-                ShardedEngine::load_carrying(&opened, path, limits, None, Some(wanted))?;
+                TensorGroup::<Engine>::load_carrying(&opened, path, limits, None, Some(wanted))?;
             for seat in 0..seats {
                 let row: Vec<u32> = (0..max_blocks as u32)
                     .map(|b| (seat * max_blocks) as u32 + b)
@@ -180,7 +180,7 @@ mod real {
                 .filter(|(a, b)| a[0] == b[0])
                 .count();
             if step % 10 == 0 {
-                let whole = |g: &ShardedEngine| -> R<Vec<Vec<f32>>> {
+                let whole = |g: &TensorGroup<Engine>| -> R<Vec<Vec<f32>>> {
                     (0..seats).map(|s| Ok(g.logits(s)?)).collect()
                 };
                 decode.rows(&whole(&exact)?, &whole(&bf16)?);

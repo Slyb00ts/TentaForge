@@ -75,6 +75,8 @@ mod speech;
 pub mod tables;
 mod voice;
 
+/// A sealed arena's record by name, which a tensor group's rank reads its pieces by.
+pub(crate) use model_load::{NVIDIA_DENSE_PROFILE_NAME, source_named};
 /// The step logic's engine calls, which `crate::dense_step` answers for the dense llama engine.
 pub(crate) use serving::{NvidiaSpeechRegion, ServedPoolDevice, StepEngine, empty_page_window};
 

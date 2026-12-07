@@ -34,7 +34,7 @@ use tenta_backend_nvidia::engine::{
 };
 use tenta_backend_nvidia::kernel::Target;
 use tenta_backend_nvidia::loader::GgufFile;
-use tenta_backend_nvidia::tp::ShardedEngine;
+use tenta_backend_nvidia::tp::{ExchangeWire, TensorGroup};
 
 fn bielik_file() -> &'static str {
     tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf")
@@ -1663,7 +1663,8 @@ fn group_prompt_answers(path: &str, max_rows: usize, chunk: usize, pack: bool) -
         .map(|&card| driver.open(card).expect("open a card of the group"))
         .collect();
     let limits = limits_of(seats, 1600, max_rows);
-    let mut group = ShardedEngine::load(&opened, Path::new(path), limits, Some(LAYERS)).unwrap();
+    let mut group =
+        TensorGroup::<Engine>::load(&opened, Path::new(path), limits, Some(LAYERS)).unwrap();
     for slot in 0..seats {
         let table: Vec<u32> = (0..limits.max_blocks)
             .map(|b| (slot * limits.max_blocks + b) as u32)
@@ -1829,7 +1830,8 @@ fn hybrid_tensor_group_pages_inside_a_wide_pass_are_cold_prefix_pages_and_restor
         .collect();
     let seats = 6;
     let limits = limits_of(seats, 1600, 1024);
-    let mut group = ShardedEngine::load(&opened, Path::new(&path), limits, Some(LAYERS)).unwrap();
+    let mut group =
+        TensorGroup::<Engine>::load(&opened, Path::new(&path), limits, Some(LAYERS)).unwrap();
     let table = |slot: usize| -> Vec<u32> {
         (0..limits.max_blocks)
             .map(|b| (slot * limits.max_blocks + b) as u32)
@@ -1888,7 +1890,7 @@ fn hybrid_tensor_group_pages_inside_a_wide_pass_are_cold_prefix_pages_and_restor
     group.set_table_row(4, &row).unwrap();
     group.reset_slot(4).unwrap();
     group.restore_slot(4, &inside[1]).unwrap();
-    let run = |group: &mut ShardedEngine, slot: usize, from: usize| -> [u64; 4] {
+    let run = |group: &mut TensorGroup<Engine>, slot: usize, from: usize| -> [u64; 4] {
         let mut answer = [0_u64; 4];
         let mut first = from;
         while first < TOTAL {
@@ -1914,4 +1916,135 @@ fn hybrid_tensor_group_pages_inside_a_wide_pass_are_cold_prefix_pages_and_restor
         restored, cold,
         "a prefix restored from a page inside a wide pass differs from the cold run"
     );
+}
+
+impl RowInvarianceSubject for TensorGroup<DenseEngine> {
+    fn set_table(&mut self, slot: usize, row: &[u32]) {
+        self.set_table_row(slot, row).unwrap();
+    }
+    fn reset(&mut self, slot: usize) {
+        self.reset_slot(slot).unwrap();
+    }
+    fn decode(&mut self, rows: &[StepRow]) {
+        self.step(rows, 1).unwrap();
+    }
+    fn chunk(&mut self, rows: &[StepRow], width: usize, prompt: bool) {
+        if prompt {
+            self.step_prompt(rows, width, false).unwrap();
+        } else {
+            self.step(rows, width).unwrap();
+        }
+    }
+    fn row_fingerprint(&self, row: usize) -> u64 {
+        fingerprint(&self.logits(row).unwrap())
+    }
+    fn pad_graphs(&mut self, _padded: bool) -> Option<usize> {
+        None
+    }
+    fn half_prompt(&mut self, on: bool) -> bool {
+        self.set_half_prompt_attention(on).is_ok()
+    }
+}
+
+/// The cards of a two-card group test: `TENTA_GROUP_CARDS` (card ordinals, `0,1` by default), opened.
+fn group_cards() -> Vec<Arc<Card>> {
+    let driver = Driver::load().unwrap();
+    std::env::var("TENTA_GROUP_CARDS")
+        .unwrap_or_else(|_| "0,1".to_owned())
+        .split(',')
+        .map(|card| {
+            let ordinal = card
+                .trim()
+                .parse()
+                .expect("TENTA_GROUP_CARDS: card ordinals");
+            driver.open(ordinal).expect("open a card of the group")
+        })
+        .collect()
+}
+
+/// Bielik 7B as a dense tensor group on a pair exchanging `wire`, `layers` of its layers (`None`: every layer, each
+/// rank then held to the residency rule's ranges), or `None` after a skip line where the file is not here.
+fn dense_pair(wire: ExchangeWire, layers: Option<usize>) -> Option<TensorGroup<DenseEngine>> {
+    let path = std::env::var("TENTA_BIELIK").unwrap_or_else(|_| bielik_file().to_owned());
+    if !model_is_here(&path) {
+        return None;
+    }
+    Some(
+        TensorGroup::<DenseEngine>::load(
+            &group_cards(),
+            Path::new(&path),
+            limits(),
+            layers,
+            Some(wire),
+        )
+        .unwrap(),
+    )
+}
+
+/// **A dense tensor group's rows do not depend on their batch, at both wires**: Bielik 7B (eight layers) on a pair, its
+/// attended columns gathered and its down projection all-reduced, exchanging BF16 (the default) and `f32`: every
+/// sequence alone, then 2 to 32 seats entering and leaving, prompts cut into chunks of several widths alone and beside
+/// other seats, one prompt cut several ways, with the f32-probability and the half-probability prompt attention.
+#[test]
+#[ignore = "opens cards 0 and 1 (or TENTA_GROUP_CARDS) and reads the Bielik 7B file"]
+fn dense_tensor_group_rows_do_not_depend_on_their_batch() {
+    for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+        let Some(mut group) = dense_pair(wire, Some(LAYERS)) else {
+            return;
+        };
+        all_checks(
+            &mut group,
+            32_000,
+            &format!("dense pair {}", wire.name()),
+            Some(true),
+        );
+    }
+}
+
+/// **The dense tensor group's solo digests against the golden of its architecture, group size and wire**
+/// (`evidence/TF-P02-104/solo-digests-dense-pair-<wire>-sm<major><minor>.txt`): the fixed request of
+/// [`golden_lines`] on Bielik 7B whole (every layer, each rank held to the residency rule's bytes) on a pair, at each
+/// wire. A group's bits are its own (the down projection's sums cross the wire), so they have files of their own;
+/// `TENTA_WRITE_DIGESTS=1` writes them instead of reading them, and an architecture without a file is a named skip.
+#[test]
+#[ignore = "opens cards 0 and 1 (or TENTA_GROUP_CARDS) and reads the Bielik 7B file"]
+fn dense_tensor_group_solo_digests_match_the_golden() {
+    let (major, minor) = Driver::load()
+        .unwrap()
+        .compute_capability(0)
+        .expect("the compute capability of card 0");
+    let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
+    for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../evidence/TF-P02-104/solo-digests-dense-pair-{}-{}.txt",
+            wire.name(),
+            architecture(major, minor)
+        ));
+        if !writing && !file.exists() {
+            eprintln!(
+                "SKIPPED: no golden digests for the dense pair over {} on sm_{major}{minor} ({}); write them with \
+                 TENTA_WRITE_DIGESTS=1",
+                wire.name(),
+                file.display()
+            );
+            continue;
+        }
+        let Some(mut group) = dense_pair(wire, None) else {
+            return;
+        };
+        let text = golden_lines(&mut group, 32_000, &format!("dense-pair-{}", wire.name()))
+            .join("\n")
+            + "\n";
+        if writing {
+            std::fs::write(&file, text).unwrap();
+        } else {
+            let golden = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(
+                text,
+                golden,
+                "the solo digests differ from {}",
+                file.display()
+            );
+        }
+    }
 }

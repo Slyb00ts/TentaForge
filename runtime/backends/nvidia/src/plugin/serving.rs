@@ -14107,7 +14107,8 @@ mod tests {
             ))
         } else {
             NvidiaResidentEngine::Group(Box::new(NvidiaTensorGroup::of_engine(
-                crate::tp::ShardedEngine::load(cards, &path, limits, Some(8)).expect("group"),
+                crate::tp::TensorGroup::<Engine>::load(cards, &path, limits, Some(8))
+                    .expect("group"),
                 cards.to_vec(),
                 limits,
             )))

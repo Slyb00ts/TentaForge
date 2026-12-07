@@ -1,7 +1,7 @@
 // =============================================================================
 // File: step_picks_check.rs
 // Description: Diagnostic: a tensor group's decode step with the greedy picks made behind it in one call
-//              (`ShardedEngine::step_picks`) answers the same picks and the same logits rows, bit for bit, as the
+//              (`TensorGroup::<Engine>::step_picks`) answers the same picks and the same logits rows, bit for bit, as the
 //              step followed by `greedy_picks`. Two groups of the model are loaded on the same cards and fed the
 //              same greedy continuation of a short seed, `--seats` rows a step.
 // Example: cargo run --release -p tenta-backend-nvidia --example step_picks_check -- <gguf> --cards 0,1,2,3 [--seats 1] [--steps 64]
@@ -13,8 +13,8 @@ mod real {
 
     use tenta_backend_nvidia::{
         driver::Driver,
-        engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, MixedRun, StepRow},
-        tp::ShardedEngine,
+        engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, MixedRun, StepRow},
+        tp::TensorGroup,
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -44,8 +44,8 @@ mod real {
             attention_accumulate: None,
         };
         let path = Path::new(&args[1]);
-        let load = || -> R<ShardedEngine> {
-            let mut group = ShardedEngine::load(&opened, path, limits, None)?;
+        let load = || -> R<TensorGroup<Engine>> {
+            let mut group = TensorGroup::<Engine>::load(&opened, path, limits, None)?;
             for seat in 0..seats {
                 let row: Vec<u32> = (0..max_blocks as u32)
                     .map(|b| (seat * max_blocks) as u32 + b)

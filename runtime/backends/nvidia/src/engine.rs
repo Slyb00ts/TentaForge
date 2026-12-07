@@ -1310,6 +1310,14 @@ impl S8Products {
     }
 }
 
+/// **One array of a gather by columns** ([`Exchange::gather_columns`]): this rank's `bytes` a row of `own`, rows packed,
+/// and `whole`, whose rows hold every rank's columns, rank `r`'s at byte `r * bytes` of its row.
+pub(crate) struct ColumnField<'a> {
+    pub own: &'a DeviceBuffer,
+    pub whole: &'a DeviceBuffer,
+    pub bytes: u32,
+}
+
 /// A tensor-parallel rank's exchange (`crate::tp`): every product whose contraction the group splits leaves this
 /// rank's partial sum of its pieces, which [`Exchange::all_reduce`] replaces in place with the group's sum by the
 /// rank tree before the residual add.
@@ -1354,6 +1362,18 @@ pub(crate) trait Exchange: Send {
     fn gather(
         &mut self,
         fields: &[(&DeviceBuffer, u32)],
+        rows: u32,
+        stream: Option<&Stream>,
+    ) -> R<()>;
+    /// Queues the gather by columns of `rows` rows of each of `fields` (a pair's): every rank ends holding, in each
+    /// field's `whole`, every rank's columns of every row at that rank's place.
+    ///
+    /// # Errors
+    /// A group other than a pair, a row's columns that are not whole sixteen-byte units of both arrays, a length past
+    /// the exchange's area, or a driver refusal.
+    fn gather_columns(
+        &mut self,
+        fields: &[ColumnField<'_>],
         rows: u32,
         stream: Option<&Stream>,
     ) -> R<()>;
@@ -10398,6 +10418,28 @@ impl EngineShape {
             eps: self.eps,
             feed_forward: self.feed_forward,
             vocabulary: self.vocabulary,
+        }
+    }
+
+    /// The shape of the dense engine's `shape` ([`Self::dense`]'s inverse).
+    #[must_use]
+    pub const fn of_dense(shape: &crate::dense::DenseShape) -> Self {
+        Self {
+            layers: shape.layers,
+            hidden: shape.hidden,
+            q_heads: shape.q_heads,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            rotary_dim: shape.head_dim as usize,
+            rope_base: shape.rope_base,
+            eps: shape.eps,
+            width: 0,
+            key_heads: 0,
+            value_heads: 0,
+            taps: 0,
+            interval: 1,
+            vocabulary: shape.vocabulary,
+            feed_forward: shape.feed_forward,
         }
     }
 

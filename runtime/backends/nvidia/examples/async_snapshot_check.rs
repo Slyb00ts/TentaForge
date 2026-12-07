@@ -1,7 +1,7 @@
 // =============================================================================
 // File: async_snapshot_check.rs
 // Description: Device check of the asynchronous snapshot page: the page queued into page-locked memory
-//              (`Engine::snapshot_slot_async` on one card, `ShardedEngine::snapshot_slot_async` on a tensor group,
+//              (`Engine::snapshot_slot_async` on one card, `TensorGroup::<Engine>::snapshot_slot_async` on a tensor group,
 //              every rank copying its part of one page on its own stream) is byte for byte the synchronous page at the
 //              call even though further steps of the same seat are queued behind it at once, and a seat restored from
 //              that page continues exactly as the seat that was never copied (hit == cold, logits bit for bit), whether
@@ -18,7 +18,7 @@ mod real {
         driver::{Card, Driver, Event, PinnedBuffer},
         engine::{Engine, EngineLimits, StepRow},
         loader::GgufFile,
-        tp::{GroupSnapshotCopy, ShardedEngine},
+        tp::{GroupSnapshotCopy, TensorGroup},
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -26,7 +26,7 @@ mod real {
     /// The engine under test: one card's, or a tensor group's.
     enum SnapshotEngine {
         One(Box<Engine>),
-        Group(ShardedEngine),
+        Group(TensorGroup<Engine>),
     }
 
     /// An asynchronous copy in flight.
@@ -169,7 +169,7 @@ mod real {
                     .map(|&o| driver.open(o))
                     .collect::<Result<_, _>>()?;
                 println!("tensor group over cards {ordinals:?}");
-                SnapshotEngine::Group(ShardedEngine::load(
+                SnapshotEngine::Group(TensorGroup::<Engine>::load(
                     &cards,
                     std::path::Path::new(&args[1]),
                     limits,

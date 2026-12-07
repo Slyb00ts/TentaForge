@@ -742,6 +742,47 @@ impl DenseBuffers {
     }
 }
 
+/// **What a counted pool's one allocation ([`dense_pools`]) takes past the blocks it holds, priced before its blocks are
+/// known** (a tensor group's placement, answered before the host cuts the pool): its rounding to the driver's granule, less
+/// than one granule, priced at one.
+pub(crate) const POOL_ARENA_ROUNDING: u64 = held::GRANULE;
+
+/// **The key and value pools of `layers` layers, a pair a layer, `bytes` each in blocks of `block_bytes`**: under one
+/// budget each its own reservation ([`dense_pool`]); otherwise ranges of one allocation, answered beside them (it owns
+/// them), which takes their bytes rounded once to the driver's granule, so the pools hold the blocks they are priced at
+/// within a granule (a pool of its own took its bytes rounded each: up to a granule a pool, 80 granules of a 40-layer model).
+fn dense_pools(
+    card: &Arc<Card>,
+    layers: usize,
+    (bytes, block_bytes): (usize, usize),
+    one_budget: bool,
+    maps: &mut Vec<crate::driver::GrowableBuffer>,
+) -> R<(Vec<[DeviceBuffer; 2]>, Option<DeviceBuffer>)> {
+    if one_budget {
+        let pools = (0..layers)
+            .map(|_| {
+                Ok([
+                    dense_pool(card, bytes, block_bytes, true, maps)?,
+                    dense_pool(card, bytes, block_bytes, true, maps)?,
+                ])
+            })
+            .collect::<R<Vec<_>>>()?;
+        return Ok((pools, None));
+    }
+    // (a pool of no block keeps the 16 bytes an allocation of its own took)
+    let piece = bytes.max(16);
+    let arena = plain_zeros(card, 2 * layers * piece)?;
+    let pools = (0..layers)
+        .map(|layer| {
+            Ok([
+                arena.alias(2 * layer * piece, piece).map_err(fail)?,
+                arena.alias((2 * layer + 1) * piece, piece).map_err(fail)?,
+            ])
+        })
+        .collect::<R<Vec<_>>>()?;
+    Ok((pools, Some(arena)))
+}
+
 /// **A key or value pool of `bytes`**: allocated whole, or in the one-budget mode reserved whole in address space with
 /// nothing mapped; [`DenseEngine::set_table_row`] maps the blocks a row names.
 fn dense_pool(
@@ -912,6 +953,29 @@ struct LlamaPart {
     min_blocks: u32,
 }
 
+/// **What makes a dense engine a rank of a tensor group** (`crate::tp`), given to [`DenseEngine::cut_rank`]: its
+/// exchange, how its layers' attended rows reach the output projection, and whether it computes the logits.
+pub(crate) struct DenseRankPlace {
+    pub exchange: Box<dyn crate::engine::Exchange>,
+    /// The whole attention width where the residency rule keeps the output projection whole on every rank (a pair):
+    /// the rank gathers every rank's attended columns before the projection. `None` past a pair: the projection runs
+    /// over the rank's own columns and its partial sum is all-reduced.
+    pub whole_attention: Option<u32>,
+    /// Whether the rank computes the logits (rank zero alone: every rank holds the whole residual stream).
+    pub head: bool,
+}
+
+/// **A dense engine's place in a tensor group, built**: the exchange every layer meets at and the gathered rows' arrays.
+struct DenseRank {
+    /// Borrowed mutably while a step's launches are queued (they take the engine shared).
+    exchange: std::cell::RefCell<Box<dyn crate::engine::Exchange>>,
+    /// **The whole attended rows a pair's output projection reads**: their codes, scales and sums, ranges of the gate
+    /// buffer, which nothing holds between a layer's attention and its gate product (no step buffer is added for
+    /// them). `None` past a pair.
+    gathered: Option<[DeviceBuffer; 3]>,
+    head: bool,
+}
+
 /// The resident dense model, the shared KV pool and the step buffers on one card.
 pub struct DenseEngine {
     /// The card's transfer jobs (group 44), first so they drop (their stream waited) before any pool they name.
@@ -929,6 +993,9 @@ pub struct DenseEngine {
     /// row order (the order of every image and of [`crate::engine::pool_device::PoolEngine::kv_pools`]); a layer reads its
     /// pair through its row (its slot).
     pools: Vec<[DeviceBuffer; 2]>,
+    /// **The one allocation a counted pool's pools are ranges of** ([`dense_pools`]); `None` where each pool is its own
+    /// (a one-budget reservation, Gemma 4's lanes).
+    pool_arena: Option<DeviceBuffer>,
     /// **The lanes a seat holds a table region of each** ([`DenseProgram::lanes`]): one for every program but Gemma 4's.
     lanes: usize,
     /// The block-table rows, one a region (`seat * lanes + lane`), `max_blocks` entries each.
@@ -987,6 +1054,8 @@ pub struct DenseEngine {
     /// The weights and the step buffers as accounts of the card's ledger (ADR-0069 step 2a), given back with the
     /// engine.
     _class_accounts: Vec<tenta_cache::device_ledger::Account>,
+    /// **The engine's place in a tensor group** ([`Self::cut_rank`]); `None` on one card.
+    group: Option<DenseRank>,
 }
 
 /// The tiling of a product of `n` rows for `m` tokens: [`kquant_gemm::product_tiling`], except that a decode
@@ -1007,6 +1076,48 @@ const fn dense_tiling(target: Target, n: u32, m: u32, min_blocks: u32) -> (u32, 
 /// Whether a product of `n` rows for `m` tokens (not one split into parts) takes the chained kernel.
 const fn dense_chained(n: u32, m: u32) -> bool {
     m <= 16 && n / 16 < DENSE_CHAIN_TILES
+}
+
+impl DenseRank {
+    /// **The rank `place` names, its attended rows of `attention` columns gathered into ranges of `gate`** (a step's
+    /// gate buffer of `rows` rows) where it gathers them: the codes of every row, then their scales and their sums, an
+    /// `f32` and an `i32` each 32 codes.
+    ///
+    /// # Errors
+    /// Columns that are not whole 128-element steps (each rank's share of a row of codes, scales and sums is whole
+    /// sixteen-byte units), or whole rows past the gate buffer.
+    fn of(place: DenseRankPlace, attention: u32, gate: &DeviceBuffer, rows: usize) -> R<Self> {
+        let gathered = match place.whole_attention {
+            None => None,
+            Some(whole) => {
+                // the gather by columns is a pair's, each rank's share at `rank * attention` of the whole row
+                if !attention.is_multiple_of(128) || whole != 2 * attention {
+                    return Err(EngineError(format!(
+                        "a rank attending {attention} of {whole} columns: a pair gathers two equal shares of whole \
+                         128-element steps"
+                    )));
+                }
+                let (codes, groups) = (rows * whole as usize, rows * (whole as usize / 32) * 4);
+                if codes + 2 * groups > gate.len() {
+                    return Err(EngineError(format!(
+                        "the whole attended rows ({} bytes) are past the gate buffer ({})",
+                        codes + 2 * groups,
+                        gate.len()
+                    )));
+                }
+                Some([
+                    gate.alias(0, codes).map_err(fail)?,
+                    gate.alias(codes, groups).map_err(fail)?,
+                    gate.alias(codes + groups, groups).map_err(fail)?,
+                ])
+            }
+        };
+        Ok(Self {
+            exchange: std::cell::RefCell::new(place.exchange),
+            gathered,
+            head: place.head,
+        })
+    }
 }
 
 impl DenseEngine {
@@ -1115,6 +1226,46 @@ impl DenseEngine {
             limits,
             layers_limit,
             (kv_e4m3, one_budget),
+            None,
+        )
+        .map_err(|error| {
+            if crate::engine::ran_out_of_memory(&error) {
+                EngineError(dense_out_of_memory(
+                    &shape,
+                    &limits,
+                    card.info().total_memory,
+                ))
+            } else {
+                error
+            }
+        })?;
+        Ok(EngineCut::of(engine, fill))
+    }
+
+    /// **One rank of a tensor group, cut** (`crate::tp`): [`Self::cut`] of the rank's `shape` (its query and key heads and
+    /// its feed-forward width) over `source`, the rank's pieces, with an f16 pool cut whole for the seats; every layer
+    /// meets the group's other ranks at `place`'s exchange. `layers_limit` as [`Self::cut`] (diagnostics).
+    ///
+    /// # Errors
+    /// As [`Self::cut`], and attended rows a pair cannot gather (shares of unequal widths, columns that are not whole
+    /// 128-element steps, or whole rows past the gate buffer that carries them).
+    pub(crate) fn cut_rank(
+        card: &Arc<Card>,
+        shape: &DenseShape,
+        source: &mut dyn WeightSource,
+        (limits, layers_limit): (EngineLimits, Option<usize>),
+        place: DenseRankPlace,
+    ) -> R<EngineCut<Self>> {
+        let shape = *shape;
+        shape.check()?;
+        let (engine, fill) = Self::build(
+            card,
+            shape,
+            source,
+            limits,
+            layers_limit,
+            (false, false),
+            Some(place),
         )
         .map_err(|error| {
             if crate::engine::ran_out_of_memory(&error) {
@@ -1132,7 +1283,8 @@ impl DenseEngine {
 
     /// **The engine cut**: every kernel, step buffer, pool and weight allocated, the weights not yet written; the
     /// [`WeightFill`] names each weight's destination, by its GGUF name, for its bytes as they arrive. `source` is asked
-    /// only each matrix's kind and shape.
+    /// only each matrix's kind and shape. `place` makes it a rank of a tensor group.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         card: &Arc<Card>,
         shape: DenseShape,
@@ -1140,6 +1292,7 @@ impl DenseEngine {
         limits: EngineLimits,
         layers_limit: Option<usize>,
         (kv_e4m3, one_budget): (bool, bool),
+        place: Option<DenseRankPlace>,
     ) -> R<(Self, WeightFill)> {
         // every weight and step buffer the build allocates is counted at what its allocation takes (the memory
         // contract's C6); the key and value pools are not: under one budget they are the pool account's, and a pool
@@ -1332,8 +1485,12 @@ impl DenseEngine {
         };
         let attention_width = shape.q_heads * shape.head_dim;
         let kv_width = shape.kv_heads * shape.head_dim;
+        // the output projection's contraction: the whole attention where a pair gathers the attended rows
+        let output_width = place
+            .as_ref()
+            .and_then(|place| place.whole_attention)
+            .unwrap_or(attention_width);
         let mut layers = Vec::new();
-        let mut pools = Vec::new();
         let mut pool_maps: Vec<crate::driver::GrowableBuffer> = Vec::new();
         for layer in 0..shape.layers.min(layers_limit.unwrap_or(usize::MAX)) {
             let n = |s: &str| format!("blk.{layer}.{s}");
@@ -1379,7 +1536,7 @@ impl DenseEngine {
                 )?;
                 Ok(KMatrix { data, q6, k, n })
             };
-            let out = matrix("attn_output.weight", attention_width, hidden)?;
+            let out = matrix("attn_output.weight", output_width, hidden)?;
             let down = matrix("ffn_down.weight", ffn, hidden)?;
             layers.push(DenseLayer {
                 attn_norm: norm(card, &mut fill, &n("attn_norm.weight"), hidden)?,
@@ -1388,25 +1545,16 @@ impl DenseEngine {
                 out,
                 gate_up,
                 down,
-                row: pools.len(),
+                row: layers.len(),
             });
-            pools.push([
-                dense_pool(
-                    card,
-                    pool_bytes,
-                    pool_block_bytes,
-                    one_budget,
-                    &mut pool_maps,
-                )?,
-                dense_pool(
-                    card,
-                    pool_bytes,
-                    pool_block_bytes,
-                    one_budget,
-                    &mut pool_maps,
-                )?,
-            ]);
         }
+        let (pools, pool_arena) = dense_pools(
+            card,
+            layers.len(),
+            (pool_bytes, pool_block_bytes),
+            one_budget,
+            &mut pool_maps,
+        )?;
         let max_positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let (cos, sin) =
             rotary::rotary_table(shape.rope_base, shape.head_dim as usize, max_positions);
@@ -1439,6 +1587,9 @@ impl DenseEngine {
             xd: held::step_zeros(card, widest / 32 * 4 * rows)?,
             xa: held::step_zeros(card, widest / 32 * 4 * rows)?,
         };
+        let group = place
+            .map(|place| DenseRank::of(place, attention_width, &forward.gate_b, rows))
+            .transpose()?;
         let buffers = DenseBuffers::new(card, &limits, shape.vocabulary, limits.max_blocks)?;
         let (cos, sin) = (
             held::step_upload(card, &words(&cos))?,
@@ -1456,7 +1607,7 @@ impl DenseEngine {
             buffers: forward,
             min_blocks: dense_min_blocks(card.info().compute_capability),
         }));
-        let engine = Self::assemble(
+        let mut engine = Self::assemble(
             card,
             limits,
             program,
@@ -1464,6 +1615,8 @@ impl DenseEngine {
             (buffers, kv_kernels),
             (weights_held, steps_held),
         )?;
+        engine.group = group;
+        engine.pool_arena = pool_arena;
         Ok((engine, fill))
     }
 
@@ -1493,6 +1646,7 @@ impl DenseEngine {
             limits,
             program,
             pools,
+            pool_arena: None,
             lanes,
             tables: vec![0; 4 * limits.seats * lanes * limits.max_blocks],
             origins: vec![0; limits.seats * lanes],
@@ -1534,6 +1688,7 @@ impl DenseEngine {
             _small_weights: small_weights,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
+            group: None,
         })
     }
 
@@ -1972,15 +2127,19 @@ impl DenseEngine {
                     .into(),
             ));
         }
-        let bytes = self.limits.pool_blocks
-            * kv_e4m3::block_bytes(self.program.kv_heads(), CUDA_POOL_BLOCK_POSITIONS, d) as usize;
-        for [k_pool, v_pool] in &mut self.pools {
-            // the old pools go first, so the card never holds both
-            *k_pool = plain_zeros(card, 16)?;
-            *v_pool = plain_zeros(card, 16)?;
-            *k_pool = plain_zeros(card, bytes)?;
-            *v_pool = plain_zeros(card, bytes)?;
-        }
+        let block =
+            kv_e4m3::block_bytes(self.program.kv_heads(), CUDA_POOL_BLOCK_POSITIONS, d) as usize;
+        // the old pools go first, so the card never holds both
+        let layers = self.pools.len();
+        self.pools.clear();
+        self.pool_arena = None;
+        (self.pools, self.pool_arena) = dense_pools(
+            card,
+            layers,
+            (self.limits.pool_blocks * block, block),
+            false,
+            &mut Vec::new(),
+        )?;
         self.graph_set = dense_graph_set();
         self.kv_e4m3 = Some(loaded);
         Ok(())
@@ -2438,8 +2597,26 @@ impl DenseEngine {
 
     fn step_with(&mut self, rows: &[StepRow], per_seat: usize, prompt: bool) -> R<()> {
         self.queue_with(rows, per_seat, prompt)?;
+        self.settle()
+    }
+
+    /// Waits for the card to finish what a step queued, then refuses if a group rank's exchange stopped during it (a
+    /// wait past its bound: the step's sums are not the group's).
+    ///
+    /// # Errors
+    /// A driver refusal or the stopped exchange, named.
+    pub(crate) fn settle(&self) -> R<()> {
         self.card.synchronize()?;
-        Ok(())
+        self.group
+            .as_ref()
+            .map_or(Ok(()), |rank| rank.exchange.borrow().check())
+    }
+
+    /// A group rank's exchange epoch and stop record; `None` on one card.
+    pub(crate) fn exchange_record(&self) -> Option<R<crate::tp::StopRecord>> {
+        self.group
+            .as_ref()
+            .map(|rank| rank.exchange.borrow().record())
     }
 
     /// **A prompt step whose logits are those of `read`'s rows of each seat** (decision 7): each seat's last row
@@ -2458,8 +2635,7 @@ impl DenseEngine {
             ));
         }
         self.queue_reading(rows, per_seat, true, read)?;
-        self.card.synchronize()?;
-        Ok(())
+        self.settle()
     }
 
     /// [`Self::step_with`] without the wait: the rows written and the launches queued on the engine's stream.
@@ -2862,10 +3038,16 @@ impl DenseEngine {
             )?;
             Ok(())
         };
-        // the product of the quantised rows the last `quantise` left; `parts` splits its rows into outputs of
-        // their own (the widths of all but the last)
+        // the product of quantised rows (`input`: codes, scales and sums; the ones the last `quantise` left, or a pair's
+        // gathered rows); `parts` splits its rows into outputs of their own (the widths of all but the last)
         let min_blocks = llama.min_blocks;
-        let products = |w: &KMatrix, outs: &[&DeviceBuffer], parts: &[u32], rows: u32| -> R<()> {
+        let quantised_rows = [&b.xq, &b.xd, &b.xa];
+        let products_of = |w: &KMatrix,
+                           input: [&DeviceBuffer; 3],
+                           outs: &[&DeviceBuffer],
+                           parts: &[u32],
+                           rows: u32|
+         -> R<()> {
             let (kernel, c) = if outs.len() == 1 && dense_chained(w.n, rows) {
                 let kernel = if w.q6 {
                     &kernels.q6_chain
@@ -2896,20 +3078,30 @@ impl DenseEngine {
                     .map_err(fail)?;
                 (kernel, c)
             };
-            let mut args = vec![
-                Arg::Ptr(&w.data),
-                Arg::Ptr(&b.xq),
-                Arg::Ptr(&b.xd),
-                Arg::Ptr(&b.xa),
-            ];
+            let mut args = vec![Arg::Ptr(&w.data)];
+            args.extend(input.map(Arg::Ptr));
             args.extend(outs.iter().map(|o| Arg::Ptr(o)));
             args.extend([Arg::U32(w.k), Arg::U32(w.n), Arg::U32(rows)]);
             args.extend(parts.iter().map(|&p| Arg::U32(p)));
             kernel.launch(c.grid, c.block, 0, &args, Some(stream))?;
             Ok(())
         };
+        let products = |w: &KMatrix, outs: &[&DeviceBuffer], parts: &[u32], rows: u32| -> R<()> {
+            products_of(w, quantised_rows, outs, parts, rows)
+        };
         let product = |w: &KMatrix, out: &DeviceBuffer, rows: u32| -> R<()> {
             products(w, &[out], &[], rows)
+        };
+        // a group's sum of every rank's partial of `partial`'s rows, by the rank tree, on every rank
+        let all_reduce = |partial: &DeviceBuffer, rows: u32| -> R<()> {
+            match &self.group {
+                Some(rank) => {
+                    rank.exchange
+                        .borrow_mut()
+                        .all_reduce(partial, rows * hidden, Some(stream))
+                }
+                None => Ok(()),
+            }
         };
         // the joined matrices' products, their parts into `outs` in order
         let joined_products = |groups: &[Joined], outs: &[&DeviceBuffer], rows: u32| -> R<()> {
@@ -3092,7 +3284,42 @@ impl DenseEngine {
             if !quantised {
                 quantise(&b.attn_out, q_heads * head_dim, m)?;
             }
-            product(&layer.out, &b.proj, m)?;
+            match self
+                .group
+                .as_ref()
+                .and_then(|rank| Some((rank, rank.gathered.as_ref()?)))
+            {
+                // a pair: every rank's attended columns gathered as the codes the projection reads (each rank's quantised
+                // 32-column groups are the whole row's), then the whole projection on every rank
+                Some((rank, [codes, scales, sums])) => {
+                    let width = q_heads * head_dim;
+                    let fields = [
+                        crate::engine::ColumnField {
+                            own: &b.xq,
+                            whole: codes,
+                            bytes: width,
+                        },
+                        crate::engine::ColumnField {
+                            own: &b.xd,
+                            whole: scales,
+                            bytes: width / 8,
+                        },
+                        crate::engine::ColumnField {
+                            own: &b.xa,
+                            whole: sums,
+                            bytes: width / 8,
+                        },
+                    ];
+                    rank.exchange
+                        .borrow_mut()
+                        .gather_columns(&fields, m, Some(stream))?;
+                    products_of(&layer.out, [codes, scales, sums], &[&b.proj], &[], m)?;
+                }
+                _ => {
+                    product(&layer.out, &b.proj, m)?;
+                    all_reduce(&b.proj, m)?;
+                }
+            }
             rms_quantise(&b.x, Some(&b.proj), &layer.ffn_norm, m)?;
             joined_products(&layer.gate_up, &[&b.gate_b, &b.up_b], m)?;
             let c = kquant_gemm::quantize_launch_config(layer.down.k, m).map_err(fail)?;
@@ -3112,7 +3339,12 @@ impl DenseEngine {
                 Some(stream),
             )?;
             product(&layer.down, &b.proj, m)?;
+            all_reduce(&b.proj, m)?;
             pending = true;
+        }
+        // in a group, rank zero alone computes the logits
+        if self.group.as_ref().is_some_and(|rank| !rank.head) {
+            return Ok(());
         }
         // A prompt pass needs the head of each seat's last row alone; a decode step (one row a seat) of every row.
         let head_m = if per_seat > 1 {

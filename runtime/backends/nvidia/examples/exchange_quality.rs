@@ -18,8 +18,8 @@ mod real {
 
     use tenta_backend_nvidia::{
         driver::Driver,
-        engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
-        tp::{ExchangeWire, ShardedEngine},
+        engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, StepRow},
+        tp::{ExchangeWire, TensorGroup},
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -141,13 +141,13 @@ mod real {
             .iter()
             .map(|&o| driver.open(o))
             .collect::<Result<Vec<_>, _>>()?;
-        let load = |wire: &str| -> R<ShardedEngine> {
+        let load = |wire: &str| -> R<TensorGroup<Engine>> {
             let wanted = match wire {
                 "f32" | "exact" => ExchangeWire::F32,
                 "f16" => ExchangeWire::F16,
                 _ => ExchangeWire::Bf16,
             };
-            let mut g = ShardedEngine::load_carrying(
+            let mut g = TensorGroup::<Engine>::load_carrying(
                 &opened,
                 Path::new(&args[1]),
                 limits,
@@ -160,8 +160,8 @@ mod real {
         };
         let mut exact = load("f32")?;
         let mut narrow = load(&wire)?;
-        let feed = |exact: &mut ShardedEngine,
-                    narrow: &mut ShardedEngine,
+        let feed = |exact: &mut TensorGroup<Engine>,
+                    narrow: &mut TensorGroup<Engine>,
                     rows: &[StepRow],
                     read: bool,
                     prompt: bool|

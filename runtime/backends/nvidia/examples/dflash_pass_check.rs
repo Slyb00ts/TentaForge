@@ -13,8 +13,8 @@ mod real {
 
     use tenta_backend_nvidia::{
         driver::Driver,
-        engine::{CUDA_POOL_BLOCK_POSITIONS, EngineLimits, StepRow},
-        tp::ShardedEngine,
+        engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, StepRow},
+        tp::TensorGroup,
     };
     use tenta_serving::dflash::DFlashImage;
 
@@ -35,7 +35,7 @@ mod real {
 
     /// The logits bits of the request's prefill row and of each of its decode steps.
     fn run(
-        group: &mut ShardedEngine,
+        group: &mut TensorGroup<Engine>,
         tokens: &[u32],
         beside: bool,
         pass: Option<bool>,
@@ -131,7 +131,7 @@ mod real {
             .iter()
             .map(|&o| driver.open(o))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut group = ShardedEngine::load(&opened, Path::new(&args[1]), limits, None)?;
+        let mut group = TensorGroup::<Engine>::load(&opened, Path::new(&args[1]), limits, None)?;
         for slot in 0..SEATS {
             let row: Vec<u32> = (0..max_blocks)
                 .map(|b| (slot * max_blocks + b) as u32)

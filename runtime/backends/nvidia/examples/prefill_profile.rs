@@ -16,14 +16,14 @@ mod real {
         driver::{Driver, profile},
         engine::{CUDA_POOL_BLOCK_POSITIONS, Engine, EngineLimits, StepRow},
         loader::{GgufFile, f32_values},
-        tp::ShardedEngine,
+        tp::TensorGroup,
     };
 
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
     enum Runner {
         One(Box<Engine>),
-        Group(ShardedEngine),
+        Group(TensorGroup<Engine>),
     }
 
     impl Runner {
@@ -93,7 +93,7 @@ mod real {
             Runner::One(Box::new(engine))
         } else {
             let mut group =
-                ShardedEngine::load(&opened, Path::new(&args[1]), limits, Some(layers))?;
+                TensorGroup::<Engine>::load(&opened, Path::new(&args[1]), limits, Some(layers))?;
             group.set_table_row(0, &table)?;
             Runner::Group(group)
         };

@@ -4,7 +4,7 @@
 //              one process: every rank is the single-card `Engine` over its shards, one host thread a rank, and
 //              the two products a layer whose contraction the group splits are completed by a device-flag
 //              all-reduce in the rank tree before their residual add.
-// Example: let mut group = ShardedEngine::load(&cards, path, limits, None)?; group.step(&rows, 1)?; group.logits(0)?
+// Example: let mut group = TensorGroup::<Engine>::load(&cards, path, limits, None)?; group.step(&rows, 1)?; group.logits(0)?
 // =============================================================================
 
 //! **What a rank holds** (rank `r` of `N`, the plan in [`shard::plans`], the cuts of `tenta_tensor_parallel`'s
@@ -23,7 +23,7 @@
 //!   divide them), the rows of `attn_q` of the query heads that read them (6 of 24, each its query and gate rows),
 //!   of `attn_k`/`attn_v`, their columns of `attn_output`, and their part of the KV pool.
 //! - *Vocabulary head*: rows `row_tile_shares` of `output.weight` (62080 of 248320), so each rank computes its
-//!   rows of the logits, which [`ShardedEngine::logits`] puts together; a row of logits depends on its own weights
+//!   rows of the logits, which [`TensorGroup::<Engine>::logits`] puts together; a row of logits depends on its own weights
 //!   alone.
 //! - *Replicated*: the embedding, every norm, `ssm_norm` and the output norm; every rank computes the whole
 //!   residual stream.
@@ -74,9 +74,13 @@
 //! injection: `--diagnostics nvidia-tp-fault=<rank>:<epoch>` makes that rank run no exchange from that all-reduce
 //! epoch on.
 
+mod dense_group;
+mod dense_shard;
 mod exchange;
 mod pool;
 mod shard;
+pub(crate) use dense_group::{DenseWeights, dense_exchange_bytes, dense_facts};
+pub(crate) use dense_shard::DenseCut;
 pub(crate) use shard::ROW_TILE;
 
 use std::path::Path;
@@ -85,6 +89,7 @@ use std::time::Duration;
 use tenta_device::plugin::repr::SamplingParamsRepr;
 use tenta_execution_artifact::DFlashShape;
 
+use crate::dense::DenseEngine;
 use crate::driver::{Arg, Card, Event, PinnedBuffer};
 use crate::engine::{
     Engine, EngineError, EngineLimits, EngineShape, GgufSource, Mxfp4Weight, SpeculativeRun,
@@ -98,10 +103,62 @@ fn fail<E: std::fmt::Debug>(e: E) -> EngineError {
     EngineError(format!("{e:?}"))
 }
 
-/// A tensor group of the hybrid model: one [`Engine`] a card over its shards, stepped together.
-pub struct ShardedEngine {
+/// **What a tensor group asks of its rank engine** (the hybrid [`Engine`], the [`DenseEngine`]): the name of the card it
+/// runs on, the wait for its queued work and its exchange's record, and what the group keeps of the passes it chooses for it.
+pub trait GroupRank: Send + 'static {
+    /// What the group keeps of the passes it chooses for its ranks: the hybrid group's drafter pass, nothing for others.
+    type Passes: Default + Send;
+
+    /// The name of the card the rank runs on ([`card_name`]), what a fence of its group names.
+    fn rank_name(&self) -> String;
+
+    /// Waits for every operation queued on the rank's card (bounded: an exchange's waits end by their budget).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn drain(&self) -> R<()>;
+
+    /// The rank's exchange epoch and stop record; `None` outside a group.
+    fn exchange_record(&self) -> Option<R<StopRecord>>;
+}
+
+impl GroupRank for Engine {
+    type Passes = DrafterPass;
+
+    fn rank_name(&self) -> String {
+        card_name(self.card())
+    }
+
+    fn drain(&self) -> R<()> {
+        Engine::drain(self)
+    }
+
+    fn exchange_record(&self) -> Option<R<StopRecord>> {
+        Engine::exchange_record(self)
+    }
+}
+
+impl GroupRank for DenseEngine {
+    type Passes = ();
+
+    fn rank_name(&self) -> String {
+        card_name(self.card())
+    }
+
+    fn drain(&self) -> R<()> {
+        Ok(self.card().synchronize()?)
+    }
+
+    fn exchange_record(&self) -> Option<R<StopRecord>> {
+        DenseEngine::exchange_record(self)
+    }
+}
+
+/// **A tensor group**: one rank engine a card over its shards, stepped together; the hybrid model's ranks are [`Engine`]s
+/// ([`TensorGroup<Engine>`]), a dense model's [`DenseEngine`]s ([`dense_group`]).
+pub struct TensorGroup<E: GroupRank> {
     shape: EngineShape,
-    ranks: Vec<Engine>,
+    ranks: Vec<E>,
     /// The weight bytes each rank read of its source, every tensor once (see [`Self::loaded_weight_bytes`]).
     loaded: Vec<u64>,
     /// What the group's exchange carries between cards.
@@ -110,13 +167,20 @@ pub struct ShardedEngine {
     /// refuses with it.
     fence: Fence,
     /// The ranks' workers, started with the group's first call to every rank ([`Self::together`]).
-    pool: Option<pool::RankPool>,
+    pool: Option<pool::RankPool<E>>,
+    passes: E::Passes,
+}
+
+/// **The hybrid group's choice of the drafter's pass** ([`TensorGroup::choose_pass`]).
+#[derive(Default)]
+pub struct DrafterPass {
     /// Whether a drafter is attached (every rank holds its share).
     drafting: bool,
     /// The requests the host has admitted (the seats it holds a promise for), told by the serving word.
     admitted: usize,
     last_pass: bool,
-    /// A pass forced for every step, for the pass invariance check: `None` leaves the choice to [`Self::choose_pass`].
+    /// A pass forced for every step, for the pass invariance check: `None` leaves the choice to
+    /// [`TensorGroup::choose_pass`].
     forced_pass: Option<bool>,
     /// The step ([`Self::ticks`]) each seat was last in, or zero.
     seen: Vec<u64>,
@@ -162,12 +226,12 @@ struct FenceState {
 }
 
 impl Fence {
-    /// A fence of a group whose ranks run on `cards`, in rank order.
-    fn of_cards(cards: &[&Card]) -> Self {
-        let cards = cards
+    /// A fence of a group whose ranks run on the cards `names` names, in rank order.
+    fn of_names(names: &[String]) -> Self {
+        let cards = names
             .iter()
             .enumerate()
-            .map(|(rank, card)| format!("rank {rank} on {}", card_name(card)))
+            .map(|(rank, name)| format!("rank {rank} on {name}"))
             .collect::<Vec<_>>()
             .join(", ");
         Self(Arc::new(FenceState {
@@ -197,7 +261,7 @@ impl Fence {
 
 /// **A tensor group's snapshot page being copied**, out of the cards or back into them: one event a rank, in rank
 /// order, each recorded on that rank's stream after its copies of its part of the page
-/// ([`ShardedEngine::snapshot_slot_async`], [`ShardedEngine::restore_slot_async`]).
+/// ([`TensorGroup::<Engine>::snapshot_slot_async`], [`TensorGroup::<Engine>::restore_slot_async`]).
 pub struct GroupSnapshotCopy {
     events: Vec<Event>,
     fence: Fence,
@@ -247,7 +311,7 @@ impl GroupSnapshotCopy {
 }
 
 pub use exchange::ExchangeWire;
-pub(crate) use exchange::StopRecord;
+pub use exchange::StopRecord;
 
 /// **`apply` on every item, or on none**: where an item's `apply` fails, `undo` is called on each item before it (with
 /// its index), in reverse order, and the failure is answered; the failed item is left as its own `apply` left it.
@@ -267,7 +331,7 @@ fn all_or_none<T, E>(
     Ok(())
 }
 
-impl Drop for ShardedEngine {
+impl<E: GroupRank> Drop for TensorGroup<E> {
     /// Waits for every card's queued work first (bounded by the exchange's wait budget), so no rank's buffers are
     /// freed while a peer's kernel may still read them.
     fn drop(&mut self) {
@@ -351,7 +415,7 @@ impl<S: WeightSource> WeightSource for Counted<S> {
     }
 }
 
-impl ShardedEngine {
+impl TensorGroup<Engine> {
     /// Loads the GGUF at `path` onto `cards` (rank `r` on `cards[r]`; 2, 4 or 8 sm_86 cards), each rank reading the
     /// file on its own thread and keeping its shards; `limits` and `layers_limit` as [`Engine::from_gguf`].
     ///
@@ -464,10 +528,13 @@ impl ShardedEngine {
             .collect::<R<Vec<(Engine, u64)>>>()?;
         Ok(Self::of(shape, ranks, wire))
     }
+}
 
-    fn of(shape: EngineShape, ranks: Vec<(Engine, u64)>, wire: exchange::ExchangeWire) -> Self {
-        let (ranks, loaded): (Vec<Engine>, Vec<u64>) = ranks.into_iter().unzip();
-        let fence = Fence::of_cards(&ranks.iter().map(|rank| &**rank.card()).collect::<Vec<_>>());
+impl<E: GroupRank> TensorGroup<E> {
+    /// The group of `ranks` (each rank's engine and the weight bytes it read), whole model `shape`, carrying `wire`.
+    fn of(shape: EngineShape, ranks: Vec<(E, u64)>, wire: exchange::ExchangeWire) -> Self {
+        let (ranks, loaded): (Vec<E>, Vec<u64>) = ranks.into_iter().unzip();
+        let fence = Fence::of_names(&ranks.iter().map(GroupRank::rank_name).collect::<Vec<_>>());
         Self {
             shape,
             ranks,
@@ -475,12 +542,7 @@ impl ShardedEngine {
             wire,
             fence,
             pool: None,
-            drafting: false,
-            admitted: 0,
-            last_pass: false,
-            forced_pass: None,
-            seen: Vec::new(),
-            ticks: 0,
+            passes: E::Passes::default(),
         }
     }
 
@@ -516,6 +578,89 @@ impl ShardedEngine {
         self.ranks.len()
     }
 
+    /// **The weight bytes each rank read of its source**, in rank order, each tensor once: the figure the shared
+    /// residency rule answers for a rank when the load read every layer (the hybrid group's own-heads rule,
+    /// [`rank_weight_bytes`]; the dense group's runs, [`dense_group`]).
+    #[must_use]
+    pub fn loaded_weight_bytes(&self) -> &[u64] {
+        &self.loaded
+    }
+
+    /// Runs `call` on every rank, each on its rank's worker ([`pool::RankPool`], started with the group's first call),
+    /// and returns once every card has finished: the calls that meet at the exchange must run together. A worker keeps
+    /// its card's context current from one call to the next, so no call starts a thread or sets a context.
+    ///
+    /// **A failure fences the group.** When any rank fails, every card is first let finish what it queued (each of
+    /// its waits ends by its budget), then each rank's stop record is read: the group is fenced with the first rank
+    /// whose wait timed out (else the first stopped, else the first failure), named. Only a refusal every rank made
+    /// alike, with every exchange whole and at one epoch, leaves the group running.
+    ///
+    /// # Errors
+    /// A fenced group, or the failure.
+    fn together<T: Send + 'static>(
+        &mut self,
+        call: impl Fn(&mut E) -> R<T> + Send + Sync + 'static,
+    ) -> R<Vec<T>> {
+        self.live()?;
+        let pool = match self.pool.take() {
+            Some(pool) => pool,
+            None => pool::RankPool::new(self.ranks.len())?,
+        };
+        let call: pool::RankCall<T, E> = Arc::new(call);
+        let ran = pool.run(std::mem::take(&mut self.ranks), &call);
+        self.ranks = ran.engines;
+        if ran.stopped {
+            for rank in &self.ranks {
+                let _ = rank.drain();
+            }
+            return Err(EngineError(self.fence.set("a rank worker stopped")));
+        }
+        self.pool = Some(pool);
+        self.settled(ran.answers)
+    }
+
+    /// The ranks' answers of one call, or the group fenced as [`Self::together`] fences it when any failed.
+    fn settled<T>(&mut self, answers: Vec<R<T>>) -> R<Vec<T>> {
+        if answers.iter().all(Result::is_ok) {
+            return answers.into_iter().collect();
+        }
+        for rank in &self.ranks {
+            let _ = rank.drain();
+        }
+        let records: Vec<Option<StopRecord>> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.exchange_record().and_then(Result::ok))
+            .collect();
+        let failures: Vec<(usize, &EngineError)> = answers
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, answer)| answer.as_ref().err().map(|error| (rank, error)))
+            .collect();
+        let whole = records
+            .iter()
+            .all(|record| record.is_some_and(|record| !record.stopped()))
+            && records
+                .windows(2)
+                .all(|pair| pair[0].map(|r| r.epoch) == pair[1].map(|r| r.epoch));
+        let alike = failures.len() == self.ranks.len()
+            && failures.iter().all(|(_, error)| error.0 == failures[0].1.0);
+        if whole && alike {
+            return Err(failures[0].1.clone());
+        }
+        let described = |pick: fn(&StopRecord) -> bool| {
+            records.iter().enumerate().find_map(|(rank, record)| {
+                record.filter(pick).and_then(|record| record.describe(rank))
+            })
+        };
+        let why = described(StopRecord::timed_out)
+            .or_else(|| described(StopRecord::stopped))
+            .unwrap_or_else(|| format!("rank {} failed: {}", failures[0].0, failures[0].1));
+        Err(EngineError(self.fence.set(&why)))
+    }
+}
+
+impl TensorGroup<Engine> {
     /// The nodes of each rank's recorded decode graph of `m` rows ([`Engine::graph_nodes`]).
     #[must_use]
     pub fn graph_nodes(&self, m: u32) -> Vec<Option<usize>> {
@@ -1006,14 +1151,6 @@ impl ShardedEngine {
             })
     }
 
-    /// **The weight bytes each rank read of its source**, in rank order: its shards of every split tensor (the zero
-    /// rows of `ssm_alpha`/`ssm_beta` to a whole tile included) and every replicated tensor, each tensor once. The
-    /// figure the shared residency rule answers for a rank ([`rank_weight_bytes`]) when the load read every layer.
-    #[must_use]
-    pub fn loaded_weight_bytes(&self) -> &[u64] {
-        &self.loaded
-    }
-
     /// The bytes of one seat's snapshot page: every rank's, in rank order (a rank holds its value heads' state).
     #[must_use]
     pub fn snapshot_page_bytes(&self) -> u64 {
@@ -1262,79 +1399,6 @@ impl ShardedEngine {
         })
     }
 
-    /// Runs `call` on every rank, each on its rank's worker ([`pool::RankPool`], started with the group's first call),
-    /// and returns once every card has finished: the calls that meet at the exchange must run together. A worker keeps
-    /// its card's context current from one call to the next, so no call starts a thread or sets a context.
-    ///
-    /// **A failure fences the group.** When any rank fails, every card is first let finish what it queued (each of
-    /// its waits ends by its budget), then each rank's stop record is read: the group is fenced with the first rank
-    /// whose wait timed out (else the first stopped, else the first failure), named. Only a refusal every rank made
-    /// alike, with every exchange whole and at one epoch, leaves the group running.
-    ///
-    /// # Errors
-    /// A fenced group, or the failure.
-    fn together<T: Send + 'static>(
-        &mut self,
-        call: impl Fn(&mut Engine) -> R<T> + Send + Sync + 'static,
-    ) -> R<Vec<T>> {
-        self.live()?;
-        let pool = match self.pool.take() {
-            Some(pool) => pool,
-            None => pool::RankPool::new(self.ranks.len())?,
-        };
-        let call: pool::RankCall<T> = Arc::new(call);
-        let ran = pool.run(std::mem::take(&mut self.ranks), &call);
-        self.ranks = ran.engines;
-        if ran.stopped {
-            for rank in &self.ranks {
-                let _ = rank.drain();
-            }
-            return Err(EngineError(self.fence.set("a rank worker stopped")));
-        }
-        self.pool = Some(pool);
-        self.settled(ran.answers)
-    }
-
-    /// The ranks' answers of one call, or the group fenced as [`Self::together`] fences it when any failed.
-    fn settled<T>(&mut self, answers: Vec<R<T>>) -> R<Vec<T>> {
-        if answers.iter().all(Result::is_ok) {
-            return answers.into_iter().collect();
-        }
-        for rank in &self.ranks {
-            let _ = rank.drain();
-        }
-        let records: Vec<Option<StopRecord>> = self
-            .ranks
-            .iter()
-            .map(|rank| rank.exchange_record().and_then(Result::ok))
-            .collect();
-        let failures: Vec<(usize, &EngineError)> = answers
-            .iter()
-            .enumerate()
-            .filter_map(|(rank, answer)| answer.as_ref().err().map(|error| (rank, error)))
-            .collect();
-        let whole = records
-            .iter()
-            .all(|record| record.is_some_and(|record| !record.stopped()))
-            && records
-                .windows(2)
-                .all(|pair| pair[0].map(|r| r.epoch) == pair[1].map(|r| r.epoch));
-        let alike = failures.len() == self.ranks.len()
-            && failures.iter().all(|(_, error)| error.0 == failures[0].1.0);
-        if whole && alike {
-            return Err(failures[0].1.clone());
-        }
-        let described = |pick: fn(&StopRecord) -> bool| {
-            records.iter().enumerate().find_map(|(rank, record)| {
-                record.filter(pick).and_then(|record| record.describe(rank))
-            })
-        };
-        let why = described(StopRecord::timed_out)
-            .or_else(|| described(StopRecord::stopped))
-            .unwrap_or_else(|| format!("rank {} failed: {}", failures[0].0, failures[0].1));
-        Err(EngineError(self.fence.set(&why)))
-    }
-
     /// [`Engine::enable_verify`] on every rank.
     ///
     /// # Errors
@@ -1513,8 +1577,8 @@ impl ShardedEngine {
         if attached.is_err() {
             self.detach_dflash();
         } else {
-            self.drafting = true;
-            self.seen = vec![0; self.ranks.first().map_or(0, Engine::seat_limit)];
+            self.passes.drafting = true;
+            self.passes.seen = vec![0; self.ranks.first().map_or(0, Engine::seat_limit)];
         }
         attached
     }
@@ -1522,12 +1586,12 @@ impl ShardedEngine {
     /// Tells the group how many requests the host has admitted: the drafter's pass is chosen by the larger of this and
     /// the seats seen in the last steps.
     pub fn set_admitted(&mut self, admitted: usize) {
-        self.admitted = admitted;
+        self.passes.admitted = admitted;
     }
 
     /// Takes the drafter away from every rank.
     pub fn detach_dflash(&mut self) {
-        self.drafting = false;
+        self.passes.drafting = false;
         for rank in &mut self.ranks {
             rank.detach_dflash();
             rank.join_group_drafting(false);
@@ -1538,7 +1602,7 @@ impl ShardedEngine {
     /// with a drafter attached, whatever the seats, or gives the choice back to the group (`None`). For the pass
     /// invariance check only.
     pub fn force_pass(&mut self, pass: Option<bool>) {
-        self.forced_pass = pass;
+        self.passes.forced_pass = pass;
     }
 
     /// Turns the drafter's follow staging on every rank on or off, the staged steps applied first (a check's switch).
@@ -1574,7 +1638,7 @@ impl ShardedEngine {
     /// Whether the last step ran the drafter's pass.
     #[must_use]
     pub fn last_pass_is_drafter(&self) -> bool {
-        self.last_pass
+        self.passes.last_pass
     }
 
     /// **Chooses the pass of the next step on every rank** from the seats it names: the drafter's pass while at most
@@ -1584,17 +1648,17 @@ impl ShardedEngine {
     /// Scheduling only: every choice is expected to give the same bits for a row, checked bitwise by
     /// `examples/dflash_pass_check.rs` (registered in `scripts/nvidia-row-invariance.sh`).
     fn choose_pass(&mut self, rows: impl Iterator<Item = (u32, Option<u32>)>) {
-        if !self.drafting {
+        if !self.passes.drafting {
             return;
         }
-        self.ticks += 1;
+        self.passes.ticks += 1;
         let (mut followable, mut any) = (true, false);
         for (slot, position) in rows {
             any = true;
             // a seat's first row stands for its run
-            let stamped = self.seen.get(slot as usize) == Some(&self.ticks);
-            if let Some(seen) = self.seen.get_mut(slot as usize) {
-                *seen = self.ticks;
+            let stamped = self.passes.seen.get(slot as usize) == Some(&self.passes.ticks);
+            if let Some(seen) = self.passes.seen.get_mut(slot as usize) {
+                *seen = self.passes.ticks;
             }
             if stamped {
                 continue;
@@ -1608,19 +1672,20 @@ impl ShardedEngine {
         }
         // the requests the host admitted count at once, as they are seated, not as their first steps arrive
         let live = self
+            .passes
             .seen
             .iter()
-            .filter(|at| **at != 0 && self.ticks - **at < DRAFTING_WINDOW)
+            .filter(|at| **at != 0 && self.passes.ticks - **at < DRAFTING_WINDOW)
             .count()
-            .max(self.admitted);
+            .max(self.passes.admitted);
         // a decode step turning its rotary at shifted positions runs graphs of its own: the plain pass
         let on = any
-            && self.forced_pass.unwrap_or(
+            && self.passes.forced_pass.unwrap_or(
                 live <= crate::engine::dflash_follow_seats()
                     && followable
                     && !self.ranks.iter().any(Engine::rope_shifted),
             );
-        self.last_pass = on;
+        self.passes.last_pass = on;
         for rank in &mut self.ranks {
             rank.set_drafter_pass(on);
         }
@@ -1662,7 +1727,7 @@ impl ShardedEngine {
 
     /// [`Engine::dflash_release`] on every rank.
     pub fn dflash_release(&mut self, slot: usize) {
-        if let Some(seen) = self.seen.get_mut(slot) {
+        if let Some(seen) = self.passes.seen.get_mut(slot) {
             *seen = 0;
         }
         for rank in &mut self.ranks {
@@ -1769,72 +1834,71 @@ impl ShardedEngine {
             .collect();
         self.ranks[0].dflash_walk(&raws[0], &merged)
     }
+}
 
-    /// **Measures every link of the group**, pair `(a, b)` for `a < b` in that order, as the links run while the
-    /// group computes:
-    ///
-    /// - *Woken first.* An idle card sits in its lowest performance state with its PCIe link trained down to
-    ///   generation 1, and peer copies alone do not raise it (3.4 GB/s for seconds of 32 MiB copies on a 3090 pair
-    ///   that moves 26.2 GB/s once its cards run a kernel). Every card of the group first runs a
-    ///   [`LINK_WAKE_NS`] spin kernel, all at once.
-    /// - *Latency*: a 4-byte peer copy ([`LINK_LATENCY_TIMES`] timed after [`LINK_WARM_UPS`] untimed, the median).
-    /// - *Rate*: a [`LINK_PROBE_BYTES`] (32 MiB) peer copy ([`LINK_BULK_TIMES`] timed after [`LINK_WARM_UPS`]
-    ///   untimed, the median).
-    ///
-    /// Each copy (`cuMemcpyPeer`) is timed from its queueing to both cards' synchronize, in each direction; a link's
-    /// figures are its slower direction's (the exchange moves data both ways). Four cards take about 0.2 s, the wake
-    /// kernel's module load included.
-    ///
-    /// # Errors
-    /// A driver refusal.
-    pub(crate) fn measure_links(cards: &[Arc<Card>]) -> R<Vec<MeasuredPeerLink>> {
-        wake(cards)?;
-        let buffers = cards
-            .iter()
-            .map(|card| card.alloc(LINK_PROBE_BYTES))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(fail)?;
-        let median =
-            |from: usize, to: usize, bytes: usize, times: usize| -> R<std::time::Duration> {
-                let mut timed = Vec::with_capacity(times);
-                for round in 0..LINK_WARM_UPS + times {
-                    let start = std::time::Instant::now();
-                    buffers[to].copy_from(&buffers[from], bytes).map_err(fail)?;
-                    cards[to].synchronize().map_err(fail)?;
-                    cards[from].synchronize().map_err(fail)?;
-                    if round >= LINK_WARM_UPS {
-                        timed.push(start.elapsed());
-                    }
-                }
-                timed.sort_unstable();
-                Ok(timed[timed.len() / 2])
-            };
-        let nanos = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1);
-        let mut links = Vec::new();
-        for a in 0..cards.len() {
-            for b in a + 1..cards.len() {
-                let hop =
-                    median(a, b, 4, LINK_LATENCY_TIMES)?.max(median(b, a, 4, LINK_LATENCY_TIMES)?);
-                let bulk = median(a, b, LINK_PROBE_BYTES, LINK_BULK_TIMES)?.max(median(
-                    b,
-                    a,
-                    LINK_PROBE_BYTES,
-                    LINK_BULK_TIMES,
-                )?);
-                links.push(MeasuredPeerLink {
-                    rank_a: a,
-                    rank_b: b,
-                    latency_ns: nanos(hop),
-                    bytes_per_second: (LINK_PROBE_BYTES as u128 * 1_000_000_000
-                        / u128::from(nanos(bulk)))
-                    .try_into()
-                    .unwrap_or(u64::MAX)
-                    .max(1),
-                });
+/// **Measures every link of the group**, pair `(a, b)` for `a < b` in that order, as the links run while the
+/// group computes:
+///
+/// - *Woken first.* An idle card sits in its lowest performance state with its PCIe link trained down to
+///   generation 1, and peer copies alone do not raise it (3.4 GB/s for seconds of 32 MiB copies on a 3090 pair
+///   that moves 26.2 GB/s once its cards run a kernel). Every card of the group first runs a
+///   [`LINK_WAKE_NS`] spin kernel, all at once.
+/// - *Latency*: a 4-byte peer copy ([`LINK_LATENCY_TIMES`] timed after [`LINK_WARM_UPS`] untimed, the median).
+/// - *Rate*: a [`LINK_PROBE_BYTES`] (32 MiB) peer copy ([`LINK_BULK_TIMES`] timed after [`LINK_WARM_UPS`]
+///   untimed, the median).
+///
+/// Each copy (`cuMemcpyPeer`) is timed from its queueing to both cards' synchronize, in each direction; a link's
+/// figures are its slower direction's (the exchange moves data both ways). Four cards take about 0.2 s, the wake
+/// kernel's module load included.
+///
+/// # Errors
+/// A driver refusal.
+pub(crate) fn measure_links(cards: &[Arc<Card>]) -> R<Vec<MeasuredPeerLink>> {
+    wake(cards)?;
+    let buffers = cards
+        .iter()
+        .map(|card| card.alloc(LINK_PROBE_BYTES))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(fail)?;
+    let median = |from: usize, to: usize, bytes: usize, times: usize| -> R<std::time::Duration> {
+        let mut timed = Vec::with_capacity(times);
+        for round in 0..LINK_WARM_UPS + times {
+            let start = std::time::Instant::now();
+            buffers[to].copy_from(&buffers[from], bytes).map_err(fail)?;
+            cards[to].synchronize().map_err(fail)?;
+            cards[from].synchronize().map_err(fail)?;
+            if round >= LINK_WARM_UPS {
+                timed.push(start.elapsed());
             }
         }
-        Ok(links)
+        timed.sort_unstable();
+        Ok(timed[timed.len() / 2])
+    };
+    let nanos = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1);
+    let mut links = Vec::new();
+    for a in 0..cards.len() {
+        for b in a + 1..cards.len() {
+            let hop =
+                median(a, b, 4, LINK_LATENCY_TIMES)?.max(median(b, a, 4, LINK_LATENCY_TIMES)?);
+            let bulk = median(a, b, LINK_PROBE_BYTES, LINK_BULK_TIMES)?.max(median(
+                b,
+                a,
+                LINK_PROBE_BYTES,
+                LINK_BULK_TIMES,
+            )?);
+            links.push(MeasuredPeerLink {
+                rank_a: a,
+                rank_b: b,
+                latency_ns: nanos(hop),
+                bytes_per_second: (LINK_PROBE_BYTES as u128 * 1_000_000_000
+                    / u128::from(nanos(bulk)))
+                .try_into()
+                .unwrap_or(u64::MAX)
+                .max(1),
+            });
+        }
     }
+    Ok(links)
 }
 
 /// Runs a [`LINK_WAKE_NS`] spin kernel on every card at once and waits for them: what raises an idle card's
@@ -1877,7 +1941,7 @@ const LINK_BULK_TIMES: usize = 5;
 const LINK_WAKE_NS: u64 = 20_000_000;
 
 /// One measured link of a group: ranks `rank_a < rank_b`, a four-byte peer copy's median time and a 32 MiB copy's
-/// median rate, each its slower direction's, on woken cards (see [`ShardedEngine::measure_links`]).
+/// median rate, each its slower direction's, on woken cards (see [`measure_links`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MeasuredPeerLink {
     pub(crate) rank_a: usize,
@@ -2064,7 +2128,11 @@ mod tests {
 
     /// A group of the model's first [`LAYERS`] layers over `cards`, its waits bounded by `budget` and, with
     /// `fault`, that rank running no exchange from that epoch on; seat 0's table row written.
-    fn group(cards: &[Arc<Card>], budget: Duration, fault: Option<(usize, u32)>) -> ShardedEngine {
+    fn group(
+        cards: &[Arc<Card>],
+        budget: Duration,
+        fault: Option<(usize, u32)>,
+    ) -> TensorGroup<Engine> {
         let path = test_model();
         let shape = Engine::shape_of(&GgufFile::open(&path).expect("model")).expect("shape");
         let exchanges = exchange::flag_group_with(
@@ -2077,7 +2145,7 @@ mod tests {
         )
         .expect("exchanges");
         let mut group =
-            ShardedEngine::load_over(cards, &path, shape, LIMITS, Some(LAYERS), exchanges)
+            TensorGroup::<Engine>::load_over(cards, &path, shape, LIMITS, Some(LAYERS), exchanges)
                 .expect("group");
         group.set_table_row(0, &[0, 1, 2, 3]).expect("table row");
         group
@@ -2228,7 +2296,7 @@ mod tests {
     /// chunk of every seat up to 1,024 rows, then two decode steps of every seat: each seat's last prompt row's logits,
     /// its two decode rows' logits and its whole recurrent state, folded, and last the logits of every call's head rows
     /// in call order (a pass's head reads the residual rows its last layer gathered).
-    fn halved_answers(group: &mut ShardedEngine, chunk: usize, pack: bool) -> Vec<[u64; 4]> {
+    fn halved_answers(group: &mut TensorGroup<Engine>, chunk: usize, pack: bool) -> Vec<[u64; 4]> {
         let seats = HALVED_LENGTHS.len();
         let prompts: Vec<Vec<u32>> = (0..seats).map(halved_tokens).collect();
         for slot in 0..seats {
@@ -2255,7 +2323,7 @@ mod tests {
                 }
             }
         }
-        let logits = |group: &ShardedEngine, row: usize| {
+        let logits = |group: &TensorGroup<Engine>, row: usize| {
             let row = group.logits(row).expect("logits");
             assert!(
                 row.iter().all(|value| value.is_finite()),
@@ -2366,7 +2434,8 @@ mod tests {
         let mut answers = Vec::new();
         for wide in [false, true] {
             let mut group =
-                ShardedEngine::load(&opened, &path, HALVED_LIMITS, Some(LAYERS)).expect("group");
+                TensorGroup::<Engine>::load(&opened, &path, HALVED_LIMITS, Some(LAYERS))
+                    .expect("group");
             if wide {
                 for rank in &mut group.ranks {
                     rank.take_halves_away();
@@ -2424,7 +2493,7 @@ mod tests {
             exchange::ExchangeWire::F32,
         )
         .expect("exchanges");
-        let mut group = ShardedEngine::load_over(
+        let mut group = TensorGroup::<Engine>::load_over(
             &opened,
             &path,
             shape,
@@ -2745,7 +2814,7 @@ mod tests {
     const REFERENCE_BYTES: usize = 256 << 20;
 
     /// **The seal's link figures are the links' own**: after the cards idle (their links trained down), every pair's
-    /// [`ShardedEngine::measure_links`] rate is within a factor of 1.5 of a direct 256 MiB `cuMemcpyPeer` measurement
+    /// [`TensorGroup::<Engine>::measure_links`] rate is within a factor of 1.5 of a direct 256 MiB `cuMemcpyPeer` measurement
     /// of the same pair (the slower direction), and the measurement takes under a second. What a 32 MiB copy on the
     /// idle cards moves, before anything wakes them, is printed beside it.
     #[test]
@@ -2779,7 +2848,7 @@ mod tests {
             LINK_PROBE_BYTES as f64 / start.elapsed().as_secs_f64()
         };
         let started = Instant::now();
-        let links = ShardedEngine::measure_links(&cards).expect("links");
+        let links = crate::tp::measure_links(&cards).expect("links");
         let took = started.elapsed();
         eprintln!(
             "cards {ordinals:?}: idle 32 MiB copy {:.2} GB/s; measure_links took {:.0} ms",
@@ -2988,7 +3057,7 @@ mod tests {
     }
 
     /// Runs a script's step on `group`: a pass of rows, or a verify pass of runs.
-    fn take_step(group: &mut ShardedEngine, step: &ScriptStep) -> R<()> {
+    fn take_step(group: &mut TensorGroup<Engine>, step: &ScriptStep) -> R<()> {
         if step.mixed {
             let mut runs: Vec<(u32, u32, Vec<u32>)> = Vec::new();
             for row in &step.rows {
@@ -3033,7 +3102,7 @@ mod tests {
     }
 
     /// Commits a verify step's pending runs once its logits are read; nothing for a pass of rows.
-    fn finish_step(group: &mut ShardedEngine, step: &ScriptStep) -> R<()> {
+    fn finish_step(group: &mut TensorGroup<Engine>, step: &ScriptStep) -> R<()> {
         step.verify
             .as_ref()
             .map_or(Ok(()), |kept| group.commit_verified(kept))
@@ -3056,7 +3125,7 @@ mod tests {
         limits: EngineLimits,
         tables: &[Vec<u32>],
         verify: bool,
-    ) -> ShardedEngine {
+    ) -> TensorGroup<Engine> {
         let path = test_model();
         let shape = Engine::shape_of(&GgufFile::open(&path).expect("model")).expect("shape");
         let exchanges = exchange::flag_group_with(
@@ -3069,7 +3138,7 @@ mod tests {
         )
         .expect("exchanges");
         let mut group =
-            ShardedEngine::load_over(cards, &path, shape, limits, Some(LAYERS), exchanges)
+            TensorGroup::<Engine>::load_over(cards, &path, shape, limits, Some(LAYERS), exchanges)
                 .expect("group");
         for (slot, ids) in tables.iter().enumerate() {
             group.set_table_row(slot, ids).expect("table row");
@@ -3092,7 +3161,7 @@ mod tests {
     }
 
     /// The logits rows a step answers: each seat's last row of a prompt pass, every row of a decode step.
-    fn step_logits(group: &ShardedEngine, step: &ScriptStep) -> Vec<Vec<u32>> {
+    fn step_logits(group: &TensorGroup<Engine>, step: &ScriptStep) -> Vec<Vec<u32>> {
         if step.mixed {
             let mut seats = step.rows.iter().map(|row| row.slot).collect::<Vec<_>>();
             seats.dedup();
@@ -4415,7 +4484,7 @@ mod tests {
     /// The engines a spill test steps: one card's (its pool the one-budget maps) or a tensor group's.
     enum SpillRunner {
         Card(Box<Engine>),
-        Group(ShardedEngine),
+        Group(TensorGroup<Engine>),
     }
 
     impl SpillRunner {
@@ -4646,7 +4715,7 @@ mod tests {
 
     /// The whole model on `cards` at `limits`: a tensor group of them, or one card's engine.
     enum Runner {
-        Group(ShardedEngine),
+        Group(TensorGroup<Engine>),
         Card(Box<Engine>),
     }
 
@@ -4680,7 +4749,7 @@ mod tests {
             )
             .expect("exchanges");
             Self::Group(
-                ShardedEngine::load_over(cards, &path, shape, limits, None, exchanges)
+                TensorGroup::<Engine>::load_over(cards, &path, shape, limits, None, exchanges)
                     .expect("group"),
             )
         }
@@ -4725,7 +4794,7 @@ mod tests {
             .expect("logits")
         }
 
-        fn group(&mut self) -> &mut ShardedEngine {
+        fn group(&mut self) -> &mut TensorGroup<Engine> {
             match self {
                 Self::Group(group) => group,
                 Self::Card(_) => panic!("a drafted cell runs on a tensor group"),
@@ -5190,11 +5259,145 @@ mod tests {
 }
 
 #[cfg(test)]
+mod fence_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A rank of no card: its call answers what the test sets, its exchange's record is the test's, and it counts its
+    /// drains.
+    struct HostRank {
+        name: String,
+        record: Option<StopRecord>,
+        drains: Arc<AtomicUsize>,
+    }
+
+    impl GroupRank for HostRank {
+        type Passes = ();
+
+        fn rank_name(&self) -> String {
+            self.name.clone()
+        }
+
+        fn drain(&self) -> R<()> {
+            self.drains.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn exchange_record(&self) -> Option<R<StopRecord>> {
+            self.record.map(Ok)
+        }
+    }
+
+    fn host_group(records: [Option<StopRecord>; 2]) -> (TensorGroup<HostRank>, Arc<AtomicUsize>) {
+        let drains = Arc::new(AtomicUsize::new(0));
+        let ranks = records
+            .into_iter()
+            .enumerate()
+            .map(|(rank, record)| {
+                (
+                    HostRank {
+                        name: format!("card-{rank}"),
+                        record,
+                        drains: Arc::clone(&drains),
+                    },
+                    0,
+                )
+            })
+            .collect();
+        let shape = EngineShape::of_dense(&crate::dense::DenseShape {
+            layers: 1,
+            hidden: 64,
+            q_heads: 2,
+            kv_heads: 1,
+            head_dim: 32,
+            rope_base: 1.0e4,
+            eps: 1.0e-6,
+            feed_forward: 128,
+            vocabulary: 16,
+        });
+        (
+            TensorGroup::of(shape, ranks, exchange::ExchangeWire::F32),
+            drains,
+        )
+    }
+
+    /// **A rank that fails alone fences the group by name, and every later call is refused with the same words**: the
+    /// group's ranks are drained, the fence names the failed rank, its error and every rank's card, a group call after
+    /// it runs no rank, and [`TensorGroup::fenced`] answers the words. Every rank failing alike over a whole exchange
+    /// (each record running at one epoch) is a refusal of the call's arguments and fences nothing. The dense group's
+    /// steps run through this rule ([`dense_group`]). **Mutation.** Answer the first failure without the fence, or fence
+    /// the alike refusal: this fails.
+    #[test]
+    fn a_rank_that_fails_alone_fences_the_group_and_an_alike_refusal_does_not() {
+        let (mut group, drains) = host_group([None, None]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let refused = group
+            .together(move |rank: &mut HostRank| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                if rank.name == "card-1" {
+                    Err(EngineError("the card refused a launch".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("one rank failed");
+        assert!(
+            refused.0.starts_with("tensor group fenced: rank 1 failed"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            refused.0.contains("the card refused a launch"),
+            "{}",
+            refused.0
+        );
+        assert!(
+            refused.0.contains("rank 0 on card-0, rank 1 on card-1"),
+            "{}",
+            refused.0
+        );
+        assert_eq!(drains.load(Ordering::Relaxed), 2, "every rank is drained");
+        assert_eq!(group.fenced().as_deref(), Some(refused.0.as_str()));
+        let counted = Arc::clone(&calls);
+        let again = group
+            .together(move |_: &mut HostRank| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .expect_err("a fenced group runs nothing");
+        assert_eq!(again.0, refused.0);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "no rank ran after the fence"
+        );
+
+        let running = Some(exchange::StopRecord::running(7));
+        let (mut group, _) = host_group([running, running]);
+        let refused = group
+            .together(|_: &mut HostRank| -> R<()> {
+                Err(EngineError("a row past the seats".into()))
+            })
+            .expect_err("every rank refused alike");
+        assert_eq!(refused.0, "a row past the seats");
+        assert_eq!(
+            group.fenced(),
+            None,
+            "an alike refusal over a whole exchange fences nothing"
+        );
+        group
+            .together(|_: &mut HostRank| Ok(()))
+            .expect("the group still runs");
+    }
+}
+
+#[cfg(test)]
 mod all_or_none_tests {
     use super::all_or_none;
 
     /// **A tensor group's per-rank write is every rank's or none's** (the "nothing taken" rule; the 4090's leak (2) of
-    /// 2026-11-16, `ShardedEngine::set_table_row`): a rank that refuses leaves the ranks before it undone, in reverse
+    /// 2026-11-16, `TensorGroup::<Engine>::set_table_row`): a rank that refuses leaves the ranks before it undone, in reverse
     /// order, and the ranks after it untouched; all succeed, none is undone. **Mutation.** Return on the failure without
     /// the undo, or undo the failed rank too: this fails.
     #[test]
