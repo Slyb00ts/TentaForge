@@ -126,6 +126,7 @@ mod fp8_probe;
 mod fp8_quantize_half;
 mod gated_silu_q8;
 mod gelu_tanh_half;
+mod gemma4_attention_head_rows_full_q16_kv2_fp8;
 mod gemma4_attention_head_rows_full_q32_kv4_fp8;
 mod gemma4_attention_shared_full_q32_kv4;
 mod gemma4_attention_shared_full_q32_kv4_fp8;
@@ -133,11 +134,13 @@ mod gemma4_attention_tiled_full;
 mod gemma4_attention_tiled_full_kv2;
 mod gemma4_attention_tiled_full_q16_kv1;
 mod gemma4_attention_tiled_full_q16_kv2;
+mod gemma4_attention_tiled_full_q16_kv2_fp8;
 mod gemma4_attention_tiled_full_q4_kv1;
 mod gemma4_attention_tiled_full_q8_kv1_row1024;
 mod gemma4_attention_tiled_sliding;
 mod gemma4_attention_tiled_sliding_kv2;
 mod gemma4_attention_tiled_sliding_q16_kv8;
+mod gemma4_attention_tiled_sliding_q16_kv8_fp8;
 mod gemma4_attention_tiled_sliding_q32_kv16;
 mod gemma4_attention_tiled_sliding_q32_kv16_fp8;
 mod gemma4_attention_tiled_sliding_q4_kv1;
@@ -719,6 +722,9 @@ pub enum Instruction {
     Gemma4AttentionTiledSlidingQ32Kv16Fp8Program,
     Gemma4AttentionSharedFullQ32Kv4Fp8Program,
     Gemma4AttentionHeadRowsFullQ32Kv4Fp8Program,
+    Gemma4AttentionTiledSlidingQ16Kv8Fp8Program,
+    Gemma4AttentionTiledFullQ16Kv2Fp8Program,
+    Gemma4AttentionHeadRowsFullQ16Kv2Fp8Program,
     Gemma4AttentionTiledFullQ16Kv2Program,
     Gemma4AttentionTiledSlidingQ8Kv4Program,
     Gemma4AttentionTiledFullQ8Kv1Row1024Program,
@@ -7739,6 +7745,18 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_attention_head_rows_full_q32_kv4_fp8::program());
                 return Ok(());
             }
+            Instruction::Gemma4AttentionTiledSlidingQ16Kv8Fp8Program => {
+                output.extend_from_slice(&gemma4_attention_tiled_sliding_q16_kv8_fp8::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionTiledFullQ16Kv2Fp8Program => {
+                output.extend_from_slice(&gemma4_attention_tiled_full_q16_kv2_fp8::program());
+                return Ok(());
+            }
+            Instruction::Gemma4AttentionHeadRowsFullQ16Kv2Fp8Program => {
+                output.extend_from_slice(&gemma4_attention_head_rows_full_q16_kv2_fp8::program());
+                return Ok(());
+            }
             Instruction::Gemma4AttentionTiledFullQ16Kv2Program => {
                 output.extend_from_slice(&gemma4_attention_tiled_full_q16_kv2::program());
                 return Ok(());
@@ -9327,6 +9345,36 @@ impl Emitter {
         )
     }
 
+    /// **Gemma 4: the 31B's sliding layers over its FP8 cache on a rank of a pair** (ADR-0049 amendment of 2026-12-07).
+    pub fn emit_gemma4_attention_tiled_sliding_q16_kv8_fp8(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionTiledSlidingQ16Kv8Fp8,
+        )
+    }
+
+    /// **Gemma 4: the 31B's full layers' per-head walk over its FP8 cache on a rank of a pair** (ADR-0049 amendment of 2026-12-07).
+    pub fn emit_gemma4_attention_tiled_full_q16_kv2_fp8(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionTiledFullQ16Kv2Fp8,
+        )
+    }
+
+    /// **Gemma 4: the 31B's full layers' decode attention over its FP8 cache on a rank of a pair, a tile's rows a key head's query heads** (ADR-0049 amendment of 2026-12-07).
+    pub fn emit_gemma4_attention_head_rows_full_q16_kv2_fp8(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8,
+        )
+    }
+
     /// **Gemma 4: the 31B's full layers on a rank of a pair (sixteen heads over two key heads of 512, a pool row of
     /// 2,048), every seat of a wave.**
     pub fn emit_gemma4_attention_tiled_full_q16_kv2(self) -> Result<NativeModule, EmitterError> {
@@ -10793,6 +10841,18 @@ fn gemma4_attention_shared_full_q32_kv4_fp8_program() -> [Instruction; 1] {
 
 fn gemma4_attention_head_rows_full_q32_kv4_fp8_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionHeadRowsFullQ32Kv4Fp8Program]
+}
+
+fn gemma4_attention_tiled_sliding_q16_kv8_fp8_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionTiledSlidingQ16Kv8Fp8Program]
+}
+
+fn gemma4_attention_tiled_full_q16_kv2_fp8_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionTiledFullQ16Kv2Fp8Program]
+}
+
+fn gemma4_attention_head_rows_full_q16_kv2_fp8_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionHeadRowsFullQ16Kv2Fp8Program]
 }
 
 fn gemma4_attention_tiled_full_q16_kv2_program() -> [Instruction; 1] {

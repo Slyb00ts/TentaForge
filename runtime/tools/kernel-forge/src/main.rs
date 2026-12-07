@@ -147,6 +147,32 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::GEMMA4_HEAD_ROWS_ATTENTION_FP8.1,
         ));
     }
+    // **a pair's rank of the 31B over the FP8 cache** (ADR-0049 amendment of 2026-12-07, the group's FP8 cache)
+    for (name, shape) in [
+        (
+            kernels::attention_flash_wide::GEMMA4_RANK_SLIDING_ATTENTION_FP8,
+            kernels::attention_flash_wide::GEMMA4_RANK_SLIDING_FP8_SHAPE,
+        ),
+        (
+            kernels::attention_flash_wide::GEMMA4_RANK_FULL_ATTENTION_FP8,
+            kernels::attention_flash_wide::GEMMA4_RANK_FULL_FP8_SHAPE,
+        ),
+    ] {
+        if kernel == name.0 {
+            return Some((
+                kernels::attention_flash_wide::write_gemma4_attention_fp8(shape),
+                name.1,
+            ));
+        }
+    }
+    if kernel == kernels::attention_flash_wide::GEMMA4_RANK_HEAD_ROWS_ATTENTION_FP8.0 {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_head_rows_attention_fp8(
+                kernels::attention_flash_wide::GEMMA4_RANK_FULL_FP8_SHAPE,
+            ),
+            kernels::attention_flash_wide::GEMMA4_RANK_HEAD_ROWS_ATTENTION_FP8.1,
+        ));
+    }
     if kernel == kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION_FP8.0 {
         return Some((
             kernels::attention_flash_wide::write_gemma4_shared_attention_fp8(
@@ -1493,6 +1519,18 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-head-rows-full-q32-kv4-fp8",
         "gemma4_attention_head_rows_full_q32_kv4_fp8",
+    ),
+    (
+        "gemma4-attention-tiled-sliding-q16-kv8-fp8",
+        "gemma4_attention_tiled_sliding_q16_kv8_fp8",
+    ),
+    (
+        "gemma4-attention-tiled-full-q16-kv2-fp8",
+        "gemma4_attention_tiled_full_q16_kv2_fp8",
+    ),
+    (
+        "gemma4-attention-head-rows-full-q16-kv2-fp8",
+        "gemma4_attention_head_rows_full_q16_kv2_fp8",
     ),
     (
         "gemma4-attention-tiled-sliding-q8-kv4",

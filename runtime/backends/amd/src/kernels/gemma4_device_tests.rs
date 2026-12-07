@@ -3064,7 +3064,8 @@ fn the_fp8_caches_programs_answer_the_half_programs_bits_over_the_numbers_it_hol
 /// **The 31B's full layers' head-rows program answers the shared walk's bits** (2026-12-07): the program a decode or
 /// verify wave runs (a tile's sixteen rows a key head's eight query heads over two tokens) against the shared walk over
 /// the same FP8 cache, on waves of one-row seats at a range's and a walk cycle's edges (positions 0 to 8,099), of
-/// verify blocks of 2, 7 and 16 rows, and of a seat whose rows start on an odd position, every row's bits equal; the
+/// verify blocks of 2, 7 and 16 rows, of a seat whose rows start on an odd position, and of the widest seat first with the
+/// last seat narrower than the slot (its tiles past its rows answer nothing), every row's bits equal; the
 /// engine runs either by the wave's widest seat ([`crate::emitter::gemma4_program::attention_for_rows`]), so this is
 /// what lets that choice be made by rows.
 ///
@@ -3107,6 +3108,13 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
                 .collect(),
         ),
         ("odd", verify(2, 7777, 15).collect()),
+        (
+            "narrow-last",
+            verify(2, 8000, 16)
+                .chain(verify(0, 1500, 3))
+                .chain(verify(1, 5001, 1))
+                .collect(),
+        ),
     ];
     for (name, rows) in waves {
         let queries = attention_queries(rows.len(), width, 71);
@@ -3131,6 +3139,163 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
             .count();
         println!(
             "gemma4_head_rows {name} rows={} finite={finite}/{} against_shared={differing}",
+            rows.len(),
+            head_rows.len()
+        );
+        assert_eq!(finite, head_rows.len(), "{name}");
+        assert_eq!(differing, 0, "{name}");
+    }
+}
+
+/// **A pair's rank of the 31B reads its FP8 cache as its half-precision programs read the numbers it holds**
+/// (ADR-0049 amendment of 2026-12-07, the group's FP8 cache): a pool of a rank's rows (2,048 elements, one arena of 960
+/// blocks, three seats reaching 8,100 positions) coded as the cache holds it and the same numbers in half precision.
+/// The rank's sliding program (sixteen heads over eight key heads) and its full layers' per-head walk (sixteen over two)
+/// over the codes answer every row's bits of the half-precision programs, in a batch and alone; and the full layers'
+/// head-rows program, which a decode or verify wave runs ([`crate::emitter::gemma4_program::attention_for_rows`]),
+/// answers the per-head walk's bits on waves of one-row seats, verify blocks and a seat starting on an odd position.
+///
+/// **Mutation caught:** a rank's program reading the whole card's row (a key head's codes at twice their place), a
+/// head-rows tile's token or head taken from the 31B's eight-of-thirty-two grouping, or a rank's sliding program reading
+/// half-precision rows.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
+    // (a pair's second card, the rank this checks)
+    let context = NativeContext::open(crate::discovery::Device::Second).expect("card 1");
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let mut pool = Pool::of_arenas(1, 2048, 960, &[130, 316, 510], 512);
+    let codes = pool.coded();
+    let halves = PoolCards::new(&context, &pool);
+    let coded = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
+    let mut rows: Vec<(usize, usize)> = [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 2047)]
+        .into_iter()
+        .chain([(1, 4095), (1, 5000)])
+        .collect();
+    rows.extend((7980..8100).map(|position| (2, position)));
+    let sliding = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 0,
+            width: 2048,
+        },
+        heads: 16,
+        key_heads: 8,
+        head: 256,
+        window: Some(1024),
+    };
+    let full = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 1024,
+            width: 1024,
+        },
+        heads: 16,
+        key_heads: 2,
+        head: 512,
+        window: None,
+    };
+    for (name, reading, program) in [
+        ("sliding", sliding, None),
+        (
+            "full",
+            full,
+            Some(Gemma4Kernel::AttentionTiledFullQ16Kv2Fp8),
+        ),
+    ] {
+        let width = reading.heads * reading.head;
+        let queries = attention_queries(rows.len(), width, 73);
+        let half = attention_on_card(
+            &context,
+            &mut runner,
+            (&pool, &halves),
+            &queries,
+            &rows,
+            reading,
+        );
+        let fp8 = attention_on_card_by(
+            &context,
+            &mut runner,
+            (&pool, &coded),
+            &queries,
+            &rows,
+            reading,
+            program,
+        );
+        let finite = fp8.iter().filter(|value| value.is_finite()).count();
+        let differing = half
+            .iter()
+            .zip(&fp8)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        // (a lone row: the engine's choice, the head-rows program on the full layers)
+        let alone: usize = (0..7)
+            .map(|row| {
+                attention_on_card(
+                    &context,
+                    &mut runner,
+                    (&pool, &coded),
+                    &queries[row * width..(row + 1) * width],
+                    &rows[row..=row],
+                    reading,
+                )
+                .iter()
+                .zip(&fp8[row * width..(row + 1) * width])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count()
+            })
+            .sum();
+        println!(
+            "gemma4_rank_fp8_cache {name} rows={} finite={finite}/{} against_half={differing} alone_against_batch={alone}",
+            rows.len(),
+            fp8.len()
+        );
+        assert_eq!(finite, fp8.len(), "{name}");
+        assert_eq!(differing, 0, "{name}");
+        assert_eq!(alone, 0, "{name}");
+    }
+    let width = full.heads * full.head;
+    let verify =
+        |seat: usize, first: usize, count: usize| (first..first + count).map(move |p| (seat, p));
+    let waves: Vec<(&str, Vec<(usize, usize)>)> = vec![
+        (
+            "decode",
+            [(0, 0), (0, 127), (0, 128), (0, 2047), (1, 4096), (2, 8099)]
+                .into_iter()
+                .collect(),
+        ),
+        (
+            "verify",
+            verify(0, 1500, 2)
+                .chain(verify(1, 5001, 7))
+                .chain(verify(2, 8000, 16))
+                .collect(),
+        ),
+        ("odd", verify(2, 7777, 15).collect()),
+    ];
+    for (name, rows) in waves {
+        let queries = attention_queries(rows.len(), width, 79);
+        let by = |program, runner: &mut WhisperRunner<Gemma4Kernel>| {
+            attention_on_card_by(
+                &context,
+                runner,
+                (&pool, &coded),
+                &queries,
+                &rows,
+                full,
+                Some(program),
+            )
+        };
+        let walk = by(Gemma4Kernel::AttentionTiledFullQ16Kv2Fp8, &mut runner);
+        let head_rows = by(Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8, &mut runner);
+        let finite = head_rows.iter().filter(|value| value.is_finite()).count();
+        let differing = walk
+            .iter()
+            .zip(&head_rows)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        println!(
+            "gemma4_rank_head_rows {name} rows={} finite={finite}/{} against_walk={differing}",
             rows.len(),
             head_rows.len()
         );

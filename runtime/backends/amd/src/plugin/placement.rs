@@ -883,14 +883,20 @@ fn gemma4_tensor_placement(
     };
     let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(manifest, facts)
         .map_err(|error| refused(error.to_string()))?;
-    // (a group's ranks cut the half-precision cache where a rank's layers have no FP8 program, ADR-0050 amendment of
-    // 2026-12-07: priced as they are cut; a written FP8 cache is refused by name at the cut)
-    let encodings = match crate::kernels::gemma4::gemma4_rank_shape(&shape, 0, ranks) {
-        Ok(own) if !crate::kernels::gemma4::gemma4_fp8_cache_runs(&own) => (
+    // (a group's ranks cut the half-precision cache where a rank's layers have no FP8 program, ADR-0049 amendment of
+    // 2026-12-07: priced as `cut_gemma4` cuts them, the 31B's pair reading the FP8 cache; a written FP8 cache elsewhere
+    // is refused by name at the cut)
+    let ranks_read_codes = (0..ranks).all(|rank| {
+        crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
+            .is_ok_and(|own| crate::kernels::gemma4::gemma4_fp8_cache_runs(&own))
+    });
+    let encodings = if ranks_read_codes {
+        (query.key_encoding, query.value_encoding)
+    } else {
+        (
             KvBlockBytesRepr::ENCODING_FP16,
             KvBlockBytesRepr::ENCODING_FP16,
-        ),
-        _ => (query.key_encoding, query.value_encoding),
+        )
     };
     let whole = gemma4_block_bytes(&shape, encodings.0, encodings.1)?;
     let constants = manifest
@@ -904,11 +910,18 @@ fn gemma4_tensor_placement(
         usize::try_from(value).map_err(|_| unanswered("a figure past this platform's word"))
     };
     let exchange = crate::kernels::gemma4::gemma4_group_state_bytes(block.hidden as usize, ranks);
-    // (the release's resident MXFP4 planes: the FP8 prompt holds one reference byte a row of them)
-    let mxfp4 = manifest.tensors.iter().any(|tensor| {
-        tensor.span == tenta_execution_artifact::COMPONENT_WEIGHTS
-            && tensor.encoding == tenta_core_types::encoding_code::MXFP4_RESIDENT
-    });
+    // (the release's resident MXFP4 planes, by name: the FP8 prompt holds one reference byte a row of them and splits
+    // every other layer plane, `Q4_0`)
+    let mxfp4: std::collections::HashSet<&str> = manifest
+        .tensors
+        .iter()
+        .filter(|tensor| {
+            tensor.span == tenta_execution_artifact::COMPONENT_WEIGHTS
+                && tensor.encoding == tenta_core_types::encoding_code::MXFP4_RESIDENT
+        })
+        .map(|tensor| tensor.name.as_str())
+        .collect();
+    let resident = |name: &str| mxfp4.contains(name);
     let mut answer = Vec::with_capacity(ranks);
     for rank in 0..ranks {
         let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
@@ -921,7 +934,7 @@ fn gemma4_tensor_placement(
                 &block,
                 &shape,
                 (rank, ranks),
-                mxfp4,
+                &resident,
             )
             .map_err(|error| refused(error.to_string()))?
         } else {
@@ -3160,8 +3173,8 @@ mod tests {
                 None,
             )
             .expect("the pair's placement");
-            // **an FP8 cache asked of a group is priced as its ranks cut it, in half precision** (ADR-0050 amendment of
-            // 2026-12-07: a rank's layers have no FP8 program)
+            // **an FP8 cache asked of a group is priced as its ranks cut it**: the 31B's pair reads the FP8 cache, a
+            // byte an element, half the half-precision block (ADR-0049 amendment of 2026-12-07)
             let fp8 = tenta_device::plugin::repr::TensorPlacementQueryRepr::new(
                 2,
                 (
@@ -3183,7 +3196,15 @@ mod tests {
                     None,
                 )
                 .expect("the pair's placement under an FP8 cache");
-                assert_eq!(asked_fp8, answer, "{} layers", shape.layers);
+                let halved: Vec<_> = answer
+                    .iter()
+                    .map(|placed| {
+                        let mut placed = *placed;
+                        placed.cache_bytes_per_block /= 2;
+                        placed
+                    })
+                    .collect();
+                assert_eq!(asked_fp8, halved, "{} layers", shape.layers);
             }
             // the host admits the answer: E2B's one key head a kind is cached whole on both ranks, every other size's
             // widest kind in shares (a pair's replicated head was a malformed answer on two real cards, 2026-12-07)

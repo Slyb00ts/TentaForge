@@ -896,12 +896,53 @@ pub const GEMMA4_HEAD_ROWS_ATTENTION_FP8: (&str, &str) = (
 );
 
 fn gemma4_head_rows_file(geometry: Geometry) -> &'static str {
+    if geometry == GEMMA4_RANK_FULL_FP8_SHAPE.geometry() {
+        return GEMMA4_RANK_HEAD_ROWS_ATTENTION_FP8.1;
+    }
     assert!(
         geometry == GEMMA4_SHARED_SHAPE.geometry(),
-        "the head-rows program is written for the 31B's full layers"
+        "the head-rows program is written for the 31B's full layers and a pair's rank of them"
     );
     GEMMA4_HEAD_ROWS_ATTENTION_FP8.1
 }
+
+/// **The 31B's attention over its FP8 cache on a rank of a pair** (ADR-0049 amendment of 2026-12-07, the group's FP8
+/// cache): the rank's sliding layers' sixteen heads over eight key heads and its full layers' sixteen over two, a pool
+/// row of 2,048 bytes. The sliding layers run [`write_gemma4_attention_fp8`]'s program at this shape; the full layers
+/// the per-head spread walk over the FP8 cache ([`write_gemma4_attention_fp8`] at a full shape) for a prompt wave and
+/// its head-rows program ([`write_gemma4_head_rows_attention_fp8`]) for a decode or verify wave, the same bits.
+pub const GEMMA4_RANK_SLIDING_FP8_SHAPE: Gemma4Attention = Gemma4Attention {
+    heads: 16,
+    key_heads: 8,
+    window: Some(1024),
+    kv_row: 2048,
+};
+
+/// The rank's full layers' shape: [`GEMMA4_RANK_SLIDING_FP8_SHAPE`]'s note.
+pub const GEMMA4_RANK_FULL_FP8_SHAPE: Gemma4Attention = Gemma4Attention {
+    heads: 16,
+    key_heads: 2,
+    window: None,
+    kv_row: 2048,
+};
+
+/// The kernel-forge name and source file of the rank's sliding layers' FP8 program.
+pub const GEMMA4_RANK_SLIDING_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-tiled-sliding-q16-kv8-fp8",
+    "gemma4_attention_tiled_sliding_q16_kv8_fp8_gfx1201_v1.s",
+);
+
+/// The kernel-forge name and source file of the rank's full layers' per-head FP8 program.
+pub const GEMMA4_RANK_FULL_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-tiled-full-q16-kv2-fp8",
+    "gemma4_attention_tiled_full_q16_kv2_fp8_gfx1201_v1.s",
+);
+
+/// The kernel-forge name and source file of the rank's full layers' head-rows FP8 program.
+pub const GEMMA4_RANK_HEAD_ROWS_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-head-rows-full-q16-kv2-fp8",
+    "gemma4_attention_head_rows_full_q16_kv2_fp8_gfx1201_v1.s",
+);
 
 /// The kernel-forge name and source file of [`write_gemma4_attention_fp8`].
 pub const GEMMA4_SLIDING_ATTENTION_FP8: (&str, &str) = (
@@ -923,10 +964,18 @@ pub const GEMMA4_SHARED_ATTENTION_FP8: (&str, &str) = (
     "gemma4_attention_shared_full_q32_kv4_fp8_gfx1201_v1.s",
 );
 
+/// The source file of a per-head program over the FP8 cache: the 31B's sliding layers, or a pair's rank's sliding or
+/// full layers.
 fn gemma4_sliding_fp8_file(geometry: Geometry) -> &'static str {
+    if geometry == GEMMA4_RANK_SLIDING_FP8_SHAPE.geometry() {
+        return GEMMA4_RANK_SLIDING_ATTENTION_FP8.1;
+    }
+    if geometry == GEMMA4_RANK_FULL_FP8_SHAPE.geometry() {
+        return GEMMA4_RANK_FULL_ATTENTION_FP8.1;
+    }
     assert!(
         geometry == GEMMA4_SLIDING_FP8_SHAPE.geometry(),
-        "the FP8 sliding program is written for the 31B's sliding layers"
+        "the FP8 per-head program is written for the 31B's sliding layers and a pair's rank's layers"
     );
     GEMMA4_SLIDING_ATTENTION_FP8.1
 }

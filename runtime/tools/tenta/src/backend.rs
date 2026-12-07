@@ -762,6 +762,14 @@ impl Backend {
         matches!(self, Self::Amd)
     }
 
+    /// **Whether a tensor group's ranks cut a model's FP8 key/value cache where their layers have its programs**
+    /// (Gemma 4 31B's pair on AMD, ADR-0049 amendment of 2026-12-07, the group's FP8 cache): there the model's own FP8
+    /// cache default is asked of a group as of one card; on any other backend a group's ranks keep the half-precision
+    /// cache, so that default is not asked and the pool is priced as it is cut.
+    pub(crate) const fn group_reads_a_models_fp8_cache(self) -> bool {
+        matches!(self, Self::Amd)
+    }
+
     /// Whether `--precision fp8` means the FP8 (E4M3) key/value cache alone on this backend: the NVIDIA backend
     /// computes the cache pair (dense models) and no FP8 prompt or decode products, so its prompt and decode parts stay
     /// exact and its model-declared defaults do not apply.

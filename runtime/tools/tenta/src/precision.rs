@@ -1530,8 +1530,9 @@ fn declared_lineage(models: &[ModelClass]) -> Option<&'static PrecisionLineage> 
         .and(models.first().and_then(|model| model.default_precision()))
 }
 
-/// **Whether the models' declared FP8 cache is a whole card's and goes with their prompt** (Gemma 4 31B's,
-/// ADR-0050 amendment of 2026-12-07): a tensor group keeps the half-precision cache there.
+/// **Whether the models' declared FP8 cache goes with their prompt** (Gemma 4 31B's, ADR-0050 amendment of 2026-12-07): a
+/// tensor group keeps the half-precision cache there on a backend whose ranks do not cut it
+/// (`Backend::group_reads_a_models_fp8_cache`).
 pub(crate) fn declared_cache_goes_with_prompt(models: &[ModelClass]) -> bool {
     declared_lineage(models).is_some_and(|lineage| lineage.cache_with_prompt)
 }

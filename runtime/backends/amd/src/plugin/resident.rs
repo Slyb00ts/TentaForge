@@ -8986,10 +8986,11 @@ pub fn resident_bytes_of_manifest(
     Ok(end - start)
 }
 
-/// **A written FP8 cache over a Gemma 4 tensor group** (ADR-0050 amendment of 2026-12-07): the FP8 cache's programs read
-/// a whole card's heads; a group's ranks keep half precision, the model's own FP8 default falling back to it.
-const GEMMA4_GROUP_FP8_CACHE_REFUSED: &str = "a Gemma 4 tensor group holds its cache in half precision: the FP8 \
-     cache's attention programs read a whole card's heads (ADR-0050 amendment of 2026-12-07)";
+/// **A written FP8 cache over a Gemma 4 tensor group whose ranks' layers have no FP8 programs** (ADR-0049 amendment of
+/// 2026-12-07, the group's FP8 cache): the 31B's pair reads it; any other group keeps half precision, the model's own
+/// FP8 default falling back to it.
+const GEMMA4_GROUP_FP8_CACHE_REFUSED: &str = "a Gemma 4 tensor group whose ranks' layers have no FP8 attention \
+     programs holds its cache in half precision (the 31B's pair reads the FP8 cache)";
 
 impl PendingLoad {
     /// Admits a manifest and opens a load session. Allocates nothing.
@@ -9934,8 +9935,8 @@ impl PendingLoad {
     /// weight tier the host set (`set_tiers`: weights streamed from disk) are refused by name, as is a weights placement
     /// that splits past the per-layer token table. **The FP8 cache** (ADR-0050 amendment of 2026-12-07) is cut where
     /// the model is whole on one card and its layers' attention has FP8 programs (the 31B,
-    /// `kernels::gemma4::gemma4_fp8_cache_runs`): plain codes, `CacheStreams::GEMMA4_FP8`; a group's ranks keep half
-    /// precision, a written FP8 cache there refused by name.
+    /// `kernels::gemma4::gemma4_fp8_cache_runs`): plain codes, `CacheStreams::GEMMA4_FP8`; a group's ranks where every rank's
+    /// shape has the FP8 programs (the 31B's pair), elsewhere half precision, a written FP8 cache there refused by name.
     fn cut_gemma4(&mut self, metadata: ResidentMetadata) -> AmdPluginResult<WeightsDestination> {
         if (!self.span.is_empty() && !self.tensor_span)
             || self.member.is_some()
@@ -9948,16 +9949,27 @@ impl PendingLoad {
         }
         let asked = self.precision.cache;
         if self.tensor_group() {
-            if asked != crate::kernels::catalogue::CacheStreams::HALF
-                && self.precision.cache_demanded()
-            {
+            // **a group's ranks cut the FP8 cache where every rank's layers have its programs** (ADR-0049 amendment of
+            // 2026-12-07, the group's FP8 cache: the 31B's pair); elsewhere the model's own FP8 default falls back to
+            // half precision, as the effective plan reports, and a written FP8 cache is refused by name
+            let ranks = self.tensor_ranks();
+            let runs = (0..ranks).all(|rank| {
+                crate::kernels::gemma4::gemma4_rank_shape(&metadata.shape, rank, ranks)
+                    .is_ok_and(|own| crate::kernels::gemma4::gemma4_fp8_cache_runs(&own))
+            });
+            let cache = if asked == crate::kernels::catalogue::CacheStreams::HALF {
+                asked
+            } else if asked.fp8_keys && runs {
+                crate::kernels::catalogue::CacheStreams::GEMMA4_FP8
+            } else if self.precision.cache_demanded() {
                 return Err(AmdPluginRefusal::ModelManifest(
                     GEMMA4_GROUP_FP8_CACHE_REFUSED.to_owned(),
                 ));
-            }
-            // (the model's own FP8 cache falls back to half precision on a group, as the effective plan reports)
-            self.precision.cache = crate::kernels::catalogue::CacheStreams::HALF;
-            return self.cut_gemma4_ranks(metadata, crate::kernels::catalogue::CacheStreams::HALF);
+            } else {
+                crate::kernels::catalogue::CacheStreams::HALF
+            };
+            self.precision.cache = cache;
+            return self.cut_gemma4_ranks(metadata, cache);
         }
         let cache = if asked == crate::kernels::catalogue::CacheStreams::HALF {
             asked

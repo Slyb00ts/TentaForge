@@ -21071,10 +21071,12 @@ fn precision_of(
         takes,
         arguments.backend.fp8_is_the_cache_alone(),
     )?;
-    // **Gemma 4 31B's FP8 cache is a whole card's** (ADR-0050 amendment of 2026-12-07): a tensor group's ranks cut the
-    // half-precision cache, so the model's own FP8 default is not asked there and the pool is priced as it is cut (a
+    // **Gemma 4 31B's FP8 cache on a tensor group is its backend's** (ADR-0050 amendment of 2026-12-07; ADR-0049
+    // amendment of 2026-12-07, the group's FP8 cache): AMD's ranks cut it as one card does; elsewhere a group's ranks cut
+    // the half-precision cache, so the model's own FP8 default is not asked there and the pool is priced as it is cut (a
     // written `--kv-cache fp8` stays, and the backend refuses it by name)
     if arguments.tensor_span
+        && !arguments.backend.group_reads_a_models_fp8_cache()
         && resolved.kv_cache == (precision::KvCache::Fp8, precision::Chooser::Model)
         && precision::declared_cache_goes_with_prompt(&classes)
     {

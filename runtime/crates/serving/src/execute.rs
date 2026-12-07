@@ -13422,6 +13422,13 @@ pub(crate) struct SpeculationTally {
     /// **How many table rounds in a row each seat was held plain** ([`Self::table_cut`]): at
     /// [`TABLE_PROBE_ROUNDS`] the seat drafts once and its counts decide again.
     table_held_plain: RefCell<std::collections::HashMap<RequestSlotId, u32>>,
+    /// **Table rounds in a row with every seat measured and no price at their seat count** ([`Self::table_cut`]): at
+    /// [`TABLE_PROBE_ROUNDS`] the round steps plain, which measures the plain price the seats are then judged by.
+    table_unpriced_rounds: std::cell::Cell<u32>,
+    /// **The unpriced plain rounds taken since a price was last seen** ([`Self::table_cut`]): at most
+    /// [`TABLE_UNPRICED_PLAIN_MOST`], so an executor that never prices (one with no timing) is not held to a plain round
+    /// every [`TABLE_PROBE_ROUNDS`] for good.
+    table_unpriced_taken: std::cell::Cell<u32>,
     /// **The verify lanes the executor answered** ([`ModelStepExecutor::verify_lanes`]), read
     /// when speculation is turned on: `None` limits nothing.
     lanes: std::cell::Cell<Option<usize>>,
@@ -13726,17 +13733,29 @@ impl SpeculationTally {
     /// and 4,315 accepted, verified at the table's width every round, since the table road consulted nothing of a
     /// seat). A seat's worth is `yield_of x expected_rate`: how often its allowed drafts propose anything, times
     /// the probability that a proposed token is accepted (a per-token acceptance, not tokens returned a row; the
-    /// yield alone does not catch a seat that proposes and loses). A seat is held to a plain step for the round where that worth is under
-    /// [`TABLE_CUT_WORTH`] and it was measured ([`TABLE_CUT_TRIALS`] of its own decayed trials, accepted tokens
-    /// plus failed verifies: a seat that is accepted passes them after one verify, a losing one after about five,
-    /// so a new seat always drafts first), ring or no ring, beside other seats or alone. **The table still decides how wide a paying seat verifies; it no
-    /// longer decides that a non-paying seat verifies.** A seat held plain is never measured, so after
-    /// [`TABLE_PROBE_ROUNDS`] plain rounds in a row it drafts once and its counts decide again. A round where every
-    /// seat pays is today's, bit for bit. Returns how many seats this round holds plain.
+    /// yield alone does not catch a seat that proposes and loses). A seat is measured once it has
+    /// [`TABLE_CUT_TRIALS`] of its own decayed trials, accepted tokens plus failed verifies (a seat that is accepted
+    /// passes them after one verify, a losing one after about five, so a new seat always drafts first), ring or no
+    /// ring, beside other seats or alone.
+    ///
+    /// **A measured seat is judged by the price** (2026-12-07): where the executor has measured the round's verify
+    /// and plain prices at its seat count (`prices`: a verify row's cost and a verify round's fixed premium, each a
+    /// fraction of a plain step, [`ModelStepExecutor::verify_row_cost`] and
+    /// [`ModelStepExecutor::verify_fixed_cost`]), it is held plain where no draft within the table's width pays for
+    /// its rows and the round's premium against a plain step, [`adaptive_draft_length`]'s rule over its worth
+    /// (`(1 + Σ wⁱ) / (1 + fixed + k × row × live)` against one). A lone request at 1.97 tokens a round drafted at
+    /// 22.4 tokens a second on the Apple GPU against 25.8 with no drafter: worth past [`TABLE_CUT_WORTH`], it was never
+    /// held. Unpriced, the worth is held to [`TABLE_CUT_WORTH`] as before, and a round whose every seat is measured
+    /// steps plain once in [`TABLE_PROBE_ROUNDS`], which measures the plain price at its seat count (a seat that
+    /// drafts every round leaves none, a lone one above all).
+    ///
+    /// **The table still decides how wide a paying seat verifies; it no longer decides that a non-paying seat
+    /// verifies.** A seat held plain is never measured, so after [`TABLE_PROBE_ROUNDS`] plain rounds in a row it
+    /// drafts once and its counts decide again. Returns how many seats this round holds plain.
     ///
     /// T = 0 texts cannot move (a draft never changes a greedy text); T > 0 under rejection sampling moves as any
     /// change of who drafts does (the documented exception).
-    fn table_cut(&self, seats: &[RequestSlotId]) -> usize {
+    fn table_cut(&self, seats: &[RequestSlotId], prices: Option<(f64, f64)>) -> usize {
         let (Ok(mut now), Ok(mut held)) = (
             self.table_plain_now.try_borrow_mut(),
             self.table_held_plain.try_borrow_mut(),
@@ -13744,9 +13763,46 @@ impl SpeculationTally {
             return 0;
         };
         now.clear();
+        let live = self.live.get().max(seats.len()).max(1);
+        let width = self.table_draft_length(live).unwrap_or(1);
+        let measured = |slot: RequestSlotId| self.own_trials(slot) >= TABLE_CUT_TRIALS;
+        // (unpriced, every seat measured: one plain round in the probe distance measures the plain price)
+        let unpriced =
+            prices.is_none() && !seats.is_empty() && seats.iter().all(|slot| measured(*slot));
+        if prices.is_some() {
+            self.table_unpriced_taken.set(0);
+        }
+        if unpriced && self.table_unpriced_taken.get() < TABLE_UNPRICED_PLAIN_MOST {
+            let rounds = self.table_unpriced_rounds.get() + 1;
+            if rounds >= TABLE_PROBE_ROUNDS {
+                self.table_unpriced_rounds.set(0);
+                self.table_unpriced_taken
+                    .set(self.table_unpriced_taken.get() + 1);
+                now.extend(seats.iter().copied());
+                let plain = now.len();
+                self.gate_table_plain
+                    .set(self.gate_table_plain.get().saturating_add(plain as u64));
+                return plain;
+            }
+            self.table_unpriced_rounds.set(rounds);
+        } else {
+            self.table_unpriced_rounds.set(0);
+        }
         for &slot in seats {
-            let pays = self.own_trials(slot) < TABLE_CUT_TRIALS
-                || self.yield_of(slot) * self.expected_rate(slot) >= TABLE_CUT_WORTH;
+            let worth = self.yield_of(slot) * self.expected_rate(slot);
+            let pays = !measured(slot)
+                || match prices {
+                    Some((row, fixed)) => {
+                        best_draft_length(
+                            width,
+                            worth,
+                            row.max(0.0) * live as f64,
+                            fixed.max(0.0),
+                            (1.0, 0.0),
+                        ) > 0
+                    }
+                    None => worth >= TABLE_CUT_WORTH,
+                };
             if pays {
                 held.remove(&slot);
                 continue;
@@ -13941,6 +13997,11 @@ const TABLE_CUT_WORTH: f64 = 0.25;
 /// **The decayed verifies of its own a seat must have before the table road can hold it plain**
 /// ([`SpeculationTally::table_cut`]), so a new or noisy seat drafts first. A starting figure from the same cell.
 const TABLE_CUT_TRIALS: f64 = 4.0;
+
+/// **The unpriced plain rounds the table road takes before a price is seen** ([`SpeculationTally::table_cut`]): one
+/// measures the plain price where the executor times its rounds; a second covers a round whose price was not recorded;
+/// past them an executor that never prices is left to the worth threshold.
+const TABLE_UNPRICED_PLAIN_MOST: u32 = 2;
 
 /// **The table rounds in a row a seat is held plain before it drafts once again**
 /// ([`SpeculationTally::table_cut`]). **Inside the backend's own limit**: AMD's drafter forgets a seat (its ring
@@ -29276,6 +29337,16 @@ impl ExecutorFlowRuntime {
     ) -> Option<Vec<(RequestSlotId, usize)>> {
         // A card's width table decides a round alone only while no prompt waits for it: a verify
         // round's extra time is then charged to the waiting prompts by the priced gate.
+        // (the measured prices the table road judges a seat by, at the round's own seats)
+        let table_prices = || {
+            let count = seats.len().max(1);
+            self.executor.try_borrow().ok().and_then(|executor| {
+                executor
+                    .verify_row_cost(count)
+                    .filter(|row| row.is_finite())
+                    .map(|row| (row, executor.verify_fixed_cost(count)))
+            })
+        };
         if seats.len() < 2 {
             // **a lone seat on the table road is cut by the same rule** (the review of 0634d322e: one client
             // without a ring still verified at the table's width)
@@ -29285,7 +29356,7 @@ impl ExecutorFlowRuntime {
                 tally
                     .gate_table
                     .set(tally.gate_table.get().saturating_add(1));
-                tally.table_cut(seats);
+                tally.table_cut(seats, table_prices());
             }
             return None;
         }
@@ -29298,7 +29369,7 @@ impl ExecutorFlowRuntime {
                 .gate_table
                 .set(tally.gate_table.get().saturating_add(1));
             // the table decides the width of a seat that pays; a measured seat whose rows do not pay steps plain
-            tally.table_cut(seats);
+            tally.table_cut(seats, table_prices());
             return None;
         }
         let (prices, next_dispatch, plain_stale) = {
@@ -30021,16 +30092,18 @@ mod adaptive_draft_tests {
         // zero and its worth is zero): it is not measured enough to be cut
         tally.note_acceptance(seats[2], (0.0, 3.0), 0, 3.0);
         assert_eq!(
-            tally.table_cut(&seats),
+            tally.table_cut(&seats, None),
             0,
             "a seat was cut before its trials"
         );
+        // (measured from here, under a measured price: a seat that is mostly accepted pays, one never accepted does not)
+        let cheap = Some((0.05, 0.3));
         // seats 0 and 1 are accepted
         tally.note_acceptance(seats[0], (20.0, 2.0), 20, 2.0);
         tally.note_acceptance(seats[1], (18.0, 3.0), 18, 3.0);
         // measured: eight verifies, none accepted
         tally.note_acceptance(seats[2], (0.0, 8.0), 0, 5.0);
-        assert_eq!(tally.table_cut(&seats), 1);
+        assert_eq!(tally.table_cut(&seats, cheap), 1);
         assert!(
             tally.table_plain(seats[2]),
             "the losing seat still verifies"
@@ -30041,11 +30114,19 @@ mod adaptive_draft_tests {
         );
         // held plain for the probe distance, then one draft, then plain again
         for _ in 1..super::TABLE_PROBE_ROUNDS {
-            assert_eq!(tally.table_cut(&seats), 1);
+            assert_eq!(tally.table_cut(&seats, cheap), 1);
         }
-        assert_eq!(tally.table_cut(&seats), 0, "no probe at the distance");
+        assert_eq!(
+            tally.table_cut(&seats, cheap),
+            0,
+            "no probe at the distance"
+        );
         assert!(!tally.table_plain(seats[2]));
-        assert_eq!(tally.table_cut(&seats), 1, "the probe was not one round");
+        assert_eq!(
+            tally.table_cut(&seats, cheap),
+            1,
+            "the probe was not one round"
+        );
         assert_eq!(
             tally.counts().gate_table_plain,
             u64::from(super::TABLE_PROBE_ROUNDS) + 1,
@@ -30053,7 +30134,76 @@ mod adaptive_draft_tests {
         );
         // its drafts are accepted again: it keeps the table's width
         tally.note_acceptance(seats[2], (12.0, 2.0), 12, 2.0);
-        assert_eq!(tally.table_cut(&seats), 0);
+        assert_eq!(tally.table_cut(&seats, cheap), 0);
+    }
+
+    /// **A measured seat on the table road is held plain where the price says its draft does not pay** (2026-12-07):
+    /// a lone seat whose per-token acceptance is 0.5 (past [`super::TABLE_CUT_WORTH`], so the threshold alone kept it
+    /// drafting, as the Apple GPU's lone request at 1.97 tokens a round did) is held plain under a verify round that
+    /// costs two plain steps beside its rows, and drafts under a cheap one; a seat accepted nine times in ten
+    /// keeps drafting beside it under the dear price; unpriced with every seat measured, one round in
+    /// [`super::TABLE_PROBE_ROUNDS`] steps plain, which measures the plain price.
+    ///
+    /// **Mutations.** The price ignored (the threshold alone); the row cost not scaled by the live seats; no
+    /// unpriced plain round, or one for a round with an unmeasured seat.
+    #[test]
+    fn a_seat_whose_draft_does_not_pay_its_price_steps_plain_on_the_table_road() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        *tally.verify_rows.borrow_mut() = vec![16, 8, 8, 8];
+        let (lone, sure) = (RequestSlotId::new(0), RequestSlotId::new(1));
+        for slot in [lone, sure] {
+            for _ in 0..8 {
+                tally.note_yield(slot, true);
+            }
+        }
+        tally.note_acceptance(lone, (8.0, 8.0), 8, 8.0);
+        tally.note_acceptance(sure, (90.0, 10.0), 90, 10.0);
+        let worth = tally.yield_of(lone) * tally.expected_rate(lone);
+        assert!(
+            (super::TABLE_CUT_WORTH..0.6).contains(&worth),
+            "worth {worth}"
+        );
+        // alone: the dear round (two plain steps and a row's 0.06 each) does not pay, the cheap one does
+        tally.live.set(1);
+        assert_eq!(tally.table_cut(&[lone], None), 0, "unpriced: the threshold");
+        assert_eq!(tally.table_cut(&[lone], Some((0.06, 1.0))), 1);
+        assert!(tally.table_plain(lone));
+        assert_eq!(tally.table_cut(&[lone], Some((0.01, 0.05))), 0);
+        // beside the sure seat under the dear price: the lone seat steps plain, the sure one drafts
+        tally.live.set(2);
+        assert_eq!(tally.table_cut(&[lone, sure], Some((0.06, 1.0))), 1);
+        assert!(tally.table_plain(lone) && !tally.table_plain(sure));
+        // the row's cost is the round's for every live seat: four times the seats, the sure seat stops too
+        tally.live.set(8);
+        assert_eq!(tally.table_cut(&[lone, sure], Some((0.06, 1.0))), 2);
+        // unpriced, both measured: one plain round in the probe distance
+        tally.live.set(2);
+        let plain: Vec<usize> = (0..super::TABLE_PROBE_ROUNDS)
+            .map(|_| tally.table_cut(&[lone, sure], None))
+            .collect();
+        assert_eq!(
+            plain.iter().filter(|held| **held == 2).count(),
+            1,
+            "{plain:?}"
+        );
+        // never priced (an executor with no timing): one more, then none
+        let later = (0..4 * super::TABLE_PROBE_ROUNDS)
+            .filter(|_| tally.table_cut(&[lone, sure], None) == 2)
+            .count();
+        assert_eq!(later, 1, "unpriced plain rounds past the most");
+        // a price seen counts them again
+        assert_eq!(tally.table_cut(&[lone, sure], Some((0.01, 0.05))), 0);
+        let again = (0..super::TABLE_PROBE_ROUNDS)
+            .filter(|_| tally.table_cut(&[lone, sure], None) == 2)
+            .count();
+        assert_eq!(again, 1);
+        // an unmeasured seat in the round: no unpriced plain round
+        let new = RequestSlotId::new(2);
+        let held: usize = (0..2 * super::TABLE_PROBE_ROUNDS)
+            .map(|_| tally.table_cut(&[sure, new], None))
+            .sum();
+        assert_eq!(held, 0);
     }
 
     /// **The card's verify width table decides a DSpine run's rows** (TF-P02-104 S4, window

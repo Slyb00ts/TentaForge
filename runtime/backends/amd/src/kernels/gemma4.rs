@@ -692,8 +692,11 @@ pub(crate) fn gemma4_working_set(
 
 /// **The FP8 prompt products' bytes rank `rank` of a group of `ranks` holds** (`Fp8Prompt::new` over the rank's planes,
 /// [`layer_planes`]' cut): a wave's E4M3 tile, its scales and maxima (the whole model's figures, as the engine's), one
-/// reference byte a row of each MXFP4 plane the rank reads (`mxfp4`: the release's resident planes) and the split region
-/// of its widest split `Q4_0` plane. One card is the group of one.
+/// reference byte a row of each MXFP4 plane the rank reads and the split region of its widest split `Q4_0` plane. Each
+/// layer plane is priced by its own source's stored encoding (`resident`: whether the source of that name is a resident
+/// MXFP4 plane; a release may keep some planes in `Q4_0`), as `Sources::matrix` reads it. The embedding, the per-layer
+/// token table and its projection are `Q6_K`, `BF16` or `F16` planes, which `Fp8Prompt` neither references nor splits,
+/// so they hold none of these bytes. One card is the group of one.
 ///
 /// # Errors
 ///
@@ -702,7 +705,7 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
     block: &Gemma4Metadata,
     shape: &ModelShape,
     (rank, ranks): (usize, usize),
-    mxfp4: bool,
+    resident: &dyn Fn(&str) -> bool,
 ) -> io::Result<Vec<usize>> {
     let heads = gemma4_rank_heads(shape, rank, ranks)?;
     let count = |value: u32| value as usize;
@@ -720,18 +723,26 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
         };
         let queries = share.query.len() * head;
         let feed_forward = feed_forward_share(count(layer.feed_forward), rank, ranks)?.len();
+        // (the query plane carries an owning layer's key and value rows, in its encoding)
         let mut planes = vec![
-            (queries + owned * share.key.len() * head, hidden),
-            (hidden, queries),
-            (feed_forward, hidden),
-            (feed_forward, hidden),
-            (hidden, feed_forward),
+            (
+                "attn_q.weight",
+                queries + owned * share.key.len() * head,
+                hidden,
+            ),
+            ("attn_output.weight", hidden, queries),
+            ("ffn_gate.weight", feed_forward, hidden),
+            ("ffn_up.weight", feed_forward, hidden),
+            ("ffn_down.weight", hidden, feed_forward),
         ];
         if per_layer > 0 {
-            planes.extend([(per_layer, hidden), (hidden, per_layer)]);
+            planes.extend([
+                ("inp_gate.weight", per_layer, hidden),
+                ("proj.weight", hidden, per_layer),
+            ]);
         }
-        for (plane_rows, columns) in planes {
-            if mxfp4 {
+        for (source, plane_rows, columns) in planes {
+            if resident(&format!("blk.{index}.{source}")) {
                 rows += plane_rows;
             } else {
                 split = split.max(q4_0_w4a8_split_bytes(plane_rows, columns / 256));
@@ -4155,6 +4166,21 @@ pub(crate) mod rank_tests {
                                 shape.layers
                             );
                         }
+                        // the FP8 cache's cut reads the rank's shape as the host counts it: it runs exactly where every
+                        // layer's program has its twin over the codes (the 31B's pair does)
+                        let twins = mine.layers.iter().all(|layer| {
+                            layer_attention(&mine, layer, rows.row_elements())
+                                .is_some_and(|kernel| kernel.over_codes().is_some())
+                        });
+                        assert_eq!(
+                            super::gemma4_fp8_cache_runs(&rank_shape),
+                            twins,
+                            "{} layers, rank {rank}",
+                            shape.layers
+                        );
+                        if shape.layers == 60 {
+                            assert!(twins, "the 31B's pair reads the FP8 cache");
+                        }
                     }
                 }
                 if ranks == 3 {
@@ -4605,15 +4631,19 @@ pub(crate) mod rank_tests {
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
         let mut priced = 0;
         for (shape, block) in &closed {
-            let Ok(whole) = super::gemma4_rank_fp8_prompt_bytes(block, shape, (0, 1), true) else {
+            let (all, none) = (&|_: &str| true, &|_: &str| false);
+            // (a release that keeps its attention in `Q4_0` beside MXFP4 feed-forwards)
+            let feed_forwards = &|name: &str| name.contains(".ffn_");
+            let Ok(whole) = super::gemma4_rank_fp8_prompt_bytes(block, shape, (0, 1), all) else {
                 continue;
             };
-            let whole_q4 = super::gemma4_rank_fp8_prompt_bytes(block, shape, (0, 1), false)
+            let whole_q4 = super::gemma4_rank_fp8_prompt_bytes(block, shape, (0, 1), none)
                 .expect("a whole card's Q4_0 buffers");
             for rank in 0..2 {
-                let (Ok(mine), Ok(mine_q4)) = (
-                    super::gemma4_rank_fp8_prompt_bytes(block, shape, (rank, 2), true),
-                    super::gemma4_rank_fp8_prompt_bytes(block, shape, (rank, 2), false),
+                let (Ok(mine), Ok(mine_q4), Ok(mixed)) = (
+                    super::gemma4_rank_fp8_prompt_bytes(block, shape, (rank, 2), all),
+                    super::gemma4_rank_fp8_prompt_bytes(block, shape, (rank, 2), none),
+                    super::gemma4_rank_fp8_prompt_bytes(block, shape, (rank, 2), feed_forwards),
                 ) else {
                     continue;
                 };
@@ -4621,6 +4651,18 @@ pub(crate) mod rank_tests {
                 assert_eq!(mine[..3], whole[..3], "{} layers", shape.layers);
                 assert!(mine[3] < whole[3], "{} layers rank {rank}", shape.layers);
                 assert_eq!(mine_q4[..3], whole_q4[..3], "{} layers", shape.layers);
+                // **a mixed release prices both**: the feed-forwards' references and the attention's split region
+                assert_eq!(mixed.len(), 5, "{} layers rank {rank}", shape.layers);
+                assert!(
+                    0 < mixed[3] && mixed[3] < mine[3],
+                    "{} layers rank {rank}",
+                    shape.layers
+                );
+                assert!(
+                    0 < mixed[4] && mixed[4] <= mine_q4[3],
+                    "{} layers rank {rank}",
+                    shape.layers
+                );
                 priced += 1;
             }
         }

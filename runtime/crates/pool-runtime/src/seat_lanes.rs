@@ -477,6 +477,38 @@ impl SeatLanes {
         }
     }
 
+    /// **One pass's runs `(seat, rows)` are about to be mapped: each seat's rings are promised for its word**
+    /// ([`Self::word_of_run`]), as one: the raises are asked first and a refused one lowers the seats this pass raised
+    /// back (each held no more than the decode bound when it was raised, and nothing was mapped since), so a refusal
+    /// leaves every seat's word and promise as they were; the lowerings, never refused, follow.
+    ///
+    /// # Errors
+    ///
+    /// The table's refusal of a raised promise.
+    pub fn words_of_runs(
+        &mut self,
+        table: &mut BlockTable,
+        runs: &[(usize, usize)],
+    ) -> CapacityResult<()> {
+        let decode = self.decode_word();
+        let mut raised = Vec::new();
+        let raises = runs.iter().filter(|&&(_, rows)| rows > decode);
+        let rest = runs.iter().filter(|&&(_, rows)| rows <= decode);
+        for &(seat, rows) in raises.chain(rest) {
+            let before = self.words.get(seat).copied();
+            if let Err(refusal) = self.word_of_run(table, seat, rows) {
+                for &seat in raised.iter().rev() {
+                    self.word_of_run(table, seat, 1)?;
+                }
+                return Err(refusal);
+            }
+            if rows > decode && self.words.get(seat).copied() != before {
+                raised.push(seat);
+            }
+        }
+        Ok(())
+    }
+
     /// **Promises a seat enough blocks to reach `positions`, every lane at once** (ADR-0055 by lane): a full lane its
     /// whole reach, a windowed lane its ring (`BlockTable::reserve_together`: a refusal puts every lane's promise and
     /// the table's stage and tier back exactly, so it changes nothing; the refusal is the lane's own). Zero releases the

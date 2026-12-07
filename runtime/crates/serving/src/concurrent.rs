@@ -2285,6 +2285,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     );
                     index += 1;
                 }
+                // **room is on its way** (an idle seat's image leaving on a demotion in flight): the seat waits swapped
+                // and asks again next round. Answered as a refusal, it ended a Gemma 4 request of the 32-client cell of
+                // 2026-12-07 with a 429 once a seat promised from the card alone was swapped out
+                Err(ServingRefusal::TierRoomComing { .. }) => break,
                 Err(refusal) => {
                     self.abandon_seat(index, request, refusal, runtime)?;
                 }

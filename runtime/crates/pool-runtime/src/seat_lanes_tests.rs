@@ -1343,3 +1343,81 @@ fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
     lanes.reserve(&mut table, 0, total).expect("promised");
     assert_eq!(promised(&lanes, &table, ring), prompt_ring);
 }
+
+/// **One pass's words are asked as one** (`SeatLanes::words_of_runs`): where two decoding seats both start a prompt run
+/// and the table holds the raise of one alone, the pass is refused and neither seat's word nor any promise changed.
+///
+/// **Mutation caught:** a refused raise that leaves the seats raised before it in the pass raised, or raises asked
+/// after the lowerings.
+#[test]
+fn a_passs_words_are_asked_as_one() {
+    let lanes = gemma(2, 2, 256);
+    let total: usize = 4_096;
+    let prompt_ring = ring_blocks(1_024, 256, LANE_BLOCK);
+    let mut table = table(
+        &lanes,
+        8_192,
+        2 * (20 * prompt_ring + total.div_ceil(LANE_BLOCK)),
+    );
+    let mut lanes = lanes;
+    for seat in 0..2 {
+        lanes.reserve(&mut table, seat, total).expect("promised");
+        for chunk in 0..6 {
+            lanes.word_of_run(&mut table, seat, 256).expect("the word");
+            lanes
+                .map_and_rows(&mut table, seat, (chunk + 1) * 256)
+                .expect("mapped");
+            let mark = lanes.mark(seat, (chunk + 1) * 256, (chunk + 1) * 256);
+            lanes.commit(&mut table, mark).expect("committed");
+        }
+        lanes.word_of_run(&mut table, seat, 1).expect("lowered");
+    }
+    // the least pool that holds one seat's raise
+    let extent = table.held_extent();
+    let limit = (extent..=table.pool_blocks())
+        .find(|&limit| {
+            let (mut table, mut lanes) = (table.clone(), lanes.clone());
+            table.limit_blocks(limit).is_ok()
+                && lanes.words_of_runs(&mut table, &[(0, 256)]).is_ok()
+        })
+        .expect("one raise fits");
+    table.limit_blocks(limit).expect("limited");
+    let (before_table, before_lanes) = (table.clone(), lanes.clone());
+    for runs in [[(1, 1), (0, 256), (1, 256)], [(1, 256), (0, 1), (0, 256)]] {
+        let both = lanes.words_of_runs(&mut table, &runs);
+        assert!(both.is_err(), "two raises past the pool");
+        assert_eq!((&table, &lanes), (&before_table, &before_lanes), "{runs:?}");
+    }
+    lanes
+        .words_of_runs(&mut table, &[(1, 1), (0, 256)])
+        .expect("one raise beside a decode row");
+}
+
+/// **A pool that spills nothing promises every lane from the card** (`BlockTable::promise_from_the_card`, the
+/// coordinator's decision of 2026-12-07): beside a store, a second seat's full lanes were promised against the store's
+/// slots its pool can never move a block to; promised from the card alone, the seat waits until the card holds it.
+///
+/// **Mutation caught:** the switch that leaves the store's slots in the room of a full lane, or of a ring.
+#[test]
+fn a_pool_that_spills_nothing_promises_every_lane_from_the_card() {
+    let lanes = gemma(2, 2, 256);
+    let total: usize = 4_096;
+    let prompt_ring = ring_blocks(1_024, 256, LANE_BLOCK);
+    let rings = (0..lanes.lanes())
+        .filter(|&lane| lanes.window(lane).is_some())
+        .count();
+    let full = lanes.lanes() - rings;
+    let seat = rings * prompt_ring + full * total.div_ceil(LANE_BLOCK);
+    let promised = |card_only: bool| {
+        let mut table = table(&lanes, 8_192, 2 * seat - 1);
+        table.add_store(4 * seat).expect("a store");
+        lanes.hold_rings(&mut table).expect("rings");
+        if card_only {
+            table.promise_from_the_card();
+        }
+        lanes.reserve(&mut table, 0, total).expect("the first seat");
+        lanes.reserve(&mut table, 1, total).is_ok()
+    };
+    assert!(promised(false), "counted against the store");
+    assert!(!promised(true), "the card holds two seats but a block");
+}

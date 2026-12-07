@@ -113,16 +113,18 @@ impl NativePrefillEngine {
         fp8_prompt: bool,
         cache: crate::kernels::catalogue::CacheStreams,
     ) -> io::Result<Self> {
-        // **the FP8 cache is the 31B's alone, on one card** (ADR-0050 amendment of 2026-12-07): its rows are plain codes
-        // (`CacheStreams::GEMMA4_FP8`), read by the FP8 programs of its layers' attention
+        // **the FP8 cache is the 31B's alone, on one card or a rank of its pair** (ADR-0050 amendment of 2026-12-07;
+        // ADR-0049 amendment of 2026-12-07, the group's FP8 cache): its rows are plain codes (`CacheStreams::GEMMA4_FP8`),
+        // read by the FP8 programs of its layers' attention, which the program's admission asks of the shape it cuts
+        // (a rank's its own)
         let streams = if cache == crate::kernels::catalogue::CacheStreams::HALF {
             cache
-        } else if cache.fp8_keys && share.is_none() {
+        } else if cache.fp8_keys {
             crate::kernels::catalogue::CacheStreams::GEMMA4_FP8
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "a Gemma 4 pool holds half precision or, whole on one card, the FP8 cache",
+                "a Gemma 4 pool holds half precision or the FP8 cache",
             ));
         };
         let CacheExtent {
@@ -302,6 +304,10 @@ impl NativePrefillEngine {
                 .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
         if let tenta_cache::kv_table::KvTable::Whole(table) = &mut seat_pool.table {
             seat_lanes.hold_rings(table).map_err(io::Error::other)?;
+            // (a ring pool spills nothing yet, `spill_seat_on_word`: its seats are promised from the card alone)
+            if seat_lanes.lanes() > 1 {
+                table.promise_from_the_card();
+            }
         }
         seat_pool.lay_lanes(seat_lanes).map_err(io::Error::other)?;
         let sharded = share.is_some();
@@ -757,22 +763,25 @@ impl NativePrefillEngine {
                 "a Gemma 4 run starting past what its seat holds",
             )));
         }
-        // **a decoding seat's rings are promised at the decode word** (`SeatLanes::word_of_run`): a decode run lowers
-        // the promise once the rings' heads dropped there, a prompt run asks the prompt word's back (its refusal an
-        // ordinary `BUSY` that changed nothing)
+        // **a decoding seat's rings are promised at the decode word** (`SeatLanes::words_of_runs`): a decode run lowers
+        // the promise once the rings' heads dropped there, a prompt run asks the prompt word's back; a refusal is an
+        // ordinary `BUSY` that changed no seat's word
         if self.pool.lanes.lanes() > 1 {
-            for &(seat, tokens, ..) in runs {
-                let worded = {
-                    let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
-                    let tenta_cache::kv_table::KvTable::Whole(table) = table else {
-                        return Err(Self::not_one_table());
-                    };
-                    lanes.word_of_run(table, seat.index(), tokens.len())
+            let worded: Vec<(usize, usize)> = runs
+                .iter()
+                .map(|&(seat, tokens, ..)| (seat.index(), tokens.len()))
+                .collect();
+            let refused = {
+                let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+                let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                    return Err(Self::not_one_table());
                 };
-                if let Err(refusal) = worded {
-                    let region = self.pool.lanes.region(seat.index(), 0);
-                    return Err(self.mapping_refusal(region, tokens.len(), refusal));
-                }
+                lanes.words_of_runs(table, &worded).err()
+            };
+            if let Some(refusal) = refused {
+                let (seat, rows) = worded.first().copied().unwrap_or((0, 0));
+                let region = self.pool.lanes.region(seat, 0);
+                return Err(self.mapping_refusal(region, rows, refusal));
             }
         }
         let ready: Vec<(Seat, usize, usize)> = runs

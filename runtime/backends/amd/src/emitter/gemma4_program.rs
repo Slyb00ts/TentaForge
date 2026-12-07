@@ -182,10 +182,18 @@ pub(crate) enum Gemma4Kernel {
     /// walk's ([`Self::AttentionSharedFullQ32Kv4Fp8`]), which the backend's permanent test holds; a wave whose widest
     /// seat holds at most [`GEMMA4_HEAD_ROWS_WIDEST`] rows runs it.
     AttentionHeadRowsFullQ32Kv4Fp8,
+    /// **The 31B's attention over its FP8 cache on a rank of a pair** (ADR-0049 amendment of 2026-12-07, the group's FP8
+    /// cache): the rank's sliding layers' sixteen heads over eight key heads, its full layers' per-head walk of sixteen
+    /// heads over two, and that walk's head-rows program for a decode or verify wave (every row the per-head walk's
+    /// bits), each over a pool row of 2,048 bytes; [`Self::AttentionTiledSlidingQ16Kv8`]'s and
+    /// [`Self::AttentionTiledFullQ16Kv2`]'s programs reading the codes widened as they are read.
+    AttentionTiledSlidingQ16Kv8Fp8,
+    AttentionTiledFullQ16Kv2Fp8,
+    AttentionHeadRowsFullQ16Kv2Fp8,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 54] = [
+    pub(crate) const ALL: [Self; 57] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -240,6 +248,9 @@ impl Gemma4Kernel {
         Self::AttentionTiledSlidingQ32Kv16Fp8,
         Self::AttentionSharedFullQ32Kv4Fp8,
         Self::AttentionHeadRowsFullQ32Kv4Fp8,
+        Self::AttentionTiledSlidingQ16Kv8Fp8,
+        Self::AttentionTiledFullQ16Kv2Fp8,
+        Self::AttentionHeadRowsFullQ16Kv2Fp8,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -307,6 +318,7 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ16Kv8
             | Self::AttentionTiledSlidingQ32Kv16
             | Self::AttentionTiledSlidingQ32Kv16Fp8
+            | Self::AttentionTiledSlidingQ16Kv8Fp8
             | Self::AttentionTiledSlidingQ8Kv4
             | Self::AttentionTiledSlidingQ4Kv1 => {
                 32 * gemma4_walk_rule(GEMMA4_TARGET).sliding_waves as u16
@@ -317,7 +329,9 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ16Kv2
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1
-            | Self::AttentionHeadRowsFullQ32Kv4Fp8 => {
+            | Self::AttentionHeadRowsFullQ32Kv4Fp8
+            | Self::AttentionTiledFullQ16Kv2Fp8
+            | Self::AttentionHeadRowsFullQ16Kv2Fp8 => {
                 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16
             }
             // a wave each of a key head's query heads' halves
@@ -381,7 +395,10 @@ impl Gemma4Kernel {
             | Self::AttentionSharedFullQ32Kv4
             | Self::AttentionTiledSlidingQ32Kv16Fp8
             | Self::AttentionSharedFullQ32Kv4Fp8
-            | Self::AttentionHeadRowsFullQ32Kv4Fp8 => TILED_KERNARG_BYTES,
+            | Self::AttentionHeadRowsFullQ32Kv4Fp8
+            | Self::AttentionTiledSlidingQ16Kv8Fp8
+            | Self::AttentionTiledFullQ16Kv2Fp8
+            | Self::AttentionHeadRowsFullQ16Kv2Fp8 => TILED_KERNARG_BYTES,
         }
     }
 
@@ -403,7 +420,9 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ16Kv2
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1
-            | Self::AttentionHeadRowsFullQ32Kv4Fp8 => GEMMA4_FULL_GROUP_SEGMENT,
+            | Self::AttentionHeadRowsFullQ32Kv4Fp8
+            | Self::AttentionTiledFullQ16Kv2Fp8
+            | Self::AttentionHeadRowsFullQ16Kv2Fp8 => GEMMA4_FULL_GROUP_SEGMENT,
             // the exchange of partial scores, then one staged tile of keys and values
             Self::AttentionSharedFullQ32Kv4 | Self::AttentionSharedFullQ32Kv4Fp8 => {
                 GEMMA4_SHARED_GROUP_SEGMENT
@@ -414,6 +433,7 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ16Kv8
             | Self::AttentionTiledSlidingQ32Kv16
             | Self::AttentionTiledSlidingQ32Kv16Fp8
+            | Self::AttentionTiledSlidingQ16Kv8Fp8
             | Self::AttentionTiledSlidingQ8Kv4
             | Self::AttentionTiledSlidingQ4Kv1 => GEMMA4_SLIDING_GROUP_SEGMENT,
             _ => 0,
@@ -446,6 +466,9 @@ impl Gemma4Kernel {
             Self::AttentionTiledSlidingQ32Kv16Fp8 => b"tf.gemma4.as32k16e4",
             Self::AttentionSharedFullQ32Kv4Fp8 => b"tf.gemma4.asf32k4e4",
             Self::AttentionHeadRowsFullQ32Kv4Fp8 => b"tf.gemma4.ahr32k4e4",
+            Self::AttentionTiledSlidingQ16Kv8Fp8 => b"tf.gemma4.as16k8e4",
+            Self::AttentionTiledFullQ16Kv2Fp8 => b"tf.gemma4.af16k2e4",
+            Self::AttentionHeadRowsFullQ16Kv2Fp8 => b"tf.gemma4.ahr16k2e4",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -502,6 +525,15 @@ impl Gemma4Kernel {
             }
             Self::AttentionHeadRowsFullQ32Kv4Fp8 => {
                 emitter.emit_gemma4_attention_head_rows_full_q32_kv4_fp8()
+            }
+            Self::AttentionTiledSlidingQ16Kv8Fp8 => {
+                emitter.emit_gemma4_attention_tiled_sliding_q16_kv8_fp8()
+            }
+            Self::AttentionTiledFullQ16Kv2Fp8 => {
+                emitter.emit_gemma4_attention_tiled_full_q16_kv2_fp8()
+            }
+            Self::AttentionHeadRowsFullQ16Kv2Fp8 => {
+                emitter.emit_gemma4_attention_head_rows_full_q16_kv2_fp8()
             }
             _ => unreachable!("a dense program is built above"),
         }
@@ -1493,6 +1525,8 @@ impl Gemma4Kernel {
         match self {
             Self::AttentionTiledSlidingQ32Kv16Fp8 => Self::AttentionTiledSlidingQ32Kv16,
             Self::AttentionSharedFullQ32Kv4Fp8 => Self::AttentionSharedFullQ32Kv4,
+            Self::AttentionTiledSlidingQ16Kv8Fp8 => Self::AttentionTiledSlidingQ16Kv8,
+            Self::AttentionTiledFullQ16Kv2Fp8 => Self::AttentionTiledFullQ16Kv2,
             other => other,
         }
     }
@@ -1503,6 +1537,8 @@ impl Gemma4Kernel {
         match self {
             Self::AttentionTiledSlidingQ32Kv16 => Some(Self::AttentionTiledSlidingQ32Kv16Fp8),
             Self::AttentionSharedFullQ32Kv4 => Some(Self::AttentionSharedFullQ32Kv4Fp8),
+            Self::AttentionTiledSlidingQ16Kv8 => Some(Self::AttentionTiledSlidingQ16Kv8Fp8),
+            Self::AttentionTiledFullQ16Kv2 => Some(Self::AttentionTiledFullQ16Kv2Fp8),
             _ => None,
         }
     }
@@ -1521,7 +1557,9 @@ impl Gemma4Kernel {
             Self::AttentionSharedFullQ32Kv4 | Self::AttentionHeadRowsFullQ32Kv4Fp8 => {
                 (32, 4, None, 4096)
             }
-            Self::AttentionTiledFullQ16Kv2 => (16, 2, None, 2048),
+            Self::AttentionTiledFullQ16Kv2 | Self::AttentionHeadRowsFullQ16Kv2Fp8 => {
+                (16, 2, None, 2048)
+            }
             Self::AttentionTiledSlidingQ8Kv4 => (8, 4, Some(1024), 1024),
             Self::AttentionTiledFullQ8Kv1Row1024 => (8, 1, None, 1024),
             Self::AttentionTiledSlidingQ4Kv1 => (4, 1, Some(512), 512),
@@ -1566,23 +1604,29 @@ pub(crate) const GEMMA4_HEAD_ROWS_WIDEST: usize = 16;
 /// **The 31B's full layers' program over the FP8 cache for a wave whose widest seat holds `widest_rows`**: the head-rows
 /// program up to [`GEMMA4_HEAD_ROWS_WIDEST`], the shared walk past it; every other program is itself.
 pub(crate) const fn attention_for_rows(kernel: Gemma4Kernel, widest_rows: usize) -> Gemma4Kernel {
-    if matches!(kernel, Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8)
-        && widest_rows <= GEMMA4_HEAD_ROWS_WIDEST
-    {
-        Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8
-    } else {
-        kernel
+    if widest_rows > GEMMA4_HEAD_ROWS_WIDEST {
+        return kernel;
     }
+    match kernel {
+        Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8 => Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8,
+        // (a pair's rank: the per-head walk's head-rows program, the per-head walk's bits)
+        Gemma4Kernel::AttentionTiledFullQ16Kv2Fp8 => Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8,
+        other => other,
+    }
+}
+
+/// **Whether a program is a head-rows program**: a tile's sixteen rows a key head's eight query heads over two tokens.
+const fn head_rows(kernel: Gemma4Kernel) -> bool {
+    matches!(
+        kernel,
+        Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8 | Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8
+    )
 }
 
 /// **Tokens one tile of a tiled attention holds**: sixteen, or the head-rows program's two (its sixteen rows a key
 /// head's eight query heads).
 const fn rows_a_tile(kernel: Gemma4Kernel) -> u32 {
-    if matches!(kernel, Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8) {
-        2
-    } else {
-        16
-    }
+    if head_rows(kernel) { 2 } else { 16 }
 }
 
 /// **Workgroups one tile of a seat's slot takes**: the program's heads times its walk's workgroups, or a shared walk's
@@ -1590,7 +1634,7 @@ const fn rows_a_tile(kernel: Gemma4Kernel) -> u32 {
 const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
     // (the head-rows program: a tile's key heads times the walk's workgroups)
-    if matches!(kernel, Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8) {
+    if head_rows(kernel) {
         return match kernel.tiled_shape() {
             Some(shape) => shape.key_heads * rule.groups,
             None => 0,

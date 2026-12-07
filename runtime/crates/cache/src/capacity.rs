@@ -689,6 +689,9 @@ pub struct BlockTable {
     /// a disk under a one-memory device. Its slots are then promised to one region at a time,
     /// the one whose own need passes the card ([`Self::tiered`]).
     store_is_the_tier: bool,
+    /// **Whether every promise is the card's alone** ([`Self::promise_from_the_card`]): a pool that cannot move
+    /// its blocks to the store yet counts no store slot, deep slot or spill as room.
+    card_only: bool,
     /// **The most blocks the pool's budget can ever back on the card**, said with
     /// [`Self::hold_the_store_for_one_region`]: what "the card" is to that rule. A table may
     /// address far more than its budget backs (the Apple GPU's is its whole addressable range,
@@ -1107,6 +1110,7 @@ impl BlockTable {
             stage_window: 0,
             staged: Vec::new(),
             store_is_the_tier: false,
+            card_only: false,
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
             tiered: None,
@@ -1465,6 +1469,7 @@ impl BlockTable {
             stage_window: 0,
             staged: Vec::new(),
             store_is_the_tier: false,
+            card_only: false,
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
             tiered: None,
@@ -2076,6 +2081,9 @@ impl BlockTable {
             .filter(|(other, _)| *other != index)
             .map(|(_, (reserved, filled))| reserved.saturating_sub(*filled))
             .sum();
+        if self.card_only {
+            return (self.free_blocks().saturating_sub(promised), 0);
+        }
         let free = self.free_blocks() + self.store_free.len();
         if self.deep_slots == 0 {
             return (free.saturating_sub(promised), 0);
@@ -2150,8 +2158,12 @@ impl BlockTable {
                     .count();
             }
         }
-        let room = self.free_blocks() + spillable.min(self.store_free.len());
-        (taken, room)
+        let spills = if self.card_only {
+            0
+        } else {
+            spillable.min(self.store_free.len())
+        };
+        (taken, self.free_blocks() + spills)
     }
 
     /// **The store slots a sink can free for a spill**: the slots the row of an unpromised region
@@ -2307,6 +2319,7 @@ impl BlockTable {
         // window is not staged: it is promised as every other region, its deep blocks rising
         // first)
         let stages = self.stage_window != 0
+            && !self.card_only
             && needed != 0
             && (self.staged.contains(&index)
                 || (decides
@@ -2429,7 +2442,7 @@ impl BlockTable {
             let ring = self.rings.get(index).copied().unwrap_or(false);
             needs.push((index, needed, ring));
         }
-        if self.stage_window != 0 && self.staged.is_empty() {
+        if self.stage_window != 0 && self.staged.is_empty() && !self.card_only {
             let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
             let members: Vec<usize> = needs
                 .iter()
@@ -4962,6 +4975,16 @@ impl BlockTable {
             None
         };
         Ok((MappedRow { at, row, region }, returned))
+    }
+
+    /// **Promises every region from the card alone** (until the pool can spill): a pool whose seats' blocks cannot
+    /// move to the store (AMD's Gemma 4 ring lanes, 2026-12-07) counts no store slot, deep slot or spill as room, and
+    /// stages no region, so a seat is admitted only where the card can feed its steps. Counted against the store,
+    /// Gemma 4 31B's 32 clients on one R9700 seated more seats than the card held after a 1/8/16 ladder: their prompt
+    /// chunks then waited 171 times for room the store could never give, and the cell ran at 90 tokens a second where
+    /// a cold start ran at 105 to 114.
+    pub fn promise_from_the_card(&mut self) {
+        self.card_only = true;
     }
 
     /// **Makes `region` a ring** (ADR-0069 amendment of 2026-12-05, decisions 3 and 9): while it holds a promise (a
