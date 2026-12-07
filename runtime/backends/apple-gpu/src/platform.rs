@@ -964,7 +964,8 @@ mod imp {
         }
 
         /// **A lone decode row's order from the load's plan** (`lone-decode-row`, role 23): the dense engine runs a pass of
-        /// one decode row's `Q4_0` products in that row's own order; every other engine runs no product it would change.
+        /// one decode row's `Q4_0` and MLX affine products in that row's own order (ADR-0050 amendments of 2026-12-05 and
+        /// 2026-12-07); every other engine runs no product it would change.
         pub(crate) fn set_lone_decode_row(&mut self, on: bool) {
             if let Self::Dense(engine) = self {
                 engine.set_lone_decode_row(on);

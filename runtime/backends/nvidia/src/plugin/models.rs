@@ -1272,7 +1272,8 @@ impl Models {
         // On a card that shares the host's memory the arena is always the host's: a card buffer there is the same
         // memory behind a driver round trip, and whatever reads the card would count the staging copy as held.
         let integrated = device.card.info().integrated;
-        // every one-card engine but Gemma 4's program places its weights as they arrive, its arena its constants alone
+        // every one-card engine (Gemma 4's program included) places its weights as they arrive, its arena its constants
+        // alone; a drafter, a voice and a load spanned over cards keep a whole arena
         let streams = !drafter
             && !voice
             && admitted

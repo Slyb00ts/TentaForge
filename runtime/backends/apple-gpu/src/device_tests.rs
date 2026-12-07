@@ -5265,7 +5265,7 @@ fn a_lone_rows_q40_product_is_its_definition_bit_for_bit() {
             let mut output = filled(device, &vec![0xee_u8; rows as usize * 4]);
             device
                 .run(&[kernels
-                    .gemv_q40_lone_row(shape, &weights, &source, &mut output)
+                    .gemv_lone_row(shape, &weights, &source, &mut output)
                     .expect("a dispatch")])
                 .expect("it runs");
             let answer = read_f32s(&output);
@@ -5296,6 +5296,132 @@ fn a_lone_rows_q40_product_is_its_definition_bit_for_bit() {
             }
         }
     }
+}
+
+/// **A lone decode row's affine product is its definition, bit for bit** (`vec_decode_affine_lone_row_b<bits>`, the
+/// exception of 2026-12-05 widened to the MLX affine step on 2026-12-07): every output of the kernel equals
+/// [`crate::test_support::lone_row_affine_oracle`]'s at every MLX width and group, over the 31B's shapes and a row count
+/// that is no whole number of the 32-row groups, under activations from 1e-3 to 30 in size and of both signs; and every
+/// output is within 2^-16 of the sum of its terms' sizes (a scaled code's and a bias's apart) of the exact product.
+#[test]
+#[ignore = "runs on the Apple GPU"]
+fn a_lone_rows_affine_product_is_its_definition_bit_for_bit() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_aff1);
+    let mut cases = vec![
+        (5_376_u32, 5_376_u32, 4_u32, 64_usize),
+        (21_504, 5_376, 4, 64),
+        (5_376, 21_504, 4, 64),
+        (8_192, 5_376, 8, 64),
+        (5_376, 21_504, 8, 64),
+        (101, 512, 4, 64),
+    ];
+    for bits in tenta_execution_artifact::AFFINE_BITS {
+        for group in tenta_execution_artifact::AFFINE_GROUPS {
+            cases.push((96, 1_024, bits, group));
+        }
+    }
+    for (rows, columns, bits, group) in cases {
+        let setting =
+            tenta_execution_artifact::AffineResident::new(bits, group).expect("a setting");
+        let shape = GemvShape::new(BlockFormat::Affine(setting), rows, columns)
+            .and_then(|shape| shape.with_group_shift(5))
+            .expect("a shape");
+        // codes of every value, then each step's header a finite scale and bias
+        let mut matrix = vec![0_u8; shape.weight_bytes()];
+        numbers.bytes(&mut matrix);
+        let step = setting.step_bytes();
+        let pairs = 128 / group;
+        for at in (0..matrix.len()).step_by(step) {
+            for pair in 0..pairs {
+                let scale = numbers.signed_unit() * 0.05;
+                let bias = numbers.signed_unit() * 0.5;
+                matrix[at + 8 * pair..at + 8 * pair + 4].copy_from_slice(&scale.to_le_bytes());
+                matrix[at + 8 * pair + 4..at + 8 * pair + 8].copy_from_slice(&bias.to_le_bytes());
+            }
+        }
+        let weights = filled(device, &matrix);
+        for size in [1e-3_f32, 1.0, 30.0] {
+            let mut input: Vec<f32> = (0..columns).map(|_| numbers.signed_unit() * size).collect();
+            input[0] = -0.0;
+            let source = filled(device, &f32_bytes(&input));
+            let mut output = filled(device, &vec![0xee_u8; rows as usize * 4]);
+            device
+                .run(&[kernels
+                    .gemv_lone_row(shape, &weights, &source, &mut output)
+                    .expect("a dispatch")])
+                .expect("it runs");
+            let answer = read_f32s(&output);
+            let oracle = crate::test_support::lone_row_affine_oracle(
+                &matrix,
+                rows as usize,
+                columns as usize,
+                bits,
+                group,
+                &input,
+            );
+            let differ = answer
+                .iter()
+                .zip(&oracle)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                differ, 0,
+                "{rows}x{columns} {bits}-bit group {group} size {size}: {differ} of {rows} differ from the definition"
+            );
+            for (row, got) in answer.iter().enumerate() {
+                let (value, magnitude) =
+                    affine_exact_row(&matrix, row, columns as usize, bits, group, &input);
+                let error = (f64::from(*got) - value).abs();
+                assert!(
+                    error <= magnitude * f64::powi(2.0, -16),
+                    "{rows}x{columns} {bits}-bit row {row}: {got} against {value} (sizes {magnitude})"
+                );
+            }
+        }
+    }
+}
+
+/// The exact product of one row of affine weights in the resident layout against `input` in `f64`, and the sum of its
+/// terms' sizes.
+fn affine_exact_row(
+    weights: &[u8],
+    row: usize,
+    columns: usize,
+    bits: u32,
+    group: usize,
+    input: &[f32],
+) -> (f64, f64) {
+    let steps = columns / 128;
+    let header = 8 * (128 / group);
+    let step_bytes = header + 16 * bits as usize;
+    let word = |at: usize| {
+        f64::from(f32::from_le_bytes(
+            weights[at..at + 4].try_into().expect("four"),
+        ))
+    };
+    let (mut value, mut magnitude) = (0.0_f64, 0.0_f64);
+    for step in 0..steps {
+        let at = (((row >> 5) * steps + step) * 32 + (row & 31)) * step_bytes;
+        for column in 0..128 {
+            let chunk = column / 8;
+            let from = at + header + ((chunk % 2) * 8 + chunk / 2) * bits as usize;
+            let packed = weights[from..from + bits as usize]
+                .iter()
+                .rev()
+                .fold(0_u64, |total, byte| total << 8 | u64::from(*byte));
+            let code = ((packed >> ((column % 8) as u32 * bits)) & ((1 << bits) - 1)) as f64;
+            let pair = at + 8 * (column / group);
+            let x = f64::from(input[step * 128 + column]);
+            // the product sums the scaled codes and the biases apart, so each is a term of its own size
+            let (scaled, bias) = (word(pair) * code * x, word(pair + 4) * x);
+            value += scaled + bias;
+            magnitude += scaled.abs() + bias.abs();
+        }
+    }
+    (value, magnitude)
 }
 
 /// The exact product of `Q4_0` weights in the resident layout against `input` in `f64`, and the sum of its terms' sizes,

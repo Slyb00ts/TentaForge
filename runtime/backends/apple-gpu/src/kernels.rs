@@ -71,6 +71,10 @@ const NARROW_TILE_SOURCE: &str = include_str!("narrow_tile_probe.metal");
 /// is its own lanes' alone.
 pub(crate) const LONE_ROW_WEIGHT_ROWS: u32 = 4;
 
+/// **The SIMD groups of the lone-row affine product's threadgroup** (`LONE_AFFINE_SPLIT` of `kernels_mpp.metal`): they
+/// take a row's 128-wide steps in turn, and their sums meet in group order.
+pub(crate) const LONE_AFFINE_SPLIT: u32 = 8;
+
 /// `MPP_TILE_N`, `MPP_TILE_M` and `MPP_SIMDGROUPS` in the MPP source: a threadgroup covers 64
 /// weight rows by 128 tokens with eight SIMD groups.
 const MPP_ROWS_TILE: usize = 64;
@@ -529,12 +533,18 @@ struct MppKernels {
     nax_decode_q40_s16: MetalPipeline,
     nax_decode_q40_f32: MetalPipeline,
     nax_decode_q40_s16_f32: MetalPipeline,
-    /// A lone decode row's `Q4_0` product in its own order ([`KernelSet::gemv_q40_lone_row`]).
+    /// A lone decode row's `Q4_0` product in its own order ([`KernelSet::gemv_lone_row`]).
     vec_decode_q40_lone_row: MetalPipeline,
+    /// A lone decode row's affine product in its own order, one pipeline a setting: the widths of
+    /// [`tenta_execution_artifact::AFFINE_BITS`] in their order, each at the groups of
+    /// [`tenta_execution_artifact::AFFINE_GROUPS`] in theirs ([`KernelSet::gemv_lone_row`]).
+    vec_decode_affine_lone_row: Vec<MetalPipeline>,
     nax_decode_f16: MetalPipeline,
     nax_decode_f16_s16: MetalPipeline,
-    nax_decode_affine: MetalPipeline,
-    nax_decode_affine_s8: MetalPipeline,
+    /// The affine decode tile, one pipeline a width of [`tenta_execution_artifact::AFFINE_BITS`] in their order: split
+    /// four ways and (`_s8`) eight.
+    nax_decode_affine: Vec<MetalPipeline>,
+    nax_decode_affine_s8: Vec<MetalPipeline>,
     nax_decode_bf16: MetalPipeline,
     nax_decode_bf16_s16: MetalPipeline,
     nax_decode_mxfp4: MetalPipeline,
@@ -1051,11 +1061,28 @@ impl KernelSet {
                     nax_decode_q40_s16: pipeline("nax_decode_q40_s16")?,
                     nax_decode_q40_f32: pipeline("nax_decode_q40_f32")?,
                     vec_decode_q40_lone_row: pipeline("vec_decode_q40_lone_row")?,
+                    vec_decode_affine_lone_row: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| {
+                                    format!("vec_decode_affine_lone_row_b{bits}_g{group}")
+                                })
+                        })
+                        .map(|name| pipeline(&name))
+                        .collect::<Result<_, _>>()?,
                     nax_decode_q40_s16_f32: pipeline("nax_decode_q40_s16_f32")?,
                     nax_decode_f16: pipeline("nax_decode_f16")?,
                     nax_decode_f16_s16: pipeline("nax_decode_f16_s16")?,
-                    nax_decode_affine: pipeline("nax_decode_affine")?,
-                    nax_decode_affine_s8: pipeline("nax_decode_affine_s8")?,
+                    nax_decode_affine: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .map(|bits| pipeline(&format!("nax_decode_affine_b{bits}")))
+                        .collect::<Result<_, _>>()?,
+                    nax_decode_affine_s8: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .map(|bits| pipeline(&format!("nax_decode_affine_s8_b{bits}")))
+                        .collect::<Result<_, _>>()?,
                     nax_decode_bf16: pipeline("nax_decode_bf16")?,
                     nax_decode_bf16_s16: pipeline("nax_decode_bf16_s16")?,
                     nax_decode_mxfp4: pipeline("nax_decode_mxfp4")?,
@@ -2672,9 +2699,16 @@ impl KernelSet {
             });
         }
         let split = product_split(shape.format(), shape.weight_bytes());
+        let width = tenta_execution_artifact::AFFINE_BITS
+            .iter()
+            .position(|known| *known == bits)
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel: "gemv_nax_decode",
+                reason: format!("an affine width of {bits} bits has no decode tile"),
+            })?;
         let pipeline = match split {
-            NAXD_SPLIT => &mpp.nax_decode_affine,
-            NAXD_SPLIT_SMALL_AFFINE => &mpp.nax_decode_affine_s8,
+            NAXD_SPLIT => &mpp.nax_decode_affine[width],
+            NAXD_SPLIT_SMALL_AFFINE => &mpp.nax_decode_affine_s8[width],
             other => {
                 return Err(MetalError::InvalidShape {
                     kernel: "gemv_nax_decode",
@@ -2832,37 +2866,87 @@ impl KernelSet {
         self.mpp.is_some() && format == BlockFormat::Q40
     }
 
-    /// **Whether a lone decode row of `format` over `columns` has its own one-row order** ([`Self::gemv_q40_lone_row`]):
-    /// `Q4_0` where the decode tile serves it.
+    /// **Whether a lone decode row of `format` over `columns` has its own one-row order** ([`Self::gemv_lone_row`]):
+    /// `Q4_0` where the decode tile serves it, and an affine step (MLX 2-8 bit) of whole 128-wide steps.
     pub fn lone_row_serves(&self, format: BlockFormat, columns: u32) -> bool {
-        format == BlockFormat::Q40 && self.nax_decode_serves(format, columns)
+        match format {
+            BlockFormat::Q40 => self.nax_decode_serves(format, columns),
+            BlockFormat::Affine(_) => self.mpp.is_some() && columns.is_multiple_of(128),
+            _ => false,
+        }
     }
 
-    /// **A lone decode row's `Q4_0` product** (`vec_decode_q40_lone_row`; the owner's exception of 2026-12-05, ADR-0050
-    /// amendment of 2026-12-05): `output = input · weightsᵀ` for one token row of float activations, in that row's own
-    /// `f32` order, two SIMD groups of [`LONE_ROW_WEIGHT_ROWS`] weight rows each a threadgroup. Its bits are
-    /// [`crate::test_support::lone_row_product_oracle`]'s; they are not the tile's, so the engines run it only for a
-    /// pass of one decode row under the plan's `lone-decode-row` entry. Only where [`Self::lone_row_serves`] says so.
-    pub fn gemv_q40_lone_row<'a>(
+    /// **A lone decode row's product** (the owner's exception of 2026-12-05, ADR-0050 amendment of 2026-12-05, and its
+    /// affine twin of 2026-12-07): `output = input · weightsᵀ` for one token row of float activations, in that row's own
+    /// `f32` order. A `Q4_0` plane runs `vec_decode_q40_lone_row`, two SIMD groups of [`LONE_ROW_WEIGHT_ROWS`] weight
+    /// rows a threadgroup, its bits [`crate::test_support::lone_row_product_oracle`]'s; an affine plane (its rows in
+    /// groups of 32, `group_shift` 5) runs `vec_decode_affine_lone_row_b<bits>`, a threadgroup a group of 32 rows and a
+    /// lane a row, its [`LONE_AFFINE_SPLIT`] SIMD groups taking the steps in turn, its bits
+    /// [`crate::test_support::lone_row_affine_oracle`]'s. Neither is the tile's, so the engines run it only for a pass of
+    /// one decode row under the plan's `lone-decode-row` entry. Only where [`Self::lone_row_serves`] says so.
+    pub fn gemv_lone_row<'a>(
         &'a self,
         shape: GemvShape,
         weights: impl KernelInput<'a>,
         input: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = || MetalError::InvalidShape {
+            kernel: "gemv_lone_row",
+            reason: format!(
+                "{:?} over {} columns at group shift {} has no lone-row product",
+                shape.format(),
+                shape.columns(),
+                shape.group_shift()
+            ),
+        };
         let (Some(mpp), true) = (
             self.mpp.as_ref(),
             self.lone_row_serves(shape.format(), shape.columns()),
         ) else {
-            return Err(MetalError::InvalidShape {
-                kernel: "gemv_q40_lone_row",
-                reason: format!(
-                    "{:?} over {} columns has no lone-row product",
-                    shape.format(),
-                    shape.columns()
-                ),
-            });
+            return Err(refused());
         };
+        if let BlockFormat::Affine(setting) = shape.format() {
+            let width = tenta_execution_artifact::AFFINE_BITS
+                .iter()
+                .position(|bits| *bits == setting.bits())
+                .ok_or_else(refused)?;
+            let group = tenta_execution_artifact::AFFINE_GROUPS
+                .iter()
+                .position(|group| *group == setting.group())
+                .ok_or_else(refused)?;
+            let index = width * tenta_execution_artifact::AFFINE_GROUPS.len() + group;
+            if shape.group_shift() != 5 {
+                return Err(refused());
+            }
+            at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+            at_least("input", input.byte_len(), shape.columns() as usize * 4)?;
+            at_least("output", output.byte_len(), shape.rows() as usize * 4)?;
+            let pipeline = &mpp.vec_decode_affine_lone_row[index];
+            return Ok(MetalDispatch::checked(
+                pipeline,
+                vec![
+                    weights.bind(),
+                    input.bind(),
+                    output.bind(),
+                    MetalBinding::Inline(words(&[
+                        1,
+                        shape.rows(),
+                        shape.columns(),
+                        shape.group_shift(),
+                        setting.bits(),
+                        setting.group() as u32,
+                        LONE_AFFINE_SPLIT,
+                    ])),
+                ],
+                [(shape.rows() as usize).div_ceil(32), 1, 1],
+                [
+                    fixed_threads(pipeline, LONE_AFFINE_SPLIT as usize * SIMD_WIDTH)?,
+                    1,
+                    1,
+                ],
+            ));
+        }
         let pipeline = &mpp.vec_decode_q40_lone_row;
         Ok(MetalDispatch::checked(
             pipeline,

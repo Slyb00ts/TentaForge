@@ -648,9 +648,8 @@ fn rows_view(buffer: &DeviceBuffer, row_bytes: u32, from: u32, count: u32) -> R<
 }
 
 /// **Where a Gemma 4 image's bytes are read from**, one range at a time: span 0 the weights, span 1 the constants, each
-/// offset in its span. The sealed model's arena reads in place (`plugin::span::seal_engine`), so a load holds one tensor
-/// beside the arena and never a second copy of the weights (the GB10's 31B held 34.0 GiB of anonymous memory for its 17.6 GB of
-/// weights while the image was a whole read-back of the arena, 2026-12-06); a pair of slices reads in the tests.
+/// offset in its span. A plugin load's cut reads its constants span alone (`plugin::span::cut_engine`, over the load's
+/// view) and its weights arrive into the cut's fill; a pair of slices reads in the tests.
 pub trait Gemma4Source {
     /// Reads `into.len()` bytes of span `span` from `offset` into `into`.
     ///

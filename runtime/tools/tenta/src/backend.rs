@@ -2641,7 +2641,9 @@ pub(crate) fn wide_encoder_pass(
 /// 32K 2.74-3.48 -> 2.50 s, 120K level within the rounds' spread (`evidence/TF-P02-104/apple-gemma4-prompt-pass-512-20261204.md`).
 /// Gemma 4 31B joined on its own tests (`a_31b_rows_bits_do_not_depend_on_where_the_passes_are_cut`,
 /// `a_31b_rows_bits_do_not_depend_on_the_pass`): served cold, rested, 2K 2.938 -> 2.895 s, 8K 14.332 -> 14.170 s, 32K
-/// 65.045 -> 64.256 s (`evidence/TF-P02-104/apple-gemma4-31b-prefill-20261206.md`).
+/// 65.045 -> 64.256 s (`evidence/TF-P02-104/apple-gemma4-31b-prefill-20261206.md`). Its MLX 4-bit and 8-bit releases
+/// joined on the same tests over their affine products (`a_31b_4bit_release_rows_bits_do_not_depend_on_the_pass` and
+/// `..._on_where_the_passes_are_cut`, and the 8-bit's; `evidence/TF-P02-104/apple-gemma4-mlx-decode-20261207.md`).
 pub(crate) fn apple_tested_pass(
     backend: Backend,
     classes: &[tenta_serving::ModelClass],
@@ -2716,6 +2718,10 @@ const APPLE_512_PASS_TESTED: &[[u8; 32]] = &[
     layout("11310876d0e842cd5abd809850d9104b17516a7608e7f0d504f52913dac1260d"),
     // Gemma 4 31B Q4_0
     layout("fbdf69e330c38c14f6e963bdcff54bc8bd2a8356e0f7d5f435f28708fd5b5832"),
+    // Gemma 4 31B, the MLX 4-bit release (affine group 64), through the release door
+    layout("62a22b83812a42f6893967bf87a1c104c22cd460b1ec6eeb29db0dca4303027c"),
+    // Gemma 4 31B, the MLX 8-bit release (affine group 64), through the release door
+    layout("cdba25485ee75fa78bfee50c02844538040f282cca13dd19ee47c0aee1de5905"),
 ];
 
 /// **A layout digest written as 64 lowercase hexadecimal digits**, decoded at compile time (a malformed row fails the

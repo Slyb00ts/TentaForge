@@ -42,6 +42,58 @@ constant uint MPP_FORMAT_F16 = 9;
 constant uint Q40_STEP_BYTES = 144;
 constant uint F16_STEP_BYTES = 512;
 
+// **An affine chunk's eight codes** (MLX 2-8 bit, `BITS` bytes a chunk, code j at bit `j * BITS`): the chunk read as
+// words (a chunk of a 2-, 4- or 8-bit step lies on its own width, every step on 8 bytes), and code j taken out of a
+// 32-bit word wherever the chunk or its half fits in one. Every reader of the affine step takes its codes through these
+// two, so each reads the same integers.
+template <uint BITS>
+inline ulong affine_chunk(device const uchar *p) {
+    if (BITS == 2) {
+        return ulong(*(device const ushort *)p);
+    }
+    if (BITS == 4) {
+        return ulong(*(device const uint *)p);
+    }
+    if (BITS == 8) {
+        const uint2 pair = *(device const uint2 *)p;
+        return ulong(pair.x) | (ulong(pair.y) << 32);
+    }
+    ulong packed = 0;
+    _Pragma("unroll") for (uint c = 0; c < BITS; ++c) {
+        packed |= ulong(p[c]) << (8 * c);
+    }
+    return packed;
+}
+
+template <uint BITS>
+inline uint affine_code(ulong packed, uint j) {
+    if (8 * BITS <= 32) {
+        return (uint(packed) >> (j * BITS)) & ((1u << BITS) - 1u);
+    }
+    if (BITS == 8) {
+        return j < 4 ? (uint(packed) >> (8 * j)) & 255u : (uint(packed >> 32) >> (8 * (j - 4))) & 255u;
+    }
+    return uint((packed >> (j * BITS)) & ((1ul << BITS) - 1ul));
+}
+
+// The prompt product's stage of four affine chunks (32 elements from `within` of a step) at one width.
+template <uint BITS>
+inline void affine_stage_chunks(threadgroup half *destination, device const uchar *source, uint header_bytes,
+                                uint within, uint group) {
+    device const float *header = (device const float *)source;
+    _Pragma("unroll") for (uint c = 0; c < 4; ++c) {
+        const uint chunk = within / 8 + c;
+        const uint stored = (chunk % 2) * 8 + chunk / 2;
+        const ulong packed = affine_chunk<BITS>(source + header_bytes + stored * BITS);
+        const uint pair = 2 * ((within + c * 8) / group);
+        const float scale = header[pair];
+        const float bias = header[pair + 1];
+        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+            destination[c * 8 + j] = half(fma(scale, float(affine_code<BITS>(packed, j)), bias));
+        }
+    }
+}
+
 // One item dequantises 64 elements (Q4_K: a group of one row, the low nibbles of its 32 bytes
 // being sub-block 2g and the high nibbles 2g + 1, so each byte is read once) or 32 (Q6_K: a
 // quarter of a half of one row). MPP_KC / 64 or MPP_KC / 32 items a row.
@@ -144,23 +196,15 @@ inline void mpp_stage(threadgroup half *staged, device const uchar *weights, uin
         const uint step_bytes = header_bytes + 16 * bits;
         device const uchar *source =
             weights + block_offset(absolute_row, k / 128, blocks_per_row, step_bytes, shift);
-        device const float *header = (device const float *)source;
         const uint within = k % 128;
-        const ulong mask = (1ul << bits) - 1ul;
-        for (uint c = 0; c < 4; ++c) {
-            const uint chunk = within / 8 + c;
-            const uint stored = (chunk % 2) * 8 + chunk / 2;
-            device const uchar *bytes = source + header_bytes + stored * bits;
-            ulong packed = 0;
-            for (uint b = 0; b < bits; ++b) {
-                packed |= ulong(bytes[b]) << (8 * b);
-            }
-            const uint pair = 2 * ((within + c * 8) / group);
-            const float scale = header[pair];
-            const float bias = header[pair + 1];
-            for (uint j = 0; j < 8; ++j) {
-                destination[c * 8 + j] = half(fma(scale, float((packed >> (j * bits)) & mask), bias));
-            }
+        // the width is the plane's, one for the whole dispatch: a branch every thread takes alike
+        switch (bits) {
+        case 2: affine_stage_chunks<2>(destination, source, header_bytes, within, group); break;
+        case 3: affine_stage_chunks<3>(destination, source, header_bytes, within, group); break;
+        case 4: affine_stage_chunks<4>(destination, source, header_bytes, within, group); break;
+        case 5: affine_stage_chunks<5>(destination, source, header_bytes, within, group); break;
+        case 6: affine_stage_chunks<6>(destination, source, header_bytes, within, group); break;
+        default: affine_stage_chunks<8>(destination, source, header_bytes, within, group); break;
         }
     } else if (Format >= MPP_FORMAT_BF16 && Format <= MPP_FORMAT_NVFP4) {
         // 32 elements of a resident BF16, MXFP4 or NVFP4 step, each the value the one decode the
@@ -5217,6 +5261,103 @@ kernel void vec_decode_q40_lone_row(device const uchar *weights [[buffer(0)]],
         }
     }
 }
+// **A lone decode row's affine product** (the owner's word of 2026-12-07 through the coordinator, the exception of
+// 2026-12-05 widened to the MLX affine step): the order of one row alone, `f32` throughout. A threadgroup answers one
+// 32-row group of the resident layout (`group_shift` 5), a lane one weight row, so the lanes' steps lie back to back;
+// its LONE_AFFINE_SPLIT SIMD groups take the row's 128-wide steps `b = g, g + SPLIT, ...` in increasing order. In a step,
+// for each scale group in column order, the lane folds the group's activations against its codes in column order in one
+// `fma` chain from +0.0 (`qx`) and adds the activations one after another from +0.0 (`xs`), then
+// `acc = fma(scale, qx, fma(bias, xs, acc))`. The SIMD groups' sums meet in group order. Every bit is a function of the
+// row, the weights and the library's safe math alone: `lone_row_affine_oracle` is its definition on the host.
+constant uint LONE_AFFINE_SPLIT = 8;
+
+// A step's codes (`16 * BITS` bytes) as words, read in 8-byte loads (a step's codes start on 8 bytes at every group),
+// and the BITS bytes of chunk `stored` taken out of them with constant shifts once the loops are unrolled.
+template <uint BITS>
+inline ulong lone_affine_chunk(thread const uint *w, uint stored) {
+    const uint at = stored * BITS;
+    const uint word = at / 4;
+    const uint shift = (at % 4) * 8;
+    const ulong low = ulong(w[word]) | (ulong(w[word + 1]) << 32);
+    ulong packed = shift == 0 ? low : (low >> shift) | (ulong(w[word + 2]) << (64 - shift));
+    return BITS == 8 ? packed : packed & ((1ul << (8 * BITS)) - 1ul);
+}
+
+template <uint BITS, uint GROUP>
+kernel void vec_decode_affine_lone_row_t(device const uchar *weights [[buffer(0)]],
+                                         device const float *input [[buffer(1)]],
+                                         device float *output [[buffer(2)]],
+                                         constant GemmParams &params [[buffer(3)]],
+                                         uint2 tile [[threadgroup_position_in_grid]],
+                                         uint lane [[thread_index_in_simdgroup]],
+                                         uint simd_gid [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[LONE_AFFINE_SPLIT][32];
+    constexpr uint GROUPS = 128 / GROUP;
+    constexpr uint CHUNKS = GROUP / 8;
+    constexpr uint HEADER = 8 * GROUPS;
+    constexpr uint STEP = HEADER + 16 * BITS;
+    constexpr uint WORDS = 4 * BITS;
+    const uint row = tile.x * 32 + lane;
+    const uint steps = params.columns / 128;
+    float acc = 0.0f;
+    for (uint b = simd_gid; b < steps; b += LONE_AFFINE_SPLIT) {
+        device const uchar *step = weights + block_offset(row, b, steps, STEP, 5);
+        device const float *header = (device const float *)step;
+        device const uint2 *codes = (device const uint2 *)(step + HEADER);
+        uint w[WORDS + 2];
+        _Pragma("unroll") for (uint i = 0; i < WORDS / 2; ++i) {
+            const uint2 pair = codes[i];
+            w[2 * i] = pair.x;
+            w[2 * i + 1] = pair.y;
+        }
+        w[WORDS] = 0;
+        w[WORDS + 1] = 0;
+        device const float4 *x = (device const float4 *)(input + b * 128);
+        _Pragma("unroll") for (uint g = 0; g < GROUPS; ++g) {
+            float qx = 0.0f;
+            float xs = 0.0f;
+            _Pragma("unroll") for (uint k = 0; k < CHUNKS; ++k) {
+                const uint c = g * CHUNKS + k;
+                const ulong packed = lone_affine_chunk<BITS>(w, (c % 2) * 8 + c / 2);
+                const float4 x0 = x[2 * c];
+                const float4 x1 = x[2 * c + 1];
+                const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+                    qx = fma(xv[j], float(affine_code<BITS>(packed, j)), qx);
+                    xs += xv[j];
+                }
+            }
+            acc = fma(header[2 * g], qx, fma(header[2 * g + 1], xs, acc));
+        }
+    }
+    partial[simd_gid][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_gid == 0 && row < params.rows) {
+        float total = partial[0][lane];
+        for (uint g = 1; g < LONE_AFFINE_SPLIT; ++g) {
+            total += partial[g][lane];
+        }
+        output[row] = total;
+    }
+}
+
+#define LONE_AFFINE_INSTANCE(bits, group)                                                          \
+    template [[host_name("vec_decode_affine_lone_row_b" #bits "_g" #group)]] kernel void          \
+    vec_decode_affine_lone_row_t<bits, group>(                                                     \
+        device const uchar *weights [[buffer(0)]], device const float *input [[buffer(1)]],        \
+        device float *output [[buffer(2)]], constant GemmParams &params [[buffer(3)]],             \
+        uint2 tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],      \
+        uint simd_gid [[simdgroup_index_in_threadgroup]]);
+#define LONE_AFFINE_WIDTH(bits)                                                                    \
+    LONE_AFFINE_INSTANCE(bits, 32)                                                                 \
+    LONE_AFFINE_INSTANCE(bits, 64)                                                                 \
+    LONE_AFFINE_INSTANCE(bits, 128)
+LONE_AFFINE_WIDTH(2)
+LONE_AFFINE_WIDTH(3)
+LONE_AFFINE_WIDTH(4)
+LONE_AFFINE_WIDTH(5)
+LONE_AFFINE_WIDTH(6)
+LONE_AFFINE_WIDTH(8)
 template [[host_name("nax_decode_f16")]] kernel void nax_decode_f16_t<4>(device const uchar *weights [[buffer(0)]],
     device const half *input [[buffer(1)]],
     device float *output [[buffer(2)]],
@@ -5238,10 +5379,12 @@ template [[host_name("nax_decode_f16_s16")]] kernel void nax_decode_f16_t<16>(de
 // accumulator and the groups' sums meet in group order, which is exactly the prompt product's order for the same
 // SPLIT (`product_split`), so a row's bits do not depend on which of them ran. A lane's four codes of a run are
 // four of one 8-code chunk (`4 * kh` into it); the weight is the one `mpp_stage` forms, `half(fma(scale, code, bias))`.
-// `params.bits` is the codes' width and `params.group` the scale group; SPLIT SIMD groups run it.
+// BITS is the codes' width (one instance a width, so a chunk is read as words) and `params.group` the scale group;
+// SPLIT SIMD groups run it. A lane's chunk, and so its scale and bias, are the same for both halves `kh` of a run:
+// they are read once a run.
 #undef NAXD_SIMD_GROUPS
 #define NAXD_SIMD_GROUPS SPLIT
-template <uint SPLIT>
+template <uint SPLIT, uint BITS>
 kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                               device const half *input [[buffer(1)]],
                               device float *output [[buffer(2)]],
@@ -5251,12 +5394,10 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint simd_gid [[simdgroup_index_in_threadgroup]]) {
     NAXD_PROLOGUE
-    const uint bits = params.bits;
     const uint group = params.group;
     const uint header_bytes = 8 * (128 / group);
-    const uint step_bytes = header_bytes + 16 * bits;
+    const uint step_bytes = header_bytes + 16 * BITS;
     const uint steps_per_row = columns / 128;
-    const ulong mask = (1ul << bits) - 1ul;
     for (uint kgroup = simd_gid; kgroup < SPLIT; kgroup += simd_groups) {
         NAXD_GROUP_START
         for (uint b = kgroup; b < steps_per_row; b += SPLIT) {
@@ -5268,6 +5409,20 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
             }
             #pragma unroll
             for (uint s = 0; s < 4; ++s) {
+                // the lane's chunk of this run (columns `s * 32 + 2 * fn` on), its scale and bias, for each row
+                const uint chunk = s * 4 + fn / 4;
+                const uint stored = (chunk % 2) * 8 + chunk / 2;
+                const uint pair = 2 * ((chunk * 8) / group);
+                ulong packed[4];
+                float scale[4];
+                float bias[4];
+                #pragma unroll
+                for (uint t = 0; t < 4; ++t) {
+                    packed[t] = affine_chunk<BITS>(step[t] + header_bytes + stored * BITS);
+                    device const float *header = (device const float *)step[t];
+                    scale[t] = header[pair];
+                    bias[t] = header[pair + 1];
+                }
                 #pragma unroll
                 for (uint kh = 0; kh < 2; ++kh) {
                     NAXD_LOAD_A(b * 128 + s * 32 + kh * 4 + fn, kh)
@@ -5276,23 +5431,11 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                         #pragma unroll
                         for (uint ri = 0; ri < 2; ++ri) {
                             const uint t = nn * 2 + ri;
-                            const uint column = s * 32 + 2 * fn + 4 * kh;
-                            const uint chunk = column / 8;
-                            const uint stored = (chunk % 2) * 8 + chunk / 2;
-                            device const uchar *codes = step[t] + header_bytes + stored * bits;
-                            ulong packed = 0;
-                            for (uint c = 0; c < bits; ++c) {
-                                packed |= ulong(codes[c]) << (8 * c);
-                            }
-                            device const float *header = (device const float *)step[t];
-                            const uint pair = 2 * (column / group);
-                            const float scale = header[pair];
-                            const float bias = header[pair + 1];
                             const uint at = (2 * kh + nn) * 8 + ri * 4;
                             #pragma unroll
                             for (uint j = 0; j < 4; ++j) {
                                 NAXD_B[at + j] = half(fma(
-                                    scale, float((packed >> ((4 * kh + j) * bits)) & mask), bias));
+                                    scale[t], float(affine_code<BITS>(packed[t], 4 * kh + j)), bias[t]));
                             }
                         }
                     }
@@ -5307,15 +5450,22 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
 #undef NAXD_SIMD_GROUPS
 #define NAXD_SIMD_GROUPS (params.bits == 0 ? SPLIT : params.bits)
 
-#define NAXD_AFFINE_INSTANCE(name, split)                                                          \
-    template [[host_name(name)]] kernel void nax_decode_affine_t<split>(                           \
+#define NAXD_AFFINE_INSTANCE(name, split, bits)                                                    \
+    template [[host_name(name)]] kernel void nax_decode_affine_t<split, bits>(                     \
         device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],         \
         device float *output [[buffer(2)]], constant GemmParams &params [[buffer(3)]],             \
         uint2 tile [[threadgroup_position_in_grid]],                                               \
         uint thread_index [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\
         uint simd_gid [[simdgroup_index_in_threadgroup]]);
-NAXD_AFFINE_INSTANCE("nax_decode_affine", 4)
-NAXD_AFFINE_INSTANCE("nax_decode_affine_s8", 8)
+#define NAXD_AFFINE_WIDTH(bits)                                                                    \
+    NAXD_AFFINE_INSTANCE("nax_decode_affine_b" #bits, 4, bits)                                     \
+    NAXD_AFFINE_INSTANCE("nax_decode_affine_s8_b" #bits, 8, bits)
+NAXD_AFFINE_WIDTH(2)
+NAXD_AFFINE_WIDTH(3)
+NAXD_AFFINE_WIDTH(4)
+NAXD_AFFINE_WIDTH(5)
+NAXD_AFFINE_WIDTH(6)
+NAXD_AFFINE_WIDTH(8)
 
 template [[host_name("nax_decode_q6k_steps")]] kernel void nax_decode_q6k_t<4, true>(device const uchar *weights [[buffer(0)]],
     device const half *input [[buffer(1)]],

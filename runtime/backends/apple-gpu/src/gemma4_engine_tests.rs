@@ -36,6 +36,11 @@ const MODEL_E4B: &str = "bench/gemma-4-E4B_q4_0-it.gguf";
 const MODEL_12B: &str = "bench/gemma-4-12b-it-qat-q4_0.gguf";
 const MODEL_31B: &str = "bench/gemma-4-31B_q4_0-it.gguf";
 
+/// **The 31B's MLX releases** (safetensors directories served through the release door, affine group 64, `BF16` norms):
+/// their matrices are affine resident steps, their vectors widened at upload.
+const RELEASE_31B_4BIT: &str = "mlx/gemma-4-31b-it-4bit";
+const RELEASE_31B_8BIT: &str = "mlx/gemma-4-31b-it-8bit";
+
 /// The seats of the engines that batch, and the positions each seat's window holds.
 const SEATS: usize = 3;
 const SEAT_WINDOW: usize = 1_024;
@@ -130,6 +135,116 @@ impl Image {
             weights,
             constants,
         })
+    }
+
+    /// **The image of a release directory**: its resident metadata through the release door, each affine matrix written
+    /// into its resident steps from its codes and sidecars (`write_affine_resident`, exact), every other source copied as
+    /// stored; `None` where the directory is absent.
+    fn read_release(model: &str) -> Option<Self> {
+        let path = tenta_test_models::path(model);
+        if !std::path::Path::new(path).is_dir() {
+            return None;
+        }
+        let (document, files) =
+            tenta_model_formats::read_release(std::path::Path::new(path)).expect("the release");
+        let schema = tenta_serving::ManifestProducer::decoder_binding_schema().expect("the schema");
+        let binding = BindingSchemaExpectation {
+            id: schema.id().as_str().to_owned(),
+            version: schema.version().get(),
+            hash: schema.canonical_hash().clone(),
+        };
+        let metadata = tenta_serving::gemma4_artifact::gemma4_resident(&document, &binding)
+            .expect("the resident metadata")
+            .metadata;
+        let end = |span: u32| {
+            metadata
+                .sources
+                .iter()
+                .filter(|source| source.destination_span == span)
+                .map(|source| (source.destination_offset + source.destination_length) as usize)
+                .max()
+                .unwrap_or(0)
+        };
+        let (mut weights, mut constants) = (vec![0_u8; end(0)], vec![0_u8; end(1)]);
+        let stored = |name: &str| -> (Vec<u8>, &tenta_execution_artifact::ResidentMetadataSource) {
+            let source = metadata
+                .sources
+                .iter()
+                .find(|source| source.name == name)
+                .expect("a source");
+            let mut bytes = vec![0_u8; source.source_byte_length as usize];
+            files
+                .read_exact_at(&mut bytes, source.source_byte_offset)
+                .expect("the source's bytes");
+            (bytes, source)
+        };
+        for source in &metadata.sources {
+            if source.destination_length == 0 {
+                continue;
+            }
+            let into = if source.destination_span == 0 {
+                &mut weights
+            } else {
+                &mut constants
+            };
+            let at = source.destination_offset as usize;
+            let destination = &mut into[at..at + source.destination_length as usize];
+            let (codes, _) = stored(&source.name);
+            if source.source_encoding == tenta_core_types::encoding_code::MLX_AFFINE_SOURCE {
+                let (scales_name, biases_name) =
+                    tenta_execution_artifact::affine_sidecar_names(&source.name).expect("a matrix");
+                let ((scales, scale_source), (biases, _)) =
+                    (stored(&scales_name), stored(&biases_name));
+                let encoding = match scale_source.source_encoding {
+                    0 => tenta_execution_artifact::AffineScaleEncoding::F32,
+                    1 => tenta_execution_artifact::AffineScaleEncoding::Bf16,
+                    _ => tenta_execution_artifact::AffineScaleEncoding::F16,
+                };
+                let layout = tenta_schedule::dense::affine_of(source).expect("an affine setting");
+                tenta_execution_artifact::write_affine_resident(
+                    &tenta_execution_artifact::AffineSource {
+                        layout,
+                        rows: source.source_dimensions[1] as usize,
+                        columns: source.destination_columns as usize,
+                        words: &codes,
+                        scales: &scales,
+                        biases: &biases,
+                        encoding,
+                    },
+                    destination,
+                )
+                .expect("the affine steps");
+            } else {
+                destination.copy_from_slice(&codes);
+            }
+        }
+        Some(Self {
+            metadata,
+            weights,
+            constants,
+        })
+    }
+
+    /// The 31B's 4-bit MLX release, read for one test and dropped at its end (a process that kept both releases' images
+    /// beside a device copy could not place the 8-bit's 34.5 GB); `None` (and the test skipped by name) where it is
+    /// absent.
+    fn g31b_4bit() -> Option<Self> {
+        Self::release_named(RELEASE_31B_4BIT)
+    }
+
+    /// The 31B's 8-bit MLX release, as [`Self::g31b_4bit`].
+    fn g31b_8bit() -> Option<Self> {
+        Self::release_named(RELEASE_31B_8BIT)
+    }
+
+    fn release_named(model: &str) -> Option<Self> {
+        let image = Self::read_release(model);
+        if image.is_none() {
+            eprintln!(
+                "\n!!!!!! SKIPPED, NOT PASSED: {model} is not under the test-models directory\n"
+            );
+        }
+        image
     }
 
     /// The E2B image, read once a process; `None` (and the test skipped by name) where the file is absent.
@@ -559,6 +674,27 @@ fn a_31b_lone_decode_row_runs_its_own_order() {
     lone_decode_row_runs_its_own_order(image);
 }
 
+/// [`a_gemma4_lone_decode_row_runs_its_own_order`] on the 31B's 4-bit MLX release (its affine products' lone row,
+/// `a_lone_rows_affine_product_is_its_definition_bit_for_bit`).
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_4bit_release_lone_decode_row_runs_its_own_order() {
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    lone_decode_row_runs_its_own_order(&image);
+}
+
+/// [`a_gemma4_lone_decode_row_runs_its_own_order`] on the 31B's 8-bit MLX release.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_8bit_release_lone_decode_row_runs_its_own_order() {
+    let Some(image) = Image::g31b_8bit() else {
+        return;
+    };
+    lone_decode_row_runs_its_own_order(&image);
+}
+
 fn lone_decode_row_runs_its_own_order(image: &Image) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
@@ -713,6 +849,27 @@ fn a_31b_rows_bits_do_not_depend_on_the_pass() {
     rows_bits_do_not_depend_on_the_pass(image);
 }
 
+/// [`a_gemma4_rows_bits_do_not_depend_on_the_pass`] on the 31B's 4-bit MLX release (its layout's row of the 512-row
+/// pass, `APPLE_512_PASS_TESTED`).
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_4bit_release_rows_bits_do_not_depend_on_the_pass() {
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    rows_bits_do_not_depend_on_the_pass(&image);
+}
+
+/// [`a_gemma4_rows_bits_do_not_depend_on_the_pass`] on the 31B's 8-bit MLX release.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_8bit_release_rows_bits_do_not_depend_on_the_pass() {
+    let Some(image) = Image::g31b_8bit() else {
+        return;
+    };
+    rows_bits_do_not_depend_on_the_pass(&image);
+}
+
 fn rows_bits_do_not_depend_on_the_pass(image: &Image) {
     let Opened { device, .. } = &open!();
     let (mut engine, weights) = load(device, image, SEATS, SEAT_WINDOW);
@@ -846,6 +1003,26 @@ fn a_12b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
 fn a_31b_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
     let Some(image) = Image::g31b() else { return };
     rows_bits_do_not_depend_on_where_the_passes_are_cut(image);
+}
+
+/// [`a_31b_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on the 31B's 4-bit MLX release.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_4bit_release_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    rows_bits_do_not_depend_on_where_the_passes_are_cut(&image);
+}
+
+/// [`a_31b_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on the 31B's 8-bit MLX release.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_8bit_release_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::g31b_8bit() else {
+        return;
+    };
+    rows_bits_do_not_depend_on_where_the_passes_are_cut(&image);
 }
 
 fn rows_bits_do_not_depend_on_where_the_passes_are_cut(image: &Image) {

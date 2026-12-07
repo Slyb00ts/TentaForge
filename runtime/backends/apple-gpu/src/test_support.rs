@@ -84,6 +84,63 @@ fn run_with_half<'a>(
 
 pub(crate) use crate::kernels::accumulation_is_ordered;
 
+/// **The definition of a lone decode row's affine product** (`vec_decode_affine_lone_row_b<bits>`, the exception of
+/// 2026-12-05 widened to the MLX affine step on 2026-12-07): `weights` in the affine resident layout (128-wide steps, a
+/// step a header of one `(scale, bias)` pair of `f32` a group then its chunks of eight codes, even chunks before odd,
+/// rows in groups of 32), `rows × columns`, against one row of `f32` activations. A row's steps are shared out to
+/// `LONE_AFFINE_SPLIT` partial sums, step `b` to sum `b % LONE_AFFINE_SPLIT`, in increasing order; in a step, for each
+/// scale group in column order, `qx` is one `fma` chain from +0.0 over the group's activations against their codes in
+/// column order, `xs` the activations added one after another from +0.0, and the sum becomes
+/// `fma(scale, qx, fma(bias, xs, sum))`; the partial sums are added in order.
+pub(crate) fn lone_row_affine_oracle(
+    weights: &[u8],
+    rows: usize,
+    columns: usize,
+    bits: u32,
+    group: usize,
+    input: &[f32],
+) -> Vec<f32> {
+    let split = crate::kernels::LONE_AFFINE_SPLIT as usize;
+    let steps = columns / 128;
+    let groups_per_step = 128 / group;
+    let header = 8 * groups_per_step;
+    let step_bytes = header + 16 * bits as usize;
+    let mask = (1_u64 << bits) - 1;
+    let word = |at: usize| f32::from_le_bytes(weights[at..at + 4].try_into().expect("four bytes"));
+    (0..rows)
+        .map(|row| {
+            let mut partial = vec![0.0_f32; split];
+            for (lane, sum) in partial.iter_mut().enumerate() {
+                for step in (lane..steps).step_by(split) {
+                    let at = (((row >> 5) * steps + step) * 32 + (row & 31)) * step_bytes;
+                    let x = &input[step * 128..step * 128 + 128];
+                    for g in 0..groups_per_step {
+                        let (mut qx, mut xs) = (0.0_f32, 0.0_f32);
+                        for chunk in g * group / 8..(g + 1) * group / 8 {
+                            let stored = (chunk % 2) * 8 + chunk / 2;
+                            let from = at + header + stored * bits as usize;
+                            let packed = weights[from..from + bits as usize]
+                                .iter()
+                                .rev()
+                                .fold(0_u64, |value, byte| value << 8 | u64::from(*byte));
+                            for j in 0..8 {
+                                let value = x[chunk * 8 + j];
+                                let code = ((packed >> (j as u32 * bits)) & mask) as f32;
+                                qx = value.mul_add(code, qx);
+                                xs += value;
+                            }
+                        }
+                        *sum = word(at + 8 * g).mul_add(qx, word(at + 8 * g + 4).mul_add(xs, *sum));
+                    }
+                }
+            }
+            partial[1..]
+                .iter()
+                .fold(partial[0], |total, value| total + value)
+        })
+        .collect()
+}
+
 /// **The definition of a lone decode row's `Q4_0` product** (`vec_decode_q40_lone_row`, the owner's exception of
 /// 2026-12-05): `weights` in the resident layout (steps of eight 18-byte blocks, rows interleaved in groups of
 /// `1 << group_shift` as `block_offset` places them), `rows × columns`, against one row of `f32` activations. Each of the

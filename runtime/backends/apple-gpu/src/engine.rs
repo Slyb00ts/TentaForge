@@ -812,7 +812,9 @@ impl DenseEngine {
         if self.kernels.nax_decode_serves(format, columns)
             && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
         {
-            return !self.kernels.nax_decode_reads_f32(format);
+            // a lone decode row's product reads the floats, whatever its tile would read
+            return !self.kernels.nax_decode_reads_f32(format)
+                && !self.lone_row(format, columns, rows);
         }
         self.kernels.mpp_gemm_serves(format, rows, columns)
     }
@@ -869,17 +871,16 @@ impl DenseEngine {
                         .with_group_shift(plane.group_shift)?;
                     // A tile that reads the float activations makes no conversion: a product that starts its group
                     // waits for the activations' writer, one that shares them does not wait for the one before. A lone
-                    // decode row reads the same floats in its own order.
-                    if self.kernels.nax_decode_reads_f32(format) {
+                    // decode row reads the same floats in its own order (a `Q4_0` or an affine plane's lone row).
+                    let lone = self.lone_row(format, columns, rows);
+                    if lone || self.kernels.nax_decode_reads_f32(format) {
                         floats_read("float decode tile")?;
-                        let lone = self.lone_row(format, columns, rows);
                         macro_rules! product {
                             () => {
                                 move |set| {
                                     let ([source], [output]) = set.slots([input], [output])?;
                                     if lone {
-                                        self.kernels
-                                            .gemv_q40_lone_row(shape, weights, source, output)
+                                        self.kernels.gemv_lone_row(shape, weights, source, output)
                                     } else {
                                         self.kernels.gemv_nax_decode_f32(
                                             shape, rows, weights, source, output,
@@ -976,9 +977,9 @@ impl DenseEngine {
                     && self.matrix_decode
                     && self.kernels.mpp_gemm_serves(format, rows, columns);
                 // the decode tile that reads the float activations, as a layer held in memory takes it
-                if decode && self.kernels.nax_decode_reads_f32(format) {
+                let lone = decode && self.lone_row(format, columns, rows);
+                if decode && (lone || self.kernels.nax_decode_reads_f32(format)) {
                     floats_read("float decode tile")?;
-                    let lone = self.lone_row(format, columns, rows);
                     macro_rules! product {
                         () => {
                             move |set| {
@@ -988,8 +989,7 @@ impl DenseEngine {
                                     .with_group_shift(plane.group_shift)?;
                                 let weights = MetalView::new(slot, offset, plane.bytes)?;
                                 if lone {
-                                    self.kernels
-                                        .gemv_q40_lone_row(shape, weights, source, output)
+                                    self.kernels.gemv_lone_row(shape, weights, source, output)
                                 } else {
                                     self.kernels
                                         .gemv_nax_decode_f32(shape, rows, weights, source, output)
@@ -2332,8 +2332,10 @@ impl DenseEngine {
                         && (this.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
                         && format_of(plane.kind).is_ok_and(|format| {
                             !kernels.nax_decode_reads_f32(format)
-                                && u32::try_from(plane.columns)
-                                    .is_ok_and(|columns| kernels.nax_decode_serves(format, columns))
+                                && u32::try_from(plane.columns).is_ok_and(|columns| {
+                                    kernels.nax_decode_serves(format, columns)
+                                        && !this.lone_row(format, columns, rows)
+                                })
                         })
                 };
                 for (index, source) in (next..end).zip(sources) {
