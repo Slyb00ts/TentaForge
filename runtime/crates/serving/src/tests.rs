@@ -11758,7 +11758,7 @@ fn a_lost_device_dropping_a_restored_ring_park_fences_the_turn() {
 ///
 /// **Mutations caught:** the trait's `swap_in_seat` throwing its last drop's answer away (the swap-in is `Restored`);
 /// `lose_swap` throwing it away (the lost copy's swap-in is `Lost`); `forget_swap` throwing it away (the abandon is
-/// `Ok`).
+/// `Ok`); the lost copy counted after its give-back (a lost device leaves it uncounted).
 #[test]
 fn a_lost_device_giving_back_a_swapped_copy_fences() {
     use crate::ports::{FlowRuntime, SwapIn};
@@ -11792,6 +11792,13 @@ fn a_lost_device_giving_back_a_swapped_copy_fences() {
                 }
                 Back::Abandoned => FlowRuntime::seat_abandoned(&world.runtime, live).map(|()| None),
             };
+            if matches!(back, Back::CopyGone) {
+                assert_eq!(
+                    world.runtime.swap_counts().lost,
+                    1,
+                    "a lost copy was not counted"
+                );
+            }
             if lost {
                 assert!(
                     is_lost(&answer),
@@ -11841,6 +11848,39 @@ fn a_lost_device_making_room_in_the_host_tier_fences_the_open() {
             third.expect("a refused drop is no failure of the request");
         }
     }
+}
+
+/// **A lost device met as a demotion forgets the host copy leaves no sealed body behind** (the review of 20b3393dd,
+/// M1): with one prefix of host memory and a disk tier, a third prompt's park moves the prefix used longest ago to the
+/// disk; its body is sealed there, and the host copy's give-back meets a lost device. The request answers the lost
+/// device, and the body sealed for the move is erased with its key: no sealed body outlives its record.
+///
+/// **Mutation caught:** `demote` returning the lost device without erasing the moved copy (a key stays live and a
+/// body stays on the disk).
+#[test]
+fn a_lost_device_in_a_demotion_leaves_no_sealed_body() {
+    let directory =
+        std::env::temp_dir().join(format!("tenta-lost-demotion-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    let mut world = ConcurrentWorld::tiered(
+        ScriptedSteps::new(vec![0; 64]).parking(),
+        crate::execute::PrefixTierBudgets::none()
+            .with_host(FIXTURE_PREFIX_BYTES)
+            .with_local(directory.clone(), FIXTURE_PREFIX_BYTES * 8),
+    )
+    .expect("a world with one prefix of host memory and a disk tier");
+    run_one(&mut world, &long_generation()).expect("the first");
+    run_one(&mut world, &another_long_generation()).expect("the second");
+    assert_eq!(world.runtime.sealing_keys().0, 0, "a body was sealed early");
+    world.steps.borrow_mut().refuse_parked_drops = Some(true);
+    let third = run_one(&mut world, &a_third_long_generation());
+    assert!(is_lost(&third), "a lost device answered {third:?}");
+    let (live, erased) = world.runtime.sealing_keys();
+    assert_eq!(live, 0, "the moved copy's key outlived its record");
+    assert!(erased > 0, "no body was sealed for the move");
+    let bodies = prefix_files(&directory).len();
+    let _ = std::fs::remove_dir_all(&directory);
+    assert_eq!(bodies, 0, "a sealed body outlived its record");
 }
 
 /// **The open's displacement parks the ring context its seat holds, and a turn after a cut whose park failed runs

@@ -1362,7 +1362,8 @@ pub trait ModelStepExecutor: fmt::Debug {
             return Ok(false);
         }
         if let Err(refusal) = self.release_seat(slot) {
-            // (a lost device in the give-back is the answer: it fences)
+            // (a lost device in the give-back is the answer and replaces the release's refusal in hand: the stronger
+            // answer, on purpose, since it fences)
             lost_only(self.drop_parked_prefix(handle))?;
             return Err(refusal);
         }
@@ -23910,7 +23911,8 @@ impl ExecutorFlowRuntime {
     /// The physical half of the cascade: read the bytes out of the tier that holds them, put them in
     /// the tier below, forget the old copy. A move that fails leaves the record where it was and
     /// answers `false`, so the caller erases rather than believing in a copy that is not there. A lost device met
-    /// forgetting the old copy is the refusal.
+    /// forgetting the old copy is the refusal, after the moved copy is erased again and its key forgotten and the
+    /// record put back as it was: no sealed body outlives its record.
     fn demote(
         &self,
         executor: &mut dyn ModelStepExecutor,
@@ -23929,7 +23931,18 @@ impl ExecutorFlowRuntime {
         let was = record.clone();
         record.at = landing;
         record.sealed = sealed;
-        self.erase_at(executor, &was, was.at)?;
+        if let Err(lost) = self.erase_at(executor, &was, was.at) {
+            // **the moved copy goes again before the refusal** (the review of 20b3393dd, M1): the caller returns
+            // without putting the moved record back, so a body sealed here would be under no record and its key never
+            // erased; the record names what it named, its old copy (whose give-back met the lost device)
+            let moved = record.clone();
+            *record = was;
+            // (only a host copy's give-back can meet the device, and a move from host memory lands on a medium)
+            if landing != PrefixTier::HostMemory {
+                self.erase_sealed(&moved, landing);
+            }
+            return Err(lost);
+        }
         Ok(true)
     }
 
@@ -25503,13 +25516,14 @@ impl ExecutorFlowRuntime {
             if self.is_active(slot) {
                 continue;
             }
-            // (the watermark is an idle road: a ring seat whose park is refused stays warm, [`RingPark::Idle`])
-            let _parked = if self.seats_stand_only_at_their_end() {
+            // (the watermark is an idle road: a ring seat whose park is refused stays warm, [`RingPark::Idle`]; a park
+            // is best effort, but a lost device is the refusal)
+            lost_only(if self.seats_stand_only_at_their_end() {
                 self.park_ring_seat(slot, 0, None, RingPark::Idle)
                     .map(|_| ())
             } else {
                 self.park_what_the_seat_holds(slot, 0, 1, None)
-            };
+            })?;
             if self.kept_below(slot) {
                 self.cut_idle_seat(slot)?;
                 return Ok(true);
@@ -25531,7 +25545,8 @@ impl ExecutorFlowRuntime {
         if self.seats_stand_only_at_their_end() {
             return self.take_ring_seat_back(slot, why);
         }
-        let _parked = self.park_what_the_seat_holds(slot, 0, 1, None);
+        // (best effort, but a lost device is the refusal)
+        lost_only(self.park_what_the_seat_holds(slot, 0, 1, None))?;
         self.cut_idle_seat(slot)?;
         Ok(true)
     }
@@ -26063,8 +26078,12 @@ impl ExecutorFlowRuntime {
                         if rings {
                             let _parked = self.park_ring_seat(victim, 0, None, RingPark::Room)?;
                         } else {
-                            let _parked =
-                                self.park_what_the_seat_holds(victim, 0, chunk_tokens, None);
+                            lost_only(self.park_what_the_seat_holds(
+                                victim,
+                                0,
+                                chunk_tokens,
+                                None,
+                            ))?;
                         }
                         self.forget_residency(victim);
                         self.executor
@@ -26202,8 +26221,9 @@ impl ExecutorFlowRuntime {
             for victim in synchronous {
                 // Parked where a tier has room. Best effort: a park that fails loses the prefix,
                 // which is what eviction with no tier does anyway, and it must not abort an open
-                // after other seats were already taken back — the `?` here did.
-                let _parked = self.park_what_the_seat_holds(victim, 0, chunk_tokens, None);
+                // after other seats were already taken back — the `?` here did. Only a lost device
+                // is the refusal: nothing is opened on it.
+                lost_only(self.park_what_the_seat_holds(victim, 0, chunk_tokens, None))?;
                 self.forget_residency(victim);
                 self.executor
                     .try_borrow_mut()
@@ -26521,7 +26541,8 @@ impl ExecutorFlowRuntime {
                     );
                     break;
                 }
-                let _parked = self.park_what_the_seat_holds(victim, 0, chunk_tokens, None);
+                // (best effort, but a lost device is the refusal)
+                lost_only(self.park_what_the_seat_holds(victim, 0, chunk_tokens, None))?;
                 self.forget_residency(victim);
                 self.executor
                     .try_borrow_mut()
@@ -28470,6 +28491,8 @@ impl FlowRuntime for ExecutorFlowRuntime {
             Err(refusal) => {
                 let _released = executor.release_seat(slot);
                 drop(executor);
+                // (a lost device in the give-back replaces the refusal in hand: the stronger answer, on purpose, since
+                // it fences)
                 self.lose_swap(slot)?;
                 return Err(refusal);
             }
@@ -28481,9 +28504,10 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 .executor
                 .try_borrow_mut()
                 .map(|mut executor| executor.release_seat(slot));
-            self.lose_swap(slot)?;
+            // (counted before the give-back, which a lost device leaves early)
             counts.lost = counts.lost.saturating_add(1);
             self.swap_counts.set(counts);
+            self.lose_swap(slot)?;
             return Ok(crate::ports::SwapIn::Lost);
         }
         counts.swapped_in = counts.swapped_in.saturating_add(1);
