@@ -338,6 +338,31 @@ impl GroupFrame {
         discarded(road, finished)
     }
 
+    /// **Publishes a chained pass's last segment with the completion signal and returns** (ABI 44 group 41):
+    /// [`Self::finish`] without its wait and its meeting, which the pass's collect stands for (every card's pass is
+    /// waited for before any card arms this page again). The pass behind starts its slot parity at zero
+    /// ([`slot_parity`] restarts at every frame), so a pass that cut an odd number of slot exchanges is refused before
+    /// its last segment is published. Any failure discards the road's step.
+    ///
+    /// # Errors
+    ///
+    /// An odd number of slot exchanges, or [`Self::finish`]'s.
+    pub(crate) fn finish_chained(
+        &mut self,
+        road: &mut impl SegmentRoad,
+        plan: &[Dispatch],
+    ) -> io::Result<()> {
+        let finished = if self.slot_cuts.is_multiple_of(2) {
+            self.publish_last(road, plan).map(|_| ())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a chained pass that cut an odd number of slot exchanges",
+            ))
+        };
+        discarded(road, finished)
+    }
+
     /// **Records a write into a peer's memory** for the remote road (ABI 25), as the dispatch
     /// beside it writes it; an in-process peer's records nothing.
     pub(crate) fn wrote(
@@ -553,6 +578,28 @@ impl GroupFrame {
 
     /// [`Self::finish`]'s body, which leaves the discard to its caller.
     fn finish_step(&mut self, road: &mut impl SegmentRoad, plan: &[Dispatch]) -> io::Result<()> {
+        let submitted = self.publish_last(road, plan)?;
+        let published = self.begun.elapsed();
+        road.wait(submitted)?;
+        // (on a road that publishes its wave whole at the step's end, Gemma 4's, `publish_us` holds the wave's run
+        // as well: its publish waits for the wave)
+        if crate::diagnostics::on(crate::diagnostics::Instrument::TpTrace) {
+            eprintln!(
+                "tp-trace rank={} segments={} dispatches={} publish_us={} total_us={}",
+                self.rank,
+                self.segments + 1,
+                self.next_block,
+                published.as_micros(),
+                self.begun.elapsed().as_micros()
+            );
+        }
+        // No card starts the next step's signals until every card has finished this one.
+        self.meeting.wait()
+    }
+
+    /// **Publishes the step's last segment** behind the gate the last cut left, with the completion signal and no
+    /// handoff; answers what the road answered.
+    fn publish_last(&mut self, road: &mut impl SegmentRoad, plan: &[Dispatch]) -> io::Result<u64> {
         let gate = self.pending_gate.take();
         let gate = match gate.as_ref() {
             Some(gate) => self.map.gate(gate)?,
@@ -571,22 +618,7 @@ impl GroupFrame {
         }
         let submitted = road.publish(plan, self.next_block, gate, &[], true)?;
         self.next_block += plan.len();
-        let published = self.begun.elapsed();
-        road.wait(submitted)?;
-        // (on a road that publishes its wave whole at the step's end, Gemma 4's, `publish_us` holds the wave's run
-        // as well: its publish waits for the wave)
-        if crate::diagnostics::on(crate::diagnostics::Instrument::TpTrace) {
-            eprintln!(
-                "tp-trace rank={} segments={} dispatches={} publish_us={} total_us={}",
-                self.rank,
-                self.segments + 1,
-                self.next_block,
-                published.as_micros(),
-                self.begun.elapsed().as_micros()
-            );
-        }
-        // No card starts the next step's signals until every card has finished this one.
-        self.meeting.wait()
+        Ok(submitted)
     }
 }
 
@@ -871,6 +903,46 @@ mod tests {
                 assert!(expected.iter().all(|add| add.iter().any(|(at, _)| {
                     *at == crate::kernels::qwen::ELEMENTWISE_EXCHANGE_ARGUMENT
                 })));
+            }
+        }
+    }
+
+    /// **A chained pass's last segment is published and the frame returns without meeting** (ABI 44 group 41): on a
+    /// group of two whose other card never comes, a pass of two all-reduces (two slot exchanges) publishes its last
+    /// segment with nothing after it and returns (a frame that met would wait here for good), and a pass of one
+    /// all-reduce, which would leave the pass behind it on the slot this one's last exchange still reads, is refused
+    /// with the road's step discarded.
+    ///
+    /// **Mutation caught:** `finish_chained` meeting (the test hangs), or chaining a pass of an odd number of slot
+    /// exchanges.
+    #[test]
+    fn a_chained_pass_publishes_its_last_segment_and_meets_no_card() {
+        let product = || tree_add(0x1, (0x2, 0x3), 256, 0);
+        for (reduces, chains) in [(2, true), (1, false)] {
+            let mut road = Recorded {
+                queues: true,
+                ..Recorded::default()
+            };
+            let mut frame = frame(0, 2);
+            for exchange in 0..reduces {
+                let mut plan = vec![product()];
+                let parity = frame.next_parity();
+                frame
+                    .all_reduce(&mut road, &mut plan, (exchange, parity), 0x7000_0000, 4)
+                    .expect("the all-reduce");
+            }
+            let finished = frame.finish_chained(&mut road, &[product()]);
+            assert_eq!(finished.is_ok(), chains, "{reduces} all-reduces");
+            if chains {
+                assert_eq!(
+                    road.events.last(),
+                    Some(&(true, vec![Program::Elementwise])),
+                    "the last segment is published"
+                );
+                assert_eq!(road.discards, 0);
+            } else {
+                assert_eq!(road.discards, 1);
+                assert!(road.events.is_empty());
             }
         }
     }

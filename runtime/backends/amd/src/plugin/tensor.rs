@@ -2253,17 +2253,24 @@ impl LoadedModel {
             .chain(self.stages.iter())
             .enumerate()
         {
-            let ResidentEngine::Mixed(engine) = engine else {
-                return Err(AmdPluginRefusal::ChainedRoundBusy(format!(
-                    "rank {rank}: a tensor group of another engine chains no greedy step"
-                )));
+            // **a Gemma 4 group's ranks are asked the same** (ABI 44 group 41): every rank's own refusal before any
+            // rank meets the others
+            let refusal = match engine {
+                ResidentEngine::Mixed(engine) => engine.chain_refusal(streams).map(str::to_owned),
+                ResidentEngine::Dense(engine) if engine.runs_gemma4() => {
+                    engine.gemma4_chain_refusal(streams)
+                }
+                _ => Some("a tensor group of another engine chains no greedy step".to_owned()),
             };
-            if let Some(reason) = engine.chain_refusal(streams) {
+            if let Some(reason) = refusal {
                 return Err(AmdPluginRefusal::ChainedRoundBusy(format!(
                     "rank {rank}: {reason}"
                 )));
             }
         }
+        // (a Gemma 4 group's picks are greedy: `chains_sampled` is one card's)
+        let draws = vec![crate::kernels::gemma4::RowDraw::Greedy; tokens.len()];
+        let draws = draws.as_slice();
         if self.rehearses() {
             let rows: Vec<(usize, usize)> = streams
                 .iter()
@@ -2295,7 +2302,19 @@ impl LoadedModel {
                         Err(ChainRefused::Failed(error)) => Err(super::resident::moved(error)),
                     }
                 }
-                _ => Err(io::Error::other("a non-hybrid card of a hybrid group")),
+                ResidentEngine::Dense(engine) if engine.runs_gemma4() => {
+                    match engine.gemma4_chained_submit(tokens, streams, sources, draws) {
+                        Ok(()) => Ok(()),
+                        Err(ChainRefused::Refused(error)) => Err(io::Error::new(
+                            io::ErrorKind::ResourceBusy,
+                            error.to_string(),
+                        )),
+                        Err(ChainRefused::Failed(error)) => Err(super::resident::moved(error)),
+                    }
+                }
+                _ => Err(io::Error::other(
+                    "a card of another engine in a chained group",
+                )),
             }
         };
         let results = run_group(

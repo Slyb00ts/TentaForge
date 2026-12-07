@@ -820,8 +820,21 @@ impl NativePrefillEngine {
             return Err(busy("a staged seat's step reads the disk tier"));
         }
         let view = self.gemma4_view();
-        let engine = self.gemma4_engine().map_err(ChainRefused::Refused)?;
-        engine.chained_submit(&view, &stepped, sources, draws)?;
+        // **a rank's chained pass is its group's** (ABI 44 group 41): the card's group state is lent to the program for
+        // the submission, as for a step, and taken back whatever it answered
+        let group = self.tensor.take();
+        let engine = match self.gemma4_engine() {
+            Ok(engine) => engine,
+            Err(error) => {
+                self.tensor = group;
+                return Err(ChainRefused::Refused(error));
+            }
+        };
+        engine.group = group;
+        let submitted = engine.chained_submit(&view, &stepped, sources, draws);
+        let group = engine.group.take();
+        self.tensor = group;
+        submitted?;
         let seats: Vec<usize> = streams
             .iter()
             .flat_map(|stream| self.lane_regions(stream.region as usize))
@@ -839,6 +852,63 @@ impl NativePrefillEngine {
                 .submitted(marks, streams.iter().map(|stream| stream.region as usize));
         }
         Ok(())
+    }
+
+    /// **Why this rank of a Gemma 4 group cannot chain a round over `streams` now** (ABI 44 group 41), asked of every rank
+    /// before any rank meets the others (a rank that refused after another met would break the group): the refusals of
+    /// [`Self::gemma4_chained_submit`] that read this card's state, and the group's own (`TensorState::chain_refusal`).
+    /// `None` where it can; every refusal is an ordinary `BUSY`, and the host runs the round unchained.
+    pub(crate) fn gemma4_chain_refusal(&self, streams: &[BatchStream]) -> Option<String> {
+        let ProgramPart::Gemma4(part) = &self.program else {
+            return Some("this dense engine runs no resident Gemma 4 program".to_owned());
+        };
+        let Some(engine) = part.engine.as_ref() else {
+            return Some("the Gemma 4 program left this engine".to_owned());
+        };
+        if engine.chained_in_flight() == crate::kernels::whisper_runner::CHAIN_LANES {
+            return Some("every chained lane holds a pass on the card".to_owned());
+        }
+        if engine.ranks() > 1 {
+            match self.tensor.as_ref() {
+                None => return Some("a Gemma 4 rank's chained pass outside its group".to_owned()),
+                Some(group) => {
+                    if let Some(reason) = group.chain_refusal() {
+                        return Some(reason.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(staged) = self.pool.staged_seat()
+            && streams
+                .iter()
+                .any(|stream| stream.region as usize == staged)
+        {
+            return Some("a staged seat's step reads the disk tier".to_owned());
+        }
+        let rows: Vec<(usize, usize, usize)> = streams
+            .iter()
+            .map(|stream| {
+                let position = stream.position as usize;
+                (stream.region as usize, position, position + 1)
+            })
+            .collect();
+        if self.pass_takes_room(&rows) {
+            return Some("a step that makes its room on the card".to_owned());
+        }
+        for stream in streams {
+            if let Err(error) =
+                self.admit_unfrozen(stream.region as usize, stream.position as usize)
+            {
+                return Some(error.to_string());
+            }
+        }
+        if part.rings.chain_refused(
+            &self.pool.lanes,
+            streams.iter().map(|stream| stream.region as usize),
+        ) {
+            return Some("a seat with a ring drains its chain once a block".to_owned());
+        }
+        None
     }
 
     /// **Waits for the oldest chained pass of Gemma 4's program and reads its picks** ([`Gemma4Engine::complete_chained`]).
@@ -1153,8 +1223,11 @@ mod tests {
         };
         let submit = body("fn gemma4_chained_submit(");
         let submitted = submit
-            .find("engine.chained_submit(&view, &stepped, sources, draws)?")
+            .find("engine.chained_submit(&view, &stepped, sources, draws);")
             .expect("the submit");
+        let answered = submit.find("submitted?;").expect("the submit's answer");
+        assert!(submitted < answered);
+        let submitted = answered;
         let marked = submit
             .find("tenta_pool_runtime::RingMarks::take(")
             .expect("the marks at submit");

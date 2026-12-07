@@ -1370,7 +1370,7 @@ fn complete_chained_on(
     stages: &mut [ResidentEngine],
 ) -> io::Result<(Vec<tenta_pool_runtime::ChainedPick>, std::time::Duration)> {
     use tenta_pool_runtime::ChainedPick;
-    let greedy = |records: Vec<tenta_device::plugin::repr::GreedyPickRepr>| {
+    let greedy = |records: Vec<tenta_device::plugin::repr::GreedyPickRepr>| -> Vec<ChainedPick> {
         records.into_iter().map(ChainedPick::Greedy).collect()
     };
     let complete = |engine: &mut ResidentEngine| match engine {
@@ -1398,9 +1398,24 @@ fn complete_chained_on(
     };
     let answered = complete(engine);
     let mut failed = answered.as_ref().err().map(|error| error.to_string());
-    for stage in stages.iter_mut() {
-        if let Err(error) = complete(stage) {
-            failed.get_or_insert_with(|| error.to_string());
+    // **a Gemma 4 group's ranks pick on their own cards** (ABI 44 group 41), each `ChainIds` reading its own card's
+    // page: a rank whose picks are not the first rank's would feed its next pass another token, so the round fails
+    let dense = matches!(engine, ResidentEngine::Dense(_));
+    for (rank, stage) in stages.iter_mut().enumerate() {
+        match complete(stage) {
+            Err(error) => {
+                failed.get_or_insert_with(|| error.to_string());
+            }
+            Ok((picks, _)) => {
+                if dense
+                    && let Ok((lead, _)) = &answered
+                    && !same_picks(lead, &picks)
+                {
+                    failed.get_or_insert_with(|| {
+                        format!("rank {} picked other tokens than rank 0", rank + 1)
+                    });
+                }
+            }
         }
     }
     let Some(cause) = failed else {
@@ -1408,12 +1423,28 @@ fn complete_chained_on(
     };
     if !stages.is_empty() {
         for card in std::iter::once(engine).chain(stages.iter_mut()) {
-            if let ResidentEngine::Mixed(card) = card {
-                card.tensor_break_up();
+            match card {
+                ResidentEngine::Mixed(card) => card.tensor_break_up(),
+                ResidentEngine::Dense(card) => card.tensor_break_up(),
+                _ => {}
             }
         }
     }
     Err(io::Error::other(format!("a chained round failed: {cause}")))
+}
+
+/// **Whether two ranks' chained picks name the same tokens, row by row** (a Gemma 4 group's ranks pick on their own
+/// cards).
+fn same_picks(
+    lead: &[tenta_pool_runtime::ChainedPick],
+    other: &[tenta_pool_runtime::ChainedPick],
+) -> bool {
+    use tenta_pool_runtime::ChainedPick;
+    let token = |pick: &ChainedPick| match pick {
+        ChainedPick::Greedy(pick) => pick.token,
+        ChainedPick::Sampled(pick) => pick.token,
+    };
+    lead.len() == other.len() && lead.iter().zip(other).all(|(a, b)| token(a) == token(b))
 }
 
 /// **What a chained round the engine refused before anything reached the card answers**: `BUSY`,
@@ -1460,20 +1491,19 @@ impl LoadedModel {
             && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4())
     }
 
-    /// **Whether this model is a tensor group of the mixed engine in one process** (ABI 44 group
-    /// 41; every group size, TF-P02-104): every card's engine chains, each its own pass behind the
-    /// one it holds.
+    /// **Whether this model is a tensor group of the mixed engine, or of Gemma 4's program, in one
+    /// process** (ABI 44 group 41; every group size, TF-P02-104): every card's engine chains, each
+    /// its own pass behind the one it holds.
     fn chains_on_the_group(&self) -> bool {
+        let gemma4 = |engine: &ResidentEngine| matches!(engine, ResidentEngine::Dense(engine) if engine.runs_gemma4());
+        let mixed = |engine: &ResidentEngine| matches!(engine, ResidentEngine::Mixed(_));
         self.tensor
             && self.member.is_none()
             && self.member_link.is_none()
             && self.road.is_none()
-            && matches!(self.engine, ResidentEngine::Mixed(_))
             && !self.stages.is_empty()
-            && self
-                .stages
-                .iter()
-                .all(|stage| matches!(stage, ResidentEngine::Mixed(_)))
+            && ((mixed(&self.engine) && self.stages.iter().all(mixed))
+                || (gemma4(&self.engine) && self.stages.iter().all(gemma4)))
     }
 
     /// **Fences a tensor pair whose chained round failed** after its cards may have moved (ABI 44

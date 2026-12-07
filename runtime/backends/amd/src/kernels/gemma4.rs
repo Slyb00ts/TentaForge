@@ -1964,12 +1964,16 @@ impl Gemma4Engine {
                 "the margin instrument reads every row a pass picks",
             ));
         }
-        // a rank's waves are its group's, each met and gated on every card: no pass of one rank chains alone
+        // **a rank's chained pass is its group's** (ABI 44 group 41): met and gated on every card through its lane's
+        // page of the bank, so no pass of one rank chains alone, nor a group that chains none
         if self.ranks > 1 {
-            return Err(refuse(
-                io::ErrorKind::ResourceBusy,
-                "group 41's chained passes on a rank of a Gemma 4 group",
-            ));
+            let refusal = match self.group.as_ref() {
+                None => Some(RANK_ALONE_REFUSED),
+                Some(group) => group.chain_refusal(),
+            };
+            if let Some(reason) = refusal {
+                return Err(refuse(io::ErrorKind::ResourceBusy, reason));
+            }
         }
         if runs.is_empty()
             || runs.len() > CHAIN_ROWS.min(PICK_RECORDS).min(GEMMA4_HEAD_ROWS)
@@ -2026,8 +2030,10 @@ impl Gemma4Engine {
         self.lane = 0;
         let _ = self.selection.set_page(0);
         if let Err(error) = queued {
-            // what was queued and never published is dropped: nothing of the pass reached the card
+            // what was queued and never published is dropped: nothing of the pass reached the card, and no frame is
+            // left for the next step
             self.runner.discard();
+            self.frame = None;
             return Err(ChainRefused::Refused(error));
         }
         // a submission that fails may have reached the card: the ticket's failure
@@ -2519,7 +2525,7 @@ impl Gemma4Engine {
                 .group
                 .as_mut()
                 .ok_or_else(|| refused(RANK_ALONE_REFUSED))?
-                .frame(count)?;
+                .frame(count, chain.map(|_| self.lane))?;
             self.runner.open_group()?;
             self.frame = Some(frame);
         }
@@ -2807,7 +2813,10 @@ impl Gemma4Engine {
             || (picks > 0 && crate::diagnostics::on(crate::diagnostics::Instrument::LogitMargin));
         if chain.is_some() {
             // a chained pass is submitted by its caller, and its picks are read at its collect
-            // ([`Self::complete_chained`])
+            // ([`Self::complete_chained`]); a rank's last segment is marked in its lane, gated on the last exchange
+            if let Some(mut frame) = self.frame.take() {
+                frame.finish_chained(self, &[])?;
+            }
             return Ok(Vec::new());
         }
         if copied {
@@ -3161,8 +3170,15 @@ impl SegmentRoad for Gemma4Engine {
         _ranks: usize,
         _width: usize,
     ) -> io::Result<()> {
-        if self.runner.queued() + dispatches > GROUP_WAVE_DISPATCHES {
-            return Err(refused(
+        // (a chained pass's wave is its lane's, published whole: past its half of the arena it is an ordinary `BUSY`,
+        // and the host runs the round unchained)
+        if self.runner.queued() + dispatches > self.runner.wave_room() {
+            return Err(io::Error::new(
+                if self.runner.in_lane() {
+                    io::ErrorKind::ResourceBusy
+                } else {
+                    io::ErrorKind::InvalidInput
+                },
                 "a Gemma 4 group segment past the dispatches one wave's argument arena holds",
             ));
         }
@@ -3233,6 +3249,10 @@ impl Gemma4Engine {
     ) -> io::Result<()> {
         self.queue_plan(plan)?;
         self.runner.mark_segment(gate, handoff)?;
+        // **a chained pass's wave is its lane's** (ABI 44 group 41): published whole by its submission, never cut
+        if self.runner.in_lane() {
+            return Ok(());
+        }
         if completion {
             return self.runner.flush_group();
         }

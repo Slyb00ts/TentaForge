@@ -104,6 +104,9 @@ impl GroupWave {
     }
 }
 
+/// **A group wave's mark**: the queue position of the dispatch it stands at, and its signal.
+type Mark = (usize, u64);
+
 /// **The chained lanes** (ABI 44 group 41, [`WhisperRunner::open_lane`]): a pass queued behind the one on the card,
 /// each its own half of the argument arena and its own completion signal, so the host builds and publishes the next
 /// pass while the card runs the one before it.
@@ -428,28 +431,40 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// dispatch, and every flush but [`Self::flush_group`] is refused, so no gate or handoff marked by its position is
     /// ever run past or dropped.
     ///
+    /// **Inside a chained lane** (ABI 44 group 41, a Gemma 4 group's chained pass) the wave is the lane's pass: its
+    /// marks are published by [`Self::submit_lane`] with the lane's dispatches, and never by a flush.
+    ///
     /// # Errors
-    /// A chained lane open (a lane's pass is its own).
+    /// None today; kept fallible for the road's callers.
     pub(crate) fn open_group(&mut self) -> io::Result<()> {
-        if self.lane.is_some() {
-            return Err(invalid(
-                "a tensor group's wave opened inside a chained lane",
-            ));
-        }
         self.wave.open = true;
         Ok(())
+    }
+
+    /// **The dispatches the open wave may queue in all**: a chained lane's half of the argument arena inside a lane,
+    /// the arena whole ([`GROUP_WAVE_DISPATCHES`]) outside one.
+    pub(crate) const fn wave_room(&self) -> usize {
+        if self.lane.is_some() {
+            LANE_SLOTS
+        } else {
+            GROUP_WAVE_DISPATCHES
+        }
+    }
+
+    /// **Whether a chained lane is open**: its dispatches are published by [`Self::submit_lane`] alone.
+    pub(crate) const fn in_lane(&self) -> bool {
+        self.lane.is_some()
     }
 
     /// **Ends a segment of the open group wave** (opening it where none is) at the dispatches queued so far: a gate
     /// on each `gate` signal before its first dispatch and a lowering of each `handoff` signal after its last.
     ///
+    /// Inside a chained lane the positions are the lane's own dispatches', which [`Self::submit_lane`] publishes.
+    ///
     /// # Errors
-    /// A segment of no dispatch, or a chained lane open; the wave is dropped.
+    /// A segment of no dispatch; the wave is dropped.
     pub(crate) fn mark_segment(&mut self, gate: &[u64], handoff: &[u64]) -> io::Result<()> {
-        let marked = match self.lane {
-            Some(_) => Err(invalid("a tensor group's segment inside a chained lane")),
-            None => self.wave.mark(self.pending.len(), gate, handoff),
-        };
+        let marked = self.wave.mark(self.pending.len(), gate, handoff);
         if marked.is_err() {
             self.discard();
         }
@@ -801,7 +816,9 @@ impl<K: RunnerProgram> WhisperRunner<K> {
 
     /// **Publishes the open lane's dispatches behind what is on the card, and returns without waiting**: every
     /// packet as [`Self::flush`] publishes it (the first acquires at system scope and keeps its barrier, so it starts
-    /// when the pass before it ended), the last signalling the lane's own signal.
+    /// when the pass before it ended), the last signalling the lane's own signal. A tensor group's wave marked in the
+    /// lane ([`Self::mark_segment`]) is published with it, its gates and handoffs where [`Self::flush_group`] places
+    /// them, and closed.
     ///
     /// # Errors
     /// No lane open, nothing queued, or a packet the queue refuses (the queued dispatches are dropped).
@@ -809,22 +826,24 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         let Some(lane) = self.lane.take() else {
             return Err(invalid("a chained submission with no lane open"));
         };
+        let wave = std::mem::take(&mut self.wave);
         if self.pending.is_empty() {
             return Err(invalid("a chained submission of no dispatch"));
         }
         let pending = std::mem::take(&mut self.pending);
-        let published = self.publish(&pending, lane);
+        let published = self.publish(&pending, lane, (&wave.gates, &wave.handoffs));
         let submitted = published?;
         self.lanes[lane].submitted = Some((submitted, pending.len() as u64));
         Ok(())
     }
 
-    /// **Publishes `pending` on lane `lane`'s signal**: [`Self::flush_marked`]'s packets without gates, handoffs or
-    /// stamps, committed and not waited; the queue's index of the last packet.
+    /// **Publishes `pending` on lane `lane`'s signal**: [`Self::flush_marked`]'s packets with its gates and handoffs
+    /// (`marks`, a group wave's) and no stamps, committed and not waited; the queue's index of the last packet.
     fn publish(
         &mut self,
         pending: &[(K, u32, usize, bool, Option<usize>)],
         lane: usize,
+        (gates, handoffs): (&[Mark], &[Mark]),
     ) -> io::Result<u64> {
         self.lanes[lane].signal.arm()?;
         let signal = self.lanes[lane].signal.va();
@@ -833,6 +852,12 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         for (position, (kernel, workgroups, slot, barrier, _)) in
             pending.iter().copied().enumerate()
         {
+            let gated = gates.iter().any(|(at, _)| *at == position);
+            for (_, gate) in gates.iter().filter(|(at, _)| *at == position) {
+                let gate = BarrierAndPacket::new(&[*gate], 0, FenceScope::System, FenceScope::None)
+                    .map_err(|error| io::Error::other(format!("a lane's gate: {error:?}")))?;
+                self.queue.publish_barrier_deferred(gate)?;
+            }
             let ends = position == last;
             let threads = kernel.threads();
             let packet = KernelDispatchPacket::new(
@@ -843,7 +868,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 if ends { signal } else { 0 },
             )
             .map_err(|error| io::Error::other(format!("a chained packet: {error:?}")))?;
-            let acquire = if position == 0 {
+            // (what a peer wrote behind a gate is fresh to the dispatch after it)
+            let acquire = if position == 0 || gated {
                 FenceScope::System
             } else {
                 FenceScope::Agent
@@ -854,12 +880,20 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 FenceScope::Agent
             };
             let mut packet = packet.with_fence_scopes(acquire, release);
-            // the first packet waits for the pass before it, the last for every one before it
-            if !barrier && position != 0 && !ends {
+            // the first packet waits for the pass before it, the last for every one before it, a gated one for its gate
+            if !barrier && position != 0 && !ends && !gated {
                 packet = packet.without_barrier();
             }
             packet.group_segment_size = kernel.group_segment();
             submitted = self.queue.publish_deferred(packet)?;
+            for (_, handoff) in handoffs.iter().filter(|(at, _)| *at == position) {
+                let handoff =
+                    BarrierAndPacket::new(&[], *handoff, FenceScope::None, FenceScope::System)
+                        .map_err(|error| {
+                            io::Error::other(format!("a lane's handoff: {error:?}"))
+                        })?;
+                submitted = self.queue.publish_barrier_deferred(handoff)?;
+            }
         }
         self.queue.commit_deferred(submitted)?;
         Ok(submitted)

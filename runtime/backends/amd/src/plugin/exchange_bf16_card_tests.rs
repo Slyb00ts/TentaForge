@@ -707,7 +707,7 @@ fn is_gemma4(model: &std::path::Path) -> bool {
 
 /// **A Gemma 4 file loaded through the words** as the twins' loader loads a decoder (the snapshot Gemma 4's session
 /// plans with, `gemma4_artifact::gemma4_load_snapshot`), and three prompts in its own chat turns.
-fn try_load_gemma4_spanning(
+pub(super) fn try_load_gemma4_spanning(
     host: &mut Host,
     file: &std::path::Path,
     seats: u32,

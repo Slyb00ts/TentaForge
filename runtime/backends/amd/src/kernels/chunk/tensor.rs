@@ -131,6 +131,10 @@ pub(crate) struct TensorState {
     signals: ManuallyDrop<MemoryBuffer>,
     /// The step's addresses, once every card's answer is in.
     map: Option<Arc<ExchangeMap>>,
+    /// **The addresses of a chained pass on the bank's second page** (ABI 44 group 41, a Gemma 4 group's chained
+    /// greedy step): the bank holds [`CHAIN_PAGES`] pages of handoff signals, so a chained pass arms its own lane's page
+    /// while the pass before it may still wait on the other's; `None` for a group that chains no pass (a remote rank).
+    chain_map: Option<Arc<ExchangeMap>>,
     meeting: Option<Arc<TensorMeeting>>,
     /// The tensor-parallel steps this card ran, for an injected fault (`tp-fault`, S24-E).
     frames: u64,
@@ -152,6 +156,11 @@ pub(crate) struct TensorState {
 const fn bank_signals(layers: usize, gathers: bool) -> usize {
     layers * 2 * if gathers { 2 } else { 1 }
 }
+
+/// **The pages of handoff signals a dense card's bank holds** (ABI 44 group 41): one a chained lane, so a Gemma 4
+/// group's chained pass arms its own page while the pass before it may still wait on the other's; every unchained
+/// step arms page zero. The bank is allocated and released over every page.
+const CHAIN_PAGES: usize = crate::kernels::whisper_runner::CHAIN_LANES;
 
 /// The bytes one exchange slot, partial or intermediate sum holds: a 256-row pass of the hidden
 /// width in f32.
@@ -817,7 +826,7 @@ impl NativePrefillEngine {
         let received = ReceiveSlots::open(&context, group, cards, exchange_bytes)?;
         let signals = signal_bank(
             &context,
-            bank_signals(exchange_layers, group.pair_peer().is_none()),
+            CHAIN_PAGES * bank_signals(exchange_layers, group.pair_peer().is_none()),
             group,
             cards,
         )?;
@@ -844,6 +853,7 @@ impl NativePrefillEngine {
             _received: received,
             signals,
             map: None,
+            chain_map: None,
             meeting: None,
             frames: 0,
             exchange: ExchangeChoice::unmeasured(group.ranks()),
@@ -882,11 +892,24 @@ impl NativePrefillEngine {
             }
             None => peers,
         };
-        state.map = Some(Arc::new(ExchangeMap::of(
-            state.group,
-            peers,
-            bank_signals(state.exchange_layers, state.group.pair_peer().is_none()),
-        )?));
+        let count = bank_signals(state.exchange_layers, state.group.pair_peer().is_none());
+        state.map = Some(Arc::new(ExchangeMap::of(state.group, peers, count)?));
+        // **a chained pass's addresses on the bank's second page** (ABI 44 group 41): every card's answer with its
+        // bank one page on, the same slots; a group with a remote rank chains nothing
+        state.chain_map = match state.remote {
+            Some(_) => None,
+            None => {
+                let page = (count * SIGNAL_STRIDE) as u64;
+                let shifted: Vec<TensorPeer> = peers
+                    .iter()
+                    .map(|peer| TensorPeer {
+                        signals: peer.signals + page,
+                        ..peer.clone()
+                    })
+                    .collect();
+                Some(Arc::new(ExchangeMap::of(state.group, &shifted, count)?))
+            }
+        };
         state.meeting = Some(meeting);
         Ok(())
     }
@@ -1025,9 +1048,11 @@ impl NativePrefillEngine {
     /// that a card that failed a step does not leave another's queue stopped at a gate for good.
     pub fn tensor_break_up(&mut self) {
         if let Some(state) = self.tensor.as_mut() {
+            // every page of the bank, a chained pass's included (ABI 44 group 41)
             crate::kernels::group::release_bank(
                 &mut state.signals,
-                bank_signals(state.exchange_layers, state.group.pair_peer().is_none()),
+                CHAIN_PAGES
+                    * bank_signals(state.exchange_layers, state.group.pair_peer().is_none()),
                 state.meeting.as_deref(),
             );
             // a member releases every remote peer too (ABI 25)
@@ -1168,7 +1193,7 @@ impl NativePrefillEngine {
         let layers = state.layers.clone();
         Ok(Some(TensorStep {
             layers,
-            frame: state.open_frame(map, meeting, width)?,
+            frame: state.open_frame(map, meeting, width, 0)?,
         }))
     }
 }
@@ -1177,27 +1202,55 @@ impl TensorState {
     /// **One wave of a Gemma 4 rank's step** (ADR-0049 amendment of 2026-12-06): the frame of a pass of `width` rows,
     /// once this card's signals are armed and every card has met. The program asks it before the wave's first dispatch.
     ///
+    /// **A chained pass names its lane's page** (`page`, ABI 44 group 41): it arms that page alone and its segments hand
+    /// off and gate through it, so the pass before it, on the other page, may still be on any card; an unchained wave
+    /// arms page zero.
+    ///
     /// # Errors
     ///
-    /// A group that is not connected, a wave past the slots, a broken meeting, or the injected fault.
-    pub(crate) fn frame(&mut self, width: usize) -> io::Result<GroupFrame> {
-        let (Some(map), Some(meeting)) = (self.map.clone(), self.meeting.clone()) else {
+    /// A group that is not connected, a page past the bank or a group that chains no pass, a wave past the slots, a
+    /// broken meeting, or the injected fault.
+    pub(crate) fn frame(&mut self, width: usize, page: Option<usize>) -> io::Result<GroupFrame> {
+        let map = match page {
+            Some(page) if page >= CHAIN_PAGES => {
+                return Err(refused("a chained pass's page past the bank's"));
+            }
+            Some(page) if page > 0 => self.chain_map.clone(),
+            _ => self.map.clone(),
+        };
+        let (Some(map), Some(meeting)) = (map, self.meeting.clone()) else {
             return Err(refused(
-                "a Gemma 4 rank's step in a group that is not connected",
+                "a Gemma 4 rank's step in a group that is not connected, or a chained pass of a group that chains none",
             ));
         };
         if (width * self.row_values * 4) as u64 > self.slot_bytes {
             return Err(refused("a Gemma 4 rank's wave past its exchange slots"));
         }
-        self.open_frame(map, meeting, width)
+        self.open_frame(map, meeting, width, page.unwrap_or(0))
     }
 
-    /// Arms this card's signals, meets the others and answers the step's frame of a pass of `width` rows.
+    /// **Why this card cannot run a chained pass of its group** (ABI 44 group 41); `None` when it can: a connected
+    /// group in one process, with no diagnostic that reads the signals between passes.
+    pub(crate) fn chain_refusal(&self) -> Option<&'static str> {
+        if self.chain_map.is_none() || self.map.is_none() || self.meeting.is_none() {
+            return Some(
+                "this tensor group chains no greedy step (a connected group in one process only)",
+            );
+        }
+        if crate::diagnostics::on(crate::diagnostics::Instrument::TpCensus) {
+            return Some("a tensor diagnostic reads the signals between passes");
+        }
+        None
+    }
+
+    /// Arms this card's signals of bank page `page`, meets the others and answers the step's frame of a pass of
+    /// `width` rows.
     fn open_frame(
         &mut self,
         map: Arc<ExchangeMap>,
         meeting: Arc<TensorMeeting>,
         width: usize,
+        page: usize,
     ) -> io::Result<GroupFrame> {
         let state = self;
         // past a pair, the two-shot all-gathers' signals too, once a class runs two-shot (S24-9)
@@ -1213,12 +1266,15 @@ impl TensorState {
             } else {
                 1
             };
-        for slot in 0..count {
+        // (a chained pass's page: its signals one bank on)
+        let first = page * bank_signals(state.exchange_layers, gathers.is_some());
+        for slot in first..first + count {
             state
                 .signals
                 .write_u64_volatile(slot * SIGNAL_STRIDE + 8, 1)?;
         }
-        // a member arms every remote rank's proxies of the same signals before it meets (ABI 25)
+        // a member arms every remote rank's proxies of the same signals before it meets (ABI 25; a member chains none,
+        // so its page is zero)
         if let Some(remote) = state.remote.as_ref() {
             remote.link.arm(&(0..count).collect::<Vec<usize>>())?;
         }
