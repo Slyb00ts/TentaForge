@@ -691,10 +691,14 @@ pub(crate) fn tensor_placement(
     {
         return Err(AmdPluginRefusal::ArtifactHashMismatch);
     }
-    // **A routed model is served whole on one card** (ADR-0066 §7): no span of either kind answers
-    // for it until a span ADR exists, so no host plans a group a load would refuse.
-    if repr.moe.shape().is_some() {
-        return Err(refused(ROUTED_SPAN_REFUSAL.to_owned()));
+    // **A routed model is served whole on one card or as a tensor group** (ADR-0049 amendment of
+    // 2026-12-07, every expert split by its width): the shape the routed engine runs, or no group
+    let routed = repr.moe.shape().is_some();
+    if routed {
+        admit_shape(
+            tenta_execution_artifact::MOE_SCHEDULE_CLASS,
+            &shape_of(repr)?,
+        )?;
     }
     // **A post-norm encoder runs whole on one card** (its load refuses a group by name): no group is planned for it
     if manifest.profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME {
@@ -750,6 +754,13 @@ pub(crate) fn tensor_placement(
                 ranks,
                 CHARGE.granule(),
             )
+            // a routed group's slot of zeros its combine reads (ADR-0049 amendment of 2026-12-07)
+            .saturating_add(if routed {
+                crate::kernels::schedule::exchange_slot_bytes(precision.pass, word(repr.hidden)?)
+                    .next_multiple_of(CHARGE.granule().max(1))
+            } else {
+                0
+            })
         }
         ShardEngine::Dense => tenta_tensor_parallel::residency::exchange_bytes(ranks)
             .map_err(|error| refused(error.to_string()))?,
@@ -1266,7 +1277,9 @@ fn card_working_parts(
             (runner, engine, tables)
         }
         ShapeEngine::Routed(moe) => {
-            if ranks.is_some() || stage.is_some() {
+            // a rank of a tensor group holds the whole engine's working set over its share of the
+            // experts (ADR-0049 amendment of 2026-12-07); a stage of a span by layers none
+            if stage.is_some() {
                 return Err(unanswered(ROUTED_SPAN_REFUSAL));
             }
             let pass = pass_tokens(&shape, positions, card_total, chunk);
@@ -3307,20 +3320,25 @@ mod tests {
             }
         }
         let precision = crate::kernels::precision::ModelPrecision::native().expect("native");
-        match working_set_in_group(
-            &repr(&shape),
-            1,
-            4_096,
-            &precision,
-            R9700_CWSR_SIZE,
-            R9700_VRAM_TOTAL,
-            Some((2, None)),
-        ) {
-            Err(AmdPluginRefusal::PlacementUnanswered(why)) => {
-                assert_eq!(why, ROUTED_SPAN_REFUSAL);
-            }
-            other => panic!("a group's working set: {other:?}"),
-        }
+        // a rank of a routed tensor group holds the whole engine's working set (ADR-0049
+        // amendment of 2026-12-07: its buffers are cut for the whole expert width)
+        let working = |group| {
+            working_set_in_group(
+                &repr(&shape),
+                1,
+                4_096,
+                &precision,
+                R9700_CWSR_SIZE,
+                R9700_VRAM_TOTAL,
+                group,
+            )
+            .expect("a routed working set")
+        };
+        let (card, rank) = (working(None), working(Some((2, None))));
+        assert_eq!(
+            (rank.bytes, rank.allocations),
+            (card.bytes, card.allocations)
+        );
         let moe = shape.moe.expect("routed");
         for (name, odd) in [
             (

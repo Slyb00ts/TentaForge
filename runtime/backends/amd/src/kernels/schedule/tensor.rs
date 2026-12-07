@@ -172,6 +172,10 @@ pub(super) struct FfnShard {
     /// The canonical pieces of `down`'s share of the contraction (ADR-0049 S24-3,
     /// `product::canonical_word`).
     down_cut: u64,
+    /// **A routed layer's share** (ADR-0049 amendment of 2026-12-07): the route of the whole layer
+    /// over this card's width of every expert, `gate`, `up` and `down` its expert tensors (one share
+    /// plane each, the planes `*_plane_bytes` apart); `None` for a dense feed-forward.
+    routed: Option<tenta_schedule::mixed::RoutedLayer>,
 }
 
 /// **One run of this card's value heads that the delta rule walks in a single dispatch.**
@@ -638,6 +642,10 @@ pub(super) struct TensorState {
     /// write their shares into it through the link).
     head: Option<(HeadHalf, Option<ManuallyDrop<MemoryBuffer>>)>,
     partial: MemoryBuffer,
+    /// **An exchange slot of zeros a routed layer's combine reads as its residual** (ADR-0049
+    /// amendment of 2026-12-07), so it writes this card's experts alone into its partial; `None`
+    /// for a model with no routed layer.
+    zeros: Option<MemoryBuffer>,
     /// Two slots a sender, by its rank, each mapped into its sender.
     _received: ReceiveSlots,
     signals: ManuallyDrop<MemoryBuffer>,
@@ -758,6 +766,8 @@ pub(super) struct TensorStep {
     /// built or something else is.
     pending: Option<PendingSum>,
     partial: u64,
+    /// The exchange slot of zeros a routed combine reads (zero for none).
+    zeros: u64,
     /// The rank tree's scratch (zero for a pair), its stride, and its adds.
     tree: u64,
     tree_stride: u64,
@@ -1199,6 +1209,9 @@ pub(crate) fn shard_model(
                     ffn_gate: shard_tensor(&layer.ffn_gate),
                     ffn_up: shard_tensor(&layer.ffn_up),
                     ffn_down: shard_tensor(&layer.ffn_down),
+                    // a routed layer's expert tensors are its experts' planes end to end (ADR-0049
+                    // amendment of 2026-12-07)
+                    experts: layer.routed.map_or(1, |routed| routed.experts),
                     mixer,
                     partial_mixer,
                     attention,
@@ -1608,18 +1621,85 @@ impl ScheduleEngine {
         };
         let mut cut = Vec::with_capacity(self.layers.len());
         let mut mixers = Vec::with_capacity(self.layers.len());
+        // **A routed layer's share of every expert** (ADR-0049 amendment of 2026-12-07): its rows of
+        // each expert's gate and up planes and its steps of each down plane, each expert's share
+        // packed after the one before (the residency rule kept them in plane order), so the share is
+        // a tensor of experts at the stride of one share, the stride the expert products read
+        let experts_share = |plane: &Plane,
+                             experts: usize,
+                             share: &dyn Fn(&Plane) -> io::Result<Plane>|
+         -> io::Result<(Plane, usize)> {
+            let one = plane.bytes / experts;
+            let mut first: Option<Plane> = None;
+            for expert in 0..experts {
+                let kept = share(&Plane {
+                    offset: plane.offset + (expert * one) as u64,
+                    bytes: one,
+                    ..*plane
+                })?;
+                match first {
+                    None => first = Some(kept),
+                    Some(head)
+                        if kept.offset == head.offset + (expert * head.bytes) as u64
+                            && kept.bytes == head.bytes => {}
+                    Some(_) => {
+                        return Err(refused_input(format!(
+                            "expert {expert}'s share of the expert tensor at {} is not packed after \
+                             the one before on this card",
+                            plane.offset
+                        )));
+                    }
+                }
+            }
+            let head = first.ok_or_else(|| refused_input("an expert tensor of no experts"))?;
+            Ok((
+                Plane {
+                    bytes: head.bytes * experts,
+                    ..head
+                },
+                head.bytes,
+            ))
+        };
         for (layer, rows) in self.layers.iter().zip(&shares) {
-            let gate = absolute(rows_share(&layer.ffn_gate, rows.clone())?)?;
-            let up = absolute(rows_share(&layer.ffn_up, rows.clone())?)?;
-            let down = contraction(&layer.ffn_down, steps_of(rows))?;
+            let (gate, up, down, routed) = match layer.routed {
+                Some(routed) => {
+                    let experts = routed.experts;
+                    let (gate, gate_bytes) = experts_share(&layer.ffn_gate, experts, &|plane| {
+                        absolute(rows_share(plane, rows.clone())?)
+                    })?;
+                    let (up, up_bytes) = experts_share(&layer.ffn_up, experts, &|plane| {
+                        absolute(rows_share(plane, rows.clone())?)
+                    })?;
+                    let (down, down_bytes) = experts_share(&layer.ffn_down, experts, &|plane| {
+                        contraction(plane, steps_of(rows))
+                    })?;
+                    let share = tenta_schedule::mixed::RoutedLayer {
+                        width: rows.len(),
+                        gate_plane_bytes: gate_bytes,
+                        up_plane_bytes: up_bytes,
+                        down_plane_bytes: down_bytes,
+                        ..routed
+                    };
+                    super::routed::admit_routed_layer(&self.shape, &share, [&gate, &up, &down])?;
+                    (gate, up, down, Some(share))
+                }
+                None => (
+                    absolute(rows_share(&layer.ffn_gate, rows.clone())?)?,
+                    absolute(rows_share(&layer.ffn_up, rows.clone())?)?,
+                    contraction(&layer.ffn_down, steps_of(rows))?,
+                    None,
+                ),
+            };
             // **The canonical pieces of each contraction share** (ADR-0049 S24-3): a card of a
             // group of 2, 4 or 8 holds whole leaves of the cut one card sums, by the shared rule
+            // (an expert plane is `Q4_K` or `Q6_K`, which has no cut)
             let down_cut = canonical(&layer.ffn_down, &steps_of(rows), canonical_depth())?;
             cut.push(FfnShard {
                 gate,
                 up,
                 down,
                 down_cut,
+                routed,
             });
             mixers.push(
                 match (heads.as_ref(), layer.qkv, layer.gate, layer.ssm_out) {
@@ -1788,6 +1868,13 @@ impl ScheduleEngine {
             None => None,
         };
         let partial = MemoryBuffer::allocate(&context, exchange, MemoryKind::DeviceData)?;
+        let zeros = if self.layers.iter().any(|layer| layer.routed.is_some()) {
+            let mut zeros = MemoryBuffer::allocate(&context, exchange, MemoryKind::DeviceData)?;
+            zeros.zero()?;
+            Some(zeros)
+        } else {
+            None
+        };
         let received = ReceiveSlots::open(&context, group, cards, exchange)?;
         // **The rank tree's adds and intermediate sums** (ADR-0049 rule 2), a group past the pair's
         // alone: `N − 2` sums one exchange wide, the root's two operands added to the stream
@@ -1916,6 +2003,7 @@ impl ScheduleEngine {
             attention,
             head,
             partial,
+            zeros,
             _received: received,
             signals,
             map: None,
@@ -2873,6 +2961,7 @@ impl ScheduleEngine {
                 })
                 .filter(|half| half.connected(ranks)),
             partial: state.partial.va(),
+            zeros: state.zeros.as_ref().map_or(0, MemoryBuffer::va),
             tree: state.tree.as_ref().map_or(0, MemoryBuffer::va),
             tree_stride: state.exchange_bytes,
             adds: Arc::clone(&state.adds),
@@ -3234,6 +3323,56 @@ impl TensorStep {
             hidden,
             real,
         )
+    }
+
+    /// **The routed feed-forward of layer `index`, all-reduced** (ADR-0049 amendment of
+    /// 2026-12-07): the routed block over this card's share of every expert's width — the route
+    /// and the sort of the whole layer, the same on every card — its combine writing this card's
+    /// experts over a residual of zeros into the partial, which is all-reduced into the stream as a
+    /// down projection's is. `normed` holds the normalized rows the router and the gather read.
+    /// Answers whether the layer is routed (nothing is planned for a dense one).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn routed_ffn(
+        &mut self,
+        runner: &mut DispatchRunner,
+        plan: &mut Vec<Dispatch>,
+        index: usize,
+        (shape, router, normed, hidden): (&ModelShape, u64, u64, u64),
+        buffers: super::routed::RoutedBufferAddresses,
+        count: usize,
+        real: usize,
+    ) -> io::Result<bool> {
+        let shard = self.layers[index];
+        let Some(routed) = shard.routed else {
+            return Ok(false);
+        };
+        if self.zeros == 0 {
+            return Err(refused_input("a routed layer on a group cut with no zeros"));
+        }
+        plan.extend(super::routed::routed_block(
+            shape,
+            &routed,
+            [&shard.gate, &shard.up, &shard.down],
+            buffers,
+            super::routed::RoutedAddresses {
+                normed,
+                hidden: self.partial,
+                residual: Some(self.zeros),
+                router,
+                // every share is an address of its own, read from a base of zero
+                planes: [shard.gate.offset, shard.up.offset, shard.down.offset],
+            },
+            count,
+        ));
+        self.all_reduce(
+            runner,
+            plan,
+            index * EXCHANGES + 1,
+            hidden,
+            shape.hidden,
+            real,
+        )?;
+        Ok(true)
     }
 
     /// **The token maxima of a row-parallel FP8 product's input, gathered on every card**
@@ -4180,6 +4319,7 @@ mod head_tests {
             head: None,
             pending: None,
             partial: 0x1000,
+            zeros: 0,
             tree: 0,
             tree_stride: 0,
             adds: rank_tree_adds(2).expect("a pair's tree").into(),
@@ -5625,6 +5765,7 @@ mod tree_tests {
             head: None,
             pending: None,
             partial: partial(rank),
+            zeros: 0,
             tree: scratch(rank),
             tree_stride: STRIDE,
             adds: rank_tree_adds(ranks).expect("a tree").into(),

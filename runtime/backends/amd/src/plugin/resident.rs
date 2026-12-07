@@ -966,8 +966,9 @@ struct SharingFacts {
 
 /// **How a model's seats share prefixes**, or `None`: the dense engine of a model whose seats rewind
 /// shares blocks (ADR-0052), unspanned or on every rank of an in-process tensor group, whose ranks
-/// hold one map (ADR-0052 amendment of 2026-12-07); and so does the mixed engine of an unspanned model whose
-/// seats rewind on one card whose table shares (the routed-experts engine, ADR-0066 slice S9; an
+/// hold one map (ADR-0052 amendment of 2026-12-07); and so does the mixed engine of a model whose
+/// seats rewind on one card or on every rank of an in-process tensor group whose tables share (the
+/// routed-experts engine, ADR-0066 slice S9, its group since the ADR-0049 amendment of 2026-12-07; an
 /// encoder's seats never publish); the mixed engine of a model whose seats fold a recurrence
 /// shares blocks and a snapshot, on one card or on every rank of an in-process tensor group, once
 /// the host gave the snapshot store a budget and every card's table shares (ADR-0053). A member of
@@ -984,7 +985,9 @@ const fn sharing_of(facts: SharingFacts) -> Option<Sharing> {
         };
     }
     if facts.rewinds {
-        return if !facts.spanned && !facts.tensor && facts.every_card_shares {
+        // the mixed engine's rewinding seats on every rank of an in-process tensor group too (ADR-0049
+        // amendment of 2026-12-07: a routed group's ranks each hold the whole cache under one map)
+        return if (!facts.spanned || facts.tensor) && facts.every_card_shares {
             Some(Sharing::Blocks)
         } else {
             None
@@ -10145,7 +10148,9 @@ impl PendingLoad {
             }
             // **The routed-experts engine** (schedule class 4, ADR-0066 amendment of 2026-11-05): the
             // mixed engine's attention-only schedule whose every layer's feed-forward is the routed
-            // block. A routed model is served whole on one card (ADR-0066 §7): no span or group.
+            // block. A routed model is served whole on one card or as a tensor group in one process
+            // (ADR-0049 amendment of 2026-12-07: every expert split by its width, the attention whole
+            // on every card); no span by layers and no member across instances.
             tenta_execution_artifact::MOE_SCHEDULE_CLASS => {
                 let plan = plan::routed_plan(&metadata, &self.constants.bytes)
                     .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
@@ -10153,6 +10158,10 @@ impl PendingLoad {
                     tenta_execution_artifact::MOE_SCHEDULE_CLASS,
                     &metadata.shape,
                 )?;
+                if self.member.is_none() && self.tensor_group() {
+                    let stages = self.stage_ranges(plan.shape.layers)?;
+                    return self.cut_mixed_stages(plan, stages);
+                }
                 if !self.span.is_empty() || self.member.is_some() || self.emulated.is_some() {
                     return Err(AmdPluginRefusal::SpanRefused(
                         crate::plugin::placement::ROUTED_SPAN_REFUSAL.to_owned(),
@@ -14747,7 +14756,8 @@ mod snapshot_rule_tests {
             "a grid card"
         );
         // the mixed engine of a model whose seats rewind (the routed-experts engine) shares
-        // blocks on one card whose table shares, and nothing spanned, in a group or on a grid card
+        // blocks on one card whose table shares and on every rank of an in-process tensor group
+        // (ADR-0049 amendment of 2026-12-07), and nothing spanned by layers or on a grid card
         let rewinding = SharingFacts {
             rewinds: true,
             ..facts()
@@ -14757,6 +14767,15 @@ mod snapshot_rule_tests {
             Some(Sharing::Blocks),
             "a rewinding mixed model"
         );
+        assert_eq!(
+            sharing_of(SharingFacts {
+                spanned: true,
+                tensor: true,
+                ..rewinding
+            }),
+            Some(Sharing::Blocks),
+            "a rewinding mixed model's in-process tensor group"
+        );
         for (case, what) in [
             (
                 SharingFacts {
@@ -14764,13 +14783,6 @@ mod snapshot_rule_tests {
                     ..rewinding
                 },
                 "spanned",
-            ),
-            (
-                SharingFacts {
-                    tensor: true,
-                    ..rewinding
-                },
-                "a tensor group",
             ),
             (
                 SharingFacts {

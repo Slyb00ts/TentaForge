@@ -155,6 +155,14 @@ fn twin_rows_under(
     }
     let loaded = if is_gemma4(model) {
         try_load_gemma4_spanning(&mut host, model, seats, 512, group == Group::Pair)
+    } else if is_olmoe(model) {
+        super::routed_card_tests::try_load_olmoe_spanning(
+            &mut host,
+            model,
+            seats,
+            512,
+            group == Group::Pair,
+        )
     } else {
         try_load_qwen_spanning(
             &mut host,
@@ -693,6 +701,69 @@ fn an_emulated_f32_dense_group_of_three_two_shot_answers_one_shots_rows() {
             exact: true,
             two_shot: true,
             digest: Some(BIELIK_F32_THREE_DIGEST),
+        },
+    );
+}
+
+/// **The lone rows' digests of OLMoE's emulated routed pair** (gfx1201), under the `f32` exchange and
+/// the BF16 default, as the group first answered them (2026-12-07).
+const OLMOE_F32_PAIR_DIGEST: u64 = 0x792b_d135_bd25_5edb;
+const OLMOE_BF16_PAIR_DIGEST: u64 = 0x265e_75a5_52e0_41fe;
+
+/// Routed OLMoE, the routed engine's group (ADR-0049 amendment of 2026-12-07).
+fn olmoe() -> std::path::PathBuf {
+    std::path::PathBuf::from(tenta_test_models::path(
+        "olmoe/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
+    ))
+}
+
+/// Whether `model` is an OLMoE file (by its name: the twins' loader produces its routed manifest).
+fn is_olmoe(model: &std::path::Path) -> bool {
+    model
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("olmoe-"))
+}
+
+/// **A routed group of two rank engines emulated on one card answers a row's bits alone and in
+/// any batch under the `f32` exchange** (ADR-0049 amendment of 2026-12-07): OLMoE, every expert
+/// split by its width, the routed combine writing each card's partial over a slot of zeros, the
+/// attention whole on both cards; the twins of [`twin_rows_under`], its lone rows the golden
+/// [`OLMOE_F32_PAIR_DIGEST`]. Not one card's bits: the down products' two partials are summed after
+/// the combine.
+///
+/// **Mutation caught:** a route, sort or tile grid that reads the batch, a combine that adds the
+/// residual into the partial (every row doubled), or an expert share at the wrong stride.
+#[test]
+#[ignore = "opens /dev/kfd and needs olmoe-1b-7b-0924-instruct-q4_k_m.gguf; run alone (tp-emulate is process-wide)"]
+fn an_emulated_f32_routed_pair_answers_a_rows_bits_alone_and_in_any_batch() {
+    twin_rows_under(
+        &olmoe(),
+        Group::Emulated(2),
+        17,
+        &[2, 5, 9, 16],
+        &Twins {
+            exact: true,
+            two_shot: false,
+            digest: Some(OLMOE_F32_PAIR_DIGEST),
+        },
+    );
+}
+
+/// [`an_emulated_f32_routed_pair_answers_a_rows_bits_alone_and_in_any_batch`] under the BF16
+/// exchange, the group's default, its lone rows the golden [`OLMOE_BF16_PAIR_DIGEST`].
+#[test]
+#[ignore = "opens /dev/kfd and needs olmoe-1b-7b-0924-instruct-q4_k_m.gguf; run alone (tp-emulate is process-wide)"]
+fn an_emulated_bf16_routed_pair_answers_a_rows_bits_alone_and_in_any_batch() {
+    twin_rows_under(
+        &olmoe(),
+        Group::Emulated(2),
+        17,
+        &[2, 5, 9, 16],
+        &Twins {
+            exact: false,
+            two_shot: false,
+            digest: Some(OLMOE_BF16_PAIR_DIGEST),
         },
     );
 }

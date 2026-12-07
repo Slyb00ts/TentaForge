@@ -45,7 +45,8 @@ const PROBE_CHUNK_ROUNDS: usize = 4;
 
 /// **Refuses a tensor-parallel group no engine of this backend sums**, when the host asked for
 /// one (`span_tensor`, or an emulated group): the dense engine (schedule class 0, slice S24-5) and the hybrid engine (class 1, slice
-/// S24-6) sum any group the span admits by the rank tree, a pair's in the two-operand form. Asked
+/// S24-6, its routed schedule class 4 since the ADR-0049 amendment of 2026-12-07) sum any group the
+/// span admits by the rank tree, a pair's in the two-operand form. Asked
 /// by `span_model` before any chunk is streamed, so a refused span costs nothing; a group whose
 /// model's units cannot give every rank a share is refused by the residency rule at the cut,
 /// before a weight byte is placed.
@@ -59,7 +60,7 @@ pub(super) fn admit_group_cards(
     cards: usize,
     schedule_class: u32,
 ) -> AmdPluginResult<()> {
-    if requested && cards > 2 && !matches!(schedule_class, 0 | 1) {
+    if requested && cards > 2 && !matches!(schedule_class, 0 | 1 | 4) {
         return Err(AmdPluginRefusal::SpanRefused(format!(
             "a tensor-parallel group of {cards} cards of schedule class {schedule_class}: no \
              engine of this backend runs that class"

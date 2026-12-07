@@ -189,7 +189,8 @@ pub fn stage_pool(
 
 /// **The widest tensor-parallel group the backend's engines run a model of schedule class
 /// `schedule_class` in** (ADR-0049): the dense engine (class 0, slice S24-5) and the hybrid engine
-/// (class 1, slice S24-6) sum any group by the rank tree, up to the span's
+/// (class 1, slice S24-6) and the hybrid engine's routed schedule (class 4, the ADR-0049 amendment
+/// of 2026-12-07) sum any group by the rank tree, up to the span's
 /// [`DEVICE_SPAN_MAX_STAGES`] (unverified on hardware past the pair). The model's own units bound a
 /// group further (`ModelSpec::max_degree`, and the residency rule's refusal at the cut).
 ///
@@ -197,7 +198,7 @@ pub fn stage_pool(
 #[must_use]
 pub const fn served_tensor_degree(schedule_class: u32) -> usize {
     match schedule_class {
-        0 | 1 => tenta_device::plugin::repr::DEVICE_SPAN_MAX_STAGES,
+        0 | 1 | 4 => tenta_device::plugin::repr::DEVICE_SPAN_MAX_STAGES,
         // a schedule class no engine runs is never a tensor group
         _ => 1,
     }
@@ -2431,6 +2432,7 @@ mod tests {
         }
         assert_eq!(served_tensor_degree(0), 32);
         assert_eq!(served_tensor_degree(1), 32);
+        assert_eq!(served_tensor_degree(4), 32);
         // a class no engine runs is never a group (the manifest codec refuses one before here)
         assert_eq!(served_tensor_degree(7), 1);
     }

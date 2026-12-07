@@ -256,6 +256,72 @@ fn load_olmoe_shaped(
     (text, vocabulary, snapshot.shape)
 }
 
+/// **OLMoE loaded through the words as a tensor group** (ADR-0049 amendment of 2026-12-07), over
+/// the host's group (`tensor`: a span of the host's cards; an emulated host's ranks otherwise), with
+/// three chat prompts in OLMoE's template: the loader the group twins read.
+pub(super) fn try_load_olmoe_spanning(
+    host: &mut Host,
+    file: &Path,
+    seats: u32,
+    context: u64,
+    tensor: bool,
+) -> Result<super::async_card_tests::LoadedQwen, super::async_card_tests::SealRefused> {
+    use tenta_serving::ports::{PromptEncoder, PromptText};
+    let mut original = ModelAdmissionBody::prepare();
+    assert!(
+        AdmittedModel::admit(&mut original, file),
+        "{:?}",
+        original.refusal()
+    );
+    let model = Rc::clone(original.model().expect("the admitted model"));
+    let schema = ManifestProducer::routed_decoder_binding_schema().expect("the routed schema");
+    let expected = BindingSchemaExpectation {
+        id: schema.id().as_str().to_owned(),
+        version: schema.version().get(),
+        hash: schema.canonical_hash().clone(),
+    };
+    let resident =
+        tenta_serving::moe_artifact::moe_resident_of(&model, &expected).expect("the metadata");
+    let vocabulary = resident.metadata.shape.vocabulary;
+    let snapshot = resident.load_snapshot().expect("the snapshot");
+    let produced = ManifestProducer::produce_routed(&model, &schema).expect("the routed manifest");
+    let text = host.try_load_spanning(
+        produced.manifest(),
+        &snapshot,
+        context,
+        vocabulary as u64 * 4,
+        seats,
+        crate::kernels::working::CHUNK_TOKENS as u64,
+        tensor,
+        |write| {
+            produced
+                .upload(&model, |chunk| -> Result<(), Box<dyn std::error::Error>> {
+                    write(chunk.component, chunk.offset, chunk.bytes, chunk.hash)
+                        .map_err(|error| format!("{error:?}"))?;
+                    Ok(())
+                })
+                .expect("every chunk was written");
+            Ok(())
+        },
+    )?;
+    let encoder = model.encoder_without_framing().expect("an encoder");
+    let prompts = [
+        "Explain in two sentences why the sky is blue at noon and red at sunset.",
+        "Write a short poem about a lighthouse keeper who counts the waves every night.",
+        "List three differences between a compiler and an interpreter, briefly.",
+    ]
+    .iter()
+    .map(|question| {
+        encoder
+            .encode(&PromptText::markup(&format!(
+                "<|endoftext|><|user|>\n{question}\n<|assistant|>\n"
+            )))
+            .expect("encoded")
+    })
+    .collect();
+    Ok((text, vocabulary, prompts))
+}
+
 /// The device's reason for the last refusal (ABI 42), for a failed word's message.
 fn reason(host: &mut Host) -> String {
     let device = host.device;

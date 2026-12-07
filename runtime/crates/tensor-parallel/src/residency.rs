@@ -104,7 +104,8 @@ pub enum ShardEngine {
 
 impl ShardEngine {
     /// **The engine of an execution manifest's schedule class**: 0 the dense engine, 1 the hybrid
-    /// engine (its attention-only models included).
+    /// engine (its attention-only models included), 4 the hybrid engine's routed schedule (ADR-0066
+    /// amendment of 2026-11-05; its group, the ADR-0049 amendment of 2026-12-07).
     ///
     /// # Errors
     ///
@@ -112,7 +113,7 @@ impl ShardEngine {
     pub fn of_schedule_class(class: u32) -> TensorParallelResult<Self> {
         match class {
             0 => Ok(Self::Dense),
-            1 => Ok(Self::Hybrid),
+            1 | 4 => Ok(Self::Hybrid),
             other => Err(refused(format!("schedule class {other} has no engine"))),
         }
     }
@@ -253,6 +254,42 @@ impl ShardTensor {
             )));
         }
         Ok(self.columns / STEP_COLUMNS)
+    }
+
+    /// **The planes of an expert tensor of `experts` planes laid end to end** (ADR-0049 amendment of
+    /// 2026-12-07), each a tensor of this one's rows and columns; this tensor alone for one plane.
+    ///
+    /// # Errors
+    ///
+    /// A length that is not `experts` equal planes.
+    pub fn planes(&self, experts: usize) -> TensorParallelResult<Vec<Self>> {
+        if experts <= 1 {
+            return Ok(vec![*self]);
+        }
+        let count = u64::try_from(experts).map_err(|_| TensorParallelError::Overflow {
+            what: "an expert count",
+        })?;
+        if !self.length.is_multiple_of(count) {
+            return Err(refused(format!(
+                "an expert tensor of {} bytes is not {experts} equal planes",
+                self.length
+            )));
+        }
+        let length = self.length / count;
+        (0..count)
+            .map(|expert| {
+                Ok(Self {
+                    offset: expert
+                        .checked_mul(length)
+                        .and_then(|bytes| self.offset.checked_add(bytes))
+                        .ok_or(TensorParallelError::Overflow {
+                            what: "an expert plane's offset",
+                        })?,
+                    length,
+                    ..*self
+                })
+            })
+            .collect()
     }
 
     /// **The runs of the arena that hold `rows` of this tensor**, one a range. An interleaved
@@ -412,6 +449,10 @@ pub struct ShardLayer {
     pub ffn_gate: ShardTensor,
     pub ffn_up: ShardTensor,
     pub ffn_down: ShardTensor,
+    /// **The expert planes each feed-forward tensor is** (ADR-0049 amendment of 2026-12-07): one for a dense
+    /// feed-forward; a routed layer's `ffn_{gate,up,down}_exps` are `experts` planes laid end to end, each of the
+    /// tensor's `rows` and `columns`, and a rank keeps of each plane the runs one plane's share is.
+    pub experts: usize,
     pub mixer: Option<ShardMixer>,
     pub partial_mixer: bool,
     pub attention: Option<ShardAttention>,
@@ -1152,12 +1193,18 @@ impl ShardModel {
             let Some(found) = by_name.get(format!("blk.{layer}.{role}.weight").as_str()) else {
                 return Ok(None);
             };
-            let [columns, rows] = found.dimensions.as_slice() else {
-                return Err(refused(format!(
-                    "tensor {} has {} dimensions and a split reads two",
-                    found.name,
-                    found.dimensions.len()
-                )));
+            // an expert tensor (`_exps`, ADR-0049 amendment of 2026-12-07) is `[in, out, experts]`: its planes are
+            // read one at a time ([`ShardLayer::experts`])
+            let (columns, rows) = match found.dimensions.as_slice() {
+                [columns, rows] => (columns, rows),
+                [columns, rows, _] if role.ends_with("_exps") => (columns, rows),
+                _ => {
+                    return Err(refused(format!(
+                        "tensor {} has {} dimensions and a split reads two",
+                        found.name,
+                        found.dimensions.len()
+                    )));
+                }
             };
             let word = |value: u64| {
                 usize::try_from(value).map_err(|_| TensorParallelError::Overflow {
@@ -1173,6 +1220,26 @@ impl ShardModel {
                 interleaved: PlaneClass::interleaves(found.encoding),
             }))
         };
+        // the experts of a routed layer, off its gate tensor's third dimension; `None` for a dense layer
+        let expert_count = |layer: usize| -> TensorParallelResult<Option<usize>> {
+            let Some(found) = by_name.get(format!("blk.{layer}.ffn_gate_exps.weight").as_str())
+            else {
+                return Ok(None);
+            };
+            match found.dimensions.as_slice() {
+                [_, _, experts] if *experts > 0 => {
+                    usize::try_from(*experts)
+                        .map(Some)
+                        .map_err(|_| TensorParallelError::Overflow {
+                            what: "an expert count",
+                        })
+                }
+                _ => Err(refused(format!(
+                    "expert tensor {} is not [in, out, experts]",
+                    found.name
+                ))),
+            }
+        };
         let layers = (0..shape.layers)
             .map(|layer| {
                 let feed = |role: &str| {
@@ -1180,8 +1247,16 @@ impl ShardModel {
                         refused(format!("layer {layer} names no {role} for a split to cut"))
                     })
                 };
-                let (ffn_gate, ffn_up, ffn_down) =
-                    (feed("ffn_gate")?, feed("ffn_up")?, feed("ffn_down")?);
+                // **a routed layer's feed-forward is its expert tensors** (ADR-0049 amendment of 2026-12-07)
+                let (ffn_gate, ffn_up, ffn_down, experts) = match expert_count(layer)? {
+                    Some(experts) => (
+                        feed("ffn_gate_exps")?,
+                        feed("ffn_up_exps")?,
+                        feed("ffn_down_exps")?,
+                        experts,
+                    ),
+                    None => (feed("ffn_gate")?, feed("ffn_up")?, feed("ffn_down")?, 1),
+                };
                 let (mixer, partial_mixer) = match (
                     tensor(layer, "attn_qkv")?,
                     tensor(layer, "attn_gate")?,
@@ -1225,6 +1300,7 @@ impl ShardModel {
                     ffn_gate,
                     ffn_up,
                     ffn_down,
+                    experts,
                     mixer,
                     partial_mixer,
                     attention,
@@ -1488,15 +1564,22 @@ impl ShardModel {
         for (index, layer) in self.layers.iter().enumerate() {
             let rows = self.feed_forward_rows(layer, rank, ranks)?;
             let steps = rows.start / STEP_COLUMNS..rows.end / STEP_COLUMNS;
-            runs.push(split(
-                &layer.ffn_gate,
-                layer.ffn_gate.row_runs(std::slice::from_ref(&rows))?,
-            )?);
-            runs.push(split(
-                &layer.ffn_up,
-                layer.ffn_up.row_runs(std::slice::from_ref(&rows))?,
-            )?);
-            runs.push(split(&layer.ffn_down, layer.ffn_down.step_runs(&steps)?)?);
+            // each expert plane's share, in plane order (one plane for a dense feed-forward)
+            for (tensor, by_rows) in [
+                (&layer.ffn_gate, true),
+                (&layer.ffn_up, true),
+                (&layer.ffn_down, false),
+            ] {
+                let mut kept = Vec::new();
+                for plane in tensor.planes(layer.experts)? {
+                    kept.extend(if by_rows {
+                        plane.row_runs(std::slice::from_ref(&rows))?
+                    } else {
+                        plane.step_runs(&steps)?
+                    });
+                }
+                runs.push(split(tensor, kept)?);
+            }
             if let (Some(share), Some(mixer), Some(facts)) = (
                 recurrence.as_ref(),
                 layer.mixer.as_ref(),
@@ -2085,6 +2168,7 @@ mod tests {
                 ffn_gate: next(17_408, 5_120),
                 ffn_up: next(17_408, 5_120),
                 ffn_down: next(5_120, 17_408),
+                experts: 1,
                 mixer,
                 partial_mixer: false,
                 attention,
@@ -2676,6 +2760,102 @@ mod tests {
         }
     }
 
+    /// **OLMoE's routed layers at full scale, interleaved `Q4_K`** (ADR-0049 amendment of
+    /// 2026-12-07): 16 layers of a 2,048-wide model, 16 query heads over 16 key heads of 128, and
+    /// three expert tensors of 64 planes each (gate and up 1,024 by 2,048, down 2,048 by 1,024).
+    fn olmoe() -> ShardModel {
+        let mut at = 0_u64;
+        let mut next = |rows: usize, columns: usize, planes: usize| {
+            let one = q4_row_major(at, rows, columns);
+            let tensor = ShardTensor {
+                length: one.length * planes as u64,
+                interleaved: true,
+                ..one
+            };
+            at += tensor.length;
+            tensor
+        };
+        let layers = (0..16)
+            .map(|_| ShardLayer {
+                attention: Some(ShardAttention {
+                    query: next(2_048, 2_048, 1),
+                    key: Some(next(2_048, 2_048, 1)),
+                    value: Some(next(2_048, 2_048, 1)),
+                    output: Some(next(2_048, 2_048, 1)),
+                }),
+                ffn_gate: next(1_024, 2_048, 64),
+                ffn_up: next(1_024, 2_048, 64),
+                ffn_down: next(2_048, 1_024, 64),
+                experts: 64,
+                mixer: None,
+                partial_mixer: false,
+            })
+            .collect();
+        ShardModel {
+            engine: ShardEngine::Hybrid,
+            arena_bytes: at,
+            layers,
+            shape: ShapeFacts {
+                layer_kinds: None,
+                engine: ShardEngine::Hybrid,
+                layers: 16,
+                query_heads: 16,
+                kv_heads: 16,
+                head_dim: 128,
+                recurrence: None,
+            },
+        }
+    }
+
+    /// **A routed rank holds its share of every expert's width and the attention whole**
+    /// (ADR-0049 amendment of 2026-12-07; numbers written out): of each of the 64 planes, a pair's
+    /// rank keeps 512 of the gate's and the up's 1,024 rows (one run each) and two of the down
+    /// plane's four steps (one run a 32-row group, 64 groups), so a layer's expert bytes halve and
+    /// its 4 · 2,048 · 8 · 144 attention bytes stay; rank 1's first gate run starts half a plane in.
+    ///
+    /// **Mutation caught:** the expert tensor read as one plane (one run, the half of the experts
+    /// rather than of every expert), or an expert's runs at the wrong stride.
+    #[test]
+    fn a_routed_rank_holds_its_share_of_every_experts_width() {
+        let model = olmoe();
+        let attention = 4 * 2_048 * 8 * 144_u64;
+        let plane = 1_024 * 8 * 144_u64;
+        let experts = 3 * 64 * plane;
+        assert_eq!(model.arena_bytes, 16 * (attention + experts));
+        for rank in 0..2 {
+            assert_eq!(
+                model
+                    .rank_weight_bytes(rank, 2, AttentionCut::Whole)
+                    .expect("a routed rank"),
+                16 * (attention + experts / 2),
+                "rank {rank}"
+            );
+        }
+        let runs = model
+            .split_runs(1, 2, AttentionCut::Whole)
+            .expect("the runs");
+        // the three expert tensors of each layer, nothing of the attention
+        assert_eq!(runs.len(), 16 * 3);
+        let gate = &model.layers[0].ffn_gate;
+        assert_eq!(runs[0].kept.len(), 64);
+        assert_eq!(
+            runs[0].kept[0],
+            (gate.offset + plane / 2, gate.offset + plane)
+        );
+        assert_eq!(
+            runs[0].kept[63],
+            (
+                gate.offset + 63 * plane + plane / 2,
+                gate.offset + 64 * plane
+            )
+        );
+        assert_eq!(runs[2].kept.len(), 64 * 64);
+        assert_eq!(
+            runs[2].kept.iter().map(|(a, b)| b - a).sum::<u64>(),
+            64 * plane / 2
+        );
+    }
+
     /// **Bielik 7B v3's split tensors at full scale** (the dense engine; every plane row-major
     /// `Q4_K` here, where the file's `ffn_down` is `Q6_K`): 40 layers of a 4,096-wide model with an
     /// 11,264-wide feed-forward (44 units of 256) over 32 query heads and 8 key heads of 128, the
@@ -2698,6 +2878,7 @@ mod tests {
                 ffn_gate: next(11_264, 4_096),
                 ffn_up: next(11_264, 4_096),
                 ffn_down: next(4_096, 11_264),
+                experts: 1,
                 mixer: None,
                 partial_mixer: false,
             })
@@ -3735,6 +3916,7 @@ mod tests {
                     ffn_gate: next(feed, hidden),
                     ffn_up: next(feed, hidden),
                     ffn_down: next(hidden, feed),
+                    experts: 1,
                     mixer: None,
                     partial_mixer: false,
                 }

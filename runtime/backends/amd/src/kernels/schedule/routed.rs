@@ -264,6 +264,10 @@ pub(super) struct RoutedAddresses {
     pub(super) normed: u64,
     /// Row zero of the residual stream the combine adds into, in place.
     pub(super) hidden: u64,
+    /// **Row zero of the residual the combine reads**, where it is not `hidden` (ADR-0049
+    /// amendment of 2026-12-07): a tensor group's rows of zeros, so the combine writes a card's
+    /// experts alone into its partial. `None` adds into `hidden` in place.
+    pub(super) residual: Option<u64>,
     /// The layer's router in the vector table.
     pub(super) router: u64,
     /// The addresses of the three expert tensors' first planes (gate, up, down): expert `e`'s plane
@@ -434,7 +438,7 @@ pub(super) fn routed_block(
             workgroups: (rows * hidden / 256) as u32,
             arguments: vec![
                 (0, row_at(at.hidden)),
-                (8, row_at(at.hidden)),
+                (8, row_at(at.residual.unwrap_or(at.hidden))),
                 (16, buffers.experts),
                 (24, buffers.routes),
                 (32, buffers.places),
@@ -642,6 +646,7 @@ mod tests {
         let runner_free = RoutedAddresses {
             normed: 0x1_0000_0000,
             hidden: 0x2_0000_0000,
+            residual: None,
             router: 0x3_0000_0000,
             planes: [0x4_0000_0000, 0x5_0000_0000, 0x6_0000_0000],
         };

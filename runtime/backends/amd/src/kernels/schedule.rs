@@ -5476,7 +5476,7 @@ pub(crate) use routed::{routed_rows, routed_vector_elements, routed_working_byte
 pub(crate) use state_pages::SharedRecords;
 pub(crate) use state_records::{ZERO_SEED_BYTES, zero_fill};
 pub(crate) use tensor::draft_split_fits;
-pub(crate) use tensor::exchange_device_bytes;
+pub(crate) use tensor::{exchange_device_bytes, exchange_slot_bytes};
 mod export_phases;
 mod kv_budget;
 pub(crate) mod kv_stage;
@@ -10218,12 +10218,16 @@ impl ScheduleEngine {
                 && (form.head_norms
                     || form.bidirectional
                     || form.rope_table.is_some()
-                    || stage.is_some()))
+                    // a rank of a tensor group holds every layer (ADR-0049 amendment of
+                    // 2026-12-07); a stage of a span by layers is refused
+                    || stage
+                        .as_ref()
+                        .is_some_and(|stage| stage.tensor.is_none())))
         {
             return Err(refused(
                 io::ErrorKind::InvalidData,
-                "a routed model's layers are all routed, over plain causal attention on one card, \
-                 and no other model's layer is",
+                "a routed model's layers are all routed, over plain causal attention on one card \
+                 or a tensor group, and no other model's layer is",
             ));
         }
         for layer in &layers {
@@ -20398,6 +20402,39 @@ impl ScheduleEngine {
                         0,
                     ),
                 });
+                // **A tensor group's routed layer** (ADR-0049 amendment of 2026-12-07): each card
+                // routes every row and runs its share of every expert's width, its combine writing
+                // its partial, which the group all-reduces into the stream
+                if let Some(step) = tensor.as_mut() {
+                    reached_card = true;
+                    match step.routed_ffn(
+                        &mut self.runner,
+                        &mut plan,
+                        index,
+                        (
+                            &shape,
+                            self.vector_va + routed.router * 4,
+                            work.core.normed.va(),
+                            work.core.hidden.va(),
+                        ),
+                        buffers.addresses(),
+                        count,
+                        real,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "a routed layer whose group shard holds no routed share",
+                            ));
+                        }
+                        Err(error) => {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                            return Err(error);
+                        }
+                    }
+                }
                 // a base is the arena's for the plane's offset: the tensor stands at base + offset
                 let planes = [
                     base_of!(&layer.ffn_gate) + layer.ffn_gate.offset,
@@ -20412,6 +20449,7 @@ impl ScheduleEngine {
                     routed::RoutedAddresses {
                         normed: work.core.normed.va(),
                         hidden: work.core.hidden.va(),
+                        residual: None,
                         router: self.vector_va + routed.router * 4,
                         planes,
                     },

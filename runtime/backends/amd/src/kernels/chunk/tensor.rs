@@ -230,6 +230,7 @@ pub(crate) fn shard_model(layers: &[LayerPlan], arena_bytes: u64, shape: ShapeFa
                 ffn_gate: shard_tensor(&layer.gate),
                 ffn_up: shard_tensor(&layer.up),
                 ffn_down: shard_tensor(&layer.down),
+                experts: 1,
                 mixer: None,
                 partial_mixer: false,
                 attention: Some(ShardAttention {
