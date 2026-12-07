@@ -2605,8 +2605,26 @@ fn cache_tiers_of(arguments: &Arguments) -> io::Result<tenta_serving::prefix_tie
              keys are wrapped under",
         ));
     }
-    if !arguments.command.answers_requests() || !arguments.prefix_cache || !arguments.prefix_reuse {
+    if !arguments.command.answers_requests() {
         return Ok(tenta_serving::prefix_tiers::TierBudgets::default());
+    }
+    if !arguments.prefix_cache || !arguments.prefix_reuse {
+        // No prefix is published, so no tier is opened; an idle warm seat's park and its move whole need no prefix cache,
+        // so the timers the operator wrote (and the defaults) still run.
+        let idle = idle_demotion_of(arguments)?;
+        // the disk timer moves only the prefix cache's images, and there are none: a written duration would do nothing
+        if arguments
+            .demote_to_disk_after
+            .as_deref()
+            .is_some_and(|word| word != "off")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--demote-to-disk-after was given with the prefix cache off: it moves the prefix cache's images from host \
+                 memory to the disk, and none is kept, so it would never act (--demote-to-ram-after still moves an idle seat)",
+            ));
+        }
+        return Ok(tenta_serving::prefix_tiers::TierBudgets::default().idling(idle));
     }
     let memory = match arguments.prefix_cache_ram.as_deref() {
         None => memory_ceiling::store_default(1, default_cache_tier_ram_bytes()),
@@ -37002,6 +37020,39 @@ fn one_budget_applies(",
         ]))
         .expect("the cache off");
         assert!(!cache_tiers_of(&off).expect("off").any());
+        // the idle timers do not depend on the cache: the default applies, a written one is kept
+        assert_eq!(
+            cache_tiers_of(&off).expect("off").idle,
+            tenta_serving::prefix_tiers::IdleDemotion::DEFAULT
+        );
+        let timed = parsed_arguments(words(&[
+            "--model",
+            "/dev/null",
+            "serve",
+            "--prefix-cache",
+            "off",
+            "--demote-to-ram-after",
+            "60s",
+        ]))
+        .expect("the cache off, a timer");
+        let announced = cache_tiers_of(&timed).expect("timed");
+        assert!(!announced.any());
+        assert_eq!(
+            announced.idle.to_ram,
+            Some(std::time::Duration::from_secs(60))
+        );
+        assert_eq!(idle_after_line(announced.idle.to_ram), "60s");
+        let disk_timer = parsed_arguments(words(&[
+            "--model",
+            "/dev/null",
+            "serve",
+            "--prefix-cache",
+            "off",
+            "--demote-to-disk-after",
+            "10m",
+        ]))
+        .expect("the cache off, a disk timer");
+        assert!(cache_tiers_of(&disk_timer).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
