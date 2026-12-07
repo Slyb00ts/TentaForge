@@ -963,6 +963,9 @@ pub(crate) struct DenseRankPlace {
     pub whole_attention: Option<u32>,
     /// Whether the rank computes the logits (rank zero alone: every rank holds the whole residual stream).
     pub head: bool,
+    /// **Whether the rank caches every key head of the model's widest kind** (Gemma 4's query heads shared over a
+    /// replicated key head, E2B's one key head a kind): the group's layout is then `whole`, as its placement answers.
+    pub replicated_key_heads: bool,
 }
 
 /// **A dense engine's place in a tensor group, built**: the exchange every layer meets at and the gathered rows' arrays.
@@ -974,6 +977,7 @@ struct DenseRank {
     /// them). `None` past a pair.
     gathered: Option<[DeviceBuffer; 3]>,
     head: bool,
+    replicated_key_heads: bool,
 }
 
 /// The resident dense model, the shared KV pool and the step buffers on one card.
@@ -1116,6 +1120,7 @@ impl DenseRank {
             exchange: std::cell::RefCell::new(place.exchange),
             gathered,
             head: place.head,
+            replicated_key_heads: place.replicated_key_heads,
         })
     }
 }
@@ -2610,6 +2615,14 @@ impl DenseEngine {
         self.group
             .as_ref()
             .map_or(Ok(()), |rank| rank.exchange.borrow().check())
+    }
+
+    /// Whether the engine is a group rank that caches every key head of the model's widest kind
+    /// ([`DenseRankPlace::replicated_key_heads`]).
+    pub(crate) fn replicates_key_heads(&self) -> bool {
+        self.group
+            .as_ref()
+            .is_some_and(|rank| rank.replicated_key_heads)
     }
 
     /// A group rank's exchange epoch and stop record; `None` on one card.

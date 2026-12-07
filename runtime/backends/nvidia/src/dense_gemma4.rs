@@ -53,7 +53,7 @@ use tenta_schedule::rotary::{
 };
 use tenta_schedule::shared_kv::{RowsRead, skip_from};
 
-use super::{DenseBuffers, DenseEngine, DenseProgram, DenseShape, R, dense_pool};
+use super::{DenseBuffers, DenseEngine, DenseProgram, DenseShape, R, dense_pool, dense_pools};
 use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, Function, LoadedModule, Stream};
 use crate::emitter::kernels::gemma4_kernels::{self, SandwichThen};
 use crate::emitter::kernels::{
@@ -868,7 +868,7 @@ impl DenseEngine {
         one_budget: bool,
     ) -> R<Self> {
         let image = Image { metadata, source };
-        Self::cut_gemma4(card, metadata, source, limits, one_budget)?
+        Self::cut_gemma4(card, metadata, source, limits, one_budget, None)?
             .filled_with(&mut |name, _| image.record_bytes(name).map(Pulled::Bytes))
     }
 
@@ -877,15 +877,32 @@ impl DenseEngine {
     /// the cut's fill as their records store them, row-major. `source` is read for the constants alone (the layers'
     /// output scales and the rotary factors): a load cuts it over its constants span before its first weights write.
     ///
+    /// **A rank of a tensor group** (`place`, `crate::tp::gemma4_group`): `metadata` is the rank's (its query heads, each
+    /// layer's key heads and feed-forward rows its share's, its split records the pieces it holds), its pools ranges of
+    /// one allocation cut whole for the seats, the partial sums of every layer's output projection and down product
+    /// all-reduced at `place`'s exchange, and the output norm and head run on the head rank alone.
+    ///
     /// # Errors
-    /// As [`Self::from_gemma4`], but a source's weights.
+    /// As [`Self::from_gemma4`], but a source's weights; a rank under one budget, or one whose attended rows a pair would
+    /// gather (a Gemma 4 rank projects its own columns of every layer's output).
     pub(crate) fn cut_gemma4(
         card: &Arc<Card>,
         metadata: &ResidentMetadata,
         source: &dyn Gemma4Source,
         limits: EngineLimits,
         one_budget: bool,
+        place: Option<super::DenseRankPlace>,
     ) -> R<EngineCut<Self>> {
+        if place
+            .as_ref()
+            .is_some_and(|place| one_budget || place.whole_attention.is_some())
+        {
+            return Err(EngineError(
+                "a Gemma 4 rank holds its pools whole for the seats and projects its own columns of every layer's \
+                 output: no one-budget pool and no gathered attention"
+                    .into(),
+            ));
+        }
         let weights_held = held::Held::open(card, held::HeldKind::Weights);
         let steps_held = held::Held::open(card, held::HeldKind::Steps);
         let t = target_of(card)?;
@@ -1227,15 +1244,32 @@ impl DenseEngine {
         let pool_bytes = limits.pool_blocks * block_bytes;
         let mut maps = Vec::new();
         let mut pools = Vec::with_capacity(lanes.width());
-        for _ in 0..lanes.width() {
-            pools.push([
-                dense_pool(card, pool_bytes, block_bytes, one_budget, &mut maps)?,
-                dense_pool(card, pool_bytes, block_bytes, one_budget, &mut maps)?,
-            ]);
-        }
+        // a rank's pools are ranges of one allocation (`dense_pools`), priced as the dense group's ranks are
+        let pool_arena = if place.is_some() {
+            let (cut, arena) = dense_pools(
+                card,
+                lanes.width(),
+                (pool_bytes, block_bytes),
+                false,
+                &mut maps,
+            )?;
+            pools = cut;
+            arena
+        } else {
+            for _ in 0..lanes.width() {
+                pools.push([
+                    dense_pool(card, pool_bytes, block_bytes, one_budget, &mut maps)?,
+                    dense_pool(card, pool_bytes, block_bytes, one_budget, &mut maps)?,
+                ]);
+            }
+            None
+        };
+        let group = place
+            .map(|place| super::DenseRank::of(place, 0, &part.buffers.gate, limits.max_rows))
+            .transpose()?;
         let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?)?;
         // every buffer is cut and nothing is launched: the weights are written into `fill` before anything reads them
-        let engine = Self::assemble(
+        let mut engine = Self::assemble(
             card,
             limits,
             DenseProgram::Gemma4(Box::new(part)),
@@ -1243,6 +1277,8 @@ impl DenseEngine {
             (buffers, None),
             (weights_held, steps_held),
         )?;
+        engine.group = group;
+        engine.pool_arena = pool_arena;
         Ok(EngineCut::of(engine, fill))
     }
 
@@ -1374,6 +1410,10 @@ impl DenseEngine {
             };
             rows = kept;
         }
+        // a tensor group's head rank alone answers the logits: every rank holds the whole residual stream
+        if self.group.as_ref().is_some_and(|rank| !rank.head) {
+            return Ok(());
+        }
         launch(
             &k.head_norm,
             gemma4_kernels::row_launch_config(hidden, rows.m).ok_or("the output norm's launch")?,
@@ -1503,6 +1543,20 @@ impl DenseEngine {
         Ok(Some(kept))
     }
 
+    /// **The group's sum of a rank's partial `elements` values** in place (`partial`, a product over the rank's own
+    /// columns of a split contraction: an output projection's or a down product's), queued behind the step's launches at
+    /// the rank's exchange; nothing on one card.
+    fn gemma4_group_sum(&self, partial: &DeviceBuffer, elements: u32) -> R<()> {
+        match &self.group {
+            Some(rank) => {
+                rank.exchange
+                    .borrow_mut()
+                    .all_reduce(partial, elements, Some(&self.stream))
+            }
+            None => Ok(()),
+        }
+    }
+
     /// **Layer `index` of Gemma 4's forward pass** over `rows`, whose attention norm's quantised rows the step's codes
     /// hold; leaves the next layer's (or the output norm's) there.
     #[allow(clippy::too_many_lines)]
@@ -1627,6 +1681,7 @@ impl DenseEngine {
         .pass(k_pool, v_pool, None)?;
         gemma.quantize(&b.attention, q_heads * head, m, stream)?;
         gemma.product(&layer.output, &b.update, m, stream)?;
+        self.gemma4_group_sum(&b.update, m * hidden)?;
         let sandwich =
             |function: &Function, gain: &DeviceBuffer, next: &DeviceBuffer, scale: f32| {
                 launch(
@@ -1674,6 +1729,7 @@ impl DenseEngine {
         let ffn = layer.feed_forward;
         geglu(&b.gate, &view(&b.up, 0, b.up.len())?, ffn, ffn)?;
         gemma.product(&layer.down, &b.update, m, stream)?;
+        self.gemma4_group_sum(&b.update, m * hidden)?;
         let next = gemma
             .layers
             .get(index + 1)

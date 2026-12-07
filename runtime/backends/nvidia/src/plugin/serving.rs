@@ -646,8 +646,9 @@ pub(crate) trait StepEngine {
     fn region_pooled(&self) -> bool {
         false
     }
-    /// The bytes one block of the seat pool costs where it is not a key/value pool (a tower's region rows); `None` for the
-    /// engines whose pool is the shape's key/value pool.
+    /// The bytes one block of the seat pool costs where it is not a key/value pool (a tower's region rows) or where it is
+    /// held more than once (a tensor group whose every rank caches a replicated key head: the ranks' blocks together);
+    /// `None` for the engines whose pool is the shape's key/value pool.
     fn pool_block_bytes(&self) -> Option<u64> {
         None
     }

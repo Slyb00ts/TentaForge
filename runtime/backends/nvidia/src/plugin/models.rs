@@ -1912,20 +1912,12 @@ impl Models {
                 "a span after the load's first chunk, or a second span".to_owned(),
             ));
         }
-        if record
-            .session
-            .as_ref()
-            .is_some_and(NvidiaModelLoad::runs_gemma4)
-        {
-            return Err(NvidiaRefusal::NotComputed(
-                placement::GEMMA4_ONE_CARD.to_owned(),
-            ));
-        }
         let session = record
             .session
             .as_ref()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
-        let dense = session.runs_dense();
+        // Gemma 4's program is the dense engine's: its group cuts its ranks by the same residency model of the manifest
+        let dense = session.runs_dense() || session.runs_gemma4();
         crate::plugin::span::admit_weights(session.has_k_quant_weights(), dense)?;
         let dense_model = dense.then(|| session.dense_shard_model()).transpose()?;
         let tensor = crate::plugin::span::admit_ranks(device, ranks)?;

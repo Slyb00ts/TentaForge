@@ -794,6 +794,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             &source,
             limits,
             one_budget,
+            None,
         )
         .map(|cut| {
             (
@@ -977,13 +978,6 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     attention: crate::encoder::EncoderAttention,
 ) -> NvidiaResult<NvidiaResidentEngine> {
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
-    // **Gemma 4's text program on the dense engine** (profile kind 16, ADR-0016 amendment of 2026-12-02) runs on one
-    // card ([`cut_engine`] cuts it, its records read whole and in place one at a time)
-    if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE && group.is_some() {
-        return Err(NvidiaRefusal::NotComputed(
-            placement::GEMMA4_ONE_CARD.to_owned(),
-        ));
-    }
     let Some((cards, dense_model)) = group else {
         let (cut, pull) = cut_engine(
             card,
@@ -1021,6 +1015,10 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
                     .to_owned(),
             )
         })?;
+        // **Gemma 4's text program on the dense engine** (profile kind 16): its ranks cut by the layered rule
+        if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
+            return seal_gemma4_group(cards, sealed, model, limits, exchange_wire);
+        }
         return seal_dense_group(cards, sealed, model, limits, exchange_wire);
     }
     let mut weights = ResidentWeights::of(sealed);
@@ -1139,6 +1137,93 @@ fn seal_dense_group<A: NvidiaArena>(
     )))
 }
 
+/// **A Gemma 4 model's tensor group, sealed** ([`seal_engine`]): its ranks placed on `cards` by [`rank_order`], each cut by
+/// the residency rule's layered cut of `model` (`crate::tp::gemma4_group`) from the sealed arena read in place as the
+/// image's two spans, its bytes held to the rule's ranges and to its placement, and every link timed. Every rank's pool
+/// is laid out by the model's lanes.
+///
+/// # Errors
+/// What the group refuses (a layer the rule keeps whole, an unaligned share, a rank of other lanes, each by name), a
+/// rank that read another figure than its placement, or a driver refusal.
+fn seal_gemma4_group<A: NvidiaArena>(
+    cards: &[Arc<Card>],
+    sealed: &NvidiaSealedModel<A>,
+    model: &tenta_tensor_parallel::residency::ShardModel,
+    limits: EngineLimits,
+    exchange_wire: Option<crate::tp::ExchangeWire>,
+) -> NvidiaResult<NvidiaResidentEngine> {
+    let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    let ranks = cards.len();
+    let cuts = (0..ranks)
+        .map(|rank| {
+            crate::tp::gemma4_group::Gemma4RankCut::of(model, &sealed.metadata, rank, ranks)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(not_computed)?;
+    let expected = cuts
+        .iter()
+        .map(crate::tp::gemma4_group::Gemma4RankCut::rank_weight_bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(not_computed)?;
+    let shapes =
+        cuts.iter()
+            .map(|cut| {
+                let metadata = cut.metadata();
+                let block = metadata.gemma4.as_ref().ok_or_else(|| {
+                    refused("a Gemma 4 rank's metadata carries no block".to_owned())
+                })?;
+                placement::gemma4_engine_of(&metadata.shape, block)
+            })
+            .collect::<NvidiaResult<Vec<_>>>()?;
+    let (host_ranks, names) = placed_ranks(cards, &shapes, &expected);
+    let cards: Vec<Arc<Card>> = host_ranks
+        .iter()
+        .map(|&host| Arc::clone(&cards[host]))
+        .collect();
+    let source = SealedImage {
+        arena: &sealed.arena,
+        spans: [sealed.weights_span, sealed.constants_span],
+    };
+    let engine = TensorGroup::<DenseEngine>::from_gemma4(
+        &cards,
+        &sealed.metadata,
+        &source,
+        model,
+        limits,
+        exchange_wire,
+    )
+    .map_err(not_computed)?;
+    hold_to_placement(engine.loaded_weight_bytes(), &expected, &names)?;
+    eprintln!(
+        "tenta-backend-nvidia gemma4_group ranks={ranks} attention={} weights_held={}",
+        if engine.replicates_key_heads() {
+            crate::tp::gemma4_group::GEMMA4_REPLICATED_LAYOUT
+        } else {
+            "key-heads"
+        },
+        engine
+            .weights_on_cards()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let links = links_of(
+        &crate::tp::measure_links(&cards).map_err(not_computed)?,
+        &host_ranks,
+    );
+    Ok(NvidiaResidentEngine::DenseGroup(Box::new(
+        NvidiaTensorGroup {
+            engine,
+            cards,
+            host_ranks,
+            limits,
+            links,
+            fence_told: false,
+        },
+    )))
+}
+
 /// **Which card each rank of a group runs on** ([`rank_order`], over the PCI levels where ranks 1.. hold alike) and the
 /// cards' names in rank order, said on standard error.
 fn placed_ranks(
@@ -1191,11 +1276,20 @@ impl NvidiaResidentEngine {
                 group.engine.shape().hidden,
                 group.engine.exchange_wire(),
             ),
-            Self::DenseGroup(group) => crate::plugin::composition::of_group(
-                group.engine.ranks() as u32,
-                group.engine.shape().hidden,
-                group.engine.exchange_wire(),
-            ),
+            // a group whose every rank caches every key head (Gemma 4's query heads over a replicated key head) is laid
+            // out whole, as its placement answers ([`gemma4_tensor_placement`])
+            Self::DenseGroup(group) => TensorCompositionRepr {
+                layout: if group.engine.replicates_key_heads() {
+                    TensorPlacementRepr::LAYOUT_WHOLE
+                } else {
+                    TensorPlacementRepr::LAYOUT_KEY_HEADS
+                },
+                ..crate::plugin::composition::of_group(
+                    group.engine.ranks() as u32,
+                    group.engine.shape().hidden,
+                    group.engine.exchange_wire(),
+                )
+            },
         }
     }
 
@@ -1296,9 +1390,11 @@ impl<E: GroupRank> NvidiaTensorGroup<E> {
 impl StepEngine for NvidiaResidentEngine {
     /// [`crate::plugin::placement::prompt_cut_grid`] of the program this engine runs.
     fn prompt_cut_grid(&self) -> u64 {
-        crate::plugin::placement::prompt_cut_grid(
-            matches!(self, Self::Dense(engine) if engine.runs_gemma4()),
-        )
+        crate::plugin::placement::prompt_cut_grid(match self {
+            Self::Dense(engine) => engine.runs_gemma4(),
+            Self::DenseGroup(group) => group.engine.runs_gemma4(),
+            _ => false,
+        })
     }
 
     fn pass_over_drafter(&mut self, on: bool) {
@@ -1322,6 +1418,14 @@ impl StepEngine for NvidiaResidentEngine {
     fn pool_block_bytes(&self) -> Option<u64> {
         match self {
             Self::Vision(engine) => StepEngine::pool_block_bytes(&**engine),
+            // every rank caches the replicated key head: a block of the one pool is held once on each card
+            Self::DenseGroup(group) if group.engine.replicates_key_heads() => group
+                .engine
+                .rank_shapes()
+                .iter()
+                .map(|shape| crate::plugin::seats::pool_block_bytes_in(shape, false))
+                .sum::<NvidiaResult<u64>>()
+                .ok(),
             _ => None,
         }
     }
@@ -1384,6 +1488,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn write_lane_origin(&mut self, region: usize, origin: u32) -> Result<(), EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::write_lane_origin(&mut **engine, region, origin),
+            Self::DenseGroup(group) => group.engine.write_lane_origin(region, origin),
             _ => crate::plugin::serving::one_lane_origin(origin),
         }
     }
@@ -1391,6 +1496,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
         match self {
             Self::Dense(engine) => StepEngine::kv_lanes(&**engine),
+            Self::DenseGroup(group) => group.engine.kv_lanes(),
             _ => None,
         }
     }
@@ -2716,7 +2822,7 @@ pub(crate) fn tensor_placement_with(
         .map_err(str::to_owned)?
         .is_some()
     {
-        return Err(placement::GEMMA4_ONE_CARD.to_owned());
+        return Err(placement::GEMMA4_GROUP_BY_MANIFEST.to_owned());
     }
     let ranks = query.ranks as usize;
     if ranks > NVIDIA_TENSOR_MAX_RANKS {
@@ -2913,6 +3019,151 @@ pub(crate) fn dense_tensor_placement(
             })
         })
         .collect()
+}
+
+/// **What every rank of a Gemma 4 model's group of `query.ranks` holds** (`get_tensor_placement` of a Gemma 4 shape), by
+/// the residency rule's layered cut of the model's `manifest` (`crate::tp::gemma4_group`, the figures the group's seal
+/// holds its ranks to): each rank's share of the widest kind's key heads, its pool block over its own rows (its bytes a
+/// block over every row it caches, a row of the model's word), its weights as its card holds them, its exchange's areas
+/// and its own program's working set at the limits the model's load plans, with the rounding of the one allocation its
+/// pools are cut from ([`crate::dense::POOL_ARENA_ROUNDING`]). **The layout the ranks' key heads add up to** (the host's
+/// rule, `admit_tensor_placement`): shares where they sum to the shape's, `whole` (`shape-has-no-split-program`) where
+/// every rank caches all of them (E2B's one key head a kind: its query heads are shared over it). The `Err` is the reason
+/// the group is not run, by name: a size other than 2 or 4, a cache other than f16, a pass past the engine's, a plan
+/// naming a road the program does not take, a card of no projection build, a cut the program does not run (a layer the
+/// rule keeps whole, an unaligned share, rows of other lanes), or ranks neither in shares nor whole.
+pub(crate) fn gemma4_tensor_placement(
+    shape: &ModelShapeRepr,
+    manifest: &tenta_execution_artifact::ExecutionManifest,
+    query: &TensorPlacementQueryRepr,
+    (verify_lanes, plan): (Option<u64>, &[PrecisionRoleRepr]),
+    (card_total, compute_capability, integrated): (Option<u64>, Option<(u32, u32)>, bool),
+) -> Result<Vec<TensorPlacementRepr>, String> {
+    let ranks = query.ranks as usize;
+    if !matches!(ranks, 2 | 4) {
+        return Err(format!(
+            "a tensor group of {ranks} ranks: the dense engine's group runs over 2 or 4 cards"
+        ));
+    }
+    if query.key_encoding != KvBlockBytesRepr::ENCODING_FP16
+        || query.value_encoding != KvBlockBytesRepr::ENCODING_FP16
+    {
+        return Err(placement::GEMMA4_HALF_POOL.to_owned());
+    }
+    if query.chunk_tokens > placement::NVIDIA_LONGEST_PROMPT_PASS {
+        return Err(format!(
+            "a prompt pass of {} rows: the engine's pass is at most {}",
+            query.chunk_tokens,
+            placement::NVIDIA_LONGEST_PROMPT_PASS
+        ));
+    }
+    if let Some(why) = compute_capability
+        .and_then(placement::gemma4_card_refusal)
+        .or_else(|| placement::gemma4_plan_refusal(plan))
+    {
+        return Err(why.to_owned());
+    }
+    let Some((honest, block)) = tenta_pool_runtime::gemma4_of(shape)? else {
+        return Err(tenta_pool_runtime::GEMMA4_LAYOUT_OF_NO_SIZE.to_owned());
+    };
+    let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(
+        manifest,
+        &crate::tp::gemma4_group::gemma4_facts(&honest),
+    )
+    .map_err(|e| e.to_string())?;
+    let whole = placement::gemma4_engine_of(&honest, &block).map_err(|e| e.to_string())?;
+    // the limits the model's load plans (`models::plan_workspace`: the whole model's engine shape)
+    let limits = placement::working_limits(
+        &whole,
+        (query.seats, query.positions, query.chunk_tokens),
+        verify_lanes,
+        card_total,
+        compute_capability,
+    )
+    .map_err(|e| e.to_string())?;
+    let exchange = crate::tp::dense_exchange_bytes(&whole, &limits, ranks);
+    let rows_of = |shape: &tenta_core_types::ModelShape| {
+        tenta_pool_runtime::KvRows::of(shape)
+            .and_then(|rows| {
+                rows.block_bytes(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS), 2)
+                    .map(|side| (rows.rows() as u64, side))
+            })
+            .ok_or_else(|| "the Gemma 4 shape states no key/value rows".to_owned())
+    };
+    let (whole_rows, _) = rows_of(&honest)?;
+    // nothing beside the shape: a rank's weights are its own figure
+    let card_query = placement::NvidiaCardQuery {
+        mode: tenta_cache::one_budget::PoolMode::Seats,
+        seats: query.seats,
+        positions: query.positions,
+        chunk_tokens: query.chunk_tokens,
+        state_value_bytes: placement::SEAT_RECORD_STATE_VALUE_BYTES,
+        verify_lanes,
+        card_total,
+        compute_capability,
+        streamed: None,
+        integrated,
+        beside: None,
+    };
+    let mut answer = (0..ranks)
+        .map(|rank| {
+            let own = crate::tp::gemma4_group::rank_block(&block, &model, rank, ranks)
+                .map_err(|e| e.0)?;
+            let own_shape = own.model_shape().map_err(|e| e.to_string())?;
+            let (own_rows, side) = rows_of(&own_shape)?;
+            let weight_bytes = crate::tp::DenseCut::of(&model, rank, ranks)
+                .and_then(|cut| {
+                    cut.rank_weights_on_card(&manifest.profile.name, &manifest.tensors, integrated)
+                })
+                .map_err(|e| e.0)?;
+            let engine =
+                placement::gemma4_engine_of(&own_shape, &own).map_err(|e| e.to_string())?;
+            let parts =
+                placement::gemma4_parts_at((&own_shape, &own), &engine, &limits, &card_query)
+                    .map_err(|e| e.to_string())?;
+            let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge())
+                .map_err(|past| past.to_string())?;
+            // and the rounding of the one allocation its pools are cut from (`dense::dense_pools`)
+            let pool_rounding = crate::dense::POOL_ARENA_ROUNDING;
+            Ok(TensorPlacementRepr {
+                struct_size: std::mem::size_of::<TensorPlacementRepr>(),
+                rank: rank as u32,
+                layout: TensorPlacementRepr::LAYOUT_KEY_HEADS,
+                whole_reason: 0,
+                cached_key_heads: u32::try_from(own_shape.kv_heads).map_err(|e| e.to_string())?,
+                key_groups: 1,
+                slices: 1,
+                // the rank's bytes a block over every row it caches, a row of the model's word
+                cache_bytes_per_block: (2 * side * own_rows).div_ceil(whole_rows.max(1)),
+                weight_bytes,
+                exchange_bytes: exchange,
+                working_allocations: working.allocations,
+                working_bytes: working.bytes + pool_rounding,
+                working_budgeted: working.budgeted + pool_rounding,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let cached: u64 = answer
+        .iter()
+        .map(|rank| u64::from(rank.cached_key_heads))
+        .sum();
+    if cached != shape.kv_heads {
+        if !answer
+            .iter()
+            .all(|rank| u64::from(rank.cached_key_heads) == shape.kv_heads)
+        {
+            return Err(format!(
+                "a Gemma 4 group of {ranks} caches {cached} key heads of the widest kind over its ranks, neither the \
+                 shape's {} in shares nor all of them on every rank",
+                shape.kv_heads
+            ));
+        }
+        for rank in &mut answer {
+            rank.layout = TensorPlacementRepr::LAYOUT_WHOLE;
+            rank.whole_reason = TensorPlacementRepr::WHOLE_SHAPE;
+        }
+    }
+    Ok(answer)
 }
 
 /// The working set's record as group 18 answers one card's (for the tests' comparison with a rank's).
@@ -3161,10 +3412,11 @@ extern "C" fn get_tensor_placement(
                 ),
                 Err(refusal) => return refusal.cross(),
             };
-        // a dense model's ranks are the residency rule's cut of its manifest
-        let dense = tenta_pool_runtime::gemma4_of(&shape).is_ok_and(|gemma| gemma.is_none())
-            && placement::engine_shape(&shape).is_ok_and(|engine| engine.is_dense());
-        let answered = if dense {
+        // a dense model's ranks are the residency rule's cut of its manifest, a Gemma 4 model's its layered cut
+        let gemma4 = tenta_pool_runtime::gemma4_of(&shape).is_ok_and(|gemma| gemma.is_some());
+        let dense =
+            !gemma4 && placement::engine_shape(&shape).is_ok_and(|engine| engine.is_dense());
+        let answered = if gemma4 || dense {
             let roles = if planned {
                 match core_ffi::with_slice_bounded(
                     function,
@@ -3182,18 +3434,29 @@ extern "C" fn get_tensor_placement(
                 .map_err(|error| format!("the manifest: {error}"))
                 .and_then(|manifest| {
                     // beside a plan the host names no pass: the working set is sized for the plan's
+                    let query = TensorPlacementQueryRepr {
+                        chunk_tokens: if planned {
+                            crate::plugin::precision::prompt_pass(&roles)
+                        } else {
+                            query.chunk_tokens
+                        },
+                        ..query
+                    };
+                    let verify_lanes = crate::plugin::precision::verify_lanes(&roles);
+                    if gemma4 {
+                        return gemma4_tensor_placement(
+                            &shape,
+                            &manifest,
+                            &query,
+                            (verify_lanes, &roles),
+                            (card_total, capability, integrated),
+                        );
+                    }
                     dense_tensor_placement(
                         &shape,
                         &manifest,
-                        &TensorPlacementQueryRepr {
-                            chunk_tokens: if planned {
-                                crate::plugin::precision::prompt_pass(&roles)
-                            } else {
-                                query.chunk_tokens
-                            },
-                            ..query
-                        },
-                        crate::plugin::precision::verify_lanes(&roles),
+                        &query,
+                        verify_lanes,
                         (card_total, capability, integrated),
                     )
                 })
@@ -3890,6 +4153,151 @@ mod tests {
             assert_eq!(cut.resident_blocks, limits.pool_blocks as u64);
             let priced = word(least).expect("a priced store");
             assert_eq!(priced.pool_blocks - priced.resident_blocks, 1);
+        }
+    }
+
+    /// **A Gemma 4 group's placement is what its ranks hold, and the host admits it** (AMD's
+    /// `a_gemma4_groups_placement_is_what_its_ranks_hold`): every closed size's pair answer passes the host's own
+    /// `admit_tensor_placement`, laid out `whole` (`shape-has-no-split-program`) where every rank caches the widest kind's
+    /// key heads (E2B's one a kind) and in key-head shares elsewhere (E4B, the 31B); each rank's weights are its cut's on
+    /// the card, its exchange the dense group's areas, its block its own rows' over the model's rows; the 12B's pair is
+    /// refused by its rows' lanes. The composition of a replicated group answers the same layout.
+    ///
+    /// **Mutation caught:** the replicated pair answered as key-head shares (the host refuses its cached heads' sum), the
+    /// rank's block priced as the whole model's, or the lanes refusal dropped.
+    #[test]
+    fn a_gemma4_groups_placement_is_what_its_ranks_hold() {
+        use crate::tp::gemma4_group::tests::{metadata_of, model_of};
+        let fp16 = KvBlockBytesRepr::ENCODING_FP16;
+        let query = TensorPlacementQueryRepr::new(2, (fp16, fp16), 4, 4096, 256);
+        for (honest, block) in
+            tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")
+        {
+            let wire = crate::plugin::model_load::shape_repr(&honest);
+            let metadata = metadata_of(&block);
+            let profile = tenta_execution_artifact::resident_profiles()
+                .expect("the registry")
+                .iter()
+                .find(|profile| profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME)
+                .expect("the gemma4-text profile");
+            let binding = tenta_execution_artifact::BindingSchemaExpectation {
+                id: "decode-v1".to_owned(),
+                version: 1,
+                hash: tenta_core_types::ContentHash::new(
+                    tenta_core_types::SchemaId::new("tentaforge-binding-schema", 1)
+                        .expect("schema"),
+                    [0; 32],
+                ),
+            };
+            let leaves = metadata
+                .sources
+                .iter()
+                .map(|source| {
+                    vec![
+                        [0_u8; 32];
+                        source
+                            .destination_length
+                            .div_ceil(tenta_execution_artifact::TREE_CHUNK_BYTES)
+                            as usize
+                    ]
+                })
+                .collect();
+            let manifest = tenta_execution_artifact::gemma4_manifest(
+                &metadata,
+                &[],
+                profile,
+                &binding,
+                leaves,
+            )
+            .expect("the manifest");
+            let answered = gemma4_tensor_placement(
+                &wire,
+                &manifest,
+                &query,
+                (None, &[]),
+                (None, Some((8, 6)), false),
+            );
+            if honest.layers == 48 {
+                assert_eq!(
+                    answered,
+                    Err(crate::tp::gemma4_group::GEMMA4_RANK_LANES.to_owned()),
+                    "the 12B"
+                );
+                continue;
+            }
+            let answer = answered.expect("the pair's placement");
+            tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
+                .expect("the host admits the pair's placement");
+            let replicated = block.layers.iter().all(|layer| layer.kv_heads == 1);
+            let model = model_of(&metadata);
+            let rows = |shape: &tenta_core_types::ModelShape| {
+                let rows = tenta_pool_runtime::KvRows::of(shape).expect("rows");
+                (
+                    rows.rows() as u64,
+                    rows.block_bytes(u64::from(crate::engine::CUDA_POOL_BLOCK_POSITIONS), 2)
+                        .expect("a block"),
+                )
+            };
+            let (whole_rows, whole_side) = rows(&honest);
+            assert_eq!(answer.len(), 2);
+            for (rank, placed) in answer.iter().enumerate() {
+                assert_eq!(
+                    placed.layout,
+                    if replicated {
+                        TensorPlacementRepr::LAYOUT_WHOLE
+                    } else {
+                        TensorPlacementRepr::LAYOUT_KEY_HEADS
+                    },
+                    "{} layers",
+                    honest.layers
+                );
+                let cut = crate::tp::gemma4_group::Gemma4RankCut::of(&model, &metadata, rank, 2)
+                    .expect("the rank's cut");
+                assert_eq!(
+                    placed.weight_bytes,
+                    crate::tp::DenseCut::of(&model, rank, 2)
+                        .and_then(|dense| dense.rank_weights_on_card(
+                            &manifest.profile.name,
+                            &manifest.tensors,
+                            false
+                        ))
+                        .expect("the rank's weights"),
+                    "{} layers rank {rank}",
+                    honest.layers
+                );
+                assert!(
+                    placed.weight_bytes
+                        < crate::engine::weights_on_card_bytes(
+                            &manifest.profile.name,
+                            &manifest.tensors,
+                            None,
+                            false
+                        )
+                        .expect("the whole weights")
+                );
+                let (own_rows, own_side) = rows(&cut.metadata().shape);
+                assert_eq!(own_rows, whole_rows, "a rank's rows are the model's");
+                assert_eq!(
+                    placed.cache_bytes_per_block,
+                    2 * own_side,
+                    "{} layers rank {rank}",
+                    honest.layers
+                );
+                assert_eq!(
+                    own_side * if replicated { 1 } else { 2 },
+                    whole_side,
+                    "{} layers",
+                    honest.layers
+                );
+                assert_eq!(
+                    u64::from(placed.cached_key_heads),
+                    if replicated {
+                        wire.kv_heads
+                    } else {
+                        wire.kv_heads / 2
+                    }
+                );
+            }
         }
     }
 }

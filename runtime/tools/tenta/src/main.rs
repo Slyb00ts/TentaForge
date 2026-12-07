@@ -2321,7 +2321,7 @@ fn group_offered_a_store_below(
     gemma4_text: bool,
     shape: &tenta_serving::plugin::ModelShapeRepr,
 ) -> bool {
-    // (Gemma 4's text block forms no tensor group: its program runs on one card)
+    // (a tensor group of Gemma 4's text block is offered no store)
     shape.recurrence_present != 0
         || (!mixed
             && !gemma4_text
@@ -21735,7 +21735,7 @@ mod tests {
     /// **Gemma 4's store offers are keyed on its profile, never on its shape** (the review of d97a44251, its Medium):
     /// a shape that drifted from the closed one, or a shape the closed list cannot be read for, is still answered Gemma
     /// 4's row (`backend::gemma4_text_takes_stores`: AMD's and the Apple GPU's alone), and the same shape under another profile is answered
-    /// the dense engines' row. A tensor group of Gemma 4 is offered none (its program runs on one card).
+    /// the dense engines' row. A tensor group of Gemma 4 is offered none.
     ///
     /// **Mutation caught:** `seats_that_rewind_take_stores` reading the shape again (`is_gemma4_text_shape`) answers
     /// the drifted shape the CPU's dense row and offers it the host store; a group offered Gemma 4's row.

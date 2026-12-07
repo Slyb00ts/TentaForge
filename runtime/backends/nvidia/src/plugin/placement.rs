@@ -372,11 +372,11 @@ pub(crate) fn speech_extra_bytes(shape: &ModelShapeRepr, limits: &EngineLimits) 
 }
 
 /// **Why a road Gemma 4's program does not take on this backend is refused** (ADR-0016 amendment of 2026-12-02,
-/// slice 6): a tensor group and a span by layers (one card), an E4M3 key/value cache (half precision alone), and the
-/// key/value stores below the card (the host store, role 19, and the disk tier, role 21: the coordinator's ruling of
-/// 2026-12-03, until the program runs a staged pass).
-pub(crate) const GEMMA4_ONE_CARD: &str = "a Gemma 4 text model (profile kind 16) runs on one NVIDIA card: no tensor \
-     group and no span by layers of it is served";
+/// slice 6): a group placed without its manifest (its ranks are the residency rule's layered cut of it), an E4M3
+/// key/value cache (half precision alone), and the key/value stores below the card (the host store, role 19, and the
+/// disk tier, role 21: the coordinator's ruling of 2026-12-03, until the program runs a staged pass).
+pub(crate) const GEMMA4_GROUP_BY_MANIFEST: &str = "a Gemma 4 text model's tensor group (profile kind 16) is placed by \
+     the residency rule's layered cut of its manifest: the hybrid engine's group placement does not price it";
 pub(crate) const GEMMA4_HALF_POOL: &str = "a Gemma 4 pool holds half-precision keys and values on this backend: no \
      E4M3 key/value cache";
 pub(crate) const GEMMA4_NO_STORE_BELOW: &str = "a Gemma 4 pool takes no key/value store below the NVIDIA card yet \
@@ -421,35 +421,45 @@ fn gemma4_engine_shape(shape: &ModelShapeRepr) -> Option<NvidiaResult<EngineShap
         Ok(found) => found?,
         Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
     };
-    Some((|| {
-        let rows = tenta_pool_runtime::KvRows::of(&honest).ok_or(
-            NvidiaRefusal::PlacementUnanswered("the Gemma 4 shape states no key/value rows"),
-        )?;
-        let row = u32::try_from(rows.row_elements())
-            .map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))?;
-        Ok(EngineShape {
-            layers: rows.lanes().width(),
-            hidden: block.hidden,
-            q_heads: block.query_heads,
-            kv_heads: 1,
-            head_dim: row,
-            rotary_dim: rows.row_elements(),
-            rope_base: f32::from_bits(block.full_rope_base_bits),
-            eps: f32::from_bits(block.epsilon_bits),
-            width: 0,
-            key_heads: 0,
-            value_heads: 0,
-            taps: 0,
-            interval: 1,
-            vocabulary: block.vocabulary,
-            feed_forward: block
-                .layers
-                .iter()
-                .map(|layer| layer.feed_forward)
-                .max()
-                .unwrap_or(0),
-        })
-    })())
+    Some(gemma4_engine_of(&honest, &block))
+}
+
+/// **The engine shape of a Gemma 4 block and its honest shape** ([`gemma4_engine_shape`]'s figures): a closed size's, or
+/// a tensor group rank's (`crate::tp::gemma4_group`, its own heads and feed-forward), priced by its own rows.
+///
+/// # Errors
+/// A shape that states no key/value rows, or a row past 32 bits.
+pub(crate) fn gemma4_engine_of(
+    honest: &tenta_core_types::ModelShape,
+    block: &tenta_execution_artifact::Gemma4Metadata,
+) -> NvidiaResult<EngineShape> {
+    let rows = tenta_pool_runtime::KvRows::of(honest).ok_or(NvidiaRefusal::PlacementUnanswered(
+        "the Gemma 4 shape states no key/value rows",
+    ))?;
+    let row = u32::try_from(rows.row_elements())
+        .map_err(|_| NvidiaRefusal::PlacementUnanswered("a width past 32 bits"))?;
+    Ok(EngineShape {
+        layers: rows.lanes().width(),
+        hidden: block.hidden,
+        q_heads: block.query_heads,
+        kv_heads: 1,
+        head_dim: row,
+        rotary_dim: rows.row_elements(),
+        rope_base: f32::from_bits(block.full_rope_base_bits),
+        eps: f32::from_bits(block.epsilon_bits),
+        width: 0,
+        key_heads: 0,
+        value_heads: 0,
+        taps: 0,
+        interval: 1,
+        vocabulary: block.vocabulary,
+        feed_forward: block
+            .layers
+            .iter()
+            .map(|layer| layer.feed_forward)
+            .max()
+            .unwrap_or(0),
+    })
 }
 
 /// The engine shape a placement shape names, or the reason the engine does not run it.
@@ -1419,7 +1429,7 @@ fn card_working_parts(
     if let Some((honest, block)) =
         tenta_pool_runtime::gemma4_of(shape).map_err(NvidiaRefusal::PlacementUnanswered)?
     {
-        return gemma4_working_parts(shape, (&honest, &block), query);
+        return gemma4_working_parts((&honest, &block), query);
     }
     let engine = engine_shape(shape)?;
     let mut limits = working_limits(
@@ -1674,8 +1684,7 @@ pub(crate) fn gemma4_lane_table_bytes(limits: &EngineLimits, lanes: usize) -> Nv
 /// (`engine::weights_on_card_bytes`). The pool's figures are the shape's rows ([`engine_shape`]). A card with no
 /// projection build ([`gemma4_card_refusal`]) and a plan naming a road the program does not take ([`gemma4_plan_refusal`]) are
 /// refused by name before anything is priced.
-fn gemma4_working_parts(
-    shape: &ModelShapeRepr,
+pub(crate) fn gemma4_working_parts(
     (honest, block): (
         &tenta_core_types::ModelShape,
         &tenta_execution_artifact::Gemma4Metadata,
@@ -1694,7 +1703,7 @@ fn gemma4_working_parts(
     {
         return Err(NvidiaRefusal::PlacementUnanswered(why));
     }
-    let engine = engine_shape(shape)?;
+    let engine = gemma4_engine_of(honest, block)?;
     let limits = working_limits(
         &engine,
         (query.seats, query.positions, query.chunk_tokens),
@@ -1702,10 +1711,27 @@ fn gemma4_working_parts(
         query.card_total,
         query.compute_capability,
     )?;
+    gemma4_parts_at((honest, block), &engine, &limits, query)
+}
+
+/// **[`gemma4_working_parts`] at `limits`** for the program of `(honest, block)`, whose engine shape is `engine`: a tensor
+/// group's rank is priced at the limits of the whole model its load plans (`span::gemma4_tensor_placement`).
+///
+/// # Errors
+/// A block that names no sliding and full layers, or a figure past 64 bits.
+pub(crate) fn gemma4_parts_at(
+    (honest, block): (
+        &tenta_core_types::ModelShape,
+        &tenta_execution_artifact::Gemma4Metadata,
+    ),
+    engine: &EngineShape,
+    limits: &EngineLimits,
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
     let target = query
         .compute_capability
         .and_then(|capability| crate::engine::target_of_capability(capability).ok());
-    let sizes = crate::dense::gemma4_step_buffer_sizes(honest, block, &limits, target).ok_or(
+    let sizes = crate::dense::gemma4_step_buffer_sizes(honest, block, limits, target).ok_or(
         NvidiaRefusal::PlacementUnanswered(
             "the Gemma 4 block names no sliding and full layers, or its shape no key/value rows",
         ),
@@ -1720,12 +1746,12 @@ fn gemma4_working_parts(
         ))
         .filter(|bytes| *bytes > 0),
     );
-    let lanes = gemma4_lane_count(shape);
+    let lanes = tenta_pool_runtime::KvRows::of(honest).map_or(1, |rows| rows.lanes().lanes().len());
     parts.host_held = engine
-        .host_pinned_bytes(&limits, lanes)
-        .saturating_add(gemma4_lane_table_bytes(&limits, lanes)?);
+        .host_pinned_bytes(limits, lanes)
+        .saturating_add(gemma4_lane_table_bytes(limits, lanes)?);
     parts.tables.extend(registration_tables(
-        engine.host_pinned_pieces(&limits, lanes),
+        engine.host_pinned_pieces(limits, lanes),
         query.beside.as_ref().map(|beside| beside.plan.as_slice()),
         query.compute_capability,
     ));
@@ -3648,7 +3674,7 @@ mod tests {
     }
 
     /// **Every road Gemma 4's program does not take on this backend is refused by its sentence before anything moves**:
-    /// a tensor group's placement ([`GEMMA4_ONE_CARD`]), a plan naming the key/value host store (role 19) or disk store
+    /// a tensor group's placement without its manifest ([`GEMMA4_GROUP_BY_MANIFEST`]), a plan naming the key/value host store (role 19) or disk store
     /// (role 21) ([`GEMMA4_NO_STORE_BELOW`]) or the E4M3 cache ([`GEMMA4_HALF_POOL`]); a plan of the pool's accounting
     /// alone is run. The working set itself refuses a card of no projection build
     /// ([`GEMMA4_NO_PROJECTION_BUILD`]: a card of no kernels) and a plan beside it naming a store below the card, the sentences the load's admission and the
@@ -3669,7 +3695,7 @@ mod tests {
         );
         assert_eq!(
             crate::plugin::span::tensor_placement_with(&shape, &group, None, Some((8, 6)), None),
-            Err(GEMMA4_ONE_CARD.to_owned())
+            Err(GEMMA4_GROUP_BY_MANIFEST.to_owned())
         );
         let entry = |which: u32, encoding: u32, first: u64| {
             Role::request(which, Role::REQUIRED, encoding, [first, 0, 0, 0])

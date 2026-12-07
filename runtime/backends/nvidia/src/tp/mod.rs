@@ -77,6 +77,7 @@
 mod dense_group;
 mod dense_shard;
 mod exchange;
+pub(crate) mod gemma4_group;
 mod pool;
 mod shard;
 pub(crate) use dense_group::{DenseWeights, dense_exchange_bytes, dense_facts};

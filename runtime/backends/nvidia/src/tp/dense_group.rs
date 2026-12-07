@@ -115,6 +115,7 @@ impl TensorGroup<DenseEngine> {
                 exchange: Box::new(exchange),
                 whole_attention,
                 head: rank == 0,
+                replicated_key_heads: false,
             };
             let engine = DenseEngine::cut_rank(
                 card,
@@ -199,12 +200,65 @@ impl TensorGroup<DenseEngine> {
     /// refuses only the limits every rank shares: rank zero refuses before anything is written.
     ///
     /// # Errors
-    /// A fenced group, or what [`DenseEngine::set_table_row`] refuses.
+    /// A fenced group, or what [`DenseEngine::set_table_row`] refuses; a later rank's refusal fences the group.
     pub fn set_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
+        self.in_rank_order("a table row", |rank| rank.set_table_row(slot, row))
+    }
+
+    /// **One block word on every rank, in rank order** (ADR-0052 amendment of 2026-12-07: a word of the shared table on a
+    /// group): rank zero's refusal is the word's, nothing written; a later rank's leaves the ranks before it written, a
+    /// table nobody can name, and fences the group.
+    ///
+    /// # Errors
+    /// A fenced group, rank zero's refusal, or the fence a later rank's refusal sets.
+    fn in_rank_order(
+        &mut self,
+        what: &str,
+        mut word: impl FnMut(&mut DenseEngine) -> R<()>,
+    ) -> R<()> {
         self.live()?;
-        self.ranks
-            .iter_mut()
-            .try_for_each(|rank| rank.set_table_row(slot, row))
+        for (index, rank) in self.ranks.iter_mut().enumerate() {
+            if let Err(error) = word(rank) {
+                if index == 0 {
+                    return Err(error);
+                }
+                return Err(EngineError(self.fence.set(&format!(
+                    "rank {index} refused {what} the ranks before it wrote: {error}"
+                ))));
+            }
+        }
+        Ok(())
+    }
+
+    /// **Whether every rank caches every key head of the model's widest kind** (a Gemma 4 group of query heads shared over
+    /// replicated key heads): the group's layout is `whole`, as its placement answers.
+    #[must_use]
+    pub fn replicates_key_heads(&self) -> bool {
+        self.ranks.iter().all(DenseEngine::replicates_key_heads)
+    }
+
+    /// Whether the ranks run Gemma 4's program (rank zero's: every rank runs one program).
+    #[must_use]
+    pub fn runs_gemma4(&self) -> bool {
+        self.ranks.first().is_some_and(DenseEngine::runs_gemma4)
+    }
+
+    /// **The lanes every rank's pool is laid out by** (Gemma 4's, rank zero's: a Gemma 4 rank's lanes are the model's,
+    /// `gemma4_group::rank_block`); `None` for a program of one lane.
+    #[must_use]
+    pub fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
+        self.ranks.first().and_then(DenseEngine::kv_lanes)
+    }
+
+    /// Writes the entry region `region`'s table row begins at on every rank ([`DenseEngine::write_lane_origin`]), in rank
+    /// order ([`Self::in_rank_order`]).
+    ///
+    /// # Errors
+    /// A fenced group, or what [`DenseEngine::write_lane_origin`] refuses; a later rank's refusal fences the group.
+    pub fn write_lane_origin(&mut self, region: usize, origin: u32) -> R<()> {
+        self.in_rank_order("a lane's origin", |rank| {
+            rank.write_lane_origin(region, origin)
+        })
     }
 
     /// Checks seat `slot` against every rank's limits: a dense seat keeps nothing but its table row and its blocks.

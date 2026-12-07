@@ -7,7 +7,10 @@
 //              in a batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; each model's golden
 //              digests on the architecture, a file a model. E2B alone: every row of prompts of 2,560 and 8,450 tokens the
 //              same however its passes of up to 1,536 rows are cut; the word gather's share of a decode step; and a
-//              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row.
+//              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row. A
+//              tensor group over two cards (E2B, the 31B where present), under the BF16 and the f32 wire: rows alone
+//              and in batches of 2 to 32, a prompt whole and in chunks, its own golden digests, greedy tokens beside
+//              one card's.
 // Example: cargo test --release -p tenta-backend-nvidia --features nvidia --test gemma4_step -- --ignored --test-threads=1
 // =============================================================================
 
@@ -25,6 +28,7 @@ use tenta_backend_nvidia::emitter::kernels::kquant_gemm::gather_launch_config;
 use tenta_backend_nvidia::emitter::kernels::paged_flash::AttentionAccumulate;
 use tenta_backend_nvidia::engine::{EngineLimits, StepRow};
 use tenta_backend_nvidia::kernel::Target;
+use tenta_backend_nvidia::tp::{ExchangeWire, TensorGroup};
 use tenta_execution_artifact::{BindingSchemaExpectation, ResidentMetadata};
 use tenta_schedule::shared_kv::RowsRead;
 
@@ -1186,4 +1190,338 @@ fn a_sampled_pick_on_the_card_is_the_draw_of_the_steps_row() {
         "{drawn} draws equal the definition's; the cap moved the candidates of {moved} capped draws"
     );
     assert!(moved > 0, "the cap moved no capped draw's candidates");
+}
+
+/// **The models a pair's card tests run**: E2B (one key head a kind, its query heads shared over it on every rank) and the
+/// 31B (key-head shares of both kinds), each where its file is present.
+const PAIR_MODELS: [&str; 2] = [MODEL, MODEL_31B];
+
+/// **The seats of a pair's test**: the widest decode batch it holds to its solo rows.
+const PAIR_SEATS: usize = 32;
+
+/// The blocks a seat's lane holds in a pair's test: 160 positions, every prompt and decode it steps.
+const PAIR_BLOCKS: usize = 10;
+
+/// The longest pass a pair's test runs: its chunked prompt whole.
+const PAIR_PROMPT: usize = 144;
+
+/// The decode batches a pair's test holds to their rows alone, 2 to 32 rows.
+const PAIR_BATCHES: [usize; 6] = [2, 3, 5, 8, 16, 32];
+
+/// The cards of a pair: the first two the driver lists.
+fn pair_cards() -> Vec<Arc<Card>> {
+    let driver = Driver::load().expect("driver");
+    (0..2)
+        .map(|ordinal| {
+            let card = driver.open(ordinal).expect("a card of the pair");
+            target(&card);
+            card
+        })
+        .collect()
+}
+
+/// **`image`'s model as a tensor group over `cards`** exchanging `wire`: [`PAIR_SEATS`] seats, each region (a seat's
+/// lane) its own run of [`PAIR_BLOCKS`] blocks from entry 0 at origin 0, as [`Image::engine_with`] lays one card's.
+fn pair_of(image: &Image, cards: &[Arc<Card>], wire: ExchangeWire) -> TensorGroup<DenseEngine> {
+    let lanes = image.lanes();
+    let mut group = TensorGroup::<DenseEngine>::from_gemma4_image(
+        cards,
+        &image.metadata,
+        &(&image.weights[..], &image.constants[..]),
+        EngineLimits {
+            seats: PAIR_SEATS,
+            pool_blocks: PAIR_SEATS * lanes * PAIR_BLOCKS,
+            max_blocks: PAIR_BLOCKS,
+            max_rows: PAIR_PROMPT,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        },
+        Some(wire),
+    )
+    .expect("the pair");
+    assert_eq!(
+        group.kv_lanes().map(|of| of.lanes().len()),
+        Some(lanes),
+        "a rank's lanes are the model's"
+    );
+    for region in 0..PAIR_SEATS * lanes {
+        let blocks: Vec<u32> = (0..PAIR_BLOCKS)
+            .map(|block| (region * PAIR_BLOCKS + block) as u32)
+            .collect();
+        group.set_table_row(region, &blocks).expect("the table row");
+    }
+    group
+}
+
+/// Row `row`'s logits of the group's last step, as bits.
+fn pair_bits(group: &TensorGroup<DenseEngine>, row: usize) -> Vec<u32> {
+    let row = group.logits(row).expect("a row of the pair");
+    assert!(
+        row.iter().all(|v| v.is_finite()),
+        "a row of the pair is not finite"
+    );
+    bits(&row)
+}
+
+/// **Seat 0 of the group stepped through `prompt` whole and `decodes` greedy steps** ([`run`]'s road on a pair): the
+/// prompt's last row and each decode step's row, and the tokens fed.
+fn pair_run(
+    group: &mut TensorGroup<DenseEngine>,
+    prompt: &[u32],
+    decodes: usize,
+) -> (Vec<Vec<f32>>, Vec<u32>) {
+    group
+        .step_prompt(&rows_of(0, prompt, 0), prompt.len(), false)
+        .expect("the prompt");
+    let mut rows = vec![group.logits(prompt.len() - 1).expect("the prompt's row")];
+    let mut fed = Vec::new();
+    for step in 0..decodes {
+        let token = argmax(rows.last().expect("a row")) as u32;
+        fed.push(token);
+        group
+            .step(&rows_of(0, &[token], prompt.len() + step), 1)
+            .expect("a decode step");
+        rows.push(group.logits(0).expect("the decode's row"));
+    }
+    (rows, fed)
+}
+
+/// **A pair's rows do not depend on their batch or on where a prompt's passes are cut** (ignored: two cards and the E2B
+/// file; the 31B where present): under the BF16 and the `f32` wire, each of [`PAIR_SEATS`] seats' decode sequence (a
+/// prompt of 3 to 10 tokens, then six forced tokens) stepped alone on seat 0, then every batch of [`PAIR_BATCHES`] (2 to
+/// 32 rows, a seat a row) stepped together: every seat's every row the bits it answered alone. A prompt of
+/// [`PAIR_PROMPT`] tokens whole, in chunks of 16 and in chunks of 48 (each chunk before the last reading no row): the
+/// same last row and the same two decode steps after it; two seats' prompts of 40 in one pass: each seat's last row
+/// its bits alone.
+#[test]
+#[ignore = "two cards and the E2B file; the 31B where present"]
+fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
+    let cards = pair_cards();
+    for model in present(&PAIR_MODELS) {
+        let image = Image::of(model);
+        for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+            let label = format!("{} pair {}", tag(model), wire.name());
+            let mut group = pair_of(&image, &cards, wire);
+            let sequences: Vec<Vec<u32>> = (0..PAIR_SEATS as u32)
+                .map(|seat| prompt(100 + seat, 3 + seat as usize % 8 + 6))
+                .collect();
+            let decode_rows = |sequence: &[u32], seat: u32, step: usize| StepRow {
+                slot: seat,
+                token: sequence[sequence.len() - 6 + step],
+                position: (sequence.len() - 6 + step) as u32,
+            };
+            let mut solo = Vec::with_capacity(PAIR_SEATS);
+            for sequence in &sequences {
+                let prompt = &sequence[..sequence.len() - 6];
+                group
+                    .step_prompt(&rows_of(0, prompt, 0), prompt.len(), true)
+                    .expect("a seat's prompt alone");
+                let mut rows = Vec::with_capacity(6);
+                for step in 0..6 {
+                    group
+                        .step(&[decode_rows(sequence, 0, step)], 1)
+                        .expect("a decode alone");
+                    rows.push(pair_bits(&group, 0));
+                }
+                solo.push(rows);
+            }
+            for &batch in &PAIR_BATCHES {
+                let seats = 0..batch as u32;
+                let prompts: Vec<StepRow> = seats
+                    .clone()
+                    .flat_map(|seat| {
+                        let sequence = &sequences[seat as usize];
+                        rows_of(seat, &sequence[..sequence.len() - 6], 0)
+                    })
+                    .collect();
+                // the seats' prompts, each its own pass (prompts of unequal length are no one pass)
+                for seat in seats.clone() {
+                    let mine: Vec<StepRow> = prompts
+                        .iter()
+                        .filter(|row| row.slot == seat)
+                        .copied()
+                        .collect();
+                    group
+                        .step_prompt(&mine, mine.len(), true)
+                        .expect("a seat's prompt");
+                }
+                for step in 0..6 {
+                    let rows: Vec<StepRow> = seats
+                        .clone()
+                        .map(|seat| decode_rows(&sequences[seat as usize], seat, step))
+                        .collect();
+                    group.step(&rows, 1).expect("a batched decode");
+                    for (seat, alone) in solo.iter().take(batch).enumerate() {
+                        assert_eq!(
+                            pair_bits(&group, seat),
+                            alone[step],
+                            "{label}: seat {seat}'s decode step {step} in a batch of {batch}"
+                        );
+                    }
+                }
+            }
+            println!(
+                "{label}: every seat's decode rows alone and in batches of {PAIR_BATCHES:?}: the same bits"
+            );
+            let long = prompt(61, PAIR_PROMPT);
+            let next = [1_234_u32, 5_678];
+            let after = |group: &mut TensorGroup<DenseEngine>| -> Vec<Vec<u32>> {
+                next.iter()
+                    .enumerate()
+                    .map(|(step, &token)| {
+                        group
+                            .step(&rows_of(0, &[token], PAIR_PROMPT + step), 1)
+                            .expect("a decode after the prompt");
+                        pair_bits(group, 0)
+                    })
+                    .collect()
+            };
+            group
+                .step_prompt(&rows_of(0, &long, 0), PAIR_PROMPT, false)
+                .expect("the whole prompt");
+            let whole = pair_bits(&group, PAIR_PROMPT - 1);
+            let whole_after = after(&mut group);
+            for chunk in [16, 48] {
+                for (at, tokens) in long.chunks(chunk).enumerate() {
+                    let last = (at + 1) * chunk >= PAIR_PROMPT;
+                    group
+                        .step_prompt(&rows_of(0, tokens, at * chunk), tokens.len(), !last)
+                        .expect("a chunk");
+                }
+                let last = (PAIR_PROMPT - 1) % chunk;
+                assert_eq!(
+                    pair_bits(&group, last),
+                    whole,
+                    "{label}: the last row in chunks of {chunk}"
+                );
+                assert_eq!(
+                    after(&mut group),
+                    whole_after,
+                    "{label}: the decodes after chunks of {chunk}"
+                );
+            }
+            let pair_prompts = [prompt(71, 40), prompt(72, 40)];
+            let mut alone = Vec::new();
+            for (seat, tokens) in pair_prompts.iter().enumerate() {
+                group
+                    .step_prompt(&rows_of(seat as u32, tokens, 0), 40, false)
+                    .expect("a seat's prompt alone");
+                alone.push(pair_bits(&group, 39));
+            }
+            let both: Vec<StepRow> = pair_prompts
+                .iter()
+                .enumerate()
+                .flat_map(|(seat, tokens)| rows_of(seat as u32, tokens, 0))
+                .collect();
+            group
+                .step_prompt(&both, 40, false)
+                .expect("two seats' prompts in one pass");
+            for (seat, row) in alone.iter().enumerate() {
+                assert_eq!(
+                    &pair_bits(&group, seat * 40 + 39),
+                    row,
+                    "{label}: seat {seat}'s last prompt row beside another seat's"
+                );
+            }
+            println!(
+                "{label}: a prompt of {PAIR_PROMPT} whole and in chunks of 16 and 48, and two seats' prompts in one pass: the same rows"
+            );
+        }
+    }
+}
+
+/// **A pair's solo digests match the golden of its model, wire and architecture** (ignored: two cards and the E2B file;
+/// the 31B where present): the request of [`digests_match_the_golden`] (a prompt of 32, 24 greedy decode steps) on the
+/// pair, each row's digest and pick against `evidence/TF-P02-104/solo-digests-gemma4-<model>-pair-<wire>-<arch>.txt`
+/// (`TENTA_WRITE_DIGESTS=1` writes it; an architecture with no file is a named skip). A pair's bits are its own, not one
+/// card's (its partial sums cross the wire), so its goldens are its own. Beside it, **the greedy tokens agree with one
+/// card's**: the same request on the first card alone, the tokens agreeing before the first that differs reported, never
+/// gated.
+#[test]
+#[ignore = "two cards and the E2B file; the 31B where present"]
+fn a_pairs_solo_digests_match_the_golden() {
+    let writing = std::env::var_os("TENTA_WRITE_DIGESTS").is_some();
+    for model in present(&PAIR_MODELS) {
+        let image = Image::of(model);
+        let cards = pair_cards();
+        let arch = target(&cards[0]).key();
+        let mut picks = Vec::new();
+        for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+            let label = format!("gemma4-{}-pair-{}", tag(model), wire.name());
+            let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../../evidence/TF-P02-104/solo-digests-{label}-{arch}.txt"
+            ));
+            if !writing && !file.exists() {
+                println!(
+                    "SKIPPED: no golden digests for {label} on {arch} ({}); write them with TENTA_WRITE_DIGESTS=1",
+                    file.display()
+                );
+                continue;
+            }
+            let mut group = pair_of(&image, &cards, wire);
+            let (rows, fed) = pair_run(&mut group, &prompt(51, 32), 24);
+            drop(group);
+            let lines: Vec<String> = rows
+                .iter()
+                .enumerate()
+                .map(|(step, row)| {
+                    let token = fed.get(step).map_or_else(|| "-".to_owned(), u32::to_string);
+                    if step == 0 {
+                        format!("{label} prompt 32 pick {token} {:016x}", digest(row))
+                    } else {
+                        format!(
+                            "{label} decode {} pick {token} {:016x}",
+                            step - 1,
+                            digest(row)
+                        )
+                    }
+                })
+                .collect();
+            let distinct: std::collections::HashSet<u64> =
+                rows.iter().map(|row| digest(row)).collect();
+            assert_eq!(
+                distinct.len(),
+                rows.len(),
+                "{label}: two rows give the same digest"
+            );
+            let text = lines.join("\n") + "\n";
+            if writing {
+                std::fs::write(&file, &text).expect("the golden file");
+                println!("{label}: wrote {}", file.display());
+            } else {
+                let golden = std::fs::read_to_string(&file)
+                    .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+                assert_eq!(text, golden, "the digests differ from {}", file.display());
+                println!("{label}: {} rows match {}", rows.len(), file.display());
+            }
+            picks.push((wire, fed));
+        }
+        if picks.is_empty() {
+            continue;
+        }
+        let mut engine = image.engine(&cards[0], None);
+        drop(cards);
+        let (_, one_card) = run(&mut engine, &prompt(51, 32), 24, None);
+        drop(engine);
+        for (wire, fed) in &picks {
+            let agreeing = fed
+                .iter()
+                .zip(&one_card)
+                .take_while(|(pair, card)| pair == card)
+                .count();
+            let equal = fed
+                .iter()
+                .zip(&one_card)
+                .filter(|(pair, card)| pair == card)
+                .count();
+            println!(
+                "{} pair {}: {agreeing} of {} greedy tokens agree with one card's before the first that differs, \
+                 {equal} equal in all",
+                tag(model),
+                wire.name(),
+                one_card.len()
+            );
+        }
+    }
 }

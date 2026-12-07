@@ -1,0 +1,206 @@
+// =============================================================================
+// File: gemma4_group_tests.rs
+// Description: Host tests of a Gemma 4 group's cut: every closed size over a pair cut by its kinds (key-head shares or
+//              query heads over a replicated key head) or refused by name, each rank's metadata its pieces', and a
+//              rank's reads of an image exactly the residency rule's ranges.
+// Example: cargo test -p tenta-backend-nvidia --features nvidia --lib gemma4_group
+// =============================================================================
+
+use super::*;
+use tenta_core_types::{ContentHash, SchemaId};
+use tenta_execution_artifact::{
+    Gemma4SourceSpan, gemma4_destination, gemma4_resident_metadata, gemma4_source_names,
+    gemma4_source_tensor, gemma4_text_shapes,
+};
+
+fn hash(name: &str, value: u8) -> ContentHash {
+    ContentHash::new(SchemaId::new(name, 1).expect("schema"), [value; 32])
+}
+
+/// The image metadata of `block`, its sources one after another in name order (no weight bytes).
+pub(crate) fn metadata_of(block: &Gemma4Metadata) -> ResidentMetadata {
+    let mut spans = Vec::new();
+    let mut at = 0_u64;
+    for name in gemma4_source_names(block) {
+        let (dimensions, encoding) = gemma4_source_tensor(block, &name).expect("a name");
+        let (.., length) = gemma4_destination(&name, &dimensions, encoding).expect("kept");
+        spans.push(Gemma4SourceSpan {
+            name,
+            offset: at,
+            length,
+            dimensions,
+            encoding,
+            content_hash: hash("tentaforge-model-source", 7),
+        });
+        at += length;
+    }
+    gemma4_resident_metadata(
+        block.clone(),
+        hash("tentaforge-model-snapshot", 1),
+        &hash("tentaforge-model-source", 2),
+        &spans,
+    )
+    .expect("the metadata")
+}
+
+/// The rule's model of `metadata`, as a load's manifest reads it.
+pub(crate) fn model_of(metadata: &ResidentMetadata) -> ShardModel {
+    gemma4_model(metadata).expect("the model")
+}
+
+/// **An image of no weight bytes**: each span as long as its records reach, every read inside it answered zeros.
+struct Zeros([u64; 2]);
+
+impl Zeros {
+    fn of(metadata: &ResidentMetadata) -> Self {
+        let end = |span: u32| {
+            metadata
+                .sources
+                .iter()
+                .filter(|source| source.destination_span == span)
+                .map(|source| source.destination_offset + source.destination_length)
+                .max()
+                .unwrap_or(0)
+        };
+        Self([end(0), end(1)])
+    }
+}
+
+impl Gemma4Source for Zeros {
+    fn read(&self, span: u32, offset: u64, into: &mut [u8]) -> R<()> {
+        let length = *self
+            .0
+            .get(span as usize)
+            .ok_or_else(|| EngineError(format!("no span {span}")))?;
+        if offset + into.len() as u64 > length {
+            return Err(EngineError(format!("a read past span {span}")));
+        }
+        into.fill(0);
+        Ok(())
+    }
+}
+
+/// **Every closed size over a pair is cut by its kinds, or refused by name**: the 31B and E4B by key-head shares of
+/// both kinds, E2B by its query heads over its one key head a kind (every rank caches it); the 12B, whose full rows
+/// would pack two a row on a rank where the model's pack four, by [`GEMMA4_RANK_LANES`]. A rank's block holds half the
+/// query heads, each layer's key heads its share (or all of a replicated kind), half of every layer's feed-forward
+/// rows; every split record states the piece it holds, its length the `Q4_0` bytes of its rows and columns.
+///
+/// **Mutation caught:** the layered cut answered as the model-wide one (`DenseCut::of` refusing layer kinds), a rank's
+/// feed-forward left whole, a split record left at the whole matrix's rows, or the lanes check dropped (the 12B cut).
+#[test]
+fn every_closed_pair_is_cut_by_its_kinds_or_refused_by_name() {
+    for (shape, block) in gemma4_text_shapes().expect("the closed shapes") {
+        let metadata = metadata_of(&block);
+        let model = model_of(&metadata);
+        let cuts: Vec<R<Gemma4RankCut<'_>>> = (0..2)
+            .map(|rank| Gemma4RankCut::of(&model, &metadata, rank, 2))
+            .collect();
+        if shape.layers == 48 {
+            for cut in cuts {
+                assert_eq!(
+                    cut.err().map(|error| error.0),
+                    Some(GEMMA4_RANK_LANES.to_owned()),
+                    "the 12B"
+                );
+            }
+            continue;
+        }
+        let cuts: Vec<Gemma4RankCut<'_>> = cuts
+            .into_iter()
+            .map(|cut| cut.expect("a pair's rank"))
+            .collect();
+        let replicated = block.layers.iter().all(|layer| layer.kv_heads == 1);
+        for (rank, cut) in cuts.iter().enumerate() {
+            let own = cut.metadata().gemma4.as_ref().expect("the rank's block");
+            assert_eq!(
+                own.query_heads * 2,
+                block.query_heads,
+                "{} layers",
+                shape.layers
+            );
+            assert_eq!(
+                cut.replicates_key_heads(&block),
+                replicated,
+                "{} layers",
+                shape.layers
+            );
+            for (whole, mine) in block.layers.iter().zip(&own.layers) {
+                assert_eq!(
+                    mine.kv_heads,
+                    if whole.kv_heads == 1 {
+                        1
+                    } else {
+                        whole.kv_heads / 2
+                    },
+                    "{} layers, rank {rank}",
+                    shape.layers
+                );
+                assert_eq!(mine.feed_forward * 2, whole.feed_forward);
+            }
+            for (whole, mine) in metadata.sources.iter().zip(&cut.metadata().sources) {
+                assert_eq!(whole.name, mine.name);
+                if whole.destination_length == mine.destination_length {
+                    continue;
+                }
+                assert_eq!(
+                    mine.destination_encoding,
+                    tenta_core_types::encoding_code::Q4_0_SOURCE,
+                    "{}",
+                    mine.name
+                );
+                assert_eq!(
+                    u64::from(mine.destination_rows) * u64::from(mine.destination_columns) / 32
+                        * tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES as u64,
+                    mine.destination_length,
+                    "{}",
+                    mine.name
+                );
+                assert_eq!(
+                    mine.source_dimensions,
+                    vec![
+                        u64::from(mine.destination_columns),
+                        u64::from(mine.destination_rows)
+                    ]
+                );
+            }
+        }
+    }
+}
+
+/// **A rank reads exactly what the rule names**: every record of the image pulled through the rank's cut
+/// ([`Gemma4RankCut::pull`], what the rank's fill asks) leaves the ranges the rule places on it
+/// ([`Gemma4RankCut::hold_to_residency`]), and each pulled record is as long as the rank's metadata states it.
+///
+/// **Mutation caught:** a split record pulled whole (its bytes past the rank's metadata, its ranges past the rule's), a
+/// record of the weights span pulled from the constants span, or a record left unrecorded in what the rank read.
+#[test]
+fn a_ranks_reads_are_the_rules_ranges() {
+    for (shape, block) in gemma4_text_shapes().expect("the closed shapes") {
+        if shape.layers == 48 {
+            continue;
+        }
+        let metadata = metadata_of(&block);
+        let model = model_of(&metadata);
+        let source = Zeros::of(&metadata);
+        for rank in 0..2 {
+            let cut = Gemma4RankCut::of(&model, &metadata, rank, 2).expect("a pair's rank");
+            let mut held = Vec::new();
+            for record in &cut.metadata().sources {
+                let bytes = cut
+                    .pull(&metadata, &record.name, &source, &mut held)
+                    .expect("a record");
+                assert_eq!(
+                    bytes.len() as u64,
+                    record.destination_length,
+                    "{}",
+                    record.name
+                );
+            }
+            let held = cut
+                .hold_to_residency(&metadata, &held)
+                .expect("the rule's ranges");
+            assert!(held <= cut.rank_weight_bytes().expect("the rule's figure"));
+        }
+    }
+}

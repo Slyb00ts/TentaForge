@@ -15,7 +15,8 @@
 //! runs of the weights span packed in order, its shape the one [`SplitRuns`] states.
 //!
 //! **Why the packed runs are the engine's rows.** The dense profile stores `Q4_K` and `Q6_K` as ggml's rows (codes 3
-//! and 4), each a row of self-contained 256-element super-blocks. A row share's run is whole rows; a contraction
+//! and 4), each a row of self-contained 256-element super-blocks; the Gemma 4 profile stores its matrices as GGUF's
+//! `Q4_0` rows, each a row of self-contained 32-element blocks, so a 256-column step is eight of them. A row share's run is whole rows; a contraction
 //! share's runs are each row's own super-blocks of its steps, so packed they are rows of the piece's width. Either is
 //! the ggml rows [`WeightSource::kquant`] answers, and the one-card fill repacks them tile-major as it repacks a whole
 //! matrix (a row share is whole 32-row groups, so whole 16-row tiles). The cut reads bytes per step, so any encoding
@@ -101,7 +102,10 @@ impl<'m> DenseCut<'m> {
                     .to_owned(),
             ));
         }
+        // a shape of layer kinds (Gemma 4) is cut layer by layer, each by its own kind's heads
+        // (`tp::gemma4_group::rank_heads` holds every layer to a split the program runs)
         let attention = match attention_split(&model.shape, ranks, AttentionInputs::default()) {
+            _ if model.shape.layer_kinds.is_some() => AttentionCut::Layered,
             AttentionSplit::Whole(why) => {
                 return Err(refused(format!(
                     "the dense engine's tensor group splits its attention by key heads, and over {ranks} cards this \
@@ -342,6 +346,32 @@ impl<'m> DenseCut<'m> {
     }
 }
 
+/// **Whether the cut may split `record`**: a matrix stored row-major in whole steps, its runs the rows its product reads
+/// (`Q4_K` and `Q6_K` as ggml's rows, codes 3 and 4; `Q4_0` as GGUF stores it, Gemma 4's matrices), at no group shift.
+///
+/// # Errors
+/// Any other encoding or a grouped record, by name.
+pub(crate) fn admit_split_record(record: &ResidentMetadataSource) -> R<()> {
+    if record.destination_group_shift == 0
+        && record.destination_groups == 0
+        && matches!(
+            record.destination_encoding,
+            3 | 4 | tenta_core_types::encoding_code::Q4_0_SOURCE
+        )
+    {
+        return Ok(());
+    }
+    Err(refused(format!(
+        "the dense engine's tensor group cuts matrices stored row-major in whole steps (Q4_K and Q6_K as ggml's rows, \
+         codes 3 and 4, and Q4_0, code {}); {} is destination encoding {} at group shift {} in {} groups",
+        tenta_core_types::encoding_code::Q4_0_SOURCE,
+        record.name,
+        record.destination_encoding,
+        record.destination_group_shift,
+        record.destination_groups
+    )))
+}
+
 /// **A rank's weights**: every tensor of `inner` (the whole model's one-card source over the same records), each
 /// split tensor of the weights span answered as the rank's piece read through `read`, every other one whole through
 /// `inner`. `held` gathers the ranges of the weights span the rank read, for [`Self::hold_to_residency`].
@@ -388,15 +418,8 @@ impl DenseShardSource<'_> {
             }
         };
         let piece = self.cut.piece(extent, whole)?;
-        if piece.split
-            && (record.destination_group_shift != 0
-                || !matches!(record.destination_encoding, 3 | 4))
-        {
-            return Err(refused(format!(
-                "the dense engine's tensor group cuts K-quants stored as ggml's rows (codes 3 and 4); {name} is \
-                 destination encoding {} at group shift {}",
-                record.destination_encoding, record.destination_group_shift
-            )));
+        if piece.split {
+            admit_split_record(record)?;
         }
         Ok(Some(piece))
     }
