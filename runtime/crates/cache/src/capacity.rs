@@ -2087,6 +2087,73 @@ impl BlockTable {
         ((free + sinks).saturating_sub(promised + rising), own)
     }
 
+    /// **Whether a ring's promise of `needed` blocks passes the card** (ADR-0069 amendment of 2026-12-05, decision 3: a
+    /// live request's sliding lanes never leave the card), `Some((wanted, room))` where it does. [`Self::promise_room`]
+    /// counts the store's free slots as room, which every other region may spill into, so rings were promised past the
+    /// card: Gemma 4 31B's 32 clients on one R9700 (2026-12-07) seated thirteen seats of about 810 ring blocks each on
+    /// 8,789 card blocks beside a 16,415-slot host store, and the seats' steps then waited on each other's rings until
+    /// the patience refused them (`429`) or capped them. Only a promise that grows is asked (a ring at its bound keeps
+    /// its promise whatever the others hold), and only off a table whose store is the tier ([`Self::card_account`]
+    /// counts that card alone already).
+    ///
+    /// The card's room for the rings ([`Self::ring_card_room`]) is its free blocks and what a spill can move to the
+    /// store's free slots: the card blocks rows other than the live rings hold alone. The other live rings take of it
+    /// their unmapped promise and every card block they hold beside a prefix handle: a drop of their head does not free
+    /// it, so their ring grows into a new block instead (a prompt published at its end holds its rings' blocks). Cached
+    /// blocks no row maps are no room: the host gives them back ([`CapacityRefusal::PoolExhausted`] is what makes it).
+    fn ring_card_short(&self, index: usize, needed: usize) -> Option<(usize, usize)> {
+        if self.store_is_the_tier
+            || needed == 0
+            || !self.rings.get(index).copied().unwrap_or(false)
+            || needed <= self.reserved.get(index).copied().unwrap_or(0)
+        {
+            return None;
+        }
+        let held = self.filled.get(index).copied().unwrap_or(0);
+        let mine = needed.saturating_sub(held);
+        let (others, room) = self.ring_card_room(index);
+        // (where the others already pass the card, the shortfall is theirs too: the backing asked covers both)
+        (others + mine > room).then_some((
+            mine + others.saturating_sub(room),
+            room.saturating_sub(others),
+        ))
+    }
+
+    /// **The card's room for the live rings, beside region `index`**, `(taken, room)` ([`Self::ring_card_short`]):
+    /// `room` the free blocks and the card blocks a spill can move to the store's free slots (those rows other than the
+    /// live rings and `index` hold alone), `taken` what the other live rings take of it (their unmapped promise and the
+    /// card blocks they hold beside another holder). Counted from the rows, never stored.
+    fn ring_card_room(&self, index: usize) -> (usize, usize) {
+        let (mut taken, mut spillable) = (0_usize, 0_usize);
+        for (region, held) in self.filled.iter().copied().enumerate() {
+            if region == index {
+                continue;
+            }
+            let Some(row) = region
+                .checked_mul(self.row_entries)
+                .and_then(|base| self.entries.get(base..base + held))
+            else {
+                continue;
+            };
+            let holders = |entry: u32| self.refs.get(entry as usize).copied().unwrap_or(1);
+            if self.live_ring(region) {
+                let promised = self.reserved.get(region).copied().unwrap_or(0);
+                taken += promised.saturating_sub(held);
+                taken += row
+                    .iter()
+                    .filter(|&&entry| !self.is_store(entry) && holders(entry) > 1)
+                    .count();
+            } else {
+                spillable += row
+                    .iter()
+                    .filter(|&&entry| !self.is_store(entry) && holders(entry) == 1)
+                    .count();
+            }
+        }
+        let room = self.free_blocks() + spillable.min(self.store_free.len());
+        (taken, room)
+    }
+
     /// **The store slots a sink can free for a spill**: the slots the row of an unpromised region
     /// other than `region` holds alone, and, where `region` is the staged one, its own as far as
     /// its stage window still reaches (decision 8: the one region whose slots sink for itself),
@@ -2278,6 +2345,15 @@ impl BlockTable {
             // (nothing changes on a refusal: the tier is whose it was)
             self.tiered = was_tiered;
             return Err(CapacityRefusal::PoolExhausted { wanted, free: room });
+        }
+        // **a live ring is promised from the card alone** ([`Self::ring_card_room`]): the room above counts the store's
+        // free slots, which a ring never maps
+        if let Some((ring_wanted, card)) = self.ring_card_short(index, needed) {
+            self.tiered = was_tiered;
+            return Err(CapacityRefusal::PoolExhausted {
+                wanted: ring_wanted,
+                free: card,
+            });
         }
         // **the tiered region is promised only where the card gives it its floor** (the blocks it
         // steps with; the regions promised from the card alone hold the rest)
@@ -7199,6 +7275,60 @@ mod spill_tests {
         // and a refusal from nothing staged leaves nothing staged
         assert!(table.reserve_together(&seat(96, 32)).is_err());
         assert!(table.staged_regions().is_empty());
+    }
+
+    /// **A live ring is promised from the card alone** (Gemma 4 31B's 32 clients on one R9700, 2026-12-07: thirteen seats
+    /// of rings promised on a card that held ten, the store's free slots counted as their room): two seats of a ring and
+    /// a full lane each on 8 card blocks and 16 store slots. The first seat's ring of 6 blocks is promised; the second's
+    /// is refused by the card's figure though the card and the store hold both seats, and nothing changes. The first
+    /// seat's promise kept as it was is no growth and is never refused; once its blocks are mapped and a full lane of an
+    /// idle seat holds card blocks, those spill for the ring and are counted as its room. A ring block a prefix handle
+    /// also holds is taken from the room: a drop of the ring's head frees no card block.
+    ///
+    /// **Mutation caught:** the store's slots counted for a ring (the second seat is promised), the check made on a ring
+    /// whose promise does not grow (the kept promise is refused), the shared blocks left out (the last promise passes),
+    /// or an idle row's blocks left out of the spillable room (the promise after the spill is refused).
+    #[test]
+    fn a_live_ring_is_promised_from_the_card_alone() {
+        let geometry = CacheGeometry::new(256, 6, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(16).expect("a store");
+        table.hold_ring_on_card(0).expect("a ring");
+        table.hold_ring_on_card(2).expect("a ring");
+        table.hold_ring_on_card(4).expect("a ring");
+        table
+            .reserve_together(&[(0, 96), (1, 32)])
+            .expect("the first seat fits the card");
+        assert_eq!(
+            table.reserve_together(&[(2, 96), (3, 32)]),
+            Err(CapacityRefusal::PoolExhausted { wanted: 6, free: 2 })
+        );
+        assert_eq!(table.promised(2), Ok(0));
+        assert_eq!(table.promised(3), Ok(0));
+        // the same promise again grows nothing
+        table
+            .reserve_together(&[(0, 96), (1, 32)])
+            .expect("a kept promise");
+        // the first seat maps its ring and full lane: 8 card blocks held, none free; its full lane's two blocks spill
+        // for a ring, so a ring of 2 is promised beside it
+        table.map_through(0, 96).expect("the ring");
+        table.map_through(1, 32).expect("the full lane");
+        assert_eq!(table.free_blocks(), 0);
+        table
+            .reserve_together(&[(2, 32), (3, 16)])
+            .expect("a ring of the full lanes' spill");
+        table.reserve_together(&[(2, 0), (3, 0)]).expect("released");
+        // a handle holding the first ring's blocks: its head's drop frees nothing, so those blocks are its room taken
+        let handle = table.share(0, 6).expect("a handle");
+        assert_eq!(
+            table.reserve_together(&[(4, 32), (5, 16)]),
+            // (the shortfall is the ring's 2 and the 4 the shared blocks pass the card's room by: a backing of 6 serves it)
+            Err(CapacityRefusal::PoolExhausted { wanted: 6, free: 0 })
+        );
+        table.unshare(&handle).expect("the handle given back");
+        table
+            .reserve_together(&[(4, 32), (5, 16)])
+            .expect("the handle's blocks were the room");
     }
 
     /// **A staged request's rings map beside what its full lanes take below the store** (the switch's card set found
