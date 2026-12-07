@@ -4,10 +4,12 @@
 // Example: cargo test -p tenta-backend-amd --release --lib lone_row_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
-//! **The definition** ([`lone_row_q4k_definition`]) is the order `kernel-forge`'s `lone_row_q4k` module writes: lane
-//! `l` of a row's wave holds the sum of values `8l .. 8l + 7` of every step, each weight `fma(d·sc, q, −dmin·m)` and
-//! each term `fma(w, x, acc)` in `f32`, ascending from `+0.0`; the 32 lanes are added by the xor tree 16, 8, 4, 2, 1,
-//! and the row adds what the output holds where the product accumulates. Results below `f32`'s least normal are
+//! **The definition** ([`lone_row_q4k_definition`]) is the order `kernel-forge`'s `lone_row_q4k` module writes: a row's
+//! steps are split over `LONE_ROW_WAVES_PER_ROW` waves (wave `w` its steps `w`, `w + W`, …); lane `l` of a wave holds
+//! the sum of values `8l .. 8l + 7` of each of its wave's steps, each weight `fma(d·sc, q, −dmin·m)` and each term
+//! `fma(w, x, acc)` in `f32`, ascending from `+0.0`; a wave's 32 lanes are added by the xor tree 16, 8, 4, 2, 1, the
+//! row's wave sums by the pairwise tree (`(s0 + s1) + (s2 + s3)` for four), and the row adds what the output holds
+//! where the product accumulates. Results below `f32`'s least normal are
 //! zero, as the kernel descriptor's denormal mode flushes them.
 
 use super::program::{Dispatch, Program};
@@ -53,6 +55,8 @@ pub(crate) enum Order {
     TreeReversed,
     /// A lane's eight values of a step taken descending.
     ValuesDescending,
+    /// A row's steps walked by one wave (the program before the wave split).
+    OneWave,
 }
 
 /// **The lone decode row's `Q4_K` product, defined on the host**: `plane` row-major (`rows` of `columns / 256` blocks
@@ -75,12 +79,16 @@ pub(crate) fn lone_row_q4k_definition(
         Order::TreeReversed => [1, 2, 4, 8, 16],
         _ => [16, 8, 4, 2, 1],
     };
+    let waves = match order {
+        Order::OneWave => 1,
+        _ => LONE_ROW_WAVES_PER_ROW,
+    };
     (0..rows)
         .map(|row| {
-            let mut sums = [0.0_f32; LONE_ROW_WAVES_PER_ROW];
+            let mut sums = vec![0.0_f32; waves];
             for (share, wave_sum) in sums.iter_mut().enumerate() {
                 let mut lanes = [0.0_f32; 32];
-                for step in (share..steps).step_by(LONE_ROW_WAVES_PER_ROW) {
+                for step in (share..steps).step_by(waves) {
                     let block = &plane[(row * steps + step) * 144..][..144];
                     let d = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
                     let dmin = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[2], block[3]]));
@@ -107,9 +115,9 @@ pub(crate) fn lone_row_q4k_definition(
                 *wave_sum = lanes[0];
             }
             // the row's wave sums by the pairwise tree
-            let mut width = LONE_ROW_WAVES_PER_ROW;
+            let mut width = waves;
             while width > 1 {
-                let stride = LONE_ROW_WAVES_PER_ROW / width;
+                let stride = waves / width;
                 for pair in 0..width / 2 {
                     let low = 2 * pair * stride;
                     sums[low] = flushed(sums[low] + sums[low + stride]);
@@ -167,23 +175,26 @@ fn lone(
 
 /// **The lone decode row's `Q4_K` product answers its host definition bit for bit** over Bielik 7B's lone-row
 /// shapes (the joined query, key and value, the output, the joined gate and up, the down) and the 11B's down, and over
-/// one, two and three steps (the walk's first step its last, each register set once, an odd count); row-major and
+/// one, two, three and nine steps (a row's second wave with no step, one step a wave, the waves' shares unequal, a
+/// wave's walk past its four register sets by one with the other's ending on them whole); row-major and
 /// at a group shift of five; reading the flat row the attention output's conversion writes (`HalfFlat`) and token zero
 /// of the tile the normalization's half form writes (`PrefillHalf`, the same layout), both from the same values, so
 /// the two programs answer the same bits; and once accumulating into a residual. Every result is within 2^-16 of the
 /// sum of its terms' sizes of the exact `f64` product.
 ///
-/// **Mutations held:** the definition with the xor tree reversed and with a step's values descending must each differ
-/// from the card in more than a quarter of the results of the Bielik shapes (each regroups a few roundings of a row: two
-/// to three rows in five move), so the test reads the order.
+/// **Mutations held:** the definition with the xor tree reversed, with a step's values descending and with a row's
+/// steps walked by one wave (the order before the wave split) must each differ from the card in more than a quarter of
+/// the results of the Bielik shapes (each regroups a few roundings of a row: two to three rows in five move), so the
+/// test reads the order.
 #[test]
 #[ignore = "opens /dev/kfd on card 1"]
 fn a_lone_rows_q4k_product_is_its_definition_bit_for_bit() {
     let mut runner = card();
-    let shapes: [(&str, usize, usize); 8] = [
+    let shapes: [(&str, usize, usize); 9] = [
         ("one step", 64, 256),
         ("two steps", 64, 512),
         ("three steps", 96, 768),
+        ("nine steps", 64, 2_304),
         ("query key value", 6_144, 4_096),
         ("output", 4_096, 4_096),
         ("gate up", 22_528, 4_096),
@@ -326,7 +337,7 @@ fn a_lone_rows_q4k_product_is_its_definition_bit_for_bit() {
                 Order::Defined,
             );
             let residual_differing = differing(&accumulated, &added);
-            let (reversed, descending) = (
+            let (reversed, descending, one_wave) = (
                 differing(
                     &answers[0],
                     &lone_row_q4k_definition(&bytes, rows, columns, row, None, Order::TreeReversed),
@@ -342,12 +353,16 @@ fn a_lone_rows_q4k_product_is_its_definition_bit_for_bit() {
                         Order::ValuesDescending,
                     ),
                 ),
+                differing(
+                    &answers[0],
+                    &lone_row_q4k_definition(&bytes, rows, columns, row, None, Order::OneWave),
+                ),
             );
             println!(
                 "lone_row_q4k shape=\"{name}\" rows={rows} columns={columns} shift={shift} \
                  flat_differing={flat_differing} column_differing={column_differing} \
                  residual_differing={residual_differing} mutation_tree_differing={reversed} \
-                 mutation_order_differing={descending}"
+                 mutation_order_differing={descending} mutation_one_wave_differing={one_wave}"
             );
             assert_eq!(
                 (flat_differing, column_differing, residual_differing),
@@ -361,6 +376,7 @@ fn a_lone_rows_q4k_product_is_its_definition_bit_for_bit() {
                     descending > rows / 4,
                     "{name}: the descending order is caught"
                 );
+                assert!(one_wave > rows / 4, "{name}: the one-wave walk is caught");
             }
         }
     }

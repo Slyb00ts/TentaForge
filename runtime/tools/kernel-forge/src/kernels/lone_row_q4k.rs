@@ -59,9 +59,9 @@ pub fn write(tile_column: bool) -> String {
     write_shaped(tile_column, WAVES_PER_ROW, DEPTH)
 }
 
-/// [`write`] with `waves` a row (a power of two, at most eight) and `depth` steps in flight (two to six).
-#[must_use]
-pub fn write_shaped(tile_column: bool, waves: usize, depth: usize) -> String {
+/// [`write`] with `waves` a row (a power of two, at most eight) and `depth` steps in flight (two to six). Private: the
+/// emitted programs are [`write`]'s shape alone, which `--check` holds to the host's constants.
+fn write_shaped(tile_column: bool, waves: usize, depth: usize) -> String {
     assert!(waves.is_power_of_two() && waves <= 8 && (2..=6).contains(&depth));
     let (file, layout) = if tile_column {
         (
@@ -102,6 +102,9 @@ pub fn write_shaped(tile_column: bool, waves: usize, depth: usize) -> String {
     out.line(&format!("s_mul_i32 s14, ttmp9, {ROWS_PER_GROUP}"));
     out.line("s_add_u32 s14, s14, s17");
     out.line("s_cmp_ge_u32 s14, s11");
+    // A wave past the plane's rows ends here, before the barrier its workgroup's other waves wait at below. With one
+    // valid row in a workgroup the barrier would rely on the ended waves leaving its count; that is never reached: the
+    // host runs this program only over planes of whole workgroups (`chunk::runs_lone_product`), so both rows are valid.
     out.line("s_cbranch_scc1 .Lend");
     out.comment("the row's first step: (row >> shift) * steps * 144 << shift + (row & mask) * 144");
     out.line("s_lshr_b32 s15, s14, s13");
