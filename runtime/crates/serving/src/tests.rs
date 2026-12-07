@@ -3333,6 +3333,12 @@ struct ScriptedSteps {
     parked_content: Vec<(u64, Vec<u32>)>,
     /// Whether a parked copy is forgotten as soon as it is made: a store that lost it.
     loses_parked: bool,
+    /// **How many copies the parked store holds at most** (the ring park's give-back): a park past it answers `Ok(false)`,
+    /// short of room. `None` is no bound.
+    park_room: Option<usize>,
+    /// **A refused park that no room cures** ([`crate::execute::ModelStepExecutor::last_park_short_of_room`] answers
+    /// `false`).
+    park_not_for_room: bool,
     /// Parks refused while some seat waited for a verify's commit: a swap off a safe point.
     parked_mid_verify: usize,
     /// The seat of every park that landed, in order.
@@ -3623,6 +3629,8 @@ impl ScriptedSteps {
             verify_from: Vec::new(),
             parked_content: Vec::new(),
             loses_parked: false,
+            park_room: None,
+            park_not_for_room: false,
             parked_mid_verify: 0,
             parked_slots: Vec::new(),
             // **the default is the commonest real backend, not the emptiest** (the coordinator's ruling of 2026-11-20:
@@ -4961,7 +4969,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
                 reason: "the fixture refuses this one".to_owned(),
             });
         }
-        if !self.parks {
+        if !self.parks
+            || self.park_not_for_room
+            || self.park_room.is_some_and(|room| self.parked.len() >= room)
+        {
             return Ok(false);
         }
         self.parked
@@ -5032,6 +5043,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn parked_prefix_capacity(&self) -> usize {
         usize::from(self.parks)
+    }
+
+    fn last_park_short_of_room(&self) -> bool {
+        !self.park_not_for_room
     }
 
     fn swap_block_positions(&self) -> usize {
@@ -11133,6 +11148,307 @@ fn a_step_short_of_room_takes_an_idle_ring_seat_only_by_its_park() {
     assert!(
         cut == 1 && parked >= 1,
         "the ladder's last rung did not park the ring seat before its drop (parked {parked}, cut {cut})"
+    );
+}
+
+/// A ring-seat world of `seats` seats over a device store of `room` copies (no bound for `None`), with no cache.
+fn ring_store_world(seats: usize, room: Option<usize>) -> ConcurrentWorld {
+    // (one seat is the serial declaration: a one-seat `holding` declares batching it cannot do)
+    let base = if seats == 1 {
+        ScriptedSteps::new(vec![0; 64])
+    } else {
+        ScriptedSteps::new(Vec::new()).holding(vec![vec![0; 64]; seats])
+    };
+    let mut steps = base.standing_only_at_their_end().parking();
+    steps.park_room = room;
+    ConcurrentWorld::over(steps).expect("a ring-seat world with a device store")
+}
+
+/// Notes `slot` as holding `tokens` of the fixture's context, as a request that ended there would.
+fn hold_ring_context(world: &ConcurrentWorld, slot: u32, tokens: Vec<u32>) {
+    {
+        let mut steps = world.steps.borrow_mut();
+        steps.seats_modelled();
+        steps.held[slot as usize] = tokens.len();
+    }
+    world.runtime.note_seat_residency(
+        tenta_executor::slot::RequestSlotId::new(slot),
+        crate::fixture::tenant(),
+        crate::fixture::context_id(),
+        tokens,
+    );
+}
+
+/// The handles the device was asked to drop, in order.
+fn dropped_parks(world: &ConcurrentWorld) -> Vec<u64> {
+    world
+        .steps
+        .borrow()
+        .park_calls
+        .iter()
+        .filter(|(word, _)| *word == "drop")
+        .map(|(_, handle)| *handle)
+        .collect()
+}
+
+/// **A full store gives back its least recently used ring park, never the spared one, and only while that can make
+/// room** (ADR-0069 amendment of 2026-12-06, the review of f11398934, M1): two parks fill a store of two; the third
+/// seat's park gives back the oldest and lands; with the oldest spared the next oldest goes instead; a refusal the
+/// executor says no room cures gives nothing back.
+///
+/// **Mutations caught:** the LRU's `min_by_key` turned to `max_by_key` (the newest goes); `sparing` ignored (the spared
+/// park goes); the `last_park_short_of_room` check removed (a refusal about something else drains the store).
+#[test]
+fn a_full_store_gives_back_its_oldest_ring_park_never_the_spared_one() {
+    let world = ring_store_world(4, Some(2));
+    let seat = tenta_executor::slot::RequestSlotId::new;
+    for slot in 0..4_u32 {
+        hold_ring_context(&world, slot, (0..40).map(|at| at + 100 * slot).collect());
+    }
+    assert!(
+        world
+            .runtime
+            .park_ring_seat_for_test(seat(0), None)
+            .expect("parked")
+    );
+    assert!(
+        world
+            .runtime
+            .park_ring_seat_for_test(seat(1), None)
+            .expect("parked")
+    );
+    let handles: Vec<u64> = world
+        .runtime
+        .parked_for_test()
+        .iter()
+        .map(|(handle, ..)| *handle)
+        .collect();
+    let (oldest, newer) = (handles[0], handles[1]);
+    assert!(
+        world
+            .runtime
+            .park_ring_seat_for_test(seat(2), None)
+            .expect("parked"),
+        "a full store's oldest park was not given back for a newer seat"
+    );
+    assert_eq!(dropped_parks(&world), vec![oldest]);
+    // the oldest is now `newer`; spared, the third seat's park goes instead
+    let third = world
+        .runtime
+        .parked_for_test()
+        .iter()
+        .map(|(handle, ..)| *handle)
+        .find(|handle| *handle != newer)
+        .expect("the third seat's park");
+    assert!(
+        world
+            .runtime
+            .park_ring_seat_for_test(seat(3), Some(newer))
+            .expect("parked")
+    );
+    assert_eq!(
+        dropped_parks(&world),
+        vec![oldest, third],
+        "the spared park was given back"
+    );
+    // a refusal no room cures gives nothing back
+    world.steps.borrow_mut().park_not_for_room = true;
+    hold_ring_context(&world, 0, (0..41).collect());
+    assert!(
+        !world
+            .runtime
+            .park_ring_seat_for_test(seat(0), None)
+            .expect("refused"),
+        "a park the store refused landed"
+    );
+    assert_eq!(
+        dropped_parks(&world).len(),
+        2,
+        "a refusal that is not about room gave a park back"
+    );
+}
+
+/// **A refused ring park is not asked again until the seat's context or the store changed, and a refused word spends
+/// its handle** (the review of f11398934, M2 and its Lows): the park word refused, the seat is answered `false` with no
+/// effect; asked again unchanged no word goes; once the context grew the park is asked under a new handle and lands.
+///
+/// **Mutations caught:** the refusal's mark removed (the second ask sends a word); the handle not advanced on a refused
+/// word (the next park reuses it).
+#[test]
+fn a_refused_ring_park_is_asked_again_only_after_a_change() {
+    let world = ring_store_world(1, None);
+    let seat = tenta_executor::slot::RequestSlotId::new(0);
+    hold_ring_context(&world, 0, (0..40).collect());
+    world.steps.borrow_mut().refuse_park = Some(1);
+    let parks = |world: &ConcurrentWorld| -> Vec<u64> {
+        world
+            .steps
+            .borrow()
+            .park_calls
+            .iter()
+            .filter(|(word, _)| *word == "park")
+            .map(|(_, handle)| *handle)
+            .collect()
+    };
+    assert!(
+        !world
+            .runtime
+            .park_ring_seat_for_test(seat, None)
+            .expect("a refused word is no failure"),
+        "a refused park was answered as landed"
+    );
+    assert_eq!(parks(&world).len(), 1);
+    assert!(
+        !world
+            .runtime
+            .park_ring_seat_for_test(seat, None)
+            .expect("unchanged")
+    );
+    assert_eq!(
+        parks(&world).len(),
+        1,
+        "a refused park was asked again unchanged"
+    );
+    hold_ring_context(&world, 0, (0..48).collect());
+    assert!(
+        world
+            .runtime
+            .park_ring_seat_for_test(seat, None)
+            .expect("parked"),
+        "a seat whose context grew was not parked"
+    );
+    let asked = parks(&world);
+    assert_eq!(asked.len(), 2);
+    assert_ne!(asked[0], asked[1], "a refused word's handle was used again");
+    // a lost device is no park: it propagates
+    world.steps.borrow_mut().refuse_park = None;
+}
+
+/// **A live seat's swap gives back an idle ring park** (the review of f11398934, M3): with the store full of one idle
+/// ring park, the swap the store first refuses lands once the park is given back.
+///
+/// **Mutation caught:** the swap's give-back removed: the swap is refused.
+#[test]
+fn a_live_swap_gives_back_an_idle_ring_park() {
+    let mut world = ring_store_world(2, Some(1));
+    world.seat(&generation()).expect("a live request");
+    let live = world.serving.in_flight_slots()[0].1;
+    let idle = 1 - live.get();
+    hold_ring_context(&world, idle, (0..40).collect());
+    assert!(
+        world
+            .runtime
+            .park_ring_seat_for_test(tenta_executor::slot::RequestSlotId::new(idle), None)
+            .expect("parked")
+    );
+    let ring_park = world.runtime.parked_for_test()[0].0;
+    assert!(
+        crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20).expect("the swap"),
+        "the swap was refused with an idle ring park in the store"
+    );
+    assert_eq!(dropped_parks(&world), vec![ring_park]);
+    assert!(world.runtime.parked_for_test().is_empty());
+}
+
+/// **A ring park the store lost is a miss, and the request runs cold** (the review of f11398934, M3): the record names
+/// a copy the device no longer holds, the restore answers nothing, the record goes and the next turn prefills from
+/// position zero on a strict region model, into the emptied seat.
+///
+/// **Mutation caught:** the miss road keeping the record (`forget_parked` removed after a restore that brought
+/// nothing): the lost park's record stays.
+#[test]
+fn a_lost_ring_park_is_a_miss_and_the_turn_runs_cold() {
+    let first = "Witaj ".repeat(80);
+    let mut world = ConcurrentWorld::over(
+        ScriptedSteps::new(vec![0; 48])
+            .standing_only_at_their_end()
+            .parking()
+            .losing_parked()
+            .strictly(),
+    )
+    .expect("a ring world whose store loses its copies");
+    let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
+    run_one(&mut world, &another_long_generation()).expect("the interloper");
+    let parked = world.runtime.parked_for_test();
+    assert_eq!(parked.len(), 1, "the ring seat was not parked");
+    let lost = parked[0].0;
+    let next =
+        run_one(&mut world, &next_turn(&first, turn.committed_tokens())).expect("the next turn");
+    assert_eq!(next.reused_prefix_tokens(), 0, "a lost park was credited");
+    assert!(
+        world
+            .steps
+            .borrow()
+            .park_calls
+            .iter()
+            .any(|(word, _)| *word == "unpark"),
+        "the lost park was never asked for"
+    );
+    assert!(
+        world
+            .runtime
+            .parked_for_test()
+            .iter()
+            .all(|(handle, ..)| *handle != lost),
+        "the lost park's record stayed"
+    );
+}
+
+/// **The asynchronous idle road parks a ring seat only with none of its model live** (the review of f11398934, M2): a
+/// boundary's idle pass beside a live seat sends no park word (it would settle the live seat's chained step); the quiet
+/// pass parks the idle seat at its end.
+///
+/// **Mutation caught:** the gate removed from `demote_idle_yielding`: the boundary's pass parks beside the live seat.
+#[test]
+fn the_asynchronous_idle_road_parks_a_ring_seat_only_on_the_quiet_pass() {
+    let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 64]; 2])
+        .sharing_blocks()
+        .budgeted(100_000)
+        .standing_only_at_their_end()
+        .parking();
+    steps.moves_async = true;
+    let mut world = tiered_world(
+        steps,
+        crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES).idling(
+            crate::prefix_tiers::IdleDemotion {
+                to_ram: Some(minutes(30)),
+                to_disk: None,
+            },
+        ),
+    );
+    world.seat(&generation()).expect("a live request");
+    let live = world.serving.in_flight_slots()[0].1;
+    let idle = 1 - live.get();
+    hold_ring_context(&world, idle, (0..40).collect());
+    let later = std::time::Instant::now() + minutes(31);
+    let parked = |world: &ConcurrentWorld| {
+        world
+            .steps
+            .borrow()
+            .seat_log
+            .iter()
+            .filter(|(word, seat, _)| *word == "park" && *seat == idle)
+            .count()
+    };
+    world
+        .runtime
+        .demote_idle_at(later, false)
+        .expect("the boundary's idle pass");
+    assert_eq!(
+        parked(&world),
+        0,
+        "a ring seat was parked beside a live seat"
+    );
+    world
+        .runtime
+        .demote_idle_at(later, true)
+        .expect("the quiet pass");
+    assert_eq!(
+        parked(&world),
+        1,
+        "the quiet pass did not park the idle ring seat"
     );
 }
 

@@ -732,6 +732,10 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         )
     }
 
+    fn last_park_short_of_room(&self) -> bool {
+        self.inner.last_park_short_of_room()
+    }
+
     fn unpark_prefix(&mut self, slot: RequestSlotId, handle: u64) -> ServingResult<Option<usize>> {
         self.run(
             &MirroredWord::UnparkPrefix {
