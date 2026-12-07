@@ -439,6 +439,45 @@ fn chained_greedy_picks_are_the_unchained_picks_on_one_card() {
     one_card(&qwen38(), 8, &[1, 2, 3, 8], 200);
 }
 
+/// **T1 on the dense engine's Llama-family program, on card 1** (Bielik 7B): 200 rounds over 8 pairs, batches of 1,
+/// 2, 3 and 8, a pass's rows reading the picks of the pass before it on the card, every pick the unchained road's (the
+/// host's scan of the row, `with_rows_for_picks`); then the same with every other collect waiting first, so the round
+/// behind is read while the next is queued or already running.
+///
+/// SKIPPED (it prints so and passes) when the file is absent.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and needs bielik-7b-Q4_K_M.gguf"]
+fn chained_greedy_picks_are_the_unchained_picks_of_the_dense_program_on_card_1() {
+    let bielik = path(
+        "TENTA_DENSE",
+        tenta_test_models::path("bench/bielik-7b-Q4_K_M.gguf"),
+    );
+    if !bielik.exists() {
+        eprintln!("SKIPPED: {} is absent", bielik.display());
+        return;
+    }
+    let _lock = executor::plugin_lock();
+    let (side, rounds) = (8, 200);
+    for pause in [None, Some(Duration::from_millis(7))] {
+        executor::reset();
+        let mut host = Host::open_card(crate::discovery::Device::Second);
+        let context = (rounds as u64 + 128).next_multiple_of(256);
+        let (text, vocabulary, prompts) = load_qwen_file(&mut host, &bielik, 2 * side, context);
+        let (next, at) = twins(
+            &mut host,
+            &text,
+            &prompts,
+            side,
+            rounds as u64 + 16,
+            vocabulary,
+        );
+        let plan = schedule(side, &[1, 2, 3, 8], rounds);
+        chained_matches_unchained(&mut host, &text, side, &plan, next, at, pause);
+        drop(host);
+    }
+    executor::reset();
+}
+
 /// **T1, the 0.8B**: the same over 8 pairs.
 #[test]
 #[ignore = "opens /dev/kfd and needs Qwen3.5-0.8B-Q4_K_M.gguf"]

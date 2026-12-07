@@ -389,6 +389,7 @@ mod rotary {
 
 use rotary::RotaryTable;
 
+mod bielik_chain;
 pub(crate) mod gemma4_program;
 mod pipeline;
 mod tensor;
@@ -2402,6 +2403,15 @@ impl ProgramPart {
     }
 }
 
+/// **A dense pass planned and not yet submitted** ([`NativePrefillEngine::decode_rows_plan`]): its dispatches, the
+/// seats it steps, what a weight tier's mid-plan flushes took, and a tensor group's frame.
+struct DenseRowsPlan {
+    plan: Vec<Dispatch>,
+    stepped: Vec<usize>,
+    streamed: Duration,
+    tensor: Option<tensor::TensorStep>,
+}
+
 /// **The Bielik layer plan's own part of a dense engine** ([`ProgramPart::Bielik`]).
 pub(crate) struct BielikPart {
     token_ids: MemoryBuffer,
@@ -2445,6 +2455,9 @@ pub(crate) struct BielikPart {
     /// took none. That asymmetry, and nothing else, is why the two sessions could not be one type:
     /// one of them was a thin delegator and the other carried the model.
     resident: Option<ResidentLayout>,
+    /// **The chained greedy passes on the card** (ABI 44 group 41), oldest first: at most one a selection page
+    /// ([`bielik_chain`]).
+    chained: std::collections::VecDeque<bielik_chain::DenseChainedPass>,
 }
 
 /// Runs whole prefill chunks. Every stage of every layer is staged into one kernel-argument arena
@@ -2645,10 +2658,11 @@ impl DenseWorkingBytes {
         sequences: usize,
     ) -> io::Result<Self> {
         Ok(Self {
-            token_ids: (CHUNK_TOKENS * 4) as u64,
+            // the unchained pass's ids, then each chained lane's ids and sources (ABI 44 group 41)
+            token_ids: (CHUNK_TOKENS * 4 + bielik_chain::CHAIN_IDS_BYTES) as u64,
             // Sixteen bytes a stream since `TF-P02-054`: where it stands, which region it owns, and
-            // where that region's row of the block table begins.
-            step_positions: (CHUNK_TOKENS * 16) as u64,
+            // where that region's row of the block table begins; then each chained lane's rows.
+            step_positions: (CHUNK_TOKENS * 16 + bielik_chain::CHAIN_POSITIONS_BYTES) as u64,
             // One row's slicing scratch for every row a pass can carry, so the rows of a step
             // (and of a verify pass) attend at once.
             attention_scratch: attention_split_scratch_bytes(query_heads)
@@ -3902,7 +3916,12 @@ impl NativePrefillEngine {
             .map_or(weight_bytes, |cut| cut.window.bytes());
         let window = stage.as_ref().map(|cut| cut.window.clone());
         let cache_layers = stage.as_ref().map_or(layers, |cut| cut.layers.len());
-        let runner = opened;
+        let mut runner = opened;
+        // **The second argument lane a chained greedy step publishes into** (ABI 44 group 41): a model whole on its
+        // card chains its steps, and placement charges the lane there (`card_working_parts`)
+        if stage.is_none() {
+            runner.open_chain_lane()?;
+        }
         let context = runner.context();
         // A diagnostic budget is measured from here: what this engine allocates from now on comes
         // off it. See [`KvPoolSize::FitBudget`].
@@ -4073,6 +4092,7 @@ impl NativePrefillEngine {
                 logits,
                 batch_logits,
                 resident: None,
+                chained: std::collections::VecDeque::new(),
             })),
             stage,
             tensor: None,
@@ -5833,7 +5853,7 @@ impl NativePrefillEngine {
         })
     }
 
-    fn write_step_positions(&mut self, streams: &[BatchStream]) -> io::Result<()> {
+    fn write_step_positions(&mut self, streams: &[BatchStream], at: usize) -> io::Result<()> {
         if streams.len() > CHUNK_TOKENS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -5863,7 +5883,7 @@ impl NativePrefillEngine {
             let claim = Claim::step(stream.position as usize);
             raw.extend_from_slice(&self.row_for(seat, claim)?.to_le_bytes());
         }
-        self.program.bielik_mut()?.step_positions.write(0, &raw)
+        self.program.bielik_mut()?.step_positions.write(at, &raw)
     }
 
     /// **One step of a batch: every stream advances by one token, sharing the weight stream a single
@@ -5996,6 +6016,54 @@ impl NativePrefillEngine {
         streams: &[BatchStream],
         verify: bool,
     ) -> io::Result<Duration> {
+        // **no ordinary pass behind a chained one** (ABI 44 group 41): its ids, positions and selection page are the
+        // unchained pass's, and the host settles every chained round before another word
+        if self.bielik_chained_in_flight() > 0 {
+            return Err(io::Error::other(
+                "an ordinary pass behind a chained pass still on the card",
+            ));
+        }
+        let DenseRowsPlan {
+            plan,
+            stepped,
+            streamed,
+            tensor,
+        } = self.decode_rows_plan(
+            layers,
+            tokens,
+            embedding_offset,
+            embedding_row_bytes,
+            streams,
+            verify,
+            None,
+        )?;
+        if let Some(mut frame) = tensor {
+            let started = Instant::now();
+            self.tensor_finish(&plan, &mut frame)?;
+            self.pool.note_stepped(&stepped);
+            return Ok(streamed + started.elapsed());
+        }
+        let submitted = self.submit_pass(plan)?;
+        // the pass ran (submitted and waited): a rise of its seats is owed no more step
+        self.pool.note_stepped(&stepped);
+        Ok(streamed + submitted)
+    }
+
+    /// **[`Self::decode_rows_with`]'s pass, planned and not submitted**: the rows admitted, their room made and mapped,
+    /// their ids and positions written (the unchained pass's areas, or with `lane` that chained lane's, ABI 44 group 41)
+    /// and every dispatch through the last layer's residual. What a weight tier flushes mid-plan is submitted here.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_rows_plan(
+        &mut self,
+        layers: &[LayerPlan],
+        tokens: &[u32],
+        embedding_offset: u64,
+        embedding_row_bytes: usize,
+        streams: &[BatchStream],
+        verify: bool,
+        lane: Option<usize>,
+    ) -> io::Result<DenseRowsPlan> {
+        let (ids_at, positions_at) = bielik_chain::lane_areas(lane);
         // A verify pass carries rows, not seats: as many as its buffers were cut for.
         let limit = if verify {
             DENSE_VERIFY_ROWS
@@ -6081,12 +6149,12 @@ impl NativePrefillEngine {
             }
         }
         self.ready_rows(&ready)?;
-        self.write_step_positions(streams)?;
+        self.write_step_positions(streams, positions_at)?;
         let mut raw = Vec::with_capacity(tokens.len() * 4);
         for token in tokens {
             raw.extend_from_slice(&token.to_le_bytes());
         }
-        self.program.bielik_mut()?.token_ids.write(0, &raw)?;
+        self.program.bielik_mut()?.token_ids.write(ids_at, &raw)?;
         // **The width is what the matrix products run, and `real` is what answers.** They are two
         // different numbers from here down, and every stage takes the one it is entitled to: the
         // products and the elementwise passes take `count`, the attention and the selection take
@@ -6149,7 +6217,7 @@ impl NativePrefillEngine {
                 let arguments = vec![
                     (0, vas.hidden),
                     (8, embedding_va),
-                    (16, self.program.bielik()?.token_ids.va()),
+                    (16, self.program.bielik()?.token_ids.va() + ids_at as u64),
                     (32, (HIDDEN / 256) as u64),
                     (36, embedding_row_bytes as u64),
                 ];
@@ -6283,7 +6351,7 @@ impl NativePrefillEngine {
                         key_stage,
                         value_stage,
                         scratch: self.program.bielik()?.attention_scratch.va(),
-                        positions: self.program.bielik()?.step_positions.va(),
+                        positions: self.program.bielik()?.step_positions.va() + positions_at as u64,
                         cosine: coefficients.cosine,
                         sine: coefficients.sine,
                         heads: self.heads,
@@ -6493,17 +6561,13 @@ impl NativePrefillEngine {
             plan.push(port.export(0, vas.hidden, count * HIDDEN * 4)?);
         }
         self.dispatch_count = dispatched + plan.len();
-        // the pass ran (submitted and waited): a rise of its seats is owed no more step
         let stepped: Vec<usize> = ready.iter().map(|(seat, ..)| seat.index()).collect();
-        if let Some(mut frame) = tensor {
-            let started = Instant::now();
-            self.tensor_finish(&plan, &mut frame)?;
-            self.pool.note_stepped(&stepped);
-            return Ok(streamed + started.elapsed());
-        }
-        let submitted = self.submit_pass(plan)?;
-        self.pool.note_stepped(&stepped);
-        Ok(streamed + submitted)
+        Ok(DenseRowsPlan {
+            plan,
+            stepped,
+            streamed,
+            tensor,
+        })
     }
 
     /// **Whether [`Self::truncate_sequence`] admits `seat`**, asked without moving anything: a
@@ -7512,6 +7576,21 @@ impl NativePrefillEngine {
         norm_weight: &[f32],
         head: Plane,
     ) -> io::Result<usize> {
+        let plan = self.output_head_plan(norm_weight, head, None)?;
+        self.submit(&plan)?;
+        Ok(self.streams)
+    }
+
+    /// **[`Self::run_output_head_batch_dispatch`]'s plan**: the final norm, the head's product, and for an unchained
+    /// pass each real row copied out of the aperture and scanned into page zero, its word armed by the host. A chained
+    /// pass's (`chained` its selection page, ABI 44 group 41) copies nothing out and scans each row with its record
+    /// (`F32ArgmaxPick`, the same word) into its own page, which its `ChainIds` armed on the card.
+    fn output_head_plan(
+        &mut self,
+        norm_weight: &[f32],
+        head: Plane,
+        chained: Option<usize>,
+    ) -> io::Result<Vec<Dispatch>> {
         if norm_weight.len() != HIDDEN || head.columns != HIDDEN || head.rows > MAX_VOCABULARY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -7529,10 +7608,13 @@ impl NativePrefillEngine {
                 "the batched head reports one selection per stream",
             ));
         }
-        self.program
-            .bielik_mut()?
-            .norm_weights
-            .write_final_norm(norm_weight)?;
+        // a pass on the card reads the final norm: the pass ahead of it wrote the same bytes
+        if self.bielik_chained_in_flight() == 0 {
+            self.program
+                .bielik_mut()?
+                .norm_weights
+                .write_final_norm(norm_weight)?;
+        }
         let inverse = (1.0f32 / HIDDEN as f32).to_bits() as u64;
         let epsilon = u64::from(self.rms_epsilon_bits);
         let norm_va = self.program.bielik()?.norm_weights.base(0)?;
@@ -7558,6 +7640,10 @@ impl NativePrefillEngine {
             real,
         )?;
         plan.push(d);
+        if let Some(page) = chained {
+            plan.extend(self.chained_scans(page, logits, head.rows, real)?);
+            return Ok(plan);
+        }
         // **The rows the host is about to read, moved out of the aperture by the card.**
         //
         // One copy a stream, of the real streams only. It goes in before the selections so the
@@ -7604,8 +7690,7 @@ impl NativePrefillEngine {
                 arguments,
             });
         }
-        self.submit(&plan)?;
-        Ok(real)
+        Ok(plan)
     }
 
     pub fn dispatch_count(&self) -> usize {
@@ -7613,6 +7698,14 @@ impl NativePrefillEngine {
     }
 
     fn submit(&mut self, plan: &[Dispatch]) -> io::Result<Duration> {
+        // an ordinary submission rewrites the unchained pass's ids, positions and selection page, which a chained pass
+        // on the card never reads, and arms page zero, which one may (ABI 44 group 41): the host settles every chained
+        // round before another word, and this holds it to that
+        if self.bielik_chained_in_flight() > 0 {
+            return Err(io::Error::other(
+                "an ordinary submission behind a chained pass still on the card",
+            ));
+        }
         self.runner.submit(plan)
     }
 

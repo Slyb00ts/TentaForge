@@ -1306,8 +1306,17 @@ fn card_working_parts(
         ShapeEngine::Dense => {
             let geometry =
                 dense_geometry(seats, positions).map_err(|error| unanswered(error.to_string()))?;
+            // a model whole on its card holds a second argument lane, for a chained greedy step
+            // behind the one in flight (ABI 44 group 41)
+            let mut runner =
+                DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind());
+            if stage.is_none() && ranks.is_none() {
+                runner.extend(DispatchRunner::chain_lane_allocations(
+                    DispatchRunner::kernarg_kind(),
+                ));
+            }
             (
-                DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind()),
+                runner,
                 DenseWorkingBytes::of(shape.feed_forward, shape.query_heads, &geometry, seats)
                     .map_err(|error| unanswered(error.to_string()))?
                     .device(),
@@ -3860,9 +3869,11 @@ mod tests {
         // 128 KiB more for its hundred-and-twenty-seventh and eighth (its own FP8 prompt and decode
         // attentions, ADR-0050 amendment of 2026-11-27), and 576 KiB more for the nine after them
         // (the sixteen FP8 programs of a tensor group's shares), and 256 KiB more for the four after them
-        // (Gemma 4's `Q4_0` and `F16` products), and 64 KiB more for the lone decode row's two `Q4_K` products.
-        assert_eq!(bielik.bytes, 153_726_976);
-        assert_eq!(bielik.allocations, 24);
+        // (Gemma 4's `Q4_0` and `F16` products), and 64 KiB more for the lone decode row's two `Q4_K` products, and
+        // 768 KiB more in an allocation of its own for the second argument lane a chained step publishes into (ABI 44
+        // group 41).
+        assert_eq!(bielik.bytes, 154_513_408);
+        assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
         // The dense working set does not move with the seats, and the mixed one does.

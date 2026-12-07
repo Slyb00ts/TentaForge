@@ -1377,6 +1377,9 @@ fn complete_chained_on(
         ResidentEngine::Mixed(engine) => engine
             .complete_chained()
             .map(|answer| (greedy(answer.records), answer.elapsed)),
+        ResidentEngine::Dense(engine) if !engine.runs_gemma4() => engine
+            .bielik_complete_chained()
+            .map(|answer| (greedy(answer.records), answer.elapsed)),
         ResidentEngine::Dense(engine) => {
             engine.gemma4_complete_chained().map(|(records, elapsed)| {
                 let picks = records
@@ -1426,8 +1429,19 @@ impl LoadedModel {
     /// ([`Self::chains_gemma4`]), with no tower attached. Whether a
     /// round can chain now is the engine's to answer at its enqueue (`chain_refusal`).
     pub(crate) fn chains_steps(&self) -> bool {
-        (self.defers_steps() || self.chains_on_the_group() || self.chains_gemma4())
+        (self.defers_steps()
+            || self.chains_on_the_group()
+            || self.chains_gemma4()
+            || self.chains_dense_llama())
             && self.images.is_none()
+    }
+
+    /// **Whether this model is the dense engine's Llama-family program whole on one card** (ABI 44 group 41): its
+    /// greedy pass (the layers, the head and each row's pick) is left on the card behind the one before it, as Gemma 4's
+    /// is.
+    fn chains_dense_llama(&self) -> bool {
+        self.steps_unlocked()
+            && matches!(&self.engine, ResidentEngine::Dense(engine) if !engine.runs_gemma4())
     }
 
     /// **Whether this model's chained steps may answer sampled picks** (ABI 70): Gemma 4's program, whose wave draws a
@@ -1593,6 +1607,9 @@ impl LoadedModel {
             ResidentEngine::Mixed(engine) => {
                 engine.decode_chained_submit(&tokens, &streams, &sources)
             }
+            ResidentEngine::Dense(engine) if !engine.runs_gemma4() => {
+                engine.bielik_chained_submit(&tokens, &streams, &sources)
+            }
             ResidentEngine::Dense(engine) => {
                 let draws: Vec<RowDraw> = draws
                     .iter()
@@ -1656,6 +1673,9 @@ impl LoadedModel {
                     while card.gemma4_chained_in_flight() > 0 {
                         let _ = card.gemma4_complete_chained();
                     }
+                    while card.bielik_chained_in_flight() > 0 {
+                        let _ = card.bielik_complete_chained();
+                    }
                 }
                 _ => {}
             }
@@ -1675,7 +1695,10 @@ impl LoadedModel {
                 for card in cards {
                     match card {
                         ResidentEngine::Mixed(card) => done &= card.chained_done(at)?,
-                        ResidentEngine::Dense(card) => done &= card.gemma4_chained_done(at)?,
+                        ResidentEngine::Dense(card) => {
+                            done &=
+                                card.gemma4_chained_done(at)? && card.bielik_chained_done(at)?;
+                        }
                         _ => {}
                     }
                 }
