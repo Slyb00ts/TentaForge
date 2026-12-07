@@ -25411,12 +25411,12 @@ pub(crate) mod tests {
         // gather writes it sends a remote rank and the three the gate that stores both gathers makes,
         // one token's row, a flat pass's rows and a batched step's tile (ABI 25, S24-13a; TF-P02-104
         // dispatch lever E and the flat rows), and an FP8 product of a flushed segment no scratch region
-        // holds (TF-P02-139).
+        // holds (TF-P02-139), and a routed group's feed-forward exchange (ADR-0049 amendment of 2026-12-07).
         assert_eq!(
             squeezed
                 .matches(&format!("{settle}returnErr(error);"))
                 .count(),
-            12,
+            13,
             "the failed flush and the failed exchanges settle unconditionally"
         );
         // and a grid slice with no buffers or gate rows (S24-8), refused by name under the guard, and a
@@ -25424,14 +25424,15 @@ pub(crate) mod tests {
         // and a flat pass that would gather without the quantizing gate (TF-P02-104), and the two FP8
         // rewrites' refusals (TF-P02-139), and the two zeroings of the drafter rings (TF-P02-104),
         // and a staged seat's pass on a road that cannot take the stage window (ADR-0069's
-        // amendment of 2026-11-23, decision 8)
-        assert_eq!(squeezed.matches(settle).count(), 34);
+        // amendment of 2026-11-23, decision 8), and a routed group's layer with no routed share (ADR-0049
+        // amendment of 2026-12-07)
+        assert_eq!(squeezed.matches(settle).count(), 36);
         // And the flag the guarded refusals read is raised before the flush is handed to the queue.
         assert!(
             squeezed.contains("ifself.weights.needs_flush(index){reached_card=true;"),
             "a flush reaches the card without raising `reached_card`"
         );
-        assert_eq!(squeezed.matches("returnErr(").count(), 34);
+        assert_eq!(squeezed.matches("returnErr(").count(), 36);
     }
 
     /// **The folded figures move at the submission and nowhere before it.**
