@@ -2544,6 +2544,9 @@
         v_lshl_add_u32 v31, v40, 8, v31
         v_add_nc_u32 v31, s25, v31
         s_wait_dscnt 0x0
+        // flag bit 7: the tile's halves MXFP4-quantized as MxQuantizeHalf leaves them
+        s_bitcmp1_b32 s15, 7
+        s_cbranch_scc1 .Ln_tile_mx0
         // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
         v_cvt_f16_f32 v40, v32
         v_cvt_f16_f32 v41, v34
@@ -2557,6 +2560,194 @@
         v_pack_b32_f16 v49, v42, v43
         v_pack_b32_f16 v50, v44, v45
         v_pack_b32_f16 v51, v46, v47
+        s_branch .Ln_tile_store0
+.Ln_tile_mx0:
+        v_cvt_f16_f32 v40, v32
+        v_cvt_f32_f16 v32, v40
+        v_cvt_f16_f32 v40, v33
+        v_cvt_f32_f16 v33, v40
+        v_cvt_f16_f32 v40, v34
+        v_cvt_f32_f16 v34, v40
+        v_cvt_f16_f32 v40, v35
+        v_cvt_f32_f16 v35, v40
+        v_cvt_f16_f32 v40, v36
+        v_cvt_f32_f16 v36, v40
+        v_cvt_f16_f32 v40, v37
+        v_cvt_f32_f16 v37, v40
+        v_cvt_f16_f32 v40, v38
+        v_cvt_f32_f16 v38, v40
+        v_cvt_f16_f32 v40, v39
+        v_cvt_f32_f16 v39, v40
+        v_mov_b32 v40, 0
+        v_maximum_f32 v40, |v32|, v40
+        v_maximum_f32 v40, |v33|, v40
+        v_maximum_f32 v40, |v34|, v40
+        v_maximum_f32 v40, |v35|, v40
+        v_maximum_f32 v40, |v36|, v40
+        v_maximum_f32 v40, |v37|, v40
+        v_maximum_f32 v40, |v38|, v40
+        v_maximum_f32 v40, |v39|, v40
+        v_maximum_f32 v40, v40, v40 row_xmask:1
+        v_maximum_f32 v40, v40, v40 row_xmask:2
+        // the block's exponent, rounded to one mantissa bit; s = max(E - 129, -127), 2^s and 2^-s
+        v_add_nc_u32 v40, 0x200000, v40
+        v_bfe_u32 v40, v40, 23, 8
+        v_subrev_nc_u32 v40, 129, v40
+        v_max_i32 v40, 0xffffff81, v40
+        v_add_nc_u32 v41, 127, v40
+        v_lshlrev_b32 v41, 23, v41
+        v_sub_nc_u32 v42, 127, v40
+        v_lshlrev_b32 v42, 23, v42
+        v_mul_f32 v43, v42, |v32|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v32
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v32, v46, v47
+        v_mul_f32 v43, v42, |v33|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v33
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v33, v46, v47
+        v_mul_f32 v43, v42, |v34|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v34
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v34, v46, v47
+        v_mul_f32 v43, v42, |v35|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v35
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v35, v46, v47
+        v_mul_f32 v43, v42, |v36|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v36
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v36, v46, v47
+        v_mul_f32 v43, v42, |v37|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v37
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v37, v46, v47
+        v_mul_f32 v43, v42, |v38|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v38
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v38, v46, v47
+        v_mul_f32 v43, v42, |v39|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v39
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v39, v46, v47
+        // narrowed exactly in the plain tile's slots: (0, 2), (1, 3), (4, 6), (5, 7)
+        v_cvt_pk_rtz_f16_f32 v48, v32, v34
+        v_cvt_pk_rtz_f16_f32 v49, v33, v35
+        v_cvt_pk_rtz_f16_f32 v50, v36, v38
+        v_cvt_pk_rtz_f16_f32 v51, v37, v39
+.Ln_tile_store0:
         global_store_dwordx4 v31, v[48:51], s[22:23]
 .Ln_tile_passed0:
         s_mov_b32 exec_lo, s19
@@ -2577,6 +2768,9 @@
         v_lshl_add_u32 v31, v40, 8, v31
         v_add_nc_u32 v31, s25, v31
         s_wait_dscnt 0x0
+        // flag bit 7: the tile's halves MXFP4-quantized as MxQuantizeHalf leaves them
+        s_bitcmp1_b32 s15, 7
+        s_cbranch_scc1 .Ln_tile_mx1
         // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
         v_cvt_f16_f32 v40, v32
         v_cvt_f16_f32 v41, v34
@@ -2590,6 +2784,194 @@
         v_pack_b32_f16 v49, v42, v43
         v_pack_b32_f16 v50, v44, v45
         v_pack_b32_f16 v51, v46, v47
+        s_branch .Ln_tile_store1
+.Ln_tile_mx1:
+        v_cvt_f16_f32 v40, v32
+        v_cvt_f32_f16 v32, v40
+        v_cvt_f16_f32 v40, v33
+        v_cvt_f32_f16 v33, v40
+        v_cvt_f16_f32 v40, v34
+        v_cvt_f32_f16 v34, v40
+        v_cvt_f16_f32 v40, v35
+        v_cvt_f32_f16 v35, v40
+        v_cvt_f16_f32 v40, v36
+        v_cvt_f32_f16 v36, v40
+        v_cvt_f16_f32 v40, v37
+        v_cvt_f32_f16 v37, v40
+        v_cvt_f16_f32 v40, v38
+        v_cvt_f32_f16 v38, v40
+        v_cvt_f16_f32 v40, v39
+        v_cvt_f32_f16 v39, v40
+        v_mov_b32 v40, 0
+        v_maximum_f32 v40, |v32|, v40
+        v_maximum_f32 v40, |v33|, v40
+        v_maximum_f32 v40, |v34|, v40
+        v_maximum_f32 v40, |v35|, v40
+        v_maximum_f32 v40, |v36|, v40
+        v_maximum_f32 v40, |v37|, v40
+        v_maximum_f32 v40, |v38|, v40
+        v_maximum_f32 v40, |v39|, v40
+        v_maximum_f32 v40, v40, v40 row_xmask:1
+        v_maximum_f32 v40, v40, v40 row_xmask:2
+        // the block's exponent, rounded to one mantissa bit; s = max(E - 129, -127), 2^s and 2^-s
+        v_add_nc_u32 v40, 0x200000, v40
+        v_bfe_u32 v40, v40, 23, 8
+        v_subrev_nc_u32 v40, 129, v40
+        v_max_i32 v40, 0xffffff81, v40
+        v_add_nc_u32 v41, 127, v40
+        v_lshlrev_b32 v41, 23, v41
+        v_sub_nc_u32 v42, 127, v40
+        v_lshlrev_b32 v42, 23, v42
+        v_mul_f32 v43, v42, |v32|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v32
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v32, v46, v47
+        v_mul_f32 v43, v42, |v33|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v33
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v33, v46, v47
+        v_mul_f32 v43, v42, |v34|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v34
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v34, v46, v47
+        v_mul_f32 v43, v42, |v35|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v35
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v35, v46, v47
+        v_mul_f32 v43, v42, |v36|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v36
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v36, v46, v47
+        v_mul_f32 v43, v42, |v37|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v37
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v37, v46, v47
+        v_mul_f32 v43, v42, |v38|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v38
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v38, v46, v47
+        v_mul_f32 v43, v42, |v39|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v39
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v39, v46, v47
+        // narrowed exactly in the plain tile's slots: (0, 2), (1, 3), (4, 6), (5, 7)
+        v_cvt_pk_rtz_f16_f32 v48, v32, v34
+        v_cvt_pk_rtz_f16_f32 v49, v33, v35
+        v_cvt_pk_rtz_f16_f32 v50, v36, v38
+        v_cvt_pk_rtz_f16_f32 v51, v37, v39
+.Ln_tile_store1:
         global_store_dwordx4 v31, v[48:51], s[22:23]
 .Ln_tile_passed1:
         s_mov_b32 exec_lo, s19
@@ -2610,6 +2992,9 @@
         v_lshl_add_u32 v31, v40, 8, v31
         v_add_nc_u32 v31, s25, v31
         s_wait_dscnt 0x0
+        // flag bit 7: the tile's halves MXFP4-quantized as MxQuantizeHalf leaves them
+        s_bitcmp1_b32 s15, 7
+        s_cbranch_scc1 .Ln_tile_mx2
         // within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them
         v_cvt_f16_f32 v40, v32
         v_cvt_f16_f32 v41, v34
@@ -2623,6 +3008,194 @@
         v_pack_b32_f16 v49, v42, v43
         v_pack_b32_f16 v50, v44, v45
         v_pack_b32_f16 v51, v46, v47
+        s_branch .Ln_tile_store2
+.Ln_tile_mx2:
+        v_cvt_f16_f32 v40, v32
+        v_cvt_f32_f16 v32, v40
+        v_cvt_f16_f32 v40, v33
+        v_cvt_f32_f16 v33, v40
+        v_cvt_f16_f32 v40, v34
+        v_cvt_f32_f16 v34, v40
+        v_cvt_f16_f32 v40, v35
+        v_cvt_f32_f16 v35, v40
+        v_cvt_f16_f32 v40, v36
+        v_cvt_f32_f16 v36, v40
+        v_cvt_f16_f32 v40, v37
+        v_cvt_f32_f16 v37, v40
+        v_cvt_f16_f32 v40, v38
+        v_cvt_f32_f16 v38, v40
+        v_cvt_f16_f32 v40, v39
+        v_cvt_f32_f16 v39, v40
+        v_mov_b32 v40, 0
+        v_maximum_f32 v40, |v32|, v40
+        v_maximum_f32 v40, |v33|, v40
+        v_maximum_f32 v40, |v34|, v40
+        v_maximum_f32 v40, |v35|, v40
+        v_maximum_f32 v40, |v36|, v40
+        v_maximum_f32 v40, |v37|, v40
+        v_maximum_f32 v40, |v38|, v40
+        v_maximum_f32 v40, |v39|, v40
+        v_maximum_f32 v40, v40, v40 row_xmask:1
+        v_maximum_f32 v40, v40, v40 row_xmask:2
+        // the block's exponent, rounded to one mantissa bit; s = max(E - 129, -127), 2^s and 2^-s
+        v_add_nc_u32 v40, 0x200000, v40
+        v_bfe_u32 v40, v40, 23, 8
+        v_subrev_nc_u32 v40, 129, v40
+        v_max_i32 v40, 0xffffff81, v40
+        v_add_nc_u32 v41, 127, v40
+        v_lshlrev_b32 v41, 23, v41
+        v_sub_nc_u32 v42, 127, v40
+        v_lshlrev_b32 v42, 23, v42
+        v_mul_f32 v43, v42, |v32|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v32
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v32, v46, v47
+        v_mul_f32 v43, v42, |v33|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v33
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v33, v46, v47
+        v_mul_f32 v43, v42, |v34|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v34
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v34, v46, v47
+        v_mul_f32 v43, v42, |v35|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v35
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v35, v46, v47
+        v_mul_f32 v43, v42, |v36|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v36
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v36, v46, v47
+        v_mul_f32 v43, v42, |v37|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v37
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v37, v46, v47
+        v_mul_f32 v43, v42, |v38|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v38
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v38, v46, v47
+        v_mul_f32 v43, v42, |v39|
+        v_add_f32 v44, v43, v43
+        v_rndne_f32 v44, v44
+        v_mul_f32 v44, 0.5, v44
+        v_rndne_f32 v45, v43
+        v_mul_f32 v46, 0.5, v43
+        v_rndne_f32 v46, v46
+        v_add_f32 v46, v46, v46
+        v_minimum_f32 v46, 0x40c00000, v46
+        v_cmp_gt_f32 vcc_lo, 4.0, v43
+        v_cndmask_b32 v46, v46, v45, vcc_lo
+        v_cmp_gt_f32 vcc_lo, 2.0, v43
+        v_cndmask_b32 v46, v46, v44, vcc_lo
+        v_mul_f32 v46, v41, v46
+        v_and_b32 v47, 0x80000000, v39
+        v_cmp_neq_f32 vcc_lo, 0, v46
+        v_cndmask_b32 v47, 0, v47, vcc_lo
+        v_or_b32 v39, v46, v47
+        // narrowed exactly in the plain tile's slots: (0, 2), (1, 3), (4, 6), (5, 7)
+        v_cvt_pk_rtz_f16_f32 v48, v32, v34
+        v_cvt_pk_rtz_f16_f32 v49, v33, v35
+        v_cvt_pk_rtz_f16_f32 v50, v36, v38
+        v_cvt_pk_rtz_f16_f32 v51, v37, v39
+.Ln_tile_store2:
         global_store_dwordx4 v31, v[48:51], s[22:23]
 .Ln_tile_passed2:
         s_mov_b32 exec_lo, s19

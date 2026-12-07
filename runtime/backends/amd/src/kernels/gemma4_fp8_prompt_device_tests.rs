@@ -8,7 +8,7 @@ use super::gemma4::{dense_entry, q4_0_w4a8_dispatch, q4_0_w4a8_parts, q4_0_w4a8_
 use super::product::{Product, matrix_product};
 use super::program::{Dispatch, Program};
 use super::qwen::{half_arguments, sliced_workgroups};
-use super::resident::{Kind, Plane, kernel_block_bytes};
+use super::resident::{Kind, Plane, kernel_block_bytes, row_major};
 use super::schedule::W4A8_QUANTIZE_PARTS;
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::gemma4_program::Gemma4Kernel;
@@ -382,5 +382,215 @@ fn a_tokens_row_is_the_same_bits_beside_any_other_tokens() {
             };
             assert_eq!(row(&alone), row(&batch), "token {t} beside seed {seed}");
         }
+    }
+}
+
+/// **An MXFP4 plane, row major**: each 256-value step's eight E8M0 block scales between 2^-9 and 2^-3, its 128 bytes of
+/// E2M1 codes uniform (both zeros and every magnitude of either sign).
+fn mxfp4_plane(rows: usize, columns: usize, seed: u64) -> Vec<u8> {
+    let mut random = Xorshift(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut bytes = Vec::with_capacity(rows * columns / 256 * 136);
+    for _ in 0..rows * columns / 256 {
+        for _ in 0..8 {
+            bytes.push(118 + (random.next() % 7) as u8);
+        }
+        for _ in 0..128 {
+            bytes.push((random.next() >> 32) as u8);
+        }
+    }
+    bytes
+}
+
+/// **The fused feed-forward answers the two products, the GELU gate's tile and the tile's quantization apart, bit for
+/// bit** (Gemma 4's MXFP4 prompt feed-forward on the FP8 prompt products, 2026-12-08): over the 31B's widths (5,376 in,
+/// 21,504 features) and a rank's half of them, the W4A8 product's gated mode in its GELU-tanh form and `HalfFp8` write
+/// the down product's E4M3 codes and token scales the separate road writes (the gate's and the up's W4A8 products into
+/// binary32 rows, `GeluGate` with its tile, `MxActivationFp8Maximum` and `MxActivationFp8`), every token of the wave;
+/// one token's input holds a NaN, whose codes and scale are NaN on both roads (its scale's payload may differ: the
+/// gated maxima meet by an atomic unsigned maximum).
+///
+/// **Mutations caught.** A gelu formed by the reciprocal in place of the IEEE division moves codes of most tokens; the
+/// gated value's maximum taken before its rounding to half precision moves the scales of tokens whose largest value
+/// rounds up; a gate word not read (the SiLU form) moves every code.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_fused_feed_forward_answers_the_products_gate_and_quantization_apart() {
+    use super::gemma4::fused_feed_forward;
+    use super::product::{w4a8_product, w4a8_references};
+    use crate::emitter::gemma4_program::GeluArguments;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for (k, features) in [(5376_usize, 21_504_usize), (5376, 10_752)] {
+        let mut input = activations(TOKENS, k, 61);
+        input[7 * k + 300] = f32::NAN;
+        let (gate_bytes, up_bytes) = (mxfp4_plane(features, k, 62), mxfp4_plane(features, k, 63));
+        let (gate_buffer, up_buffer, input_buffer) = (
+            buffer(&context, &gate_bytes),
+            buffer(&context, &up_bytes),
+            buffer(&context, &floats(&input)),
+        );
+        let gate = row_major(0, features, k, Kind::Mxfp4);
+        let up = row_major(0, features, k, Kind::Mxfp4);
+        let zeros = |bytes: usize| buffer(&context, &vec![0; bytes]);
+        let (references, tile, maxima) = (
+            zeros(2 * features),
+            zeros(TOKENS * features * 2),
+            zeros(TOKENS * W4A8_QUANTIZE_PARTS * 4),
+        );
+        let half = |plane: Plane, weights: u64, output: u64| {
+            matrix_product(Product {
+                plane,
+                weights,
+                scales: 0,
+                output,
+                activation: tile.va(),
+                tokens: TOKENS,
+                residual: 0,
+                accumulate: false,
+                narrow_long: false,
+            })
+            .expect("a whole tile")
+        };
+        let (gate_references, up_references) = (references.va(), references.va() + features as u64);
+        for (plane, weights, at) in [
+            (gate, gate_buffer.va(), gate_references),
+            (up, up_buffer.va(), up_references),
+        ] {
+            push(
+                &mut runner,
+                &w4a8_references(&half(plane, weights, 0), at).expect("the references"),
+            );
+        }
+        let workgroups = (TOKENS / 16 * W4A8_QUANTIZE_PARTS) as u32;
+        let quantize = |source: u64, codes: u64, scales: u64, columns: usize| {
+            let (steps, parts) = ((columns / 256) as u64, W4A8_QUANTIZE_PARTS as u64);
+            [
+                Dispatch {
+                    program: Program::MxActivationFp8Maximum,
+                    barrier: true,
+                    workgroups,
+                    arguments: vec![(0, source), (8, maxima.va()), (24, steps), (28, parts)],
+                },
+                Dispatch {
+                    program: Program::MxActivationFp8,
+                    barrier: true,
+                    workgroups,
+                    arguments: vec![
+                        (0, source),
+                        (8, codes),
+                        (16, scales),
+                        (24, steps),
+                        (28, parts),
+                        (32, maxima.va()),
+                    ],
+                },
+            ]
+        };
+        let input_tile = Dispatch {
+            program: Program::PrefillHalf,
+            workgroups: sliced_workgroups(k, TOKENS),
+            barrier: true,
+            arguments: half_arguments(tile.va(), input_buffer.va(), k),
+        };
+        // apart: the operand, the two products into binary32 rows, the gate with its tile, the tile's quantization
+        let (codes_apart, scales_apart) = (zeros(TOKENS * features), zeros(TOKENS * 4));
+        let (g, u, gated, gated_tile) = (
+            zeros(TOKENS * features * 4),
+            zeros(TOKENS * features * 4),
+            zeros(TOKENS * features * 4),
+            zeros(TOKENS * features * 2),
+        );
+        push(&mut runner, &input_tile);
+        for dispatch in quantize(tile.va(), codes_apart.va(), scales_apart.va(), k) {
+            push(&mut runner, &dispatch);
+        }
+        for (plane, weights, references, out) in [
+            (gate, gate_buffer.va(), gate_references, g.va()),
+            (up, up_buffer.va(), up_references, u.va()),
+        ] {
+            let product = w4a8_product(
+                &half(plane, weights, out),
+                codes_apart.va(),
+                scales_apart.va(),
+                references,
+            )
+            .expect("a W4A8 product");
+            push(&mut runner, &product);
+        }
+        let gelu = GeluArguments::new(gated.va(), g.va(), u.va(), (TOKENS * features) as u64)
+            .and_then(|args| args.tiling(gated_tile.va(), features as u64))
+            .expect("the gate");
+        runner
+            .push(Gemma4Kernel::GeluGate, gelu.workgroups(), &gelu.kernarg())
+            .expect("pushed");
+        for dispatch in quantize(
+            gated_tile.va(),
+            codes_apart.va(),
+            scales_apart.va(),
+            features,
+        ) {
+            push(&mut runner, &dispatch);
+        }
+        // fused: the operand, the gated product and HalfFp8
+        let (codes_fused, scales_fused, gated_maxima) = (
+            zeros(TOKENS * features),
+            zeros(TOKENS * 4),
+            zeros(TOKENS * 4),
+        );
+        push(&mut runner, &input_tile);
+        for dispatch in quantize(tile.va(), codes_fused.va(), scales_fused.va(), k) {
+            push(&mut runner, &dispatch);
+        }
+        let fused = fused_feed_forward(
+            (gate, gate_buffer.va(), gate_references),
+            (up, up_buffer.va(), up_references),
+            tile.va(),
+            (codes_fused.va(), scales_fused.va()),
+            gated_maxima.va(),
+        )
+        .expect("the fused shape");
+        for dispatch in &fused {
+            push(&mut runner, dispatch);
+        }
+        runner.flush().expect("ran");
+        let read = |buffer: &MemoryBuffer, bytes: usize| {
+            let mut out = vec![0_u8; bytes];
+            buffer.read(0, &mut out).expect("read");
+            out
+        };
+        let (apart, together) = (
+            read(&codes_apart, TOKENS * features),
+            read(&codes_fused, TOKENS * features),
+        );
+        let steps = features / 256;
+        let codes_differing: Vec<usize> = (0..TOKENS)
+            .map(|t| {
+                (0..features)
+                    .filter(|c| code_of(&apart, steps, t, *c) != code_of(&together, steps, t, *c))
+                    .count()
+            })
+            .collect();
+        let (scales_a, scales_b) = (
+            scales_apart.read_f32(0, TOKENS).expect("scales"),
+            scales_fused.read_f32(0, TOKENS).expect("scales"),
+        );
+        let scales_differing: Vec<usize> = (0..TOKENS)
+            .filter(|t| {
+                let (a, b) = (scales_a[*t], scales_b[*t]);
+                !(a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()))
+            })
+            .collect();
+        let codes_total: usize = codes_differing.iter().sum();
+        println!(
+            "gemma4_fused_feed_forward k={k} features={features} codes_differing={codes_total} \
+             scales_differing={scales_differing:?} nan_scale={} {}",
+            scales_a[7], scales_b[7]
+        );
+        assert!(
+            scales_a[7].is_nan() && scales_b[7].is_nan(),
+            "the NaN token"
+        );
+        assert_eq!(codes_total, 0, "per token: {codes_differing:?}");
+        assert!(scales_differing.is_empty());
     }
 }

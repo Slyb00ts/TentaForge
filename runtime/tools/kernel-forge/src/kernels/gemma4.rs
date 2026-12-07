@@ -104,7 +104,9 @@ fn barrier(out: &mut Source) {
 /// value it stores last, rounded by `v_cvt_f16_f32` as `PrefillHalf` rounds it, at segment `t`'s place in the lane-major
 /// tile `PrefillHalf` writes (sixteen segments a group, sixteen bytes a lane of eight values ordered
 /// `0, 2, 1, 3, 4, 6, 5, 7`). The stored values pass through the group segment so that one lane writes eight
-/// neighbours: the norm's own reduction order is unchanged.
+/// neighbours: the norm's own reduction order is unchanged. **Where flag bit 7 is set beside a tile**, the tile's
+/// halves are the W4A4 profile's MXFP4 activation of the next product, what `MxQuantizeHalf` leaves over the plain tile
+/// ([`mx_tile_eight`]).
 pub fn norm() -> String {
     norm_program(NORM_NARROW, "gemma4_norm_gfx1201_v1.s")
 }
@@ -263,6 +265,9 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
         out.line("v_lshl_add_u32 v31, v40, 8, v31");
         out.line("v_add_nc_u32 v31, s25, v31");
         out.line("s_wait_dscnt 0x0");
+        out.comment("flag bit 7: the tile's halves MXFP4-quantized as MxQuantizeHalf leaves them");
+        out.line("s_bitcmp1_b32 s15, 7");
+        out.line(&format!("s_cbranch_scc1 .Ln_tile_mx{pass}"));
         out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
         for (slot, source) in [32, 34, 33, 35, 36, 38, 37, 39].into_iter().enumerate() {
             out.line(&format!("v_cvt_f16_f32 v{}, v{source}", 40 + slot));
@@ -275,6 +280,10 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
                 41 + 2 * pair
             ));
         }
+        out.line(&format!("s_branch .Ln_tile_store{pass}"));
+        out.label(&format!(".Ln_tile_mx{pass}"));
+        mx_tile_eight(&mut out, 32, 40, 48);
+        out.label(&format!(".Ln_tile_store{pass}"));
         out.line("global_store_dwordx4 v31, v[48:51], s[22:23]");
         out.label(&format!(".Ln_tile_passed{pass}"));
         out.line("s_mov_b32 exec_lo, s19");
@@ -613,6 +622,85 @@ fn norm_apply(
     }
 }
 
+/// **A tile lane's eight values MXFP4-quantized as `MxQuantizeHalf` leaves them** (the W4A4 profile's activation of the
+/// next product, folded into the tile's writer: the norm's flag bit 7, the gate's word at `0x24`). The lane holds values
+/// `8q .. 8q + 7` of its row in `v[first : first + 7]` (binary32), so the four aligned lanes `4b .. 4b + 3` hold the
+/// row's block `b` of 32: each value is narrowed as the plain tile narrows it (`v_cvt_f16_f32`) and widened back
+/// exactly, the block's largest magnitude met across the four lanes (`row_xmask` 1 and 2, a maximum, so its order
+/// moves no bit), and each value rounded by `mx_quantize::write`'s instructions in its order (the same NaN rule: the
+/// IEEE 754-2019 maximum and minimum), then narrowed by `v_cvt_pk_rtz_f16_f32` into `v[packed : packed + 3]` in the
+/// plain tile's slots `0, 2, 1, 3, 4, 6, 5, 7`. `v[temps : temps + 7]` are clobbered, and `vcc_lo`. Every lane of an
+/// aligned four runs it or none does (a row's lanes are whole blocks).
+fn mx_tile_eight(out: &mut Source, first: u32, temps: u32, packed: u32) {
+    let (amax, up, down, y, half, one, two, sign) = (
+        temps,
+        temps + 1,
+        temps + 2,
+        temps + 3,
+        temps + 4,
+        temps + 5,
+        temps + 6,
+        temps + 7,
+    );
+    for index in 0..8 {
+        out.line(&format!("v_cvt_f16_f32 v{amax}, v{}", first + index));
+        out.line(&format!("v_cvt_f32_f16 v{}, v{amax}", first + index));
+    }
+    out.line(&format!("v_mov_b32 v{amax}, 0"));
+    for index in 0..8 {
+        out.line(&format!(
+            "v_maximum_f32 v{amax}, |v{}|, v{amax}",
+            first + index
+        ));
+    }
+    for mask in [1, 2] {
+        out.line(&format!(
+            "v_maximum_f32 v{amax}, v{amax}, v{amax} row_xmask:{mask}"
+        ));
+    }
+    out.comment(
+        "the block's exponent, rounded to one mantissa bit; s = max(E - 129, -127), 2^s and 2^-s",
+    );
+    out.line(&format!("v_add_nc_u32 v{amax}, 0x200000, v{amax}"));
+    out.line(&format!("v_bfe_u32 v{amax}, v{amax}, 23, 8"));
+    out.line(&format!("v_subrev_nc_u32 v{amax}, 129, v{amax}"));
+    out.line(&format!("v_max_i32 v{amax}, 0xffffff81, v{amax}"));
+    out.line(&format!("v_add_nc_u32 v{up}, 127, v{amax}"));
+    out.line(&format!("v_lshlrev_b32 v{up}, 23, v{up}"));
+    out.line(&format!("v_sub_nc_u32 v{down}, 127, v{amax}"));
+    out.line(&format!("v_lshlrev_b32 v{down}, 23, v{down}"));
+    for index in 0..8 {
+        let x = first + index;
+        out.line(&format!("v_mul_f32 v{y}, v{down}, |v{x}|"));
+        out.line(&format!("v_add_f32 v{half}, v{y}, v{y}"));
+        out.line(&format!("v_rndne_f32 v{half}, v{half}"));
+        out.line(&format!("v_mul_f32 v{half}, 0.5, v{half}"));
+        out.line(&format!("v_rndne_f32 v{one}, v{y}"));
+        out.line(&format!("v_mul_f32 v{two}, 0.5, v{y}"));
+        out.line(&format!("v_rndne_f32 v{two}, v{two}"));
+        out.line(&format!("v_add_f32 v{two}, v{two}, v{two}"));
+        out.line(&format!("v_minimum_f32 v{two}, 0x40c00000, v{two}"));
+        out.line(&format!("v_cmp_gt_f32 vcc_lo, 4.0, v{y}"));
+        out.line(&format!("v_cndmask_b32 v{two}, v{two}, v{one}, vcc_lo"));
+        out.line(&format!("v_cmp_gt_f32 vcc_lo, 2.0, v{y}"));
+        out.line(&format!("v_cndmask_b32 v{two}, v{two}, v{half}, vcc_lo"));
+        out.line(&format!("v_mul_f32 v{two}, v{up}, v{two}"));
+        out.line(&format!("v_and_b32 v{sign}, 0x80000000, v{x}"));
+        out.line(&format!("v_cmp_neq_f32 vcc_lo, 0, v{two}"));
+        out.line(&format!("v_cndmask_b32 v{sign}, 0, v{sign}, vcc_lo"));
+        out.line(&format!("v_or_b32 v{x}, v{two}, v{sign}"));
+    }
+    out.comment("narrowed exactly in the plain tile's slots: (0, 2), (1, 3), (4, 6), (5, 7)");
+    for (pair, (low, high)) in [(0, 2), (1, 3), (4, 6), (5, 7)].into_iter().enumerate() {
+        out.line(&format!(
+            "v_cvt_pk_rtz_f16_f32 v{}, v{}, v{}",
+            packed + pair as u32,
+            first + low,
+            first + high
+        ));
+    }
+}
+
 /// **The GELU-tanh gate**, one lane a value: `out = gelu(g) · u` with `gelu(x) = 0.5 · x · (1 + tanh(y))` computed as
 /// its equal `x / (1 + e)`, `y = √(2/π) · (x + 0.044715 · x³)` in binary32 and `e = 2^(−2·log2(e)·y)` by
 /// `v_exp_f32`, the quotient IEEE's: no cancellation on either side of zero. Value `i`'s other operand is element
@@ -624,7 +712,8 @@ fn norm_apply(
 /// **Where a tile is given, the gate also writes the next product's activation**, as the norm does: the output's rows
 /// are `256 · n` wide, a workgroup's values one row's, each value rounded by `v_cvt_f16_f32` at its place in
 /// `PrefillHalf`'s tile (row `t` the tile's token `t`), passed through the group segment so that one lane writes
-/// eight neighbours.
+/// eight neighbours; where the word at `0x24` is nonzero, its halves MXFP4-quantized as `MxQuantizeHalf` leaves them
+/// ([`mx_tile_eight`]).
 pub fn gelu_gate() -> String {
     let mut out = Source::new(
         "gemma4_gelu_gate_gfx1201_v1.s",
@@ -639,6 +728,8 @@ pub fn gelu_gate() -> String {
     out.comment("s[22:23] the tile, s24 the workgroups a row, s25 the reciprocal of them");
     out.line("s_load_dwordx2 s[22:23], s[0:1], 0x28");
     out.line("s_load_dwordx2 s[24:25], s[0:1], 0x30");
+    out.comment("s16 the tile's MXFP4 quantization (nonzero) or the plain halves");
+    out.line("s_load_dword s16, s[0:1], 0x24");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_lshl_b32 s12, ttmp9, 8");
     out.line("v_add_nc_u32 v1, s12, v0");
@@ -709,6 +800,9 @@ pub fn gelu_gate() -> String {
     out.line("v_lshl_add_u32 v23, v32, 8, v23");
     out.line("v_add_nc_u32 v23, s27, v23");
     out.line("s_wait_dscnt 0x0");
+    out.comment("s16 nonzero: the tile's halves MXFP4-quantized as MxQuantizeHalf leaves them");
+    out.line("s_cmp_lg_u32 s16, 0");
+    out.line("s_cbranch_scc1 .Lg_tile_mx");
     out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
     for (slot, source) in [24, 26, 25, 27, 28, 30, 29, 31].into_iter().enumerate() {
         out.line(&format!("v_cvt_f16_f32 v{}, v{source}", 32 + slot));
@@ -721,6 +815,10 @@ pub fn gelu_gate() -> String {
             33 + 2 * pair
         ));
     }
+    out.line("s_branch .Lg_tile_store");
+    out.label(".Lg_tile_mx");
+    mx_tile_eight(&mut out, 24, 32, 24);
+    out.label(".Lg_tile_store");
     out.line("global_store_dwordx4 v23, v[24:27], s[22:23]");
     out.label(".Lg_end");
     out.line("s_endpgm");

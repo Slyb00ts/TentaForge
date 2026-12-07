@@ -1031,6 +1031,175 @@ fn fused_tiles_at(
     assert_eq!(gate_differing, vec![(0, 0), (0, 0)]);
 }
 
+/// **The norm's and the GELU gate's MXFP4 tiles answer `MxQuantizeHalf` over their plain tiles, bit for bit** (the
+/// W4A4 activation folded into the tile's writer, so a decode step of Quark's MXFP4 release runs three dispatches a layer
+/// fewer): at the 31B's widths (the wide norm's 5,376, the gate's 21,504) and the norm program's 2,560, one row and 37
+/// (a partial group of sixteen), the norm alone, with its second norm and chained after a layer's scaled sum; the gate
+/// with one NaN gate value, whose block answers NaN on both roads. Each fused tile is held to the same writer without
+/// the flag followed by the engine's `MxQuantizeHalf` dispatch over the tile's layout.
+///
+/// **Mutation caught.** A block maximum met over two lanes (`row_xmask` 1 alone) moves most blocks' scales; a value
+/// narrowed by `v_cvt_pk_rtz_f16_f32` without the half round trip first moves values whose binary32 lies between two
+/// halves near a rounding boundary of E2M1; a gate word read at `0x20` in place of `0x24` quantizes no tile.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_mxfp4_tiles_answer_mx_quantize_half_bit_for_bit() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let mut differing = Vec::new();
+    for rows in [1_usize, 37] {
+        let width = batch_width(rows);
+        let quantize = |runner: &mut WhisperRunner<Gemma4Kernel>, tile: u64, k: usize| {
+            let blocks = rows * k / 32;
+            let dispatch = Dispatch {
+                program: Program::MxQuantizeHalf,
+                barrier: true,
+                workgroups: blocks.div_ceil(super::qwen::MX_QUANTIZE_THREADS) as u32,
+                arguments: vec![
+                    (0, tile),
+                    (8, blocks as u64),
+                    (12, (k / 32) as u64),
+                    (16, 1),
+                    (20, (k / 256) as u64),
+                ],
+            };
+            let (kernel, block) = dense_entry(&dispatch).expect("an entry of the runner");
+            runner
+                .push(kernel, dispatch.workgroups, &block)
+                .expect("pushed");
+        };
+        let padded = |values: &[f32], k: usize| {
+            let mut padded = values.to_vec();
+            padded.resize(width * k, 0.0);
+            floats(&padded)
+        };
+        let tiles = |k: usize| {
+            (
+                buffer(&context, &vec![0; width * k * 2]),
+                buffer(&context, &vec![0; width * k * 2]),
+            )
+        };
+        let same = |fused: &MemoryBuffer, apart: &MemoryBuffer, k: usize| {
+            tile_rows(fused, rows, k)
+                .iter()
+                .zip(&tile_rows(apart, rows, k))
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        for hidden in [2560_usize, 5376] {
+            let (o, h) = (activations(rows, hidden, 41), activations(rows, hidden, 42));
+            let (w, w2, scale) = (
+                activations(1, hidden, 43),
+                activations(1, hidden, 44),
+                activations(1, hidden, 45),
+            );
+            let (ob, wb, w2b, sb) = (
+                buffer(&context, &floats(&o)),
+                buffer(&context, &floats(&w)),
+                buffer(&context, &floats(&w2)),
+                buffer(&context, &floats(&scale)),
+            );
+            // (the norm alone, then its second norm, then a layer's scaled sum chained into the next norm)
+            for form in 0..3 {
+                let (h_fused, h_apart) = (
+                    buffer(&context, &padded(&h, hidden)),
+                    buffer(&context, &padded(&h, hidden)),
+                );
+                let (x_fused, x_apart) = (
+                    buffer(&context, &padded(&[], hidden)),
+                    buffer(&context, &padded(&[], hidden)),
+                );
+                let (tile_fused, tile_apart) = tiles(hidden);
+                let args = |h: &MemoryBuffer, x: &MemoryBuffer, tile: &MemoryBuffer| {
+                    let norm = NormArguments::new(
+                        h.va(),
+                        ob.va(),
+                        Some(wb.va()),
+                        rows as u64,
+                        hidden as u64,
+                        1e-6,
+                    )
+                    .expect("the arguments");
+                    let norm = match form {
+                        0 => norm,
+                        1 => norm
+                            .adding()
+                            .then_norm(Some(w2b.va()), x.va())
+                            .expect("the second norm"),
+                        _ => norm
+                            .adding()
+                            .scaled_by(sb.va())
+                            .then_norm(Some(w2b.va()), x.va())
+                            .expect("the second norm"),
+                    };
+                    norm.tiling(tile.va()).expect("the tile")
+                };
+                let fused = args(&h_fused, &x_fused, &tile_fused)
+                    .quantizing_tile()
+                    .expect("the MXFP4 tile");
+                runner
+                    .push(fused.kernel(), fused.workgroups(), &fused.kernarg())
+                    .expect("pushed");
+                let apart = args(&h_apart, &x_apart, &tile_apart);
+                runner
+                    .push(apart.kernel(), apart.workgroups(), &apart.kernarg())
+                    .expect("pushed");
+                quantize(&mut runner, tile_apart.va(), hidden);
+                runner.flush().expect("ran");
+                differing.push((
+                    format!("norm rows={rows} hidden={hidden} form={form}"),
+                    same(&tile_fused, &tile_apart, hidden),
+                ));
+            }
+        }
+        // the gate at the 31B's feed-forward width, one gate value a NaN
+        let k = 21_504_usize;
+        let mut gate = activations(rows, k, 51);
+        gate[k / 2 + 5] = f32::NAN;
+        let other = activations(rows, k, 52);
+        let (gb, otherb) = (
+            buffer(&context, &floats(&gate)),
+            buffer(&context, &floats(&other)),
+        );
+        let (out_fused, out_apart) = (
+            buffer(&context, &padded(&[], k)),
+            buffer(&context, &padded(&[], k)),
+        );
+        let (tile_fused, tile_apart) = tiles(k);
+        let gelu = |out: &MemoryBuffer, tile: &MemoryBuffer| {
+            GeluArguments::new(out.va(), gb.va(), otherb.va(), (rows * k) as u64)
+                .and_then(|args| args.tiling(tile.va(), k as u64))
+                .expect("the arguments")
+        };
+        let fused = gelu(&out_fused, &tile_fused)
+            .quantizing_tile()
+            .expect("the MXFP4 tile");
+        runner
+            .push(Gemma4Kernel::GeluGate, fused.workgroups(), &fused.kernarg())
+            .expect("pushed");
+        let apart = gelu(&out_apart, &tile_apart);
+        runner
+            .push(Gemma4Kernel::GeluGate, apart.workgroups(), &apart.kernarg())
+            .expect("pushed");
+        quantize(&mut runner, tile_apart.va(), k);
+        runner.flush().expect("ran");
+        let nan_halves = tile_rows(&tile_fused, rows, k)
+            .iter()
+            .filter(|half| (**half & 0x7c00) == 0x7c00 && (**half & 0x3ff) != 0)
+            .count();
+        assert!(nan_halves > 0, "the NaN block answers NaN");
+        differing.push((
+            format!("gate rows={rows} nan_halves={nan_halves}"),
+            same(&tile_fused, &tile_apart, k),
+        ));
+    }
+    println!("gemma4_mxfp4_tiles {differing:?}");
+    assert!(
+        differing.iter().all(|(_, count)| *count == 0),
+        "{differing:?}"
+    );
+}
+
 const VOCABULARY: usize = 262_144;
 
 /// Tokens from both ends of the vocabulary, one repeated.

@@ -190,10 +190,14 @@ pub(crate) enum Gemma4Kernel {
     AttentionTiledSlidingQ16Kv8Fp8,
     AttentionTiledFullQ16Kv2Fp8,
     AttentionHeadRowsFullQ16Kv2Fp8,
+    /// **The gated activation's E4M3 quantization** (2026-12-08): the wide half-precision tile and the tokens' maxima the
+    /// W4A8 product's gated mode wrote (Gemma's GELU-tanh form) become the down product's E4M3 operand, the codes and
+    /// scales `ActivationFp8` writes from the GELU gate's tile, bit for bit.
+    HalfFp8,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 57] = [
+    pub(crate) const ALL: [Self; 58] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -251,6 +255,7 @@ impl Gemma4Kernel {
         Self::AttentionTiledSlidingQ16Kv8Fp8,
         Self::AttentionTiledFullQ16Kv2Fp8,
         Self::AttentionHeadRowsFullQ16Kv2Fp8,
+        Self::HalfFp8,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -291,6 +296,7 @@ impl Gemma4Kernel {
             Self::ActivationFp8 => Program::MxActivationFp8,
             Self::Mxfp4W4a8 => Program::Mxfp4W4a8T256,
             Self::Q40W4a8 => Program::Q40W4a8T256,
+            Self::HalfFp8 => Program::HalfFp8,
             _ => return None,
         })
     }
@@ -374,6 +380,7 @@ impl Gemma4Kernel {
             Self::ActivationFp8 => super::MxActivationFp8KernelIr::V1.kernarg_bytes,
             Self::Mxfp4W4a8 => super::Mxfp4W4a8T256KernelIr::V1.kernarg_bytes,
             Self::Q40W4a8 => super::Q40W4a8T256KernelIr::V1.kernarg_bytes,
+            Self::HalfFp8 => super::HalfFp8KernelIr::V1.kernarg_bytes,
             Self::Norm | Self::NormWide => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
@@ -576,6 +583,8 @@ pub(crate) struct NormArguments {
     epsilon_bits: u32,
     add: bool,
     tile: u64,
+    /// The tile's halves MXFP4-quantized (flag bit 7), the W4A4 activation of the product that reads it.
+    tile_mx: bool,
     /// The second norm's weight (or 0) and output, where one is asked.
     then: Option<(u64, u64)>,
     /// The rotary's angle table (a row a position), `log2` of the segments a row and the row table, where one is
@@ -632,6 +641,7 @@ impl NormArguments {
             epsilon_bits: epsilon.to_bits(),
             add: false,
             tile: 0,
+            tile_mx: false,
             then: None,
             rotary: None,
             pool: None,
@@ -665,6 +675,21 @@ impl NormArguments {
             "a Gemma 4 norm's tile past 32-bit offsets",
         )?;
         self.tile = tile;
+        Ok(self)
+    }
+
+    /// **The tile's halves MXFP4-quantized** as the dense engine's `MxQuantizeHalf` leaves them over the plain tile, bit
+    /// for bit (the W4A4 profile's activation of an MXFP4 product, folded into the tile's writer).
+    ///
+    /// # Errors
+    /// No tile.
+    pub(crate) fn quantizing_tile(mut self) -> Result<Self, Gemma4ArgumentError> {
+        if self.tile == 0 {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's MXFP4 tile without a tile",
+            ));
+        }
+        self.tile_mx = true;
         Ok(self)
     }
 
@@ -859,7 +884,8 @@ impl NormArguments {
                 | (u32::from(self.rotary.is_some()) << 2)
                 | (u32::from(self.pool.is_some()) << 3)
                 | (u32::from(followed) << 4)
-                | self.pool.map_or(0, |(.., codes)| codes),
+                | self.pool.map_or(0, |(.., codes)| codes)
+                | (u32::from(self.tile_mx) << 7),
         );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
@@ -903,6 +929,8 @@ pub(crate) struct GeluArguments {
     tile: u64,
     /// Workgroups a row of the output where a tile is written.
     row_groups: u32,
+    /// The tile's halves MXFP4-quantized (the word at `0x24`).
+    tile_mx: bool,
 }
 
 impl GeluArguments {
@@ -927,6 +955,7 @@ impl GeluArguments {
             stride: 0,
             tile: 0,
             row_groups: 0,
+            tile_mx: false,
         })
     }
 
@@ -979,6 +1008,20 @@ impl GeluArguments {
         Ok(self)
     }
 
+    /// **The tile's halves MXFP4-quantized** as [`NormArguments::quantizing_tile`] writes them.
+    ///
+    /// # Errors
+    /// No tile.
+    pub(crate) fn quantizing_tile(mut self) -> Result<Self, Gemma4ArgumentError> {
+        if self.tile == 0 {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 GELU gate's MXFP4 tile without a tile",
+            ));
+        }
+        self.tile_mx = true;
+        Ok(self)
+    }
+
     pub(crate) fn kernarg(&self) -> Vec<u8> {
         let mut block = vec![0_u8; usize::from(GELU_KERNARG_BYTES)];
         put_u64(&mut block, 0x00, self.out);
@@ -987,6 +1030,7 @@ impl GeluArguments {
         put_u32(&mut block, 0x18, self.count);
         put_u32(&mut block, 0x1c, self.shift);
         put_u32(&mut block, 0x20, self.stride);
+        put_u32(&mut block, 0x24, u32::from(self.tile_mx));
         put_u64(&mut block, 0x28, self.tile);
         put_u32(&mut block, 0x30, self.row_groups);
         // ⌈2³² / n⌉: the row of workgroup g is the high word of g times it, exact for every g of a 32-bit count

@@ -27,6 +27,7 @@
 //! zero), which exists to make one card answer a tensor-parallel pair's bits, and the in-product
 //! normalization. The mirror store is kept.
 
+use super::sampling::divide_f32;
 use crate::asm::{LoadQueue, Source};
 
 /// Bytes of one tile of the eight-bit activations: thirty-two lanes of eight codes.
@@ -62,6 +63,10 @@ pub const GLU_FEATURES: usize = 64;
 /// a single step's product reads its token as token zero of a sixteen-token tile and stores, adds and
 /// mirrors that one row, so its output is the one row the step's other products write.
 pub const STORED_TOKENS_ARGUMENT: usize = 0x98;
+/// **Mode 2's GELU-tanh form** (Gemma 4's feed-forward, nonzero): `gelu(g) · u` as Gemma's `GeluGate` forms it, each
+/// value then rounded to half precision before its token's maximum, so the maxima and the wide tile are those
+/// `MxActivationFp8Maximum` and `MxActivationFp8` read from the gate's half-precision tile.
+pub const GLU_GELU_ARGUMENT: usize = 0x9c;
 /// The half-precision product's mirror arguments, kept.
 const MIRROR_ARGUMENT: usize = 0x70;
 const MIRROR_ROWS_ARGUMENT: usize = 0x6c;
@@ -328,6 +333,7 @@ pub fn write() -> String {
     out.line(&format!(
         "s_load_dwordx2 s[54:55], s[0:1], {GLU_MAXIMA_ARGUMENT:#x}"
     ));
+    out.line(&format!("s_load_dword s64, s[0:1], {GLU_GELU_ARGUMENT:#x}"));
     out.line(&format!(
         "s_load_dwordx2 s[34:35], s[0:1], {MIRROR_ARGUMENT:#x}"
     ));
@@ -884,6 +890,8 @@ pub fn write() -> String {
             }
         }
     }
+    out.line("s_cmp_lg_u32 s64, 0");
+    out.line("s_cbranch_scc1 .Lgelu");
     for i in 0..TM {
         for jj in 0..2 {
             for e in 0..8 {
@@ -914,6 +922,36 @@ pub fn write() -> String {
             }
         }
     }
+    out.line("s_branch .Lgated");
+    out.comment("the GELU-tanh form: gelu(g) = g / (1 + 2^(-2 log2(e) y)), y = sqrt(2/pi) (g + 0.044715 g^3), times u,");
+    out.comment(
+        "each instruction Gemma's GeluGate's; the value rounded to half precision and widened back",
+    );
+    out.label(".Lgelu");
+    for i in 0..TM {
+        for jj in 0..2 {
+            for e in 0..8 {
+                let (g, u) = (acc(i, jj) + e, acc(i, jj + 2) + e);
+                out.line(&format!("v_mul_f32 v{g}, v{}, v{g}", gate_factor(jj, e)));
+                out.line(&format!("v_mul_f32 v{g}, v{}, v{g}", 136 + i));
+                out.line(&format!("v_mul_f32 v{u}, v{}, v{u}", up_factor(jj, e)));
+                out.line(&format!("v_mul_f32 v{u}, v{}, v{u}", 136 + i));
+                out.line(&format!("v_mul_f32 v140, v{g}, v{g}"));
+                out.line(&format!("v_mul_f32 v140, v140, v{g}"));
+                out.line("v_mul_f32 v140, 0x3d372713, v140");
+                out.line(&format!("v_add_f32 v140, v{g}, v140"));
+                out.line("v_mul_f32 v140, 0x3f4c422a, v140");
+                out.line("v_mul_f32 v141, 0xc038aa3b, v140");
+                out.line("v_exp_f32 v141, v141");
+                out.line("v_add_f32 v142, 1.0, v141");
+                divide_f32(&mut out, 141, g as u32, 142, [143, 144, 145, 146, 147]);
+                out.line(&format!("v_mul_f32 v{g}, v141, v{u}"));
+                out.line(&format!("v_cvt_f16_f32 v140, v{g}"));
+                out.line(&format!("v_cvt_f32_f16 v{g}, v140"));
+            }
+        }
+    }
+    out.label(".Lgated");
     out.comment("each token's largest magnitude over the wave's 32 features, then the maxima");
     out.line("s_mov_b32 s62, 0x76543210");
     out.line("s_mov_b32 s63, 0xfedcba98");

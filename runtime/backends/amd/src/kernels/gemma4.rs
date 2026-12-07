@@ -884,6 +884,12 @@ pub(crate) struct Gemma4Engine {
     /// **Whether the E4M3 codes hold the current tile** (the FP8 prompt): the last product took the eight-bit road, so
     /// a product beside it reads its codes; one that fell back to the exact product leaves none for the next.
     fp8_codes_current: bool,
+    /// **Whether the tile's writer left it MXFP4-quantized** ([`Self::quantizes_tile`]): the norm or the gate wrote
+    /// what `MxQuantizeHalf` leaves, so the next product runs none.
+    tile_quantized: bool,
+    /// **Whether the E4M3 codes the next product reads are written** ([`Self::fused_feed_forward`]'s `HalfFp8`): the
+    /// down product runs no quantization of the tile.
+    fp8_codes_written: bool,
     /// **The lane the wave being queued writes its row table, its records and its picks in** (ABI 44 group 41): zero
     /// for an ordinary step, a chained pass's own lane while it is queued.
     lane: usize,
@@ -1051,16 +1057,127 @@ struct Fp8Prompt {
 }
 
 /// **The FP8 prompt products' bytes on the card** beside a wave's scratch, for `figures` and `mxfp4_rows` rows of MXFP4
-/// planes (their references): the E4M3 tile of a wave's widest input, its token scales and partial maxima.
+/// planes (their references): the E4M3 tile of a wave's widest input, its token scales and partial maxima, then the
+/// gated product's maxima and a row of zeros that clears them ([`GATED_MAXIMA_AT`]).
 fn fp8_prompt_bytes(figures: &Figures, mxfp4_rows: usize, split: usize) -> [usize; 5] {
     let rows = GEMMA4_FP8_PROMPT_TOKENS;
     [
         rows * figures.widest_input,
         rows * 4,
-        rows * super::schedule::W4A8_QUANTIZE_PARTS * 4,
+        GATED_MAXIMA_AT + 2 * rows * 4,
         mxfp4_rows,
         split,
     ]
+}
+
+/// **Where the gated product's maxima lie in the maxima buffer** (past the quantization's partial maxima): a word a
+/// token of the wave, which the GELU-tanh form of the W4A8 product's gated mode folds by an atomic maximum; a row of
+/// as many zeros follows them, never written, which clears them before each feed-forward.
+const GATED_MAXIMA_AT: usize = GEMMA4_FP8_PROMPT_TOKENS * super::schedule::W4A8_QUANTIZE_PARTS * 4;
+
+/// **The E4M3 quantization of the 256-token half-precision tile at `tile`** (its two halves, `columns` a token): each
+/// token's maximum over `W4A8_QUANTIZE_PARTS` parts into `maxima`, then its codes into `codes` and its scale into
+/// `scales`.
+fn fp8_quantize(tile: u64, maxima: u64, codes: u64, scales: u64, columns: usize) -> [Dispatch; 2] {
+    let steps = (columns / 256) as u64;
+    let parts = super::schedule::W4A8_QUANTIZE_PARTS;
+    let workgroups = (GEMMA4_FP8_PROMPT_TOKENS / 16 * parts) as u32;
+    [
+        Dispatch {
+            program: Program::MxActivationFp8Maximum,
+            barrier: true,
+            workgroups,
+            arguments: vec![(0, tile), (8, maxima), (24, steps), (28, parts as u64)],
+        },
+        Dispatch {
+            program: Program::MxActivationFp8,
+            barrier: true,
+            workgroups,
+            arguments: vec![
+                (0, tile),
+                (8, codes),
+                (16, scales),
+                (24, steps),
+                (28, parts as u64),
+                (32, maxima),
+            ],
+        },
+    ]
+}
+
+/// **Gemma's feed-forward on the FP8 prompt products in two dispatches** (the GB10's fused GeGLU of 2026-12-07, ported):
+/// the W4A8 product's gated mode multiplies 64 features of the gate (`gate`, references `gate_references`) and of the
+/// up projection (`up`, `up_references`) a workgroup over the E4M3 operand (`codes`, `scales`), forms `gelu(g) · u` as
+/// the GELU gate forms it and writes it rounded to half precision into the wide tile at `tile`, each token's largest
+/// magnitude into `gated_maxima` (zeroed before); `HalfFp8` turns them into the down product's operand at `codes` and
+/// `scales`. Bit for bit the two products, the GELU gate's tile and the tile's quantization apart
+/// (`the_fused_feed_forward_answers_the_products_gate_and_quantization_apart`). `None` where the planes are not whole
+/// 128-row groups of equal shape whose output rows are their own.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fused_feed_forward(
+    (gate, gate_weights, gate_references): (super::resident::Plane, u64, u64),
+    (up, up_weights, up_references): (super::resident::Plane, u64, u64),
+    tile: u64,
+    (codes, scales): (u64, u64),
+    gated_maxima: u64,
+) -> Option<[Dispatch; 2]> {
+    let features = gate.rows;
+    if gate.kind != Kind::Mxfp4
+        || up.kind != Kind::Mxfp4
+        || up.rows != features
+        || up.columns != gate.columns
+        || up.group_shift != gate.group_shift
+        || !features.is_multiple_of(super::qwen::GEMM_MXFP4_W4A8_ROWS_PER_GROUP)
+    {
+        return None;
+    }
+    let half = matrix_product(Product {
+        plane: gate,
+        weights: gate_weights,
+        scales: 0,
+        output: tile,
+        activation: tile,
+        tokens: GEMMA4_FP8_PROMPT_TOKENS,
+        residual: 0,
+        accumulate: false,
+        narrow_long: false,
+    })
+    .ok()?;
+    // (mode 2 lays its wide tile out by the output's row stride: the plane's rows)
+    let stride = half
+        .arguments
+        .iter()
+        .rev()
+        .find(|(at, _)| *at == 28)
+        .map_or(0, |(_, word)| *word);
+    if stride != features as u64 {
+        return None;
+    }
+    let mut glu = super::product::w4a8_product(&half, codes, scales, gate_references)?;
+    glu.arguments.extend([
+        (0x48, 2),
+        (0x80, up_weights),
+        (0x88, up_references),
+        (0x90, gated_maxima),
+        (0x9c, 1),
+    ]);
+    glu.workgroups = u32::try_from(
+        features / super::qwen::GEMM_MXFP4_W4A8_GLU_FEATURES * GEMMA4_FP8_PROMPT_TOKENS / 256,
+    )
+    .ok()?;
+    let fp8 = Dispatch {
+        program: Program::HalfFp8,
+        barrier: true,
+        workgroups: u32::try_from(GEMMA4_FP8_PROMPT_TOKENS * features / 2048).ok()?,
+        arguments: vec![
+            (0, tile),
+            (8, gated_maxima),
+            (16, codes),
+            (24, scales),
+            (32, features as u64),
+        ],
+    };
+    Some([glu, fp8])
 }
 
 impl Fp8Prompt {
@@ -1122,7 +1239,12 @@ impl Fp8Prompt {
         Ok(Self {
             codes: device(context, codes)?,
             scales: device(context, scales)?,
-            maxima: device(context, maxima)?,
+            maxima: {
+                // (the gated maxima and the row of zeros after them start zero)
+                let mut buffer = device(context, maxima)?;
+                buffer.zero()?;
+                buffer
+            },
             references,
             planes: held,
             split,
@@ -2244,6 +2366,8 @@ impl Gemma4Engine {
             selection,
             next_beside: false,
             fp8_codes_current: false,
+            tile_quantized: false,
+            fp8_codes_written: false,
             lane: 0,
             chained: std::collections::VecDeque::new(),
             skip: true,
@@ -2938,6 +3062,7 @@ impl Gemma4Engine {
     /// tile's halves where a norm or a gate wrote the tile ([`NormArguments::tiling`], [`GeluArguments::tiling`] write
     /// only their rows); a product's rows from them are rows no one reads.
     fn tile(&mut self, values: u64, rows: usize, k: usize) -> io::Result<()> {
+        self.tile_quantized = false;
         let width = batch_width(rows);
         self.dense(&Dispatch {
             program: Program::PrefillHalf,
@@ -2959,11 +3084,13 @@ impl Gemma4Engine {
     /// place, before the product; a product beside the one before it reads the tile that one's quantization left (the
     /// quantization of a quantized tile is the tile).
     fn product(&mut self, plane: Plane, out: u64, rows: usize) -> io::Result<()> {
+        let folded = std::mem::take(&mut self.tile_quantized);
+        let written = std::mem::take(&mut self.fp8_codes_written);
         let dense = plane.dense();
         let weights = self.weights.card + plane.offset;
         if self.prompt_word
             && batch_width(rows) == GEMMA4_FP8_PROMPT_TOKENS
-            && let Some(dispatches) = self.fp8_product(plane, weights, out)?
+            && let Some(dispatches) = self.fp8_product(plane, weights, out, written)?
         {
             self.fp8_codes_current = true;
             for dispatch in dispatches {
@@ -2980,7 +3107,7 @@ impl Gemma4Engine {
             return Ok(());
         }
         self.fp8_codes_current = false;
-        if plane.kind == Kind::Mxfp4 && !self.next_beside {
+        if plane.kind == Kind::Mxfp4 && !self.next_beside && !folded {
             let blocks = rows * plane.columns / 32;
             self.dense(&Dispatch {
                 program: Program::MxQuantizeHalf,
@@ -3027,6 +3154,18 @@ impl Gemma4Engine {
         self.dense(&dispatch)
     }
 
+    /// **Whether the product of `plane` over `rows` rows reads its tile MXFP4-quantized**: an MXFP4 plane off the FP8
+    /// prompt products ([`Self::product`]'s `MxQuantizeHalf`). A tile's writer (the norm, the GELU gate) then folds the
+    /// quantization in (`quantizing_tile`, the same instructions over the same halves, bit for bit), saving a
+    /// dispatch a product: three of a layer's four of a one-row decode step (the attention writes the output
+    /// product's tile).
+    fn quantizes_tile(&self, plane: Plane, rows: usize) -> bool {
+        plane.kind == Kind::Mxfp4
+            && !(self.prompt_word
+                && batch_width(rows) == GEMMA4_FP8_PROMPT_TOKENS
+                && self.fp8_prompt.is_some())
+    }
+
     /// **A prompt wave's product of `plane` (at `weights`) into `out` on the FP8 prompt products** (ADR-0016 amendment of
     /// 2026-12-07), `None` where the model's precision names the exact prompt or the plane has no FP8 product: the
     /// tile's E4M3 quantization under a token's scale (its two halves; a product beside the one before it reads the codes
@@ -3036,6 +3175,7 @@ impl Gemma4Engine {
         plane: Plane,
         weights: u64,
         out: u64,
+        written: bool,
     ) -> io::Result<Option<Vec<Dispatch>>> {
         let Some(fp8) = &self.fp8_prompt else {
             return Ok(None);
@@ -3060,37 +3200,82 @@ impl Gemma4Engine {
             _ => return Ok(None),
         };
         let mut dispatches = Vec::with_capacity(3);
-        if !(self.next_beside && self.fp8_codes_current) {
-            let steps = (plane.columns / 256) as u64;
-            let parts = super::schedule::W4A8_QUANTIZE_PARTS;
-            let workgroups = (GEMMA4_FP8_PROMPT_TOKENS / 16 * parts) as u32;
-            dispatches.push(Dispatch {
-                program: Program::MxActivationFp8Maximum,
-                barrier: true,
-                workgroups,
-                arguments: vec![
-                    (0, self.scratch.tile.va()),
-                    (8, fp8.maxima.va()),
-                    (24, steps),
-                    (28, parts as u64),
-                ],
-            });
-            dispatches.push(Dispatch {
-                program: Program::MxActivationFp8,
-                barrier: true,
-                workgroups,
-                arguments: vec![
-                    (0, self.scratch.tile.va()),
-                    (8, fp8.codes.va()),
-                    (16, fp8.scales.va()),
-                    (24, steps),
-                    (28, parts as u64),
-                    (32, fp8.maxima.va()),
-                ],
-            });
+        if !(self.next_beside && self.fp8_codes_current) && !written {
+            dispatches.extend(fp8_quantize(
+                self.scratch.tile.va(),
+                fp8.maxima.va(),
+                fp8.codes.va(),
+                fp8.scales.va(),
+                plane.columns,
+            ));
         }
         dispatches.push(product);
         Ok(Some(dispatches))
+    }
+
+    /// **A prompt wave's feed-forward up to the down product's operand on the FP8 prompt products in four dispatches**
+    /// ([`fused_feed_forward`]), where its gate, up and down planes are MXFP4: the gated maxima cleared (beside the
+    /// dispatch before, which neither reads nor writes them), the tile's E4M3 quantization, the gated product and
+    /// `HalfFp8`; the down product then reads the codes as written. Answers whether it ran (the separate products and
+    /// the GELU gate otherwise).
+    fn fused_feed_forward(
+        &mut self,
+        (gate, up, down): (Plane, Plane, Plane),
+        rows: usize,
+    ) -> io::Result<bool> {
+        let Some(fp8) = &self.fp8_prompt else {
+            return Ok(false);
+        };
+        if !self.prompt_word
+            || batch_width(rows) != GEMMA4_FP8_PROMPT_TOKENS
+            || down.kind != Kind::Mxfp4
+            || down.columns != gate.rows
+        {
+            return Ok(false);
+        }
+        let card = self.weights.card;
+        let (gate_weights, up_weights) = (card + gate.offset, card + up.offset);
+        let (Some(gate_references), Some(up_references)) = (
+            fp8.references_of(gate_weights),
+            fp8.references_of(up_weights),
+        ) else {
+            return Ok(false);
+        };
+        let gated = fp8.maxima.va() + GATED_MAXIMA_AT as u64;
+        let zeros = gated + (GEMMA4_FP8_PROMPT_TOKENS * 4) as u64;
+        let tile = self.scratch.tile.va();
+        let Some([glu, quantize]) = fused_feed_forward(
+            (gate.dense(), gate_weights, gate_references),
+            (up.dense(), up_weights, up_references),
+            tile,
+            (fp8.codes.va(), fp8.scales.va()),
+            gated,
+        ) else {
+            return Ok(false);
+        };
+        let operand = fp8_quantize(
+            tile,
+            fp8.maxima.va(),
+            fp8.codes.va(),
+            fp8.scales.va(),
+            gate.columns,
+        );
+        let clear =
+            ScaleAddArguments::new(gated, zeros, None, GEMMA4_FP8_PROMPT_TOKENS as u64, 1.0)
+                .map_err(argument)?;
+        self.beside();
+        self.push(Gemma4Kernel::ScaleAdd, clear.workgroups(), &clear.kernarg())?;
+        for dispatch in &operand {
+            self.dense(dispatch)?;
+        }
+        self.runner
+            .name_next(|| format!("Mxfp4W4a8Geglu:{}x{}", gate.rows, gate.columns));
+        self.dense(&glu)?;
+        self.dense(&quantize)?;
+        self.tile_quantized = false;
+        self.fp8_codes_current = false;
+        self.fp8_codes_written = true;
+        Ok(true)
     }
 
     /// **What this engine's prompt pass computes** (the effective plan's prompt part): the FP8 prompt products where
@@ -3150,7 +3335,9 @@ impl Gemma4Engine {
         rows: usize,
         add: bool,
         scale: Option<u64>,
+        reader: Plane,
     ) -> io::Result<()> {
+        let quantized = self.quantizes_tile(reader, rows);
         let mut args = NormArguments::new(
             out,
             x,
@@ -3167,7 +3354,12 @@ impl Gemma4Engine {
         if let Some(offset) = scale {
             args = args.scaled_by(self.constants.va() + offset);
         }
-        self.push(args.kernel(), args.workgroups(), &args.kernarg())
+        if quantized {
+            args = args.quantizing_tile().map_err(argument)?;
+        }
+        self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
+        self.tile_quantized = quantized;
+        Ok(())
     }
 
     fn scale_add(
@@ -3436,7 +3628,8 @@ impl Gemma4Engine {
             // same rows (not across the skip's cut)
             let next = ordinal + 1;
             let chained = next < self.layers.len() && !(Some(next) == self.skip_from && self.skip);
-            let chain = chained.then(|| self.layers[next].attention_norm);
+            let chain =
+                chained.then(|| (self.layers[next].attention_norm, self.layers[next].query));
             self.layer(pool, ordinal, state, inputs, rows, half, chained_in, chain)?;
             self.capture_layer(ordinal, state, rows)?;
             chained_in = chained;
@@ -3647,7 +3840,7 @@ impl Gemma4Engine {
         rows: usize,
         half: usize,
         normed_in: bool,
-        chain: Option<u64>,
+        chain: Option<(u64, Plane)>,
     ) -> io::Result<()> {
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
@@ -3701,7 +3894,7 @@ impl Gemma4Engine {
         let tile = s(&scratch.tile);
         // x = rms(h) · w_attn and its tile in one dispatch; q (and k, v) from one quantisation
         if !normed_in {
-            self.norm_tiled(normed, state, norms.0, rows, false, None)?;
+            self.norm_tiled(normed, state, norms.0, rows, false, None, query)?;
         }
         // (an owning layer's key and value rows by the same product: a row's heads the query's, the key's, the value's)
         self.product(query, q, rows)?;
@@ -3833,19 +4026,25 @@ impl Gemma4Engine {
                 .then_norm(Some(self.constants.va() + norms.3), normed)
         })
         .and_then(|args| args.tiling(tile))
+        .and_then(|args| norm_quantizing(args, self.quantizes_tile(gate, rows)))
         .map_err(argument)?;
         self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
+        self.tile_quantized = self.quantizes_tile(gate, rows);
         self.read_stage(ordinal, 0, state)?;
         // h += rms(D · (gelu(G · x') ⊙ U · x')) · w_post_ffn
-        self.product(gate, gate_out, rows)?;
-        // (the up product reads the gate's tile and writes its own buffer)
-        self.beside();
-        self.product(up, up_out, rows)?;
-        // (the down product's tile written by the same dispatch)
-        let args = GeluArguments::new(gated, gate_out, up_out, (rows * feed_forward) as u64)
-            .and_then(|args| args.tiling(tile, feed_forward as u64))
-            .map_err(argument)?;
-        self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
+        if !self.fused_feed_forward((gate, up, down), rows)? {
+            self.product(gate, gate_out, rows)?;
+            // (the up product reads the gate's tile and writes its own buffer)
+            self.beside();
+            self.product(up, up_out, rows)?;
+            // (the down product's tile written by the same dispatch)
+            let args = GeluArguments::new(gated, gate_out, up_out, (rows * feed_forward) as u64)
+                .and_then(|args| args.tiling(tile, feed_forward as u64))
+                .and_then(|args| gate_quantizing(args, self.quantizes_tile(down, rows)))
+                .map_err(argument)?;
+            self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
+            self.tile_quantized = self.quantizes_tile(down, rows);
+        }
         // (a rank's down product is its share's partial, summed over the group, exchange 2l + 1)
         let partial = self.partial_or(projected);
         self.product(down, partial, rows)?;
@@ -3858,7 +4057,7 @@ impl Gemma4Engine {
             return self.read_stage(ordinal, 2, state);
         };
         // (the input gate's tile of h written by the same dispatch)
-        self.norm_tiled(state, projected, norms.4, rows, true, None)?;
+        self.norm_tiled(state, projected, norms.4, rows, true, None, input_gate)?;
         // h = (h + rms(Pr · (gelu(Gi · h) ⊙ P[l])) · w_post) · layer_output_scale
         self.product(input_gate, small, rows)?;
         let args = GeluArguments::new(
@@ -3869,8 +4068,10 @@ impl Gemma4Engine {
         )
         .and_then(|args| args.with_other_rows(per_layer as u64, width as u64))
         .and_then(|args| args.tiling(tile, per_layer as u64))
+        .and_then(|args| gate_quantizing(args, self.quantizes_tile(projection, rows)))
         .map_err(argument)?;
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
+        self.tile_quantized = self.quantizes_tile(projection, rows);
         self.product(projection, projected, rows)?;
         self.layer_end(state, projected, (post_norm, norms.5), rows, chain)?;
         self.read_stage(ordinal, 2, state)
@@ -3886,10 +4087,10 @@ impl Gemma4Engine {
         projected: u64,
         (post, scale): (u64, u64),
         rows: usize,
-        chain: Option<u64>,
+        chain: Option<(u64, Plane)>,
     ) -> io::Result<()> {
         let hidden = self.figures.hidden;
-        let Some(next) = chain else {
+        let Some((next, reader)) = chain else {
             return self.norm(
                 state,
                 projected,
@@ -3916,8 +4117,35 @@ impl Gemma4Engine {
                 .then_norm(Some(self.constants.va() + next), normed)
         })
         .and_then(|args| args.tiling(tile))
+        .and_then(|args| norm_quantizing(args, self.quantizes_tile(reader, rows)))
         .map_err(argument)?;
-        self.push(args.kernel(), args.workgroups(), &args.kernarg())
+        self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
+        self.tile_quantized = self.quantizes_tile(reader, rows);
+        Ok(())
+    }
+}
+
+/// A norm's arguments with its tile MXFP4-quantized where `quantize`.
+fn norm_quantizing(
+    args: NormArguments,
+    quantize: bool,
+) -> Result<NormArguments, crate::emitter::gemma4_program::Gemma4ArgumentError> {
+    if quantize {
+        args.quantizing_tile()
+    } else {
+        Ok(args)
+    }
+}
+
+/// A GELU gate's arguments with its tile MXFP4-quantized where `quantize`.
+fn gate_quantizing(
+    args: GeluArguments,
+    quantize: bool,
+) -> Result<GeluArguments, crate::emitter::gemma4_program::Gemma4ArgumentError> {
+    if quantize {
+        args.quantizing_tile()
+    } else {
+        Ok(args)
     }
 }
 

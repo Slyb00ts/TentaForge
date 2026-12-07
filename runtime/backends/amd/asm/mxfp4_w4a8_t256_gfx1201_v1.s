@@ -15,6 +15,7 @@
         s_load_dword s25, s[0:1], 0x78
         s_load_dwordx4 s[48:51], s[0:1], 0x80
         s_load_dwordx2 s[54:55], s[0:1], 0x90
+        s_load_dword s64, s[0:1], 0x9c
         s_load_dwordx2 s[34:35], s[0:1], 0x70
         s_load_dword s33, s[0:1], 0x6c
         s_wait_kmcnt 0x0
@@ -2406,6 +2407,8 @@
         v_lshlrev_b32 v191, 23, v191
         v_bfe_u32 v207, v175, 24, 8
         v_lshlrev_b32 v207, 23, v207
+        s_cmp_lg_u32 s64, 0
+        s_cbranch_scc1 .Lgelu
         v_mul_f32 v8, v176, v8
         v_mul_f32 v8, v136, v8
         v_mul_f32 v24, v192, v24
@@ -3046,6 +3049,1739 @@
         v_mul_f32 v118, v118, v146
         v_mul_f32 v119, v119, v135
         v_mul_f32 v119, v119, v147
+        s_branch .Lgated
+        // the GELU-tanh form: gelu(g) = g / (1 + 2^(-2 log2(e) y)), y = sqrt(2/pi) (g + 0.044715 g^3), times u,
+        // each instruction Gemma's GeluGate's; the value rounded to half precision and widened back
+.Lgelu:
+        v_mul_f32 v8, v176, v8
+        v_mul_f32 v8, v136, v8
+        v_mul_f32 v24, v192, v24
+        v_mul_f32 v24, v136, v24
+        v_mul_f32 v140, v8, v8
+        v_mul_f32 v140, v140, v8
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v8, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v8
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v8, v142, v8
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v8
+        v_mul_f32 v8, v141, v24
+        v_cvt_f16_f32 v140, v8
+        v_cvt_f32_f16 v8, v140
+        v_mul_f32 v9, v177, v9
+        v_mul_f32 v9, v136, v9
+        v_mul_f32 v25, v193, v25
+        v_mul_f32 v25, v136, v25
+        v_mul_f32 v140, v9, v9
+        v_mul_f32 v140, v140, v9
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v9, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v9
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v9, v142, v9
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v9
+        v_mul_f32 v9, v141, v25
+        v_cvt_f16_f32 v140, v9
+        v_cvt_f32_f16 v9, v140
+        v_mul_f32 v10, v178, v10
+        v_mul_f32 v10, v136, v10
+        v_mul_f32 v26, v194, v26
+        v_mul_f32 v26, v136, v26
+        v_mul_f32 v140, v10, v10
+        v_mul_f32 v140, v140, v10
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v10, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v10
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v10, v142, v10
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v10
+        v_mul_f32 v10, v141, v26
+        v_cvt_f16_f32 v140, v10
+        v_cvt_f32_f16 v10, v140
+        v_mul_f32 v11, v179, v11
+        v_mul_f32 v11, v136, v11
+        v_mul_f32 v27, v195, v27
+        v_mul_f32 v27, v136, v27
+        v_mul_f32 v140, v11, v11
+        v_mul_f32 v140, v140, v11
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v11, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v11
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v11, v142, v11
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v11
+        v_mul_f32 v11, v141, v27
+        v_cvt_f16_f32 v140, v11
+        v_cvt_f32_f16 v11, v140
+        v_mul_f32 v12, v180, v12
+        v_mul_f32 v12, v136, v12
+        v_mul_f32 v28, v196, v28
+        v_mul_f32 v28, v136, v28
+        v_mul_f32 v140, v12, v12
+        v_mul_f32 v140, v140, v12
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v12, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v12
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v12, v142, v12
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v12
+        v_mul_f32 v12, v141, v28
+        v_cvt_f16_f32 v140, v12
+        v_cvt_f32_f16 v12, v140
+        v_mul_f32 v13, v181, v13
+        v_mul_f32 v13, v136, v13
+        v_mul_f32 v29, v197, v29
+        v_mul_f32 v29, v136, v29
+        v_mul_f32 v140, v13, v13
+        v_mul_f32 v140, v140, v13
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v13, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v13
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v13, v142, v13
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v13
+        v_mul_f32 v13, v141, v29
+        v_cvt_f16_f32 v140, v13
+        v_cvt_f32_f16 v13, v140
+        v_mul_f32 v14, v182, v14
+        v_mul_f32 v14, v136, v14
+        v_mul_f32 v30, v198, v30
+        v_mul_f32 v30, v136, v30
+        v_mul_f32 v140, v14, v14
+        v_mul_f32 v140, v140, v14
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v14, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v14
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v14, v142, v14
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v14
+        v_mul_f32 v14, v141, v30
+        v_cvt_f16_f32 v140, v14
+        v_cvt_f32_f16 v14, v140
+        v_mul_f32 v15, v183, v15
+        v_mul_f32 v15, v136, v15
+        v_mul_f32 v31, v199, v31
+        v_mul_f32 v31, v136, v31
+        v_mul_f32 v140, v15, v15
+        v_mul_f32 v140, v140, v15
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v15, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v15
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v15, v142, v15
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v15
+        v_mul_f32 v15, v141, v31
+        v_cvt_f16_f32 v140, v15
+        v_cvt_f32_f16 v15, v140
+        v_mul_f32 v16, v184, v16
+        v_mul_f32 v16, v136, v16
+        v_mul_f32 v32, v200, v32
+        v_mul_f32 v32, v136, v32
+        v_mul_f32 v140, v16, v16
+        v_mul_f32 v140, v140, v16
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v16, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v16
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v16, v142, v16
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v16
+        v_mul_f32 v16, v141, v32
+        v_cvt_f16_f32 v140, v16
+        v_cvt_f32_f16 v16, v140
+        v_mul_f32 v17, v185, v17
+        v_mul_f32 v17, v136, v17
+        v_mul_f32 v33, v201, v33
+        v_mul_f32 v33, v136, v33
+        v_mul_f32 v140, v17, v17
+        v_mul_f32 v140, v140, v17
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v17, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v17
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v17, v142, v17
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v17
+        v_mul_f32 v17, v141, v33
+        v_cvt_f16_f32 v140, v17
+        v_cvt_f32_f16 v17, v140
+        v_mul_f32 v18, v186, v18
+        v_mul_f32 v18, v136, v18
+        v_mul_f32 v34, v202, v34
+        v_mul_f32 v34, v136, v34
+        v_mul_f32 v140, v18, v18
+        v_mul_f32 v140, v140, v18
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v18, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v18
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v18, v142, v18
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v18
+        v_mul_f32 v18, v141, v34
+        v_cvt_f16_f32 v140, v18
+        v_cvt_f32_f16 v18, v140
+        v_mul_f32 v19, v187, v19
+        v_mul_f32 v19, v136, v19
+        v_mul_f32 v35, v203, v35
+        v_mul_f32 v35, v136, v35
+        v_mul_f32 v140, v19, v19
+        v_mul_f32 v140, v140, v19
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v19, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v19
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v19, v142, v19
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v19
+        v_mul_f32 v19, v141, v35
+        v_cvt_f16_f32 v140, v19
+        v_cvt_f32_f16 v19, v140
+        v_mul_f32 v20, v188, v20
+        v_mul_f32 v20, v136, v20
+        v_mul_f32 v36, v204, v36
+        v_mul_f32 v36, v136, v36
+        v_mul_f32 v140, v20, v20
+        v_mul_f32 v140, v140, v20
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v20, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v20
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v20, v142, v20
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v20
+        v_mul_f32 v20, v141, v36
+        v_cvt_f16_f32 v140, v20
+        v_cvt_f32_f16 v20, v140
+        v_mul_f32 v21, v189, v21
+        v_mul_f32 v21, v136, v21
+        v_mul_f32 v37, v205, v37
+        v_mul_f32 v37, v136, v37
+        v_mul_f32 v140, v21, v21
+        v_mul_f32 v140, v140, v21
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v21, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v21
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v21, v142, v21
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v21
+        v_mul_f32 v21, v141, v37
+        v_cvt_f16_f32 v140, v21
+        v_cvt_f32_f16 v21, v140
+        v_mul_f32 v22, v190, v22
+        v_mul_f32 v22, v136, v22
+        v_mul_f32 v38, v206, v38
+        v_mul_f32 v38, v136, v38
+        v_mul_f32 v140, v22, v22
+        v_mul_f32 v140, v140, v22
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v22, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v22
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v22, v142, v22
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v22
+        v_mul_f32 v22, v141, v38
+        v_cvt_f16_f32 v140, v22
+        v_cvt_f32_f16 v22, v140
+        v_mul_f32 v23, v191, v23
+        v_mul_f32 v23, v136, v23
+        v_mul_f32 v39, v207, v39
+        v_mul_f32 v39, v136, v39
+        v_mul_f32 v140, v23, v23
+        v_mul_f32 v140, v140, v23
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v23, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v23
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v23, v142, v23
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v23
+        v_mul_f32 v23, v141, v39
+        v_cvt_f16_f32 v140, v23
+        v_cvt_f32_f16 v23, v140
+        v_mul_f32 v40, v176, v40
+        v_mul_f32 v40, v137, v40
+        v_mul_f32 v56, v192, v56
+        v_mul_f32 v56, v137, v56
+        v_mul_f32 v140, v40, v40
+        v_mul_f32 v140, v140, v40
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v40, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v40
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v40, v142, v40
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v40
+        v_mul_f32 v40, v141, v56
+        v_cvt_f16_f32 v140, v40
+        v_cvt_f32_f16 v40, v140
+        v_mul_f32 v41, v177, v41
+        v_mul_f32 v41, v137, v41
+        v_mul_f32 v57, v193, v57
+        v_mul_f32 v57, v137, v57
+        v_mul_f32 v140, v41, v41
+        v_mul_f32 v140, v140, v41
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v41, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v41
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v41, v142, v41
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v41
+        v_mul_f32 v41, v141, v57
+        v_cvt_f16_f32 v140, v41
+        v_cvt_f32_f16 v41, v140
+        v_mul_f32 v42, v178, v42
+        v_mul_f32 v42, v137, v42
+        v_mul_f32 v58, v194, v58
+        v_mul_f32 v58, v137, v58
+        v_mul_f32 v140, v42, v42
+        v_mul_f32 v140, v140, v42
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v42, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v42
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v42, v142, v42
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v42
+        v_mul_f32 v42, v141, v58
+        v_cvt_f16_f32 v140, v42
+        v_cvt_f32_f16 v42, v140
+        v_mul_f32 v43, v179, v43
+        v_mul_f32 v43, v137, v43
+        v_mul_f32 v59, v195, v59
+        v_mul_f32 v59, v137, v59
+        v_mul_f32 v140, v43, v43
+        v_mul_f32 v140, v140, v43
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v43, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v43
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v43, v142, v43
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v43
+        v_mul_f32 v43, v141, v59
+        v_cvt_f16_f32 v140, v43
+        v_cvt_f32_f16 v43, v140
+        v_mul_f32 v44, v180, v44
+        v_mul_f32 v44, v137, v44
+        v_mul_f32 v60, v196, v60
+        v_mul_f32 v60, v137, v60
+        v_mul_f32 v140, v44, v44
+        v_mul_f32 v140, v140, v44
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v44, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v44
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v44, v142, v44
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v44
+        v_mul_f32 v44, v141, v60
+        v_cvt_f16_f32 v140, v44
+        v_cvt_f32_f16 v44, v140
+        v_mul_f32 v45, v181, v45
+        v_mul_f32 v45, v137, v45
+        v_mul_f32 v61, v197, v61
+        v_mul_f32 v61, v137, v61
+        v_mul_f32 v140, v45, v45
+        v_mul_f32 v140, v140, v45
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v45, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v45
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v45, v142, v45
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v45
+        v_mul_f32 v45, v141, v61
+        v_cvt_f16_f32 v140, v45
+        v_cvt_f32_f16 v45, v140
+        v_mul_f32 v46, v182, v46
+        v_mul_f32 v46, v137, v46
+        v_mul_f32 v62, v198, v62
+        v_mul_f32 v62, v137, v62
+        v_mul_f32 v140, v46, v46
+        v_mul_f32 v140, v140, v46
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v46, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v46
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v46, v142, v46
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v46
+        v_mul_f32 v46, v141, v62
+        v_cvt_f16_f32 v140, v46
+        v_cvt_f32_f16 v46, v140
+        v_mul_f32 v47, v183, v47
+        v_mul_f32 v47, v137, v47
+        v_mul_f32 v63, v199, v63
+        v_mul_f32 v63, v137, v63
+        v_mul_f32 v140, v47, v47
+        v_mul_f32 v140, v140, v47
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v47, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v47
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v47, v142, v47
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v47
+        v_mul_f32 v47, v141, v63
+        v_cvt_f16_f32 v140, v47
+        v_cvt_f32_f16 v47, v140
+        v_mul_f32 v48, v184, v48
+        v_mul_f32 v48, v137, v48
+        v_mul_f32 v64, v200, v64
+        v_mul_f32 v64, v137, v64
+        v_mul_f32 v140, v48, v48
+        v_mul_f32 v140, v140, v48
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v48, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v48
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v48, v142, v48
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v48
+        v_mul_f32 v48, v141, v64
+        v_cvt_f16_f32 v140, v48
+        v_cvt_f32_f16 v48, v140
+        v_mul_f32 v49, v185, v49
+        v_mul_f32 v49, v137, v49
+        v_mul_f32 v65, v201, v65
+        v_mul_f32 v65, v137, v65
+        v_mul_f32 v140, v49, v49
+        v_mul_f32 v140, v140, v49
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v49, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v49
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v49, v142, v49
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v49
+        v_mul_f32 v49, v141, v65
+        v_cvt_f16_f32 v140, v49
+        v_cvt_f32_f16 v49, v140
+        v_mul_f32 v50, v186, v50
+        v_mul_f32 v50, v137, v50
+        v_mul_f32 v66, v202, v66
+        v_mul_f32 v66, v137, v66
+        v_mul_f32 v140, v50, v50
+        v_mul_f32 v140, v140, v50
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v50, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v50
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v50, v142, v50
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v50
+        v_mul_f32 v50, v141, v66
+        v_cvt_f16_f32 v140, v50
+        v_cvt_f32_f16 v50, v140
+        v_mul_f32 v51, v187, v51
+        v_mul_f32 v51, v137, v51
+        v_mul_f32 v67, v203, v67
+        v_mul_f32 v67, v137, v67
+        v_mul_f32 v140, v51, v51
+        v_mul_f32 v140, v140, v51
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v51, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v51
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v51, v142, v51
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v51
+        v_mul_f32 v51, v141, v67
+        v_cvt_f16_f32 v140, v51
+        v_cvt_f32_f16 v51, v140
+        v_mul_f32 v52, v188, v52
+        v_mul_f32 v52, v137, v52
+        v_mul_f32 v68, v204, v68
+        v_mul_f32 v68, v137, v68
+        v_mul_f32 v140, v52, v52
+        v_mul_f32 v140, v140, v52
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v52, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v52
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v52, v142, v52
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v52
+        v_mul_f32 v52, v141, v68
+        v_cvt_f16_f32 v140, v52
+        v_cvt_f32_f16 v52, v140
+        v_mul_f32 v53, v189, v53
+        v_mul_f32 v53, v137, v53
+        v_mul_f32 v69, v205, v69
+        v_mul_f32 v69, v137, v69
+        v_mul_f32 v140, v53, v53
+        v_mul_f32 v140, v140, v53
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v53, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v53
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v53, v142, v53
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v53
+        v_mul_f32 v53, v141, v69
+        v_cvt_f16_f32 v140, v53
+        v_cvt_f32_f16 v53, v140
+        v_mul_f32 v54, v190, v54
+        v_mul_f32 v54, v137, v54
+        v_mul_f32 v70, v206, v70
+        v_mul_f32 v70, v137, v70
+        v_mul_f32 v140, v54, v54
+        v_mul_f32 v140, v140, v54
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v54, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v54
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v54, v142, v54
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v54
+        v_mul_f32 v54, v141, v70
+        v_cvt_f16_f32 v140, v54
+        v_cvt_f32_f16 v54, v140
+        v_mul_f32 v55, v191, v55
+        v_mul_f32 v55, v137, v55
+        v_mul_f32 v71, v207, v71
+        v_mul_f32 v71, v137, v71
+        v_mul_f32 v140, v55, v55
+        v_mul_f32 v140, v140, v55
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v55, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v55
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v55, v142, v55
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v55
+        v_mul_f32 v55, v141, v71
+        v_cvt_f16_f32 v140, v55
+        v_cvt_f32_f16 v55, v140
+        v_mul_f32 v72, v176, v72
+        v_mul_f32 v72, v138, v72
+        v_mul_f32 v88, v192, v88
+        v_mul_f32 v88, v138, v88
+        v_mul_f32 v140, v72, v72
+        v_mul_f32 v140, v140, v72
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v72, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v72
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v72, v142, v72
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v72
+        v_mul_f32 v72, v141, v88
+        v_cvt_f16_f32 v140, v72
+        v_cvt_f32_f16 v72, v140
+        v_mul_f32 v73, v177, v73
+        v_mul_f32 v73, v138, v73
+        v_mul_f32 v89, v193, v89
+        v_mul_f32 v89, v138, v89
+        v_mul_f32 v140, v73, v73
+        v_mul_f32 v140, v140, v73
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v73, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v73
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v73, v142, v73
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v73
+        v_mul_f32 v73, v141, v89
+        v_cvt_f16_f32 v140, v73
+        v_cvt_f32_f16 v73, v140
+        v_mul_f32 v74, v178, v74
+        v_mul_f32 v74, v138, v74
+        v_mul_f32 v90, v194, v90
+        v_mul_f32 v90, v138, v90
+        v_mul_f32 v140, v74, v74
+        v_mul_f32 v140, v140, v74
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v74, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v74
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v74, v142, v74
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v74
+        v_mul_f32 v74, v141, v90
+        v_cvt_f16_f32 v140, v74
+        v_cvt_f32_f16 v74, v140
+        v_mul_f32 v75, v179, v75
+        v_mul_f32 v75, v138, v75
+        v_mul_f32 v91, v195, v91
+        v_mul_f32 v91, v138, v91
+        v_mul_f32 v140, v75, v75
+        v_mul_f32 v140, v140, v75
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v75, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v75
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v75, v142, v75
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v75
+        v_mul_f32 v75, v141, v91
+        v_cvt_f16_f32 v140, v75
+        v_cvt_f32_f16 v75, v140
+        v_mul_f32 v76, v180, v76
+        v_mul_f32 v76, v138, v76
+        v_mul_f32 v92, v196, v92
+        v_mul_f32 v92, v138, v92
+        v_mul_f32 v140, v76, v76
+        v_mul_f32 v140, v140, v76
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v76, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v76
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v76, v142, v76
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v76
+        v_mul_f32 v76, v141, v92
+        v_cvt_f16_f32 v140, v76
+        v_cvt_f32_f16 v76, v140
+        v_mul_f32 v77, v181, v77
+        v_mul_f32 v77, v138, v77
+        v_mul_f32 v93, v197, v93
+        v_mul_f32 v93, v138, v93
+        v_mul_f32 v140, v77, v77
+        v_mul_f32 v140, v140, v77
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v77, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v77
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v77, v142, v77
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v77
+        v_mul_f32 v77, v141, v93
+        v_cvt_f16_f32 v140, v77
+        v_cvt_f32_f16 v77, v140
+        v_mul_f32 v78, v182, v78
+        v_mul_f32 v78, v138, v78
+        v_mul_f32 v94, v198, v94
+        v_mul_f32 v94, v138, v94
+        v_mul_f32 v140, v78, v78
+        v_mul_f32 v140, v140, v78
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v78, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v78
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v78, v142, v78
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v78
+        v_mul_f32 v78, v141, v94
+        v_cvt_f16_f32 v140, v78
+        v_cvt_f32_f16 v78, v140
+        v_mul_f32 v79, v183, v79
+        v_mul_f32 v79, v138, v79
+        v_mul_f32 v95, v199, v95
+        v_mul_f32 v95, v138, v95
+        v_mul_f32 v140, v79, v79
+        v_mul_f32 v140, v140, v79
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v79, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v79
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v79, v142, v79
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v79
+        v_mul_f32 v79, v141, v95
+        v_cvt_f16_f32 v140, v79
+        v_cvt_f32_f16 v79, v140
+        v_mul_f32 v80, v184, v80
+        v_mul_f32 v80, v138, v80
+        v_mul_f32 v96, v200, v96
+        v_mul_f32 v96, v138, v96
+        v_mul_f32 v140, v80, v80
+        v_mul_f32 v140, v140, v80
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v80, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v80
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v80, v142, v80
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v80
+        v_mul_f32 v80, v141, v96
+        v_cvt_f16_f32 v140, v80
+        v_cvt_f32_f16 v80, v140
+        v_mul_f32 v81, v185, v81
+        v_mul_f32 v81, v138, v81
+        v_mul_f32 v97, v201, v97
+        v_mul_f32 v97, v138, v97
+        v_mul_f32 v140, v81, v81
+        v_mul_f32 v140, v140, v81
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v81, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v81
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v81, v142, v81
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v81
+        v_mul_f32 v81, v141, v97
+        v_cvt_f16_f32 v140, v81
+        v_cvt_f32_f16 v81, v140
+        v_mul_f32 v82, v186, v82
+        v_mul_f32 v82, v138, v82
+        v_mul_f32 v98, v202, v98
+        v_mul_f32 v98, v138, v98
+        v_mul_f32 v140, v82, v82
+        v_mul_f32 v140, v140, v82
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v82, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v82
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v82, v142, v82
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v82
+        v_mul_f32 v82, v141, v98
+        v_cvt_f16_f32 v140, v82
+        v_cvt_f32_f16 v82, v140
+        v_mul_f32 v83, v187, v83
+        v_mul_f32 v83, v138, v83
+        v_mul_f32 v99, v203, v99
+        v_mul_f32 v99, v138, v99
+        v_mul_f32 v140, v83, v83
+        v_mul_f32 v140, v140, v83
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v83, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v83
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v83, v142, v83
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v83
+        v_mul_f32 v83, v141, v99
+        v_cvt_f16_f32 v140, v83
+        v_cvt_f32_f16 v83, v140
+        v_mul_f32 v84, v188, v84
+        v_mul_f32 v84, v138, v84
+        v_mul_f32 v100, v204, v100
+        v_mul_f32 v100, v138, v100
+        v_mul_f32 v140, v84, v84
+        v_mul_f32 v140, v140, v84
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v84, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v84
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v84, v142, v84
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v84
+        v_mul_f32 v84, v141, v100
+        v_cvt_f16_f32 v140, v84
+        v_cvt_f32_f16 v84, v140
+        v_mul_f32 v85, v189, v85
+        v_mul_f32 v85, v138, v85
+        v_mul_f32 v101, v205, v101
+        v_mul_f32 v101, v138, v101
+        v_mul_f32 v140, v85, v85
+        v_mul_f32 v140, v140, v85
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v85, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v85
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v85, v142, v85
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v85
+        v_mul_f32 v85, v141, v101
+        v_cvt_f16_f32 v140, v85
+        v_cvt_f32_f16 v85, v140
+        v_mul_f32 v86, v190, v86
+        v_mul_f32 v86, v138, v86
+        v_mul_f32 v102, v206, v102
+        v_mul_f32 v102, v138, v102
+        v_mul_f32 v140, v86, v86
+        v_mul_f32 v140, v140, v86
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v86, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v86
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v86, v142, v86
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v86
+        v_mul_f32 v86, v141, v102
+        v_cvt_f16_f32 v140, v86
+        v_cvt_f32_f16 v86, v140
+        v_mul_f32 v87, v191, v87
+        v_mul_f32 v87, v138, v87
+        v_mul_f32 v103, v207, v103
+        v_mul_f32 v103, v138, v103
+        v_mul_f32 v140, v87, v87
+        v_mul_f32 v140, v140, v87
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v87, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v87
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v87, v142, v87
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v87
+        v_mul_f32 v87, v141, v103
+        v_cvt_f16_f32 v140, v87
+        v_cvt_f32_f16 v87, v140
+        v_mul_f32 v104, v176, v104
+        v_mul_f32 v104, v139, v104
+        v_mul_f32 v120, v192, v120
+        v_mul_f32 v120, v139, v120
+        v_mul_f32 v140, v104, v104
+        v_mul_f32 v140, v140, v104
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v104, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v104
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v104, v142, v104
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v104
+        v_mul_f32 v104, v141, v120
+        v_cvt_f16_f32 v140, v104
+        v_cvt_f32_f16 v104, v140
+        v_mul_f32 v105, v177, v105
+        v_mul_f32 v105, v139, v105
+        v_mul_f32 v121, v193, v121
+        v_mul_f32 v121, v139, v121
+        v_mul_f32 v140, v105, v105
+        v_mul_f32 v140, v140, v105
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v105, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v105
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v105, v142, v105
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v105
+        v_mul_f32 v105, v141, v121
+        v_cvt_f16_f32 v140, v105
+        v_cvt_f32_f16 v105, v140
+        v_mul_f32 v106, v178, v106
+        v_mul_f32 v106, v139, v106
+        v_mul_f32 v122, v194, v122
+        v_mul_f32 v122, v139, v122
+        v_mul_f32 v140, v106, v106
+        v_mul_f32 v140, v140, v106
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v106, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v106
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v106, v142, v106
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v106
+        v_mul_f32 v106, v141, v122
+        v_cvt_f16_f32 v140, v106
+        v_cvt_f32_f16 v106, v140
+        v_mul_f32 v107, v179, v107
+        v_mul_f32 v107, v139, v107
+        v_mul_f32 v123, v195, v123
+        v_mul_f32 v123, v139, v123
+        v_mul_f32 v140, v107, v107
+        v_mul_f32 v140, v140, v107
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v107, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v107
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v107, v142, v107
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v107
+        v_mul_f32 v107, v141, v123
+        v_cvt_f16_f32 v140, v107
+        v_cvt_f32_f16 v107, v140
+        v_mul_f32 v108, v180, v108
+        v_mul_f32 v108, v139, v108
+        v_mul_f32 v124, v196, v124
+        v_mul_f32 v124, v139, v124
+        v_mul_f32 v140, v108, v108
+        v_mul_f32 v140, v140, v108
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v108, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v108
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v108, v142, v108
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v108
+        v_mul_f32 v108, v141, v124
+        v_cvt_f16_f32 v140, v108
+        v_cvt_f32_f16 v108, v140
+        v_mul_f32 v109, v181, v109
+        v_mul_f32 v109, v139, v109
+        v_mul_f32 v125, v197, v125
+        v_mul_f32 v125, v139, v125
+        v_mul_f32 v140, v109, v109
+        v_mul_f32 v140, v140, v109
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v109, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v109
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v109, v142, v109
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v109
+        v_mul_f32 v109, v141, v125
+        v_cvt_f16_f32 v140, v109
+        v_cvt_f32_f16 v109, v140
+        v_mul_f32 v110, v182, v110
+        v_mul_f32 v110, v139, v110
+        v_mul_f32 v126, v198, v126
+        v_mul_f32 v126, v139, v126
+        v_mul_f32 v140, v110, v110
+        v_mul_f32 v140, v140, v110
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v110, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v110
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v110, v142, v110
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v110
+        v_mul_f32 v110, v141, v126
+        v_cvt_f16_f32 v140, v110
+        v_cvt_f32_f16 v110, v140
+        v_mul_f32 v111, v183, v111
+        v_mul_f32 v111, v139, v111
+        v_mul_f32 v127, v199, v127
+        v_mul_f32 v127, v139, v127
+        v_mul_f32 v140, v111, v111
+        v_mul_f32 v140, v140, v111
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v111, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v111
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v111, v142, v111
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v111
+        v_mul_f32 v111, v141, v127
+        v_cvt_f16_f32 v140, v111
+        v_cvt_f32_f16 v111, v140
+        v_mul_f32 v112, v184, v112
+        v_mul_f32 v112, v139, v112
+        v_mul_f32 v128, v200, v128
+        v_mul_f32 v128, v139, v128
+        v_mul_f32 v140, v112, v112
+        v_mul_f32 v140, v140, v112
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v112, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v112
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v112, v142, v112
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v112
+        v_mul_f32 v112, v141, v128
+        v_cvt_f16_f32 v140, v112
+        v_cvt_f32_f16 v112, v140
+        v_mul_f32 v113, v185, v113
+        v_mul_f32 v113, v139, v113
+        v_mul_f32 v129, v201, v129
+        v_mul_f32 v129, v139, v129
+        v_mul_f32 v140, v113, v113
+        v_mul_f32 v140, v140, v113
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v113, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v113
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v113, v142, v113
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v113
+        v_mul_f32 v113, v141, v129
+        v_cvt_f16_f32 v140, v113
+        v_cvt_f32_f16 v113, v140
+        v_mul_f32 v114, v186, v114
+        v_mul_f32 v114, v139, v114
+        v_mul_f32 v130, v202, v130
+        v_mul_f32 v130, v139, v130
+        v_mul_f32 v140, v114, v114
+        v_mul_f32 v140, v140, v114
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v114, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v114
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v114, v142, v114
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v114
+        v_mul_f32 v114, v141, v130
+        v_cvt_f16_f32 v140, v114
+        v_cvt_f32_f16 v114, v140
+        v_mul_f32 v115, v187, v115
+        v_mul_f32 v115, v139, v115
+        v_mul_f32 v131, v203, v131
+        v_mul_f32 v131, v139, v131
+        v_mul_f32 v140, v115, v115
+        v_mul_f32 v140, v140, v115
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v115, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v115
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v115, v142, v115
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v115
+        v_mul_f32 v115, v141, v131
+        v_cvt_f16_f32 v140, v115
+        v_cvt_f32_f16 v115, v140
+        v_mul_f32 v116, v188, v116
+        v_mul_f32 v116, v139, v116
+        v_mul_f32 v132, v204, v132
+        v_mul_f32 v132, v139, v132
+        v_mul_f32 v140, v116, v116
+        v_mul_f32 v140, v140, v116
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v116, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v116
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v116, v142, v116
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v116
+        v_mul_f32 v116, v141, v132
+        v_cvt_f16_f32 v140, v116
+        v_cvt_f32_f16 v116, v140
+        v_mul_f32 v117, v189, v117
+        v_mul_f32 v117, v139, v117
+        v_mul_f32 v133, v205, v133
+        v_mul_f32 v133, v139, v133
+        v_mul_f32 v140, v117, v117
+        v_mul_f32 v140, v140, v117
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v117, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v117
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v117, v142, v117
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v117
+        v_mul_f32 v117, v141, v133
+        v_cvt_f16_f32 v140, v117
+        v_cvt_f32_f16 v117, v140
+        v_mul_f32 v118, v190, v118
+        v_mul_f32 v118, v139, v118
+        v_mul_f32 v134, v206, v134
+        v_mul_f32 v134, v139, v134
+        v_mul_f32 v140, v118, v118
+        v_mul_f32 v140, v140, v118
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v118, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v118
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v118, v142, v118
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v118
+        v_mul_f32 v118, v141, v134
+        v_cvt_f16_f32 v140, v118
+        v_cvt_f32_f16 v118, v140
+        v_mul_f32 v119, v191, v119
+        v_mul_f32 v119, v139, v119
+        v_mul_f32 v135, v207, v135
+        v_mul_f32 v135, v139, v135
+        v_mul_f32 v140, v119, v119
+        v_mul_f32 v140, v140, v119
+        v_mul_f32 v140, 0x3d372713, v140
+        v_add_f32 v140, v119, v140
+        v_mul_f32 v140, 0x3f4c422a, v140
+        v_mul_f32 v141, 0xc038aa3b, v140
+        v_exp_f32 v141, v141
+        v_add_f32 v142, 1.0, v141
+        v_div_scale_f32 v143, null, v142, v142, v119
+        v_rcp_f32 v144, v143
+        v_xor_b32 v143, 0x80000000, v143
+        v_fma_f32 v145, v143, v144, 1.0
+        v_fmac_f32 v144, v145, v144
+        v_div_scale_f32 v145, vcc_lo, v119, v142, v119
+        v_mul_f32 v146, v145, v144
+        v_fma_f32 v147, v143, v146, v145
+        v_fmac_f32 v146, v147, v144
+        v_fmac_f32 v145, v143, v146
+        v_div_fmas_f32 v143, v145, v144, v146
+        v_div_fixup_f32 v141, v143, v142, v119
+        v_mul_f32 v119, v141, v135
+        v_cvt_f16_f32 v140, v119
+        v_cvt_f32_f16 v119, v140
+.Lgated:
         // each token's largest magnitude over the wave's 32 features, then the maxima
         s_mov_b32 s62, 0x76543210
         s_mov_b32 s63, 0xfedcba98
