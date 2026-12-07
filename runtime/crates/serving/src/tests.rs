@@ -3339,6 +3339,9 @@ struct ScriptedSteps {
     /// **A refused park that no room cures** ([`crate::execute::ModelStepExecutor::last_park_short_of_room`] answers
     /// `false`).
     park_not_for_room: bool,
+    /// **How every drop of a parked copy is refused**, the copy kept: `Some(true)` a lost device, `Some(false)` an
+    /// ordinary refused word; `None` answers it.
+    refuse_parked_drops: Option<bool>,
     /// Parks refused while some seat waited for a verify's commit: a swap off a safe point.
     parked_mid_verify: usize,
     /// The seat of every park that landed, in order.
@@ -3631,6 +3634,7 @@ impl ScriptedSteps {
             loses_parked: false,
             park_room: None,
             park_not_for_room: false,
+            refuse_parked_drops: None,
             parked_mid_verify: 0,
             parked_slots: Vec::new(),
             // **the default is the commonest real backend, not the emptiest** (the coordinator's ruling of 2026-11-20:
@@ -5035,6 +5039,21 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
 
     fn drop_parked_prefix(&mut self, handle: u64) -> crate::error::ServingResult<bool> {
         self.park_calls.push(("drop", handle));
+        match self.refuse_parked_drops {
+            Some(true) => {
+                return Err(ServingRefusal::DeviceLost {
+                    subject: "dropping a parked prefix",
+                    reason: "the fixture's device is lost".to_owned(),
+                });
+            }
+            Some(false) => {
+                return Err(ServingRefusal::ExecutorRefused {
+                    subject: "dropping a parked prefix",
+                    reason: "the fixture refuses this drop".to_owned(),
+                });
+            }
+            None => {}
+        }
         self.parked_content.retain(|(held, _)| *held != handle);
         let before = self.parked.len();
         self.parked.retain(|(held, _, _)| *held != handle);
@@ -11615,6 +11634,282 @@ fn a_lost_ring_park_is_a_miss_and_the_turn_runs_cold() {
             .iter()
             .all(|(handle, ..)| *handle != lost),
         "the lost park's record stayed"
+    );
+}
+
+/// Whether `answer` is the lost device's refusal.
+fn is_lost<T: std::fmt::Debug>(answer: &crate::error::ServingResult<T>) -> bool {
+    matches!(answer, Err(ServingRefusal::DeviceLost { .. }))
+}
+
+/// **A lost device during a ring park's give-back fences, never "nothing to give"** (the review of 3d4788815): a full
+/// store's oldest park is given back for a newer seat's; the device answers the drop lost, and the park answers the lost
+/// device; the same drop refused for anything else is a give-back that did not happen (the park is refused, the record
+/// stays). A live seat's swap that gives back a ring park answers the lost device the same way.
+///
+/// **Mutations caught:** `give_back_oldest_ring_park` reading a failed drop as `None` whatever it was (the park's
+/// lost device answers `Ok(false)`); the swap's give-back answer read without `?` (the swap answers `Ok(false)`).
+#[test]
+fn a_lost_device_during_a_ring_give_back_fences() {
+    use crate::execute::RingPark;
+    let seat = tenta_executor::slot::RequestSlotId::new;
+    for lost in [true, false] {
+        let world = ring_store_world(2, Some(1));
+        hold_ring_context(&world, 0, (0..40).collect());
+        hold_ring_context(&world, 1, (100..140).collect());
+        assert!(
+            world
+                .runtime
+                .park_ring_seat_for_test(seat(0), None, RingPark::Idle)
+                .expect("parked")
+        );
+        world.steps.borrow_mut().refuse_parked_drops = Some(lost);
+        let answer = world
+            .runtime
+            .park_ring_seat_for_test(seat(1), None, RingPark::Room);
+        assert_eq!(dropped_parks(&world).len(), 1, "no give-back was asked");
+        if lost {
+            assert!(
+                is_lost(&answer),
+                "a lost device in a give-back was answered {answer:?}"
+            );
+        } else {
+            assert!(
+                matches!(answer, Ok(false)),
+                "a refused give-back was answered {answer:?}"
+            );
+            assert_eq!(
+                world.runtime.parked_for_test().len(),
+                1,
+                "a refused give-back's record went"
+            );
+        }
+    }
+
+    let mut world = ring_store_world(2, Some(1));
+    world.seat(&generation()).expect("a live request");
+    let live = world.serving.in_flight_slots()[0].1;
+    let idle = 1 - live.get();
+    hold_ring_context(&world, idle, (0..40).collect());
+    assert!(
+        world
+            .runtime
+            .park_ring_seat_for_test(seat(idle), None, RingPark::Idle)
+            .expect("parked")
+    );
+    world.steps.borrow_mut().refuse_parked_drops = Some(true);
+    let swapped = crate::ports::FlowRuntime::swap_out(&world.runtime, live, 20);
+    assert!(
+        is_lost(&swapped),
+        "a lost device in a swap's give-back was answered {swapped:?}"
+    );
+}
+
+/// **A lost device giving back a restored ring park fences the turn** (the review of 3d4788815): the turn that brings
+/// a ring park back to its seat gives the store's copy back; the device answers that drop lost and the turn answers the
+/// lost device instead of stepping; the same drop refused for anything else keeps the record, and the turn runs warm.
+///
+/// **Mutation caught:** the restore reading any failed drop as a refused word (the lost device's turn runs).
+#[test]
+fn a_lost_device_dropping_a_restored_ring_park_fences_the_turn() {
+    for lost in [true, false] {
+        let first = "Witaj ".repeat(80);
+        let mut world = ConcurrentWorld::over(
+            ScriptedSteps::new(vec![0; 48])
+                .standing_only_at_their_end()
+                .parking(),
+        )
+        .expect("a one-seat world over ring seats with a device store");
+        let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
+        run_one(&mut world, &another_long_generation()).expect("the interloper");
+        let restored = world.runtime.parked_for_test()[0].0;
+        world.steps.borrow_mut().refuse_parked_drops = Some(lost);
+        let next = run_one(&mut world, &next_turn(&first, turn.committed_tokens()));
+        assert!(
+            dropped_parks(&world).contains(&restored),
+            "the restored park was not given back"
+        );
+        if lost {
+            assert!(
+                is_lost(&next),
+                "the turn on a lost device answered {next:?}"
+            );
+        } else {
+            let next = next.expect("a refused drop is no failure of the turn");
+            assert!(
+                next.reused_prefix_tokens() > 0,
+                "the restore was not credited"
+            );
+            assert!(
+                world
+                    .runtime
+                    .parked_for_test()
+                    .iter()
+                    .any(|(handle, ..)| *handle == restored),
+                "a refused drop's record went"
+            );
+        }
+    }
+}
+
+/// **A lost device giving back a swapped copy fences** (the review of 3d4788815): a live seat swapped out comes back
+/// and its copy is given back; the copy found gone (`SwapIn::Lost`) is given back too; a request abandoned while out
+/// gives its copy back. On a lost device each answers it; refused for anything else, each goes on as before.
+///
+/// **Mutations caught:** the trait's `swap_in_seat` throwing its last drop's answer away (the swap-in is `Restored`);
+/// `lose_swap` throwing it away (the lost copy's swap-in is `Lost`); `forget_swap` throwing it away (the abandon is
+/// `Ok`).
+#[test]
+fn a_lost_device_giving_back_a_swapped_copy_fences() {
+    use crate::ports::{FlowRuntime, SwapIn};
+    #[derive(Clone, Copy, Debug)]
+    enum Back {
+        In,
+        CopyGone,
+        Abandoned,
+    }
+    for back in [Back::In, Back::CopyGone, Back::Abandoned] {
+        for lost in [true, false] {
+            let mut world = ring_store_world(2, None);
+            world.seat(&generation()).expect("a live request");
+            let live = world.serving.in_flight_slots()[0].1;
+            // (on the store's block grid: the copy comes back at exactly the seat's positions)
+            assert!(
+                FlowRuntime::swap_out(&world.runtime, live, 32).expect("the swap"),
+                "the swap did not land"
+            );
+            {
+                let mut steps = world.steps.borrow_mut();
+                if matches!(back, Back::CopyGone) {
+                    steps.parked.clear();
+                    steps.parked_content.clear();
+                }
+                steps.refuse_parked_drops = Some(lost);
+            }
+            let answer = match back {
+                Back::In | Back::CopyGone => {
+                    FlowRuntime::swap_in(&world.runtime, live, 0).map(Some)
+                }
+                Back::Abandoned => FlowRuntime::seat_abandoned(&world.runtime, live).map(|()| None),
+            };
+            if lost {
+                assert!(
+                    is_lost(&answer),
+                    "{back:?}: a lost device answered {answer:?}"
+                );
+            } else {
+                let expected = match back {
+                    Back::In => Some(SwapIn::Restored),
+                    Back::CopyGone => Some(SwapIn::Lost),
+                    Back::Abandoned => None,
+                };
+                assert_eq!(
+                    answer.expect("a refused drop is no failure"),
+                    expected,
+                    "{back:?}"
+                );
+            }
+        }
+    }
+}
+
+/// **A lost device met making room in the host tier fences the open** (the review of 3d4788815): with one prefix of
+/// room, a third prompt's park gives back the prefix used longest ago; the device answers that drop lost and the
+/// request answers the lost device instead of being served; refused for anything else, the request is served.
+///
+/// **Mutation caught:** `erase_at` throwing the drop's answer away (the request is served on a lost device).
+#[test]
+fn a_lost_device_making_room_in_the_host_tier_fences_the_open() {
+    for lost in [true, false] {
+        let mut world = ConcurrentWorld::tiered(
+            ScriptedSteps::new(vec![0; 64]).parking(),
+            crate::execute::PrefixTierBudgets::none().with_host(FIXTURE_PREFIX_BYTES),
+        )
+        .expect("a world whose host tier holds exactly one prefix");
+        run_one(&mut world, &long_generation()).expect("the first");
+        run_one(&mut world, &another_long_generation()).expect("the second");
+        world.steps.borrow_mut().refuse_parked_drops = Some(lost);
+        let drops = dropped_parks(&world).len();
+        let third = run_one(&mut world, &a_third_long_generation());
+        assert!(
+            dropped_parks(&world).len() > drops,
+            "nothing was given back for room"
+        );
+        if lost {
+            assert!(is_lost(&third), "a lost device answered {third:?}");
+        } else {
+            third.expect("a refused drop is no failure of the request");
+        }
+    }
+}
+
+/// **The open's displacement parks the ring context its seat holds, and a turn after a cut whose park failed runs
+/// cold, bit for bit** (ADR-0069 amendment of 2026-12-06; the review of 3d4788815): an interloper opening on the one
+/// ring seat parks the context there at its end and cuts it; the context's next turn restores it. Where the store
+/// refuses the park (full), the seat is cut all the same, and the next turn reuses nothing and writes exactly what
+/// the same turn writes on a world that never saw the context, on a strict region model.
+///
+/// **Mutation caught:** the displacing open asking no park (the context is not parked, the next turn runs cold). The
+/// cold half holds the refused road's answer and writes to a fresh world's.
+#[test]
+fn the_open_displaces_a_ring_seat_by_its_park_and_a_failed_park_runs_cold() {
+    let first = "Witaj ".repeat(80);
+    let world_of = |room: Option<usize>| {
+        let mut steps = ScriptedSteps::new(vec![0; 48])
+            .standing_only_at_their_end()
+            .parking()
+            .strictly();
+        steps.park_room = room;
+        ConcurrentWorld::over(steps).expect("a one-seat strict ring world")
+    };
+    let writes_of = |world: &mut ConcurrentWorld, request: &ServingRequest| {
+        let before = world.steps.borrow().wrote.len();
+        let answer = run_one(world, request).expect("the turn");
+        let wrote = world.steps.borrow().wrote[before..].to_vec();
+        (answer, wrote)
+    };
+
+    let mut takes = world_of(None);
+    let turn = run_one(&mut takes, &session_turn(&first)).expect("the first turn");
+    run_one(&mut takes, &another_long_generation()).expect("the interloper");
+    assert_eq!(
+        takes.runtime.parked_for_test().len(),
+        1,
+        "the displaced ring context was not parked"
+    );
+    assert!(
+        takes
+            .steps
+            .borrow()
+            .seat_log
+            .iter()
+            .any(|(word, seat, positions)| { *word == "park" && *seat == 0 && *positions > 0 }),
+        "no park word for the displaced context"
+    );
+    let warm =
+        run_one(&mut takes, &next_turn(&first, turn.committed_tokens())).expect("the next turn");
+    assert!(
+        warm.reused_prefix_tokens() > 0,
+        "the parked context was not restored"
+    );
+
+    let mut refused = world_of(Some(0));
+    let turn = run_one(&mut refused, &session_turn(&first)).expect("the first turn");
+    let next = next_turn(&first, turn.committed_tokens());
+    run_one(&mut refused, &another_long_generation()).expect("the interloper");
+    assert!(
+        refused.runtime.parked_for_test().is_empty(),
+        "a full store took a park"
+    );
+    let (cold, wrote) = writes_of(&mut refused, &next);
+    assert_eq!(cold.reused_prefix_tokens(), 0, "a cut seat was credited");
+
+    let mut fresh = world_of(Some(0));
+    let (alone, alone_wrote) = writes_of(&mut fresh, &next);
+    assert_eq!(cold.committed_tokens(), alone.committed_tokens());
+    assert_eq!(
+        wrote, alone_wrote,
+        "the cold turn wrote other than a fresh world's"
     );
 }
 
@@ -33383,6 +33678,76 @@ fn a_request_short_for_its_own_idle_seats_records_waits_for_them() {
         seated.is_some(),
         "the request was never seated once the seats retired"
     );
+}
+
+/// **A request short of its idle ring seats' records drops a seat whose park was refused** (R4; ADR-0069 amendment of
+/// 2026-12-06): the records road takes an idle ring seat back by its park, and where the store refuses the park the
+/// seat is cut all the same, retired, and the request seated.
+///
+/// **Mutation caught:** the records road keeping a ring seat whose park did not land (`take_ring_seat_back` answering
+/// `false` for a refused park on the room road): nothing is retired and the request is refused.
+#[test]
+fn a_request_short_for_records_drops_an_idle_ring_seat_whose_park_was_refused() {
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0, 1, 6], vec![3, 4, 6], vec![7, 8, 6]])
+        .handing_seats_out()
+        .standing_only_at_their_end()
+        .parking();
+    steps.park_room = Some(0);
+    let mut world = ConcurrentWorld::over(steps).expect("a three-id ring world");
+    world.seat(&generation()).expect("the first request");
+    world.seat(&generation()).expect("the second request");
+    assert_eq!(run_all(&mut world, 64).len(), 2, "both were answered");
+    assert_eq!(world.serving.acquired_seats(), 2, "both seats stay warm");
+    {
+        let mut steps = world.steps.borrow_mut();
+        steps.budget = Some(100_000);
+        steps.records_per_seat = 49_995;
+    }
+    let parks = park_words(&world).len();
+    let before = seat_words(&world).len();
+    world
+        .seat(&long_generation())
+        .expect("seated once the idle seat whose park was refused was dropped");
+    assert!(
+        park_words(&world).len() > parks,
+        "the idle ring seat's park was not asked"
+    );
+    assert!(
+        world.runtime.parked_for_test().is_empty(),
+        "a full store took a park"
+    );
+    assert!(
+        words_after(&world, before)
+            .iter()
+            .any(|(word, _)| *word == "retire"),
+        "the idle seat was not retired: {:?}",
+        words_after(&world, before)
+    );
+}
+
+/// **The open's spared ring park nests** (the review of 3d4788815, Low): a guard taken inside another open's span
+/// gives back the outer open's spared park when it ends, not nothing, and the outermost gives back nothing.
+///
+/// **Mutation caught:** the guard clearing the cell to nothing (the outer open's park is no longer spared).
+#[test]
+fn the_spared_park_guard_nests() {
+    use crate::execute::SparedPark;
+    let cell = std::rc::Rc::new(std::cell::Cell::new(None));
+    {
+        let _outer = SparedPark::new(std::rc::Rc::clone(&cell));
+        cell.set(Some(7));
+        {
+            let _inner = SparedPark::new(std::rc::Rc::clone(&cell));
+            cell.set(Some(9));
+        }
+        assert_eq!(
+            cell.get(),
+            Some(7),
+            "the inner open cleared the outer open's spared park"
+        );
+    }
+    assert_eq!(cell.get(), None, "the outermost open left a park spared");
 }
 
 /// **The card first, the store last** (AMD's NVMe measurement of 2026-11-17: a one-budget pool counted as card and host

@@ -104,6 +104,25 @@ fn a_cached_prefix_and_its_idle_seat_give_their_shared_blocks_back_together() {
     }
 }
 
+/// **On the joint road an idle ring seat whose park the store refused is cut all the same** (ADR-0069 amendment of
+/// 2026-12-06): the seats that wrote the cached prefixes stand only at their end; each is parked at its end first, the
+/// store (full) refuses it, and the seat is cut, so its prefix gives its blocks back and the third request is seated.
+///
+/// **Mutation caught:** the joint road keeping a ring seat whose park did not land: the request is refused.
+#[test]
+fn the_joint_road_cuts_an_idle_ring_seat_whose_park_was_refused() {
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![script(); 2])
+        .sharing_blocks()
+        .budgeted(1350)
+        .standing_only_at_their_end()
+        .parking();
+    steps.park_room = Some(0);
+    let (seated, drops) = third_request_after_two_cached_prefixes(steps);
+    assert!(seated.is_ok(), "the third request was refused: {seated:?}");
+    assert!(drops >= 1, "the cached prefix was not given back");
+}
+
 /// **The joint road is planned before anything is cut**: only where what frees alone and what the
 /// candidate seats share close the gap, and then the least recently used seats (the order given) that close it.
 ///

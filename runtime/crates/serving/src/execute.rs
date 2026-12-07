@@ -1334,7 +1334,8 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// `Ok(false)` — no store, no room in it, a backend that keeps no copy of such a seat — changed
     /// nothing. A release refused after a park that landed gives the parked copy back and is the
     /// refusal: the seat then holds what it held and its request goes on, or is abandoned by its
-    /// caller.
+    /// caller. A give-back's own failed word is thrown away, but a lost device in it is the answer
+    /// ([`lost_only`]): it fences.
     fn swap_out_seat(
         &mut self,
         slot: RequestSlotId,
@@ -1361,7 +1362,8 @@ pub trait ModelStepExecutor: fmt::Debug {
             return Ok(false);
         }
         if let Err(refusal) = self.release_seat(slot) {
-            let _dropped = self.drop_parked_prefix(handle);
+            // (a lost device in the give-back is the answer: it fences)
+            lost_only(self.drop_parked_prefix(handle))?;
             return Err(refusal);
         }
         Ok(true)
@@ -1371,7 +1373,8 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// caller made first, answering the positions it stands at again — `positions`, or `None` for a
     /// copy the store no longer holds (nothing moved). The parked copy is given back once it is in
     /// the seat. On a seat that rewinds the positions past `positions` of the last block are cut
-    /// again, so the seat holds exactly what it held.
+    /// again, so the seat holds exactly what it held. A give-back's failed word (a release or a drop)
+    /// is thrown away; a lost device in one is the answer ([`lost_only`]).
     fn swap_in_seat(
         &mut self,
         slot: RequestSlotId,
@@ -1383,20 +1386,20 @@ pub trait ModelStepExecutor: fmt::Debug {
         };
         if restored < positions {
             // A copy shorter than the seat stood at is not that seat: given back, and a miss.
-            let _released = self.release_seat(slot);
-            let _dropped = self.drop_parked_prefix(handle);
+            lost_only(self.release_seat(slot))?;
+            lost_only(self.drop_parked_prefix(handle))?;
             return Ok(None);
         }
         if restored > positions && self.seats_rewind() {
             if self.seats_stand_only_at_their_end() {
                 // a cut behind the copy's end would give the whole seat back: a miss, as a shorter copy is
-                let _released = self.release_seat(slot);
-                let _dropped = self.drop_parked_prefix(handle);
+                lost_only(self.release_seat(slot))?;
+                lost_only(self.drop_parked_prefix(handle))?;
                 return Ok(None);
             }
             self.truncate_seat(slot, positions)?;
         }
-        let _dropped = self.drop_parked_prefix(handle);
+        lost_only(self.drop_parked_prefix(handle))?;
         Ok(Some(positions))
     }
 
@@ -12772,13 +12775,27 @@ pub const fn window_reach(window: usize, padding: usize) -> usize {
         .saturating_add(TOP_UP_QUANTUM)
 }
 
-/// **Clears the ring park an open spares** ([`ExecutorFlowRuntime::spared_park`]) when the open ends, by whichever exit:
-/// a park spared past its open would be kept from every later give-back for room.
-struct SparedPark(Rc<Cell<Option<u64>>>);
+/// **Gives the ring park an open spares** ([`ExecutorFlowRuntime::spared_park`]) **back to what it was when the open
+/// began**, when the open ends, by whichever exit: a park spared past its open would be kept from every later give-back
+/// for room. It nests: a guard taken inside another open (a restore's miss runs the open again) restores the outer
+/// open's spared park, not nothing, so the outer open's restore stays spared until the outer guard ends it; the
+/// outermost guard begins and ends at nothing.
+pub(crate) struct SparedPark {
+    cell: Rc<Cell<Option<u64>>>,
+    outer: Option<u64>,
+}
+
+impl SparedPark {
+    /// Holds `cell`'s value now, to be put back when the guard ends.
+    pub(crate) fn new(cell: Rc<Cell<Option<u64>>>) -> Self {
+        let outer = cell.get();
+        Self { cell, outer }
+    }
+}
 
 impl Drop for SparedPark {
     fn drop(&mut self) {
-        self.0.set(None);
+        self.cell.set(self.outer);
     }
 }
 
@@ -16670,6 +16687,29 @@ pub(crate) fn plugin_refused(subject: &'static str, refusal: &PluginRefusal) -> 
         ServingRefusal::DeviceLost { subject, reason }
     } else {
         ServingRefusal::ExecutorRefused { subject, reason }
+    }
+}
+
+/// **Whether a refusal says the backend or its device is lost for good**: [`ServingRefusal::DeviceLost`] (what
+/// [`plugin_refused`] lifts `DEVICE_LOST` and a poisoned lifecycle to) or its flow form. Such a refusal is never thrown
+/// away: it fences.
+pub(crate) const fn serving_device_lost(refusal: &ServingRefusal) -> bool {
+    matches!(
+        refusal,
+        ServingRefusal::DeviceLost { .. }
+            | ServingRefusal::Flow(StepCommitRefusal::ExecutorDeviceLost { .. })
+    )
+}
+
+/// **A give-back's answer with only a lost device kept as a refusal**: `Ok(Some(answer))` where the word answered,
+/// `Ok(None)` where it was refused for anything else (the word failed, and its effect is the caller's to doubt: a copy
+/// may stand, a record stays), and the refusal itself where the device is lost ([`serving_device_lost`]), so a word
+/// whose answer a caller throws away never hides a lost device as "nothing given".
+pub(crate) fn lost_only<T>(answer: ServingResult<T>) -> ServingResult<Option<T>> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(refusal) if serving_device_lost(&refusal) => Err(refusal),
+        Err(_) => Ok(None),
     }
 }
 
@@ -23120,7 +23160,7 @@ impl ExecutorFlowRuntime {
         // executor parks it, so making room before asking is what stops a park that immediately
         // has to be undone.
         let Some(landing) =
-            self.make_room(&mut *executor, &mut store, bytes, PrefixTier::HostMemory)
+            self.make_room(&mut *executor, &mut store, bytes, PrefixTier::HostMemory)?
         else {
             return Ok(());
         };
@@ -23145,8 +23185,11 @@ impl ExecutorFlowRuntime {
             sealed: SealedCopy::default(),
             used,
         };
-        if landing != PrefixTier::HostMemory && !self.demote(&mut *executor, &mut record, landing) {
-            let _dropped = self.drop_store_copy(&mut *executor, handle);
+        if landing != PrefixTier::HostMemory
+            && !self.demote(&mut *executor, &mut record, landing)?
+        {
+            // (a failed word is the store's LRU's to take; a lost device fences)
+            self.drop_store_copy(&mut *executor, handle)?;
             return Ok(());
         }
         store.push(record);
@@ -23252,7 +23295,7 @@ impl ExecutorFlowRuntime {
                         && executor.last_park_short_of_room()
                         && given.is_none_or(|given| bytes > 0 && given > 0 && given < bytes);
                     let gave = if room_may_cure {
-                        self.give_back_oldest_ring_park(&mut *executor, &mut store, sparing)
+                        self.give_back_oldest_ring_park(&mut *executor, &mut store, sparing)?
                     } else {
                         None
                     };
@@ -23297,45 +23340,50 @@ impl ExecutorFlowRuntime {
     /// `sparing`: the store's own LRU, for a newer idle context or a live seat's swap. Answers the bytes the record said
     /// it held (zero where its size was unknown), or `None` where there was none to give, or the device's word failed
     /// (its record then stays, the copy may stand). A record whose copy the device answers gone is removed, frees
-    /// nothing, and the next oldest is given instead.
+    /// nothing, and the next oldest is given instead. A lost device is the refusal, never "nothing to give": it fences.
     fn give_back_oldest_ring_park(
         &self,
         executor: &mut dyn ModelStepExecutor,
         store: &mut Vec<ParkedRecord>,
         sparing: Option<u64>,
-    ) -> Option<u64> {
+    ) -> ServingResult<Option<u64>> {
         loop {
-            let index = store
+            let Some((index, handle)) = store
                 .iter()
                 .enumerate()
                 .filter(|(_, record)| {
                     record.at == PrefixTier::HostMemory && Some(record.handle) != sparing
                 })
                 .min_by_key(|(_, record)| record.used)
-                .map(|(index, _)| index)?;
-            let handle = store.get(index)?.handle;
-            let held = self.drop_store_copy(executor, handle).ok()?;
+                .map(|(index, record)| (index, record.handle))
+            else {
+                return Ok(None);
+            };
+            let Some(held) = self.drop_store_copy(executor, handle)? else {
+                return Ok(None);
+            };
             let record = store.swap_remove(index);
             if held {
-                return Some(record.bytes);
+                return Ok(Some(record.bytes));
             }
         }
     }
 
     /// **Gives the copy `handle` names back to the device's store** ([`ModelStepExecutor::drop_parked_prefix`]): the one
     /// road every copy leaving the store goes through, so a refused ring park may be asked again
-    /// ([`Self::note_ring_store_freed`]) wherever one left, or may have (a failed word). `Ok(false)` is a copy already
-    /// gone.
+    /// ([`Self::note_ring_store_freed`]) wherever one left, or may have (a failed word). `Ok(Some(true))` is a copy
+    /// given back, `Ok(Some(false))` a copy already gone, `Ok(None)` a word the device refused (the copy may stand, the
+    /// caller's record stays); a lost device is the refusal ([`lost_only`]), which every caller propagates: it fences.
     fn drop_store_copy(
         &self,
         executor: &mut dyn ModelStepExecutor,
         handle: u64,
-    ) -> ServingResult<bool> {
+    ) -> ServingResult<Option<bool>> {
         let answer = executor.drop_parked_prefix(handle);
         if !matches!(answer, Ok(false)) {
             self.note_ring_store_freed();
         }
-        answer
+        lost_only(answer)
     }
 
     /// **The store freed a copy** (a swapped seat back or lost, a restored ring park, any copy given back): a refused
@@ -23785,14 +23833,15 @@ impl ExecutorFlowRuntime {
     /// recursively, by this same function — until there is room, and a prefix that falls off the
     /// last tier is gone.
     ///
-    /// Answers which tier has the room, or nothing when no tier will take it.
+    /// Answers which tier has the room, or nothing when no tier will take it; a lost device met on the way is the
+    /// refusal.
     fn make_room(
         &self,
         executor: &mut dyn ModelStepExecutor,
         store: &mut Vec<ParkedRecord>,
         bytes: u64,
         from: PrefixTier,
-    ) -> Option<PrefixTier> {
+    ) -> ServingResult<Option<PrefixTier>> {
         let mut tier = Some(from);
         while let Some(here) = tier {
             let allowance = self.budgets.allowance(here);
@@ -23809,7 +23858,7 @@ impl ExecutorFlowRuntime {
                     .map(|record| record.bytes)
                     .sum();
                 if used + bytes <= allowance {
-                    return Some(here);
+                    return Ok(Some(here));
                 }
                 let Some(index) = store
                     .iter()
@@ -23825,9 +23874,10 @@ impl ExecutorFlowRuntime {
                 };
                 let below = here.below();
                 let moved = match below {
-                    Some(below) => self
-                        .make_room(executor, store, victim.bytes, below)
-                        .is_some_and(|landing| self.demote(executor, &mut victim, landing)),
+                    Some(below) => match self.make_room(executor, store, victim.bytes, below)? {
+                        Some(landing) => self.demote(executor, &mut victim, landing)?,
+                        None => false,
+                    },
                     None => false,
                 };
                 // **Found again by handle, not by `index`.** The recursive `make_room` below may
@@ -23844,7 +23894,7 @@ impl ExecutorFlowRuntime {
                         *slot = victim;
                     }
                 } else {
-                    self.erase(executor, &victim);
+                    self.erase(executor, &victim)?;
                     if let Some(at) = position {
                         store.swap_remove(at);
                     }
@@ -23852,34 +23902,35 @@ impl ExecutorFlowRuntime {
             }
             tier = here.below();
         }
-        None
+        Ok(None)
     }
 
     /// Moves one record from where it is to `landing`, answering whether it arrived.
     ///
     /// The physical half of the cascade: read the bytes out of the tier that holds them, put them in
     /// the tier below, forget the old copy. A move that fails leaves the record where it was and
-    /// answers `false`, so the caller erases rather than believing in a copy that is not there.
+    /// answers `false`, so the caller erases rather than believing in a copy that is not there. A lost device met
+    /// forgetting the old copy is the refusal.
     fn demote(
         &self,
         executor: &mut dyn ModelStepExecutor,
         record: &mut ParkedRecord,
         landing: PrefixTier,
-    ) -> bool {
+    ) -> ServingResult<bool> {
         if landing == record.at {
-            return true;
+            return Ok(true);
         }
         let Some(bytes) = self.read_from(executor, record) else {
-            return false;
+            return Ok(false);
         };
         let Some(sealed) = self.write_to(executor, record, landing, &bytes) else {
-            return false;
+            return Ok(false);
         };
         let was = record.clone();
         record.at = landing;
         record.sealed = sealed;
-        self.erase_at(executor, &was, was.at);
-        true
+        self.erase_at(executor, &was, was.at)?;
+        Ok(true)
     }
 
     /// The bytes of a record, wherever it is.
@@ -23916,23 +23967,29 @@ impl ExecutorFlowRuntime {
     }
 
     /// Forgets a record's copy in the tier it currently names.
-    fn erase(&self, executor: &mut dyn ModelStepExecutor, record: &ParkedRecord) {
-        self.erase_at(executor, record, record.at);
+    fn erase(
+        &self,
+        executor: &mut dyn ModelStepExecutor,
+        record: &ParkedRecord,
+    ) -> ServingResult<()> {
+        self.erase_at(executor, record, record.at)
     }
 
-    /// Forgets a record's copy in `tier`.
+    /// Forgets a record's copy in `tier`: a device word refused leaves the copy to the store's LRU; a lost device is
+    /// the refusal.
     fn erase_at(
         &self,
         executor: &mut dyn ModelStepExecutor,
         record: &ParkedRecord,
         tier: PrefixTier,
-    ) {
+    ) -> ServingResult<()> {
         match tier {
             PrefixTier::HostMemory => {
-                let _dropped = self.drop_store_copy(executor, record.handle);
+                let _held = self.drop_store_copy(executor, record.handle)?;
             }
             tier => self.erase_sealed(record, tier),
         }
+        Ok(())
     }
 
     /// **What a sealed body of `record` in `tier` is bound to**, rebuilt from the record in memory.
@@ -24779,33 +24836,38 @@ impl ExecutorFlowRuntime {
     }
 
     /// **The swapped copy of `slot` is gone**: the record stays, with no handle, so the seat is
-    /// known to hold nothing until its request ends (its residency is then nothing).
-    fn lose_swap(&self, slot: RequestSlotId) {
+    /// known to hold nothing until its request ends (its residency is then nothing). The record is
+    /// settled before the copy is given back, so a lost device in the give-back (the refusal) leaves
+    /// no record naming it.
+    fn lose_swap(&self, slot: RequestSlotId) -> ServingResult<()> {
         self.note_ring_store_freed();
         if let Some(mut record) = self.swap_record(slot) {
-            if let Some(handle) = record.handle.take()
+            let handle = record.handle.take();
+            self.set_swap_record(slot, Some(record));
+            if let Some(handle) = handle
                 && let Ok(mut executor) = self.executor.try_borrow_mut()
             {
-                let _dropped = self.drop_store_copy(&mut *executor, handle);
+                let _held = self.drop_store_copy(&mut *executor, handle)?;
             }
-            self.set_swap_record(slot, Some(record));
         }
+        Ok(())
     }
 
     /// **Forgets the request swapped out of `slot`**, giving its parked copy back: its request
-    /// ended or was abandoned while it was out. Answers whether there was one.
-    fn forget_swap(&self, slot: RequestSlotId) -> bool {
+    /// ended or was abandoned while it was out. Answers whether there was one; the record goes
+    /// first, and a lost device in the give-back is the refusal.
+    fn forget_swap(&self, slot: RequestSlotId) -> ServingResult<bool> {
         let Some(record) = self.swap_record(slot) else {
-            return false;
+            return Ok(false);
         };
+        self.set_swap_record(slot, None);
         if let Some(handle) = record.handle
             && let Ok(mut executor) = self.executor.try_borrow_mut()
         {
             // (the copy leaves the device's store: a refused ring park may fit now)
-            let _dropped = self.drop_store_copy(&mut *executor, handle);
+            let _held = self.drop_store_copy(&mut *executor, handle)?;
         }
-        self.set_swap_record(slot, None);
-        true
+        Ok(true)
     }
 
     /// **The refusal a newcomer gets while a request is swapped out** (ADR-0055), or `None`: the
@@ -27497,7 +27559,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // newcomer waits at the head of its queue like any request the pool cannot hold now.
         // (no ring park is spared past the open that restores it, by any exit: an open refused before its restore, or
         // after it, spares nothing more)
-        let _spared = SparedPark(Rc::clone(&self.spared_park));
+        let _spared = SparedPark::new(Rc::clone(&self.spared_park));
         if let Some(refusal) = self.held_for_swapped(&plan) {
             return Err(refusal);
         }
@@ -27883,9 +27945,10 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 // in the seat): the context stands in the seat again, and is parked anew when it leaves. The record
                 // goes with the copy, or where the device answers it gone already; only a failed word keeps both, and
                 // the store's LRU takes them
+                // (a lost device is the refusal: the turn does not step on a fenced device)
                 let dropped = self.drop_store_copy(&mut *executor, handle);
                 drop(executor);
-                if dropped.is_ok() {
+                if dropped?.is_some() {
                     self.forget_parked(handle);
                 } else {
                     self.touch_parked(handle);
@@ -28321,7 +28384,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
                             &mut *executor,
                             &mut store,
                             self.spared_park.get(),
-                        )
+                        )?
                         .is_none()
                     {
                         break;
@@ -28407,7 +28470,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
             Err(refusal) => {
                 let _released = executor.release_seat(slot);
                 drop(executor);
-                self.lose_swap(slot);
+                self.lose_swap(slot)?;
                 return Err(refusal);
             }
         };
@@ -28418,7 +28481,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 .executor
                 .try_borrow_mut()
                 .map(|mut executor| executor.release_seat(slot));
-            self.lose_swap(slot);
+            self.lose_swap(slot)?;
             counts.lost = counts.lost.saturating_add(1);
             self.swap_counts.set(counts);
             return Ok(crate::ports::SwapIn::Lost);
@@ -28516,7 +28579,9 @@ impl FlowRuntime for ExecutorFlowRuntime {
             .is_ok_and(|mut staged| staged.remove(&slot.get()))
         {
             eprintln!("tenta serve staged_request_ended slot={}", slot.get());
-            self.forget_swap(slot);
+            // (this word answers nothing: a lost device in the give-back is answered by the adapter's own fence at the
+            // next word, as the release's below is)
+            let _swapped = self.forget_swap(slot);
             self.forget_residency(slot);
             if let Ok(mut executor) = self.executor.try_borrow_mut() {
                 let _released = executor.release_seat(slot);
@@ -28546,7 +28611,8 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 slot.get(),
                 ahead_why.replace(' ', "-")
             );
-            self.forget_swap(slot);
+            // (answered at the next word where the device is lost, as above)
+            let _swapped = self.forget_swap(slot);
             self.forget_residency(slot);
             if let Ok(mut executor) = self.executor.try_borrow_mut() {
                 let _released = executor.release_seat(slot);
@@ -28555,7 +28621,8 @@ impl FlowRuntime for ExecutorFlowRuntime {
         }
         // **A request that ended while swapped out leaves its seat holding nothing** (ADR-0055):
         // its parked copy goes back and no residency is described.
-        if self.forget_swap(slot) {
+        // (a give-back that failed, or met a lost device the next word answers, forgot the record all the same)
+        if !matches!(self.forget_swap(slot), Ok(false)) {
             self.forget_residency(slot);
             if let Ok(mut executor) = self.executor.try_borrow_mut() {
                 let _released = executor.release_seat(slot);
@@ -28605,8 +28672,9 @@ impl FlowRuntime for ExecutorFlowRuntime {
         self.forget_residency(slot);
         self.set_active(slot, false);
         self.release_attached(slot);
-        // A request abandoned while swapped out gives its parked copy back too (ADR-0055).
-        self.forget_swap(slot);
+        // A request abandoned while swapped out gives its parked copy back too (ADR-0055); a lost
+        // device in the give-back is the answer.
+        self.forget_swap(slot)?;
         let mut executor =
             self.executor
                 .try_borrow_mut()

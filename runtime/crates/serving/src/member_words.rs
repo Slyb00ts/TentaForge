@@ -500,9 +500,9 @@ impl MirroredWord {
                 executor.unpark_prefix(slot(*seat), *handle).map(drop)
             }
             Self::DropParkedPrefix { handle } => {
-                // (a member's answer is its own: the leader's record follows the leader's word)
-                let _dropped = executor.drop_parked_prefix(*handle);
-                Ok(())
+                // (a member's answer is its own: the leader's record follows the leader's word; only a lost device is
+                // the member's refusal, which breaks the group)
+                crate::execute::lost_only(executor.drop_parked_prefix(*handle)).map(drop)
             }
             Self::AdmitParkedPrefix {
                 handle,
@@ -1383,7 +1383,26 @@ mod tests {
         fn last_device_occupancy(&self) -> Option<Duration> {
             None
         }
+        fn drop_parked_prefix(&mut self, handle: u64) -> ServingResult<bool> {
+            self.note(format!("drop {handle}"));
+            match handle {
+                LOST_DROP => Err(ServingRefusal::DeviceLost {
+                    subject: "a test",
+                    reason: "lost".to_owned(),
+                }),
+                REFUSED_DROP => Err(ServingRefusal::ExecutorRefused {
+                    subject: "a test",
+                    reason: "refused".to_owned(),
+                }),
+                _ => Ok(false),
+            }
+        }
     }
+
+    /// The handle whose drop [`Recording`] answers with a lost device.
+    const LOST_DROP: u64 = 13;
+    /// The handle whose drop [`Recording`] refuses for an ordinary reason.
+    const REFUSED_DROP: u64 = 14;
 
     /// A list both ends of a test hold.
     type Shared<T> = Rc<RefCell<Vec<T>>>;
@@ -1599,6 +1618,25 @@ mod tests {
             broken.borrow().is_empty(),
             "refused before stating: nothing to break"
         );
+    }
+
+    /// **A member's drop of a parked copy is its own answer, but a lost device is its refusal** (the review of
+    /// 3d4788815): a drop the member's executor refuses for an ordinary reason, or answers with a copy gone, is applied;
+    /// one it answers with a lost device is the word's refusal, so the member's host breaks the group.
+    ///
+    /// **Mutation caught:** the drop's answer thrown away whatever it was (the lost device's word is applied).
+    #[test]
+    fn a_members_drop_answers_only_a_lost_device() {
+        let (mut member, _ran) = Recording::new();
+        for handle in [REFUSED_DROP, 1] {
+            MirroredWord::DropParkedPrefix { handle }
+                .apply(&mut member)
+                .expect("an ordinary drop's answer is the member's own");
+        }
+        assert!(matches!(
+            MirroredWord::DropParkedPrefix { handle: LOST_DROP }.apply(&mut member),
+            Err(ServingRefusal::DeviceLost { .. })
+        ));
     }
 
     /// **A follower stops at the first word its executor refuses** (review M2), a seat-changing
