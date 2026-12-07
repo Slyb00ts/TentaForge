@@ -659,3 +659,224 @@ fn oracle_drift_of(name: &str, path: &str) {
         }
     }
 }
+
+/// **The exact affine product is its definition, token by token** (S5 of the release door): a plane of 4-bit codes at
+/// group 64 (`F32` scales and biases, 162 rows: past one interleave group, a padded tail and a part tile of rows)
+/// multiplied against eleven tokens (a part tile of tokens) equals an `f64` product of the same `fma(s, q, b)` values
+/// within `2^-16` of the sum of the terms' sizes and, bit for bit, each (row, token)'s sixteen lanes over the columns in
+/// order; a token alone answers the same bits as inside the eleven; and under half weights every weight is read once in
+/// half.
+///
+/// **Mutation.** Read a row's steps in another order, put token `t`'s row at `o · tokens + t`, let a tile carry one
+/// lane's sum into another (row, token), or let the half weights keep `f32`: an assertion fails.
+#[test]
+fn the_affine_product_is_its_definition_token_by_token() {
+    use tenta_execution_artifact::{AffineScaleEncoding, AffineSource, write_affine_resident};
+    let (rows, columns, tokens) = (162_usize, 256_usize, 11_usize);
+    let layout = AffineResident::new(4, 64).expect("4 bits at group 64");
+    let mut rng = 0x5eed_u64;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let words: Vec<u8> = (0..rows * columns / 2).map(|_| next() as u8).collect();
+    let groups = rows * columns / 64;
+    let scales: Vec<u8> = (0..groups)
+        .flat_map(|_| (((next() % 1000) as f32 + 1.0) * 1e-4).to_le_bytes())
+        .collect();
+    let biases: Vec<u8> = (0..groups)
+        .flat_map(|_| (((next() % 2000) as f32 - 1000.0) * 1e-4).to_le_bytes())
+        .collect();
+    let mut plane = vec![0_u8; layout.tensor_bytes(rows, columns).expect("bytes")];
+    write_affine_resident(
+        &AffineSource {
+            layout,
+            rows,
+            columns,
+            words: &words,
+            scales: &scales,
+            biases: &biases,
+            encoding: AffineScaleEncoding::F32,
+        },
+        &mut plane,
+    )
+    .expect("the resident plane");
+    let input: Vec<f32> = (0..tokens * columns)
+        .map(|_| ((next() % 2001) as f32 - 1000.0) * 1e-3)
+        .collect();
+    let out =
+        affine_product(false, layout, &plane, rows, columns, &input, tokens).expect("the product");
+    assert_eq!(out.len(), tokens * rows);
+    // the product's tiles change no bit: each (row, token) is its sixteen lanes over the columns in order
+    for row in 0..rows {
+        let weights =
+            tenta_execution_artifact::read_affine_resident_row(layout, &plane, row, columns)
+                .expect("a row");
+        for token in 0..tokens {
+            let mut acc = [0.0_f32; crate::dense_kernels::LANES];
+            for (w, x) in weights.as_chunks::<16>().0.iter().zip(
+                input[token * columns..(token + 1) * columns]
+                    .as_chunks::<16>()
+                    .0,
+            ) {
+                for lane in 0..16 {
+                    let product = w[lane] * x[lane];
+                    acc[lane] += product;
+                }
+            }
+            assert_eq!(
+                out[token * rows + row].to_bits(),
+                crate::dense_kernels::reduce(&acc).to_bits(),
+                "row {row} token {token}: the tile moved a bit"
+            );
+        }
+    }
+    for row in 0..rows {
+        let weights =
+            tenta_execution_artifact::read_affine_resident_row(layout, &plane, row, columns)
+                .expect("a row");
+        for token in 0..tokens {
+            let x = &input[token * columns..(token + 1) * columns];
+            let exact: f64 = weights
+                .iter()
+                .zip(x)
+                .map(|(w, x)| f64::from(*w) * f64::from(*x))
+                .sum();
+            let size: f64 = weights
+                .iter()
+                .zip(x)
+                .map(|(w, x)| (f64::from(*w) * f64::from(*x)).abs())
+                .sum();
+            let got = f64::from(out[token * rows + row]);
+            assert!(
+                (got - exact).abs() <= size * 2_f64.powi(-16),
+                "row {row} token {token}: {got} against {exact}"
+            );
+        }
+    }
+    for token in 0..tokens {
+        let alone = affine_product(
+            false,
+            layout,
+            &plane,
+            rows,
+            columns,
+            &input[token * columns..(token + 1) * columns],
+            1,
+        )
+        .expect("one token");
+        for row in 0..rows {
+            assert_eq!(
+                alone[row].to_bits(),
+                out[token * rows + row].to_bits(),
+                "row {row} token {token}"
+            );
+        }
+    }
+    let halved = affine_product(true, layout, &plane, rows, columns, &input[..columns], 1)
+        .expect("half weights");
+    let weights: Vec<f32> =
+        tenta_execution_artifact::read_affine_resident_row(layout, &plane, 0, columns)
+            .expect("row 0")
+            .iter()
+            .map(|w| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*w)))
+            .collect();
+    let mut acc = [0.0_f32; crate::dense_kernels::LANES];
+    for (w, x) in weights
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(input[..columns].as_chunks::<16>().0)
+    {
+        for lane in 0..16 {
+            let product = w[lane] * x[lane];
+            acc[lane] += product;
+        }
+    }
+    assert_eq!(
+        halved[0].to_bits(),
+        crate::dense_kernels::reduce(&acc).to_bits()
+    );
+}
+
+/// **The affine row decoder answers the definition's values bit for bit** (`read_affine_resident_row`): every bit width
+/// from 2 to 8 at groups 32, 64 and 128 where the layout admits them, over a plane of arbitrary bytes (64 rows, past one
+/// interleave group, of 384 columns), every row.
+///
+/// **Mutation.** Read a chunk from the odd half first, a code from one byte alone, or a group's bias for its scale:
+/// a value differs.
+#[test]
+fn the_affine_row_decoder_answers_the_definitions_values() {
+    let (rows, columns) = (64_usize, 384_usize);
+    let mut state = 0x9e37_79b9_u32;
+    let mut checked = 0;
+    for bits in 2..=8 {
+        for group in [32, 64, 128] {
+            let Ok(layout) = AffineResident::new(bits, group) else {
+                continue;
+            };
+            let length = layout.tensor_bytes(rows, columns).expect("bytes");
+            let plane: Vec<u8> = (0..length)
+                .map(|index| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    // finite headers: a scale's and a bias's top byte kept small
+                    if index % 4 == 3 {
+                        (state as u8) & 0x3f
+                    } else {
+                        state as u8
+                    }
+                })
+                .collect();
+            let mut out = vec![0.0_f32; columns];
+            for row in 0..rows {
+                decode_affine_row(layout, &plane, row, columns, &mut out).expect("a row");
+                let want = tenta_execution_artifact::read_affine_resident_row(
+                    layout, &plane, row, columns,
+                )
+                .expect("the definition");
+                for (column, (got, want)) in out.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "bits {bits} group {group} row {row} column {column}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 7, "only {checked} settings were checked");
+}
+
+/// **Rounding to half is the definition's** (`tenta_quant`'s `f32_to_fp16` then `fp16_to_f32`): every `f32` whose bits
+/// are a multiple of 997 (4.3 million values over every exponent, both signs, the ties and the binade edges among them),
+/// and the edges themselves, answer the same bits.
+///
+/// **Mutation.** Round ties away from zero, or take the fast road in the top binade: a value differs.
+#[test]
+fn rounding_to_half_is_the_definitions() {
+    let check = |bits: u32| {
+        let value = f32::from_bits(bits);
+        let want = tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(value));
+        let got = rounded_to_half(value);
+        assert!(
+            got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+            "{bits:#010x}: {got} against {want}"
+        );
+    };
+    for bits in (0..=u32::MAX).step_by(997) {
+        check(bits);
+    }
+    for exponent in [112_u32, 113, 141, 142, 143] {
+        for low in [
+            0_u32, 0x0fff, 0x1000, 0x1001, 0x1fff, 0x2000, 0x3000, 0x7f_e000, 0x7f_f000, 0x7f_ffff,
+        ] {
+            check(exponent << 23 | low);
+            check(1 << 31 | exponent << 23 | low);
+        }
+    }
+}

@@ -395,6 +395,11 @@ impl DenseProgram {
 
     /// **Every plane and the embedding lie inside a weights arena of `weights_len` bytes** (checked at the seal, so a step never reads outside it).
     pub(crate) fn admit_arena(&self, weights_len: usize) -> io::Result<()> {
+        // a Gemma 4 program reads its planes, its word table and its tied head through its body alone, each in the
+        // encoding the file stores it (an MLX release's affine table is no `Q6_K` row), so the body answers for them
+        if let Some(body) = &self.gemma4 {
+            return body.admit_arena(weights_len);
+        }
         let arena = |offset: usize, length: usize| {
             offset
                 .checked_add(length)
@@ -422,9 +427,6 @@ impl DenseProgram {
             self.vocabulary * self.embedding_row_bytes,
         ) {
             return Err(invalid("a plane lies outside the weights arena"));
-        }
-        if let Some(body) = &self.gemma4 {
-            body.admit_arena(weights_len)?;
         }
         Ok(())
     }

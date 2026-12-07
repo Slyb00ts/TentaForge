@@ -50,11 +50,12 @@ use crate::kv_arena::{KvRecord, KvRun, KvView, Reading, Side, Writing};
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
+use tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
 use tenta_cpu_simd::{Isa, WorkerPool};
 use tenta_execution_artifact::{
-    GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_VALUES_FROM_KEYS,
-    Gemma4Metadata, ResidentMetadata,
+    AffineResident, GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K,
+    GEMMA4_VALUES_FROM_KEYS, Gemma4Metadata, ResidentMetadata,
 };
 use tenta_pool_runtime::{KvRows, RowPlace};
 use tenta_schedule::rotary::{
@@ -70,10 +71,12 @@ fn invalid(reason: impl Into<String>) -> io::Error {
 const Q6_K_STEP_BYTES: usize = 210;
 
 /// **A matrix of the weights arena**, as the integer product (or the `F16` product) reads it: row-major, its rows whole
-/// 256-column steps of its encoding.
+/// 256-column steps of its encoding; or a matrix of an MLX release in the affine resident layout (`affine`), which only
+/// the exact product reads (the oracle's, [`affine_product`]).
 #[derive(Clone, Copy, Debug)]
 struct Plane {
     geometry: PlaneGeometry,
+    affine: Option<AffineResident>,
 }
 
 impl Plane {
@@ -97,6 +100,23 @@ impl Plane {
         weights
             .get(self.range()?)
             .ok_or_else(|| invalid("a Gemma 4 plane lies outside the weights arena"))
+    }
+
+    /// **Row `row` of a table as `f32`, each value times `scale`** (the word table's gather): a `Q6_K` row by
+    /// [`gathered_row`], an affine row as the resident layout reads it (`fma(s, q, b)`), then scaled.
+    fn gathered(&self, weights: &[u8], row: usize, scale: f32, out: &mut [f32]) -> io::Result<()> {
+        match self.affine {
+            None => {
+                gathered_row(self.row(weights, row)?, scale, out);
+            }
+            Some(layout) => {
+                decode_affine_row(layout, self.bytes(weights)?, row, self.columns(), out)?;
+                for value in out.iter_mut() {
+                    *value *= scale;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The bytes of one row (a table row read by gather).
@@ -197,6 +217,34 @@ impl Sources<'_> {
     /// The matrix `name`: `rows` outputs of `columns` inputs in `encoding`, row-major in the weights span.
     fn matrix(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> io::Result<Plane> {
         let source = self.source(name)?;
+        // an MLX release's matrix, in the encoding the file stores it (ADR-0070): the affine resident layout
+        if source.destination_encoding == MLX_AFFINE_RESIDENT {
+            let layout = tenta_schedule::dense::affine_of(source)?;
+            let length = layout
+                .tensor_bytes(rows, columns)
+                .map_err(|error| invalid(format!("`{name}`: {error}")))?;
+            if source.destination_span != 0
+                || source.destination_rows as usize != rows
+                || source.destination_columns as usize != columns
+                || source.destination_length != length as u64
+            {
+                return Err(invalid(format!(
+                    "`{name}` is not {rows} rows of {columns} columns in the affine resident layout"
+                )));
+            }
+            return Ok(Plane {
+                geometry: PlaneGeometry {
+                    encoding: MLX_AFFINE_RESIDENT,
+                    rows,
+                    padding: 0,
+                    columns,
+                    block_bytes: layout.step_bytes(),
+                    length: source.destination_length,
+                    offset: source.destination_offset,
+                },
+                affine: Some(layout),
+            });
+        }
         let step_bytes = match encoding {
             Q4_0_SOURCE => crate::encoder_int::Q4_0_STEP_BYTES,
             GEMMA4_Q6_K => Q6_K_STEP_BYTES,
@@ -235,40 +283,270 @@ impl Sources<'_> {
                 length: source.destination_length,
                 offset: source.destination_offset,
             },
+            affine: None,
         })
     }
 
-    /// The `F32` vector `name` of `count` values, copied out of the constants span.
+    /// The `F32` vector `name` of `count` values, copied out of the constants span; a release's `BF16` vector widened
+    /// exactly.
     fn vector(&mut self, name: &str, count: usize) -> io::Result<Vec<f32>> {
         let source = self.source(name)?;
         let start = usize::try_from(source.destination_offset)
             .map_err(|_| invalid(format!("`{name}` lies past this host's addresses")))?;
+        let width = match source.destination_encoding {
+            GEMMA4_F32 => 4,
+            GEMMA4_BF16 => 2,
+            _ => 0,
+        };
         // span 1: the image's constants
         if source.destination_span != 1
-            || source.destination_encoding != GEMMA4_F32
-            || source.destination_length != (count * 4) as u64
+            || width == 0
+            || source.destination_length != (count * width) as u64
         {
             return Err(invalid(format!(
-                "`{name}` is not {count} F32 values in the constants span"
+                "`{name}` is not {count} F32 or BF16 values in the constants span"
             )));
         }
         let bytes = self
             .constants
-            .get(start..start + count * 4)
+            .get(start..start + count * width)
             .ok_or_else(|| invalid(format!("`{name}` lies past the constants span")))?;
         let mut out = Vec::new();
         out.try_reserve_exact(count)
             .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error.to_string()))?;
-        out.extend(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|word| f32::from_le_bytes(*word)),
-        );
-        self.copied += (count * 4) as u64;
+        if width == 4 {
+            out.extend(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| f32::from_le_bytes(*word)),
+            );
+        } else {
+            out.extend(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|half| f32::from_bits(u32::from(u16::from_le_bytes(*half)) << 16)),
+            );
+        }
+        self.copied += (count * width) as u64;
         Ok(out)
     }
+}
+
+/// **`value` rounded once to half, as `f32`**: `fp16_to_f32(f32_to_fp16(value))` (`tenta_quant`'s, the definition) bit
+/// for bit. Where the half is normal and below its largest binade the ten kept bits are rounded to nearest even by one
+/// integer add, whose carry moves the exponent by itself; elsewhere (zero, a subnormal, the top binade, an infinity or a
+/// NaN) the definition answers (`gemma4_engine_tests::rounding_to_half_is_the_definitions`).
+#[inline]
+pub(crate) fn rounded_to_half(value: f32) -> f32 {
+    let bits = value.to_bits();
+    let exponent = (bits >> 23) & 0xff;
+    // half exponents -14 ..= 14: a normal half whose rounding cannot pass 65504
+    if (113..=141).contains(&exponent) {
+        let rounded = bits.wrapping_add(0x0fff + ((bits >> 13) & 1)) & !0x1fff;
+        return f32::from_bits(rounded);
+    }
+    tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(value))
+}
+
+/// **Row `row` of an affine resident plane as `f32`**, `fma(s, q, b)` a value: the values of
+/// `tenta_execution_artifact::read_affine_resident_row` (the definition), read a step at a time with the step's header
+/// loaded once and each code read from its two bytes, so the oracle's walk of a 31B release takes hours less
+/// (`gemma4_engine_tests::the_affine_row_decoder_answers_the_definitions_values`).
+pub(crate) fn decode_affine_row(
+    layout: AffineResident,
+    plane: &[u8],
+    row: usize,
+    columns: usize,
+    out: &mut [f32],
+) -> io::Result<()> {
+    use tenta_execution_artifact::{AFFINE_CHUNK_COLUMNS, AFFINE_STEP_COLUMNS};
+    let steps = layout
+        .steps(columns)
+        .map_err(|error| invalid(format!("an affine row: {error}")))?;
+    if out.len() != columns {
+        return Err(invalid("an affine row's values are not its columns"));
+    }
+    let bits = layout.bits() as usize;
+    let mask = (1_u32 << bits) - 1;
+    let group = layout.group();
+    let (header, step_bytes) = (layout.header_bytes(), layout.step_bytes());
+    let mut scales = [0.0_f32; AFFINE_STEP_COLUMNS];
+    let mut biases = [0.0_f32; AFFINE_STEP_COLUMNS];
+    for (step, values) in out
+        .as_chunks_mut::<AFFINE_STEP_COLUMNS>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let start = layout
+            .step_offset(row, step, steps)
+            .map_err(|error| invalid(format!("an affine row: {error}")))?;
+        let source = plane
+            .get(start..start + step_bytes)
+            .ok_or_else(|| invalid("an affine row lies outside its plane"))?;
+        let groups = AFFINE_STEP_COLUMNS / group;
+        for index in 0..groups {
+            let at = 8 * index;
+            scales[index] =
+                f32::from_le_bytes([source[at], source[at + 1], source[at + 2], source[at + 3]]);
+            biases[index] = f32::from_le_bytes([
+                source[at + 4],
+                source[at + 5],
+                source[at + 6],
+                source[at + 7],
+            ]);
+        }
+        let codes = &source[header..];
+        // 4 and 8 bits, the releases' widths: a chunk's eight codes are one word (two for 8 bits), read whole
+        if bits == 4 || bits == 8 {
+            for (chunk, out) in values
+                .as_chunks_mut::<AFFINE_CHUNK_COLUMNS>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let at = layout.chunk_offset(chunk);
+                let index = chunk * AFFINE_CHUNK_COLUMNS / group;
+                let (scale, bias) = (scales[index], biases[index]);
+                if bits == 4 {
+                    let word = u32::from_le_bytes([
+                        codes[at],
+                        codes[at + 1],
+                        codes[at + 2],
+                        codes[at + 3],
+                    ]);
+                    for (lane, value) in out.iter_mut().enumerate() {
+                        *value = scale.mul_add(((word >> (4 * lane)) & 15) as f32, bias);
+                    }
+                } else {
+                    for (lane, value) in out.iter_mut().enumerate() {
+                        *value = scale.mul_add(f32::from(codes[at + lane]), bias);
+                    }
+                }
+            }
+            continue;
+        }
+        for (column, value) in values.iter_mut().enumerate() {
+            let bit = (column % AFFINE_CHUNK_COLUMNS) * bits;
+            let at = layout.chunk_offset(column / AFFINE_CHUNK_COLUMNS) + bit / 8;
+            let window =
+                u32::from(codes[at]) | u32::from(codes.get(at + 1).copied().unwrap_or(0)) << 8;
+            let code = (window >> (bit % 8)) & mask;
+            let index = column / group;
+            *value = scales[index].mul_add(code as f32, biases[index]);
+        }
+    }
+    Ok(())
+}
+
+/// **The exact product of an MLX affine plane** (the oracle's, S5 of the release door): each row read as the resident
+/// layout reads it (`fma(s, q, b)` a value, `read_affine_resident_row`), multiplied against each token's activations in
+/// the definition of `dense_kernels`' exact product: sixteen lanes, column `k` into lane `k mod 16` in increasing order,
+/// `acc + w · x` a separate multiply and add each rounded once, the lanes summed in the fixed tree
+/// (`dense_kernels::reduce`). Rows are shared out over the host's threads; a row's bits are its own. Token-major,
+/// `out[t · rows + o]`. `half_weights` rounds each weight once to half first (the declared half operands).
+pub(crate) fn affine_product(
+    half_weights: bool,
+    layout: AffineResident,
+    plane: &[u8],
+    rows: usize,
+    columns: usize,
+    input: &[f32],
+    tokens: usize,
+) -> io::Result<Vec<f32>> {
+    use crate::dense_kernels::{LANES, reduce};
+    if input.len() != tokens * columns || !columns.is_multiple_of(LANES) {
+        return Err(invalid(
+            "an affine product's activations are not its tokens' rows",
+        ));
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(rows.max(1));
+    let band = rows.div_ceil(threads);
+    let mut bands: Vec<io::Result<Vec<f32>>> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|index| {
+                scope.spawn(move || -> io::Result<Vec<f32>> {
+                    let first = index * band;
+                    let last = (first + band).min(rows);
+                    let mut out = vec![0.0_f32; (last.saturating_sub(first)) * tokens];
+                    // a tile of `ROWS` decoded rows against `TOKENS` tokens: each (row, token) keeps its own sixteen
+                    // lanes, fed column by column in increasing order, so the tile changes no bit; it reads each
+                    // token's activations once a tile of rows instead of once a row
+                    const ROWS: usize = 4;
+                    const TOKENS: usize = 8;
+                    let mut weights = vec![0.0_f32; ROWS * columns];
+                    let mut row = first;
+                    while row < last {
+                        let held = ROWS.min(last - row);
+                        for (offset, decoded) in
+                            weights.chunks_exact_mut(columns).take(held).enumerate()
+                        {
+                            decode_affine_row(layout, plane, row + offset, columns, decoded)?;
+                            if half_weights {
+                                for weight in decoded.iter_mut() {
+                                    *weight = rounded_to_half(*weight);
+                                }
+                            }
+                        }
+                        let mut token = 0;
+                        while token < tokens {
+                            let taken = TOKENS.min(tokens - token);
+                            let mut acc = [[[0.0_f32; LANES]; TOKENS]; ROWS];
+                            for chunk in 0..columns / LANES {
+                                let at = chunk * LANES;
+                                for (r, sums) in acc.iter_mut().enumerate().take(held) {
+                                    let w = &weights[r * columns + at..r * columns + at + LANES];
+                                    for (t, lanes) in sums.iter_mut().enumerate().take(taken) {
+                                        let x = &input[(token + t) * columns + at
+                                            ..(token + t) * columns + at + LANES];
+                                        for lane in 0..LANES {
+                                            let product = w[lane] * x[lane];
+                                            lanes[lane] += product;
+                                        }
+                                    }
+                                }
+                            }
+                            for (r, sums) in acc.iter().enumerate().take(held) {
+                                for (t, lanes) in sums.iter().enumerate().take(taken) {
+                                    out[(row + r - first) * tokens + token + t] = reduce(lanes);
+                                }
+                            }
+                            token += taken;
+                        }
+                        row += held;
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        bands = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(invalid("an affine product's thread panicked")))
+            })
+            .collect();
+    });
+    let mut out = vec![0.0_f32; tokens * rows];
+    for (index, band_rows) in bands.into_iter().enumerate() {
+        let band_rows = band_rows?;
+        let first = index * band;
+        let count = band_rows.len() / tokens.max(1);
+        for local in 0..count {
+            for token in 0..tokens {
+                out[token * rows + first + local] = band_rows[local * tokens + token];
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `0.5 x (1 + tanh(√(2/π) (x + 0.044715 x³)))`, the tanh GELU of the release (`gelu_pytorch_tanh`), in `f64` with
@@ -576,6 +854,20 @@ impl DenseProgram {
         } else {
             None
         };
+        // the per-layer table is gathered as `Q6_K` rows and its projection is an `F16` product: an MLX release that
+        // stores either as affine codes is refused by name, never read in another encoding
+        if let Some((table, projection, _)) = &per_layer_tables {
+            for (plane, name) in [
+                (table, tenta_execution_artifact::GEMMA4_TABLE_SOURCE),
+                (projection, "per_layer_model_proj.weight"),
+            ] {
+                if plane.affine.is_some() {
+                    return Err(invalid(format!(
+                        "`{name}` is stored as MLX affine codes, which the CPU's Gemma 4 program does not read there"
+                    )));
+                }
+            }
+        }
         let output_norm = sources.vector("output_norm.weight", hidden)?;
         let sliding_frequencies = sliding_head.map_or_else(Vec::new, |head| {
             half_frequencies(head, f32::from_bits(block.sliding_rope_base_bits))
@@ -703,6 +995,24 @@ impl Gemma4Body {
                 input
             };
             for (plane, out) in planes.iter().zip(outs.iter_mut()) {
+                if let Some(layout) = plane.affine {
+                    // the declared half operands (the oracle's drift draws): the weight read as the device stages it,
+                    // `half(fma(s, q, b))`, as the activations are once in half
+                    #[cfg(feature = "drift-control")]
+                    let half_weights = crate::gemma4_oracle::declared_half_operands();
+                    #[cfg(not(feature = "drift-control"))]
+                    let half_weights = false;
+                    **out = affine_product(
+                        half_weights,
+                        layout,
+                        plane.bytes(weights)?,
+                        plane.rows(),
+                        plane.columns(),
+                        input,
+                        count,
+                    )?;
+                    continue;
+                }
                 let quant = match plane.geometry.encoding {
                     Q4_0_SOURCE => Quant::Q40,
                     GEMMA4_Q6_K => Quant::Q6K,
@@ -732,6 +1042,11 @@ impl Gemma4Body {
                 read_out(&scratch, out);
             }
             return Ok(());
+        }
+        if planes.iter().any(|plane| plane.affine.is_some()) {
+            return Err(invalid(
+                "the CPU's integer Gemma 4 product reads no MLX affine plane (the exact product, the oracle's, does)",
+            ));
         }
         let columns = planes.first().map_or(0, |plane| plane.columns());
         let mut quantised: Vec<(IntFormat, Activations)> = Vec::with_capacity(2);
@@ -984,11 +1299,12 @@ impl Gemma4Body {
             .collect();
         let mut state = vec![0.0_f32; count * hidden];
         for (row, token) in tokens.iter().enumerate() {
-            gathered_row(
-                self.embedding.row(weights, *token as usize)?,
+            self.embedding.gathered(
+                weights,
+                *token as usize,
                 self.embedding_scale,
                 &mut state[row * hidden..(row + 1) * hidden],
-            );
+            )?;
         }
         let width = self.layers.len() * self.per_layer;
         let mut inputs = self.per_layer_inputs(program, weights, &state, &tokens)?;

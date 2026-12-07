@@ -489,16 +489,45 @@ fn gemma4_31b_answers_the_oracle_within_twice_its_drift() {
     answers_the_oracle_within_twice_its_drift(image);
 }
 
+/// [`gemma4_e2b_answers_the_oracle_within_twice_its_drift`] on the 31B's 4-bit MLX release (S5 of the release door): the
+/// oracle reads the release's affine planes in their own layout (`gemma4_engine::affine_product`, the exact product of
+/// `fma(s, q, b)`; under the declared half operands each weight once in half, as the device stages it), and the lone
+/// decode row's own affine order is held to the same bound.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_31b_4bit_release_answers_the_oracle_within_twice_its_drift() {
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    answers_the_oracle_within_twice_its_drift(&image);
+}
+
+/// [`gemma4_31b_4bit_release_answers_the_oracle_within_twice_its_drift`] on the 8-bit MLX release.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_31b_8bit_release_answers_the_oracle_within_twice_its_drift() {
+    let Some(image) = Image::g31b_8bit() else {
+        return;
+    };
+    answers_the_oracle_within_twice_its_drift(&image);
+}
+
 fn answers_the_oracle_within_twice_its_drift(image: &Image) {
     // the batch's tile for every row (`--decode-precision exact`), and a lone decode row's own order (the default since
     // the owner's exception of 2026-12-05): both within the bound
+    // the oracle's rows and drift are a function of the prompt and the tokens fed: a pass that fed the same tokens reads
+    // them back instead of walking the CPU oracle again
+    let mut kept = std::collections::HashMap::new();
     for lone in [false, true] {
         println!("lone decode row in its own order: {lone}");
-        answers_the_oracle_within_twice_its_drift_as(image, lone);
+        answers_the_oracle_within_twice_its_drift_as(image, lone, &mut kept);
     }
 }
 
-fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool) {
+/// The oracle's rows and each row's (drift, the gap's own change), by the prompt and the tokens fed.
+type OracleKept = std::collections::HashMap<(Vec<u32>, Vec<u32>), (Vec<Vec<f32>>, Vec<(f32, f32)>)>;
+
+fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool, kept: &mut OracleKept) {
     let Opened { device, .. } = &open!();
     let decodes = 12;
     // a prompt past the sliding window where it is wider than the long prompt reaches (the 12B's 1,100 of AMD's check)
@@ -523,55 +552,60 @@ fn answers_the_oracle_within_twice_its_drift_as(image: &Image, lone: bool) {
     );
     for (index, prompt) in prompts.iter().enumerate() {
         let (rows, fed) = run(&mut engine, device, &arena, 0, prompt, PASS, decodes, None);
-        let oracle = gemma4_oracle::model_logits(
-            &image.metadata,
-            &image.constants,
-            &image.weights,
-            window,
-            prompt,
-            &fed,
-        )
-        .expect("the oracle");
-        // a row's drift is the largest of the oracle's twelve draws (ADR-0016 amendment of 2026-12-05)
-        let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
-            .map(|draw| {
-                gemma4_oracle::model_logits_drawn(
-                    &image.metadata,
-                    &image.constants,
-                    &image.weights,
-                    window,
-                    prompt,
-                    &fed,
-                    draw,
-                    gemma4_oracle::declared_arithmetic_of("apple-gpu")
-                        .expect("apple-gpu's declared arithmetic"),
-                )
-                .expect("a draw of the oracle's drift")
-            })
-            .collect();
+        let key = (prompt.clone(), fed.clone());
+        if !kept.contains_key(&key) {
+            let oracle = gemma4_oracle::model_logits(
+                &image.metadata,
+                &image.constants,
+                &image.weights,
+                window,
+                prompt,
+                &fed,
+            )
+            .expect("the oracle");
+            // a row's drift is the largest of the oracle's twelve draws (ADR-0016 amendment of 2026-12-05)
+            let flipped: Vec<Vec<Vec<f32>>> = (0..gemma4_oracle::DRIFT_DRAWS)
+                .map(|draw| {
+                    gemma4_oracle::model_logits_drawn(
+                        &image.metadata,
+                        &image.constants,
+                        &image.weights,
+                        window,
+                        prompt,
+                        &fed,
+                        draw,
+                        gemma4_oracle::declared_arithmetic_of("apple-gpu")
+                            .expect("apple-gpu's declared arithmetic"),
+                    )
+                    .expect("a draw of the oracle's drift")
+                })
+                .collect();
+            let drift: Vec<(f32, f32)> = oracle
+                .iter()
+                .enumerate()
+                .map(|(row, held)| {
+                    flipped.iter().map(|run| &run[row]).fold(
+                        (0.0_f32, 0.0_f32),
+                        |(drift, change), moved| {
+                            (
+                                drift.max(difference(moved, held).0),
+                                change.max(gap_change(moved, held)),
+                            )
+                        },
+                    )
+                })
+                .collect();
+            kept.insert(key.clone(), (oracle, drift));
+        }
+        let (oracle, drift) = &kept[&key];
         assert_eq!(rows.len(), oracle.len(), "prompt {index}: the rows");
-        let drift: Vec<(f32, f32)> = oracle
-            .iter()
-            .enumerate()
-            .map(|(row, held)| {
-                flipped.iter().map(|run| &run[row]).fold(
-                    (0.0_f32, 0.0_f32),
-                    |(drift, change), moved| {
-                        (
-                            drift.max(difference(moved, held).0),
-                            change.max(gap_change(moved, held)),
-                        )
-                    },
-                )
-            })
-            .collect();
         assert!(
             drift.iter().any(|(relative, _)| *relative > 0.0),
             "prompt {index}: the oracle with a norm's last bit flipped answered its own rows, so the fault did not take"
         );
         let (mut case_worst, mut ties) = ((0, 0.0_f32, 0.0_f32, 0.0_f32), Vec::new());
         for (step, ((got, want), &(drift, gap_drift))) in
-            rows.iter().zip(&oracle).zip(&drift).enumerate()
+            rows.iter().zip(oracle).zip(drift).enumerate()
         {
             assert_eq!(got.len(), image.vocabulary(), "prompt {index} row {step}");
             assert!(
@@ -1237,6 +1271,48 @@ fn gemma4_31b_answers_its_device_classs_golden_digests() {
             "../../../evidence/TF-P02-104/{name}-apple-{class}.txt"
         ));
         golden_digests(device, image, ("gemma4-31b", lone), class, &file);
+    }
+}
+
+/// [`gemma4_e2b_answers_its_device_classs_golden_digests`] on the 31B's 4-bit MLX release (the door's goldens, S5),
+/// against `gemma4-31b-4bit-digests-apple-<class>.txt` and `gemma4-31b-4bit-lone-row-digests-apple-<class>.txt`.
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_31b_4bit_release_answers_its_device_classs_golden_digests() {
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    release_golden_digests(&image, "4bit");
+}
+
+/// [`gemma4_31b_4bit_release_answers_its_device_classs_golden_digests`] on the 8-bit release (its own test: a process
+/// that kept both releases' images could not place the 8-bit's device copy).
+#[test]
+#[ignore = "opens the Metal device"]
+fn gemma4_31b_8bit_release_answers_its_device_classs_golden_digests() {
+    let Some(image) = Image::g31b_8bit() else {
+        return;
+    };
+    release_golden_digests(&image, "8bit");
+}
+
+fn release_golden_digests(image: &Image, bits: &str) {
+    let Opened { device, .. } = &open!();
+    let class = crate::capability::opened_device_class().expect("a device with matrix units");
+    for (lone, name) in [
+        (false, format!("gemma4-31b-{bits}-digests")),
+        (true, format!("gemma4-31b-{bits}-lone-row-digests")),
+    ] {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../evidence/TF-P02-104/{name}-apple-{class}.txt"
+        ));
+        golden_digests(
+            device,
+            image,
+            (&format!("gemma4-31b-{bits}"), lone),
+            class,
+            &file,
+        );
     }
 }
 
