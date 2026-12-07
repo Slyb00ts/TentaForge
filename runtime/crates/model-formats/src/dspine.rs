@@ -307,6 +307,8 @@ pub fn read_dspine_config(bytes: &[u8]) -> Result<DSpineConfig, DFlashError> {
         sliding_window: window.saturating_sub(1).saturating_mul(2),
         conv_kernel: 0,
         conv_group: 0,
+        causal_windows: vec![None; layers],
+        soft_cap: 0.0,
     };
     let config = DSpineConfig {
         base,

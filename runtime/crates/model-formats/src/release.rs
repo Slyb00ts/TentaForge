@@ -34,6 +34,11 @@
 //! configuration's quantization is held to exactly that scheme (and its activations to the dynamic MX FP4 the engines
 //! compute) or refused by name, as is a text matrix the export left out of it.
 //!
+//! **The lineage.** A release's model card (`README.md`) declares its base models in its front matter's `base_model`,
+//! which the door writes as `general.base_model.N.repo_url`, the keys `llama.cpp`'s converter writes from the same card
+//! ([`crate::Lineage`], descriptive: it only offers a catalogued drafter). A card with no front matter, or none at all,
+//! names nothing; the card is no source of the content identity.
+//!
 //! **Towers.** A release of a model with towers (Gemma 4's vision and audio encoders) is served as its text model:
 //! the towers' tensors are named and set aside, never read.
 //!
@@ -378,6 +383,58 @@ impl ReleaseFiles {
         }
         Ok(())
     }
+}
+
+/// The most bytes of a model card the door reads for its front matter.
+const CARD_FRONT_BYTES: u64 = 64 << 10;
+/// The most base models a card's front matter is read for (as [`crate::Lineage`] reads them).
+const CARD_BASE_MODELS: usize = 16;
+
+/// **The base models a release's model card declares** (`README.md`'s front matter, `base_model:` as one id or a list of
+/// ids): hub repository ids, `owner/name`, each of plain characters. A card that is not there, does not read, or holds no
+/// such field names nothing.
+fn card_base_models(directory: &Path) -> Vec<String> {
+    use std::io::Read;
+    let mut card = String::new();
+    if File::open(directory.join("README.md"))
+        .and_then(|file| file.take(CARD_FRONT_BYTES).read_to_string(&mut card))
+        .is_err()
+    {
+        return Vec::new();
+    }
+    base_models_of_card(&card)
+}
+
+/// [`card_base_models`] over a card's text.
+fn base_models_of_card(card: &str) -> Vec<String> {
+    let mut lines = card.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Vec::new();
+    }
+    let front: Vec<&str> = lines.take_while(|line| line.trim_end() != "---").collect();
+    let plain = |id: &str| {
+        let id = id.trim().trim_matches(|c| c == '"' || c == '\'');
+        let mut parts = id.split('/');
+        let well_formed = matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None)
+            if [owner, name].iter().all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))));
+        well_formed.then(|| id.to_owned())
+    };
+    let Some(at) = front
+        .iter()
+        .position(|line| line.starts_with("base_model:"))
+    else {
+        return Vec::new();
+    };
+    let inline = front[at]["base_model:".len()..].trim();
+    if !inline.is_empty() {
+        return plain(inline).into_iter().collect();
+    }
+    front[at + 1..]
+        .iter()
+        .map_while(|line| line.trim_start().strip_prefix("- "))
+        .filter_map(plain)
+        .take(CARD_BASE_MODELS)
+        .collect()
 }
 
 fn read_file(directory: &Path, name: &str) -> Result<Vec<u8>, ReleaseError> {
@@ -1043,6 +1100,12 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
     let quark = quark_mxfp4(config)?;
     let mut metadata = Metadata::default();
     let rope_factors = gemma4_metadata(text, &mut metadata)?;
+    for (index, base) in card_base_models(directory).iter().enumerate() {
+        metadata.text(
+            &format!("general.base_model.{index}.repo_url"),
+            &format!("https://huggingface.co/{base}"),
+        );
+    }
     let tokenizer_bytes = read_file(directory, "tokenizer.json")?;
     let tokenizer_config_bytes = read_file(directory, "tokenizer_config.json")?;
     let template_path = directory.join("chat_template.jinja");
@@ -1619,5 +1682,30 @@ mod quark_tests {
         quark_mxfp4_blocks(&codes, &scales, &mut laid);
         let skip = (offset - query.relative_offset - first_block * 17) as usize;
         assert_eq!(read, laid[skip..skip + length]);
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::base_models_of_card;
+
+    /// **A card's front matter names the release's base models, a list or one id**, as AMD's Quark card and MLX's cards
+    /// write them; a card without front matter, a field past it or an id that is no `owner/name` names nothing.
+    #[test]
+    fn a_cards_front_matter_names_its_base_models() {
+        let quark = "---\nlicense: apache-2.0\nbase_model:\n- google/gemma-4-31B-it\npipeline_tag: image-text-to-text\n---\n## Model Overview\n";
+        assert_eq!(base_models_of_card(quark), ["google/gemma-4-31B-it"]);
+        assert_eq!(
+            base_models_of_card("---\nbase_model: \"google/gemma-4-31B-it\"\ntags:\n- mlx\n---\n"),
+            ["google/gemma-4-31B-it"]
+        );
+        assert_eq!(
+            base_models_of_card("---\nbase_model:\n  - a/b\n  - c/d\nlicense: x\n---\n"),
+            ["a/b", "c/d"]
+        );
+        assert!(base_models_of_card("# A card\nbase_model: a/b\n").is_empty());
+        assert!(base_models_of_card("---\nlicense: x\n---\nbase_model: a/b\n").is_empty());
+        assert!(base_models_of_card("---\nbase_model: not an id\n---\n").is_empty());
+        assert!(base_models_of_card("---\nbase_model: a/b/c\n---\n").is_empty());
     }
 }

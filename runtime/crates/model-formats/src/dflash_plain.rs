@@ -1,18 +1,25 @@
 // =============================================================================
 // File: dflash_plain.rs
-// Description: Reads a DFlash drafter as the DFlash project publishes it for a dense target (the SpeakLeash Bielik drafters, TF-P02-104): a `DFlashDraftModel` `config.json` of `model_type` `qwen3` and one BF16 safetensors file with no convolutions and no candidate selector.
+// Description: Reads a DFlash drafter as the DFlash project publishes it for a dense target (the SpeakLeash Bielik drafters, TF-P02-104; z-lab's Gemma 4 31B drafter, whose layers name their own causal windows): a `DFlashDraftModel` `config.json` of `model_type` `qwen3` and one BF16 safetensors file with no convolutions and no candidate selector.
 // Example: let config = read_plain_dflash_config(&config_bytes)?;
 //          let weights = PlainDFlashWeights::read(&DFlashSource::read(&bytes)?, &config)?;
 // =============================================================================
 
 //! **What the file means** (`z-lab/dflash`, `dflash/model.py`): `fc` and `hidden_norm` fuse the
-//! target's residuals after `target_layer_ids`; each Qwen 3 layer (query and key norms) projects the
-//! block's rows into queries and the fused context and the block's rows into keys and values with the
-//! same matrices, attends non-causally over all of them, and a final norm precedes the **target's**
-//! head. There are no convolutions and no selector: the proposals are the argmax of each block row.
+//! target's residuals after `target_layer_ids` (the target's hidden state `layer_id + 1`, the output of
+//! that decoder layer); each Qwen 3 layer (query and key norms) projects the block's rows into queries
+//! and the fused context and the block's rows into keys and values with the same matrices, attends over
+//! all of them, and a final norm precedes the **target's** head (its soft cap, where the drafter's
+//! configuration names one, changes no greedy proposal). There are no convolutions and no selector: the
+//! proposals are the argmax of each block row. The block's rows are the target's raw embedding rows (an
+//! `input_embedding_scale` the publisher's code reads, absent here, is refused by name).
+//!
+//! **The layers' attention** follows `layer_types`: a `full_attention` layer attends non-causally over
+//! the whole context and the block; a `sliding_attention` layer (z-lab's Gemma 4 31B drafter, four of
+//! its five) attends causally under `sliding_window` ([`DFlashConfig::causal_windows`]).
 //!
 //! **What is refused**: a configuration that is not the above (a DSpine bridge, a DFlash 2
-//! convolution or selector, sliding-window layers, biases, a rotary scaling) and any tensor the
+//! convolution or selector, an explicit `is_causal`, biases, a rotary scaling) and any tensor the
 //! drafter does not name. Nothing here is executed.
 
 use crate::DFlashConfig;
@@ -30,6 +37,14 @@ fn usize_of(members: &[(String, JsonValue)], key: &str) -> Result<usize, DFlashE
 
 fn u32_of(members: &[(String, JsonValue)], key: &str) -> Result<u32, DFlashError> {
     u32::try_from(unsigned(members, key)?).map_err(|_| config_error(format!("{key} is past u32")))
+}
+
+/// A member that must be a boolean, either value.
+fn expect_bool_any(members: &[(String, JsonValue)], key: &str) -> Result<(), DFlashError> {
+    match json::member(members, key) {
+        Some(JsonValue::Bool(_)) => Ok(()),
+        _ => Err(config_error(format!("{key} is not a boolean"))),
+    }
 }
 
 /// Whether a member is absent or null.
@@ -69,31 +84,77 @@ pub fn read_plain_dflash_config(bytes: &[u8]) -> Result<DFlashConfig, DFlashErro
     expect_text(root, "model_type", "qwen3")?;
     expect_text(root, "hidden_act", "silu")?;
     expect_bool(root, "attention_bias", false)?;
-    expect_bool(root, "tie_word_embeddings", false)?;
-    if json::member(root, "use_sliding_window").is_some() {
-        expect_bool(root, "use_sliding_window", false)?;
+    // The drafter holds no embedding and no head of its own (it reads the target's), so a tied
+    // or untied flag of its configuration names nothing it computes.
+    if !unset(root, "tie_word_embeddings") {
+        expect_bool_any(root, "tie_word_embeddings")?;
     }
-    if !unset(root, "sliding_window") || !unset(root, "rope_scaling") {
-        return Err(config_error(
-            "a sliding window or a rope scaling is not supported",
-        ));
+    if !unset(root, "rope_scaling") {
+        return Err(config_error("a rope scaling is not supported"));
+    }
+    for key in ["is_causal", "input_embedding_scale"] {
+        if !unset(draft, key) || !unset(root, key) {
+            return Err(config_error(format!(
+                "{key} is set: not a published DFlash drafter of this reader"
+            )));
+        }
     }
     if json::member(root, "mlp_bias").is_some() {
         expect_bool(root, "mlp_bias", false)?;
     }
     let layers = usize_of(root, "num_hidden_layers")?;
-    if let Some(types) = json::member(root, "layer_types") {
-        let types = types
-            .as_array()
-            .ok_or_else(|| config_error("layer_types is not an array"))?;
-        if types.len() != layers
-            || types
+    let sliding: Vec<bool> = match json::member(root, "layer_types") {
+        None => vec![false; layers],
+        Some(types) => {
+            let types = types
+                .as_array()
+                .ok_or_else(|| config_error("layer_types is not an array"))?;
+            if types.len() != layers {
+                return Err(config_error("layer_types does not name every layer"));
+            }
+            types
                 .iter()
-                .any(|kind| kind.as_text() != Some("full_attention"))
-        {
-            return Err(config_error("every layer must be a full attention layer"));
+                .map(|kind| match kind.as_text() {
+                    Some("full_attention") => Ok(false),
+                    Some("sliding_attention") => Ok(true),
+                    _ => Err(config_error(
+                        "a layer type is neither full_attention nor sliding_attention",
+                    )),
+                })
+                .collect::<Result<_, _>>()?
         }
-    }
+    };
+    let window = if sliding.iter().any(|layer| *layer) {
+        expect_bool(root, "use_sliding_window", true)?;
+        let window = u32_of(root, "sliding_window")?;
+        if window == 0 {
+            return Err(config_error("sliding_window is zero"));
+        }
+        Some(window)
+    } else {
+        if json::member(root, "use_sliding_window").is_some() {
+            expect_bool(root, "use_sliding_window", false)?;
+        }
+        if !unset(root, "sliding_window") {
+            return Err(config_error(
+                "a sliding window with no sliding_attention layer is not supported",
+            ));
+        }
+        None
+    };
+    let causal_windows = sliding
+        .iter()
+        .map(|layer| if *layer { window } else { None })
+        .collect();
+    let soft_cap = if unset(root, "final_logit_softcapping") {
+        0.0
+    } else {
+        let cap = float(root, "final_logit_softcapping")?;
+        if cap <= 0.0 {
+            return Err(config_error("final_logit_softcapping is not positive"));
+        }
+        cap as f32
+    };
     let rope_base = float(root, "rope_theta")?;
     let num_target_layers = u32_of(root, "num_target_layers")?;
     let target_layer_ids = field(draft, "target_layer_ids")?
@@ -136,6 +197,8 @@ pub fn read_plain_dflash_config(bytes: &[u8]) -> Result<DFlashConfig, DFlashErro
         sliding_window: reach.saturating_mul(2),
         conv_kernel: 0,
         conv_group: 0,
+        causal_windows,
+        soft_cap,
     };
     let shaped = layers > 0
         && config.kv_heads > 0
@@ -279,6 +342,74 @@ mod tests {
         );
         assert_eq!((config.conv_kernel, config.conv_group), (0, 0));
         assert_eq!(config.vocab_size, 32128);
+    }
+
+    /// z-lab's Gemma 4 31B drafter's `config.json`, as published (`z-lab/gemma-4-31B-it-DFlash` at
+    /// `eabd648301ce28583cc14757912e5e0f84e152e1`, resolved 2026-12-07).
+    const ZLAB_GEMMA4_31B: &str = r#"{"architectures":["DFlashDraftModel"],"attention_bias":false,
+        "attention_dropout":0.0,"block_size":16,"bos_token_id":2,"dflash_config":{"mask_token_id":4,
+        "target_layer_ids":[1,12,23,35,46,57]},"dtype":"bfloat16","eos_token_id":1,
+        "final_logit_softcapping":30.0,"head_dim":128,"hidden_act":"silu","hidden_size":5376,
+        "initializer_range":0.02,"intermediate_size":10752,
+        "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],
+        "max_position_embeddings":262144,"max_window_layers":5,"model_type":"qwen3",
+        "num_attention_heads":64,"num_hidden_layers":5,"num_key_value_heads":8,"num_target_layers":60,
+        "pad_token_id":0,"rms_norm_eps":1e-06,"sliding_window":2048,"tie_word_embeddings":true,
+        "transformers_version":"5.6.0","use_cache":true,"use_sliding_window":true,"vocab_size":262144,
+        "rope_theta":1000000,"rope_scaling":null}"#;
+
+    #[test]
+    fn the_published_gemma4_31b_configuration_reads_with_its_causal_windows() {
+        let config = read_plain_dflash_config(ZLAB_GEMMA4_31B.as_bytes()).unwrap();
+        assert_eq!(
+            (config.model_dim, config.hidden_dim, config.block_size),
+            (5376, 10752, 16)
+        );
+        assert_eq!(config.mask_token_id, 4);
+        assert_eq!(config.target_layer_ids, [1, 12, 23, 35, 46, 57]);
+        assert_eq!(config.num_target_layers, 60);
+        assert_eq!(
+            (config.heads, config.kv_heads, config.head_dim),
+            (64, 8, 128)
+        );
+        assert_eq!(
+            config.causal_windows,
+            [Some(2048), Some(2048), Some(2048), Some(2048), None]
+        );
+        assert!(config.has_causal_windows());
+        assert_eq!(config.soft_cap, 30.0);
+        assert_eq!(config.vocab_size, 262_144);
+        // the full layer reaches the whole context
+        assert_eq!(config.sliding_window, 2 * 262_144);
+        let bielik = read_plain_dflash_config(BIELIK_7B.as_bytes()).unwrap();
+        assert!(!bielik.has_causal_windows());
+        assert_eq!(bielik.soft_cap, 0.0);
+    }
+
+    #[test]
+    fn a_sliding_layer_without_its_window_or_an_explicit_causality_is_refused() {
+        for (from, to) in [
+            (
+                "\"use_sliding_window\":true",
+                "\"use_sliding_window\":false",
+            ),
+            ("\"sliding_window\":2048", "\"sliding_window\":null"),
+            ("\"sliding_window\":2048", "\"sliding_window\":0"),
+            ("\"use_cache\":true", "\"is_causal\":false"),
+            ("\"use_cache\":true", "\"input_embedding_scale\":73.3"),
+            (
+                "\"final_logit_softcapping\":30.0",
+                "\"final_logit_softcapping\":-1",
+            ),
+            ("\"full_attention\"]", "\"chunked_attention\"]"),
+        ] {
+            let text = ZLAB_GEMMA4_31B.replacen(from, to, 1);
+            assert_ne!(text, ZLAB_GEMMA4_31B, "{from} must be in the document");
+            assert!(
+                read_plain_dflash_config(text.as_bytes()).is_err(),
+                "{to} must be refused"
+            );
+        }
     }
 
     #[test]

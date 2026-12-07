@@ -109,9 +109,23 @@ pub struct DFlashConfig {
     pub sliding_window: u32,
     pub conv_kernel: usize,
     pub conv_group: usize,
+    /// **Each drafter layer's own window, where the publisher's layer kinds name one** (`layer_types`, z-lab's Gemma 4
+    /// drafter): `Some(w)` is a `sliding_attention` layer, causal over the context and the block, a query at `q` seeing
+    /// a key at `k` where `k <= q` and `q - k < w`; `None` is the rule of [`Self::sliding_window`] (non-causal). One
+    /// entry a layer.
+    pub causal_windows: Vec<Option<u32>>,
+    /// The publisher's soft cap of the drafter's logits (`final_logit_softcapping`; zero none): it changes no greedy
+    /// proposal, only a drawn one's distribution.
+    pub soft_cap: f32,
 }
 
 impl DFlashConfig {
+    /// **Whether a layer of this drafter attends causally under its own window** ([`Self::causal_windows`]).
+    #[must_use]
+    pub fn has_causal_windows(&self) -> bool {
+        self.causal_windows.iter().any(Option::is_some)
+    }
+
     /// The width of one position's context features: every target layer's residual, concatenated.
     #[must_use]
     pub fn feature_width(&self) -> usize {
@@ -435,6 +449,8 @@ pub fn read_dflash_config(bytes: &[u8]) -> Result<DFlashConfig, DFlashError> {
         sliding_window,
         conv_kernel: usize::try_from(conv_kernel).map_err(|_| config_error("conv_kernel_size"))?,
         conv_group: usize::try_from(conv_group).map_err(|_| config_error("conv_group_size"))?,
+        causal_windows: vec![None; layer_values.len()],
+        soft_cap: 0.0,
     };
     let rope_head_matches = rope_head == layer_rope_head
         && layer_rope_base == rope_base

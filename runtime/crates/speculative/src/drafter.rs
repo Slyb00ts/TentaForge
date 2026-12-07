@@ -210,6 +210,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     TENCENT_QWEN38_27B_DSPINE_STOCK,
     SPEAKLEASH_BIELIK_MINITRON_7B,
     SPEAKLEASH_BIELIK_11B,
+    ZLAB_GEMMA4_31B,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -241,6 +242,19 @@ pub const SERVING_DSPINE_STOCK: &str = TENCENT_QWEN38_27B_DSPINE_STOCK.id;
 /// off's). Other backends keep the file's own default.
 pub const SERVING_BIELIK_DFLASH: [&str; 2] =
     [SPEAKLEASH_BIELIK_MINITRON_7B.id, SPEAKLEASH_BIELIK_11B.id];
+
+/// **z-lab's Gemma 4 31B drafter**, which a serving command takes only where its backend lists it (none yet: no
+/// backend's drafter computes its causal sliding layers, ADR-0016 amendment of 2026-12-07).
+pub const SERVING_GEMMA4_DFLASH: &str = ZLAB_GEMMA4_31B.id;
+
+/// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
+/// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter on no
+/// backend yet), so a start on a backend that does not run one fetches nothing for it.
+pub const LISTED_BY_BACKEND: [&str; 3] = [
+    SPEAKLEASH_BIELIK_MINITRON_7B.id,
+    SPEAKLEASH_BIELIK_11B.id,
+    SERVING_GEMMA4_DFLASH,
+];
 
 /// The resident kinds and encodings the catalogue's classes name.
 use tenta_execution_artifact::ResidentProfileKind as Kind;
@@ -284,6 +298,50 @@ const QWEN38_27B_STOCK: DraftClass = DraftClass {
 /// The Qwen 3.8 27B classes the plain (not `-stock`) entries were measured on.
 const QWEN38_27B_CONVERSIONS: &[DraftClass] =
     &[QWEN38_27B_MIXED, QWEN38_27B_MXFP4, QWEN38_27B_NVFP4];
+
+/// The vocabulary of every Gemma 4 file (the GGUF's tokens and merges, and a release's `tokenizer.json` as the door
+/// writes it).
+const GEMMA4_VOCABULARY: &str = "9067c3e15a9261c57a0eb753ed7829fccfe9bf36d00c77b59fabfc0ed3c569e2";
+
+/// The QAT `Q4_0` GGUF of Gemma 4 31B it (`gemma4-text`, 60 layers of 5376).
+const GEMMA4_31B_Q4_0: DraftClass = DraftClass {
+    kind: Kind::Gemma4Text,
+    bulk: Encoding::Q4_0,
+    decoder_layers: 60,
+    hidden: 5376,
+};
+
+/// AMD's Quark MXFP4 release of Gemma 4 31B it.
+const GEMMA4_31B_MXFP4: DraftClass = DraftClass {
+    bulk: Encoding::Mxfp4,
+    ..GEMMA4_31B_Q4_0
+};
+
+const ZLAB_GEMMA4_31B: DrafterEntry = DrafterEntry {
+    id: "zlab-gemma-4-31b-it-dflash",
+    kind: DrafterKind::DFlash,
+    target: TargetMatch {
+        architecture: "gemma4",
+        vocabulary: GEMMA4_VOCABULARY,
+        classes: &[GEMMA4_31B_Q4_0, GEMMA4_31B_MXFP4],
+        lineages: &["google/gemma-4-31B-it", "google/gemma-4-31B"],
+    },
+    repository: "z-lab/gemma-4-31B-it-DFlash",
+    revision: "eabd648301ce28583cc14757912e5e0f84e152e1",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 1_096,
+            sha256: "325f2a18894994b19f916e551b6f13a6904e961ae59a818d2b1dec18458e97f8",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 3_071_941_240,
+            sha256: "b3f28580103d6e8a0a1d9389646957b9309df5982558afd754b9810357f425b7",
+        },
+    ],
+};
 
 const SPEAKLEASH_BIELIK_MINITRON_7B: DrafterEntry = DrafterEntry {
     id: "speakleash-bielik-minitron-7b-v3.0-dflash",
@@ -1244,6 +1302,49 @@ mod drafter_tests {
                 names: names.iter().map(|name| (*name).to_owned()).collect(),
             },
         }
+    }
+
+    /// **z-lab's Gemma 4 drafter drafts for the 31B's QAT GGUF and its Quark MXFP4 release, and for nothing else of the
+    /// family** (the 12B and the 31B's headers as they read on 2026-12-07; a release names its base by its card).
+    #[test]
+    fn the_gemma4_drafter_drafts_for_the_31b_classes_alone() {
+        let mut vocabulary = [0; 32];
+        for (at, byte) in vocabulary.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&GEMMA4_VOCABULARY[2 * at..2 * at + 2], 16).expect("hex");
+        }
+        let gemma = |class: DraftClass, base: &str| DraftTarget {
+            architecture: "gemma4".to_owned(),
+            vocabulary,
+            class,
+            predicts: false,
+            lineage: tenta_model_formats::Lineage {
+                base_models: vec![base.to_owned()],
+                names: vec!["Hf".to_owned()],
+            },
+        };
+        let ids = |target: &DraftTarget| -> Vec<&str> {
+            drafters_for(CATALOGUE, target)
+                .iter()
+                .map(|entry| entry.id)
+                .collect()
+        };
+        assert_eq!(
+            ids(&gemma(GEMMA4_31B_Q4_0, "google/gemma-4-31B-it")),
+            [ZLAB_GEMMA4_31B.id]
+        );
+        assert_eq!(
+            ids(&gemma(GEMMA4_31B_MXFP4, "google/gemma-4-31B-it")),
+            [ZLAB_GEMMA4_31B.id]
+        );
+        let twelve = DraftClass {
+            decoder_layers: 48,
+            hidden: 3840,
+            ..GEMMA4_31B_Q4_0
+        };
+        assert!(ids(&gemma(twelve, "google/gemma-4-12B-it")).is_empty());
+        // a 31B-shaped file of another lineage, or one naming none, is offered nothing
+        assert!(ids(&gemma(GEMMA4_31B_Q4_0, "someone/other-31B")).is_empty());
+        ZLAB_GEMMA4_31B.admit().expect("a well-formed entry");
     }
 
     /// The frozen mixed conversion as its header reads (`general.name` alone).

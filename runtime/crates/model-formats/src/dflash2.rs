@@ -232,6 +232,8 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
         sliding_window: sliding_window.saturating_sub(1).saturating_mul(2),
         conv_kernel: usize_of(draft, "conv_kernel_size")?,
         conv_group: usize_of(draft, "conv_group_size")?,
+        causal_windows: vec![None; layers],
+        soft_cap: 0.0,
     };
     let config = DFlash2Config {
         selector_rank: usize_of(draft, "selector_rank")?,
