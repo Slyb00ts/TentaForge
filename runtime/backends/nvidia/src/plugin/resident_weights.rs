@@ -93,6 +93,29 @@ impl<'a, A: NvidiaArena> ResidentWeights<'a, A> {
         Ok(bytes)
     }
 
+    /// **The vector `name`'s values as `f32` bytes**: an `F32` record as it lies, a `BF16` record (encoding 1, a
+    /// release's) widened exactly.
+    ///
+    /// # Errors
+    /// As [`Self::record_bytes`], or a record of another encoding.
+    pub(crate) fn vector_f32_bytes(&self, name: &str) -> R<Vec<u8>> {
+        let source = source_named(self.sources, name)
+            .ok_or_else(|| EngineError(format!("no resident tensor {name}")))?;
+        let bytes = self.record_bytes(name)?;
+        match source.destination_encoding {
+            0 => Ok(bytes),
+            1 => Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|half| (u32::from(u16::from_le_bytes(*half)) << 16).to_le_bytes())
+                .collect()),
+            other => Err(EngineError(format!(
+                "resident tensor {name} is encoding {other}, not an F32 or BF16 vector"
+            ))),
+        }
+    }
+
     /// The record of `name`, held to destination encoding `encoding`.
     fn record(&self, name: &str, encoding: u32) -> R<&'a ResidentMetadataSource> {
         let source = source_named(self.sources, name)

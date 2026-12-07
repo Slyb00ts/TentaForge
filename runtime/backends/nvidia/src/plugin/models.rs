@@ -1071,8 +1071,11 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         if !cut.fill.names_tensor(&source.name) {
             continue;
         }
-        // Gemma 4's program reads its records row-major as they lie, whatever their encoding
-        let layout = if view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
+        // Gemma 4's program reads its records row-major as they lie, whatever their encoding, but an affine matrix's
+        // interleaved steps (a release's)
+        let layout = if view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
+            && source.destination_group_shift == 0
+        {
             crate::weight_fill::RowLayout::Rows
         } else {
             crate::plugin::resident_weights::layout_of(source).map_err(not_computed)?

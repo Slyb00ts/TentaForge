@@ -237,6 +237,11 @@ pub(crate) enum WeightForm {
     /// An MLX affine matrix in the encoder's affine form: codes tile-major (`tiles`) or as rows, its groups' scales and
     /// biases repeated a 32-element block.
     Affine { k: u32, tiles: bool },
+    /// **An MLX affine matrix as the release packs it** (Gemma 4's products, `gemma4_affine`): each row's codes of
+    /// `bits` (4 or 8) in the release's `u32` words in column order, element `j` at bit `bits * j` of the row; and one
+    /// word a 64-column group, its `bfloat16` scale then its `bfloat16` bias (the release's own values, which the
+    /// producer widened to `f32` exactly and the fill narrows back, refusing any it cannot).
+    AffinePacked { k: u32, bits: u32 },
     /// A half-precision matrix of `rows` rows of `columns`, padded with zeros to `padded_rows` rows of `k`, repacked
     /// tile-major (`f16_gemm::f16_tile_major_repack`); from a half-precision matrix (Whisper's products) or an `f32` one
     /// rounded to nearest-even half, a value a half cannot hold refused (the vision and audio towers); a half that is not
@@ -273,7 +278,10 @@ impl WeightForm {
             Self::EncoderKquant { bits: 4, .. } => Some(144),
             Self::EncoderKquant { bits: 5, .. } => Some(176),
             Self::EncoderKquant { .. } => Some(210),
-            Self::Affine { .. } | Self::F16Tiles { .. } | Self::F32Rows { .. } => None,
+            Self::Affine { .. }
+            | Self::AffinePacked { .. }
+            | Self::F16Tiles { .. }
+            | Self::F32Rows { .. } => None,
         }
     }
 
@@ -292,6 +300,7 @@ impl WeightForm {
             | Self::Fp8Tiles { k }
             | Self::EncoderKquant { k, .. }
             | Self::Affine { k, .. }
+            | Self::AffinePacked { k, .. }
             | Self::F16Tiles { k, .. }
             | Self::Q4_0Rows { k }
             | Self::Q6kInterleave { k } => k,
@@ -310,6 +319,7 @@ impl WeightForm {
                 | Self::F32Rows { .. }
                 | Self::EncoderKquant { tiles: false, .. }
                 | Self::Affine { tiles: false, .. }
+                | Self::AffinePacked { .. }
         )
     }
 
@@ -322,6 +332,7 @@ impl WeightForm {
             Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some((k, k / 32 * 4)),
             Self::Fp8Tiles { .. } => Some((k, 4)),
             Self::EncoderKquant { .. } | Self::Affine { .. } => Some((k, k / 32 * 4)),
+            Self::AffinePacked { bits, .. } => Some((k * u64::from(bits) / 8, k / 64 * 4)),
             _ => None,
         }
     }
@@ -411,6 +422,7 @@ impl WeightForm {
             Self::Copy
             | Self::Plain { .. }
             | Self::Affine { .. }
+            | Self::AffinePacked { .. }
             | Self::F16Tiles { .. }
             | Self::F32Rows { .. }
             | Self::Q6kInterleave { .. } => (rows, None, None),
@@ -477,7 +489,9 @@ impl UnitTransform {
     ) -> R<Placed<'a>> {
         let length = units.len() as u64;
         match self.product {
-            WeightForm::Affine { .. } => return self.of_affine_groups(at, units),
+            WeightForm::Affine { .. } | WeightForm::AffinePacked { .. } => {
+                return self.of_affine_groups(at, units);
+            }
             WeightForm::F16Tiles { .. }
             | WeightForm::F32Rows { .. }
             | WeightForm::Q6kInterleave { .. } => {
@@ -604,12 +618,18 @@ impl UnitTransform {
         })
     }
 
-    /// **A run of an affine record's whole 32-row groups in the encoder's affine form**: each group laid back into its
-    /// real rows' codes, scales and biases, the codes tile-major where the form says so, the scales and biases repeated
-    /// a 32-element block; the bytes land at the run's first row.
+    /// **A run of an affine record's whole 32-row groups in its affine form**: each group laid back into its real rows'
+    /// codes, scales and biases; in the encoder's form the codes tile-major where the form says so and the scales and
+    /// biases repeated a 32-element block, in the packed form the release's words and `bfloat16` pairs; the bytes land
+    /// at the run's first row.
     fn of_affine_groups<'a>(self, at: u64, units: &'a [u8]) -> R<Placed<'a>> {
+        let (k, tiles, packed) = match self.product {
+            WeightForm::Affine { k, tiles } => (k, tiles, None),
+            WeightForm::AffinePacked { k, bits } => (k, false, Some(bits)),
+            _ => (0, false, None),
+        };
         let (
-            WeightForm::Affine { k, tiles },
+            WeightForm::Affine { .. } | WeightForm::AffinePacked { .. },
             RowLayout::AffineGroups {
                 real_rows,
                 step_bytes,
@@ -671,6 +691,22 @@ impl UnitTransform {
                     &mut biases[start * per_row..(start + rows) * per_row],
                 ),
             );
+        }
+        if let Some(packed) = packed {
+            if packed != bits || group != 64 {
+                return Err(EngineError(format!(
+                    "a packed affine form of {packed} bits takes groups of 64, not {bits} bits in groups of {group}"
+                )));
+            }
+            let (data, pairs) = packed_affine(&codes, (&scales, &biases), (real, columns), bits)?;
+            return Ok(Placed {
+                data: Some((
+                    first * (columns as u64 * u64::from(bits) / 8),
+                    Cow::Owned(data),
+                )),
+                scale: Some((first * (columns as u64 / 64 * 4), Cow::Owned(pairs))),
+                bias: None,
+            });
         }
         if tiles && !real.is_multiple_of(16) {
             return Err(EngineError(format!(
@@ -839,6 +875,59 @@ pub(crate) enum Pulled {
         rows: usize,
         columns: usize,
     },
+}
+
+/// **`rows` rows of `columns` affine codes, one a byte, packed for Gemma 4's affine products**
+/// (`q4_0_gemm::affine_gemv`'s weights: codes of `bits`, 4 or 8: a byte a code, or two nibbles a byte in `Q4_0`'s block order, byte `i` of a 32-column block its column `i` low and its column `16 + i` high), and their 64-column groups' scales and biases as `bfloat16` pairs
+/// (scale in the low half of a word). A value no `bfloat16` holds exactly (a release's are all `bfloat16`) is refused.
+///
+/// # Errors
+/// A width of other than 4 or 8 bits, a code past its width, or a scale or bias with bits below a `bfloat16`'s.
+pub(crate) fn packed_affine(
+    codes: &[u8],
+    (scales, biases): (&[f32], &[f32]),
+    (rows, columns): (usize, usize),
+    bits: u32,
+) -> R<(Vec<u8>, Vec<u8>)> {
+    if !matches!(bits, 4 | 8)
+        || !columns.is_multiple_of(64)
+        || codes.len() != rows * columns
+        || scales.len() != rows * columns / 64
+        || biases.len() != scales.len()
+    {
+        return Err(EngineError(format!(
+            "{rows} affine rows of {columns} columns of {bits} bits are not whole 64-column groups"
+        )));
+    }
+    let data = if bits == 8 {
+        codes.to_vec()
+    } else {
+        // `Q4_0`'s block order: byte `i` of a 32-column block holds column `i` low and column `16 + i` high
+        if codes.iter().any(|code| *code > 15) {
+            return Err(EngineError("a 4-bit affine code past 15".to_owned()));
+        }
+        codes
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| (0..16).map(|i| block[i] | (block[16 + i] << 4)))
+            .collect()
+    };
+    let narrow = |value: f32| -> R<[u8; 2]> {
+        let word = value.to_bits();
+        if word & 0xffff != 0 {
+            return Err(EngineError(format!(
+                "an affine scale or bias {value} is no bfloat16 value"
+            )));
+        }
+        Ok(((word >> 16) as u16).to_le_bytes())
+    };
+    let mut pairs = Vec::with_capacity(scales.len() * 4);
+    for (scale, bias) in scales.iter().zip(biases) {
+        pairs.extend_from_slice(&narrow(*scale)?);
+        pairs.extend_from_slice(&narrow(*bias)?);
+    }
+    Ok((data, pairs))
 }
 
 /// **Per-32-block values from per-group ones**: each group's value repeated for the blocks it covers, as `f32` bytes.
@@ -1124,6 +1213,17 @@ impl Destination {
                 let mut tiles = half_tiles(&half, rows, columns, padded);
                 tiles.resize(f16_gemm::f16_tile_major_bytes(padded_rows, padded), 0);
                 (Cow::Owned(tiles), None, None)
+            }
+            (Pulled::Affine(w), WeightForm::AffinePacked { bits, .. }) => {
+                if w.k as usize != k || w.bits != bits || w.group != 64 {
+                    return Err(EngineError(format!(
+                        "{name} is {} columns of {} bits in groups of {}, not {k} of {bits} in groups of 64",
+                        w.k, w.bits, w.group
+                    )));
+                }
+                let (data, pairs) =
+                    packed_affine(&w.codes, (&w.scales, &w.biases), (w.n as usize, k), bits)?;
+                (Cow::Owned(data), Some(Cow::Owned(pairs)), None)
             }
             (Pulled::Affine(w), WeightForm::Affine { tiles, .. }) => {
                 if w.k as usize != k || !w.group.is_multiple_of(32) {

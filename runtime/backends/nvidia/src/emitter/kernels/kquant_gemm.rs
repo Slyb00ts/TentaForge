@@ -143,9 +143,30 @@ enum Format {
     Q5K,
     Q6K,
     Q40,
+    /// An MLX affine matrix of 4-bit codes in `Q4_0`'s block order ([`affine_gemm`]).
+    Affine4,
+    /// An MLX affine matrix of 8-bit codes, a byte a code ([`affine_gemm`]).
+    Affine8,
 }
 
 impl Format {
+    /// Whether the format takes `Q4_0`'s road: weights row-major with their scales where the load wrote them, against
+    /// `q4_0_gemm`'s activation blocks.
+    const fn q40_road(self) -> bool {
+        matches!(self, Format::Q40 | Format::Affine4 | Format::Affine8)
+    }
+
+    /// Bytes of a weight row of a stage of `Q4_0`'s road in shared memory: its code bytes (128 elements), its scale
+    /// bytes (four `f16` scales or two affine group words) and padding, so the eight rows of an `ldmatrix` (and a warp's
+    /// scale words) fall in distinct banks.
+    const fn q40_row(self) -> u32 {
+        if matches!(self, Format::Affine8) {
+            128 + 16
+        } else {
+            Q40_ROW
+        }
+    }
+
     const fn q6(self) -> bool {
         matches!(self, Format::Q6K)
     }
@@ -157,7 +178,9 @@ impl Format {
             Format::Q4K => (KQ_Q4K_TILE, KQ_Q4K_HALF0),
             Format::Q5K => (KQ_Q5K_TILE, KQ_Q5K_HALF0),
             Format::Q6K => (KQ_Q6K_TILE, KQ_Q6K_HALF0),
-            Format::Q40 => (32 * Q40_ROW, 16 * Q40_ROW),
+            Format::Q40 | Format::Affine4 | Format::Affine8 => {
+                (32 * self.q40_row(), 16 * self.q40_row())
+            }
         }
     }
 
@@ -167,16 +190,14 @@ impl Format {
             Format::Q5K => "q5k",
             Format::Q6K => "q6k",
             Format::Q40 => "q40",
+            Format::Affine4 => "affine4",
+            Format::Affine8 => "affine8",
         }
     }
 
     /// The bytes of a warp's factor area (`Q4_0` turns no scale bytes into factors: none).
     const fn factor_bytes(self) -> u32 {
-        if matches!(self, Format::Q40) {
-            0
-        } else {
-            KQ_FACTOR_BYTES
-        }
+        if self.q40_road() { 0 } else { KQ_FACTOR_BYTES }
     }
 }
 
@@ -847,6 +868,32 @@ pub fn q40_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKern
     product(target, Format::Q40, row_tiles, groups, false)
 }
 
+/// Builds `kquant_affine{bits}_gemm_r{row_tiles}_g{groups}` for `target`: an MLX affine matrix as the load packs it
+/// (`q4_0_gemm::affine_gemv`'s weights: `w` the codes, `ws` a group word a 64 columns) against Gemma 4's activation
+/// blocks, the bits of `q4_0_gemm::affine_gemv_reference` at every tiling, which the matrix-vector product answers too.
+/// A block's exact `S = sum q x` is one `mma.m16n8k32.u8.s8` from zero (`|S| <= 32 * 255 * 127 < 2^24`, so its
+/// conversion is exact), its term `x_scale * ((s * f32(S)) + (b * f32(sum x)))` added to the step in block order (`.rn`,
+/// none fused). Parameters, layout and launch as [`q40_gemm`]'s, but `xr`'s code sums are read too.
+///
+/// # Panics
+/// As [`q4k_gemm`], or a width of codes other than 4 or 8 bits.
+///
+/// # Errors
+/// A builder error.
+pub fn affine_gemm(
+    target: Target,
+    row_tiles: u32,
+    groups: usize,
+    bits: u32,
+) -> Result<PtxKernel, EmitError> {
+    let format = match bits {
+        4 => Format::Affine4,
+        8 => Format::Affine8,
+        _ => panic!("an affine tile of 4- or 8-bit codes"),
+    };
+    product(target, format, row_tiles, groups, false)
+}
+
 /// Byte offsets within one stage buffer (a stage is half a super-block, 128 elements): activation fragments (`Q4_0`:
 /// each token's codes row-major), activation scales (Q4_K `[da0, da1, A0, A1]`, Q6_K `[da0, da1]`, `Q4_0` eight rows of
 /// [`q40_scale_row`] bytes), raw tiles;
@@ -856,8 +903,11 @@ pub fn q40_gemm(target: Target, row_tiles: u32, groups: usize) -> Result<PtxKern
 /// dynamic shared memory (the kernel's `max_dynamic_shared_bytes`, which its launch passes).
 const fn stage_layout(format: Format, row_tiles: u32, groups: usize) -> [u32; 5] {
     let tokens = 8 * groups as u32;
+    // an affine format's activation code sums lie in eight more rows, past the scales
     let scales = if matches!(format, Format::Q40) {
         8 * q40_scale_row(groups)
+    } else if format.q40_road() {
+        16 * q40_scale_row(groups)
     } else {
         tokens * 4 * if format.q6() { 4 } else { 8 }
     };
@@ -886,7 +936,10 @@ fn product(
     split: bool,
 ) -> Result<PtxKernel, EmitError> {
     let q6 = fmt.q6();
-    let q40 = fmt == Format::Q40;
+    let q40 = fmt.q40_road();
+    let affine = q40 && fmt != Format::Q40;
+    // a weight row of a stage: its code bytes, then its scale bytes
+    let (q_row, code_bytes) = (fmt.q40_row(), fmt.q40_row() - 16);
     assert!(!(q40 && split), "no split Q4_0 product");
     assert!(matches!(rt, 1 | 2 | 4 | 8), "1, 2, 4 or 8 row tiles");
     assert!(matches!(groups, 1 | 2 | 4 | 8), "1, 2, 4 or 8 token groups");
@@ -1000,7 +1053,12 @@ fn product(
         k.line(format!("mad.lo.u32 {tmp}, {tilec}, 16, 0;"));
         k.line(format!("shr.u32 {tmp2}, {lane}, 2;"));
         k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
-        k.line(format!("shr.u32 {tmp2}, {kk}, 1;"));
+        // a row's bytes: `K / 2` nibble pairs, or `K` codes
+        if fmt == Format::Affine8 {
+            k.line(format!("mov.u32 {tmp2}, {kk};"));
+        } else {
+            k.line(format!("shr.u32 {tmp2}, {kk}, 1;"));
+        }
         k.line(format!("mul.wide.u32 {w_src}, {tmp}, {tmp2};"));
         k.line(format!("add.u64 {w_src}, {w_src}, {w};"));
     } else {
@@ -1020,7 +1078,7 @@ fn product(
     k.line(format!("mad.lo.u32 {w_dst}, {warp}, {half0}, {w_off};"));
     if q40 {
         k.line(format!("shr.u32 {tmp}, {lane}, 2;"));
-        k.line(format!("mad.lo.u32 {w_dst}, {tmp}, {Q40_ROW}, {w_dst};"));
+        k.line(format!("mad.lo.u32 {w_dst}, {tmp}, {q_row}, {w_dst};"));
         k.line(format!("and.b32 {tmp}, {lane}, 3;"));
         k.line(format!("mad.lo.u32 {w_dst}, {tmp}, 16, {w_dst};"));
     } else {
@@ -1031,15 +1089,18 @@ fn product(
     // four `f16` scales of row `lane` of the stage (lanes 0..15), at its row's byte 64
     let q40_copies = q40.then(|| {
         let (row8, s_src, s_dst, s_ok) = (rd(&mut k), rd(&mut k), r(&mut k), pr(&mut k));
-        k.line(format!("mul.wide.u32 {row8}, {kk}, 4;"));
+        k.line(format!(
+            "mul.wide.u32 {row8}, {kk}, {};",
+            if fmt == Format::Affine8 { 8 } else { 4 }
+        ));
         k.line(format!("setp.lt.u32 {s_ok}, {lane}, 16;"));
         k.line(format!("min.u32 {tmp}, {lane}, 15;"));
         k.line(format!("mad.lo.u32 {tmp2}, {tilec}, 16, {tmp};"));
         k.line(format!("mul.lo.u32 {tmp2}, {tmp2}, {kb};"));
         k.line(format!("mad.wide.u32 {s_src}, {tmp2}, 2, {xd};"));
         k.line(format!("mad.lo.u32 {s_dst}, {warp}, {half0}, {w_off};"));
-        k.line(format!("mad.lo.u32 {s_dst}, {tmp}, {Q40_ROW}, {s_dst};"));
-        k.line(format!("add.u32 {s_dst}, {s_dst}, 64;"));
+        k.line(format!("mad.lo.u32 {s_dst}, {tmp}, {q_row}, {s_dst};"));
+        k.line(format!("add.u32 {s_dst}, {s_dst}, {code_bytes};"));
         (row8, s_src, s_dst, s_ok)
     });
     let mut act = Vec::new();
@@ -1135,20 +1196,24 @@ fn product(
             // `Q4_0`: the lane's two code pieces and a scale row of the warp's tile, and the thread's activation scales
             let (p, both) = (k.reg(RegClass::B64), k.reg(RegClass::Pred));
             k.line(format!("add.u32 {at}, {buf}, {w_dst};"));
-            k.line(format!(
-                "@{guard} cp.async.cg.shared.global [{at}], [{w_src}], 16;"
-            ));
             k.line(format!("add.u64 {p}, {w_src}, {row8};"));
-            k.line(format!(
-                "@{guard} cp.async.cg.shared.global [{at}+{}], [{p}], 16;",
-                8 * Q40_ROW
-            ));
+            // a row's 64 code bytes are four pieces, an 8-bit row's 128 eight: a lane copies piece `lane % 4` (and
+            // `lane % 4 + 4`) of its two rows
+            for piece in (0..code_bytes).step_by(64) {
+                k.line(format!(
+                    "@{guard} cp.async.cg.shared.global [{at}+{piece}], [{w_src}+{piece}], 16;"
+                ));
+                k.line(format!(
+                    "@{guard} cp.async.cg.shared.global [{at}+{}], [{p}+{piece}], 16;",
+                    8 * q_row + piece
+                ));
+            }
             k.line(format!("and.pred {both}, {guard}, {s_ok};"));
             k.line(format!("add.u32 {at}, {buf}, {s_dst};"));
             k.line(format!(
                 "@{both} cp.async.ca.shared.global [{at}], [{s_src}], 8;"
             ));
-            k.line(format!("add.u64 {w_src}, {w_src}, 64;"));
+            k.line(format!("add.u64 {w_src}, {w_src}, {code_bytes};"));
             k.line(format!("add.u64 {s_src}, {s_src}, 8;"));
             for &(src, dst, ok, _, _) in &scales {
                 // a record's scale, its first word
@@ -1158,6 +1223,13 @@ fn product(
                 k.line(format!(
                     "@{both} cp.async.ca.shared.global [{at}], [{p}], 4;"
                 ));
+                if affine {
+                    // and its code sum, the second word, eight rows past
+                    k.line(format!(
+                        "@{both} cp.async.ca.shared.global [{at}+{}], [{p}+4], 4;",
+                        8 * q40_scale_row(groups)
+                    ));
+                }
                 k.line(format!("add.u64 {src}, {src}, {};", 4 * BLOCK_RECORD_BYTES));
             }
         } else {
@@ -1312,10 +1384,10 @@ fn product(
         // `Q4_0`: row g's scales; the row the lane gives the tile's `ldmatrix` (row `lane % 16`, block `lane / 16` of a
         // pair); and the token row the lane gives a group's `ldmatrix` (token `lane % 8`, piece `lane / 8` of a pair's
         // four, swizzled by the token) for the first pair of blocks (`b_rd`) and the second (`d_rd`)
-        k.line(format!("mad.lo.u32 {row_rd}, {g}, {Q40_ROW}, {w_rd};"));
-        k.line(format!("add.u32 {row_rd}, {row_rd}, 64;"));
+        k.line(format!("mad.lo.u32 {row_rd}, {g}, {q_row}, {w_rd};"));
+        k.line(format!("add.u32 {row_rd}, {row_rd}, {code_bytes};"));
         k.line(format!("and.b32 {tmp}, {lane}, 15;"));
-        k.line(format!("mad.lo.u32 {w_rd}, {tmp}, {Q40_ROW}, {w_rd};"));
+        k.line(format!("mad.lo.u32 {w_rd}, {tmp}, {q_row}, {w_rd};"));
         k.line(format!("shr.u32 {tmp}, {lane}, 4;"));
         k.line(format!("mad.lo.u32 {w_rd}, {tmp}, 16, {w_rd};"));
         k.line(format!("and.b32 {tmp}, {lane}, 7;"));
@@ -1374,7 +1446,7 @@ fn product(
             ] {
                 k.line(format!("add.u32 {reg}, {cb}, {offset};"));
             }
-            q40_half(&mut k, [wa, ra, ba, ba1, sa], &steps, bias)?;
+            q40_half(&mut k, fmt, [wa, ra, ba, ba1, sa], &steps, bias)?;
             let wrap = pr(&mut k);
             for reg in [ibo, cbo] {
                 k.line(format!("add.u32 {reg}, {reg}, {buffer};"));
@@ -2214,13 +2286,28 @@ fn q4_half(
 /// `bias` ([`Q40_BIAS`]), so the result's bits are the f32 `1.5 * 2^19 + s` and one exact subtraction gives `f32(s)`: the
 /// same value as converting the integer `s`. Each output's step takes `(d * x_scale) * f32(s)` in block order, every
 /// operation `.rn` and none fused: the definition in `q4_0_gemm.rs`.
+///
+/// An affine stage (`fmt` [`Format::Affine4`] or [`Format::Affine8`]) reads a group word a pair where `Q4_0` reads two
+/// scales, its 4-bit codes' nibbles as bytes `q` as they are (an 8-bit block one `ldmatrix.x4` of its own), and its
+/// quad's code sums eight scale rows past its scales: a block's dot is one `mma.m16n8k32.u8.s8` from zero, and its term
+/// `x_scale * ((s * f32(S)) + (b * f32(sum x)))`, the definition in `q4_0_gemm.rs`.
+#[allow(clippy::too_many_lines)]
 fn q40_half(
     k: &mut KernelBuilder,
+    fmt: Format,
     [wa, ra, ba0, ba1, sa]: [Reg; 5],
     steps: &[[Reg; 4]],
     bias: &[Reg; 4],
 ) -> Result<(), EmitError> {
-    let row8 = 8 * Q40_ROW;
+    let affine = fmt != Format::Q40;
+    let row8 = 8 * fmt.q40_row();
+    let zero = affine.then(|| {
+        [0; 4].map(|_| {
+            let reg = k.reg(RegClass::B32);
+            k.line(format!("mov.b32 {reg}, 0;"));
+            reg
+        })
+    });
     let quad_row = q40_scale_row(steps.len());
     // rows g and g + 8's scales of the four blocks, two a word
     let sc = [0; 4].map(|_| k.reg(RegClass::B32));
@@ -2235,6 +2322,57 @@ fn q40_half(
     // A pair's fragments: the A fragments of its two blocks and their rows' scales (each pair's ahead of its first `mma`)
     let mut tiles = Vec::new();
     for pair in 0..2usize {
+        if affine {
+            // the pair's group word of rows g and g + 8: its scale the low half, its bias the high
+            let [s0, b0, s8, b8] = [0; 4].map(|_| k.reg(RegClass::F32));
+            let bits = k.reg(RegClass::B32);
+            for (scale, bias, word) in [(s0, b0, sc[pair]), (s8, b8, sc[2 + pair])] {
+                k.line(format!("shl.b32 {bits}, {word}, 16;"));
+                k.line(format!("mov.b32 {scale}, {bits};"));
+                k.line(format!("and.b32 {bits}, {word}, 0xffff0000;"));
+                k.line(format!("mov.b32 {bias}, {bits};"));
+            }
+            let mut fragments = Vec::new();
+            if fmt == Format::Affine8 {
+                // a block's codes are its A fragment as they lie: one `ldmatrix.x4` a block
+                for half in 0..2usize {
+                    let a = [0; 4].map(|_| k.reg(RegClass::B32));
+                    k.line(format!(
+                        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{}, {}, {}, {}}}, [{wa}+{}];",
+                        a[0],
+                        a[1],
+                        a[2],
+                        a[3],
+                        32 * (2 * pair + half)
+                    ));
+                    fragments.push((a, s0, s8, Some((b0, b8))));
+                }
+            } else {
+                let words = [0; 4].map(|_| k.reg(RegClass::B32));
+                k.line(format!(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{}, {}, {}, {}}}, [{wa}+{}];",
+                    words[0],
+                    words[1],
+                    words[2],
+                    words[3],
+                    32 * pair
+                ));
+                // a nibble is the byte `q` as it is: the low nibbles codes `4 t..`, the high `16 + 4 t..`
+                for half in 0..2usize {
+                    let (word0, word8) = (words[2 * half], words[2 * half + 1]);
+                    let a = [0; 4].map(|_| k.reg(RegClass::B32));
+                    k.line(format!("and.b32 {}, {word0}, 0x0f0f0f0f;", a[0]));
+                    k.line(format!("and.b32 {}, {word8}, 0x0f0f0f0f;", a[1]));
+                    k.line(format!("shr.u32 {}, {word0}, 4;", a[2]));
+                    k.line(format!("shr.u32 {}, {word8}, 4;", a[3]));
+                    k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[2]));
+                    k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", a[3]));
+                    fragments.push((a, s0, s8, Some((b0, b8))));
+                }
+            }
+            tiles.push(fragments);
+            continue;
+        }
         // rows g and g + 8's code word t of blocks 2 pair and 2 pair + 1: its low nibbles are codes `4 t..`, its high
         // `16 + 4 t..`
         let words = [0; 4].map(|_| k.reg(RegClass::B32));
@@ -2274,7 +2412,7 @@ fn q40_half(
             let (d0, d8) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
             k.line(format!("cvt.f32.f16 {d0}, {};", halves[half]));
             k.line(format!("cvt.f32.f16 {d8}, {};", halves[2 + half]));
-            fragments.push((a, d0, d8));
+            fragments.push((a, d0, d8, None));
         }
         tiles.push(fragments);
     }
@@ -2284,7 +2422,7 @@ fn q40_half(
         .flat_map(|pair| (0..steps.len()).map(move |q| (pair, q)))
         .collect();
     // an item's pair, group, its tokens' scales and its two `mma`s' results
-    type Issued = (usize, usize, [Reg; 4], [[Reg; 4]; 2]);
+    type Issued = (usize, usize, [Reg; 4], Option<[Reg; 4]>, [[Reg; 4]; 2]);
     let mut pending: Option<Issued> = None;
     for index in 0..=items.len() {
         let issued = items.get(index).map(|&(pair, q)| {
@@ -2309,23 +2447,55 @@ fn q40_half(
                 xs[3],
                 4 * quad_row * pair as u32 + 16 * q as u32
             ));
+            // an affine stage's: their code sums too, eight rows past
+            let sums = zero.map(|_| {
+                let sums = [0; 4].map(|_| k.reg(RegClass::B32));
+                k.line(format!(
+                    "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{sa}+{}];",
+                    sums[0],
+                    sums[1],
+                    sums[2],
+                    sums[3],
+                    8 * quad_row + 4 * quad_row * pair as u32 + 16 * q as u32
+                ));
+                sums
+            });
             let mut dots = Vec::with_capacity(2);
             for half in 0..2usize {
                 let d = [0; 4].map(|_| k.reg(RegClass::B32));
-                k.mma_s8_m16n8k32_to(
-                    d,
-                    tiles[pair][half].0,
-                    [b[2 * half], b[2 * half + 1]],
-                    *bias,
-                )?;
+                let b_half = [b[2 * half], b[2 * half + 1]];
+                if let Some(zero) = zero {
+                    k.mma_u8s8_m16n8k32_to(d, tiles[pair][half].0, b_half, zero)?;
+                } else {
+                    k.mma_s8_m16n8k32_to(d, tiles[pair][half].0, b_half, *bias)?;
+                }
                 dots.push(d);
             }
-            Ok::<_, EmitError>((pair, q, xs, [dots[0], dots[1]]))
+            Ok::<_, EmitError>((pair, q, xs, sums, [dots[0], dots[1]]))
         });
         let issued = issued.transpose()?;
-        if let Some((pair, q, xs, dots)) = pending.take() {
+        if let Some((pair, q, xs, sums, dots)) = pending.take() {
             for (half, d) in dots.iter().enumerate() {
-                let (_, d0, d8) = tiles[pair][half];
+                let (_, d0, d8, biases) = tiles[pair][half];
+                if let (Some((b0, b8)), Some(sums)) = (biases, sums) {
+                    // c0 (row g, token 2t), c1 (row g, 2t + 1), c2 (row g + 8, 2t), c3 (row g + 8, 2t + 1)
+                    for (i, (scale, row_bias, token)) in
+                        [(d0, b0, 0usize), (d0, b0, 1), (d8, b8, 0), (d8, b8, 1)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let (fd, product) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+                        let at = 2 * half + token;
+                        k.line(format!("cvt.rn.f32.s32 {fd}, {};", d[i]));
+                        k.line(format!("mul.rn.f32 {product}, {scale}, {fd};"));
+                        k.line(format!("cvt.rn.f32.s32 {fd}, {};", sums[at]));
+                        k.line(format!("mul.rn.f32 {fd}, {row_bias}, {fd};"));
+                        k.line(format!("add.rn.f32 {product}, {product}, {fd};"));
+                        k.line(format!("mul.rn.f32 {product}, {}, {product};", xs[at]));
+                        k.line(format!("add.rn.f32 {0}, {0}, {product};", steps[q][i]));
+                    }
+                    continue;
+                }
                 // c0 (row g, token 2t), c1 (row g, 2t + 1), c2 (row g + 8, 2t), c3 (row g + 8, 2t + 1)
                 for (i, (weight, token)) in [(d0, 0usize), (d0, 1), (d8, 0), (d8, 1)]
                     .into_iter()

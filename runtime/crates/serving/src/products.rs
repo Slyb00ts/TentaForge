@@ -629,13 +629,16 @@ const LLAMA_BIDIRECTIONAL_NVIDIA: KindProducts = KindProducts {
     }],
     tied_head: None,
 };
-/// Gemma 4's text decoder on NVIDIA's program: `Q4_0` layer matrices, and `F16` in its per-layer projection alone.
+/// Gemma 4's text decoder on NVIDIA's program: `Q4_0` layer matrices, `F16` in its per-layer projection alone, and a
+/// safetensors release's MLX affine matrices (code words `I32` with their sidecars, read as packed by the program's
+/// affine products) and `BF16` vectors, widened at upload.
 const GEMMA4_TEXT_NVIDIA: KindProducts = KindProducts {
     kind: ResidentProfileKind::Gemma4Text,
     roles: &[
-        (TensorRole::Embedding, &[Q6K]),
-        (TensorRole::Matrix, &[Q4_0]),
-        VECTORS,
+        (TensorRole::Embedding, &[Q6K, I32]),
+        (TensorRole::Matrix, &[Q4_0, I32]),
+        AFFINE_SIDECARS,
+        (TensorRole::Vector, &[F32, Bf16]),
     ],
     named: &[NamedTypes {
         name: "per_layer_model_proj.weight",
@@ -1037,7 +1040,8 @@ mod tests {
     /// matrix of `q4-0`, a `Q4_0` projection as a projection of `f16`; the release's own mix passes, and AMD still
     /// computes the `F16` layer matrix.
     ///
-    /// **Mutation caught.** NVIDIA's Gemma 4 matrix row keeping `F16`; the projection row dropped.
+    /// **Mutation caught.** NVIDIA's Gemma 4 matrix row keeping `F16`; the projection row dropped; the affine codes or the
+    /// `BF16` vectors of an MLX release dropped.
     #[test]
     fn nvidia_gemma4_reads_f16_in_its_projection_alone() {
         let nvidia = crate::graph::NVIDIA_REALIZATION_ID;
@@ -1057,9 +1061,19 @@ mod tests {
         assert!(
             refusal(nvidia, kind, &[query(QuantizationType::F16)]).ends_with(
                 "tensor blk.0.attn_q.weight is stored as f16; the nvidia-cuda backend computes a matrix of a \
-                 Gemma4Text model in q4-0"
+                 Gemma4Text model in q4-0, i32"
             )
         );
+        // an MLX release's affine code words and its `BF16` vectors
+        table(nvidia)
+            .check(
+                kind,
+                &[
+                    query(QuantizationType::I32),
+                    tensor("blk.0.attn_norm.weight", &[1536], QuantizationType::Bf16),
+                ],
+            )
+            .expect("an MLX release's mix");
         assert!(
             refusal(nvidia, kind, &[projection(QuantizationType::Q4_0)]).ends_with(
                 "tensor per_layer_model_proj.weight is stored as q4-0; the nvidia-cuda backend computes a per-layer \

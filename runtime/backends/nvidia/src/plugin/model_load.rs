@@ -77,19 +77,12 @@ pub(crate) const ENCODER_PROFILE_NAMES: [&str; 3] = [
 ];
 
 /// **The profiles that list more formats than this backend computes**: the encoders' (every format the family is
-/// stored in) and Gemma 4's (version 2 adds a safetensors release's `BF16` vectors and MLX affine rows, which the Apple
-/// GPU reads). Their row advertises what this backend computes, and a manifest that stores another is refused at
+/// stored in) and Gemma 4's (version 2 adds a safetensors release's `BF16` vectors and MLX affine rows; its program reads
+/// the `BF16` vectors and the affine matrices of 4 and 8 bits in groups of 64, and refuses any other affine setting at its
+/// cut by name). Their row advertises what this backend computes, and a manifest that stores another is refused at
 /// admission.
 fn lists_more_than_computed(name: &str) -> bool {
     ENCODER_PROFILE_NAMES.contains(&name) || name == NVIDIA_GEMMA4_PROFILE
-}
-
-/// Whether the row of profile `name` advertises `code`: what [`computes_in`] answers, less the `BF16` vector (1) and the
-/// MLX affine step (185) under Gemma 4's profile, which the engine's other programs read and its Gemma 4 program does not.
-fn advertised_in(name: &str, code: u32) -> bool {
-    computes_in(name, code)
-        && !(name == NVIDIA_GEMMA4_PROFILE
-            && (code == 1 || code == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT))
 }
 
 /// The resident profile of the Whisper engine (ADR-0016 amendment of 2026-10-27): half-precision planes (destination code 2)
@@ -218,13 +211,17 @@ pub(crate) fn computes(code: u32) -> bool {
 
 /// Whether a kernel of this backend reads `code` as a destination **of the profile named `name`**: the decoders' set, and for
 /// a whole-input encoder profile also Q5_K resident (121), which the encoder unpacks at load (`crate::encoder_kquant`), and
-/// for Gemma 4's text profile `Q4_0` as stored (108), split at load for `q4_0_gemm` (Gemma 4's program alone reads it).
+/// for Gemma 4's text profile `Q4_0` as stored (108), split at load for `q4_0_gemm`, a release's `BF16` vectors (1),
+/// widened at the upload, and its MLX affine matrices (Gemma 4's program alone reads these three).
 #[must_use]
 pub(crate) fn computes_in(name: &str, code: u32) -> bool {
     computes(code)
         || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
-        || (code == tenta_core_types::encoding_code::Q4_0_SOURCE && name == NVIDIA_GEMMA4_PROFILE)
+        || (name == NVIDIA_GEMMA4_PROFILE
+            && (code == tenta_core_types::encoding_code::Q4_0_SOURCE
+                || code == tenta_execution_artifact::GEMMA4_BF16
+                || code == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT))
 }
 
 /// **The destination bits a profile stores**, read off its own fixed body: the F32 constants
@@ -238,7 +235,7 @@ fn profile_bits(profile: &ResidentProfile) -> NvidiaResult<(u64, [u64; REGISTRY_
     for recipe in &body.recipes {
         for format in &recipe.formats {
             let code = format.destination_encoding;
-            if lists_more_than_computed(profile.name) && !advertised_in(profile.name, code) {
+            if lists_more_than_computed(profile.name) && !computes_in(profile.name, code) {
                 continue;
             }
             if code < REGISTRY_ENCODING_BASE {
@@ -458,9 +455,11 @@ pub(crate) fn admit_manifest(
         )));
     }
     if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
-        !advertised_in(profile.name, tensor.encoding)
+        !computes_in(profile.name, tensor.encoding)
+            // code 1 is the vision plane, and under Gemma 4's profile a release's `BF16` vector
             || (tensor.encoding == tenta_execution_artifact::VISION_PLANE_ENCODING
-                && profile.name != NVIDIA_VISION_PROFILE)
+                && profile.name != NVIDIA_VISION_PROFILE
+                && profile.name != NVIDIA_GEMMA4_PROFILE)
     }) {
         return Err(NvidiaRefusal::NotComputed(format!(
             "tensor {} names destination encoding {}, which no kernel of this backend reads",

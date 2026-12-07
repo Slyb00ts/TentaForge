@@ -222,12 +222,96 @@ pub const GEMV_MOST_ROWS: u32 = 8;
 /// # Errors
 /// A token count outside `1..=GEMV_MOST_TOKENS`, a width other than 8, 16 or 32, a row count that is not a multiple of
 /// `32 / width` or past [`GEMV_MOST_ROWS`], or a builder error.
-#[allow(clippy::too_many_lines)]
 pub fn q4_0_gemv(
     target: Target,
     tokens: u32,
     width: u32,
     rows: u32,
+) -> Result<PtxKernel, EmitError> {
+    gemv(target, (tokens, width, rows), GemvWeights::Q4_0)
+}
+
+/// **The weights a matrix-vector product reads**: the file's `Q4_0` blocks split ([`q4_0_split`]), or an MLX affine
+/// matrix's codes as the load packs them (codes of `bits`, 4 or 8: a byte a code, or two nibbles a byte in `Q4_0`'s block order, byte `i` of a 32-column block its column `i` low and its column `16 + i` high; a `u32` a 64-column group, its `bfloat16` scale in the low half and
+/// its `bfloat16` bias in the high).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GemvWeights {
+    Q4_0,
+    Affine { bits: u32 },
+}
+
+/// Builds `affine{bits}_gemv_t{tokens}_w{width}_r{rows}(w_codes, w_pairs, x_codes, x_blocks, out, k, n, m)`: the
+/// product of `n` rows of an MLX affine matrix as the load packs it (codes of `bits`, 4 or 8: a byte a code, or two nibbles a byte in `Q4_0`'s block order, byte `i` of a 32-column block its column `i` low and its column `16 + i` high; `w_pairs` a `u32` a 64-column group, its `bfloat16` scale in the low half and its `bfloat16` bias
+/// in the high) by `m <= tokens` tokens of activation blocks ([`q4_0_quantize_f32`]'s), `out[token][row]`.
+///
+/// **Arithmetic.** A block of 32 columns, with its group's scale `s` and bias `b` widened to `f32` exactly: the exact
+/// integer dot `S = sum q x` of the codes `q` and the activation codes `x`, then the term
+/// `x_scale * ((s * f32(S)) + (b * f32(sum x)))`, each operation `.rn`, none fused: `sum (s q + b) x` over the block.
+/// The terms are summed as [`q4_0_gemv`]'s (a 256-column step's eight terms in order from `+0`, the steps in order into
+/// the total from `+0`), so an output is a function of its weight row and its token alone, whatever the kernel, its
+/// rows or the batch ([`affine_gemv_reference`] is the definition). Geometry, launch and alignment as [`q4_0_gemv`]'s,
+/// `w_pairs` 4-byte aligned.
+///
+/// # Errors
+/// As [`q4_0_gemv`], or a width of codes other than 4 or 8 bits.
+pub fn affine_gemv(
+    target: Target,
+    tokens: u32,
+    width: u32,
+    rows: u32,
+    bits: u32,
+) -> Result<PtxKernel, EmitError> {
+    if !matches!(bits, 4 | 8) {
+        return Err(EmitError::BadOperand(
+            "an affine matrix-vector product of 4- or 8-bit codes",
+        ));
+    }
+    gemv(target, (tokens, width, rows), GemvWeights::Affine { bits })
+}
+
+/// **The definition of [`affine_gemv`]'s output** for one weight row (`codes` its `k * bits / 8` packed bytes, `pairs`
+/// its `k / 64` words) and one token (`x_codes` its `k` codes, `x_blocks` its `(scale, code sum)` a 32-column block).
+#[must_use]
+pub fn affine_gemv_reference(
+    (codes, pairs): (&[u8], &[u32]),
+    (x_codes, x_blocks): (&[i8], &[(f32, i32)]),
+    bits: u32,
+) -> f32 {
+    let k = x_codes.len();
+    let code = |j: usize| -> i32 {
+        if bits == 8 {
+            i32::from(codes[j])
+        } else {
+            i32::from((codes[j / 32 * 16 + j % 16] >> (4 * (j % 32 / 16))) & 15)
+        }
+    };
+    let mut total = 0.0_f32;
+    for step in 0..k / 256 {
+        let mut sum = 0.0_f32;
+        for block in step * 8..step * 8 + 8 {
+            let pair = pairs[block / 2];
+            let (scale, bias) = (
+                f32::from_bits(pair << 16),
+                f32::from_bits(pair & 0xffff_0000),
+            );
+            let dot: i32 = (block * 32..block * 32 + 32)
+                .map(|j| code(j) * i32::from(x_codes[j]))
+                .sum();
+            let (x_scale, x_sum) = x_blocks[block];
+            #[allow(clippy::cast_precision_loss)]
+            let inner = (scale * dot as f32) + (bias * x_sum as f32);
+            sum += x_scale * inner;
+        }
+        total += sum;
+    }
+    total
+}
+
+#[allow(clippy::too_many_lines)]
+fn gemv(
+    target: Target,
+    (tokens, width, rows): (u32, u32, u32),
+    scheme: GemvWeights,
 ) -> Result<PtxKernel, EmitError> {
     if !(1..=GEMV_MOST_TOKENS).contains(&tokens) {
         return Err(EmitError::BadOperand(
@@ -248,7 +332,11 @@ pub fn q4_0_gemv(
     let steps_a_round = width / 8;
     let pairs = rows * tokens;
     let chains = pairs * steps_a_round;
-    let mut k = KernelBuilder::new(target, &format!("q4_0_gemv_t{tokens}_w{width}_r{rows}"))?;
+    let (prefix, block_bytes) = match scheme {
+        GemvWeights::Q4_0 => ("q4_0".to_owned(), 16),
+        GemvWeights::Affine { bits } => (format!("affine{bits}"), 4 * bits),
+    };
+    let mut k = KernelBuilder::new(target, &format!("{prefix}_gemv_t{tokens}_w{width}_r{rows}"))?;
     k.exact_block([128, 1, 1])?;
     // a warp's shared terms, a chain of eight in nine words, and its steps, `width / 8` a row and token at an odd
     // stride, so neither the chains' nor the totals' reads of the lanes meet in a bank
@@ -311,8 +399,16 @@ pub fn q4_0_gemv(
         k.line(format!("add.u32 {tmp}, {tmp}, {};", j * slots));
         k.line(format!("min.u32 {tmp}, {tmp}, {n_less};"));
         k.line(format!("mad.lo.u32 {tmp}, {tmp}, {s}, {column};"));
-        k.line(format!("mad.wide.u32 {wq}, {tmp}, 16, {w_nibbles};"));
-        k.line(format!("mad.wide.u32 {ws}, {tmp}, 2, {w_scales};"));
+        k.line(format!(
+            "mad.wide.u32 {wq}, {tmp}, {block_bytes}, {w_nibbles};"
+        ));
+        if scheme == GemvWeights::Q4_0 {
+            k.line(format!("mad.wide.u32 {ws}, {tmp}, 2, {w_scales};"));
+        } else {
+            // a 64-column group's word: block `b` of the matrix reads word `b / 2`
+            k.line(format!("shr.u32 {tmp}, {tmp}, 1;"));
+            k.line(format!("mad.wide.u32 {ws}, {tmp}, 4, {w_scales};"));
+        }
         weight_rows.push((wq, ws));
     }
     // each token's codes and records at this lane's column (a token past `m` reads the last one and stores nothing)
@@ -394,6 +490,9 @@ pub fn q4_0_gemv(
         .map(|_| regs(&mut k, RegClass::B32, 8))
         .collect();
     let scales = regs(&mut k, RegClass::F32, per_lane as usize);
+    let biases = regs(&mut k, RegClass::F32, per_lane as usize);
+    let (pair, low) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+    let wv8 = regs(&mut k, RegClass::B32, 8);
     let xv = regs(&mut k, RegClass::B32, 8);
     let (xs_bits, xsum, dot) = (
         k.reg(RegClass::B32),
@@ -410,20 +509,50 @@ pub fn q4_0_gemv(
     let half = k.reg(RegClass::B16);
     k.line(format!("mov.u32 {c}, 0;"));
     k.label("ROUND")?;
-    // this round's column block of each of the lane's rows: the low nibbles are codes 4i.., the high 16 + 4i..
+    // this round's column block of each of the lane's rows, its codes laid in the activation codes' order: word `i`
+    // the codes of columns `4i..4i + 3`
     for (j, (wq, ws)) in weight_rows.iter().enumerate() {
-        k.line(format!(
-            "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
-            wv[0], wv[1], wv[2], wv[3]
-        ));
-        k.line(format!("ld.global.nc.u16 {half}, [{ws}];"));
-        k.line(format!("cvt.f32.f16 {}, {half};", scales[j]));
-        for i in 0..4 {
-            k.line(format!("and.b32 {}, {}, 0x0f0f0f0f;", nib[j][i], wv[i]));
-            k.line(format!("shr.u32 {}, {}, 4;", nib[j][4 + i], wv[i]));
-            k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", nib[j][4 + i]));
+        match scheme {
+            GemvWeights::Q4_0 | GemvWeights::Affine { bits: 4 } => {
+                // the low nibbles are codes 4i.., the high 16 + 4i.. (an affine block packed in `Q4_0`'s order)
+                k.line(format!(
+                    "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
+                    wv[0], wv[1], wv[2], wv[3]
+                ));
+                if scheme == GemvWeights::Q4_0 {
+                    k.line(format!("ld.global.nc.u16 {half}, [{ws}];"));
+                    k.line(format!("cvt.f32.f16 {}, {half};", scales[j]));
+                }
+                for i in 0..4 {
+                    k.line(format!("and.b32 {}, {}, 0x0f0f0f0f;", nib[j][i], wv[i]));
+                    k.line(format!("shr.u32 {}, {}, 4;", nib[j][4 + i], wv[i]));
+                    k.line(format!("and.b32 {0}, {0}, 0x0f0f0f0f;", nib[j][4 + i]));
+                }
+            }
+            GemvWeights::Affine { .. } => {
+                // a byte a code, the release's order
+                k.line(format!(
+                    "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
+                    wv8[0], wv8[1], wv8[2], wv8[3]
+                ));
+                k.line(format!(
+                    "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}+16];",
+                    wv8[4], wv8[5], wv8[6], wv8[7]
+                ));
+                for i in 0..8 {
+                    k.line(format!("mov.b32 {}, {};", nib[j][i], wv8[i]));
+                }
+            }
         }
-        k.line(format!("add.u64 {wq}, {wq}, {};", width * 16));
+        if scheme != GemvWeights::Q4_0 {
+            k.line(format!("ld.global.nc.u32 {pair}, [{ws}];"));
+            k.line(format!("shl.b32 {low}, {pair}, 16;"));
+            k.line(format!("mov.b32 {}, {low};", scales[j]));
+            k.line(format!("and.b32 {low}, {pair}, 0xffff0000;"));
+            k.line(format!("mov.b32 {}, {low};", biases[j]));
+        }
+        k.line(format!("add.u64 {wq}, {wq}, {};", width * block_bytes));
+        // a round's `width` blocks are `width / 2` group words, the two-byte step of a `Q4_0` scale
         k.line(format!("add.u64 {ws}, {ws}, {};", width * 2));
     }
     for (t, (xc, xb)) in token_rows.iter().enumerate() {
@@ -445,7 +574,6 @@ pub fn q4_0_gemv(
             width * BLOCK_RECORD_BYTES
         ));
         for (j, codes) in nib.iter().enumerate() {
-            // `sum q x - 8 sum x`, then `(d * x_scale) * f32(s)`
             k.line(format!("mov.u32 {dot}, 0;"));
             for i in 0..8 {
                 k.line(format!(
@@ -453,10 +581,21 @@ pub fn q4_0_gemv(
                     codes[i], xv[i]
                 ));
             }
-            k.line(format!("mad.lo.s32 {dot}, {xsum}, -8, {dot};"));
-            k.line(format!("cvt.rn.f32.s32 {fd}, {dot};"));
-            k.line(format!("mul.rn.f32 {product}, {}, {xs};", scales[j]));
-            k.line(format!("mul.rn.f32 {product}, {product}, {fd};"));
+            if scheme == GemvWeights::Q4_0 {
+                // `sum q x - 8 sum x`, then `(d * x_scale) * f32(s)`
+                k.line(format!("mad.lo.s32 {dot}, {xsum}, -8, {dot};"));
+                k.line(format!("cvt.rn.f32.s32 {fd}, {dot};"));
+                k.line(format!("mul.rn.f32 {product}, {}, {xs};", scales[j]));
+                k.line(format!("mul.rn.f32 {product}, {product}, {fd};"));
+            } else {
+                // `x_scale * ((s * f32(S)) + (b * f32(sum x)))`
+                k.line(format!("cvt.rn.f32.s32 {fd}, {dot};"));
+                k.line(format!("mul.rn.f32 {product}, {}, {fd};", scales[j]));
+                k.line(format!("cvt.rn.f32.s32 {fd}, {xsum};"));
+                k.line(format!("mul.rn.f32 {fd}, {}, {fd};", biases[j]));
+                k.line(format!("add.rn.f32 {product}, {product}, {fd};"));
+                k.line(format!("mul.rn.f32 {product}, {xs}, {product};"));
+            }
             let at = (j as u32 * slots * tokens + t as u32) * steps_a_round * 36;
             k.line(format!("st.shared.f32 [{term_at}+{at}], {product};"));
         }
@@ -518,6 +657,135 @@ pub fn q4_0_gemv(
     }
     k.line("ret;");
     k.finish()
+}
+
+/// Builds `affine{bits}_gather_f32(codes, pairs, ids, y, k, vocab)`: the rows of an MLX affine word table as the load
+/// packs it ([`affine_gemv`]'s weights) by token, each value `(s * f32(q)) + b` (`.rn`, not fused) with its group's
+/// scale `s` and bias `b` widened exactly; [`affine_gather_reference`] is the definition. `ids` `u32`, `y` `[rows][k]`
+/// `f32`; a token at or past `vocab` writes a NaN row and reads nothing. Eight values a thread, block `(256, 1, 1)`, grid
+/// [`super::kquant_gemm::gather_launch_config`] (2048 values of a row a block); `k` a multiple of 64.
+///
+/// # Errors
+/// A width of codes other than 4 or 8 bits, or a builder error.
+pub fn affine_gather_f32(target: Target, bits: u32) -> Result<PtxKernel, EmitError> {
+    if !matches!(bits, 4 | 8) {
+        return Err(EmitError::BadOperand(
+            "an affine gather of 4- or 8-bit codes",
+        ));
+    }
+    let mut k = KernelBuilder::new(target, &format!("affine{bits}_gather_f32"))?;
+    k.exact_block([256, 1, 1])?;
+    for name in ["codes", "pairs", "ids", "y"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["k", "vocab"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (codes, pairs, ids, y) = (
+        k.ld_param("codes")?,
+        k.ld_param("pairs")?,
+        k.ld_param("ids")?,
+        k.ld_param("y")?,
+    );
+    let (kk, vocab) = (k.ld_param("k")?, k.ld_param("vocab")?);
+    let r = regs(&mut k, RegClass::B32, 8);
+    let (column, token, id, tmp, word, pair, bits_reg, code) =
+        (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    let words = regs(&mut k, RegClass::B32, 2);
+    let (done, past) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    let (at, out) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let f = regs(&mut k, RegClass::F32, 3);
+    let (scale, bias, value) = (f[0], f[1], f[2]);
+    let values = regs(&mut k, RegClass::F32, 8);
+    k.line(format!("mov.u32 {column}, %ctaid.x;"));
+    k.line(format!("mov.u32 {tmp}, %tid.x;"));
+    k.line(format!("shl.b32 {tmp}, {tmp}, 3;"));
+    k.line(format!("mad.lo.u32 {column}, {column}, 2048, {tmp};"));
+    k.line(format!("setp.ge.u32 {done}, {column}, {kk};"));
+    k.line(format!("@{done} ret;"));
+    k.line(format!("mov.u32 {token}, %ctaid.y;"));
+    k.line(format!("mad.wide.u32 {at}, {token}, 4, {ids};"));
+    k.line(format!("ld.global.nc.u32 {id}, [{at}];"));
+    k.line(format!("mad.lo.u32 {tmp}, {token}, {kk}, {column};"));
+    k.line(format!("mad.wide.u32 {out}, {tmp}, 4, {y};"));
+    k.line(format!("setp.ge.u32 {past}, {id}, {vocab};"));
+    k.line("@!".to_owned() + &format!("{past} bra READ;"));
+    for v in &values {
+        k.line(format!("mov.b32 {v}, 0f7FC00000;"));
+    }
+    k.line("bra STORE;");
+    k.label("READ")?;
+    // the eight codes of columns `column..column + 8`, and their group's word
+    k.line(format!("mad.lo.u32 {tmp}, {id}, {kk}, {column};"));
+    if bits == 4 {
+        // `Q4_0`'s block order: the eight bytes `16 (c / 32) + c % 16`, the low nibbles below column 16 of the block
+        k.line(format!("and.b32 {word}, {tmp}, 16;"));
+        k.line(format!("shr.u32 {word}, {word}, 2;"));
+        k.line(format!("and.b32 {code}, {tmp}, 15;"));
+        k.line(format!("shr.u32 {tmp}, {tmp}, 5;"));
+        k.line(format!("mad.lo.u32 {tmp}, {tmp}, 16, {code};"));
+        k.line(format!("cvt.u64.u32 {at}, {tmp};"));
+        k.line(format!("add.u64 {at}, {at}, {codes};"));
+        k.line(format!(
+            "ld.global.nc.v2.u32 {{{}, {}}}, [{at}];",
+            words[0], words[1]
+        ));
+    } else {
+        k.line(format!("cvt.u64.u32 {at}, {tmp};"));
+        k.line(format!("add.u64 {at}, {at}, {codes};"));
+        k.line(format!(
+            "ld.global.nc.v2.u32 {{{}, {}}}, [{at}];",
+            words[0], words[1]
+        ));
+    }
+    k.line(format!("mad.lo.u32 {tmp}, {id}, {kk}, {column};"));
+    k.line(format!("shr.u32 {tmp}, {tmp}, 6;"));
+    k.line(format!("mad.wide.u32 {at}, {tmp}, 4, {pairs};"));
+    k.line(format!("ld.global.nc.u32 {pair}, [{at}];"));
+    k.line(format!("shl.b32 {bits_reg}, {pair}, 16;"));
+    k.line(format!("mov.b32 {scale}, {bits_reg};"));
+    k.line(format!("and.b32 {bits_reg}, {pair}, 0xffff0000;"));
+    k.line(format!("mov.b32 {bias}, {bits_reg};"));
+    for (i, v) in values.iter().enumerate() {
+        if bits == 4 {
+            // `word` holds the nibble's shift, 0 or 4
+            k.line(format!("add.u32 {bits_reg}, {word}, {};", 8 * (i % 4)));
+            k.line(format!("bfe.u32 {code}, {}, {bits_reg}, 4;", words[i / 4]));
+        } else {
+            k.line(format!(
+                "bfe.u32 {code}, {}, {}, 8;",
+                words[i / 4],
+                8 * (i % 4)
+            ));
+        }
+        k.line(format!("cvt.rn.f32.u32 {value}, {code};"));
+        k.line(format!("mul.rn.f32 {value}, {scale}, {value};"));
+        k.line(format!("add.rn.f32 {v}, {value}, {bias};"));
+    }
+    k.label("STORE")?;
+    k.line(format!(
+        "st.global.v4.f32 [{out}], {{{}, {}, {}, {}}};",
+        values[0], values[1], values[2], values[3]
+    ));
+    k.line(format!(
+        "st.global.v4.f32 [{out}+16], {{{}, {}, {}, {}}};",
+        values[4], values[5], values[6], values[7]
+    ));
+    k.line("ret;");
+    k.finish()
+}
+
+/// **The definition of [`affine_gather_f32`]'s value** of column `j` of a word table row (`codes` its packed bytes,
+/// `pairs` its group words).
+#[must_use]
+pub fn affine_gather_reference((codes, pairs): (&[u8], &[u32]), j: usize, bits: u32) -> f32 {
+    let code = if bits == 8 {
+        codes[j]
+    } else {
+        (codes[j / 32 * 16 + j % 16] >> (4 * (j % 32 / 16))) & 15
+    };
+    let pair = pairs[j / 64];
+    (f32::from_bits(pair << 16) * f32::from(code)) + f32::from_bits(pair & 0xffff_0000)
 }
 
 /// The launch of [`q4_0_gemv`] built for `tokens`, `width` and `rows` for `n` rows of `k` columns and `m <= tokens`
@@ -627,6 +895,21 @@ mod tests {
                 .contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32")
         );
         assert!(!tile.image.text().contains("fma.rn.f32"), "no fused step");
+        for bits in [4, 8] {
+            for tokens in [1, 3, 8] {
+                for (width, rows) in [(32, 1), (32, 5), (16, 2), (8, 4)] {
+                    affine_gemv(Target::Sm121a, tokens, width, rows, bits).expect("affine gemv");
+                }
+            }
+            let gather = affine_gather_f32(Target::Sm121a, bits).expect("affine gather");
+            assert!(
+                !gather.image.text().contains("fma.rn.f32"),
+                "no fused value"
+            );
+        }
+        assert!(affine_gemv(Target::Sm86, 1, 32, 1, 6).is_err());
+        let affine = affine_gemv(Target::Sm86, 3, 16, 4, 4).expect("affine gemv");
+        assert!(!affine.image.text().contains("fma.rn.f32"), "no fused term");
         let gemv = q4_0_gemv(Target::Sm86, 3, 16, 4).expect("gemv");
         assert!(!gemv.image.text().contains("fma.rn.f32"), "no fused step");
         assert_eq!(
