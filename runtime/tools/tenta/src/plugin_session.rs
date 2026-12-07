@@ -8728,7 +8728,7 @@ impl PluginSession {
 
     /// **Which verify width table the attached drafter reads** ([`crate::backend::pass_rules`]): a DSpine drafter's
     /// (it drafts its block whole, TF-P02-104 S4), a DFlash 2 drafter's (its candidate selector, the 2026-11-11 depth
-    /// sweep), or none, over the session's devices.
+    /// sweep), a plain DFlash drafter's (Gemma 4's, Bielik's), or none, over the session's devices.
     pub(crate) fn drafter_table(&self) -> crate::backend::DrafterTable {
         let devices = self.peer_devices.len() + 1;
         match self.drafter.as_ref() {
@@ -8736,6 +8736,9 @@ impl PluginSession {
                 crate::backend::DrafterTable::DSpine { devices }
             }
             Some(held) if held.selector() => crate::backend::DrafterTable::DFlash { devices },
+            Some(held) if held.entry.kind == tenta_serving::dflash::DrafterKind::DFlash => {
+                crate::backend::DrafterTable::DFlashBlock
+            }
             _ => crate::backend::DrafterTable::None,
         }
     }

@@ -2325,14 +2325,42 @@ pub(crate) fn dflash_verify_rows(
     }
 }
 
+/// **The verify rows a plain DFlash drafter's request carries beside `n` live requests** (entry `n - 1`), where the
+/// backend measured a table for the target's shape: the Apple GPU's for a target of layer kinds (Gemma 4 31B,
+/// `tenta_backend_apple_gpu::dspine::dflash_block_verify_rows`), so the table road's price gate
+/// (ADR-0006 amendment of 2026-12-07) holds a seat whose drafts do not pay; `None` elsewhere, where the adaptive length
+/// and the round gate decide as before.
+pub(crate) fn dflash_block_verify_rows(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> Option<[usize; tenta_serving::concurrent::DRAFTER_VERIFY_TABLE]> {
+    match backend {
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
+            Some(apple_dspine::dflash_block_verify_rows())
+        }
+        _ => {
+            let _ = shape;
+            None
+        }
+    }
+}
+
 /// **Which verify width table an attached drafter reads** ([`pass_rules`]), over the `devices` of its session (the
 /// loading card and its peers): a DSpine drafter's, which drafts its block whole (TF-P02-104 S4), a DFlash 2 drafter's
 /// (its candidate selector, the 2026-11-11 depth sweep), or none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrafterTable {
     None,
-    DSpine { devices: usize },
-    DFlash { devices: usize },
+    DSpine {
+        devices: usize,
+    },
+    DFlash {
+        devices: usize,
+    },
+    /// A plain DFlash drafter (no candidate selector): a table only where the backend measured one
+    /// ([`dflash_block_verify_rows`]).
+    DFlashBlock,
 }
 
 /// **What [`pass_rules`] reads of one served model**: what it is composed as and what is attached to it.
@@ -2426,6 +2454,7 @@ pub(crate) fn compose_pass_rules(
     let drafter_verify_rows = match facts.drafter_table {
         DrafterTable::DSpine { devices } => dspine_verify_rows(backend, devices),
         DrafterTable::DFlash { devices } => dflash_verify_rows(backend, devices),
+        DrafterTable::DFlashBlock => dflash_block_verify_rows(backend, facts.shape),
         DrafterTable::None => None,
     };
     let rules = tenta_serving::concurrent::BackendRules {
@@ -2484,7 +2513,7 @@ fn card_pass_cost(
         DrafterTable::DSpine { devices } => {
             pass_cost(backend, devices, compute_capability).and_then(|row| row.verify)
         }
-        DrafterTable::DFlash { .. } | DrafterTable::None => None,
+        DrafterTable::DFlash { .. } | DrafterTable::DFlashBlock | DrafterTable::None => None,
     };
     let row = tenta_serving::execute::PassCostRow {
         verify,
@@ -7399,6 +7428,31 @@ mod pass_rules_tests {
             dflash.pass_cost, None,
             "a DFlash drafter reads no round cost"
         );
+        // a plain DFlash drafter reads the Apple GPU's table only beside a target of layer kinds (Gemma 4)
+        let (plain, _) = compose_pass_rules(
+            Backend::AppleGpu,
+            hybrid(&shape, DrafterTable::DFlashBlock),
+            fixed(),
+        );
+        assert_eq!(plain.drafter_verify_rows, None);
+        let kinds = tenta_serving::plugin::ModelShapeRepr {
+            kv_layout: tenta_serving::plugin::KvLayoutRepr {
+                layout_present: 1,
+                owning_layers: 1,
+                ..tenta_serving::plugin::KvLayoutRepr::NONE
+            },
+            ..shape
+        };
+        let (gemma, _) = compose_pass_rules(
+            Backend::AppleGpu,
+            hybrid(&kinds, DrafterTable::DFlashBlock),
+            fixed(),
+        );
+        assert_eq!(
+            gemma.drafter_verify_rows,
+            Some(apple_dspine::dflash_block_verify_rows())
+        );
+        assert_eq!(gemma.pass_cost, None);
     }
 }
 

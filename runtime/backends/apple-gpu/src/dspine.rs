@@ -47,6 +47,16 @@ pub const fn dspine_verify_rows() -> [usize; DSPINE_VERIFY_SEATS] {
     [12, 8, 8, 8, 8, 8, 8, 8]
 }
 
+/// **The verify rows a plain DFlash request's run carries beside `n` live requests** (entry `n - 1`), for Gemma 4 31B's
+/// drafter (TF-P02-104, 2026-12-08): eight, the width its adaptive length chose most often at one client on code
+/// (`evidence/TF-P02-104/apple-gemma4-dflash-served-20261207.md`). Stating it puts the target's rounds on the width
+/// table's road, whose gate holds a measured seat plain where its drafts do not pay the measured verify price
+/// (ADR-0006 amendment of 2026-12-07).
+#[must_use]
+pub const fn dflash_block_verify_rows() -> [usize; DSPINE_VERIFY_SEATS] {
+    [8, 0, 0, 0, 0, 0, 0, 0]
+}
+
 /// **What each kind of pass costs on the M5 Max** (ADR-0069 step 6, slice S6-1d, and the coordinator's ruling after it:
 /// one source, no twins; `tenta_execution_artifact::pass_cost::PassCostRow`, each part stated where it was fitted and
 /// absent otherwise): the prompt and step parts and the call are not fitted (the hold prices a prompt by what ran), and
