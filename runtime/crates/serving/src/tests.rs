@@ -11069,7 +11069,7 @@ fn the_idle_timer_parks_a_ring_seat_at_its_end_and_never_drops_it() {
 
 /// A ring-seat world with the prefix cache off and an idle timer of thirty minutes written; `parks` gives the device a
 /// store for the ring park.
-fn ring_world_cache_off(parks: bool) -> ConcurrentWorld {
+fn ring_world_cache_off(parks: bool, asynchronous: bool) -> ConcurrentWorld {
     let mut steps = ScriptedSteps::new(vec![0; 64])
         .sharing_blocks()
         .budgeted(100_000)
@@ -11078,6 +11078,12 @@ fn ring_world_cache_off(parks: bool) -> ConcurrentWorld {
     if parks {
         steps = steps.parking();
     }
+    steps.moves_async = asynchronous;
+    cache_off_world(steps)
+}
+
+/// A one-seat world over `steps` with the prefix cache off and an idle timer of thirty minutes written.
+fn cache_off_world(steps: ScriptedSteps) -> ConcurrentWorld {
     let mut world = ConcurrentWorld::over(steps.transferring()).expect("a one-seat world");
     world.runtime = world.runtime.caching_prefixes(false);
     world.serving = ConcurrentServing::over(
@@ -11108,9 +11114,22 @@ fn ring_world_cache_off(parks: bool) -> ConcurrentWorld {
 /// **Mutation caught:** `cache_live` gating the seat road again: no deadline, no park.
 #[test]
 fn with_the_cache_off_the_idle_timer_parks_a_ring_seat_at_its_end() {
+    a_ring_seat_is_parked_on_its_timer_with_the_cache_off(false);
+}
+
+/// **The same on the asynchronous road** (a device that moves asynchronously: AMD): the pass takes the ring seat by the
+/// same park, and the other seats are not asked a spill.
+///
+/// **Mutation caught:** the async road's seat gate on `cache_live` alone.
+#[test]
+fn with_the_cache_off_the_async_idle_pass_parks_a_ring_seat_at_its_end() {
+    a_ring_seat_is_parked_on_its_timer_with_the_cache_off(true);
+}
+
+fn a_ring_seat_is_parked_on_its_timer_with_the_cache_off(asynchronous: bool) {
     let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
     let first = "Witaj ".repeat(80);
-    let mut world = ring_world_cache_off(true);
+    let mut world = ring_world_cache_off(true, asynchronous);
     let turn = run_one(&mut world, &session_turn(&first)).expect("the first turn");
     let held = turn.prompt_tokens() + turn.committed_tokens().len() - 1;
     let deadline = world
@@ -11142,7 +11161,7 @@ fn with_the_cache_off_the_idle_timer_parks_a_ring_seat_at_its_end() {
         "the next turn did not restore the timer's park whole"
     );
 
-    let mut kept = ring_world_cache_off(false);
+    let mut kept = ring_world_cache_off(false, asynchronous);
     run_one(&mut kept, &session_turn(&first)).expect("the first turn");
     let before = kept.steps.borrow().seat_log.len();
     kept.runtime
@@ -11153,6 +11172,43 @@ fn with_the_cache_off_the_idle_timer_parks_a_ring_seat_at_its_end() {
         "an idle ring seat no store took was cut with the cache off: {:?}",
         &kept.steps.borrow().seat_log[before..]
     );
+}
+
+/// **With the cache off, a seat that is not a ring seat has no idle road**: a dense seat (parked by the cache's tiers) and
+/// a recurrent one (an image into them) stay warm, on both roads, and the timer wakes nothing.
+///
+/// **Mutation caught:** `seats_park_without_cache` answering for every seat that rewinds, or the spill asked with no cache.
+#[test]
+fn with_the_cache_off_a_seat_that_is_no_ring_seat_has_no_idle_road() {
+    let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+    let first = "Witaj ".repeat(80);
+    for asynchronous in [false, true] {
+        let dense = ScriptedSteps::new(vec![0; 64])
+            .sharing_blocks()
+            .budgeted(100_000);
+        let recurrent = ScriptedSteps::new(vec![0; 64])
+            .sharing_blocks()
+            .budgeted(100_000)
+            .not_rewinding();
+        for mut steps in [dense, recurrent] {
+            steps.moves_async = asynchronous;
+            let mut world = cache_off_world(steps.parking());
+            run_one(&mut world, &session_turn(&first)).expect("the first turn");
+            assert_eq!(world.runtime.next_idle_deadline(), None);
+            let before = world.steps.borrow().seat_log.len();
+            world
+                .runtime
+                .demote_idle_at(std::time::Instant::now() + minutes(31), true)
+                .expect("the quiet idle pass");
+            let steps = world.steps.borrow();
+            let log = &steps.seat_log[before..];
+            assert!(
+                log.iter()
+                    .all(|word| word.0 != "truncate" && word.0 != "park"),
+                "a seat that is no ring seat was moved with the cache off (async {asynchronous}): {log:?}"
+            );
+        }
+    }
 }
 
 /// **The watermark parks an idle ring seat at its end before it cuts it** (ADR-0069 amendment of 2026-12-06): an idle

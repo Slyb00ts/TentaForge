@@ -2621,7 +2621,7 @@ fn cache_tiers_of(arguments: &Arguments) -> io::Result<tenta_serving::prefix_tie
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--demote-to-disk-after was given with the prefix cache off: it moves the prefix cache's images from host \
+                "--demote-to-disk-after was given with the prefix cache off (--prefix-cache off or --prefix-reuse off): it moves the prefix cache's images from host \
                  memory to the disk, and none is kept, so it would never act (--demote-to-ram-after still parks an idle seat that stands only at its end)",
             ));
         }
@@ -6631,10 +6631,16 @@ fn cache_tiers_announced(
              remote=off",
             budgets.memory
         );
+        let cache_off = !arguments.prefix_cache || !arguments.prefix_reuse;
         println!(
-            "tenta serve idle_demotion to_ram_after={} to_disk_after={}",
+            "tenta serve idle_demotion to_ram_after={} to_disk_after={}{}",
             idle_after_line(budgets.idle.to_ram),
-            idle_after_line(budgets.idle.to_disk)
+            idle_after_line(budgets.idle.to_disk),
+            if cache_off {
+                " acts_on=ring-seats-only (the prefix cache is off)"
+            } else {
+                ""
+            }
         );
     }
     Ok(budgets)

@@ -20830,7 +20830,9 @@ impl ExecutorFlowRuntime {
     /// **An executor whose exports are synchronous** (no group 44: NVIDIA, the Apple GPU) leaves the device only when
     /// `quiet` (H2's safe form, AMD's note of 2026-11-17): with nothing seated on any model a synchronous export stalls
     /// nobody, so idle prefixes are exported and given back, and idle seats parked where a tier keeps them, both only where
-    /// a tier below keeps what leaves (a session is never dropped for its timer).
+    /// a tier below keeps what leaves (a session is never dropped for its timer). **With the prefix cache off** only a
+    /// seat that stands only at its end is parked, at its end through the device's own store
+    /// ([`Self::seats_park_without_cache`]); every other seat stays warm.
     pub fn demote_idle_at(&self, now: std::time::Instant, quiet: bool) -> ServingResult<()> {
         self.demote_idle_yielding(now, quiet, std::time::Duration::ZERO)
     }
@@ -20967,7 +20969,11 @@ impl ExecutorFlowRuntime {
                     {
                         let _taken = self.take_idle_seat_back(slot, RingPark::Idle)?;
                     }
-                } else if !self.enqueue_seat_spill(slot, crate::tier_moves::MoveClass::Idle)? {
+                } else if self.cache_live()
+                    && !self.enqueue_seat_spill(slot, crate::tier_moves::MoveClass::Idle)?
+                {
+                    // (a seat that cannot rewind leaves as an image into the cache's tiers: with the cache off there is
+                    // none, and the spill is not even asked)
                     left_on_device = true;
                 }
             }
@@ -21134,7 +21140,8 @@ impl ExecutorFlowRuntime {
 
     /// **The synchronous road of idle demotion** (nothing seated on any model): idle seats are taken back (parked first
     /// where a tier keeps them), then idle cached prefixes exported into the tier below and given back, oldest first; only
-    /// where a tier below accepts what leaves.
+    /// where a tier below accepts what leaves; **with the prefix cache off**, only the ring seats' park, through the
+    /// device's own store ([`Self::seats_park_without_cache`]), and no prefix.
     fn demote_idle_now(
         &self,
         now: std::time::Instant,
