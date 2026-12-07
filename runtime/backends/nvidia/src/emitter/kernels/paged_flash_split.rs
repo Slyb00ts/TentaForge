@@ -601,10 +601,11 @@ pub(super) fn emit_effective_split(
 /// one split whatever the words say, [`prompt_walk`]). At heads of 512 a block keeps its key and value tiles in a ring of
 /// two stages (the launch's 72 KiB of dynamic shared memory): a tile's copies are issued a tile ahead into the stage the
 /// tile before it was read from, and a tile meets the whole block once (its copies landed, the other stage free) and its
-/// warp pair once (the two halves of the scores). Under half accumulators the ring is pipelined: a tile's keys land two
-/// tiles ahead and its values one, so that a tile's scores are formed before the tile's meeting, from the other stage,
-/// while the tile before it runs its softmax and meets its values. Every product and sum keeps its operands and order, so
-/// a row's bits are those of the tiles copied one at a time. Under
+/// warp pair once (the two halves of the scores). The ring is pipelined: a tile's keys land two tiles ahead and its
+/// values one, so that a tile's scores are formed before the tile's meeting, from the other stage, while the tile before
+/// it runs its softmax and meets its values (under `f32` accumulators into a score set of their own, emitted beside the
+/// value products so the two interleave; a warp whose rows' maxima all stood still skips its output's rescale by one).
+/// Every product and sum keeps its operands and order, so a row's bits are those of the tiles copied one at a time. Under
 /// single-precision accumulators a visible `-inf` score is NaN, so an infinite key makes its head NaN; half accumulators
 /// saturate an infinite score (`emit_half_to_f32`), but at heads of 512 (eight warps, two a 16 rows,
 /// [`paged_flash_split_threads`]) they widen exactly and take the rule as well. A key or value at or past the length of
@@ -1093,16 +1094,24 @@ fn paged_flash_split(
     let pfr: Vec<[Reg; 4]> = (0..key_tile / 16)
         .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
         .collect();
-    // under the pipelined ring (heads of 512, half accumulators) the scores' half accumulators of this tile and of the
-    // next: the next tile's scores are formed while this tile's softmax runs
-    let pipelined = ring && half;
-    let (early16, s16n): (Vec<[Reg; 2]>, Vec<[Reg; 2]>) = if pipelined {
+    // under the pipelined ring (heads of 512) the scores' half accumulators of this tile and of the next: the next
+    // tile's scores are formed while this tile's softmax runs (`f32` accumulators take `s_next` below)
+    let pipelined = ring;
+    let (early16, s16n): (Vec<[Reg; 2]>, Vec<[Reg; 2]>) = if pipelined && half {
         (
             s.iter().map(|_| [r(&mut k), r(&mut k)]).collect(),
             s.iter().map(|_| [r(&mut k), r(&mut k)]).collect(),
         )
     } else {
         (Vec::new(), Vec::new())
+    };
+    // under `f32` accumulators the pipelined ring forms the next tile's scores into a set of their own
+    let s_next: Vec<[Reg; 4]> = if pipelined && !half {
+        s.iter()
+            .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+            .collect()
+    } else {
+        Vec::new()
     };
     let more = p(&mut k);
     let bfr = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
@@ -1565,7 +1574,9 @@ fn paged_flash_split(
         // its exchange (the two share no register: the compiler interleaves them), then the next tile's values into the
         // other stage and the keys of the tile after it into this stage's keys, which the meeting freed (the tile before
         // read them)
-        scores(&mut k, fill, &s16n, &s)?;
+        if half {
+            scores(&mut k, fill, &s16n, &s)?;
+        }
         copy(&mut k, next_ts, true, &cur, fill);
         copy(&mut k, after_next, false, &nxt, read);
     } else if let Some((_, fill, ..)) = ring_regs {
@@ -1770,11 +1781,28 @@ fn paged_flash_split(
     if half {
         emit_half_rescale(&mut k, &o16, alpha0, alpha1);
     } else {
+        // at heads of 512 a warp whose rows' maxima all stood still (every factor exactly one) leaves its outputs as they
+        // stand: a product by one is the value itself, so no bit moves (a NaN output keeps the payload the products gave
+        // it, as the device's own NaN does on NVIDIA)
+        let still = if wide_head {
+            let (one0, one1) = (p(&mut k), p(&mut k));
+            k.line(format!("setp.eq.f32 {one0}, {alpha0}, 0f3F800000;"));
+            k.line(format!("setp.eq.f32 {one1}, {alpha1}, 0f3F800000;"));
+            k.line(format!("and.pred {one0}, {one0}, {one1};"));
+            k.line(format!("vote.sync.all.pred {one0}, {one0}, 0xffffffff;"));
+            k.line(format!("@{one0} bra RESCALED;"));
+            true
+        } else {
+            false
+        };
         for c in &o {
             k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[0], c[0]));
             k.line(format!("mul.rn.f32 {}, {}, {alpha0};", c[1], c[1]));
             k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[2], c[2]));
             k.line(format!("mul.rn.f32 {}, {}, {alpha1};", c[3], c[3]));
+        }
+        if still {
+            k.label("RESCALED")?;
         }
     }
     // ---- P as half A fragments ----
@@ -1801,6 +1829,11 @@ fn paged_flash_split(
         // the tile's values are in (the next keys may still be on their way)
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
+    }
+    // under `f32` accumulators the next tile's scores are formed here, beside this tile's value products: the two share
+    // no register, so their products interleave
+    if let Some((_, fill, ..)) = ring_regs.filter(|_| pipelined && !half) {
+        scores(&mut k, fill, &[], &s_next)?;
     }
     // ---- O += P V ----
     {
@@ -1872,6 +1905,11 @@ fn paged_flash_split(
         for (c, n) in s16.iter().zip(&s16n) {
             k.line(format!("mov.b32 {}, {};", c[0], n[0]));
             k.line(format!("mov.b32 {}, {};", c[1], n[1]));
+        }
+        for (c, n) in s.iter().zip(&s_next) {
+            for (c, n) in c.iter().zip(n) {
+                k.line(format!("mov.b32 {c}, {n};"));
+            }
         }
         for (n, f) in nxt.iter().zip(&far) {
             k.line(format!("mov.b32 {n}, {f};"));
