@@ -5821,14 +5821,14 @@ fn q4_0_gemm_f16_t1c_spec() -> ModuleSpec {
     }
 }
 
-/// The Q4_K product of a lone decode row over its flat half row (plan role 23): its highest register is `v41`, so the
-/// granule is five (48 registers).
+/// The Q4_K product of a lone decode row over its flat half row (plan role 23): its highest register is `v65` (four
+/// steps in flight), so the granule is eight (72 registers).
 fn q4_lone_row_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-q4-lone-row-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q4LoneRowKernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0005,
+        compute_pgm_rsrc1: 0xe00c_0008,
         source_bytes: Q4LoneRowKernelIr::V1.canonical_bytes(),
         program: q4_lone_row_program().to_vec(),
     }
@@ -5840,7 +5840,7 @@ fn q4_lone_row_c_spec() -> ModuleSpec {
         instruction_set_version: "gfx1201-q4-lone-row-c-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q4LoneRowKernelIr::COLUMN_V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0005,
+        compute_pgm_rsrc1: 0xe00c_0008,
         source_bytes: Q4LoneRowKernelIr::COLUMN_V1.canonical_bytes(),
         program: q4_lone_row_c_program().to_vec(),
     }

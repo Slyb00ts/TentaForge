@@ -5881,8 +5881,9 @@ impl Q40GemmF16T16KernelIr {
     }
 }
 
-/// The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07): one wave32 a row, over
-/// the flat half row (`tile_column` false) or token zero of the sixteen-token half tile.
+/// The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07): a row's steps split over
+/// `kernels::qwen::LONE_ROW_WAVES_PER_ROW` wave32s, `LONE_ROW_ROWS_PER_GROUP` rows a workgroup, over the flat half row
+/// (`tile_column` false) or token zero of the sixteen-token half tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Q4LoneRowKernelIr {
     pub workgroup_size: u16,
@@ -5892,7 +5893,7 @@ pub struct Q4LoneRowKernelIr {
 
 impl Q4LoneRowKernelIr {
     pub const V1: Self = Self {
-        workgroup_size: 64,
+        workgroup_size: crate::kernels::qwen::LONE_ROW_WORKGROUP_THREADS,
         kernarg_bytes: 128,
         tile_column: false,
     };

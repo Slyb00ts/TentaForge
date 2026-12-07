@@ -1716,7 +1716,22 @@ struct HostGeometry {
 }
 
 const HOST_GEOMETRY: &[HostGeometry] = &[
-    // **A lone decode row's `Q4_K` products** (plan role 23): the rows a workgroup answers, two waves of a row each.
+    // **A lone decode row's `Q4_K` products** (plan role 23): the rows a workgroup answers, and the waves a row's steps
+    // are split over.
+    HostGeometry {
+        source: "q4_lone_row_gfx1201_v1.s",
+        instruction: "s_lshr_b32 s17, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "LONE_ROW_WAVES_PER_ROW",
+    },
+    HostGeometry {
+        source: "q4_lone_row_c_gfx1201_v1.s",
+        instruction: "s_lshr_b32 s17, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "LONE_ROW_WAVES_PER_ROW",
+    },
     HostGeometry {
         source: "q4_lone_row_gfx1201_v1.s",
         instruction: "s_mul_i32 s14, ttmp9,",

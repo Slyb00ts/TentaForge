@@ -602,9 +602,22 @@ pub const GEMM_MICRO_TOKENS_PER_TILE: usize = 16;
 /// grouping and the shift cannot part company.
 pub const RESIDENT_ROW_GROUP: usize = 32;
 
-/// **Rows a workgroup of a lone decode row's `Q4_K` product answers** (`Program::Q4LoneRow`, plan role 23): one wave a
-/// row, two waves a workgroup. `kernel-forge --check` holds the emitted programs to it.
+/// **Rows a workgroup of a lone decode row's `Q4_K` product answers** (`Program::Q4LoneRow`, plan role 23).
+/// `kernel-forge --check` holds the emitted programs to it.
 pub const LONE_ROW_ROWS_PER_GROUP: usize = 2;
+
+/// **Waves a row's steps are split over in a lone decode row's `Q4_K` product** (wave `w` its steps `w`, `w + W`, …;
+/// their sums added by the pairwise tree in the workgroup's memory). `kernel-forge --check` holds the emitted programs
+/// to it.
+pub const LONE_ROW_WAVES_PER_ROW: usize = 2;
+
+/// The threads of a lone decode row's `Q4_K` workgroup: a wave32 a row's share.
+pub const LONE_ROW_WORKGROUP_THREADS: u16 =
+    (32 * LONE_ROW_ROWS_PER_GROUP * LONE_ROW_WAVES_PER_ROW) as u16;
+
+/// The workgroup memory of a lone decode row's `Q4_K` product: one `f32` sum a wave.
+pub const LONE_ROW_GROUP_SEGMENT: u32 =
+    (4 * LONE_ROW_ROWS_PER_GROUP * LONE_ROW_WAVES_PER_ROW) as u32;
 
 /// The shift the products apply to reach `RESIDENT_ROW_GROUP`, derived rather than written twice.
 pub const RESIDENT_ROW_SHIFT: u32 = RESIDENT_ROW_GROUP.trailing_zeros();

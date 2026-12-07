@@ -1,24 +1,27 @@
 // =============================================================================
 // File: lone_row_q4k.rs
-// Description: The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07): one wave32 a weight row, each lane eight values of every 256-value step in a fixed f32 order, the lanes summed by the xor tree 16, 8, 4, 2, 1.
+// Description: The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07): a row's 256-value steps split over the waves of its workgroup, each lane eight values of each of its wave's steps in a fixed f32 order, the lanes summed by the xor tree 16, 8, 4, 2, 1 and the waves by a fixed pairwise tree.
 // Example: kernel-forge gemm-q4-lone backends/amd/asm/q4_lone_row_gfx1201_v1.s
 // =============================================================================
 
 //! **The order** (the definition the AMD backend's `lone_row_device_tests::lone_row_q4k_definition` writes on the host):
 //!
-//! - one wave32 a weight row, two waves a workgroup of 64 threads, so a workgroup answers rows `2g` and `2g + 1`;
-//! - lane `l` takes sub-block `l / 4` of every step, values `8 (l mod 4)` to `8 (l mod 4) + 7`, so value `j` of the
-//!   lane's step is element `8l + j` of the step; its eight codes are one `dwordx2` (the low nibbles of an even
-//!   sub-block, the high of an odd one), so a row's 128 code bytes are read contiguously;
+//! - [`WAVES_PER_ROW`] wave32s a weight row, [`ROWS_PER_GROUP`] rows a workgroup; wave `w` of a row takes the row's
+//!   steps `w`, `w + W`, `w + 2W`, … (`W` the waves a row), so the row's steps are split across its waves;
+//! - lane `l` takes sub-block `l / 4` of each of its wave's steps, values `8 (l mod 4)` to `8 (l mod 4) + 7`, so value
+//!   `j` of the lane's step is element `8l + j` of the step; its eight codes are one `dwordx2` (the low nibbles of an
+//!   even sub-block, the high of an odd one), so a row's 128 code bytes are read contiguously;
 //! - the step's 16-byte header (`d`, `dmin`, the twelve bytes of six-bit scales and minimums) is one scalar load;
 //! - its eight activations are one `dwordx4`, halves in the lane order the half rows are written in (positions
 //!   `0, 2, 1, 3, 4, 6, 5, 7`): from the flat half row (`HalfFlat`, `SiluHalfFlat`) at `16 l` bytes into the step's
 //!   512, or from token zero of the sixteen-token tile (`RmsBatched`'s half form) at `256 l` into the step's 8 KiB;
 //! - each weight is `fma(d·sc, q, −dmin·m)` in `f32` (`d·sc` and `dmin·m` products of a half and an integer below 64,
-//!   exact), and the lane's sum is `fma(w, x, acc)` from `+0.0`, its values ascending, its steps ascending;
-//! - the 32 lanes' sums are added by the xor tree 16, 8, 4, 2, 1, and lane 0 writes the row, adding what the output
-//!   holds where the product accumulates;
-//! - the next step's header, codes and activations are issued before the current step is computed.
+//!   exact), and the lane's sum is `fma(w, x, acc)` from `+0.0`, its values ascending, its wave's steps ascending;
+//! - a wave's 32 lane sums are added by the xor tree 16, 8, 4, 2, 1; the row's `W` wave sums by the pairwise tree
+//!   (`(s0 + s1) + (s2 + s3)` for four), and the row's first wave writes it, adding what the output holds where the
+//!   product accumulates;
+//! - a wave issues the loads of its first [`DEPTH`] steps before it computes any, and each step's computation is
+//!   preceded by the loads of the step `DEPTH - 1` after it.
 //!
 //! The kernel descriptor flushes `f32` denormals (`0xe00c_…`, as every program of this backend): a value the host
 //! definition keeps below `f32`'s least normal is zero here.
@@ -29,11 +32,37 @@ use crate::asm::Source;
 const BLOCK_BYTES: usize = 144;
 /// Rows a workgroup answers.
 pub const ROWS_PER_GROUP: usize = 2;
+/// Waves a row's steps are split over (a power of two).
+pub const WAVES_PER_ROW: usize = 2;
+/// Steps a wave has in flight.
+pub const DEPTH: usize = 4;
+
+/// The first header scalar of a register set.
+const fn header(set: usize) -> usize {
+    40 + 4 * set
+}
+
+/// The two code registers of a set.
+const fn codes(set: usize) -> usize {
+    42 + 6 * set
+}
+
+/// The four activation registers of a set.
+const fn activations(set: usize) -> usize {
+    44 + 6 * set
+}
 
 /// The program reading its activations from the flat half row (`tile_column` false) or from token zero of the
 /// sixteen-token tile (`tile_column` true).
 #[must_use]
 pub fn write(tile_column: bool) -> String {
+    write_shaped(tile_column, WAVES_PER_ROW, DEPTH)
+}
+
+/// [`write`] with `waves` a row (a power of two, at most eight) and `depth` steps in flight (two to six).
+#[must_use]
+pub fn write_shaped(tile_column: bool, waves: usize, depth: usize) -> String {
+    assert!(waves.is_power_of_two() && waves <= 8 && (2..=6).contains(&depth));
     let (file, layout) = if tile_column {
         (
             "q4_lone_row_c_gfx1201_v1.s",
@@ -46,8 +75,9 @@ pub fn write(tile_column: bool) -> String {
         )
     };
     let description = format!(
-        "gfx1201 Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07) over {layout}: one wave32 a row, lane l the eight values 8l to 8l + 7 of every 256-value step, each weight fma(d*sc, q, -dmin*m) and the lane's sum fma(w, x, acc) in f32 in ascending order, the lanes added by the xor tree 16, 8, 4, 2, 1, the next step's loads issued before the current step is computed."
+        "gfx1201 Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-07) over {layout}: {waves} waves a row, wave w its steps w, w + {waves}, ..., lane l the eight values 8l to 8l + 7 of each, each weight fma(d*sc, q, -dmin*m) and the lane's sum fma(w, x, acc) in f32 in ascending order, the lanes added by the xor tree 16, 8, 4, 2, 1 and the waves by the pairwise tree, {depth} steps of a wave in flight."
     );
+    let wave_shift = waves.trailing_zeros();
     // a lane's activation bytes inside a step, and a step's
     let (lane_bytes, step_bytes) = if tile_column {
         (256_u32, 8_192_u32)
@@ -61,11 +91,16 @@ pub fn write(tile_column: bool) -> String {
     out.line("s_load_dword s12, s[0:1], 0x30");
     out.line("s_load_dword s13, s[0:1], 0x78");
     out.line("s_wait_kmcnt 0x0");
-    out.comment("the wave's row: two a workgroup");
+    out.comment(
+        "s15 the wave in its workgroup, s17 its row there, s18 its share of the row's steps",
+    );
     out.line("v_lshrrev_b32 v1, 5, v0");
     out.line("v_readfirstlane_b32 s15, v1");
+    out.line(&format!("s_lshr_b32 s17, s15, {wave_shift}"));
+    out.line(&format!("s_and_b32 s18, s15, {}", waves - 1));
+    out.comment("the wave's row");
     out.line(&format!("s_mul_i32 s14, ttmp9, {ROWS_PER_GROUP}"));
-    out.line("s_add_u32 s14, s14, s15");
+    out.line("s_add_u32 s14, s14, s17");
     out.line("s_cmp_ge_u32 s14, s11");
     out.line("s_cbranch_scc1 .Lend");
     out.comment("the row's first step: (row >> shift) * steps * 144 << shift + (row & mask) * 144");
@@ -78,12 +113,27 @@ pub fn write(tile_column: bool) -> String {
     out.line("s_and_b32 s16, s14, s16");
     out.line(&format!("s_mul_i32 s16, s16, {BLOCK_BYTES}"));
     out.line("s_add_u32 s15, s15, s16");
+    out.comment(
+        "s30: a step's stride in the plane, 144 << shift; the wave's first step is its share's",
+    );
+    out.line(&format!("s_lshl_b32 s30, {BLOCK_BYTES}, s13"));
+    out.line("s_mul_i32 s16, s30, s18");
+    out.line("s_add_u32 s15, s15, s16");
     out.line("s_add_u32 s24, s6, s15");
     out.line("s_addc_u32 s25, s7, 0");
-    out.comment("s30: a step's stride in the plane, 144 << shift");
-    out.line(&format!("s_lshl_b32 s30, {BLOCK_BYTES}, s13"));
-    out.line("s_mov_b64 s[28:29], s[8:9]");
-    out.line("s_mov_b32 s32, s10");
+    out.line(&format!("s_mul_i32 s16, s18, {step_bytes}"));
+    out.line("s_add_u32 s28, s8, s16");
+    out.line("s_addc_u32 s29, s9, 0");
+    out.comment("s26, s31: the strides of the wave's steps in the plane and the activations");
+    out.line(&format!("s_lshl_b32 s26, s30, {wave_shift}"));
+    out.line(&format!("s_mov_b32 s31, {}", step_bytes * waves as u32));
+    out.comment(
+        "s32 the wave's steps left to compute, s20 left to issue: (steps - share + W - 1) / W",
+    );
+    out.line("s_sub_u32 s32, s10, s18");
+    out.line(&format!("s_add_u32 s32, s32, {}", waves - 1));
+    out.line(&format!("s_lshr_b32 s32, s32, {wave_shift}"));
+    out.line("s_mov_b32 s20, s32");
     out.comment(
         "lane constants: v1 lane, v2 its code bytes past the header, v3 its activation bytes",
     );
@@ -109,27 +159,46 @@ pub fn write(tile_column: bool) -> String {
     out.line("v_add_u32 v7, 6, v5");
     out.line("v_cmp_le_u32 vcc_lo, 16, v1");
     out.line("v_mov_b32 v41, 0");
-    out.comment("step zero into set A: its header, codes and activations");
-    issue(&mut out, Set::A, step_bytes);
-    for (set, other) in [(Set::A, Set::B), (Set::B, Set::A)] {
-        out.label(&format!(".Lstep{}", set.name()));
-        out.comment("this step's header landed while the step before computed");
+    out.line("s_cmp_eq_u32 s32, 0");
+    out.line("s_cbranch_scc1 .Lsum");
+    out.comment("the first steps' loads, all before any is computed");
+    for set in 0..depth - 1 {
+        out.line("s_cmp_eq_u32 s20, 0");
+        out.line("s_cbranch_scc1 .Lstep0");
+        issue(&mut out, set);
+    }
+    for set in 0..depth {
+        out.label(&format!(".Lstep{set}"));
+        out.comment("this step's header and every header issued before it");
         out.line("s_wait_kmcnt 0x0");
-        out.line("s_cmp_eq_u32 s32, 1");
-        out.line(&format!("s_cbranch_scc1 .Llast{}", set.name()));
-        out.comment("the next step's loads, ahead of this step's arithmetic");
-        issue(&mut out, other, step_bytes);
-        out.line("s_wait_loadcnt 0x2");
-        out.line(&format!("s_branch .Lcompute{}", set.name()));
-        out.label(&format!(".Llast{}", set.name()));
-        out.line("s_wait_loadcnt 0x0");
-        out.label(&format!(".Lcompute{}", set.name()));
+        out.line("s_cmp_eq_u32 s20, 0");
+        out.line(&format!("s_cbranch_scc1 .Ltail{set}"));
+        out.comment(&format!(
+            "the loads of the step {} after this one, ahead of this step's arithmetic",
+            depth - 1
+        ));
+        issue(&mut out, (set + depth - 1) % depth);
+        out.line(&format!("s_wait_loadcnt {:#x}", 2 * (depth - 1)));
+        out.line(&format!("s_branch .Lcompute{set}"));
+        out.label(&format!(".Ltail{set}"));
+        out.comment("past the last issue: the steps behind this one still in flight are s32 - 1");
+        out.line("s_sub_u32 s33, s32, 1");
+        for behind in 0..depth - 1 {
+            out.line(&format!("s_cmp_eq_u32 s33, {behind}"));
+            out.line(&format!("s_cbranch_scc1 .Lwait{set}x{behind}"));
+        }
+        for behind in 0..depth - 1 {
+            out.label(&format!(".Lwait{set}x{behind}"));
+            out.line(&format!("s_wait_loadcnt {:#x}", 2 * behind));
+            out.line(&format!("s_branch .Lcompute{set}"));
+        }
+        out.label(&format!(".Lcompute{set}"));
         compute(&mut out, set);
         out.line("s_sub_u32 s32, s32, 1");
         out.line("s_cmp_eq_u32 s32, 0");
         out.line("s_cbranch_scc1 .Lsum");
-        if set == Set::B {
-            out.line("s_branch .LstepA");
+        if set == depth - 1 {
+            out.line("s_branch .Lstep0");
         }
     }
     out.label(".Lsum");
@@ -144,11 +213,45 @@ pub fn write(tile_column: bool) -> String {
             "v_add_f32_dpp v41, v41, v41 row_xmask:{distance} row_mask:0xf bank_mask:0xf"
         ));
     }
+    out.line("s_nop 1");
+    out.line("s_mov_b32 exec_lo, 1");
+    if waves > 1 {
+        out.comment("each wave's sum into the workgroup's memory at 4 (row * W + share)");
+        out.line("v_lshrrev_b32 v20, 5, v0");
+        out.line("v_lshlrev_b32 v20, 2, v20");
+        out.line("ds_store_b32 v20, v41");
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+        out.comment("the row's first wave adds the row's wave sums by the pairwise tree");
+        out.line("s_cmp_eq_u32 s18, 0");
+        out.line("s_cbranch_scc0 .Lend");
+        out.line(&format!("s_lshl_b32 s16, s17, {}", wave_shift + 2));
+        out.line("v_mov_b32 v20, s16");
+        for share in 0..waves {
+            out.line(&format!(
+                "ds_load_b32 v{}, v20 offset:{}",
+                21 + share,
+                4 * share
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        // pairwise: the sums at v21.. combined level by level into the lower of each pair
+        let mut width = waves;
+        while width > 1 {
+            for pair in 0..width / 2 {
+                let stride = waves / width;
+                let low = 21 + 2 * pair * stride;
+                let high = low + stride;
+                out.line(&format!("v_add_f32 v{low}, v{low}, v{high}"));
+            }
+            width /= 2;
+        }
+        out.line("v_mov_b32 v41, v21");
+    }
     out.comment(
         "lane 0 writes the row, adding what the output holds where the product accumulates",
     );
-    out.line("s_nop 1");
-    out.line("s_mov_b32 exec_lo, 1");
     out.line("s_lshl_b32 s15, s14, 2");
     out.line("v_mov_b32 v20, s15");
     out.line("s_cmp_eq_u32 s12, 0");
@@ -163,51 +266,12 @@ pub fn write(tile_column: bool) -> String {
     out.finish()
 }
 
-/// One of the two register sets a step's bytes land in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Set {
-    A,
-    B,
-}
-
-impl Set {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::A => "A",
-            Self::B => "B",
-        }
-    }
-
-    /// The first of the four header scalars.
-    const fn header(self) -> u32 {
-        match self {
-            Self::A => 16,
-            Self::B => 20,
-        }
-    }
-
-    /// The two code registers.
-    const fn codes(self) -> u32 {
-        match self {
-            Self::A => 8,
-            Self::B => 14,
-        }
-    }
-
-    /// The four activation registers.
-    const fn activations(self) -> u32 {
-        match self {
-            Self::A => 10,
-            Self::B => 16,
-        }
-    }
-}
-
-/// The loads of the step `s[24:25]` and `s[28:29]` point at, into `set`, and both pointers a step on.
-fn issue(out: &mut Source, set: Set, step_bytes: u32) {
-    let header = set.header();
-    let codes = set.codes();
-    let activations = set.activations();
+/// The loads of the step `s[24:25]` and `s[28:29]` point at, into `set`, both pointers a wave's step on, and one step
+/// fewer left to issue.
+fn issue(out: &mut Source, set: usize) {
+    let header = header(set);
+    let codes = codes(set);
+    let activations = activations(set);
     out.line(&format!(
         "s_load_dwordx4 s[{header}:{}], s[24:25], 0x0",
         header + 3
@@ -220,17 +284,18 @@ fn issue(out: &mut Source, set: Set, step_bytes: u32) {
         "global_load_dwordx4 v[{activations}:{}], v3, s[28:29]",
         activations + 3
     ));
-    out.line("s_add_u32 s24, s24, s30");
+    out.line("s_add_u32 s24, s24, s26");
     out.line("s_addc_u32 s25, s25, 0");
-    out.line(&format!("s_add_u32 s28, s28, {step_bytes}"));
+    out.line("s_add_u32 s28, s28, s31");
     out.line("s_addc_u32 s29, s29, 0");
+    out.line("s_sub_u32 s20, s20, 1");
 }
 
 /// The lane's eight values of the step in `set` into its sum `v41`.
-fn compute(out: &mut Source, set: Set) {
-    let h = set.header();
-    let codes = set.codes();
-    let x = set.activations();
+fn compute(out: &mut Source, set: usize) {
+    let h = header(set);
+    let codes = codes(set);
+    let x = activations(set);
     out.comment("the sub-block's scale: bits 8j..8j+5 of bytes 0-3, or for j >= 4 the low nibble of byte j + 4 under the top bits of byte j - 4");
     out.line(&format!("v_bfe_u32 v20, s{}, v5, 6", h + 1));
     out.line(&format!("v_bfe_u32 v21, s{}, v5, 4", h + 3));
@@ -274,8 +339,8 @@ fn compute(out: &mut Source, set: Set) {
         out.line(&format!("v_cvt_f32_ubyte{byte} v{}, v{source}", 30 + index));
     }
     out.comment("value j's activation sits at lane position 0, 2, 1, 3, 4, 6, 5, 7");
-    for value in 0..8_u32 {
-        let position = [0_u32, 2, 1, 3, 4, 6, 5, 7][value as usize];
+    for value in 0..8_usize {
+        let position = [0_usize, 2, 1, 3, 4, 6, 5, 7][value];
         out.line(&format!("v_fma_f32 v38, v20, v{}, -v23", 30 + value));
         out.line(&format!(
             "v_fma_mix_f32 v41, v38, v{}, v41 op_sel:[0,{},0] op_sel_hi:[0,1,0]",

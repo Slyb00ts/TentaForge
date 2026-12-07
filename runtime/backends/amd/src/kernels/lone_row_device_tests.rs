@@ -11,7 +11,9 @@
 //! zero, as the kernel descriptor's denormal mode flushes them.
 
 use super::program::{Dispatch, Program};
-use super::qwen::{DispatchRunner, LONE_ROW_ROWS_PER_GROUP, gemm_arguments, half_arguments};
+use super::qwen::{
+    DispatchRunner, LONE_ROW_ROWS_PER_GROUP, LONE_ROW_WAVES_PER_ROW, gemm_arguments, half_arguments,
+};
 use super::resident::Kind;
 use crate::submit::NativeContext;
 
@@ -75,32 +77,47 @@ pub(crate) fn lone_row_q4k_definition(
     };
     (0..rows)
         .map(|row| {
-            let mut lanes = [0.0_f32; 32];
-            for step in 0..steps {
-                let block = &plane[(row * steps + step) * 144..][..144];
-                let d = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-                let dmin = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[2], block[3]]));
-                for (lane, sum) in lanes.iter_mut().enumerate() {
-                    let (sub, part) = (lane / 4, lane % 4);
-                    let (sc, m) = scale_min(&block[4..16], sub);
-                    let scaled = flushed(d * sc as f32);
-                    let least = flushed(dmin * m as f32);
-                    for &value in &values {
-                        let byte = block[16 + 32 * (sub / 2) + 8 * part + value];
-                        let code = if sub % 2 == 0 { byte & 0xf } else { byte >> 4 };
-                        let weight = flushed(scaled.mul_add(f32::from(code), -least));
-                        let x = activation[step * 256 + 8 * lane + value];
-                        *sum = flushed(weight.mul_add(x, *sum));
+            let mut sums = [0.0_f32; LONE_ROW_WAVES_PER_ROW];
+            for (share, wave_sum) in sums.iter_mut().enumerate() {
+                let mut lanes = [0.0_f32; 32];
+                for step in (share..steps).step_by(LONE_ROW_WAVES_PER_ROW) {
+                    let block = &plane[(row * steps + step) * 144..][..144];
+                    let d = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                    let dmin = tenta_quant::fp16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+                    for (lane, sum) in lanes.iter_mut().enumerate() {
+                        let (sub, part) = (lane / 4, lane % 4);
+                        let (sc, m) = scale_min(&block[4..16], sub);
+                        let scaled = flushed(d * sc as f32);
+                        let least = flushed(dmin * m as f32);
+                        for &value in &values {
+                            let byte = block[16 + 32 * (sub / 2) + 8 * part + value];
+                            let code = if sub % 2 == 0 { byte & 0xf } else { byte >> 4 };
+                            let weight = flushed(scaled.mul_add(f32::from(code), -least));
+                            let x = activation[step * 256 + 8 * lane + value];
+                            *sum = flushed(weight.mul_add(x, *sum));
+                        }
                     }
                 }
-            }
-            for distance in tree {
-                let before = lanes;
-                for (lane, sum) in lanes.iter_mut().enumerate() {
-                    *sum = flushed(before[lane] + before[lane ^ distance]);
+                for distance in tree {
+                    let before = lanes;
+                    for (lane, sum) in lanes.iter_mut().enumerate() {
+                        *sum = flushed(before[lane] + before[lane ^ distance]);
+                    }
                 }
+                *wave_sum = lanes[0];
             }
-            residual.map_or(lanes[0], |held| flushed(held[row] + lanes[0]))
+            // the row's wave sums by the pairwise tree
+            let mut width = LONE_ROW_WAVES_PER_ROW;
+            while width > 1 {
+                let stride = LONE_ROW_WAVES_PER_ROW / width;
+                for pair in 0..width / 2 {
+                    let low = 2 * pair * stride;
+                    sums[low] = flushed(sums[low] + sums[low + stride]);
+                }
+                width /= 2;
+            }
+            let total = sums[0];
+            residual.map_or(total, |held| flushed(held[row] + total))
         })
         .collect()
 }
