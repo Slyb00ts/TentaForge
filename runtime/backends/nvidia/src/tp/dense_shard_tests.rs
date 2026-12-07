@@ -66,8 +66,8 @@ fn a_hash(schema: &str) -> ContentHash {
     ContentHash::new(SchemaId::new(schema, 1).expect("a schema"), [7; 32])
 }
 
-/// A record of `length` bytes at `offset` of `span`: a K-quant matrix of `n` rows of `k` as ggml's rows, or an `f32`
-/// vector of `k` values (`n` zero).
+/// A record of `length` bytes at `offset` of `span`: a K-quant matrix of `n` rows of `k` as ggml's rows, counting its
+/// 32-row groups as the producer does, or an `f32` vector of `k` values (`n` zero).
 fn record(
     name: &str,
     (code, step): (u32, u64),
@@ -92,7 +92,7 @@ fn record(
         destination_length: length,
         destination_rows: rows as u32,
         destination_columns: columns as u32,
-        destination_groups: 0,
+        destination_groups: if n == 0 { 0 } else { n.div_ceil(32) as u32 },
         destination_encoding: code,
         destination_group_shift: 0,
         destination_row_padding: 0,

@@ -350,10 +350,10 @@ impl<'m> DenseCut<'m> {
 /// (`Q4_K` and `Q6_K` as ggml's rows, codes 3 and 4; `Q4_0` as GGUF stores it, Gemma 4's matrices), at no group shift.
 ///
 /// # Errors
-/// Any other encoding or a grouped record, by name.
+/// Any other encoding or an interleaved record, by name.
 pub(crate) fn admit_split_record(record: &ResidentMetadataSource) -> R<()> {
+    // a K-quant record counts its 32-row groups (`destination_groups`) at shift 0 too: the shift alone names an interleave
     if record.destination_group_shift == 0
-        && record.destination_groups == 0
         && matches!(
             record.destination_encoding,
             3 | 4 | tenta_core_types::encoding_code::Q4_0_SOURCE
@@ -363,12 +363,11 @@ pub(crate) fn admit_split_record(record: &ResidentMetadataSource) -> R<()> {
     }
     Err(refused(format!(
         "the dense engine's tensor group cuts matrices stored row-major in whole steps (Q4_K and Q6_K as ggml's rows, \
-         codes 3 and 4, and Q4_0, code {}); {} is destination encoding {} at group shift {} in {} groups",
+         codes 3 and 4, and Q4_0, code {}); {} is destination encoding {} at group shift {}",
         tenta_core_types::encoding_code::Q4_0_SOURCE,
         record.name,
         record.destination_encoding,
-        record.destination_group_shift,
-        record.destination_groups
+        record.destination_group_shift
     )))
 }
 
