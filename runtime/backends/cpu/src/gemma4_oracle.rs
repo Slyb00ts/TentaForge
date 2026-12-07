@@ -332,6 +332,11 @@ pub fn model_logits(
     if DECLARED_PRODUCTS.get() == DeclaredProducts::IntegerQ8 {
         program.compute = crate::encoder_int::Compute::Int;
     }
+    // the dense body's half operands: its planes rounded once to half, owned by this program and gone with it
+    #[cfg(feature = "drift-control")]
+    if declared_half_operands() {
+        program.halved = Some(crate::dense_engine::HalvedPlanes::default());
+    }
     program.admit_arena(weights.len())?;
     let mut seat = program.seat(capacity)?;
     let mut rows = Vec::with_capacity(1 + decodes.len());

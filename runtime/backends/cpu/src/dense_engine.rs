@@ -153,6 +153,11 @@ pub(crate) struct DenseProgram {
     pub(crate) parts_from: usize,
     /// **A Gemma 4 program's layers and wave** ([`gemma4`]); `None` for a Bielik-shaped model.
     pub(crate) gemma4: Option<Box<gemma4::Gemma4Body>>,
+    /// **The planes' weights each rounded once to half** for the oracle's declared half operands
+    /// (`gemma4_oracle::model_logits` names them for a draw in that arithmetic): owned by the program, so they go with
+    /// it; `None` everywhere else.
+    #[cfg(feature = "drift-control")]
+    pub(crate) halved: Option<HalvedPlanes>,
 }
 
 /// One seat's work in a call: `tokens` at positions `first ..` of `seat`, and the logits row of the last token when `logits` is named.
@@ -340,6 +345,8 @@ impl DenseProgram {
             parts: std::sync::Mutex::new(Vec::new()),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
             gemma4: None,
+            #[cfg(feature = "drift-control")]
+            halved: None,
         })
     }
 
@@ -502,7 +509,13 @@ impl DenseProgram {
         // dequantised value rounded once to half (a GPU folds `d·sc·q − dmin·m` into its half operand)
         #[cfg(feature = "drift-control")]
         if crate::gemma4_oracle::declared_half_operands() && plane.quant != Quant::F16 {
-            let halves = halved_plane(weights, plane)?;
+            let halves = self
+                .halved
+                .as_ref()
+                .ok_or_else(|| {
+                    invalid("the declared half operands read the program's halved planes")
+                })?
+                .plane(weights, plane)?;
             product(
                 self.isa,
                 Quant::F16,
@@ -993,6 +1006,8 @@ impl DenseProgram {
         if runs.iter().all(|(_, parts)| !parts) {
             return self.attend(query, caches, rows);
         }
+        #[cfg(feature = "drift-control")]
+        refuse_parts_under_declared_half()?;
         let mut out = vec![0.0_f32; rows.len() * hidden];
         // the rows that keep the task a row head, the wave's together
         let wide: Vec<usize> = runs
@@ -1080,6 +1095,8 @@ impl DenseProgram {
         ordinal: usize,
         stream: &PassStream,
     ) -> io::Result<Vec<f32>> {
+        #[cfg(feature = "drift-control")]
+        refuse_parts_under_declared_half()?;
         let records: Vec<&KvRecord> = seats.iter().map(|seat| &seat.kv).collect();
         let reading = Reading::of(records.iter().copied())?;
         let hidden = self.hidden;
@@ -1207,8 +1224,8 @@ impl DenseProgram {
         // the multiply-adds of the scores and the weighted values: every row, every head, the longest context, twice the head's width
         let longest = rows.iter().map(|row| row.1 + 1).max().unwrap_or(1);
         // the oracle's declared arithmetic (`gemma4_oracle::model_logits_drawn`): the query once in half before its
-        // scores, the weights once in half before they weigh the values (the oracle's prompts stay below the parts'
-        // threshold, so this road is the one its draws take)
+        // scores, the weights once in half before they weigh the values (the parts roads refuse a drawn run,
+        // `refuse_parts_under_declared_half`)
         #[cfg(feature = "drift-control")]
         let declared = crate::gemma4_oracle::declared_attention_in_half();
         #[cfg(not(feature = "drift-control"))]
@@ -1267,46 +1284,83 @@ impl DenseProgram {
     }
 }
 
-/// **A plane's dequantised weights each rounded once to half** (the oracle's declared half operands), as `f16` bytes
-/// row-major: computed once a plane of an arena and kept for the process, since every drawn pass of the oracle reads
-/// the same planes (the arena's address and the plane's offset name it), dequantised and rounded on the pool's rows.
+/// **The planes' dequantised weights each rounded once to half** (the oracle's declared half operands), as `f16` bytes
+/// row-major: a plane computed once, at its first product, and kept while the program that owns this lives. One
+/// program reads one arena, so a plane is named by where it lies in it and what it is.
 #[cfg(feature = "drift-control")]
-fn halved_plane(weights: &[u8], plane: &PlaneRef) -> io::Result<std::sync::Arc<Vec<u8>>> {
-    type Halved = std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u8>>>;
-    static HALVED: std::sync::Mutex<Option<Halved>> = std::sync::Mutex::new(None);
-    let key = (weights.as_ptr() as usize, plane.offset);
-    if let Some(kept) = HALVED
-        .lock()
-        .map_err(|_| invalid("the halved planes' lock"))?
-        .as_ref()
-        .and_then(|kept| kept.get(&key))
-    {
-        return Ok(kept.clone());
+#[derive(Default)]
+pub(crate) struct HalvedPlanes {
+    planes: std::sync::Mutex<HalvedKeys>,
+}
+
+#[cfg(feature = "drift-control")]
+impl std::fmt::Debug for HalvedPlanes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kept = self.planes.lock().map_or(0, |planes| planes.len());
+        formatter
+            .debug_struct("HalvedPlanes")
+            .field("kept", &kept)
+            .finish()
     }
-    let bytes = plane.bytes(weights)?;
-    let row_bytes = bytes.len() / plane.rows.max(1);
-    let mut values = vec![0.0_f32; plane.rows * plane.columns];
-    over_rows(&mut values, plane.columns, &|first, piece| {
-        for (row, to) in piece.chunks_exact_mut(plane.columns).enumerate() {
-            let at = (first + row) * row_bytes;
-            dequantize_row(plane.quant, &bytes[at..at + row_bytes], to);
-            // rounded in place: the value the half holds, back in `f32`
-            for value in to.iter_mut() {
-                *value = tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value));
-            }
+}
+
+/// A plane's offset, bytes, rows, columns and encoding (its discriminant), and its halves.
+#[cfg(feature = "drift-control")]
+type HalvedKeys =
+    std::collections::HashMap<(usize, usize, usize, usize, u8), std::sync::Arc<Vec<u8>>>;
+
+#[cfg(feature = "drift-control")]
+impl HalvedPlanes {
+    /// `plane`'s halves: computed under the lock at its first product (dequantised and rounded on the pool's rows), then
+    /// the kept bytes.
+    fn plane(&self, weights: &[u8], plane: &PlaneRef) -> io::Result<std::sync::Arc<Vec<u8>>> {
+        let bytes = plane.bytes(weights)?;
+        let key = (
+            plane.offset,
+            bytes.len(),
+            plane.rows,
+            plane.columns,
+            plane.quant as u8,
+        );
+        let mut planes = self
+            .planes
+            .lock()
+            .map_err(|_| invalid("the halved planes' lock"))?;
+        if let Some(kept) = planes.get(&key) {
+            return Ok(kept.clone());
         }
-    });
-    let halves: Vec<u8> = values
-        .iter()
-        .flat_map(|value| tenta_quant::f32_to_fp16(*value).to_le_bytes())
-        .collect();
-    let halves = std::sync::Arc::new(halves);
-    HALVED
-        .lock()
-        .map_err(|_| invalid("the halved planes' lock"))?
-        .get_or_insert_with(Halved::new)
-        .insert(key, halves.clone());
-    Ok(halves)
+        let row_bytes = bytes.len() / plane.rows.max(1);
+        let mut values = vec![0.0_f32; plane.rows * plane.columns];
+        over_rows(&mut values, plane.columns, &|first, piece| {
+            for (row, to) in piece.chunks_exact_mut(plane.columns).enumerate() {
+                let at = (first + row) * row_bytes;
+                dequantize_row(plane.quant, &bytes[at..at + row_bytes], to);
+                // rounded on the pool's rows: the value the half holds, back in `f32` (exact in the conversion below)
+                for value in to.iter_mut() {
+                    *value = tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value));
+                }
+            }
+        });
+        let mut halves = Vec::with_capacity(values.len() * 2);
+        for value in &values {
+            halves.extend_from_slice(&tenta_quant::f32_to_fp16(*value).to_le_bytes());
+        }
+        let halves = std::sync::Arc::new(halves);
+        planes.insert(key, halves.clone());
+        Ok(halves)
+    }
+}
+
+/// **The parts roads draw no declared half attention**: they read the context part by part without rounding the query
+/// and the weights, so a drawn run that would take one is refused rather than answered in the exact attention.
+#[cfg(feature = "drift-control")]
+fn refuse_parts_under_declared_half() -> io::Result<()> {
+    if crate::gemma4_oracle::declared_attention_in_half() {
+        return Err(invalid(
+            "the declared half attention is drawn on the row-head road only, never in parts",
+        ));
+    }
+    Ok(())
 }
 
 /// **The drift control's fault on a norm's answer** (`gemma4_oracle::NORM_LAST_BIT_FLIPPED`): the last bit of the values
@@ -1532,6 +1586,8 @@ mod tests {
             parts: std::sync::Mutex::new(Vec::new()),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
             gemma4: None,
+            #[cfg(feature = "drift-control")]
+            halved: None,
         };
         program.admit_arena(arena.len()).expect("inside the arena");
         (program, arena)

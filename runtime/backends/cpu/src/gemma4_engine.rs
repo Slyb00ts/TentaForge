@@ -641,6 +641,8 @@ impl DenseProgram {
             parts: std::sync::Mutex::new(Vec::new()),
             parts_from: crate::hybrid_engine::IN_PLACE_PARTS_KEY_BYTES,
             gemma4: Some(Box::new(body)),
+            #[cfg(feature = "drift-control")]
+            halved: None,
         })
     }
 }
