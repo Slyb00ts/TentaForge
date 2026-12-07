@@ -84,6 +84,8 @@ mod dense_disk_tier_card_tests;
 #[cfg(test)]
 mod dense_fp8_cache_card_tests;
 #[cfg(test)]
+mod dense_oracle_card_tests;
+#[cfg(test)]
 mod dense_store_card_tests;
 #[cfg(test)]
 mod device_ledger_card_tests;

@@ -1464,6 +1464,19 @@ fn lone_row_reads_flat(projection: Plane, real: usize) -> bool {
             .is_multiple_of(super::qwen::RESIDENT_ROW_GROUP)
 }
 
+/// **Whether a pass's product runs the lone decode row's own `Q4_K` program** (`Q4LoneRow`, `Q4LoneRowC`; plan role 23,
+/// ADR-0050 amendment of 2026-12-06): the engine's flag on, a pass of one decode row (one real token, not a verify; a
+/// prompt chunk of any length is the prompt road's), a `Q4_K` plane of whole workgroups of the program's two rows.
+/// Every other pass, and every `Q6_K` plane, keeps the tile's column.
+fn runs_lone_product(on: bool, projection: Plane, real: usize, verify: bool) -> bool {
+    on && !verify
+        && real == 1
+        && projection.kind == Kind::Q4
+        && projection
+            .rows
+            .is_multiple_of(super::qwen::LONE_ROW_ROWS_PER_GROUP)
+}
+
 /// The attention output of a lone row converted into its flat half row (`HalfFlat`).
 fn half_flat_stage(output: u64, input: u64, columns: usize) -> Dispatch {
     Dispatch {
@@ -6090,6 +6103,9 @@ impl NativePrefillEngine {
         // The tile slots the padding leaves untouched hold the step before's values, which the
         // products multiply and nobody reads.
         let real_tokens = real;
+        // **a lone decode row's own products** (plan role 23): the flag of a model whole on its card, never a stage's
+        // or a group rank's
+        let lone = self.lone_decode_row && self.stage.is_none();
         // One row normalizes one row: its tile column is all a single-token product reads.
         let norm_rows = if real == 1 { 1 } else { count };
         let inverse = (1.0f32 / HIDDEN as f32).to_bits() as u64;
@@ -6228,6 +6244,10 @@ impl NativePrefillEngine {
                         count,
                         real_tokens,
                     )?,
+                    // a lone decode row's own product reads token zero of the normalization's tile
+                    None if runs_lone_product(lone, projection, real_tokens, verify) => {
+                        self.lone_stage(projection, target, vas.half_hidden, true)?
+                    }
                     None => {
                         self.row_stage(projection, target, vas.half_hidden, count, real_tokens)?
                     }
@@ -6295,17 +6315,26 @@ impl NativePrefillEngine {
                         });
                     }
                     if !self.omission.matrix {
-                        plan.push(if flat {
-                            self.flat_row_stage(layer.output, vas.projected, vas.half_hidden)?
-                        } else {
-                            self.row_stage(
-                                layer.output,
-                                vas.projected,
-                                vas.half_hidden,
-                                count,
-                                real_tokens,
-                            )?
-                        });
+                        plan.push(
+                            if flat && runs_lone_product(lone, layer.output, real_tokens, verify) {
+                                self.lone_stage(
+                                    layer.output,
+                                    vas.projected,
+                                    vas.half_hidden,
+                                    false,
+                                )?
+                            } else if flat {
+                                self.flat_row_stage(layer.output, vas.projected, vas.half_hidden)?
+                            } else {
+                                self.row_stage(
+                                    layer.output,
+                                    vas.projected,
+                                    vas.half_hidden,
+                                    count,
+                                    real_tokens,
+                                )?
+                            },
+                        );
                     }
                 }
             }
@@ -6338,36 +6367,51 @@ impl NativePrefillEngine {
                 let feed_stride = match joined_feed {
                     Some(joined) => {
                         if !self.omission.matrix {
-                            plan.push(self.row_stage(
-                                joined,
-                                vas.gate,
-                                vas.half_hidden,
-                                count,
-                                real_tokens,
-                            )?);
+                            plan.push(if runs_lone_product(lone, joined, real_tokens, verify) {
+                                self.lone_stage(joined, vas.gate, vas.half_hidden, true)?
+                            } else {
+                                self.row_stage(
+                                    joined,
+                                    vas.gate,
+                                    vas.half_hidden,
+                                    count,
+                                    real_tokens,
+                                )?
+                            });
                         }
                         joined.rows
                     }
                     None => {
                         if !self.omission.matrix {
-                            plan.push(self.row_stage(
-                                layer.gate,
-                                vas.gate,
-                                vas.half_hidden,
-                                count,
-                                real_tokens,
-                            )?);
+                            plan.push(
+                                if runs_lone_product(lone, layer.gate, real_tokens, verify) {
+                                    self.lone_stage(layer.gate, vas.gate, vas.half_hidden, true)?
+                                } else {
+                                    self.row_stage(
+                                        layer.gate,
+                                        vas.gate,
+                                        vas.half_hidden,
+                                        count,
+                                        real_tokens,
+                                    )?
+                                },
+                            );
                         }
                         if !self.omission.matrix {
                             // The gate above already waited for the conversion both of them read, and
                             // they write different buffers, so this one does not wait again.
-                            let mut dispatch = self.row_stage(
-                                layer.up,
-                                vas.up,
-                                vas.half_hidden,
-                                count,
-                                real_tokens,
-                            )?;
+                            let mut dispatch =
+                                if runs_lone_product(lone, layer.up, real_tokens, verify) {
+                                    self.lone_stage(layer.up, vas.up, vas.half_hidden, true)?
+                                } else {
+                                    self.row_stage(
+                                        layer.up,
+                                        vas.up,
+                                        vas.half_hidden,
+                                        count,
+                                        real_tokens,
+                                    )?
+                                };
                             dispatch.barrier = false;
                             plan.push(dispatch);
                         }
@@ -6414,17 +6458,21 @@ impl NativePrefillEngine {
                     });
                 }
                 if !self.omission.matrix {
-                    plan.push(if flat {
-                        self.flat_row_stage(layer.down, vas.projected, vas.half_feed)?
-                    } else {
-                        self.row_stage(
-                            layer.down,
-                            vas.projected,
-                            vas.half_feed,
-                            count,
-                            real_tokens,
-                        )?
-                    });
+                    plan.push(
+                        if flat && runs_lone_product(lone, layer.down, real_tokens, verify) {
+                            self.lone_stage(layer.down, vas.projected, vas.half_feed, false)?
+                        } else if flat {
+                            self.flat_row_stage(layer.down, vas.projected, vas.half_feed)?
+                        } else {
+                            self.row_stage(
+                                layer.down,
+                                vas.projected,
+                                vas.half_feed,
+                                count,
+                                real_tokens,
+                            )?
+                        },
+                    );
                 }
             }
             // The last layer's residual has no normalization after it inside this plan — the output
@@ -7729,6 +7777,37 @@ impl NativePrefillEngine {
         Ok(Dispatch {
             program,
             workgroups: (projection.rows / group_rows) as u32,
+            barrier: true,
+            arguments: super::qwen::gemm_arguments(
+                output,
+                self.program.bielik()?.weights.region(projection.offset)?,
+                activation,
+                projection.rows,
+                projection.columns,
+                1,
+                0,
+                false,
+                projection.group_shift,
+            ),
+        })
+    }
+
+    /// **A lone decode row's own `Q4_K` product** (`runs_lone_product`): `Q4LoneRow` over the flat half row, or
+    /// `Q4LoneRowC` over token zero of the half tile (`column`), two rows a workgroup.
+    fn lone_stage(
+        &mut self,
+        projection: Plane,
+        output: u64,
+        activation: u64,
+        column: bool,
+    ) -> io::Result<Dispatch> {
+        Ok(Dispatch {
+            program: if column {
+                Program::Q4LoneRowC
+            } else {
+                Program::Q4LoneRow
+            },
+            workgroups: (projection.rows / super::qwen::LONE_ROW_ROWS_PER_GROUP) as u32,
             barrier: true,
             arguments: super::qwen::gemm_arguments(
                 output,
@@ -14848,14 +14927,15 @@ pub(crate) mod tests {
         }
         // Every place the arena's addresses reach a kernel argument block: the chunk embed, the
         // decode embedding, the stage products, the one-row products of `row_stage` (speculation
-        // phase 2) and of `flat_row_stage` (a lone row read flat), and `gemv_probe` — which is a development probe and asks the gate for exactly
+        // phase 2) and of `flat_row_stage` (a lone row read flat), the lone decode row's own product of `lone_stage`
+        // (plan role 23), and `gemv_probe` — which is a development probe and asks the gate for exactly
         // that reason, so a probe cannot reach an arena address the rest of this file may not.
         // (read with no whitespace: a chain the formatter wraps is the same reader)
         let packed: String = text.split_whitespace().collect();
         let region_gate = format!("self.program.bielik()?.{}.region(", "weights");
         assert_eq!(
             packed.matches(&region_gate).count(),
-            6,
+            7,
             "an arena reader was added or removed without its gate"
         );
         let base_gate = format!("{}{}", ".norm_weights", ".base(");

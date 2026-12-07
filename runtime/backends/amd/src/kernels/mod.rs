@@ -96,6 +96,8 @@ mod exchange_bf16_device_tests;
 #[cfg(test)]
 mod fp8_quantize_device_tests;
 #[cfg(test)]
+mod lone_row_device_tests;
+#[cfg(test)]
 mod rotary_imrope_device_tests;
 #[cfg(test)]
 mod routed_attention_device_tests;

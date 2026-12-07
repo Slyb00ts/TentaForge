@@ -48,7 +48,13 @@ fn floats(count: usize, seed: u64) -> Vec<u8> {
 }
 
 /// One row's product over `plane`, read from the tile's column zero or from a flat row.
-fn single(plane: Plane, weights: u64, output: u64, activation: u64, flat: bool) -> Dispatch {
+pub(super) fn single(
+    plane: Plane,
+    weights: u64,
+    output: u64,
+    activation: u64,
+    flat: bool,
+) -> Dispatch {
     Dispatch {
         program: match (plane.kind, flat) {
             (Kind::Q4, false) => Program::Q4GemmF16T1c,

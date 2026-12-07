@@ -30,7 +30,11 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 182] = [
+pub const COMPARED_ELSEWHERE: [&str; 184] = [
+    // the backend's device test `kernels::lone_row_device_tests` (plan role 23, ADR-0050 amendment of 2026-12-06):
+    // the lone decode row's `Q4_K` products bit for bit against their host definition over Bielik's shapes
+    "Q4LoneRow",
+    "Q4LoneRowC",
     // the backend's device test `kernels::q4_0_product_device_tests` (ADR-0016 amendment of 2026-12-02,
     // slice 5): Gemma 4's `Q4_0` and `F16` products at every tile against an exact reference, a row
     // alone equal to every wider pass
@@ -597,6 +601,10 @@ pub const GEMM_MICRO_TOKENS_PER_TILE: usize = 16;
 /// bare `32` at the caller two lines under the named row-group constants; it is declared here so the
 /// grouping and the shift cannot part company.
 pub const RESIDENT_ROW_GROUP: usize = 32;
+
+/// **Rows a workgroup of a lone decode row's `Q4_K` product answers** (`Program::Q4LoneRow`, plan role 23): one wave a
+/// row, two waves a workgroup. `kernel-forge --check` holds the emitted programs to it.
+pub const LONE_ROW_ROWS_PER_GROUP: usize = 2;
 
 /// The shift the products apply to reach `RESIDENT_ROW_GROUP`, derived rather than written twice.
 pub const RESIDENT_ROW_SHIFT: u32 = RESIDENT_ROW_GROUP.trailing_zeros();

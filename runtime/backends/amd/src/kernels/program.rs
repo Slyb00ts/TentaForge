@@ -113,11 +113,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// fused decode attention and its rows reader 227 in a hundred and twenty-eight, and the sixteen programs of a
 /// tensor group's shares over that cache (the append, the prompt attention, the fused step and the rows reader
 /// at one to four key heads) 243 in a hundred and thirty-seven, and the three `Q4_0` and three `F16` products (Gemma 4)
-/// 249 in a hundred and forty-one.
+/// 249 in a hundred and forty-one, and the lone decode row's two `Q4_K` products (plan role 23) 251 in a hundred and
+/// forty-two.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 141 * 65_536;
+pub const CODE_BYTES: u64 = 142 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -333,6 +334,12 @@ pub enum Program {
     Q40GemmF16T16,
     /// The Q4_0 product of a one-row pass, over token zero of the sixteen-token tile (the same bits as its column).
     Q40GemmF16T1c,
+    /// **The Q4_K product of a lone decode row over its flat half row** (plan role 23, ADR-0050 amendment of
+    /// 2026-12-06): one wave a row in a fixed `f32` order, not the tile's bits.
+    Q4LoneRow,
+    /// The lone decode row's Q4_K product over token zero of the sixteen-token half tile (the same bits as
+    /// [`Self::Q4LoneRow`] over the same values).
+    Q4LoneRowC,
     /// The sixteen-token tile of the Q6_K product.
     Q6GemmF16T16,
     /// The rotary over a whole chunk of positions.
@@ -836,7 +843,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 250;
+    pub const COUNT: usize = 252;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -881,6 +888,8 @@ impl Program {
         Self::Q4GemmF16T16,
         Self::Q40GemmF16T16,
         Self::Q40GemmF16T1c,
+        Self::Q4LoneRow,
+        Self::Q4LoneRowC,
         Self::Q6GemmF16T16,
         Self::RotaryBatched,
         Self::RotaryHalf,
@@ -1160,6 +1169,8 @@ impl Program {
             Self::Q4GemmF16T16 => "emit_q4_gemm_f16_t16",
             Self::Q40GemmF16T16 => "emit_q40_gemm_f16_t16",
             Self::Q40GemmF16T1c => "emit_q40_gemm_f16_t1c",
+            Self::Q4LoneRow => "emit_q4_lone_row",
+            Self::Q4LoneRowC => "emit_q4_lone_row_c",
             Self::Q6GemmF16T16 => "emit_q6_gemm_f16_t16",
             Self::RotaryBatched => "emit_rotary_batched",
             Self::RotaryHalf => "emit_rotary_half",
@@ -1436,6 +1447,8 @@ impl Program {
             Self::Q4GemmF16T16 => emitter.emit_q4_gemm_f16_t16(),
             Self::Q40GemmF16T16 => emitter.emit_q40_gemm_f16_t16(),
             Self::Q40GemmF16T1c => emitter.emit_q40_gemm_f16_t1c(),
+            Self::Q4LoneRow => emitter.emit_q4_lone_row(),
+            Self::Q4LoneRowC => emitter.emit_q4_lone_row_c(),
             Self::Q6GemmF16T16 => emitter.emit_q6_gemm_f16_t16(),
             Self::RotaryBatched => emitter.emit_rotary_batched(),
             Self::RotaryHalf => emitter.emit_rotary_half(),
@@ -1720,6 +1733,8 @@ impl Program {
             Self::Q4GemmF16T16 => Some("q4_gemm_f16_t16_gfx1201_v1.s"),
             Self::Q40GemmF16T16 => Some("q4_0_gemm_f16_t16_gfx1201_v1.s"),
             Self::Q40GemmF16T1c => Some("q4_0_gemm_f16_t1c_gfx1201_v1.s"),
+            Self::Q4LoneRow => Some("q4_lone_row_gfx1201_v1.s"),
+            Self::Q4LoneRowC => Some("q4_lone_row_c_gfx1201_v1.s"),
             Self::Q6GemmF16T16 => Some("q6_gemm_f16_t16_gfx1201_v1.s"),
             Self::RotaryBatched => Some("rotary_batched_gfx1201_v1.s"),
             Self::RotaryHalf => Some("rotary_half_gfx1201_v1.s"),
@@ -2027,6 +2042,8 @@ impl Program {
             Self::Q4GemmF16T16 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q40GemmF16T16 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q40GemmF16T1c => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q4LoneRow => GEMM_SINGLE_WORKGROUP_THREADS,
+            Self::Q4LoneRowC => GEMM_SINGLE_WORKGROUP_THREADS,
             Self::Q6GemmF16T16 => GEMM_Q6_NARROW_WORKGROUP_THREADS,
             Self::RotaryBatched => 256,
             Self::RotaryHalf => 256,
@@ -2287,6 +2304,8 @@ impl Program {
             Self::Q4GemmF16T16 => 0,
             Self::Q40GemmF16T16 => 0,
             Self::Q40GemmF16T1c => 0,
+            Self::Q4LoneRow => 0,
+            Self::Q4LoneRowC => 0,
             Self::Q6GemmF16T16 => 0,
             Self::RotaryBatched => 0,
             Self::RotaryHalf => 0,
@@ -2657,7 +2676,7 @@ mod tests {
             "SiluHalfFlat",
         ];
         /// The dense builder's own, and why the other has no arm for it.
-        const DENSE_ONLY: [(&str, &str); 54] = [
+        const DENSE_ONLY: [(&str, &str); 56] = [
             (
                 "KvAppendFp8H128",
                 "the batched append of the dense engine's FP8 cache: scaled key codes by heads of 128 beside plain value codes (ADR-0050 amendment of 2026-11-27)",
@@ -2866,6 +2885,14 @@ mod tests {
             (
                 "Q6GemmF16T1c",
                 "the same single-row product over `Q6_K` planes",
+            ),
+            (
+                "Q4LoneRow",
+                "a lone decode row's own `Q4_K` product over its flat half row (plan role 23)",
+            ),
+            (
+                "Q4LoneRowC",
+                "the same over token zero of the half tile (plan role 23)",
             ),
             (
                 "RotaryBatched",

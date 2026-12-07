@@ -6148,7 +6148,9 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q40GemmF16
         | Program::Q40GemmF16T16
         | Program::Q40GemmF16T1c
-        | Program::Q40GemmF16T32 => GEMM_Q4_BLOCK_BYTES as u64,
+        | Program::Q40GemmF16T32
+        | Program::Q4LoneRow
+        | Program::Q4LoneRowC => GEMM_Q4_BLOCK_BYTES as u64,
         Program::Q5GemmF16
         | Program::Q5GemmF16T1
         | Program::Q5GemmF16T16

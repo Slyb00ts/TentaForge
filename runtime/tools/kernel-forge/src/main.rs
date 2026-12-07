@@ -617,6 +617,16 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_pipelined(1, 1, true, kernels::gemm_q4::FLAT_WAVES, true),
             "q4_gemm_f16_t1_gfx1201_v1.s",
         ),
+        // **A lone decode row's `Q4_K` product** (plan role 23, ADR-0050 amendment of 2026-12-06): one wave a row in
+        // a fixed `f32` order, over the flat half row and over token zero of the tile.
+        "gemm-q4-lone" => (
+            kernels::lone_row_q4k::write(false),
+            "q4_lone_row_gfx1201_v1.s",
+        ),
+        "gemm-q4-lone-c" => (
+            kernels::lone_row_q4k::write(true),
+            "q4_lone_row_c_gfx1201_v1.s",
+        ),
         // The single-token form over token zero of a batched step's tile (speculation phase 2).
         "gemm-q4-t1c" => (
             kernels::gemm_q4::write_tile_column(kernels::gemm_q4::Format::Q4K),
@@ -1328,6 +1338,8 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q6-t32", "q6_gemm_f16_t32"),
     ("gemm-q6-t1", "q6_gemm_f16_t1"),
     ("gemm-q4-t1c", "q4_gemm_f16_t1c"),
+    ("gemm-q4-lone", "q4_lone_row"),
+    ("gemm-q4-lone-c", "q4_lone_row_c"),
     ("gemm-q6-t1c", "q6_gemm_f16_t1c"),
     ("gemm-q8-t1", "q8_gemm_f16_t1"),
     ("gemm-q8-t16", "q8_gemm_f16_t16"),
@@ -1704,6 +1716,21 @@ struct HostGeometry {
 }
 
 const HOST_GEOMETRY: &[HostGeometry] = &[
+    // **A lone decode row's `Q4_K` products** (plan role 23): the rows a workgroup answers, two waves of a row each.
+    HostGeometry {
+        source: "q4_lone_row_gfx1201_v1.s",
+        instruction: "s_mul_i32 s14, ttmp9,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "LONE_ROW_ROWS_PER_GROUP",
+    },
+    HostGeometry {
+        source: "q4_lone_row_c_gfx1201_v1.s",
+        instruction: "s_mul_i32 s14, ttmp9,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "LONE_ROW_ROWS_PER_GROUP",
+    },
     // **The W4A8 decode and verify products** (TF-P02-104 S2-3): each one's row group, block
     // stride and token tile.
     HostGeometry {

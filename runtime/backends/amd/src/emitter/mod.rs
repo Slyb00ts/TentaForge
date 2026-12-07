@@ -284,6 +284,8 @@ mod q4_gemv_f16;
 mod q4_gemv_f16_c2;
 mod q4_gemv_rows;
 mod q4_gemv_wave32;
+mod q4_lone_row;
+mod q4_lone_row_c;
 mod q5_gemm_f16;
 mod q5_gemm_f16_t1;
 mod q5_gemm_f16_t16;
@@ -480,6 +482,8 @@ pub enum Instruction {
     Q4GemmF16T16Program,
     Q40GemmF16T16Program,
     Q40GemmF16T1cProgram,
+    Q4LoneRowProgram,
+    Q4LoneRowCProgram,
     Q5GemmF16T16Program,
     Q4GemmF16T32Program,
     Q40GemmF16T32Program,
@@ -5877,6 +5881,40 @@ impl Q40GemmF16T16KernelIr {
     }
 }
 
+/// The Q4_K product of a lone decode row (plan role 23, ADR-0050 amendment of 2026-12-06): one wave32 a row, over
+/// the flat half row (`tile_column` false) or token zero of the sixteen-token half tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q4LoneRowKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+    pub tile_column: bool,
+}
+
+impl Q4LoneRowKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 64,
+        kernarg_bytes: 128,
+        tile_column: false,
+    };
+
+    pub const COLUMN_V1: Self = Self {
+        tile_column: true,
+        ..Self::V1
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(if self.tile_column {
+            b"tf.q4k.lone.col."
+        } else {
+            b"tf.q4k.lone.row."
+        });
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl Q40GemmF16T1cKernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
@@ -7789,6 +7827,14 @@ impl Emitter {
                 output.extend_from_slice(&q4_0_gemm_f16_t1c::program());
                 return Ok(());
             }
+            Instruction::Q4LoneRowProgram => {
+                output.extend_from_slice(&q4_lone_row::program());
+                return Ok(());
+            }
+            Instruction::Q4LoneRowCProgram => {
+                output.extend_from_slice(&q4_lone_row_c::program());
+                return Ok(());
+            }
             Instruction::Q5GemmF16T16Program => {
                 output.extend_from_slice(&q5_gemm_f16_t16::program());
                 return Ok(());
@@ -9332,6 +9378,16 @@ impl Emitter {
         object::build_q4_0_gemm_f16_t1c(self)
     }
 
+    /// The Q4_K product of a lone decode row over its flat half row (plan role 23).
+    pub fn emit_q4_lone_row(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_lone_row(self)
+    }
+
+    /// The Q4_K product of a lone decode row over token zero of the half tile (plan role 23).
+    pub fn emit_q4_lone_row_c(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_lone_row_c(self)
+    }
+
     pub fn emit_q5_gemm_f16_t16(self) -> Result<NativeModule, EmitterError> {
         object::build_q5_gemm_f16_t16(self)
     }
@@ -10735,6 +10791,14 @@ fn q4_0_gemm_f16_t16_program() -> [Instruction; 1] {
 
 fn q4_0_gemm_f16_t1c_program() -> [Instruction; 1] {
     [Instruction::Q40GemmF16T1cProgram]
+}
+
+fn q4_lone_row_program() -> [Instruction; 1] {
+    [Instruction::Q4LoneRowProgram]
+}
+
+fn q4_lone_row_c_program() -> [Instruction; 1] {
+    [Instruction::Q4LoneRowCProgram]
 }
 
 fn q5_gemm_f16_t16_program() -> [Instruction; 1] {
