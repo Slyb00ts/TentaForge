@@ -12518,6 +12518,17 @@ fn counted_slots(
         } else {
             1
         } as u64;
+        // **the lanes each rank lays its pool out by**, its rings cut for the load's prompt word (the device's `W`): a
+        // group's or a member's rank's by the shared rule (`tenta_serving::slots::rank_lanes`), never the model's, since
+        // the probe answers a rank's pool and the device promises a rank's rings
+        let group = arguments
+            .member
+            .as_ref()
+            .map_or(ranks as usize, |member| member.ranks as usize);
+        let lanes = match store_lanes(host, artifact)? {
+            Some(_) if group > 1 => plugin_session::PlanModel::kv_lanes(artifact, group)?,
+            lanes => lanes,
+        };
         let target = artifact.shape();
         let drafter = |slots: usize| {
             host.drafter_bytes_at(declared, drafting, (context as u64, &target, ranks), slots)
@@ -12676,6 +12687,7 @@ fn counted_slots(
                 reference,
                 context,
                 block_positions: shape.block_positions(),
+                lanes: lanes.as_ref().map(|lanes| (lanes, shape.prefill_chunk())),
                 pool,
             },
             room_ruled,
@@ -12738,8 +12750,9 @@ fn counted_slots(
         }
         let line = fit.line(&declared.name);
         println!(
-            "tenta serve capacity=counted exception={word} {}",
-            line.strip_prefix("tenta serve ").unwrap_or(&line)
+            "tenta serve capacity=counted exception={word} {} lanes={}",
+            line.strip_prefix("tenta serve ").unwrap_or(&line),
+            lanes.as_ref().map_or(1, |lanes| lanes.lanes().len())
         );
         least = least.min(fit.slots);
         holds &= fit.holds;
@@ -13105,11 +13118,14 @@ fn blocks_only<'probe>(
 
 /// What [`fit_model_slots`] counts over, beside the probe.
 #[derive(Clone, Copy, Debug)]
-struct CountInputs {
+struct CountInputs<'lanes> {
     ceiling: (usize, tenta_serving::slots::SlotStop),
     reference: u64,
     context: usize,
     block_positions: usize,
+    /// The lanes the pool is laid out by and the prompt word `W` its rings are cut for ([`store_lanes`]); `None` for a
+    /// pool of one lane.
+    lanes: Option<(&'lanes tenta_serving::execute::KvLanes, usize)>,
     pool: KvPoolSize,
 }
 
@@ -13149,6 +13165,7 @@ fn weigh_the_drafter(
             inputs.reference,
             inputs.context,
             inputs.block_positions,
+            inputs.lanes,
             inputs.pool,
             &mut |slots| match probe(slots, with_drafter)? {
                 CountProbe::Blocks(blocks) => Ok(blocks),
@@ -13239,32 +13256,40 @@ struct DrafterStanding {
 /// whole window of `context` positions (a fitted pool is cut no larger,
 /// `WindowShape::fitted_pool_positions`); and for a pool the operator declared, enough slots for
 /// their windows to address it, refused by name when the card does not hold it beside them.
+/// A pool laid out by `lanes` is counted in lane blocks ([`tenta_serving::slots::PoolBlocks`]).
 fn fit_model_slots(
     (ceiling, at_ceiling): (usize, tenta_serving::slots::SlotStop),
     reference: u64,
     context: usize,
     block_positions: usize,
+    lanes: Option<(&tenta_serving::execute::KvLanes, usize)>,
     pool: KvPoolSize,
     probe: &mut dyn FnMut(usize) -> io::Result<Option<u64>>,
 ) -> io::Result<tenta_serving::slots::SlotFit> {
-    let window_blocks = context.div_ceil(block_positions.max(1)) as u64;
+    let blocks = tenta_serving::slots::PoolBlocks::new(block_positions, lanes);
+    let window_blocks = blocks.request(context);
     let fit = tenta_serving::slots::fit_slots(
         ceiling,
         at_ceiling,
-        reference,
+        blocks.request_of_whole_blocks(reference),
         window_blocks,
-        tenta_serving::slots::reserve_blocks(block_positions, window_blocks),
+        blocks.request(tenta_serving::slots::reserve_positions(context)),
         |slots| {
-            Ok(probe(slots)?.map(|blocks| blocks.min(window_blocks.saturating_mul(slots as u64))))
+            Ok(probe(slots)?.map(|pool| {
+                blocks
+                    .of_whole_positions(pool)
+                    .min(window_blocks.saturating_mul(slots as u64))
+            }))
         },
     )?;
     let KvPoolSize::Positions(positions) = pool else {
         return Ok(fit);
     };
-    let declared_blocks = (positions as u64).div_ceil(block_positions.max(1) as u64);
+    let declared_blocks =
+        blocks.of_whole_positions((positions as u64).div_ceil(block_positions.max(1) as u64));
     let covered = fit.covering(declared_blocks, window_blocks);
     if covered.slots > fit.slots {
-        let room = probe(covered.slots)?.unwrap_or(0);
+        let room = blocks.of_whole_positions(probe(covered.slots)?.unwrap_or(0));
         if room < declared_blocks {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -14876,7 +14901,7 @@ fn store_lanes(
     model: &impl plugin_session::PlanModel,
 ) -> io::Result<Option<tenta_serving::execute::KvLanes>> {
     let Some(lanes) = model
-        .kv_lanes()
+        .kv_lanes(1)?
         .filter(|lanes| lanes.lanes().iter().any(|lane| lane.window.is_some()))
     else {
         return Ok(None);
@@ -23007,9 +23032,10 @@ mod tests {
         assert!(code.contains(
             "for ((declared, _, artifact), (blocks, _)) in admitted.iter().zip(&reports.models) {"
         ));
-        // every road reads the model's lanes where its backend lays them out (a pool of rings: its full lanes alone)
+        // every road reads the model's lanes where its backend lays them out (a pool of rings: its full lanes alone), and
+        // so does a counted slot count
         assert_eq!(
-            code.matches("window_store_need(").count(),
+            code.matches("window_store_need(").count() + 1,
             code.matches("store_lanes(").count(),
             "a store's need read without the model's lanes"
         );
@@ -27925,28 +27951,44 @@ mod ",
         assert_eq!(open, (SLOT_CEILING, SlotStop::Ceiling));
         // 289-block references, 1,208-block windows: 35,396 - 772 * 33 = 9,920 holds 34 references
         // (9,826) and 35 do not
-        let fit = fit_model_slots(open, 289, 19_328, 16, KvPoolSize::FitDevice, &mut { pair })
-            .expect("a fit");
+        let fit = fit_model_slots(open, 289, 19_328, 16, None, KvPoolSize::FitDevice, &mut {
+            pair
+        })
+        .expect("a fit");
         assert_eq!((fit.slots, fit.stop), (34, SlotStop::Memory));
         // a window of 184 blocks caps every slot's share: 37 slots at 2,944 positions, where the
         // uncapped pool would hold more
-        let small = fit_model_slots(open, 184, 2_944, 16, KvPoolSize::FitDevice, &mut { pair })
-            .expect("a fit");
+        let small = fit_model_slots(open, 184, 2_944, 16, None, KvPoolSize::FitDevice, &mut {
+            pair
+        })
+        .expect("a fit");
         assert!(small.pool_blocks <= 184 * small.slots as u64, "{small:?}");
         // a declared pool of 512 blocks over 184-block windows needs three slots
         let declared = |_: usize| -> io::Result<Option<u64>> { Ok(Some(512)) };
-        let covered = fit_model_slots(open, 184, 2_944, 16, KvPoolSize::Positions(8_192), &mut {
-            declared
-        })
+        let covered = fit_model_slots(
+            open,
+            184,
+            2_944,
+            16,
+            None,
+            KvPoolSize::Positions(8_192),
+            &mut { declared },
+        )
         .expect("a covered pool");
         assert_eq!((covered.slots, covered.stop), (3, SlotStop::DeclaredPool));
         // and a card that does not hold the declared pool beside the slots it needs is refused
         let short = |slots: usize| -> io::Result<Option<u64>> {
             Ok(Some(if slots < 3 { 512 } else { 400 }))
         };
-        let refused = fit_model_slots(open, 184, 2_944, 16, KvPoolSize::Positions(8_192), &mut {
-            short
-        })
+        let refused = fit_model_slots(
+            open,
+            184,
+            2_944,
+            16,
+            None,
+            KvPoolSize::Positions(8_192),
+            &mut { short },
+        )
         .expect_err("a declared pool the card cannot hold");
         assert!(
             refused
@@ -27957,9 +27999,15 @@ mod ",
         // the ceilings
         let compressed = slot_ceiling(true);
         assert_eq!(compressed, (32, SlotStop::CompressedExchange));
-        let fit = fit_model_slots(compressed, 289, 19_328, 16, KvPoolSize::FitDevice, &mut {
-            pair
-        })
+        let fit = fit_model_slots(
+            compressed,
+            289,
+            19_328,
+            16,
+            None,
+            KvPoolSize::FitDevice,
+            &mut { pair },
+        )
         .expect("a fit");
         assert_eq!((fit.slots, fit.stop), (32, SlotStop::CompressedExchange));
         // the logits rows of the composition no longer bound the slots (ADR-0067): a CPU server of a 262,144-entry vocabulary has the open ceiling
@@ -28029,8 +28077,8 @@ mod ",
         fn gemma4_text(&self) -> bool {
             false
         }
-        fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes> {
-            None
+        fn kv_lanes(&self, _: usize) -> io::Result<Option<tenta_serving::execute::KvLanes>> {
+            Ok(None)
         }
     }
 
@@ -33046,6 +33094,7 @@ mod ",
             reference,
             context: 2048,
             block_positions: 16,
+            lanes: None,
             pool,
         };
         let weighed = |forced: bool| {
@@ -33099,6 +33148,7 @@ mod ",
             ),
             context: 2048,
             block_positions: 16,
+            lanes: None,
             pool: KvPoolSize::Positions(8192),
         };
         let mut probe = |slots: usize, with_drafter: bool| {
@@ -33136,6 +33186,7 @@ mod ",
             reference,
             context: 2048,
             block_positions: 16,
+            lanes: None,
             pool,
         };
         let before = fit_model_slots(
@@ -33143,6 +33194,7 @@ mod ",
             reference,
             2048,
             16,
+            None,
             pool,
             &mut rtx4090_probe_with_drafter(pool, 200_000_000),
         )
@@ -33183,6 +33235,7 @@ mod ",
             reference,
             context: 2048,
             block_positions: 16,
+            lanes: None,
             pool,
         };
         let weigh = |forced: bool| {
@@ -33238,6 +33291,7 @@ mod ",
                 reference,
                 context: 2048,
                 block_positions: 16,
+                lanes: None,
                 pool,
             };
             let weighed = |forced: bool| {
@@ -33310,6 +33364,7 @@ mod ",
             reference: 100,
             context: 2048,
             block_positions: 16,
+            lanes: None,
             pool: KvPoolSize::FitDevice,
         };
         let weigh = |drafter_blocks: u64| {
@@ -34011,6 +34066,7 @@ mod ",
             reference,
             2048,
             16,
+            None,
             declared,
             &mut rtx4090_probe_with_drafter(declared, RTX4090_DRAFTER_BYTES),
         )
@@ -34052,12 +34108,21 @@ mod ",
             reference,
             2048,
             16,
+            None,
             pool,
             &mut rtx4090_probe_with_drafter(pool, small),
         )
         .expect("a fit beside a small drafter");
-        let alone = fit_model_slots(open, reference, 2048, 16, pool, &mut rtx4090_probe(pool))
-            .expect("a fit without a drafter");
+        let alone = fit_model_slots(
+            open,
+            reference,
+            2048,
+            16,
+            None,
+            pool,
+            &mut rtx4090_probe(pool),
+        )
+        .expect("a fit without a drafter");
         assert!(
             with.slots <= alone.slots,
             "{} > {}",
@@ -34087,7 +34152,7 @@ mod ",
     fn a_declared_pool_the_card_does_not_hold_is_still_refused() {
         let open = slot_ceiling(false);
         let pool = KvPoolSize::Positions(21_584);
-        let refused = fit_model_slots(open, 49, 2048, 16, pool, &mut rtx4090_probe(pool))
+        let refused = fit_model_slots(open, 49, 2048, 16, None, pool, &mut rtx4090_probe(pool))
             .expect_err("a declared pool the card cannot hold");
         assert!(
             refused
@@ -39314,8 +39379,8 @@ fn one_budget_applies(",
             fn gemma4_text(&self) -> bool {
                 false
             }
-            fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes> {
-                None
+            fn kv_lanes(&self, _: usize) -> io::Result<Option<tenta_serving::execute::KvLanes>> {
+                Ok(None)
             }
         }
         // the span is the arena's whatever the backend answers it uploads: the 27B's figures, the Apple GPU's

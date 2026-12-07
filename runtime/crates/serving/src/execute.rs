@@ -3869,7 +3869,8 @@ impl AdapterModelStepExecutor {
                 built.model_binding.is_some()
                     && rings_laid_out(predicates, model.has_windowed_layers())
             })
-            .and_then(crate::model::AdmittedModel::kv_lanes);
+            // (one card's lanes, which the rank rule never refuses)
+            .and_then(|model| model.kv_lanes(1).ok().flatten());
         // **ABI 59's prefix spill rides group 28** (its handles are the ones it spills).
         built.prefix_spill_offered = built.model_binding.is_some()
             && declares_predicate(

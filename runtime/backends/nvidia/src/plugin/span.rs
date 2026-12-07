@@ -3100,7 +3100,7 @@ pub(crate) fn gemma4_tensor_placement(
     };
     let model = tenta_tensor_parallel::residency::ShardModel::of_manifest(
         manifest,
-        &crate::tp::gemma4_group::gemma4_facts(&honest),
+        &tenta_tensor_parallel::residency::ShapeFacts::of_dense(&honest),
     )
     .map_err(|e| e.to_string())?;
     let whole = placement::gemma4_engine_of(&honest, &block).map_err(|e| e.to_string())?;

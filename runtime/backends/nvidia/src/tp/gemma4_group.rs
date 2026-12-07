@@ -28,13 +28,12 @@
 
 use std::sync::Arc;
 
-use tenta_core_types::ModelShape;
 use tenta_execution_artifact::{
     COMPONENT_WEIGHTS, Gemma4Metadata, ResidentMetadata, ResidentMetadataSource,
 };
 use tenta_tensor_parallel::partition::AttentionShare;
 use tenta_tensor_parallel::residency::{
-    AttentionInputs, AttentionSplit, ShapeFacts, ShardEngine, ShardModel, layer_attention_split,
+    ShapeFacts, ShardModel, layered_rank_heads, layered_rank_shape,
 };
 
 use super::dense_shard::{DenseCut, RankPiece, admit_split_record};
@@ -46,80 +45,17 @@ use crate::weight_fill::Pulled;
 
 type R<T> = Result<T, EngineError>;
 
-/// The refusal of a Gemma 4 group a layer of which the residency rule keeps whole: no rank of it can be cut.
-pub(crate) const GEMMA4_RANK_WHOLE_LAYER: &str =
-    "a Gemma 4 group a layer of which the residency rule keeps whole";
-
-/// The refusal of a Gemma 4 rank whose query heads split a key head's group and read more than one key head (the 31B's
-/// full layers over three cards): the attention maps a local query head to its local key head by the share's own group.
-pub(crate) const GEMMA4_RANK_UNALIGNED: &str =
-    "a Gemma 4 rank whose query heads are not whole groups of the key heads they read";
-
-/// The refusal of a Gemma 4 rank whose query heads differ between its layers: its block states one count.
-pub(crate) const GEMMA4_RANK_QUERY_HEADS: &str =
-    "a Gemma 4 rank whose query heads differ between its layers";
-
 /// **The attention layout of a Gemma 4 rank that caches every key head of the widest kind** (its query heads shared over
 /// a replicated key head): the group's placement and composition answer `whole` (`shape-has-no-split-program`).
 pub(crate) const GEMMA4_REPLICATED_LAYOUT: &str = "gemma4-key-heads-replicated";
 
-/// **The residency rule's figures of a Gemma 4 shape**: the dense engine's, with the shape's layer kinds, so every layer
-/// is cut by its own kind.
-#[must_use]
-pub(crate) const fn gemma4_facts(shape: &ModelShape) -> ShapeFacts {
-    ShapeFacts {
-        engine: ShardEngine::Dense,
-        layers: shape.layers,
-        query_heads: shape.query_heads,
-        kv_heads: shape.kv_heads,
-        head_dim: shape.head_dim,
-        recurrence: None,
-        layer_kinds: shape.kv_layout,
-    }
-}
-
-/// **Rank `rank`'s heads of every layer of `facts` in a group of `ranks`**: each layer's own cut
-/// ([`layer_attention_split`] with no input keeping the attention whole, the cut `ShardModel::split_runs` reads the
-/// rank's runs by), its query heads and the key heads they read.
+/// **Rank `rank`'s heads of every layer of `facts` in a group of `ranks`**: the shared layered cut's
+/// ([`layered_rank_heads`]), the one rule AMD's ranks and the host's seat count read.
 ///
 /// # Errors
-/// A shape of no layer kinds, a layer the rule keeps whole ([`GEMMA4_RANK_WHOLE_LAYER`]), a share that is not whole
-/// key-head groups and reads several key heads ([`GEMMA4_RANK_UNALIGNED`]), or query heads that differ between layers
-/// ([`GEMMA4_RANK_QUERY_HEADS`]).
+/// What [`layered_rank_heads`] refuses, by its words.
 pub(crate) fn rank_heads(facts: &ShapeFacts, rank: usize, ranks: usize) -> R<Vec<AttentionShare>> {
-    if facts.layer_kinds.is_none() {
-        return Err(EngineError(
-            "a Gemma 4 shape that states no layer kinds".into(),
-        ));
-    }
-    let heads = (0..facts.layers)
-        .map(
-            |layer| match layer_attention_split(facts, layer, ranks, AttentionInputs::default()) {
-                AttentionSplit::KeyHeads(shares) | AttentionSplit::QueryHeads(shares) => shares
-                    .into_iter()
-                    .nth(rank)
-                    .ok_or_else(|| EngineError(format!("rank {rank} past a group of {ranks}"))),
-                AttentionSplit::Whole(_) | AttentionSplit::Grid(_) => {
-                    Err(EngineError(GEMMA4_RANK_WHOLE_LAYER.into()))
-                }
-            },
-        )
-        .collect::<R<Vec<_>>>()?;
-    let aligned = heads.iter().enumerate().all(|(layer, share)| {
-        let group = facts.query_heads / facts.of_layer(layer).kv_heads.max(1);
-        share.key.len() == 1
-            || (share.query.start.is_multiple_of(group) && share.query.end.is_multiple_of(group))
-    });
-    if !aligned {
-        return Err(EngineError(GEMMA4_RANK_UNALIGNED.into()));
-    }
-    if heads
-        .windows(2)
-        .any(|pair| pair[0].query.len() != pair[1].query.len())
-    {
-        return Err(EngineError(GEMMA4_RANK_QUERY_HEADS.into()));
-    }
-    Ok(heads)
+    layered_rank_heads(facts, rank, ranks).map_err(|refusal| EngineError(refusal.reason().into()))
 }
 
 /// **The block rank `rank` of `ranks` runs**: `whole`'s, its query heads and each layer's key heads its share's
@@ -170,13 +106,13 @@ pub(crate) fn rank_block(
     Ok(block)
 }
 
-/// **The lanes a Gemma 4 group of `ranks` lays every rank's pool out by** ([`rank_block`]'s rows, `KvRows::lanes` of a
-/// rank's shape), the image's metadata `whole` cut by `model`: what a seat's regions are cut by on every rank, and what a
-/// pool the host named in positions is asked in (the 12B's eleven lanes of four rows where the model's are twenty-one of
-/// two).
+/// **The lanes a Gemma 4 group of `ranks` lays every rank's pool out by** (the shared rule's rank shapes of the image's
+/// metadata `whole`, [`layered_rank_shape`] over [`rank_heads`] of `model`'s facts, the shape [`rank_block`] states),
+/// `KvLanes` of a rank's rows: what a seat's regions are cut by on every rank, and what a pool the host named in positions
+/// is asked in (the 12B's eleven lanes of four rows where the model's are twenty-one of two).
 ///
 /// # Errors
-/// What [`Gemma4RankCut::of`] refuses, or ranks whose lanes differ (they cut one table).
+/// What the shared rule refuses, a rank's shape that states no rows, or ranks whose lanes differ (they cut one table).
 pub(crate) fn rank_lanes(
     model: &ShardModel,
     whole: &ResidentMetadata,
@@ -184,8 +120,9 @@ pub(crate) fn rank_lanes(
 ) -> R<tenta_pool_runtime::KvLanes> {
     let lanes = (0..ranks)
         .map(|rank| {
-            let cut = Gemma4RankCut::of(model, whole, rank, ranks)?;
-            tenta_pool_runtime::KvRows::of(&cut.metadata().shape)
+            let shape = layered_rank_shape(&whole.shape, &rank_heads(&model.shape, rank, ranks)?)
+                .map_err(|refusal| EngineError(refusal.reason().into()))?;
+            tenta_pool_runtime::KvRows::of(&shape)
                 .map(|rows| rows.lanes())
                 .ok_or_else(|| {
                     EngineError("a Gemma 4 rank's shape that states no key/value rows".into())
@@ -386,7 +323,7 @@ fn gemma4_model(metadata: &ResidentMetadata) -> R<ShardModel> {
     let manifest =
         tenta_execution_artifact::gemma4_manifest(metadata, &[], profile, &binding, leaves)
             .map_err(fail)?;
-    ShardModel::of_manifest(&manifest, &gemma4_facts(&metadata.shape)).map_err(fail)
+    ShardModel::of_manifest(&manifest, &ShapeFacts::of_dense(&metadata.shape)).map_err(fail)
 }
 
 impl TensorGroup<DenseEngine> {

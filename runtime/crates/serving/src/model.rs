@@ -815,12 +815,23 @@ impl AdmittedModel {
             .is_ok_and(|shape| shape_has_windowed_layers(&shape))
     }
 
-    /// **The lanes a device that holds rings lays this model's pool out by** (ADR-0069 amendment of 2026-12-05): its
-    /// key/value rows grouped by window ([`tenta_pool_runtime::KvRows::lanes`]); `None` for a shape that states no rows.
-    #[must_use]
-    pub fn kv_lanes(&self) -> Option<tenta_pool_runtime::KvLanes> {
-        let shape = self.declared_shape().ok()?;
-        tenta_pool_runtime::KvRows::of(&shape).map(|rows| rows.lanes())
+    /// **The lanes a device that holds rings lays this model's pool out by on each rank of a group of `ranks`** (ADR-0069
+    /// amendment of 2026-12-05): its key/value rows grouped by window, a rank's cut by the shared rule past one card
+    /// ([`crate::slots::rank_lanes`]); `None` for a shape that states no rows.
+    ///
+    /// # Errors
+    ///
+    /// The shared rule's refusal of a rank's cut.
+    pub fn kv_lanes(&self, ranks: usize) -> ServingResult<Option<tenta_pool_runtime::KvLanes>> {
+        let Ok(shape) = self.declared_shape() else {
+            return Ok(None);
+        };
+        crate::slots::rank_lanes(&shape, ranks).map_err(|refusal| {
+            ServingRefusal::ModelAdmissionRefused {
+                subject: "a rank's key/value lanes",
+                reason: refusal.to_string(),
+            }
+        })
     }
 
     /// One tensor of the admitted file, by the name the file spells it with.

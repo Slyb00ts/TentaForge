@@ -214,10 +214,113 @@ pub const fn reference_blocks(
 /// at the head of its queue until then (ADR-0055), instead of having room held for it.
 pub const WHOLE_WINDOW_RESERVE_POSITIONS: usize = 16_384;
 
-/// The reserve in blocks of `block_positions` positions, at most the whole window's `window_blocks`.
+/// The reserve's positions, at most the whole window of `window` positions: what the caller counts in its pool's
+/// blocks ([`PoolBlocks::request`]).
 #[must_use]
-pub fn reserve_blocks(block_positions: usize, window_blocks: u64) -> u64 {
-    (WHOLE_WINDOW_RESERVE_POSITIONS.div_ceil(block_positions.max(1)) as u64).min(window_blocks)
+pub const fn reserve_positions(window: usize) -> usize {
+    if window < WHOLE_WINDOW_RESERVE_POSITIONS {
+        window
+    } else {
+        WHOLE_WINDOW_RESERVE_POSITIONS
+    }
+}
+
+/// **The blocks a slot count is weighed in** (ADR-0069 amendment of 2026-12-05): a pool of one lane in blocks of a
+/// position's every row, as every count was; a pool laid out by lanes (a ring model's: Gemma 4) in lane blocks, a
+/// request counted as the device promises it ([`crate::execute::request_blocks_of`]: each full lane its reach, each ring
+/// at most its bound for the prompt word `W` its rings are cut for), and a pool the backend answered in blocks of a
+/// position's every row as `L` lane blocks each. Counted as one lane, NVIDIA's Gemma 4 31B pair was cut for 5 seats of
+/// 4,096 positions (every lane's whole window, 2,816 lane blocks a seat) where its ranks held 14,080 lane blocks and a
+/// seat at that window is promised 1,546.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolBlocks<'lanes> {
+    block_positions: usize,
+    lanes: Option<(&'lanes crate::execute::KvLanes, usize)>,
+}
+
+impl<'lanes> PoolBlocks<'lanes> {
+    /// Blocks of `block_positions` positions, over `lanes` and their rings' word `W` where the pool is laid out by
+    /// lanes.
+    #[must_use]
+    pub const fn new(
+        block_positions: usize,
+        lanes: Option<(&'lanes crate::execute::KvLanes, usize)>,
+    ) -> Self {
+        Self {
+            block_positions,
+            lanes,
+        }
+    }
+
+    /// **The blocks a request reaching `positions` from position zero is promised.**
+    #[must_use]
+    pub fn request(&self, positions: usize) -> u64 {
+        crate::execute::request_blocks_of(
+            self.lanes.map(|(lanes, _)| lanes),
+            self.lanes.map_or(0, |(_, word)| word),
+            positions,
+            self.block_positions.max(1),
+        )
+        .total() as u64
+    }
+
+    /// **A request of `blocks` blocks of a position's every row, in this count's blocks**: the positions those blocks
+    /// cover, counted as [`Self::request`] counts them (a counted group's reference request is named in such blocks).
+    #[must_use]
+    pub fn request_of_whole_blocks(&self, blocks: u64) -> u64 {
+        self.request(
+            usize::try_from(blocks)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(self.block_positions.max(1)),
+        )
+    }
+
+    /// **A pool of `blocks` blocks of a position's every row, in this count's blocks**: `L` lane blocks each.
+    #[must_use]
+    pub fn of_whole_positions(&self, blocks: u64) -> u64 {
+        blocks.saturating_mul(
+            self.lanes
+                .map_or(1, |(lanes, _)| lanes.lanes().len() as u64),
+        )
+    }
+}
+
+/// **The lanes each rank of a group of `ranks` lays its pool out by** (ADR-0069 amendment of 2026-12-05): a layered
+/// shape's (Gemma 4's) rank cut by the shared rule ([`tenta_tensor_parallel::residency::layered_rank_heads`] and
+/// [`tenta_tensor_parallel::residency::layered_rank_shape`]), its rows grouped by window
+/// ([`tenta_pool_runtime::KvRows::lanes`]); the model's own lanes for one card and for a shape of one width. A group's
+/// seats are counted in these, never in the model's: the 12B's model has twenty-one lanes (a full lane of two rows) and
+/// a rank of a pair eleven (a full lane of four), so counted in the model's a pair saw 1.91 times its rank's pool and
+/// charged twenty rings where the device promises ten. `None` for a shape that states no rows.
+///
+/// # Errors
+///
+/// The shared rule's refusal of a rank's cut, or ranks whose lanes differ (they cut one table).
+pub fn rank_lanes(
+    shape: &tenta_core_types::ModelShape,
+    ranks: usize,
+) -> Result<Option<crate::execute::KvLanes>, tenta_tensor_parallel::residency::RankCutRefusal> {
+    use tenta_tensor_parallel::residency::{
+        RankCutRefusal, ShapeFacts, layered_rank_heads, layered_rank_shape,
+    };
+    let lanes_of = |shape: &tenta_core_types::ModelShape| {
+        tenta_pool_runtime::KvRows::of(shape).map(|rows| rows.lanes())
+    };
+    if ranks < 2 || shape.kv_layout.is_none() {
+        return Ok(lanes_of(shape));
+    }
+    let facts = ShapeFacts::of_dense(shape);
+    let lanes = (0..ranks)
+        .map(|rank| {
+            layered_rank_heads(&facts, rank, ranks)
+                .and_then(|heads| layered_rank_shape(shape, &heads))
+                .map(|rank_shape| lanes_of(&rank_shape))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    match lanes.split_first() {
+        Some((first, rest)) if rest.iter().all(|other| other == first) => Ok(first.clone()),
+        _ => Err(RankCutRefusal::Layout),
+    }
 }
 
 /// **The largest slot count in `1..=ceiling` whose pool holds a reference request a slot.**
@@ -225,7 +328,7 @@ pub fn reserve_blocks(block_positions: usize, window_blocks: u64) -> u64 {
 /// `pool_at(s)` answers the blocks the pool would hold beside `s` slots — the card less the
 /// weights, the working set the backend reports for `s` slots and the drafter of `s` slots — or
 /// `None` where the backend answers no working set for `s` slots. The pool must also still hold one
-/// request of `reserve_blocks` ([`reserve_blocks`]: [`WHOLE_WINDOW_RESERVE_POSITIONS`], at most the
+/// request of `reserve_blocks` ([`reserve_positions`]: [`WHOLE_WINDOW_RESERVE_POSITIONS`], at most the
 /// whole declared window `window_blocks`), so deriving more slots never takes away a long request
 /// the pool held up to that length: on the pair at 262,144 positions a slot costs some 770 blocks,
 /// and the thirty-four slots the reference requests alone allow would leave no room for one such
@@ -311,7 +414,8 @@ pub fn fit_slots(
 #[cfg(test)]
 mod tests {
     use super::{
-        REFERENCE_CHUNK, SLOT_CEILING, SlotStop, fit_slots, reference_blocks, reserve_blocks,
+        PoolBlocks, REFERENCE_CHUNK, SLOT_CEILING, SlotStop, fit_slots, rank_lanes,
+        reference_blocks, reserve_positions,
     };
 
     /// A card of `room` blocks where each slot costs `per_slot` blocks of working set.
@@ -394,8 +498,12 @@ mod tests {
     #[test]
     fn a_24_gb_card_reserves_16k_positions_not_the_whole_window() {
         let card = |slots: usize| Ok(Some(3_300_u64.saturating_sub(137 * (slots as u64 - 1))));
-        assert_eq!(reserve_blocks(16, 16_384), 1_024);
-        assert_eq!(reserve_blocks(16, 100), 100, "never past the window");
+        assert_eq!(reserve_positions(262_144).div_ceil(16), 1_024);
+        assert_eq!(
+            reserve_positions(1_600).div_ceil(16),
+            100,
+            "never past the window"
+        );
         let old = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 49, 1_750, 1_750, card).unwrap();
         let new = fit_slots(SLOT_CEILING, SlotStop::Ceiling, 49, 1_750, 1_024, card).unwrap();
         assert_eq!((old.slots, new.slots), (12, 17), "{old:?} {new:?}");
@@ -598,7 +706,7 @@ mod tests {
                 SlotStop::Ceiling,
                 reference,
                 window_blocks,
-                reserve_blocks(16, window_blocks),
+                reserve_positions(window_blocks as usize * 16).div_ceil(16) as u64,
                 pool_at,
             )
             .unwrap()
@@ -623,5 +731,149 @@ mod tests {
             assert!(fixed.slots as u64 >= clients);
             assert!(fixed.pool_blocks >= clients * window_blocks, "{clients}");
         }
+    }
+
+    /// **A ring model's slots are counted in lane blocks** (NVIDIA's Gemma 4 31B pair at 4,096 positions, 2026-12-07: 5
+    /// seats where its ranks held 14,080 lane blocks): the 31B's eleven lanes (ten rings of a 1,024 window, one full lane)
+    /// with rings cut for a word of 1,024 rows promise a request of the window 256 full-lane blocks and 129 a ring,
+    /// 1,546, where one lane counted 256. On a pair whose ranks hold 1,536 blocks of a position's every row less one a
+    /// slot, one lane derives the 5 seats served and the lanes 10.
+    ///
+    /// **Mutation caught:** the pool left in blocks of a position's every row (one seat), or the rings counted at their
+    /// whole reach (no `W`: 2,816 blocks a seat, 5 seats).
+    #[test]
+    fn a_ring_models_slots_are_counted_in_lane_blocks() {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .nth(3)
+            .expect("31B");
+        let lanes = tenta_pool_runtime::KvRows::of(&shape)
+            .expect("its rows")
+            .lanes();
+        assert_eq!(lanes.lanes().len(), 11);
+        assert_eq!(
+            lanes
+                .lanes()
+                .iter()
+                .filter(|lane| lane.window == Some(1_024))
+                .count(),
+            10
+        );
+        let window = 4_096;
+        let one = PoolBlocks::new(16, None);
+        let laned = PoolBlocks::new(16, Some((&lanes, 1_024)));
+        assert_eq!((one.request(window), laned.request(window)), (256, 1_546));
+        assert_eq!(
+            (
+                one.of_whole_positions(1_536),
+                laned.of_whole_positions(1_536)
+            ),
+            (1_536, 16_896)
+        );
+        let fit = |blocks: PoolBlocks<'_>| {
+            let reference = blocks.request(
+                reference_blocks(window, 4_096, 1_024, 1_024, 16, REFERENCE_CHUNK) as usize * 16,
+            );
+            let whole = blocks.request(window);
+            fit_slots(
+                SLOT_CEILING,
+                SlotStop::Ceiling,
+                reference,
+                whole,
+                blocks.request(reserve_positions(window)),
+                |slots| {
+                    Ok(Some(
+                        blocks
+                            .of_whole_positions(1_536 - slots as u64)
+                            .min(whole * slots as u64),
+                    ))
+                },
+            )
+            .expect("a fit")
+        };
+        assert_eq!(fit(one).slots, 5, "one lane: every lane's whole window");
+        let counted = fit(laned);
+        assert_eq!((counted.slots, counted.stop), (10, SlotStop::Memory));
+        assert_eq!(fit(PoolBlocks::new(16, Some((&lanes, 0)))).slots, 5, "no W");
+    }
+
+    /// **A group's seats are counted in its rank's lanes** (the review of 57839e55d, its High): the 12B's model lays its
+    /// pool out by twenty-one lanes of two rows (twenty rings and a full lane), a rank of a pair by eleven of four (its
+    /// full layers' one key head is on both ranks, its sliding heads halve), and the probe answers a rank's pool. A pair
+    /// whose ranks each hold 4,000 blocks of a position's every row less one a slot, at a 34,816-position window, counted
+    /// in the model's lanes derives 29 seats, two more than the rank's pool holds reference requests of; in the rank's it
+    /// derives the 27 the rank holds. The 31B's rank lanes are its model's (eleven both), and a shape of one width is its own.
+    ///
+    /// **Mutation caught:** the model's lanes read for a group (the 12B's seats over-admitted), or the rule cut for one
+    /// card (the 31B or a shape of one width changed).
+    #[test]
+    fn a_groups_seats_are_counted_in_its_ranks_lanes() {
+        let shapes: Vec<_> = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .map(|(shape, _)| shape)
+            .collect();
+        let (twelve, thirty_one) = (shapes[2], shapes[3]);
+        let lanes = |shape, ranks| {
+            rank_lanes(&shape, ranks)
+                .expect("a rank's cut")
+                .expect("its rows")
+        };
+        let full_rows = |lanes: &crate::execute::KvLanes| {
+            lanes
+                .lanes()
+                .iter()
+                .filter(|lane| lane.window.is_none())
+                .map(|lane| lane.rows.len())
+                .collect::<Vec<_>>()
+        };
+        let model = lanes(twelve, 1);
+        let rank = lanes(twelve, 2);
+        assert_eq!((model.lanes().len(), full_rows(&model)), (21, vec![2]));
+        assert_eq!((rank.lanes().len(), full_rows(&rank)), (11, vec![4]));
+        assert_eq!(lanes(thirty_one, 2), lanes(thirty_one, 1));
+        assert_eq!(lanes(thirty_one, 2).lanes().len(), 11);
+        let one_width = tenta_core_types::ModelShape {
+            kv_layout: None,
+            ..thirty_one
+        };
+        assert_eq!(rank_lanes(&one_width, 2), rank_lanes(&one_width, 1));
+        let window = 34_816;
+        let fit = |blocks: PoolBlocks<'_>| {
+            let reference = blocks.request(
+                reference_blocks(window, 4_096, 1_024, 1_024, 16, REFERENCE_CHUNK) as usize * 16,
+            );
+            let whole = blocks.request(window);
+            let fit = fit_slots(
+                SLOT_CEILING,
+                SlotStop::Ceiling,
+                reference,
+                whole,
+                blocks.request(reserve_positions(window)),
+                |slots| {
+                    Ok(Some(
+                        blocks
+                            .of_whole_positions(4_000 - slots as u64)
+                            .min(whole * slots as u64),
+                    ))
+                },
+            )
+            .expect("a fit");
+            (fit, reference)
+        };
+        let by_rank = PoolBlocks::new(16, Some((&rank, 1_024)));
+        let (counted, reference) = fit(by_rank);
+        let (by_model, _) = fit(PoolBlocks::new(16, Some((&model, 1_024))));
+        // a rank's reference request is 1,579 lane blocks (ten rings of 129 and its full lane's 289), the model's 2,869
+        assert_eq!(reference, 1_579);
+        assert_eq!(
+            (counted.slots, counted.stop, by_model.slots),
+            (27, SlotStop::Memory, 29)
+        );
+        // every seat the rank's count derives holds a reference request in the rank's pool; the model's count does not
+        let held = |slots: usize| by_rank.of_whole_positions(4_000 - slots as u64);
+        assert!(counted.slots as u64 * reference <= held(counted.slots));
+        assert!(by_model.slots as u64 * reference > held(by_model.slots));
     }
 }

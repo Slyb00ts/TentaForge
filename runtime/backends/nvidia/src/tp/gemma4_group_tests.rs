@@ -117,6 +117,13 @@ fn every_closed_pair_is_cut_by_its_kinds() {
             "{} layers: the ranks' lanes",
             shape.layers
         );
+        // the shared rule's rank lanes are the lanes the ranks' engines cut their pools by
+        assert_eq!(
+            rank_lanes(&model, &metadata, 2).expect("the rank lanes"),
+            own[0].2,
+            "{} layers: the shared rule's rank lanes",
+            shape.layers
+        );
         if shape.layers == 48 {
             let whole = lanes_of(&shape);
             assert_eq!(

@@ -4245,9 +4245,13 @@ pub(crate) trait PlanModel {
     fn weight_arena_bytes(&self) -> u64;
     /// [`PreparedModel::gemma4_text`].
     fn gemma4_text(&self) -> bool;
-    /// **The model's key/value lanes** (`AdmittedModel::kv_lanes`): its rows grouped by window; `None` for a model
-    /// whose shape states none.
-    fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes>;
+    /// **The model's key/value lanes on each rank of a group of `ranks`** (`AdmittedModel::kv_lanes`): its rows grouped
+    /// by window, a rank's cut by the shared rule past one card; `None` for a model whose shape states none.
+    ///
+    /// # Errors
+    ///
+    /// The shared rule's refusal of a rank's cut.
+    fn kv_lanes(&self, ranks: usize) -> io::Result<Option<tenta_serving::execute::KvLanes>>;
 }
 
 impl PlanModel for PreparedModel {
@@ -4269,8 +4273,11 @@ impl PlanModel for PreparedModel {
     fn gemma4_text(&self) -> bool {
         Self::gemma4_text(self)
     }
-    fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes> {
-        self.source.model().and_then(|model| model.kv_lanes())
+    fn kv_lanes(&self, ranks: usize) -> io::Result<Option<tenta_serving::execute::KvLanes>> {
+        self.source
+            .model()
+            .map_or(Ok(None), |model| model.kv_lanes(ranks))
+            .map_err(|refusal| io::Error::new(io::ErrorKind::InvalidInput, refusal.to_string()))
     }
 }
 
@@ -4294,8 +4301,8 @@ impl<M: PlanModel> PlanModel for std::rc::Rc<M> {
     fn gemma4_text(&self) -> bool {
         M::gemma4_text(self)
     }
-    fn kv_lanes(&self) -> Option<tenta_serving::execute::KvLanes> {
-        M::kv_lanes(self)
+    fn kv_lanes(&self, ranks: usize) -> io::Result<Option<tenta_serving::execute::KvLanes>> {
+        M::kv_lanes(self, ranks)
     }
 }
 

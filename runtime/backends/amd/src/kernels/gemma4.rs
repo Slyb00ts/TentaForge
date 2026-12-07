@@ -50,8 +50,8 @@ use crate::emitter::gemma4_program::{
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use std::io;
+use tenta_core_types::ModelShape;
 use tenta_core_types::encoding_code::{BF16_RESIDENT, MXFP4_RESIDENT, Q4_0_SOURCE};
-use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
     GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
@@ -1561,49 +1561,13 @@ pub(crate) fn gemma4_rank_shape(
     ranks: usize,
 ) -> io::Result<ModelShape> {
     let heads = gemma4_rank_heads(shape, rank, ranks)?;
-    let layout = shape
-        .kv_layout
-        .ok_or_else(|| invalid("a Gemma 4 shape that states no layer kinds"))?;
-    let share = |windowed: bool, kind: AttentionWidths| -> io::Result<AttentionWidths> {
-        let mut keys = heads
-            .iter()
-            .enumerate()
-            .filter(|(layer, _)| layout.is_windowed(*layer) == windowed)
-            .map(|(_, share)| share.key.len());
-        let first = keys
-            .next()
-            .unwrap_or(kind.kv_elements / kind.head_dim.max(1));
-        if keys.any(|count| count != first) {
-            return Err(refused(
-                "a Gemma 4 rank that holds different key heads of one attention kind",
-            ));
+    tenta_tensor_parallel::residency::layered_rank_shape(shape, &heads).map_err(|refusal| {
+        match refusal {
+            tenta_tensor_parallel::residency::RankCutRefusal::KindKeyHeadsDiffer => {
+                refused(refusal.reason())
+            }
+            _ => invalid(refusal.reason()),
         }
-        Ok(AttentionWidths {
-            kv_elements: first * kind.head_dim,
-            ..kind
-        })
-    };
-    let windowed: Vec<bool> = (0..layout.layers())
-        .map(|layer| layout.is_windowed(layer))
-        .collect();
-    let kv_layout = KvLayout::new(
-        &windowed,
-        layout.owning_layers(),
-        share(true, layout.windowed_kind())?,
-        share(false, layout.full_kind())?,
-    )
-    .ok_or_else(|| invalid("a Gemma 4 rank's layout"))?;
-    // the widest kind's figures beside the layout, as ABI 75 holds them (`KvLayout::widest`)
-    let (kv_heads, head_dim) = kv_layout.widest();
-    Ok(ModelShape {
-        query_heads: heads
-            .first()
-            .map_or(shape.query_heads, |share| share.query.len()),
-        kv_heads,
-        head_dim,
-        kv_elements: kv_heads * head_dim,
-        kv_layout: Some(kv_layout),
-        ..*shape
     })
 }
 

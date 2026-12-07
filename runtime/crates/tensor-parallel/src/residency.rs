@@ -1082,6 +1082,164 @@ pub fn layer_cache_key_heads(
         .cache_key_heads(ranks, shape.of_layer(layer).kv_heads)
 }
 
+/// **Why a rank of a layered cut cannot be stated** ([`layered_rank_heads`], [`layered_rank_shape`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RankCutRefusal {
+    /// The shape states no layer kinds.
+    NoLayerKinds,
+    /// A rank past its group.
+    PastGroup,
+    /// A layer the rule keeps whole in a group.
+    WholeLayer,
+    /// A share whose query heads are not whole groups of the several key heads they read.
+    Unaligned,
+    /// A rank whose query heads differ between its layers (its block states one count).
+    QueryHeadsDiffer,
+    /// A rank that holds different key heads of the layers of one attention kind.
+    KindKeyHeadsDiffer,
+    /// A rank's layout the shape's rules do not admit.
+    Layout,
+}
+
+impl RankCutRefusal {
+    /// The refusal's words, as the backends name it.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NoLayerKinds => "a Gemma 4 shape that states no layer kinds",
+            Self::PastGroup => "a Gemma 4 rank past its group",
+            Self::WholeLayer => "a Gemma 4 group a layer of which the residency rule keeps whole",
+            Self::Unaligned => {
+                "a Gemma 4 rank whose query heads are not whole groups of the key heads they read"
+            }
+            Self::QueryHeadsDiffer => "a Gemma 4 rank whose query heads differ between its layers",
+            Self::KindKeyHeadsDiffer => {
+                "a Gemma 4 rank that holds different key heads of one attention kind"
+            }
+            Self::Layout => "a Gemma 4 rank's layout",
+        }
+    }
+}
+
+impl std::fmt::Display for RankCutRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for RankCutRefusal {}
+
+/// **Rank `rank`'s heads of every layer of a layered shape (`facts`, Gemma 4's) in a group of `ranks`**: each layer's
+/// own cut ([`layer_attention_split`] with no input keeping the attention whole, the cut `ShardModel::split_runs` reads a
+/// rank's runs by), its query heads and the key heads they read. One card is every layer's every head. The one rule both
+/// backends cut a rank's programs and pool by, and the host counts a group's seats by.
+///
+/// # Errors
+///
+/// A shape of no layer kinds, a rank past its group, a layer the rule keeps whole, a share that is not whole key-head
+/// groups and reads several key heads (the tiled attention maps a local query head to its local key head by the share's
+/// own group), or query heads that differ between layers.
+pub fn layered_rank_heads(
+    facts: &ShapeFacts,
+    rank: usize,
+    ranks: usize,
+) -> Result<Vec<AttentionShare>, RankCutRefusal> {
+    if facts.layer_kinds.is_none() {
+        return Err(RankCutRefusal::NoLayerKinds);
+    }
+    let heads = (0..facts.layers)
+        .map(|layer| {
+            if ranks < 2 {
+                return Ok(AttentionShare {
+                    query: 0..facts.query_heads,
+                    key: 0..facts.of_layer(layer).kv_heads,
+                });
+            }
+            match layer_attention_split(facts, layer, ranks, AttentionInputs::default()) {
+                AttentionSplit::KeyHeads(shares) | AttentionSplit::QueryHeads(shares) => shares
+                    .into_iter()
+                    .nth(rank)
+                    .ok_or(RankCutRefusal::PastGroup),
+                AttentionSplit::Whole(_) | AttentionSplit::Grid(_) => {
+                    Err(RankCutRefusal::WholeLayer)
+                }
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let aligned = heads.iter().enumerate().all(|(layer, share)| {
+        let group = facts.query_heads / facts.of_layer(layer).kv_heads.max(1);
+        share.key.len() == 1
+            || (share.query.start.is_multiple_of(group) && share.query.end.is_multiple_of(group))
+    });
+    if !aligned {
+        return Err(RankCutRefusal::Unaligned);
+    }
+    if heads
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.query.len() != b.query.len()))
+    {
+        return Err(RankCutRefusal::QueryHeadsDiffer);
+    }
+    Ok(heads)
+}
+
+/// **A rank's shape, of `heads` ([`layered_rank_heads`]) of the layered `shape`**: its share's query heads and, each
+/// attention kind, its share's key heads (a replicated key head counted on each holder), every other figure the model's.
+/// Its pool's rows are `KvRows::of` it (a rank's row is its widest owning layer's), so its lanes may group otherwise
+/// than the model's: the 12B's sliding key heads halve over a pair and its full layers' one key head does not, so a rank
+/// packs ten sliding lanes and one full lane of four rows where the model's are twenty and one of two.
+///
+/// # Errors
+///
+/// A shape of no layer kinds, a kind whose layers the rank holds different key heads of, or a layout the rules refuse.
+pub fn layered_rank_shape(
+    shape: &tenta_core_types::ModelShape,
+    heads: &[AttentionShare],
+) -> Result<tenta_core_types::ModelShape, RankCutRefusal> {
+    let layout = shape.kv_layout.ok_or(RankCutRefusal::NoLayerKinds)?;
+    let share = |windowed: bool,
+                 kind: tenta_core_types::AttentionWidths|
+     -> Result<tenta_core_types::AttentionWidths, RankCutRefusal> {
+        let mut keys = heads
+            .iter()
+            .enumerate()
+            .filter(|(layer, _)| layout.is_windowed(*layer) == windowed)
+            .map(|(_, share)| share.key.len());
+        let first = keys
+            .next()
+            .unwrap_or(kind.kv_elements / kind.head_dim.max(1));
+        if keys.any(|count| count != first) {
+            return Err(RankCutRefusal::KindKeyHeadsDiffer);
+        }
+        Ok(tenta_core_types::AttentionWidths {
+            kv_elements: first * kind.head_dim,
+            ..kind
+        })
+    };
+    let windowed: Vec<bool> = (0..layout.layers())
+        .map(|layer| layout.is_windowed(layer))
+        .collect();
+    let kv_layout = tenta_core_types::KvLayout::new(
+        &windowed,
+        layout.owning_layers(),
+        share(true, layout.windowed_kind())?,
+        share(false, layout.full_kind())?,
+    )
+    .ok_or(RankCutRefusal::Layout)?;
+    // the widest kind's figures beside the layout, as ABI 75 holds them (`KvLayout::widest`)
+    let (kv_heads, head_dim) = kv_layout.widest();
+    Ok(tenta_core_types::ModelShape {
+        query_heads: heads
+            .first()
+            .map_or(shape.query_heads, |share| share.query.len()),
+        kv_heads,
+        head_dim,
+        kv_elements: kv_heads * head_dim,
+        kv_layout: Some(kv_layout),
+        ..*shape
+    })
+}
+
 /// **Whether a key-head split's output projection is split by its contraction, for a shape of one kind** (ADR-0049
 /// slice S24-7): past a pair each card projects its own heads' columns of the attended row into a partial
 /// that is all-reduced by the rank tree, as a feed-forward's down projection is; a pair gathers the
@@ -1107,6 +1265,21 @@ pub const fn layered_output_splits(shape: &ShapeFacts, ranks: usize) -> bool {
 }
 
 impl ShapeFacts {
+    /// **The dense engine's figures of `shape`**, its layer kinds (Gemma 4's) with them: what a layered cut
+    /// ([`layered_rank_heads`]) reads.
+    #[must_use]
+    pub const fn of_dense(shape: &tenta_core_types::ModelShape) -> Self {
+        Self {
+            engine: ShardEngine::Dense,
+            layers: shape.layers,
+            query_heads: shape.query_heads,
+            kv_heads: shape.kv_heads,
+            head_dim: shape.head_dim,
+            recurrence: None,
+            layer_kinds: shape.kv_layout,
+        }
+    }
+
     /// **The shape figures the residency rule reads, off the ABI's shape**, run by `engine` (the
     /// manifest's schedule class, [`ShardEngine::of_schedule_class`]), and **by the dense engine
     /// wherever the shape states its layer kinds** (`layout_present == 1`, ABI 75: Gemma 4, whose
