@@ -1191,6 +1191,11 @@ pub struct ModelClass {
     pub layout: [u8; 32],
     /// The digest of its vocabulary ([`tenta_model_formats::vocabulary_digest`]).
     pub vocabulary: [u8; 32],
+    /// **Whether the backend that serves it computes the FP8 prompt products a class declares** (not the file's: the
+    /// start-up sets it for its backend, [`Self::served_by`]): a class's own declaration ([`Self::class_precision`])
+    /// is its default only where it is computed; an activation format's ([`tenta_core_types::ActivationFormat`]) is
+    /// declared everywhere, as it was.
+    pub class_prompt_computed: bool,
 }
 
 impl ModelClass {
@@ -1225,7 +1230,45 @@ impl ModelClass {
             predicts: model.blocks > model.decoder_layers,
             layout: tenta_model_formats::layout_digest(document),
             vocabulary: tenta_model_formats::vocabulary_digest(document),
+            class_prompt_computed: false,
         }
+    }
+
+    /// **This class as served by a backend that does (or does not) compute a class-declared FP8 prompt.**
+    #[must_use]
+    pub const fn served_by(self, computes_class_prompt: bool) -> Self {
+        Self {
+            class_prompt_computed: computes_class_prompt,
+            ..self
+        }
+    }
+
+    /// **The lossy precision the class itself declares** (ADR-0070: its architecture and shape, never a file's hash):
+    /// Gemma 4 31B (`gemma4`, sixty decoder layers of width 5,376) whose matrices are `Q4_0` (the QAT GGUF) or MXFP4
+    /// (AMD's Quark release) takes the FP8 prompt products ([`tenta_core_types::GEMMA4_31B_PROMPT_PRECISION`], the
+    /// owner's word of 2026-12-07); every other class declares nothing of its own.
+    #[must_use]
+    pub const fn class_precision(&self) -> Option<&'static tenta_core_types::PrecisionLineage> {
+        if matches!(self.family, tenta_core_types::ModelFamily::Gemma4Text)
+            && self.decoder_layers == GEMMA4_31B_LAYERS
+            && self.hidden == GEMMA4_31B_HIDDEN
+            && matches!(self.bulk, QuantizationType::Q4_0 | QuantizationType::Mxfp4)
+        {
+            Some(&tenta_core_types::GEMMA4_31B_PROMPT_PRECISION)
+        } else {
+            None
+        }
+    }
+
+    /// **Whether a written FP8 prompt narrows this class's products**: an MXFP4-activation file's (the W4A4 model's),
+    /// or a class whose own declaration names the FP8 prompt where its backend computes it.
+    #[must_use]
+    pub fn takes_fp8_prompt(&self) -> bool {
+        self.activation == tenta_core_types::ActivationFormat::Mxfp4Block32
+            || (self.class_prompt_computed
+                && self
+                    .class_precision()
+                    .is_some_and(|lineage| lineage.prompt_fp8))
     }
 
     /// **The class of the GGUF file at `path`, read from its header and directory alone** (no payload is read or
@@ -1275,12 +1318,21 @@ impl ModelClass {
         }
     }
 
-    /// **The precision the class is served at when the operator chooses none**: its activation format's.
+    /// **The precision the class is served at when the operator chooses none**: its activation format's, else its own
+    /// declaration ([`Self::class_precision`]) where its backend computes it.
     #[must_use]
     pub const fn default_precision(&self) -> Option<&'static tenta_core_types::PrecisionLineage> {
-        self.activation.default_precision()
+        match self.activation.default_precision() {
+            Some(lineage) => Some(lineage),
+            None if self.class_prompt_computed => self.class_precision(),
+            None => None,
+        }
     }
 }
+
+/// Gemma 4 31B's decoder layers and model width: the class that declares the FP8 prompt products.
+const GEMMA4_31B_LAYERS: usize = 60;
+const GEMMA4_31B_HIDDEN: usize = 5_376;
 
 /// What one header read of a file answers: its class and its drafter's view of it.
 type HeaderAnswer = Result<(ModelClass, tenta_speculative::drafter::DraftTarget), String>;
@@ -3385,6 +3437,45 @@ pub(crate) mod tests {
             assert!(snapshot.shape.is_exactly(
                 &tenta_execution_artifact::gemma4_text_shapes().expect("closed")[row].0
             ));
+        }
+    }
+
+    /// **Gemma 4 31B declares the FP8 prompt by its shape alone, where its backend computes it** (ADR-0070, ADR-0016
+    /// amendment of 2026-12-07): sixty layers of 5,376 in `Q4_0` or MXFP4, never another width, layer count or
+    /// encoding; a written FP8 prompt is taken only where the backend computes the class's declaration.
+    ///
+    /// **Mutation caught.** The layer count left out of the match declares the FP8 prompt for the 12B.
+    #[test]
+    fn gemma4_31b_declares_the_fp8_prompt_by_its_shape_where_computed() {
+        let class = |layers: usize, hidden: usize, bulk: QuantizationType| ModelClass {
+            family: tenta_core_types::ModelFamily::Gemma4Text,
+            kind: ResidentProfileKind::Gemma4Text,
+            bulk,
+            activation: tenta_core_types::ActivationFormat::Working,
+            decoder_layers: layers,
+            hidden,
+            predicts: false,
+            layout: [0; 32],
+            vocabulary: [0; 32],
+            class_prompt_computed: false,
+        };
+        for bulk in [QuantizationType::Q4_0, QuantizationType::Mxfp4] {
+            let served = class(60, 5376, bulk).served_by(true);
+            assert_eq!(
+                served.class_precision(),
+                Some(&tenta_core_types::GEMMA4_31B_PROMPT_PRECISION)
+            );
+            assert!(served.takes_fp8_prompt());
+            assert!(!class(60, 5376, bulk).takes_fp8_prompt());
+        }
+        for other in [
+            class(48, 3840, QuantizationType::Q4_0),
+            class(60, 3840, QuantizationType::Q4_0),
+            class(48, 5376, QuantizationType::Q4_0),
+            class(60, 5376, QuantizationType::Q8_0),
+        ] {
+            assert_eq!(other.class_precision(), None, "{other:?}");
+            assert!(!other.served_by(true).takes_fp8_prompt(), "{other:?}");
         }
     }
 }

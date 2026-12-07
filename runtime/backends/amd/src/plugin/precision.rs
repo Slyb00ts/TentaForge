@@ -273,6 +273,14 @@ pub(crate) fn resolve_plan(
     } else {
         Role::NATIVE
     };
+    // **The attention a prompt pass computes**: the prompt mode's, except over a shape of two layer kinds (Gemma 4,
+    // ABI 75 `kv_layout`), whose engine runs its own attention exact and narrows the weights' products alone under
+    // the FP8 prompt (ADR-0016 amendment of 2026-12-07)
+    let attention_code = if shape.is_some_and(|shape| shape.kv_layout.is_some()) {
+        Role::NATIVE
+    } else {
+        prompt_code
+    };
     // **The decode passes' activations** (TF-P02-104): E4M3 under a token's scale, or the native
     // MXFP4 blocks.
     let decode_activation = match named(role::DECODE_ACTIVATION) {
@@ -442,7 +450,7 @@ pub(crate) fn resolve_plan(
             ));
             continue;
         };
-        let mut answer = planned_answer(entry, row, &planned, prompt_code);
+        let mut answer = planned_answer(entry, row, &planned, prompt_code, attention_code);
         if cache_not_in_model
             && matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE)
             && entry.encoding == FP8_E4M3
@@ -488,7 +496,13 @@ pub(crate) fn exchange_group_refusal(plan: &[Role], ranks: usize) -> Option<Stri
 }
 
 /// The answer to one known role at plan time.
-fn planned_answer(entry: &Role, row: &Row, planned: &Planned, prompt_code: u32) -> Role {
+fn planned_answer(
+    entry: &Role,
+    row: &Row,
+    planned: &Planned,
+    prompt_code: u32,
+    attention_code: u32,
+) -> Role {
     let honoured = |encoding: u32, parameters: [u64; 4]| {
         let same = encoding == entry.encoding && parameters == entry.parameters;
         Role::answer(
@@ -520,7 +534,7 @@ fn planned_answer(entry: &Role, row: &Row, planned: &Planned, prompt_code: u32) 
             },
             [0; 4],
         ),
-        role::ATTENTION_QK | role::ATTENTION_PV => coupled(prompt_code),
+        role::ATTENTION_QK | role::ATTENTION_PV => coupled(attention_code),
         role::VOCABULARY_HEAD => {
             if planned.decode == DecodePrecision::Exact {
                 honoured(Role::NATIVE, [0; 4])
@@ -678,6 +692,9 @@ pub(crate) struct ModelReport {
     pub cache: CacheStreams,
     /// The rows a prompt pass is cut for.
     pub pass: usize,
+    /// **Whether the prompt's attention is exact whatever the prompt part** (Gemma 4's engine, whose FP8 prompt
+    /// narrows the weights' products alone): set by the model.
+    pub attention_exact: bool,
 }
 
 impl ModelReport {
@@ -713,6 +730,7 @@ impl ModelReport {
             account_cap: 0,
             cache,
             pass,
+            attention_exact: false,
         }
     }
 }
@@ -819,6 +837,9 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
                 Role::answer(&base, encoding, parameters, reason)
             };
             match row.role {
+                role::ATTENTION_QK | role::ATTENTION_PV if report.attention_exact => {
+                    settle(Role::NATIVE, [0; 4], Role::REASON_COUPLED)
+                }
                 role::PROMPT_ACTIVATION | role::ATTENTION_QK | role::ATTENTION_PV => {
                     let coupled = row.role != role::PROMPT_ACTIVATION;
                     match report.prompt {

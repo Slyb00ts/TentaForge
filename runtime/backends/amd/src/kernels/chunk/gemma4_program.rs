@@ -36,6 +36,9 @@ pub(crate) struct Gemma4Part {
     /// **The rank of a tensor group this engine is** (ADR-0049 amendment of 2026-12-06), its arena the rank's packed
     /// window of the model's; `None` for a model whole on its card.
     pub(super) share: Option<Gemma4Share>,
+    /// **Whether the model's precision names the FP8 prompt products** (ADR-0016 amendment of 2026-12-07): the program
+    /// cuts them as it is made ([`Gemma4Engine::new`]).
+    pub(super) fp8_prompt: bool,
 }
 
 /// **How Gemma 4's programs address a pool block** (2026-12-06): its tiled attention (`attention_flash_wide`'s `far`
@@ -103,6 +106,7 @@ impl NativePrefillEngine {
         card: Option<crate::submit::NativeContext>,
         budget: Option<DenseBudget>,
         share: Option<Gemma4Share>,
+        fp8_prompt: bool,
     ) -> io::Result<Self> {
         let CacheExtent {
             regions: sequences,
@@ -295,6 +299,7 @@ impl NativePrefillEngine {
                 rings: tenta_pool_runtime::RingMarks::new(sequences),
                 image_lanes,
                 share,
+                fp8_prompt,
             })),
             stage: None,
             tensor: None,
@@ -397,6 +402,7 @@ impl NativePrefillEngine {
             constants,
             self.geometry.positions(),
             part.share.as_ref(),
+            part.fp8_prompt,
         )?);
         Ok(())
     }
@@ -988,6 +994,15 @@ impl NativePrefillEngine {
         }
     }
 
+    /// **What Gemma 4's prompt pass computes** (the effective plan's prompt part), `None` for an engine that runs no
+    /// resident Gemma 4 program.
+    pub(crate) fn gemma4_prompt_outcome(&self) -> Option<crate::kernels::precision::Outcome> {
+        match &self.program {
+            ProgramPart::Gemma4(part) => part.engine.as_ref().map(Gemma4Engine::prompt_outcome),
+            _ => None,
+        }
+    }
+
     /// **Whether this engine runs Gemma 4's program**: the dense entry points the plugin steps through answer by it.
     pub(crate) const fn runs_gemma4(&self) -> bool {
         matches!(self.program, ProgramPart::Gemma4(_))
@@ -1031,7 +1046,14 @@ impl NativePrefillEngine {
         } else {
             RowsRead::None
         };
-        let mut rows = self.gemma4_step(&[(seat, tokens, base, read)])?;
+        // **a prompt word's rows read the FP8 prompt products** where the model's precision names them (ADR-0016
+        // amendment of 2026-12-07); the mark is taken off whatever the step answered
+        self.gemma4_engine()?.prompt_word = true;
+        let stepped = self.gemma4_step(&[(seat, tokens, base, read)]);
+        if let Ok(engine) = self.gemma4_engine() {
+            engine.prompt_word = false;
+        }
+        let mut rows = stepped?;
         Ok((rows.pop().flatten(), began.elapsed()))
     }
 

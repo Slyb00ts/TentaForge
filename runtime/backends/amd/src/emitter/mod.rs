@@ -273,6 +273,7 @@ mod q4_0_gemm_f16;
 mod q4_0_gemm_f16_t16;
 mod q4_0_gemm_f16_t1c;
 mod q4_0_gemm_f16_t32;
+mod q4_0_w4a8_t256;
 mod q4_gemm_f16;
 mod q4_gemm_f16_experts;
 mod q4_gemm_f16_t1;
@@ -606,6 +607,7 @@ pub enum Instruction {
     RmsFp8Program,
     HalfFp8Program,
     Mxfp4W4a8T256Program,
+    Q40W4a8T256Program,
     Mxfp4W4a8R32T16Program,
     Mxfp4W4a8R64T16Program,
     Mxfp4W4a8R64T64Program,
@@ -2231,6 +2233,13 @@ pub struct AttentionFp8SharedKernelIr {
 /// The lossy W4A8 prompt product prototype: MXFP4 weights by E4M3 activations on the eight-bit matrix instruction (TF-P02-095 S14, default off).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mxfp4W4a8T256KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+
+/// The `Q4_0` prompt product on the eight-bit matrix instruction: its workgroup and argument block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q40W4a8T256KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -5750,6 +5759,21 @@ impl Nvfp4GemmF16T256KernelIr {
     }
 }
 
+impl Q40W4a8T256KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 56,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.q4_0.w4a8.v1.");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+
 impl Mxfp4W4a8T256KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
@@ -7098,6 +7122,10 @@ impl Emitter {
             }
             Instruction::Mxfp4W4a8T256Program => {
                 output.extend_from_slice(&mxfp4_w4a8_t256::program());
+                return Ok(());
+            }
+            Instruction::Q40W4a8T256Program => {
+                output.extend_from_slice(&q4_0_w4a8_t256::program());
                 return Ok(());
             }
             Instruction::Mxfp4W4a8R32T16Program => {
@@ -8618,6 +8646,11 @@ impl Emitter {
         object::build_mxfp4_w4a8_t256(self)
     }
 
+    /// The `Q4_0` prompt product on the eight-bit matrix instruction (Gemma 4 31B's FP8 prompt mode).
+    pub fn emit_q40_w4a8_t256(self) -> Result<NativeModule, EmitterError> {
+        object::build_q4_0_w4a8_t256(self)
+    }
+
     pub fn emit_mxfp4_w4a8_r32_t16(self) -> Result<NativeModule, EmitterError> {
         object::build_mxfp4_w4a8_r32_t16(self)
     }
@@ -10129,6 +10162,10 @@ fn half_fp8_program() -> [Instruction; 1] {
 
 fn mxfp4_w4a8_t256_program() -> [Instruction; 1] {
     [Instruction::Mxfp4W4a8T256Program]
+}
+
+fn q4_0_w4a8_t256_program() -> [Instruction; 1] {
+    [Instruction::Q40W4a8T256Program]
 }
 
 fn mxfp4_w4a8_r32_t16_program() -> [Instruction; 1] {

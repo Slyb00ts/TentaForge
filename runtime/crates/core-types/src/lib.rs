@@ -60,9 +60,9 @@ pub use identity::{
 pub use marker::{first_marker_match, held_suffix_offset};
 pub use model_family::ModelFamily;
 pub use release_pin::{
-    ActivationFormat, ConversionRecipe, GemmaGguf, PinnedSourceFile, PrecisionLineage,
-    PrecisionQualityProfile, PublishedRebuild, ReleasePin, WeightLineage, WeightQualityProfile,
-    WeightTransformation, releases,
+    ActivationFormat, ConversionRecipe, GEMMA4_31B_PROMPT_PRECISION, GemmaGguf, PinnedSourceFile,
+    PrecisionLineage, PrecisionQualityProfile, PublishedRebuild, ReleasePin, WeightLineage,
+    WeightQualityProfile, WeightTransformation, releases,
 };
 // `TF-P02-055`: one shape for both model families, in the crate every engine can reach.
 pub use shape::{

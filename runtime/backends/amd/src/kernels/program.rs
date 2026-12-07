@@ -115,11 +115,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// at one to four key heads) 243 in a hundred and thirty-seven, and the three `Q4_0` and three `F16` products (Gemma 4)
 /// 249 in a hundred and forty-one, and the lone decode row's two `Q4_K` products (plan role 23) 251 in a hundred and
 /// forty-two, and Gemma 4 31B's DFlash drafter's sliding and full block attentions over every seat 253 in a
-/// hundred and forty-three.
+/// hundred and forty-three, and the `Q4_0` prompt product on the eight-bit matrix instruction (Gemma 4 31B's FP8
+/// prompt mode, ADR-0016 amendment of 2026-12-07) 255 in a hundred and forty-four.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 143 * 65_536;
+pub const CODE_BYTES: u64 = 144 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -682,6 +683,11 @@ pub enum Program {
     HalfFp8,
     /// The lossy W4A8 prompt product prototype: MXFP4 weights by E4M3 activations on the eight-bit matrix instruction (TF-P02-095 S14, default off).
     Mxfp4W4a8T256,
+    /// **The `Q4_0` prompt product on the eight-bit matrix instruction** (Gemma 4 31B's FP8 prompt mode, ADR-0016
+    /// amendment of 2026-12-07): E4M3 activations under a token's scale by a 32-block's codes `q - 8` as exact E4M3
+    /// integers, each block's two matrix steps added by one fused multiply-add by its half-precision scale; 128 rows by
+    /// 256 tokens a workgroup.
+    Q40W4a8T256,
     /// **A W4A8 decode and verify product prototype** (TF-P02-104 S2-3, default off): the prompt W4A8
     /// product's arithmetic and bits at thirty-two rows by sixteen tokens.
     Mxfp4W4a8R32T16,
@@ -850,7 +856,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 254;
+    pub const COUNT: usize = 255;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1034,6 +1040,7 @@ impl Program {
         Self::RmsFp8,
         Self::HalfFp8,
         Self::Mxfp4W4a8T256,
+        Self::Q40W4a8T256,
         Self::Mxfp4W4a8R32T16,
         Self::Mxfp4W4a8R64T16,
         Self::Mxfp4W4a8R64T64,
@@ -1349,6 +1356,7 @@ impl Program {
             Self::RmsFp8 => "emit_rms_fp8",
             Self::HalfFp8 => "emit_half_fp8",
             Self::Mxfp4W4a8T256 => "emit_mxfp4_w4a8_t256",
+            Self::Q40W4a8T256 => "emit_q40_w4a8_t256",
             Self::Mxfp4W4a8R32T16 => "emit_mxfp4_w4a8_r32_t16",
             Self::Mxfp4W4a8R64T16 => "emit_mxfp4_w4a8_r64_t16",
             Self::Mxfp4W4a8R64T64 => "emit_mxfp4_w4a8_r64_t64",
@@ -1639,6 +1647,7 @@ impl Program {
             Self::RmsFp8 => emitter.emit_rms_fp8(),
             Self::HalfFp8 => emitter.emit_half_fp8(),
             Self::Mxfp4W4a8T256 => emitter.emit_mxfp4_w4a8_t256(),
+            Self::Q40W4a8T256 => emitter.emit_q40_w4a8_t256(),
             Self::Mxfp4W4a8R32T16 => emitter.emit_mxfp4_w4a8_r32_t16(),
             Self::Mxfp4W4a8R64T16 => emitter.emit_mxfp4_w4a8_r64_t16(),
             Self::Mxfp4W4a8R64T64 => emitter.emit_mxfp4_w4a8_r64_t64(),
@@ -1933,6 +1942,7 @@ impl Program {
             Self::RmsFp8 => Some("rms_fp8_gfx1201_v1.s"),
             Self::HalfFp8 => Some("half_fp8_gfx1201_v1.s"),
             Self::Mxfp4W4a8T256 => Some("mxfp4_w4a8_t256_gfx1201_v1.s"),
+            Self::Q40W4a8T256 => Some("q4_0_w4a8_t256_gfx1201_v1.s"),
             Self::Mxfp4W4a8R32T16 => Some("mxfp4_w4a8_r32_t16_gfx1201_v1.s"),
             Self::Mxfp4W4a8R64T16 => Some("mxfp4_w4a8_r64_t16_gfx1201_v1.s"),
             Self::Mxfp4W4a8R64T64 => Some("mxfp4_w4a8_r64_t64_gfx1201_v1.s"),
@@ -2236,6 +2246,7 @@ impl Program {
             Self::RmsFp8 => 256,
             Self::HalfFp8 => 256,
             Self::Mxfp4W4a8T256 => 256,
+            Self::Q40W4a8T256 => 256,
             Self::Mxfp4W4a8R32T16 => 64,
             Self::Mxfp4W4a8R64T16 => 128,
             Self::Mxfp4W4a8R64T64 => 128,
@@ -2513,6 +2524,8 @@ impl Program {
             Self::HalfFp8 => 0,
             // two 64-value slab buffers of 128 rows in fragment order, and the fold's table
             Self::Mxfp4W4a8T256 => 16_640,
+            // two 64-value slab buffers of 128 rows in fragment order, and their rows' two block scales
+            Self::Q40W4a8T256 => 18_432,
             // two slab buffers of the rows' and the tokens' sixteen-value groups, and the fold's table
             Self::Mxfp4W4a8R32T16 => 6400,
             Self::Mxfp4W4a8R64T16 => 10496,

@@ -890,6 +890,7 @@ fn gemma4_tensor_placement(
             constants,
             (figure(query.seats)?, figure(query.positions)?),
             cwsr_size,
+            &[],
         )
         .map_err(|error| unanswered(error.to_string()))?;
         // the rank's bytes a block over every row it caches, a row of the model's word
@@ -2674,8 +2675,8 @@ mod tests {
         }
         // (256 KiB more each since the code buffer holds Gemma 4's `Q4_0` and `F16` products, and 64 KiB more for the
         // lone decode row's two `Q4_K` products, and 64 KiB more for Gemma 4's DFlash drafter attentions)
-        assert_eq!((card.bytes, card.allocations), (1_882_562_560, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_895_227_392, 54));
+        assert_eq!((card.bytes, card.allocations), (1_882_628_096, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_895_292_928, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -3161,6 +3162,7 @@ mod tests {
                     constants,
                     (4, 4096),
                     0,
+                    &[],
                 )
                 .expect("the working set");
                 assert_eq!(
@@ -3834,7 +3836,7 @@ mod tests {
         // The code buffer is a hundred and forty-one modules since Gemma 4's `Q4_0` and `F16` products, a hundred and
         // forty-two since the lone decode row's two `Q4_K` products, a hundred and forty-three since Gemma 4's DFlash
         // drafter attentions.
-        assert_eq!(qwen.bytes, 991_244_288);
+        assert_eq!(qwen.bytes, 991_309_824);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -3849,7 +3851,7 @@ mod tests {
         .expect("the mixed engine is sized at one seat");
         // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
         // (and 64 KiB more for the lone decode row's two `Q4_K` products)
-        assert_eq!(one.bytes, 677_449_728);
+        assert_eq!(one.bytes, 677_515_264);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -3897,7 +3899,7 @@ mod tests {
         // (Gemma 4's `Q4_0` and `F16` products), and 64 KiB more for the lone decode row's two `Q4_K` products, and
         // 768 KiB more in an allocation of its own for the second argument lane a chained step publishes into (ABI 44
         // group 41).
-        assert_eq!(bielik.bytes, 154_578_944);
+        assert_eq!(bielik.bytes, 154_644_480);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4030,7 +4032,7 @@ mod tests {
         // , and 256 KiB more for Gemma 4's `Q4_0` and `F16` products (2026-12-03)
         // , and 64 KiB more for the lone decode row's two `Q4_K` products (plan role 23, 2026-12-06)
         // , and 64 KiB more for Gemma 4 31B's DFlash drafter attentions (2026-12-07)
-        assert_eq!(one_chunk, 84_574_208);
+        assert_eq!(one_chunk, 84_639_744);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4085,7 +4087,7 @@ mod tests {
         }
         // The window the eval server is started at: a pass of 4096, about 481 MiB more than one
         // chunk.
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 589_365_248);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 589_430_784);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

@@ -755,6 +755,13 @@ impl Backend {
         }
     }
 
+    /// **Whether this backend computes the FP8 prompt products a model class declares of its own** (ADR-0070,
+    /// `ModelClass::class_precision`): AMD's Gemma 4 engine (the owner's word of 2026-12-07, ADR-0016 amendment of
+    /// 2026-12-07). Every other backend serves such a class exact by default and refuses a written FP8 prompt for it.
+    pub(crate) const fn computes_class_prompt_fp8(self) -> bool {
+        matches!(self, Self::Amd)
+    }
+
     /// Whether `--precision fp8` means the FP8 (E4M3) key/value cache alone on this backend: the NVIDIA backend
     /// computes the cache pair (dense models) and no FP8 prompt or decode products, so its prompt and decode parts stay
     /// exact and its model-declared defaults do not apply.
@@ -7340,6 +7347,7 @@ pub(crate) mod release_classes {
             predicts: false,
             layout,
             vocabulary: [0; 32],
+            class_prompt_computed: false,
         }
     }
 

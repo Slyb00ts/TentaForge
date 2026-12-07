@@ -30,6 +30,8 @@ pub(crate) mod gemma4;
 mod gemma4_device_tests;
 #[cfg(test)]
 pub(crate) mod gemma4_engine_device_tests;
+#[cfg(test)]
+mod gemma4_fp8_prompt_device_tests;
 pub mod group;
 pub mod int4_attention;
 pub mod kv_ring;

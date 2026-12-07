@@ -374,6 +374,10 @@ pub(crate) struct Resolved {
     pub(crate) drafter_split: Option<bool>,
     /// A step or verify pass's MXFP4 products' activations when an option named them; `None` is the backend's own.
     pub(crate) decode_activation: Option<DecodeActivationFormat>,
+    /// **Whether an FP8 prompt narrows the weights' products alone** (a model class's own lineage, Gemma 4 31B on AMD,
+    /// ADR-0016 amendment of 2026-12-07): its attention stays the exact one and its pass the model's own, where a W4A4
+    /// model's FP8 prompt mode also takes the E4M3 prompt attention and the 2,048-row pass.
+    pub(crate) prompt_products_only: bool,
 }
 
 impl Resolved {
@@ -388,6 +392,7 @@ impl Resolved {
         accumulate: None,
         drafter_split: None,
         decode_activation: None,
+        prompt_products_only: false,
     };
 
     /// Whether the state is asked for in a sixteen-bit float (`f32` is the opt-out, not a lowering).
@@ -490,8 +495,9 @@ fn attention_encoding(resolved: &Resolved, prompt: u32, exact_f32: bool) -> u32 
             AttentionPrecision::F16 => FP16,
             AttentionPrecision::F32 => 0,
         }
-    } else if prompt == Q8_BLOCKS || prompt == INT8 {
-        // the attention's products are not the activations of the weights' integer dot products
+    } else if prompt == Q8_BLOCKS || prompt == INT8 || resolved.prompt_products_only {
+        // the attention's products are not the activations of the weights' integer dot products (nor, where a class's
+        // FP8 prompt narrows the weights' products alone, of those)
         Role::NATIVE
     } else {
         prompt
@@ -1481,6 +1487,7 @@ fn declared_of(lineage: &PrecisionLineage) -> Resolved {
         accumulate: None,
         drafter_split: None,
         decode_activation: None,
+        prompt_products_only: false,
     }
 }
 
@@ -1598,6 +1605,7 @@ pub(crate) fn resolve(
             accumulate: None,
             drafter_split: None,
             decode_activation: None,
+            prompt_products_only: false,
         },
         // **`fp8` is the measured default's three parts** (owner, 2026-10-19): the FP8 prompt
         // products, the FP8 decode head and the FP8 cache. `--kv-cache f16` takes the cache back
@@ -1612,6 +1620,7 @@ pub(crate) fn resolve(
             accumulate: None,
             drafter_split: None,
             decode_activation: None,
+            prompt_products_only: false,
         },
         Some(Umbrella::Fp8) => Resolved {
             prompt: (Prompt::Fp8, Chooser::Option),
@@ -1623,6 +1632,7 @@ pub(crate) fn resolve(
             accumulate: None,
             drafter_split: None,
             decode_activation: None,
+            prompt_products_only: false,
         },
         Some(Umbrella::Auto) | None => declared.unwrap_or(Resolved::EXACT),
     };
@@ -1671,9 +1681,18 @@ pub(crate) fn resolve(
                 .to_owned(),
         );
     }
-    let narrows_products = resolved.prompt.0 == Prompt::Fp8
-        || resolved.decode.0 != Decode::Exact
+    // **a written FP8 prompt narrows the W4A4 model's products, or a class's that declares it where its backend computes
+    // it** (Gemma 4 31B on AMD, ADR-0016 amendment of 2026-12-07); the FP8 decode parts narrow MXFP4 activations alone
+    let narrows_products = resolved.decode.0 != Decode::Exact
         || resolved.decode_activation == Some(DecodeActivationFormat::Fp8);
+    if resolved.prompt.0 == Prompt::Fp8
+        && let Some(model) = models.iter().find(|model| !model.takes_fp8_prompt())
+    {
+        return Err(format!(
+            "an FP8 prompt narrows the MXFP4 products of a W4A4 model, or a model class that declares it where this \
+             backend computes it, and {model:?} is neither; serve it with --prompt-precision exact (or --precision auto)"
+        ));
+    }
     if narrows_products
         && let Some(model) = models
             .iter()
@@ -1684,6 +1703,11 @@ pub(crate) fn resolve(
              {model:?} has none; serve it with --precision exact (or --precision auto)"
         ));
     }
+    resolved.prompt_products_only = resolved.prompt.0 == Prompt::Fp8
+        && !models.is_empty()
+        && models
+            .iter()
+            .all(|model| model.activation != ActivationFormat::Mxfp4Block32);
     Ok(resolved)
 }
 
@@ -1813,7 +1837,7 @@ pub(crate) fn quality_profile(
         ("exact", "exact", "fp8") => {
             "state-encoding:resident-key-fp8-e4m3,resident-value-fp8-e4m3".to_owned()
         }
-        _ if !mxfp4 => "unmeasured".to_owned(),
+        _ if !mxfp4 && declared.is_none() => "unmeasured".to_owned(),
         _ if declared.is_some() => declared.map_or_else(String::new, |lineage| {
             format!("{}#model-declared-default", lineage.quality.evidence)
         }),
@@ -1997,12 +2021,13 @@ pub(crate) const EXACT_PASS: usize = 256;
 /// The FP8 prompt mode's pass (TF-P02-095 S17, where its products were measured).
 pub(crate) const FP8_PASS: usize = 2_048;
 
-/// **The prompt pass a resolution cuts**: 2,048 rows for the FP8 prompt products,
+/// **The prompt pass a resolution cuts**: 2,048 rows for a W4A4 model's FP8 prompt products (a class's FP8 prompt
+/// keeps the model's own pass, [`Resolved::prompt_products_only`]),
 /// and for the exact path `wide` where the composition names a wider exact pass
 /// ([`crate::backend::wide_exact_pass`]: an NVIDIA tensor group with its prefix cache off or with snapshots inside its pass, or one big
 /// card serving hybrid models), else 256.
 pub(crate) fn pass_of(resolved: &Resolved, wide: Option<usize>) -> usize {
-    if resolved.prompt.0 == Prompt::Fp8 {
+    if resolved.prompt.0 == Prompt::Fp8 && !resolved.prompt_products_only {
         FP8_PASS
     } else {
         wide.unwrap_or(EXACT_PASS)

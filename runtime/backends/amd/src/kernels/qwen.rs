@@ -30,7 +30,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 186] = [
+pub const COMPARED_ELSEWHERE: [&str; 187] = [
     // the backend's device test `kernels::lone_row_device_tests` (plan role 23, ADR-0050 amendment of 2026-12-07):
     // the lone decode row's `Q4_K` products bit for bit against their host definition over Bielik's shapes
     "Q4LoneRow",
@@ -132,6 +132,9 @@ pub const COMPARED_ELSEWHERE: [&str; 186] = [
     // eight-bit product to the `f64` sum of the exact weights times the dequantized activations on
     // real tensors of the MXFP4 file, after the two halves of the activation quantization.
     "Mxfp4W4a8T256",
+    // `kernels::gemma4_fp8_prompt_device_tests` (Gemma 4 31B's FP8 prompt mode), which holds every row to the host's
+    // definition of the block-scaled sum over the E4M3 codes, and a row's bits alone to its bits in a full tile.
+    "Q40W4a8T256",
     // `examples/product-tile-crossover.rs target-planes` (TF-P02-104 S2-3), which holds every row
     // of each to the prompt W4A8 product's bits on the target's planes.
     "Mxfp4W4a8R32T16",

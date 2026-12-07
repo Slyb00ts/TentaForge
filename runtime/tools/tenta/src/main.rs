@@ -20990,7 +20990,9 @@ fn precision_of(
         };
         // the file's class, read from its header alone (ADR-0070); a file its metadata does not recognise is no
         // class here, and admission refuses it by name later
-        let class = tenta_serving::ModelClass::read(&declared.path).ok();
+        let class = tenta_serving::ModelClass::read(&declared.path)
+            .ok()
+            .map(|class| class.served_by(arguments.backend.computes_class_prompt_fp8()));
         all_encoders &= class.is_some_and(|class| {
             use tenta_serving::ModelFamily::{GemmaEmbedding2, LlamaBidirectional, Qwen3Dense};
             matches!(
@@ -21061,11 +21063,12 @@ fn precision_of(
         };
         let chunk = precision::pass_of(&resolved, wide_pass);
         // the FP8 prompt mode decides the pass before any composition rule does
-        let pass_rule = if resolved.prompt.0 == precision::Prompt::Fp8 {
-            "fp8-prompt-pass"
-        } else {
-            pass_rule
-        };
+        let pass_rule =
+            if resolved.prompt.0 == precision::Prompt::Fp8 && !resolved.prompt_products_only {
+                "fp8-prompt-pass"
+            } else {
+                pass_rule
+            };
         // the encoders' attention is half precision unless the operator's `exact` asks for the `f32` kernels; a process that
         // also serves another model keeps the plan every model shares, which asks it nothing about its attention
         let mut plan = precision::plan_of(

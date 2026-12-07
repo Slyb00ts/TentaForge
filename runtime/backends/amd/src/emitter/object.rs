@@ -76,20 +76,21 @@ use super::{
     Q6GemmWmmaKernelIr, Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr,
     Q8GemmF16T16KernelIr, Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr,
     Q40GemmF16KernelIr, Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr,
-    RmsApplyKernelIr, RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowsKernelIr,
-    RmsSumKernelIr, RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr, RotaryHalfKernelIr,
-    RotaryImropeKernelIr, RotaryInt4KernelIr, RotaryPairKernelIr, RotaryPairsTableKernelIr,
-    RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr, SigmoidGateHalfMxKernelIr,
-    SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr, SiluHalfFlatMxKernelIr, SiluHalfKernelIr,
-    SiluHalfMxKernelIr, SpeculativePickKernelIr, StampKernelIr, StreamKernelIr, TrProbeKernelIr,
-    W4a8KernelIr, WmmaProbeF16KernelIr, WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr,
-    WmmaProbeKernelIr, argmax_pick_program, attention_decode_fused_fp8_h4_program,
-    attention_decode_fused_fp8_h8_program, attention_decode_fused_fp8_h12_program,
-    attention_decode_fused_fp8_h16_program, attention_decode_fused_fp8_program,
-    attention_decode_fused_h4_program, attention_decode_fused_h8_program,
-    attention_decode_fused_h12_program, attention_decode_fused_h16_program,
-    attention_decode_fused_program, attention_decode_int4_keys_fp8_values_program,
-    attention_decode_int4_keys_program, attention_decode_mha128_program, attention_decode_program,
+    Q40W4a8T256KernelIr, RmsApplyKernelIr, RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr,
+    RmsRowsKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr,
+    RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr, RotaryPairKernelIr,
+    RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr,
+    SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
+    SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr, SpeculativePickKernelIr,
+    StampKernelIr, StreamKernelIr, TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr,
+    WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
+    attention_decode_fused_fp8_h4_program, attention_decode_fused_fp8_h8_program,
+    attention_decode_fused_fp8_h12_program, attention_decode_fused_fp8_h16_program,
+    attention_decode_fused_fp8_program, attention_decode_fused_h4_program,
+    attention_decode_fused_h8_program, attention_decode_fused_h12_program,
+    attention_decode_fused_h16_program, attention_decode_fused_program,
+    attention_decode_int4_keys_fp8_values_program, attention_decode_int4_keys_program,
+    attention_decode_mha128_program, attention_decode_program,
     attention_decode_rows_fp8_h4_program, attention_decode_rows_fp8_h8_program,
     attention_decode_rows_fp8_h12_program, attention_decode_rows_fp8_h16_program,
     attention_decode_rows_fp8_program, attention_decode_rows_h4_program,
@@ -163,13 +164,14 @@ use super::{
     nvfp4_gemm_f16_t16_program, nvfp4_gemm_f16_t32_program, nvfp4_gemm_f16_t256_program,
     prefill_half_mx_program, prefill_half_program, prefill_quantize_program, proof_program,
     q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program,
-    q4_0_gemm_f16_t32_program, q4_decode_program, q4_gemm_f16_experts_program, q4_gemm_f16_program,
-    q4_gemm_f16_t1_program, q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program,
-    q4_gemm_f16_t32_program, q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program,
-    q4_gemv_f16_program, q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program,
-    q4_lone_row_c_program, q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program,
-    q5_gemm_f16_t16_program, q5_gemm_f16_t32_program, q6_gemm_f16_experts_program,
-    q6_gemm_f16_program, q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
+    q4_0_gemm_f16_t32_program, q4_0_w4a8_t256_program, q4_decode_program,
+    q4_gemm_f16_experts_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
+    q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
+    q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
+    q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q4_lone_row_c_program,
+    q4_lone_row_program, q5_gemm_f16_program, q5_gemm_f16_t1_program, q5_gemm_f16_t16_program,
+    q5_gemm_f16_t32_program, q6_gemm_f16_experts_program, q6_gemm_f16_program,
+    q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
     q6_gemm_f16_t32_program, q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program,
     q8_gemm_f16_program, q8_gemm_f16_t1_program, q8_gemm_f16_t16_program, q8_gemm_f16_t32_program,
     q8_gemv_f16_program, q8_quantize_program, rms_apply_program, rms_batched_program,
@@ -1787,6 +1789,10 @@ pub(super) fn build_attention_fp8_shared6(emitter: Emitter) -> Result<NativeModu
 
 pub(super) fn build_mxfp4_w4a8_t256(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, mxfp4_w4a8_t256_spec())
+}
+
+pub(super) fn build_q4_0_w4a8_t256(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_0_w4a8_t256_spec())
 }
 
 pub(super) fn build_mxfp4_w4a8_r32_t16(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -5397,6 +5403,19 @@ fn mxfp4_w4a8_t256_spec() -> ModuleSpec {
     }
 }
 
+/// The `Q4_0` prompt product on the eight-bit matrix instruction (Gemma 4 31B's FP8 prompt mode): 251 vector
+/// registers; single-precision subnormals kept (a block's sum times its scale is one IEEE fused multiply-add).
+fn q4_0_w4a8_t256_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-0-w4a8-t256-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q40W4a8T256KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Q40W4a8T256KernelIr::V1.canonical_bytes(),
+        program: q4_0_w4a8_t256_program().to_vec(),
+    }
+}
+
 fn half_fp8_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-half-fp8-v1",
@@ -6582,6 +6601,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-rms-fp8-v1" => Ok(rms_fp8_spec()),
         "gfx1201-half-fp8-v1" => Ok(half_fp8_spec()),
         "gfx1201-mxfp4-w4a8-t256-v1" => Ok(mxfp4_w4a8_t256_spec()),
+        "gfx1201-q4-0-w4a8-t256-v1" => Ok(q4_0_w4a8_t256_spec()),
         "gfx1201-mxfp4-w4a8-r32-t16-v1" => Ok(mxfp4_w4a8_r32_t16_spec()),
         "gfx1201-mxfp4-w4a8-r64-t16-v1" => Ok(mxfp4_w4a8_r64_t16_spec()),
         "gfx1201-mxfp4-w4a8-r64-t64-v1" => Ok(mxfp4_w4a8_r64_t64_spec()),

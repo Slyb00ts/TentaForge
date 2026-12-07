@@ -2843,7 +2843,7 @@ fn lossy_head_covers(
 
 /// Parts of a group of sixteen tokens' tiles one workgroup of the activation quantization takes: a
 /// prompt pass of 256 tokens is then 128 workgroups instead of sixteen.
-const W4A8_QUANTIZE_PARTS: usize = 8;
+pub(crate) const W4A8_QUANTIZE_PARTS: usize = 8;
 
 /// One activation the prototype narrows: the half-precision tile's address, the eight-bit tile and
 /// the token scales beside it.
@@ -6149,6 +6149,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q40GemmF16T16
         | Program::Q40GemmF16T1c
         | Program::Q40GemmF16T32
+        | Program::Q40W4a8T256
         | Program::Q4LoneRow
         | Program::Q4LoneRowC => GEMM_Q4_BLOCK_BYTES as u64,
         Program::Q5GemmF16

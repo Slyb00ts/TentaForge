@@ -624,6 +624,7 @@ pub(crate) fn gemma4_working_set(
     seats: usize,
     window: usize,
     cwsr_size: u32,
+    fp8_prompt: bool,
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let block = metadata
         .gemma4
@@ -638,12 +639,33 @@ pub(crate) fn gemma4_working_set(
         .unwrap_or(0);
     // (a release's `BF16` vectors widened past the span, as the engine holds them)
     let constants = widened_constants_len(metadata, constants);
+    // **the FP8 prompt products' buffers** (`Fp8Prompt`), where the model's precision names them: a wave's E4M3 tile,
+    // its scales and maxima, and one reference byte a row of every MXFP4 plane
+    let fp8 = if fp8_prompt {
+        let rows: u64 = metadata
+            .sources
+            .iter()
+            .filter(|source| {
+                source.destination_span == 0 && source.destination_encoding == MXFP4_RESIDENT
+            })
+            .map(|source| u64::from(source.destination_rows))
+            .sum();
+        let rows =
+            usize::try_from(rows).map_err(|_| invalid("MXFP4 rows past this platform's word"))?;
+        fp8_prompt_bytes(&Figures::of(block), rows)
+            .into_iter()
+            .filter(|bytes| *bytes > 0)
+            .collect()
+    } else {
+        Vec::new()
+    };
     gemma4_working_set_of(
         block,
         &metadata.shape,
         constants,
         (seats, window),
         cwsr_size,
+        &fp8,
     )
 }
 
@@ -660,6 +682,7 @@ pub(crate) fn gemma4_working_set_of(
     constants: u64,
     (seats, window): (usize, usize),
     cwsr_size: u32,
+    fp8_prompt: &[usize],
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let figures = Figures::of(block);
     let width = block.layers.len() * figures.per_layer;
@@ -689,6 +712,7 @@ pub(crate) fn gemma4_working_set_of(
     ));
     scratch.push(allocated(records_bytes(block.layers.len())));
     scratch.push(allocated(gemma4_spread_region_bytes(block.query_heads)));
+    scratch.extend(fp8_prompt.iter().map(|bytes| allocated(*bytes as u64)));
     // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
     // images, ABI 28 group 30 and group 43) in host memory
     let host = allocated(bytes[LOGITS_AT] as u64)
@@ -771,6 +795,9 @@ pub(crate) struct Gemma4Engine {
     /// **Whether the next dispatch runs beside the one before it** ([`Self::beside`]): it reads nothing that one writes
     /// and writes nothing it reads, so its packet carries no barrier.
     next_beside: bool,
+    /// **Whether the E4M3 codes hold the current tile** (the FP8 prompt): the last product took the eight-bit road, so
+    /// a product beside it reads its codes; one that fell back to the exact product leaves none for the next.
+    fp8_codes_current: bool,
     /// **The lane the wave being queued writes its row table, its records and its picks in** (ABI 44 group 41): zero
     /// for an ordinary step, a chained pass's own lane while it is queued.
     lane: usize,
@@ -792,9 +819,153 @@ pub(crate) struct Gemma4Engine {
     /// **The wave's frame**, from its first dispatch to its last segment ([`GroupFrame::finish`]); taken out where a
     /// layer's all-reduce needs the engine as its road ([`Self::all_reduce`]).
     frame: Option<GroupFrame>,
+    /// **The FP8 prompt products' buffers** (ADR-0016 amendment of 2026-12-07), `None` where the model's precision
+    /// names the exact prompt.
+    fp8_prompt: Option<Fp8Prompt>,
+    /// **Whether the step being queued is a prompt word** (set by the dense engine's prompt road around its step): only
+    /// a prompt row reads the FP8 prompt products, so a token is a prompt token or a decode token, never both.
+    pub(crate) prompt_word: bool,
     /// The test fault: the wave after this many more fails once its dispatches are queued.
     #[cfg(test)]
     pub(crate) fail_after_waves: Option<usize>,
+}
+
+/// **The rows of a prompt wave that read the FP8 prompt products**: a wave whose products run the 256-token tile
+/// ([`batch_width`] past 128 rows). A narrower wave of a prompt (the tail of a short word) keeps the exact products,
+/// so which rows read E4M3 is a function of the prompt's own chunk grid, the same in a cold run and after a prefix
+/// attached on that grid.
+pub(crate) const GEMMA4_FP8_PROMPT_TOKENS: usize = 256;
+/// Rows one workgroup of the `Q4_0` eight-bit product answers (kernel-forge's `q4_0_w4a8::GROUP_ROWS`).
+pub(crate) const Q4_0_W4A8_ROWS: usize = 128;
+
+/// **The FP8 prompt products' buffers** (the owner's word of 2026-12-07, "Yes, like Qwen"; ADR-0016 amendment of
+/// 2026-12-07): a prompt wave's activation tile rounded to E4M3 under one `f32` scale a token (`max |x| / 448`), in the
+/// eight-bit products' fragment order, the token scales and the quantization's partial maxima; and every MXFP4 plane's
+/// rows' reference exponents (one byte a row, written once at the load by the W4A8 product's mode 1), by the plane's
+/// address on the card.
+struct Fp8Prompt {
+    codes: MemoryBuffer,
+    scales: MemoryBuffer,
+    maxima: MemoryBuffer,
+    /// The references of every MXFP4 plane, `None` for a model with none.
+    references: Option<MemoryBuffer>,
+    /// `(the plane's weights on the card, its references' offset in `references`)`, one an MXFP4 plane.
+    planes: Vec<(u64, u64)>,
+}
+
+/// **The FP8 prompt products' bytes on the card** beside a wave's scratch, for `figures` and `mxfp4_rows` rows of MXFP4
+/// planes (their references): the E4M3 tile of a wave's widest input, its token scales and partial maxima.
+fn fp8_prompt_bytes(figures: &Figures, mxfp4_rows: usize) -> [usize; 4] {
+    let rows = GEMMA4_FP8_PROMPT_TOKENS;
+    [
+        rows * figures.widest_input,
+        rows * 4,
+        rows * super::schedule::W4A8_QUANTIZE_PARTS * 4,
+        mxfp4_rows,
+    ]
+}
+
+impl Fp8Prompt {
+    /// **The buffers, and every MXFP4 plane's references written** over `runner` (the W4A8 product's mode 1, once a
+    /// plane; a plane named twice is written once).
+    fn new(
+        context: &NativeContext,
+        runner: &mut WhisperRunner<Gemma4Kernel>,
+        card: u64,
+        figures: &Figures,
+        planes: &[Plane],
+    ) -> io::Result<Self> {
+        let mut mxfp4: Vec<Plane> = Vec::new();
+        for plane in planes.iter().filter(|plane| plane.kind == Kind::Mxfp4) {
+            if !mxfp4.iter().any(|held| held.offset == plane.offset) {
+                mxfp4.push(*plane);
+            }
+        }
+        let rows: usize = mxfp4.iter().map(|plane| plane.rows).sum();
+        let [codes, scales, maxima, references] = fp8_prompt_bytes(figures, rows);
+        let references = (references > 0)
+            .then(|| device(context, references))
+            .transpose()?;
+        let mut held = Vec::with_capacity(mxfp4.len());
+        if let Some(buffer) = &references {
+            let mut at = 0;
+            for plane in &mxfp4 {
+                let weights = card + plane.offset;
+                let half = Self::half(*plane, weights, 0, 0)?;
+                let write =
+                    super::product::w4a8_references(&half, buffer.va() + at).ok_or_else(|| {
+                        refused(
+                            "an MXFP4 plane of Gemma 4 whose rows the W4A8 product does not tile",
+                        )
+                    })?;
+                let (kernel, block) = dense_entry(&write)?;
+                runner.push(kernel, write.workgroups, &block)?;
+                held.push((weights, at));
+                at += plane.rows as u64;
+            }
+            runner.flush()?;
+        }
+        Ok(Self {
+            codes: device(context, codes)?,
+            scales: device(context, scales)?,
+            maxima: device(context, maxima)?,
+            references,
+            planes: held,
+        })
+    }
+
+    /// The 256-token MXFP4 product of `plane` (at `weights`) into `output` over `activation`, which the W4A8 product
+    /// takes the place of.
+    fn half(plane: Plane, weights: u64, output: u64, activation: u64) -> io::Result<Dispatch> {
+        matrix_product(Product {
+            plane: plane.dense(),
+            weights,
+            scales: 0,
+            output,
+            activation,
+            tokens: GEMMA4_FP8_PROMPT_TOKENS,
+            residual: 0,
+            accumulate: false,
+            narrow_long: false,
+        })
+    }
+
+    /// **The `Q4_0` product on the eight-bit matrix instruction** of `plane` (at `weights`) into `output` (`f32`, token
+    /// major, a row stride of the plane's rows) over the 256-token E4M3 tile, `None` for a plane whose rows are not whole
+    /// 128-row groups (it keeps the half-precision product, the same at every width).
+    fn q4_0(plane: Plane, weights: u64, output: u64, fp8: &Self) -> Option<Dispatch> {
+        let dense = plane.dense();
+        if !dense.rows.is_multiple_of(Q4_0_W4A8_ROWS) || !dense.columns.is_multiple_of(256) {
+            return None;
+        }
+        Some(Dispatch {
+            program: Program::Q40W4a8T256,
+            barrier: true,
+            workgroups: u32::try_from(dense.rows / Q4_0_W4A8_ROWS).ok()?,
+            arguments: vec![
+                (0, output),
+                (8, weights),
+                (16, fp8.codes.va()),
+                (
+                    24,
+                    (dense.columns / 256) as u64 | ((dense.rows as u64) << 32),
+                ),
+                // one 256-token tile: a shift and a mask of zero
+                (32, 0),
+                (40, u64::from(dense.group_shift)),
+                (48, fp8.scales.va()),
+            ],
+        })
+    }
+
+    /// The references of the plane at `weights`.
+    fn references_of(&self, weights: u64) -> Option<u64> {
+        let buffer = self.references.as_ref()?;
+        self.planes
+            .iter()
+            .find(|(held, _)| *held == weights)
+            .map(|(_, at)| buffer.va() + at)
+    }
 }
 
 /// **The refusal of a staged pass in a Gemma 4 group** (ADR-0049 amendment of 2026-12-06): a tier's reads publish their
@@ -1572,6 +1743,7 @@ impl Gemma4Engine {
         constants: &[u8],
         window: usize,
         share: Option<&Gemma4Share>,
+        fp8_prompt: bool,
     ) -> io::Result<Self> {
         let whole: &Gemma4Metadata = metadata
             .gemma4
@@ -1805,6 +1977,11 @@ impl Gemma4Engine {
             "tenta-backend-amd gemma4_interleaved planes={laid} bytes={laid_bytes} seconds={:.3}",
             began.elapsed().as_secs_f64()
         );
+        // **the FP8 prompt products** where the model's precision names them, on a whole card (a rank keeps the exact
+        // prompt: its share of an MXFP4 plane is refused by name, and its partials are the group's sums)
+        let fp8_prompt = (fp8_prompt && ranks == 1)
+            .then(|| Fp8Prompt::new(context, &mut runner, weights.card, &figures, &planes))
+            .transpose()?;
         Ok(Self {
             runner,
             weights,
@@ -1826,6 +2003,7 @@ impl Gemma4Engine {
             lanes,
             selection,
             next_beside: false,
+            fp8_codes_current: false,
             lane: 0,
             chained: std::collections::VecDeque::new(),
             skip: true,
@@ -1834,6 +2012,8 @@ impl Gemma4Engine {
             ranks,
             group: None,
             frame: None,
+            fp8_prompt,
+            prompt_word: false,
             #[cfg(test)]
             fail_after_waves: None,
         })
@@ -2482,6 +2662,25 @@ impl Gemma4Engine {
     fn product(&mut self, plane: Plane, out: u64, rows: usize) -> io::Result<()> {
         let dense = plane.dense();
         let weights = self.weights.card + plane.offset;
+        if self.prompt_word
+            && batch_width(rows) == GEMMA4_FP8_PROMPT_TOKENS
+            && let Some(dispatches) = self.fp8_product(plane, weights, out)?
+        {
+            self.fp8_codes_current = true;
+            for dispatch in dispatches {
+                if matches!(
+                    dispatch.program,
+                    Program::Mxfp4W4a8T256 | Program::Q40W4a8T256
+                ) {
+                    self.runner.name_next(|| {
+                        format!("{:?}W4a8:{}x{}", plane.kind, plane.rows, plane.columns)
+                    });
+                }
+                self.dense(&dispatch)?;
+            }
+            return Ok(());
+        }
+        self.fp8_codes_current = false;
         if plane.kind == Kind::Mxfp4 && !self.next_beside {
             let blocks = rows * plane.columns / 32;
             self.dense(&Dispatch {
@@ -2527,6 +2726,82 @@ impl Gemma4Engine {
         self.runner
             .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
         self.dense(&dispatch)
+    }
+
+    /// **A prompt wave's product of `plane` (at `weights`) into `out` on the FP8 prompt products** (ADR-0016 amendment of
+    /// 2026-12-07), `None` where the model's precision names the exact prompt or the plane has no FP8 product: the
+    /// tile's E4M3 quantization under a token's scale (its two halves; a product beside the one before it reads the codes
+    /// that one's quantization wrote), then the eight-bit product. The tile stays in half precision: no MX rounding runs.
+    fn fp8_product(
+        &self,
+        plane: Plane,
+        weights: u64,
+        out: u64,
+    ) -> io::Result<Option<Vec<Dispatch>>> {
+        let Some(fp8) = &self.fp8_prompt else {
+            return Ok(None);
+        };
+        let product = match plane.kind {
+            Kind::Mxfp4 => {
+                let references = fp8.references_of(weights).ok_or_else(|| {
+                    refused("an MXFP4 plane of Gemma 4 with no references written")
+                })?;
+                let half = Fp8Prompt::half(plane, weights, out, self.scratch.tile.va())?;
+                super::product::w4a8_product(&half, fp8.codes.va(), fp8.scales.va(), references)
+                    .ok_or_else(|| {
+                        refused(
+                            "an MXFP4 plane of Gemma 4 whose rows the W4A8 product does not tile",
+                        )
+                    })?
+            }
+            Kind::Q40 => match Fp8Prompt::q4_0(plane, weights, out, fp8) {
+                Some(dispatch) => dispatch,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let mut dispatches = Vec::with_capacity(3);
+        if !(self.next_beside && self.fp8_codes_current) {
+            let steps = (plane.columns / 256) as u64;
+            let parts = super::schedule::W4A8_QUANTIZE_PARTS;
+            let workgroups = (GEMMA4_FP8_PROMPT_TOKENS / 16 * parts) as u32;
+            dispatches.push(Dispatch {
+                program: Program::MxActivationFp8Maximum,
+                barrier: true,
+                workgroups,
+                arguments: vec![
+                    (0, self.scratch.tile.va()),
+                    (8, fp8.maxima.va()),
+                    (24, steps),
+                    (28, parts as u64),
+                ],
+            });
+            dispatches.push(Dispatch {
+                program: Program::MxActivationFp8,
+                barrier: true,
+                workgroups,
+                arguments: vec![
+                    (0, self.scratch.tile.va()),
+                    (8, fp8.codes.va()),
+                    (16, fp8.scales.va()),
+                    (24, steps),
+                    (28, parts as u64),
+                    (32, fp8.maxima.va()),
+                ],
+            });
+        }
+        dispatches.push(product);
+        Ok(Some(dispatches))
+    }
+
+    /// **What this engine's prompt pass computes** (the effective plan's prompt part): the FP8 prompt products where
+    /// the load cut them, the exact path otherwise.
+    pub(crate) fn prompt_outcome(&self) -> super::precision::Outcome {
+        if self.fp8_prompt.is_some() {
+            super::precision::Outcome::Fp8
+        } else {
+            super::precision::Outcome::Exact
+        }
     }
 
     /// One of the dense engine's dispatches on Gemma's runner ([`dense_entry`]).

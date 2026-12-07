@@ -483,7 +483,8 @@ impl ResidentEngine {
     ) {
         match self {
             Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => (None, None),
-            Self::Dense(_) => (None, None),
+            // a Gemma 4 program reports its prompt part (ADR-0016 amendment of 2026-12-07); the Bielik plan none
+            Self::Dense(engine) => (engine.gemma4_prompt_outcome(), None),
             Self::Mixed(engine) => engine.precision_outcomes(),
         }
     }
@@ -1831,6 +1832,11 @@ impl LoadedModel {
             self.precision.pass,
         );
         report.tensor_group = self.tensor;
+        // Gemma 4's engine runs its own attention exact under either prompt part
+        report.attention_exact = matches!(
+            &self.engine,
+            ResidentEngine::Dense(engine) if engine.gemma4_prompt_outcome().is_some()
+        );
         report.bf16_exchange = self.tensor && self.engine.tensor_exchange_bf16();
         report.drafter_split = matches!(
             self.stages.last(),
@@ -8934,6 +8940,11 @@ pub fn resident_bytes_of_manifest(
     Ok(end - start)
 }
 
+/// **The refusal of a written FP8 prompt on a Gemma 4 tensor group** (ADR-0016 amendment of 2026-12-07): a rank
+/// computes the exact prompt.
+const GEMMA4_GROUP_FP8_PROMPT_REFUSED: &str =
+    "a Gemma 4 tensor group computes the exact prompt: serve it with --prompt-precision exact";
+
 impl PendingLoad {
     /// Admits a manifest and opens a load session. Allocates nothing.
     ///
@@ -9917,6 +9928,7 @@ impl PendingLoad {
             self.card.clone(),
             budget,
             None,
+            self.precision.w4a8(),
         )
         .map_err(|error| load_refusal(&error))?;
         Ok(WeightsDestination::Gemma4 {
@@ -10004,6 +10016,13 @@ impl PendingLoad {
                     budget.move_pool,
                 ));
         }
+        // **a written FP8 prompt is refused by name** (a rank computes the exact prompt: its partials are the group's
+        // sums); the model's own FP8 default falls back to exact, as the effective plan reports
+        if self.precision.prompt_demanded() {
+            return Err(AmdPluginRefusal::ModelManifest(
+                GEMMA4_GROUP_FP8_PROMPT_REFUSED.to_owned(),
+            ));
+        }
         let word_rows = usize::try_from(self.policy.prefill_chunk_tokens).unwrap_or(usize::MAX);
         let asked = self.weights_on_card()?;
         let mut engines = Vec::with_capacity(ranks);
@@ -10022,6 +10041,8 @@ impl PendingLoad {
                     window: window.clone(),
                     bf16: self.precision.exchange_bf16_runs_on(ranks),
                 }),
+                // (a rank keeps the exact prompt: its partials are the group's sums)
+                false,
             )
             .map_err(|error| load_refusal(&error))?;
             engines.push((Box::new(engine), window));

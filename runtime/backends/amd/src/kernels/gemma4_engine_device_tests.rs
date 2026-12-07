@@ -144,6 +144,7 @@ impl Image {
             &self.constants,
             size.positions,
             None,
+            false,
         )
         .expect("the engine");
         let pool = TestPool::new(context, &engine, size);
@@ -1119,6 +1120,7 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
         &image.constants,
         POOL.positions,
         None,
+        false,
     );
     match refused {
         Ok(_) => panic!("a table part past its host pages was taken"),
@@ -1277,6 +1279,7 @@ fn the_dense_engine_runs_gemma4s_program_with_the_test_pools_bits() {
             Some(context.clone()),
             None,
             None,
+            false,
         )
     };
     for (on_card, table_in_host) in [

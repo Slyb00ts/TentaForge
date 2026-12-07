@@ -3194,9 +3194,13 @@ impl AmdBackend {
             && metadata.gemma4.is_some()
         {
             let model_shape = crate::plugin::placement::plan_shape(shape)?;
-            if let Err(why) = crate::plugin::precision::resolve_plan(plan, Some(&model_shape)) {
-                return Ok(Err(why));
-            }
+            let fp8_prompt = match crate::plugin::precision::resolve_plan(plan, Some(&model_shape))
+            {
+                Ok((planned, _)) => {
+                    planned.prompt == crate::kernels::precision::PromptPrecision::Fp8
+                }
+                Err(why) => return Ok(Err(why)),
+            };
             let cwsr_size = self.context_for(physical)?.profile().cwsr_size;
             let window = usize::try_from(positions)
                 .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
@@ -3207,6 +3211,7 @@ impl AmdBackend {
                 seats_count,
                 window,
                 cwsr_size,
+                fp8_prompt,
             )
             .map_err(|error| AmdPluginRefusal::PlacementUnanswered(error.to_string()))?;
             working.device_weight_bytes = tenta_execution_artifact::gemma4_weight_parts(metadata)

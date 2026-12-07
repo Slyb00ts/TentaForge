@@ -385,6 +385,8 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ),
         // **The lossy W4A8 prompt product prototype** (TF-P02-095 S14, default off).
         "mxfp4-w4a8-t256" => (kernels::mxfp4_w4a8::write(), "mxfp4_w4a8_t256_gfx1201_v1.s"),
+        // **The Q4_0 prompt product on the eight-bit matrix instruction** (Gemma 4 31B's FP8 prompt mode).
+        "q4-0-w4a8-t256" => (kernels::q4_0_w4a8::write(), "q4_0_w4a8_t256_gfx1201_v1.s"),
         // **The W4A8 decode and verify products** (TF-P02-104 S2-3, default off): the prompt
         // product's arithmetic at the narrow shapes.
         "mxfp4-w4a8-r32-t16" => (
@@ -1230,6 +1232,7 @@ const EVERY: &[(&str, &str)] = &[
         "attention_flash_fp8_cache_h6",
     ),
     ("mxfp4-w4a8-t256", "mxfp4_w4a8_t256"),
+    ("q4-0-w4a8-t256", "q4_0_w4a8_t256"),
     ("mxfp4-w4a8-r32-t16", "mxfp4_w4a8_r32_t16"),
     ("mxfp4-w4a8-r64-t16", "mxfp4_w4a8_r64_t16"),
     ("mxfp4-w4a8-r64-t64", "mxfp4_w4a8_r64_t64"),

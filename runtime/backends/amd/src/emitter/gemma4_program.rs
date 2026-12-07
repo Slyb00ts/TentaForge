@@ -151,10 +151,18 @@ pub(crate) enum Gemma4Kernel {
     Bf16T32,
     Bf16T16,
     EmbedGatherBf16,
+    /// **The FP8 prompt products** (the owner's word of 2026-12-07, ADR-0016 amendment of 2026-12-07): the dense
+    /// engine's E4M3 quantization of a prompt pass's activation tile under one `f32` scale a token (its two halves) and
+    /// Qwen's W4A8 product over the resident MXFP4 planes (their E8M0 block scales folded into the E4M3 codes).
+    ActivationFp8Maximum,
+    ActivationFp8,
+    Mxfp4W4a8,
+    /// The `Q4_0` prompt product on the eight-bit matrix instruction (the QAT release's FP8 prompt mode).
+    Q40W4a8,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 47] = [
+    pub(crate) const ALL: [Self; 51] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -202,6 +210,10 @@ impl Gemma4Kernel {
         Self::Bf16T32,
         Self::Bf16T16,
         Self::EmbedGatherBf16,
+        Self::ActivationFp8Maximum,
+        Self::ActivationFp8,
+        Self::Mxfp4W4a8,
+        Self::Q40W4a8,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -238,6 +250,10 @@ impl Gemma4Kernel {
             Self::Bf16T32 => Program::Bf16GemmF16T32,
             Self::Bf16T16 => Program::Bf16GemmF16T16,
             Self::EmbedGatherBf16 => Program::EmbedGatherBf16,
+            Self::ActivationFp8Maximum => Program::MxActivationFp8Maximum,
+            Self::ActivationFp8 => Program::MxActivationFp8,
+            Self::Mxfp4W4a8 => Program::Mxfp4W4a8T256,
+            Self::Q40W4a8 => Program::Q40W4a8T256,
             _ => return None,
         })
     }
@@ -309,6 +325,10 @@ impl Gemma4Kernel {
             Self::Bf16T32 => super::Bf16GemmF16T32KernelIr::V1.kernarg_bytes,
             Self::Bf16T16 => super::Bf16GemmF16T16KernelIr::V1.kernarg_bytes,
             Self::EmbedGatherBf16 => super::EmbedGatherBf16KernelIr::V1.kernarg_bytes,
+            Self::ActivationFp8Maximum => super::MxActivationFp8MaximumKernelIr::V1.kernarg_bytes,
+            Self::ActivationFp8 => super::MxActivationFp8KernelIr::V1.kernarg_bytes,
+            Self::Mxfp4W4a8 => super::Mxfp4W4a8T256KernelIr::V1.kernarg_bytes,
+            Self::Q40W4a8 => super::Q40W4a8T256KernelIr::V1.kernarg_bytes,
             Self::Norm | Self::NormWide => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
