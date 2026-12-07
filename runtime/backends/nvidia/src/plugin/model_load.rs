@@ -212,7 +212,8 @@ pub(crate) fn computes(code: u32) -> bool {
 /// Whether a kernel of this backend reads `code` as a destination **of the profile named `name`**: the decoders' set, and for
 /// a whole-input encoder profile also Q5_K resident (121), which the encoder unpacks at load (`crate::encoder_kquant`), and
 /// for Gemma 4's text profile `Q4_0` as stored (108), split at load for `q4_0_gemm`, a release's `BF16` vectors (1),
-/// widened at the upload, and its MLX affine matrices (Gemma 4's program alone reads these three).
+/// widened at the upload, and its MLX affine matrices (Gemma 4's program alone reads these three); a Quark release's
+/// MXFP4 matrices (95) and `BF16` table (71) are the decoders' own resident layouts.
 #[must_use]
 pub(crate) fn computes_in(name: &str, code: u32) -> bool {
     computes(code)

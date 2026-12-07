@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT;
+use tenta_core_types::encoding_code::{BF16_RESIDENT, MLX_AFFINE_RESIDENT, MXFP4_RESIDENT};
 use tenta_core_types::encoding_code::{Q4_0_BLOCK_BYTES, Q4_0_SOURCE};
 use tenta_execution_artifact::{
     GEMMA4_BF16, GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
@@ -56,16 +56,16 @@ use tenta_schedule::shared_kv::{RowsRead, skip_from};
 
 use super::{DenseBuffers, DenseEngine, DenseProgram, DenseShape, R, dense_pool, dense_pools};
 use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, Function, LoadedModule, Stream};
-use crate::emitter::kernels::gemma4_kernels::{self, SandwichThen};
+use crate::emitter::kernels::gemma4_kernels::{self, ActivationBlocks, SandwichThen};
 use crate::emitter::kernels::{
-    elementwise, gemma4_head, gemma4_projection, greedy_pick, kquant_gemm, paged_flash_decode,
-    paged_flash_split, q4_0_gemm,
+    bf16_gemm, elementwise, embedding_gather, gemma4_head, gemma4_projection, greedy_pick,
+    kquant_gemm, mxfp4_gemm, mxfp4_quantize, paged_flash_decode, paged_flash_split, q4_0_gemm,
 };
 use crate::engine::pass_attention::{PassAttention, WindowedPlace};
 use crate::engine::{
-    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode, e, f, fail,
-    flash_decode_allocation, flash_decode_bytes, flash_decode_plan, held, load_kernel, target_of,
-    unserved_attention,
+    BlockScaledKernel, CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode,
+    block_scaled_kernel, block_scaled_launch, e, f, fail, flash_decode_allocation,
+    flash_decode_bytes, flash_decode_plan, held, load_kernel, target_of, unserved_attention,
 };
 use crate::kernel::LaunchConfig;
 use crate::kernel::Target;
@@ -106,13 +106,31 @@ enum MatrixWeights {
         pairs: DeviceBuffer,
         bits: u32,
     },
+    /// A Quark release's MXFP4 matrix (W4A4): its E2M1 codes tile-major (`mxfp4_gemm::tile_major_repack`) and its E8M0
+    /// scales as rows, every code and scale as released; its products read MXFP4 activations.
+    Mxfp4 {
+        data: DeviceBuffer,
+        scale: DeviceBuffer,
+    },
 }
 
-/// **The word table**: a GGUF file's `Q6_K` table in the head's interleaved layout (`gemma4_head::q6_k_interleave`), or
-/// an MLX release's affine table, which its gather and the head's affine product read.
+impl MatrixWeights {
+    /// The activation blocks the matrix's products read.
+    const fn activations(&self) -> ActivationBlocks {
+        match self {
+            Self::Q4_0 { .. } | Self::Affine { .. } => ActivationBlocks::Q8,
+            Self::Mxfp4 { .. } => ActivationBlocks::Mxfp4,
+        }
+    }
+}
+
+/// **The word table**: a GGUF file's `Q6_K` table in the head's interleaved layout (`gemma4_head::q6_k_interleave`), an
+/// MLX release's affine table, which its gather and the head's affine product read, or a Quark release's `BF16` table
+/// (rows of `hidden` values), which `embedding_gather_bf16_f32` and the head's `bf16_gemm` read.
 enum WordTable {
     Q6K(DeviceBuffer),
     Affine(Gemma4Matrix),
+    Bf16(DeviceBuffer),
 }
 
 /// One layer of the program.
@@ -151,7 +169,11 @@ struct Gemma4Layer {
 /// The kernels of the program.
 struct Gemma4Kernels {
     _modules: Vec<Arc<LoadedModule>>,
+    /// The activation blocks every product of the program reads (one form a program: its matrices' one encoding).
+    blocks: ActivationBlocks,
     quantize: Function,
+    /// The block-scaled W4A4 products of an MXFP4 program, one for each [`BlockScaledKernel`].
+    mxfp4: Option<Mxfp4Kernels>,
     /// The matrix-vector products of up to eight tokens by `(bits, tokens, width, rows)`, and the tile products by
     /// `(bits, row_tiles, groups)`: each of [`super::Q40_TILINGS`] for every code width the matrices take, `bits` zero
     /// for `Q4_0` ([`q4_0_gemm::q4_0_gemv`], [`kquant_gemm::q40_gemm`]) and 4 or 8 for an affine matrix
@@ -171,7 +193,6 @@ struct Gemma4Kernels {
     /// The per-layer inputs' kernels, none on a block without them.
     per_layer: Option<PerLayerKernels>,
     word_gather: Function,
-    table_gather: Function,
     gather_rows: Function,
     gather_last: Function,
     head_norm: Function,
@@ -184,21 +205,63 @@ struct Gemma4Kernels {
     full: FlashDecode,
 }
 
+/// **The block-scaled MXFP4 products** the mixed engine's MXFP4 matrices run (`engine::block_scaled_kernel` picks one a
+/// pass), each the same bits for a row.
+struct Mxfp4Kernels {
+    decode: [Function; 2],
+    tiled: Function,
+    deep: Function,
+    wide: Function,
+    k256: Function,
+    pipelined: [Function; 3],
+}
+
+impl Mxfp4Kernels {
+    /// The function of `kernel`.
+    const fn of(&self, kernel: BlockScaledKernel) -> &Function {
+        match kernel {
+            BlockScaledKernel::Pipelined(i) => &self.pipelined[i],
+            BlockScaledKernel::Wide => &self.wide,
+            BlockScaledKernel::K256 => &self.k256,
+            BlockScaledKernel::Deep => &self.deep,
+            BlockScaledKernel::Tiled => &self.tiled,
+            BlockScaledKernel::Decode(deep) => &self.decode[deep],
+        }
+    }
+}
+
 /// The kernels of the per-layer inputs.
 struct PerLayerKernels {
     inputs: Function,
     /// The per-layer projection for `tokens` rows at index `tokens - 1`: its lanes, its rows a thread and the kernel.
     projection: Vec<(u32, u32, Function)>,
-    /// The per-layer projection of [`gemma4_projection::TILED_FROM_TOKENS`] rows or more.
-    projection_tiled: Function,
+    /// The per-layer projection of [`gemma4_projection::TILED_FROM_TOKENS`] rows or more; none where the projection is
+    /// an MLX release's affine matrix, which the program's affine product runs (and no matrix-vector build either).
+    projection_tiled: Option<Function>,
+    /// The per-layer table's gather: `Q6_K` rows, or an MLX release's affine rows.
+    table_gather: Function,
 }
 
-/// The per-layer inputs' weights: the `Q6_K` per-layer token table as stored (one row a token of every layer's input), the
-/// `F16` projection and its norm.
+/// The per-layer inputs' weights: the per-layer token table (one row a token of every layer's input), the projection
+/// and its norm.
 struct PerLayerWeights {
-    table: DeviceBuffer,
-    projection: DeviceBuffer,
+    table: PerLayerTable,
+    projection: PerLayerProjection,
     norm: DeviceBuffer,
+}
+
+/// **The per-layer token table**: a GGUF file's `Q6_K` rows as stored (`kquant_gemm::q6k_embedding_gather`), or an MLX
+/// release's affine table (`q4_0_gemm::affine_gather_f32`).
+enum PerLayerTable {
+    Q6K(DeviceBuffer),
+    Affine(Gemma4Matrix),
+}
+
+/// **The per-layer projection**: a GGUF file's `F16` matrix (`gemma4_projection`'s exact products over the pass's
+/// `f32` rows), or an MLX release's affine matrix, the program's affine product over the rows' `Q8` blocks.
+enum PerLayerProjection {
+    F16(DeviceBuffer),
+    Affine(Gemma4Matrix),
 }
 
 /// The step buffers of the program, `max_rows` rows each.
@@ -354,6 +417,30 @@ impl Gemma4Part {
         let (weights, scales, bits) = match &matrix.weights {
             MatrixWeights::Q4_0 { nibbles, scales } => (nibbles, scales, 0),
             MatrixWeights::Affine { codes, pairs, bits } => (codes, pairs, *bits),
+            MatrixWeights::Mxfp4 { data, scale } => {
+                // the mixed engine's block-scaled product of the pass's row count, over the step's MXFP4 activations
+                let kernels = self
+                    .kernels
+                    .mxfp4
+                    .as_ref()
+                    .ok_or("an MXFP4 matrix of a program without its products")?;
+                let kernel = block_scaled_kernel(matrix.k, m, true);
+                return launch(
+                    kernels.of(kernel),
+                    block_scaled_launch(kernel, [matrix.k, matrix.n, m], false)?,
+                    &[
+                        Arg::Ptr(data),
+                        Arg::Ptr(scale),
+                        Arg::Ptr(&b.codes),
+                        Arg::Ptr(&b.records),
+                        Arg::Ptr(out),
+                        Arg::U32(matrix.k),
+                        Arg::U32(matrix.n),
+                        Arg::U32(m),
+                    ],
+                    stream,
+                );
+            }
         };
         let target = self.kernels.target;
         let tiling = if m <= q4_0_gemm::GEMV_MOST_TOKENS {
@@ -417,7 +504,10 @@ impl Gemma4Part {
         let (Some(k), Some(weights)) = (&self.kernels.per_layer, &self.per_layer_weights) else {
             return Err("a per-layer projection of a block without per-layer inputs".into());
         };
-        let w = view_from(&weights.projection, w_at)?;
+        let PerLayerProjection::F16(projection) = &weights.projection else {
+            return Err("the F16 projection of an affine per-layer projection".into());
+        };
+        let w = view_from(projection, w_at)?;
         let launch_on = |function: &Function,
                          config: Option<LaunchConfig>,
                          m: u32,
@@ -441,7 +531,9 @@ impl Gemma4Part {
         };
         if shape.m >= gemma4_projection::TILED_FROM_TOKENS {
             return launch_on(
-                &k.projection_tiled,
+                k.projection_tiled
+                    .as_ref()
+                    .ok_or("the F16 projection not loaded")?,
                 gemma4_projection::tiled_launch_config(shape),
                 shape.m,
                 (x_at, out_at),
@@ -510,9 +602,13 @@ impl Gemma4Part {
     /// The `Q4_0` activation blocks of `m` rows of `k` values of `x` into the step's codes.
     fn quantize(&self, x: &DeviceBuffer, k: u32, m: u32, stream: &Stream) -> R<()> {
         let b = &self.buffers;
+        let config = match self.kernels.blocks {
+            ActivationBlocks::Mxfp4 => mxfp4_quantize::launch_config(k, m).ok(),
+            _ => q4_0_gemm::quantize_launch_config(k, m),
+        };
         launch(
             &self.kernels.quantize,
-            q4_0_gemm::quantize_launch_config(k, m).ok_or("the quantiser's launch")?,
+            config.ok_or("the quantiser's launch")?,
             &[
                 Arg::Ptr(x),
                 Arg::Ptr(&b.codes),
@@ -775,6 +871,24 @@ impl Image<'_> {
         })
     }
 
+    /// **The resident matrix `name` of `rows` rows of `columns` columns in `encoding`** (a Quark release's MXFP4 matrix or
+    /// its `BF16` word table: 256-column steps, rows interleaved in 32s, no padding row), held to its record.
+    fn planned_resident(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> R<()> {
+        let source = self.source(name)?;
+        if source.destination_span != 0
+            || source.destination_encoding != encoding
+            || source.destination_rows as usize != rows
+            || source.destination_columns as usize != columns
+            || source.destination_row_padding != 0
+            || !columns.is_multiple_of(256)
+        {
+            return Err(EngineError(format!(
+                "`{name}` is not {rows} rows of {columns} columns in resident encoding {encoding} without padding"
+            )));
+        }
+        Ok(())
+    }
+
     /// **The affine matrix `name` of `rows` rows of `columns` columns**, held to its record (an MLX release's, in the
     /// affine resident layout): its code width, 4 or 8 bits in groups of 64.
     fn planned_affine(&self, name: &str, rows: usize, columns: usize) -> R<u32> {
@@ -878,6 +992,31 @@ impl Image<'_> {
             )?;
             return Ok(Gemma4Matrix {
                 weights: MatrixWeights::Affine { codes, pairs, bits },
+                k,
+                n: u32::try_from(rows).map_err(fail)?,
+            });
+        }
+        if self.source(name)?.destination_encoding == MXFP4_RESIDENT {
+            self.planned_resident(name, MXFP4_RESIDENT, rows, columns)?;
+            if !rows.is_multiple_of(16) || !columns.is_multiple_of(64) {
+                return Err(EngineError(format!(
+                    "`{name}`: an MXFP4 matrix of {rows} rows by {columns} columns"
+                )));
+            }
+            let (data_bytes, scale_bytes) = (rows * columns / 2, rows * columns / 32);
+            let (data, scale) = (
+                held::weight_of(card, data_bytes)?,
+                held::weight_of(card, scale_bytes)?,
+            );
+            let k = u32::try_from(columns).map_err(fail)?;
+            fill.name_split(
+                name,
+                (&data, &scale),
+                (data_bytes, scale_bytes),
+                (WeightForm::Mxfp4Tiles { k }, Pull::Mxfp4),
+            )?;
+            return Ok(Gemma4Matrix {
+                weights: MatrixWeights::Mxfp4 { data, scale },
                 k,
                 n: u32::try_from(rows).map_err(fail)?,
             });
@@ -1231,52 +1370,97 @@ impl DenseEngine {
             return Err("Gemma 4's program reads sliding and full layers both".into());
         };
         let (vocabulary_rows, hidden_columns) = (size(vocabulary), size(hidden));
-        let word_table =
-            if image.source("token_embd.weight")?.destination_encoding == MLX_AFFINE_RESIDENT {
-                WordTable::Affine(image.matrix(
-                    card,
-                    &mut fill,
-                    "token_embd.weight",
-                    vocabulary_rows,
-                    hidden_columns,
-                )?)
-            } else {
-                image.planned(
-                    "token_embd.weight",
-                    GEMMA4_Q6_K,
-                    vocabulary_rows,
-                    hidden_columns,
-                )?;
-                let table = held::weight_of(
-                    card,
+        let table_encoding = image.source("token_embd.weight")?.destination_encoding;
+        let word_table = if table_encoding == BF16_RESIDENT {
+            image.planned_resident(
+                "token_embd.weight",
+                BF16_RESIDENT,
+                size(vocabulary),
+                size(hidden),
+            )?;
+            let bytes = size(vocabulary) * size(hidden) * 2;
+            let table = held::weight_of(card, bytes)?;
+            fill.name(
+                "token_embd.weight",
+                &table,
+                (0, bytes),
+                (
+                    WeightForm::Plain {
+                        step: 512,
+                        k: hidden,
+                    },
+                    Pull::Bf16,
+                ),
+            )?;
+            WordTable::Bf16(table)
+        } else if table_encoding == MLX_AFFINE_RESIDENT {
+            WordTable::Affine(image.matrix(
+                card,
+                &mut fill,
+                "token_embd.weight",
+                vocabulary_rows,
+                hidden_columns,
+            )?)
+        } else {
+            image.planned(
+                "token_embd.weight",
+                GEMMA4_Q6_K,
+                vocabulary_rows,
+                hidden_columns,
+            )?;
+            let table = held::weight_of(
+                card,
+                gemma4_head::interleaved_bytes(vocabulary_rows, hidden_columns),
+            )?;
+            fill.name(
+                "token_embd.weight",
+                &table,
+                (
+                    0,
                     gemma4_head::interleaved_bytes(vocabulary_rows, hidden_columns),
-                )?;
-                fill.name(
-                    "token_embd.weight",
-                    &table,
-                    (
-                        0,
-                        gemma4_head::interleaved_bytes(vocabulary_rows, hidden_columns),
-                    ),
-                    (WeightForm::Q6kInterleave { k: hidden }, Pull::Record),
-                )?;
-                WordTable::Q6K(table)
-            };
+                ),
+                (WeightForm::Q6kInterleave { k: hidden }, Pull::Record),
+            )?;
+            WordTable::Q6K(table)
+        };
         let width = count * size(per_layer);
+        let affine = |name: &str| -> R<bool> {
+            Ok(image.source(name)?.destination_encoding == MLX_AFFINE_RESIDENT)
+        };
         let per_layer_weights = if per_layer > 0 {
             Some(PerLayerWeights {
-                table: image.plane_on(
-                    card,
-                    &mut fill,
-                    GEMMA4_TABLE_SOURCE,
-                    (GEMMA4_Q6_K, vocabulary_rows, width),
-                )?,
-                projection: image.plane_on(
-                    card,
-                    &mut fill,
-                    "per_layer_model_proj.weight",
-                    (GEMMA4_F16, width, hidden_columns),
-                )?,
+                table: if affine(GEMMA4_TABLE_SOURCE)? {
+                    PerLayerTable::Affine(image.matrix(
+                        card,
+                        &mut fill,
+                        GEMMA4_TABLE_SOURCE,
+                        vocabulary_rows,
+                        width,
+                    )?)
+                } else {
+                    PerLayerTable::Q6K(image.plane_on(
+                        card,
+                        &mut fill,
+                        GEMMA4_TABLE_SOURCE,
+                        (GEMMA4_Q6_K, vocabulary_rows, width),
+                    )?)
+                },
+                projection: if affine("per_layer_model_proj.weight")? {
+                    PerLayerProjection::Affine(image.matrix(
+                        card,
+                        &mut fill,
+                        "per_layer_model_proj.weight",
+                        width,
+                        hidden_columns,
+                    )?)
+                } else {
+                    PerLayerProjection::F16(image.plane_on(
+                        card,
+                        &mut fill,
+                        "per_layer_model_proj.weight",
+                        (GEMMA4_F16, width, hidden_columns),
+                    )?)
+                },
                 norm: image.vector_on(
                     card,
                     &mut fill,
@@ -1304,7 +1488,7 @@ impl DenseEngine {
             (&layers, &word_table),
             (sliding_width, full_width),
             hidden,
-            per_layer > 0,
+            per_layer_weights.as_ref(),
             &limits,
         )?;
         let feed_forward = layers
@@ -1445,7 +1629,19 @@ impl DenseEngine {
                 ],
                 stream,
             )?,
-            WordTable::Affine(_) => return Err("an affine word table of Q4_0 weights".into()),
+            WordTable::Bf16(table) => launch(
+                &k.word_gather,
+                embedding_gather::launch_config(m, hidden).ok_or("the word gather's launch")?,
+                &[
+                    Arg::Ptr(table),
+                    Arg::Ptr(&io.ids),
+                    Arg::Ptr(&b.x),
+                    Arg::U32(hidden),
+                    Arg::U32(vocabulary),
+                ],
+                stream,
+            )?,
+            WordTable::Affine(_) => return Err("an affine word table of other weights".into()),
         }
         let first = gemma.layers.first().ok_or("a program of no layer")?;
         launch(
@@ -1473,7 +1669,33 @@ impl DenseEngine {
             RowsRead::Last | RowsRead::Every => (layers, 0),
         };
         let row_bytes = |values: u32| values as usize * 4;
-        if gemma.per_layer == 0 {
+        let affine_projection = gemma
+            .per_layer_weights
+            .as_ref()
+            .and_then(|weights| match &weights.projection {
+                PerLayerProjection::Affine(matrix) => Some(matrix),
+                PerLayerProjection::F16(_) => None,
+            });
+        if let Some(matrix) = affine_projection {
+            // an MLX release's affine projection: every layer's slices of every row, the affine product over the rows'
+            // `Q8` blocks (the program's one product of an affine matrix); the first layer's attention norm's blocks
+            // written again after, the entry norm's bits (the state it read is the one it wrote)
+            gemma.quantize(&b.x, hidden, m, stream)?;
+            gemma.product(matrix, &b.projected, m, stream)?;
+            launch(
+                &k.norm,
+                gemma4_kernels::row_launch_config(hidden, m).ok_or("the first norm's launch")?,
+                &[
+                    Arg::Ptr(&b.x),
+                    Arg::Ptr(&first.attention_norm),
+                    Arg::Ptr(&b.codes),
+                    Arg::Ptr(&b.records),
+                    Arg::U32(hidden),
+                    f(eps),
+                ],
+                stream,
+            )?;
+        } else if gemma.per_layer == 0 {
             // no per-layer input (the 12B, the 31B): nothing to project or gather
         } else if every_row > 0 {
             gemma.project(
@@ -1488,7 +1710,7 @@ impl DenseEngine {
                 stream,
             )?;
         }
-        if gemma.per_layer > 0 && last_row > 0 {
+        if gemma.per_layer > 0 && last_row > 0 && affine_projection.is_none() {
             let first = skip * gemma.per_layer;
             gemma.project(
                 gemma4_projection::ProjectionShape {
@@ -1507,18 +1729,45 @@ impl DenseEngine {
             )?;
         }
         if let Some(weights) = &gemma.per_layer_weights {
-            launch(
-                &k.table_gather,
-                gather(m, width)?,
-                &[
-                    Arg::Ptr(&weights.table),
-                    Arg::Ptr(&io.ids),
-                    Arg::Ptr(&b.table_rows),
-                    Arg::U32(width),
-                    Arg::U32(vocabulary),
-                ],
-                stream,
-            )?;
+            match &weights.table {
+                PerLayerTable::Q6K(table) => launch(
+                    &k.per_layer
+                        .as_ref()
+                        .ok_or("the per-layer kernels")?
+                        .table_gather,
+                    gather(m, width)?,
+                    &[
+                        Arg::Ptr(table),
+                        Arg::Ptr(&io.ids),
+                        Arg::Ptr(&b.table_rows),
+                        Arg::U32(width),
+                        Arg::U32(vocabulary),
+                    ],
+                    stream,
+                )?,
+                PerLayerTable::Affine(Gemma4Matrix {
+                    weights: MatrixWeights::Affine { codes, pairs, .. },
+                    ..
+                }) => launch(
+                    &k.per_layer
+                        .as_ref()
+                        .ok_or("the per-layer kernels")?
+                        .table_gather,
+                    gather(m, width)?,
+                    &[
+                        Arg::Ptr(codes),
+                        Arg::Ptr(pairs),
+                        Arg::Ptr(&io.ids),
+                        Arg::Ptr(&b.table_rows),
+                        Arg::U32(width),
+                        Arg::U32(vocabulary),
+                    ],
+                    stream,
+                )?,
+                PerLayerTable::Affine(_) => {
+                    return Err("an affine per-layer table of other weights".into());
+                }
+            }
             if every_row > 0 {
                 gemma.per_layer_inputs(m, [0, 1], [0, every_row], stream)?;
             }
@@ -1574,6 +1823,38 @@ impl DenseEngine {
                     stream,
                 )?;
                 return gemma.product(matrix, &io.logits, rows.m, stream);
+            }
+            WordTable::Bf16(table) => {
+                // the output norm's `f32` rows (into the update's rows, free past the last layer), then the table's
+                // `BF16` product: the rows rounded to `BF16` as it loads them
+                launch(
+                    &k.head_norm,
+                    gemma4_kernels::row_launch_config(hidden, rows.m)
+                        .ok_or("the output norm's launch")?,
+                    &[
+                        Arg::Ptr(rows.x),
+                        Arg::Ptr(&gemma.output_norm),
+                        Arg::Ptr(&b.update),
+                        Arg::Ptr(&b.records),
+                        Arg::U32(hidden),
+                        f(eps),
+                    ],
+                    stream,
+                )?;
+                return launch(
+                    k.head.first().ok_or("the BF16 head not loaded")?,
+                    bf16_gemm::launch_config(hidden, vocabulary, rows.m)
+                        .map_err(|refusal| EngineError(format!("the head: {refusal:?}")))?,
+                    &[
+                        Arg::Ptr(table),
+                        Arg::Ptr(&b.update),
+                        Arg::Ptr(&io.logits),
+                        Arg::U32(hidden),
+                        Arg::U32(vocabulary),
+                        Arg::U32(rows.m),
+                    ],
+                    stream,
+                );
             }
         };
         launch(
@@ -1933,7 +2214,7 @@ impl Gemma4Kernels {
         (layers, word_table): (&[Gemma4Layer], &WordTable),
         (sliding_width, full_width): (u32, u32),
         hidden: u32,
-        per_layer_input: bool,
+        per_layer_weights: Option<&PerLayerWeights>,
         limits: &EngineLimits,
     ) -> R<Self> {
         let t = target_of(card)?;
@@ -1957,21 +2238,54 @@ impl Gemma4Kernels {
             }
             all.extend(matrices);
         }
+        // an MLX release's affine per-layer projection and table run the program's affine builds
+        let mut table_bits = None;
+        if let Some(weights) = per_layer_weights {
+            if let PerLayerProjection::Affine(matrix) = &weights.projection {
+                all.push(matrix);
+            }
+            if let PerLayerTable::Affine(matrix) = &weights.table {
+                all.push(matrix);
+                if let MatrixWeights::Affine { bits, .. } = matrix.weights {
+                    table_bits = Some(bits);
+                }
+            }
+        }
         let word_bits = match word_table {
             WordTable::Affine(matrix) => {
                 all.push(matrix);
                 match matrix.weights {
                     MatrixWeights::Affine { bits, .. } => Some(bits),
-                    MatrixWeights::Q4_0 { .. } => None,
+                    MatrixWeights::Q4_0 { .. } | MatrixWeights::Mxfp4 { .. } => None,
                 }
             }
-            WordTable::Q6K(_) => None,
+            WordTable::Q6K(_) | WordTable::Bf16(_) => None,
         };
+        // one activation form a program: every product reads the blocks the one quantiser and the row kernels write
+        let blocks = all
+            .first()
+            .map_or(ActivationBlocks::Q8, |matrix| matrix.weights.activations());
+        if all
+            .iter()
+            .any(|matrix| matrix.weights.activations() != blocks)
+        {
+            return Err(
+                "Gemma 4's program runs one activation form: MXFP4 matrices beside matrices of another encoding are \
+                 not run"
+                    .into(),
+            );
+        }
+        if blocks == ActivationBlocks::Mxfp4 && t != Target::Sm121a {
+            return Err(EngineError(format!(
+                "Gemma 4's MXFP4 products run on the block-scaled FP4 unit (sm_121a); {t:?} has none"
+            )));
+        }
         let mut widths = std::collections::BTreeSet::new();
         for matrix in all {
             let bits = match matrix.weights {
                 MatrixWeights::Q4_0 { .. } => 0,
                 MatrixWeights::Affine { bits, .. } => bits,
+                MatrixWeights::Mxfp4 { .. } => continue,
             };
             widths.insert(bits);
             for tokens in 1..=q4_0_gemm::GEMV_MOST_TOKENS {
@@ -2002,8 +2316,15 @@ impl Gemma4Kernels {
                 head_prep.insert((head, owning), load_kernel(card, kernel, &mut keep)?);
             }
         }
-        let per_layer = if per_layer_input {
-            let projection = (1..=gemma4_projection::PROJECTION_MOST_TOKENS)
+        let f16_projection = per_layer_weights
+            .is_some_and(|weights| matches!(weights.projection, PerLayerProjection::F16(_)));
+        let per_layer = if let Some(weights) = per_layer_weights {
+            let builds = if f16_projection {
+                gemma4_projection::PROJECTION_MOST_TOKENS
+            } else {
+                0
+            };
+            let projection = (1..=builds)
                 .map(|tokens| {
                     let (lanes, rows) = gemma4_projection::gemv_build(t, tokens)
                         .ok_or("the per-layer projection has no build for this card")?;
@@ -2018,24 +2339,43 @@ impl Gemma4Kernels {
                     &mut keep,
                 )?,
                 projection,
-                projection_tiled: load_kernel(
+                projection_tiled: if f16_projection {
+                    Some(load_kernel(
+                        card,
+                        e(gemma4_projection::gemma4_f16_gemm_tiled(t))?,
+                        &mut keep,
+                    )?)
+                } else {
+                    None
+                },
+                table_gather: load_kernel(
                     card,
-                    e(gemma4_projection::gemma4_f16_gemm_tiled(t))?,
+                    e(match (&weights.table, table_bits) {
+                        (PerLayerTable::Affine(_), Some(bits)) => {
+                            q4_0_gemm::affine_gather_f32(t, bits)
+                        }
+                        _ => kquant_gemm::q6k_embedding_gather(t),
+                    })?,
                     &mut keep,
                 )?,
             })
         } else {
             None
         };
-        let head = (1..=gemma4_head::HEAD_MOST_TOKENS)
-            .map(|tokens| {
-                load_kernel(
-                    card,
-                    e(gemma4_head::gemma4_q6_k_gemv(t, tokens))?,
-                    &mut keep,
-                )
-            })
-            .collect::<R<Vec<_>>>()?;
+        let bf16_table = matches!(word_table, WordTable::Bf16(_));
+        let head = if bf16_table {
+            vec![load_kernel(card, e(bf16_gemm::bf16_gemm(t))?, &mut keep)?]
+        } else {
+            (1..=gemma4_head::HEAD_MOST_TOKENS)
+                .map(|tokens| {
+                    load_kernel(
+                        card,
+                        e(gemma4_head::gemma4_q6_k_gemv(t, tokens))?,
+                        &mut keep,
+                    )
+                })
+                .collect::<R<Vec<_>>>()?
+        };
         let mut flash = |width: u32, windowed: bool| -> R<FlashDecode> {
             let (q_heads, kv_heads) = layers_heads(layers, width);
             let plan = flash_decode_plan(t, width, q_heads, kv_heads, limits)
@@ -2075,8 +2415,33 @@ impl Gemma4Kernels {
         // the full layers are read at their places too (`KvRows`: the 12B's four a row), window 0
         let full = flash(full_width, true)?;
         let mut load = |kernel| load_kernel(card, e(kernel)?, &mut keep);
+        let mxfp4 = if blocks == ActivationBlocks::Mxfp4 {
+            Some(Mxfp4Kernels {
+                decode: [
+                    load(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, 1))?,
+                    load(mxfp4_gemm::mxfp4_w4a4_gemm_tile_major(t, 4))?,
+                ],
+                tiled: load(mxfp4_gemm::mxfp4_w4a4_gemm_tiled(t))?,
+                deep: load(mxfp4_gemm::mxfp4_w4a4_gemm_tiled_deep(t))?,
+                wide: load(mxfp4_gemm::mxfp4_w4a4_gemm_tiled_wide(t))?,
+                k256: load(mxfp4_gemm::mxfp4_w4a4_gemm_tiled_k256(t))?,
+                pipelined: [
+                    load(crate::engine::pipelined_kernel(t, 0))?,
+                    load(crate::engine::pipelined_kernel(t, 1))?,
+                    load(crate::engine::pipelined_kernel(t, 2))?,
+                ],
+            })
+        } else {
+            None
+        };
         Ok(Self {
-            quantize: load(q4_0_gemm::q4_0_quantize_f32(t))?,
+            blocks,
+            mxfp4,
+            quantize: load(if blocks == ActivationBlocks::Mxfp4 {
+                mxfp4_quantize::mxfp4_quantize_f32(t)
+            } else {
+                q4_0_gemm::q4_0_quantize_f32(t)
+            })?,
             tiles: widths
                 .iter()
                 .flat_map(|&bits| super::Q40_TILINGS.iter().map(move |&tiling| (bits, tiling)))
@@ -2090,36 +2455,43 @@ impl Gemma4Kernels {
                 })
                 .collect::<R<Vec<_>>>()?,
             target: t,
-            entry_norm: load(gemma4_kernels::gemma4_norm_q8_f32(t, true))?,
-            norm: load(gemma4_kernels::gemma4_norm_q8_f32(t, false))?,
+            entry_norm: load(gemma4_kernels::gemma4_norm_f32(t, true, blocks))?,
+            norm: load(gemma4_kernels::gemma4_norm_f32(t, false, blocks))?,
             sandwich: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
                 SandwichThen::Norm,
                 false,
                 gemma4_kernels::register_columns(hidden),
+                blocks,
             ))?,
             sandwich_scaled: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
                 SandwichThen::Norm,
                 true,
                 gemma4_kernels::register_columns(hidden),
+                blocks,
             ))?,
             sandwich_plain: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
                 SandwichThen::Plain,
                 false,
                 gemma4_kernels::register_columns(hidden),
+                blocks,
             ))?,
-            geglu: load(gemma4_kernels::gemma4_geglu_q8_f32(t))?,
+            geglu: load(gemma4_kernels::gemma4_geglu_f32(t, blocks))?,
             kv_write: load(gemma4_kernels::gemma4_kv_write_f16(t))?,
             word_gather: load(match word_bits {
                 Some(bits) => q4_0_gemm::affine_gather_f32(t, bits),
+                None if bf16_table => embedding_gather::embedding_gather_bf16_f32(t),
                 None => gemma4_head::gemma4_q6_k_gather_f32(t),
             })?,
-            table_gather: load(kquant_gemm::q6k_embedding_gather(t))?,
             gather_rows: load(elementwise::gather_indexed_rows_f32(t))?,
             gather_last: load(elementwise::gather_last_rows_f32(t))?,
-            head_norm: load(gemma4_head::gemma4_norm_q6_f32(t))?,
+            head_norm: load(if bf16_table {
+                gemma4_kernels::gemma4_norm_f32(t, false, ActivationBlocks::F32)
+            } else {
+                gemma4_head::gemma4_norm_q6_f32(t)
+            })?,
             greedy_pick: load(greedy_pick::greedy_pick_f32(t))?,
             chain_ids: load(elementwise::chain_ids_u32(t))?,
             gemv,
@@ -2367,7 +2739,9 @@ pub(crate) fn gemma4_step_buffer_sizes(
 /// a `Q4_0` matrix its nibbles and its `f16` scales (`q4_0_gemm::q4_0_split`), the `Q6_K` word table interleaved for the
 /// head (`gemma4_head::interleaved_bytes`), the `Q6_K` per-layer token table and the `F16` per-layer projection as
 /// stored, and every `F32` vector but the two the host reads (the full layers' `rope_freqs` and each layer's output
-/// scale). `None` for a record of another encoding or of no whole `Q4_0` blocks.
+/// scale); a release's records by their resident encodings: an MLX affine matrix its codes and group words, a Quark MXFP4
+/// matrix its codes and E8M0 scales, its `BF16` word table as held, a `BF16` vector widened. `None` for a record of
+/// another encoding or of no whole `Q4_0` blocks.
 pub(crate) fn gemma4_weight_sizes(
     tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
 ) -> Option<Vec<u64>> {
@@ -2391,6 +2765,18 @@ pub(crate) fn gemma4_weight_sizes(
                 sizes.push(gemma4_head::interleaved_bytes(rows, columns) as u64);
             }
             GEMMA4_Q6_K | GEMMA4_F16 => sizes.push(source.length),
+            // a Quark release's MXFP4 matrix (its resident record): its codes, half a byte a value, and a scale byte a
+            // block of 32
+            MXFP4_RESIDENT => {
+                let [k, n] = [0, 1].map(|axis| source.dimensions.get(axis).copied());
+                let values = n?.checked_mul(k?)?;
+                sizes.extend([values / 2, values / 32]);
+            }
+            // a Quark release's word table, its `BF16` rows as the build allocates them
+            BF16_RESIDENT if source.name == "token_embd.weight" => {
+                let [k, n] = [0, 1].map(|axis| source.dimensions.get(axis).copied());
+                sizes.push(n?.checked_mul(k?)?.checked_mul(2)?);
+            }
             GEMMA4_F32 | GEMMA4_BF16
                 if source.name == "rope_freqs.weight"
                     || source.name.ends_with(".layer_output_scale.weight") => {}
@@ -2480,6 +2866,72 @@ impl Gemma4LaneBuffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A Quark release's records are priced at the buffers the build cuts**: an MXFP4 matrix's resident record (its
+    /// source dimensions `[columns, rows]`) its codes, half a byte a value, and a scale byte a block of 32, the two buffers
+    /// [`Image::matrix`] allocates; its `BF16` word table as held; a `BF16` vector widened to `f32`; a record of an encoding
+    /// the program does not read, none.
+    ///
+    /// **Mutation.** Match the matrix by its source code (180), whose records never reach the pricing: the release is
+    /// priced at nothing and the arena's figure stands in.
+    #[test]
+    fn a_quark_releases_records_are_priced_at_the_buffers_the_build_cuts() {
+        let record = |name: &str, encoding: u32, dimensions: Vec<u64>, length: u64| {
+            tenta_execution_artifact::ManifestTensorDescriptor {
+                role: 0,
+                name: name.to_owned(),
+                dimensions,
+                encoding,
+                span: 0,
+                offset: 0,
+                length,
+                alignment: 256,
+                chunks: Vec::new(),
+                hash: tenta_core_types::ContentHash::new(
+                    tenta_core_types::SchemaId::new("tentaforge-model-tensor", 2)
+                        .expect("the schema"),
+                    [0; 32],
+                ),
+                provenance: String::new(),
+            }
+        };
+        let (columns, rows) = (5376_u64, 21_504_u64);
+        let sizes = gemma4_weight_sizes(&[
+            record(
+                "blk.0.ffn_gate.weight",
+                MXFP4_RESIDENT,
+                vec![columns, rows],
+                columns / 256 * 136 * rows,
+            ),
+            record(
+                "token_embd.weight",
+                BF16_RESIDENT,
+                vec![columns, 262_144],
+                columns * 262_144 * 2,
+            ),
+            record(
+                "blk.0.attn_norm.weight",
+                GEMMA4_BF16,
+                vec![columns],
+                columns * 2,
+            ),
+        ])
+        .expect("the release's records");
+        assert_eq!(
+            sizes,
+            [
+                columns * rows / 2,
+                columns * rows / 32,
+                columns * 262_144 * 2,
+                columns * 4
+            ]
+        );
+        assert!(
+            gemma4_weight_sizes(&[record("blk.0.ffn_gate.weight", 180, vec![columns, rows], 1)])
+                .is_none(),
+            "a source code is no record the program reads"
+        );
+    }
 
     /// **An angle table is priced at the bytes the build uploads**: for E2B's sliding and full heads (256 and 512), the
     /// table `from_gemma4` builds from the head's frequencies (`half_frequencies` of the sliding head, `divided_frequencies`

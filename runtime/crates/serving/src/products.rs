@@ -317,6 +317,9 @@ use QuantizationType::{Bf16, F16, F32, I8, I32, Mxfp4, Nvfp4, Q4_0, Q4K, Q5K, Q6
 const VECTORS: RoleTypes = (TensorRole::Vector, &[F32]);
 /// The scale and offset planes of an MLX affine matrix.
 const AFFINE_SIDECARS: RoleTypes = (TensorRole::Sidecar, &[F32, F16, Bf16]);
+/// The scale and offset planes of an MLX affine matrix where the product reads them as the release's `BF16` words
+/// (Gemma 4's program on NVIDIA): a release that stores them in another type is refused at admission by tensor and type.
+const AFFINE_BF16_SIDECARS: RoleTypes = (TensorRole::Sidecar, &[Bf16]);
 
 /// The dense decoder (Bielik) where its embedding gather reads `Q4_K` rows alone (AMD's `EmbedGather`, NVIDIA's dense
 /// engine, the CPU's).
@@ -629,21 +632,22 @@ const LLAMA_BIDIRECTIONAL_NVIDIA: KindProducts = KindProducts {
     }],
     tied_head: None,
 };
-/// Gemma 4's text decoder on NVIDIA's program: `Q4_0` layer matrices, `F16` in its per-layer projection alone, and a
+/// Gemma 4's text decoder on NVIDIA's program: `Q4_0` layer matrices, `F16` in its per-layer projection alone, a
 /// safetensors release's MLX affine matrices (code words `I32` with their sidecars, read as packed by the program's
-/// affine products) and `BF16` vectors, widened at upload.
+/// affine products) and `BF16` vectors, widened at upload, and a Quark release's MXFP4 matrices (the block-scaled W4A4
+/// products over MXFP4 activations, sm_121a's) and its `BF16` word table (the gather and the head's `BF16` product).
 const GEMMA4_TEXT_NVIDIA: KindProducts = KindProducts {
     kind: ResidentProfileKind::Gemma4Text,
     roles: &[
-        (TensorRole::Embedding, &[Q6K, I32]),
-        (TensorRole::Matrix, &[Q4_0, I32]),
-        AFFINE_SIDECARS,
+        (TensorRole::Embedding, &[Q6K, I32, Bf16]),
+        (TensorRole::Matrix, &[Q4_0, I32, Mxfp4]),
+        AFFINE_BF16_SIDECARS,
         (TensorRole::Vector, &[F32, Bf16]),
     ],
     named: &[NamedTypes {
         name: "per_layer_model_proj.weight",
         word: "a per-layer projection",
-        types: &[F16],
+        types: &[F16, I32],
     }],
     tied_head: None,
 };
@@ -1040,8 +1044,9 @@ mod tests {
     /// matrix of `q4-0`, a `Q4_0` projection as a projection of `f16`; the release's own mix passes, and AMD still
     /// computes the `F16` layer matrix.
     ///
-    /// **Mutation caught.** NVIDIA's Gemma 4 matrix row keeping `F16`; the projection row dropped; the affine codes or the
-    /// `BF16` vectors of an MLX release dropped.
+    /// **Mutation caught.** NVIDIA's Gemma 4 matrix row keeping `F16`; the projection row dropped; the affine codes, the
+    /// `BF16` vectors or the `BF16` scale planes of an MLX release dropped, or its `F16` planes admitted; a Quark release's
+    /// MXFP4 matrices or `BF16` table dropped.
     #[test]
     fn nvidia_gemma4_reads_f16_in_its_projection_alone() {
         let nvidia = crate::graph::NVIDIA_REALIZATION_ID;
@@ -1061,7 +1066,7 @@ mod tests {
         assert!(
             refusal(nvidia, kind, &[query(QuantizationType::F16)]).ends_with(
                 "tensor blk.0.attn_q.weight is stored as f16; the nvidia-cuda backend computes a matrix of a \
-                 Gemma4Text model in q4-0, i32"
+                 Gemma4Text model in q4-0, i32, mxfp4"
             )
         );
         // an MLX release's affine code words and its `BF16` vectors
@@ -1074,10 +1079,34 @@ mod tests {
                 ],
             )
             .expect("an MLX release's mix");
+        // its scales and biases as the `BF16` words the program reads; an `F16` plane refused at admission
+        let scales = |quantization| tensor("blk.0.attn_q.scales", &[24, 2048], quantization);
+        table(nvidia)
+            .check(kind, &[scales(QuantizationType::Bf16)])
+            .expect("BF16 scales");
+        assert!(
+            refusal(nvidia, kind, &[scales(QuantizationType::F16)])
+                .contains("tensor blk.0.attn_q.scales is stored as f16"),
+            "an F16 scale plane"
+        );
+        // a Quark release's MXFP4 matrices and its `BF16` word table
+        table(nvidia)
+            .check(
+                kind,
+                &[
+                    query(QuantizationType::Mxfp4),
+                    tensor(
+                        "token_embd.weight",
+                        &[1536, 262_144],
+                        QuantizationType::Bf16,
+                    ),
+                ],
+            )
+            .expect("a Quark release's mix");
         assert!(
             refusal(nvidia, kind, &[projection(QuantizationType::Q4_0)]).ends_with(
                 "tensor per_layer_model_proj.weight is stored as q4-0; the nvidia-cuda backend computes a per-layer \
-                 projection of a Gemma4Text model in f16"
+                 projection of a Gemma4Text model in f16, i32"
             )
         );
         table(crate::graph::AMD_REALIZATION_ID)

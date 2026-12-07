@@ -4,7 +4,7 @@
 //              and the layer's output scale, the tanh GeGLU, the head norms and the rotary, the per-layer inputs, and
 //              the write of a layer's keys and values into its place of the position-major pool.
 //              Each repeats a host reference of this file operation for operation.
-// Example: gemma4_norm_q8_f32(Target::Sm86)?
+// Example: gemma4_norm_f32(Target::Sm86)?
 // =============================================================================
 
 //! **NVIDIA's definition** (ADR-0016 amendment of 2026-12-02, slice 6; bits are equal within an architecture, not
@@ -21,7 +21,7 @@
 //! - The rotary turns pair `i` of a head of `H`, elements `i` and `i + H / 2`, by the host's angle row (the cosines,
 //!   then the sines): `(lo, hi) -> (lo * c - hi * s, hi * c + lo * s)`, each product rounded.
 //! - The token embedding and the per-layer table are `kquant_q6k_gather_f32`'s rows (`(d * scale) * code`, the CPU's);
-//!   the embedding's scale is the first norm's entry ([`gemma4_norm_q8_f32`] `entry`).
+//!   the embedding's scale is the first norm's entry ([`gemma4_norm_f32`] `entry`).
 //!
 //! Every operation is `.rn` and none is fused, but the `exp`'s own `fma.rn`.
 //!
@@ -29,6 +29,7 @@
 //! `0..32` of warp `w` hold the 32 elements of activation block `8 j + w` at turn `j` and quantise it together.
 
 use super::elementwise::emit_exp;
+use super::mxfp4_quantize::emit_block_quantize;
 use super::q4_0_gemm::{BLOCK_RECORD_BYTES, emit_q8_block};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
@@ -188,20 +189,80 @@ fn emit_q8_addresses(
     (code_at, record_at)
 }
 
-/// Builds `gemma4_norm_q8_f32(x, gain, x_codes, x_blocks, w, eps)`, or, `entry`, `gemma4_entry_norm_q8_f32(x, gain,
-/// x_codes, x_blocks, w, eps, scale)`: each row of `x` (`w` values, a multiple of 256) normed with `gain` and quantised
-/// to the `Q4_0` product's activation blocks; the normed row is not stored. The entry first multiplies the row by
+/// **The form a row kernel writes its product's activations in**: the program's matrices' one activation form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationBlocks {
+    /// The `Q4_0` and affine products' `Q8` blocks ([`super::q4_0_gemm`]'s quantiser): codes, and a block's record.
+    Q8,
+    /// The W4A4 product's MXFP4 blocks ([`super::mxfp4_quantize`]'s quantiser, Quark's `even_round` scale and
+    /// half-even codes): `x_codes` the code bytes, `K / 2` a row, `x_blocks` the E8M0 scale bytes, `K / 32` a row.
+    Mxfp4,
+    /// The `f32` values themselves into `x_codes` (`K` a row; `x_blocks` unread): a `BF16` head's input.
+    F32,
+}
+
+impl ActivationBlocks {
+    /// The kernel name's mark of the form: `q8`, `mx` or `out`.
+    const fn mark(self) -> &'static str {
+        match self {
+            Self::Q8 => "q8",
+            Self::Mxfp4 => "mx",
+            Self::F32 => "out",
+        }
+    }
+}
+
+/// Emits the activation of element `element` of row `row` (`w` wide), value `v`, in `blocks`' form; every lane of the
+/// warp calls it, lane `lane` holding element `lane` of its 32-element block.
+fn emit_activation(
+    k: &mut KernelBuilder,
+    blocks: ActivationBlocks,
+    v: Reg,
+    lane: Reg,
+    [codes, records]: [Reg; 2],
+    [row, w, element]: [Reg; 3],
+) -> Result<(), EmitError> {
+    match blocks {
+        ActivationBlocks::Q8 => {
+            let (code_at, record_at) = emit_q8_addresses(k, codes, records, row, w, element);
+            emit_q8_block(k, v, lane, code_at, record_at);
+        }
+        ActivationBlocks::Mxfp4 => {
+            let index = k.reg(RegClass::B32);
+            k.line(format!("mad.lo.u32 {index}, {row}, {w}, {element};"));
+            k.line(format!("shr.u32 {index}, {index}, 5;"));
+            emit_block_quantize(k, v, lane, index, codes, records, None)?;
+        }
+        ActivationBlocks::F32 => {
+            let index = k.reg(RegClass::B32);
+            let at = k.reg(RegClass::B64);
+            k.line(format!("mad.lo.u32 {index}, {row}, {w}, {element};"));
+            k.line(format!("mad.wide.u32 {at}, {index}, 4, {codes};"));
+            k.line(format!("st.global.f32 [{at}], {v};"));
+        }
+    }
+    Ok(())
+}
+
+/// Builds `gemma4_norm_{q8,mx,out}_f32(x, gain, x_codes, x_blocks, w, eps)`, or, `entry`,
+/// `gemma4_entry_norm_{q8,mx,out}_f32(x, gain, x_codes, x_blocks, w, eps, scale)`: each row of `x` (`w` values, a multiple
+/// of 256) normed with `gain` and written in `blocks`' form (a product's activation blocks, or the normed `f32` values);
+/// the normed row is not stored in `x`. The entry first multiplies the row by
 /// `scale` (the embedding's) and writes it back. Block `(256, 1, 1)`, grid [`row_launch_config`].
 ///
 /// # Errors
 /// Only a builder error.
-pub fn gemma4_norm_q8_f32(target: Target, entry: bool) -> Result<PtxKernel, EmitError> {
-    let name = if entry {
-        "gemma4_entry_norm_q8_f32"
-    } else {
-        "gemma4_norm_q8_f32"
-    };
-    let mut k = KernelBuilder::new(target, name)?;
+pub fn gemma4_norm_f32(
+    target: Target,
+    entry: bool,
+    blocks: ActivationBlocks,
+) -> Result<PtxKernel, EmitError> {
+    let name = format!(
+        "gemma4_{}norm_{}_f32",
+        if entry { "entry_" } else { "" },
+        blocks.mark()
+    );
+    let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([ROW_THREADS, 1, 1])?;
     k.shared(32, 0);
     for name in ["x", "gain", "x_codes", "x_blocks"] {
@@ -242,8 +303,7 @@ pub fn gemma4_norm_q8_f32(target: Target, entry: bool) -> Result<PtxKernel, Emit
     k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
     k.line(format!("mul.rn.f32 {v}, {v}, {inverse};"));
     k.line(format!("mul.rn.f32 {v}, {v}, {g};"));
-    let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, i);
-    emit_q8_block(&mut k, v, lane, code_at, record_at);
+    emit_activation(&mut k, blocks, v, lane, [codes, records], [row, w, i])?;
     k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
     k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
     k.line(format!("@{more} bra QUANTISE;"));
@@ -280,6 +340,7 @@ pub fn gemma4_sandwich_f32(
     then: SandwichThen,
     scaled: bool,
     columns: Option<u32>,
+    blocks: ActivationBlocks,
 ) -> Result<PtxKernel, EmitError> {
     if columns.is_some_and(|c| c == 0 || c > REGISTER_COLUMNS_MOST) {
         return Err(EmitError::BadOperand(
@@ -287,13 +348,19 @@ pub fn gemma4_sandwich_f32(
         ));
     }
     let name = format!(
-        "gemma4_sandwich_{}{}{}_f32",
+        "gemma4_sandwich_{}{}{}{}_f32",
         if then == SandwichThen::Norm {
             "norm"
         } else {
             "plain"
         },
         if scaled { "_scaled" } else { "" },
+        // the `Q8` kernels keep their names
+        match blocks {
+            ActivationBlocks::Q8 => "",
+            ActivationBlocks::Mxfp4 => "_mx",
+            ActivationBlocks::F32 => "_out",
+        },
         columns.map_or(String::new(), |c| format!("_c{c}"))
     );
     let mut k = KernelBuilder::new(target, &name)?;
@@ -317,11 +384,11 @@ pub fn gemma4_sandwich_f32(
     if let Some(columns) = columns {
         emit_sandwich_registers(
             &mut k,
-            (then, scaled, columns),
+            (then, scaled, columns, blocks),
             [x, u, post_gain, next_gain, codes, records],
             (w, eps, scale),
             (tid, lane, wid),
-        );
+        )?;
         k.line("ret;");
         return k.finish();
     }
@@ -376,8 +443,7 @@ pub fn gemma4_sandwich_f32(
             ));
         }
         SandwichThen::Plain => {
-            let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, i);
-            emit_q8_block(&mut k, xv, lane, code_at, record_at);
+            emit_activation(&mut k, blocks, xv, lane, [codes, records], [row, w, i])?;
         }
     }
     k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
@@ -395,8 +461,7 @@ pub fn gemma4_sandwich_f32(
         k.line(format!("ld.global.nc.f32 {g}, [{at}];"));
         k.line(format!("mul.rn.f32 {xv}, {xv}, {inverse};"));
         k.line(format!("mul.rn.f32 {xv}, {xv}, {g};"));
-        let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, i);
-        emit_q8_block(&mut k, xv, lane, code_at, record_at);
+        emit_activation(&mut k, blocks, xv, lane, [codes, records], [row, w, i])?;
         k.line(format!("add.u32 {i}, {i}, {ROW_THREADS};"));
         k.line(format!("setp.lt.u32 {more}, {i}, {w};"));
         k.line(format!("@{more} bra QUANTISE;"));
@@ -424,11 +489,11 @@ pub const fn register_columns(w: u32) -> Option<u32> {
 /// at turn `j`, with every load issued before the first sum.
 fn emit_sandwich_registers(
     k: &mut KernelBuilder,
-    (then, scaled, columns): (SandwichThen, bool, u32),
+    (then, scaled, columns, blocks): (SandwichThen, bool, u32, ActivationBlocks),
     [x, u, post_gain, next_gain, codes, records]: [Reg; 6],
     (w, eps, scale): (Reg, Reg, Reg),
     (tid, lane, wid): (Reg, Reg, Reg),
-) {
+) -> Result<(), EmitError> {
     let n = columns as usize;
     let (row, i) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
     let (offset, x_at, u_at, gain_at, next_at) = (
@@ -499,8 +564,7 @@ fn emit_sandwich_registers(
             }
             SandwichThen::Plain => {
                 k.line(format!("add.u32 {i}, {tid}, {};", ROW_THREADS * j));
-                let (code_at, record_at) = emit_q8_addresses(k, codes, records, row, w, i);
-                emit_q8_block(k, xj, lane, code_at, record_at);
+                emit_activation(k, blocks, xj, lane, [codes, records], [row, w, i])?;
             }
         }
     }
@@ -510,10 +574,10 @@ fn emit_sandwich_registers(
             k.line(format!("mul.rn.f32 {xj}, {xj}, {inverse};"));
             k.line(format!("mul.rn.f32 {xj}, {xj}, {next};"));
             k.line(format!("add.u32 {i}, {tid}, {};", ROW_THREADS * j));
-            let (code_at, record_at) = emit_q8_addresses(k, codes, records, row, w, i);
-            emit_q8_block(k, xj, lane, code_at, record_at);
+            emit_activation(k, blocks, xj, lane, [codes, records], [row, w, i])?;
         }
     }
+    Ok(())
 }
 
 /// The host reference of [`gemma4_sandwich_f32`]'s state: `(x + rms(u) * post_gain) * scale`, `scale` where the layer
@@ -536,15 +600,15 @@ pub fn sandwich_reference(
         .collect()
 }
 
-/// Builds `gemma4_geglu_q8_f32(a, b, x_codes, x_blocks, w, a_row, b_row, m)`: for each of `m` rows the activation blocks
+/// Builds `gemma4_geglu_f32(a, b, x_codes, x_blocks, w, a_row, b_row, m)`: for each of `m` rows the activation blocks
 /// of `gelu_tanh(a) * b` over `w` columns (a multiple of 32), `a`'s rows `a_row` values apart and `b`'s `b_row` (the
 /// feed-forward's gate and up, or the per-layer gate and its slice of the per-layer inputs). One warp a block; block
 /// `(128, 1, 1)`, grid [`geglu_launch_config`].
 ///
 /// # Errors
 /// Only a builder error.
-pub fn gemma4_geglu_q8_f32(target: Target) -> Result<PtxKernel, EmitError> {
-    let mut k = KernelBuilder::new(target, "gemma4_geglu_q8_f32")?;
+pub fn gemma4_geglu_f32(target: Target, form: ActivationBlocks) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, &format!("gemma4_geglu_{}_f32", form.mark()))?;
     k.exact_block([128, 1, 1])?;
     for name in ["a", "b", "x_codes", "x_blocks"] {
         k.param(name, ArgKind::Ptr)?;
@@ -590,8 +654,7 @@ pub fn gemma4_geglu_q8_f32(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("ld.global.f32 {up}, [{at}];"));
     let gelu = emit_gelu(&mut k, x);
     k.line(format!("mul.rn.f32 {gelu}, {gelu}, {up};"));
-    let (code_at, record_at) = emit_q8_addresses(&mut k, codes, records, row, w, column);
-    emit_q8_block(&mut k, gelu, lane, code_at, record_at);
+    emit_activation(&mut k, form, gelu, lane, [codes, records], [row, w, column])?;
     k.line("ret;");
     k.finish()
 }
@@ -1002,7 +1065,7 @@ pub fn gemma4_kv_write_f16(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
-/// The launch of a row kernel ([`gemma4_norm_q8_f32`], [`gemma4_sandwich_f32`]) for `m` rows of `w` values.
+/// The launch of a row kernel ([`gemma4_norm_f32`], [`gemma4_sandwich_f32`]) for `m` rows of `w` values.
 #[must_use]
 pub fn row_launch_config(w: u32, m: u32) -> Option<LaunchConfig> {
     (w > 0
@@ -1016,7 +1079,7 @@ pub fn row_launch_config(w: u32, m: u32) -> Option<LaunchConfig> {
         })
 }
 
-/// The launch of [`gemma4_geglu_q8_f32`] for `m` rows of `w` columns whose inputs are `a_row` and `b_row` apart.
+/// The launch of [`gemma4_geglu_f32`] for `m` rows of `w` columns whose inputs are `a_row` and `b_row` apart.
 #[must_use]
 pub fn geglu_launch_config(w: u32, m: u32, a_row: u32, b_row: u32) -> Option<LaunchConfig> {
     let blocks = u64::from(w / 32) * u64::from(m);
@@ -1131,19 +1194,37 @@ mod tests {
 
     #[test]
     fn the_kernels_build_without_a_fused_step_but_the_exp() {
-        for kernel in [
-            gemma4_norm_q8_f32(Target::Sm86, false),
-            gemma4_norm_q8_f32(Target::Sm86, true),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, None),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, None),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, None),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, Some(15)),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, Some(6)),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, Some(32)),
+        let forms = [
+            ActivationBlocks::Q8,
+            ActivationBlocks::Mxfp4,
+            ActivationBlocks::F32,
+        ];
+        let mut kernels = vec![
             gemma4_head_prep_f32(Target::Sm86, 256, true),
             gemma4_head_prep_f32(Target::Sm86, 512, false),
             gemma4_per_layer_inputs_f32(Target::Sm86),
-        ] {
+        ];
+        for blocks in forms {
+            kernels.extend([
+                gemma4_norm_f32(Target::Sm86, false, blocks),
+                gemma4_norm_f32(Target::Sm86, true, blocks),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, None, blocks),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, None, blocks),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, None, blocks),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, Some(15), blocks),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, Some(6), blocks),
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, Some(32), blocks),
+            ]);
+        }
+        // the `Q8` kernels keep their names (the product hashes' goldens)
+        assert_eq!(
+            gemma4_norm_f32(Target::Sm86, true, ActivationBlocks::Q8)
+                .expect("norm")
+                .descriptor
+                .name,
+            "gemma4_entry_norm_q8_f32"
+        );
+        for kernel in kernels {
             let kernel = kernel.expect("kernel");
             assert!(
                 !kernel.image.text().contains("fma"),
@@ -1153,8 +1234,14 @@ mod tests {
         }
         for columns in [0, REGISTER_COLUMNS_MOST + 1] {
             assert!(
-                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, Some(columns))
-                    .is_err()
+                gemma4_sandwich_f32(
+                    Target::Sm86,
+                    SandwichThen::Norm,
+                    false,
+                    Some(columns),
+                    ActivationBlocks::Q8
+                )
+                .is_err()
             );
         }
         // the register form by the row's width alone: Gemma 4's widths, and the loop past the form or off the grid
@@ -1162,9 +1249,11 @@ mod tests {
             [1536, 2560, 3840, 5376, 8192, 8448, 1000].map(register_columns),
             [Some(6), Some(10), Some(15), Some(21), Some(32), None, None]
         );
-        let geglu = gemma4_geglu_q8_f32(Target::Sm86).expect("geglu");
-        // the exp's nine `fma.rn` and nothing else fused
-        assert_eq!(geglu.image.text().matches("fma.rn.f32").count(), 9);
+        for blocks in forms {
+            let geglu = gemma4_geglu_f32(Target::Sm86, blocks).expect("geglu");
+            // the exp's nine `fma.rn` and nothing else fused
+            assert_eq!(geglu.image.text().matches("fma.rn.f32").count(), 9);
+        }
         assert!(gemma4_head_prep_f32(Target::Sm86, 128, true).is_err());
     }
 

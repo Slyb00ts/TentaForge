@@ -844,7 +844,7 @@ struct Kernels {
 /// and its 64-token tile with 256 elements of `k` a stage.
 const PIPELINED: [(u32, u32, u32, u32); 3] = [(128, 3, 2, 2), (128, 3, 2, 1), (64, 3, 4, 2)];
 
-fn pipelined_kernel(
+pub(crate) fn pipelined_kernel(
     t: Target,
     i: usize,
 ) -> Result<crate::emitter::PtxKernel, crate::emitter::EmitError> {
@@ -898,6 +898,76 @@ const fn pipelined_for(k: u32, m: u32) -> Option<usize> {
         Some(2)
     } else {
         None
+    }
+}
+
+/// **The block-scaled W4A4 product kernel of a pass**: one of the kernels every block-scaled product loads, each the
+/// same bits for a row (the MXFP4 products' identity tests), so the choice moves time only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockScaledKernel {
+    /// MXFP4 only: [`PIPELINED`]'s kernel `i`.
+    Pipelined(usize),
+    /// The 128-token tile with three stages.
+    Wide,
+    /// MXFP4 only: the 64-token tile with 256 elements of `k` a stage.
+    K256,
+    /// The tiled product with four stages.
+    Deep,
+    /// The shared-memory tiled product.
+    Tiled,
+    /// The decode product of up to eight tokens: the one with one (`0`) or four (`1`) k-steps in flight.
+    Decode(usize),
+}
+
+/// **Which block-scaled product takes a pass of `m` rows over a contraction of `k`**, `mxfp4` where the MXFP4-only
+/// kernels are loaded: a function of the pass's row count and `k` alone. The software-pipelined products where
+/// [`pipelined_for`] names one, then whole 128-token tiles (a 256-row chunk: the wide tile reads each weight tile half
+/// as often) for a contraction of at most 8,192, then from [`mxfp4_gemm::TILED_DEEP_MIN_TOKENS`] rows the 256-element
+/// stage (`k` a multiple of 256) or the deep tile, past eight rows the tiled product, and else the decode product.
+pub(crate) const fn block_scaled_kernel(k: u32, m: u32, mxfp4: bool) -> BlockScaledKernel {
+    if mxfp4 && let Some(i) = pipelined_for(k, m) {
+        BlockScaledKernel::Pipelined(i)
+    } else if m >= 256
+        && m.is_multiple_of(mxfp4_gemm::TILED_WIDE_TOKENS)
+        && k <= 8192
+        && k.is_multiple_of(128)
+    {
+        BlockScaledKernel::Wide
+    } else if mxfp4 && m >= mxfp4_gemm::TILED_DEEP_MIN_TOKENS && k.is_multiple_of(256) {
+        BlockScaledKernel::K256
+    } else if m >= mxfp4_gemm::TILED_DEEP_MIN_TOKENS && k.is_multiple_of(128) {
+        BlockScaledKernel::Deep
+    } else if m > 8 && k.is_multiple_of(128) {
+        BlockScaledKernel::Tiled
+    } else {
+        BlockScaledKernel::Decode(if (k / 64).is_multiple_of(4) { 1 } else { 0 })
+    }
+}
+
+/// **The launch of `kernel`** over `n` rows of `k` by `m` tokens, `nvfp4` for the NVFP4 products' shared memory.
+///
+/// # Errors
+/// A shape the kernel refuses, by its refusal.
+pub(crate) fn block_scaled_launch(
+    kernel: BlockScaledKernel,
+    [k, n, m]: [u32; 3],
+    nvfp4: bool,
+) -> Result<crate::kernel::LaunchConfig, String> {
+    let shown = |e: mxfp4_gemm::GemmShapeRefusal| format!("{e:?}");
+    match kernel {
+        BlockScaledKernel::Pipelined(i) => {
+            let (tokens, stages, ksteps, _) = PIPELINED[i];
+            mxfp4_gemm::launch_config_pipelined(k, n, m, tokens, stages, ksteps).map_err(shown)
+        }
+        BlockScaledKernel::Wide => {
+            mxfp4_gemm::launch_config_tiled_wide(k, n, m, nvfp4).map_err(shown)
+        }
+        BlockScaledKernel::K256 => mxfp4_gemm::launch_config_tiled_k256(k, n, m).map_err(shown),
+        BlockScaledKernel::Deep => {
+            mxfp4_gemm::launch_config_tiled_deep(k, n, m, nvfp4).map_err(shown)
+        }
+        BlockScaledKernel::Tiled => mxfp4_gemm::launch_config_tiled(k, n, m).map_err(shown),
+        BlockScaledKernel::Decode(_) => mxfp4_gemm::launch_config(k, n, m).map_err(shown),
     }
 }
 
@@ -7624,9 +7694,6 @@ impl Engine {
                     nvfp4_pipelined,
                     nvfp4_pipelined_silu: _,
                 } => {
-                    let pipelined_choice = pipelined
-                        .as_ref()
-                        .and_then(|p| pipelined_for(w.k, m).map(|i| (&p[i], i)));
                     let nvfp4_choice = nvfp4_pipelined
                         .as_ref()
                         .filter(|_| w.kind == WeightKind::Nvfp4 && nvfp4_pipelined_for(w.k, m));
@@ -7642,61 +7709,31 @@ impl Engine {
                             )
                             .map_err(|e| format!("{e:?}"))?,
                         )
-                    } else if let Some((function, i)) = pipelined_choice {
-                        let (tokens, stages, ksteps, _) = PIPELINED[i];
+                    } else {
+                        let kernel = block_scaled_kernel(
+                            w.k,
+                            m,
+                            pipelined.is_some() && tiled_k256.is_some(),
+                        );
+                        let function = match kernel {
+                            BlockScaledKernel::Pipelined(i) => {
+                                &pipelined.as_ref().ok_or("a pipelined product not loaded")?[i]
+                            }
+                            BlockScaledKernel::Wide => tiled_wide,
+                            BlockScaledKernel::K256 => tiled_k256
+                                .as_ref()
+                                .ok_or("a 256-element stage not loaded")?,
+                            BlockScaledKernel::Deep => tiled_deep,
+                            BlockScaledKernel::Tiled => tiled,
+                            BlockScaledKernel::Decode(deep) => &decode[deep],
+                        };
                         (
                             function,
-                            mxfp4_gemm::launch_config_pipelined(
-                                w.k, w.n, m, tokens, stages, ksteps,
-                            )
-                            .map_err(|e| format!("{e:?}"))?,
-                        )
-                    } else if m >= 256
-                        && m.is_multiple_of(mxfp4_gemm::TILED_WIDE_TOKENS)
-                        && w.k <= 8192
-                        && w.k.is_multiple_of(128)
-                    {
-                        // whole 128-token tiles (a 256-row chunk): the wide tile reads each weight tile half as often
-                        (
-                            tiled_wide,
-                            mxfp4_gemm::launch_config_tiled_wide(
-                                w.k,
-                                w.n,
-                                m,
+                            block_scaled_launch(
+                                kernel,
+                                [w.k, w.n, m],
                                 w.kind == WeightKind::Nvfp4,
-                            )
-                            .map_err(|e| format!("{e:?}"))?,
-                        )
-                    } else if let Some(k256) = tiled_k256.as_ref().filter(|_| {
-                        m >= mxfp4_gemm::TILED_DEEP_MIN_TOKENS && w.k.is_multiple_of(256)
-                    }) {
-                        (
-                            k256,
-                            mxfp4_gemm::launch_config_tiled_k256(w.k, w.n, m)
-                                .map_err(|e| format!("{e:?}"))?,
-                        )
-                    } else if m >= mxfp4_gemm::TILED_DEEP_MIN_TOKENS && w.k.is_multiple_of(128) {
-                        (
-                            tiled_deep,
-                            mxfp4_gemm::launch_config_tiled_deep(
-                                w.k,
-                                w.n,
-                                m,
-                                w.kind == WeightKind::Nvfp4,
-                            )
-                            .map_err(|e| format!("{e:?}"))?,
-                        )
-                    } else if m > 8 && w.k.is_multiple_of(128) {
-                        (
-                            tiled,
-                            mxfp4_gemm::launch_config_tiled(w.k, w.n, m)
-                                .map_err(|e| format!("{e:?}"))?,
-                        )
-                    } else {
-                        let deep = usize::from((w.k / 64).is_multiple_of(4));
-                        (
-                            &decode[deep],
-                            mxfp4_gemm::launch_config(w.k, w.n, m).map_err(|e| format!("{e:?}"))?,
+                            )?,
                         )
                     };
                     let tensor_scale = f(w.scale2);

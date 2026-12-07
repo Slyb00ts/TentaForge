@@ -68,8 +68,9 @@ use std::os::unix::fs::FileExt;
 
 /// The text model's per-layer tensors of the Gemma releases under their published names (after the text model's
 /// prefix and `layers.<n>.`) and under the GGUF names `convert_hf_to_gguf.py` writes. One table for the release door
-/// and the EmbeddingGemma 2 conversion (`tenta_serving::convert`).
-pub const GEMMA_LAYER_NAMES: [(&str, &str); 17] = [
+/// and the EmbeddingGemma 2 conversion (`tenta_serving::convert`, which takes the first published name of a GGUF name:
+/// the per-layer inputs' names of EmbeddingGemma 2's `ple_block` come before those of the E2B and E4B releases).
+pub const GEMMA_LAYER_NAMES: [(&str, &str); 20] = [
     ("input_layernorm.weight", "attn_norm.weight"),
     (
         "post_attention_layernorm.weight",
@@ -93,10 +94,14 @@ pub const GEMMA_LAYER_NAMES: [(&str, &str); 17] = [
         "post_norm.weight",
     ),
     ("layer_scalar", "layer_output_scale.weight"),
+    // the E2B and E4B releases' per-layer inputs (MLX's and Hugging Face's)
+    ("per_layer_input_gate.weight", "inp_gate.weight"),
+    ("per_layer_projection.weight", "proj.weight"),
+    ("post_per_layer_input_norm.weight", "post_norm.weight"),
 ];
 
 /// The text model's global tensors of the Gemma releases, as [`GEMMA_LAYER_NAMES`].
-pub const GEMMA_GLOBAL_NAMES: [(&str, &str); 5] = [
+pub const GEMMA_GLOBAL_NAMES: [(&str, &str); 8] = [
     ("embed_tokens.weight", "token_embd.weight"),
     (
         "ple.per_layer_model_projection.weight",
@@ -108,6 +113,19 @@ pub const GEMMA_GLOBAL_NAMES: [(&str, &str); 5] = [
     ),
     ("norm.weight", "output_norm.weight"),
     ("embedding_projection.weight", "output.weight"),
+    // the E2B and E4B releases' per-layer token table and projection (MLX's and Hugging Face's)
+    (
+        "embed_tokens_per_layer.weight",
+        "per_layer_token_embd.weight",
+    ),
+    (
+        "per_layer_model_projection.weight",
+        "per_layer_model_proj.weight",
+    ),
+    (
+        "per_layer_projection_norm.weight",
+        "per_layer_proj_norm.weight",
+    ),
 ];
 
 /// The prefixes a Gemma 4 release names its text model's tensors under: MLX's and Hugging Face's.
@@ -952,6 +970,23 @@ fn gemma4_gguf_name(published: &str) -> Option<String> {
     }
 }
 
+/// **Whether `gguf` is a key or value projection or a key norm (or a plane of one) of a layer from `first_shared` on**,
+/// which reads an earlier layer's keys and values and has none of its own to compute.
+fn reads_shared_keys(gguf: &str, first_shared: u64) -> bool {
+    let Some((layer, part)) = gguf
+        .strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+    else {
+        return false;
+    };
+    layer
+        .parse::<u64>()
+        .is_ok_and(|layer| layer >= first_shared)
+        && ["attn_k.", "attn_v.", "attn_k_norm."]
+            .iter()
+            .any(|kind| part.starts_with(kind))
+}
+
 /// A shard tensor's GGUF type: its safetensors type, an MLX code word read as the same 32 bits.
 fn type_of(dtype: SafetensorsDtype) -> Option<QuantizationType> {
     match dtype {
@@ -1128,6 +1163,10 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
         &mut metadata,
     )?;
 
+    // the layers that read an earlier layer's keys and values: a release may still carry their own key and value
+    // projections and key norm, which nothing reads (`convert_hf_to_gguf.py` leaves them out); set aside as a tower's
+    let first_shared = required_unsigned(text, "num_hidden_layers")?
+        .saturating_sub(unsigned_of(text, "num_kv_shared_layers")?.unwrap_or(0));
     let mut shards = Vec::new();
     let mut placed = Vec::new();
     let mut towers = 0_usize;
@@ -1198,6 +1237,10 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
                     tensor.name
                 ))
             })?;
+            if reads_shared_keys(&gguf, first_shared) {
+                towers += 1;
+                continue;
+            }
             let quantization = type_of(tensor.dtype).ok_or_else(|| {
                 refused(format!(
                     "{} is stored as {:?}, which no Gemma 4 tensor is",

@@ -14,8 +14,8 @@ use tenta_backend_nvidia::{
         kernels::{
             gemma4_head::{gemma4_norm_q6_f32, gemma4_q6_k_gather_f32, gemma4_q6_k_gemv},
             gemma4_kernels::{
-                SandwichThen, gemma4_geglu_q8_f32, gemma4_norm_q8_f32, gemma4_per_layer_inputs_f32,
-                gemma4_sandwich_f32,
+                ActivationBlocks, SandwichThen, gemma4_geglu_f32, gemma4_norm_f32,
+                gemma4_per_layer_inputs_f32, gemma4_sandwich_f32,
             },
             gemma4_projection::{gemma4_f16_gemm_tiled, gemma4_f16_gemv},
             kquant_gemm::{
@@ -118,16 +118,22 @@ fn main() {
     families.push(("q4_0 matrix-vector products and quantiser", gemv));
 
     let mut norms = Family::new();
-    norms.add(&gemma4_norm_q8_f32(target, true));
-    norms.add(&gemma4_norm_q8_f32(target, false));
+    norms.add(&gemma4_norm_f32(target, true, ActivationBlocks::Q8));
+    norms.add(&gemma4_norm_f32(target, false, ActivationBlocks::Q8));
     for then in [SandwichThen::Norm, SandwichThen::Plain] {
         for scaled in [false, true] {
             for columns in [None, Some(6), Some(10), Some(15), Some(21)] {
-                norms.add(&gemma4_sandwich_f32(target, then, scaled, columns));
+                norms.add(&gemma4_sandwich_f32(
+                    target,
+                    then,
+                    scaled,
+                    columns,
+                    ActivationBlocks::Q8,
+                ));
             }
         }
     }
-    norms.add(&gemma4_geglu_q8_f32(target));
+    norms.add(&gemma4_geglu_f32(target, ActivationBlocks::Q8));
     families.push(("gemma 4 quantising norms and GeGLU", norms));
 
     let mut head = Family::new();

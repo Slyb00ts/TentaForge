@@ -834,10 +834,6 @@ mod dflash_layout_tests {
         }
     }
 
-    /// **The version-1 bytes of Mirai's shape are unchanged** (TF-P02-095), byte for byte against
-    /// the SHA-256 of the encoding computed independently (Python `struct.pack`), and its layout has
-    /// no host part.
-
     /// **A shape whose layers attend under their own windows crosses the metadata whole** (z-lab's
     /// Gemma 4 31B drafter): four causal layers of radius 2047 and a last one over the whole context
     /// decode to the same shape, and a window list of another length is refused.
@@ -870,6 +866,9 @@ mod dflash_layout_tests {
         assert!(DFlashLayout::of(&wrong).is_err());
     }
 
+    /// **The version-1 bytes of Mirai's shape are unchanged** (TF-P02-095), byte for byte against
+    /// the SHA-256 of the encoding computed independently (Python `struct.pack`), and its layout has
+    /// no host part.
     #[test]
     fn a_shape_without_a_selector_keeps_its_version_one_bytes() {
         let bytes = encode_dflash_shape(&mirai());

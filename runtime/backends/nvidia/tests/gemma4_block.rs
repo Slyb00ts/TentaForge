@@ -15,12 +15,13 @@ use tenta_backend_cpu::gemma4_oracle;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function, LoadedModule};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::gemma4_kernels::{
-    PER_LAYER_WIDTH, SandwichThen, geglu_launch_config, gelu_tanh_reference, gemma4_geglu_q8_f32,
-    gemma4_head_prep_f32, gemma4_kv_write_f16, gemma4_norm_q8_f32, gemma4_per_layer_inputs_f32,
-    gemma4_sandwich_f32, head_prep_launch_config, head_reference, kv_write_launch_config,
-    per_layer_constants, per_layer_launch_config, per_layer_reference, register_columns,
-    row_launch_config, sandwich_reference,
+    ActivationBlocks, PER_LAYER_WIDTH, SandwichThen, geglu_launch_config, gelu_tanh_reference,
+    gemma4_geglu_f32, gemma4_head_prep_f32, gemma4_kv_write_f16, gemma4_norm_f32,
+    gemma4_per_layer_inputs_f32, gemma4_sandwich_f32, head_prep_launch_config, head_reference,
+    kv_write_launch_config, per_layer_constants, per_layer_launch_config, per_layer_reference,
+    register_columns, row_launch_config, sandwich_reference,
 };
+use tenta_backend_nvidia::emitter::kernels::mxfp4_quantize;
 use tenta_backend_nvidia::emitter::kernels::rms_norm::rms_norm_reference;
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -177,13 +178,67 @@ fn assert_floats(what: &str, got: &[f32], want: &[f32]) {
     );
 }
 
+/// The three activation forms a row kernel writes.
+const FORMS: [ActivationBlocks; 3] = [
+    ActivationBlocks::Q8,
+    ActivationBlocks::Mxfp4,
+    ActivationBlocks::F32,
+];
+
+/// **What a row kernel wrote in `form` is the form of `values`** (`m` rows of `w`): the oracle's `Q8` blocks, the device
+/// quantiser's MXFP4 blocks of the same values (`mxfp4_quantize_f32`, held to Quark's reference by its own test), or the
+/// values themselves.
+#[allow(clippy::too_many_arguments)]
+fn assert_form(
+    bench: &Bench,
+    form: ActivationBlocks,
+    what: &str,
+    (codes, records): (&DeviceBuffer, &DeviceBuffer),
+    values: &[f32],
+    m: usize,
+    w: usize,
+) {
+    match form {
+        ActivationBlocks::Q8 => assert_blocks(what, codes, records, values, m, w),
+        ActivationBlocks::F32 => assert_floats(what, &read_floats(codes, w * m), values),
+        ActivationBlocks::Mxfp4 => {
+            let (_module, quantize) = bench
+                .load(mxfp4_quantize::mxfp4_quantize_f32(bench.target).expect("the quantiser"));
+            let x = bench.floats(values);
+            let (data, scale) = (bench.zeros(w * m / 2), bench.zeros(w * m / 32));
+            bench.run(
+                &quantize,
+                mxfp4_quantize::launch_config(w as u32, m as u32).expect("the quantiser's launch"),
+                &[
+                    Arg::Ptr(&x),
+                    Arg::Ptr(&data),
+                    Arg::Ptr(&scale),
+                    Arg::U32(w as u32),
+                    Arg::U32(m as u32),
+                ],
+            );
+            assert_eq!(
+                read_bytes(codes, w * m / 2),
+                read_bytes(&data, w * m / 2),
+                "{what}: MXFP4 codes"
+            );
+            assert_eq!(
+                read_bytes(records, w * m / 32),
+                read_bytes(&scale, w * m / 32),
+                "{what}: E8M0 scales"
+            );
+        }
+    }
+}
+
 fn bench() -> Bench {
     let card = Driver::load().expect("driver").open(0).expect("card");
     let target = Target::of_capability(card.info().compute_capability).expect("a known card");
     Bench { card, target }
 }
 
-/// **The norms that feed a product answer the reference's rows and the oracle's quantiser** (ignored: a card): the
+/// **The norms that feed a product answer the reference's rows and the oracle's quantiser** (ignored: a card), in each
+/// activation form (`Q8`, MXFP4 and `f32`): the
 /// plain norm and the entry's (the embedding scale first, written back), and the sandwich's three junctions (after the
 /// attention, after the feed-forward, at a layer's end with its output scale).
 #[test]
@@ -202,11 +257,14 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
         let u = draw.values(w * m);
         let (gain, next_gain) = (draw.gains(w), draw.gains(w));
         let config = row_launch_config(w as u32, m as u32).expect("rows");
-        for entry in [false, true] {
+        for (entry, form) in [false, true]
+            .into_iter()
+            .flat_map(|entry| FORMS.map(|form| (entry, form)))
+        {
             let (_module, function) =
-                bench.load(gemma4_norm_q8_f32(bench.target, entry).expect("norm"));
+                bench.load(gemma4_norm_f32(bench.target, entry, form).expect("norm"));
             let (xb, gb) = (bench.floats(&x), bench.floats(&gain));
-            let (codes, records) = (bench.zeros(w * m), bench.zeros(w * m / 32 * 8));
+            let (codes, records) = (bench.zeros(w * m * 4), bench.zeros(w * m / 32 * 8));
             let scale = 39.191_835_f32;
             let mut args = vec![
                 Arg::Ptr(&xb),
@@ -229,28 +287,31 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
                 .chunks_exact(w)
                 .flat_map(|row| rms_norm_reference(row, &gain, EPS))
                 .collect();
-            let what = format!("norm {w}x{m} entry {entry}");
+            let what = format!("norm {w}x{m} entry {entry} {form:?}");
             assert_floats(&what, &read_floats(&xb, w * m), &state);
-            assert_blocks(&what, &codes, &records, &normed, m, w);
+            assert_form(&bench, form, &what, (&codes, &records), &normed, m, w);
         }
-        for (then, scaled, columns) in [
+        for ((then, scaled), columns, form) in [
             (SandwichThen::Norm, false),
             (SandwichThen::Norm, true),
             (SandwichThen::Plain, false),
         ]
         .into_iter()
-        .flat_map(|(then, scaled)| {
-            [None, register_columns(w as u32)].map(|columns| (then, scaled, columns))
+        .flat_map(|junction| {
+            [None, register_columns(w as u32)]
+                .into_iter()
+                .flat_map(move |columns| FORMS.map(|form| (junction, columns, form)))
         }) {
-            let (_module, function) = bench
-                .load(gemma4_sandwich_f32(bench.target, then, scaled, columns).expect("sandwich"));
+            let (_module, function) = bench.load(
+                gemma4_sandwich_f32(bench.target, then, scaled, columns, form).expect("sandwich"),
+            );
             let (xb, ub, pb, nb) = (
                 bench.floats(&x),
                 bench.floats(&u),
                 bench.floats(&gain),
                 bench.floats(&next_gain),
             );
-            let (codes, records) = (bench.zeros(w * m), bench.zeros(w * m / 32 * 8));
+            let (codes, records) = (bench.zeros(w * m * 4), bench.zeros(w * m / 32 * 8));
             let scale = 0.712_5_f32;
             bench.run(
                 &function,
@@ -279,9 +340,10 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
                     .collect(),
                 SandwichThen::Plain => state.clone(),
             };
-            let what = format!("sandwich {then:?} scaled {scaled} columns {columns:?} {w}x{m}");
+            let what =
+                format!("sandwich {then:?} scaled {scaled} columns {columns:?} {w}x{m} {form:?}");
             assert_floats(&what, &read_floats(&xb, w * m), &state);
-            assert_blocks(&what, &codes, &records, &fed, m, w);
+            assert_form(&bench, form, &what, (&codes, &records), &fed, m, w);
         }
         println!("{w} by {m}: the norms and the sandwiches answer their references");
     }
@@ -293,49 +355,59 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
 #[ignore = "a card"]
 fn the_geglu_answers_its_reference_bit_for_bit() {
     let bench = bench();
-    let (_module, function) = bench.load(gemma4_geglu_q8_f32(bench.target).expect("geglu"));
-    let mut draw = Draw(0x2545_f491);
-    let layers = 35_usize;
-    // `(w, m, a_row, b_row, layer)`: the feed-forward, and the per-layer gate inside a wider row of its own
-    for (w, m, a_row, b_row, layer) in [
-        (6144_usize, 1_usize, 6144_usize, 6144_usize, 0_usize),
-        (12288, 5, 12288, 12288, 0),
-        (256, 3, 384, layers * 256, 17),
-    ] {
-        let a = draw.values(a_row * m);
-        let b = draw.values(b_row * m);
-        let (ab, bb) = (bench.floats(&a), bench.floats(&b));
-        let b_at = bb
-            .view(layer * 256 * 4, (b_row * m - layer * 256) * 4)
-            .expect("view");
-        let (codes, records) = (bench.zeros(w * m), bench.zeros(w * m / 32 * 8));
-        let config = geglu_launch_config(w as u32, m as u32, a_row as u32, b_row as u32)
-            .expect("geglu launch");
-        bench.run(
-            &function,
-            config,
-            &[
-                Arg::Ptr(&ab),
-                Arg::View(&b_at),
-                Arg::Ptr(&codes),
-                Arg::Ptr(&records),
-                Arg::U32(w as u32),
-                Arg::U32(a_row as u32),
-                Arg::U32(b_row as u32),
-                Arg::U32(m as u32),
-            ],
-        );
-        let product: Vec<f32> = (0..m)
-            .flat_map(|row| {
-                let (a, b) = (&a, &b);
-                (0..w).map(move |column| {
-                    gelu_tanh_reference(a[row * a_row + column])
-                        * b[row * b_row + layer * 256 + column]
+    for form in FORMS {
+        let (_module, function) = bench.load(gemma4_geglu_f32(bench.target, form).expect("geglu"));
+        let mut draw = Draw(0x2545_f491);
+        let layers = 35_usize;
+        // `(w, m, a_row, b_row, layer)`: the feed-forward, and the per-layer gate inside a wider row of its own
+        for (w, m, a_row, b_row, layer) in [
+            (6144_usize, 1_usize, 6144_usize, 6144_usize, 0_usize),
+            (12288, 5, 12288, 12288, 0),
+            (256, 3, 384, layers * 256, 17),
+        ] {
+            let a = draw.values(a_row * m);
+            let b = draw.values(b_row * m);
+            let (ab, bb) = (bench.floats(&a), bench.floats(&b));
+            let b_at = bb
+                .view(layer * 256 * 4, (b_row * m - layer * 256) * 4)
+                .expect("view");
+            let (codes, records) = (bench.zeros(w * m * 4), bench.zeros(w * m / 32 * 8));
+            let config = geglu_launch_config(w as u32, m as u32, a_row as u32, b_row as u32)
+                .expect("geglu launch");
+            bench.run(
+                &function,
+                config,
+                &[
+                    Arg::Ptr(&ab),
+                    Arg::View(&b_at),
+                    Arg::Ptr(&codes),
+                    Arg::Ptr(&records),
+                    Arg::U32(w as u32),
+                    Arg::U32(a_row as u32),
+                    Arg::U32(b_row as u32),
+                    Arg::U32(m as u32),
+                ],
+            );
+            let product: Vec<f32> = (0..m)
+                .flat_map(|row| {
+                    let (a, b) = (&a, &b);
+                    (0..w).map(move |column| {
+                        gelu_tanh_reference(a[row * a_row + column])
+                            * b[row * b_row + layer * 256 + column]
+                    })
                 })
-            })
-            .collect();
-        assert_blocks(&format!("geglu {w}x{m}"), &codes, &records, &product, m, w);
-        println!("geglu {w} by {m}: the reference's blocks");
+                .collect();
+            assert_form(
+                &bench,
+                form,
+                &format!("geglu {w}x{m} {form:?}"),
+                (&codes, &records),
+                &product,
+                m,
+                w,
+            );
+            println!("geglu {w} by {m} {form:?}: the reference's blocks");
+        }
     }
 }
 

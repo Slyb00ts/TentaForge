@@ -731,13 +731,16 @@ impl WholePull {
             Self::Whisper => crate::whisper::whisper_pull(weights, name, pull),
             Self::Tower => crate::vision::tower_pull(weights, name, pull),
             Self::PostNorm => crate::vision::pull_tensor(weights, name, pull),
-            // Gemma 4's program: a vector's values as `f32` (a release's `BF16` widened), an affine matrix laid back
-            // from its resident steps, any other record as it lies
+            // Gemma 4's program: a vector's values as `f32` (a release's `BF16` widened), a resident matrix laid back
+            // from its steps, any other record as it lies
             Self::Record => match pull {
                 crate::weight_fill::Pull::F32s => weights
                     .vector_f32_bytes(name)
                     .map(crate::weight_fill::Pulled::Bytes),
-                crate::weight_fill::Pull::Affine => {
+                // an affine matrix, a Quark release's MXFP4 matrix or its `BF16` table laid back from its resident steps
+                crate::weight_fill::Pull::Affine
+                | crate::weight_fill::Pull::Mxfp4
+                | crate::weight_fill::Pull::Bf16 => {
                     crate::weight_fill::pull_from(weights, name, pull)
                 }
                 _ => weights
