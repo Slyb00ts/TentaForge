@@ -9314,6 +9314,75 @@ fn a_seat_joining_beside_adopted_steps_runs_in_their_pass() {
     }
 }
 
+/// **A promise given back keeps the round's other steps** (ADR-0062 amendment of 2026-12-07): two greedy seats ride
+/// the chain on seats that rewind; after the third round the second seat's request ends and its promise goes
+/// (`reserve_seat` to zero) while the round after is in flight. The first seat then holds its step adopted, nothing is in
+/// flight, and its picks over six more rounds are the unchained road's.
+///
+/// **Mutation (run).** Settle the round with `CutBack` at a promise given back: the first seat holds nothing adopted
+/// and the first assertion fails.
+#[test]
+fn a_promise_given_back_keeps_the_rounds_other_steps() {
+    use crate::execute::{BatchedStep, DecodedRow};
+    let vocab = 8_u32;
+    let slots = [RequestSlotId::new(0), RequestSlotId::new(1)];
+    let run = |chain: bool| {
+        let (mut fixture, mut executor, _binding) =
+            create_model_bound_executor_with_seats(vocab, 4);
+        executor.set_chained_greedy(chain);
+        executor.set_rewinds(true);
+        for slot in slots {
+            executor.reserve_seat(slot, 64).expect("seat reserved");
+            executor.select_row_argmax(slot, true);
+            executor.open_request(slot, false);
+        }
+        let mut state = [(2_u32, 4_u64), (5, 9)];
+        let (mut picks, mut after_end) = (Vec::new(), None);
+        for round in 0..9 {
+            let width = if round < 3 { 2 } else { 1 };
+            let steps: Vec<BatchedStep> = slots[..width]
+                .iter()
+                .zip(&state)
+                .map(|(slot, (token, position))| BatchedStep {
+                    slot: *slot,
+                    token: *token,
+                    position: *position,
+                })
+                .collect();
+            executor.decode_batched(&steps).expect("the batch");
+            for (at, step) in steps.iter().enumerate() {
+                let DecodedRow::Pick(pick) = executor
+                    .decode_greedy(step.slot, step.token, step.position)
+                    .expect("a greedy step")
+                else {
+                    panic!("a marked seat was answered no pick");
+                };
+                picks.push(pick.token);
+                state[at] = (pick.token, step.position + 1);
+            }
+            if round == 2 {
+                executor
+                    .reserve_seat(slots[1], 0)
+                    .expect("the promise given back");
+                after_end = Some((executor.chain_in_flight(), executor.holds_adopted(slots[0])));
+            }
+        }
+        for slot in slots {
+            executor.release_seat(slot).expect("released");
+        }
+        fixture.shutdown();
+        (picks, after_end)
+    };
+    let (plain, _) = run(false);
+    let (chained, after_end) = run(true);
+    assert_eq!(
+        after_end,
+        Some((None, true)),
+        "a promise given back did not keep the other seat's step adopted"
+    );
+    assert_eq!(chained, plain, "a pick moved");
+}
+
 /// **A pick prepared for a step that then reads the row fails closed.**
 #[test]
 fn a_pick_is_never_read_as_a_row() {

@@ -4945,6 +4945,7 @@ impl AdapterModelStepExecutor {
         let Some(live) = self.chained.take() else {
             return;
         };
+        let started = std::time::Instant::now();
         // A row behind a pick that is no token answers no token and nothing else (the no-token
         // rows amendment of 2026-11-06); the other rows answer their own picks.
         let picks = self.collect_chained(
@@ -4958,6 +4959,18 @@ impl AdapterModelStepExecutor {
                     })
             },
         );
+        if hot_trace::round_trace() && settle != RewindingSettle::AdoptAll {
+            let kind = match settle {
+                RewindingSettle::CutBack => "settle-cut",
+                _ => "settle-beside",
+            };
+            hot_trace::round_line(
+                kind,
+                live.entries.len(),
+                live.entries.len(),
+                started.elapsed(),
+            );
+        }
         self.settle_picks(&live.entries, picks, settle);
     }
 
@@ -5509,11 +5522,16 @@ impl AdapterModelStepExecutor {
     /// one AMD card at 32 clients: 189 to 200 pauses against the unchained road's 115, TTFT +8 %). Called once the
     /// round's own picks are held, so the adopted picks are never taken for a replaced slot's.
     fn land_before_a_prompt(&mut self) {
+        let started = std::time::Instant::now();
+        let seats = self.chained.as_ref().map_or(0, |live| live.entries.len());
         if let Some((entries, picks)) = self.landed.take() {
             self.settle_picks(&entries, Ok(picks), RewindingSettle::AdoptAll);
         }
         if self.next_call == tenta_schedule::planner::NextCall::Prompt {
             self.settle_chain(RewindingSettle::AdoptAll);
+            if hot_trace::round_trace() && seats > 0 {
+                hot_trace::round_line("chain-in", seats, seats, started.elapsed());
+            }
         }
     }
 
@@ -9137,12 +9155,20 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     ) -> ServingResult<Option<(usize, usize)>> {
         // A seat with a chained step in flight refuses a reservation (`BUSY`, ABI 44): the round
         // is settled first, cut back or adopted, as every other word on the seat settles it.
+        // **A promise given back (its request ended) keeps the round's other steps** (ADR-0062 amendment of
+        // 2026-12-07): they are adopted and answer the round after, and only this seat's step is cut back. Cut back
+        // whole, every request's end threw a whole decode pass away (Bielik 7B on AMD at 32 clients: 32 passes of 26
+        // to 30 ms in a 22 s window).
         if self
             .chained
             .as_ref()
             .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))
         {
-            self.settle_chain(RewindingSettle::CutBack);
+            self.settle_chain(if positions == 0 {
+                RewindingSettle::AdoptBeside(slot)
+            } else {
+                RewindingSettle::CutBack
+            });
         }
         // A seat that rewinds whose promise goes (its request ended) is described as its request left it: an adopted
         // step the request did not take is cut back.
