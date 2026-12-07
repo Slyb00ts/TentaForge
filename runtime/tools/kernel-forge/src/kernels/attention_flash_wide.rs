@@ -519,8 +519,11 @@ pub(crate) struct Gemma4AttentionProgram {
 /// **Every Gemma 4 attention program the AMD backend carries**, two a file the engine computes: E2B's (eight heads
 /// over one key head, a window of 512, a pool row of 512), E4B's (two key heads, a row of 1,024), the 12B's (sixteen
 /// heads over eight sliding key heads and one full, a window of 1,024, a row of 2,048) and the 31B's (thirty-two heads
-/// over sixteen sliding key heads and four full, a window of 1,024, a row of 4,096).
-pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 8] = {
+/// over sixteen sliding key heads and four full, a window of 1,024, a row of 4,096), and the shares a rank of a pair
+/// attends (ADR-0049 amendment of 2026-12-06), its pool row its widest owning layer's: the 31B's full layers' sixteen
+/// heads over two key heads (a row of 2,048), the 12B's eight heads over four sliding key heads and its one full (a row
+/// of 1,024), and E2B's and E4B's four heads over one key head of either kind (a row of 512).
+pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 13] = {
     const fn program(
         heads: usize,
         key_heads: usize,
@@ -618,6 +621,56 @@ pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 8] = {
             (
                 "gemma4-attention-tiled-full-q32-kv4",
                 "gemma4_attention_tiled_full_q32_kv4_gfx1201_v1.s",
+            ),
+        ),
+        program(
+            16,
+            2,
+            None,
+            2048,
+            (
+                "gemma4-attention-tiled-full-q16-kv2",
+                "gemma4_attention_tiled_full_q16_kv2_gfx1201_v1.s",
+            ),
+        ),
+        program(
+            8,
+            4,
+            Some(1024),
+            1024,
+            (
+                "gemma4-attention-tiled-sliding-q8-kv4",
+                "gemma4_attention_tiled_sliding_q8_kv4_gfx1201_v1.s",
+            ),
+        ),
+        program(
+            8,
+            1,
+            None,
+            1024,
+            (
+                "gemma4-attention-tiled-full-q8-kv1-row1024",
+                "gemma4_attention_tiled_full_q8_kv1_row1024_gfx1201_v1.s",
+            ),
+        ),
+        program(
+            4,
+            1,
+            Some(512),
+            512,
+            (
+                "gemma4-attention-tiled-sliding-q4-kv1",
+                "gemma4_attention_tiled_sliding_q4_kv1_gfx1201_v1.s",
+            ),
+        ),
+        program(
+            4,
+            1,
+            None,
+            512,
+            (
+                "gemma4-attention-tiled-full-q4-kv1",
+                "gemma4_attention_tiled_full_q4_kv1_gfx1201_v1.s",
             ),
         ),
     ]

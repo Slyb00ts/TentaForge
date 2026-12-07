@@ -193,9 +193,11 @@ use super::{
 };
 use super::{
     gemma4_attention_tiled_full_kv2_program, gemma4_attention_tiled_full_program,
-    gemma4_attention_tiled_full_q16_kv1_program, gemma4_attention_tiled_full_q32_kv4_program,
-    gemma4_attention_tiled_sliding_kv2_program, gemma4_attention_tiled_sliding_program,
-    gemma4_attention_tiled_sliding_q16_kv8_program,
+    gemma4_attention_tiled_full_q4_kv1_program, gemma4_attention_tiled_full_q8_kv1_row1024_program,
+    gemma4_attention_tiled_full_q16_kv1_program, gemma4_attention_tiled_full_q16_kv2_program,
+    gemma4_attention_tiled_full_q32_kv4_program, gemma4_attention_tiled_sliding_kv2_program,
+    gemma4_attention_tiled_sliding_program, gemma4_attention_tiled_sliding_q4_kv1_program,
+    gemma4_attention_tiled_sliding_q8_kv4_program, gemma4_attention_tiled_sliding_q16_kv8_program,
     gemma4_attention_tiled_sliding_q32_kv16_program, gemma4_gather_program,
     gemma4_gelu_gate_program, gemma4_interleave_program, gemma4_norm_program,
     gemma4_norm_wide_program, gemma4_scale_add_program, gemma4_soft_cap_program,
@@ -1308,6 +1310,13 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
             gemma4_attention_tiled_sliding_q32_kv16_spec()
         }
         Gemma4Kernel::AttentionTiledFullQ32Kv4 => gemma4_attention_tiled_full_q32_kv4_spec(),
+        Gemma4Kernel::AttentionTiledFullQ16Kv2 => gemma4_attention_tiled_full_q16_kv2_spec(),
+        Gemma4Kernel::AttentionTiledSlidingQ8Kv4 => gemma4_attention_tiled_sliding_q8_kv4_spec(),
+        Gemma4Kernel::AttentionTiledFullQ8Kv1Row1024 => {
+            gemma4_attention_tiled_full_q8_kv1_row1024_spec()
+        }
+        Gemma4Kernel::AttentionTiledSlidingQ4Kv1 => gemma4_attention_tiled_sliding_q4_kv1_spec(),
+        Gemma4Kernel::AttentionTiledFullQ4Kv1 => gemma4_attention_tiled_full_q4_kv1_spec(),
         _ => unreachable!("a dense program is built by its own module"),
     }
 }
@@ -1447,6 +1456,71 @@ fn gemma4_attention_tiled_full_q32_kv4_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001f,
         source_bytes: Gemma4Kernel::AttentionTiledFullQ32Kv4.source_ir(),
         program: gemma4_attention_tiled_full_q32_kv4_program().to_vec(),
+    }
+}
+
+/// The tiled attention on matrix instructions of the 31B's full layers on a rank of a pair (sixteen heads over two key
+/// heads of 512, a pool row of 2,048): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_full_q16_kv2_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-full-q16-kv2-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledFullQ16Kv2.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledFullQ16Kv2.source_ir(),
+        program: gemma4_attention_tiled_full_q16_kv2_program().to_vec(),
+    }
+}
+
+/// The tiled attention on matrix instructions of the 12B's sliding layers on a rank of a pair (eight heads over four
+/// key heads of 256, a window of 1,024, a pool row of 1,024): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_sliding_q8_kv4_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-sliding-q8-kv4-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledSlidingQ8Kv4.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledSlidingQ8Kv4.source_ir(),
+        program: gemma4_attention_tiled_sliding_q8_kv4_program().to_vec(),
+    }
+}
+
+/// The tiled attention on matrix instructions of the 12B's full layers on a rank of a pair (eight heads over its one
+/// key head of 512, a pool row of 1,024): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_full_q8_kv1_row1024_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-full-q8-kv1-row1024-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledFullQ8Kv1Row1024.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledFullQ8Kv1Row1024.source_ir(),
+        program: gemma4_attention_tiled_full_q8_kv1_row1024_program().to_vec(),
+    }
+}
+
+/// The tiled attention on matrix instructions of E2B's and E4B's sliding layers on a rank of a pair (four heads over
+/// one key head of 256, a window of 512, a pool row of 512): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_sliding_q4_kv1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-sliding-q4-kv1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledSlidingQ4Kv1.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledSlidingQ4Kv1.source_ir(),
+        program: gemma4_attention_tiled_sliding_q4_kv1_program().to_vec(),
+    }
+}
+
+/// The tiled attention on matrix instructions of E2B's and E4B's full layers on a rank of a pair (four heads over one
+/// key head of 512, a pool row of 512): thirty-two granules, denormals kept.
+fn gemma4_attention_tiled_full_q4_kv1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-tiled-full-q4-kv1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionTiledFullQ4Kv1.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionTiledFullQ4Kv1.source_ir(),
+        program: gemma4_attention_tiled_full_q4_kv1_program().to_vec(),
     }
 }
 
@@ -6535,6 +6609,21 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-gemma4-attention-tiled-full-q32-kv4-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullQ32Kv4))
+        }
+        "gfx1201-gemma4-attention-tiled-full-q16-kv2-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullQ16Kv2))
+        }
+        "gfx1201-gemma4-attention-tiled-sliding-q8-kv4-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledSlidingQ8Kv4))
+        }
+        "gfx1201-gemma4-attention-tiled-full-q8-kv1-row1024-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullQ8Kv1Row1024))
+        }
+        "gfx1201-gemma4-attention-tiled-sliding-q4-kv1-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledSlidingQ4Kv1))
+        }
+        "gfx1201-gemma4-attention-tiled-full-q4-kv1-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullQ4Kv1))
         }
         "gfx1201-gemma4-gather-v1" => Ok(gemma4_gather_spec()),
         "gfx1201-gemma4-scale-add-v1" => Ok(gemma4_scale_add_spec()),

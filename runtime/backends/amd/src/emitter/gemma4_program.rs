@@ -118,6 +118,16 @@ pub(crate) enum Gemma4Kernel {
     /// layers' (thirty-two heads over four key heads), a pool row of 4,096 halves.
     AttentionTiledSlidingQ32Kv16,
     AttentionTiledFullQ32Kv4,
+    /// **The shares a rank of a pair attends** (ADR-0049 amendment of 2026-12-06), a rank's pool row its widest owning
+    /// layer's (`KvRows::of` of the rank's shape): the 31B's full layers' sixteen heads over two key heads (a row of
+    /// 2,048, its sliding share the existing [`Self::AttentionTiledSlidingQ16Kv8`]), the 12B's eight heads over four
+    /// sliding key heads and over its one full key head (a row of 1,024), and E2B's and E4B's four heads over one key
+    /// head of either kind (a row of 512).
+    AttentionTiledFullQ16Kv2,
+    AttentionTiledSlidingQ8Kv4,
+    AttentionTiledFullQ8Kv1Row1024,
+    AttentionTiledSlidingQ4Kv1,
+    AttentionTiledFullQ4Kv1,
     /// The final logit soft-cap of a sampled row (ABI 71, ADR-0016 amendment of 2026-12-02 decision 8):
     /// `tenta_numerics::tenta_soft_cap` in place, before the row's sampled pick.
     SoftCap,
@@ -132,7 +142,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 33] = [
+    pub(crate) const ALL: [Self; 38] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -162,6 +172,11 @@ impl Gemma4Kernel {
         Self::NormWide,
         Self::AttentionTiledSlidingQ32Kv16,
         Self::AttentionTiledFullQ32Kv4,
+        Self::AttentionTiledFullQ16Kv2,
+        Self::AttentionTiledSlidingQ8Kv4,
+        Self::AttentionTiledFullQ8Kv1Row1024,
+        Self::AttentionTiledSlidingQ4Kv1,
+        Self::AttentionTiledFullQ4Kv1,
         Self::SoftCap,
         Self::Interleave,
         Self::Elementwise,
@@ -218,13 +233,18 @@ impl Gemma4Kernel {
             Self::AttentionTiledSliding
             | Self::AttentionTiledSlidingKv2
             | Self::AttentionTiledSlidingQ16Kv8
-            | Self::AttentionTiledSlidingQ32Kv16 => {
+            | Self::AttentionTiledSlidingQ32Kv16
+            | Self::AttentionTiledSlidingQ8Kv4
+            | Self::AttentionTiledSlidingQ4Kv1 => {
                 32 * gemma4_walk_rule(GEMMA4_TARGET).sliding_waves as u16
             }
             Self::AttentionTiledFull
             | Self::AttentionTiledFullKv2
             | Self::AttentionTiledFullQ16Kv1
-            | Self::AttentionTiledFullQ32Kv4 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
+            | Self::AttentionTiledFullQ32Kv4
+            | Self::AttentionTiledFullQ16Kv2
+            | Self::AttentionTiledFullQ8Kv1Row1024
+            | Self::AttentionTiledFullQ4Kv1 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
             // the dense engine's, answered above
             _ => 0,
         }
@@ -263,7 +283,12 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ16Kv8
             | Self::AttentionTiledFullQ16Kv1
             | Self::AttentionTiledSlidingQ32Kv16
-            | Self::AttentionTiledFullQ32Kv4 => TILED_KERNARG_BYTES,
+            | Self::AttentionTiledFullQ32Kv4
+            | Self::AttentionTiledFullQ16Kv2
+            | Self::AttentionTiledSlidingQ8Kv4
+            | Self::AttentionTiledFullQ8Kv1Row1024
+            | Self::AttentionTiledSlidingQ4Kv1
+            | Self::AttentionTiledFullQ4Kv1 => TILED_KERNARG_BYTES,
         }
     }
 
@@ -282,12 +307,17 @@ impl Gemma4Kernel {
             Self::AttentionTiledFull
             | Self::AttentionTiledFullKv2
             | Self::AttentionTiledFullQ16Kv1
-            | Self::AttentionTiledFullQ32Kv4 => GEMMA4_FULL_GROUP_SEGMENT,
+            | Self::AttentionTiledFullQ32Kv4
+            | Self::AttentionTiledFullQ16Kv2
+            | Self::AttentionTiledFullQ8Kv1Row1024
+            | Self::AttentionTiledFullQ4Kv1 => GEMMA4_FULL_GROUP_SEGMENT,
             // the sliding walk's fold
             Self::AttentionTiledSliding
             | Self::AttentionTiledSlidingKv2
             | Self::AttentionTiledSlidingQ16Kv8
-            | Self::AttentionTiledSlidingQ32Kv16 => GEMMA4_SLIDING_GROUP_SEGMENT,
+            | Self::AttentionTiledSlidingQ32Kv16
+            | Self::AttentionTiledSlidingQ8Kv4
+            | Self::AttentionTiledSlidingQ4Kv1 => GEMMA4_SLIDING_GROUP_SEGMENT,
             _ => 0,
         }
     }
@@ -310,6 +340,11 @@ impl Gemma4Kernel {
             Self::AttentionTiledFullQ16Kv1 => b"tf.gemma4.att_f16k1",
             Self::AttentionTiledSlidingQ32Kv16 => b"tf.gemma4.att_s32k16",
             Self::AttentionTiledFullQ32Kv4 => b"tf.gemma4.att_f32k4",
+            Self::AttentionTiledFullQ16Kv2 => b"tf.gemma4.att_f16k2",
+            Self::AttentionTiledSlidingQ8Kv4 => b"tf.gemma4.att_s8k4",
+            Self::AttentionTiledFullQ8Kv1Row1024 => b"tf.gemma4.att_f8k1r",
+            Self::AttentionTiledSlidingQ4Kv1 => b"tf.gemma4.att_s4k1",
+            Self::AttentionTiledFullQ4Kv1 => b"tf.gemma4.att_f4k1",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -347,6 +382,17 @@ impl Gemma4Kernel {
                 emitter.emit_gemma4_attention_tiled_sliding_q32_kv16()
             }
             Self::AttentionTiledFullQ32Kv4 => emitter.emit_gemma4_attention_tiled_full_q32_kv4(),
+            Self::AttentionTiledFullQ16Kv2 => emitter.emit_gemma4_attention_tiled_full_q16_kv2(),
+            Self::AttentionTiledSlidingQ8Kv4 => {
+                emitter.emit_gemma4_attention_tiled_sliding_q8_kv4()
+            }
+            Self::AttentionTiledFullQ8Kv1Row1024 => {
+                emitter.emit_gemma4_attention_tiled_full_q8_kv1_row1024()
+            }
+            Self::AttentionTiledSlidingQ4Kv1 => {
+                emitter.emit_gemma4_attention_tiled_sliding_q4_kv1()
+            }
+            Self::AttentionTiledFullQ4Kv1 => emitter.emit_gemma4_attention_tiled_full_q4_kv1(),
             _ => unreachable!("a dense program is built above"),
         }
     }
@@ -1315,6 +1361,11 @@ impl Gemma4Kernel {
             Self::AttentionTiledFullQ16Kv1 => (16, 1, None, 2048),
             Self::AttentionTiledSlidingQ32Kv16 => (32, 16, Some(1024), 4096),
             Self::AttentionTiledFullQ32Kv4 => (32, 4, None, 4096),
+            Self::AttentionTiledFullQ16Kv2 => (16, 2, None, 2048),
+            Self::AttentionTiledSlidingQ8Kv4 => (8, 4, Some(1024), 1024),
+            Self::AttentionTiledFullQ8Kv1Row1024 => (8, 1, None, 1024),
+            Self::AttentionTiledSlidingQ4Kv1 => (4, 1, Some(512), 512),
+            Self::AttentionTiledFullQ4Kv1 => (4, 1, None, 512),
             _ => return None,
         };
         Some(TiledShape {
@@ -1452,6 +1503,11 @@ mod tests {
                 shape(16, 1, None, 2048),
                 shape(32, 16, Some(1024), 4096),
                 shape(32, 4, None, 4096),
+                shape(16, 2, None, 2048),
+                shape(8, 4, Some(1024), 1024),
+                shape(8, 1, None, 1024),
+                shape(4, 1, Some(512), 512),
+                shape(4, 1, None, 512),
             ]
             .map(tiled_attention),
             [
@@ -1463,13 +1519,18 @@ mod tests {
                 Some(Gemma4Kernel::AttentionTiledFullQ16Kv1),
                 Some(Gemma4Kernel::AttentionTiledSlidingQ32Kv16),
                 Some(Gemma4Kernel::AttentionTiledFullQ32Kv4),
+                Some(Gemma4Kernel::AttentionTiledFullQ16Kv2),
+                Some(Gemma4Kernel::AttentionTiledSlidingQ8Kv4),
+                Some(Gemma4Kernel::AttentionTiledFullQ8Kv1Row1024),
+                Some(Gemma4Kernel::AttentionTiledSlidingQ4Kv1),
+                Some(Gemma4Kernel::AttentionTiledFullQ4Kv1),
             ]
         );
         // a window, a group or a row the table does not hold is no program's
         for missing in [
             shape(8, 1, Some(1024), 512),
             shape(16, 8, Some(512), 2048),
-            shape(16, 2, None, 2048),
+            shape(16, 2, None, 1024),
             shape(16, 1, None, 4096),
             shape(32, 16, Some(1024), 2048),
             shape(32, 8, None, 4096),

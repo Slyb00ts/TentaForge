@@ -1414,6 +1414,26 @@ const EVERY: &[(&str, &str)] = &[
         "gemma4-attention-tiled-full-q32-kv4",
         "gemma4_attention_tiled_full_q32_kv4",
     ),
+    (
+        "gemma4-attention-tiled-full-q16-kv2",
+        "gemma4_attention_tiled_full_q16_kv2",
+    ),
+    (
+        "gemma4-attention-tiled-sliding-q8-kv4",
+        "gemma4_attention_tiled_sliding_q8_kv4",
+    ),
+    (
+        "gemma4-attention-tiled-full-q8-kv1-row1024",
+        "gemma4_attention_tiled_full_q8_kv1_row1024",
+    ),
+    (
+        "gemma4-attention-tiled-sliding-q4-kv1",
+        "gemma4_attention_tiled_sliding_q4_kv1",
+    ),
+    (
+        "gemma4-attention-tiled-full-q4-kv1",
+        "gemma4_attention_tiled_full_q4_kv1",
+    ),
     ("gemma4-gather", "gemma4_gather"),
     ("gemma4-scale-add", "gemma4_scale_add"),
     ("gemma4-soft-cap", "gemma4_soft_cap"),

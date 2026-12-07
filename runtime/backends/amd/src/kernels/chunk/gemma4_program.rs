@@ -1320,6 +1320,11 @@ mod tests {
             "full_q16_kv1",
             "sliding_q32_kv16",
             "full_q32_kv4",
+            "full_q16_kv2",
+            "sliding_q8_kv4",
+            "full_q8_kv1_row1024",
+            "sliding_q4_kv1",
+            "full_q4_kv1",
         ] {
             let source = read(&format!("gemma4_attention_tiled_{shape}"));
             let tile = source.contains("s_addc_u32 s37, s9, s39")

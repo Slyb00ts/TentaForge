@@ -1775,7 +1775,6 @@ fn attention_queries(rows: usize, width: usize, seed: u64) -> Vec<f32> {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_attention_answers_the_reference_alone_and_in_a_batch() {
-    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
     let context = card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let twelve = tenta_execution_artifact::gemma4_12b_block()
@@ -1812,62 +1811,161 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
         ),
     ] {
         assert_eq!((rows.rows(), rows.row_elements()), packed, "{name}");
-        let pool = Pool::new(&rows);
-        let cards = PoolCards::new(&context, &pool);
-        let mut readings = Vec::new();
-        for &layer in read {
-            let kv = shape.layer_kv(layer).expect("an attention layer");
-            let place = rows.place(layer).expect("a place");
-            assert_eq!(rows.place(kv.producer), Some(place), "{name} layer {layer}");
-            readings.push((layer, kv.owns(layer), kv.widths.window, place, kv.widths));
-        }
-        for (layer, owns, window, place, widths) in readings {
-            let reading = Reading {
-                place,
-                heads,
-                key_heads: widths.kv_elements / widths.head_dim,
-                head: widths.head_dim,
-                window,
-            };
-            let queries = attention_queries(
-                ATTENTION_ROWS.len(),
-                heads * reading.head,
-                (reading.head + place.row * 7 + place.offset) as u64,
-            );
-            let want = attention_reference(&pool, &queries, &ATTENTION_ROWS, reading);
-            let batch = attention_on_card(
-                &context,
-                &mut runner,
-                (&pool, &cards),
-                &queries,
-                &ATTENTION_ROWS,
-                reading,
-            );
-            let worst = batch
-                .iter()
-                .zip(&want)
-                .map(|(got, want)| (f64::from(*got) - want).abs())
-                .fold(0.0_f64, f64::max)
-                / 0.8;
-            let differing = alone_against_batch(
-                &context,
-                &mut runner,
-                (&pool, &cards),
-                &queries,
-                &ATTENTION_ROWS,
-                reading,
-                &batch,
-            );
-            println!(
-                "gemma4_attention {name} layer={layer} owns={owns} place={}+{} head={} window={window:?} rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
-                place.row,
-                place.offset,
-                reading.head,
-                ATTENTION_ROWS.len()
-            );
-            assert!(worst <= TOLERANCE, "{name} layer {layer}: worst {worst:e}");
-            assert_eq!(differing, 0, "{name} layer {layer}");
-        }
+        attention_answers_the_reference(
+            (&context, &mut runner),
+            (name, &shape, &rows, heads),
+            read,
+        );
+    }
+}
+
+/// **A rank's share of a pair's attention**: `shape` with its query heads halved and each kind's key heads its card's
+/// (half of them, a lone key head replicated on both cards, `residency::AttentionSplit::query_heads`), the rank's pool
+/// rows `tenta_pool_runtime::KvRows` packs of it.
+fn pair_rank(shape: &ModelShape) -> (ModelShape, KvRows) {
+    let layout = shape.kv_layout.expect("a Gemma 4 layout");
+    let share = |kind: AttentionWidths| AttentionWidths {
+        kv_elements: (kind.kv_elements / kind.head_dim).div_ceil(2) * kind.head_dim,
+        ..kind
+    };
+    let windowed: Vec<bool> = (0..layout.layers())
+        .map(|layer| layout.is_windowed(layer))
+        .collect();
+    let rank = ModelShape {
+        query_heads: shape.query_heads / 2,
+        kv_layout: Some(
+            KvLayout::new(
+                &windowed,
+                layout.owning_layers(),
+                share(layout.windowed_kind()),
+                share(layout.full_kind()),
+            )
+            .expect("the rank's layout"),
+        ),
+        ..*shape
+    };
+    let rows = KvRows::of(&rank).expect("the rank's rows");
+    (rank, rows)
+}
+
+/// **A rank of a pair attends its share by the program of its own shape, within the reference's bound and alone equal to
+/// batch** (ADR-0049 amendment of 2026-12-06, (b)'s bar): each size's rank shape (half the query heads, half the key
+/// heads or a lone one replicated, the rank's pool row its widest owning layer's) is read by a program of the table at
+/// every layer kind, owning and shared: the 31B's sixteen heads over eight sliding key heads and two full (rows of
+/// 2,048), the 12B's eight over four sliding and its one full (rows of 1,024), and E2B's and E4B's four over one of
+/// either kind (rows of 512), against the same reference as [`the_attention_answers_the_reference_alone_and_in_a_batch`].
+///
+/// **Mutation caught.** A rank program's group, row or window off its shape (a query head reading another key head, a
+/// layer read at the whole card's stride) moves its rows past the bound.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_pair_ranks_attention_answers_the_reference_alone_and_in_a_batch() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let block_shape = |block: tenta_execution_artifact::ExecutionArtifactResult<
+        tenta_execution_artifact::Gemma4Metadata,
+    >| {
+        block
+            .and_then(|block| block.model_shape())
+            .expect("a block's shape")
+    };
+    let small = |(name, layers, owning, key_heads, period): Model| {
+        (name, layout(layers, owning, key_heads, period).0)
+    };
+    for ((name, whole), read, packed) in [
+        (small(E2B), &[0_usize, 1, 4, 13, 14, 15, 19][..], 512),
+        (small(E4B), &[0, 1, 2, 5, 6, 22, 23, 34, 41][..], 512),
+        (
+            (
+                "12b",
+                block_shape(tenta_execution_artifact::gemma4_12b_block()),
+            ),
+            &[0, 1, 5, 6, 11, 17, 23, 46, 47][..],
+            1024,
+        ),
+        (
+            (
+                "31b",
+                block_shape(tenta_execution_artifact::gemma4_31b_block()),
+            ),
+            &[0, 1, 5, 6, 11, 17, 23, 58, 59][..],
+            2048,
+        ),
+    ] {
+        let (rank, rows) = pair_rank(&whole);
+        assert_eq!(rows.row_elements(), packed, "{name}");
+        attention_answers_the_reference(
+            (&context, &mut runner),
+            (name, &rank, &rows, rank.query_heads),
+            read,
+        );
+    }
+}
+
+/// **Every layer of `read` on `shape`'s pool of `rows`, `heads` query heads a layer, answers the reference within 2^-7
+/// of the values' largest magnitude and alone its bits in the batch** (the attention tests' one check; the tolerance's
+/// measure is [`the_attention_answers_the_reference_alone_and_in_a_batch`]'s).
+fn attention_answers_the_reference(
+    (context, runner): (&NativeContext, &mut WhisperRunner<Gemma4Kernel>),
+    (name, shape, rows, heads): (&str, &ModelShape, &KvRows, usize),
+    read: &[usize],
+) {
+    const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
+    let pool = Pool::new(rows);
+    let cards = PoolCards::new(context, &pool);
+    let mut readings = Vec::new();
+    for &layer in read {
+        let kv = shape.layer_kv(layer).expect("an attention layer");
+        let place = rows.place(layer).expect("a place");
+        assert_eq!(rows.place(kv.producer), Some(place), "{name} layer {layer}");
+        readings.push((layer, kv.owns(layer), kv.widths.window, place, kv.widths));
+    }
+    for (layer, owns, window, place, widths) in readings {
+        let reading = Reading {
+            place,
+            heads,
+            key_heads: widths.kv_elements / widths.head_dim,
+            head: widths.head_dim,
+            window,
+        };
+        let queries = attention_queries(
+            ATTENTION_ROWS.len(),
+            heads * reading.head,
+            (reading.head + place.row * 7 + place.offset) as u64,
+        );
+        let want = attention_reference(&pool, &queries, &ATTENTION_ROWS, reading);
+        let batch = attention_on_card(
+            context,
+            runner,
+            (&pool, &cards),
+            &queries,
+            &ATTENTION_ROWS,
+            reading,
+        );
+        let worst = batch
+            .iter()
+            .zip(&want)
+            .map(|(got, want)| (f64::from(*got) - want).abs())
+            .fold(0.0_f64, f64::max)
+            / 0.8;
+        let differing = alone_against_batch(
+            context,
+            runner,
+            (&pool, &cards),
+            &queries,
+            &ATTENTION_ROWS,
+            reading,
+            &batch,
+        );
+        println!(
+            "gemma4_attention {name} layer={layer} owns={owns} place={}+{} head={} window={window:?} rows={} worst_relative={worst:.3e} alone_against_batch={differing}",
+            place.row,
+            place.offset,
+            reading.head,
+            ATTENTION_ROWS.len()
+        );
+        assert!(worst <= TOLERANCE, "{name} layer {layer}: worst {worst:e}");
+        assert_eq!(differing, 0, "{name} layer {layer}");
     }
 }
 
