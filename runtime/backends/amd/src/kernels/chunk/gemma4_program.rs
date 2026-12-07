@@ -356,6 +356,7 @@ impl NativePrefillEngine {
             weights,
             constants,
             self.geometry.positions(),
+            None,
         )?);
         Ok(())
     }

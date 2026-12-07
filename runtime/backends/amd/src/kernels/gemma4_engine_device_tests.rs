@@ -143,6 +143,7 @@ impl Image {
             },
             &self.constants,
             size.positions,
+            None,
         )
         .expect("the engine");
         let pool = TestPool::new(context, &engine, size);
@@ -1117,6 +1118,7 @@ fn the_table_read_from_host_memory_answers_the_cards_bits() {
         },
         &image.constants,
         POOL.positions,
+        None,
     );
     match refused {
         Ok(_) => panic!("a table part past its host pages was taken"),

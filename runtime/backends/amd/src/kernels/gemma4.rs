@@ -50,6 +50,7 @@ use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use std::io;
 use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_core_types::{AttentionWidths, KvLayout, ModelShape};
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
 use tenta_execution_artifact::{
     GEMMA4_F16, GEMMA4_F32, GEMMA4_FULL_ATTENTION, GEMMA4_Q6_K, GEMMA4_TABLE_SOURCE,
@@ -61,6 +62,10 @@ use tenta_schedule::rotary::{
     PerLayerScales, divided_frequencies, half_frequencies, rotary_angles,
 };
 use tenta_schedule::shared_kv::{RowsRead, rows_read, skip_from};
+use tenta_tensor_parallel::partition::{AttentionShare, feed_forward_shares, pair_runs_today};
+use tenta_tensor_parallel::residency::{
+    AttentionInputs, AttentionSplit, ShapeFacts, ShardEngine, layer_attention_split,
+};
 
 /// Rows one prompt wave carries, as the dense engine's `CHUNK_TOKENS` (a served chunk of 256 tokens is one wave); the
 /// host's pass ceiling of 128 rows bounds a step's seats, not this.
@@ -141,6 +146,20 @@ impl Plane {
     fn interleaves(self) -> bool {
         (self.kind == Kind::Q40 || self.head)
             && self.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS)
+    }
+
+    /// Bytes of one of the plane's rows, row-major.
+    fn row_bytes(self) -> u64 {
+        ((self.columns / 256) * kernel_block_bytes(self.kind)) as u64
+    }
+
+    /// **Rows `rows` of the plane, row-major as the file stores it**: one run of the arena.
+    fn rows_of(self, rows: std::ops::Range<usize>) -> Self {
+        Self {
+            offset: self.offset + rows.start as u64 * self.row_bytes(),
+            rows: rows.len(),
+            ..self
+        }
     }
 
     /// The plane as the product table reads it.
@@ -242,7 +261,9 @@ struct Layer {
     lane: usize,
     slot: usize,
     head: usize,
-    /// The layer's key/value heads (the 12B's eight on a sliding layer and one on a full one).
+    /// **The query heads the card attends** (the model's on a whole card, its share's on a rank of a group).
+    query_heads: usize,
+    /// The layer's key/value heads (the 12B's eight on a sliding layer and one on a full one; a rank's its share's).
     kv_heads: usize,
     /// **Whether the layer's values are its keys' projection** (a full layer of the 12B and the 31B, which carries no
     /// `attn_v`): the value norm reads the key's rows as the product wrote them, before the key's norm and rotary.
@@ -428,7 +449,6 @@ impl Gemma4Run<'_> {
 #[derive(Clone, Debug)]
 struct Figures {
     hidden: usize,
-    query_heads: usize,
     vocabulary: usize,
     per_layer: usize,
     epsilon: f32,
@@ -478,7 +498,6 @@ impl Figures {
             .unwrap_or(0);
         Self {
             hidden,
-            query_heads,
             vocabulary: count(block.vocabulary),
             per_layer,
             epsilon: f32::from_bits(block.epsilon_bits),
@@ -841,6 +860,230 @@ pub(crate) fn layer_attention(
     })
 }
 
+/// **A rank of a Gemma 4 tensor group** (ADR-0049 amendment of 2026-12-06, a layer's own cut): its place in the group
+/// and the part of the model's weights arena its card holds, `tenta_tensor_parallel::residency`'s ranges packed in
+/// arena order (`StageWindow`): every replicated plane whole, and of each layer its query heads' rows of `attn_q`, its
+/// key heads' rows of `attn_k` and `attn_v` (a replicated key head on each card that reads it), its query heads'
+/// columns of `attn_output`, its share of the feed-forward's rows of `ffn_gate` and `ffn_up` and of its columns of
+/// `ffn_down`. Every plane is found by the model's offset and read where the window packs it
+/// ([`crate::kernels::tiers::StageWindow::local`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Gemma4Share {
+    pub(crate) rank: usize,
+    pub(crate) ranks: usize,
+    pub(crate) window: crate::kernels::tiers::StageWindow,
+}
+
+/// **The residency rule's figures of a Gemma 4 shape**: the dense engine's (ADR-0049 amendment of 2026-12-06, the
+/// engine of a shape of layer kinds), with the shape's layer kinds, so every layer is cut by its own kind.
+#[must_use]
+pub(crate) const fn gemma4_facts(shape: &ModelShape) -> ShapeFacts {
+    ShapeFacts {
+        engine: ShardEngine::Dense,
+        layers: shape.layers,
+        query_heads: shape.query_heads,
+        kv_heads: shape.kv_heads,
+        head_dim: shape.head_dim,
+        recurrence: None,
+        layer_kinds: shape.kv_layout,
+    }
+}
+
+/// The refusal of a Gemma 4 group a layer of which the rule keeps whole: no rank of it can be cut.
+pub(crate) const RANK_WHOLE_LAYER_REFUSED: &str =
+    "a Gemma 4 group a layer of which the residency rule keeps whole";
+
+/// **Rank `rank`'s heads of every layer of `shape` in a group of `ranks`**: each layer's own cut
+/// (`residency::layer_attention_split` with no input keeping the attention whole, as `ShardModel::split_runs` cuts the
+/// rank's runs), its query heads and the key heads they read (a shared layer its producer's kind's). One card is every
+/// layer's every head.
+///
+/// # Errors
+///
+/// A shape of no layer kinds, a layer the rule keeps whole in a group ([`RANK_WHOLE_LAYER_REFUSED`]), or a rank whose
+/// query heads differ between layers (its block states one count).
+pub(crate) fn gemma4_rank_heads(
+    shape: &ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<Vec<AttentionShare>> {
+    let facts = gemma4_facts(shape);
+    if facts.layer_kinds.is_none() {
+        return Err(invalid("a Gemma 4 shape that states no layer kinds"));
+    }
+    let heads = (0..shape.layers)
+        .map(|layer| {
+            if ranks < 2 {
+                return Ok(AttentionShare {
+                    query: 0..shape.query_heads,
+                    key: 0..facts.of_layer(layer).kv_heads,
+                });
+            }
+            match layer_attention_split(&facts, layer, ranks, AttentionInputs::default()) {
+                AttentionSplit::KeyHeads(shares) | AttentionSplit::QueryHeads(shares) => shares
+                    .into_iter()
+                    .nth(rank)
+                    .ok_or_else(|| invalid("a Gemma 4 rank past its group")),
+                AttentionSplit::Whole(_) | AttentionSplit::Grid(_) => {
+                    Err(refused(RANK_WHOLE_LAYER_REFUSED))
+                }
+            }
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if heads
+        .windows(2)
+        .any(|pair| pair[0].query.len() != pair[1].query.len())
+    {
+        return Err(refused(
+            "a Gemma 4 rank whose query heads differ between its layers",
+        ));
+    }
+    Ok(heads)
+}
+
+/// **Rank `rank`'s shape in a group of `ranks`** ([`gemma4_rank_heads`]): its share's query heads and, each attention
+/// kind, its share's key heads (a replicated key head counted on each holder), every other figure the model's. Its pool
+/// rows are `KvRows::of` it: a rank's row is its widest owning layer's.
+///
+/// # Errors
+///
+/// What [`gemma4_rank_heads`] refuses, or a kind whose layers the rank holds different key heads of.
+pub(crate) fn gemma4_rank_shape(
+    shape: &ModelShape,
+    rank: usize,
+    ranks: usize,
+) -> io::Result<ModelShape> {
+    let heads = gemma4_rank_heads(shape, rank, ranks)?;
+    let layout = shape
+        .kv_layout
+        .ok_or_else(|| invalid("a Gemma 4 shape that states no layer kinds"))?;
+    let share = |windowed: bool, kind: AttentionWidths| -> io::Result<AttentionWidths> {
+        let mut keys = heads
+            .iter()
+            .enumerate()
+            .filter(|(layer, _)| layout.is_windowed(*layer) == windowed)
+            .map(|(_, share)| share.key.len());
+        let first = keys
+            .next()
+            .unwrap_or(kind.kv_elements / kind.head_dim.max(1));
+        if keys.any(|count| count != first) {
+            return Err(refused(
+                "a Gemma 4 rank that holds different key heads of one attention kind",
+            ));
+        }
+        Ok(AttentionWidths {
+            kv_elements: first * kind.head_dim,
+            ..kind
+        })
+    };
+    let windowed: Vec<bool> = (0..layout.layers())
+        .map(|layer| layout.is_windowed(layer))
+        .collect();
+    let kv_layout = KvLayout::new(
+        &windowed,
+        layout.owning_layers(),
+        share(true, layout.windowed_kind())?,
+        share(false, layout.full_kind())?,
+    )
+    .ok_or_else(|| invalid("a Gemma 4 rank's layout"))?;
+    Ok(ModelShape {
+        query_heads: heads
+            .first()
+            .map_or(shape.query_heads, |share| share.query.len()),
+        kv_layout: Some(kv_layout),
+        ..*shape
+    })
+}
+
+/// **The block a rank runs** ([`gemma4_rank_heads`]): the model's, its query heads and each layer's key heads its
+/// share's, so the programs of a layer are chosen by the rank's own shape.
+fn rank_block(whole: &Gemma4Metadata, heads: &[AttentionShare]) -> io::Result<Gemma4Metadata> {
+    let word = |value: usize| {
+        u32::try_from(value).map_err(|_| invalid("a Gemma 4 rank's head count past a word"))
+    };
+    let mut block = whole.clone();
+    if heads.len() != block.layers.len() {
+        return Err(invalid("a Gemma 4 rank's heads of another count of layers"));
+    }
+    block.query_heads = word(heads.first().map_or(0, |share| share.query.len()))?;
+    for (layer, share) in block.layers.iter_mut().zip(heads) {
+        layer.kv_heads = word(share.key.len())?;
+    }
+    Ok(block)
+}
+
+/// **The plane where its card holds it**: a whole card's at the model's offset, a rank's where its window packs it.
+///
+/// # Errors
+///
+/// A plane the rank's window does not hold whole.
+fn held(plane: Plane, share: Option<&Gemma4Share>) -> io::Result<Plane> {
+    let Some(share) = share else {
+        return Ok(plane);
+    };
+    let bytes = plane.rows as u64 * plane.row_bytes();
+    share
+        .window
+        .local(plane.offset, bytes)
+        .map(|offset| Plane { offset, ..plane })
+        .ok_or_else(|| invalid("a Gemma 4 rank's window does not hold a plane it reads"))
+}
+
+/// **Columns `columns` of every row of `plane`, where its card holds them**: the plane whole on a whole card; on a rank,
+/// the run of each row's columns its window keeps, packed one after another (`ShardTensor::step_runs`'s runs), so they
+/// are one row-major plane of those columns.
+///
+/// # Errors
+///
+/// Columns that are not whole steps, a whole card asked part of a plane, or runs the window does not pack as one plane.
+fn held_columns(
+    plane: Plane,
+    columns: std::ops::Range<usize>,
+    share: Option<&Gemma4Share>,
+) -> io::Result<Plane> {
+    if !columns.start.is_multiple_of(256)
+        || !columns.end.is_multiple_of(256)
+        || columns.end > plane.columns
+    {
+        return Err(invalid(
+            "a Gemma 4 plane's columns that are not whole steps of it",
+        ));
+    }
+    let Some(share) = share else {
+        if columns != (0..plane.columns) {
+            return Err(invalid(
+                "a whole card's Gemma 4 plane asked part of its columns",
+            ));
+        }
+        return Ok(plane);
+    };
+    let step = kernel_block_bytes(plane.kind) as u64;
+    let (skipped, kept) = (
+        (columns.start / 256) as u64 * step,
+        (columns.len() / 256) as u64 * step,
+    );
+    let local = |row: usize| {
+        share.window.local(
+            plane.offset + row as u64 * plane.row_bytes() + skipped,
+            kept,
+        )
+    };
+    let first = local(0);
+    let packed = first.is_some_and(|first| {
+        (1..plane.rows).all(|row| local(row) == Some(first + row as u64 * kept))
+    });
+    match (first, packed) {
+        (Some(offset), true) => Ok(Plane {
+            offset,
+            columns: columns.len(),
+            ..plane
+        }),
+        _ => Err(invalid(
+            "a Gemma 4 rank's columns of a plane that its window does not pack as one plane",
+        )),
+    }
+}
+
 /// **Consecutive rows of one seat at consecutive positions** of a half of the row table: the tiled attention's seat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TiledRows {
@@ -885,10 +1128,15 @@ impl Gemma4Engine {
     /// dimensions and the file's encodings, the weights read in place where `weights` holds them (the arena on the card,
     /// or its head there and the per-layer token table in host memory), the constants copied to the card. The pool is the caller's ([`Gemma4PoolView`], laid out by [`Self::rows`]).
     ///
+    /// **A rank of a tensor group** (`share`, ADR-0049 amendment of 2026-12-06) runs its own shape
+    /// ([`gemma4_rank_shape`]): each layer's query heads and key heads its share's, its programs chosen by them, its pool
+    /// laid out by its rows, every split plane cut to its share and read where its window packs it ([`Gemma4Share`]).
+    /// Its per-layer token table lies on its card.
+    ///
     /// # Errors
     ///
-    /// Metadata that is not a Gemma 4 image this engine reads, a weights arena short of its planes, or a device
-    /// allocation refused.
+    /// Metadata that is not a Gemma 4 image this engine reads, a weights arena short of its planes, a rank's window
+    /// that does not hold its share packed, or a device allocation refused.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn new(
         context: &NativeContext,
@@ -896,16 +1144,29 @@ impl Gemma4Engine {
         weights: Gemma4Weights,
         constants: &[u8],
         window: usize,
+        share: Option<&Gemma4Share>,
     ) -> io::Result<Self> {
-        let block: &Gemma4Metadata = metadata
+        let whole: &Gemma4Metadata = metadata
             .gemma4
             .as_ref()
             .ok_or_else(|| invalid("a Gemma 4 image carries the Gemma 4 text block"))?;
-        block
+        whole
             .admit()
             .map_err(|error| invalid(format!("the Gemma 4 block: {error}")))?;
+        let (rank, ranks) = share.map_or((0, 1), |share| (share.rank, share.ranks));
+        // (the rank's heads of every layer, its block and its shape: a whole card's are the model's)
+        let heads = gemma4_rank_heads(&metadata.shape, rank, ranks)?;
+        let rank_shape = gemma4_rank_shape(&metadata.shape, rank, ranks)?;
+        let rank_block = rank_block(whole, &heads)?;
+        let block = &rank_block;
+        if share.is_some() && weights.table.is_some() {
+            return Err(refused(
+                "a Gemma 4 rank whose per-layer token table lies in host memory",
+            ));
+        }
         let count = |value: u32| value as usize;
         let (hidden, query_heads) = (count(block.hidden), count(block.query_heads));
+        let whole_queries = |head: usize| count(whole.query_heads) * head;
         let (vocabulary, per_layer) = (count(block.vocabulary), count(block.per_layer_input));
         // a row of logits is whole copy workgroups, so the rows read cross the bus in one flat copy
         if !(vocabulary * 4).is_multiple_of(COPY_QUAD_BYTES * COPY_QUADS_PER_WORKGROUP) {
@@ -914,7 +1175,7 @@ impl Gemma4Engine {
             ));
         }
         let all = block.layers.len();
-        let rows = KvRows::of(&metadata.shape)
+        let rows = KvRows::of(&rank_shape)
             .ok_or_else(|| invalid("the Gemma 4 shape states no key/value rows"))?;
         let lanes = gemma4_lanes(&rows);
         let sources = Sources {
@@ -923,10 +1184,33 @@ impl Gemma4Engine {
         };
         let mut layers = Vec::with_capacity(all);
         let (mut sliding_head, mut full_head) = (None, None);
-        for (index, row) in block.layers.iter().enumerate() {
+        for (index, (row, whole_row)) in block.layers.iter().zip(&whole.layers).enumerate() {
             let name = |suffix: &str| format!("blk.{index}.{suffix}");
             let head = count(row.head_width);
-            let feed_forward = count(row.feed_forward);
+            let whole_feed_forward = count(row.feed_forward);
+            // the rank's share of the feed-forward's rows (`ShardModel::feed_forward_rows`' rule for the dense engine),
+            // a whole card's every row
+            let ffn_rows = if ranks < 2 {
+                0..whole_feed_forward
+            } else {
+                let shares = feed_forward_shares(
+                    whole_feed_forward,
+                    tenta_execution_artifact::INTERLEAVE_ROWS,
+                    ranks,
+                )
+                .map_err(|error| refused(error.to_string()))?;
+                if !pair_runs_today(&shares) {
+                    return Err(refused(
+                        "a Gemma 4 feed-forward whose contraction blocks do not divide between the cards",
+                    ));
+                }
+                shares
+                    .get(rank)
+                    .cloned()
+                    .ok_or_else(|| invalid("a Gemma 4 rank past its group"))?
+            };
+            let feed_forward = ffn_rows.len();
+            let share_of = &heads[index];
             let sliding = row.attention != GEMMA4_FULL_ATTENTION;
             if sliding {
                 sliding_head = Some(head);
@@ -936,11 +1220,33 @@ impl Gemma4Engine {
             let owns = count(row.producer) == index;
             let kv_heads = count(row.kv_heads);
             let values_from_keys = row.values == GEMMA4_VALUES_FROM_KEYS;
-            let (queries, keys) = (query_heads * head, kv_heads * head);
-            let mut query = sources.matrix(&name("attn_q.weight"), Q4_0_SOURCE, queries, hidden)?;
+            let keys = kv_heads * head;
+            let whole_keys = count(whole_row.kv_heads) * head;
+            let (query_rows, key_rows) = (
+                share_of.query.start * head..share_of.query.end * head,
+                share_of.key.start * head..share_of.key.end * head,
+            );
+            let mut query = held(
+                sources
+                    .matrix(
+                        &name("attn_q.weight"),
+                        Q4_0_SOURCE,
+                        whole_queries(head),
+                        hidden,
+                    )?
+                    .rows_of(query_rows.clone()),
+                share,
+            )?;
+            // (on a rank the back-to-back checks hold where its window packs its rows: the rows it does not keep of
+            // the query and of the key are holes between them)
             let key_value = if owns {
                 let bytes = |plane: Plane| plane.dense().bytes as u64;
-                let key = sources.matrix(&name("attn_k.weight"), Q4_0_SOURCE, keys, hidden)?;
+                let key = held(
+                    sources
+                        .matrix(&name("attn_k.weight"), Q4_0_SOURCE, whole_keys, hidden)?
+                        .rows_of(key_rows.clone()),
+                    share,
+                )?;
                 if key.offset != query.offset + bytes(query) {
                     return Err(invalid(
                         "a Gemma 4 owning layer's query and key do not lie back to back",
@@ -948,8 +1254,12 @@ impl Gemma4Engine {
                 }
                 query.rows += keys;
                 if !values_from_keys {
-                    let value =
-                        sources.matrix(&name("attn_v.weight"), Q4_0_SOURCE, keys, hidden)?;
+                    let value = held(
+                        sources
+                            .matrix(&name("attn_v.weight"), Q4_0_SOURCE, whole_keys, hidden)?
+                            .rows_of(key_rows),
+                        share,
+                    )?;
                     if value.offset != key.offset + bytes(key) {
                         return Err(invalid(
                             "a Gemma 4 owning layer's key and value do not lie back to back",
@@ -968,8 +1278,14 @@ impl Gemma4Engine {
                 None
             } else {
                 Some((
-                    sources.matrix(&name("inp_gate.weight"), Q4_0_SOURCE, per_layer, hidden)?,
-                    sources.matrix(&name("proj.weight"), Q4_0_SOURCE, hidden, per_layer)?,
+                    held(
+                        sources.matrix(&name("inp_gate.weight"), Q4_0_SOURCE, per_layer, hidden)?,
+                        share,
+                    )?,
+                    held(
+                        sources.matrix(&name("proj.weight"), Q4_0_SOURCE, hidden, per_layer)?,
+                        share,
+                    )?,
                     sources.vector(&name("post_norm.weight"), hidden)?,
                 ))
             };
@@ -988,29 +1304,54 @@ impl Gemma4Engine {
                 lane,
                 slot,
                 head,
+                query_heads,
                 kv_heads,
                 values_from_keys,
                 query,
                 key_value,
                 attention,
-                output: sources.matrix(
-                    &name("attn_output.weight"),
-                    Q4_0_SOURCE,
-                    hidden,
-                    queries,
+                // (a rank's query heads' columns of the output, its rows of the gate and the up, its columns of the down)
+                output: held_columns(
+                    sources.matrix(
+                        &name("attn_output.weight"),
+                        Q4_0_SOURCE,
+                        hidden,
+                        whole_queries(head),
+                    )?,
+                    query_rows,
+                    share,
                 )?,
-                gate: sources.matrix(
-                    &name("ffn_gate.weight"),
-                    Q4_0_SOURCE,
-                    feed_forward,
-                    hidden,
+                gate: held(
+                    sources
+                        .matrix(
+                            &name("ffn_gate.weight"),
+                            Q4_0_SOURCE,
+                            whole_feed_forward,
+                            hidden,
+                        )?
+                        .rows_of(ffn_rows.clone()),
+                    share,
                 )?,
-                up: sources.matrix(&name("ffn_up.weight"), Q4_0_SOURCE, feed_forward, hidden)?,
-                down: sources.matrix(
-                    &name("ffn_down.weight"),
-                    Q4_0_SOURCE,
-                    hidden,
-                    feed_forward,
+                up: held(
+                    sources
+                        .matrix(
+                            &name("ffn_up.weight"),
+                            Q4_0_SOURCE,
+                            whole_feed_forward,
+                            hidden,
+                        )?
+                        .rows_of(ffn_rows.clone()),
+                    share,
+                )?,
+                down: held_columns(
+                    sources.matrix(
+                        &name("ffn_down.weight"),
+                        Q4_0_SOURCE,
+                        hidden,
+                        whole_feed_forward,
+                    )?,
+                    ffn_rows,
+                    share,
                 )?,
                 per_layer_input,
                 feed_forward,
@@ -1024,24 +1365,33 @@ impl Gemma4Engine {
         }
         let embedding = Plane {
             head: true,
-            ..sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?
+            ..held(
+                sources.matrix("token_embd.weight", GEMMA4_Q6_K, vocabulary, hidden)?,
+                share,
+            )?
         };
         // (the per-layer input's table, projection and norm, where the model has one)
         let per_layer_planes = if per_layer == 0 {
             None
         } else {
             Some((
-                sources.matrix(
-                    GEMMA4_TABLE_SOURCE,
-                    GEMMA4_Q6_K,
-                    vocabulary,
-                    all * per_layer,
+                held(
+                    sources.matrix(
+                        GEMMA4_TABLE_SOURCE,
+                        GEMMA4_Q6_K,
+                        vocabulary,
+                        all * per_layer,
+                    )?,
+                    share,
                 )?,
-                sources.matrix(
-                    "per_layer_model_proj.weight",
-                    GEMMA4_F16,
-                    all * per_layer,
-                    hidden,
+                held(
+                    sources.matrix(
+                        "per_layer_model_proj.weight",
+                        GEMMA4_F16,
+                        all * per_layer,
+                        hidden,
+                    )?,
+                    share,
                 )?,
                 sources.vector("per_layer_proj_norm.weight", per_layer)?,
             ))
@@ -1113,7 +1463,9 @@ impl Gemma4Engine {
         {
             return Err(invalid("a Gemma 4 plane lies outside the weights arena"));
         }
-        let figures = Figures::of(block);
+        // (the scratch and the spread region are the whole model's, as `gemma4_working_set` prices them: a rank's are
+        // no wider)
+        let figures = Figures::of(whole);
         if (figures.sliding_half, figures.full_half)
             != (sliding_frequencies.len(), full_frequencies.len())
         {
@@ -1135,7 +1487,7 @@ impl Gemma4Engine {
         // the spread walks' region, its counters zero (each dispatch's last arrival sets its counter back)
         let mut spread = MemoryBuffer::allocate(
             context,
-            gemma4_spread_region_bytes(block.query_heads).next_multiple_of(4096),
+            gemma4_spread_region_bytes(whole.query_heads).next_multiple_of(4096),
             MemoryKind::DeviceData,
         )?;
         spread.zero()?;
@@ -1167,7 +1519,7 @@ impl Gemma4Engine {
             output_norm,
             angles,
             positions,
-            skip_from: skip_from(&metadata.shape),
+            skip_from: skip_from(&rank_shape),
             rows,
             scratch,
             records,
@@ -2339,7 +2691,7 @@ impl Gemma4Engine {
         );
         let row_table = s(&scratch.row_table) + self.row_table_at(half, lane) as u64;
         let angles = self.angles(sliding);
-        let heads = figures.query_heads;
+        let heads = layer.query_heads;
         let tile = s(&scratch.tile);
         // x = rms(h) · w_attn and its tile in one dispatch; q (and k, v) from one quantisation
         if !normed_in {
@@ -2672,6 +3024,152 @@ mod refusal_tests {
             )),
             AmdPluginRefusal::Device(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod rank_tests {
+    use super::{
+        Gemma4Share, Kind, Plane, gemma4_facts, gemma4_rank_heads, gemma4_rank_shape, held,
+        held_columns, kernel_block_bytes, layer_attention, rank_block,
+    };
+    use crate::kernels::tiers::StageWindow;
+    use tenta_tensor_parallel::residency::{AttentionInputs, layer_cache_key_heads};
+
+    /// **A rank's heads are the residency rule's, layer by layer, and its shape is what its programs are chosen by**
+    /// (ADR-0049 amendment of 2026-12-06): over every closed Gemma 4 shape and groups of two and three, each owning
+    /// layer's key heads on each rank are `layer_cache_key_heads`' (the pool the host prices), every rank's query heads
+    /// one count over its layers (the pair's half; three ranks' floor shares, the 31B's 10/11/11 and the 12B's 5/5/6), a
+    /// pair's rank shape halves the query heads and holds `ceil(k / 2)` key heads of each kind, and every layer of a
+    /// pair's rank block has a tiled attention program over its rows.
+    ///
+    /// **Mutation caught:** a rank's key heads cut by the model-wide rule (a replicated key head dropped, the 12B's full
+    /// layers' one key head on one card), a shared layer cut as another kind, or a rank block keeping the model's heads.
+    #[test]
+    fn a_ranks_heads_are_the_residency_rules_and_its_programs_are_its_shapes() {
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        let mut three = Vec::new();
+        for (shape, block) in &closed {
+            let facts = gemma4_facts(shape);
+            let layout = shape.kv_layout.expect("a layout");
+            for ranks in [2, 3] {
+                let mut counts = Vec::new();
+                for rank in 0..ranks {
+                    let heads = gemma4_rank_heads(shape, rank, ranks).expect("the heads");
+                    for (layer, share) in heads.iter().enumerate() {
+                        if facts.caches(layer) {
+                            assert_eq!(
+                                share.key.len(),
+                                layer_cache_key_heads(
+                                    &facts,
+                                    layer,
+                                    ranks,
+                                    AttentionInputs::default()
+                                )[rank],
+                                "{} layers, layer {layer} rank {rank} of {ranks}",
+                                shape.layers
+                            );
+                        }
+                    }
+                    counts.push(heads[0].query.len());
+                    let rank_shape = gemma4_rank_shape(shape, rank, ranks).expect("the shape");
+                    assert_eq!(rank_shape.query_heads, heads[0].query.len());
+                    if ranks == 2 {
+                        assert_eq!(rank_shape.query_heads, shape.query_heads / 2);
+                        let own = rank_shape.kv_layout.expect("the rank's layout");
+                        for (kind, mine) in [
+                            (layout.windowed_kind(), own.windowed_kind()),
+                            (layout.full_kind(), own.full_kind()),
+                        ] {
+                            let keys = (kind.kv_elements / kind.head_dim).div_ceil(2);
+                            assert_eq!(mine.kv_elements, keys * kind.head_dim);
+                            assert_eq!((mine.head_dim, mine.window), (kind.head_dim, kind.window));
+                        }
+                        let rows = tenta_pool_runtime::KvRows::of(&rank_shape).expect("the rows");
+                        let mine = rank_block(block, &heads).expect("the rank's block");
+                        for layer in &mine.layers {
+                            assert!(
+                                layer_attention(&mine, layer, rows.row_elements()).is_some(),
+                                "{} layers, rank {rank}",
+                                shape.layers
+                            );
+                        }
+                    }
+                }
+                if ranks == 3 {
+                    three.push(counts);
+                }
+            }
+        }
+        assert_eq!(
+            three,
+            [
+                vec![2, 3, 3],
+                vec![2, 3, 3],
+                vec![5, 5, 6],
+                vec![10, 11, 11]
+            ]
+        );
+        // one card is the model whole
+        let (shape, _) = &closed[3];
+        let whole = gemma4_rank_shape(shape, 0, 1).expect("one card");
+        assert_eq!(whole, *shape);
+    }
+
+    /// **A rank's plane is read where its window packs it**: rows as one run, a share of columns as one plane of
+    /// every row's run, and a window that does not pack them (the whole stage, the other rank's runs between) refused.
+    ///
+    /// **Mutation caught:** a column share read at the model's row stride, or its first row's run taken alone.
+    #[test]
+    fn a_ranks_planes_are_where_its_window_packs_them() {
+        let step = kernel_block_bytes(Kind::Q40) as u64;
+        // four rows of four steps, then a replicated plane of two rows
+        let plane = Plane {
+            offset: 0,
+            rows: 4,
+            columns: 1024,
+            kind: Kind::Q40,
+            head: false,
+        };
+        let row = 4 * step;
+        let arena = 4 * row + 2 * row;
+        let stage = StageWindow::of(&[0, arena], 0..1, arena).expect("the stage");
+        // rank 1 of a pair: steps 2..4 of every row, and the replicated plane
+        let mut ranges: Vec<(u64, u64)> = (0..4)
+            .map(|at| (at * row + 2 * step, at * row + 4 * step))
+            .collect();
+        ranges.push((4 * row, arena));
+        let window = stage.narrowed(&ranges).expect("the window");
+        let share = Gemma4Share {
+            rank: 1,
+            ranks: 2,
+            window,
+        };
+        let columns = held_columns(plane, 512..1024, Some(&share)).expect("packed");
+        assert_eq!((columns.offset, columns.columns, columns.rows), (0, 512, 4));
+        let replicated = Plane {
+            offset: 4 * row,
+            rows: 2,
+            ..plane
+        };
+        assert_eq!(
+            held(replicated, Some(&share)).expect("held").offset,
+            8 * step
+        );
+        assert_eq!(
+            held(plane.rows_of(1..2), Some(&share))
+                .ok()
+                .map(|p| p.offset),
+            None
+        );
+        assert!(held_columns(plane, 0..512, Some(&share)).is_err());
+        let whole = Gemma4Share {
+            window: stage,
+            ..share
+        };
+        assert!(held_columns(plane, 512..1024, Some(&whole)).is_err());
+        assert!(held_columns(plane, 512..1024, None).is_err());
+        assert_eq!(held_columns(plane, 0..1024, None).expect("whole").offset, 0);
     }
 }
 
