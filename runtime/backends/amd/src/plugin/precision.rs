@@ -86,6 +86,10 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         // staged to the resident rows and a served request past the card and the store answered
         // the resident run's text (`evidence/TF-P02-104/adr0069-staged-request-amd-served-20261123.md`)
         Row::native(role::KV_DISK_STORE).with_parameter(1, u64::MAX),
+        // `lone-decode-row` (role 23, ADR-0050 amendments of 2026-12-05 and 2026-12-06): a pass of one decode row
+        // runs its own product on the dense engine of a model whole on its card; its one spelling, `NATIVE` with no
+        // parameter, is the crate's admission rule
+        Row::native(role::LONE_DECODE_ROW),
     ]
 }
 
@@ -418,6 +422,8 @@ pub(crate) fn resolve_plan(
         },
         exchange_participants,
         exchange,
+        // naming the role is asking it: its one spelling is `tenta-device`'s admission rule
+        lone_decode_row: named(role::LONE_DECODE_ROW).is_some(),
     };
     // **The answer to each entry**: what this backend will compute, before the engines decide the
     // parts they decide (the weights streaming, a drafter attaching).
@@ -740,6 +746,8 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
         .filter(|row| row.role != role::MOVE_POOL || report.move_pool > 0)
         // the disk tier is answered only where the pool opened one: never a zero (ABI 66)
         .filter(|row| row.role != role::KV_DISK_STORE || report.kv_disk_store.is_some())
+        // a lone decode row's order is answered only where the plan named it (role 23)
+        .filter(|row| row.role != role::LONE_DECODE_ROW || precision.lone_decode_row)
         .map(|row| {
             let asked = plan.iter().find(|entry| entry.role == row.role).copied();
             let base = asked.unwrap_or(Role {
@@ -1207,6 +1215,33 @@ mod tests {
         // a tier opened unsealed under a plan that asked the seal is not the plan's
         report.kv_disk_store = Some((64 << 30, false));
         assert!(!entry(&report).expect("the entry").honoured());
+    }
+
+    /// **A lone decode row's order is listed, honoured where named and echoed only then** (role 23, ADR-0050 amendment
+    /// of 2026-12-06): the plan's entry reaches the model's precision, which the dense engine reads at its cut.
+    ///
+    /// **Mutation caught:** the row left out (a REQUIRED entry refused), the flag not set from the entry, the effective
+    /// plan naming the role for a plan without it.
+    #[test]
+    fn the_lone_decode_row_is_listed_honoured_and_echoed_where_named() {
+        let lone = request(role::LONE_DECODE_ROW, Role::REQUIRED, Role::NATIVE);
+        let (planned, answers) = resolve_plan(&[lone], None).expect("resolved");
+        assert!(planned.lone_decode_row);
+        assert!(answers[0].honoured());
+        let (unnamed, _) = resolve_plan(&[], None).expect("resolved");
+        assert!(!unnamed.lone_decode_row);
+        let precision = ModelPrecision::resolve(planned).expect("the precision");
+        assert!(precision.lone_decode_row);
+        let entry = |precision: ModelPrecision, plan: &[Role]| {
+            let report = ModelReport::of(precision, &[(None, None)], CacheStreams::HALF, 256);
+            effective_plan(&report, plan)
+                .into_iter()
+                .find(|entry| entry.role == role::LONE_DECODE_ROW)
+        };
+        assert!(entry(ModelPrecision::EXACT, &[]).is_none());
+        let answered = entry(precision, &[lone]).expect("the entry");
+        assert_eq!(answered.reason, Role::REASON_HONOURED);
+        assert_eq!(answered.encoding, Role::NATIVE);
     }
 
     /// **The move pool is listed, echoed as asked and refused malformed** (ADR-0050 role 20

@@ -2486,6 +2486,9 @@ pub struct NativePrefillEngine {
     /// What the next pass of a pipelined prompt does beyond its layers; taken by `run_with`.
     pass_mode: Option<pipeline::PassMode>,
     omission: StageOmission,
+    /// **Whether a pass of one decode row runs its own product** (plan role 23 `lone-decode-row`, ADR-0050 amendments
+    /// of 2026-12-05 and 2026-12-06), set at the cut of a model whole on its card ([`Self::set_lone_decode_row`]).
+    lone_decode_row: bool,
     /// **The runs of a packed prompt pass** (TF-P02-100): `(seat, first position, first row,
     /// rows)` each, set by [`Self::prefill_packed`] for the one pass it runs and taken by it.
     packed_runs: Vec<(Seat, usize, usize, usize)>,
@@ -4087,6 +4090,7 @@ impl NativePrefillEngine {
             tokens: 0,
             dispatch_count: 0,
             omission: StageOmission::default(),
+            lone_decode_row: false,
             packed_runs: Vec::new(),
             rehearse_next: false,
             parked: Vec::new(),
@@ -5252,6 +5256,18 @@ impl NativePrefillEngine {
 
     pub fn set_omission(&mut self, omission: StageOmission) {
         self.omission = omission;
+    }
+
+    /// **A lone decode row's own product, as the plan names it** (role 23): set at the cut of a model whole on its card;
+    /// off, every pass runs the tile's column (`--decode-precision exact`).
+    pub fn set_lone_decode_row(&mut self, on: bool) {
+        self.lone_decode_row = on;
+    }
+
+    /// Whether a pass of one decode row runs its own product ([`Self::set_lone_decode_row`]).
+    #[must_use]
+    pub const fn lone_decode_row(&self) -> bool {
+        self.lone_decode_row
     }
 
     /// The whole vocabulary's logits for one position of the chunk.

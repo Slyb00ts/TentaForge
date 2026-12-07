@@ -9749,7 +9749,7 @@ impl PendingLoad {
                     cache,
                 )?;
                 // **On the card the load was begun on** (ADR-0061 prerequisite P1).
-                let engine = NativePrefillEngine::with_pooled_cache_staged(
+                let mut engine = NativePrefillEngine::with_pooled_cache_staged(
                     plan.arena_bytes,
                     plan.layer_count,
                     extent,
@@ -9765,6 +9765,8 @@ impl PendingLoad {
                     cache,
                 )
                 .map_err(|error| load_refusal(&error))?;
+                // **a lone decode row's own product** where the plan names it (role 23): the model whole on its card
+                engine.set_lone_decode_row(self.precision.lone_decode_row);
                 WeightsDestination::Dense {
                     plan: Box::new(plan),
                     engine: Box::new(engine),

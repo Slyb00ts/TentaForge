@@ -123,6 +123,9 @@ pub(crate) struct Planned {
     pub exchange_participants: u64,
     /// What the partials cross as outside the E4M3 exchange's passes.
     pub exchange: GroupExchange,
+    /// **Whether a pass of one decode row runs its own product** (plan role 23 `lone-decode-row`, the owner's
+    /// exception of 2026-12-05, ADR-0050 amendments of 2026-12-05 and 2026-12-06): named by the plan.
+    pub lone_decode_row: bool,
 }
 
 impl Planned {
@@ -139,6 +142,7 @@ impl Planned {
         },
         exchange_participants: 0,
         exchange: GroupExchange::Bf16,
+        lone_decode_row: false,
     };
 }
 
@@ -158,6 +162,9 @@ pub struct ModelPrecision {
     pub(crate) exchange_participants: u64,
     /// What a pair's partials cross as outside the E4M3 exchange's passes ([`GroupExchange`]).
     pub(crate) exchange: GroupExchange,
+    /// **Whether a pass of one decode row runs its own product** ([`Planned::lone_decode_row`]): the dense engine of a
+    /// model whole on its card reads it at its cut; every other pass keeps the tile.
+    pub lone_decode_row: bool,
 }
 
 impl ModelPrecision {
@@ -175,6 +182,7 @@ impl ModelPrecision {
         },
         exchange_participants: 0,
         exchange: GroupExchange::F32,
+        lone_decode_row: false,
     };
 
     /// **What `planned` computes**: its parts, and the pass the plan named or the default of its
@@ -195,6 +203,7 @@ impl ModelPrecision {
             demands: planned.demands,
             exchange_participants: planned.exchange_participants,
             exchange: planned.exchange,
+            lone_decode_row: planned.lone_decode_row,
         })
     }
 

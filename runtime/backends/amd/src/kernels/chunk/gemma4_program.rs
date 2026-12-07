@@ -291,6 +291,7 @@ impl NativePrefillEngine {
             tokens: 0,
             dispatch_count: 0,
             omission: StageOmission::default(),
+            lone_decode_row: false,
             packed_runs: Vec::new(),
             rehearse_next: false,
             parked: Vec::new(),
