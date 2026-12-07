@@ -1497,6 +1497,12 @@ pub(crate) const fn tiled_attention_workgroups(
         shape.heads * groups
     };
     let tiles = last_rows.div_ceil(16);
+    // (a shared walk numbers a seat's tiles within their power of two, its lowest bits)
+    let tiles = if shared {
+        tiles.next_power_of_two()
+    } else {
+        tiles
+    };
     let last_tiles = if tiles < GEMMA4_TILED_SLOT_TILES {
         tiles
     } else {
@@ -1660,6 +1666,15 @@ mod tests {
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4, 2, 17),
             16 * 32 + 2 * 32
+        );
+        // its last seat's tiles rounded up to a power of two, the lowest bits of a workgroup's number
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4, 1, 33),
+            4 * 32
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4, 1, 129),
+            16 * 32
         );
         let tile = 8 * GEMMA4_FULL_WALK_GROUPS;
         // the last seat's slot cut at its rows' tiles: one row a tile, seventeen two, thirty-three three, a whole slot

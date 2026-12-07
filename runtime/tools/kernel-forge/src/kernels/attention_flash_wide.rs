@@ -1340,11 +1340,27 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
     } else if shared {
         let units = walk.map_or(1, Walk::units);
         let key_heads = HEADS / GROUP;
-        out.comment("s69 the unit of the walk, s31 the key head, s30 the tile; s20 the head of this wave's pair");
+        out.comment("**The seat's tiles run together**: s30 the tile, the lowest of the workgroup's bits, among the");
+        out.comment("seat's tiles rounded up to a power of two (s47 its bits), then s69 the unit of the walk and s31 the");
+        out.comment("key head; the tiles of one key head's unit read the same keys and values at once, through the cache");
+        out.line("s_add_u32 s17, s16, 15");
+        out.line("s_lshr_b32 s17, s17, 4");
+        out.line("s_mov_b32 s47, 0");
+        let mut bound = 1;
+        while bound < seat_tiles {
+            out.line(&format!("s_cmp_gt_u32 s17, {bound}"));
+            out.line("s_addc_u32 s47, s47, 0");
+            bound *= 2;
+        }
+        out.line("s_bfm_b32 s17, s47, 0");
+        out.line("s_and_b32 s30, s19, s17");
+        out.line("s_lshr_b32 s19, s19, s47");
+        out.comment("a workgroup past the seat's key heads and units holds no tile");
+        out.line(&format!("s_cmp_lt_u32 s19, {}", units * key_heads));
+        out.line("s_cselect_b32 s30, s30, 0x1000");
         out.line(&format!("s_and_b32 s69, s19, {}", units - 1));
         out.line(&format!("s_lshr_b32 s19, s19, {}", units.ilog2()));
         out.line(&format!("s_and_b32 s31, s19, {}", key_heads - 1));
-        out.line(&format!("s_lshr_b32 s30, s19, {}", key_heads.ilog2()));
         out.line("v_lshrrev_b32 v5, 6, v0");
         out.line("v_readfirstlane_b32 s20, v5");
         out.line(&format!("s_mul_i32 s19, s31, {GROUP}"));
@@ -1931,7 +1947,28 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         out.line(&format!("v_mov_b32 v{}, 0", s + index));
     }
     let stages = DIM_TILES / stage;
-    for group in 0..stages {
+    if shared {
+        shared_ring(&mut out, DIM_TILES, stage, |dimension, slot| {
+            (
+                format!(
+                    "ds_load_b128 v[{}:{}], v{kaddr} offset:{}",
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    SHARED_KEYS_AT + SLOT * dimension
+                ),
+                format!(
+                    "v_wmma_f32_16x16x16_f16 v[{s}:{}], v[{}:{}], v[{}:{}], v[{s}:{}]",
+                    s + 7,
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    qf + 4 * dimension,
+                    qf + 4 * dimension + 3,
+                    s + 7
+                ),
+            )
+        });
+    }
+    for group in 0..if shared { 0 } else { stages } {
         if narrow {
             out.comment(
                 "a stage's whole share of the key tile, in one load and a quarter of the bytes",
@@ -2275,7 +2312,27 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
         }
         out.label(".Lvalues_whole");
     }
-    for group in 0..stages {
+    if shared {
+        shared_ring(&mut out, DIM_TILES, stage, |dimension, slot| {
+            (
+                format!(
+                    "ds_load_b128 v[{}:{}], v{kaddr} offset:{}",
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    SHARED_VALUES_AT + SLOT * dimension
+                ),
+                format!(
+                    "v_wmma_f32_16x16x16_f16 v[{0}:{1}], v[{2}:{3}], v[{s}:{4}], v[{0}:{1}]",
+                    o + 8 * dimension,
+                    o + 8 * dimension + 7,
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    s + 3
+                ),
+            )
+        });
+    }
+    for group in 0..if shared { 0 } else { stages } {
         if narrow {
             out.comment(
                 "**One unit is two dimensions of one position**, so a load covers two dimension",
@@ -2794,6 +2851,28 @@ pub const fn gemma4_shared_layout(heads: usize, head_dim: usize, units: usize) -
         sums_at,
         sums_at + units * GEMMA4_SPREAD_ROWS * heads * head_dim * 4,
     ]
+}
+
+/// **A shared walk's products over its staged tile as a ring**: `stage` operands in flight from local memory, each
+/// product waiting for its own operand alone, and the slot it read loaded again with the operand `stage` places ahead.
+/// The products run in the staged loop's order, so their sums are its bits; only the waits move.
+fn shared_ring(
+    out: &mut Source,
+    operands: usize,
+    stage: usize,
+    step: impl Fn(usize, usize) -> (String, String),
+) {
+    for operand in 0..stage.min(operands) {
+        out.line(&step(operand, operand).0);
+    }
+    for operand in 0..operands {
+        let in_flight = operands.min(operand + stage) - operand;
+        out.line(&format!("s_wait_dscnt 0x{:x}", in_flight - 1));
+        out.line(&step(operand, operand % stage).1);
+        if operand + stage < operands {
+            out.line(&step(operand + stage, operand % stage).0);
+        }
+    }
 }
 
 /// **A shared walk's fetch of one tile** at the position `position` names: its block from the table, placed at

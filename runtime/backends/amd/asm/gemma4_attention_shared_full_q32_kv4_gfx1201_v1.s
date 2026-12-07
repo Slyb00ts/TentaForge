@@ -27,11 +27,29 @@
         // out of a division rather than a shift and a mask.
         // the workgroup within its seat
         s_and_b32 s19, ttmp9, 511
-        // s69 the unit of the walk, s31 the key head, s30 the tile; s20 the head of this wave's pair
+        // **The seat's tiles run together**: s30 the tile, the lowest of the workgroup's bits, among the
+        // seat's tiles rounded up to a power of two (s47 its bits), then s69 the unit of the walk and s31 the
+        // key head; the tiles of one key head's unit read the same keys and values at once, through the cache
+        s_add_u32 s17, s16, 15
+        s_lshr_b32 s17, s17, 4
+        s_mov_b32 s47, 0
+        s_cmp_gt_u32 s17, 1
+        s_addc_u32 s47, s47, 0
+        s_cmp_gt_u32 s17, 2
+        s_addc_u32 s47, s47, 0
+        s_cmp_gt_u32 s17, 4
+        s_addc_u32 s47, s47, 0
+        s_cmp_gt_u32 s17, 8
+        s_addc_u32 s47, s47, 0
+        s_bfm_b32 s17, s47, 0
+        s_and_b32 s30, s19, s17
+        s_lshr_b32 s19, s19, s47
+        // a workgroup past the seat's key heads and units holds no tile
+        s_cmp_lt_u32 s19, 32
+        s_cselect_b32 s30, s30, 0x1000
         s_and_b32 s69, s19, 7
         s_lshr_b32 s19, s19, 3
         s_and_b32 s31, s19, 3
-        s_lshr_b32 s30, s19, 2
         v_lshrrev_b32 v5, 6, v0
         v_readfirstlane_b32 s20, v5
         s_mul_i32 s19, s31, 8
@@ -594,37 +612,49 @@
         ds_load_b128 v[212:215], v226 offset:16896
         ds_load_b128 v[216:219], v226 offset:17408
         ds_load_b128 v[220:223], v226 offset:17920
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[200:207], v[208:211], v[8:11], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[12:15], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[216:219], v[16:19], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[220:223], v[20:23], v[200:207]
         ds_load_b128 v[208:211], v226 offset:18432
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[12:15], v[200:207]
         ds_load_b128 v[212:215], v226 offset:18944
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[216:219], v[16:19], v[200:207]
         ds_load_b128 v[216:219], v226 offset:19456
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[220:223], v[20:23], v[200:207]
         ds_load_b128 v[220:223], v226 offset:19968
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[200:207], v[208:211], v[24:27], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[28:31], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[216:219], v[32:35], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[220:223], v[36:39], v[200:207]
         ds_load_b128 v[208:211], v226 offset:20480
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[28:31], v[200:207]
         ds_load_b128 v[212:215], v226 offset:20992
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[216:219], v[32:35], v[200:207]
         ds_load_b128 v[216:219], v226 offset:21504
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[220:223], v[36:39], v[200:207]
         ds_load_b128 v[220:223], v226 offset:22016
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[200:207], v[208:211], v[40:43], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[44:47], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[216:219], v[48:51], v[200:207]
-        v_wmma_f32_16x16x16_f16 v[200:207], v[220:223], v[52:55], v[200:207]
         ds_load_b128 v[208:211], v226 offset:22528
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[44:47], v[200:207]
         ds_load_b128 v[212:215], v226 offset:23040
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[216:219], v[48:51], v[200:207]
         ds_load_b128 v[216:219], v226 offset:23552
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[200:207], v[220:223], v[52:55], v[200:207]
         ds_load_b128 v[220:223], v226 offset:24064
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[200:207], v[208:211], v[56:59], v[200:207]
+        s_wait_dscnt 0x2
         v_wmma_f32_16x16x16_f16 v[200:207], v[212:215], v[60:63], v[200:207]
+        s_wait_dscnt 0x1
         v_wmma_f32_16x16x16_f16 v[200:207], v[216:219], v[64:67], v[200:207]
+        s_wait_dscnt 0x0
         v_wmma_f32_16x16x16_f16 v[200:207], v[220:223], v[68:71], v[200:207]
         v_lshlrev_b32 v232, 5, v0
         ds_store_b128 v232, v[200:203]
@@ -895,37 +925,49 @@
         ds_load_b128 v[212:215], v226 offset:33280
         ds_load_b128 v[216:219], v226 offset:33792
         ds_load_b128 v[220:223], v226 offset:34304
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[72:79], v[208:211], v[200:203], v[72:79]
-        v_wmma_f32_16x16x16_f16 v[80:87], v[212:215], v[200:203], v[80:87]
-        v_wmma_f32_16x16x16_f16 v[88:95], v[216:219], v[200:203], v[88:95]
-        v_wmma_f32_16x16x16_f16 v[96:103], v[220:223], v[200:203], v[96:103]
         ds_load_b128 v[208:211], v226 offset:34816
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[80:87], v[212:215], v[200:203], v[80:87]
         ds_load_b128 v[212:215], v226 offset:35328
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[88:95], v[216:219], v[200:203], v[88:95]
         ds_load_b128 v[216:219], v226 offset:35840
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[96:103], v[220:223], v[200:203], v[96:103]
         ds_load_b128 v[220:223], v226 offset:36352
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[104:111], v[208:211], v[200:203], v[104:111]
-        v_wmma_f32_16x16x16_f16 v[112:119], v[212:215], v[200:203], v[112:119]
-        v_wmma_f32_16x16x16_f16 v[120:127], v[216:219], v[200:203], v[120:127]
-        v_wmma_f32_16x16x16_f16 v[128:135], v[220:223], v[200:203], v[128:135]
         ds_load_b128 v[208:211], v226 offset:36864
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[112:119], v[212:215], v[200:203], v[112:119]
         ds_load_b128 v[212:215], v226 offset:37376
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[120:127], v[216:219], v[200:203], v[120:127]
         ds_load_b128 v[216:219], v226 offset:37888
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[128:135], v[220:223], v[200:203], v[128:135]
         ds_load_b128 v[220:223], v226 offset:38400
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[136:143], v[208:211], v[200:203], v[136:143]
-        v_wmma_f32_16x16x16_f16 v[144:151], v[212:215], v[200:203], v[144:151]
-        v_wmma_f32_16x16x16_f16 v[152:159], v[216:219], v[200:203], v[152:159]
-        v_wmma_f32_16x16x16_f16 v[160:167], v[220:223], v[200:203], v[160:167]
         ds_load_b128 v[208:211], v226 offset:38912
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[144:151], v[212:215], v[200:203], v[144:151]
         ds_load_b128 v[212:215], v226 offset:39424
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[152:159], v[216:219], v[200:203], v[152:159]
         ds_load_b128 v[216:219], v226 offset:39936
+        s_wait_dscnt 0x3
+        v_wmma_f32_16x16x16_f16 v[160:167], v[220:223], v[200:203], v[160:167]
         ds_load_b128 v[220:223], v226 offset:40448
-        s_wait_dscnt 0x0
+        s_wait_dscnt 0x3
         v_wmma_f32_16x16x16_f16 v[168:175], v[208:211], v[200:203], v[168:175]
+        s_wait_dscnt 0x2
         v_wmma_f32_16x16x16_f16 v[176:183], v[212:215], v[200:203], v[176:183]
+        s_wait_dscnt 0x1
         v_wmma_f32_16x16x16_f16 v[184:191], v[216:219], v[200:203], v[184:191]
+        s_wait_dscnt 0x0
         v_wmma_f32_16x16x16_f16 v[192:199], v[220:223], v[200:203], v[192:199]
         // every wave has read this tile's keys (it is past the exchange): the next tile's are staged over
         // them, as late as the tile allows, so their loads ran behind all of its products
