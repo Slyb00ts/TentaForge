@@ -727,11 +727,6 @@ fn fallback_reason(reason: Option<&'static str>) -> u32 {
     }
 }
 
-/// **A sealed model's effective plan** (ADR-0050, `get_precision_plan`): one entry per capability
-/// row, in order, each with the requirement `plan` asked (zero for a role it did not name), the
-/// encoding and parameters the model's engines compute, and the reason where they differ from the
-/// request.
-#[must_use]
 /// **Whether a load runs a lone decode row's own product** (role 23, ADR-0050 amendment of 2026-12-07): the dense engine
 /// (schedule class 0) of a model whole on its card, never a span by layers, a tensor group, an emulated group or a
 /// member across processes.
@@ -771,6 +766,11 @@ pub(crate) fn answer_lone_decode_row(
     Ok(())
 }
 
+/// **A sealed model's effective plan** (ADR-0050, `get_precision_plan`): one entry per capability
+/// row, in order, each with the requirement `plan` asked (zero for a role it did not name), the
+/// encoding and parameters the model's engines compute, and the reason where they differ from the
+/// request.
+#[must_use]
 pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
     let precision = &report.precision;
     capability_rows()
