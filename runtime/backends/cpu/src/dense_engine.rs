@@ -498,6 +498,25 @@ impl DenseProgram {
         out: &mut Vec<f32>,
         scratch: &[AtomicU32],
     ) -> io::Result<()> {
+        // the oracle's declared arithmetic (`gemma4_oracle::model_logits_drawn`): every weight the half holds, the
+        // dequantised value rounded once to half (a GPU folds `d·sc·q − dmin·m` into its half operand)
+        #[cfg(feature = "drift-control")]
+        if crate::gemma4_oracle::declared_half_operands() && plane.quant != Quant::F16 {
+            let halves = halved_plane(weights, plane)?;
+            product(
+                self.isa,
+                Quant::F16,
+                halves.as_slice(),
+                plane.rows,
+                plane.columns,
+                activations,
+                tokens,
+                scratch,
+            );
+            out.resize(tokens * plane.rows, 0.0);
+            read_out(&scratch[..tokens * plane.rows], out);
+            return Ok(());
+        }
         product(
             self.isa,
             plane.quant,
@@ -609,6 +628,20 @@ impl DenseProgram {
         scratch: &[AtomicU32],
     ) -> io::Result<()> {
         if self.compute == Compute::Exact {
+            // the oracle's declared arithmetic (`gemma4_oracle::model_logits_drawn`): every product's activations once
+            // in half (and its weights, `Self::project`)
+            #[cfg(feature = "drift-control")]
+            let halved: Vec<f32>;
+            #[cfg(feature = "drift-control")]
+            let input = if crate::gemma4_oracle::declared_half_operands() {
+                halved = input
+                    .iter()
+                    .map(|value| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value)))
+                    .collect();
+                halved.as_slice()
+            } else {
+                input
+            };
             for (plane, out) in planes.iter().zip(outs.iter_mut()) {
                 self.project(weights, plane, input, count, out, scratch)?;
             }
@@ -734,6 +767,8 @@ impl DenseProgram {
                     rms_norm(from, &layer.attention_norm, self.epsilon, to);
                 }
             });
+            #[cfg(feature = "drift-control")]
+            flip_drawn(&mut normed);
             self.products(
                 weights,
                 &[&layer.query, &layer.key, &layer.value],
@@ -807,6 +842,8 @@ impl DenseProgram {
                     rms_norm(from, &layer.feed_forward_norm, self.epsilon, to);
                 }
             });
+            #[cfg(feature = "drift-control")]
+            flip_drawn(&mut normed);
             self.products(
                 weights,
                 &[&layer.gate, &layer.up],
@@ -856,6 +893,8 @@ impl DenseProgram {
                     to,
                 );
             }
+            #[cfg(feature = "drift-control")]
+            flip_drawn(&mut finals);
             let head_scratch = shared(deciding.len() * self.head.rows);
             let mut all = Vec::new();
             self.products(
@@ -1167,6 +1206,23 @@ impl DenseProgram {
         let scale = (self.head_dim as f32).sqrt().recip();
         // the multiply-adds of the scores and the weighted values: every row, every head, the longest context, twice the head's width
         let longest = rows.iter().map(|row| row.1 + 1).max().unwrap_or(1);
+        // the oracle's declared arithmetic (`gemma4_oracle::model_logits_drawn`): the query once in half before its
+        // scores, the weights once in half before they weigh the values (the oracle's prompts stay below the parts'
+        // threshold, so this road is the one its draws take)
+        #[cfg(feature = "drift-control")]
+        let declared = crate::gemma4_oracle::declared_attention_in_half();
+        #[cfg(not(feature = "drift-control"))]
+        let declared = false;
+        let halved_query: Vec<f32>;
+        let query = if declared {
+            halved_query = query
+                .iter()
+                .map(|value| tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value)))
+                .collect();
+            halved_query.as_slice()
+        } else {
+            query
+        };
         let mut lease = WorkerPool::global().lease_for_rows(
             rows.len()
                 .saturating_mul(self.query_heads)
@@ -1196,7 +1252,7 @@ impl DenseProgram {
                 context,
                 scale,
                 infinite_score_is_nan: false,
-                weights_in_half: false,
+                weights_in_half: declared,
                 scores: &mut scores,
                 accumulator: &mut result,
             });
@@ -1208,6 +1264,57 @@ impl DenseProgram {
         let mut plain = vec![0.0_f32; rows.len() * hidden];
         read_out(&out, &mut plain);
         Ok(plain)
+    }
+}
+
+/// **A plane's dequantised weights each rounded once to half** (the oracle's declared half operands), as `f16` bytes
+/// row-major: computed once a plane of an arena and kept for the process, since every drawn pass of the oracle reads
+/// the same planes (the arena's address and the plane's offset name it), dequantised and rounded on the pool's rows.
+#[cfg(feature = "drift-control")]
+fn halved_plane(weights: &[u8], plane: &PlaneRef) -> io::Result<std::sync::Arc<Vec<u8>>> {
+    type Halved = std::collections::HashMap<(usize, usize), std::sync::Arc<Vec<u8>>>;
+    static HALVED: std::sync::Mutex<Option<Halved>> = std::sync::Mutex::new(None);
+    let key = (weights.as_ptr() as usize, plane.offset);
+    if let Some(kept) = HALVED
+        .lock()
+        .map_err(|_| invalid("the halved planes' lock"))?
+        .as_ref()
+        .and_then(|kept| kept.get(&key))
+    {
+        return Ok(kept.clone());
+    }
+    let bytes = plane.bytes(weights)?;
+    let row_bytes = bytes.len() / plane.rows.max(1);
+    let mut values = vec![0.0_f32; plane.rows * plane.columns];
+    over_rows(&mut values, plane.columns, &|first, piece| {
+        for (row, to) in piece.chunks_exact_mut(plane.columns).enumerate() {
+            let at = (first + row) * row_bytes;
+            dequantize_row(plane.quant, &bytes[at..at + row_bytes], to);
+            // rounded in place: the value the half holds, back in `f32`
+            for value in to.iter_mut() {
+                *value = tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*value));
+            }
+        }
+    });
+    let halves: Vec<u8> = values
+        .iter()
+        .flat_map(|value| tenta_quant::f32_to_fp16(*value).to_le_bytes())
+        .collect();
+    let halves = std::sync::Arc::new(halves);
+    HALVED
+        .lock()
+        .map_err(|_| invalid("the halved planes' lock"))?
+        .get_or_insert_with(Halved::new)
+        .insert(key, halves.clone());
+    Ok(halves)
+}
+
+/// **The drift control's fault on a norm's answer** (`gemma4_oracle::NORM_LAST_BIT_FLIPPED`): the last bit of the values
+/// the stepping thread's pattern picks, the dense body's attention, feed-forward and final norms as Gemma 4's.
+#[cfg(feature = "drift-control")]
+fn flip_drawn(values: &mut [f32]) {
+    if let Some(pattern) = crate::gemma4_oracle::NORM_LAST_BIT_FLIPPED.get() {
+        crate::gemma4_oracle::flip_last_bits(values, pattern);
     }
 }
 

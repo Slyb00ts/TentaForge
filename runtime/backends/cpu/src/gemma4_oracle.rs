@@ -300,7 +300,8 @@ pub fn per_layer_inputs(
     )
 }
 
-/// **The logits of one seat stepped by the CPU's Gemma 4 engine**: the program of `metadata` and `constants` over the
+/// **The logits of one seat stepped by the CPU's dense program** (Gemma 4's body, or the dense body that steps a
+/// Llama-shaped decoder such as Bielik): the program of `metadata` and `constants` over the
 /// weights arena `weights`, a seat of `capacity` positions, the prompt in one step and then every decode token alone;
 /// answers the logits row of the prompt's last token, then one a decode token. The same program, seat and words the
 /// CPU engine serves by under `--prompt-precision exact`: every plane by the exact `f32` product (the dequantised rows
@@ -310,7 +311,7 @@ pub fn per_layer_inputs(
 ///
 /// # Errors
 ///
-/// Metadata that is not a Gemma 4 image, a weights arena short of its planes, an empty prompt, or a refused step.
+/// Metadata the dense program does not read, a weights arena short of its planes, an empty prompt, or a refused step.
 pub fn model_logits(
     metadata: &tenta_execution_artifact::ResidentMetadata,
     constants: &[u8],
@@ -319,9 +320,9 @@ pub fn model_logits(
     prompt: &[u32],
     decodes: &[u32],
 ) -> io::Result<Vec<Vec<f32>>> {
-    if metadata.gemma4.is_none() || prompt.is_empty() {
+    if prompt.is_empty() {
         return Err(invalid(
-            "the oracle's logits read a Gemma 4 image and a prompt of one token or more",
+            "the oracle's logits read a prompt of one token or more",
         ));
     }
     let mut program = crate::dense_engine::DenseProgram::new(metadata, constants)?;
@@ -353,8 +354,8 @@ pub fn model_logits(
 #[cfg(feature = "drift-control")]
 thread_local! {
     /// **The drift control's fault**: while set on the stepping thread to a pattern, the last bit of the values that
-    /// pattern picks among those the engine's norms answer (`Gemma4Body::normed`: the attention, feed-forward and final
-    /// norms) is flipped ([`flip_last_bits`]).
+    /// pattern picks among those the engine's norms answer (`Gemma4Body::normed`, and the dense body's: the attention,
+    /// feed-forward and final norms) is flipped ([`flip_last_bits`]).
     pub(crate) static NORM_LAST_BIT_FLIPPED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -419,6 +420,12 @@ pub struct DeclaredArithmetic {
 /// `q4_0_gemm.rs`, `gemma4_head.rs`, and its attention's query and weights in `paged_flash_decode.rs` and
 /// `paged_flash_split.rs`). NVIDIA's sm_86 accumulates its attention in half by default; no other GPU does, so it is not
 /// declared (rule 4 of the amendment): its default is held by its goldens.
+///
+/// AMD's row holds its dense engine too (Bielik, `asm/q4_gemm_f16*` and `asm/q6_gemm_f16*`: every activation once in
+/// half against the weight `d·sc·q − dmin·m` folded into the half operand, sums in `f32`, which the dense body's draws
+/// repeat as every dequantised weight rounded once to half; the prompt attention's query
+/// and weights in half on the matrix unit, `attention_flash`; the decode attention reads the half cache into `f32` sums,
+/// `attention_decode_fused`'s `v_fma_mix_f32`, so the declared half attention is the larger of its two roads).
 #[cfg(feature = "drift-control")]
 pub const DECLARED_ARITHMETIC: [(&str, DeclaredArithmetic); 3] = [
     (
