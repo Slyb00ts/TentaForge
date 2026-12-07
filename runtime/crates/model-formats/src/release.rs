@@ -210,13 +210,13 @@ const MXFP4_BLOCKS_A_READ: u64 = 1 << 16;
 /// `2j + 1` high), `scales` one a block, `out` seventeen bytes a block (the scale, then element `j` low and `j + 16`
 /// high in byte `j`). Every code and scale is kept.
 pub(crate) fn quark_mxfp4_blocks(codes: &[u8], scales: &[u8], out: &mut [u8]) {
-    for ((block, scale), target) in codes
-        .chunks_exact(16)
-        .zip(scales)
-        .zip(out.chunks_exact_mut(MXFP4_BLOCK_BYTES as usize))
-    {
+    for ((block, scale), target) in codes.as_chunks::<16>().0.iter().zip(scales).zip(
+        out.as_chunks_mut::<{ MXFP4_BLOCK_BYTES as usize }>()
+            .0
+            .iter_mut(),
+    ) {
         let mut elements = [0_u8; 32];
-        for (pair, byte) in elements.chunks_exact_mut(2).zip(block) {
+        for (pair, byte) in elements.as_chunks_mut::<2>().0.iter_mut().zip(block) {
             pair[0] = byte & 15;
             pair[1] = byte >> 4;
         }

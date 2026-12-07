@@ -450,6 +450,14 @@ fn token_tile_for(
     columns: usize,
     tokens: usize,
 ) -> usize {
+    // **An affine product takes the wide tile** on many cores: measured on the M5 Max under sustained load (each tile
+    // 12 s back to back, alternated, 2026-12-07, `evidence/TF-P02-104/apple-gemma4-mlx-prompt-levers-20261207.md`),
+    // Gemma 4 31B's 4-bit down product (5,376 x 21,504, 512 token rows) ran 32.4-32.6 TFLOPS in the wide tile against 31.7
+    // in the narrow one the wave model chose, and the gate and up 34.3-35.1 against 33.6; the narrow tile's best-of-N wins
+    // (0.878 against 0.921 ms at 8,192 x 5,376) were a cool device's, and a long prompt runs wholly in the sustained state.
+    if cores > MPP_TIE_NARROW_MAX_CORES && matches!(format, BlockFormat::Affine(_)) {
+        return MPP_TOKENS_TILE;
+    }
     if cores > MPP_TIE_NARROW_MAX_CORES
         && (long_pass(format, columns, tokens) || tall_q4_0_pass(format, rows, tokens))
     {
@@ -5369,6 +5377,33 @@ mod token_tile_tests {
     /// **A tall `Q4_0` pass takes the narrow tile above 16 cores** ([`tall_q4_0_pass`]): from 1,536 weight rows over 256
     /// to 1,024 token rows, where the wave model ties to the wide one; 512 rows, a pass past 1,024 token rows, another
     /// format and few cores keep the model.
+    /// **An affine product takes the wide tile on many cores** (the sustained scan of 2026-12-07): Gemma 4 31B's down,
+    /// output, query and key shapes, where the wave model gave the narrow one; few cores keep the model.
+    #[test]
+    fn an_affine_product_takes_the_wide_tile_on_many_cores() {
+        let affine = BlockFormat::Affine(
+            tenta_execution_artifact::AffineResident::new(4, 64).expect("a setting"),
+        );
+        for (rows, columns) in [
+            (5_376, 21_504),
+            (5_376, 8_192),
+            (4_096, 5_376),
+            (2_048, 5_376),
+        ] {
+            for tokens in [64, 512, 4_096] {
+                assert_eq!(
+                    token_tile_for(40, affine, rows, columns, tokens),
+                    MPP_TOKENS_TILE,
+                    "{tokens}x{rows}x{columns}"
+                );
+            }
+        }
+        assert_eq!(
+            token_tile_for(10, affine, 5_376, 21_504, 512),
+            token_tile_for(10, BlockFormat::Q6K, 5_376, 21_504, 512)
+        );
+    }
+
     #[test]
     fn a_tall_q4_0_pass_takes_the_narrow_tile_on_many_cores() {
         let wave = |cores: usize, format: BlockFormat, rows: usize, tokens: usize| {
