@@ -9742,17 +9742,14 @@ fn bielik_7b_the_fp8_cache_plan_is_answered_cut_and_close_to_half() {
     executor::reset();
 }
 
-/// **The dense engine under the W8A8 plan holds the int8 copies its working set prices** (2026-11-19, Bielik 7B):
-/// sealed under the plan, the device's weights class holds more than without it by exactly the figure
-/// `plan_working_set_bytes` adds to the weights from the model's metadata (the constants-free
-/// `tenta_schedule::dense::dense_geometry`), before any pass; a prompt pass under the plan adds nothing to it and
-/// answers finite rows that are not the half-precision product's.
+/// **The dense engine under the W8A8 plan holds no copy of its weights** (2026-12-07, Bielik 7B; the block product
+/// reads each plane's own codes): sealed under the plan, the device's weights class holds what it holds without it; a
+/// prompt pass under the plan adds nothing to it and answers finite rows that are not the half-precision product's.
 ///
-/// **Mutation.** Make the dense copies at the first pass again: the weights class at the seal is the arena alone and
-/// the first check fails. Count the down projection, or a plane twice: the figures differ.
+/// **Mutation.** Make an int8 copy of the planes again: the weights class grows and the first check fails.
 #[test]
 #[ignore = "reads the 4.5 GB Bielik 7B file; run with --ignored"]
-fn bielik_7b_under_a_w8a8_plan_holds_the_int8_copies_it_prices() {
+fn bielik_7b_under_a_w8a8_plan_holds_no_copy_of_its_weights() {
     use tenta_device::plugin::repr::precision_role as role;
     let _plugin = executor::plugin_lock();
     let _device = DEVICE
@@ -9775,18 +9772,15 @@ fn bielik_7b_under_a_w8a8_plan_holds_the_int8_copies_it_prices() {
         [0; 4],
     )];
     let mut w8a8 = Stepping::open_seated_planned(&path, Seating::One, &plan);
-    let priced = executor::backend()
-        .prompt_int8_priced_of_the_one_model()
-        .expect("priced")
-        .expect("a model of the dense schedule");
-    assert!(priced > 0, "Bielik has planes that take an int8 copy");
+    // the block product reads the planes where they lie: no copy of the weights
+    let priced = 0;
     let held = |metal: &crate::device::MetalDevice| {
         metal.class_backed().0 - before - weights_without_the_plan
     };
     assert_eq!(
         held(&metal),
         priced,
-        "the sealed model holds the int8 copies the plan prices"
+        "the sealed model holds no copy of its weights under the plan"
     );
     let (rows, _) = w8a8.rows(&prompt, 2);
     assert_eq!(held(&metal), priced, "a pass under the plan makes no copy");
@@ -9864,18 +9858,14 @@ fn qwen35_08b_a_w8a8_plan_runs_the_int8_prompt_product() {
                 PrecisionRoleRepr::REQUIRED
             )
         );
-        // **The int8 copies are made at the seal and are what the plan prices** (2026-11-19): the weights class holds
-        // them before any pass, to the byte of the figure `plan_working_set_bytes` adds to the weights from the
-        // model's metadata, and a pass under the plan makes no more of them.
-        let priced = executor::backend()
-            .prompt_int8_priced_of_the_one_model()
-            .expect("priced")
-            .expect("a model of the mixed schedule");
-        assert!(priced > 0, "the 0.8B has planes that take an int8 copy");
+        // **No copy of the weights under the plan** (2026-12-07): the block product reads the planes where they lie, so
+        // the weights class holds the arena alone at the seal and after a pass.
+        // the block product reads the planes where they lie: no copy of the weights
+        let priced = 0;
         assert_eq!(
             metal.class_backed().0 - weights_without_the_plan,
             priced,
-            "the sealed model holds the int8 copies the plan prices"
+            "the sealed model holds no copy of its weights under the plan"
         );
         runs.push(w8a8.rows(&prompt, 8));
         assert_eq!(

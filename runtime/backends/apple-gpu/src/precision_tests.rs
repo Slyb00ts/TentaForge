@@ -85,7 +85,7 @@ fn the_w8a8_prompt_product_is_a_required_int8_entry_on_a_decoder() {
         (planned.answers[0].encoding, planned.answers[0].reason),
         (PLAN_INT8, Role::REASON_HONOURED)
     );
-    let effective = planned.effective(512);
+    let effective = planned.effective(512, true);
     let prompt = effective
         .iter()
         .find(|entry| entry.role == role::PROMPT_ACTIVATION)
@@ -106,7 +106,7 @@ fn the_w8a8_prompt_product_is_a_required_int8_entry_on_a_decoder() {
     );
     assert!(
         preferred
-            .effective(512)
+            .effective(512, false)
             .iter()
             .all(|entry| entry.encoding != PLAN_INT8)
     );
@@ -193,7 +193,7 @@ fn the_pool_accounting_role_names_the_one_budget_accounting() {
         (planned.answers[0].parameters, planned.answers[0].reason),
         ([1, 0, 0, 0], Role::REASON_HONOURED)
     );
-    let effective = planned.effective(512);
+    let effective = planned.effective(512, false);
     admit_effective_plan(&effective, GroupFunction::GetPrecisionPlan).expect("an effective plan");
     let entry = effective
         .iter()
@@ -222,7 +222,7 @@ fn the_pool_accounting_role_names_the_one_budget_accounting() {
         GroupFunction::SetPrecisionPlan,
     )
     .expect("an answer the host admits");
-    let echoed = capped.effective(512);
+    let echoed = capped.effective(512, false);
     admit_effective_plan(&echoed, GroupFunction::GetPrecisionPlan).expect("an effective plan");
     assert_eq!(
         echoed
@@ -248,7 +248,7 @@ fn the_pool_accounting_role_names_the_one_budget_accounting() {
     let other = resolve_plan(&[], Some(&hybrid)).expect("no plan");
     assert!(!other.one_budget);
     assert_eq!(other.pool_mode(), PoolMode::Seats);
-    let effective = other.effective(512);
+    let effective = other.effective(512, false);
     admit_effective_plan(&effective, GroupFunction::GetPrecisionPlan).expect("an effective plan");
     assert!(
         effective
@@ -289,7 +289,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
     use tenta_core_types::encoding_code::{PLAN_FP8_E4M3, PLAN_FP16};
     use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
     let cache_roles = |plan: &crate::precision::LoadPrecision| -> Vec<u32> {
-        plan.effective(512)
+        plan.effective(512, false)
             .iter()
             .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
             .map(|entry| entry.encoding)
@@ -325,7 +325,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
     // nothing asked: the effective entries are unnamed and honoured
     assert!(
         unasked
-            .effective(512)
+            .effective(512, false)
             .iter()
             .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
             .all(
@@ -405,7 +405,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
         );
         assert_eq!(cache_roles(&half), [PLAN_FP16, PLAN_FP16]);
         assert!(
-            half.effective(512)
+            half.effective(512, false)
                 .iter()
                 .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
                 .all(|entry| entry.reason == Role::REASON_NOT_IN_MODEL)
@@ -445,7 +445,7 @@ fn the_effective_plan_answers_the_code_the_cache_runs() {
     // with the reason the load-time answer gave, not a new one
     assert!(
         downgraded
-            .effective(512)
+            .effective(512, false)
             .iter()
             .filter(|entry| matches!(entry.role, role::KV_CACHE_KEY | role::KV_CACHE_VALUE))
             .all(|entry| entry.reason == Role::REASON_NOT_IN_MODEL)
@@ -513,7 +513,7 @@ fn the_kv_disk_store_role_is_listed_and_held_for_a_model_whose_seats_rewind() {
             "the answer echoes both"
         );
         let effective = held
-            .effective(512)
+            .effective(512, false)
             .into_iter()
             .find(|entry| entry.role == role::KV_DISK_STORE)
             .expect("the effective entry");
@@ -541,7 +541,7 @@ fn the_kv_disk_store_role_is_listed_and_held_for_a_model_whose_seats_rewind() {
     let none = resolve_plan(&[], Some(&hybrid)).expect("no plan");
     assert_eq!(none.kv_disk_bytes, None);
     assert!(
-        none.effective(512)
+        none.effective(512, false)
             .iter()
             .all(|entry| entry.role != role::KV_DISK_STORE),
         "no entry for a disk tier the plan did not name"
@@ -780,7 +780,11 @@ fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
 /// `engine::gemma4::gemma4_i8_candidates`); a key/value disk tier is honoured (its pass reads the stream window,
 /// `kv_stream::encode_gemma4_attention`); a plan naming neither resolves.
 ///
-/// **Mutation.** Refuse the W8A8 plan for Gemma 4 in `resolve_plan_of`: its resolution errs and this fails.
+/// A preferred `int8` entry (the model's default where the host's table lists its layout) is honoured on Gemma 4 alone (a
+/// hybrid's preferred entry stays native, `the_w8a8_prompt_product_is_a_required_int8_entry_on_a_decoder`'s cell).
+///
+/// **Mutation.** Refuse the W8A8 plan for Gemma 4 in `resolve_plan_of`: its resolution errs and this fails. Drop
+/// `preferred_on_gemma4`: the preferred answer is native and this fails.
 #[test]
 fn gemma4_admits_the_w8a8_prompt_and_the_disk_tier_in_its_plan() {
     use crate::precision::resolve_plan;
@@ -799,6 +803,34 @@ fn gemma4_admits_the_w8a8_prompt_and_the_disk_tier_in_its_plan() {
         )
         .expect("Gemma 4 computes the W8A8 prompt product");
         assert!(int8.prompt_int8, "the plan's prompt activation is int8");
+        assert!(int8.prompt_int8_required);
+        // the model's default (the host's table, ADR-0050 amendment of 2026-12-07): a preferred entry is honoured, the
+        // effective plan names what the cut engine runs, `not-computed` where it fell back to the half product
+        let preferred = resolve_plan(
+            &[Role::request(
+                role::PROMPT_ACTIVATION,
+                Role::PREFERRED,
+                PLAN_INT8,
+                [0; 4],
+            )],
+            Some(&repr),
+        )
+        .expect("a preferred W8A8 prompt on Gemma 4");
+        assert!(preferred.prompt_int8 && !preferred.prompt_int8_required);
+        assert_eq!(
+            (preferred.answers[0].encoding, preferred.answers[0].reason),
+            (PLAN_INT8, Role::REASON_HONOURED)
+        );
+        let prompt_of = |runs: bool| {
+            let entry = preferred
+                .effective(512, runs)
+                .into_iter()
+                .find(|entry| entry.role == role::PROMPT_ACTIVATION)
+                .expect("the prompt entry");
+            (entry.encoding, entry.reason)
+        };
+        assert_eq!(prompt_of(true), (PLAN_INT8, Role::REASON_HONOURED));
+        assert_eq!(prompt_of(false), (Role::NATIVE, Role::REASON_NOT_COMPUTED));
         resolve_plan(
             &[Role::request(
                 role::KV_DISK_STORE,

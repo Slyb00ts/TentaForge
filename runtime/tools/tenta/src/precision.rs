@@ -577,6 +577,14 @@ pub(crate) fn decode_activation_word(resolved: &Resolved, plan: &[Role]) -> &'st
     }
 }
 
+/// **Whether a table's prompt default may replace this resolution** (`backend::apple_w8a8_prompt`): the exact prompt
+/// the model declared (`Model`) or the one left when nothing else applies (`Exact`: a model that declares no lossy
+/// default), never one an option wrote and never a lossy one.
+#[must_use]
+pub(crate) fn a_listed_default_may_replace(prompt: (Prompt, Chooser)) -> bool {
+    prompt.0 == Prompt::Exact && prompt.1 != Chooser::Option
+}
+
 #[must_use]
 pub(crate) fn plan_of(
     resolved: &Resolved,
@@ -4723,6 +4731,38 @@ mod tests {
         assert!(!crate::backend::Backend::Cpu.orders_a_lone_decode_row());
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         assert!(crate::backend::Backend::AppleGpu.orders_a_lone_decode_row());
+    }
+
+    /// **A table's prompt default replaces an exact prompt nobody wrote, never a written one**: the chooser of a model
+    /// that declares no lossy default is `Exact` (the first served set of 2026-12-07 found the default never fired on
+    /// Gemma 4 31B because the rule asked `Model` alone).
+    ///
+    /// **Mutation caught:** the rule asks `Model` alone (the first assertion fails), or lets an option's `exact` go.
+    #[test]
+    fn a_listed_default_replaces_an_unwritten_exact_prompt_only() {
+        let resolved = resolve(&options(&[]).unwrap(), &[Q4], true, false).unwrap();
+        assert!(
+            a_listed_default_may_replace(resolved.prompt),
+            "{:?}",
+            resolved.prompt
+        );
+        assert!(a_listed_default_may_replace((
+            Prompt::Exact,
+            Chooser::Model
+        )));
+        let written = resolve(
+            &options(&[("--prompt-precision", "exact")]).unwrap(),
+            &[Q4],
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!a_listed_default_may_replace(written.prompt));
+        assert!(!a_listed_default_may_replace((
+            Prompt::W8a8,
+            Chooser::Option
+        )));
+        assert!(!a_listed_default_may_replace((Prompt::Fp8, Chooser::Model)));
     }
 
     /// **`--prompt-precision w8a8` is a required `int8` prompt activation** (owner decision of 2026-11-09: the Apple GPU W8A8

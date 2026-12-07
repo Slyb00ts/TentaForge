@@ -2086,94 +2086,168 @@ fn gemma4_chained_step_time() {
     }
 }
 
-/// **The W8A8 plan's int8 copy of a `Q4_0` plane is its definition** (`--prompt-precision w8a8`, the coordinator's
-/// prototype of 2026-12-07): each row of E2B's first query plane and last up projection, every weight as the
-/// half-precision product reads it (`half(q - 8) · d`), its scale the row's largest magnitude over 127, each weight that
-/// over the scale rounded to the nearest, ties to even, within ±127; the copy's bytes and scales bit for bit. Every
-/// candidate plane of the model has a copy, and the down projections none.
+/// **The W8A8 block product is its definition, bit for bit** (2026-12-07, `i8_block_gemm`): over E2B's first and last
+/// candidate planes (`Q4_0`) and the 31B 4-bit and 8-bit releases' (MLX affine), for 40, 77 and 200 tokens (both token
+/// tiles, a last tile cut short) of activations with a few columns thirty times the rest: the device's quantised input
+/// is [`crate::test_support::q8_blocks`]' codes, scales and sums, and every output is
+/// [`crate::test_support::i8_block_product`]'s bits. No plane is copied: the product reads the image's planes.
 ///
-/// **Mutation.** Stage the copy's `Q4_0` block through the wrong nibble (the high for the low), or scale a row by 128:
-/// the bytes differ and this fails.
+/// **Mutation.** Read a `Q4_0` block's high nibble for its low, drop an affine plane's bias, or scale a block by the
+/// next block's activation scale: the outputs differ and this fails.
 #[test]
 #[ignore = "opens the Metal device"]
-fn a_gemma4_w8a8_copy_is_its_definition() {
-    use tenta_reference::q8::{f16_to_f32, f32_to_f16};
-    let Some(image) = Image::get() else { return };
-    let Opened { device, .. } = &open!();
-    let (mut engine, weights) = load(device, image, 1, SEAT_WINDOW);
-    let arena = arena(&weights);
-    // the plain rewrite: the smoothed one multiplies a column by a factor the device's `pow` computes
-    engine.set_i8_smoothing(None);
-    engine.set_prompt_int8(true).expect("the W8A8 product");
-    engine.ensure_i8(device, &arena).expect("the copies");
-    let planes = gemma4_i8_candidates(&image.metadata).expect("the planes");
-    for plane in &planes {
-        assert!(
-            engine.i8_copy(plane.offset).is_some(),
-            "a copy of {plane:?}"
-        );
+fn the_w8a8_block_product_is_its_definition() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut images = Vec::new();
+    if let Some(image) = Image::get() {
+        images.push(("e2b q4_0", image));
     }
-    let block = image.metadata.gemma4.as_ref().expect("the block");
-    for index in 0..block.layers.len() {
-        let down = image
-            .metadata
-            .sources
-            .iter()
-            .find(|source| source.name == format!("blk.{index}.ffn_down.weight"))
-            .expect("a down projection");
-        assert!(
-            engine.i8_copy(down.destination_offset).is_none(),
-            "layer {index}: the down projection keeps its half-precision product"
-        );
-    }
-    for plane in [planes[0], *planes.last().expect("a plane")] {
-        let (copy, scales) = engine.i8_copy(plane.offset).expect("the copy");
-        let row_bytes = plane.columns / 32 * 18;
-        for row in 0..plane.rows {
-            let start = plane.offset as usize + row * row_bytes;
-            let values: Vec<f32> = image.weights[start..start + row_bytes]
-                .as_chunks::<18>()
-                .0
-                .iter()
-                .flat_map(|block| {
-                    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-                    let codes = &block[2..];
-                    (0..32).map(move |element| {
-                        let code = if element < 16 {
-                            codes[element] & 15
-                        } else {
-                            codes[element - 16] >> 4
-                        };
-                        f16_to_f32(f32_to_f16((f32::from(code) - 8.0) * d))
+    let releases = [
+        ("31b 4-bit", Image::g31b_4bit()),
+        ("31b 8-bit", Image::g31b_8bit()),
+    ];
+    let held: Vec<(&str, Image)> = releases
+        .into_iter()
+        .filter_map(|(name, image)| image.map(|image| (name, image)))
+        .collect();
+    images.extend(held.iter().map(|(name, image)| (*name, image)));
+    assert!(!images.is_empty(), "an image to hold the product to");
+    let mut state = 0x5eed_1b0c_u64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    for (name, image) in images {
+        let planes = gemma4_i8_candidates(&image.metadata).expect("the planes");
+        for plane in [planes[0], *planes.last().expect("a plane")] {
+            let format = crate::engine::format_of(plane.kind).expect("a format");
+            let shape =
+                crate::shape::GemvShape::new(format, plane.rows as u32, plane.columns as u32)
+                    .and_then(|shape| shape.with_group_shift(plane.group_shift))
+                    .expect("a shape");
+            let bytes =
+                &image.weights[plane.offset as usize..plane.offset as usize + shape.weight_bytes()];
+            let weights = filled(device, bytes);
+            for tokens in [40_usize, 77, 200] {
+                let input: Vec<f32> = (0..tokens * plane.columns)
+                    .map(|at| {
+                        next()
+                            * if at % plane.columns % 97 == 5 {
+                                30.0
+                            } else {
+                                1.0
+                            }
                     })
-                })
-                .collect();
-            let peak = values
-                .iter()
-                .fold(0.0_f32, |peak, value| peak.max(value.abs()));
-            let scale = if peak > 0.0 { peak / 127.0 } else { 1.0 };
-            assert_eq!(
-                scales[row].to_bits(),
-                scale.to_bits(),
-                "plane at {} row {row}: the scale",
-                plane.offset
-            );
-            let inverse = 1.0 / scale;
-            for (column, value) in values.iter().enumerate() {
-                let want = (value * inverse).round_ties_even().clamp(-127.0, 127.0) as i8;
+                    .collect();
+                let staged = filled(device, &f32_bytes(&input));
+                let count = tokens * plane.columns;
+                let mut codes = device.allocate(count).expect("codes");
+                let mut scales = device.allocate(count / 32 * 4).expect("scales");
+                let mut sums = device.allocate(count / 32 * 4).expect("sums");
+                let mut output = device.allocate(tokens * plane.rows * 4).expect("output");
+                device
+                    .run(&[kernels
+                        .quantize_act_q8_blocks(
+                            (tokens as u32, plane.columns as u32),
+                            &staged,
+                            &mut codes,
+                            &mut scales,
+                            &mut sums,
+                        )
+                        .expect("the quantisation")])
+                    .expect("it runs");
+                device
+                    .run(&[kernels
+                        .i8_block_gemm(
+                            shape,
+                            tokens as u32,
+                            &weights,
+                            &codes,
+                            &scales,
+                            &sums,
+                            &mut output,
+                        )
+                        .expect("the product")])
+                    .expect("it runs");
+                let (want_codes, want_scales, want_sums): (Vec<i8>, Vec<f32>, Vec<f32>) = {
+                    let (mut c, mut s, mut u) = (Vec::new(), Vec::new(), Vec::new());
+                    for row in input.chunks(plane.columns) {
+                        let (codes, scales, sums) = crate::test_support::q8_blocks(row);
+                        c.extend(codes);
+                        s.extend(scales);
+                        u.extend(sums);
+                    }
+                    (c, s, u)
+                };
+                let got_codes: Vec<i8> = codes.as_bytes()[..count]
+                    .iter()
+                    .map(|byte| i8::from_ne_bytes([*byte]))
+                    .collect();
                 assert_eq!(
-                    copy[row * plane.columns + column],
-                    want,
-                    "plane at {} row {row} column {column}",
-                    plane.offset
+                    got_codes, want_codes,
+                    "{name}: the codes of {tokens} tokens"
                 );
+                let bits = |values: &[f32]| {
+                    values
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    bits(&read_f32s(&scales)[..count / 32]),
+                    bits(&want_scales),
+                    "{name}: the scales"
+                );
+                assert_eq!(
+                    bits(&read_f32s(&sums)[..count / 32]),
+                    bits(&want_sums),
+                    "{name}: the sums"
+                );
+                let want = crate::test_support::i8_block_product(
+                    format,
+                    bytes,
+                    (plane.rows, plane.columns, plane.group_shift),
+                    &input,
+                );
+                let got = read_f32s(&output);
+                for (at, (got, want)) in got[..want.len()].iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "{name}: plane at {} token {} row {}: {got} against {want}",
+                        plane.offset,
+                        at / plane.rows,
+                        at % plane.rows
+                    );
+                }
             }
         }
+        println!("{name}: the block product held to its definition bit for bit");
     }
-    println!(
-        "{} planes copied; the first and the last held to their definition bit for bit",
-        planes.len()
-    );
+}
+
+/// [`a_gemma4_w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on the 31B's 4-bit MLX release.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_4bit_release_w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut(&image);
+}
+
+/// [`a_gemma4_w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut`] on the 31B's 8-bit MLX release.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_8bit_release_w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
+    let Some(image) = Image::g31b_8bit() else {
+        return;
+    };
+    w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut(&image);
 }
 
 /// **Under the W8A8 plan a prompt row's bits do not depend on where its passes are cut** (the int8 product's sums are
@@ -2214,7 +2288,6 @@ fn w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut(image: &Image) {
         row
     };
     engine.set_prompt_int8(true).expect("the W8A8 product");
-    engine.ensure_i8(device, &arena).expect("the copies");
     let cut = |engine: &mut DenseEngine, chunk: usize| {
         engine.set_prompt_rows(true);
         let mut rows = vec![
@@ -2254,14 +2327,16 @@ fn w8a8_rows_bits_do_not_depend_on_where_the_passes_are_cut(image: &Image) {
     );
 }
 
-/// **The W8A8 plan against the CPU oracle** (the coordinator's prototype of 2026-12-07, a report): the oracle's prompts
-/// and twelve greedy decode steps, the prompt in the engine's pass under the plan, each row's relative difference to
-/// the exact oracle under each smoothing exponent (none, 0.5, 1: `engine::gemma4::GEMMA4_SMOOTH_ALPHA`) beside the
-/// half-precision product's and the oracle's own drift drawn in the integer `Q8` arithmetic
-/// (`gemma4_oracle::DeclaredProducts::IntegerQ8`, the CPU's prompt product, attention in half: NVIDIA's declaration),
-/// the worst ratio of the prompt rows and of every row, and how many greedy tokens agree with the oracle's. Every road
-/// and the oracle read the half product's greedy decode tokens, so all rows are of one sequence. It fails
-/// only on a row that is not finite: the figures are the report.
+/// **The W8A8 plan holds the CPU oracle's bound** (2026-12-07, the block product): the oracle's prompts and twelve
+/// greedy decode steps, the prompt in the engine's pass under the plan, each row's relative difference to the exact
+/// oracle over the oracle's own drift drawn in the integer `Q8` arithmetic (`gemma4_oracle::DeclaredProducts::IntegerQ8`,
+/// the CPU's prompt product, attention in half: NVIDIA's declaration), beside the half-precision product's; the worst
+/// ratio of the prompt rows and of every row, and how many greedy tokens agree with the oracle's. Every road and the
+/// oracle read the half product's greedy decode tokens, so all rows are of one sequence. Every row is finite and the
+/// W8A8 road's worst ratio is within [`DRIFT_FACTOR`].
+///
+/// **Mutation.** Quantise the input under one scale a token (the copy road this product replaced): the 31B's prompt
+/// rows read 1.7 to 5.5 times the drift and this fails.
 #[test]
 #[ignore = "opens the Metal device"]
 fn gemma4_e2b_w8a8_against_the_oracle() {
@@ -2293,9 +2368,6 @@ fn gemma4_31b_w8a8_against_the_oracle() {
     w8a8_against_the_oracle(image);
 }
 
-/// The smoothing exponents the report holds side by side.
-const SMOOTHINGS: [Option<f32>; 3] = [None, Some(0.5), Some(1.0)];
-
 fn w8a8_against_the_oracle(image: &Image) {
     let Opened { device, .. } = &open!();
     let decodes = 12;
@@ -2313,14 +2385,12 @@ fn w8a8_against_the_oracle(image: &Image) {
         attention_in_half: true,
     };
     // a road's rows over the given decode tokens, or its own greedy picks where none are given, so every road answers rows
-    // of one sequence: `None` the half product, `Some(alpha)` the W8A8 product under that smoothing
-    let rows_of = |road: Option<Option<f32>>, prompt: &[u32], fed: Option<&[u32]>| {
+    // of one sequence: `false` the half product, `true` the W8A8 product
+    let rows_of = |w8a8: bool, prompt: &[u32], fed: Option<&[u32]>| {
         let (mut engine, weights) = load(device, image, 1, window);
         let arena = arena(&weights);
-        if let Some(alpha) = road {
-            engine.set_i8_smoothing(alpha);
+        if w8a8 {
             engine.set_prompt_int8(true).expect("the W8A8 product");
-            engine.ensure_i8(device, &arena).expect("the copies");
         }
         engine.set_prompt_rows(true);
         let mut rows = vec![
@@ -2343,14 +2413,7 @@ fn w8a8_against_the_oracle(image: &Image) {
         }
         (rows, picked)
     };
-    let roads: Vec<(String, Option<Option<f32>>)> = std::iter::once(("half".to_owned(), None))
-        .chain(SMOOTHINGS.iter().map(|alpha| {
-            (
-                alpha.map_or_else(|| "w8a8".to_owned(), |alpha| format!("w8a8 a={alpha}")),
-                Some(*alpha),
-            )
-        }))
-        .collect();
+    let roads = [("half", false), ("w8a8", true)];
     // per road: the worst prompt-row ratio, the worst ratio, greedy agreements
     let mut summary = vec![(0.0_f32, 0.0_f32, 0_usize); roads.len()];
     let mut total = 0;
@@ -2364,7 +2427,7 @@ fn w8a8_against_the_oracle(image: &Image) {
     );
     for prompt in &prompts {
         // the half product's greedy sequence, fed to the oracle and every other road
-        let (half, fed) = rows_of(None, prompt, None);
+        let (half, fed) = rows_of(false, prompt, None);
         let oracle = gemma4_oracle::model_logits(
             &image.metadata,
             &image.constants,
@@ -2441,6 +2504,11 @@ fn w8a8_against_the_oracle(image: &Image) {
              greedy as the oracle's {agree} of {total}"
         );
     }
+    let (_, every, _) = summary[1];
+    assert!(
+        every <= DRIFT_FACTOR,
+        "the W8A8 road's worst row is {every:.3} times the oracle's drift, past {DRIFT_FACTOR}"
+    );
 }
 
 /// **Gemma 4 31B's 32K prompt, pass by pass, with a family of kernels left out** (diagnostic, never a gate): the 4-bit

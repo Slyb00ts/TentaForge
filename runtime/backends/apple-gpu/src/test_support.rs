@@ -198,3 +198,189 @@ pub(crate) fn lone_row_product_oracle(
         })
         .collect()
 }
+
+/// **A token row quantised as the W8A8 product's input is** (`quantize_act_q8_blocks`, Q8_0's rule): for each
+/// 32-column block, the codes `round(x / d)` within ±127 (`d` the block's largest magnitude over 127, the codes rounded
+/// half away from zero by `x · (1 / d)`), the scale kept as `d`'s half, and the block's sum (that scale times the codes'
+/// sum).
+pub(crate) fn q8_blocks(row: &[f32]) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+    let mut codes = Vec::with_capacity(row.len());
+    let (mut scales, mut sums) = (Vec::new(), Vec::new());
+    for block in row.chunks(32) {
+        let peak = block
+            .iter()
+            .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+        let d = peak / 127.0;
+        let inverse = if d == 0.0 { 0.0 } else { 1.0 / d };
+        let mut total = 0_i32;
+        for value in block {
+            let code = (value * inverse).round().clamp(-127.0, 127.0) as i8;
+            total += i32::from(code);
+            codes.push(code);
+        }
+        let stored = fp16_to_f32(f32_to_fp16(d));
+        scales.push(stored);
+        sums.push(stored * total as f32);
+    }
+    (codes, scales, sums)
+}
+
+/// Where block `b` of `row` starts in a plane of `blocks_per_row` blocks a row (`block_offset` of `kernels.metal`):
+/// row-major at `shift` zero, else rows interleaved in groups of `1 << shift`.
+fn block_offset(
+    row: usize,
+    b: usize,
+    blocks_per_row: usize,
+    block_bytes: usize,
+    shift: u32,
+) -> usize {
+    let per_group = 1_usize << shift;
+    ((row >> shift) * blocks_per_row + b) * per_group * block_bytes
+        + (row & (per_group - 1)) * block_bytes
+}
+
+/// **One weight row's 32-column blocks as the W8A8 block product reads them**: each block's 32 integer codes, its
+/// scales (`Q6_K`: one a sixteen; every other format one, written twice) and its bias, the formulas of `i8_stage`.
+pub(crate) fn i8_weight_blocks(
+    format: crate::shape::BlockFormat,
+    weights: &[u8],
+    row: usize,
+    columns: usize,
+    shift: u32,
+) -> Vec<([i8; 32], [f32; 2], f32)> {
+    use crate::shape::BlockFormat;
+    let half = |at: usize| fp16_to_f32(u16::from_le_bytes([weights[at], weights[at + 1]]));
+    let word = |at: usize| f32::from_le_bytes(weights[at..at + 4].try_into().expect("four bytes"));
+    (0..columns / 32)
+        .map(|block| {
+            let k = block * 32;
+            let mut codes = [0_i8; 32];
+            match format {
+                BlockFormat::Affine(setting) => {
+                    let (bits, group) = (setting.bits() as usize, setting.group());
+                    let header = 8 * (128 / group);
+                    let at = block_offset(row, k / 128, columns / 128, header + 16 * bits, shift);
+                    let within = k % 128;
+                    let pair = 2 * (within / group);
+                    let offset = if bits == 8 { 128 } else { 0 };
+                    for c in 0..4 {
+                        let chunk = within / 8 + c;
+                        let from = at + header + ((chunk % 2) * 8 + chunk / 2) * bits;
+                        let packed = weights[from..from + bits]
+                            .iter()
+                            .rev()
+                            .fold(0_u64, |value, byte| value << 8 | u64::from(*byte));
+                        for j in 0..8 {
+                            let code = (packed >> (j * bits)) & ((1 << bits) - 1);
+                            codes[c * 8 + j] = (code as i32 - offset) as i8;
+                        }
+                    }
+                    let scale = word(at + 4 * pair);
+                    (
+                        codes,
+                        [scale; 2],
+                        scale.mul_add(offset as f32, word(at + 4 * pair + 4)),
+                    )
+                }
+                BlockFormat::Q40 => {
+                    let at = block_offset(row, k / 256, columns / 256, 144, shift)
+                        + 18 * ((k % 256) / 32);
+                    for i in 0..16 {
+                        let byte = weights[at + 2 + i];
+                        codes[i] = (i32::from(byte & 15) - 8) as i8;
+                        codes[16 + i] = (i32::from(byte >> 4) - 8) as i8;
+                    }
+                    let d = half(at);
+                    (codes, [d; 2], 0.0)
+                }
+                BlockFormat::Q4K => {
+                    let at = block_offset(row, k / 256, columns / 256, 144, shift);
+                    let sub = (k % 256) / 32;
+                    let packed = &weights[at + 4..at + 16];
+                    let (scale, min) = if sub < 4 {
+                        (packed[sub] & 63, packed[sub + 4] & 63)
+                    } else {
+                        (
+                            (packed[sub + 4] & 15) | ((packed[sub - 4] >> 6) << 4),
+                            (packed[sub + 4] >> 4) | ((packed[sub] >> 6) << 4),
+                        )
+                    };
+                    let quants = at + 16 + 32 * (sub / 2);
+                    for (i, code) in codes.iter_mut().enumerate() {
+                        *code = ((weights[quants + i] >> (4 * (sub % 2))) & 15) as i8;
+                    }
+                    let s = half(at) * f32::from(scale);
+                    (codes, [s; 2], -half(at + 2) * f32::from(min))
+                }
+                BlockFormat::Q6K => {
+                    let at = block_offset(row, k / 256, columns / 256, 210, shift);
+                    let offset = k % 256;
+                    let (h, quarter) = (offset / 128, (offset % 128) / 32);
+                    let low = at + 64 * h + (quarter % 2) * 32;
+                    let high = at + 128 + 32 * h;
+                    for (i, code) in codes.iter_mut().enumerate() {
+                        let nibble = if quarter < 2 {
+                            weights[low + i] & 15
+                        } else {
+                            weights[low + i] >> 4
+                        };
+                        let top = ((weights[high + i] >> (2 * quarter)) & 3) << 4;
+                        *code = (i32::from(nibble | top) - 32) as i8;
+                    }
+                    let d = half(at + 208);
+                    let sixteen = |s: usize| d * f32::from(weights[at + 192 + s] as i8);
+                    (
+                        codes,
+                        [
+                            sixteen(8 * h + 2 * quarter),
+                            sixteen(8 * h + 2 * quarter + 1),
+                        ],
+                        0.0,
+                    )
+                }
+                other => panic!("{other:?} has no W8A8 block product"),
+            }
+        })
+        .collect()
+}
+
+/// **The W8A8 block product's definition** (`i8_block_gemm`), `[token][row]`: for each block in K order, the exact
+/// integer sum of the token's codes against the row's (each sixteen of a `Q6_K` block its own sum), scaled into the
+/// `f32` sum by `fma(sum, token scale · row scale, acc)`, then a biased format's `fma(bias, token block sum, acc)`.
+pub(crate) fn i8_block_product(
+    format: crate::shape::BlockFormat,
+    weights: &[u8],
+    (rows, columns, shift): (usize, usize, u32),
+    input: &[f32],
+) -> Vec<f32> {
+    let biased = matches!(
+        format,
+        crate::shape::BlockFormat::Q4K | crate::shape::BlockFormat::Affine(_)
+    );
+    let sixteens = matches!(format, crate::shape::BlockFormat::Q6K);
+    let tokens: Vec<_> = input.chunks(columns).map(q8_blocks).collect();
+    let mut output = vec![0.0_f32; tokens.len() * rows];
+    for row in 0..rows {
+        let blocks = i8_weight_blocks(format, weights, row, columns, shift);
+        for (token, (codes, scales, sums)) in tokens.iter().enumerate() {
+            let mut acc = 0.0_f32;
+            for (b, (weight, row_scales, bias)) in blocks.iter().enumerate() {
+                let x = &codes[b * 32..b * 32 + 32];
+                let dot = |range: std::ops::Range<usize>| -> i32 {
+                    range.map(|i| i32::from(x[i]) * i32::from(weight[i])).sum()
+                };
+                if sixteens {
+                    acc = (dot(0..16) as f32).mul_add(scales[b] * row_scales[0], acc);
+                    acc = (dot(16..32) as f32).mul_add(scales[b] * row_scales[1], acc);
+                } else {
+                    acc = (dot(0..32) as f32).mul_add(scales[b] * row_scales[0], acc);
+                }
+                if biased {
+                    acc = bias.mul_add(sums[b], acc);
+                }
+            }
+            output[token * rows + row] = acc;
+        }
+    }
+    output
+}

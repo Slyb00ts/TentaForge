@@ -136,15 +136,15 @@ pub(crate) struct Gemma4Program {
     /// **Whether a pass carries only the last rows through the shared layers** (decision 7). Always on; a test turns it
     /// off to hold the rows read to the bits of a pass that carries every row.
     skip: bool,
-    /// The planes the W8A8 prompt product rewrites ([`gemma4_i8_candidates`]).
+    /// The planes the W8A8 prompt product reads ([`gemma4_i8_candidates`]).
     i8_planes: Vec<Plane>,
 }
 
-/// **The planes Gemma 4's W8A8 prompt product rewrites** (`hybrid::i8`, `--prompt-precision w8a8`): each layer's query,
-/// an owning layer's key and value, the attention's output, the gate and the up projection, all `Q4_0`. The down
-/// projection keeps its half-precision product ([`crate::hybrid::i8::DOWN_IN_HALF`]), and so do the per-layer inputs'
-/// planes and the head. Read from the image's metadata alone: one list for the engine that makes the copies and for the
-/// working set that prices them.
+/// **The planes Gemma 4's W8A8 prompt product reads** (`hybrid::i8`, `--prompt-precision w8a8` or the model's own
+/// default): each layer's query, an owning layer's key and value, the attention's output, the gate and the up
+/// projection, `Q4_0` or MLX affine. The down projection keeps its half-precision product
+/// ([`crate::hybrid::i8::DOWN_IN_HALF`]), and so do the per-layer inputs' planes and the head. Read from the image's
+/// metadata alone.
 ///
 /// # Errors
 ///
@@ -165,7 +165,7 @@ pub(crate) fn gemma4_i8_candidates(metadata: &ResidentMetadata) -> AppleResult<V
         let matrix = |suffix: &str, rows: usize, columns: usize| {
             sources.matrix(&name(suffix), Q4_0_SOURCE, rows, columns)
         };
-        // the int8 copy is made of `Q4_0` planes only: a release's affine planes keep their own product
+        // the block product reads `Q4_0` and MLX affine planes
         let head = row.head_width as usize;
         let (queries, keys, feed_forward) = (
             query_heads * head,
@@ -186,7 +186,7 @@ pub(crate) fn gemma4_i8_candidates(metadata: &ResidentMetadata) -> AppleResult<V
             wanted.push(matrix("ffn_down.weight", hidden, feed_forward)?);
         }
     }
-    wanted.retain(|plane| plane.kind == Kind::Q40);
+    wanted.retain(|plane| matches!(plane.kind, Kind::Q40 | Kind::Affine(_)));
     Ok(wanted)
 }
 
@@ -519,30 +519,9 @@ impl Gemma4Program {
         self.figures
     }
 
-    /// The planes the W8A8 prompt product rewrites ([`gemma4_i8_candidates`]).
+    /// The planes the W8A8 prompt product reads ([`gemma4_i8_candidates`]).
     pub(crate) fn i8_planes(&self) -> &[Plane] {
         &self.i8_planes
-    }
-
-    /// **The norm whose output the plane at `offset` reads**, where the W8A8 product smooths it
-    /// ([`GEMMA4_SMOOTH_ALPHA`]): the attention norm for a query, key or value plane, the feed-forward norm for a gate or
-    /// up plane; `None` for every other plane (the attention's output reads the attended heads, no norm's output).
-    pub(crate) fn smoothing_of(&self, offset: u64) -> Option<&MetalBuffer> {
-        self.layers.iter().find_map(|layer| {
-            let (key, value) = layer
-                .key_value
-                .as_ref()
-                .map_or((None, None), |(key, value, _)| {
-                    (Some(key.offset), value.map(|value| value.offset))
-                });
-            if offset == layer.query.offset || Some(offset) == key || Some(offset) == value {
-                Some(&layer.attention_norm)
-            } else if offset == layer.gate.offset || offset == layer.up.offset {
-                Some(&layer.feed_forward_norm)
-            } else {
-                None
-            }
-        })
     }
 
     /// The image's Gemma 4 block, which the pass's scratch is priced from.
@@ -571,18 +550,11 @@ const GEMMA4_PROMPT_ATTENTION_ROWS: u32 = 256;
 /// The Gemma 4 pass's role of the decode attention's partials.
 pub(crate) const PARTIALS_ROLE: usize = 13;
 
-/// **The smoothing exponent of Gemma 4's W8A8 product** (the coordinator's ruling of 2026-12-07, SmoothQuant's
-/// migration with a fixed factor): a plane whose input is a norm's output `rms(h) · w` has its column `c` multiplied by
-/// `max(|w_c|, 1e-6)^α` in its int8 copy and the activation's column divided by it before the token is quantised
-/// (`kernels_mpp.metal`, `smooth_factor`), so the norm weight's spread moves from the one scale a token into the copy's
-/// rows. A function of the weights alone, never of the batch. `None` is no smoothing, and it stays `None` until the
-/// exponents' oracle reports (`gemma4_*_w8a8_against_the_oracle`) and a served cell choose one.
-pub(crate) const GEMMA4_SMOOTH_ALPHA: Option<f32> = None;
-
-/// The Gemma 4 pass's roles of the W8A8 product: its int8 activations, their scales and its int32 sums.
+/// The Gemma 4 pass's roles of the W8A8 product: its int8 codes, their blocks' scales and their blocks' sums.
 ///
 /// **A known gap, named**: like the Llama-family program's, these are not priced in the working set; a pass cuts them
-/// for itself (the widest plane's columns and rows by the pass's rows, about 52 MB at a 512-row pass of the 31B).
+/// for itself (the widest plane's columns by the pass's rows a byte, and a sixteenth of that for each of the two block
+/// figures: about 11 MB at a 512-row pass of the 31B).
 pub(crate) const I8_ROLES: [usize; 3] = [19, 20, 21];
 
 /// The kept bound of a Gemma 4 pass role: the decode attention's partials up to `partials`, their priced figure
@@ -1006,10 +978,9 @@ impl DenseEngine {
         let (inputs_slot, wide_a, wide_b) = (slot(16), slot(17), slot(18));
         self.i8_slots
             .set((slot(I8_ROLES[0]), slot(I8_ROLES[1]), slot(I8_ROLES[2])));
-        let (i8_columns, i8_rows) = self
-            .i8
-            .as_ref()
-            .map_or((0, 0), |i8| (i8.widest_columns, i8.widest_rows));
+        let [i8_codes, i8_scales, i8_sums] = self.i8.as_ref().map_or([4; 3], |planes| {
+            planes.scratch(count).map(|bytes| bytes.max(4))
+        });
         // a streamed pass's carry, the set's last
         let carry_slot = slot(22);
         // `--diagnostics gemma4-layers`: the rows a pass answers after each layer's two stages, read back after it
@@ -1065,11 +1036,11 @@ impl DenseEngine {
             for role in 16..19 {
                 set.push(self.scratch.take(device, role, rows_of(wide))?);
             }
-            // the W8A8 product's int8 activations, their scales and its int32 sums
+            // the W8A8 product's codes, their blocks' scales and their blocks' sums
             for (role, bytes) in [
-                (I8_ROLES[0], (i8_columns * count).max(4)),
-                (I8_ROLES[1], (count * 4).max(4)),
-                (I8_ROLES[2], (i8_rows * count * 4).max(4)),
+                (I8_ROLES[0], i8_codes),
+                (I8_ROLES[1], i8_scales),
+                (I8_ROLES[2], i8_sums),
             ] {
                 set.push(self.scratch.take_within(
                     device,

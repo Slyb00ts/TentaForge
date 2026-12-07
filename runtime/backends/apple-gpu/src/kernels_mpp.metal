@@ -5809,9 +5809,7 @@ VEC_MV_INSTANCE("vec_mv_q4k_t8", 1, 2, 8)
 VEC_MV_INSTANCE("vec_mv_q4k_t16", 1, 2, 16)
 
 // ---------------------------------------------------------------------------------------------
-// W8A8 prefill product (TF-P02-096 S5): activations quantised to int8 with one scale a token,
-// weights int8 with one scale a row (made once at load from the Q4_K / Q6_K planes), the product on
-// the matrix units in int8 x int8 -> int32 (twice the half-precision rate), then one scale pass.
+// The W8A8 prompt product's NaN-keeping maxima.
 // ---------------------------------------------------------------------------------------------
 
 // The largest magnitude with a NaN kept: a NaN operand answers NaN (the library `max` returns the other
@@ -5827,274 +5825,307 @@ static inline float nan_simd_max(float x) {
     return bad ? as_type<float>(0x7fc00000u) : largest;
 }
 
-struct QuantActParams {
+// ---------------------------------------------------------------------------------------------
+// **The W8A8 prompt product over the weights' own blocks** (2026-12-07, llama.cpp's integer product on the matrix
+// units): the activations quantised to int8 a 32-column block of a token at a time (`quantize_act_q8_blocks`, Q8_0's
+// rule: the block's largest magnitude over 127, the scale kept as its half), the weights read as their own integer
+// codes under their own block scales (`Q4_0` `q - 8` under `d`; `Q4_K` `q` under `d * sc` less `dmin * m`; `Q6_K`
+// `q - 32` under `d * sc` a sixteen; MLX affine `q` under its group's scale plus its bias, an 8-bit code as `q - 128`),
+// never re-rounded. Each K block's int8 product runs on the matrix units into int32 and is exact; the block's sums are
+// scaled into the `f32` accumulator in K order by the token's and the row's block scales, and a biased format adds its
+// bias times the token's block sum. A row's sums are its own and in one order whatever the pass or the batch.
+// ---------------------------------------------------------------------------------------------
+
+struct QuantActBlocksParams {
+    uint tokens;
     uint columns;
 };
 
-// One threadgroup (256 threads) a token row: absmax -> scale -> round to int8.
-kernel void quantize_act_i8(device const float *input [[buffer(0)]],
-                            device char *output [[buffer(1)]],
-                            device float *scales [[buffer(2)]],
-                            constant QuantActParams &params [[buffer(3)]],
-                            uint row [[threadgroup_position_in_grid]],
-                            uint thread_index [[thread_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]],
-                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float maxima[8];
-    device const float *x = input + ulong(row) * params.columns;
-    float peak = 0.0f;
-    for (uint c = thread_index; c < params.columns; c += 256) {
-        peak = nan_max(peak, abs(x[c]));
-    }
-    peak = nan_simd_max(peak);
-    if (lane == 0) {
-        maxima[simd_group] = peak;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float overall = 0.0f;
-    for (uint s = 0; s < 8; ++s) {
-        overall = nan_max(overall, maxima[s]);
-    }
-    const float scale = isnan(overall) ? overall : (overall > 0.0f ? overall / 127.0f : 1.0f);
-    const float inverse = 1.0f / scale;
-    device char *q = output + ulong(row) * params.columns;
-    for (uint c = thread_index; c < params.columns; c += 256) {
-        q[c] = char(clamp(rint(x[c] * inverse), -127.0f, 127.0f));
-    }
-    if (thread_index == 0) {
-        scales[row] = scale;
-    }
-}
-
-// **Smoothing** (Gemma 4's W8A8 product, SmoothQuant's migration with a fixed factor): an input that is a norm's
-// output `rms(h) * w` carries the norm weight's spread across its columns, which one int8 scale a token cannot hold.
-// Column `c` is divided by `s_c = max(|w_c|, 1e-6)^alpha` before the token is quantised, and the weight copy's column
-// `c` multiplied by it before the row is, so the product is unchanged in exact arithmetic. `s_c` is a function of the
-// norm's weight alone, the same expression in both kernels, never of the batch.
-static inline float smooth_factor(device const float *norm, uint c, float alpha) {
-    return pow(max(abs(norm[c]), 1.0e-6f), alpha);
-}
-
-struct QuantActSmoothParams {
-    uint columns;
-    float alpha;
-};
-
-// quantize_act_i8 over x[c] / s_c.
-kernel void quantize_act_i8_smooth(device const float *input [[buffer(0)]],
-                                   device char *output [[buffer(1)]],
+// One SIMD group a 32-column block of one token; eight blocks a threadgroup.
+kernel void quantize_act_q8_blocks(device const float *input [[buffer(0)]],
+                                   device char *codes [[buffer(1)]],
                                    device float *scales [[buffer(2)]],
-                                   device const float *norm [[buffer(3)]],
-                                   constant QuantActSmoothParams &params [[buffer(4)]],
-                                   uint row [[threadgroup_position_in_grid]],
-                                   uint thread_index [[thread_index_in_threadgroup]],
+                                   device float *sums [[buffer(3)]],
+                                   constant QuantActBlocksParams &params [[buffer(4)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
                                    uint lane [[thread_index_in_simdgroup]],
                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float maxima[8];
-    device const float *x = input + ulong(row) * params.columns;
-    float peak = 0.0f;
-    for (uint c = thread_index; c < params.columns; c += 256) {
-        peak = nan_max(peak, abs(x[c] / smooth_factor(norm, c, params.alpha)));
-    }
-    peak = nan_simd_max(peak);
-    if (lane == 0) {
-        maxima[simd_group] = peak;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float overall = 0.0f;
-    for (uint s = 0; s < 8; ++s) {
-        overall = nan_max(overall, maxima[s]);
-    }
-    const float scale = isnan(overall) ? overall : (overall > 0.0f ? overall / 127.0f : 1.0f);
-    const float inverse = 1.0f / scale;
-    device char *q = output + ulong(row) * params.columns;
-    for (uint c = thread_index; c < params.columns; c += 256) {
-        q[c] = char(clamp(rint(x[c] / smooth_factor(norm, c, params.alpha) * inverse), -127.0f, 127.0f));
-    }
-    if (thread_index == 0) {
-        scales[row] = scale;
-    }
-}
-
-struct GemmI8Params {
-    uint m;
-    uint n;
-    uint k;
-};
-
-kernel void gemm_i8(device const int8_t *a [[buffer(0)]],
-                    device const int8_t *b [[buffer(1)]],
-                    device int32_t *c [[buffer(2)]],
-                    constant GemmI8Params &p [[buffer(3)]],
-                    uint2 group [[threadgroup_position_in_grid]]) {
-    dextents<int32_t, 2> ea(p.k, p.m), eb(p.k, p.n), ec(p.n, p.m);
-    array<int32_t, 2> sa_ = {1, (int32_t)p.k};
-    array<int32_t, 2> sb_ = {1, (int32_t)p.k};
-    array<int32_t, 2> sc_ = {1, (int32_t)p.n};
-    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> ta((device int8_t *)a, ea, sa_);
-    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tb((device int8_t *)b, eb, sb_);
-    tensor<device int32_t, dextents<int32_t, 2>, tensor_inline> tc(c, ec, sc_);
-    constexpr auto descriptor = matmul2d_descriptor(128, 64, dynamic_length_v<int>, false, true);
-    matmul2d<descriptor, execution_simdgroups<4>> op;
-    auto sa = ta.slice(0, group.y * 128);
-    auto sb = tb.slice(0, group.x * 64);
-    auto sc = tc.slice(group.x * 64, group.y * 128);
-    op.run(sa, sb, sc);
-}
-
-kernel void gemm_i8_m64(device const int8_t *a [[buffer(0)]],
-                    device const int8_t *b [[buffer(1)]],
-                    device int32_t *c [[buffer(2)]],
-                    constant GemmI8Params &p [[buffer(3)]],
-                    uint2 group [[threadgroup_position_in_grid]]) {
-    dextents<int32_t, 2> ea(p.k, p.m), eb(p.k, p.n), ec(p.n, p.m);
-    array<int32_t, 2> sa_ = {1, (int32_t)p.k};
-    array<int32_t, 2> sb_ = {1, (int32_t)p.k};
-    array<int32_t, 2> sc_ = {1, (int32_t)p.n};
-    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> ta((device int8_t *)a, ea, sa_);
-    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tb((device int8_t *)b, eb, sb_);
-    tensor<device int32_t, dextents<int32_t, 2>, tensor_inline> tc(c, ec, sc_);
-    constexpr auto descriptor = matmul2d_descriptor(64, 64, dynamic_length_v<int>, false, true);
-    matmul2d<descriptor, execution_simdgroups<2>> op;
-    auto sa = ta.slice(0, group.y * 64);
-    auto sb = tb.slice(0, group.x * 64);
-    auto sc = tc.slice(group.x * 64, group.y * 64);
-    op.run(sa, sb, sc);
-}
-
-// out[m][n] = c[m][n] * act_scale[m] * weight_scale[n]
-kernel void scale_i32(device const int *c [[buffer(0)]],
-                      device const float *act_scale [[buffer(1)]],
-                      device const float *weight_scale [[buffer(2)]],
-                      device float *output [[buffer(3)]],
-                      constant GemmI8Params &p [[buffer(4)]],
-                      uint index [[thread_position_in_grid]]) {
-    if (index >= p.m * p.n) {
+    const uint blocks = params.columns / 32;
+    const uint block = group.x * 8 + simd_group;
+    const uint token = group.y;
+    if (block >= blocks || token >= params.tokens) {
         return;
     }
-    output[index] = float(c[index]) * act_scale[index / p.n] * weight_scale[index % p.n];
+    const ulong at = ulong(token) * params.columns + block * 32 + lane;
+    const float x = input[at];
+    const float peak = nan_simd_max(abs(x));
+    const float d = peak / 127.0f;
+    const float inverse = d != 0.0f ? 1.0f / d : 0.0f;
+    // a block with no number carries it in its scale, so every sum it meets is not a number
+    const int code = isnan(peak) ? 0 : int(clamp(round(x * inverse), -127.0f, 127.0f));
+    codes[at] = char(code);
+    const float stored = isnan(peak) ? peak : float(half(d));
+    const int total = simd_sum(code);
+    if (lane == 0) {
+        scales[ulong(token) * blocks + block] = stored;
+        sums[ulong(token) * blocks + block] = stored * float(total);
+    }
 }
 
-// One threadgroup (256 threads) a weight row: the row dequantised twice through mpp_stage (once for
-// its largest magnitude, once to round), written as int8 with the row's scale. A Q4_K item stages 64 columns, a Q6_K
-// or Q4_0 item 32, so 4 or 8 items a 256-column step.
-struct QuantWeightParams {
+struct I8BlockGemmParams {
+    uint tokens;
     uint rows;
     uint columns;
     uint shift;
+    uint bits;
+    uint group;
 };
 
+constant uint I8_BK = 128;
+// a staged weight row's bytes: 128 codes and 16 of padding, so the rows a fragment reads fall in different banks
+constant uint I8_BKP = 144;
+
+template <uint BITS>
+inline void affine_i8_codes(threadgroup char *destination, device const uchar *source, uint header_bytes,
+                            uint within, int offset) {
+    if (BITS == 4) {
+        // a chunk is one word, code j its nibble j: the low nibbles are codes 0, 2, 4, 6, the high ones 1, 3, 5, 7
+        _Pragma("unroll") for (uint c = 0; c < 4; ++c) {
+            const uint chunk = within / 8 + c;
+            const uint stored = (chunk % 2) * 8 + chunk / 2;
+            const uchar4 bytes = *(device const uchar4 *)(source + header_bytes + stored * 4);
+            const uchar4 low = bytes & uchar4(15);
+            const uchar4 high = bytes >> 4;
+            *(threadgroup uchar4 *)(destination + c * 8) = uchar4(low.x, high.x, low.y, high.y);
+            *(threadgroup uchar4 *)(destination + c * 8 + 4) = uchar4(low.z, high.z, low.w, high.w);
+        }
+        return;
+    }
+    if (BITS == 8) {
+        // a chunk is two words, code j its byte j: `q - 128` is the byte with its top bit flipped
+        _Pragma("unroll") for (uint c = 0; c < 4; ++c) {
+            const uint chunk = within / 8 + c;
+            const uint stored = (chunk % 2) * 8 + chunk / 2;
+            device const uint *words = (device const uint *)(source + header_bytes + stored * 8);
+            *(threadgroup uint *)(destination + c * 8) = words[0] ^ 0x80808080u;
+            *(threadgroup uint *)(destination + c * 8 + 4) = words[1] ^ 0x80808080u;
+        }
+        return;
+    }
+    _Pragma("unroll") for (uint c = 0; c < 4; ++c) {
+        const uint chunk = within / 8 + c;
+        const uint stored = (chunk % 2) * 8 + chunk / 2;
+        const ulong packed = affine_chunk<BITS>(source + header_bytes + stored * BITS);
+        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
+            destination[c * 8 + j] = char(int(affine_code<BITS>(packed, j)) - offset);
+        }
+    }
+}
+
+// One item stages 32 columns of one weight row: its integer codes, its scale (two for `Q6_K`, a sixteen each) and
+// its bias. `scales` and `biases` are laid out slot by slot, 64 rows a slot, so four consecutive rows are one read.
 template <uint Format>
-kernel void quantize_weight_i8(device const uchar *weights [[buffer(0)]],
-                               device int8_t *output [[buffer(1)]],
-                               device float *scales [[buffer(2)]],
-                               constant QuantWeightParams &params [[buffer(3)]],
-                               uint row [[threadgroup_position_in_grid]],
-                               uint thread_index [[thread_index_in_threadgroup]],
-                               uint lane [[thread_index_in_simdgroup]],
-                               uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half staged[256];
-    threadgroup float maxima[8];
-    constexpr uint items = Format == MPP_FORMAT_Q4K ? 4 : 8;
-    const uint blocks = params.columns / 256;
-    float peak = 0.0f;
-    for (uint b = 0; b < blocks; ++b) {
-        if (thread_index < items) {
-            mpp_stage<Format>(staged, weights, row, params.rows, b * 256, blocks, params.shift,
-                              thread_index, 256, 256);
+inline void i8_stage(threadgroup char *codes, threadgroup float *scales, threadgroup float *biases,
+                     device const uchar *weights, uint first_row, uint k0, uint item,
+                     constant I8BlockGemmParams &params) {
+    constexpr uint SUBS = Format == MPP_FORMAT_Q6K ? 2 : 1;
+    const uint r = item / (I8_BK / 32);
+    const uint part = item % (I8_BK / 32);
+    const uint row = first_row + r;
+    threadgroup char *destination = codes + r * I8_BKP + part * 32;
+    if (row >= params.rows) {
+        for (uint c = 0; c < 32; ++c) {
+            destination[c] = 0;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        peak = nan_max(peak, abs(float(staged[thread_index])));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    peak = nan_simd_max(peak);
-    if (lane == 0) {
-        maxima[simd_group] = peak;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float overall = 0.0f;
-    for (uint s = 0; s < 8; ++s) {
-        overall = nan_max(overall, maxima[s]);
-    }
-    const float scale = isnan(overall) ? overall : (overall > 0.0f ? overall / 127.0f : 1.0f);
-    const float inverse = 1.0f / scale;
-    for (uint b = 0; b < blocks; ++b) {
-        if (thread_index < items) {
-            mpp_stage<Format>(staged, weights, row, params.rows, b * 256, blocks, params.shift,
-                              thread_index, 256, 256);
+        for (uint s = 0; s < SUBS; ++s) {
+            scales[(part * SUBS + s) * 64 + r] = 0.0f;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        output[ulong(row) * params.columns + b * 256 + thread_index] =
-            int8_t(clamp(rint(float(staged[thread_index]) * inverse), -127.0f, 127.0f));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        biases[part * 64 + r] = 0.0f;
+        return;
     }
-    if (thread_index == 0) {
-        scales[row] = scale;
+    const uint k = k0 + part * 32;
+    if (Format == MPP_FORMAT_AFFINE) {
+        const uint header_bytes = 8 * (128 / params.group);
+        const uint step_bytes = header_bytes + 16 * params.bits;
+        device const uchar *source =
+            weights + block_offset(row, k / 128, params.columns / 128, step_bytes, params.shift);
+        const uint within = k % 128;
+        device const float *header = (device const float *)source;
+        const uint pair = 2 * (within / params.group);
+        const float scale = header[pair];
+        const int offset = params.bits == 8 ? 128 : 0;
+        switch (params.bits) {
+        case 2: affine_i8_codes<2>(destination, source, header_bytes, within, offset); break;
+        case 3: affine_i8_codes<3>(destination, source, header_bytes, within, offset); break;
+        case 4: affine_i8_codes<4>(destination, source, header_bytes, within, offset); break;
+        case 5: affine_i8_codes<5>(destination, source, header_bytes, within, offset); break;
+        case 6: affine_i8_codes<6>(destination, source, header_bytes, within, offset); break;
+        default: affine_i8_codes<8>(destination, source, header_bytes, within, offset); break;
+        }
+        scales[part * 64 + r] = scale;
+        biases[part * 64 + r] = fma(scale, float(offset), header[pair + 1]);
+        return;
+    }
+    const uint block = k / 256;
+    const uint offset = k % 256;
+    const uint blocks_per_row = params.columns / 256;
+    if (Format == MPP_FORMAT_Q40) {
+        device const uchar *source =
+            weights + block_offset(row, block, blocks_per_row, Q40_STEP_BYTES, params.shift) + 18 * (offset / 32);
+        const float d = float(as_type<half>(*(device const ushort *)source));
+        device const ushort *pairs = (device const ushort *)(source + 2);
+        // four codes a word: a nibble `n` becomes the byte `n - 8` by `((n | 0x80) - 8) ^ 0x80`, no borrow between bytes
+        for (uint i = 0; i < 4; ++i) {
+            const uint word = uint(pairs[2 * i]) | (uint(pairs[2 * i + 1]) << 16);
+            const uint low = ((word & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u;
+            const uint high = (((word >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u;
+            *(threadgroup uint *)(destination + 4 * i) = low ^ 0x80808080u;
+            *(threadgroup uint *)(destination + 16 + 4 * i) = high ^ 0x80808080u;
+        }
+        scales[part * 64 + r] = d;
+        biases[part * 64 + r] = 0.0f;
+    } else if (Format == MPP_FORMAT_Q4K) {
+        device const uchar *source =
+            weights + block_offset(row, block, blocks_per_row, Q4K_BLOCK_BYTES, params.shift);
+        const uint sub = offset / 32;
+        const uchar2 scale_min = q4k_scale_min(source + 4, sub);
+        const float d = q4k_half(source);
+        const float dmin = q4k_half(source + 2);
+        device const uchar *quants = source + 16 + 32 * (sub / 2);
+        const uint shift = 4 * (sub % 2);
+        for (uint i = 0; i < 32; ++i) {
+            destination[i] = char((quants[i] >> shift) & 15u);
+        }
+        scales[part * 64 + r] = d * float(scale_min.x);
+        biases[part * 64 + r] = -dmin * float(scale_min.y);
+    } else {
+        device const uchar *source =
+            weights + block_offset(row, block, blocks_per_row, Q6K_BLOCK_BYTES, params.shift);
+        const uint h = offset / 128;
+        const uint quarter = (offset % 128) / 32;
+        device const uchar *low = source + 64 * h + (quarter % 2) * 32;
+        device const uchar *high = source + 128 + 32 * h;
+        device const char *sixteens = (device const char *)(source + 192);
+        const float d = q4k_half(source + 208);
+        for (uint i = 0; i < 32; ++i) {
+            const uint nibble = quarter < 2 ? (low[i] & 15u) : (low[i] >> 4);
+            const uint top = ((high[i] >> (2 * quarter)) & 3u) << 4;
+            destination[i] = char(int(nibble | top) - 32);
+        }
+        scales[(part * 2) * 64 + r] = d * float(sixteens[8 * h + 2 * quarter]);
+        scales[(part * 2 + 1) * 64 + r] = d * float(sixteens[8 * h + 2 * quarter + 1]);
+        biases[part * 64 + r] = 0.0f;
     }
 }
 
-template [[host_name("quantize_weight_i8_q4k")]] kernel void quantize_weight_i8<MPP_FORMAT_Q4K>(
-    device const uchar *, device int8_t *, device float *, constant QuantWeightParams &, uint, uint, uint, uint);
-template [[host_name("quantize_weight_i8_q6k")]] kernel void quantize_weight_i8<MPP_FORMAT_Q6K>(
-    device const uchar *, device int8_t *, device float *, constant QuantWeightParams &, uint, uint, uint, uint);
-struct QuantWeightSmoothParams {
-    uint rows;
-    uint columns;
-    uint shift;
-    float alpha;
-};
+// A threadgroup computes BM tokens by 64 weight rows as one matrix operation of BM / 16 SIMD groups, its operands read
+// as tensors: the tokens' codes from device memory, the weights' codes staged a chunk of 128 columns at a time with
+// their scales and biases and the tokens' four block scales and sums. Each 32-column block (`Q6_K`: each sixteen) is
+// one call of the operation into int32, its sums scaled into the float sums element by element. Measured on the M5 Max
+// (the 31B's gate shape, 512 tokens, rested, 2026-12-07): 60.6 TFLOPS. A SIMD group's own 16 x 32 x 32 operations on
+// cooperative operands ran it at 34.6; two destinations in turn (a block scaled while the next one's operation runs)
+// at 54.4; a 256-token tile at 57.4. The calls' K of 32 is the ceiling: staged once and scaled once a chunk, the tile
+// reads 74.2, where one call over the whole K (the per-row int8 copy this product replaced) read 122.
+template <uint Format, uint BM>
+kernel void i8_block_gemm(device const uchar *weights [[buffer(0)]],
+                          device const char *act [[buffer(1)]],
+                          device const float *act_scales [[buffer(2)]],
+                          device const float *act_sums [[buffer(3)]],
+                          device float *output [[buffer(4)]],
+                          constant I8BlockGemmParams &params [[buffer(5)]],
+                          uint2 tile [[threadgroup_position_in_grid]],
+                          uint thread_index [[thread_index_in_threadgroup]]) {
+    constexpr uint KS = Format == MPP_FORMAT_Q6K ? 16 : 32;
+    constexpr bool BIASED = Format == MPP_FORMAT_Q4K || Format == MPP_FORMAT_AFFINE;
+    constexpr uint GROUPS = BM / 16;
+    constexpr uint THREADS = GROUPS * 32;
+    constexpr uint BLOCKS = I8_BK / 32;
+    constexpr uint CAP = BM * 64 / THREADS;
+    threadgroup char staged[64 * I8_BKP];
+    threadgroup float scales[64 * (I8_BK / KS)];
+    threadgroup float biases[64 * BLOCKS];
+    threadgroup float token_scales[BM * BLOCKS];
+    threadgroup float token_sums[BIASED ? BM * BLOCKS : 1];
 
-// quantize_weight_i8 of a `Q4_0` matrix over w[r][c] * s_c (Gemma 4's smoothed planes; see smooth_factor).
-kernel void quantize_weight_i8_smooth_q40(device const uchar *weights [[buffer(0)]],
-                                          device int8_t *output [[buffer(1)]],
-                                          device float *scales [[buffer(2)]],
-                                          device const float *norm [[buffer(3)]],
-                                          constant QuantWeightSmoothParams &params [[buffer(4)]],
-                                          uint row [[threadgroup_position_in_grid]],
-                                          uint thread_index [[thread_index_in_threadgroup]],
-                                          uint lane [[thread_index_in_simdgroup]],
-                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half staged[256];
-    threadgroup float maxima[8];
-    const uint blocks = params.columns / 256;
-    float peak = 0.0f;
-    for (uint b = 0; b < blocks; ++b) {
-        if (thread_index < 8) {
-            mpp_stage<MPP_FORMAT_Q40>(staged, weights, row, params.rows, b * 256, blocks, params.shift,
-                                      thread_index, 256, 256);
+    const uint first_row = tile.x * 64;
+    const uint first_token = tile.y * BM;
+    const uint columns = params.columns;
+    const uint act_blocks = columns / 32;
+
+    constexpr auto descriptor =
+        matmul2d_descriptor(BM, 64, KS, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<descriptor, execution_simdgroups<GROUPS>> op;
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tokens_codes(
+        (device int8_t *)act, dextents<int32_t, 2>(int32_t(columns), int32_t(params.tokens)),
+        array<int32_t, 2>{1, int32_t(columns)});
+    tensor<threadgroup int8_t, dextents<int32_t, 2>, tensor_inline> weights_codes(
+        (threadgroup int8_t *)staged, dextents<int32_t, 2>(int32_t(I8_BK), 64), array<int32_t, 2>{1, int32_t(I8_BKP)});
+    auto a0 = tokens_codes.slice(0, first_token);
+    auto b0 = weights_codes.slice(0, 0);
+    auto sums = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), int32_t>();
+    // each element's token and weight row in the tile, as the device's own map gives them
+    ushort token_of[CAP];
+    ushort row_of[CAP];
+    float acc[CAP];
+    #pragma unroll
+    for (uint e = 0; e < CAP; ++e) {
+        const auto index = sums.get_multidimensional_index(e);
+        row_of[e] = ushort(index[0]);
+        token_of[e] = ushort(index[1]);
+        acc[e] = 0.0f;
+    }
+    for (uint k0 = 0; k0 < columns; k0 += I8_BK) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint item = thread_index; item < 64 * BLOCKS; item += THREADS) {
+            i8_stage<Format>(staged, scales, biases, weights, first_row, k0, item, params);
+        }
+        for (uint item = thread_index; item < BM * BLOCKS; item += THREADS) {
+            const uint token = min(first_token + item / BLOCKS, params.tokens - 1);
+            const ulong at = ulong(token) * act_blocks + k0 / 32 + item % BLOCKS;
+            token_scales[item] = act_scales[at];
+            if (BIASED) {
+                token_sums[item] = act_sums[at];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint c = b * 256 + thread_index;
-        peak = nan_max(peak, abs(float(staged[thread_index]) * smooth_factor(norm, c, params.alpha)));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    peak = nan_simd_max(peak);
-    if (lane == 0) {
-        maxima[simd_group] = peak;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float overall = 0.0f;
-    for (uint s = 0; s < 8; ++s) {
-        overall = nan_max(overall, maxima[s]);
-    }
-    const float scale = isnan(overall) ? overall : (overall > 0.0f ? overall / 127.0f : 1.0f);
-    const float inverse = 1.0f / scale;
-    for (uint b = 0; b < blocks; ++b) {
-        if (thread_index < 8) {
-            mpp_stage<MPP_FORMAT_Q40>(staged, weights, row, params.rows, b * 256, blocks, params.shift,
-                                      thread_index, 256, 256);
+        #pragma unroll
+        for (uint kk = 0; kk < I8_BK; kk += KS) {
+            auto a = tokens_codes.slice(k0 + kk, first_token);
+            auto b = weights_codes.slice(kk, 0);
+            op.run(a, b, sums);
+            const uint j = kk / 32;
+            #pragma unroll
+            for (uint e = 0; e < CAP; ++e) {
+                const float token_scale = token_scales[token_of[e] * BLOCKS + j];
+                acc[e] = fma(float(sums[e]), token_scale * scales[(kk / KS) * 64 + row_of[e]], acc[e]);
+                if (BIASED && kk % 32 == 0) {
+                    acc[e] = fma(biases[j * 64 + row_of[e]], token_sums[token_of[e] * BLOCKS + j], acc[e]);
+                }
+            }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint c = b * 256 + thread_index;
-        output[ulong(row) * params.columns + c] = int8_t(
-            clamp(rint(float(staged[thread_index]) * smooth_factor(norm, c, params.alpha) * inverse), -127.0f, 127.0f));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (thread_index == 0) {
-        scales[row] = scale;
+    #pragma unroll
+    for (uint e = 0; e < CAP; ++e) {
+        const uint token = first_token + token_of[e];
+        const uint row = first_row + row_of[e];
+        if (sums.is_valid_element(e) && token < params.tokens && row < params.rows) {
+            output[ulong(token) * params.rows + row] = acc[e];
+        }
     }
 }
 
-// Gemma 4's `Q4_0` matrices as stored: each row's weights as the half-precision product reads them (`half(q - 8) * d`).
-template [[host_name("quantize_weight_i8_q40")]] kernel void quantize_weight_i8<MPP_FORMAT_Q40>(
-    device const uchar *, device int8_t *, device float *, constant QuantWeightParams &, uint, uint, uint, uint);
+#define I8_BLOCK_GEMM(name, format, bm)                                                                       \
+    template [[host_name(name)]] kernel void i8_block_gemm<format, bm>(                                       \
+        device const uchar *weights [[buffer(0)]], device const char *act [[buffer(1)]],                      \
+        device const float *act_scales [[buffer(2)]], device const float *act_sums [[buffer(3)]],             \
+        device float *output [[buffer(4)]], constant I8BlockGemmParams &params [[buffer(5)]],                 \
+        uint2 tile [[threadgroup_position_in_grid]], uint thread_index [[thread_index_in_threadgroup]]);
+I8_BLOCK_GEMM("i8_block_gemm_q40_64", MPP_FORMAT_Q40, 64)
+I8_BLOCK_GEMM("i8_block_gemm_q40_128", MPP_FORMAT_Q40, 128)
+I8_BLOCK_GEMM("i8_block_gemm_q4k_64", MPP_FORMAT_Q4K, 64)
+I8_BLOCK_GEMM("i8_block_gemm_q4k_128", MPP_FORMAT_Q4K, 128)
+I8_BLOCK_GEMM("i8_block_gemm_q6k_64", MPP_FORMAT_Q6K, 64)
+I8_BLOCK_GEMM("i8_block_gemm_q6k_128", MPP_FORMAT_Q6K, 128)
+I8_BLOCK_GEMM("i8_block_gemm_affine_64", MPP_FORMAT_AFFINE, 64)
+I8_BLOCK_GEMM("i8_block_gemm_affine_128", MPP_FORMAT_AFFINE, 128)
+

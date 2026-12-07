@@ -322,7 +322,7 @@ pub(crate) fn gemma4_pass_scratch_buffers(
         rows(widths.per_layer_inputs)?,
         rows(widths.per_layer_inputs)?,
         // the placeholders of the W8A8 product's activations, scales and sums, which a pass under the plan cuts for
-        // itself alone (the int8 copies themselves are weights, priced beside the arena)
+        // itself alone
         PASS_PLACEHOLDER_BYTES,
         PASS_PLACEHOLDER_BYTES,
         PASS_PLACEHOLDER_BYTES,

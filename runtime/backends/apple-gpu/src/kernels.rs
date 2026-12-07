@@ -559,15 +559,9 @@ struct MppKernels {
     nax_decode_mxfp4_s8: MetalPipeline,
     nax_decode_nvfp4: MetalPipeline,
     nax_decode_nvfp4_s8: MetalPipeline,
-    quantize_act_i8: MetalPipeline,
-    quantize_act_i8_smooth: MetalPipeline,
-    quantize_weight_i8_smooth_q40: MetalPipeline,
-    gemm_i8: MetalPipeline,
-    gemm_i8_m64: MetalPipeline,
-    scale_i32: MetalPipeline,
-    quantize_weight_i8_q4k: MetalPipeline,
-    quantize_weight_i8_q6k: MetalPipeline,
-    quantize_weight_i8_q40: MetalPipeline,
+    quantize_act_q8_blocks: MetalPipeline,
+    /// `i8_block_gemm_<format>_<tile>`: `Q4_0`, `Q4_K`, `Q6_K`, affine, each at 64 and 128 tokens.
+    i8_block_gemm: [[MetalPipeline; 2]; 4],
 }
 
 /// What [`KernelSet::norm_add_norm_f32`] writes after the sum: nothing, the next norm (with its half
@@ -1097,15 +1091,16 @@ impl KernelSet {
                     nax_decode_mxfp4_s8: pipeline("nax_decode_mxfp4_s8")?,
                     nax_decode_nvfp4: pipeline("nax_decode_nvfp4")?,
                     nax_decode_nvfp4_s8: pipeline("nax_decode_nvfp4_s8")?,
-                    quantize_act_i8: pipeline("quantize_act_i8")?,
-                    quantize_act_i8_smooth: pipeline("quantize_act_i8_smooth")?,
-                    quantize_weight_i8_smooth_q40: pipeline("quantize_weight_i8_smooth_q40")?,
-                    gemm_i8: pipeline("gemm_i8")?,
-                    gemm_i8_m64: pipeline("gemm_i8_m64")?,
-                    scale_i32: pipeline("scale_i32")?,
-                    quantize_weight_i8_q4k: pipeline("quantize_weight_i8_q4k")?,
-                    quantize_weight_i8_q6k: pipeline("quantize_weight_i8_q6k")?,
-                    quantize_weight_i8_q40: pipeline("quantize_weight_i8_q40")?,
+                    quantize_act_q8_blocks: pipeline("quantize_act_q8_blocks")?,
+                    i8_block_gemm: {
+                        let pair = |format: &str| -> Result<[MetalPipeline; 2], MetalError> {
+                            Ok([
+                                pipeline(&format!("i8_block_gemm_{format}_64"))?,
+                                pipeline(&format!("i8_block_gemm_{format}_128"))?,
+                            ])
+                        };
+                        [pair("q40")?, pair("q4k")?, pair("q6k")?, pair("affine")?]
+                    },
                 })
             })()?
         };
@@ -4560,209 +4555,109 @@ impl KernelSet {
         })
     }
 
-    /// Whether the W8A8 prefill product serves `format`: `Q4_K`, `Q6_K` or `Q4_0`, in whole 256-column steps.
+    /// **Whether the W8A8 prompt product serves `format` over `columns`**: `Q4_0`, `Q4_K` and `Q6_K` in whole
+    /// 256-column blocks, MLX affine in whole 128-column steps whose groups are no narrower than the 32-column block an
+    /// activation scale covers; on a device whose matrix units compiled.
     #[must_use]
     pub fn i8_serves(&self, format: BlockFormat, columns: u32) -> bool {
-        self.mpp.is_some()
-            && matches!(
-                format,
-                BlockFormat::Q4K | BlockFormat::Q6K | BlockFormat::Q40
-            )
-            && columns.is_multiple_of(256)
+        self.mpp.is_some() && i8_block_format(format, columns).is_some()
     }
 
-    /// **Rewrites one `Q4_K`, `Q6_K` or `Q4_0` matrix as int8 with one scale a row** (`rows × columns` bytes and
-    /// `rows` floats): the row dequantised as the half-precision product reads it.
-    pub fn quantize_weight_i8<'a>(
+    /// **Quantises `tokens` rows of `columns` floats to int8 a 32-column block at a time** (Q8_0's rule): each block's
+    /// codes, its scale (the largest magnitude over 127, kept as its half) and its sum (the scale times the codes' sum),
+    /// the input of [`Self::i8_block_gemm`].
+    pub fn quantize_act_q8_blocks<'a>(
+        &'a self,
+        (tokens, columns): (u32, u32),
+        input: impl KernelInput<'a>,
+        codes: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+        sums: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("quantize_act_q8_blocks")?;
+        if columns == 0 || !columns.is_multiple_of(32) {
+            return Err(MetalError::InvalidShape {
+                kernel: "quantize_act_q8_blocks",
+                reason: format!("{columns} columns are not whole 32-column blocks"),
+            });
+        }
+        let (count, blocks) = (tokens as usize * columns as usize, (columns / 32) as usize);
+        at_least("input", input.byte_len(), count * 4)?;
+        at_least("codes", codes.byte_len(), count)?;
+        at_least("scales", scales.byte_len(), tokens as usize * blocks * 4)?;
+        at_least("sums", sums.byte_len(), tokens as usize * blocks * 4)?;
+        Ok(MetalDispatch::checked(
+            &mpp.quantize_act_q8_blocks,
+            vec![
+                input.bind(),
+                codes.bind(),
+                scales.bind(),
+                sums.bind(),
+                MetalBinding::Inline(words(&[tokens, columns])),
+            ],
+            [blocks.div_ceil(8), tokens as usize, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// **The W8A8 prompt product of one plane over its own blocks** (`i8_block_gemm`): `output[t][r]`, `tokens` rows of
+    /// the plane's rows, from [`Self::quantize_act_q8_blocks`]'s codes, scales and sums of the input and the plane's
+    /// integer codes under its own block scales. A row's sums are its own, in one order, whatever the tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn i8_block_gemm<'a>(
         &'a self,
         shape: GemvShape,
+        tokens: u32,
         weights: impl KernelInput<'a>,
+        codes: impl KernelInput<'a>,
+        scales: impl KernelInput<'a>,
+        sums: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
-        scales: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let mpp = self.mpp_or_refuse("quantize_weight_i8")?;
-        let pipeline = match shape.format() {
-            BlockFormat::Q4K => &mpp.quantize_weight_i8_q4k,
-            BlockFormat::Q6K => &mpp.quantize_weight_i8_q6k,
-            BlockFormat::Q40 => &mpp.quantize_weight_i8_q40,
-            other => {
-                return Err(MetalError::InvalidShape {
-                    kernel: "quantize_weight_i8",
-                    reason: format!("{other:?} has no int8 rewrite"),
-                });
+        let mpp = self.mpp_or_refuse("i8_block_gemm")?;
+        let format = i8_block_format(shape.format(), shape.columns()).ok_or_else(|| {
+            MetalError::InvalidShape {
+                kernel: "i8_block_gemm",
+                reason: format!(
+                    "{:?} over {} columns has no W8A8 block product",
+                    shape.format(),
+                    shape.columns()
+                ),
             }
-        };
+        })?;
+        let (rows, columns) = (shape.rows() as usize, shape.columns() as usize);
+        let count = tokens as usize * columns;
         at_least("weights", weights.byte_len(), shape.weight_bytes())?;
-        at_least(
-            "output",
-            output.byte_len(),
-            shape.rows() as usize * (shape.input_bytes() / 4),
-        )?;
-        at_least("scales", scales.byte_len(), shape.rows() as usize * 4)?;
+        at_least("codes", codes.byte_len(), count)?;
+        at_least("scales", scales.byte_len(), count / 32 * 4)?;
+        at_least("sums", sums.byte_len(), count / 32 * 4)?;
+        at_least("output", output.byte_len(), tokens as usize * rows * 4)?;
+        // a short chunk fills the device with 64-token tiles; the tile moves no bit
+        let (pipeline, tile) = if tokens <= 64 {
+            (&mpp.i8_block_gemm[format][0], 64)
+        } else {
+            (&mpp.i8_block_gemm[format][1], 128)
+        };
+        let [bits, group] = affine_setting(shape.format());
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
                 weights.bind(),
-                output.bind(),
+                codes.bind(),
                 scales.bind(),
+                sums.bind(),
+                output.bind(),
                 MetalBinding::Inline(words(&[
-                    shape.rows(),
-                    shape.input_bytes() as u32 / 4,
-                    shape.group_shift(),
-                ])),
-            ],
-            [shape.rows() as usize, 1, 1],
-            [256, 1, 1],
-        ))
-    }
-
-    /// [`Self::quantize_act_i8`] over each value divided by its column's smoothing factor
-    /// ([`Self::quantize_weight_i8_smooth`]).
-    pub fn quantize_act_i8_smooth<'a>(
-        &'a self,
-        (tokens, columns, alpha): (u32, u32, f32),
-        input: impl KernelInput<'a>,
-        norm: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
-        scales: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        let mpp = self.mpp_or_refuse("quantize_act_i8_smooth")?;
-        at_least(
-            "input",
-            input.byte_len(),
-            tokens as usize * columns as usize * 4,
-        )?;
-        at_least("norm", norm.byte_len(), columns as usize * 4)?;
-        at_least(
-            "output",
-            output.byte_len(),
-            tokens as usize * columns as usize,
-        )?;
-        at_least("scales", scales.byte_len(), tokens as usize * 4)?;
-        Ok(MetalDispatch::checked(
-            &mpp.quantize_act_i8_smooth,
-            vec![
-                input.bind(),
-                output.bind(),
-                scales.bind(),
-                norm.bind(),
-                MetalBinding::Inline(words(&[columns, alpha.to_bits()])),
-            ],
-            [tokens as usize, 1, 1],
-            [256, 1, 1],
-        ))
-    }
-
-    /// **Rewrites one `Q4_0` matrix as int8 with one scale a row, each column multiplied first by its smoothing factor**
-    /// (`max(|norm[c]|, 1e-6)^alpha`, the factor [`Self::quantize_act_i8_smooth`] divides the activations by): Gemma 4's
-    /// W8A8 copy of a plane whose input is a norm's output.
-    pub fn quantize_weight_i8_smooth<'a>(
-        &'a self,
-        shape: GemvShape,
-        alpha: f32,
-        weights: impl KernelInput<'a>,
-        norm: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
-        scales: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        let mpp = self.mpp_or_refuse("quantize_weight_i8_smooth")?;
-        if shape.format() != BlockFormat::Q40 {
-            return Err(MetalError::InvalidShape {
-                kernel: "quantize_weight_i8_smooth",
-                reason: format!("{:?} has no smoothed int8 rewrite", shape.format()),
-            });
-        }
-        at_least("weights", weights.byte_len(), shape.weight_bytes())?;
-        at_least("norm", norm.byte_len(), shape.columns() as usize * 4)?;
-        at_least(
-            "output",
-            output.byte_len(),
-            shape.rows() as usize * shape.columns() as usize,
-        )?;
-        at_least("scales", scales.byte_len(), shape.rows() as usize * 4)?;
-        Ok(MetalDispatch::checked(
-            &mpp.quantize_weight_i8_smooth_q40,
-            vec![
-                weights.bind(),
-                output.bind(),
-                scales.bind(),
-                norm.bind(),
-                MetalBinding::Inline(words(&[
+                    tokens,
                     shape.rows(),
                     shape.columns(),
                     shape.group_shift(),
-                    alpha.to_bits(),
+                    bits,
+                    group,
                 ])),
             ],
-            [shape.rows() as usize, 1, 1],
-            [256, 1, 1],
-        ))
-    }
-
-    /// `output[t] = int8(input[t] / scale[t])` with `scale[t] = max |input[t]| / 127`, for `tokens`
-    /// rows of `columns` floats.
-    pub fn quantize_act_i8<'a>(
-        &'a self,
-        tokens: u32,
-        columns: u32,
-        input: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
-        scales: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        let mpp = self.mpp_or_refuse("quantize_act_i8")?;
-        at_least(
-            "input",
-            input.byte_len(),
-            tokens as usize * columns as usize * 4,
-        )?;
-        at_least(
-            "output",
-            output.byte_len(),
-            tokens as usize * columns as usize,
-        )?;
-        at_least("scales", scales.byte_len(), tokens as usize * 4)?;
-        Ok(MetalDispatch::checked(
-            &mpp.quantize_act_i8,
-            vec![
-                input.bind(),
-                output.bind(),
-                scales.bind(),
-                MetalBinding::Inline(words(&[columns])),
-            ],
-            [tokens as usize, 1, 1],
-            [256, 1, 1],
-        ))
-    }
-
-    /// `c = a · bᵀ` in int8 with int32 sums on the matrix units: `a` is `m × k`, `b` is `n × k`.
-    pub fn gemm_i8<'a>(
-        &'a self,
-        (m, n, k): (u32, u32, u32),
-        a: impl KernelInput<'a>,
-        b: impl KernelInput<'a>,
-        c: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        let mpp = self.mpp_or_refuse("gemm_i8")?;
-        at_least("a", a.byte_len(), m as usize * k as usize)?;
-        at_least("b", b.byte_len(), n as usize * k as usize)?;
-        at_least("c", c.byte_len(), m as usize * n as usize * 4)?;
-        // A short chunk (the tail of a prompt) fills the board with 64-row tiles; a long one runs
-        // the 128-row tile at the matrix units' full rate.
-        let (pipeline, tile, threads) = if m <= 256 {
-            (&mpp.gemm_i8_m64, 64, 64)
-        } else {
-            (&mpp.gemm_i8, 128, 128)
-        };
-        Ok(MetalDispatch::checked(
-            pipeline,
-            vec![
-                a.bind(),
-                b.bind(),
-                c.bind(),
-                MetalBinding::Inline(words(&[m, n, k])),
-            ],
-            [(n as usize).div_ceil(64), (m as usize).div_ceil(tile), 1],
-            [threads, 1, 1],
+            [rows.div_ceil(64), (tokens as usize).div_ceil(tile), 1],
+            [tile / 16 * 32, 1, 1],
         ))
     }
 
@@ -4832,31 +4727,6 @@ impl KernelSet {
             &self.mxfp4_qdq_f32,
             vec![values.bind(), MetalBinding::Inline(words(&[blocks]))],
             [(blocks as usize).div_ceil(8), 1, 1],
-            [256, 1, 1],
-        ))
-    }
-
-    /// `output[t][r] = c[t][r] · act_scale[t] · weight_scale[r]`.
-    pub fn scale_i32<'a>(
-        &'a self,
-        (m, n): (u32, u32),
-        c: impl KernelInput<'a>,
-        act_scale: impl KernelInput<'a>,
-        weight_scale: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
-    ) -> Result<MetalDispatch<'a>, MetalError> {
-        let mpp = self.mpp_or_refuse("scale_i32")?;
-        at_least("output", output.byte_len(), m as usize * n as usize * 4)?;
-        Ok(MetalDispatch::checked(
-            &mpp.scale_i32,
-            vec![
-                c.bind(),
-                act_scale.bind(),
-                weight_scale.bind(),
-                output.bind(),
-                MetalBinding::Inline(words(&[m, n, 0])),
-            ],
-            [(m as usize * n as usize).div_ceil(256), 1, 1],
             [256, 1, 1],
         ))
     }
@@ -5245,6 +5115,23 @@ impl KernelSet {
             [shape.value_heads() as usize, blocks, 1],
             [threads, 1, 1],
         ))
+    }
+}
+
+/// The W8A8 block product's index of `format` over `columns` (`Q4_0`, `Q4_K`, `Q6_K`, affine), or `None` where it has none.
+pub(crate) fn i8_block_format(format: BlockFormat, columns: u32) -> Option<usize> {
+    match format {
+        BlockFormat::Q40 if columns.is_multiple_of(256) => Some(0),
+        BlockFormat::Q4K if columns.is_multiple_of(256) => Some(1),
+        BlockFormat::Q6K if columns.is_multiple_of(256) => Some(2),
+        BlockFormat::Affine(setting)
+            if columns.is_multiple_of(128)
+                && setting.group() >= 32
+                && 128 % setting.group() == 0 =>
+        {
+            Some(3)
+        }
+        _ => None,
     }
 }
 

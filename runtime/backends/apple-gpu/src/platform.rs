@@ -15,7 +15,7 @@
 pub(crate) use imp::{
     ChainPass, PlatformBuffer, PlatformDevice, PlatformEngine, PlatformInFlight, PlatformKeptRun,
     PlatformPromise, device_allocated_bytes, kernel_release, kernel_reserve_bytes, os_page_counts,
-    page_bytes, process_footprint_bytes, prompt_int8_planes_priced,
+    page_bytes, process_footprint_bytes,
 };
 
 /// **What a prompt call takes of its paired tower seat** (ABI 38): the call's plan against the
@@ -938,37 +938,21 @@ mod imp {
             }
         }
 
-        /// **Turns the W8A8 prompt product on or off** (the plan's required `int8` prompt activation,
-        /// `--prompt-precision w8a8`), right after the cut: the dense and the hybrid engine compute
-        /// it where their planes and the device allow; every other engine computes no prompt product
-        /// to narrow, so an `on` is refused by name.
-        ///
-        /// **Makes the W8A8 plan's int8 copies now** (the dense and hybrid engines, where the plan is on): the seal
-        /// holds them, so the load is what the plan priced ([`prompt_int8_planes_priced`]) and a device that cannot
-        /// hold them refuses the start. A dense run that streams layers from disk has none (the plan is refused
-        /// for it when the engine is cut).
-        ///
-        /// # Errors
-        ///
-        /// The device's refusal of a copy's buffer, or a kernel's.
-        pub(crate) fn make_prompt_int8(
-            &mut self,
-            device: &PlatformDevice,
-            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-        ) -> crate::refusal::AppleResult<()> {
-            match self {
-                Self::Dense(engine) => engine.ensure_i8(device.metal(), &view_of(arena)?),
-                Self::Hybrid(engine) => engine.ensure_i8(device.metal(), &view_of(arena)?),
-                _ => Ok(()),
-            }
-        }
-
         /// **A lone decode row's order from the load's plan** (`lone-decode-row`, role 23): the dense engine runs a pass of
         /// one decode row's `Q4_0` and MLX affine products in that row's own order (ADR-0050 amendments of 2026-12-05 and
         /// 2026-12-07); every other engine runs no product it would change.
         pub(crate) fn set_lone_decode_row(&mut self, on: bool) {
             if let Self::Dense(engine) = self {
                 engine.set_lone_decode_row(on);
+            }
+        }
+
+        /// Whether the engine runs the W8A8 prompt product.
+        pub(crate) fn prompt_int8_runs(&self) -> bool {
+            match self {
+                Self::Dense(engine) => engine.prompt_int8_runs(),
+                Self::Hybrid(engine) => engine.prompt_int8_runs(),
+                _ => false,
             }
         }
 
@@ -3208,35 +3192,6 @@ mod imp {
         }
     }
 
-    /// **The int8 copies a model holds under the W8A8 plan, priced from its metadata**: the mixed schedule's
-    /// ([`crate::hybrid::i8::hybrid_planes_priced`], the hybrid engine) and the dense schedule's
-    /// ([`crate::engine::dense_i8_planes_priced`]). `None` for a model no engine makes copies for (an encoder, a
-    /// speech or voice model, a vision tower: the plan is refused for them when the engine is cut).
-    pub(crate) fn prompt_int8_planes_priced(
-        metadata: &tenta_execution_artifact::ResidentMetadata,
-        page: u64,
-    ) -> crate::refusal::AppleResult<Option<u64>> {
-        // Gemma 4's program rewrites its own planes (`engine::gemma4::gemma4_i8_candidates`), whatever towers it carries
-        if metadata.gemma4.is_some() {
-            return crate::engine::gemma4_i8_planes_priced(metadata, page).map(Some);
-        }
-        if metadata.vision.is_some()
-            || crate::encoder_layout::EncoderFamily::of(&crate::placement::shape_repr(
-                &metadata.shape,
-            ))
-            .is_some()
-        {
-            return Ok(None);
-        }
-        match metadata.schedule_class {
-            tenta_schedule::mixed::SCHEDULE_MIXED => {
-                crate::hybrid::i8::hybrid_planes_priced(metadata, page).map(Some)
-            }
-            DENSE_SCHEDULE_CLASS => crate::engine::dense_i8_planes_priced(metadata, page).map(Some),
-            _ => Ok(None),
-        }
-    }
-
     /// The schedule class ADR-0016 gives a dense transformer.
     const DENSE_SCHEDULE_CLASS: u32 = 0;
 
@@ -3520,14 +3475,6 @@ mod imp {
     }
 
     /// No engine exists in this build.
-    /// No Metal engine off macOS: nothing to price.
-    pub(crate) fn prompt_int8_planes_priced(
-        _metadata: &tenta_execution_artifact::ResidentMetadata,
-        _page: u64,
-    ) -> crate::refusal::AppleResult<Option<u64>> {
-        Ok(None)
-    }
-
     pub(crate) enum PlatformEngine {}
 
     /// No chained round exists in this build.
@@ -3548,11 +3495,7 @@ mod imp {
             match *self {}
         }
 
-        pub(crate) fn make_prompt_int8(
-            &mut self,
-            _device: &PlatformDevice,
-            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
-        ) -> crate::refusal::AppleResult<()> {
+        pub(crate) fn prompt_int8_runs(&self) -> bool {
             match *self {}
         }
 

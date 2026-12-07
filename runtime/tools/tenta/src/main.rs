@@ -243,10 +243,11 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      under a token's scale, the prompt attention runs on E4M3, passes are 2,048 rows.
                      On the CPU the dense and hybrid decoders take `q8` (activations quantised to Q8
                      blocks against the weights' integer codes) by default; `exact` is their opt-out.
-                     On the apple-gpu backend `w8a8` runs a prompt chunk's K-quant products (Q4_K,
-                     Q6_K; the down projection stays half precision) on int8 activations under a
-                     scale a token against an int8 copy of each plane: not exact, opt-in, refused by
-                     name where the model's engine or the backend does not compute it
+                     On the apple-gpu backend `w8a8` runs a prompt chunk's products (Q4_0, Q4_K,
+                     Q6_K, MLX affine; the down projection stays half precision) on activations
+                     quantised to int8 a 32-column block at a time against the weights' own codes:
+                     not exact, opt-in, refused by name where the model's engine or the backend
+                     does not compute it
   --decode-precision <p>  `exact`, `fp8` (the vocabulary head read from its MXFP4 copy, each
                      slice's sixteen largest logits recomputed on the BF16 head) or `fp8-exchange`
                      (that, and a card pair's verify partials crossing the bus as E4M3; one card
@@ -21021,6 +21022,14 @@ fn precision_of(
         takes,
         arguments.backend.fp8_is_the_cache_alone(),
     )?;
+    // a layout whose W8A8 prompt is its default on this backend takes it where nothing was written: an exact prompt the
+    // model declared (`Model`) or the one left when nothing else applies (`Exact`, a model that declares no lossy
+    // default), never one an option wrote
+    if precision::a_listed_default_may_replace(resolved.prompt)
+        && backend::apple_w8a8_prompt(arguments.backend, &classes)
+    {
+        resolved.prompt = (precision::Prompt::W8a8, precision::Chooser::Model);
+    }
     let withdrawn =
         may_stream && resolved.prompt == (precision::Prompt::Fp8, precision::Chooser::Model);
     // **the line and the record of one resolution** (`auto_prompt` what the line says of a model-chosen prompt): built
@@ -30250,7 +30259,8 @@ mod ",
     }
 
     /// **The arena's span is the arena's, whatever the backend answers it uploads** (the review of 2722a5b91, its Medium:
-    /// under `--prompt-precision w8a8` the Apple GPU answers `device_weight_bytes` as the arena and its `int8` plane copies,
+    /// under `--prompt-precision w8a8` the Apple GPU answered `device_weight_bytes` as the arena and its `int8` plane copies,
+    /// which it held until 2026-12-07,
     /// about 35 GB on the 27B, and a span computed against the weights the split reads saturated to zero): the 27B's arena
     /// and resident figures give 10,825,728 B past the arena, while the same arithmetic against the split's figure gives
     /// none. `arena_beside_the_weights` takes the model alone, so no caller can hand it the split's figure.

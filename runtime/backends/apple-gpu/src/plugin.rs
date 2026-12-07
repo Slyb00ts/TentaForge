@@ -674,9 +674,8 @@ extern "C" fn get_precision_capabilities(
 
 /// A shape's working set under a plan; a required entry this backend does not compute is
 /// `UNSUPPORTED`. The manifest and the resident metadata it is asked beside (ABI 57 and 58) are verified against their
-/// addresses, the metadata against the manifest's section too, and read only under a plan that prices from them: the
-/// W8A8 prompt plan's int8 copies of the planes, answered in `device_weight_bytes` beside the manifest's resident
-/// arena. Every other answer is the shape's, `device_weight_bytes` zero (the manifest's arena).
+/// addresses, the metadata against the manifest's section too, and read only where the plan asks of the manifest (the FP8
+/// cache's schedule class). `device_weight_bytes` is zero (the manifest's arena).
 extern "C" fn plan_working_set_bytes(
     device: DeviceHandle,
     shape: *const ModelShapeRepr,

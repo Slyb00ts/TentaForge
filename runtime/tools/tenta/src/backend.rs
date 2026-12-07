@@ -2695,6 +2695,40 @@ pub(crate) fn nvidia_gemma4_pass(
     None
 }
 
+/// **The layouts whose default prompt on the Apple GPU is the W8A8 product**: a load of a layout this table lists computes
+/// its prompt's products from activations quantised to int8 a 32-column block at a time against the weights' own codes
+/// (`i8_block_gemm`, ADR-0050 amendment of 2026-12-07), where nothing was written; a written `--prompt-precision`
+/// (`exact` keeps the half product) or `--precision` wins. The row is preferred, never required: a device without the
+/// matrix units computes the half product and says so. Lossy to the activations: a row stands beside its oracle report,
+/// its texts against exact at 8K and 32K and a served gain.
+///
+/// **No layout is listed** (the coordinator, 2026-12-07): Gemma 4 31B `Q4_0` holds the oracle bar (worst ratio 0.98 of
+/// 2) but serves at parity with the exact prompt (sustained TTFT 13.20 against 13.27 s at 8K, 62.81 against 62.90 s at
+/// 32K; `evidence/TF-P02-104/apple-w8a8-block-prompt-20261207.md`), so it stays the operator's `--prompt-precision w8a8`.
+pub(crate) fn apple_w8a8_prompt(backend: Backend, classes: &[tenta_serving::ModelClass]) -> bool {
+    apple_w8a8_prompt_in(backend, classes, APPLE_W8A8_PROMPT)
+}
+
+/// [`apple_w8a8_prompt`] over `table`.
+fn apple_w8a8_prompt_in(
+    backend: Backend,
+    classes: &[tenta_serving::ModelClass],
+    table: &[[u8; 32]],
+) -> bool {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu)
+        && !classes.is_empty()
+        && classes.iter().all(|class| table.contains(&class.layout))
+    {
+        return true;
+    }
+    let _ = (backend, classes, table);
+    false
+}
+
+/// **The layouts [`apple_w8a8_prompt`] lists**, a row each, keyed on the whole layout as [`APPLE_512_PASS_TESTED`] is.
+const APPLE_W8A8_PROMPT: &[[u8; 32]] = &[];
+
 /// The Apple GPU backend's longest prompt pass.
 #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
 const APPLE_WIDE_PASS: usize = 512;
@@ -5412,6 +5446,43 @@ pub(crate) mod drafter_sizing_tests {
         }
     }
 
+    /// No layout is listed today; a table that lists one takes it on the Apple GPU alone, for a process all of whose
+    /// models it lists.
+    #[test]
+    fn only_an_apple_process_of_listed_layouts_takes_the_w8a8_prompt() {
+        use super::release_classes as C;
+        assert!(super::APPLE_W8A8_PROMPT.is_empty());
+        let table = [C::GEMMA4_31B_Q40.layout];
+        for backend in [Backend::Amd, Backend::Cpu] {
+            assert!(!super::apple_w8a8_prompt_in(
+                backend,
+                &[C::GEMMA4_31B_Q40],
+                &table
+            ));
+        }
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let apple = Backend::AppleGpu;
+            assert!(super::apple_w8a8_prompt_in(
+                apple,
+                &[C::GEMMA4_31B_Q40],
+                &table
+            ));
+            assert!(!apple_w8a8_prompt(apple, &[C::GEMMA4_31B_Q40]));
+            assert!(!super::apple_w8a8_prompt_in(
+                apple,
+                &[C::GEMMA4_E2B],
+                &table
+            ));
+            assert!(!super::apple_w8a8_prompt_in(
+                apple,
+                &[C::GEMMA4_31B_Q40, C::GEMMA4_E2B],
+                &table
+            ));
+            assert!(!super::apple_w8a8_prompt_in(apple, &[], &table));
+        }
+    }
+
     #[test]
     fn only_an_apple_process_of_tested_classes_cuts_the_512_pass() {
         use super::release_classes as C;
@@ -7322,7 +7393,7 @@ pub(crate) mod release_classes {
         ActivationFormat::{Mxfp4Block32, Working},
         ModelClass,
         ModelFamily::{Gemma4Text, LlamaBidirectional, LlamaDense, Qwen3Dense, Qwen35Hybrid},
-        QuantizationType::{self, Mxfp4, Nvfp4, Q4K, Q5K, Q6K, Q8_0},
+        QuantizationType::{self, Mxfp4, Nvfp4, Q4_0, Q4K, Q5K, Q6K, Q8_0},
         ResidentProfileKind as K,
     };
 
@@ -7434,6 +7505,13 @@ pub(crate) mod release_classes {
         Q6K,
         (35, 1536),
         layout("11310876d0e842cd5abd809850d9104b17516a7608e7f0d504f52913dac1260d"),
+    );
+    pub(crate) const GEMMA4_31B_Q40: ModelClass = class(
+        Gemma4Text,
+        K::Gemma4Text,
+        Q4_0,
+        (60, 5376),
+        layout("fbdf69e330c38c14f6e963bdcff54bc8bd2a8356e0f7d5f435f28708fd5b5832"),
     );
     pub(crate) const JINA_V5_SMALL: ModelClass = class(
         Qwen3Dense,

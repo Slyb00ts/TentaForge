@@ -247,15 +247,11 @@ pub(crate) struct DenseEngine {
     /// `--prompt-precision w8a8`; see `hybrid::i8`), set when the engine is cut
     /// ([`Self::set_prompt_int8`]).
     prompt_int8: bool,
-    /// The W8A8 prefill product's int8 copies of the planes, made by the first pass under it,
-    /// whether the current group's input is quantised already, and the pass's scratch slots
-    /// (activations, their scales, the sums).
-    i8: Option<Box<crate::hybrid::i8::I8Weights>>,
+    /// The planes the W8A8 prefill product reads under its plan, whether the current group's input is quantised
+    /// already, and the pass's scratch slots (the codes, the blocks' scales, the blocks' sums).
+    i8: Option<Box<crate::hybrid::i8::I8Planes>>,
     i8_ready: std::cell::Cell<bool>,
     i8_slots: std::cell::Cell<(usize, usize, usize)>,
-    /// The smoothing exponent of Gemma 4's W8A8 product ([`gemma4::GEMMA4_SMOOTH_ALPHA`]); a test sets another before the
-    /// copies are made.
-    i8_smooth: Option<f32>,
     /// Per seat: the verify pass it has not committed yet — the positions it held before and the
     /// rows that were run.
     pending: Vec<Option<(usize, usize)>>,
@@ -346,46 +342,6 @@ pub(crate) fn dense_i8_candidates(plan: &DensePlan) -> Vec<Plane> {
         }
     }
     wanted
-}
-
-/// **The int8 copies a model of the dense schedule holds under the W8A8 plan**, from its metadata alone (the
-/// constants-free geometry, `tenta_schedule::dense::dense_geometry`): what a working set prices before any load.
-///
-/// # Errors
-///
-/// [`AppleRefusal::ModelManifest`] where the metadata is not a plan this engine reads.
-pub(crate) fn dense_i8_planes_priced(
-    metadata: &tenta_execution_artifact::ResidentMetadata,
-    page: u64,
-) -> AppleResult<u64> {
-    let plan = tenta_schedule::dense::dense_geometry(metadata, kernel_block_bytes)
-        .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
-    crate::hybrid::i8::planes_bytes(
-        dense_i8_candidates(&plan)
-            .into_iter()
-            .map(|plane| (plane, plane.rows)),
-        page,
-    )
-    .ok_or(AppleRefusal::OutOfRange)
-}
-
-/// **The int8 copies a Gemma 4 model holds under the W8A8 plan**, from its metadata alone
-/// ([`gemma4::gemma4_i8_candidates`]): what a working set prices before any load.
-///
-/// # Errors
-///
-/// [`AppleRefusal::ModelManifest`] where the metadata is not a Gemma 4 image the program reads.
-pub(crate) fn gemma4_i8_planes_priced(
-    metadata: &tenta_execution_artifact::ResidentMetadata,
-    page: u64,
-) -> AppleResult<u64> {
-    crate::hybrid::i8::planes_bytes(
-        gemma4::gemma4_i8_candidates(metadata)?
-            .into_iter()
-            .map(|plane| (plane, plane.rows)),
-        page,
-    )
-    .ok_or(AppleRefusal::OutOfRange)
 }
 
 /// **The most bytes a role is kept at from pass to pass** ([`crate::pass_scratch::PassScratch::take_within`]): the row
@@ -613,7 +569,6 @@ impl DenseEngine {
             i8: None,
             i8_ready: std::cell::Cell::new(false),
             i8_slots: std::cell::Cell::new((0, 0, 0)),
-            i8_smooth: gemma4::GEMMA4_SMOOTH_ALPHA,
             pending: vec![None; seats_total],
             picks: Some(picks),
             chain_lanes: chained::ChainLanes::default(),
@@ -800,7 +755,7 @@ impl DenseEngine {
     pub(super) fn arena_product_reads_half(&self, plane: Plane, rows: u32) -> bool {
         let int8 = self.i8.as_ref().is_some_and(|i8| {
             !(self.rows_mode || (rows < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows))
-                && i8.planes.contains_key(&plane.offset)
+                && i8.rows_of(plane.offset).is_some()
         });
         let (Ok(format), Ok(columns)) = (format_of(plane.kind), u32::try_from(plane.columns))
         else {
@@ -851,7 +806,7 @@ impl DenseEngine {
         match source {
             LayerSource::Arena => {
                 let weights = self.weights(arena, plane)?;
-                if self.encode_i8_product(batch, plane, rows, input, output, convert)? {
+                if self.encode_i8_product(batch, weights, plane, rows, input, output, convert)? {
                     floats_read("int8")?;
                     if convert {
                         self.half_ready.set(false);
@@ -1067,8 +1022,8 @@ impl DenseEngine {
 
     /// **Turns the W8A8 prompt product on or off** (the plan's required `int8` prompt activation,
     /// [`crate::precision::LoadPrecision::prompt_int8`]), when the engine is cut. Refused by name
-    /// where it cannot run: layers that stream from disk (their planes have no resident int8 copy),
-    /// no matrix units, or no plane that takes an int8 copy.
+    /// where it cannot run: layers that stream from disk (the product reads the resident planes),
+    /// no matrix units, or no plane that takes the block product.
     ///
     /// # Errors
     ///
@@ -1087,12 +1042,17 @@ impl DenseEngine {
             && self.kernels.lone_row_serves(format, columns)
     }
 
+    /// Whether the W8A8 prompt product runs ([`Self::set_prompt_int8`]).
+    pub(crate) const fn prompt_int8_runs(&self) -> bool {
+        self.prompt_int8
+    }
+
     pub(crate) fn set_prompt_int8(&mut self, on: bool) -> AppleResult<()> {
         if on {
             if self.stream.is_some() {
                 return Err(AppleRefusal::PrecisionRefused(
-                    "the W8A8 prompt product (--prompt-precision w8a8) reads an int8 copy of every \
-                     plane beside the resident weights, and this dense run streams layers from disk"
+                    "the W8A8 prompt product (--prompt-precision w8a8) reads the resident planes, and this \
+                     dense run streams layers from disk"
                         .to_owned(),
                 ));
             }
@@ -1105,125 +1065,23 @@ impl DenseEngine {
             )?;
         }
         self.prompt_int8 = on;
+        self.i8 = on.then(|| {
+            Box::new(crate::hybrid::i8::I8Planes::of(
+                self.i8_candidates()
+                    .into_iter()
+                    .map(|plane| (plane, plane.rows)),
+            ))
+        });
         Ok(())
     }
 
-    /// **Makes the int8 copies under the W8A8 plan** (`hybrid::i8`), one dispatch a plane: when the engine is cut
-    /// (the seal, so the load holds them and the post-load check sees them), and a pass asks again, which then finds
-    /// them made.
-    pub(crate) fn ensure_i8(
-        &mut self,
-        device: &MetalDevice,
-        arena: &ArenaView<'_>,
-    ) -> AppleResult<()> {
-        use crate::hybrid::i8::{I8Plane, I8Weights, takes_i8};
-        if self.i8.is_some()
-            || self.stream.is_some()
-            || !self.prompt_int8
-            || !self.kernels.i8_serves(BlockFormat::Q4K, 256)
-        {
-            return Ok(());
-        }
-        let wanted = self.i8_candidates();
-        let mut planes = std::collections::HashMap::new();
-        let (mut widest_rows, mut widest_columns) = (0_usize, 0_usize);
-        for plane in wanted {
-            if planes.contains_key(&plane.offset) {
-                continue;
-            }
-            if !takes_i8(plane, plane.rows) {
-                continue;
-            }
-            let format = format_of(plane.kind)?;
-            let (rows_u, columns_u) = (
-                narrow(plane.rows, "plane rows")?,
-                narrow(plane.columns, "columns")?,
-            );
-            let shape =
-                GemvShape::new(format, rows_u, columns_u)?.with_group_shift(plane.group_shift)?;
-            let weights_held = crate::device::HeldAs::Weights;
-            let mut weights = device.allocate_as(weights_held, plane.rows * plane.columns)?;
-            let mut scales = device.allocate_as(weights_held, plane.rows * 4)?;
-            let source = self.weights(arena, plane)?;
-            let dispatch = match self.i8_smoothing(plane.offset) {
-                Some((norm, alpha)) => self.kernels.quantize_weight_i8_smooth(
-                    shape,
-                    alpha,
-                    source,
-                    MetalView::new(norm, 0, norm.byte_len())?,
-                    &mut weights,
-                    &mut scales,
-                )?,
-                None => {
-                    self.kernels
-                        .quantize_weight_i8(shape, source, &mut weights, &mut scales)?
-                }
-            };
-            device.run(&[dispatch])?;
-            widest_rows = widest_rows.max(plane.rows);
-            widest_columns = widest_columns.max(plane.columns);
-            planes.insert(
-                plane.offset,
-                I8Plane {
-                    weights,
-                    scales,
-                    rows: rows_u,
-                    columns: columns_u,
-                },
-            );
-        }
-        self.i8 = Some(Box::new(I8Weights {
-            planes,
-            widest_rows,
-            widest_columns,
-        }));
-        Ok(())
-    }
-
-    /// **Sets the W8A8 product's smoothing exponent** (tests only, before the copies are made): `None` none.
-    #[cfg(test)]
-    pub(crate) fn set_i8_smoothing(&mut self, alpha: Option<f32>) {
-        self.i8_smooth = alpha;
-    }
-
-    /// **The norm the W8A8 product smooths `plane`'s input by**, with the exponent: Gemma 4's query, key, value, gate and
-    /// up planes ([`gemma4::Gemma4Program::smoothing_of`]) under a smoothing exponent; `None` for every other plane.
-    fn i8_smoothing(&self, offset: u64) -> Option<(&MetalBuffer, f32)> {
-        let alpha = self.i8_smooth?;
-        match &self.program {
-            EngineProgram::Gemma4(program) => {
-                program.smoothing_of(offset).map(|norm| (norm, alpha))
-            }
-            EngineProgram::Dense(_) => None,
-        }
-    }
-
-    /// **The int8 copy of the plane at `offset`** under the W8A8 plan (tests only): its weights, a byte each, row after
-    /// row, and its rows' scales; `None` where no copy was made of it.
-    #[cfg(test)]
-    pub(crate) fn i8_copy(&self, offset: u64) -> Option<(Vec<i8>, Vec<f32>)> {
-        let copy = self.i8.as_ref()?.planes.get(&offset)?;
-        let count = copy.rows as usize * copy.columns as usize;
-        let weights = copy.weights.as_bytes()[..count]
-            .iter()
-            .map(|byte| i8::from_ne_bytes([*byte]))
-            .collect();
-        let scales = copy.scales.as_bytes()[..copy.rows as usize * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| f32::from_le_bytes(*word))
-            .collect();
-        Some((weights, scales))
-    }
-
-    /// **The W8A8 product of `plane`** when this chunk takes it: quantise the input once for the
-    /// products of a group that share it, the int8 product, the scale pass. `false` when it does
-    /// not (the caller then encodes the half-precision product).
+    /// **The W8A8 product of `plane`** when this chunk takes it ([`crate::hybrid::i8::encode_block_product`]). `false`
+    /// when it does not (the caller then encodes the half-precision product).
     #[allow(clippy::too_many_arguments)]
     fn encode_i8_product<'s>(
         &'s self,
         batch: &mut MetalBatch<'s>,
+        weights: MetalView<'s>,
         plane: Plane,
         tokens: u32,
         input: usize,
@@ -1238,59 +1096,26 @@ impl DenseEngine {
         let Some(i8) = self.i8.as_ref() else {
             return Ok(false);
         };
-        // a prompt chunk's pass takes it at any row count (the per-token scales and the exact int32 sums make a row's
-        // bits its own); a decode road's short pass keeps the decode tile
+        // a prompt chunk's pass takes it at any row count (the blocks' scales are a token's own and the int32 sums
+        // exact, so a row's bits are its own); a decode road's short pass keeps the decode tile
         if self.rows_mode || (tokens < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows) {
             return Ok(false);
         }
-        let Some(copy) = i8.planes.get(&plane.offset) else {
-            return Ok(false);
-        };
-        if copy.rows as usize != plane.rows {
+        if i8.rows_of(plane.offset) != Some(plane.rows) {
             return Ok(false);
         }
-        let kernels = &self.kernels;
-        let (act, act_scale, sums) = self.i8_slots.get();
-        let columns = copy.columns;
-        // the products of a group share one input, so one quantisation: a smoothed input is a norm's output, and every
-        // product that reads it is smoothed by that norm
-        if !self.i8_ready.get() {
-            match self.i8_smoothing(plane.offset) {
-                Some((norm, alpha)) => {
-                    let norm = MetalView::new(norm, 0, norm.byte_len())?;
-                    batch.encode(move |set| {
-                        let ([source], [quantised, scales]) =
-                            set.slots([input], [act, act_scale])?;
-                        kernels.quantize_act_i8_smooth(
-                            (tokens, columns, alpha),
-                            source,
-                            norm,
-                            quantised,
-                            scales,
-                        )
-                    })?;
-                }
-                None => {
-                    batch.encode(move |set| {
-                        let ([source], [quantised, scales]) =
-                            set.slots([input], [act, act_scale])?;
-                        kernels.quantize_act_i8(tokens, columns, source, quantised, scales)
-                    })?;
-                }
-            }
-            self.i8_ready.set(true);
-        }
-        let weights = MetalView::new(&copy.weights, 0, copy.weights.byte_len())?;
-        let row_scales = MetalView::new(&copy.scales, 0, copy.scales.byte_len())?;
-        let n = copy.rows;
-        batch.encode(move |set| {
-            let ([quantised], [sums]) = set.slots([act], [sums])?;
-            kernels.gemm_i8((tokens, n, columns), quantised, weights, sums)
-        })?;
-        batch.encode(move |set| {
-            let ([sums, scales], [output]) = set.slots([sums, act_scale], [output])?;
-            kernels.scale_i32((tokens, n), sums, scales, row_scales, output)
-        })?;
+        crate::hybrid::i8::encode_block_product(
+            &self.kernels,
+            batch,
+            &self.i8_ready,
+            self.i8_slots.get(),
+            plane,
+            plane.rows,
+            weights,
+            tokens,
+            input,
+            output,
+        )?;
         Ok(true)
     }
 
@@ -1999,7 +1824,6 @@ impl DenseEngine {
                 .begin_pass()
                 .map_err(|error| stream_refusal(&error))?;
         }
-        self.ensure_i8(device, arena)?;
         // every pass starts its conversions afresh: a pass that failed between a half copy (or an int8 quantisation) and its
         // product must not make this one read the rows it left in the kept scratch
         self.half_ready.set(false);
@@ -2176,10 +2000,9 @@ impl DenseEngine {
         } else {
             Vec::new()
         };
-        let (i8_columns, i8_rows) = self
-            .i8
-            .as_ref()
-            .map_or((0, 0), |i8| (i8.widest_columns, i8.widest_rows));
+        let [i8_codes, i8_scales, i8_sums] = self.i8.as_ref().map_or([4; 3], |planes| {
+            planes.scratch(count).map(|bytes| bytes.max(4))
+        });
         let carry_slot = slot(PASS_ROLES);
         let carried = carry.is_some();
         let mut gpu_seconds = 0.0_f64;
@@ -2232,11 +2055,11 @@ impl DenseEngine {
                 16,
                 (hidden.max(feed_forward) * count * 2).max(4),
             )?);
-            // The W8A8 product's activations, their scales and its int32 sums.
+            // The W8A8 product's codes, their blocks' scales and their blocks' sums.
             for (role, bytes) in [
-                (17, (i8_columns * count).max(4)),
-                (18, (count * 4).max(4)),
-                (19, (i8_rows * count * 4).max(4)),
+                (17, i8_codes),
+                (18, i8_scales),
+                (19, i8_sums),
                 // The residual rows of the layers a DFlash drafter reads, layer after layer.
                 (
                     20,

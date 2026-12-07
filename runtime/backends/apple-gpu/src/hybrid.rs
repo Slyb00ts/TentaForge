@@ -558,8 +558,8 @@ pub(crate) struct HybridEngine {
     /// **Whether the W8A8 prompt product runs** (the plan's required `int8` prompt activation, set
     /// when the engine is cut: [`Self::set_prompt_int8`]).
     prompt_int8: bool,
-    /// **The int8 copies of the planes for the W8A8 prefill product**, made by the first pass under it.
-    i8: Option<Box<I8Weights>>,
+    /// **The planes the W8A8 prefill product reads**, set when the engine is cut under it.
+    i8: Option<Box<I8Planes>>,
     /// Whether the current group's input is quantised, and where the product's scratch sits.
     i8_ready: std::cell::Cell<bool>,
     i8_slots: std::cell::Cell<(usize, usize, usize)>,
@@ -638,7 +638,7 @@ pub(crate) use dflash::{DflashDrive, DflashImage, DflashState, DrafterHost, Draf
 #[cfg(test)]
 pub(crate) use dspine::DspineRows;
 use dspine::DspineState;
-use i8::I8Weights;
+use i8::I8Planes;
 use mtp::MtpState;
 
 /// One run of a pass: a seat and the tokens it takes at the positions it holds.
@@ -2293,7 +2293,7 @@ impl HybridEngine {
         half: usize,
         convert: bool,
     ) -> AppleResult<()> {
-        if self.encode_i8_product(batch, plane, rows, tokens, input, output, convert)? {
+        if self.encode_i8_product(batch, arena, plane, rows, tokens, input, output, convert)? {
             // a group the int8 product starts drops the half copy a fused norm or activation gave (it was made for a
             // decode tile, and a prompt chunk's short pass takes the int8 product instead), as the dense engine does: a
             // later product of another input makes its own conversion
@@ -3607,7 +3607,6 @@ impl HybridEngine {
                 .begin_pass()
                 .map_err(|error| crate::engine::stream_refusal(&error))?;
         }
-        self.ensure_i8(device, arena)?;
         let want_hp = self.mtp.is_some();
         // The pass-over flag is this pass's alone: taken here, so nothing later inherits it.
         let capture_layers = if std::mem::take(&mut self.pass_over) {
@@ -4062,14 +4061,11 @@ impl HybridEngine {
                     },
                 )?,
             });
-            let (i8_act, i8_sums) = self.i8.as_ref().map_or((4, 4), |weights| {
-                (
-                    count * weights.widest_columns,
-                    count * weights.widest_rows * 4,
-                )
+            let [i8_act, i8_scale, i8_sums] = self.i8.as_ref().map_or([4; 3], |planes| {
+                planes.scratch(count).map(|bytes| bytes.max(4))
             });
             set.push(self.scratch_take_within(device, I8_ACT, i8_act)?);
-            set.push(self.scratch_take_within(device, I8_SCALE, count * 4)?);
+            set.push(self.scratch_take_within(device, I8_SCALE, i8_scale)?);
             set.push(self.scratch_take_within(device, I8_SUMS, i8_sums)?);
             self.i8_slots
                 .set((slot(I8_ACT), slot(I8_SCALE), slot(I8_SUMS)));

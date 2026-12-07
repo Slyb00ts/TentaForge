@@ -2184,12 +2184,12 @@ fn l2_norm_matches_the_reference() {
 
 /// **A row holding a NaN or an infinity never moves a finite row's bits, and answers a value that is not a
 /// number** (the NaN lesson of the AMD FP8 prompt mode, ADR-0063 amendment of 2026-11-08): `rms_norm_f32`,
-/// `l2_norm_f32` and the W8A8 activation quantizer `quantize_act_i8` run over rows 0..3 where rows 1 and 3 hold a
-/// NaN and an infinity, at widths where many threads of a row own no element (77, 1,000) and a width that
-/// fills them (5,120). The output buffers start as NaN, and a dispatch over rows of nothing but NaN runs
-/// just before each one so the threadgroup memory it leaves behind is NaN too. Rows 0 and 2 must equal,
-/// bit for bit, the same rows of a run whose other rows are finite, and the quantizer's scale of a row holding a
-/// NaN is a NaN (not the one a finite row of zeros gets).
+/// `l2_norm_f32` and the W8A8 activation quantizer `quantize_act_q8_blocks` run over rows 0..3 where rows 1 and 3 hold
+/// a NaN and an infinity, at widths where many threads of a row own no element (77, 1,000) and a width that
+/// fills them (5,120; the quantizer at that width alone, its blocks being 32 columns). The output buffers start as NaN,
+/// and a dispatch over rows of nothing but NaN runs just before each one so the threadgroup memory it leaves behind is
+/// NaN too. Rows 0 and 2 must equal, bit for bit, the same rows of a run whose other rows are finite, and the
+/// quantizer's scale of the block holding a NaN is a NaN (not the one a finite block of zeros gets).
 ///
 /// **Mutation.** A `max` that drops a NaN (the library `max`), a lane that feeds a register it never
 /// wrote into a sum, or a partial sum read past the groups that wrote one: this fails.
@@ -2269,51 +2269,71 @@ fn a_row_with_no_number_never_moves_a_finite_rows_bits() {
         same("rms_norm_f32", &run_rms(&broken), &run_rms(&finite));
         same("l2_norm_f32", &run_l2(&broken), &run_l2(&finite));
 
-        if kernels.mpp_gemm_serves(BlockFormat::Q4K, 64, 256) {
+        // the W8A8 product's input is quantised a 32-column block at a time
+        if kernels.mpp_gemm_serves(BlockFormat::Q4K, 64, 256) && columns.is_multiple_of(32) {
+            let blocks = width / 32;
             let run_quantize = |values: &[f32]| -> (Vec<u8>, Vec<f32>) {
                 let input = filled(device, &f32_bytes(values));
                 let poison_in = filled(device, &f32_bytes(&vec![nan; elements]));
-                let mut poison_q = filled(device, &vec![0x7f_u8; elements]);
-                let mut poison_s = filled(device, &f32_bytes(&[nan; 4]));
-                let mut output = filled(device, &vec![0x7f_u8; elements]);
-                let mut scales = filled(device, &f32_bytes(&[nan; 4]));
+                let poison = |count: usize| filled(device, &f32_bytes(&vec![nan; count]));
+                let (mut poison_q, mut poison_s, mut poison_u) = (
+                    filled(device, &vec![0x7f_u8; elements]),
+                    poison(elements / 32),
+                    poison(elements / 32),
+                );
+                let mut codes = filled(device, &vec![0x7f_u8; elements]);
+                let (mut scales, mut sums) = (poison(elements / 32), poison(elements / 32));
                 device
                     .run(&[
                         kernels
-                            .quantize_act_i8(
-                                rows,
-                                columns,
+                            .quantize_act_q8_blocks(
+                                (rows, columns),
                                 &poison_in,
                                 &mut poison_q,
                                 &mut poison_s,
+                                &mut poison_u,
                             )
                             .expect("a dispatch"),
                         kernels
-                            .quantize_act_i8(rows, columns, &input, &mut output, &mut scales)
+                            .quantize_act_q8_blocks(
+                                (rows, columns),
+                                &input,
+                                &mut codes,
+                                &mut scales,
+                                &mut sums,
+                            )
                             .expect("a dispatch"),
                     ])
                     .expect("it runs");
-                (output.as_bytes()[..elements].to_vec(), read_f32s(&scales))
+                (codes.as_bytes()[..elements].to_vec(), read_f32s(&scales))
             };
             let (with_q, with_s) = run_quantize(&broken);
             let (without_q, without_s) = run_quantize(&finite);
+            let blocks_of = |scales: &[f32], row: usize| -> Vec<u32> {
+                scales[row * blocks..(row + 1) * blocks]
+                    .iter()
+                    .map(|scale| scale.to_bits())
+                    .collect()
+            };
             for row in [0usize, 2] {
                 assert_eq!(
                     with_q[row * width..(row + 1) * width],
                     without_q[row * width..(row + 1) * width],
-                    "quantize_act_i8: row {row} moved at width {columns}"
+                    "quantize_act_q8_blocks: row {row} moved at width {columns}"
                 );
-                assert_eq!(with_s[row].to_bits(), without_s[row].to_bits());
+                assert_eq!(blocks_of(&with_s, row), blocks_of(&without_s, row));
             }
             assert!(
-                with_s[1].is_nan(),
-                "a NaN row's scale is a NaN, not {}",
-                with_s[1]
+                with_s[blocks..2 * blocks]
+                    .iter()
+                    .any(|scale| scale.is_nan()),
+                "a NaN row's block holding it is scaled by a NaN"
             );
             assert!(
-                !with_s[3].is_finite(),
-                "an infinite row's scale is {}",
-                with_s[3]
+                with_s[3 * blocks..4 * blocks]
+                    .iter()
+                    .any(|scale| !scale.is_finite()),
+                "an infinite row's block holding it is not scaled by a number"
             );
         }
     }

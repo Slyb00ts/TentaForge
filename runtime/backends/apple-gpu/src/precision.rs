@@ -16,14 +16,17 @@
 //! - `recurrent-state`: native (the state is `f32`);
 //! - `prompt-activation`: native, or `int8` (registry row-major code [`INT8`]) **as an operator's
 //!   required entry** (`--prompt-precision w8a8`, owner decision of 2026-11-09): the W8A8 prompt
-//!   product of `hybrid::i8` — a prompt chunk's Q4_K, Q6_K and Q4_0 products (the feed-forward's down
-//!   projection excepted) on int8 activations under a scale a token against an int8 copy of each
-//!   plane with a scale a row, on the matrix units. Not exact: an opt-in, never a default. The
-//!   hybrid and the dense decoders compute it, Gemma 4's program of the dense engine too (its
-//!   `Q4_0` planes, the coordinator's prototype of 2026-12-07); an encoder is refused here, and a model whose
+//!   product of `hybrid::i8` — a prompt chunk's Q4_0, Q4_K, Q6_K and MLX affine products (the feed-forward's down
+//!   projection excepted) on activations quantised to int8 a 32-column block at a time against the weights' own
+//!   codes under their own block scales, on the matrix units (ADR-0050 amendment of 2026-12-07). Not exact: an
+//!   opt-in, and a model's default only where the host's table lists its layout (none does). The
+//!   hybrid and the dense decoders compute it, Gemma 4's program of the dense engine too; an encoder is refused here,
+//!   and a model whose
 //!   engine finds no plane to take it, a device whose probe found no matrix units, or a dense
 //!   run whose layers stream is refused by name when its engine is cut. A preferred `int8` entry
-//!   is answered native (`not-computed`): whether the planes take it is known only at the cut;
+//!   is honoured on a Gemma 4 decoder (the host sends one only for a layout its table lists); the cut computes the
+//!   half product where the engine cannot run it, says so on stderr, and the effective plan answers it `not-computed`.
+//!   Elsewhere a preferred entry is answered native (`not-computed`);
 //! - `weight-storage`, `decode-activation`, `vocabulary-head`, `attention-qk` and `attention-pv`:
 //!   native only. The Metal kernels read the quantized weights in the manifest's own formats
 //!   against `f32` or half activations; there is no W4A8 product, no MXFP4 head and no FP8 prompt
@@ -96,10 +99,13 @@ pub(crate) struct LoadPrecision {
     pub(crate) cache: CacheKind,
     /// The rows of a prompt pass the plan named; `None` is the workspace policy's own cut.
     pub(crate) pass: Option<u64>,
-    /// **Whether the plan requires the W8A8 prompt product** (`int8` prompt activations,
-    /// `--prompt-precision w8a8`): handed to the engine when it is cut, which refuses the seal by
-    /// name where it cannot compute it.
+    /// **Whether the plan asks for the W8A8 prompt product** (`int8` prompt activations): an operator's required entry
+    /// (`--prompt-precision w8a8`) on a decoder, or a model's preferred one on a Gemma 4 decoder (the host's table of
+    /// layouts whose default it is, ADR-0050 amendment of 2026-12-07). Handed to the engine when it is cut.
     pub(crate) prompt_int8: bool,
+    /// **Whether that ask is required**: the engine then refuses the seal by name where it cannot compute the product;
+    /// a preferred one computes the half product instead and says so on stderr.
+    pub(crate) prompt_int8_required: bool,
     /// **Whether the plan names the one-budget accounting** (`pool-accounting`, ABI 50): the working
     /// set it prices is [`PoolMode::OneBudget`]'s.
     pub(crate) one_budget: bool,
@@ -134,9 +140,10 @@ impl LoadPrecision {
     /// **The effective plan** (`get_precision_plan`): one entry for each row of
     /// [`capability_rows`] (`pool-accounting` and `kv-disk-store` only where the plan named them), in increasing role order, with the requirement the plan asked (zero for
     /// a role it did not name) and the format that runs. `policy_pass` is the workspace policy's cut,
-    /// the pass of a load that named none.
+    /// the pass of a load that named none; `int8_runs` whether the cut engine runs the W8A8 prompt product (a preferred
+    /// ask its engine could not compute runs the half product, answered `not-computed`).
     #[must_use]
-    pub(crate) fn effective(&self, policy_pass: u64) -> Vec<Role> {
+    pub(crate) fn effective(&self, policy_pass: u64, int8_runs: bool) -> Vec<Role> {
         capability_rows()
             .iter()
             // `pool-accounting` has no zero (absent is the other accounting): a plan that did not
@@ -155,7 +162,10 @@ impl LoadPrecision {
                 entry.reason = asked.map_or(Role::REASON_HONOURED, |answer| answer.reason);
                 match row.role {
                     role::PROMPT_ACTIVATION => {
-                        entry.encoding = if self.prompt_int8 { INT8 } else { Role::NATIVE };
+                        entry.encoding = if int8_runs { INT8 } else { Role::NATIVE };
+                        if self.prompt_int8 && !int8_runs {
+                            entry.reason = Role::REASON_NOT_COMPUTED;
+                        }
                     }
                     // **The code the cache runs, asked or not** (2026-11-19): FP8 E4M3 where the plan turned it
                     // on, else half precision by its registry code, never `NATIVE`. The host prices a pool block
@@ -456,8 +466,21 @@ pub(crate) fn resolve_plan_of(
         }
     }
     let cache = if not_in_model { CacheKind::Half } else { kind };
-    // **The W8A8 prompt product**: an operator's required `int8` entry, on a decoder.
+    // **The W8A8 prompt product**: an operator's required `int8` entry, on a decoder; or a preferred one on a Gemma 4
+    // decoder (the model's default where the host's table lists its layout), which the cut may still answer with the
+    // half product
+    let preferred_on_gemma4 = |entry: &Role| {
+        entry.encoding == INT8
+            && entry.requirement == Role::PREFERRED
+            && entry.parameters == [0; 4]
+            && shape
+                .is_some_and(|shape| matches!(tenta_pool_runtime::gemma4_of(shape), Ok(Some(_))))
+    };
+    let prompt_int8_required = named(role::PROMPT_ACTIVATION).is_some_and(|entry| {
+        entry.encoding == INT8 && entry.requirement == Role::REQUIRED && entry.parameters == [0; 4]
+    });
     let prompt_int8 = match named(role::PROMPT_ACTIVATION) {
+        Some(entry) if preferred_on_gemma4(entry) => true,
         Some(entry)
             if entry.encoding == INT8
                 && entry.requirement == Role::REQUIRED
@@ -566,6 +589,7 @@ pub(crate) fn resolve_plan_of(
         cache,
         pass,
         prompt_int8,
+        prompt_int8_required,
         one_budget,
         account_cap,
         kv_disk_bytes,
@@ -585,7 +609,8 @@ fn planned_answer(
     prompt_int8: bool,
 ) -> Role {
     match entry.role {
-        // only an operator's required entry turns the W8A8 product on ([`resolve_plan`])
+        // an operator's required entry, or a Gemma 4 decoder's preferred one, turns the W8A8 product on
+        // ([`resolve_plan`])
         role::PROMPT_ACTIVATION if entry.encoding == INT8 => {
             if prompt_int8 {
                 Role::answer(entry, INT8, [0; 4], Role::REASON_HONOURED)

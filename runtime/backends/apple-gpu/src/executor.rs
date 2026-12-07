@@ -1120,54 +1120,6 @@ impl AppleBackend {
                 .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
             working = placement::post_norm_working_set(shape, seats, positions, page)?;
         }
-        // **Under the W8A8 plan the weights on the device are the arena and its int8 copies** (ABI 57's
-        // `device_weight_bytes`, 2026-11-19): a byte a weight and a scale a row for every plane the product rewrites,
-        // made at the seal and held for the model's life (18.6 GB beside the Qwen 3.8 27B's 16.6 GB arena). Priced
-        // from the metadata the word is asked beside, for the dense and the mixed schedule; a model no engine makes
-        // copies for answers zero (the manifest's arena), and its plan is refused when the engine is cut.
-        if precision.prompt_int8 {
-            // **Never a silent zero under the plan** (2026-11-19): asked from the shape alone the copies cannot be
-            // counted, and a `P` cut from that answer would be too large by about the arena. Both host roads ask
-            // beside the manifest and its metadata (`tools/tenta/src/plugin_session.rs`); one that does not is
-            // refused by name.
-            let Some((manifest, metadata)) = model else {
-                return Err(AppleRefusal::PrecisionRefused(
-                    "the W8A8 prompt product (--prompt-precision w8a8) holds an int8 copy of the planes it \
-                     rewrites, priced from the model's manifest and resident metadata: asked from the shape alone \
-                     its working set has no answer"
-                        .to_owned(),
-                ));
-            };
-            // decoded for pricing only (they grant nothing); bytes that do not decode are refused by name
-            let manifest = tenta_execution_artifact::ExecutionManifest::decode(manifest)
-                .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
-            let metadata =
-                tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
-                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
-            let metadata = &metadata;
-            let record = self.record(device)?;
-            let page = self
-                .figures(record)
-                .page
-                .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
-            if let Some(planes) = platform::prompt_int8_planes_priced(metadata, page)? {
-                // the manifest's resident arena (the figure the host reads where a backend answers zero), then the copies
-                let arena = tenta_schedule::manifest::resident_tail(&manifest.tensors)
-                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?
-                    .1;
-                let weights = arena.checked_add(planes).ok_or(AppleRefusal::OutOfRange)?;
-                let total = record.facts.recommended_working_set_bytes;
-                // a device the weights and their copies cannot fit is refused by name here: an answer past the
-                // device's total would fence the adapter (ABI 57)
-                if weights > total {
-                    return Err(AppleRefusal::PrecisionRefused(format!(
-                        "the W8A8 prompt product (--prompt-precision w8a8) holds an int8 copy of {planes} bytes \
-                         beside the model's {arena} bytes of weights, {weights} bytes on a device of {total}"
-                    )));
-                }
-                working.device_weight_bytes = weights;
-            }
-        }
         // **The key/value disk tier's stream window and its own seals** (`kv-disk-store`, ADR-0050 amendment of
         // 2026-11-22): priced where the plan names the tier, in the one memory beside the pass scratch; the seals and the
         // copy thread's scratch are the crate's figure (`KvDiskGeometry::resident_bytes`).
@@ -1225,7 +1177,7 @@ impl AppleBackend {
             .get(&model)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?
             .precision;
-        Ok(precision.effective(record.chunk as u64))
+        Ok(precision.effective(record.chunk as u64, record.engine.prompt_int8_runs()))
     }
 
     // ---- weight streaming (ADR-0040, ABI 15 group 19) -----------------------------------------
@@ -3091,25 +3043,6 @@ impl AppleBackend {
         Some(tensor.name)
     }
 
-    /// Tests: **what the W8A8 plan's int8 copies of the one sealed model are priced at** from its metadata
-    /// ([`platform::prompt_int8_planes_priced`]), the figure `plan_working_set_bytes` adds to the weights.
-    #[cfg(all(
-        test,
-        feature = "apple-gpu",
-        any(target_os = "macos", target_os = "ios"),
-        target_arch = "aarch64"
-    ))]
-    pub(crate) fn prompt_int8_priced_of_the_one_model(&self) -> AppleResult<Option<u64>> {
-        let model = self
-            .models
-            .values()
-            .next()
-            .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?;
-        let page =
-            platform::page_bytes().ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
-        platform::prompt_int8_planes_priced(&model.metadata, page)
-    }
-
     /// The bytes of the one sealed model's weights below its streamed run: the resident layers
     /// (tests only). `None` when nothing streams.
     #[cfg(all(
@@ -3329,13 +3262,24 @@ struct FitFigures {
 
 /// **A cut engine under the load plan's prompt product**: the W8A8 product where the plan requires
 /// `int8` prompt activations (`--prompt-precision w8a8`), refused by name — and the seal with it —
-/// where the engine cannot compute it, so a model that asked for it never runs half precision instead;
+/// where the engine cannot compute it, so a model that asked for it never runs half precision instead; where the
+/// model's default preferred it (ADR-0050 amendment of 2026-12-07), the half product and a line on stderr naming why;
 /// and a lone decode row's order where the plan names `lone-decode-row` (role 23).
 fn with_prompt_int8(
     mut engine: PlatformEngine,
     model: &SealedModel<PlatformBuffer>,
 ) -> AppleResult<PlatformEngine> {
-    engine.set_prompt_int8(model.precision.prompt_int8)?;
+    match engine.set_prompt_int8(model.precision.prompt_int8) {
+        Err(AppleRefusal::PrecisionRefused(why))
+            if model.precision.prompt_int8 && !model.precision.prompt_int8_required =>
+        {
+            eprintln!(
+                "tenta-backend-apple-gpu: the model's W8A8 prompt default is not computed here ({why}); the half-precision product runs"
+            );
+            engine.set_prompt_int8(false)?;
+        }
+        other => other?,
+    }
     engine.set_lone_decode_row(model.precision.lone_decode_row);
     Ok(engine)
 }
@@ -3488,17 +3432,10 @@ fn cut_engine(
     };
     // **The seats and the pool the policy names** (group 15): its seats of its window over a
     // pool sized by its kind ([`placement::seat_plan`]), cut in the plan's cache.
-    // **A pool this backend fits is cut beside the W8A8 plan's int8 copies** (made after the engine, below): what
-    // the device has free for the pool is less by them, so a fitted pool does not take the room the copies need
-    let copies = if model.precision.prompt_int8 {
-        platform::prompt_int8_planes_priced(&model.metadata, fit.page)?.unwrap_or(0)
-    } else {
-        0
-    };
     let mut seats = placement::seat_plan(
         policy,
         &placement::shape_repr(&model.metadata.shape),
-        fit.free.map(|free| free.saturating_sub(copies)),
+        fit.free,
         fit.headroom,
         fit.page,
         model.precision.cache,
@@ -3522,10 +3459,6 @@ fn cut_engine(
     // the pass's kept scratch is cut with the engine, at the plan's pass (the memory contract's C1.3 and C6)
     engine.cut_pass_scratch(device, &placement::shape_repr(&model.metadata.shape), pass)?;
     let mut engine = with_prompt_int8(engine, model)?;
-    // **The W8A8 plan's int8 copies are made with the engine** (2026-11-19, the dense and hybrid engines): a second layout of the
-    // weights of the order of the arena, which the working set prices as weights on the device (`device_weight_bytes`),
-    // so the load holds what the plan priced and a device that cannot hold them refuses the start, not the first prompt
-    engine.make_prompt_int8(device, &model.arena)?;
     // **The key/value disk tier at pool set-up** (role 21, ADR-0069 B3): where the plan names it, the pool's store and
     // the tier's file in the directory group 46 set, before any seat maps a block; a plan that names the tier on a load
     // that set no directory is refused by name, never served without it
