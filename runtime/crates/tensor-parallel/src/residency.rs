@@ -1032,6 +1032,20 @@ pub const fn attention_output_splits(ranks: usize) -> bool {
     ranks > 2
 }
 
+/// **Whether a layered cut's output projection is split by its contraction** (ADR-0049 amendment of 2026-12-06,
+/// design 1 of (b)): a shape that names layer kinds (Gemma 4) has one road at every group size, a pair included: each
+/// card projects its own query heads' columns of its attended rows into a partial the group all-reduces, so no pair
+/// gathers its attended rows (a pair's sum is not one card's bits there; its bar is the oracle's bound and solo
+/// against batch). A shape of one kind keeps [`attention_output_splits`].
+#[must_use]
+pub const fn layered_output_splits(shape: &ShapeFacts, ranks: usize) -> bool {
+    if shape.layer_kinds.is_some() {
+        ranks > 1
+    } else {
+        attention_output_splits(ranks)
+    }
+}
+
 impl ShapeFacts {
     /// **The shape figures the residency rule reads, off the ABI's shape**, run by `engine` (the
     /// manifest's schedule class, [`ShardEngine::of_schedule_class`]), and **by the dense engine
@@ -1443,8 +1457,8 @@ impl ShardModel {
         let output_splits = match cut {
             AttentionCut::Whole => false,
             AttentionCut::Split => attention_output_splits(ranks) || ranks > self.shape.kv_heads,
-            // a layer's own: past a pair, or on a layer of a one-kind shape the group rule lays out as the grid
-            AttentionCut::Layered => attention_output_splits(ranks),
+            // a layer's own: at every size for a shape of layer kinds, past a pair for one of one kind
+            AttentionCut::Layered => layered_output_splits(&self.shape, ranks),
             AttentionCut::Grid { .. } => true,
         };
         let attention = self.attention_place(rank, ranks, cut)?;
@@ -3782,16 +3796,13 @@ mod tests {
                         let steps = share.query.start * width / STEP_COLUMNS
                             ..share.query.end * width / STEP_COLUMNS;
                         let outputs = kept_of(runs, &output);
-                        if ranks > 2 {
-                            assert_eq!(
-                                outputs,
-                                output.step_runs(&steps).unwrap(),
-                                "{}",
-                                at("output")
-                            );
-                        } else {
-                            assert!(outputs.is_empty(), "{}", at("output on a pair"));
-                        }
+                        // one road at every size, a pair included: no pair gathers
+                        assert_eq!(
+                            outputs,
+                            output.step_runs(&steps).unwrap(),
+                            "{}",
+                            at("output")
+                        );
                     }
                     // a shared layer has neither plane, a caching layer its keys
                     assert_eq!(
