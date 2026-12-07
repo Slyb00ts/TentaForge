@@ -816,6 +816,34 @@ pub fn write_gemma4_attention(shape: Gemma4Attention) -> String {
     emit_with(shape.geometry(), false, true)
 }
 
+/// **Gemma 4 31B's full layers' attention with each key head's tiles shared by its query heads**: the program of
+/// [`write_gemma4_attention`] at the 31B's full shape, a workgroup a tile, key head and unit of the walk, the same bits.
+pub fn write_gemma4_shared_attention(shape: Gemma4Attention) -> String {
+    emit_mode(shape.geometry(), false, true, true)
+}
+
+/// The kernel-forge name and source file of [`write_gemma4_shared_attention`].
+pub const GEMMA4_SHARED_ATTENTION: (&str, &str) = (
+    "gemma4-attention-shared-full-q32-kv4",
+    "gemma4_attention_shared_full_q32_kv4_gfx1201_v1.s",
+);
+
+/// The shape [`GEMMA4_SHARED_ATTENTION`] is written for: the 31B's full layers.
+pub const GEMMA4_SHARED_SHAPE: Gemma4Attention = Gemma4Attention {
+    heads: 32,
+    key_heads: 4,
+    window: None,
+    kv_row: 4096,
+};
+
+fn gemma4_shared_attention_file(geometry: Geometry) -> &'static str {
+    assert!(
+        geometry == GEMMA4_SHARED_SHAPE.geometry(),
+        "the shared walk is written for the 31B's full layers"
+    );
+    GEMMA4_SHARED_ATTENTION.1
+}
+
 /// The DFlash drafter's block attention: [`DFLASH`].
 pub fn write_dflash() -> String {
     emit(DFLASH, false)
@@ -958,9 +986,13 @@ fn emit(geometry: Geometry, narrow: bool) -> String {
     emit_with(geometry, narrow, false)
 }
 
+fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
+    emit_mode(geometry, narrow, seats, false)
+}
+
 // The geometry's fields keep the names the program body has always used for its constants.
 #[allow(clippy::too_many_lines, non_snake_case)]
-fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
+fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> String {
     let Geometry {
         head_dim: HEAD_DIM,
         query_stride: QUERY_STRIDE,
@@ -998,6 +1030,14 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             // (an all-seats program's mask), so its maximum stays the walk's start
             && seat_tiles > 1),
         "a walk shared over fixed ranges is a causal all-seats walk: the split head's, or a sliding one's"
+    );
+    assert!(
+        !shared
+            || (split_head
+                && radius.is_none()
+                && walk.is_some_and(|walk| walk.groups == 2)
+                && tile_out),
+        "a walk whose key tiles a key head's query heads share is the full layers' split-head walk"
     );
     // **A unit of the walk** is the split head's pair of waves, or one wave of a sliding head: its
     // ranges are walked without the pair's exchange, so a unit past its last range just stops
@@ -1043,7 +1083,12 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     // it is sixteen, and the sixteen it gives back are what the widening's constants, the block
     // scale and its address live in. A stage is then thirty-two elements a lane, which is exactly
     // one block, so a stage stands under one scale.
-    let stage = if narrow { DIM_TILES / 4 } else { STAGE };
+    // (a shared walk stages four too: the sixteen registers it gives back hold the next tile's operands in flight)
+    let stage = if narrow || shared {
+        DIM_TILES / 4
+    } else {
+        STAGE
+    };
     let qf = 8;
     let o = qf + 4 * DIM_TILES;
     let s = o + 8 * DIM_TILES;
@@ -1089,6 +1134,8 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         (tmp + 6, tmp + 6, tmp + 7)
     };
     let tile_shift = TILE.ilog2();
+    // a block's bytes as a shift of its number: sixteen positions of a row of halves
+    let block_shift = BLOCK_POSITIONS.ilog2() + KV_ROW.ilog2() + 1;
     // The score is scaled by one over the square root of the head width, which this width makes an
     // exact power of two.
     let scale = format!(
@@ -1101,7 +1148,15 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         .to_bits()
     );
 
-    let mut out = if seat_tiles > 1 {
+    let mut out = if shared {
+        Source::new(
+            gemma4_shared_attention_file(geometry),
+            &format!(
+                "Project-owned gfx1201 causal prompt and decode attention of Gemma 4's full layers over every seat of a wave in one dispatch, the key and value tiles shared by a key head's query heads: {HEADS} heads of {HEAD_DIM} over {} key heads, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A workgroup is one tile of sixteen rows, one key head and one unit of the walk over fixed ranges of the absolute key grid: its sixteen waves (each query head's two halves) stage each key and value tile once through local memory, two operands a wave, and read it there. Every unit publishes its sums, and the last of a row tile's units to arrive folds them in the order the per-head program folds its pairs and its workgroups, so every row answers that program's bits.",
+                HEADS / GROUP
+            ),
+        )
+    } else if seat_tiles > 1 {
         Source::new(
             gemma4_attention_file(geometry),
             &format!(
@@ -1238,7 +1293,10 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             out.line("s_load_dwordx2 s[70:71], s[0:1], 0x8");
         }
         out.line("s_waitcnt lgkmcnt(0)");
-        out.line(&format!("s_lshr_b32 s14, ttmp9, {}", geometry.seat_shift()));
+        out.line(&format!(
+            "s_lshr_b32 s14, ttmp9, {}",
+            seat_shift_of(geometry, shared)
+        ));
         out.line(&format!(
             "s_lshl_b32 s14, s14, {}",
             SEAT_RECORD_BYTES.trailing_zeros()
@@ -1273,7 +1331,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.comment("the workgroup within its seat");
         out.line(&format!(
             "s_and_b32 s19, ttmp9, {}",
-            (1u32 << geometry.seat_shift()) - 1
+            (1u32 << seat_shift_of(geometry, shared)) - 1
         ));
     } else {
         out.line("s_mov_b32 s19, ttmp9");
@@ -1289,6 +1347,18 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line(&format!("s_mul_i32 s20, s31, {GROUP}"));
         out.line("s_add_u32 s20, s20, s48");
         out.line(&format!("s_lshl_b32 s21, s30, {tile_shift}"));
+    } else if shared {
+        let units = walk.map_or(1, Walk::units);
+        let key_heads = HEADS / GROUP;
+        out.comment("s69 the unit of the walk, s31 the key head, s30 the tile; s20 the head of this wave's pair");
+        out.line(&format!("s_and_b32 s69, s19, {}", units - 1));
+        out.line(&format!("s_lshr_b32 s19, s19, {}", units.ilog2()));
+        out.line(&format!("s_and_b32 s31, s19, {}", key_heads - 1));
+        out.line(&format!("s_lshr_b32 s30, s19, {}", key_heads.ilog2()));
+        out.line("v_lshrrev_b32 v5, 6, v0");
+        out.line("v_readfirstlane_b32 s20, v5");
+        out.line(&format!("s_mul_i32 s19, s31, {GROUP}"));
+        out.line("s_add_u32 s20, s20, s19");
     } else if unit_scale {
         if spread > 1 {
             out.comment("s68 the workgroup of the head's spread walk, then the tile and the head");
@@ -1363,7 +1433,9 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             out.line("s_mov_b32 s45, s47");
         }
         out.line("s_lshl_b32 s47, s47, 8");
-        out.line("s_add_u32 s22, s22, s47");
+        if !shared {
+            out.line("s_add_u32 s22, s22, s47");
+        }
         out.line("s_add_u32 s23, s23, s47");
     }
     if units_of_one {
@@ -1376,6 +1448,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     let unit = if spread > 1 { "s69" } else { "s48" };
     if let Some(walk) = walk
         && spread > 1
+        && !shared
     {
         out.comment(
             "s69 the unit of the whole walk: the workgroup's units after the workgroups before it",
@@ -1508,6 +1581,27 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     if !narrow {
         out.line(&format!("v_lshlrev_b32 v{vbase}, 1, v{vbase}"));
     }
+    if shared {
+        out.comment("**the wave's two operands of every staged tile**: key and value operands 2w and 2w + 1 of the");
+        out.comment(
+            "key head's thirty-two, w = 2 · pair + half, 64 bytes a wave past the lane's part",
+        );
+        out.line("s_lshl_b32 s54, s48, 1");
+        out.line("s_add_u32 s54, s54, s45");
+        out.line("s_lshl_b32 s54, s54, 6");
+        out.line(&format!("v_add_u32 v{kbase}, s54, v{kbase}"));
+        out.line(&format!("v_add_u32 v{vbase}, s54, v{vbase}"));
+        out.comment(
+            "v{vaddr} where the wave stores them: operand 2w at 512 · 2w, the lane's sixteen bytes",
+        );
+        out.line(&format!("v_lshlrev_b32 v{vaddr}, 4, v1"));
+        out.line("s_lshl_b32 s54, s54, 4");
+        out.line(&format!("v_add_u32 v{vaddr}, s54, v{vaddr}"));
+        out.comment("v{kaddr} where it reads its half's sixteen: operand 16 · half + j at 512 · (16 · half + j)");
+        out.line(&format!("v_lshlrev_b32 v{kaddr}, 4, v1"));
+        out.line("s_lshl_b32 s54, s45, 13");
+        out.line(&format!("v_add_u32 v{kaddr}, s54, v{kaddr}"));
+    }
     if narrow {
         out.comment(
             "**Eight binades of headroom for the weights**, one instruction a tile below. `e4m3`",
@@ -1610,6 +1704,27 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line(&format!("s_lshl_b32 s26, s60, {tile_shift}"));
         out.line(&format!("s_lshl_b32 s62, s61, {tile_shift}"));
         out.line(&format!("s_lshl_b32 s25, s25, {tile_shift}"));
+    } else if let Some(walk) = walk
+        && shared
+    {
+        out.comment("**the unit's ranges**: range k of the absolute key grid is unit k mod units'; s27 the tile, s26");
+        out.comment("its position; a unit with no range of the seat's tile publishes an empty sum");
+        out.line(&format!("s_mul_i32 s27, {unit}, {}", walk.range_tiles));
+        out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
+        out.line("s_cmp_ge_u32 s27, s25");
+        out.line("s_cbranch_scc1 .Lwalk_done");
+        let pre = vbase + 1;
+        assert!(
+            far && pre + 15 <= 255,
+            "the next tile's operands lie past the bases"
+        );
+        out.comment("the first tile staged before the walk; every later one is loaded behind the tile before it");
+        shared_fetch(&mut out, "s26", pre, kbase, vbase, block_shift);
+        shared_put_keys(&mut out, pre, vaddr);
+        shared_put_values(&mut out, "s26", pre, vaddr, tmp, keyidx, "first");
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
     } else if let Some(walk) = walk {
         let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
         let cycle = pairs * range_tiles;
@@ -1685,10 +1800,30 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_cbranch_scc1 .Lwalked");
     }
     out.label(".Lkeytile");
-    if walk.is_some() && !units_of_one {
+    if walk.is_some() && !units_of_one && !shared {
         out.comment("a pair past its last range steps through the exchange's barriers alone");
         out.line("s_cmp_ge_u32 s27, s25");
         out.line("s_cbranch_scc1 .Lpad");
+    }
+    if let Some(walk) = walk
+        && shared
+    {
+        let (units, range_tiles) = (walk.units(), walk.range_tiles);
+        out.comment("**the next tile in flight behind this one**: s82 its tile, past the other units' ranges at the end of");
+        out.comment("one of this unit's, s83 its position; its operands load while this tile's products run");
+        out.line("s_add_u32 s82, s27, 1");
+        out.line(&format!("s_and_b32 s59, s82, {}", range_tiles - 1));
+        out.line("s_cmp_eq_u32 s59, 0");
+        out.line(&format!(
+            "s_cselect_b32 s59, {}, 0",
+            (units - 1) * range_tiles
+        ));
+        out.line("s_add_u32 s82, s82, s59");
+        out.line(&format!("s_lshl_b32 s83, s82, {tile_shift}"));
+        out.line("s_cmp_lt_u32 s82, s25");
+        out.line("s_cbranch_scc0 .Lno_next");
+        shared_fetch(&mut out, "s83", vbase + 1, kbase, vbase, block_shift);
+        out.label(".Lno_next");
     }
     if narrow {
         out.comment(
@@ -1717,7 +1852,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         ));
         out.line(&format!("v_add_u32 v{vaddr}, s45, v{vbase}"));
     }
-    if !narrow {
+    if !narrow && !shared {
         out.comment(
             "**Where this tile is, from the block table.** A tile is sixteen positions and a block",
         );
@@ -1876,6 +2011,17 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                 ));
             }
             out.line("s_wait_dscnt 0x0");
+        } else if shared {
+            for slot in 0..stage {
+                let dimension = group * stage + slot;
+                out.line(&format!(
+                    "ds_load_b128 v[{}:{}], v{kaddr} offset:{}",
+                    kv + 4 * slot,
+                    kv + 4 * slot + 3,
+                    SHARED_KEYS_AT + SLOT * dimension
+                ));
+            }
+            out.line("s_wait_dscnt 0x0");
         } else {
             for slot in 0..stage {
                 let dimension = group * stage + slot;
@@ -1920,8 +2066,11 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
             kv + 7
         ));
         out.line("s_waitcnt lgkmcnt(0)");
-        out.line("s_barrier_signal -1");
-        out.line("s_barrier_wait -1");
+        // (a shared walk's next exchange is behind its tile's closing barrier)
+        if !shared {
+            out.line("s_barrier_signal -1");
+            out.line("s_barrier_wait -1");
+        }
         for index in 0..8 {
             out.line(&format!(
                 "v_add_f32 v{0}, v{0}, v{1}",
@@ -2107,7 +2256,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
     // lane holds positions 2r and 2r + 1 past the lane's first key (`keyidx`), its low half and its
     // high half. A key needs no such mask, since the select on its score replaces a NaN as well.
     let value_masks = tmp;
-    if seat_tiles > 1 {
+    if seat_tiles > 1 && !shared {
         out.line(&format!("s_add_u32 s47, s26, {}", TILE - 1));
         out.line("s_cmp_gt_u32 s47, s46");
         out.line("s_cselect_b32 s47, 1, 0");
@@ -2194,6 +2343,13 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                         kv + 4 * slot + 3,
                         SLOT * (DIM_TILES + dimension)
                     ));
+                } else if shared {
+                    out.line(&format!(
+                        "ds_load_b128 v[{}:{}], v{kaddr} offset:{}",
+                        kv + 4 * slot,
+                        kv + 4 * slot + 3,
+                        SHARED_VALUES_AT + SLOT * dimension
+                    ));
                 } else {
                     out.line(&format!(
                         "global_load_tr_b128 v[{}:{}], v{vaddr}, {values} offset:{}",
@@ -2203,12 +2359,12 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
                     ));
                 }
             }
-            if grouped {
+            if grouped || shared {
                 out.line("s_wait_dscnt 0x0");
             } else {
                 out.line("s_waitcnt vmcnt(0)");
             }
-            if seat_tiles > 1 {
+            if seat_tiles > 1 && !shared {
                 out.line("s_cmp_eq_u32 s47, 0");
                 out.line(&format!("s_cbranch_scc1 .Lstage_whole{group}"));
                 for slot in 0..stage {
@@ -2242,6 +2398,32 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_add_u32 s26, s26, s62");
         out.line("s_add_u32 s27, s27, 1");
         out.line("s_cmp_lt_u32 s26, s25");
+    } else if walk.is_some() && shared {
+        out.comment("every wave has read this tile's keys (it is past the exchange): the next tile's are staged over");
+        out.comment(
+            "them, as late as the tile allows, so their loads ran behind all of its products",
+        );
+        out.line("s_cmp_lt_u32 s82, s25");
+        out.line("s_cbranch_scc0 .Lkeys_put");
+        shared_put_keys(&mut out, vbase + 1, vaddr);
+        out.label(".Lkeys_put");
+        out.comment("every wave has read this tile's values: the next tile's are staged over them, visible behind the");
+        out.comment("next tile's exchange");
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+        out.line("s_mov_b32 s27, s82");
+        out.line("s_mov_b32 s26, s83");
+        out.line("s_cmp_lt_u32 s27, s25");
+        out.line("s_cbranch_scc0 .Lwalk_end");
+        shared_put_values(&mut out, "s26", vbase + 1, vaddr, tmp, keyidx, "next");
+        out.comment(
+            "(the stores have read their registers before the next tile's loads land in them)",
+        );
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_branch .Lkeytile");
+        out.label(".Lwalk_end");
+        out.line("s_cmp_lt_u32 s27, s25");
     } else if let Some(walk) = walk {
         let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
         out.comment("the next tile, past the other pairs' ranges at the end of one of this pair's");
@@ -2267,7 +2449,29 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
         out.line("s_cmp_lt_u32 s27, s25");
     }
     out.line("s_cbranch_scc1 .Lkeytile");
-    if let Some(walk) = walk {
+    if let Some(walk) = walk
+        && shared
+    {
+        out.label(".Lwalk_done");
+        shared_fold(
+            &mut out,
+            geometry,
+            walk,
+            SpreadRegisters {
+                o,
+                maxv,
+                den,
+                partial: qf,
+                address: kaddr,
+                pairs: vaddr,
+                row: tmp,
+                free: s,
+                bank: (kv, maxv - kv),
+            },
+            negbig,
+            DIM_TILES,
+        );
+    } else if let Some(walk) = walk {
         if !units_of_one {
             out.line("s_branch .Lwalk_done");
             out.label(".Lpad");
@@ -2566,6 +2770,447 @@ fn walk_fold(
     }
     out.line("s_endpgm");
     out.label(".Lfolded");
+}
+
+/// **Where a shared walk stages a tile in local memory**: the split head's exchange of partial scores first (32 bytes a
+/// lane, sixteen waves), then the key head's thirty-two key operands, then its thirty-two value operands, 512 bytes an
+/// operand (a lane's sixteen).
+pub const SHARED_KEYS_AT: usize = 16 * 1024;
+pub const SHARED_VALUES_AT: usize = SHARED_KEYS_AT + 32 * 512;
+/// Bytes of local memory the shared full walk takes: the exchange and one staged tile of keys and values.
+pub const GEMMA4_SHARED_GROUP_SEGMENT: usize = SHARED_VALUES_AT + 32 * 512;
+
+/// Workgroups one seat of an all-seats dispatch takes, as a shift: the per-head program's
+/// ([`Geometry::seat_shift`]), or a shared walk's tiles, key heads and units.
+fn seat_shift_of(geometry: Geometry, shared: bool) -> u32 {
+    if shared {
+        let units = geometry.walk.map_or(1, Walk::units);
+        (geometry.seat_tiles * (geometry.heads / geometry.group) * units).trailing_zeros()
+    } else {
+        geometry.seat_shift()
+    }
+}
+
+/// **The shared walk's region** (the dispatch's second argument), at `heads` heads of `head_dim` over `units` units:
+/// first the counters [`gemma4_spread_counter_bytes`] (the per-head programs' index, `[wave row][head][half]`), then
+/// every unit's maxima and totals (`[unit][wave row][head][half]`, a pair of f32), then every unit's unnormalized
+/// sums, row-major as the output (`[unit][wave row][heads · head_dim]`, f32). Answered as the pairs' offset, the sums'
+/// offset and the region's end.
+pub const fn gemma4_shared_layout(heads: usize, head_dim: usize, units: usize) -> [usize; 3] {
+    let pairs_at = gemma4_spread_counter_bytes(heads);
+    let sums_at = pairs_at + units * GEMMA4_SPREAD_ROWS * heads * 2 * 8;
+    [
+        pairs_at,
+        sums_at,
+        sums_at + units * GEMMA4_SPREAD_ROWS * heads * head_dim * 4,
+    ]
+}
+
+/// **A shared walk's fetch of one tile** at the position `position` names: its block from the table, placed at
+/// `s[36:37]` and `s[38:39]`, then the wave's two key operands and two value operands loaded into the sixteen registers
+/// from `pre`, read as the per-head program reads them. Nothing waits for them here.
+fn shared_fetch(
+    out: &mut Source,
+    position: &str,
+    pre: usize,
+    kbase: usize,
+    vbase: usize,
+    shift: u32,
+) {
+    out.line(&format!(
+        "s_lshr_b32 s42, {position}, {}",
+        BLOCK_POSITIONS.ilog2()
+    ));
+    out.line("s_lshl_b32 s42, s42, 2");
+    out.line("s_load_dword s43, s[40:41], s42");
+    out.line("s_wait_kmcnt 0x0");
+    out.line(&format!("s_lshr_b32 s39, s43, {}", 32 - shift));
+    out.line(&format!("s_lshl_b32 s38, s43, {shift}"));
+    out.line("s_add_u32 s36, s8, s38");
+    out.line("s_addc_u32 s37, s9, s39");
+    out.line("s_add_u32 s38, s10, s38");
+    out.line("s_addc_u32 s39, s11, s39");
+    for operand in 0..2 {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v{kbase}, s[36:37] offset:{}",
+            pre + 4 * operand,
+            pre + 4 * operand + 3,
+            32 * operand
+        ));
+    }
+    for operand in 0..2 {
+        out.line(&format!(
+            "global_load_tr_b128 v[{}:{}], v{vbase}, s[38:39] offset:{}",
+            pre + 8 + 4 * operand,
+            pre + 8 + 4 * operand + 3,
+            32 * operand
+        ));
+    }
+}
+
+/// The fetched tile's two key operands of this wave at their places of the staged tile, once they have landed.
+fn shared_put_keys(out: &mut Source, pre: usize, store: usize) {
+    out.line("s_wait_loadcnt 0x0");
+    for operand in 0..2 {
+        out.line(&format!(
+            "ds_store_b128 v{store}, v[{}:{}] offset:{}",
+            pre + 4 * operand,
+            pre + 4 * operand + 3,
+            SHARED_KEYS_AT + 512 * operand
+        ));
+    }
+}
+
+/// The fetched tile's two value operands of this wave at their places of the staged tile, the positions past the seat's
+/// last token cleared first by the per-head program's masks (that program's `s47` and four registers) where the tile at
+/// `position` reaches past it.
+fn shared_put_values(
+    out: &mut Source,
+    position: &str,
+    pre: usize,
+    store: usize,
+    tmp: usize,
+    keyidx: usize,
+    label: &str,
+) {
+    let value_masks = tmp;
+    out.line("s_wait_loadcnt 0x0");
+    out.line(&format!("s_add_u32 s47, {position}, {}", TILE - 1));
+    out.line("s_cmp_gt_u32 s47, s46");
+    out.line(&format!("s_cbranch_scc0 .Lmasked_{label}"));
+    out.line(&format!("v_add_u32 v{}, {position}, v{keyidx}", tmp + 4));
+    for register in 0..4 {
+        for (half, bits) in [(0usize, "0xffff"), (1, "0xffff0000")] {
+            let target = if half == 0 {
+                value_masks + register
+            } else {
+                tmp + 5
+            };
+            out.line(&format!(
+                "v_add_u32 v{target}, {}, v{}",
+                2 * register + half,
+                tmp + 4
+            ));
+            out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, s46, v{target}"));
+            out.line(&format!("v_cndmask_b32_e64 v{target}, 0, {bits}, vcc_lo"));
+        }
+        out.line(&format!(
+            "v_or_b32 v{0}, v{0}, v{1}",
+            value_masks + register,
+            tmp + 5
+        ));
+    }
+    for operand in 0..2 {
+        for register in 0..4 {
+            out.line(&format!(
+                "v_and_b32 v{0}, v{1}, v{0}",
+                pre + 8 + 4 * operand + register,
+                value_masks + register
+            ));
+        }
+    }
+    out.label(&format!(".Lmasked_{label}"));
+    for operand in 0..2 {
+        out.line(&format!(
+            "ds_store_b128 v{store}, v[{}:{}] offset:{}",
+            pre + 8 + 4 * operand,
+            pre + 8 + 4 * operand + 3,
+            SHARED_VALUES_AT + 512 * operand
+        ));
+    }
+}
+
+/// **The shared walk's fold**: each unit publishes its rows' unnormalized sums, maxima and totals at its slot of the
+/// region and arrives on its row tile's counter (a counter a head and half, as the per-head programs count); the last of
+/// the units to arrive acquires them and folds them in the per-head program's order: the units of each of its
+/// workgroups as [`walk_fold`] folds its pairs (the first's maximum taken first, every later unit's sums added in one
+/// rounding, a unit that saw no key of a row left out), workgroup 0's fold set aside where its first unit lay, then
+/// workgroup 1's, and the two as [`spread_fold`] folds them. Every row answers the per-head program's bits.
+#[allow(clippy::too_many_lines)]
+fn shared_fold(
+    out: &mut Source,
+    geometry: Geometry,
+    walk: Walk,
+    registers: SpreadRegisters,
+    negbig: usize,
+    dim_tiles: usize,
+) {
+    let SpreadRegisters {
+        o,
+        maxv,
+        den,
+        partial,
+        address,
+        pairs,
+        row,
+        free,
+        bank: (bank, bank_len),
+    } = registers;
+    assert!(den == maxv + 1 && bank_len >= 13);
+    let units = walk.units();
+    let per_group = walk.pairs;
+    assert_eq!(
+        walk.groups, 2,
+        "the fold is two workgroups' of the per-head program"
+    );
+    let heads = geometry.heads;
+    let stride = geometry.query_stride;
+    let [pairs_at, sums_at, _] = gemma4_shared_layout(heads, geometry.head_dim, units);
+    let unit_sums = GEMMA4_SPREAD_ROWS * stride * 4;
+    let unit_pairs = GEMMA4_SPREAD_ROWS * heads * 2 * 8;
+    let (factor, top, one, old) = (free, free + 1, free + 2, free + 3);
+    let counter = row + 1;
+    let quads = 2 * dim_tiles;
+    let batch = 16;
+    assert!(quads.is_multiple_of(batch));
+    let quad_offset = |quad: usize| 64 * (quad / 2) + 16 * (quad % 2);
+    let lane = row + 4;
+    out.comment("**the shared walk's fold**: s66 the seat's first wave row, the lane's wave row (its seat's last where");
+    out.comment("the lane's row is past the seat's tokens)");
+    out.line("s_load_dword s66, s[0:1], 0x3c");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line(&format!("v_add_u32 v{row}, s21, v2"));
+    out.line("s_sub_u32 s73, s16, 1");
+    out.line(&format!("v_min_u32 v{}, s73, v{row}", row + 1));
+    out.line(&format!("v_add_u32 v{0}, s66, v{0}", row + 1));
+    out.comment("the lane's sums at its wave row: the output's place in the row-major slot");
+    out.line(&format!("v_mul_u32_u24 v{address}, {stride}, v{}", row + 1));
+    out.line(&format!("v_add_u32 v{address}, s23, v{address}"));
+    out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v3"));
+    out.line(&format!("v_add_u32 v{address}, v{pairs}, v{address}"));
+    out.line(&format!("v_lshlrev_b32 v{address}, 2, v{address}"));
+    out.comment("the row's maximum and total: ((wave row · heads + head) · 2 + half) · 8, past the counters");
+    out.line(&format!(
+        "v_mul_u32_u24 v{pairs}, {}, v{}",
+        2 * heads,
+        row + 1
+    ));
+    out.line("s_lshl_b32 s77, s20, 1");
+    out.line("s_add_u32 s77, s77, s45");
+    out.line(&format!("v_add_u32 v{pairs}, s77, v{pairs}"));
+    out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v{pairs}"));
+    out.line(&format!("v_add_u32 v{pairs}, {pairs_at}, v{pairs}"));
+    out.comment("the tile's counter: ((tile's first wave row · heads + head) · 2 + half) · 4");
+    out.line("s_add_u32 s79, s66, s21");
+    out.line(&format!("s_mul_i32 s79, s79, {}", 2 * heads));
+    out.line("s_add_u32 s79, s79, s77");
+    out.line("s_lshl_b32 s79, s79, 2");
+    out.line(&format!("v_mov_b32 v{counter}, s79"));
+    // the stores of the lanes of the seat's rows (and of a row's maximum and total, once a row)
+    let rows_only = |out: &mut Source| {
+        out.line("s_mov_b32 s78, exec_lo");
+        out.line(&format!("v_add_u32 v{lane}, s21, v2"));
+        out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{lane}"));
+        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    };
+    let publish = |out: &mut Source, unit: &str, maximum: usize, total: usize| {
+        out.line(&format!("s_mul_i32 s75, {unit}, {unit_sums}"));
+        out.line(&format!("s_add_u32 s75, s75, {sums_at}"));
+        out.line(&format!("s_mul_i32 s76, {unit}, {unit_pairs}"));
+        rows_only(out);
+        out.line(&format!("v_add_u32 v{lane}, s75, v{address}"));
+        for quad in 0..quads {
+            out.line(&format!(
+                "global_store_dwordx4 v{lane}, v[{}:{}], s[70:71] offset:{} scope:SCOPE_DEV",
+                o + 4 * quad,
+                o + 4 * quad + 3,
+                quad_offset(quad)
+            ));
+        }
+        out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v3");
+        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+        out.line(&format!("v_add_u32 v{lane}, s76, v{pairs}"));
+        if total == maximum + 1 {
+            out.line(&format!(
+                "global_store_dwordx2 v{lane}, v[{maximum}:{total}], s[70:71] scope:SCOPE_DEV"
+            ));
+        } else {
+            out.line(&format!(
+                "global_store_dword v{lane}, v{maximum}, s[70:71] scope:SCOPE_DEV"
+            ));
+            out.line(&format!(
+                "global_store_dword v{lane}, v{total}, s[70:71] offset:4 scope:SCOPE_DEV"
+            ));
+        }
+        out.line("s_mov_b32 exec_lo, s78");
+    };
+    out.comment("**every unit publishes**, then arrives: the last of the units folds");
+    publish(out, "s69", maxv, den);
+    out.line("global_wb scope:SCOPE_DEV");
+    out.line("s_wait_storecnt 0x0");
+    out.line(&format!("v_mov_b32 v{one}, 1"));
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+    out.line("s_mov_b32 s80, exec_lo");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_atomic_add_u32 v{old}, v{counter}, v{one}, s[70:71] th:TH_ATOMIC_RETURN scope:SCOPE_DEV"
+    ));
+    out.line("s_wait_loadcnt 0x0");
+    out.line("s_mov_b32 exec_lo, s80");
+    out.line(&format!("v_readfirstlane_b32 s81, v{old}"));
+    out.line(&format!("s_cmp_eq_u32 s81, {}", units - 1));
+    out.line("s_cbranch_scc1 .Lshared_last");
+    out.line("s_endpgm");
+    out.label(".Lshared_last");
+    out.comment("an acquire at device scope: what every unit published; the counter back to zero for the next dispatch");
+    out.line("global_inv scope:SCOPE_DEV");
+    out.line("s_wait_loadcnt 0x0");
+    out.line(&format!("v_mov_b32 v{one}, 0"));
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!(
+        "global_store_dword v{counter}, v{one}, s[70:71] scope:SCOPE_DEV"
+    ));
+    out.line("s_mov_b32 exec_lo, s80");
+    let exponent = |out: &mut Source, from: usize| {
+        out.line(&format!("v_sub_f32 v{factor}, v{from}, v{top}"));
+        out.line(&format!("v_mul_f32 v{factor}, 0x3fb8aa3b, v{factor}"));
+        out.line(&format!("v_exp_f32 v{factor}, v{factor}"));
+        out.line("s_nop 1");
+    };
+    for group in 0..2 {
+        let first = group * per_group;
+        out.comment(&format!(
+            "**workgroup {group}'s fold**: its units {first} to {} as its pairs are folded",
+            first + per_group - 1
+        ));
+        out.line(&format!(
+            "v_add_u32 v{lane}, {}, v{address}",
+            sums_at + first * unit_sums
+        ));
+        out.line(&format!(
+            "global_load_dwordx2 v[{maxv}:{den}], v{pairs}, s[70:71] offset:{} scope:SCOPE_DEV",
+            first * unit_pairs
+        ));
+        // (a load's offset is 24 bits: the sums' addresses are added, the pairs' fit)
+        for quad in 0..quads {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
+                o + 4 * quad,
+                o + 4 * quad + 3,
+                quad_offset(quad)
+            ));
+        }
+        for unit in 1..per_group {
+            let held = bank + 2 * (unit - 1);
+            out.line(&format!(
+                "global_load_dwordx2 v[{held}:{}], v{pairs}, s[70:71] offset:{} scope:SCOPE_DEV",
+                held + 1,
+                (first + unit) * unit_pairs
+            ));
+        }
+        out.line("s_waitcnt vmcnt(0)");
+        out.comment("the first unit: the largest maximum of the units, in unit order");
+        out.line(&format!("v_mov_b32 v{top}, v{maxv}"));
+        for unit in 1..per_group {
+            out.line(&format!(
+                "v_max_f32 v{top}, v{top}, v{}",
+                bank + 2 * (unit - 1)
+            ));
+        }
+        exponent(out, maxv);
+        out.line(&format!("v_mul_f32 v{den}, v{den}, v{factor}"));
+        for index in 0..8 * dim_tiles {
+            out.line(&format!("v_mul_f32 v{0}, v{0}, v{factor}", o + index));
+        }
+        for unit in 1..per_group {
+            let held = bank + 2 * (unit - 1);
+            out.comment(&format!("unit {}'s sums", first + unit));
+            exponent(out, held);
+            out.line(&format!(
+                "v_add_u32 v{lane}, {}, v{address}",
+                sums_at + (first + unit) * unit_sums
+            ));
+            for start in (0..quads).step_by(batch) {
+                for quad in 0..batch {
+                    out.line(&format!(
+                        "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
+                        partial + 4 * quad,
+                        partial + 4 * quad + 3,
+                        quad_offset(start + quad)
+                    ));
+                }
+                out.line("s_waitcnt vmcnt(0)");
+                out.comment("a row this unit saw no key of is left out");
+                out.line(&format!("v_cmp_ne_u32_e32 vcc_lo, v{held}, v{negbig}"));
+                out.line(&format!("v_cmp_neq_f32_e64 s34, 0, v{}", held + 1));
+                out.line("s_or_b32 vcc_lo, vcc_lo, s34");
+                out.line("s_and_saveexec_b32 s35, vcc_lo");
+                if start == 0 {
+                    out.line(&format!("v_fmac_f32 v{den}, v{}, v{factor}", held + 1));
+                }
+                for index in 0..4 * batch {
+                    out.line(&format!(
+                        "v_fmac_f32 v{}, v{}, v{factor}",
+                        o + 4 * start + index,
+                        partial + index
+                    ));
+                }
+                out.line("s_mov_b32 exec_lo, s35");
+            }
+        }
+        if group == 0 {
+            out.comment("workgroup 0's fold set aside where its first unit lay: its maximum the units' largest");
+            publish(out, "0", top, den);
+            out.line("s_wait_storecnt 0x0");
+        }
+    }
+    out.comment("**the two workgroups' fold**, as the second of them folds: workgroup 0's from memory, scaled, and");
+    out.comment("workgroup 1's added in one rounding");
+    out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
+    let other = bank + 8;
+    let (factor0, factor1, t) = (bank + 10, bank + 11, bank + 12);
+    out.line(&format!("v_add_u32 v{lane}, {sums_at}, v{address}"));
+    let item = 8;
+    let chunks = quads / item;
+    let issue = |out: &mut Source, chunk: usize| {
+        let buffer = partial + 4 * item * (chunk % 2);
+        for quad in 0..item {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
+                buffer + 4 * quad,
+                buffer + 4 * quad + 3,
+                quad_offset(chunk * item + quad)
+            ));
+        }
+    };
+    out.line(&format!(
+        "global_load_dwordx2 v[{other}:{}], v{pairs}, s[70:71] scope:SCOPE_DEV",
+        other + 1
+    ));
+    for chunk in 0..chunks.min(2) {
+        issue(out, chunk);
+    }
+    out.line(&format!("s_wait_loadcnt {:#x}", chunks.min(2) * item));
+    out.line(&format!("v_mov_b32 v{top}, 0xff800000"));
+    out.line(&format!("v_max_f32 v{top}, v{top}, v{other}"));
+    out.line(&format!("v_max_f32 v{top}, v{top}, v{maxv}"));
+    for (into, maximum) in [(factor0, other), (factor1, maxv)] {
+        out.line(&format!("v_sub_f32 v{into}, v{maximum}, v{top}"));
+        out.line(&format!("v_mul_f32 v{into}, 0x3fb8aa3b, v{into}"));
+        out.line(&format!("v_exp_f32 v{into}, v{into}"));
+    }
+    out.line("s_nop 1");
+    out.line(&format!("v_mov_b32 v{t}, v{}", other + 1));
+    out.line(&format!("v_mul_f32 v{t}, v{t}, v{factor0}"));
+    out.line(&format!("v_fma_f32 v{den}, v{den}, v{factor1}, v{t}"));
+    for chunk in 0..chunks {
+        let later = if chunk + 1 < chunks { item } else { 0 };
+        out.line(&format!("s_wait_loadcnt {later:#x}"));
+        let buffer = partial + 4 * item * (chunk % 2);
+        for element in 0..4 * item {
+            let mine = o + 4 * chunk * item + element;
+            let theirs = buffer + element;
+            out.line(&format!("v_mul_f32 v{theirs}, v{theirs}, v{factor0}"));
+            out.line(&format!(
+                "v_fma_f32 v{mine}, v{mine}, v{factor1}, v{theirs}"
+            ));
+        }
+        if chunk + 2 < chunks {
+            issue(out, chunk + 2);
+        }
+    }
+    out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
 }
 
 /// The registers [`spread_fold`] works in: the walk's accumulator, maximum and total, and those the walk no longer

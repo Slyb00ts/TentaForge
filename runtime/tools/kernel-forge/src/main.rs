@@ -122,6 +122,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             program.file,
         ));
     }
+    if kernel == kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION.0 {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_shared_attention(
+                kernels::attention_flash_wide::GEMMA4_SHARED_SHAPE,
+            ),
+            kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION.1,
+        ));
+    }
     Some(match kernel {
         // **The dense engine's share programs** (ADR-0049 S24-7b): one card of a tensor-parallel
         // group holding one to four of its eight key heads and the four query heads each.
@@ -1448,6 +1456,10 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-tiled-full-q16-kv2",
         "gemma4_attention_tiled_full_q16_kv2",
+    ),
+    (
+        "gemma4-attention-shared-full-q32-kv4",
+        "gemma4_attention_shared_full_q32_kv4",
     ),
     (
         "gemma4-attention-tiled-sliding-q8-kv4",
@@ -3159,6 +3171,17 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::attention_flash_wide::gemma4_spread_region_bytes(1) as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_SPREAD_REGION_BYTES_A_HEAD",
+        },
+        // **Gemma 4 31B's shared full walk**: its local memory and its region
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_SHARED_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_SHARED_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::gemma4_shared_layout(32, 512, 8)[2] as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_SHARED_REGION_BYTES",
         },
         HostConstant {
             generated: kernels::attention_flash_wide::SEAT_RECORD_BYTES as u64,

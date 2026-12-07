@@ -159,10 +159,14 @@ pub(crate) enum Gemma4Kernel {
     Mxfp4W4a8,
     /// The `Q4_0` prompt product on the eight-bit matrix instruction (the QAT release's FP8 prompt mode).
     Q40W4a8,
+    /// **The 31B's full layers' attention with each key head's tiles shared by its eight query heads**: a workgroup a
+    /// tile, key head and unit of the walk, sixteen waves staging each key and value tile once through local memory;
+    /// the bits of [`Self::AttentionTiledFullQ32Kv4`], which [`tiled_attention`] answers it for.
+    AttentionSharedFullQ32Kv4,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 51] = [
+    pub(crate) const ALL: [Self; 52] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -214,6 +218,7 @@ impl Gemma4Kernel {
         Self::ActivationFp8,
         Self::Mxfp4W4a8,
         Self::Q40W4a8,
+        Self::AttentionSharedFullQ32Kv4,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -291,6 +296,8 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ16Kv2
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1 => 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16,
+            // a wave each of a key head's query heads' halves
+            Self::AttentionSharedFullQ32Kv4 => 512,
             // the dense engine's, answered above
             _ => 0,
         }
@@ -347,7 +354,8 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ8Kv4
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledSlidingQ4Kv1
-            | Self::AttentionTiledFullQ4Kv1 => TILED_KERNARG_BYTES,
+            | Self::AttentionTiledFullQ4Kv1
+            | Self::AttentionSharedFullQ32Kv4 => TILED_KERNARG_BYTES,
         }
     }
 
@@ -370,6 +378,8 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ16Kv2
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1 => GEMMA4_FULL_GROUP_SEGMENT,
+            // the exchange of partial scores, then one staged tile of keys and values
+            Self::AttentionSharedFullQ32Kv4 => GEMMA4_SHARED_GROUP_SEGMENT,
             // the sliding walk's fold
             Self::AttentionTiledSliding
             | Self::AttentionTiledSlidingKv2
@@ -404,6 +414,7 @@ impl Gemma4Kernel {
             Self::AttentionTiledFullQ8Kv1Row1024 => b"tf.gemma4.att_f8k1r",
             Self::AttentionTiledSlidingQ4Kv1 => b"tf.gemma4.att_s4k1",
             Self::AttentionTiledFullQ4Kv1 => b"tf.gemma4.att_f4k1",
+            Self::AttentionSharedFullQ32Kv4 => b"tf.gemma4.att_sf32k4",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -452,6 +463,7 @@ impl Gemma4Kernel {
                 emitter.emit_gemma4_attention_tiled_sliding_q4_kv1()
             }
             Self::AttentionTiledFullQ4Kv1 => emitter.emit_gemma4_attention_tiled_full_q4_kv1(),
+            Self::AttentionSharedFullQ32Kv4 => emitter.emit_gemma4_attention_shared_full_q32_kv4(),
             _ => unreachable!("a dense program is built above"),
         }
     }
@@ -1283,10 +1295,22 @@ pub(crate) const GEMMA4_SLIDING_WALK_GROUPS: u32 = 2;
 /// last arrival sets its counter back).
 pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 1058816;
 
+/// Local memory of the shared full walk (kernel-forge's `GEMMA4_SHARED_GROUP_SEGMENT`): the exchange of partial scores
+/// (16 KiB), then one staged tile of keys and of values (16 KiB each).
+pub(crate) const GEMMA4_SHARED_GROUP_SEGMENT: u32 = 49152;
+/// **Bytes of the shared full walk's region** (kernel-forge's `gemma4_shared_layout(32, 512, 8)`'s end): the counters,
+/// then every unit's maxima and totals and its sums at a wave's rows.
+pub(crate) const GEMMA4_SHARED_REGION_BYTES: u64 = 135_331_840;
+
 /// **Bytes of the spread region of a model of `heads` query heads**: E2B's and E4B's eight take 8,470,528, the 12B's
-/// sixteen twice that.
+/// sixteen twice that; the 31B's thirty-two the shared full walk's region, the larger.
 pub(crate) const fn gemma4_spread_region_bytes(heads: u32) -> u64 {
-    heads as u64 * GEMMA4_SPREAD_REGION_BYTES_A_HEAD
+    let spread = heads as u64 * GEMMA4_SPREAD_REGION_BYTES_A_HEAD;
+    if heads == 32 && spread < GEMMA4_SHARED_REGION_BYTES {
+        GEMMA4_SHARED_REGION_BYTES
+    } else {
+        spread
+    }
 }
 
 /// gfx1201's sliding waves (kernel-forge's `GEMMA4_SLIDING_WALK_WAVES`, emitted into the program).
@@ -1441,6 +1465,11 @@ pub(crate) fn tiled_attention(shape: TiledShape) -> Option<Gemma4Kernel> {
     Gemma4Kernel::ALL
         .into_iter()
         .find(|kernel| kernel.tiled_shape() == Some(shape))
+        .map(|kernel| match kernel {
+            // the same bits, each key head's tiles read once for its query heads
+            Gemma4Kernel::AttentionTiledFullQ32Kv4 => Gemma4Kernel::AttentionSharedFullQ32Kv4,
+            other => other,
+        })
 }
 
 /// **The tiled attention's workgroups over `seats` records, the last of `last_rows` rows**: a slot of tiles times the
@@ -1456,7 +1485,13 @@ pub(crate) const fn tiled_attention_workgroups(
     last_rows: u32,
 ) -> u32 {
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
-    let Some(shape) = kernel.tiled_shape() else {
+    let shared = matches!(kernel, Gemma4Kernel::AttentionSharedFullQ32Kv4);
+    let shape = if shared {
+        Gemma4Kernel::AttentionTiledFullQ32Kv4.tiled_shape()
+    } else {
+        kernel.tiled_shape()
+    };
+    let Some(shape) = shape else {
         return 0;
     };
     if seats == 0 {
@@ -1467,7 +1502,12 @@ pub(crate) const fn tiled_attention_workgroups(
     } else {
         rule.groups
     };
-    let tile = shape.heads * groups;
+    // a shared walk's workgroup is a tile's key head and unit
+    let tile = if shared {
+        shape.key_heads * rule.pairs * rule.groups
+    } else {
+        shape.heads * groups
+    };
     let tiles = last_rows.div_ceil(16);
     let last_tiles = if tiles < GEMMA4_TILED_SLOT_TILES {
         tiles
@@ -1596,7 +1636,7 @@ mod tests {
                 Some(Gemma4Kernel::AttentionTiledSlidingQ16Kv8),
                 Some(Gemma4Kernel::AttentionTiledFullQ16Kv1),
                 Some(Gemma4Kernel::AttentionTiledSlidingQ32Kv16),
-                Some(Gemma4Kernel::AttentionTiledFullQ32Kv4),
+                Some(Gemma4Kernel::AttentionSharedFullQ32Kv4),
                 Some(Gemma4Kernel::AttentionTiledFullQ16Kv2),
                 Some(Gemma4Kernel::AttentionTiledSlidingQ8Kv4),
                 Some(Gemma4Kernel::AttentionTiledFullQ8Kv1Row1024),
@@ -1628,6 +1668,11 @@ mod tests {
             3 * 256 * GEMMA4_FULL_WALK_GROUPS
         );
         assert_eq!(tiled_attention_workgroups(Gemma4Kernel::Norm, 3, 256), 0);
+        // the shared full walk: a tile's four key heads times its eight units, a seat's slot of sixteen tiles
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4, 2, 17),
+            16 * 32 + 2 * 32
+        );
         let tile = 8 * GEMMA4_FULL_WALK_GROUPS;
         // the last seat's slot cut at its rows' tiles: one row a tile, seventeen two, thirty-three three, a whole slot
         // past 240

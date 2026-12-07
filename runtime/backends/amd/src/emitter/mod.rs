@@ -126,6 +126,7 @@ mod fp8_probe;
 mod fp8_quantize_half;
 mod gated_silu_q8;
 mod gelu_tanh_half;
+mod gemma4_attention_shared_full_q32_kv4;
 mod gemma4_attention_tiled_full;
 mod gemma4_attention_tiled_full_kv2;
 mod gemma4_attention_tiled_full_q16_kv1;
@@ -712,6 +713,7 @@ pub enum Instruction {
     Gemma4AttentionTiledFullQ16Kv1Program,
     Gemma4AttentionTiledSlidingQ32Kv16Program,
     Gemma4AttentionTiledFullQ32Kv4Program,
+    Gemma4AttentionSharedFullQ32Kv4Program,
     Gemma4AttentionTiledFullQ16Kv2Program,
     Gemma4AttentionTiledSlidingQ8Kv4Program,
     Gemma4AttentionTiledFullQ8Kv1Row1024Program,
@@ -7720,6 +7722,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_attention_tiled_full_q32_kv4::program());
                 return Ok(());
             }
+            Instruction::Gemma4AttentionSharedFullQ32Kv4Program => {
+                output.extend_from_slice(&gemma4_attention_shared_full_q32_kv4::program());
+                return Ok(());
+            }
             Instruction::Gemma4AttentionTiledFullQ16Kv2Program => {
                 output.extend_from_slice(&gemma4_attention_tiled_full_q16_kv2::program());
                 return Ok(());
@@ -9273,6 +9279,15 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::AttentionTiledFullQ32Kv4)
     }
 
+    /// **Gemma 4: the 31B's full layers' attention with each key head's tiles shared by its eight query heads**, the
+    /// bits of [`Self::emit_gemma4_attention_tiled_full_q32_kv4`].
+    pub fn emit_gemma4_attention_shared_full_q32_kv4(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionSharedFullQ32Kv4,
+        )
+    }
+
     /// **Gemma 4: the 31B's full layers on a rank of a pair (sixteen heads over two key heads of 512, a pool row of
     /// 2,048), every seat of a wave.**
     pub fn emit_gemma4_attention_tiled_full_q16_kv2(self) -> Result<NativeModule, EmitterError> {
@@ -10727,6 +10742,10 @@ fn gemma4_attention_tiled_sliding_q32_kv16_program() -> [Instruction; 1] {
 
 fn gemma4_attention_tiled_full_q32_kv4_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionTiledFullQ32Kv4Program]
+}
+
+fn gemma4_attention_shared_full_q32_kv4_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionSharedFullQ32Kv4Program]
 }
 
 fn gemma4_attention_tiled_full_q16_kv2_program() -> [Instruction; 1] {

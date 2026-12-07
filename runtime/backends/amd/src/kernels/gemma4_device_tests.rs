@@ -1471,10 +1471,20 @@ impl Pool {
 
     /// A pool of `blocks` blocks an arena, its seats holding `seats` blocks each through table rows of `entries`.
     fn with(rows: &KvRows, blocks: usize, seats: &[usize], entries: usize) -> Self {
-        let row = rows.row_elements();
+        Self::of_arenas(rows.rows(), rows.row_elements(), blocks, seats, entries)
+    }
+
+    /// [`Self::with`] over `arenas` arenas of rows of `row` elements.
+    fn of_arenas(
+        arenas: usize,
+        row: usize,
+        blocks: usize,
+        seats: &[usize],
+        entries: usize,
+    ) -> Self {
         let positions = blocks * 16;
         let half = |seed: u64| -> Vec<u16> {
-            activations(rows.rows() * positions, row, seed)
+            activations(arenas * positions, row, seed)
                 .into_iter()
                 .map(|value| tenta_quant::encode::f32_to_fp16(value * 0.8))
                 .collect()
@@ -1614,10 +1624,23 @@ fn attention_reference(
 fn attention_on_card(
     context: &NativeContext,
     runner: &mut WhisperRunner<Gemma4Kernel>,
+    pool: (&Pool, &PoolCards),
+    queries: &[f32],
+    rows: &[(usize, usize)],
+    reading: Reading,
+) -> Vec<f32> {
+    attention_on_card_by(context, runner, pool, queries, rows, reading, None)
+}
+
+/// [`attention_on_card`] by `program` where one is named, else by the engine's choice.
+fn attention_on_card_by(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
     (pool, cards): (&Pool, &PoolCards),
     queries: &[f32],
     rows: &[(usize, usize)],
     reading: Reading,
+    program: Option<Gemma4Kernel>,
 ) -> Vec<f32> {
     let q = buffer(context, &floats(queries));
     let out = buffer(context, &floats(&vec![0.5_f32; queries.len()]));
@@ -1672,6 +1695,7 @@ fn attention_on_card(
         },
     )
     .expect("a program reads the shape");
+    let kernel = program.unwrap_or(kernel);
     // the spread walks' region, its counters zero
     let spread = buffer(
         context,
@@ -1821,6 +1845,98 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
             read,
         );
     }
+}
+
+/// **The 31B's full layers' shared walk answers the per-head program's bits** (each key head's tiles staged once for its
+/// eight query heads, every unit of the walk a workgroup of its own, the units' sums folded in the per-head program's
+/// order): one arena of a pool of 960 blocks, three seats whose rows reach 8,100 positions (a lone row at a range's edge,
+/// rows past a block's and a walk cycle's end, and 200 consecutive rows of a prompt's wave), every value of every row the
+/// per-head program's bits in a batch, and each row alone the bits it has in the batch.
+///
+/// **Mutation caught.** A unit folded out of the per-head order (workgroup 1's units first, or a unit's sums added before
+/// the larger maximum is taken), a value tile staged at another key head's columns, or the last tile's values left
+/// unmasked moves bits of the rows.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_shared_full_walk_answers_the_per_head_programs_bits() {
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    // the 31B's pool row: 4,096 halves, the full layers' four key heads of 512 at its start
+    let pool = Pool::of_arenas(1, 4096, 960, &[130, 316, 510], 512);
+    let cards = PoolCards::new(&context, &pool);
+    let reading = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 0,
+            width: 2048,
+        },
+        heads: 32,
+        key_heads: 4,
+        head: 512,
+        window: None,
+    };
+    let mut rows: Vec<(usize, usize)> =
+        [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 1100), (0, 2047)]
+            .into_iter()
+            .chain([(1, 4095), (1, 4096), (1, 5000)])
+            .collect();
+    rows.extend((7900..8100).map(|position| (2, position)));
+    let queries = attention_queries(rows.len(), 32 * 512, 61);
+    let shared = attention_on_card(
+        &context,
+        &mut runner,
+        (&pool, &cards),
+        &queries,
+        &rows,
+        reading,
+    );
+    assert!(
+        matches!(
+            crate::emitter::gemma4_program::tiled_attention(
+                crate::emitter::gemma4_program::TiledShape {
+                    heads: 32,
+                    key_heads: 4,
+                    window: None,
+                    row_halves: 4096,
+                }
+            ),
+            Some(Gemma4Kernel::AttentionSharedFullQ32Kv4)
+        ),
+        "the engine reads the 31B's full layers by the shared walk"
+    );
+    let per_head = attention_on_card_by(
+        &context,
+        &mut runner,
+        (&pool, &cards),
+        &queries,
+        &rows,
+        reading,
+        Some(Gemma4Kernel::AttentionTiledFullQ32Kv4),
+    );
+    let differing = shared
+        .iter()
+        .zip(&per_head)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let finite = shared.iter().filter(|value| value.is_finite()).count();
+    // the lone rows alone (the wave's 200 consecutive rows are a prompt's, the batch itself)
+    let alone = alone_against_batch(
+        &context,
+        &mut runner,
+        (&pool, &cards),
+        &queries,
+        &rows[..9],
+        reading,
+        &shared,
+    );
+    println!(
+        "gemma4_shared_full rows={} values={} finite={finite} differing_from_per_head={differing} alone_against_batch={alone}",
+        rows.len(),
+        shared.len()
+    );
+    assert_eq!(finite, shared.len());
+    assert_eq!(differing, 0);
+    assert_eq!(alone, 0);
 }
 
 /// **A rank's share of a pair's attention**: `shape` with its query heads halved and each kind's key heads its card's
