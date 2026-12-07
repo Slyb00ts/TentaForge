@@ -2442,3 +2442,71 @@ fn w8a8_against_the_oracle(image: &Image) {
         );
     }
 }
+
+/// **Gemma 4 31B's 32K prompt, pass by pass, with a family of kernels left out** (diagnostic, never a gate): the 4-bit
+/// MLX release's prompt of 32,768 tokens in passes of 512, each pass's wall time read; whole, then with the full
+/// layers' attention, the sliding layers' attention and the affine products left out in turn
+/// ([`crate::device::ABLATED`]), 30 s of rest before each run. A pass's time against its index says where the run's
+/// time grows: the attention's reach, or the device's rate under sustained load. The rows are wrong where a family is
+/// left out; only the time is read.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_31b_4bit_release_long_prompt_by_family() {
+    const TOKENS: usize = 32_768;
+    let families: [(&str, &[&str]); 4] = [
+        ("whole", &[]),
+        (
+            "no full attention",
+            &[
+                "gemma4_attention_prompt_f16_512",
+                "gemma4_attention_prompt_512",
+            ],
+        ),
+        (
+            "no sliding attention",
+            &[
+                "gemma4_attention_prompt_f16_256",
+                "gemma4_attention_prompt_256",
+            ],
+        ),
+        (
+            "no affine products",
+            &["nax_affine_gemm_h", "nax_affine_gemm_h_64"],
+        ),
+    ];
+    let Some(image) = Image::g31b_4bit() else {
+        return;
+    };
+    let Opened { device, .. } = &open!();
+    let (mut engine, weights) = load(device, &image, 1, TOKENS + PASS);
+    let arena = arena(&weights);
+    let tokens = prompt(11, TOKENS);
+    for (family, names) in families {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        crate::device::ABLATED.with(|ablated| {
+            *ablated.borrow_mut() = names.iter().map(|name| (*name).to_owned()).collect();
+        });
+        let mut passes = Vec::new();
+        for (index, part) in tokens.chunks(PASS).enumerate() {
+            let started = std::time::Instant::now();
+            engine
+                .step_from(device, &arena, 0, index * PASS, part, PASS, Pick::Nothing)
+                .expect("a pass");
+            passes.push(started.elapsed().as_secs_f64());
+        }
+        let total: f64 = passes.iter().sum();
+        let at = |pass: usize| passes[pass - 1] * 1e3;
+        println!(
+            "LONGPROMPT [{family}] {total:.2} s; pass 1 {:.0} ms, 8 {:.0}, 16 {:.0}, 32 {:.0}, 48 {:.0}, 64 {:.0}; first 8 {:.2} s, last 8 {:.2} s",
+            at(1),
+            at(8),
+            at(16),
+            at(32),
+            at(48),
+            at(64),
+            passes[..8].iter().sum::<f64>(),
+            passes[56..].iter().sum::<f64>(),
+        );
+    }
+    crate::device::ABLATED.with(|ablated| ablated.borrow_mut().clear());
+}
