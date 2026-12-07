@@ -5716,6 +5716,56 @@ kernel void quantize_act_i8(device const float *input [[buffer(0)]],
     }
 }
 
+// **Smoothing** (Gemma 4's W8A8 product, SmoothQuant's migration with a fixed factor): an input that is a norm's
+// output `rms(h) * w` carries the norm weight's spread across its columns, which one int8 scale a token cannot hold.
+// Column `c` is divided by `s_c = max(|w_c|, 1e-6)^alpha` before the token is quantised, and the weight copy's column
+// `c` multiplied by it before the row is, so the product is unchanged in exact arithmetic. `s_c` is a function of the
+// norm's weight alone, the same expression in both kernels, never of the batch.
+static inline float smooth_factor(device const float *norm, uint c, float alpha) {
+    return pow(max(abs(norm[c]), 1.0e-6f), alpha);
+}
+
+struct QuantActSmoothParams {
+    uint columns;
+    float alpha;
+};
+
+// quantize_act_i8 over x[c] / s_c.
+kernel void quantize_act_i8_smooth(device const float *input [[buffer(0)]],
+                                   device char *output [[buffer(1)]],
+                                   device float *scales [[buffer(2)]],
+                                   device const float *norm [[buffer(3)]],
+                                   constant QuantActSmoothParams &params [[buffer(4)]],
+                                   uint row [[threadgroup_position_in_grid]],
+                                   uint thread_index [[thread_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float maxima[8];
+    device const float *x = input + ulong(row) * params.columns;
+    float peak = 0.0f;
+    for (uint c = thread_index; c < params.columns; c += 256) {
+        peak = nan_max(peak, abs(x[c] / smooth_factor(norm, c, params.alpha)));
+    }
+    peak = nan_simd_max(peak);
+    if (lane == 0) {
+        maxima[simd_group] = peak;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float overall = 0.0f;
+    for (uint s = 0; s < 8; ++s) {
+        overall = nan_max(overall, maxima[s]);
+    }
+    const float scale = isnan(overall) ? overall : (overall > 0.0f ? overall / 127.0f : 1.0f);
+    const float inverse = 1.0f / scale;
+    device char *q = output + ulong(row) * params.columns;
+    for (uint c = thread_index; c < params.columns; c += 256) {
+        q[c] = char(clamp(rint(x[c] / smooth_factor(norm, c, params.alpha) * inverse), -127.0f, 127.0f));
+    }
+    if (thread_index == 0) {
+        scales[row] = scale;
+    }
+}
+
 struct GemmI8Params {
     uint m;
     uint n;
@@ -5776,7 +5826,8 @@ kernel void scale_i32(device const int *c [[buffer(0)]],
 }
 
 // One threadgroup (256 threads) a weight row: the row dequantised twice through mpp_stage (once for
-// its largest magnitude, once to round), written as int8 with the row's scale.
+// its largest magnitude, once to round), written as int8 with the row's scale. A Q4_K item stages 64 columns, a Q6_K
+// or Q4_0 item 32, so 4 or 8 items a 256-column step.
 struct QuantWeightParams {
     uint rows;
     uint columns;
@@ -5835,4 +5886,65 @@ kernel void quantize_weight_i8(device const uchar *weights [[buffer(0)]],
 template [[host_name("quantize_weight_i8_q4k")]] kernel void quantize_weight_i8<MPP_FORMAT_Q4K>(
     device const uchar *, device int8_t *, device float *, constant QuantWeightParams &, uint, uint, uint, uint);
 template [[host_name("quantize_weight_i8_q6k")]] kernel void quantize_weight_i8<MPP_FORMAT_Q6K>(
+    device const uchar *, device int8_t *, device float *, constant QuantWeightParams &, uint, uint, uint, uint);
+struct QuantWeightSmoothParams {
+    uint rows;
+    uint columns;
+    uint shift;
+    float alpha;
+};
+
+// quantize_weight_i8 of a `Q4_0` matrix over w[r][c] * s_c (Gemma 4's smoothed planes; see smooth_factor).
+kernel void quantize_weight_i8_smooth_q40(device const uchar *weights [[buffer(0)]],
+                                          device int8_t *output [[buffer(1)]],
+                                          device float *scales [[buffer(2)]],
+                                          device const float *norm [[buffer(3)]],
+                                          constant QuantWeightSmoothParams &params [[buffer(4)]],
+                                          uint row [[threadgroup_position_in_grid]],
+                                          uint thread_index [[thread_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half staged[256];
+    threadgroup float maxima[8];
+    const uint blocks = params.columns / 256;
+    float peak = 0.0f;
+    for (uint b = 0; b < blocks; ++b) {
+        if (thread_index < 8) {
+            mpp_stage<MPP_FORMAT_Q40>(staged, weights, row, params.rows, b * 256, blocks, params.shift,
+                                      thread_index, 256, 256);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = b * 256 + thread_index;
+        peak = nan_max(peak, abs(float(staged[thread_index]) * smooth_factor(norm, c, params.alpha)));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    peak = nan_simd_max(peak);
+    if (lane == 0) {
+        maxima[simd_group] = peak;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float overall = 0.0f;
+    for (uint s = 0; s < 8; ++s) {
+        overall = nan_max(overall, maxima[s]);
+    }
+    const float scale = isnan(overall) ? overall : (overall > 0.0f ? overall / 127.0f : 1.0f);
+    const float inverse = 1.0f / scale;
+    for (uint b = 0; b < blocks; ++b) {
+        if (thread_index < 8) {
+            mpp_stage<MPP_FORMAT_Q40>(staged, weights, row, params.rows, b * 256, blocks, params.shift,
+                                      thread_index, 256, 256);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c = b * 256 + thread_index;
+        output[ulong(row) * params.columns + c] = int8_t(
+            clamp(rint(float(staged[thread_index]) * smooth_factor(norm, c, params.alpha) * inverse), -127.0f, 127.0f));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (thread_index == 0) {
+        scales[row] = scale;
+    }
+}
+
+// Gemma 4's `Q4_0` matrices as stored: each row's weights as the half-precision product reads them (`half(q - 8) * d`).
+template [[host_name("quantize_weight_i8_q40")]] kernel void quantize_weight_i8<MPP_FORMAT_Q40>(
     device const uchar *, device int8_t *, device float *, constant QuantWeightParams &, uint, uint, uint, uint);

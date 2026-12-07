@@ -1206,6 +1206,9 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
   pick's kernel record, named only by its own module spec as every kernel record is; and
   `schedule::RowAnswer`, a row or a pick record a greedy word's pass answers, named by the engine,
   the plugin and the `greedy-picks-drafter` example, which the count does not read.
+- tenta-backend-cpu 20 -> 18 (TF-P02-104, the Apple GPU's Gemma 4 W8A8 prompt product): `gemma4_oracle::DeclaredArithmetic`
+  and `DeclaredProducts` are named by the Apple GPU's oracle reports, which set the CPU's integer prompt product as
+  the bound the int8 rows are held to.
 
 - `task-validator` — 2
 - `tenta` — 20
@@ -1216,7 +1219,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-backend-amd` — 442
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
-- `tenta-backend-cpu` — 20
+- `tenta-backend-cpu` — 18
 - `tenta-backend-nvidia` — 15
 - `tenta-cache` — 26
 - `tenta-catalog` — 4

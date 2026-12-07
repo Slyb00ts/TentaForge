@@ -282,7 +282,7 @@ impl Gemma4PassWidths {
 /// activated feed-forward (the gated per-layer input too); the last normed rows and the logits at the widest answer
 /// ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the decode attention's partials at their kept
 /// bound; the half copy of the widest product input; the full layers' angle table; the per-layer inputs and the two
-/// per-layer rows they are made in. `None` past sixty-four bits.
+/// per-layer rows they are made in; the placeholders of the W8A8 product's three roles. `None` past sixty-four bits.
 pub(crate) fn gemma4_pass_scratch_buffers(
     block: &tenta_execution_artifact::Gemma4Metadata,
     chunk: u64,
@@ -321,6 +321,11 @@ pub(crate) fn gemma4_pass_scratch_buffers(
         rows(widths.per_layer_inputs)?,
         rows(widths.per_layer_inputs)?,
         rows(widths.per_layer_inputs)?,
+        // the placeholders of the W8A8 product's activations, scales and sums, which a pass under the plan cuts for
+        // itself alone (the int8 copies themselves are weights, priced beside the arena)
+        PASS_PLACEHOLDER_BYTES,
+        PASS_PLACEHOLDER_BYTES,
+        PASS_PLACEHOLDER_BYTES,
     ];
     debug_assert_eq!(buffers.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
     Some(buffers)
@@ -328,8 +333,8 @@ pub(crate) fn gemma4_pass_scratch_buffers(
 
 /// **The Gemma 4 pass's role of each entry of [`gemma4_pass_scratch_buffers`]**: in the set's order, the decode
 /// attention's partials (role `13`) kept up to their bound, every other role whatever a pass asked.
-pub(crate) const GEMMA4_PASS_SCRATCH_ROLES: [usize; 19] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+pub(crate) const GEMMA4_PASS_SCRATCH_ROLES: [usize; 22] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
 ];
 
 /// **The vectors the dense engine uploads for Gemma 4's program**, in elements, in the order it uploads them: each

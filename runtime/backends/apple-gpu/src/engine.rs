@@ -253,6 +253,9 @@ pub(crate) struct DenseEngine {
     i8: Option<Box<crate::hybrid::i8::I8Weights>>,
     i8_ready: std::cell::Cell<bool>,
     i8_slots: std::cell::Cell<(usize, usize, usize)>,
+    /// The smoothing exponent of Gemma 4's W8A8 product ([`gemma4::GEMMA4_SMOOTH_ALPHA`]); a test sets another before the
+    /// copies are made.
+    i8_smooth: Option<f32>,
     /// Per seat: the verify pass it has not committed yet — the positions it held before and the
     /// rows that were run.
     pending: Vec<Option<(usize, usize)>>,
@@ -359,6 +362,25 @@ pub(crate) fn dense_i8_planes_priced(
         .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))?;
     crate::hybrid::i8::planes_bytes(
         dense_i8_candidates(&plan)
+            .into_iter()
+            .map(|plane| (plane, plane.rows)),
+        page,
+    )
+    .ok_or(AppleRefusal::OutOfRange)
+}
+
+/// **The int8 copies a Gemma 4 model holds under the W8A8 plan**, from its metadata alone
+/// ([`gemma4::gemma4_i8_candidates`]): what a working set prices before any load.
+///
+/// # Errors
+///
+/// [`AppleRefusal::ModelManifest`] where the metadata is not a Gemma 4 image the program reads.
+pub(crate) fn gemma4_i8_planes_priced(
+    metadata: &tenta_execution_artifact::ResidentMetadata,
+    page: u64,
+) -> AppleResult<u64> {
+    crate::hybrid::i8::planes_bytes(
+        gemma4::gemma4_i8_candidates(metadata)?
             .into_iter()
             .map(|plane| (plane, plane.rows)),
         page,
@@ -591,6 +613,7 @@ impl DenseEngine {
             i8: None,
             i8_ready: std::cell::Cell::new(false),
             i8_slots: std::cell::Cell::new((0, 0, 0)),
+            i8_smooth: gemma4::GEMMA4_SMOOTH_ALPHA,
             pending: vec![None; seats_total],
             picks: Some(picks),
             chain_lanes: chained::ChainLanes::default(),
@@ -610,8 +633,8 @@ impl DenseEngine {
         })
     }
 
-    /// **The Llama-family plan**, or the refusal of an operation that program alone runs (the W8A8 copies, the DFlash
-    /// drafter, the stream window) on Gemma 4's.
+    /// **The Llama-family plan**, or the refusal of an operation that program alone runs (the DFlash drafter, the
+    /// stream window) on Gemma 4's.
     pub(crate) fn dense_plan(&self) -> AppleResult<&DensePlan> {
         match &self.program {
             EngineProgram::Dense(plan) => Ok(plan.as_ref()),
@@ -1028,10 +1051,13 @@ impl DenseEngine {
 
     /// **The planes the W8A8 product rewrites** (`hybrid::i8`): every product of the layers but the
     /// down projection, whose input the gated activation's outliers make too wide for one scale a
-    /// token ([`crate::hybrid::i8::DOWN_IN_HALF`]). [`crate::hybrid::i8::takes_i8`] filters them.
+    /// token ([`crate::hybrid::i8::DOWN_IN_HALF`]), under either program ([`dense_i8_candidates`],
+    /// [`gemma4::gemma4_i8_candidates`]). [`crate::hybrid::i8::takes_i8`] filters them.
     fn i8_candidates(&self) -> Vec<Plane> {
-        self.dense_plan()
-            .map_or_else(|_| Vec::new(), dense_i8_candidates)
+        match &self.program {
+            EngineProgram::Dense(plan) => dense_i8_candidates(plan),
+            EngineProgram::Gemma4(program) => program.i8_planes().to_vec(),
+        }
     }
 
     /// **Turns the W8A8 prompt product on or off** (the plan's required `int8` prompt activation,
@@ -1058,11 +1084,6 @@ impl DenseEngine {
 
     pub(crate) fn set_prompt_int8(&mut self, on: bool) -> AppleResult<()> {
         if on {
-            if matches!(self.program, EngineProgram::Gemma4(_)) {
-                return Err(AppleRefusal::PrecisionRefused(
-                    gemma4::GEMMA4_W8A8_REFUSED.to_owned(),
-                ));
-            }
             if self.stream.is_some() {
                 return Err(AppleRefusal::PrecisionRefused(
                     "the W8A8 prompt product (--prompt-precision w8a8) reads an int8 copy of every \
@@ -1119,12 +1140,21 @@ impl DenseEngine {
             let mut weights = device.allocate_as(weights_held, plane.rows * plane.columns)?;
             let mut scales = device.allocate_as(weights_held, plane.rows * 4)?;
             let source = self.weights(arena, plane)?;
-            device.run(&[self.kernels.quantize_weight_i8(
-                shape,
-                source,
-                &mut weights,
-                &mut scales,
-            )?])?;
+            let dispatch = match self.i8_smoothing(plane.offset) {
+                Some((norm, alpha)) => self.kernels.quantize_weight_i8_smooth(
+                    shape,
+                    alpha,
+                    source,
+                    MetalView::new(norm, 0, norm.byte_len())?,
+                    &mut weights,
+                    &mut scales,
+                )?,
+                None => {
+                    self.kernels
+                        .quantize_weight_i8(shape, source, &mut weights, &mut scales)?
+                }
+            };
+            device.run(&[dispatch])?;
             widest_rows = widest_rows.max(plane.rows);
             widest_columns = widest_columns.max(plane.columns);
             planes.insert(
@@ -1145,6 +1175,43 @@ impl DenseEngine {
         Ok(())
     }
 
+    /// **Sets the W8A8 product's smoothing exponent** (tests only, before the copies are made): `None` none.
+    #[cfg(test)]
+    pub(crate) fn set_i8_smoothing(&mut self, alpha: Option<f32>) {
+        self.i8_smooth = alpha;
+    }
+
+    /// **The norm the W8A8 product smooths `plane`'s input by**, with the exponent: Gemma 4's query, key, value, gate and
+    /// up planes ([`gemma4::Gemma4Program::smoothing_of`]) under a smoothing exponent; `None` for every other plane.
+    fn i8_smoothing(&self, offset: u64) -> Option<(&MetalBuffer, f32)> {
+        let alpha = self.i8_smooth?;
+        match &self.program {
+            EngineProgram::Gemma4(program) => {
+                program.smoothing_of(offset).map(|norm| (norm, alpha))
+            }
+            EngineProgram::Dense(_) => None,
+        }
+    }
+
+    /// **The int8 copy of the plane at `offset`** under the W8A8 plan (tests only): its weights, a byte each, row after
+    /// row, and its rows' scales; `None` where no copy was made of it.
+    #[cfg(test)]
+    pub(crate) fn i8_copy(&self, offset: u64) -> Option<(Vec<i8>, Vec<f32>)> {
+        let copy = self.i8.as_ref()?.planes.get(&offset)?;
+        let count = copy.rows as usize * copy.columns as usize;
+        let weights = copy.weights.as_bytes()[..count]
+            .iter()
+            .map(|byte| i8::from_ne_bytes([*byte]))
+            .collect();
+        let scales = copy.scales.as_bytes()[..copy.rows as usize * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect();
+        Some((weights, scales))
+    }
+
     /// **The W8A8 product of `plane`** when this chunk takes it: quantise the input once for the
     /// products of a group that share it, the int8 product, the scale pass. `false` when it does
     /// not (the caller then encodes the half-precision product).
@@ -1158,6 +1225,11 @@ impl DenseEngine {
         output: usize,
         convert: bool,
     ) -> AppleResult<bool> {
+        // a group's first product clears the quantised input before any early return, so a later product of the group
+        // never reads the previous group's
+        if convert {
+            self.i8_ready.set(false);
+        }
         let Some(i8) = self.i8.as_ref() else {
             return Ok(false);
         };
@@ -1172,17 +1244,35 @@ impl DenseEngine {
         if copy.rows as usize != plane.rows {
             return Ok(false);
         }
-        if convert {
-            self.i8_ready.set(false);
-        }
         let kernels = &self.kernels;
         let (act, act_scale, sums) = self.i8_slots.get();
         let columns = copy.columns;
+        // the products of a group share one input, so one quantisation: a smoothed input is a norm's output, and every
+        // product that reads it is smoothed by that norm
         if !self.i8_ready.get() {
-            batch.encode(move |set| {
-                let ([source], [quantised, scales]) = set.slots([input], [act, act_scale])?;
-                kernels.quantize_act_i8(tokens, columns, source, quantised, scales)
-            })?;
+            match self.i8_smoothing(plane.offset) {
+                Some((norm, alpha)) => {
+                    let norm = MetalView::new(norm, 0, norm.byte_len())?;
+                    batch.encode(move |set| {
+                        let ([source], [quantised, scales]) =
+                            set.slots([input], [act, act_scale])?;
+                        kernels.quantize_act_i8_smooth(
+                            (tokens, columns, alpha),
+                            source,
+                            norm,
+                            quantised,
+                            scales,
+                        )
+                    })?;
+                }
+                None => {
+                    batch.encode(move |set| {
+                        let ([source], [quantised, scales]) =
+                            set.slots([input], [act, act_scale])?;
+                        kernels.quantize_act_i8(tokens, columns, source, quantised, scales)
+                    })?;
+                }
+            }
             self.i8_ready.set(true);
         }
         let weights = MetalView::new(&copy.weights, 0, copy.weights.byte_len())?;

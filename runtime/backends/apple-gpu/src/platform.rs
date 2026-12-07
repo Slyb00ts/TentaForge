@@ -3215,9 +3215,11 @@ mod imp {
         metadata: &tenta_execution_artifact::ResidentMetadata,
         page: u64,
     ) -> crate::refusal::AppleResult<Option<u64>> {
-        // Gemma 4's program has no W8A8 prompt product (`DenseEngine::set_prompt_int8` refuses it by name)
+        // Gemma 4's program rewrites its own planes (`engine::gemma4::gemma4_i8_candidates`), whatever towers it carries
+        if metadata.gemma4.is_some() {
+            return crate::engine::gemma4_i8_planes_priced(metadata, page).map(Some);
+        }
         if metadata.vision.is_some()
-            || metadata.gemma4.is_some()
             || crate::encoder_layout::EncoderFamily::of(&crate::placement::shape_repr(
                 &metadata.shape,
             ))

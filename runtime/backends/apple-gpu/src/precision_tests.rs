@@ -775,14 +775,14 @@ fn a_graph_load_computes_one_operand_term_or_f32_and_nothing_else() {
     );
 }
 
-/// **Gemma 4's plan refuses what its program does not compute, in the plan word, and admits the disk tier it reads**: a
-/// required W8A8 prompt product is refused by name on every closed Gemma 4 text shape, before the load places anything
-/// (the engine's own refusal at the cut stays the backstop); a key/value disk tier is honoured (its pass reads the
-/// stream window, `kv_stream::encode_gemma4_attention`); a plan naming neither resolves.
+/// **Gemma 4's plan admits the W8A8 prompt product and the disk tier it reads**: a required W8A8 prompt product resolves
+/// on every closed Gemma 4 text shape, its prompt activation `int8` (the program rewrites its `Q4_0` planes,
+/// `engine::gemma4::gemma4_i8_candidates`); a key/value disk tier is honoured (its pass reads the stream window,
+/// `kv_stream::encode_gemma4_attention`); a plan naming neither resolves.
 ///
-/// **Mutation.** Drop the Gemma check from `resolve_plan_of`: the W8A8 plan answers honoured and this fails.
+/// **Mutation.** Refuse the W8A8 plan for Gemma 4 in `resolve_plan_of`: its resolution errs and this fails.
 #[test]
-fn gemma4_refuses_the_w8a8_prompt_and_admits_the_disk_tier_in_its_plan() {
+fn gemma4_admits_the_w8a8_prompt_and_the_disk_tier_in_its_plan() {
     use crate::precision::resolve_plan;
     use tenta_core_types::encoding_code::PLAN_INT8;
     use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
@@ -797,8 +797,8 @@ fn gemma4_refuses_the_w8a8_prompt_and_admits_the_disk_tier_in_its_plan() {
             )],
             Some(&repr),
         )
-        .expect_err("Gemma 4 computes no W8A8 prompt product");
-        assert!(int8.contains("Gemma 4"), "{int8}");
+        .expect("Gemma 4 computes the W8A8 prompt product");
+        assert!(int8.prompt_int8, "the plan's prompt activation is int8");
         resolve_plan(
             &[Role::request(
                 role::KV_DISK_STORE,

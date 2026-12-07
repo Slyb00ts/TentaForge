@@ -16,10 +16,11 @@
 //! - `recurrent-state`: native (the state is `f32`);
 //! - `prompt-activation`: native, or `int8` (registry row-major code [`INT8`]) **as an operator's
 //!   required entry** (`--prompt-precision w8a8`, owner decision of 2026-11-09): the W8A8 prompt
-//!   product of `hybrid::i8` — a prompt chunk's Q4_K and Q6_K products (the feed-forward's down
+//!   product of `hybrid::i8` — a prompt chunk's Q4_K, Q6_K and Q4_0 products (the feed-forward's down
 //!   projection excepted) on int8 activations under a scale a token against an int8 copy of each
 //!   plane with a scale a row, on the matrix units. Not exact: an opt-in, never a default. The
-//!   hybrid and the dense decoders compute it; an encoder is refused here, and a model whose
+//!   hybrid and the dense decoders compute it, Gemma 4's program of the dense engine too (its
+//!   `Q4_0` planes, the coordinator's prototype of 2026-12-07); an encoder is refused here, and a model whose
 //!   engine finds no plane to take it, a device whose probe found no matrix units, or a dense
 //!   run whose layers stream is refused by name when its engine is cut. A preferred `int8` entry
 //!   is answered native (`not-computed`): whether the planes take it is known only at the cut;
@@ -470,16 +471,8 @@ pub(crate) fn resolve_plan_of(
                      hybrid decoders' prompt pass)",
                 );
             }
-            match shape.map(tenta_pool_runtime::gemma4_of) {
-                Some(Ok(Some(_))) => {
-                    return refuse(
-                        entry,
-                        "does not compute for Gemma 4 (its program of the Metal dense engine has no W8A8 prompt \
-                         product)",
-                    );
-                }
-                Some(Err(why)) => return refuse(entry, why),
-                _ => {}
+            if let Some(Err(why)) = shape.map(tenta_pool_runtime::gemma4_of) {
+                return refuse(entry, why);
             }
             true
         }

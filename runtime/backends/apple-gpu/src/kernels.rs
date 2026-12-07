@@ -542,11 +542,14 @@ struct MppKernels {
     nax_decode_nvfp4: MetalPipeline,
     nax_decode_nvfp4_s8: MetalPipeline,
     quantize_act_i8: MetalPipeline,
+    quantize_act_i8_smooth: MetalPipeline,
+    quantize_weight_i8_smooth_q40: MetalPipeline,
     gemm_i8: MetalPipeline,
     gemm_i8_m64: MetalPipeline,
     scale_i32: MetalPipeline,
     quantize_weight_i8_q4k: MetalPipeline,
     quantize_weight_i8_q6k: MetalPipeline,
+    quantize_weight_i8_q40: MetalPipeline,
 }
 
 /// What [`KernelSet::norm_add_norm_f32`] writes after the sum: nothing, the next norm (with its half
@@ -1060,11 +1063,14 @@ impl KernelSet {
                     nax_decode_nvfp4: pipeline("nax_decode_nvfp4")?,
                     nax_decode_nvfp4_s8: pipeline("nax_decode_nvfp4_s8")?,
                     quantize_act_i8: pipeline("quantize_act_i8")?,
+                    quantize_act_i8_smooth: pipeline("quantize_act_i8_smooth")?,
+                    quantize_weight_i8_smooth_q40: pipeline("quantize_weight_i8_smooth_q40")?,
                     gemm_i8: pipeline("gemm_i8")?,
                     gemm_i8_m64: pipeline("gemm_i8_m64")?,
                     scale_i32: pipeline("scale_i32")?,
                     quantize_weight_i8_q4k: pipeline("quantize_weight_i8_q4k")?,
                     quantize_weight_i8_q6k: pipeline("quantize_weight_i8_q6k")?,
+                    quantize_weight_i8_q40: pipeline("quantize_weight_i8_q40")?,
                 })
             })()?
         };
@@ -4462,15 +4468,18 @@ impl KernelSet {
         })
     }
 
-    /// Whether the W8A8 prefill product serves `format` (K-quants in whole super-blocks).
+    /// Whether the W8A8 prefill product serves `format`: `Q4_K`, `Q6_K` or `Q4_0`, in whole 256-column steps.
     #[must_use]
     pub fn i8_serves(&self, format: BlockFormat, columns: u32) -> bool {
         self.mpp.is_some()
-            && matches!(format, BlockFormat::Q4K | BlockFormat::Q6K)
+            && matches!(
+                format,
+                BlockFormat::Q4K | BlockFormat::Q6K | BlockFormat::Q40
+            )
             && columns.is_multiple_of(256)
     }
 
-    /// **Rewrites one K-quant matrix as int8 with one scale a row** (`rows × columns` bytes and
+    /// **Rewrites one `Q4_K`, `Q6_K` or `Q4_0` matrix as int8 with one scale a row** (`rows × columns` bytes and
     /// `rows` floats): the row dequantised as the half-precision product reads it.
     pub fn quantize_weight_i8<'a>(
         &'a self,
@@ -4483,6 +4492,7 @@ impl KernelSet {
         let pipeline = match shape.format() {
             BlockFormat::Q4K => &mpp.quantize_weight_i8_q4k,
             BlockFormat::Q6K => &mpp.quantize_weight_i8_q6k,
+            BlockFormat::Q40 => &mpp.quantize_weight_i8_q40,
             other => {
                 return Err(MetalError::InvalidShape {
                     kernel: "quantize_weight_i8",
@@ -4507,6 +4517,89 @@ impl KernelSet {
                     shape.rows(),
                     shape.input_bytes() as u32 / 4,
                     shape.group_shift(),
+                ])),
+            ],
+            [shape.rows() as usize, 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// [`Self::quantize_act_i8`] over each value divided by its column's smoothing factor
+    /// ([`Self::quantize_weight_i8_smooth`]).
+    pub fn quantize_act_i8_smooth<'a>(
+        &'a self,
+        (tokens, columns, alpha): (u32, u32, f32),
+        input: impl KernelInput<'a>,
+        norm: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("quantize_act_i8_smooth")?;
+        at_least(
+            "input",
+            input.byte_len(),
+            tokens as usize * columns as usize * 4,
+        )?;
+        at_least("norm", norm.byte_len(), columns as usize * 4)?;
+        at_least(
+            "output",
+            output.byte_len(),
+            tokens as usize * columns as usize,
+        )?;
+        at_least("scales", scales.byte_len(), tokens as usize * 4)?;
+        Ok(MetalDispatch::checked(
+            &mpp.quantize_act_i8_smooth,
+            vec![
+                input.bind(),
+                output.bind(),
+                scales.bind(),
+                norm.bind(),
+                MetalBinding::Inline(words(&[columns, alpha.to_bits()])),
+            ],
+            [tokens as usize, 1, 1],
+            [256, 1, 1],
+        ))
+    }
+
+    /// **Rewrites one `Q4_0` matrix as int8 with one scale a row, each column multiplied first by its smoothing factor**
+    /// (`max(|norm[c]|, 1e-6)^alpha`, the factor [`Self::quantize_act_i8_smooth`] divides the activations by): Gemma 4's
+    /// W8A8 copy of a plane whose input is a norm's output.
+    pub fn quantize_weight_i8_smooth<'a>(
+        &'a self,
+        shape: GemvShape,
+        alpha: f32,
+        weights: impl KernelInput<'a>,
+        norm: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+        scales: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let mpp = self.mpp_or_refuse("quantize_weight_i8_smooth")?;
+        if shape.format() != BlockFormat::Q40 {
+            return Err(MetalError::InvalidShape {
+                kernel: "quantize_weight_i8_smooth",
+                reason: format!("{:?} has no smoothed int8 rewrite", shape.format()),
+            });
+        }
+        at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+        at_least("norm", norm.byte_len(), shape.columns() as usize * 4)?;
+        at_least(
+            "output",
+            output.byte_len(),
+            shape.rows() as usize * shape.columns() as usize,
+        )?;
+        at_least("scales", scales.byte_len(), shape.rows() as usize * 4)?;
+        Ok(MetalDispatch::checked(
+            &mpp.quantize_weight_i8_smooth_q40,
+            vec![
+                weights.bind(),
+                output.bind(),
+                scales.bind(),
+                norm.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.rows(),
+                    shape.columns(),
+                    shape.group_shift(),
+                    alpha.to_bits(),
                 ])),
             ],
             [shape.rows() as usize, 1, 1],

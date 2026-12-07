@@ -1,6 +1,6 @@
 // =============================================================================
 // File: i8.rs
-// Description: The W8A8 prefill product on the hybrid Metal engine (TF-P02-096 S5): every K-quant weight plane rewritten once as int8 with a scale a row, and the product a prompt chunk runs on the matrix units in int8 (twice the half-precision rate).
+// Description: The W8A8 prefill product on the Metal engines (TF-P02-096 S5; Gemma 4 since 2026-12-07): every K-quant and Q4_0 weight plane rewritten once as int8 with a scale a row, and the product a prompt chunk runs on the matrix units in int8 (twice the half-precision rate).
 // Example: engine.ensure_i8(&device, &arena)?;
 // =============================================================================
 
@@ -45,12 +45,12 @@ pub(crate) struct I8Weights {
 /// (`evidence/TF-P02-096/s4b-dflash/w8a8-prefill.md`). A constant of the product, not an option.
 pub(crate) const DOWN_IN_HALF: bool = true;
 
-/// **Whether a plane of `rows` rows takes an int8 copy**: a Q4_K or Q6_K plane of whole 256-column
-/// blocks and whole 64-row tiles. Every other plane keeps its half-precision product.
+/// **Whether a plane of `rows` rows takes an int8 copy**: a Q4_K, Q6_K or Q4_0 plane (Gemma 4's matrices) of whole
+/// 256-column steps and whole 64-row tiles. Every other plane keeps its half-precision product.
 pub(crate) fn takes_i8(plane: Plane, rows: usize) -> bool {
     matches!(
         format_of(plane.kind),
-        Ok(BlockFormat::Q4K | BlockFormat::Q6K)
+        Ok(BlockFormat::Q4K | BlockFormat::Q6K | BlockFormat::Q40)
     ) && plane.columns.is_multiple_of(256)
         && rows.is_multiple_of(64)
 }
@@ -78,7 +78,7 @@ pub(crate) fn cannot_compute(
         .any(|(plane, rows)| takes_i8(plane, rows))
     {
         return Err(AppleRefusal::PrecisionRefused(format!(
-            "the W8A8 prompt product (--prompt-precision w8a8) rewrites Q4_K and Q6_K planes of \
+            "the W8A8 prompt product (--prompt-precision w8a8) rewrites Q4_K, Q6_K and Q4_0 planes of \
              whole 256-column blocks and 64-row tiles, and this model's {engine} engine has none"
         )));
     }
