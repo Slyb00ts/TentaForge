@@ -86,6 +86,7 @@ pub mod kv_disk;
 pub mod kv_rows;
 pub mod lane_rings;
 pub mod paired;
+pub mod park_store;
 pub mod place;
 pub mod pricing;
 pub mod record_demand;
@@ -139,6 +140,7 @@ pub use lane_rings::{
     lane_pool, next_pass_first, ring_word_rows,
 };
 pub use paired::Paired;
+pub use park_store::{ParkRange, ParkRanges};
 pub use place::{ArenaGeometry, ArenaId, ArenaKind, CopyOp, DeviceAddr, Fence, HostRegionId, Loc};
 pub use pricing::{
     AllocationCharge, PricedPastSixtyFourBits, Pricing, SeatRecords, WorkingParts, price, without,
@@ -188,6 +190,8 @@ mod group_map_tests;
 mod jobs_tests;
 #[cfg(test)]
 mod lane_roads_tests;
+#[cfg(test)]
+mod park_store_tests;
 #[cfg(test)]
 mod pricing_tests;
 #[cfg(test)]

@@ -163,7 +163,12 @@ impl StreamBanks for Scripted {
         Ok(())
     }
 
-    fn land(&mut self, pieces: &[ImagePiece], span: HostSpan) -> io::Result<()> {
+    fn land(
+        &mut self,
+        direction: CopyDirection,
+        pieces: &[ImagePiece],
+        span: HostSpan,
+    ) -> io::Result<()> {
         if span.region != REGION || span.offset as usize + span.bytes > REGION_BYTES {
             return Err(io::Error::other("a region the scripted card does not map"));
         }
@@ -176,7 +181,11 @@ impl StreamBanks for Scripted {
         );
         for piece in pieces.iter().copied() {
             let (card, at) = (card_at(piece.place), span.offset as usize + piece.image);
-            self.region[at..at + piece.bytes].copy_from_slice(&self.card[card..card + piece.bytes]);
+            let (card, region) = (card..card + piece.bytes, at..at + piece.bytes);
+            match direction {
+                CopyDirection::Out => self.region[region].copy_from_slice(&self.card[card]),
+                CopyDirection::In => self.card[card].copy_from_slice(&self.region[region]),
+            }
         }
         self.seen.push(Seen::Landed(span.offset, span.bytes));
         Ok(())
@@ -706,4 +715,52 @@ fn an_export_window_in_a_region_lands_straight_with_no_bank() {
     banks.refuse_landing = true;
     let refused = land_export(&mut banks, &pieces, 10, 0, span(0, 4)).unwrap_err();
     assert!(refused.to_string().contains("stalled"), "{refused}");
+}
+
+/// **A part whose bytes lie in a registered region is written back into the card straight from
+/// it** (`land_import`, a parked seat's copy in its device's store): the part exported into the
+/// region whole, the card's bytes overwritten, then the region's bytes imported back in two spans
+/// out of order, the second across a piece's end, leave the card as it was, one landing a span and
+/// no bank touched. A span past the part, of no byte, and pieces that leave a gap are refused
+/// before the device is asked.
+///
+/// **Mutations (run).** Land an import in the export's direction: the card keeps the overwritten
+/// bytes. Hand the device the part's pieces uncut: the scripted card's cover check fails.
+#[test]
+fn an_import_part_in_a_region_lands_straight_with_no_bank() {
+    let (card, pieces, image) = ten_of_twelve();
+    let mut banks = Scripted::new(card.clone(), 4);
+    let span = |offset: u64, bytes: usize| HostSpan {
+        region: REGION,
+        offset,
+        bytes,
+    };
+    land_export(&mut banks, &pieces, 10, 0, span(4, 10)).unwrap();
+    assert_eq!(banks.region.get(4..14), Some(image.as_slice()));
+    banks.card.fill(0);
+    // the part's [6, 10) from the region's byte 10, then its [0, 6) from byte 4
+    land_import(&mut banks, &pieces, 10, 6, span(10, 4)).unwrap();
+    land_import(&mut banks, &pieces, 10, 0, span(4, 6)).unwrap();
+    // the card's byte 0 and 5 lie in no piece and stay as the fill left them
+    let mut expected = card;
+    expected[0] = 0;
+    expected[5] = 0;
+    assert_eq!(
+        banks.card, expected,
+        "every piece's bytes back where they lie"
+    );
+    assert_eq!(
+        banks.seen,
+        [Seen::Landed(4, 10), Seen::Landed(10, 4), Seen::Landed(4, 6)],
+        "one landing a span, and no bank touched"
+    );
+    banks.seen.clear();
+    for (at, bytes) in [(5, 6), (10, 1), (3, 0), (usize::MAX, 2)] {
+        let refused = land_import(&mut banks, &pieces, 10, at, span(0, bytes)).unwrap_err();
+        assert_eq!(refused.to_string(), "a write past the import's part");
+    }
+    let gap = [piece(0, 6, 6), piece(7, 1, 3)];
+    let refused = land_import(&mut banks, &gap, 10, 0, span(0, 4)).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert!(banks.seen.is_empty(), "the device was asked nothing");
 }

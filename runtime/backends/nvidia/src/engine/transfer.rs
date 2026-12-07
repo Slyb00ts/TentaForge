@@ -85,20 +85,31 @@ pub(crate) trait LentBankStream {
     fn lands(&self) -> bool;
 
     /// **The bytes `[at, at + span.bytes)` of `of`'s export of `pieces`, a part of `bytes`, copied by the card straight
-    /// into `span`** ([`tenta_pool_runtime::transfer::land_export`]), behind the work the compute stream has queued: an
-    /// export stream of the same pieces left on the banks is ended first (its banks were filled before whatever the seat
-    /// stepped since), no stream begins and no bank is touched; nothing of the copy is in flight when this answers.
+    /// into `span`** ([`tenta_pool_runtime::transfer::land_export`]), **or `span`'s bytes written straight into that range
+    /// of an import's part** (`direction` [`CopyDirection::In`], [`tenta_pool_runtime::transfer::land_import`]), behind
+    /// the work the compute stream has queued: a stream of `of` moving the same pieces the same way left on the banks is
+    /// ended first (an export's banks were filled before whatever the seat stepped since), no stream begins and no bank
+    /// is touched; nothing of the copy is in flight when this answers.
     ///
     /// # Errors
     /// A span past the part, a region this card does not map, or a copy that failed ([`Self::uncertain`] then says
     /// whether the queue went without a certain retirement, and the caller holds the region).
     fn land(
         &mut self,
-        of: StreamOf,
+        way: (StreamOf, CopyDirection),
         pieces: &[ImagePiece],
         part: (usize, usize),
         span: HostSpan,
     ) -> io::Result<()>;
+
+    /// **Reserves the model's parked-seat store of `bytes` on this card** (group 16, the region
+    /// [`super::copy_queue::PARK_REGION`]): the store before it given back, then `bytes` of host memory allocated, touched
+    /// and page-locked now, once, when the host sets the store's budget; zero holds none. Refused, the store before it
+    /// kept, where the card's copy queue went without a certain retirement (a lost copy may still write the store).
+    ///
+    /// # Errors
+    /// That queue, or the driver's refusal of the pages (no store is held then).
+    fn hold_park_store(&mut self, bytes: usize) -> io::Result<()>;
 
     /// Whether the card's copy queue went without a certain retirement.
     fn uncertain(&self) -> bool;
@@ -516,18 +527,36 @@ impl LentBankStream for CardLender<'_> {
 
     fn land(
         &mut self,
-        of: StreamOf,
+        (of, direction): (StreamOf, CopyDirection),
         pieces: &[ImagePiece],
         (bytes, at): (usize, usize),
         span: HostSpan,
     ) -> io::Result<()> {
-        if self.carries(of, CopyDirection::Out, pieces) {
+        if self.carries(of, direction, pieces) {
             self.end(of);
         }
-        self.with_banks(|banks| {
-            tenta_pool_runtime::transfer::land_export(banks, pieces, bytes, at, span)
+        self.with_banks(|banks| match direction {
+            CopyDirection::Out => {
+                tenta_pool_runtime::transfer::land_export(banks, pieces, bytes, at, span)
+            }
+            CopyDirection::In => {
+                tenta_pool_runtime::transfer::land_import(banks, pieces, bytes, at, span)
+            }
         })
         .0
+    }
+
+    fn hold_park_store(&mut self, bytes: usize) -> io::Result<()> {
+        if self.transfer.jobs.uncertain() {
+            return Err(io::Error::other(
+                "the card's transfer queue went without a certain retirement: its copies may still write the store",
+            ));
+        }
+        self.transfer
+            .side
+            .regions()
+            .hold_park(bytes)
+            .map_err(io::Error::other)
     }
 
     fn uncertain(&self) -> bool {
@@ -600,10 +629,15 @@ impl StreamBanks for NvidiaBanks<'_, '_> {
             .map_err(stream_error)
     }
 
-    fn land(&mut self, pieces: &[ImagePiece], span: HostSpan) -> io::Result<()> {
-        // an export's landing is keyed past the banks' own keys, so it never meets a stream's job on the banks (AMD's key)
+    fn land(
+        &mut self,
+        direction: CopyDirection,
+        pieces: &[ImagePiece],
+        span: HostSpan,
+    ) -> io::Result<()> {
+        // a landing is keyed past the banks' own keys, so it never meets a stream's job on the banks (AMD's key)
         let landing = JobKey::Stream(LANDING_STREAM);
-        self.enqueue_on(landing, CopyDirection::Out, pieces, span)?;
+        self.enqueue_on(landing, direction, pieces, span)?;
         let landed = self.wait_job(landing);
         if landed.is_err() {
             let _ = self.jobs.abandon(self.queue, landing);
@@ -894,14 +928,15 @@ mod tests {
             Ok(())
         }
 
-        fn land(&mut self, pieces: &[ImagePiece], span: HostSpan) -> io::Result<()> {
-            let copies = tenta_pool_runtime::transfer::span_copies(
-                pieces,
-                &[span],
-                CopyDirection::Out,
-                self.cut,
-            )
-            .map_err(io::Error::other)?;
+        fn land(
+            &mut self,
+            direction: CopyDirection,
+            pieces: &[ImagePiece],
+            span: HostSpan,
+        ) -> io::Result<()> {
+            let copies =
+                tenta_pool_runtime::transfer::span_copies(pieces, &[span], direction, self.cut)
+                    .map_err(io::Error::other)?;
             let end = span.offset as usize + span.bytes;
             if self.landed.len() < end {
                 self.landed.resize(end, 0);
@@ -909,7 +944,7 @@ mod tests {
             run_copies(
                 (self.pools, self.resolve),
                 copies,
-                CopyDirection::Out,
+                direction,
                 (&mut self.landed, span.region),
                 self.cut,
             );

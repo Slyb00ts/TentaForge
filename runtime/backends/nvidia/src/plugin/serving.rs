@@ -4605,10 +4605,13 @@ impl<E: StepEngine> ServedModel<E> {
 
     // ---- group 16: serving support ---------------------------------------------------------------
 
-    /// **`set_prefix_store_budget`**: the host bytes the prefix store may hold. Nothing is ever
-    /// parked, so it is never `BUSY`; a workspace word, the seat is admitted only.
+    /// **`set_prefix_store_budget`**: the host bytes the parked-seat store may hold, the store reserved for them now
+    /// (`hold_park_store`: page-locked host memory, at the start and never while serving; pages the system refuses cut the
+    /// store, or leave it out, and never fail the word). `BUSY` while a seat is parked (nothing changed) or the card's copy
+    /// queue went without a certain retirement; a workspace word, the seat is admitted only.
     pub(crate) fn set_prefix_store_budget(&mut self, slot: u32, bytes: u64) -> NvidiaResult<()> {
         self.seats.admit(index(slot)?)?;
+        self.hold_park_store(bytes)?;
         self.prefix_budget = bytes;
         Ok(())
     }
@@ -5579,13 +5582,19 @@ mod tests {
         land_fails: Option<bool>,
         /// The queue went without a certain retirement.
         uncertain: bool,
+        /// The parked-seat store's bytes (the region `PARK_REGION`), as the last `hold_park_store` reserved them.
+        park: Vec<u8>,
+        /// The most bytes of a parked-seat store the system pins: a larger reservation is refused, none held.
+        pins_most: Option<usize>,
     }
 
-    /// The fake's blocks and banks as the shared stream asks them, and the landings straight into a region.
+    /// The fake's blocks and banks as the shared stream asks them, the landings straight into a region, and the
+    /// parked-seat store.
     struct FakeCopies<'a> {
         kv: &'a RefCell<BTreeMap<u32, Vec<u8>>>,
         banks: &'a mut [Vec<u8>; 2],
         landed: &'a mut Vec<(tenta_pool_runtime::transfer::HostSpan, Vec<u8>)>,
+        park: &'a mut Vec<u8>,
     }
 
     impl tenta_pool_runtime::transfer::StreamBanks for FakeCopies<'_> {
@@ -5641,12 +5650,29 @@ mod tests {
             Ok(())
         }
 
+        /// A landing in the parked-seat store moves its bytes there or back; any other region's export is recorded.
         fn land(
             &mut self,
+            direction: tenta_pool_runtime::transfer::CopyDirection,
             pieces: &[tenta_pool_runtime::transfer::ImagePiece],
             span: tenta_pool_runtime::transfer::HostSpan,
         ) -> std::io::Result<()> {
+            use tenta_pool_runtime::transfer::CopyDirection;
+            let parked = span.region == crate::engine::copy_queue::PARK_REGION;
+            if parked && span.offset as usize + span.bytes > self.park.len() {
+                return Err(std::io::Error::other("a range past the parked-seat store"));
+            }
+            if !parked && direction == CopyDirection::In {
+                return Err(std::io::Error::other(
+                    "an import from a region the fake does not map",
+                ));
+            }
             let mut region = vec![0; span.bytes];
+            if parked {
+                region.copy_from_slice(
+                    &self.park[span.offset as usize..span.offset as usize + span.bytes],
+                );
+            }
             let mut kv = self.kv.borrow_mut();
             for piece in pieces {
                 let tenta_pool_runtime::Loc::Block { block, offset, .. } = piece.place else {
@@ -5655,11 +5681,21 @@ mod tests {
                 let held = kv
                     .entry(block)
                     .or_insert_with(|| block.to_le_bytes().to_vec());
-                let at = offset as usize;
-                region[piece.image..piece.image + piece.bytes]
-                    .copy_from_slice(&held[at..at + piece.bytes]);
+                let (at, image) = (
+                    offset as usize..offset as usize + piece.bytes,
+                    piece.image..piece.image + piece.bytes,
+                );
+                match direction {
+                    CopyDirection::Out => region[image].copy_from_slice(&held[at]),
+                    CopyDirection::In => held[at].copy_from_slice(&region[image]),
+                }
             }
-            self.landed.push((span, region));
+            if !parked {
+                self.landed.push((span, region));
+            } else if direction == CopyDirection::Out {
+                self.park[span.offset as usize..span.offset as usize + span.bytes]
+                    .copy_from_slice(&region);
+            }
             Ok(())
         }
     }
@@ -5687,6 +5723,7 @@ mod tests {
                     kv: self.kv,
                     banks: &mut self.image_banks.banks,
                     landed: &mut self.image_banks.landed,
+                    park: &mut self.image_banks.park,
                 },
             );
             if answer.is_ok() {
@@ -5718,6 +5755,7 @@ mod tests {
                     kv: self.kv,
                     banks: &mut self.image_banks.banks,
                     landed: &mut self.image_banks.landed,
+                    park: &mut self.image_banks.park,
                 },
                 (direction, of),
                 pieces,
@@ -5757,6 +5795,7 @@ mod tests {
                 kv: self.kv,
                 banks: &mut self.image_banks.banks,
                 landed: &mut self.image_banks.landed,
+                park: &mut self.image_banks.park,
             })
         }
 
@@ -5777,29 +5816,49 @@ mod tests {
 
         fn land(
             &mut self,
-            of: tenta_pool_runtime::transfer::StreamOf,
+            (of, direction): (
+                tenta_pool_runtime::transfer::StreamOf,
+                tenta_pool_runtime::transfer::CopyDirection,
+            ),
             pieces: &[tenta_pool_runtime::transfer::ImagePiece],
             (bytes, at): (usize, usize),
             span: tenta_pool_runtime::transfer::HostSpan,
         ) -> std::io::Result<()> {
-            if self.carries(of, tenta_pool_runtime::transfer::CopyDirection::Out, pieces) {
+            if self.carries(of, direction, pieces) {
                 self.end(of);
             }
             if let Some(uncertain) = self.image_banks.land_fails {
                 self.image_banks.uncertain = uncertain;
                 return Err(std::io::Error::other("the landing's copy failed"));
             }
-            tenta_pool_runtime::transfer::land_export(
-                &mut FakeCopies {
-                    kv: self.kv,
-                    banks: &mut self.image_banks.banks,
-                    landed: &mut self.image_banks.landed,
-                },
-                pieces,
-                bytes,
-                at,
-                span,
-            )
+            let copies = &mut FakeCopies {
+                kv: self.kv,
+                banks: &mut self.image_banks.banks,
+                landed: &mut self.image_banks.landed,
+                park: &mut self.image_banks.park,
+            };
+            match direction {
+                tenta_pool_runtime::transfer::CopyDirection::Out => {
+                    tenta_pool_runtime::transfer::land_export(copies, pieces, bytes, at, span)
+                }
+                tenta_pool_runtime::transfer::CopyDirection::In => {
+                    tenta_pool_runtime::transfer::land_import(copies, pieces, bytes, at, span)
+                }
+            }
+        }
+
+        fn hold_park_store(&mut self, bytes: usize) -> std::io::Result<()> {
+            if self.image_banks.uncertain {
+                return Err(std::io::Error::other("the queue went uncertain"));
+            }
+            self.image_banks.park = Vec::new();
+            if self.image_banks.pins_most.is_some_and(|most| bytes > most) {
+                return Err(std::io::Error::other(
+                    "cuMemHostRegister: the pages were refused",
+                ));
+            }
+            self.image_banks.park = vec![0; bytes];
+            Ok(())
         }
 
         fn uncertain(&self) -> bool {
@@ -13103,7 +13162,8 @@ mod tests {
 
     /// **A seat swapped out is copied to host memory and comes back into an empty seat standing where it stood,
     /// with the state folded there; a store without the budget, a seat not at the asked positions and a restore
-    /// into a busy seat are a miss or a refusal, and a drop gives the copy back.**
+    /// into a busy seat are a miss or a refusal, and a drop gives the copy back.** The store is reserved whole when its
+    /// budget is set, and that budget is refused while a seat is parked in it.
     #[test]
     fn a_parked_seat_comes_back_standing_where_it_stood() {
         let mut served = served_with_prompt(256);
@@ -13122,6 +13182,13 @@ mod tests {
         );
         let kept = served.parked.bytes();
         assert!(kept > 0);
+        // the store was reserved whole at its budget, and its budget is set again only once nothing is parked
+        assert_eq!(served.engine.image_banks.park.len(), 1 << 20);
+        assert!(matches!(
+            served.set_prefix_store_budget(0, 1 << 21),
+            Err(NvidiaRefusal::PoolShort { .. })
+        ));
+        assert_eq!(served.prefix_store_budget(), 1 << 20);
         // the host releases the swapped seat; its blocks go back to the pool
         let free = served.seats().free_blocks();
         served.release_seat(0).expect("release");
@@ -13149,6 +13216,42 @@ mod tests {
         // a store without the room for a seat is a miss
         served.set_prefix_store_budget(0, kept - 1).expect("budget");
         assert_eq!(served.park_prefix(2, 257, 12), Ok(false));
+    }
+
+    /// **A parked-seat store whose pages are refused never fails the start** (`hold_park_store`): a budget of 256 MiB on a
+    /// card that pins at most 100 MiB holds 64 MiB (halved twice) and parks a seat into it; one that pins 10 MiB holds none
+    /// (half of 64 MiB is under the least store) and every park is a miss with nothing moved; a budget set while the queue
+    /// went uncertain is refused by name.
+    ///
+    /// **Mutation.** Refuse the budget at the first refusal, keep halving under the least store, or keep the ranges of the
+    /// size asked: this fails.
+    #[test]
+    fn a_park_store_the_system_refuses_is_cut_and_the_start_stands() {
+        const MIB: u64 = 1 << 20;
+        let mut served = served_with_prompt(256);
+        served.engine.image_banks.pins_most = Some(100 << 20);
+        served
+            .set_prefix_store_budget(0, 256 * MIB)
+            .expect("a refused pin is no refusal of the start");
+        assert_eq!(served.engine.image_banks.park.len(), 64 << 20);
+        assert_eq!(served.parked.free_store_bytes(), 64 * MIB);
+        assert_eq!(served.park_prefix(0, 256, 11), Ok(true));
+        assert_eq!(served.drop_parked_prefix(0, 11), Ok(true));
+
+        served.engine.image_banks.pins_most = Some(10 << 20);
+        served
+            .set_prefix_store_budget(0, 256 * MIB)
+            .expect("no store is no refusal of the start");
+        assert!(served.engine.image_banks.park.is_empty());
+        assert_eq!(served.parked.free_store_bytes(), 0);
+        assert_eq!(served.park_prefix(0, 256, 12), Ok(false), "a miss");
+        assert_eq!(served.parked.bytes(), 0);
+
+        served.engine.image_banks.uncertain = true;
+        assert!(matches!(
+            served.set_prefix_store_budget(0, MIB),
+            Err(NvidiaRefusal::PoolShort { .. })
+        ));
     }
 
     /// **A seat swapped in on a card that spills holds on the card no more than the share the card makes, its oldest blocks

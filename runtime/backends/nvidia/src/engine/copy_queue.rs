@@ -184,6 +184,10 @@ pub(crate) struct NvidiaRegions {
     /// kept for its life, each a region under [`bank_region`] so a bank's copy resolves as a region's does. The book never
     /// hands their ids out, and no host slice or unregistration reaches them.
     banks: Vec<PinnedBuffer>,
+    /// **The model's parked-seat store** (group 16, `tenta_pool_runtime::ParkRanges` over its bytes): page-locked when the
+    /// host sets its budget, at the start, and kept until the budget is set again; the region [`PARK_REGION`], which the
+    /// book never hands out and no host slice or unregistration reaches.
+    park: Option<PinnedBuffer>,
 }
 
 /// The region id bank `bank` is held under, from the top of the ids down: the book numbers a model's regions up from
@@ -192,6 +196,10 @@ pub(crate) struct NvidiaRegions {
 pub(crate) const fn bank_region(bank: usize) -> HostRegionId {
     HostRegionId(u64::MAX - bank as u64)
 }
+
+/// **The region id of the parked-seat store**: the one below the banks' ids, which the book's ids never reach.
+pub(crate) const PARK_REGION: HostRegionId =
+    HostRegionId(u64::MAX - tenta_pool_runtime::transfer::STREAM_BANKS as u64);
 
 impl NvidiaRegions {
     fn new(card: &Arc<Card>) -> Self {
@@ -202,7 +210,22 @@ impl NvidiaRegions {
             named: Vec::new(),
             torn: false,
             banks: Vec::new(),
+            park: None,
         }
+    }
+
+    /// **Reserves the parked-seat store of `bytes`**: the store before it given back first, so the two never stand
+    /// together, then `bytes` allocated, touched and page-locked for the card now; zero holds none. The caller has no copy
+    /// in flight that names the store.
+    ///
+    /// # Errors
+    /// The driver's refusal of the pages: no store is held then.
+    pub(crate) fn hold_park(&mut self, bytes: usize) -> Result<(), crate::driver::DriverError> {
+        self.park = None;
+        if bytes > 0 {
+            self.park = Some(self.card.alloc_pinned(bytes)?);
+        }
+        Ok(())
     }
 
     /// The bank a region id names, `None` for a region the book registered.
@@ -296,8 +319,12 @@ impl NvidiaRegions {
         let (address, len) = match self.region(region) {
             Some(registration) => (registration.address(), registration.len() as u64),
             None => {
-                let bank = self.bank_of(region)?;
-                (bank.as_slice().as_ptr() as u64, bank.len() as u64)
+                let pinned = if region == PARK_REGION {
+                    self.park.as_ref()?
+                } else {
+                    self.bank_of(region)?
+                };
+                (pinned.as_slice().as_ptr() as u64, pinned.len() as u64)
             }
         };
         let end = offset.checked_add(bytes)?;

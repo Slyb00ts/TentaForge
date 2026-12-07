@@ -720,24 +720,23 @@ impl StreamBanks for AmdBanks<'_> {
         self.wait_stream(bank as u64)
     }
 
-    /// The window's copies are the codec's span cut against the region, as a group 44 export's
-    /// ([`span_copies`]: a region this card does not map or a range past it is refused there,
-    /// nothing enqueued); a job that does not end `Done` is abandoned before this answers, its
+    /// The window's copies are the codec's span cut against the region, either way, as a group
+    /// 44 move's ([`span_copies`]: a region this card does not map or a range past it is refused
+    /// there, nothing enqueued); a job that does not end `Done` is abandoned before this answers, its
     /// copies in flight waited.
-    fn land(&mut self, pieces: &[ImagePiece], span: HostSpan) -> io::Result<()> {
-        let copies = span_copies(
-            pieces,
-            &[span],
-            CopyDirection::Out,
-            self.resolve,
-            self.regions,
-        )?;
+    fn land(
+        &mut self,
+        direction: CopyDirection,
+        pieces: &[ImagePiece],
+        span: HostSpan,
+    ) -> io::Result<()> {
+        let copies = span_copies(pieces, &[span], direction, self.resolve, self.regions)?;
         let touches = piece_ranges(self.resolve, pieces)?;
         self.jobs.enqueue(
             &mut ResolvedQueue::new(self.queue, self.resolve).beside(self.deep.as_deref_mut()),
             BatchAt::Elsewhere,
             JobKey::Stream(LANDING_STREAM),
-            CopyDirection::Out,
+            direction,
             copies,
             touches,
         )?;

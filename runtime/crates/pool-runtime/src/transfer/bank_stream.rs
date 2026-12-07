@@ -37,7 +37,9 @@
 //! one job of the same table, waited by the word. No bank is filled and the host copies nothing:
 //! through the banks an export paid card to bank and bank to image, and the second copy was the
 //! larger part of a seat image's export once the first ran in a window of batches (the RTX 3090's
-//! pair of 2026-11-25: 26.6 against 50.6 ms a seat). It begins no stream and ends none.
+//! pair of 2026-11-25: 26.6 against 50.6 ms a seat). It begins no stream and ends none. A part
+//! whose bytes lie in a registered region is written back into the card the same way
+//! ([`land_import`]: a parked seat's copy in its device's reserved store).
 //!
 //! **What moved here**: AMD's `kernels::transfer` stream (`Stream`, `Bank`, `move_slot`, `read`,
 //! `write`, `finish`), its `io::Error` texts unchanged.
@@ -121,10 +123,12 @@ pub trait StreamBanks {
     /// The device's refusal.
     fn write(&mut self, bank: usize, at: usize, from: &[u8]) -> io::Result<()>;
 
-    /// **Copies `pieces` of the card straight into `span`** ([`land_export`]): one job of the
-    /// card's job table, a move straight to a host region, waited here by the table's stall rule.
-    /// The pieces cover the span's bytes whole and in order, each at `image` bytes into the span.
-    /// No bank is read or written, and a stream on the banks is left as it is.
+    /// **Copies `pieces` of the card straight into `span`, or `span` straight into them**
+    /// (`direction` [`CopyDirection::Out`] or [`CopyDirection::In`]; [`land_export`],
+    /// [`land_import`]): one job of the card's job table, a move straight between the card and a
+    /// host region, waited here by the table's stall rule. The pieces cover the span's bytes whole
+    /// and in order, each at `image` bytes into the span. No bank is read or written, and a stream
+    /// on the banks is left as it is.
     ///
     /// # Errors
     /// A region this card does not map or a range past it (nothing enqueued), the device's
@@ -132,7 +136,12 @@ pub trait StreamBanks {
     /// answers**: the device waited what it had submitted (a queue it gave up for that is its own
     /// loss, which it has recorded, and the caller holds the region as it holds one a lost move
     /// named).
-    fn land(&mut self, pieces: &[ImagePiece], span: HostSpan) -> io::Result<()>;
+    fn land(
+        &mut self,
+        direction: CopyDirection,
+        pieces: &[ImagePiece],
+        span: HostSpan,
+    ) -> io::Result<()>;
 }
 
 /// **The bytes `[at, at + span.bytes)` of an export's part, copied by the card straight into
@@ -150,9 +159,51 @@ pub fn land_export<B: StreamBanks + ?Sized>(
     at: usize,
     span: HostSpan,
 ) -> io::Result<()> {
+    land_part(
+        banks,
+        (CopyDirection::Out, "a read past the export in progress"),
+        pieces,
+        (bytes, at),
+        span,
+    )
+}
+
+/// **The bytes of `span` written by the card straight into an import's part `[at, at +
+/// span.bytes)`** ([`land_export`]'s other way, a registered region's bytes back into the card's
+/// blocks with no bank between): `pieces` are the part's, covering its `bytes` whole. The caller
+/// has finished every plan that reads the pieces, and the card orders the copy behind the work it
+/// has queued.
+///
+/// # Errors
+/// A span of no byte or past the part, pieces that leave a gap, or [`StreamBanks::land`]'s.
+pub fn land_import<B: StreamBanks + ?Sized>(
+    banks: &mut B,
+    pieces: &[ImagePiece],
+    bytes: usize,
+    at: usize,
+    span: HostSpan,
+) -> io::Result<()> {
+    land_part(
+        banks,
+        (CopyDirection::In, "a write past the import's part"),
+        pieces,
+        (bytes, at),
+        span,
+    )
+}
+
+/// The one cut of [`land_export`] and [`land_import`], `past` the refusal of a span of no byte or
+/// past the part in the way's own words.
+fn land_part<B: StreamBanks + ?Sized>(
+    banks: &mut B,
+    (direction, past): (CopyDirection, &'static str),
+    pieces: &[ImagePiece],
+    (bytes, at): (usize, usize),
+    span: HostSpan,
+) -> io::Result<()> {
     let end = at.checked_add(span.bytes).filter(|end| *end <= bytes);
     let Some(end) = end.filter(|_| span.bytes != 0) else {
-        return Err(io::Error::other("a read past the export in progress"));
+        return Err(io::Error::other(past));
     };
     if !pieces_cover(pieces, bytes) {
         return Err(io::Error::new(
@@ -161,7 +212,7 @@ pub fn land_export<B: StreamBanks + ?Sized>(
         ));
     }
     let clipped = clip_pieces(pieces, (at, end)).map_err(io::Error::other)?;
-    banks.land(&clipped, span)
+    banks.land(direction, &clipped, span)
 }
 
 /// What a bank holds: the slot staged in it, whether its copy is in flight, and how much of the

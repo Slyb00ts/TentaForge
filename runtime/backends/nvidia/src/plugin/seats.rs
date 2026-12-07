@@ -1184,8 +1184,10 @@ impl NvidiaSeatPool {
     /// **The blocks a claim of an image of `[0, end)` into the empty `seat` lacks of what the table lets it map now**
     /// ([`Self::claim_image`]'s room, nothing mapped): each lane's blocks from the head the image begins it at
     /// (`SeatLanes::image_room`), never a ring's reach from zero (an empty seat's origins are zero until the claim sets
-    /// them), less the seat's room ([`seat_room`]); where that leaves nothing short, what a trial of the claim's mapping
-    /// on a copy of the table lacks. Zero where it maps. One lane's room is the seat's `end` on its block grid.
+    /// them), less the seat's room ([`seat_room`]); where that leaves nothing short, what the claim's mapping lacks,
+    /// counted on the table itself where it has no store ([`image_claim_counted`]: a copy of the table is 13.6 MB on E2B's
+    /// served pool, and its first touch took 9 to 17 ms of a 16 to 21 ms unpark), else on a copy
+    /// ([`Self::trial_image_claim`]). Zero where it maps. One lane's room is the seat's `end` on its block grid.
     pub(crate) fn image_blocks_short(&self, seat: usize, end: usize) -> NvidiaResult<usize> {
         self.admit(seat)?;
         if end > self.window {
@@ -1200,8 +1202,18 @@ impl NvidiaSeatPool {
         if short > 0 {
             return Ok(short);
         }
+        if self.store_slots() == 0
+            && let Some(answer) = image_claim_counted(self.map(), &room)
+        {
+            return Ok(answer.err().unwrap_or(0));
+        }
+        self.trial_image_claim(&room)
+    }
+
+    /// **[`Self::image_blocks_short`]'s trial**: the claim's mapping of `room` on a copy of the table, the blocks it lacks.
+    fn trial_image_claim(&self, room: &[(usize, usize)]) -> NvidiaResult<usize> {
         let mut trial = self.map().clone();
-        match trial.map_and_rows(&room) {
+        match trial.map_and_rows(room) {
             Ok(_) => Ok(0),
             Err(CapacityRefusal::PoolExhausted { wanted, .. }) => Ok(wanted.max(1)),
             Err(refusal) => Err(refused(refusal)),
@@ -1696,26 +1708,55 @@ fn lane_batch_counted(
             lacking += short;
             continue;
         }
-        // `SeatLanes::map_and_rows` on the trial, lane by lane: a lane refused maps none of the seat's lanes
-        let (mut seat_taken, mut seat_overdrawn) = (taken, overdrawn);
-        let mut refused = None;
-        for &(room, unmapped, wanted) in &seat_lanes {
-            if wanted == 0 {
-                continue;
-            }
-            if wanted > room.saturating_sub(seat_overdrawn).min(free - seat_taken) {
-                refused = Some(wanted);
-                break;
-            }
-            seat_taken += wanted;
-            seat_overdrawn += wanted.saturating_sub(unmapped);
-        }
-        match refused {
-            Some(wanted) => lacking += wanted.max(1),
-            None => (taken, overdrawn) = (seat_taken, seat_overdrawn),
+        match lanes_mapped_counted(&seat_lanes, free, (taken, overdrawn)) {
+            Ok(after) => (taken, overdrawn) = after,
+            Err(wanted) => lacking += wanted,
         }
     }
     Some(if lacking > 0 { Err(lacking) } else { Ok(()) })
+}
+
+/// **`BlockTable::map_and_rows` of one seat's lanes, counted** ([`lane_batch_counted`], [`image_claim_counted`]): each
+/// lane's `(room, unmapped promise, wanted)` read on the table as it stands, and the blocks the trial already `taken` off
+/// its `free` ones and `overdrawn` off every region's room. Answers both after the lanes map, or the refused lane's want
+/// (one at least): a lane refused maps none of the seat's lanes.
+fn lanes_mapped_counted(
+    lanes: &[(usize, usize, usize)],
+    free: usize,
+    (mut taken, mut overdrawn): (usize, usize),
+) -> Result<(usize, usize), usize> {
+    for &(room, unmapped, wanted) in lanes {
+        if wanted == 0 {
+            continue;
+        }
+        if wanted > room.saturating_sub(overdrawn).min(free - taken) {
+            return Err(wanted.max(1));
+        }
+        taken += wanted;
+        overdrawn += wanted.saturating_sub(unmapped);
+    }
+    Ok((taken, overdrawn))
+}
+
+/// **What [`NvidiaSeatPool::trial_image_claim`] answers for an empty seat's claim of `room`** (`SeatLanes::image_room`'s
+/// `(region, positions)` a lane), counted on `map` itself (a table with no store): `Some(Ok)` where the claim maps every
+/// lane, `Some(Err(wanted))` where the lane it refuses at wants that many blocks; `None` where only a trial answers (a
+/// lane's reach past a row).
+fn image_claim_counted(map: &BlockTable, room: &[(usize, usize)]) -> Option<Result<(), usize>> {
+    let mut lanes = Vec::with_capacity(room.len());
+    for &(region, positions) in room {
+        let held = map.held(region).ok()?;
+        let needed = positions.div_ceil(BLOCK);
+        if needed > map.blocks_per_region() {
+            return None;
+        }
+        lanes.push((
+            map.room_for(region).ok()?,
+            map.promised(region).ok()?.saturating_sub(held),
+            needed.saturating_sub(held),
+        ));
+    }
+    Some(lanes_mapped_counted(&lanes, map.free_blocks(), (0, 0)).map(drop))
 }
 
 /// **The physical blocks of `runs`** (`SeatLanes::image_runs`'s `(first block, count)` runs), in order.
@@ -2694,6 +2735,78 @@ pub(crate) mod tests {
         assert!(
             counted_ok > 300 && counted_short > 300 && restarted > 100,
             "counted {counted_ok} admitted, {counted_short} refused, {restarted} restarts"
+        );
+    }
+
+    /// **An image's claim is admitted as its trial, counted on the table** ([`image_claim_counted`]): pools of E2B's lanes
+    /// drawn as [`a_ring_batch_is_admitted_as_its_trial_over_generated_tables`] draws them, one seat then given back and an
+    /// image of a drawn end (off the block grid one time in two, up to the seat's window) asked of it; the count answers
+    /// exactly what [`NvidiaSeatPool::trial_image_claim`] answers on a copy of the table, and claims mapped and refused
+    /// both occur. **Mutation.** Leave a lane's overdraw off the next lane's room, or read the free blocks for a lane's
+    /// room: this fails.
+    #[test]
+    fn an_image_claim_is_counted_as_its_trial_over_generated_tables() {
+        let (lanes, _, window) = e2b_lanes();
+        let (seats, word) = (4, 64);
+        let seat_window = 4 * window;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = |below: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let (mut mapped, mut short) = (0usize, 0usize);
+        for table in 0..3000 {
+            let blocks = 60 + draw(601);
+            let mut pool =
+                NvidiaSeatPool::in_lanes(seats, seat_window, blocks, 1, (Some(&lanes), 256))
+                    .expect("a ring pool");
+            pool.set_rewinds(true);
+            pool.bind_word(&lanes, word, 256).expect("bound");
+            for seat in 0..seats {
+                if draw(3) == 0 {
+                    let _ = pool.reserve(seat, 1 + draw(seat_window));
+                }
+                let end = draw(2 * window + 1);
+                let mut at = 0;
+                while at + word <= end {
+                    if pool.map_and_rows(seat, at + word).is_err() {
+                        break;
+                    }
+                    let marks = pool.take_marks(std::iter::once((
+                        seat,
+                        tenta_pool_runtime::next_pass_first(at, word, false),
+                    )));
+                    at += word;
+                    pool.set_held(seat, at);
+                    pool.commit_marks(marks).expect("committed");
+                }
+            }
+            let seat = draw(seats);
+            pool.release(seat).expect("released");
+            let end = (1 + draw(seat_window)).min(seat_window);
+            let end = if draw(2) == 0 {
+                end.next_multiple_of(BLOCK).min(seat_window)
+            } else {
+                end
+            };
+            let room = pool.pool.lanes.image_room(seat, end);
+            let counted = image_claim_counted(pool.map(), &room)
+                .expect("a claim inside the window is counted");
+            assert_eq!(
+                Ok(counted.err().unwrap_or(0)),
+                pool.trial_image_claim(&room),
+                "table {table}, seat {seat}, end {end}"
+            );
+            match counted {
+                Ok(()) => mapped += 1,
+                Err(_) => short += 1,
+            }
+        }
+        assert!(
+            mapped > 300 && short > 300,
+            "counted {mapped} mapped, {short} refused"
         );
     }
 

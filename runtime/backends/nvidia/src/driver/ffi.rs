@@ -28,6 +28,7 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    fn madvise(addr: *mut c_void, length: usize, advice: c_int) -> c_int;
 }
 
 /// `mmap`'s `PROT_READ` and `MAP_SHARED` (Linux's, the same on every architecture it runs CUDA on).
@@ -35,6 +36,15 @@ unsafe extern "C" {
 const PROT_READ: c_int = 1;
 #[cfg(target_os = "linux")]
 const MAP_SHARED: c_int = 1;
+/// `mmap`'s `PROT_WRITE`, `MAP_PRIVATE` and `MAP_ANONYMOUS`, and `madvise`'s `MADV_HUGEPAGE` (Linux's).
+#[cfg(target_os = "linux")]
+const PROT_WRITE: c_int = 2;
+#[cfg(target_os = "linux")]
+const MAP_PRIVATE: c_int = 2;
+#[cfg(target_os = "linux")]
+const MAP_ANONYMOUS: c_int = 0x20;
+#[cfg(target_os = "linux")]
+const MADV_HUGEPAGE: c_int = 14;
 
 #[cfg(unix)]
 const RTLD_NOW: c_int = 2;
@@ -2877,6 +2887,157 @@ pub fn pinned_live_bytes() -> u64 {
     PINNED_LIVE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// **A huge page** (2 MiB, x86-64's and aarch64's with 4 KiB base pages): a pinned buffer of one or more is a mapping of
+/// its own on Linux, aligned to it and advised huge ([`PinnedPages::zeroed`]).
+const HUGE_PAGE: usize = 2 << 20;
+
+/// **The bytes past which a pinned buffer's pages are written on several threads** ([`PinnedPages::zeroed`]); one thread
+/// writes a smaller one, as the callers that make pages on several threads at once (`PinnedPageMaker`) make them.
+const PINNED_SPLIT_BYTES: usize = 256 << 20;
+
+/// The most threads that write one pinned buffer's pages.
+const PINNED_WRITERS: usize = 8;
+
+/// **The host pages a pinned buffer holds**: on Linux a buffer of a [`HUGE_PAGE`] or more is an anonymous mapping of its
+/// own, aligned to a huge page and advised huge (`MADV_HUGEPAGE`, a hint: a system whose transparent huge pages are
+/// `never` faults small pages), so its pages fault in and pin per 2 MiB; anything smaller, and every buffer elsewhere, is
+/// a heap allocation of whole host pages (a page shared with another allocation is never registered). No drop: the pages
+/// are freed only once the driver gave their registration back ([`PinnedBuffer`]'s drop).
+enum PinnedPages {
+    /// A heap allocation of this layout.
+    Heap(std::alloc::Layout),
+    /// A mapping of this many bytes (whole host pages).
+    #[cfg(target_os = "linux")]
+    Mapped(usize),
+}
+
+impl PinnedPages {
+    /// **`bytes` of host pages, zeroed and faulted in**, and their first byte: written on [`PINNED_WRITERS`] threads past
+    /// [`PINNED_SPLIT_BYTES`].
+    ///
+    /// # Errors
+    /// A size past the allocator's, or no memory.
+    fn zeroed(bytes: usize) -> Result<(*mut u8, Self), DriverError> {
+        #[cfg(target_os = "linux")]
+        if bytes >= HUGE_PAGE {
+            return Self::mapped(bytes);
+        }
+        let layout = bytes
+            .max(1)
+            .checked_next_multiple_of(HOST_PAGE)
+            .and_then(|size| std::alloc::Layout::from_size_align(size, HOST_PAGE).ok())
+            .ok_or_else(|| refusal("cuMemHostRegister", "a pinned buffer too large"))?;
+        // SAFETY: a layout of nonzero size.
+        let pointer = unsafe { std::alloc::alloc(layout) };
+        if pointer.is_null() {
+            return Err(refusal("cuMemHostRegister", "host memory exhausted"));
+        }
+        // SAFETY: `layout.size()` freshly allocated writable bytes this call owns.
+        unsafe { write_zeroes(pointer, layout.size()) };
+        Ok((pointer, Self::Heap(layout)))
+    }
+
+    /// [`Self::zeroed`]'s mapping of its own: `bytes` rounded up to whole host pages, at a huge page's boundary (one huge
+    /// page more mapped, then its ends given back), advised huge, then written.
+    #[cfg(target_os = "linux")]
+    fn mapped(bytes: usize) -> Result<(*mut u8, Self), DriverError> {
+        let exhausted = || refusal("cuMemHostRegister", "host memory exhausted");
+        let length = bytes
+            .checked_next_multiple_of(HOST_PAGE)
+            .ok_or_else(exhausted)?;
+        let longer = length.checked_add(HUGE_PAGE).ok_or_else(exhausted)?;
+        // SAFETY: a fresh private anonymous mapping at an address the kernel chooses, touching no existing memory.
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                longer,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if base as isize == -1 || base.is_null() {
+            return Err(exhausted());
+        }
+        let head = (base as usize).next_multiple_of(HUGE_PAGE) - base as usize;
+        let tail = HUGE_PAGE - head;
+        // SAFETY: `head` bytes at the start and `tail` at the end of the mapping made just above lie inside it and outside
+        // the `length` bytes kept between them (both whole host pages: the mapping's start is one, so is `length`), and no
+        // reference to them exists.
+        let pointer = unsafe {
+            if head > 0 {
+                let _ = munmap(base, head);
+            }
+            if tail > 0 {
+                let _ = munmap(base.cast::<u8>().add(head + length).cast(), tail);
+            }
+            base.cast::<u8>().add(head)
+        };
+        // SAFETY: the hint names exactly the mapping kept above; a refusal changes nothing.
+        let _ = unsafe { madvise(pointer.cast(), length, MADV_HUGEPAGE) };
+        // SAFETY: `length` writable bytes of the mapping this call owns.
+        unsafe { write_zeroes(pointer, length) };
+        Ok((pointer, Self::Mapped(length)))
+    }
+
+    /// The bytes the pages hold (what is registered).
+    fn len(&self) -> usize {
+        match self {
+            Self::Heap(layout) => layout.size(),
+            #[cfg(target_os = "linux")]
+            Self::Mapped(length) => *length,
+        }
+    }
+
+    /// **Gives the pages at `pointer` back.**
+    ///
+    /// # Safety
+    /// `pointer` is what [`Self::zeroed`] answered with these pages, no registration names them, and no reference to them
+    /// is used after.
+    unsafe fn free(&self, pointer: *mut u8) {
+        match self {
+            // SAFETY: the caller's: allocated with this layout, freed once.
+            Self::Heap(layout) => unsafe { std::alloc::dealloc(pointer, *layout) },
+            #[cfg(target_os = "linux")]
+            // SAFETY: the caller's: the mapping kept at `pointer`, unmapped once.
+            Self::Mapped(length) => {
+                let _ = unsafe { munmap(pointer.cast(), *length) };
+            }
+        }
+    }
+}
+
+/// **Writes zero over `length` bytes at `pointer`**, which faults them in: on [`PINNED_WRITERS`] threads at most (each a
+/// run of whole huge pages) past [`PINNED_SPLIT_BYTES`], on this one below it.
+///
+/// # Safety
+/// `pointer..pointer + length` is writable memory the caller owns, and nothing else reads or writes it meanwhile.
+unsafe fn write_zeroes(pointer: *mut u8, length: usize) {
+    let writers = if length < PINNED_SPLIT_BYTES {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |threads| threads.get().min(PINNED_WRITERS))
+    };
+    if writers <= 1 {
+        // SAFETY: the caller's.
+        unsafe { std::ptr::write_bytes(pointer, 0, length) };
+        return;
+    }
+    let run = length.div_ceil(writers).next_multiple_of(HUGE_PAGE);
+    // the address crosses to the writers as a number: each writes its own run and none outlives the scope
+    let start = pointer as usize;
+    std::thread::scope(|scope| {
+        for at in (0..length).step_by(run) {
+            let bytes = run.min(length - at);
+            scope.spawn(move || {
+                // SAFETY: a run of the caller's range, disjoint from every other writer's.
+                unsafe { std::ptr::write_bytes((start + at) as *mut u8, 0, bytes) };
+            });
+        }
+    });
+}
+
 /// **Page-locked host memory** (host pages registered with `cuMemHostRegister`, portable): what an asynchronous
 /// device-to-host copy of any card's context can target, so the ranks of a tensor group each copy their part of one
 /// page into it. Registered through one card's context, zeroed at allocation, unregistered and freed on drop. A copy
@@ -2886,7 +3047,7 @@ pub struct PinnedBuffer {
     card: Arc<Card>,
     pointer: *mut c_void,
     bytes: usize,
-    layout: std::alloc::Layout,
+    pages: PinnedPages,
 }
 
 // SAFETY: the allocation is plain host memory this value owns; the driver API is callable from any thread.
@@ -2904,12 +3065,9 @@ impl Drop for PinnedBuffer {
                 && unsafe { (self.card.driver.entries.mem_host_unregister)(self.pointer) } == 0
         });
         if given {
-            // SAFETY: allocated with `layout` and no longer registered; freed once.
-            unsafe { std::alloc::dealloc(self.pointer.cast(), self.layout) };
-            PINNED_LIVE.fetch_sub(
-                self.layout.size() as u64,
-                std::sync::atomic::Ordering::AcqRel,
-            );
+            PINNED_LIVE.fetch_sub(self.pages.len() as u64, std::sync::atomic::Ordering::AcqRel);
+            // SAFETY: `PinnedPages::zeroed`'s pages at `pointer`, no longer registered; freed once.
+            unsafe { self.pages.free(self.pointer.cast()) };
         }
         // otherwise the driver may still map the pages: they stay allocated
     }
@@ -3110,40 +3268,35 @@ impl Card {
     }
 
     /// Allocates `bytes` of page-locked host memory, zeroed, pinned for every context (`CU_MEMHOSTREGISTER_PORTABLE`).
-    /// The pages are allocated and written (faulted in) first and registered after, because registration holds the
-    /// driver's lock while it pins them: a 162 MB `cuMemHostAlloc` stalls every other thread's driver call for its
-    /// whole 140 ms, the registration of pages already resident for about 18 ms.
+    /// The pages are allocated and written (faulted in) first ([`PinnedPages::zeroed`]: huge pages on Linux, written on
+    /// several threads past [`PINNED_SPLIT_BYTES`]) and registered after, because registration holds the driver's lock
+    /// while it pins them: a 162 MB `cuMemHostAlloc` stalls every other thread's driver call for its whole 140 ms, the
+    /// registration of pages already resident for about 18 ms. On the RTX 3090's host (2026-12-07, raw
+    /// `evidence/TF-P02-104/raw/nvidia-park-store-20261207/pin-exp/`) 8 GiB written on one thread over 4 KiB pages took
+    /// 5.58 s and registered in 1.13 s; over huge pages on eight threads 0.48 s and 0.23 s.
     pub fn alloc_pinned(self: &Arc<Self>, bytes: usize) -> Result<PinnedBuffer, DriverError> {
-        let layout = std::alloc::Layout::from_size_align(bytes.max(1), HOST_PAGE)
-            .map_err(|_| refusal("cuMemHostRegister", "a pinned buffer too large"))?;
         self.bind()?;
-        // SAFETY: a layout of nonzero size.
-        let pointer = unsafe { std::alloc::alloc(layout) };
-        if pointer.is_null() {
-            return Err(refusal("cuMemHostRegister", "host memory exhausted"));
-        }
-        // SAFETY: `layout.size()` freshly allocated writable bytes.
-        unsafe { std::ptr::write_bytes(pointer, 0, layout.size()) };
+        let (pointer, pages) = PinnedPages::zeroed(bytes)?;
         // SAFETY: the pages are live, owned and stay allocated while registered.
         let registered = self.driver.check("cuMemHostRegister", unsafe {
             (self.driver.entries.mem_host_register)(
                 pointer.cast(),
-                layout.size(),
+                pages.len(),
                 CU_MEMHOSTREGISTER_PORTABLE,
             )
         });
         if let Err(error) = registered {
-            // SAFETY: allocated above with `layout` and never registered.
-            unsafe { std::alloc::dealloc(pointer, layout) };
+            // SAFETY: made above at `pointer` and never registered.
+            unsafe { pages.free(pointer) };
             return Err(error);
         }
-        PINNED_LIVE.fetch_add(layout.size() as u64, std::sync::atomic::Ordering::AcqRel);
-        note_host_held(pointer as u64, layout.size());
+        PINNED_LIVE.fetch_add(pages.len() as u64, std::sync::atomic::Ordering::AcqRel);
+        note_host_held(pointer as u64, pages.len());
         Ok(PinnedBuffer {
             card: Arc::clone(self),
             pointer: pointer.cast(),
             bytes,
-            layout,
+            pages,
         })
     }
 
@@ -4376,6 +4529,51 @@ impl CapturedGraph {
         self.card.driver.check("cuGraphLaunch", unsafe {
             (self.card.driver.entries.graph_launch)(self.exec, stream.handle)
         })
+    }
+}
+
+#[cfg(test)]
+mod pinned_pages_tests {
+    use super::*;
+
+    /// **A pinned buffer's pages are zero, whole host pages and freed whole, at every size road**: a buffer under a host
+    /// page, one under a huge page (the heap's), one of a huge page and an odd tail (Linux's own mapping, at a huge page's
+    /// boundary there) and one past [`PINNED_SPLIT_BYTES`] whose runs are written on several threads, each made over a
+    /// dirtied heap first so a heap road that skipped its write shows; every byte reads zero, the pages hold at least the
+    /// bytes in whole host pages, and each is freed. **Mutation.** Skip the heap's write, or map off the huge page's
+    /// boundary: this fails.
+    #[test]
+    fn pinned_pages_are_zero_and_whole_at_every_size() {
+        for bytes in [
+            100,
+            HUGE_PAGE - HOST_PAGE - 7,
+            HUGE_PAGE + 3 * HOST_PAGE + 5,
+            PINNED_SPLIT_BYTES + 5 * HUGE_PAGE + 11,
+        ] {
+            // a heap allocation of the heap road's layout dirtied and given back: the road may hand it out again
+            let layout =
+                std::alloc::Layout::from_size_align(bytes.next_multiple_of(HOST_PAGE), HOST_PAGE)
+                    .expect("a layout");
+            // SAFETY: a layout of nonzero size, written whole and freed with it.
+            unsafe {
+                let dirty = std::alloc::alloc(layout);
+                assert!(!dirty.is_null());
+                std::ptr::write_bytes(dirty, 0xa5, layout.size());
+                std::alloc::dealloc(std::hint::black_box(dirty), layout);
+            }
+            let (pointer, pages) = PinnedPages::zeroed(bytes).expect("pages");
+            assert!(pages.len() >= bytes && pages.len().is_multiple_of(HOST_PAGE));
+            assert!((pointer as usize).is_multiple_of(HOST_PAGE));
+            #[cfg(target_os = "linux")]
+            if bytes >= HUGE_PAGE {
+                assert!((pointer as usize).is_multiple_of(HUGE_PAGE), "{bytes}");
+            }
+            // SAFETY: the pages just made, `pages.len()` bytes, read before they are freed.
+            let held = unsafe { std::slice::from_raw_parts(pointer, pages.len()) };
+            assert!(held.iter().all(|byte| *byte == 0), "{bytes} bytes not zero");
+            // SAFETY: made above, never registered, not read after.
+            unsafe { pages.free(pointer) };
+        }
     }
 }
 

@@ -33,7 +33,8 @@ pub mod seat_words;
 pub mod words;
 
 pub use bank_stream::{
-    BankStream, LANDING_STREAM, STREAM_BANK_BYTES, STREAM_BANKS, StreamBanks, StreamOf, land_export,
+    BankStream, LANDING_STREAM, STREAM_BANK_BYTES, STREAM_BANKS, StreamBanks, StreamOf,
+    land_export, land_import,
 };
 pub use book::{
     Book, BookLimits, BookRefusal, BookRegion, ExportChainStep, HeaderIo, ImportChain,

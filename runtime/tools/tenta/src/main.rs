@@ -6530,11 +6530,14 @@ fn host_registrations_beside(workspaces: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 /// **The host bytes each workspace registers, and so what each card pays for beside its own** ([`host_registrations_beside`]),
-/// where the backend lists `host-registrations` (role 22) and the process holds more than one workspace: each workspace's
-/// `(card, host_held_bytes)` as its working set answered it once the stores below its card are named (role 19's store, and
-/// role 21's stage window and spill sets where a disk tier is planned), and the move pool every workspace is told (role 20),
-/// which each reserves after its load. The one computation of role 22 on every road. `None` where the role is not listed or one
-/// workspace is all the process holds: nothing is named and the readings stand.
+/// where the backend lists `host-registrations` (role 22): each workspace's `(card, host_held_bytes)` as its working set
+/// answered it once the stores below its card are named (role 19's store, and role 21's stage window and spill sets where a
+/// disk tier is planned), and the move pool every workspace is told (role 20), which each reserves after its load; and the
+/// `parked` bytes of each workspace's parked-seat store (ADR-0055's swap store, the budget group 16 sets after the load, which
+/// NVIDIA reserves page-locked then), every workspace's own among them, beside each: no working set holds them and every card
+/// maps every one, so the first workspace on a card prices them all and a later one, past what was before it there, none.
+/// The one computation of role 22 on every road. `None` where the role is not listed, or one workspace is all the process
+/// holds and it parks nothing: nothing is named and the readings stand.
 ///
 /// # Errors
 ///
@@ -6542,19 +6545,26 @@ fn host_registrations_beside(workspaces: &[(u64, u64)]) -> Vec<(u64, u64)> {
 fn host_registrations_of(
     host: &impl plugin_session::PlanReadings,
     workspaces: &[(u64, u64)],
+    parked: u64,
 ) -> io::Result<Option<Vec<(u64, u64)>>> {
-    if workspaces.len() < 2
+    if (workspaces.len() < 2 && parked == 0)
         || !host.lists_precision_role(tenta_serving::plugin::precision_role::HOST_REGISTRATIONS)?
     {
         return Ok(None);
     }
     let move_pool = precision::planned_move_pool().unwrap_or(0);
-    Ok(Some(host_registrations_beside(
-        &workspaces
-            .iter()
-            .map(|(card, held)| (*card, held.saturating_add(move_pool)))
-            .collect::<Vec<_>>(),
-    )))
+    let stores = parked.saturating_mul(workspaces.len() as u64);
+    Ok(Some(
+        host_registrations_beside(
+            &workspaces
+                .iter()
+                .map(|(card, held)| (*card, held.saturating_add(move_pool)))
+                .collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(|(beside, before)| (beside.saturating_add(stores), before))
+        .collect(),
+    ))
 }
 
 /// **The reports several models on one card cut `P` beside** (the one-model road's order, [`one_model_plan`]): each
@@ -6581,7 +6591,14 @@ fn several_models_priced_reports(
     }
     precision::restore_selection(selection);
     let moves = name_the_move_pool(arguments, host)?.is_some_and(|bytes| bytes > 0);
-    if !moves && stores.iter().all(|store| *store == 0) {
+    // (named only to a backend that lists role 22, the one that reserves the store at its start)
+    let parked =
+        if host.lists_precision_role(tenta_serving::plugin::precision_role::HOST_REGISTRATIONS)? {
+            swap_host_bytes(arguments)?
+        } else {
+            0
+        };
+    if !moves && parked == 0 && stores.iter().all(|store| *store == 0) {
         return Ok(None);
     }
     let named = read()?;
@@ -6591,7 +6608,7 @@ fn several_models_priced_reports(
         .iter()
         .map(|(_, working)| (card, working.host_held_bytes))
         .collect();
-    let Some(beside) = host_registrations_of(host, &workspaces)? else {
+    let Some(beside) = host_registrations_of(host, &workspaces, parked)? else {
         return Ok(Some(named));
     };
     for (name, beside) in names.iter().zip(beside) {
@@ -13420,7 +13437,8 @@ fn replicas_priced_beside_their_registrations(
             .map_or(0, |(_, working)| working.host_held_bytes);
         workspaces.push((*ordinal, held));
     }
-    let Some(beside) = host_registrations_of(host, &workspaces)? else {
+    let Some(beside) = host_registrations_of(host, &workspaces, swap_host_bytes(arguments)?)?
+    else {
         return Ok(None);
     };
     for ((ordinal, replica), beside) in ordinals.iter().zip(planned.iter_mut()).zip(&beside) {
@@ -17110,12 +17128,24 @@ fn one_model_plan(
             !(own_budget && need.one_shot && !ram_written(host)),
         ),
     )?;
-    // **`P` is cut beside the working set the load is charged under its plan**: the host key/value store above (role 19)
-    // and the move pool the tiers reserve after the load (role 20), named first as the stores' cut leaves it, since a
-    // backend prices what the host memory it registers costs the card from those entries (NVIDIA's page tables, among the
-    // working set's code)
+    // **`P` is cut beside the working set the load is charged under its plan**: the host key/value store above (role 19),
+    // the move pool the tiers reserve after the load (role 20) and the parked-seat store the backend reserves at its start
+    // (role 22, [`host_registrations_of`]), named first as the stores' cut leaves them, since a backend prices what the host
+    // memory it registers costs the card from those entries (NVIDIA's page tables, among the working set's code)
     let moves = name_the_move_pool(arguments, host)?.is_some_and(|bytes| bytes > 0);
-    let priced = if moves { Some(read_reports()?) } else { reread };
+    let parked = host_registrations_of(
+        host,
+        &[(host.loading_card(), working.host_held_bytes)],
+        swap_host_bytes(arguments)?,
+    )?
+    .and_then(|beside| beside.first().copied())
+    .inspect(|beside| precision::set_host_registrations(*beside))
+    .is_some();
+    let priced = if moves || parked {
+        Some(read_reports()?)
+    } else {
+        reread
+    };
     let working = priced
         .as_ref()
         .and_then(|priced| priced.models.first())
@@ -31327,6 +31357,53 @@ mod ",
             vec![(3 * GIB, 0), (4 * GIB, GIB), (15 * GIB, 0)]
         );
         assert_eq!(host_registrations_beside(&[(1, GIB)]), vec![(0, 0)]);
+    }
+
+    /// **Every workspace's parked-seat store is named beside every workspace** ([`host_registrations_of`], role 22): to a
+    /// backend that lists the role, one model parking 8 GiB is told those 8 GiB and nothing before it; two models on one card
+    /// parking 8 GiB each are each told both stores, the second the first's registrations too and those as the ones before
+    /// it; one model parking nothing, or a backend that does not list the role, is told nothing.
+    ///
+    /// **Mutation.** Leave a workspace's own store out, count one store for two workspaces, or count the stores as the ones
+    /// before: a figure here fails.
+    #[test]
+    fn every_parked_store_is_named_beside_every_workspace() {
+        use tenta_serving::plugin::precision_role::HOST_REGISTRATIONS;
+        const GIB: u64 = 1 << 30;
+        let host_of = |roles: &'static [u32]| ScriptedHost {
+            ceiling: None,
+            reports: reports_ignoring_the_stores,
+            unified: false,
+            drafter: std::cell::Cell::new(0),
+            slope: std::cell::Cell::new(None),
+            ram: None,
+            host_free: Some(60 * GIB),
+            image: std::cell::Cell::new(0),
+            aside: std::cell::Cell::new(0),
+            one_budget: true,
+            seat_ring: std::cell::Cell::new(0),
+            roles,
+            mapped_cost: 0,
+        };
+        precision::set_move_pool(0);
+        let listed = host_of(&[HOST_REGISTRATIONS]);
+        assert_eq!(
+            host_registrations_of(&listed, &[(1, GIB)], 8 * GIB).expect("read"),
+            Some(vec![(8 * GIB, 0)])
+        );
+        assert_eq!(
+            host_registrations_of(&listed, &[(1, GIB), (1, 14 * GIB)], 8 * GIB).expect("read"),
+            Some(vec![(16 * GIB, 0), (17 * GIB, GIB)])
+        );
+        assert_eq!(
+            host_registrations_of(&listed, &[(1, GIB)], 0).expect("read"),
+            None
+        );
+        assert_eq!(
+            host_registrations_of(&host_of(&[]), &[(1, GIB), (1, 14 * GIB)], 8 * GIB)
+                .expect("read"),
+            None
+        );
     }
 
     /// **Several models on one card cut `P` beside the readings after their stores are named** (the one-model road's

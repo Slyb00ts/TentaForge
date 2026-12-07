@@ -253,7 +253,7 @@ impl<E: StepEngine> ServedModel<E> {
                 )));
             }
             return lender
-                .land(of, &pieces, (kv_bytes, from), span)
+                .land((of, CopyDirection::Out), &pieces, (kv_bytes, from), span)
                 .map_err(KvRead::Failed);
         }
         if from == 0 || !lender.carries(of, CopyDirection::Out, &pieces) {
