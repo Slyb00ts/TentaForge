@@ -1872,9 +1872,20 @@ fn a_pair_ranks_attention_answers_the_reference_alone_and_in_a_batch() {
     let small = |(name, layers, owning, key_heads, period): Model| {
         (name, layout(layers, owning, key_heads, period).0)
     };
-    for ((name, whole), read, packed) in [
-        (small(E2B), &[0_usize, 1, 4, 13, 14, 15, 19][..], 512),
-        (small(E4B), &[0, 1, 2, 5, 6, 22, 23, 34, 41][..], 512),
+    use Gemma4Kernel as K;
+    for ((name, whole), read, packed, programs) in [
+        (
+            small(E2B),
+            &[0_usize, 1, 4, 13, 14, 15, 19][..],
+            512,
+            [K::AttentionTiledSlidingQ4Kv1, K::AttentionTiledFullQ4Kv1],
+        ),
+        (
+            small(E4B),
+            &[0, 1, 2, 5, 6, 22, 23, 34, 41][..],
+            512,
+            [K::AttentionTiledSlidingQ4Kv1, K::AttentionTiledFullQ4Kv1],
+        ),
         (
             (
                 "12b",
@@ -1882,6 +1893,10 @@ fn a_pair_ranks_attention_answers_the_reference_alone_and_in_a_batch() {
             ),
             &[0, 1, 5, 6, 11, 17, 23, 46, 47][..],
             1024,
+            [
+                K::AttentionTiledSlidingQ8Kv4,
+                K::AttentionTiledFullQ8Kv1Row1024,
+            ],
         ),
         (
             (
@@ -1890,10 +1905,28 @@ fn a_pair_ranks_attention_answers_the_reference_alone_and_in_a_batch() {
             ),
             &[0, 1, 5, 6, 11, 17, 23, 58, 59][..],
             2048,
+            [K::AttentionTiledSlidingQ16Kv8, K::AttentionTiledFullQ16Kv2],
         ),
     ] {
         let (rank, rows) = pair_rank(&whole);
         assert_eq!(rows.row_elements(), packed, "{name}");
+        // each kind's share is read by the program written for it, never by a wider one that happens to match
+        let layout = rank.kv_layout.expect("the rank's layout");
+        for (kind, want) in [
+            (layout.windowed_kind(), programs[0]),
+            (layout.full_kind(), programs[1]),
+        ] {
+            let window = kind.window;
+            let resolved = crate::emitter::gemma4_program::tiled_attention(
+                crate::emitter::gemma4_program::TiledShape {
+                    heads: rank.query_heads as u32,
+                    key_heads: (kind.kv_elements / kind.head_dim) as u32,
+                    window: window.map(|window| window as u32),
+                    row_halves: packed as u32,
+                },
+            );
+            assert_eq!(resolved, Some(want), "{name} window {window:?}");
+        }
         attention_answers_the_reference(
             (&context, &mut runner),
             (name, &rank, &rows, rank.query_heads),

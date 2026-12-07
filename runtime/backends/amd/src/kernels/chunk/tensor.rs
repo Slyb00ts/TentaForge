@@ -243,6 +243,11 @@ pub(crate) fn shard_window(
     window.narrowed(&ranges)
 }
 
+/// The refusal of [`admit_packed_shards`] asked of a split attention over a shape of layer kinds (Gemma 4), whose
+/// output columns are each layer's own cut's, never the model-wide key-head shares it reads.
+pub(crate) const LAYER_KINDS_PACKED_REFUSED: &str =
+    "a dense rank's packed shards asked of a split attention over a shape of layer kinds";
+
 /// **Refuses a rank's window whose contraction shards would not be one packed run each**, before a
 /// weight byte is placed: every down projection's runs of the rank's steps — and, where the group's
 /// attention splits past a pair, every output projection's — must follow one another in the
@@ -261,6 +266,11 @@ pub(crate) fn admit_packed_shards(
     group: TensorRank,
     attention: bool,
 ) -> io::Result<()> {
+    if attention && shape.layer_kinds.is_some() {
+        // the model-wide key-head shares below describe no layer of a shape of layer kinds: its output columns are
+        // each layer's own cut's
+        return Err(refused(LAYER_KINDS_PACKED_REFUSED));
+    }
     let model = shard_model(layers, window.arena, shape);
     let output_steps = if attention && layered_output_splits(&shape, group.ranks()) {
         let share = key_head_shares(shape.query_heads, shape.kv_heads, group.ranks())
@@ -312,10 +322,10 @@ pub(crate) fn admit_packed_shards(
 
 /// **The shape facts the residency rule reads of the dense engine's model**: thirty-two query heads
 /// of a hundred and twenty-eight over eight key heads (`HIDDEN` and `KV_ELEMENTS`, which the engine
-/// admits a model against), `layers` of them, no recurrence, and the shape's `layer_kinds` (ABI 75): a shape that
-/// names two attention kinds (Gemma 4) is held whole by the group rule, as the host's residency reads it (the a2
-/// review's M2), never split by these figures. The engine's own constructors, which run these figures alone (Gemma 4's
-/// engine, `with_gemma4`, cuts no group or stage), pass `None`.
+/// admits a model against), `layers` of them, no recurrence, and the shape's `layer_kinds` (ABI 75). A shape that
+/// names two attention kinds (Gemma 4) is cut layer by layer (`residency::layer_attention_split`, ADR-0049 amendment of
+/// 2026-12-06), never by these figures: a Gemma 4 rank's facts are its own shape's, read where its engine is built. The
+/// four callers that build the Bielik plan's one-kind geometry pass `None`.
 #[must_use]
 pub(crate) const fn dense_facts(
     layers: usize,
@@ -1762,6 +1772,33 @@ mod bank_tests {
                     let group = TensorRank::new(rank, ranks).unwrap();
                     let window = shard_window(&stage, &layers, facts, group, attention).unwrap();
                     assert!(admit_packed_shards(&window, &layers, facts, group, attention).is_ok());
+                    // a shape of layer kinds is never read by the model-wide shares: a split attention is refused
+                    let kinds = ShapeFacts {
+                        layer_kinds: tenta_core_types::KvLayout::new(
+                            &[false; 40],
+                            40,
+                            tenta_core_types::AttentionWidths {
+                                kv_elements: 1024,
+                                head_dim: 128,
+                                rotated_pairs: 64,
+                                window: Some(1024),
+                            },
+                            tenta_core_types::AttentionWidths {
+                                kv_elements: 1024,
+                                head_dim: 128,
+                                rotated_pairs: 64,
+                                window: None,
+                            },
+                        ),
+                        ..facts
+                    };
+                    let refused = admit_packed_shards(&window, &layers, kinds, group, attention);
+                    if attention {
+                        assert_eq!(
+                            refused.expect_err("refused").to_string(),
+                            LAYER_KINDS_PACKED_REFUSED
+                        );
+                    }
                     // the whole stage holds every rank's runs with the others' between them
                     assert!(admit_packed_shards(&stage, &layers, facts, group, attention).is_err());
                     assert_eq!(
