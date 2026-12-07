@@ -164,7 +164,14 @@ impl PlaneClass {
             0 | 3 | 4 | tenta_core_types::encoding_code::Q4_0_SOURCE
         )
     }
+}
 
+// Gemma 4's `Q4_0` matrices are row-major in the arena a rank's runs are cut from (the review of `03ee2ad02`, L1)
+const _: () = assert!(!PlaneClass::interleaves(
+    tenta_core_types::encoding_code::Q4_0_SOURCE
+));
+
+impl PlaneClass {
     /// The rows of one tile of the products over the class: the MXFP4, BF16, NVFP4 and FP8 products
     /// answer 128 rows a workgroup, every other one a group of 32.
     #[must_use]

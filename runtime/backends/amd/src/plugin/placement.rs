@@ -713,6 +713,11 @@ pub(crate) fn tensor_placement(
     let engine = ShardEngine::of_schedule_class(manifest.schedule_class)
         .map_err(|error| refused(error.to_string()))?;
     let facts = ShapeFacts::of_abi(repr, engine).map_err(|error| refused(error.to_string()))?;
+    // **a Gemma 4 share its engine refuses is refused here first, by the engine's rule** (the review of `463f0f7d7`), so
+    // the host never plans a group a rank's cut would refuse
+    if facts.layer_kinds.is_some() {
+        admit_gemma4_shares(repr, ranks).map_err(|error| refused(error.to_string()))?;
+    }
     // **the engine the shape reads**, not the class's: a shape of layer kinds is the dense
     // engine's whatever its schedule class names (ADR-0049 amendment of 2026-12-06)
     let engine = facts.engine;
@@ -823,6 +828,18 @@ pub(crate) fn tensor_placement(
         });
     }
     Ok(answer)
+}
+
+/// **Every rank's heads of a Gemma 4 group of `ranks`, by the rule its engine cuts them by**
+/// (`crate::kernels::gemma4::gemma4_rank_heads`): a share that splits a key head's group over several key heads
+/// (`RANK_UNALIGNED_REFUSED`: three ranks of E4B, the 12B and the 31B) or a layer the rule keeps whole is refused by the
+/// engine's own sentence.
+fn admit_gemma4_shares(repr: &ModelShapeRepr, ranks: usize) -> std::io::Result<()> {
+    let shape = plan_shape(repr).map_err(|error| std::io::Error::other(error.to_string()))?;
+    for rank in 0..ranks {
+        crate::kernels::gemma4::gemma4_rank_heads(&shape, rank, ranks)?;
+    }
+    Ok(())
 }
 
 /// **The working set the engine that runs `shape` opens, for `seats` seats over `positions`
@@ -2857,6 +2874,34 @@ mod tests {
                 assert!(pair >= &one, "{} layer {layer}", shape.layers);
             }
         }
+    }
+
+    /// **The group placement refuses the Gemma 4 shares a rank's cut refuses, by the engine's sentence** (the review of
+    /// `463f0f7d7`): every closed shape's pair is admitted, and of three ranks only E2B's (one key head, read whole by
+    /// every share); E4B's, the 12B's and the 31B's split a key head's group over several key heads.
+    ///
+    /// **Mutation caught:** the placement admitting a three-rank group its engine refuses at the load, or refusing a
+    /// pair.
+    #[test]
+    fn the_group_placement_refuses_the_gemma4_shares_a_rank_refuses() {
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        let three: Vec<bool> = closed
+            .iter()
+            .map(|(shape, _)| {
+                admit_gemma4_shares(&repr(shape), 2).expect("a pair");
+                match admit_gemma4_shares(&repr(shape), 3) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        assert_eq!(
+                            error.to_string(),
+                            crate::kernels::gemma4::RANK_UNALIGNED_REFUSED
+                        );
+                        false
+                    }
+                }
+            })
+            .collect();
+        assert_eq!(three, [true, false, false, false]);
     }
 
     /// **A fine-tune of a closed Gemma 4 shape is priced as the closed shape** (ABI 75, the review of 07c963e22): a file

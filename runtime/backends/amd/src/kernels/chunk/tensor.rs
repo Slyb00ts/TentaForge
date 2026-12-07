@@ -733,6 +733,16 @@ impl NativePrefillEngine {
                         "a Gemma 4 rank of a tensor group is an engine cut over its share of that group",
                     ));
                 }
+                // the bank's two exchanges a layer are the program's layers' (the review of `1dbd20c85`, L4)
+                if part
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.layers() != block.layers.len())
+                {
+                    return Err(refused(
+                        "a Gemma 4 rank whose program runs another count of layers than its block names",
+                    ));
+                }
                 (block.layers.len(), block.hidden as usize)
             }
             ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),

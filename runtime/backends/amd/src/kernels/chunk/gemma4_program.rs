@@ -390,6 +390,18 @@ impl NativePrefillEngine {
         draws: &[RowDraw],
     ) -> io::Result<StepAnswers> {
         let stepped = self.gemma4_prepare(runs)?;
+        // **a rank's step reads no staged pass** (the program's own refusal, made before a pass or a mark is taken)
+        if self.tensor.is_some()
+            && self
+                .kv_stage
+                .as_ref()
+                .is_some_and(crate::kernels::schedule::kv_stage::KvStage::has_pass)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                crate::kernels::gemma4::GROUP_STAGED_REFUSED,
+            ));
+        }
         // **the pass's marks, taken before it runs** (decision 3: a mark is its request's; one the pass does not commit
         // is dropped with it)
         let marks = tenta_pool_runtime::RingMarks::take(

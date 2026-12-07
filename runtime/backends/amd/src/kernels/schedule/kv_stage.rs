@@ -185,6 +185,11 @@ impl KvStage {
         )
     }
 
+    /// Whether a pass is being planned (its runs not yet taken).
+    pub(crate) fn has_pass(&self) -> bool {
+        self.pass.is_some()
+    }
+
     /// The runs of the pass being planned, taken.
     pub(crate) fn take_pass(&mut self) -> Option<Vec<StagedRun>> {
         self.pass.take()

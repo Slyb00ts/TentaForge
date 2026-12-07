@@ -1125,76 +1125,11 @@ fn held_columns(
     }
 }
 
-/// **The model as the residency rule reads it, off a Gemma 4 image's weights sources** (`ShardModel::of_manifest`'s
-/// reading of the same tensors: each layer's `attn_*` and `ffn_*` planes at their offsets in the weights span, their rows,
-/// columns and encodings), over the shape's facts ([`gemma4_facts`]).
-///
-/// # Errors
-///
-/// An image with no Gemma 4 block, or a layer short of a feed-forward plane.
-// (the plugin's rank cut reads it next, item 5 of the group series)
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) fn gemma4_shard_model(
-    metadata: &ResidentMetadata,
-) -> io::Result<tenta_tensor_parallel::residency::ShardModel> {
-    use tenta_tensor_parallel::residency::{
-        PlaneClass, ShardAttention, ShardLayer, ShardModel, ShardTensor,
-    };
-    let weights: Vec<&ResidentMetadataSource> = metadata
-        .sources
-        .iter()
-        .filter(|source| source.destination_span == 0)
-        .collect();
-    let tensor = |name: String| {
-        weights
-            .iter()
-            .find(|source| source.name == name)
-            .map(|source| ShardTensor {
-                offset: source.destination_offset,
-                length: source.destination_length,
-                rows: source.destination_rows as usize,
-                columns: source.destination_columns as usize,
-                class: PlaneClass::of_encoding(source.destination_encoding),
-                interleaved: PlaneClass::interleaves(source.destination_encoding),
-            })
-    };
-    let layers = (0..metadata.shape.layers)
-        .map(|layer| {
-            let named = |role: &str| tensor(format!("blk.{layer}.{role}.weight"));
-            let feed = |role: &str| {
-                named(role).ok_or_else(|| invalid(format!("Gemma 4 layer {layer} has no {role}")))
-            };
-            Ok(ShardLayer {
-                ffn_gate: feed("ffn_gate")?,
-                ffn_up: feed("ffn_up")?,
-                ffn_down: feed("ffn_down")?,
-                mixer: None,
-                partial_mixer: false,
-                attention: named("attn_q").map(|query| ShardAttention {
-                    query,
-                    key: named("attn_k"),
-                    value: named("attn_v"),
-                    output: named("attn_output"),
-                }),
-            })
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    let facts = gemma4_facts(&metadata.shape);
-    Ok(ShardModel {
-        engine: facts.engine,
-        arena_bytes: weights
-            .iter()
-            .map(|source| source.destination_offset + source.destination_length)
-            .max()
-            .unwrap_or(0),
-        layers,
-        shape: facts,
-    })
-}
-
 /// **Rank `rank`'s window of a Gemma 4 image's weights arena in a group of `ranks`**: the arena narrowed to
 /// `ShardModel::rank_ranges` under each layer's own cut (`AttentionCut::Layered`), packed in arena order; the window a
-/// rank's [`Gemma4Share`] reads its planes through.
+/// rank's [`Gemma4Share`] reads its planes through. `model` is the one reading of the image the host's ledger prices a
+/// rank by (`ShardModel::of_manifest` over the load's manifest and [`gemma4_facts`]), so the bytes a rank holds are
+/// the bytes the placement answered.
 ///
 /// # Errors
 ///
@@ -1202,11 +1137,10 @@ pub(crate) fn gemma4_shard_model(
 // (the plugin's rank cut reads it next, item 5 of the group series)
 #[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn gemma4_rank_window(
-    metadata: &ResidentMetadata,
+    model: &tenta_tensor_parallel::residency::ShardModel,
     rank: usize,
     ranks: usize,
 ) -> io::Result<crate::kernels::tiers::StageWindow> {
-    let model = gemma4_shard_model(metadata)?;
     let arena = model.arena_bytes;
     let ranges = model
         .rank_ranges(
@@ -1721,6 +1655,11 @@ impl Gemma4Engine {
     /// The cards of the group this engine is a rank of, one for a whole card.
     pub(crate) const fn ranks(&self) -> usize {
         self.ranks
+    }
+
+    /// The layers the program runs.
+    pub(crate) fn layers(&self) -> usize {
+        self.layers.len()
     }
 
     fn scratch(
@@ -3281,8 +3220,8 @@ mod refusal_tests {
 mod rank_tests {
     use super::{
         Gemma4Share, Kind, Plane, RANK_UNALIGNED_REFUSED, Sources, gemma4_facts, gemma4_rank_heads,
-        gemma4_rank_shape, gemma4_rank_window, gemma4_shard_model, held, held_columns,
-        kernel_block_bytes, layer_attention, layer_planes, model_planes, rank_block,
+        gemma4_rank_shape, gemma4_rank_window, held, held_columns, kernel_block_bytes,
+        layer_attention, layer_planes, model_planes, rank_block,
     };
     use crate::kernels::tiers::StageWindow;
     use tenta_core_types::{ContentHash, SchemaId};
@@ -3429,6 +3368,40 @@ mod rank_tests {
         .expect("the metadata")
     }
 
+    /// **The residency's model of `metadata`, as the host's ledger reads it**: the image's manifest (one leaf digest a
+    /// `TREE_CHUNK_BYTES` of each source, no weight bytes) read by `ShardModel::of_manifest` over the shape's facts, the
+    /// one reading the placement prices a rank by and the rank's window is cut from.
+    fn model_of(metadata: &ResidentMetadata) -> tenta_tensor_parallel::residency::ShardModel {
+        let profile = tenta_execution_artifact::resident_profiles()
+            .expect("the registry")
+            .iter()
+            .find(|profile| profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME)
+            .expect("the gemma4-text profile");
+        let binding = tenta_execution_artifact::BindingSchemaExpectation {
+            id: "decode-v1".to_owned(),
+            version: 1,
+            hash: hash("binding-schema", 7),
+        };
+        let leaves = metadata
+            .sources
+            .iter()
+            .map(|source| {
+                let count = source
+                    .destination_length
+                    .div_ceil(tenta_execution_artifact::TREE_CHUNK_BYTES);
+                vec![[0_u8; 32]; count as usize]
+            })
+            .collect();
+        let manifest =
+            tenta_execution_artifact::gemma4_manifest(metadata, &[], profile, &binding, leaves)
+                .expect("the manifest");
+        tenta_tensor_parallel::residency::ShardModel::of_manifest(
+            &manifest,
+            &gemma4_facts(&metadata.shape),
+        )
+        .expect("the model")
+    }
+
     /// **The whole model's byte at each byte of a rank's packed arena**: a synthetic arena whose every byte is its own
     /// position in the model's arena, packed as the window packs it, answered by range. `None` where the bytes
     /// `[local, local + length)` are not one run of the model's.
@@ -3458,8 +3431,10 @@ mod rank_tests {
     }
 
     /// **Every plane the engine reads on a rank holds the whole model's slice it names, at the offset the rank's window
-    /// gives** (the review of `03ee2ad02`, M1): over each closed shape's pair (and E2B's three ranks), the window cut by
-    /// `ShardModel::rank_ranges` under the layered cut, and a synthetic arena whose bytes are their model positions,
+    /// gives** (the review of `03ee2ad02`, M1): over each closed shape's pair and every aligned three-rank share (E2B's
+    /// three, E4B's first and last, the 12B's last), the window cut by `ShardModel::rank_ranges` under the layered cut
+    /// of the model the host's ledger reads (`ShardModel::of_manifest` over the image's manifest, the one reading the
+    /// placement prices a rank by: the window's bytes are its `rank_weight_bytes`), and a synthetic arena whose bytes are their model positions,
     /// each row of the engine's fused query, key and value plane is its query or key head's row, each row of its output,
     /// gate, up and down its share's run of that row, and the embedding, the per-layer table and projection and each
     /// layer's per-layer planes the model's whole; the window holds the residency's bytes and no more.
@@ -3470,9 +3445,10 @@ mod rank_tests {
     #[test]
     fn every_plane_a_rank_reads_is_the_models_slice_at_its_window() {
         let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        let mut checked = Vec::new();
         for (index, (shape, block)) in closed.iter().enumerate() {
             let metadata = metadata_of(block);
-            let model = gemma4_shard_model(&metadata).expect("the model");
+            let model = model_of(&metadata);
             let sources = Sources {
                 metadata: &metadata,
                 constants_len: usize::MAX,
@@ -3485,10 +3461,15 @@ mod rank_tests {
                     .expect("a source")
                     .destination_offset
             };
-            let groups: &[usize] = if index == 0 { &[2, 3] } else { &[2] };
-            for &ranks in groups {
+            for ranks in [2, 3] {
                 for rank in 0..ranks {
-                    let window = gemma4_rank_window(&metadata, rank, ranks).expect("the window");
+                    // (a share that splits a key head's group over several key heads waits for item 7's programs)
+                    let Ok(heads) = gemma4_rank_heads(shape, rank, ranks) else {
+                        assert!(ranks == 3 && (index > 0), "{index} rank {rank} of {ranks}");
+                        continue;
+                    };
+                    checked.push((index, rank, ranks));
+                    let window = gemma4_rank_window(&model, rank, ranks).expect("the window");
                     assert_eq!(
                         window.bytes(),
                         model
@@ -3505,7 +3486,6 @@ mod rank_tests {
                         ranks,
                         window,
                     };
-                    let heads = gemma4_rank_heads(shape, rank, ranks).expect("the heads");
                     let whole_at = |plane: Plane, model_offset: u64, what: &str| {
                         let bytes = plane.rows as u64 * plane.row_bytes();
                         assert_eq!(
@@ -3649,6 +3629,17 @@ mod rank_tests {
                 }
             }
         }
+        // every pair, and the aligned three-rank shares: E2B's three, E4B's first and last, the 12B's last
+        let three: Vec<(usize, usize)> = checked
+            .iter()
+            .filter(|(.., ranks)| *ranks == 3)
+            .map(|(index, rank, _)| (*index, *rank))
+            .collect();
+        assert_eq!(three, [(0, 0), (0, 1), (0, 2), (1, 0), (1, 2), (2, 2)]);
+        assert_eq!(
+            checked.iter().filter(|(.., ranks)| *ranks == 2).count(),
+            2 * closed.len()
+        );
     }
 
     /// **A rank's plane is read where its window packs it**: rows as one run, a share of columns as one plane of
