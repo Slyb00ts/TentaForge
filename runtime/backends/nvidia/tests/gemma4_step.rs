@@ -88,7 +88,15 @@ const DRIFT_FACTOR: f32 = 2.0;
 ///   the final hidden row through an exact head at 1.56, and the card's head exactly NVIDIA's declared `Q8` blocks of 256
 ///   against the `Q6_K` codes, adding 2.672e-2 on that row in the layers' direction: twelve draws under-sample a declared
 ///   head's rounding on top of a layer drift of 1.5 times. Not the prompt pass. Ceiling 2.5, so a regression still fails.
-const OPEN_LIMITS: [(&str, usize, u32, u32, f32, f32); 1] = [("sm89", 48, 3840, 16, 2.5, 2.23)];
+/// - sm_86, the same shape: the same row on the single-accumulator road (`f32` attention, sm_89's default) reads the same
+///   bits, 2.230 on the 3090 at 3941ea33c; every other row of that road at most 1.333, the half road's at most 1.253, no
+///   greedy token differing outside the drift. Ceiling 2.5.
+///
+/// The follow-up that closes both: the oracle's draws take the declared head on the device's own final hidden row.
+const OPEN_LIMITS: [(&str, usize, u32, u32, f32, f32); 2] = [
+    ("sm89", 48, 3840, 16, 2.5, 2.23),
+    ("sm86", 48, 3840, 16, 2.5, 2.23),
+];
 
 /// **The factor a row of `metadata`'s model on `target` is held to**: its open limit's ceiling ([`OPEN_LIMITS`]) where
 /// the target and the model's shape name one, [`DRIFT_FACTOR`] elsewhere; and the measured ratio the limit carries.

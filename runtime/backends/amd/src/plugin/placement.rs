@@ -3071,7 +3071,11 @@ mod tests {
                 // of the model's word (rounded up)
                 assert_eq!(
                     placed.cache_bytes_per_block,
-                    ((rows.rows() * rows.row_elements() * 2 * 2 * KV_BLOCK_POSITIONS) as u64)
+                    (rows
+                        .block_bytes(KV_BLOCK_POSITIONS as u64, 2)
+                        .expect("a row's block")
+                        * 2
+                        * rows.rows() as u64)
                         .div_ceil(whole.cache_layers),
                     "{} rank {rank}",
                     shape.layers
