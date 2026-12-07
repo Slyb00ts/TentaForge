@@ -165,6 +165,7 @@ pub(crate) fn gemma4_i8_candidates(metadata: &ResidentMetadata) -> AppleResult<V
         let matrix = |suffix: &str, rows: usize, columns: usize| {
             sources.matrix(&name(suffix), Q4_0_SOURCE, rows, columns)
         };
+        // the int8 copy is made of `Q4_0` planes only: a release's affine planes keep their own product
         let head = row.head_width as usize;
         let (queries, keys, feed_forward) = (
             query_heads * head,
@@ -185,6 +186,7 @@ pub(crate) fn gemma4_i8_candidates(metadata: &ResidentMetadata) -> AppleResult<V
             wanted.push(matrix("ffn_down.weight", hidden, feed_forward)?);
         }
     }
+    wanted.retain(|plane| plane.kind == Kind::Q40);
     Ok(wanted)
 }
 
@@ -208,8 +210,25 @@ impl Sources<'_> {
     }
 
     /// The matrix `name`: `rows` outputs of `columns` inputs in `encoding`, row-major in whole steps of the weights span.
+    ///
+    /// A matrix a release stores as MLX affine is its affine resident plane instead (code 185: 128-column steps, rows
+    /// interleaved in 32s, read by the same products as Qwen3's), whatever `encoding` the block keeps it in.
     fn matrix(&self, name: &str, encoding: u32, rows: usize, columns: usize) -> AppleResult<Plane> {
         let source = self.source(name)?;
+        if source.destination_encoding == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT {
+            let plane = tenta_schedule::dense::plane_of(source, kernel_block_bytes)
+                .map_err(|error| refused(format!("`{name}`: {error}")))?;
+            if source.destination_span != 0
+                || plane.rows != rows
+                || plane.columns != columns
+                || source.destination_row_padding != 0
+            {
+                return Err(refused(format!(
+                    "`{name}` is not {rows} rows of {columns} columns in the affine resident layout"
+                )));
+            }
+            return Ok(plane);
+        }
         let kind = match encoding {
             Q4_0_SOURCE => Kind::Q40,
             GEMMA4_Q6_K => Kind::Q6,
@@ -242,29 +261,44 @@ impl Sources<'_> {
         Ok(plane)
     }
 
-    /// The `F32` vector `name` of `count` values in the constants span.
+    /// The `F32` vector `name` of `count` values in the constants span; a `BF16` one a release stores is widened,
+    /// exactly.
     fn vector(&self, name: &str, count: usize) -> AppleResult<Vec<f32>> {
         let source = self.source(name)?;
         let start = usize::try_from(source.destination_offset)
             .map_err(|_| refused(format!("`{name}` lies past this host's addresses")))?;
+        let width = match source.destination_encoding {
+            GEMMA4_F32 => 4,
+            tenta_execution_artifact::GEMMA4_BF16 => 2,
+            _ => 0,
+        };
         if source.destination_span != 1
-            || source.destination_encoding != GEMMA4_F32
-            || source.destination_length != (count * 4) as u64
+            || width == 0
+            || source.destination_length != (count * width) as u64
         {
             return Err(refused(format!(
-                "`{name}` is not {count} F32 values in the constants span"
+                "`{name}` is not {count} F32 or BF16 values in the constants span"
             )));
         }
         let bytes = self
             .constants
-            .get(start..start + count * 4)
+            .get(start..start + count * width)
             .ok_or_else(|| refused(format!("`{name}` lies past the constants span")))?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| f32::from_le_bytes(*word))
-            .collect())
+        Ok(if width == 4 {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| f32::from_le_bytes(*word))
+                .collect()
+        } else {
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|half| f32::from_bits(u32::from(u16::from_le_bytes(*half)) << 16))
+                .collect()
+        })
     }
 
     /// [`Self::vector`] uploaded to the device.
@@ -1107,11 +1141,12 @@ impl DenseEngine {
 
             // **The embedding and the per-layer inputs**
             let gather = GatherShape::new(
-                crate::shape::BlockFormat::Q6K,
+                super::format_of(program.embedding.kind)?,
                 narrow(vocabulary, "vocabulary")?,
                 narrow(hidden, "width")?,
                 rows,
-            )?;
+            )?
+            .with_group_shift(program.embedding.group_shift)?;
             let embedding = this.weights(arena, program.embedding)?;
             let embedding_scale = program.embedding_scale;
             let hidden_values = narrow(hidden * count, "hidden values")?;
@@ -1153,11 +1188,12 @@ impl DenseEngine {
                     kernels.rms_norm_f32(segments, input, per_layer_norm, output)
                 })?;
                 let table_gather = GatherShape::new(
-                    crate::shape::BlockFormat::Q6K,
+                    super::format_of(tables.table.kind)?,
                     narrow(vocabulary, "vocabulary")?,
                     narrow(wide, "per-layer width")?,
                     rows,
-                )?;
+                )?
+                .with_group_shift(tables.table.group_shift)?;
                 let table = this.weights(arena, tables.table)?;
                 batch.encode(move |set| {
                     let ([tokens], [output]) = set.slots([token_slot], [wide_b])?;

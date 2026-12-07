@@ -26,7 +26,7 @@ use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
 use crate::vision::{VisionTensors, pull_tensor, table_cut, vector_at};
-use crate::weight_fill::{Pull, WeightFill, WeightForm};
+use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use post_norm_kernels::LinearTile;
 use tenta_device::plugin::repr::{
     ENCODE_OUTPUT_FIRST_HIDDEN, ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN,
@@ -324,6 +324,20 @@ impl NvidiaPostNormEngine {
         source: &mut dyn VisionTensors,
         pass_rows: usize,
     ) -> R<Self> {
+        Self::cut(card, shape, pass_rows)?
+            .filled_with(&mut |name, pull| pull_tensor(source, name, pull))
+    }
+
+    /// **The encoder cut, for its weights to be placed as they arrive** ([`EngineCut`]): what [`Self::from_tensors`] builds
+    /// before a tensor is read; its shapes are the encoder's own.
+    ///
+    /// # Errors
+    /// As [`Self::from_tensors`], but for what the tensors' values refuse.
+    pub(crate) fn cut(
+        card: &Arc<Card>,
+        shape: NvidiaPostNormShape,
+        pass_rows: usize,
+    ) -> R<EngineCut<Self>> {
         let weights_held = held::Held::open(card, HeldKind::Weights);
         let steps_held = held::Held::open(card, HeldKind::Steps);
         shape.admit()?;
@@ -427,8 +441,7 @@ impl NvidiaPostNormEngine {
             _small_steps: small_steps,
             _class_accounts: class_accounts,
         };
-        fill.fill_with(&mut |name, pull| pull_tensor(source, name, pull))?;
-        Ok(engine)
+        Ok(EngineCut::of(engine, fill))
     }
 
     /// The longest sequence.

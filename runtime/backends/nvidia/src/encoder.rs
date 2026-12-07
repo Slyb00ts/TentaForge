@@ -35,7 +35,7 @@ use crate::emitter::kernels::{
 use crate::encoder_kquant::{self, EncoderKQuant};
 use crate::engine::{EngineError, WeightKind, WeightSource, e, f, fail, load_kernel};
 use crate::kernel::Target;
-use crate::weight_fill::{Pull, WeightFill, WeightForm};
+use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 
 type R<T> = Result<T, EngineError>;
 
@@ -742,14 +742,55 @@ fn gain(card: &Arc<Card>, fill: &mut WeightFill, name: &str, values: u32) -> R<D
     Ok(buffer)
 }
 
-fn scalar(source: &mut dyn WeightSource, name: &str) -> R<f32> {
-    match source.f32s(name)?.as_slice() {
-        [a, b, c, d] => Ok(f32::from_le_bytes([*a, *b, *c, *d])),
-        other => Err(EngineError(format!(
-            "{name}: {} bytes, not one value",
-            other.len()
-        ))),
+/// The record of a rotary's per-pair divisors.
+const ROPE_DIVISORS: &str = "rope_freqs.weight";
+
+/// **The rotary tables of every rope kind**, over the divisors of [`ROPE_DIVISORS`] where the shape names them.
+fn rope_tables(
+    card: &Arc<Card>,
+    shape: &EncoderShape,
+    divisors: Option<&[f32]>,
+) -> R<Vec<(DeviceBuffer, DeviceBuffer)>> {
+    let floats = |x: &[f32]| -> R<DeviceBuffer> {
+        crate::engine::held::step_upload(
+            card,
+            &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )
+    };
+    let mut ropes = Vec::new();
+    for (index, kind) in shape.ropes.iter().enumerate() {
+        // a table's rotary width is the head width of the layers that name it
+        let dim = shape
+            .geometry
+            .iter()
+            .find(|g| g.rope == index)
+            .map_or(0, |g| g.head_dim) as usize;
+        let (cos, sin) = match divisors {
+            Some(divisors) => {
+                if divisors.len() != dim / 2 {
+                    return Err(EngineError(format!(
+                        "{ROPE_DIVISORS} holds {} divisors, the rotary has {} pairs",
+                        divisors.len(),
+                        dim / 2
+                    )));
+                }
+                rotary_table_divided(kind.base, dim, shape.max_positions as usize, divisors)
+            }
+            None => rotary::rotary_table(kind.base, dim, shape.max_positions as usize),
+        };
+        ropes.push((floats(&cos)?, floats(&sin)?));
     }
+    Ok(ropes)
+}
+
+/// The `f32` values of a host destination's bytes.
+fn floats_of(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
 }
 
 impl NvidiaEncoderEngine {
@@ -767,6 +808,22 @@ impl NvidiaEncoderEngine {
         activation: Activation,
         attention: EncoderAttention,
     ) -> R<Self> {
+        Self::cut(card, shape, source, activation, attention)?.filled_from(source)
+    }
+
+    /// **The encoder cut, for its weights to be placed as they arrive** ([`EngineCut`]): what [`Self::from_source`] builds
+    /// before a weight is read, `source` asked only each tensor's kind and shape; the finish takes what arrives with the
+    /// weights (a tied head's rows, the layers' output scales, the rotary's divisors).
+    ///
+    /// # Errors
+    /// As [`Self::from_source`], but for what the weights' bytes refuse.
+    pub(crate) fn cut(
+        card: &Arc<Card>,
+        shape: &EncoderShape,
+        source: &mut dyn WeightSource,
+        activation: Activation,
+        attention: EncoderAttention,
+    ) -> R<EngineCut<Self>> {
         shape.check()?;
         if shape.max_positions > shape.max_rows && attention != EncoderAttention::Half {
             return Err(EngineError(format!(
@@ -932,7 +989,15 @@ impl NvidiaEncoderEngine {
                         shape.hidden,
                     )?,
                     post_input_norm: gain(card, &mut fill, &n("post_norm"), shape.hidden)?,
-                    scalar: scalar(source, &n("layer_output_scale"))?,
+                    // the layer's output scale arrives with the weights: taken once they are whole
+                    scalar: {
+                        fill.name_host(
+                            &n("layer_output_scale"),
+                            4,
+                            (WeightForm::Copy, Pull::F32s),
+                        )?;
+                        f32::NAN
+                    },
                 })
             } else {
                 None
@@ -1071,16 +1136,17 @@ impl NvidiaEncoderEngine {
         } else {
             None
         };
-        let divisors: Option<Vec<f32>> = if shape.rope_divisors {
-            let bytes = source.f32s("rope_freqs.weight")?;
-            Some(
-                bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect(),
-            )
+        // the rotary's divisors arrive with the weights: its tables are made once they are whole
+        let ropes = if shape.rope_divisors {
+            let (pairs, _) = source.dims(ROPE_DIVISORS)?;
+            fill.name_host(
+                ROPE_DIVISORS,
+                pairs as usize * 4,
+                (WeightForm::Copy, Pull::F32s),
+            )?;
+            Vec::new()
         } else {
-            None
+            rope_tables(card, shape, None)?
         };
         let floats = |x: &[f32]| -> R<DeviceBuffer> {
             crate::engine::held::step_upload(
@@ -1088,29 +1154,6 @@ impl NvidiaEncoderEngine {
                 &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
             )
         };
-        let mut ropes = Vec::new();
-        for (index, kind) in shape.ropes.iter().enumerate() {
-            // a table's rotary width is the head width of the layers that name it
-            let dim = shape
-                .geometry
-                .iter()
-                .find(|g| g.rope == index)
-                .map_or(0, |g| g.head_dim) as usize;
-            let (cos, sin) = match &divisors {
-                Some(divisors) => {
-                    if divisors.len() != dim / 2 {
-                        return Err(EngineError(format!(
-                            "rope_freqs.weight holds {} divisors, the rotary has {} pairs",
-                            divisors.len(),
-                            dim / 2
-                        )));
-                    }
-                    rotary_table_divided(kind.base, dim, shape.max_positions as usize, divisors)
-                }
-                None => rotary::rotary_table(kind.base, dim, shape.max_positions as usize),
-            };
-            ropes.push((floats(&cos)?, floats(&sin)?));
-        }
         let rows = shape.max_rows as usize;
         let zero = |floats: usize| crate::engine::held::step_zeros(card, floats * 4);
         let (widest_q, widest_k) = (shape.widest_query() as usize, shape.widest_key() as usize);
@@ -1258,7 +1301,7 @@ impl NvidiaEncoderEngine {
         } else {
             None
         };
-        let mut engine = Self {
+        let engine = Self {
             card: card.clone(),
             shape: shape.clone(),
             weights_held,
@@ -1281,7 +1324,45 @@ impl NvidiaEncoderEngine {
             integer,
             head: None,
         };
-        fill.fill_from(source)?;
+        let shape = shape.clone();
+        Ok(EngineCut::new(fill, move |fill| {
+            engine.finished(fill, &shape, tied_rows)
+        }))
+    }
+
+    /// **The encoder once its weights are whole**: the layers' output scales and the rotary's tables from the values that
+    /// arrived with them, and a tied head's rows.
+    fn finished(
+        self,
+        fill: &mut WeightFill,
+        shape: &EncoderShape,
+        tied_rows: Option<TiedRows>,
+    ) -> R<Self> {
+        let mut engine = self;
+        let value = |fill: &mut WeightFill, name: &str| -> R<Vec<f32>> {
+            fill.take_host(name)
+                .map(|bytes| floats_of(&bytes))
+                .ok_or_else(|| EngineError(format!("{name} has no destination")))
+        };
+        for (index, layer) in engine.layers.iter_mut().enumerate() {
+            if let Some(gemma) = layer.gemma.as_mut() {
+                let name = format!("blk.{index}.layer_output_scale.weight");
+                gemma.scalar = match value(fill, &name)?.as_slice() {
+                    [one] => *one,
+                    other => {
+                        return Err(EngineError(format!(
+                            "{name}: {} values, not one",
+                            other.len()
+                        )));
+                    }
+                };
+            }
+        }
+        if shape.rope_divisors {
+            let divisors = value(fill, ROPE_DIVISORS)?;
+            engine.ropes = rope_tables(&engine.card, shape, Some(&divisors))?;
+        }
+        let embedding = "token_embd.weight";
         engine.head = match tied_rows {
             Some(TiedRows::KQuant { quant, k }) => Some(HeadRows::KQuant {
                 raw: fill

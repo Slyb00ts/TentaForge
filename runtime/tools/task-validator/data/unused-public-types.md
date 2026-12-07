@@ -1209,6 +1209,10 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - tenta-backend-cpu 20 -> 18 (TF-P02-104, the Apple GPU's Gemma 4 W8A8 prompt product): `gemma4_oracle::DeclaredArithmetic`
   and `DeclaredProducts` are named by the Apple GPU's oracle reports, which set the CPU's integer prompt product as
   the bound the int8 rows are held to.
+- tenta-model-formats 70 -> 72 (TF-P02-104, the direct door of an MLX release): `ReleaseError`, the refusal of a
+  safetensors release directory a frozen read carries in `FrozenRefusalView::Release`, and `ReleaseFiles`, the
+  release's shards as one stream that admission reads tensors from; the serving crate reaches both only through
+  admission's own types.
 
 - `task-validator` — 2
 - `tenta` — 20
@@ -1238,7 +1242,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 70
+- `tenta-model-formats` — 72
 - `tenta-model-runtime` — 147
 - `tenta-placement` — 1
 - `tenta-placement-host` — 0

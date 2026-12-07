@@ -32,7 +32,8 @@ use crate::engine::EngineLimits;
 use crate::plugin::error::{NvidiaHandleKind, NvidiaRefusal, NvidiaResult, load_peak};
 use crate::plugin::executor::ModelDevice;
 use crate::plugin::model_load::{
-    NvidiaArena, NvidiaModelLoad, admit_drafter_manifest, admit_manifest, capability_row,
+    CONSTANTS_SPAN_ORDINAL, NvidiaArena, NvidiaModelLoad, SpanBytes, admit_drafter_manifest,
+    admit_manifest, capability_row, span_of,
 };
 use crate::plugin::placement;
 use crate::plugin::serving::{ExecutableBindings, ServedModel, StepEngine};
@@ -48,10 +49,12 @@ use tenta_device::plugin::repr::{
 use tenta_pool_runtime::tickets::{TicketAnswer, TicketKey};
 
 /// The model arena: in device memory, or in host memory when the card cannot hold it beside the engine's own copy
-/// of the weights (a 27B on a 24 GiB card, a tensor group's loading card).
+/// of the weights (a 27B on a 24 GiB card, a tensor group's loading card); or, for a load that places its weights in
+/// the engine's buffers as they arrive, its constants span alone.
 pub(crate) enum DeviceArena {
     Card(DeviceBuffer),
     Host(Vec<u8>),
+    Constants(SpanBytes),
 }
 
 impl NvidiaArena for DeviceArena {
@@ -59,6 +62,7 @@ impl NvidiaArena for DeviceArena {
         match self {
             Self::Card(buffer) => buffer.len() as u64,
             Self::Host(bytes) => bytes.arena_len(),
+            Self::Constants(span) => span.arena_len(),
         }
     }
 
@@ -66,6 +70,7 @@ impl NvidiaArena for DeviceArena {
         let buffer = match self {
             Self::Card(buffer) => buffer,
             Self::Host(host) => return host.write_at(offset, bytes),
+            Self::Constants(span) => return span.write_at(offset, bytes),
         };
         let offset = usize::try_from(offset).map_err(|_| NvidiaRefusal::TooLarge)?;
         buffer.view(offset, bytes.len())?.write(bytes)?;
@@ -76,6 +81,7 @@ impl NvidiaArena for DeviceArena {
         let buffer = match self {
             Self::Card(buffer) => buffer,
             Self::Host(host) => return host.read_at(offset, destination),
+            Self::Constants(span) => return span.read_at(offset, destination),
         };
         let offset = usize::try_from(offset).map_err(|_| NvidiaRefusal::TooLarge)?;
         buffer.view(offset, destination.len())?.read(destination)?;
@@ -145,6 +151,19 @@ struct LoadRecord {
     activations: crate::plugin::precision::ActivationChoice,
     /// The format an encoder computes its products in (the plan's, else the native choice); `None` for every other model.
     activation: Option<crate::encoder::Activation>,
+    /// Whether the load places its weights in the engine's buffers as they arrive (its arena its constants alone): every
+    /// one-card engine but Gemma 4's program; a tensor group declared on the load reads them whole from an arena.
+    streams: bool,
+    /// The engine cut at the load's first weights write, and the placing of its writes; `None` before it.
+    streamed: Option<Streamed>,
+}
+
+/// **A load's engine cut at its first weights write**, its writes placed into it as they arrive.
+struct Streamed {
+    cut: crate::weight_fill::EngineCut<NvidiaResidentEngine>,
+    placing: crate::plugin::placing::Placing,
+    /// The tensor each run of the placing fills, by the run's index; `None` for a record the engine reads nothing of.
+    names: Vec<Option<String>>,
 }
 
 struct WorkspaceRecord {
@@ -718,8 +737,10 @@ fn plan_workspace(
     device: &ModelDevice,
     snapshot: &ModelSnapshotRepr,
     policy: &WorkspacePolicyRepr,
-    (arena_bytes, arena_on_card): (u64, bool),
+    (arena_bytes, arena_on_card, streams): (u64, bool, bool),
 ) -> NvidiaResult<(EngineLimits, u64, bool)> {
+    // a load that places its weights as they arrive holds no arena beside them: only the engine's copy is priced
+    let arena_held = if streams { 0 } else { arena_bytes };
     let shape = placement::engine_shape(&snapshot.shape)?;
     let chunk = policy.prefill_chunk_tokens;
     if chunk == 0 || chunk > placement::NVIDIA_LONGEST_PROMPT_PASS {
@@ -823,7 +844,7 @@ fn plan_workspace(
     let spare = pool_spare(
         room,
         arena_bytes,
-        arena_on_card || integrated,
+        !streams && (arena_on_card || integrated),
         working(&limits)?,
     );
     // a Gemma 4 pool's blocks are placed in 64 bits: the table's reach
@@ -897,9 +918,9 @@ fn plan_workspace(
         let beside = arena_bytes
             .saturating_add(working(&limits)?)
             .saturating_add(seal_pool);
-        if load_peak(arena_bytes, beside) > room {
+        if load_peak(arena_held, beside) > room {
             return Err(NvidiaRefusal::LoadPeakShort {
-                arena: arena_bytes,
+                arena: arena_held,
                 beside,
                 room,
             });
@@ -912,6 +933,162 @@ fn plan_workspace(
             .saturating_add(working(&limits)?)
             <= room;
     Ok((limits, window, arena_on_card))
+}
+
+/// **What a load's seal plan names of its engine's limits**: the plan's accounting, cache, verify lanes and attention
+/// width.
+#[derive(Clone, Copy)]
+struct SealPlan {
+    one_budget: bool,
+    kv_e4m3: bool,
+    lanes: Option<u64>,
+    accumulate: Option<(
+        crate::emitter::kernels::paged_flash::AttentionAccumulate,
+        bool,
+    )>,
+}
+
+impl SealPlan {
+    fn of(record: &LoadRecord) -> Self {
+        Self {
+            one_budget: record.one_budget,
+            kv_e4m3: record.kv_e4m3,
+            lanes: record.verify_lanes,
+            accumulate: record.attention_accumulate,
+        }
+    }
+}
+
+/// **The limits a load's engine is built under**: the workspace's, its pool cut at the seal ([`sealed_pool_blocks`]), its
+/// lanes and attention width the plan's, a tensor group's pass the one its ranks' bytes admit; and the one-budget pool's
+/// value and the workspace's policy. The same at a load's first weights write as at its seal: nothing it reads changes
+/// after the first chunk.
+fn engine_limits(
+    workspace: &WorkspaceRecord,
+    plan: SealPlan,
+    shape: &crate::engine::EngineShape,
+    profile: &str,
+    (tensor, card): (Option<&[Arc<Card>]>, &Card),
+) -> NvidiaResult<(EngineLimits, Option<u64>)> {
+    let (mut limits, pool_budget, policy) = {
+        let one_budget_pool = workspace.policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET;
+        // the pool kind and the plan's accounting are one statement (ABI 50): a load of one without the other prices
+        // its working set by the wrong accounting
+        if one_budget_pool != plan.one_budget {
+            return Err(NvidiaRefusal::NotComputed(if one_budget_pool {
+                "a POOL_ONE_BUDGET load set no plan naming pool-accounting (role 18)".to_owned()
+            } else {
+                "the plan names pool-accounting (role 18) beside a pool kind that is not POOL_ONE_BUDGET".to_owned()
+            }));
+        }
+        (
+            workspace.limits,
+            one_budget_pool.then_some(workspace.policy.pool_value),
+            workspace.policy,
+        )
+    };
+    limits.pool_blocks = sealed_pool_blocks(&policy, shape, &limits, plan.kv_e4m3, profile)?;
+    // The lanes the plan named, at most the workspace's: `plan_workspace` ran before the plan and sized the
+    // workspace (and so a fitted pool) with the lanes it knew then, the default (a lane an id, at most 32), so a
+    // plan can only take lanes back at the seal, never add them.
+    if let Some(lanes) = plan.lanes {
+        limits.verify_lanes = limits
+            .verify_lanes
+            .min(crate::engine::honoured_verify_lanes(
+                limits.seats,
+                Some(usize::try_from(lanes).unwrap_or(usize::MAX)),
+            ));
+    }
+    limits.attention_accumulate = plan.accumulate.map(|(width, _)| width);
+    // the workspace was planned before the group was declared: a tensor group's pass is the one its ranks' own bytes admit
+    if let Some(cards) = tensor {
+        limits.max_rows = limits.max_rows.max(
+            usize::try_from(placement::packed_prompt_rows(
+                shape,
+                Some(card.info().total_memory),
+                Some(card.info().compute_capability),
+                cards.len() as u64,
+            ))
+            .unwrap_or(0),
+        );
+    }
+    Ok((limits, pool_budget))
+}
+
+/// **The engine cut at a load's first weights write** ([`crate::plugin::span::cut_engine`]), over the load's metadata and
+/// constants, which come before it: the destinations of its constants filled from them at once, each weights record's
+/// layout laid on its destinations, and the placing of the weights span's records.
+fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResult<Streamed> {
+    use crate::plugin::model_load::{WEIGHTS_SPAN_ORDINAL, source_named};
+    let not_computed = |error: crate::engine::EngineError| NvidiaRefusal::NotComputed(error.0);
+    let place = |refusal: crate::plugin::placing::PlaceRefusal| {
+        NvidiaRefusal::ModelManifest(refusal.to_string())
+    };
+    let session = record
+        .session
+        .as_ref()
+        .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+    let view = session.view()?;
+    let (limits, _) = engine_limits(
+        workspace,
+        SealPlan::of(record),
+        &view.shape,
+        view.profile.name,
+        (None, &record.card),
+    )?;
+    let attention = if record.prompt_attention == crate::plugin::precision::PromptAttention::F32 {
+        crate::encoder::EncoderAttention::F32
+    } else {
+        crate::encoder::EncoderAttention::Half
+    };
+    let (mut cut, pull) = crate::plugin::span::cut_engine(
+        &record.card,
+        &view,
+        limits,
+        record.state_store,
+        (record.kv_e4m3, record.one_budget),
+        record.activation,
+        attention,
+    )?;
+    let sources = &view.metadata.sources;
+    let mut weights = crate::plugin::resident_weights::ResidentWeights::of(&view);
+    cut.fill
+        .fill_these(
+            &mut |name, wanted| pull.read(&mut weights, name, wanted),
+            &|name| {
+                source_named(sources, name)
+                    .is_some_and(|source| source.destination_span == CONSTANTS_SPAN_ORDINAL)
+            },
+        )
+        .map_err(not_computed)?;
+    for source in sources
+        .iter()
+        .filter(|source| source.destination_span == WEIGHTS_SPAN_ORDINAL)
+    {
+        if !cut.fill.names_tensor(&source.name) {
+            continue;
+        }
+        let layout = crate::plugin::resident_weights::layout_of(source).map_err(not_computed)?;
+        cut.fill
+            .lay_out(&source.name, layout)
+            .map_err(not_computed)?;
+    }
+    let placing = crate::plugin::placing::Placing::new(
+        crate::plugin::placing::runs_of(sources, WEIGHTS_SPAN_ORDINAL).map_err(place)?,
+    )
+    .map_err(place)?;
+    let names = placing
+        .runs()
+        .map(|run| {
+            let name = &sources[run.source].name;
+            cut.fill.names_tensor(name).then(|| name.clone())
+        })
+        .collect();
+    Ok(Streamed {
+        cut,
+        placing,
+        names,
+    })
 }
 
 impl Models {
@@ -1090,7 +1267,14 @@ impl Models {
         // On a card that shares the host's memory the arena is always the host's: a card buffer there is the same
         // memory behind a driver round trip, and whatever reads the card would count the staging copy as held.
         let integrated = device.card.info().integrated;
-        let arena_on_card = !integrated
+        // every one-card engine but Gemma 4's program places its weights as they arrive, its arena its constants alone
+        let streams = !drafter
+            && !voice
+            && admitted
+                .profile
+                .is_some_and(|profile| crate::plugin::span::streams(profile.name));
+        let arena_on_card = !streams
+            && !integrated
             && (drafter
                 || admitted.arena_bytes.saturating_mul(2) < device.card.info().total_memory);
         let (limits, window, arena_on_card) = if voice {
@@ -1129,12 +1313,19 @@ impl Models {
                 device,
                 snapshot,
                 policy,
-                (admitted.arena_bytes, arena_on_card),
+                (admitted.arena_bytes, arena_on_card, streams),
             )?
         };
         let arena_len =
             usize::try_from(admitted.arena_bytes).map_err(|_| NvidiaRefusal::TooLarge)?;
-        let arena = if arena_on_card {
+        let arena = if streams {
+            let (base, length) = span_of(&admitted.manifest, CONSTANTS_SPAN_ORDINAL)?;
+            DeviceArena::Constants(SpanBytes {
+                base,
+                bytes: vec![0; usize::try_from(length).map_err(|_| NvidiaRefusal::TooLarge)?],
+                arena_len: admitted.arena_bytes,
+            })
+        } else if arena_on_card {
             // a driver out-of-memory here crosses as the ordinary `BUSY` with a memory record (`OutOfDeviceMemory`)
             DeviceArena::Card(device.card.alloc(arena_len.max(16))?)
         } else {
@@ -1193,6 +1384,8 @@ impl Models {
                 exchange_wire: None,
                 activations,
                 activation,
+                streams,
+                streamed: None,
             },
         );
         self.workspaces.insert(
@@ -1250,14 +1443,63 @@ impl Models {
         if record.state != LoadState::Loading {
             return Err(NvidiaRefusal::ModelLoadPoisoned);
         }
-        let session = record
-            .session
-            .as_mut()
-            .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
-        let result = session.write_chunk(component, offset, bytes, chunk_hash);
+        let workspace_raw = record.workspace;
+        let Self {
+            loads, workspaces, ..
+        } = self;
+        let record = loads
+            .get_mut(&load.0.raw)
+            .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
+        let weights = component == tenta_execution_artifact::COMPONENT_WEIGHTS;
+        // a load that places its weights as they arrive cuts its engine at its first weights write
+        let cut = if weights && record.streams && record.streamed.is_none() {
+            workspaces
+                .get(&workspace_raw)
+                .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))
+                .and_then(|workspace| cut_streamed(record, workspace))
+                .map(|streamed| record.streamed = Some(streamed))
+        } else {
+            Ok(())
+        };
+        let result = cut.and_then(|()| {
+            let session = record
+                .session
+                .as_mut()
+                .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+            match record.streamed.as_mut() {
+                Some(Streamed {
+                    cut,
+                    placing,
+                    names,
+                }) if weights => session.write_chunk_into(
+                    component,
+                    offset,
+                    bytes,
+                    chunk_hash,
+                    Some(&mut |at, run| {
+                        placing
+                            .write(at, run, &mut |tensor, at, units| match &names[tensor] {
+                                Some(name) => cut.fill.place(name, at, units),
+                                None => Ok(()),
+                            })
+                            .map_err(|error| match error {
+                                crate::plugin::placing::PlaceError::Refused(refusal) => {
+                                    NvidiaRefusal::ModelManifest(refusal.to_string())
+                                }
+                                crate::plugin::placing::PlaceError::Placer(error) => {
+                                    NvidiaRefusal::NotComputed(error.0)
+                                }
+                            })
+                    }),
+                ),
+                _ => session.write_chunk(component, offset, bytes, chunk_hash),
+            }
+        });
         record.chunked = true;
         if result.is_err() {
+            // the session's arena and the cut engine's buffers are given back at once
             record.session = None;
+            record.streamed = None;
             record.state = LoadState::Poisoned;
         }
         result
@@ -1295,6 +1537,8 @@ impl Models {
             .take()
             .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
         record.state = LoadState::Poisoned;
+        let streamed = record.streamed.take();
+        let streams = record.streams;
         let tensor = record.tensor.take();
         // a tensor group computes its state in f32 (a written lower one was refused with the plan)
         let state_format = if tensor.is_some() {
@@ -1404,75 +1648,49 @@ impl Models {
             }
             return Ok(ModelHandle::new(model_raw, generation));
         }
-        let (mut limits, pool_budget, policy) = {
-            let workspace = self
-                .workspaces
-                .get(&workspace_raw)
-                .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?;
-            let one_budget_pool =
-                workspace.policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET;
-            // the pool kind and the plan's accounting are one statement (ABI 50): a load of one without the other prices
-            // its working set by the wrong accounting
-            if one_budget_pool != planned_one_budget {
-                return Err(NvidiaRefusal::NotComputed(if one_budget_pool {
-                    "a POOL_ONE_BUDGET load set no plan naming pool-accounting (role 18)".to_owned()
-                } else {
-                    "the plan names pool-accounting (role 18) beside a pool kind that is not POOL_ONE_BUDGET".to_owned()
-                }));
-            }
-            (
-                workspace.limits,
-                one_budget_pool.then_some(workspace.policy.pool_value),
-                workspace.policy,
-            )
+        let plan = SealPlan {
+            one_budget: planned_one_budget,
+            kv_e4m3,
+            lanes: planned_lanes,
+            accumulate: planned_accumulate,
         };
-        limits.pool_blocks = sealed_pool_blocks(
-            &policy,
+        let (limits, pool_budget) = engine_limits(
+            self.workspaces
+                .get(&workspace_raw)
+                .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?,
+            plan,
             &sealed.shape,
-            &limits,
-            kv_e4m3,
             sealed.profile.name,
+            (tensor.as_deref(), &card),
         )?;
-        // The lanes the plan named, at most the workspace's: `plan_workspace` ran before the plan and sized the
-        // workspace (and so a fitted pool) with the lanes it knew then, the default (a lane an id, at most 32), so a
-        // plan can only take lanes back at the seal, never add them.
-        if let Some(lanes) = planned_lanes {
-            limits.verify_lanes = limits
-                .verify_lanes
-                .min(crate::engine::honoured_verify_lanes(
-                    limits.seats,
-                    Some(usize::try_from(lanes).unwrap_or(usize::MAX)),
-                ));
-        }
-        limits.attention_accumulate = planned_accumulate.map(|(width, _)| width);
-        // the workspace was planned before the group was declared: a tensor group's pass is the one its ranks' own bytes admit
-        if let Some(cards) = tensor.as_deref() {
-            limits.max_rows = limits.max_rows.max(
-                usize::try_from(placement::packed_prompt_rows(
-                    &sealed.shape,
-                    Some(card.info().total_memory),
-                    Some(card.info().compute_capability),
-                    cards.len() as u64,
-                ))
-                .unwrap_or(0),
-            );
-        }
-        let engine = crate::plugin::span::seal_engine(
-            &card,
-            tensor.as_deref(),
-            &sealed,
-            limits,
-            state_format,
-            kv_e4m3,
-            planned_one_budget,
-            planned_exchange.map(|(wire, _)| wire),
-            planned_activation,
-            if wanted == crate::plugin::precision::PromptAttention::F32 {
-                crate::encoder::EncoderAttention::F32
-            } else {
-                crate::encoder::EncoderAttention::Half
-            },
-        )?;
+        let engine = if streams {
+            // the engine was cut at the first weights write and its weights placed as they arrived
+            let Streamed { cut, placing, .. } = streamed.ok_or_else(|| {
+                NvidiaRefusal::ModelManifest("the load wrote no weights".to_owned())
+            })?;
+            placing
+                .finish()
+                .map_err(|refusal| NvidiaRefusal::ModelManifest(refusal.to_string()))?;
+            cut.finished()
+                .map_err(|error| NvidiaRefusal::NotComputed(error.0))?
+        } else {
+            crate::plugin::span::seal_engine(
+                &card,
+                tensor.as_deref(),
+                &sealed,
+                limits,
+                state_format,
+                kv_e4m3,
+                planned_one_budget,
+                planned_exchange.map(|(wire, _)| wire),
+                planned_activation,
+                if wanted == crate::plugin::precision::PromptAttention::F32 {
+                    crate::encoder::EncoderAttention::F32
+                } else {
+                    crate::encoder::EncoderAttention::Half
+                },
+            )?
+        };
         // the ledger names what the engine's weights hold on the card, not the manifest's rows (padded to its tile)
         let weights = match &engine {
             crate::plugin::span::NvidiaResidentEngine::Card(engine) => {
@@ -1688,7 +1906,17 @@ impl Models {
                 .as_ref()
                 .is_some_and(|load| load.has_k_quant_weights()),
         )?;
-        record.tensor = Some(crate::plugin::span::admit_ranks(device, ranks)?);
+        let tensor = crate::plugin::span::admit_ranks(device, ranks)?;
+        // a tensor group's ranks read their shards whole: the load takes a whole arena in host memory
+        if record.streams {
+            let session = record
+                .session
+                .as_mut()
+                .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+            session.replace_arena(DeviceArena::Host(host_arena(session.arena_bytes())?))?;
+            record.streams = false;
+        }
+        record.tensor = Some(tensor);
         Ok(())
     }
 
@@ -1730,7 +1958,9 @@ impl Models {
         if matches!(record.state, LoadState::Sealed { .. }) {
             return Err(NvidiaRefusal::ModelLoadPoisoned);
         }
+        // the session's arena and a streamed load's cut engine, every buffer it placed, go back now
         record.session = None;
+        record.streamed = None;
         record.state = LoadState::Aborted;
         Ok(())
     }

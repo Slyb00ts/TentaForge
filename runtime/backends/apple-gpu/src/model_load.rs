@@ -268,8 +268,11 @@ pub(crate) const RUN_PROFILES: [(&str, &str); 13] = [
 /// stores it and read by the dense engine's Gemma 4 program (`crate::engine`'s `gemma4`): the F32 vectors, the row-major
 /// F16 per-layer projection (`f16_product`), the row-major `Q6_K` tables (`q6_k_rows_f32` and the tied head) and the
 /// row-major `Q4_0` matrices (`q4_0_product`). Only that profile may name the F16 and `Q4_0` codes.
-pub(crate) const GEMMA4_DESTINATIONS: [u32; 4] = [
+pub(crate) const GEMMA4_DESTINATIONS: [u32; 6] = [
     tenta_execution_artifact::GEMMA4_F32,
+    // a release's `BF16` vectors, widened at upload, and its MLX affine matrices (profile version 2)
+    tenta_execution_artifact::GEMMA4_BF16,
+    tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT,
     tenta_execution_artifact::GEMMA4_F16,
     tenta_execution_artifact::GEMMA4_Q6_K,
     tenta_execution_artifact::GEMMA4_Q4_0,

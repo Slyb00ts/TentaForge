@@ -16,6 +16,7 @@ mod json;
 mod mlx;
 mod profile;
 mod recognise;
+mod release;
 mod safetensors;
 mod shape;
 mod whisper_ggml;
@@ -72,6 +73,11 @@ pub use recognise::{
     Lineage, MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor,
     RecognitionError, TensorPart, family_of_metadata, layout_digest, recognise, vocabulary_digest,
 };
+pub use release::{
+    GEMMA_GLOBAL_NAMES, GEMMA_LAYER_NAMES, ReleaseError, ReleaseFiles, is_release_directory,
+    read_release, read_release_header,
+};
+pub use safetensors::read_safetensors_directory;
 pub use safetensors::{
     SafetensorsBudget, SafetensorsCollectionLimits, SafetensorsFileSet, SafetensorsMember,
     SafetensorsSet, SafetensorsUsage, read_indexed_files, read_indexed_set,

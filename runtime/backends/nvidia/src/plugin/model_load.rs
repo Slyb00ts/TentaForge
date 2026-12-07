@@ -76,6 +76,22 @@ pub(crate) const ENCODER_PROFILE_NAMES: [&str; 3] = [
     "amd-gemma-embedding2",
 ];
 
+/// **The profiles that list more formats than this backend computes**: the encoders' (every format the family is
+/// stored in) and Gemma 4's (version 2 adds a safetensors release's `BF16` vectors and MLX affine rows, which the Apple
+/// GPU reads). Their row advertises what this backend computes, and a manifest that stores another is refused at
+/// admission.
+fn lists_more_than_computed(name: &str) -> bool {
+    ENCODER_PROFILE_NAMES.contains(&name) || name == NVIDIA_GEMMA4_PROFILE
+}
+
+/// Whether the row of profile `name` advertises `code`: what [`computes_in`] answers, less the `BF16` vector (1) and the
+/// MLX affine step (185) under Gemma 4's profile, which the engine's other programs read and its Gemma 4 program does not.
+fn advertised_in(name: &str, code: u32) -> bool {
+    computes_in(name, code)
+        && !(name == NVIDIA_GEMMA4_PROFILE
+            && (code == 1 || code == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT))
+}
+
 /// The resident profile of the Whisper engine (ADR-0016 amendment of 2026-10-27): half-precision planes (destination code 2)
 /// and F32 constants, run by the encoder-decoder speech schedule (class 2).
 pub(crate) const NVIDIA_WHISPER_PROFILE: &str = "whisper-encoder-decoder";
@@ -222,7 +238,7 @@ fn profile_bits(profile: &ResidentProfile) -> NvidiaResult<(u64, [u64; REGISTRY_
     for recipe in &body.recipes {
         for format in &recipe.formats {
             let code = format.destination_encoding;
-            if ENCODER_PROFILE_NAMES.contains(&profile.name) && !computes_in(profile.name, code) {
+            if lists_more_than_computed(profile.name) && !advertised_in(profile.name, code) {
                 continue;
             }
             if code < REGISTRY_ENCODING_BASE {
@@ -302,7 +318,7 @@ pub(crate) fn computed_profile(
         .map_err(|error| NvidiaRefusal::NotComputed(error.to_string()))?;
     // an encoder profile lists every format the family is stored in (Q8_0, the affine widths, ...): its row advertises
     // the ones this backend computes, and a manifest that stores another is refused at admission
-    if !ENCODER_PROFILE_NAMES.contains(&profile.name)
+    if !lists_more_than_computed(profile.name)
         && let Some(format) = body
             .recipes
             .iter()
@@ -442,7 +458,7 @@ pub(crate) fn admit_manifest(
         )));
     }
     if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
-        !computes_in(profile.name, tensor.encoding)
+        !advertised_in(profile.name, tensor.encoding)
             || (tensor.encoding == tenta_execution_artifact::VISION_PLANE_ENCODING
                 && profile.name != NVIDIA_VISION_PROFILE)
     }) {
@@ -620,6 +636,54 @@ impl NvidiaArena for Vec<u8> {
     fn read_at(&self, offset: u64, destination: &mut [u8]) -> NvidiaResult<()> {
         let range = host_range(self.len(), offset, destination.len())?;
         destination.copy_from_slice(&self[range]);
+        Ok(())
+    }
+}
+
+/// **What takes a weights write's verified bytes** at their offset in the weights span, in place of the arena.
+pub(crate) type WeightsSink<'a> = dyn FnMut(u64, &[u8]) -> NvidiaResult<()> + 'a;
+
+/// **The bytes of one span of a load's arena, the rest not held**: a load that places its weights as they arrive keeps
+/// only its constants span (`base` its arena offset); a write or a read outside it is refused.
+pub(crate) struct SpanBytes {
+    pub(crate) base: u64,
+    pub(crate) bytes: Vec<u8>,
+    /// The arena's length, as the manifest names it.
+    pub(crate) arena_len: u64,
+}
+
+impl SpanBytes {
+    fn range(&self, offset: u64, length: usize) -> NvidiaResult<std::ops::Range<usize>> {
+        let start = offset
+            .checked_sub(self.base)
+            .ok_or_else(|| self.outside(offset))?;
+        host_range(self.bytes.len(), start, length).map_err(|_| self.outside(offset))
+    }
+
+    fn outside(&self, offset: u64) -> NvidiaRefusal {
+        NvidiaRefusal::NotComputed(format!(
+            "arena byte {offset} lies past the constants span this load holds ({} bytes at {}): its weights are placed \
+             as they arrive",
+            self.bytes.len(),
+            self.base
+        ))
+    }
+}
+
+impl NvidiaArena for SpanBytes {
+    fn arena_len(&self) -> u64 {
+        self.arena_len
+    }
+
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> NvidiaResult<()> {
+        let range = self.range(offset, bytes.len())?;
+        self.bytes[range].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn read_at(&self, offset: u64, destination: &mut [u8]) -> NvidiaResult<()> {
+        let range = self.range(offset, destination.len())?;
+        destination.copy_from_slice(&self.bytes[range]);
         Ok(())
     }
 }
@@ -905,6 +969,19 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
         bytes: &[u8],
         hash: ContentHashRepr,
     ) -> NvidiaResult<()> {
+        self.write_chunk_into(component, offset, bytes, hash, None)
+    }
+
+    /// **[`Self::write_chunk`], a weights write's verified bytes handed to `weights`** (at their offset in the weights
+    /// span) rather than placed in the arena, where a sink is given. Every refusal, the sink's too, poisons the load.
+    pub(crate) fn write_chunk_into(
+        &mut self,
+        component: u32,
+        offset: u64,
+        bytes: &[u8],
+        hash: ContentHashRepr,
+        weights: Option<&mut WeightsSink<'_>>,
+    ) -> NvidiaResult<()> {
         if self.poisoned {
             return Err(NvidiaRefusal::ModelLoadPoisoned);
         }
@@ -919,7 +996,7 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
                 ModelArtifactLoadCapabilityRepr::MAX_MODEL_CHUNK_BYTES
             )))
         } else if component == COMPONENT_WEIGHTS {
-            self.write_weights(offset, bytes, hash)
+            self.write_weights(offset, bytes, hash, weights)
         } else {
             self.write_flat(component, offset, bytes, hash)
         };
@@ -1039,6 +1116,7 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
         offset: u64,
         bytes: &[u8],
         hash: ContentHashRepr,
+        sink: Option<&mut WeightsSink<'_>>,
     ) -> NvidiaResult<()> {
         let (index, first) = self.locate(offset, bytes.len() as u64)?;
         let (base, _) = self.span(WEIGHTS_SPAN_ORDINAL)?;
@@ -1060,7 +1138,10 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
                 leaf: (first + at) as u64,
             });
         }
-        self.place(base + offset, bytes)?;
+        match sink {
+            Some(sink) => sink(offset, bytes)?,
+            None => self.place(base + offset, bytes)?,
+        }
         if let Some(flags) = self
             .verified
             .get_mut(index)
@@ -1162,6 +1243,60 @@ impl<A: NvidiaArena> NvidiaModelLoad<A> {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// **The load as its first weights write finds it**: the metadata decoded and the constants checked, as the seal
+    /// finds them, over a copy of the constants span; the weights span holds nothing yet. A load whose metadata or
+    /// constants are not all written is refused (they come before the first weights write).
+    pub(crate) fn view(&self) -> NvidiaResult<NvidiaSealedModel<SpanBytes>> {
+        if self.poisoned {
+            return Err(NvidiaRefusal::ModelLoadPoisoned);
+        }
+        let metadata = self.decode_metadata()?;
+        let shape = engine_shape(&shape_repr(&metadata.shape))
+            .map_err(|refusal| NvidiaRefusal::NotComputed(refusal.to_string()))?;
+        let weights_span = self.span(WEIGHTS_SPAN_ORDINAL)?;
+        let constants_span = self.span(CONSTANTS_SPAN_ORDINAL)?;
+        let arena = self
+            .arena
+            .as_ref()
+            .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
+        self.check_constants(arena)?;
+        let mut bytes =
+            vec![0_u8; usize::try_from(constants_span.1).map_err(|_| NvidiaRefusal::TooLarge)?];
+        arena.read_at(constants_span.0, &mut bytes)?;
+        Ok(NvidiaSealedModel {
+            device: self.device,
+            security: self.security,
+            arena: SpanBytes {
+                base: constants_span.0,
+                bytes,
+                arena_len: self.arena_bytes,
+            },
+            metadata,
+            profile: self.profile.ok_or_else(|| {
+                NvidiaRefusal::NotComputed("a drafter image has no resident profile".to_owned())
+            })?,
+            shape,
+            weights_span,
+            constants_span,
+        })
+    }
+
+    /// **The arena replaced before anything is written** (a load that will read its weights whole after all: a tensor
+    /// group declared on it).
+    pub(crate) fn replace_arena(&mut self, arena: A) -> NvidiaResult<()> {
+        if arena.arena_len() < self.arena_bytes
+            || !self.metadata_written.spans.is_empty()
+            || !self.constants_written.spans.is_empty()
+            || self.verified.iter().flatten().any(|verified| *verified)
+        {
+            return Err(NvidiaRefusal::NotComputed(
+                "a load's arena is replaced only before its first write".to_owned(),
+            ));
+        }
+        self.arena = Some(arena);
         Ok(())
     }
 

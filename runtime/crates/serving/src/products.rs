@@ -585,6 +585,20 @@ const QWEN3_DENSE_NVIDIA: KindProducts = KindProducts {
     ],
     tied_head: None,
 };
+/// Gemma 4's text decoder on the Apple GPU's program: [`GEMMA4_TEXT`]'s, and a safetensors release's MLX affine
+/// matrices (code words `I32` with their sidecars, the affine resident products Qwen3 reads) and `BF16` vectors,
+/// widened at upload.
+const GEMMA4_TEXT_APPLE: KindProducts = KindProducts {
+    kind: ResidentProfileKind::Gemma4Text,
+    roles: &[
+        (TensorRole::Embedding, &[Q6K, I32]),
+        (TensorRole::Matrix, &[Q4_0, F16, I32]),
+        AFFINE_SIDECARS,
+        (TensorRole::Vector, &[F32, Bf16]),
+    ],
+    named: &[],
+    tied_head: None,
+};
 /// The Llama bidirectional encoder on NVIDIA's encoder: no `F32` matrix but the host's score head
 /// (`encoder_model::ScoreRow`).
 const LLAMA_BIDIRECTIONAL_NVIDIA: KindProducts = KindProducts {
@@ -656,7 +670,7 @@ const APPLE_GPU: &[KindProducts] = &[
     LLAMA_BIDIRECTIONAL,
     GEMMA_EMBEDDING2,
     POST_NORM,
-    GEMMA4_TEXT,
+    GEMMA4_TEXT_APPLE,
 ];
 /// The CPU: no mixed, NVFP4, MXFP4 or routed engine; its dense gather reads `Q4_K` rows alone.
 const CPU: &[KindProducts] = &[

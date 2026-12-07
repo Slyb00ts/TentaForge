@@ -1,0 +1,1156 @@
+// =============================================================================
+// File: release.rs
+// Description: A Hugging Face or MLX safetensors release directory read as a model by its own metadata (ADR-0070, the owner's decision of 2026-12-07): the configuration, the tokenizer and the shards' tensor directories become one document, each tensor kept in its own encoding where it lies.
+// Example: let (document, files) = read_release(Path::new("gemma-4-31b-it-4bit"))?;
+// =============================================================================
+
+//! **The door.** A release directory (`config.json`, `tokenizer.json`, `tokenizer_config.json`, an optional
+//! `chat_template.jinja`, `model.safetensors.index.json` and its shards, or one `model.safetensors`) is read as a
+//! [`GgufDocument`] that no file holds: the family's metadata under the GGUF keys recognition reads
+//! ([`crate::recognise`]), derived from `config.json`'s own fields; the tokenizer under the keys `llama.cpp` writes for
+//! the family, derived from `tokenizer.json`; and every tensor of the text model under its GGUF name, with the type
+//! and dimensions its shard's header declares. An MLX affine matrix stays three tensors of MLX's own bytes (its `U32`
+//! code words read as `I32`, its scales and biases in their own type), a norm stays `BF16`: nothing is decoded,
+//! widened or re-quantized here, and nothing is written.
+//!
+//! **Where the bytes are.** The document's tensors lie in a virtual stream with no header: each tensor a segment of
+//! its shard, each in the document's order at a 32-byte boundary, the gaps zero ([`ReleaseFiles`]). A tensor the
+//! family's format derives from the configuration rather than storing (Gemma 4's `rope_freqs.weight`, as
+//! `llama.cpp`'s converter computes it) is a segment of bytes held here.
+//!
+//! **The identity.** The release's content digest is SHA-256 over its source files' digests (configuration and
+//! tokenizer files, by name and length) and every tensor's name, type, dimensions, length and SHA-256, in the
+//! document's order; each tensor's own digest is taken over its bytes as they lie in its shard. It covers every byte
+//! the model is served from and is compared with nothing: a release is recognised by its metadata, never by a pin.
+//!
+//! **Towers.** A release of a model with towers (Gemma 4's vision and audio encoders) is served as its text model:
+//! the towers' tensors are named and set aside, never read.
+//!
+//! **Families.** Gemma 4 (`gemma4_text`). Another family's configuration is refused by name.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::gguf::{
+    GgufDocument, GgufHeader, MetadataArray, MetadataEntry, MetadataValue, QuantizationType,
+    TensorDescriptor, ValueType,
+};
+use crate::hf::{HfDirectoryError, parse};
+use crate::json::{JsonValue, member};
+use crate::safetensors::{
+    SafetensorsDtype, SafetensorsError, SafetensorsLimits, read_safetensors_directory,
+};
+
+#[cfg(windows)]
+use crate::admitted::positional::AdmittedFileExt as FileExt;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+
+/// The text model's per-layer tensors of the Gemma releases under their published names (after the text model's
+/// prefix and `layers.<n>.`) and under the GGUF names `convert_hf_to_gguf.py` writes. One table for the release door
+/// and the EmbeddingGemma 2 conversion (`tenta_serving::convert`).
+pub const GEMMA_LAYER_NAMES: [(&str, &str); 17] = [
+    ("input_layernorm.weight", "attn_norm.weight"),
+    (
+        "post_attention_layernorm.weight",
+        "post_attention_norm.weight",
+    ),
+    ("pre_feedforward_layernorm.weight", "ffn_norm.weight"),
+    ("post_feedforward_layernorm.weight", "post_ffw_norm.weight"),
+    ("self_attn.q_proj.weight", "attn_q.weight"),
+    ("self_attn.k_proj.weight", "attn_k.weight"),
+    ("self_attn.v_proj.weight", "attn_v.weight"),
+    ("self_attn.o_proj.weight", "attn_output.weight"),
+    ("self_attn.q_norm.weight", "attn_q_norm.weight"),
+    ("self_attn.k_norm.weight", "attn_k_norm.weight"),
+    ("mlp.gate_proj.weight", "ffn_gate.weight"),
+    ("mlp.up_proj.weight", "ffn_up.weight"),
+    ("mlp.down_proj.weight", "ffn_down.weight"),
+    ("ple_block.per_layer_input_gate.weight", "inp_gate.weight"),
+    ("ple_block.per_layer_projection.weight", "proj.weight"),
+    (
+        "ple_block.post_per_layer_input_norm.weight",
+        "post_norm.weight",
+    ),
+    ("layer_scalar", "layer_output_scale.weight"),
+];
+
+/// The text model's global tensors of the Gemma releases, as [`GEMMA_LAYER_NAMES`].
+pub const GEMMA_GLOBAL_NAMES: [(&str, &str); 5] = [
+    ("embed_tokens.weight", "token_embd.weight"),
+    (
+        "ple.per_layer_model_projection.weight",
+        "per_layer_model_proj.weight",
+    ),
+    (
+        "ple.per_layer_projection_norm.weight",
+        "per_layer_proj_norm.weight",
+    ),
+    ("norm.weight", "output_norm.weight"),
+    ("embedding_projection.weight", "output.weight"),
+];
+
+/// The prefixes a Gemma 4 release names its text model's tensors under: MLX's and Hugging Face's.
+const GEMMA4_TEXT_PREFIXES: [&str; 2] = ["language_model.model.", "model.language_model."];
+
+/// The prefixes of the towers a Gemma 4 release carries beside its text model, set aside.
+const GEMMA4_TOWER_PREFIXES: [&str; 8] = [
+    "vision_tower.",
+    "embed_vision.",
+    "audio_tower.",
+    "embed_audio.",
+    "model.vision_tower.",
+    "model.embed_vision.",
+    "model.audio_tower.",
+    "model.embed_audio.",
+];
+
+/// The tokens `llama.cpp`'s Gemma 4 vocabulary marks user-defined so a chat parser always sees them rendered.
+const GEMMA4_VISIBLE_TOKENS: [&str; 7] = [
+    "<|channel>",
+    "<channel|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<|\"|>",
+];
+
+/// GGUF token types, as `llama.cpp` numbers them.
+const TOKEN_NORMAL: i32 = 1;
+const TOKEN_CONTROL: i32 = 3;
+const TOKEN_USER_DEFINED: i32 = 4;
+const TOKEN_BYTE: i32 = 6;
+
+/// The boundary each tensor of the virtual stream begins on (GGUF's default alignment).
+const SEGMENT_ALIGNMENT: u64 = 32;
+
+/// The bytes one hashing read takes.
+const HASH_CHUNK: usize = 8 << 20;
+
+/// **Why a release directory is not a model.**
+#[derive(Debug)]
+pub enum ReleaseError {
+    /// A file of the directory could not be read.
+    Io(PathBuf, io::Error),
+    /// A JSON file of the directory is malformed or lacks a field.
+    Json(&'static str, HfDirectoryError),
+    /// A shard's header is malformed.
+    Safetensors(String, SafetensorsError),
+    /// The release is something this door does not read, said by name.
+    Refused(String),
+}
+
+impl std::fmt::Display for ReleaseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(path, error) => write!(formatter, "{}: {error}", path.display()),
+            Self::Json(file, error) => write!(formatter, "{file}: {error}"),
+            Self::Safetensors(file, error) => write!(formatter, "{file}: {error:?}"),
+            Self::Refused(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for ReleaseError {}
+
+fn refused(reason: impl Into<String>) -> ReleaseError {
+    ReleaseError::Refused(reason.into())
+}
+
+/// **Whether a path names a release directory**: a directory holding a `config.json`.
+#[must_use]
+pub fn is_release_directory(path: &Path) -> bool {
+    path.is_dir() && path.join("config.json").is_file()
+}
+
+/// Where one segment of the virtual stream reads from.
+#[derive(Debug)]
+enum Backing {
+    /// A range of a shard: the shard's index and the range's first byte in the file.
+    Shard { shard: usize, offset: u64 },
+    /// Bytes the configuration derives.
+    Bytes(Box<[u8]>),
+}
+
+#[derive(Debug)]
+struct Segment {
+    start: u64,
+    length: u64,
+    backing: Backing,
+}
+
+#[derive(Debug)]
+struct Shard {
+    path: PathBuf,
+    file: File,
+    /// The length the shard had when its header was read: a read finds it unchanged or refuses.
+    length: u64,
+}
+
+/// **The bytes of a release's document**: its virtual stream over the shards it was read from.
+#[derive(Debug)]
+pub struct ReleaseFiles {
+    shards: Vec<Shard>,
+    segments: Vec<Segment>,
+    total: u64,
+}
+
+impl ReleaseFiles {
+    /// The virtual stream's length.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.total
+    }
+
+    /// Whether the stream holds no byte.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    /// Reads `destination.len()` bytes of the virtual stream from `offset`: each shard read where its segment lies,
+    /// a derived segment from its bytes, a gap as zeros. A shard whose length changed since it was read refuses.
+    ///
+    /// # Errors
+    ///
+    /// The read past the stream, a shard's changed length or its I/O error.
+    pub fn read_exact_at(&self, destination: &mut [u8], offset: u64) -> io::Result<()> {
+        let mut at = offset;
+        let mut written = 0_usize;
+        while written < destination.len() {
+            if at >= self.total {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            let rest = destination
+                .get_mut(written..)
+                .ok_or_else(|| io::Error::other("a read past its buffer"))?;
+            let index = self
+                .segments
+                .partition_point(|segment| segment.start + segment.length <= at);
+            let count = match self.segments.get(index) {
+                Some(segment) if segment.start <= at => {
+                    let within = at - segment.start;
+                    let count =
+                        usize::try_from((segment.length - within).min(rest.len() as u64))
+                            .map_err(|_| io::Error::other("a segment past the address space"))?;
+                    let target = rest
+                        .get_mut(..count)
+                        .ok_or_else(|| io::Error::other("a read past its buffer"))?;
+                    match &segment.backing {
+                        Backing::Shard { shard, offset } => {
+                            let shard = self
+                                .shards
+                                .get(*shard)
+                                .ok_or_else(|| io::Error::other("a segment names no shard"))?;
+                            let now = shard.file.metadata()?.len();
+                            if now != shard.length {
+                                return Err(io::Error::other(format!(
+                                    "{} is {now} bytes, {} when the release was read",
+                                    shard.path.display(),
+                                    shard.length
+                                )));
+                            }
+                            shard.file.read_exact_at(target, offset + within)?;
+                        }
+                        Backing::Bytes(bytes) => {
+                            let from = usize::try_from(within)
+                                .map_err(|_| io::Error::other("a derived segment too long"))?;
+                            target.copy_from_slice(bytes.get(from..from + count).ok_or_else(
+                                || io::Error::other("a derived segment shorter than declared"),
+                            )?);
+                        }
+                    }
+                    count
+                }
+                next => {
+                    let end = next.map_or(self.total, |segment| segment.start);
+                    let count = usize::try_from((end - at).min(rest.len() as u64))
+                        .map_err(|_| io::Error::other("a gap past the address space"))?;
+                    rest.get_mut(..count)
+                        .ok_or_else(|| io::Error::other("a read past its buffer"))?
+                        .fill(0);
+                    count
+                }
+            };
+            at += count as u64;
+            written += count;
+        }
+        Ok(())
+    }
+}
+
+fn read_file(directory: &Path, name: &str) -> Result<Vec<u8>, ReleaseError> {
+    let path = directory.join(name);
+    std::fs::read(&path).map_err(|error| ReleaseError::Io(path, error))
+}
+
+fn json_of(bytes: &[u8], file: &'static str) -> Result<JsonValue, ReleaseError> {
+    parse(bytes).map_err(|error| ReleaseError::Json(file, error))
+}
+
+fn object<'a>(value: &'a JsonValue, what: &str) -> Result<&'a [(String, JsonValue)], ReleaseError> {
+    value
+        .as_object()
+        .ok_or_else(|| refused(format!("{what} is not an object")))
+}
+
+fn unsigned_of(members: &[(String, JsonValue)], key: &str) -> Result<Option<u64>, ReleaseError> {
+    match member(members, key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value) => value
+            .as_unsigned()
+            .ok()
+            .flatten()
+            .map(Some)
+            .ok_or_else(|| refused(format!("config.json's `{key}` is not an unsigned integer"))),
+    }
+}
+
+fn required_unsigned(members: &[(String, JsonValue)], key: &str) -> Result<u64, ReleaseError> {
+    unsigned_of(members, key)?.ok_or_else(|| refused(format!("config.json declares no `{key}`")))
+}
+
+fn float_of(members: &[(String, JsonValue)], key: &str) -> Result<Option<f64>, ReleaseError> {
+    match member(members, key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(number)) => number
+            .lexeme()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .map(Some)
+            .ok_or_else(|| refused(format!("config.json's `{key}` is not a finite number"))),
+        Some(_) => Err(refused(format!("config.json's `{key}` is not a number"))),
+    }
+}
+
+fn required_float(members: &[(String, JsonValue)], key: &str) -> Result<f64, ReleaseError> {
+    float_of(members, key)?.ok_or_else(|| refused(format!("config.json declares no `{key}`")))
+}
+
+fn text_of<'a>(members: &'a [(String, JsonValue)], key: &str) -> Option<&'a str> {
+    member(members, key).and_then(JsonValue::as_text)
+}
+
+fn narrow(value: u64, key: &str) -> Result<u32, ReleaseError> {
+    u32::try_from(value).map_err(|_| refused(format!("config.json's `{key}` is past 32 bits")))
+}
+
+/// The document's metadata under construction: its entries and the arrays they declare.
+#[derive(Default)]
+struct Metadata {
+    entries: Vec<MetadataEntry>,
+    arrays: Vec<(String, MetadataArray)>,
+}
+
+impl Metadata {
+    fn scalar(&mut self, key: &str, value_type: ValueType, value: MetadataValue) {
+        self.entries.push(MetadataEntry {
+            key: key.to_owned(),
+            value_type,
+            value,
+        });
+    }
+    fn unsigned(&mut self, key: &str, value: u32) {
+        self.scalar(
+            key,
+            ValueType::Uint32,
+            MetadataValue::Unsigned(u64::from(value)),
+        );
+    }
+    fn float(&mut self, key: &str, value: f64) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "GGUF stores these keys as f32, as llama.cpp's converter writes them"
+        )]
+        let value = value as f32;
+        self.scalar(
+            key,
+            ValueType::Float32,
+            MetadataValue::Float32Bits(value.to_bits()),
+        );
+    }
+    fn text(&mut self, key: &str, value: &str) {
+        self.scalar(
+            key,
+            ValueType::String,
+            MetadataValue::String(value.to_owned()),
+        );
+    }
+    fn flag(&mut self, key: &str, value: bool) {
+        self.scalar(key, ValueType::Bool, MetadataValue::Bool(value));
+    }
+    fn array(&mut self, key: &str, element_type: ValueType, array: MetadataArray) {
+        let elements = array_len(&array);
+        self.scalar(
+            key,
+            ValueType::Array,
+            MetadataValue::Array {
+                element_type,
+                elements,
+            },
+        );
+        self.arrays.push((key.to_owned(), array));
+    }
+}
+
+fn array_len(array: &MetadataArray) -> u64 {
+    let length = match array {
+        MetadataArray::Uint32(values) => values.len(),
+        MetadataArray::Int32(values) => values.len(),
+        MetadataArray::Float32(values) => values.len(),
+        MetadataArray::Bool(values) => values.len(),
+        MetadataArray::String(values) => values.len(),
+        MetadataArray::Uint8(values) => values.len(),
+        MetadataArray::Int8(values) => values.len(),
+        MetadataArray::Uint16(values) => values.len(),
+        MetadataArray::Int16(values) => values.len(),
+        MetadataArray::Uint64(values) => values.len(),
+        MetadataArray::Int64(values) => values.len(),
+        MetadataArray::Float64(values) => values.len(),
+        MetadataArray::Array(values) => values.len(),
+    };
+    length as u64
+}
+
+/// **Gemma 4's shape from its `config.json`**, under the keys `llama.cpp`'s converter writes (`Gemma4Model`), and the
+/// rotary divisors of its full layers when they rotate a part of their head (`rope_type` `proportional`): one for each
+/// rotated pair, 1e30 past them.
+fn gemma4_metadata(
+    text: &[(String, JsonValue)],
+    metadata: &mut Metadata,
+) -> Result<Option<Vec<u8>>, ReleaseError> {
+    let blocks = required_unsigned(text, "num_hidden_layers")?;
+    let blocks_usize =
+        usize::try_from(blocks).map_err(|_| refused("config.json's layer count is too large"))?;
+    let layer_types = member(text, "layer_types")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| refused("config.json declares no `layer_types`"))?;
+    if layer_types.len() != blocks_usize {
+        return Err(refused(format!(
+            "config.json declares {} layer types for {blocks} layers",
+            layer_types.len()
+        )));
+    }
+    let sliding = layer_types
+        .iter()
+        .map(|kind| match kind.as_text() {
+            Some("sliding_attention") => Ok(true),
+            Some("full_attention") => Ok(false),
+            _ => Err(refused(format!(
+                "config.json's layer type {kind:?} is neither `sliding_attention` nor `full_attention`"
+            ))),
+        })
+        .collect::<Result<Vec<bool>, ReleaseError>>()?;
+    let shared = unsigned_of(text, "num_kv_shared_layers")?.unwrap_or(0);
+    let head_swa = required_unsigned(text, "head_dim")?;
+    let head_full = unsigned_of(text, "global_head_dim")?.unwrap_or(head_swa);
+    let kv_swa = required_unsigned(text, "num_key_value_heads")?;
+    let kv_full = unsigned_of(text, "num_global_key_value_heads")?.unwrap_or(kv_swa);
+    let feed_forward = required_unsigned(text, "intermediate_size")?;
+    let double_wide = matches!(
+        member(text, "use_double_wide_mlp"),
+        Some(JsonValue::Bool(true))
+    );
+    let parameters = member(text, "rope_parameters")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| refused("config.json declares no `rope_parameters`"))?;
+    let full_rope = member(parameters, "full_attention")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| refused("config.json's `rope_parameters` has no `full_attention`"))?;
+    let sliding_rope = member(parameters, "sliding_attention")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| refused("config.json's `rope_parameters` has no `sliding_attention`"))?;
+    let partial_swa = float_of(sliding_rope, "partial_rotary_factor")?.unwrap_or(1.0);
+    if text_of(sliding_rope, "rope_type").is_some_and(|kind| kind != "default") {
+        return Err(refused(
+            "config.json's sliding layers rotate by a rope type other than `default`",
+        ));
+    }
+
+    let key = |suffix: &str| format!("gemma4.{suffix}");
+    metadata.text("general.architecture", "gemma4");
+    metadata.unsigned(&key("block_count"), narrow(blocks, "num_hidden_layers")?);
+    metadata.unsigned(
+        &key("context_length"),
+        narrow(
+            required_unsigned(text, "max_position_embeddings")?,
+            "max_position_embeddings",
+        )?,
+    );
+    metadata.unsigned(
+        &key("embedding_length"),
+        narrow(required_unsigned(text, "hidden_size")?, "hidden_size")?,
+    );
+    let feed_forward = narrow(feed_forward, "intermediate_size")?;
+    if double_wide {
+        let first_shared = blocks.saturating_sub(shared);
+        let widths = (0..blocks)
+            .map(|layer| {
+                if layer < first_shared {
+                    feed_forward
+                } else {
+                    feed_forward * 2
+                }
+            })
+            .collect();
+        metadata.array(
+            &key("feed_forward_length"),
+            ValueType::Uint32,
+            MetadataArray::Uint32(widths),
+        );
+    } else {
+        metadata.unsigned(&key("feed_forward_length"), feed_forward);
+    }
+    metadata.unsigned(
+        &key("attention.head_count"),
+        narrow(
+            required_unsigned(text, "num_attention_heads")?,
+            "num_attention_heads",
+        )?,
+    );
+    let (kv_swa, kv_full) = (
+        narrow(kv_swa, "num_key_value_heads")?,
+        narrow(kv_full, "num_global_key_value_heads")?,
+    );
+    metadata.array(
+        &key("attention.head_count_kv"),
+        ValueType::Uint32,
+        MetadataArray::Uint32(
+            sliding
+                .iter()
+                .map(|swa| if *swa { kv_swa } else { kv_full })
+                .collect(),
+        ),
+    );
+    metadata.float(
+        &key("rope.freq_base"),
+        required_float(full_rope, "rope_theta")?,
+    );
+    metadata.float(
+        &key("rope.freq_base_swa"),
+        required_float(sliding_rope, "rope_theta")?,
+    );
+    metadata.float(
+        &key("attention.layer_norm_rms_epsilon"),
+        required_float(text, "rms_norm_eps")?,
+    );
+    let (head_full, head_swa) = (
+        narrow(head_full, "global_head_dim")?,
+        narrow(head_swa, "head_dim")?,
+    );
+    metadata.unsigned(&key("attention.key_length"), head_full);
+    metadata.unsigned(&key("attention.value_length"), head_full);
+    if let Some(cap) = float_of(text, "final_logit_softcapping")? {
+        metadata.float(&key("final_logit_softcapping"), cap);
+    }
+    metadata.unsigned(
+        &key("attention.sliding_window"),
+        narrow(required_unsigned(text, "sliding_window")?, "sliding_window")?,
+    );
+    metadata.unsigned(
+        &key("attention.shared_kv_layers"),
+        narrow(shared, "num_kv_shared_layers")?,
+    );
+    metadata.unsigned(
+        &key("embedding_length_per_layer_input"),
+        narrow(
+            unsigned_of(text, "hidden_size_per_layer_input")?.unwrap_or(0),
+            "hidden_size_per_layer_input",
+        )?,
+    );
+    metadata.array(
+        &key("attention.sliding_window_pattern"),
+        ValueType::Bool,
+        MetadataArray::Bool(sliding),
+    );
+    metadata.unsigned(&key("attention.key_length_swa"), head_swa);
+    metadata.unsigned(&key("attention.value_length_swa"), head_swa);
+    metadata.unsigned(&key("rope.dimension_count"), head_full);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "llama.cpp's int(head_dim * partial_rotary_factor) of a factor in (0, 1]"
+    )]
+    let rotated_swa = (f64::from(head_swa) * partial_swa) as u32;
+    metadata.unsigned(&key("rope.dimension_count_swa"), rotated_swa);
+
+    match text_of(full_rope, "rope_type") {
+        Some("proportional") => {
+            let factor = required_float(full_rope, "partial_rotary_factor")?;
+            if !(factor > 0.0 && factor <= 1.0) {
+                return Err(refused(
+                    "config.json's full layers rotate a part of their head outside (0, 1]",
+                ));
+            }
+            let pairs = head_full / 2;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "llama.cpp's int(head_dim * partial_rotary_factor / 2) of a factor in (0, 1]"
+            )]
+            let rotated = (f64::from(head_full) * factor / 2.0) as u32;
+            let bytes = (0..pairs)
+                .flat_map(|pair| {
+                    let divisor: f32 = if pair < rotated { 1.0 } else { 1e30 };
+                    divisor.to_le_bytes()
+                })
+                .collect();
+            Ok(Some(bytes))
+        }
+        None | Some("default") => Ok(None),
+        Some(other) => Err(refused(format!(
+            "config.json's full layers rotate by the rope type `{other}`, which no engine computes"
+        ))),
+    }
+}
+
+/// **Gemma 4's tokenizer from `tokenizer.json`**, under the keys and by the rule `llama.cpp`'s converter writes them
+/// (`Gemma4Model.set_vocab` over `LlamaHfVocab`): every token by id with the score -1000; a `<0xNN>` token a byte, a
+/// special added token control, the chat parser's visible tokens user-defined, every other normal; the merges as
+/// `left right`; the special ids by `tokenizer_config.json`'s spellings; no space prefix; a beginning token added.
+fn gemma4_tokenizer(
+    tokenizer: &[u8],
+    tokenizer_config: &[u8],
+    chat_template: Option<String>,
+    metadata: &mut Metadata,
+) -> Result<(), ReleaseError> {
+    let document = json_of(tokenizer, "tokenizer.json")?;
+    let members = object(&document, "tokenizer.json")?;
+    let model = member(members, "model")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| refused("tokenizer.json declares no `model`"))?;
+    if text_of(model, "type") != Some("BPE") {
+        return Err(refused("tokenizer.json's model is not BPE"));
+    }
+    let vocabulary = member(model, "vocab")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| refused("tokenizer.json declares no `model.vocab`"))?;
+    let mut tokens: Vec<Option<&str>> = vec![None; vocabulary.len()];
+    for (text, id) in vocabulary {
+        let id = id
+            .as_unsigned()
+            .ok()
+            .flatten()
+            .and_then(|id| usize::try_from(id).ok())
+            .ok_or_else(|| refused(format!("tokenizer.json's token {text:?} has no id")))?;
+        let slot = tokens
+            .get_mut(id)
+            .ok_or_else(|| refused(format!("tokenizer.json's id {id} is past its vocabulary")))?;
+        if slot.replace(text.as_str()).is_some() {
+            return Err(refused(format!("tokenizer.json spells id {id} twice")));
+        }
+    }
+    let tokens = tokens
+        .into_iter()
+        .enumerate()
+        .map(|(id, token)| {
+            token.ok_or_else(|| refused(format!("tokenizer.json spells no id {id}")))
+        })
+        .collect::<Result<Vec<&str>, ReleaseError>>()?;
+    let mut special = std::collections::BTreeSet::new();
+    for token in member(members, "added_tokens")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| refused("tokenizer.json declares no `added_tokens`"))?
+    {
+        let token = object(token, "an added token")?;
+        let id = unsigned_of(token, "id")?.ok_or_else(|| refused("an added token has no id"))?;
+        let content = text_of(token, "content").unwrap_or_default();
+        let at = usize::try_from(id).ok().and_then(|id| tokens.get(id));
+        if at != Some(&content) {
+            return Err(refused(format!(
+                "tokenizer.json's added token {content:?} (id {id}) is not its vocabulary's spelling"
+            )));
+        }
+        if matches!(member(token, "special"), Some(JsonValue::Bool(true))) {
+            special.insert(id);
+        }
+    }
+    let types = tokens
+        .iter()
+        .enumerate()
+        .map(|(id, token)| {
+            let bytes = token.as_bytes();
+            if GEMMA4_VISIBLE_TOKENS.contains(token) {
+                TOKEN_USER_DEFINED
+            } else if bytes.len() == 6
+                && bytes.starts_with(b"<0x")
+                && bytes.ends_with(b">")
+                && bytes
+                    .get(3..5)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            {
+                TOKEN_BYTE
+            } else if special.contains(&(id as u64)) {
+                TOKEN_CONTROL
+            } else {
+                TOKEN_NORMAL
+            }
+        })
+        .collect::<Vec<i32>>();
+    let merges = member(model, "merges")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| refused("tokenizer.json declares no `model.merges`"))?
+        .iter()
+        .map(|merge| match merge {
+            JsonValue::Text(text) => Ok(text.clone().into_bytes().into_boxed_slice()),
+            JsonValue::Array(pair) => match pair.as_slice() {
+                [JsonValue::Text(left), JsonValue::Text(right)] => {
+                    Ok(format!("{left} {right}").into_bytes().into_boxed_slice())
+                }
+                _ => Err(refused("tokenizer.json holds a merge that is not a pair")),
+            },
+            _ => Err(refused("tokenizer.json holds a merge that is not a pair")),
+        })
+        .collect::<Result<Vec<_>, ReleaseError>>()?;
+
+    let configuration = json_of(tokenizer_config, "tokenizer_config.json")?;
+    let configuration = object(&configuration, "tokenizer_config.json")?;
+    let id_of = |key: &str| -> Result<Option<u32>, ReleaseError> {
+        let Some(spelling) = text_of(configuration, key) else {
+            return Ok(None);
+        };
+        let id = tokens
+            .iter()
+            .position(|token| *token == spelling)
+            .ok_or_else(|| {
+                refused(format!(
+                    "tokenizer_config.json's `{key}` {spelling:?} is no token of tokenizer.json"
+                ))
+            })?;
+        Ok(Some(
+            u32::try_from(id).map_err(|_| refused("a token id past 32 bits"))?,
+        ))
+    };
+    let chat_template = match chat_template {
+        Some(template) => Some(template),
+        None => text_of(configuration, "chat_template").map(str::to_owned),
+    };
+
+    metadata.text("tokenizer.ggml.model", "gemma4");
+    metadata.array(
+        "tokenizer.ggml.tokens",
+        ValueType::String,
+        MetadataArray::String(
+            tokens
+                .iter()
+                .map(|token| token.as_bytes().to_vec().into_boxed_slice())
+                .collect(),
+        ),
+    );
+    metadata.array(
+        "tokenizer.ggml.scores",
+        ValueType::Float32,
+        MetadataArray::Float32(vec![-1000.0; tokens.len()]),
+    );
+    metadata.array(
+        "tokenizer.ggml.token_type",
+        ValueType::Int32,
+        MetadataArray::Int32(types),
+    );
+    metadata.array(
+        "tokenizer.ggml.merges",
+        ValueType::String,
+        MetadataArray::String(merges),
+    );
+    for (key, field) in [
+        ("tokenizer.ggml.bos_token_id", "bos_token"),
+        ("tokenizer.ggml.eos_token_id", "eos_token"),
+        ("tokenizer.ggml.unknown_token_id", "unk_token"),
+        ("tokenizer.ggml.padding_token_id", "pad_token"),
+        ("tokenizer.ggml.mask_token_id", "mask_token"),
+    ] {
+        if let Some(id) = id_of(field)? {
+            metadata.unsigned(key, id);
+        }
+    }
+    if let Some(template) = chat_template {
+        metadata.text("tokenizer.chat_template", &template);
+    }
+    metadata.flag("tokenizer.ggml.add_space_prefix", false);
+    metadata.flag("tokenizer.ggml.add_bos_token", true);
+    Ok(())
+}
+
+/// The GGUF name of a Gemma 4 text tensor (after its prefix), or `None` for a name the family does not hold.
+fn gemma4_gguf_name(published: &str) -> Option<String> {
+    let (stem, companion) = match published.rsplit_once('.') {
+        Some((stem, "scales")) => (format!("{stem}.weight"), Some("scales")),
+        Some((stem, "biases")) => (format!("{stem}.weight"), Some("biases")),
+        _ => (published.to_owned(), None),
+    };
+    let named = if let Some(rest) = stem.strip_prefix("layers.") {
+        let (layer, part) = rest.split_once('.')?;
+        let layer = layer.parse::<usize>().ok()?;
+        let (_, gguf) = GEMMA_LAYER_NAMES.iter().find(|(name, _)| *name == part)?;
+        format!("blk.{layer}.{gguf}")
+    } else {
+        let (_, gguf) = GEMMA_GLOBAL_NAMES.iter().find(|(name, _)| *name == stem)?;
+        (*gguf).to_owned()
+    };
+    match companion {
+        None => Some(named),
+        Some(part) => Some(format!("{}.{part}", named.strip_suffix(".weight")?)),
+    }
+}
+
+/// A shard tensor's GGUF type: its safetensors type, an MLX code word read as the same 32 bits.
+fn type_of(dtype: SafetensorsDtype) -> Option<QuantizationType> {
+    match dtype {
+        SafetensorsDtype::U32 | SafetensorsDtype::I32 => Some(QuantizationType::I32),
+        SafetensorsDtype::Bf16 => Some(QuantizationType::Bf16),
+        SafetensorsDtype::F16 => Some(QuantizationType::F16),
+        SafetensorsDtype::F32 => Some(QuantizationType::F32),
+        _ => None,
+    }
+}
+
+/// One tensor of the document before its place in the stream.
+struct Placed {
+    name: String,
+    dimensions: Vec<u64>,
+    quantization: QuantizationType,
+    length: u64,
+    backing: Backing,
+}
+
+/// The shard files a release names: its index's members, or its one `model.safetensors`.
+fn shard_names(directory: &Path) -> Result<Vec<(String, Vec<String>)>, ReleaseError> {
+    let index_path = directory.join("model.safetensors.index.json");
+    if !index_path.is_file() {
+        return Ok(vec![("model.safetensors".to_owned(), Vec::new())]);
+    }
+    let index = json_of(
+        &read_file(directory, "model.safetensors.index.json")?,
+        "model.safetensors.index.json",
+    )?;
+    let map = member(
+        object(&index, "model.safetensors.index.json")?,
+        "weight_map",
+    )
+    .and_then(JsonValue::as_object)
+    .ok_or_else(|| refused("model.safetensors.index.json declares no `weight_map`"))?;
+    let mut shards: Vec<(String, Vec<String>)> = Vec::new();
+    for (tensor, shard) in map {
+        let shard = shard
+            .as_text()
+            .ok_or_else(|| refused(format!("the index places {tensor} in no file")))?;
+        if shard.contains('/') || shard.contains('\\') || shard.starts_with('.') {
+            return Err(refused(format!(
+                "the index places {tensor} in {shard:?}, outside the release directory"
+            )));
+        }
+        match shards.iter_mut().find(|(name, _)| name == shard) {
+            Some((_, names)) => names.push(tensor.clone()),
+            None => shards.push((shard.to_owned(), vec![tensor.clone()])),
+        }
+    }
+    shards.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(shards)
+}
+
+/// **Reads a release directory as a model's document and the bytes it is served from.**
+///
+/// # Errors
+///
+/// The first file that cannot be read, or the first thing the door does not read, by name.
+pub fn read_release(directory: &Path) -> Result<(GgufDocument, ReleaseFiles), ReleaseError> {
+    let parts = release_parts(directory)?;
+    let ReleaseParts {
+        sources,
+        metadata,
+        tensors,
+        files,
+    } = parts;
+    let tensor_sha256 = hash_tensors(&files, &tensors)?;
+    let mut content = Sha256::new();
+    content.update(b"tentaforge safetensors release\0");
+    for (name, bytes) in &sources {
+        content.update(name.as_bytes());
+        content.update((bytes.len() as u64).to_le_bytes());
+        content.update(Sha256::digest(bytes));
+    }
+    for (tensor, digest) in tensors.iter().zip(&tensor_sha256) {
+        content.update(tensor.name.as_bytes());
+        content.update((tensor.quantization as u32).to_le_bytes());
+        for dimension in &tensor.dimensions {
+            content.update(dimension.to_le_bytes());
+        }
+        content.update(tensor.byte_len.to_le_bytes());
+        content.update(digest);
+    }
+    let document = GgufDocument::of_release(
+        files.total,
+        content.finalize().into(),
+        tensor_sha256,
+        metadata.entries,
+        metadata.arrays,
+        tensors,
+    );
+    Ok((document, files))
+}
+
+/// **A release directory's header**: its metadata and tensor directory as [`read_release`] gives them, no tensor's
+/// bytes read, for the decisions taken before admission (a model's class, its drafter, its prompt pass).
+///
+/// # Errors
+///
+/// As [`read_release`], but for the bytes it does not read.
+pub fn read_release_header(directory: &Path) -> Result<GgufHeader, ReleaseError> {
+    let parts = release_parts(directory)?;
+    Ok(GgufHeader {
+        version: 3,
+        file_len: parts.files.total,
+        data_offset: 0,
+        metadata: parts.metadata.entries,
+        arrays: parts.metadata.arrays,
+        tensors: parts.tensors,
+    })
+}
+
+/// What a release directory holds before any tensor is hashed.
+struct ReleaseParts {
+    /// The non-tensor files the content identity covers, by name.
+    sources: Vec<(&'static str, Vec<u8>)>,
+    metadata: Metadata,
+    tensors: Vec<TensorDescriptor>,
+    files: ReleaseFiles,
+}
+
+fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
+    let config_bytes = read_file(directory, "config.json")?;
+    let config = json_of(&config_bytes, "config.json")?;
+    let config = object(&config, "config.json")?;
+    let text = match member(config, "text_config") {
+        Some(text) => object(text, "config.json's `text_config`")?,
+        None => config,
+    };
+    let model_type = text_of(text, "model_type").unwrap_or_default();
+    if model_type != "gemma4_text" {
+        return Err(refused(format!(
+            "config.json's text model is `{model_type}`; a release directory is read for Gemma 4 (`gemma4_text`)"
+        )));
+    }
+    if let Some(quantization) = member(config, "quantization").and_then(JsonValue::as_object)
+        && let Some(mode) = text_of(quantization, "mode")
+        && mode != "affine"
+    {
+        return Err(refused(format!(
+            "config.json quantizes in MLX's `{mode}` mode; only `affine` is read"
+        )));
+    }
+    let mut metadata = Metadata::default();
+    let rope_factors = gemma4_metadata(text, &mut metadata)?;
+    let tokenizer_bytes = read_file(directory, "tokenizer.json")?;
+    let tokenizer_config_bytes = read_file(directory, "tokenizer_config.json")?;
+    let template_path = directory.join("chat_template.jinja");
+    let template_bytes = if template_path.is_file() {
+        Some(read_file(directory, "chat_template.jinja")?)
+    } else {
+        None
+    };
+    let chat_template = template_bytes
+        .as_ref()
+        .map(|bytes| {
+            String::from_utf8(bytes.clone())
+                .map_err(|_| refused("chat_template.jinja is not UTF-8"))
+        })
+        .transpose()?;
+    gemma4_tokenizer(
+        &tokenizer_bytes,
+        &tokenizer_config_bytes,
+        chat_template,
+        &mut metadata,
+    )?;
+
+    let mut shards = Vec::new();
+    let mut placed = Vec::new();
+    let mut towers = 0_usize;
+    for (index, (name, listed)) in shard_names(directory)?.into_iter().enumerate() {
+        let path = directory.join(&name);
+        let (length, data_offset, tensors) =
+            read_safetensors_directory(&path, SafetensorsLimits::default())
+                .map_err(|error| ReleaseError::Safetensors(name.clone(), error))?;
+        if !listed.is_empty() {
+            let mut declared: Vec<&str> =
+                tensors.iter().map(|tensor| tensor.name.as_str()).collect();
+            let mut named: Vec<&str> = listed.iter().map(String::as_str).collect();
+            declared.sort_unstable();
+            named.sort_unstable();
+            if declared != named {
+                return Err(refused(format!(
+                    "{name} does not hold exactly the tensors the index places in it"
+                )));
+            }
+        }
+        for tensor in &tensors {
+            if GEMMA4_TOWER_PREFIXES
+                .iter()
+                .any(|prefix| tensor.name.starts_with(prefix))
+            {
+                towers += 1;
+                continue;
+            }
+            let published = GEMMA4_TEXT_PREFIXES
+                .iter()
+                .find_map(|prefix| tensor.name.strip_prefix(prefix))
+                .ok_or_else(|| {
+                    refused(format!(
+                        "{name} holds {}, neither a text tensor of Gemma 4 nor a tower's",
+                        tensor.name
+                    ))
+                })?;
+            let gguf = gemma4_gguf_name(published).ok_or_else(|| {
+                refused(format!(
+                    "{} is no tensor of Gemma 4's text model",
+                    tensor.name
+                ))
+            })?;
+            let quantization = type_of(tensor.dtype).ok_or_else(|| {
+                refused(format!(
+                    "{} is stored as {:?}, which no Gemma 4 tensor is",
+                    tensor.name, tensor.dtype
+                ))
+            })?;
+            placed.push(Placed {
+                name: gguf,
+                dimensions: tensor.shape.iter().rev().copied().collect(),
+                quantization,
+                length: tensor.byte_len,
+                backing: Backing::Shard {
+                    shard: index,
+                    offset: data_offset + tensor.relative_offset,
+                },
+            });
+        }
+        let file = File::open(&path).map_err(|error| ReleaseError::Io(path.clone(), error))?;
+        shards.push(Shard { path, file, length });
+    }
+    if placed.is_empty() {
+        return Err(refused(format!(
+            "the release holds no text tensor ({towers} tower tensors)"
+        )));
+    }
+    if let Some(bytes) = rope_factors {
+        placed.push(Placed {
+            name: "rope_freqs.weight".to_owned(),
+            dimensions: vec![bytes.len() as u64 / 4],
+            quantization: QuantizationType::F32,
+            length: bytes.len() as u64,
+            backing: Backing::Bytes(bytes.into_boxed_slice()),
+        });
+    }
+    // globals first, then the blocks in order, each by name: one order for every release of a layout
+    placed.sort_by_key(|tensor| order_key(&tensor.name));
+
+    let mut tensors = Vec::with_capacity(placed.len());
+    let mut segments = Vec::with_capacity(placed.len());
+    let mut at = 0_u64;
+    for tensor in placed {
+        at = at.next_multiple_of(SEGMENT_ALIGNMENT);
+        tensors.push(TensorDescriptor {
+            name: tensor.name,
+            dimensions: tensor.dimensions,
+            quantization: tensor.quantization,
+            relative_offset: at,
+            byte_len: tensor.length,
+        });
+        segments.push(Segment {
+            start: at,
+            length: tensor.length,
+            backing: tensor.backing,
+        });
+        at += tensor.length;
+    }
+    let files = ReleaseFiles {
+        shards,
+        segments,
+        total: at,
+    };
+    let mut sources = vec![
+        ("config.json", config_bytes),
+        ("tokenizer.json", tokenizer_bytes),
+        ("tokenizer_config.json", tokenizer_config_bytes),
+    ];
+    if let Some(bytes) = template_bytes {
+        sources.push(("chat_template.jinja", bytes));
+    }
+    Ok(ReleaseParts {
+        sources,
+        metadata,
+        tensors,
+        files,
+    })
+}
+
+/// The document's order: globals, then blocks by layer, each group by name.
+fn order_key(name: &str) -> (usize, String) {
+    name.strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(layer, part)| Some((layer.parse::<usize>().ok()? + 1, part.to_owned())))
+        .unwrap_or_else(|| (0, name.to_owned()))
+}
+
+/// **Each tensor's SHA-256 over its bytes in the stream**, the tensors shared out over the host's cores.
+fn hash_tensors(
+    files: &ReleaseFiles,
+    tensors: &[TensorDescriptor],
+) -> Result<Vec<[u8; 32]>, ReleaseError> {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<io::Result<[u8; 32]>>>> = tensors
+        .iter()
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut buffer = vec![0_u8; HASH_CHUNK];
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(tensor) = tensors.get(index) else {
+                        return;
+                    };
+                    let digest = (|| {
+                        let mut hasher = Sha256::new();
+                        let mut done = 0_u64;
+                        while done < tensor.byte_len {
+                            let count =
+                                usize::try_from((tensor.byte_len - done).min(HASH_CHUNK as u64))
+                                    .map_err(|_| {
+                                        io::Error::other("a chunk past the address space")
+                                    })?;
+                            let chunk = buffer
+                                .get_mut(..count)
+                                .ok_or_else(|| io::Error::other("a chunk past its buffer"))?;
+                            files.read_exact_at(chunk, tensor.relative_offset + done)?;
+                            hasher.update(&*chunk);
+                            done += count as u64;
+                        }
+                        Ok(hasher.finalize().into())
+                    })();
+                    if let Some(slot) = results.get(index)
+                        && let Ok(mut slot) = slot.lock()
+                    {
+                        *slot = Some(digest);
+                    }
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .zip(tensors)
+        .map(|(slot, tensor)| match slot.into_inner().ok().flatten() {
+            Some(Ok(digest)) => Ok(digest),
+            Some(Err(error)) => Err(ReleaseError::Io(PathBuf::from(&tensor.name), error)),
+            None => Err(refused(format!("{} was not hashed", tensor.name))),
+        })
+        .collect()
+}

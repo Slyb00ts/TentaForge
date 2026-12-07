@@ -19,7 +19,7 @@ use std::io;
 /// `seek_read` and `seek_write`, which move a cursor that nothing here reads.
 #[cfg(windows)]
 #[allow(dead_code)]
-mod positional {
+pub(crate) mod positional {
     use std::fs::File;
     use std::io;
     use std::os::windows::fs::FileExt as WindowsFileExt;
@@ -79,8 +79,66 @@ pub struct FrozenGguf {
     original: FrozenCompleted,
 }
 
+/// **What an admitted model's bytes are read from**: one GGUF file, or a release directory's shards.
+enum FrozenRead {
+    Path(Box<crate::gguf::owning::CompletedPathRead>),
+    Release {
+        document: GgufDocument,
+        files: crate::ReleaseFiles,
+    },
+}
+
+impl FrozenRead {
+    const fn document(&self) -> &GgufDocument {
+        match self {
+            Self::Path(read) => read.document(),
+            Self::Release { document, .. } => document,
+        }
+    }
+    const fn files(&self) -> WeightFiles<'_> {
+        match self {
+            Self::Path(read) => WeightFiles::File(read.file()),
+            Self::Release { files, .. } => WeightFiles::Release(files),
+        }
+    }
+}
+
+/// **The bytes a payload read reaches**: the admitted file, whose length is checked unchanged at every read, or a
+/// release's virtual stream, whose shards are.
+#[derive(Clone, Copy, Debug)]
+enum WeightFiles<'a> {
+    File(&'a File),
+    Release(&'a crate::ReleaseFiles),
+}
+
+impl WeightFiles<'_> {
+    fn read_exact_at(
+        self,
+        destination: &mut [u8],
+        offset: u64,
+        admitted_len: u64,
+    ) -> Result<(), PayloadError> {
+        match self {
+            Self::File(file) => {
+                let current_len = file.metadata().map_err(PayloadError::Io)?.len();
+                if current_len != admitted_len {
+                    return Err(PayloadError::FileLengthMismatch {
+                        expected: admitted_len,
+                        actual: current_len,
+                    });
+                }
+                file.read_exact_at(destination, offset)
+                    .map_err(PayloadError::Io)
+            }
+            Self::Release(files) => files
+                .read_exact_at(destination, offset)
+                .map_err(PayloadError::Io),
+        }
+    }
+}
+
 struct FrozenCompleted {
-    read: crate::gguf::owning::CompletedPathRead,
+    read: FrozenRead,
     rope_frequency_base: f32,
     rms_norm_epsilon: f32,
     recognised: crate::RecognisedModel,
@@ -113,7 +171,7 @@ struct FrozenCompleted {
 
 #[derive(Clone, Copy, Debug)]
 pub struct FrozenPayloadSource<'owner> {
-    file: &'owner File,
+    file: WeightFiles<'owner>,
     document: &'owner GgufDocument,
     recognised: &'owner crate::RecognisedModel,
     rope_frequency_base: f32,
@@ -133,6 +191,9 @@ impl FrozenGguf {
             return Err(FrozenInterrupted::Reentry);
         }
         original.entered = true;
+        if let Some(path) = original.release_path.take() {
+            return open_release(original, &path);
+        }
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let Some(read) = original.read.as_mut() else {
                 return Err(FrozenInterrupted::Reentry);
@@ -202,7 +263,7 @@ impl FrozenGguf {
 
     pub const fn payload_source(&self) -> FrozenPayloadSource<'_> {
         FrozenPayloadSource {
-            file: self.original.read.file(),
+            file: self.original.read.files(),
             document: self.original.read.document(),
             recognised: &self.original.recognised,
             rope_frequency_base: self.original.rope_frequency_base,
@@ -211,8 +272,93 @@ impl FrozenGguf {
     }
 }
 
+/// **Opens a release directory** (`crate::release`): its document read and recognised by its own metadata, as a
+/// GGUF file's is; no directory is lent to an early pass, which reads one file.
+fn open_release(
+    original: &mut FrozenGgufConstruction,
+    path: &std::path::Path,
+) -> Result<(), FrozenInterrupted> {
+    let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (document, files) = match crate::read_release(path) {
+            Ok(read) => read,
+            Err(cause) => {
+                original.release_error = Some(cause);
+                return Err(FrozenInterrupted::Release);
+            }
+        };
+        let family = match validate_frozen(&document) {
+            Ok(recognised) => {
+                let family = recognised.family;
+                original.recognised = Some(recognised);
+                family
+            }
+            Err(cause) => {
+                original.profile_error = Some(cause);
+                return Err(FrozenInterrupted::Profile);
+            }
+        };
+        match declared_rope_frequency_base(&document, family) {
+            Ok(value) => original.rope_frequency_base = Some(value),
+            Err(cause) => {
+                original.profile_error = Some(cause);
+                return Err(FrozenInterrupted::Profile);
+            }
+        }
+        match declared_rms_norm_epsilon(&document, family) {
+            Ok(value) => original.rms_norm_epsilon = Some(value),
+            Err(cause) => {
+                original.profile_error = Some(cause);
+                return Err(FrozenInterrupted::Profile);
+            }
+        }
+        original.release = Some((document, files));
+        original.complete = true;
+        Ok(())
+    }));
+    match reply {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(cause)) => {
+            original.interruption = Some(cause);
+            Err(cause)
+        }
+        Err(payload) => {
+            original.panic = Some(payload);
+            original.interruption = Some(FrozenInterrupted::Panic);
+            Err(FrozenInterrupted::Panic)
+        }
+    }
+}
+
 impl FrozenGgufConstruction {
-    pub fn into_ready(self) -> FrozenOutcome {
+    pub fn into_ready(mut self) -> FrozenOutcome {
+        if self.is_complete()
+            && let Some((document, files)) = self.release.take()
+        {
+            return match (
+                self.rope_frequency_base,
+                self.rms_norm_epsilon,
+                self.recognised.take(),
+            ) {
+                (Some(rope), Some(rms), Some(recognised)) => FrozenOutcome::Ready(FrozenGguf {
+                    original: FrozenCompleted {
+                        read: FrozenRead::Release { document, files },
+                        rope_frequency_base: rope,
+                        rms_norm_epsilon: rms,
+                        recognised,
+                        entered: self.entered,
+                        complete: self.complete,
+                        interruption: self.interruption,
+                        profile_error: self.profile_error,
+                        panic: self.panic,
+                    },
+                }),
+                (_, _, recognised) => {
+                    self.recognised = recognised;
+                    self.release = Some((document, files));
+                    FrozenOutcome::Interrupted(self)
+                }
+            };
+        }
         if !self.is_complete()
             || self.ready.as_ref().is_none_or(|ready| !ready.is_path())
             || self.rope_frequency_base.is_none()
@@ -232,13 +378,16 @@ impl FrozenGgufConstruction {
             interruption,
             profile_error,
             panic,
+            release_path,
+            release,
+            release_error,
         } = self;
         match (ready, rope_frequency_base, rms_norm_epsilon, recognised) {
             (Some(ready), Some(rope), Some(rms), Some(recognised)) => match ready.into_path() {
                 crate::gguf::owning::PathReadCompletion::Ready(read) => {
                     FrozenOutcome::Ready(FrozenGguf {
                         original: FrozenCompleted {
-                            read,
+                            read: FrozenRead::Path(Box::new(read)),
                             rope_frequency_base: rope,
                             rms_norm_epsilon: rms,
                             recognised,
@@ -262,6 +411,9 @@ impl FrozenGgufConstruction {
                         interruption,
                         profile_error,
                         panic,
+                        release_path,
+                        release,
+                        release_error,
                     })
                 }
             },
@@ -277,6 +429,9 @@ impl FrozenGgufConstruction {
                     interruption,
                     profile_error,
                     panic,
+                    release_path,
+                    release,
+                    release_error,
                 })
             }
         }
@@ -306,16 +461,8 @@ impl<'owner> FrozenPayloadSource<'owner> {
     /// file; content changes at the same length are left for later artifact hash verification.
     pub fn read_into(&self, offset: u64, destination: &mut [u8]) -> Result<(), PayloadError> {
         checked_read_range(offset, destination.len(), self.file_len())?;
-        let current_len = self.file.metadata().map_err(PayloadError::Io)?.len();
-        if current_len != self.file_len() {
-            return Err(PayloadError::FileLengthMismatch {
-                expected: self.file_len(),
-                actual: current_len,
-            });
-        }
         self.file
-            .read_exact_at(destination, offset)
-            .map_err(PayloadError::Io)
+            .read_exact_at(destination, offset, self.file_len())
     }
 
     /// The rotary frequency base **this file declares**, proven at admission to be the one the
@@ -444,6 +591,9 @@ pub mod test_support {
             interruption: None,
             profile_error: None,
             panic: None,
+            release_path: None,
+            release: None,
+            release_error: None,
         }
         .into_ready()
     }
@@ -491,6 +641,10 @@ impl FrozenGguf {
     pub const fn document(&self) -> &GgufDocument {
         self.original.read.document()
     }
+    /// Whether the model was admitted from a release directory rather than a GGUF file.
+    pub const fn is_release(&self) -> bool {
+        matches!(self.original.read, FrozenRead::Release { .. })
+    }
     pub fn tensor(&self, name: &str) -> Result<TensorPayload<'_>, PayloadError> {
         self.payload_source().tensor(name)
     }
@@ -498,7 +652,7 @@ impl FrozenGguf {
 
 #[derive(Clone, Copy, Debug)]
 pub struct TensorPayload<'a> {
-    file: &'a File,
+    file: WeightFiles<'a>,
     admitted_file_len: u64,
     data_offset: u64,
     descriptor: &'a TensorDescriptor,
@@ -543,16 +697,8 @@ impl TensorPayload<'_> {
             .checked_add(self.descriptor.relative_offset)
             .and_then(|start| start.checked_add(offset))
             .ok_or(PayloadError::ArithmeticOverflow)?;
-        let current_len = self.file.metadata().map_err(PayloadError::Io)?.len();
-        if current_len != self.admitted_file_len {
-            return Err(PayloadError::FileLengthMismatch {
-                expected: self.admitted_file_len,
-                actual: current_len,
-            });
-        }
         self.file
-            .read_exact_at(destination, absolute)
-            .map_err(PayloadError::Io)
+            .read_exact_at(destination, absolute, self.admitted_file_len)
     }
 }
 
@@ -663,7 +809,7 @@ mod tests {
             },
         };
         FrozenPayloadSource {
-            file,
+            file: WeightFiles::File(file),
             document,
             recognised: &NONE,
             rope_frequency_base: 1.0,
@@ -788,19 +934,13 @@ mod tests {
         let (path, file, document) = retained_file("length", &bytes);
         let model = admitted(&file, document.document());
         let mut destination = [0xaa; 1];
-        model
-            .file
-            .set_len(bytes.len() as u64 - 1)
-            .expect("truncate file");
+        file.set_len(bytes.len() as u64 - 1).expect("truncate file");
         assert!(matches!(
             model.read_into(32, &mut destination),
             Err(PayloadError::FileLengthMismatch { .. })
         ));
         assert_eq!(destination, [0xaa; 1]);
-        model
-            .file
-            .set_len(bytes.len() as u64 + 1)
-            .expect("grow file");
+        file.set_len(bytes.len() as u64 + 1).expect("grow file");
         assert!(matches!(
             model.read_into(32, &mut destination),
             Err(PayloadError::FileLengthMismatch { .. })
@@ -829,7 +969,7 @@ mod tests {
         };
         let admitted_file_len = file.metadata().expect("temporary metadata").len();
         let payload = TensorPayload {
-            file: &file,
+            file: WeightFiles::File(&file),
             admitted_file_len,
             data_offset: 0,
             descriptor: &descriptor,
@@ -878,7 +1018,7 @@ mod tests {
         };
         let admitted_file_len = file.metadata().expect("temporary metadata").len();
         let payload = TensorPayload {
-            file: &file,
+            file: WeightFiles::File(&file),
             admitted_file_len,
             data_offset: 0,
             descriptor: &descriptor,
@@ -919,7 +1059,7 @@ mod tests {
             byte_len: u64::MAX,
         };
         let payload = TensorPayload {
-            file: &file,
+            file: WeightFiles::File(&file),
             admitted_file_len: 0,
             data_offset: 0,
             descriptor: &descriptor,

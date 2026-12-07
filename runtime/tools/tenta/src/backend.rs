@@ -3599,7 +3599,10 @@ const fn memory_shared_by(integrated: Option<bool>, by_architecture: Option<bool
 /// host)` bytes for a model whose manifest's resident arena is `resident` bytes: a backend that stages group 13's chunks
 /// in an arena of that whole length and builds its weights from it at the seal holds both together until the seal ends
 /// (NVIDIA, by Spark's reading of 2026-11-19 on the GB10: about 38 GB against 19.4 GB of weights for the 27B Q4_K_M); on
-/// a card that shares the host's memory the arena is the card's memory, on a discrete card host memory. **A row a
+/// a card that shares the host's memory the arena is the card's memory, on a discrete card host memory. **NVIDIA stages
+/// only where `whole_arena`** (Gemma 4's program, or a load spanned over several cards): every other load of it places
+/// each weights write in its engine's buffers as it arrives and holds its constants alone (Spark, 2026-12-07: the 27B
+/// Q4_K_M's start held 4.5 GB of host memory at its peak where it held 22.3 GB). **A row a
 /// backend, each stated by its own session from its code**: `(0, 0)` for AMD, the Apple GPU and the CPU until theirs
 /// answer. The host holds the instant to the device's room before the load
 /// ([`crate::memory_ceiling::LoadPeak`]). **Whether the card's memory is the host's** is, for this row, the driver's
@@ -3613,10 +3616,15 @@ const fn memory_shared_by(integrated: Option<bool>, by_architecture: Option<bool
 /// invalid device, the failure was read as "discrete", and its five starts of 2026-11-19 ran the discrete row. **A
 /// query that fails, or that disagrees with the architecture, is said on stderr once a card, with the card and the
 /// ordinal asked, never mapped silently to an answer.**
-pub(crate) fn target_load_stage_bytes(backend: Backend, resident: u64, card: u64) -> (u64, u64) {
+pub(crate) fn target_load_stage_bytes(
+    backend: Backend,
+    resident: u64,
+    card: u64,
+    whole_arena: bool,
+) -> (u64, u64) {
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia => {
+        Backend::Nvidia if whole_arena => {
             let unified = card_shares_host_memory(backend, card);
             if unified {
                 (resident, 0)
@@ -3625,7 +3633,7 @@ pub(crate) fn target_load_stage_bytes(backend: Backend, resident: u64, card: u64
             }
         }
         _ => {
-            let _ = (resident, card);
+            let _ = (resident, card, whole_arena);
             (0, 0)
         }
     }

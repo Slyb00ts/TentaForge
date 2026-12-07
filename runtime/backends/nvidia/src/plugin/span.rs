@@ -671,10 +671,233 @@ impl<A: NvidiaArena> crate::dense::Gemma4Source for SealedImage<'_, A> {
     }
 }
 
+/// **Whether a load of the profile named `name` places its weights in its engine's buffers as they arrive** (its arena
+/// its constants alone): every one-card engine cut by [`cut_engine`]; Gemma 4's program and a voice read a sealed arena.
+pub(crate) fn streams(name: &str) -> bool {
+    name != crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
+        && name != crate::plugin::model_load::NVIDIA_VOICE_PROFILE
+}
+
+/// **How an engine's tensors are read whole from a load's records** (the whole road's read, and a streamed load's
+/// constants): through the weight source, as Whisper's planes and constants, as a tower's (its patch projection the sum
+/// of its taps), or as the post-norm encoder's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WholePull {
+    Weights,
+    Whisper,
+    Tower,
+    PostNorm,
+}
+
+impl WholePull {
+    /// Tensor `name` of `weights` read whole as its destination pulls it.
+    pub(crate) fn read<A: NvidiaArena>(
+        self,
+        weights: &mut ResidentWeights<'_, A>,
+        name: &str,
+        pull: crate::weight_fill::Pull,
+    ) -> Result<crate::weight_fill::Pulled, EngineError> {
+        match self {
+            Self::Weights => crate::weight_fill::pull_from(weights, name, pull),
+            Self::Whisper => crate::whisper::whisper_pull(weights, name, pull),
+            Self::Tower => crate::vision::tower_pull(weights, name, pull),
+            Self::PostNorm => crate::vision::pull_tensor(weights, name, pull),
+        }
+    }
+}
+
+/// **Why a sealed model's profile runs on one card only**, by name; `None` for one a tensor group computes.
+fn one_card_only<A: NvidiaArena>(sealed: &NvidiaSealedModel<A>) -> Option<&'static str> {
+    let name = sealed.profile.name;
+    if name == crate::plugin::model_load::NVIDIA_WHISPER_PROFILE {
+        Some("the Whisper engine runs on one card; a tensor group of it is not built")
+    } else if name == crate::plugin::model_load::NVIDIA_VISION_PROFILE {
+        Some("the vision tower runs on one card; a tensor group of it is not built")
+    } else if name == crate::plugin::model_load::NVIDIA_POST_NORM_PROFILE {
+        Some("the post-norm encoder runs on one card; a tensor group of it is not built")
+    } else if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&name) {
+        Some("the encoder runs on one card; a tensor group of it is not built")
+    } else if sealed.shape.is_dense() {
+        Some("the dense engine runs on one card; a tensor group of it is not built")
+    } else {
+        None
+    }
+}
+
+/// **The engine of a model on one card, cut before its weights are read** ([`crate::weight_fill::EngineCut`]), and how its
+/// tensors are read whole: `sealed` is asked only its records' shapes and its constants. A sealed load fills it from its
+/// arena ([`seal_engine`]); a load that places its weights as they arrive fills its constants at once and its weights
+/// as they come. Gemma 4 and a tensor group are not cut here.
+///
+/// # Errors
+/// What the engine refuses before a weight is read (crossing as `NotComputed` with its message), or a driver refusal.
+pub(crate) fn cut_engine<A: NvidiaArena>(
+    card: &Arc<Card>,
+    sealed: &NvidiaSealedModel<A>,
+    limits: EngineLimits,
+    state_format: crate::emitter::kernels::recurrence::StateFormat,
+    (kv_e4m3, one_budget): (bool, bool),
+    activation: Option<crate::encoder::Activation>,
+    attention: crate::encoder::EncoderAttention,
+) -> NvidiaResult<(
+    crate::weight_fill::EngineCut<NvidiaResidentEngine>,
+    WholePull,
+)> {
+    let mut weights = ResidentWeights::of(sealed);
+    let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_WHISPER_PROFILE {
+        let speech = sealed.metadata.speech.as_ref().ok_or_else(|| {
+            NvidiaRefusal::NotComputed("a Whisper model carries the speech block".to_owned())
+        })?;
+        if speech.weight_form != tenta_execution_artifact::WEIGHT_FORM_FP16 {
+            return Err(NvidiaRefusal::NotComputed(
+                "the NVIDIA engine reads fp16 Whisper planes only".to_owned(),
+            ));
+        }
+        let width = |value: u32| value as usize;
+        let shape = crate::whisper::NvidiaWhisperShape {
+            vocabulary: width(speech.vocabulary),
+            audio_context: width(speech.audio_context),
+            audio_state: width(speech.audio_state),
+            audio_heads: width(speech.audio_heads),
+            audio_layers: width(speech.audio_layers),
+            text_context: width(speech.text_context),
+            text_state: width(speech.text_state),
+            text_heads: width(speech.text_heads),
+            text_layers: width(speech.text_layers),
+            mel_bins: width(speech.mel_bins),
+        };
+        return crate::whisper::NvidiaWhisperEngine::cut(
+            card,
+            shape,
+            &mut weights,
+            limits.seats,
+            limits.max_rows,
+        )
+        .map(|cut| {
+            (
+                cut.map(|engine| NvidiaResidentEngine::Whisper(Box::new(engine))),
+                WholePull::Whisper,
+            )
+        })
+        .map_err(not_computed);
+    }
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_VISION_PROFILE {
+        let vision = sealed.metadata.vision.as_ref().ok_or_else(|| {
+            NvidiaRefusal::NotComputed("a vision tower model carries the vision block".to_owned())
+        })?;
+        if vision.spatial_merge != 2 || vision.channels != 3 {
+            return Err(NvidiaRefusal::NotComputed(
+                "the NVIDIA tower merges 2 x 2 patches of 3 channels".to_owned(),
+            ));
+        }
+        let width = |value: u32| value as usize;
+        let shape = crate::vision::NvidiaVisionShape {
+            hidden: width(vision.hidden),
+            heads: width(vision.heads),
+            ffn: width(vision.feed_forward),
+            blocks: width(vision.blocks),
+            patch_values: width(vision.patch_values()),
+            position_side: width(vision.position_side),
+            projection: width(vision.projection),
+            epsilon: f32::from_bits(vision.epsilon_bits),
+            rope_theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
+            max_rows: width(vision.max_rows),
+        };
+        let max_patches = usize::try_from(vision.max_patches()).map_err(|_| {
+            NvidiaRefusal::NotComputed("the tower's window is past the host".into())
+        })?;
+        return crate::vision::NvidiaVisionEngine::cut(
+            card,
+            shape,
+            limits.seats,
+            max_patches,
+            limits.pool_blocks,
+        )
+        .map(|cut| {
+            (
+                cut.map(|engine| NvidiaResidentEngine::Vision(Box::new(engine))),
+                WholePull::Tower,
+            )
+        })
+        .map_err(not_computed);
+    }
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_POST_NORM_PROFILE {
+        let block = sealed.metadata.post_norm.as_ref().ok_or_else(|| {
+            NvidiaRefusal::NotComputed("a post-norm model carries the post-norm block".to_owned())
+        })?;
+        let shape = crate::post_norm::NvidiaPostNormShape::of(block).map_err(not_computed)?;
+        return crate::post_norm::NvidiaPostNormEngine::cut(card, shape, shape.pass_rows())
+            .map(|cut| {
+                (
+                    cut.map(|engine| NvidiaResidentEngine::PostNorm(Box::new(engine))),
+                    WholePull::PostNorm,
+                )
+            })
+            .map_err(not_computed);
+    }
+    if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&sealed.profile.name) {
+        let encoder_shape = encoder_shape_of(
+            sealed.profile.name,
+            &sealed.shape,
+            &sealed.metadata,
+            limits.max_blocks,
+            attention,
+        )?;
+        return crate::encoder::NvidiaEncoderEngine::cut(
+            card,
+            &encoder_shape,
+            &mut weights,
+            activation.unwrap_or(crate::encoder::Activation::Half),
+            attention,
+        )
+        .map(|cut| {
+            (
+                cut.map(|engine| NvidiaResidentEngine::Encoder(Box::new(engine))),
+                WholePull::Weights,
+            )
+        })
+        .map_err(not_computed);
+    }
+    if sealed.shape.is_dense() {
+        return crate::dense::DenseEngine::cut(
+            card,
+            &sealed.shape.dense(),
+            &mut weights,
+            limits,
+            None,
+            (kv_e4m3, one_budget),
+        )
+        .map(|cut| {
+            (
+                cut.map(|engine| NvidiaResidentEngine::Dense(Box::new(engine))),
+                WholePull::Weights,
+            )
+        })
+        .map_err(not_computed);
+    }
+    Engine::cut(
+        card,
+        &sealed.shape,
+        &mut weights,
+        (limits, None),
+        state_format,
+        (kv_e4m3, one_budget),
+    )
+    .map(|cut| {
+        (
+            cut.map(|engine| NvidiaResidentEngine::Card(Box::new(engine))),
+            WholePull::Weights,
+        )
+    })
+    .map_err(not_computed)
+}
+
 #[allow(clippy::too_many_arguments)]
-/// **The engine of a sealed model**: on `card` alone, or, when the load was spanned, a tensor group over `cards` (the
-/// host's list, rank zero `card`), its ranks placed on the cards by [`rank_order`] and named on standard error, each
-/// rank built from its shards of the sealed arena, held to its placement, and every link timed.
+/// **The engine of a sealed model, its weights read whole from the sealed arena**: on `card` alone ([`cut_engine`],
+/// then filled), or, when the load was spanned, a tensor group over `cards` (the host's list, rank zero `card`), its
+/// ranks placed on the cards by [`rank_order`] and named on standard error, each rank built from its shards of the sealed
+/// arena, held to its placement, and every link timed.
 ///
 /// # Errors
 /// What the engine refuses (crossing as `NotComputed` with its message), a rank that read another figure than its
@@ -691,7 +914,6 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     activation: Option<crate::encoder::Activation>,
     attention: crate::encoder::EncoderAttention,
 ) -> NvidiaResult<NvidiaResidentEngine> {
-    let mut weights = ResidentWeights::of(sealed);
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
     // **Gemma 4's text program on the dense engine** (profile kind 16, ADR-0016 amendment of 2026-12-02): one card, a
     // half-precision pool, built from the sealed arena's two spans, read in place one tensor at a time as the image the program reads (each source
@@ -723,171 +945,37 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
         .map(|engine| NvidiaResidentEngine::Dense(Box::new(engine)))
         .map_err(not_computed);
     }
-    if kv_e4m3 && cards.is_some() {
+    let Some(cards) = cards else {
+        let (cut, pull) = cut_engine(
+            card,
+            sealed,
+            limits,
+            state_format,
+            (kv_e4m3, one_budget),
+            activation,
+            attention,
+        )?;
+        let mut weights = ResidentWeights::of(sealed);
+        return cut
+            .filled_with(&mut |name, wanted| pull.read(&mut weights, name, wanted))
+            .map_err(not_computed);
+    };
+    if kv_e4m3 {
         return Err(NvidiaRefusal::NotComputed(
             "the E4M3 key/value cache is built for one card; a tensor group of it is not built"
                 .to_owned(),
         ));
     }
-    if sealed.profile.name == crate::plugin::model_load::NVIDIA_WHISPER_PROFILE {
-        if cards.is_some() {
-            return Err(NvidiaRefusal::NotComputed(
-                "the Whisper engine runs on one card; a tensor group of it is not built".to_owned(),
-            ));
-        }
-        let speech = sealed.metadata.speech.as_ref().ok_or_else(|| {
-            NvidiaRefusal::NotComputed("a Whisper model carries the speech block".to_owned())
-        })?;
-        if speech.weight_form != tenta_execution_artifact::WEIGHT_FORM_FP16 {
-            return Err(NvidiaRefusal::NotComputed(
-                "the NVIDIA engine reads fp16 Whisper planes only".to_owned(),
-            ));
-        }
-        let width = |value: u32| value as usize;
-        let shape = crate::whisper::NvidiaWhisperShape {
-            vocabulary: width(speech.vocabulary),
-            audio_context: width(speech.audio_context),
-            audio_state: width(speech.audio_state),
-            audio_heads: width(speech.audio_heads),
-            audio_layers: width(speech.audio_layers),
-            text_context: width(speech.text_context),
-            text_state: width(speech.text_state),
-            text_heads: width(speech.text_heads),
-            text_layers: width(speech.text_layers),
-            mel_bins: width(speech.mel_bins),
-        };
-        return crate::whisper::NvidiaWhisperEngine::from_tensors(
-            card,
-            shape,
-            &mut weights,
-            limits.seats,
-            limits.max_rows,
-        )
-        .map(|engine| NvidiaResidentEngine::Whisper(Box::new(engine)))
-        .map_err(not_computed);
+    if let Some(why) = one_card_only(sealed) {
+        return Err(NvidiaRefusal::NotComputed(why.to_owned()));
     }
-    if sealed.profile.name == crate::plugin::model_load::NVIDIA_VISION_PROFILE {
-        if cards.is_some() {
-            return Err(NvidiaRefusal::NotComputed(
-                "the vision tower runs on one card; a tensor group of it is not built".to_owned(),
-            ));
-        }
-        let vision = sealed.metadata.vision.as_ref().ok_or_else(|| {
-            NvidiaRefusal::NotComputed("a vision tower model carries the vision block".to_owned())
-        })?;
-        if vision.spatial_merge != 2 || vision.channels != 3 {
-            return Err(NvidiaRefusal::NotComputed(
-                "the NVIDIA tower merges 2 x 2 patches of 3 channels".to_owned(),
-            ));
-        }
-        let width = |value: u32| value as usize;
-        let shape = crate::vision::NvidiaVisionShape {
-            hidden: width(vision.hidden),
-            heads: width(vision.heads),
-            ffn: width(vision.feed_forward),
-            blocks: width(vision.blocks),
-            patch_values: width(vision.patch_values()),
-            position_side: width(vision.position_side),
-            projection: width(vision.projection),
-            epsilon: f32::from_bits(vision.epsilon_bits),
-            rope_theta: f64::from(f32::from_bits(vision.rope_theta_bits)),
-            max_rows: width(vision.max_rows),
-        };
-        let max_patches = usize::try_from(vision.max_patches()).map_err(|_| {
-            NvidiaRefusal::NotComputed("the tower's window is past the host".into())
-        })?;
-        return crate::vision::NvidiaVisionEngine::from_tensors(
-            card,
-            shape,
-            &mut weights,
-            limits.seats,
-            max_patches,
-            limits.pool_blocks,
-        )
-        .map(|engine| NvidiaResidentEngine::Vision(Box::new(engine)))
-        .map_err(not_computed);
-    }
-    if sealed.profile.name == crate::plugin::model_load::NVIDIA_POST_NORM_PROFILE {
-        if cards.is_some() {
-            return Err(NvidiaRefusal::NotComputed(
-                "the post-norm encoder runs on one card; a tensor group of it is not built"
-                    .to_owned(),
-            ));
-        }
-        let block = sealed.metadata.post_norm.as_ref().ok_or_else(|| {
-            NvidiaRefusal::NotComputed("a post-norm model carries the post-norm block".to_owned())
-        })?;
-        let shape = crate::post_norm::NvidiaPostNormShape::of(block).map_err(not_computed)?;
-        return crate::post_norm::NvidiaPostNormEngine::from_tensors(
-            card,
-            shape,
-            &mut weights,
-            shape.pass_rows(),
-        )
-        .map(|engine| NvidiaResidentEngine::PostNorm(Box::new(engine)))
-        .map_err(not_computed);
-    }
-    if crate::plugin::model_load::ENCODER_PROFILE_NAMES.contains(&sealed.profile.name) {
-        if cards.is_some() {
-            return Err(NvidiaRefusal::NotComputed(
-                "the encoder runs on one card; a tensor group of it is not built".to_owned(),
-            ));
-        }
-        let encoder_shape = encoder_shape_of(
-            sealed.profile.name,
-            &sealed.shape,
-            &sealed.metadata,
-            limits.max_blocks,
-            attention,
-        )?;
-        return crate::encoder::NvidiaEncoderEngine::from_source(
-            card,
-            &encoder_shape,
-            &mut weights,
-            activation.unwrap_or(crate::encoder::Activation::Half),
-            attention,
-        )
-        .map(|engine| NvidiaResidentEngine::Encoder(Box::new(engine)))
-        .map_err(not_computed);
-    }
-    if sealed.shape.is_dense() {
-        if cards.is_some() {
-            return Err(NvidiaRefusal::NotComputed(
-                "the dense engine runs on one card; a tensor group of it is not built".to_owned(),
-            ));
-        }
-        return crate::dense::DenseEngine::from_source_kv_budget(
-            card,
-            &sealed.shape.dense(),
-            &mut weights,
-            limits,
-            None,
-            kv_e4m3,
-            one_budget,
-        )
-        .map(|engine| NvidiaResidentEngine::Dense(Box::new(engine)))
-        .map_err(not_computed);
-    }
-    if one_budget && cards.is_some() {
+    if one_budget {
         return Err(NvidiaRefusal::NotComputed(
             "the one-budget pool is built for one card; a tensor group of it is not built (the per-rank ledgers are the 3090's)"
                 .to_owned(),
         ));
     }
-    let Some(cards) = cards else {
-        return Engine::from_source_in_kv_budget(
-            card,
-            &sealed.shape,
-            &mut weights,
-            limits,
-            None,
-            state_format,
-            kv_e4m3,
-            one_budget,
-        )
-        .map(|engine| NvidiaResidentEngine::Card(Box::new(engine)))
-        .map_err(not_computed);
-    };
+    let mut weights = ResidentWeights::of(sealed);
     let expected =
         crate::tp::rank_weight_bytes(&sealed.shape, cards.len()).map_err(not_computed)?;
     let shapes = crate::tp::rank_shapes(&sealed.shape, cards.len()).map_err(not_computed)?;

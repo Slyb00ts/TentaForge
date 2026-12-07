@@ -39,7 +39,7 @@ use crate::emitter::kernels::{
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
-use crate::weight_fill::{Pull, Pulled, WeightFill, WeightForm};
+use crate::weight_fill::{EngineCut, Pull, Pulled, WeightFill, WeightForm};
 
 type R<T> = Result<T, EngineError>;
 
@@ -531,6 +531,30 @@ pub(crate) fn product_cut(
 ///
 /// # Errors
 /// What the source refuses, or a pull of another kind.
+/// **One tower tensor read whole as its destination pulls it**, the patch projection the sum of its two taps.
+pub(crate) fn tower_pull(source: &mut dyn VisionTensors, name: &str, pull: Pull) -> R<Pulled> {
+    if name != PATCH_TAPS[0] {
+        return pull_tensor(source, name, pull);
+    }
+    let [first, second] = PATCH_TAPS.map(|tap| source.matrix(tap));
+    let (first, second) = (first?, second?);
+    if second.rows != first.rows || second.columns != first.columns {
+        return Err(EngineError(
+            "the patch projection's two taps are not one shape".into(),
+        ));
+    }
+    Ok(Pulled::Floats {
+        values: first
+            .values
+            .iter()
+            .zip(&second.values)
+            .map(|(a, b)| a + b)
+            .collect(),
+        rows: first.rows,
+        columns: first.columns,
+    })
+}
+
 pub(crate) fn pull_tensor(source: &mut dyn VisionTensors, name: &str, pull: Pull) -> R<Pulled> {
     match pull {
         Pull::F32Matrix => {
@@ -622,6 +646,22 @@ impl NvidiaVisionEngine {
         max_patches: usize,
         pool_blocks: usize,
     ) -> R<Self> {
+        Self::cut(card, shape, seats, max_patches, pool_blocks)?
+            .filled_with(&mut |name, pull| tower_pull(source, name, pull))
+    }
+
+    /// **The tower cut, for its weights to be placed as they arrive** ([`EngineCut`]): what [`Self::from_tensors`] builds
+    /// before a tensor is read; its shapes are the tower's own.
+    ///
+    /// # Errors
+    /// As [`Self::from_tensors`], but for what the tensors' values refuse.
+    pub(crate) fn cut(
+        card: &Arc<Card>,
+        shape: NvidiaVisionShape,
+        seats: usize,
+        max_patches: usize,
+        pool_blocks: usize,
+    ) -> R<EngineCut<Self>> {
         // every buffer the build allocates is counted at what its allocation takes (the memory contract's C6): the
         // weights, and as step buffers the window's scratch (one window's table among it) and the seats' region of merged rows
         let weights_held = held::Held::open(card, HeldKind::Weights);
@@ -805,29 +845,7 @@ impl NvidiaVisionEngine {
             _small_steps: small_steps,
             _class_accounts: class_accounts,
         };
-        fill.fill_with(&mut |name, pull| {
-            if name != PATCH_TAPS[0] {
-                return pull_tensor(source, name, pull);
-            }
-            let [first, second] = PATCH_TAPS.map(|tap| source.matrix(tap));
-            let (first, second) = (first?, second?);
-            if second.rows != first.rows || second.columns != first.columns {
-                return Err(EngineError(
-                    "the patch projection's two taps are not one shape".into(),
-                ));
-            }
-            Ok(Pulled::Floats {
-                values: first
-                    .values
-                    .iter()
-                    .zip(&second.values)
-                    .map(|(a, b)| a + b)
-                    .collect(),
-                rows: first.rows,
-                columns: first.columns,
-            })
-        })?;
-        Ok(engine)
+        Ok(EngineCut::of(engine, fill))
     }
 
     /// **The bytes the tower's weights and its step buffers hold on the card**, as the build counted them

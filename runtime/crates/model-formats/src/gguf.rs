@@ -436,6 +436,30 @@ pub struct GgufDocument {
 }
 
 impl GgufDocument {
+    /// **A release directory's document** (`crate::release`): its metadata derived from the release's own
+    /// configuration and tokenizer files, its tensors laid out over a virtual stream with no header (`data_offset`
+    /// zero), the content digest and each tensor's digest the release reader took of the release's bytes.
+    pub(crate) fn of_release(
+        file_len: u64,
+        sha256: [u8; 32],
+        tensor_sha256: Vec<[u8; 32]>,
+        metadata: Vec<MetadataEntry>,
+        arrays: Vec<(String, MetadataArray)>,
+        tensors: Vec<TensorDescriptor>,
+    ) -> Self {
+        Self {
+            version: 3,
+            byte_order: GgufByteOrder::Little,
+            file_len,
+            data_offset: 0,
+            sha256,
+            tensor_sha256,
+            metadata,
+            arrays,
+            tensors,
+        }
+    }
+
     pub fn metadata(&self, key: &str) -> Option<&MetadataValue> {
         self.metadata_entry(key).map(|entry| &entry.value)
     }

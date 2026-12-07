@@ -376,8 +376,9 @@ impl BlockPlace {
 pub(crate) enum Storage {
     /// A matrix: any encoding, judged by the backend's product table at the load; companions allowed.
     Matrix,
-    /// A norm, bias or constant: `F32` only.
-    Float32,
+    /// A norm, bias or constant: `F32`, or `BF16` where the file stores it so (an MLX or Hugging Face release's
+    /// own norms; a backend widens it exactly at the load).
+    Vector,
 }
 
 /// **One rule of a family's tensor grammar.**
@@ -420,7 +421,7 @@ use GeometryTerm::{
     HalfHeadWidth, HeadWidth, Hidden, KvWidth, One, OutputWidth, PerLayerInput, PerLayerInputs,
     ProjectorWidth, QueryWidth, RecurrentChannels, RecurrentInner, State, ValueHeads, Vocabulary,
 };
-use Storage::{Float32, Matrix};
+use Storage::{Matrix, Vector};
 
 const EMBEDDING: TensorRule = rule(
     "token_embd.weight",
@@ -429,10 +430,10 @@ const EMBEDDING: TensorRule = rule(
     Matrix,
     true,
 );
-const OUTPUT_NORM: TensorRule = rule("output_norm.weight", Global, &[Hidden], Float32, true);
+const OUTPUT_NORM: TensorRule = rule("output_norm.weight", Global, &[Hidden], Vector, true);
 const UNTIED_HEAD: TensorRule = rule("output.weight", Global, &[Hidden, Vocabulary], Matrix, true);
-const ATTN_NORM: TensorRule = rule("attn_norm.weight", EveryBlock, &[Hidden], Float32, true);
-const FFN_NORM: TensorRule = rule("ffn_norm.weight", EveryBlock, &[Hidden], Float32, true);
+const ATTN_NORM: TensorRule = rule("attn_norm.weight", EveryBlock, &[Hidden], Vector, true);
+const FFN_NORM: TensorRule = rule("ffn_norm.weight", EveryBlock, &[Hidden], Vector, true);
 const ATTN_Q: TensorRule = rule(
     "attn_q.weight",
     Attention,
@@ -470,8 +471,8 @@ const FFN_DOWN: TensorRule = rule(
     Matrix,
     true,
 );
-const Q_NORM: TensorRule = rule("attn_q_norm.weight", Attention, &[HeadWidth], Float32, true);
-const K_NORM: TensorRule = rule("attn_k_norm.weight", OwnsKeys, &[HeadWidth], Float32, true);
+const Q_NORM: TensorRule = rule("attn_q_norm.weight", Attention, &[HeadWidth], Vector, true);
+const K_NORM: TensorRule = rule("attn_k_norm.weight", OwnsKeys, &[HeadWidth], Vector, true);
 
 /// **A causal Llama decoder** (Bielik): the standard block, an untied head.
 const LLAMA_DENSE: &[TensorRule] = &[
@@ -494,13 +495,7 @@ const LLAMA_DENSE: &[TensorRule] = &[
 const LLAMA_BIDIRECTIONAL: &[TensorRule] = &[
     EMBEDDING,
     OUTPUT_NORM,
-    rule(
-        "rope_freqs.weight",
-        Global,
-        &[HalfHeadWidth],
-        Float32,
-        false,
-    ),
+    rule("rope_freqs.weight", Global, &[HalfHeadWidth], Vector, false),
     rule("cls.output.weight", Global, &[Hidden, One], Matrix, false),
     ATTN_NORM,
     ATTN_Q,
@@ -531,7 +526,7 @@ const QWEN35_HYBRID: &[TensorRule] = &[
         "post_attention_norm.weight",
         EveryBlock,
         &[Hidden],
-        Float32,
+        Vector,
         true,
     ),
     rule(
@@ -564,11 +559,11 @@ const QWEN35_HYBRID: &[TensorRule] = &[
         "ssm_conv1d.weight",
         Recurrent,
         &[ConvKernel, RecurrentChannels],
-        Float32,
+        Vector,
         true,
     ),
-    rule("ssm_a", Recurrent, &[ValueHeads], Float32, true),
-    rule("ssm_dt.bias", Recurrent, &[ValueHeads], Float32, true),
+    rule("ssm_a", Recurrent, &[ValueHeads], Vector, true),
+    rule("ssm_dt.bias", Recurrent, &[ValueHeads], Vector, true),
     rule(
         "ssm_alpha.weight",
         Recurrent,
@@ -583,7 +578,7 @@ const QWEN35_HYBRID: &[TensorRule] = &[
         Matrix,
         true,
     ),
-    rule("ssm_norm.weight", Recurrent, &[State], Float32, true),
+    rule("ssm_norm.weight", Recurrent, &[State], Vector, true),
     rule(
         "ssm_out.weight",
         Recurrent,
@@ -601,13 +596,13 @@ const QWEN35_HYBRID: &[TensorRule] = &[
         Matrix,
         true,
     ),
-    rule("nextn.enorm.weight", Prediction, &[Hidden], Float32, true),
-    rule("nextn.hnorm.weight", Prediction, &[Hidden], Float32, true),
+    rule("nextn.enorm.weight", Prediction, &[Hidden], Vector, true),
+    rule("nextn.hnorm.weight", Prediction, &[Hidden], Vector, true),
     rule(
         "nextn.shared_head_norm.weight",
         Prediction,
         &[Hidden],
-        Float32,
+        Vector,
         true,
     ),
 ];
@@ -658,17 +653,17 @@ const GEMMA_LAYER_NORMS: [TensorRule; 6] = [
         "post_attention_norm.weight",
         EveryBlock,
         &[Hidden],
-        Float32,
+        Vector,
         true,
     ),
     FFN_NORM,
-    rule("post_ffw_norm.weight", EveryBlock, &[Hidden], Float32, true),
-    rule("post_norm.weight", PerLayerBlock, &[Hidden], Float32, true),
+    rule("post_ffw_norm.weight", EveryBlock, &[Hidden], Vector, true),
+    rule("post_norm.weight", PerLayerBlock, &[Hidden], Vector, true),
     rule(
         "layer_output_scale.weight",
         EveryBlock,
         &[One],
-        Float32,
+        Vector,
         true,
     ),
 ];
@@ -695,7 +690,7 @@ const GEMMA_EMBEDDING2: &[TensorRule] = &[
         "per_layer_proj_norm.weight",
         Global,
         &[PerLayerInput],
-        Float32,
+        Vector,
         true,
     ),
     GEMMA_LAYER_NORMS[0],
@@ -753,16 +748,10 @@ const GEMMA4_TEXT: &[TensorRule] = &[
         "per_layer_proj_norm.weight",
         PerLayerGlobal,
         &[PerLayerInput],
-        Float32,
+        Vector,
         true,
     ),
-    rule(
-        "rope_freqs.weight",
-        Global,
-        &[HalfHeadWidth],
-        Float32,
-        false,
-    ),
+    rule("rope_freqs.weight", Global, &[HalfHeadWidth], Vector, false),
     GEMMA_LAYER_NORMS[0],
     GEMMA_LAYER_NORMS[1],
     GEMMA_LAYER_NORMS[2],
@@ -811,20 +800,14 @@ const OLMOE_ROUTED: &[TensorRule] = &[
     ATTN_K,
     ATTN_V,
     ATTN_OUTPUT,
-    rule(
-        "attn_q_norm.weight",
-        Attention,
-        &[QueryWidth],
-        Float32,
-        true,
-    ),
-    rule("attn_k_norm.weight", OwnsKeys, &[KvWidth], Float32, true),
+    rule("attn_q_norm.weight", Attention, &[QueryWidth], Vector, true),
+    rule("attn_k_norm.weight", OwnsKeys, &[KvWidth], Vector, true),
     FFN_NORM,
     rule(
         "ffn_gate_inp.weight",
         EveryBlock,
         &[Hidden, ExpertCount],
-        Float32,
+        Vector,
         true,
     ),
     rule(
@@ -861,50 +844,44 @@ const ROBERTA_POST_NORM: &[TensorRule] = &[
         Matrix,
         true,
     ),
-    rule("token_embd_norm.weight", Global, &[Hidden], Float32, true),
-    rule("token_embd_norm.bias", Global, &[Hidden], Float32, true),
+    rule("token_embd_norm.weight", Global, &[Hidden], Vector, true),
+    rule("token_embd_norm.bias", Global, &[Hidden], Vector, true),
     rule("cls.dense.weight", Global, &[Hidden, Hidden], Matrix, true),
-    rule("cls.dense.bias", Global, &[Hidden], Float32, true),
+    rule("cls.dense.bias", Global, &[Hidden], Vector, true),
     rule("cls.output.weight", Global, &[Hidden, One], Matrix, true),
-    rule("cls.output.bias", Global, &[One], Float32, true),
+    rule("cls.output.bias", Global, &[One], Vector, true),
     ATTN_Q,
-    rule("attn_q.bias", Attention, &[QueryWidth], Float32, true),
+    rule("attn_q.bias", Attention, &[QueryWidth], Vector, true),
     ATTN_K,
-    rule("attn_k.bias", OwnsKeys, &[KvWidth], Float32, true),
+    rule("attn_k.bias", OwnsKeys, &[KvWidth], Vector, true),
     ATTN_V,
-    rule("attn_v.bias", OwnsKeys, &[KvWidth], Float32, true),
+    rule("attn_v.bias", OwnsKeys, &[KvWidth], Vector, true),
     ATTN_OUTPUT,
-    rule("attn_output.bias", Attention, &[Hidden], Float32, true),
+    rule("attn_output.bias", Attention, &[Hidden], Vector, true),
     rule(
         "attn_output_norm.weight",
         EveryBlock,
         &[Hidden],
-        Float32,
+        Vector,
         true,
     ),
-    rule(
-        "attn_output_norm.bias",
-        EveryBlock,
-        &[Hidden],
-        Float32,
-        true,
-    ),
+    rule("attn_output_norm.bias", EveryBlock, &[Hidden], Vector, true),
     FFN_UP,
-    rule("ffn_up.bias", EveryBlock, &[FeedForward], Float32, true),
+    rule("ffn_up.bias", EveryBlock, &[FeedForward], Vector, true),
     FFN_DOWN,
-    rule("ffn_down.bias", EveryBlock, &[Hidden], Float32, true),
+    rule("ffn_down.bias", EveryBlock, &[Hidden], Vector, true),
     rule(
         "layer_output_norm.weight",
         EveryBlock,
         &[Hidden],
-        Float32,
+        Vector,
         true,
     ),
     rule(
         "layer_output_norm.bias",
         EveryBlock,
         &[Hidden],
-        Float32,
+        Vector,
         true,
     ),
 ];
@@ -1748,11 +1725,14 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
             })?;
         let fits = match part {
             TensorPart::Whole => match matched.storage {
-                Storage::Float32 => {
-                    if tensor.quantization != QuantizationType::F32 {
+                Storage::Vector => {
+                    if !matches!(
+                        tensor.quantization,
+                        QuantizationType::F32 | QuantizationType::Bf16
+                    ) {
                         return Err(RecognitionError::TensorType {
                             name: tensor.name.clone(),
-                            expected: "F32",
+                            expected: "F32 or BF16",
                             found: tensor.quantization,
                         });
                     }

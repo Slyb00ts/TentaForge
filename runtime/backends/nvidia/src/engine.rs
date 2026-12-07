@@ -85,7 +85,7 @@ use crate::emitter::kernels::{
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values, split_mxfp4};
 use crate::row_staging::TableRuns;
-use crate::weight_fill::{Pull, WeightFill, WeightForm};
+use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use lane::SideLane;
 use tenta_cache::one_budget::PoolMode;
 
@@ -2767,6 +2767,30 @@ impl Engine {
         kv_e4m3: bool,
         one_budget: bool,
     ) -> R<Self> {
+        Self::cut(
+            card,
+            shape,
+            file,
+            (limits, layers_limit),
+            state_format,
+            (kv_e4m3, one_budget),
+        )?
+        .filled_from(file)
+    }
+
+    /// **The engine cut, for its weights to be placed as they arrive** ([`EngineCut`]): what
+    /// [`Self::from_source_in_kv_budget`] builds before a weight is read; the finish takes the embedding the host keeps.
+    ///
+    /// # Errors
+    /// As [`Self::from_source_in_kv_budget`], but for what the weights' bytes refuse.
+    pub(crate) fn cut(
+        card: &Arc<Card>,
+        shape: &EngineShape,
+        file: &mut dyn WeightSource,
+        (limits, layers_limit): (EngineLimits, Option<usize>),
+        state_format: recurrence::StateFormat,
+        (kv_e4m3, one_budget): (bool, bool),
+    ) -> R<EngineCut<Self>> {
         if kv_e4m3 && !kv_e4m3_width_served(shape.head_dim) {
             return Err(EngineError(
                 "the E4M3 cache is built for heads that are a multiple of 64 up to 256, and every width the flash attention serves where it is the attention".into(),
@@ -2795,7 +2819,7 @@ impl Engine {
                 error
             }
         })
-        .and_then(|(engine, fill)| engine.filled(fill, file))
+        .map(|(engine, fill)| EngineCut::new(fill, move |fill| engine.finished(fill)))
     }
 
     /// [`Self::from_source`] for one rank of a tensor group: `source` answers the rank's shards, `shape` is the
@@ -2837,13 +2861,13 @@ impl Engine {
                 error
             }
         })
-        .and_then(|(engine, fill)| engine.filled(fill, file))
+        .and_then(|(engine, fill)| {
+            EngineCut::new(fill, move |fill| engine.finished(fill)).filled_from(file)
+        })
     }
 
-    /// **The cut engine filled from `source` read whole**: every destination its cut named, an embedding the host
-    /// keeps taken from its host destination.
-    fn filled(mut self, mut fill: WeightFill, source: &mut dyn WeightSource) -> R<Self> {
-        fill.fill_from(source)?;
+    /// **The engine once its weights are whole**: an embedding the host keeps taken from its host destination.
+    fn finished(mut self, fill: &mut WeightFill) -> R<Self> {
         if let Some(host) = self.host_embedding.as_mut() {
             host.bytes = fill
                 .take_host("token_embd.weight")

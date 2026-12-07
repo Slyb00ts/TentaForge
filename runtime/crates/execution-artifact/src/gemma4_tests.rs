@@ -76,7 +76,7 @@ fn profile() -> &'static ResidentProfile {
     resident_profiles()
         .expect("registry")
         .iter()
-        .find(|profile| profile.name == crate::GEMMA4_TEXT_PROFILE_NAME && profile.version == 1)
+        .find(|profile| profile.name == crate::GEMMA4_TEXT_PROFILE_NAME && profile.version == 2)
         .expect("the gemma4-text profile")
 }
 
@@ -510,12 +510,13 @@ fn a_small_decoder_round_trips_through_the_codec_and_its_manifest() {
 }
 
 #[test]
-fn the_profile_is_four_rows_kept_as_stored_on_the_mixed_schedule() {
+fn the_profile_is_five_rows_kept_as_stored_and_the_mlx_affine_rows_on_the_mixed_schedule() {
     let body = profile().decode_body().expect("body");
     assert_eq!(body.profile_kind, crate::ResidentProfileKind::Gemma4Text);
-    let rows: Vec<(u32, u32, u32, u32)> = body.recipes[0]
-        .formats
+    let formats = &body.recipes[0].formats;
+    let rows: Vec<(u32, u32, u32, u32)> = formats
         .iter()
+        .take(5)
         .map(|row| {
             (
                 row.source_encoding,
@@ -531,15 +532,16 @@ fn the_profile_is_four_rows_kept_as_stored_on_the_mixed_schedule() {
             (0, 0, 1, 4),
             (2, 2, 1, 2),
             (4, 4, 256, 210),
-            (108, 108, 32, 18)
+            (108, 108, 32, 18),
+            (1, 1, 1, 2)
         ]
     );
     assert!(
-        body.recipes[0]
-            .formats
+        formats[..5]
             .iter()
             .all(|row| row.interleave_rows == 1 && row.group_shift == 0)
     );
+    assert_eq!(formats[5..], crate::affine_format_recipes()[..]);
     assert_eq!(body.profile_kind.schedule_class(), GEMMA4_SCHEDULE_CLASS);
     assert!(!body.profile_kind.is_mixed() && !body.profile_kind.interleaves());
 }

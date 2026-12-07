@@ -36,7 +36,7 @@ use crate::engine::graphs::DecodeGraphSet;
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, StepRow, e, f, fail, load_kernel};
 use crate::kernel::Target;
-use crate::weight_fill::{Pull, Pulled, WeightFill, WeightForm};
+use crate::weight_fill::{EngineCut, Pull, Pulled, WeightFill, WeightForm};
 
 type R<T> = Result<T, EngineError>;
 
@@ -665,6 +665,24 @@ fn u32s(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// **One Whisper tensor read whole as its destination pulls it**: a half-precision plane, or a constant's values.
+pub(crate) fn whisper_pull(source: &mut dyn WhisperTensors, name: &str, pull: Pull) -> R<Pulled> {
+    match pull {
+        Pull::F16Matrix => {
+            let m = source.matrix(name)?;
+            Ok(Pulled::F16 {
+                bytes: m.bytes,
+                rows: m.rows,
+                columns: m.columns,
+            })
+        }
+        Pull::F32s => Ok(Pulled::Bytes(source.vector(name)?)),
+        other => Err(EngineError(format!(
+            "{name}: Whisper's tensors hold no {other:?}"
+        ))),
+    }
+}
+
 impl NvidiaWhisperEngine {
     /// Loads the model of `source` onto `card` for `seats` seats and steps of at most `max_rows` rows.
     ///
@@ -678,6 +696,22 @@ impl NvidiaWhisperEngine {
         seats: usize,
         max_rows: usize,
     ) -> R<Self> {
+        Self::cut(card, shape, source, seats, max_rows)?
+            .filled_with(&mut |name, pull| whisper_pull(source, name, pull))
+    }
+
+    /// **The engine cut, for its weights to be placed as they arrive** ([`EngineCut`]): what [`Self::from_tensors`] builds
+    /// before a matrix is read, `source` asked only each matrix's shape and the constants (the position tables).
+    ///
+    /// # Errors
+    /// As [`Self::from_tensors`], but for what the weights' bytes refuse.
+    pub(crate) fn cut(
+        card: &Arc<Card>,
+        shape: NvidiaWhisperShape,
+        source: &mut dyn WhisperTensors,
+        seats: usize,
+        max_rows: usize,
+    ) -> R<EngineCut<Self>> {
         shape.admit()?;
         // every buffer the build allocates is counted at what its allocation takes (the memory contract's C6): the
         // weights, and as step buffers the encoder's and the decoder's scratch and every seat's caches
@@ -1036,21 +1070,7 @@ impl NvidiaWhisperEngine {
             _small_steps: small_steps,
             _class_accounts: class_accounts,
         };
-        fill.fill_with(&mut |name, pull| match pull {
-            Pull::F16Matrix => {
-                let m = source.matrix(name)?;
-                Ok(Pulled::F16 {
-                    bytes: m.bytes,
-                    rows: m.rows,
-                    columns: m.columns,
-                })
-            }
-            Pull::F32s => Ok(Pulled::Bytes(source.vector(name)?)),
-            other => Err(EngineError(format!(
-                "{name}: Whisper's tensors hold no {other:?}"
-            ))),
-        })?;
-        Ok(engine)
+        Ok(EngineCut::of(engine, fill))
     }
 
     /// **The bytes the engine's weights and its step buffers hold on the card**, as the build counted them

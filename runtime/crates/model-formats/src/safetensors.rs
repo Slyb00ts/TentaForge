@@ -836,6 +836,54 @@ pub fn read_indexed_set<'a>(
     })
 }
 
+/// **A container's directory, read without its data** (the header-only read recognition needs, as
+/// [`crate::GgufHeader`] is GGUF's): its length, where its data begins and every tensor, each extent proven inside the
+/// file. No byte past the header is read, so no digest is taken; an admission hashes the data itself.
+pub fn read_safetensors_directory(
+    path: &Path,
+    limits: SafetensorsLimits,
+) -> Result<(u64, u64, Vec<SafetensorsTensor>), SafetensorsError> {
+    let file = File::open(path).map_err(SafetensorsError::Io)?;
+    let file_len = file.metadata().map_err(SafetensorsError::Io)?.len();
+    if file_len < HEADER_LENGTH_BYTES {
+        return Err(SafetensorsError::Truncated);
+    }
+    let mut reader = BufReader::new(file);
+    let mut prefix = [0u8; 8];
+    reader
+        .read_exact(&mut prefix)
+        .map_err(SafetensorsError::Io)?;
+    let header_len = u64::from_le_bytes(prefix);
+    enforce_limit("header bytes", header_len, limits.header_bytes)?;
+    let data_offset = HEADER_LENGTH_BYTES
+        .checked_add(header_len)
+        .ok_or(SafetensorsError::ArithmeticOverflow)?;
+    if data_offset > file_len {
+        return Err(SafetensorsError::HeaderOutOfFile {
+            header_len,
+            file_len,
+        });
+    }
+    let mut header =
+        vec![0u8; usize::try_from(header_len).map_err(|_| SafetensorsError::ArithmeticOverflow)?];
+    reader
+        .read_exact(&mut header)
+        .map_err(SafetensorsError::Io)?;
+    let mut budget = SafetensorsBudget::single_file(limits)?;
+    let value =
+        json::read_json(&header, json_limits(limits)?, &mut budget.json).map_err(json_error)?;
+    let JsonValue::Object(members) = value else {
+        return Err(json_error(json::JsonError::NotAnObject));
+    };
+    let tensors = read_tensors(&members, limits, &mut budget)?;
+    if !validate_extents(&tensors, data_offset, file_len)? {
+        return Err(SafetensorsError::InvalidHeader(
+            "tensor extents do not cover data",
+        ));
+    }
+    Ok((file_len, data_offset, tensors))
+}
+
 /// **An index and its member files, read from disk**: the same association as
 /// [`SafetensorsSet`], each member kept as its parsed directory (its data section was streamed
 /// through the reader, not held).

@@ -1290,6 +1290,14 @@ type HeaderAnswer = Result<(ModelClass, tenta_speculative::drafter::DraftTarget)
 /// whatever replaced the file under its name.
 fn read_header(path: &std::path::Path) -> HeaderAnswer {
     use tenta_model_formats::{GgufHeader, GgufLimits, GgufReadConstruction, GgufReadInput};
+    if tenta_model_formats::is_release_directory(path) {
+        let header = tenta_model_formats::read_release_header(path)
+            .map_err(|cause| format!("the release does not read: {cause}"))?;
+        let model = tenta_model_formats::recognise(&header).map_err(|cause| cause.to_string())?;
+        let class = ModelClass::of(&model, &header);
+        let target = class.draft_target(&model);
+        return Ok((class, target));
+    }
     let mut original = GgufReadConstruction::<std::fs::File>::holding(
         GgufReadInput::Path {
             path: path.to_path_buf(),

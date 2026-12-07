@@ -6,7 +6,7 @@
 // Example: fill.place("blk.0.attn_q.weight", at, units)?;
 // =============================================================================
 
-//! **Cut, then fill.** An engine cut at a load's first weights write allocates every weight it will hold, not yet
+//! **EngineCut, then fill.** An engine cut at a load's first weights write allocates every weight it will hold, not yet
 //! written, and names each tensor's [`Destination`] in a [`WeightFill`]: a range of one of its buffers (several tensors
 //! joined into one product share a buffer, each at its own offset) and the [`UnitTransform`] its kernels read. The
 //! load's writes arrive in whole units of each tensor (`plugin::placing`); [`WeightFill::place`] transforms a run of
@@ -62,8 +62,141 @@ pub(crate) enum RowLayout {
     /// One row after another, in the source's own blocks.
     Rows,
     /// ADR-0016's interleave: groups of 32 stored rows, each 256-element step of every row of a group together
-    /// (`step * 32 * block + row * block`), each step relayed, the last group padded past the matrix's `real_rows`.
-    Interleaved { real_rows: u64, unrelay: Unrelay },
+    /// (`step * 32 * block + row * block`), each step relayed, padded past the matrix's `real_rows` to its
+    /// `stored_rows` (the producer pads to 128 rows, 256 for some encodings: whole groups of padding can follow the
+    /// last real row).
+    Interleaved {
+        real_rows: u64,
+        stored_rows: u64,
+        unrelay: Unrelay,
+    },
+    /// A plane's rows of elements stored as `PlaneStorage` names (a record of destination encoding 2, 1 or 0), which a
+    /// half-precision or `f32` form widens as they arrive; under [`RowLayout::Rows`] such a form's rows arrive in its own
+    /// precision.
+    Plane(PlaneStorage),
+    /// ADR-0016's MLX affine interleave: groups of 32 stored rows of `step_bytes`-byte steps of 128 columns, each a
+    /// header of `(scale, bias)` pairs and its codes (`plugin::resident_weights::affine_group`), the last group padded
+    /// past the matrix's `real_rows`.
+    AffineGroups { real_rows: u64, step_bytes: u32 },
+}
+
+/// **How a plane's elements arrive**: a record's half-precision, `bfloat16` or `f32` values, row-major.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaneStorage {
+    F16,
+    Bf16,
+    F32,
+}
+
+impl PlaneStorage {
+    /// The bytes of one element.
+    const fn bytes(self) -> usize {
+        match self {
+            Self::F16 | Self::Bf16 => 2,
+            Self::F32 => 4,
+        }
+    }
+
+    /// The elements widened to `f32`, as the resident source widens a tower's plane.
+    fn widened(self, bytes: &[u8]) -> Vec<f32> {
+        match self {
+            Self::F16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    crate::emitter::kernels::attention::f16_bits_to_f32(u16::from_le_bytes(*c))
+                })
+                .collect(),
+            Self::Bf16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
+                .collect(),
+            Self::F32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect(),
+        }
+    }
+
+    /// The elements as half precision: as they came where they are half precision, else widened and rounded to
+    /// nearest-even; a value a half cannot hold, or one that is not finite, refused.
+    fn to_half(self, bytes: &[u8]) -> R<Cow<'_, [u8]>> {
+        if self == Self::F16 {
+            finite_halves(bytes)?;
+            return Ok(Cow::Borrowed(bytes));
+        }
+        half_of(&self.widened(bytes)).map(Cow::Owned)
+    }
+}
+
+/// **Every half of `bytes` finite**: a weight that is an infinity or not a number is refused, as a half rounded from
+/// `f32` refuses one.
+fn finite_halves(bytes: &[u8]) -> R<()> {
+    if bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|half| u16::from_le_bytes(*half) & 0x7c00 == 0x7c00)
+    {
+        return Err(EngineError(
+            "a half-precision weight that is not finite".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// `values` rounded to nearest-even half precision, a value a half cannot hold refused.
+fn half_of(values: &[f32]) -> R<Vec<u8>> {
+    let mut half = Vec::with_capacity(values.len() * 2);
+    for value in values {
+        let bits = crate::vision::f16_bits(*value)
+            .ok_or_else(|| EngineError("a weight that half precision cannot hold".to_owned()))?;
+        half.extend_from_slice(&bits.to_le_bytes());
+    }
+    Ok(half)
+}
+
+/// **`count` half-precision rows of `columns`, padded with zeros to `k` and repacked tile-major** (a last tile of
+/// fewer rows padded): what a run of a matrix's rows gives, and the whole matrix's first tiles.
+fn half_tiles(half: &[u8], count: usize, columns: usize, k: usize) -> Vec<u8> {
+    if columns == k {
+        return f16_gemm::f16_tile_major_repack(half, count, k);
+    }
+    let mut wide = vec![0_u8; count * k * 2];
+    for (row, out) in half
+        .chunks_exact(columns * 2)
+        .zip(wide.chunks_exact_mut(k * 2))
+    {
+        out[..columns * 2].copy_from_slice(row);
+    }
+    f16_gemm::f16_tile_major_repack(&wide, count, k)
+}
+
+/// **The first row and the row count of a run of `length` bytes at `at`** of `row`-byte rows, in whole units of
+/// `unit` rows but for the matrix's last rows (`rows` of them).
+fn whole_rows(at: u64, length: usize, row: usize, unit: u64, rows: u64) -> R<(u64, usize)> {
+    let row64 = row as u64;
+    if row == 0 || !at.is_multiple_of(row64) || !length.is_multiple_of(row) {
+        return Err(EngineError(format!(
+            "a run of {length} bytes at {at} is not whole rows of {row} bytes"
+        )));
+    }
+    let (first, count) = (at / row64, (length / row) as u64);
+    if !first.is_multiple_of(unit)
+        || first + count > rows
+        || (!count.is_multiple_of(unit) && first + count != rows)
+    {
+        return Err(EngineError(format!(
+            "rows {first} to {} of {rows} are not whole units of {unit} rows",
+            first + count
+        )));
+    }
+    Ok((first, count as usize))
 }
 
 /// **What a tensor's kernels read of its rows** (each row a whole number of 256-element steps of the source's blocks).
@@ -102,12 +235,12 @@ pub(crate) enum WeightForm {
         tiles: bool,
     },
     /// An MLX affine matrix in the encoder's affine form: codes tile-major (`tiles`) or as rows, its groups' scales and
-    /// biases repeated a 32-element block. Filled from a source read whole only, so far.
+    /// biases repeated a 32-element block.
     Affine { k: u32, tiles: bool },
     /// A half-precision matrix of `rows` rows of `columns`, padded with zeros to `padded_rows` rows of `k`, repacked
     /// tile-major (`f16_gemm::f16_tile_major_repack`); from a half-precision matrix (Whisper's products) or an `f32` one
-    /// rounded to nearest-even half, a value a half cannot hold refused (the vision and audio towers). Filled from a
-    /// source read whole only, so far.
+    /// rounded to nearest-even half, a value a half cannot hold refused (the vision and audio towers); a half that is not
+    /// finite refused.
     F16Tiles {
         rows: u32,
         padded_rows: u32,
@@ -115,13 +248,13 @@ pub(crate) enum WeightForm {
         columns: u32,
     },
     /// An `f32` matrix of `rows` rows of `columns`, kept as its values (the towers' tables and the post-norm encoder's
-    /// products), its shape held to the plan. Filled from a source read whole only, so far.
+    /// products), its shape held to the plan.
     F32Rows { rows: u32, columns: u32 },
     /// `Q4_0` rows split row-major into their nibbles (`k / 2` bytes a row) and their `f16` scales (`k / 16`), as
     /// `q4_0_gemm::q4_0_split` gives them; Gemma 4's products.
     Q4_0Rows { k: u32 },
     /// `Q6_K` rows interleaved by groups of 32 rows (`gemma4_head::q6_k_interleave`), a block whose `d` is not finite
-    /// refused; Gemma 4's word table. Filled from a source read whole only, so far.
+    /// refused; Gemma 4's word table.
     Q6kInterleave { k: u32 },
 }
 
@@ -175,6 +308,8 @@ impl WeightForm {
                 | Self::Q8Rows { .. }
                 | Self::Q4_0Rows { .. }
                 | Self::F32Rows { .. }
+                | Self::EncoderKquant { tiles: false, .. }
+                | Self::Affine { tiles: false, .. }
         )
     }
 
@@ -271,7 +406,8 @@ impl WeightForm {
                     .expect("whole Q4_0 rows of whole 256-column steps");
                 (Cow::Owned(nibbles), Some(scales), None)
             }
-            // read whole only: their own arms of `place_whole` take them
+            // a copy and plain rows are the rows themselves; the plane, affine and word-table forms never come here:
+            // `of_units` gives their runs their own roads and `place_whole` its own arms
             Self::Copy
             | Self::Plain { .. }
             | Self::Affine { .. }
@@ -319,8 +455,9 @@ impl UnitTransform {
             return None;
         };
         let stored = match self.layout {
-            RowLayout::Rows => rows,
-            RowLayout::Interleaved { real_rows, .. } => real_rows.div_ceil(32) * 32,
+            RowLayout::Rows | RowLayout::Plane(_) => rows,
+            RowLayout::AffineGroups { real_rows, .. } => real_rows.div_ceil(32) * 32,
+            RowLayout::Interleaved { stored_rows, .. } => stored_rows,
         };
         Some(stored * u64::from(k))
     }
@@ -339,16 +476,22 @@ impl UnitTransform {
         tail_at: Option<u64>,
     ) -> R<Placed<'a>> {
         let length = units.len() as u64;
+        match self.product {
+            WeightForm::Affine { .. } => return self.of_affine_groups(at, units),
+            WeightForm::F16Tiles { .. }
+            | WeightForm::F32Rows { .. }
+            | WeightForm::Q6kInterleave { .. } => {
+                return self.of_plane_units(at, units);
+            }
+            _ => {}
+        }
         if matches!(
-            self.product,
-            WeightForm::Affine { .. }
-                | WeightForm::F16Tiles { .. }
-                | WeightForm::F32Rows { .. }
-                | WeightForm::Q6kInterleave { .. }
+            self.layout,
+            RowLayout::Plane(_) | RowLayout::AffineGroups { .. }
         ) {
             return Err(EngineError(format!(
-                "{:?} is filled from a source read whole only",
-                self.product
+                "{:?} rows do not arrive as {:?}",
+                self.product, self.layout
             )));
         }
         if let Some(tail) = tail_at {
@@ -358,9 +501,17 @@ impl UnitTransform {
                         "a tail run of {length} bytes at {at} is not whole row scales"
                     )));
                 }
+                // the producer writes a scale for every stored row; the padding rows' scales land nowhere
+                let real = match self.layout {
+                    RowLayout::Interleaved { real_rows, .. }
+                    | RowLayout::AffineGroups { real_rows, .. } => real_rows * 4,
+                    RowLayout::Rows | RowLayout::Plane(_) => u64::MAX,
+                };
+                let from = at - tail;
+                let kept = real.saturating_sub(from).min(length) as usize;
                 return Ok(Placed {
                     data: None,
-                    scale: Some((at - tail, Cow::Borrowed(units))),
+                    scale: (kept > 0).then(|| (from, Cow::Borrowed(&units[..kept]))),
                     bias: None,
                 });
             }
@@ -384,7 +535,9 @@ impl UnitTransform {
                     scale: None,
                     bias: None,
                 }),
-                RowLayout::Interleaved { .. } => {
+                RowLayout::Interleaved { .. }
+                | RowLayout::Plane(_)
+                | RowLayout::AffineGroups { .. } => {
                     Err(EngineError("a copy of interleaved rows".to_owned()))
                 }
             };
@@ -399,12 +552,22 @@ impl UnitTransform {
                 }
                 (at / row, Cow::Borrowed(units))
             }
-            RowLayout::Interleaved { real_rows, unrelay } => {
+            RowLayout::Interleaved {
+                real_rows, unrelay, ..
+            } => {
                 let group = 32 * row;
                 if !at.is_multiple_of(group) || !length.is_multiple_of(group) {
                     return Err(EngineError(format!(
                         "a run of {length} bytes at {at} is not whole 32-row groups of {row}-byte rows"
                     )));
+                }
+                if at / group * 32 >= real_rows {
+                    // groups of padding alone: nothing of the matrix
+                    return Ok(Placed {
+                        data: None,
+                        scale: None,
+                        bias: None,
+                    });
                 }
                 let step = self.product.step_bytes().unwrap_or(0) as usize;
                 let steps = row as usize / step;
@@ -423,6 +586,7 @@ impl UnitTransform {
                 }
                 (first, Cow::Owned(out))
             }
+            RowLayout::Plane(_) | RowLayout::AffineGroups { .. } => unreachable!("refused above"),
         };
         let count = rows.len() / row as usize;
         if self.product.tiled() && !count.is_multiple_of(16) {
@@ -437,6 +601,191 @@ impl UnitTransform {
             data: Some((first * data_row, data)),
             scale: scale.map(|scale| (first * scale_row, Cow::Owned(scale))),
             bias: bias.map(|bias| (first * scale_row, Cow::Owned(bias))),
+        })
+    }
+
+    /// **A run of an affine record's whole 32-row groups in the encoder's affine form**: each group laid back into its
+    /// real rows' codes, scales and biases, the codes tile-major where the form says so, the scales and biases repeated
+    /// a 32-element block; the bytes land at the run's first row.
+    fn of_affine_groups<'a>(self, at: u64, units: &'a [u8]) -> R<Placed<'a>> {
+        let (
+            WeightForm::Affine { k, tiles },
+            RowLayout::AffineGroups {
+                real_rows,
+                step_bytes,
+            },
+        ) = (self.product, self.layout)
+        else {
+            return Err(EngineError(format!(
+                "{:?} rows arrive as affine groups only, not {:?}",
+                self.product, self.layout
+            )));
+        };
+        let (columns, step_bytes) = (k as usize, step_bytes as usize);
+        let (bits, group) = crate::plugin::resident_weights::affine_setting(step_bytes)
+            .filter(|_| columns > 0 && columns.is_multiple_of(128))
+            .ok_or_else(|| {
+                EngineError(format!(
+                    "an affine step of {step_bytes} bytes over {columns} columns"
+                ))
+            })?;
+        let group_bytes = (32 * (columns / 128) * step_bytes) as u64;
+        let length = units.len() as u64;
+        if !at.is_multiple_of(group_bytes) || !length.is_multiple_of(group_bytes) {
+            return Err(EngineError(format!(
+                "an affine run of {length} bytes at {at} is not whole groups of {group_bytes} bytes"
+            )));
+        }
+        let first = at / group_bytes * 32;
+        let real = real_rows
+            .saturating_sub(first)
+            .min(length / group_bytes * 32) as usize;
+        if real == 0 {
+            // groups of padding rows only (the writer pads an affine matrix to 128 rows): nothing of the matrix
+            return Ok(Placed {
+                data: None,
+                scale: None,
+                bias: None,
+            });
+        }
+        let per_row = columns / group as usize;
+        let (mut codes, mut scales, mut biases) = (
+            vec![0_u8; real * columns],
+            vec![0_f32; real * per_row],
+            vec![0_f32; real * per_row],
+        );
+        for (index, block) in units.chunks_exact(group_bytes as usize).enumerate() {
+            let start = index * 32;
+            let rows = real.saturating_sub(start).min(32);
+            if rows == 0 {
+                // a group of padding rows only: nothing of it is the matrix's
+                break;
+            }
+            crate::plugin::resident_weights::affine_group(
+                block,
+                (rows, columns, step_bytes),
+                (bits, group),
+                (
+                    &mut codes[start * columns..(start + rows) * columns],
+                    &mut scales[start * per_row..(start + rows) * per_row],
+                    &mut biases[start * per_row..(start + rows) * per_row],
+                ),
+            );
+        }
+        if tiles && !real.is_multiple_of(16) {
+            return Err(EngineError(format!(
+                "{real} affine rows are not whole 16-row tiles"
+            )));
+        }
+        let codes = if tiles {
+            q8_gemm::q8_tile_major_repack(&codes, real, columns)
+        } else {
+            codes
+        };
+        let block_row = (columns / 32 * 4) as u64;
+        Ok(Placed {
+            data: Some((first * columns as u64, Cow::Owned(codes))),
+            scale: Some((first * block_row, Cow::Owned(per_block(&scales, group)))),
+            bias: Some((first * block_row, Cow::Owned(per_block(&biases, group)))),
+        })
+    }
+
+    /// **A run of a plane's or a word table's whole rows in its form**: half-precision tiles a 16-row tile at a time,
+    /// `f32` values a row at a time, `Q6_K` groups 32 rows at a time; only the matrix's last rows make a shorter unit.
+    fn of_plane_units<'a>(self, at: u64, units: &'a [u8]) -> R<Placed<'a>> {
+        let stored = match self.layout {
+            RowLayout::Rows => None,
+            RowLayout::Plane(stored) => Some(stored),
+            RowLayout::Interleaved { .. } | RowLayout::AffineGroups { .. } => {
+                return Err(EngineError(format!(
+                    "{:?} of interleaved rows",
+                    self.product
+                )));
+            }
+        };
+        let data = match self.product {
+            WeightForm::F16Tiles {
+                rows,
+                padded_rows,
+                k,
+                columns,
+            } => {
+                let stored = stored.unwrap_or(PlaneStorage::F16);
+                let (columns, k) = (columns as usize, k as usize);
+                // the shape the whole road checks, before any run is converted
+                if columns == 0 || k < columns || !k.is_multiple_of(16) || padded_rows < rows {
+                    return Err(EngineError(format!(
+                        "{:?} is no plane of whole 16-column steps",
+                        self.product
+                    )));
+                }
+                let (first, count) = whole_rows(
+                    at,
+                    units.len(),
+                    columns * stored.bytes(),
+                    16,
+                    u64::from(rows),
+                )?;
+                let half = stored.to_half(units)?;
+                let mut tiles = half_tiles(&half, count, columns, k);
+                if first + count as u64 == u64::from(rows) {
+                    // the run that ends the matrix carries the padded rows' whole tiles of zeros, as the whole road does
+                    tiles.resize(
+                        f16_gemm::f16_tile_major_bytes(padded_rows as usize, k)
+                            - first as usize * k * 2,
+                        0,
+                    );
+                }
+                (first * k as u64 * 2, Cow::Owned(tiles))
+            }
+            WeightForm::F32Rows { rows, columns } => {
+                let stored = stored.unwrap_or(PlaneStorage::F32);
+                let (first, _) = whole_rows(
+                    at,
+                    units.len(),
+                    columns as usize * stored.bytes(),
+                    1,
+                    u64::from(rows),
+                )?;
+                let values = if stored == PlaneStorage::F32 {
+                    Cow::Borrowed(units)
+                } else {
+                    Cow::Owned(
+                        stored
+                            .widened(units)
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect(),
+                    )
+                };
+                (first * u64::from(columns) * 4, values)
+            }
+            WeightForm::Q6kInterleave { k } => {
+                if stored.is_some() || !k.is_multiple_of(256) {
+                    return Err(EngineError(format!(
+                        "Q6_K rows of {k} columns as they arrive"
+                    )));
+                }
+                let row = (k as usize / 256) * 210;
+                // the form names no row count: a run of fewer than whole groups is the table's end, and a run after it
+                // begins inside a group, refused
+                let end = at / row as u64 + (units.len() / row) as u64;
+                let (first, count) = whole_rows(at, units.len(), row, 32, end)?;
+                let groups =
+                    gemma4_head::q6_k_interleave(units, count, k as usize).ok_or_else(|| {
+                        EngineError("a Q6_K block whose scale is not finite".to_owned())
+                    })?;
+                (
+                    first / 32 * gemma4_head::interleaved_bytes(32, k as usize) as u64,
+                    Cow::Owned(groups),
+                )
+            }
+            _ => unreachable!("the forms of a plane"),
+        };
+        Ok(Placed {
+            data: Some(data),
+            scale: None,
+            bias: None,
         })
     }
 }
@@ -577,6 +926,18 @@ impl Destination {
     fn admit<'a>(&self, name: &str, at: u64, units: &'a [u8]) -> R<Placed<'a>> {
         let tail_at = self.transform.tail_at(self.rows());
         let placed = self.transform.of_units(at, units, tail_at)?;
+        // a word table's plan holds no row count: a run of a short group is its last, so it ends the table
+        if let WeightForm::Q6kInterleave { k } = self.transform.product {
+            let group = 32 * u64::from(k) / 256 * 210;
+            let ends = placed.data.as_ref().is_some_and(|(out_at, bytes)| {
+                out_at + bytes.len() as u64 == self.into.len() as u64
+            });
+            if !(units.len() as u64).is_multiple_of(group) && !ends {
+                return Err(EngineError(format!(
+                    "{name}: a run of a short group at {at} does not end its table"
+                )));
+            }
+        }
         // a destination's runs come in order, each beginning where the last ended: a run given twice, or ahead of a
         // gap, is refused before it is written, so the bytes placed are the destination's from its start
         let fits = |part: &Option<(u64, Cow<'_, [u8]>)>, done: u64, length: u64| {
@@ -665,8 +1026,10 @@ impl Destination {
                 | WeightForm::EncoderKquant { .. },
             ) => {
                 let row = self.transform.row_bytes().unwrap_or(1) as usize;
-                if row == 0 || !bytes.len().is_multiple_of(row) {
-                    return Err(EngineError(format!("{name} is not whole rows")));
+                if row == 0 || !bytes.len().is_multiple_of(row) || !k.is_multiple_of(256) {
+                    return Err(EngineError(format!(
+                        "{name} is not whole rows of whole 256-column steps"
+                    )));
                 }
                 let (data, scale, bias) =
                     form.of_rows(Cow::Borrowed(bytes.as_slice()), bytes.len() / row);
@@ -702,8 +1065,10 @@ impl Destination {
             }
             (Pulled::Bytes(bytes), WeightForm::Q6kInterleave { .. }) => {
                 let row = self.transform.row_bytes().unwrap_or(0) as usize;
-                if row == 0 || !bytes.len().is_multiple_of(row) {
-                    return Err(EngineError(format!("{name} is not whole Q6_K rows")));
+                if row == 0 || !bytes.len().is_multiple_of(row) || !k.is_multiple_of(256) {
+                    return Err(EngineError(format!(
+                        "{name} is not whole Q6_K rows of whole 256-column steps"
+                    )));
                 }
                 let interleaved = gemma4_head::q6_k_interleave(bytes, bytes.len() / row, k)
                     .ok_or_else(|| {
@@ -744,38 +1109,21 @@ impl Destination {
                     )));
                 }
                 let half: Cow<'_, [u8]> = match pulled {
-                    Pulled::F16 { bytes, .. } => Cow::Borrowed(bytes.as_slice()),
-                    Pulled::Floats { values, .. } => {
-                        let mut half = Vec::with_capacity(values.len() * 2);
-                        for value in values {
-                            let bits = crate::vision::f16_bits(*value).ok_or_else(|| {
-                                EngineError(format!(
-                                    "{name}: a weight that half precision cannot hold"
-                                ))
-                            })?;
-                            half.extend_from_slice(&bits.to_le_bytes());
-                        }
-                        Cow::Owned(half)
+                    Pulled::F16 { bytes, .. } => {
+                        finite_halves(bytes)
+                            .map_err(|error| EngineError(format!("{name}: {}", error.0)))?;
+                        Cow::Borrowed(bytes.as_slice())
                     }
+                    Pulled::Floats { values, .. } => Cow::Owned(
+                        half_of(values)
+                            .map_err(|error| EngineError(format!("{name}: {}", error.0)))?,
+                    ),
                     _ => unreachable!("the arm's pattern"),
                 };
-                let wide = if padded == columns && padded_rows == rows {
-                    half
-                } else {
-                    let mut wide = vec![0_u8; padded_rows * padded * 2];
-                    for (row, out) in half
-                        .chunks_exact(columns * 2)
-                        .zip(wide.chunks_exact_mut(padded * 2))
-                    {
-                        out[..columns * 2].copy_from_slice(row);
-                    }
-                    Cow::Owned(wide)
-                };
-                (
-                    Cow::Owned(f16_gemm::f16_tile_major_repack(&wide, padded_rows, padded)),
-                    None,
-                    None,
-                )
+                // the real rows' tiles, then the padded rows' whole tiles of zeros
+                let mut tiles = half_tiles(&half, rows, columns, padded);
+                tiles.resize(f16_gemm::f16_tile_major_bytes(padded_rows, padded), 0);
+                (Cow::Owned(tiles), None, None)
             }
             (Pulled::Affine(w), WeightForm::Affine { tiles, .. }) => {
                 if w.k as usize != k || !w.group.is_multiple_of(32) {
@@ -1005,21 +1353,6 @@ impl WeightFill {
             })
     }
 
-    /// **How `name`'s rows arrive**, where they do not arrive one after another (a load's interleaved record).
-    ///
-    /// # Errors
-    /// A tensor no destination names.
-    pub(crate) fn set_layout(&mut self, name: &str, layout: RowLayout) -> R<()> {
-        for destination in self
-            .destinations
-            .get_mut(name)
-            .ok_or_else(|| EngineError(format!("no destination names {name}")))?
-        {
-            destination.transform.layout = layout;
-        }
-        Ok(())
-    }
-
     /// The names of the destinations, in the order the engine named them.
     pub(crate) fn names(&self) -> &[String] {
         &self.order
@@ -1031,58 +1364,7 @@ impl WeightFill {
     /// What the source refuses, a tensor of another length than planned (before it is written), what [`Self::finish`]
     /// refuses.
     pub(crate) fn fill_from(&mut self, source: &mut dyn WeightSource) -> R<()> {
-        let f32_bytes = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.fill_with(&mut |name, pull| {
-            let name = name.to_owned();
-            let pulled = match pull {
-                Pull::KQuantRows => Pulled::Bytes(source.kquant(&name)?.raw),
-                Pull::F32s => Pulled::Bytes(source.f32s(&name)?),
-                Pull::Bf16 => Pulled::Bytes(source.bf16(&name)?),
-                Pull::Mxfp4 => {
-                    let w = source.mxfp4(&name)?;
-                    Pulled::Split {
-                        data: w.data,
-                        scale: w.scale,
-                        k: w.k,
-                        n: w.n,
-                    }
-                }
-                Pull::Nvfp4 => {
-                    let w = source.nvfp4(&name)?;
-                    Pulled::Split {
-                        data: w.data,
-                        scale: w.scale,
-                        k: w.k,
-                        n: w.n,
-                    }
-                }
-                Pull::Q8 => {
-                    let w = source.q8(&name)?;
-                    Pulled::Split {
-                        data: w.codes,
-                        scale: f32_bytes(&w.scales),
-                        k: w.k,
-                        n: w.n,
-                    }
-                }
-                Pull::Affine => Pulled::Affine(source.affine(&name)?),
-                Pull::F16Matrix | Pull::F32Matrix | Pull::Record => {
-                    return Err(EngineError(format!(
-                        "{name}: a weight source holds no {pull:?}"
-                    )));
-                }
-                Pull::Fp8 => {
-                    let w = source.fp8(&name)?;
-                    Pulled::Split {
-                        data: w.codes,
-                        scale: f32_bytes(&w.scales),
-                        k: w.k,
-                        n: w.n,
-                    }
-                }
-            };
-            Ok(pulled)
-        })
+        self.fill_with(&mut |name, pull| pull_from(source, name, pull))
     }
 
     /// **Every destination filled from what `pull` answers for each tensor read whole**, in order, and found whole:
@@ -1092,7 +1374,29 @@ impl WeightFill {
     /// What `pull` refuses, a tensor of another length than planned (before it is written), what [`Self::finish`]
     /// refuses.
     pub(crate) fn fill_with(&mut self, pull: &mut dyn FnMut(&str, Pull) -> R<Pulled>) -> R<()> {
-        for name in self.order.clone() {
+        self.pull_whole(pull, &|_| true)?;
+        self.finish()
+    }
+
+    /// **The destinations of the tensors `wanted` names, each pulled whole** (a load's constants, which arrive before its
+    /// first weights write); the others are left for their runs.
+    ///
+    /// # Errors
+    /// As [`Self::fill_with`], but for a destination left unfilled.
+    pub(crate) fn fill_these(
+        &mut self,
+        pull: &mut dyn FnMut(&str, Pull) -> R<Pulled>,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> R<()> {
+        self.pull_whole(pull, wanted)
+    }
+
+    fn pull_whole(
+        &mut self,
+        pull: &mut dyn FnMut(&str, Pull) -> R<Pulled>,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> R<()> {
+        for name in self.order.clone().into_iter().filter(|name| wanted(name)) {
             let pulled = pull(&name, self.destinations[&name][0].pull)?;
             let named = self.destinations.get_mut(&name).into_iter().flatten();
             // the card's destinations first; a host destination last, which takes the pulled bytes themselves where it
@@ -1123,7 +1427,46 @@ impl WeightFill {
                 }
             }
         }
-        self.finish()
+        Ok(())
+    }
+
+    /// Whether a destination names `name`.
+    pub(crate) fn names_tensor(&self, name: &str) -> bool {
+        self.destinations.contains_key(name)
+    }
+
+    /// **How `name`'s record arrives, laid on each of its destinations** (`plugin::resident_weights::layout_of`): a
+    /// plane's storage is the plane forms' layout; a form that takes the bytes as they are takes a plane of the elements
+    /// its pull reads (an `f32` vector, a half-precision table) as rows, and refuses any other before a byte arrives.
+    ///
+    /// # Errors
+    /// No destination names `name`, or a destination that cannot take the record's bytes.
+    pub(crate) fn lay_out(&mut self, name: &str, layout: RowLayout) -> R<()> {
+        for destination in self
+            .destinations
+            .get_mut(name)
+            .ok_or_else(|| EngineError(format!("no destination names {name}")))?
+        {
+            let plane_form = matches!(
+                destination.transform.product,
+                WeightForm::F16Tiles { .. } | WeightForm::F32Rows { .. }
+            );
+            destination.transform.layout = match layout {
+                RowLayout::Plane(_) if plane_form => layout,
+                RowLayout::Plane(stored) => match (stored, destination.pull) {
+                    (PlaneStorage::F32, Pull::F32s | Pull::F32Matrix)
+                    | (PlaneStorage::F16, Pull::F16Matrix) => RowLayout::Rows,
+                    _ => {
+                        return Err(EngineError(format!(
+                            "{name} arrives as a {stored:?} plane; its destination pulls {:?} into {:?}",
+                            destination.pull, destination.transform.product
+                        )));
+                    }
+                },
+                other => other,
+            };
+        }
+        Ok(())
     }
 
     /// The length `name`'s first destination holds, codes and scales; `None` for a tensor no destination names.
@@ -1193,6 +1536,130 @@ impl Destination {
             pull,
             placed: (0, 0),
         }
+    }
+}
+
+/// **One tensor of `source` read whole as its destination pulls it** ([`WeightFill::fill_from`]'s read).
+///
+/// # Errors
+/// What the source refuses, or a pull a weight source does not answer.
+pub(crate) fn pull_from(source: &mut dyn WeightSource, name: &str, pull: Pull) -> R<Pulled> {
+    let f32_bytes = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let name = name.to_owned();
+    let pulled = match pull {
+        Pull::KQuantRows => Pulled::Bytes(source.kquant(&name)?.raw),
+        Pull::F32s => Pulled::Bytes(source.f32s(&name)?),
+        Pull::Bf16 => Pulled::Bytes(source.bf16(&name)?),
+        Pull::Mxfp4 => {
+            let w = source.mxfp4(&name)?;
+            Pulled::Split {
+                data: w.data,
+                scale: w.scale,
+                k: w.k,
+                n: w.n,
+            }
+        }
+        Pull::Nvfp4 => {
+            let w = source.nvfp4(&name)?;
+            Pulled::Split {
+                data: w.data,
+                scale: w.scale,
+                k: w.k,
+                n: w.n,
+            }
+        }
+        Pull::Q8 => {
+            let w = source.q8(&name)?;
+            Pulled::Split {
+                data: w.codes,
+                scale: f32_bytes(&w.scales),
+                k: w.k,
+                n: w.n,
+            }
+        }
+        Pull::Affine => Pulled::Affine(source.affine(&name)?),
+        Pull::F16Matrix | Pull::F32Matrix | Pull::Record => {
+            return Err(EngineError(format!(
+                "{name}: a weight source holds no {pull:?}"
+            )));
+        }
+        Pull::Fp8 => {
+            let w = source.fp8(&name)?;
+            Pulled::Split {
+                data: w.codes,
+                scale: f32_bytes(&w.scales),
+                k: w.k,
+                n: w.n,
+            }
+        }
+    };
+    Ok(pulled)
+}
+
+/// What makes a cut's engine of its whole weights.
+type Finish<E> = Box<dyn FnOnce(&mut WeightFill) -> R<E> + Send>;
+
+/// **An engine cut and not yet filled**: every buffer allocated, its weights' destinations named in [`Self::fill`], and
+/// what the engine does once they are whole (an embedding the host keeps taken, a tied head read back, a table computed
+/// from a value that arrives with the weights). The direct road fills it from a source read whole
+/// ([`Self::filled_from`]); a plugin load places its writes into `fill` as they arrive and ends it with
+/// [`Self::finished`].
+pub(crate) struct EngineCut<E> {
+    pub(crate) fill: WeightFill,
+    finish: Finish<E>,
+}
+
+impl<E: Send + 'static> EngineCut<E> {
+    /// The cut `fill` and what makes the engine of it once it is whole.
+    pub(crate) fn new(
+        fill: WeightFill,
+        finish: impl FnOnce(&mut WeightFill) -> R<E> + Send + 'static,
+    ) -> Self {
+        Self {
+            fill,
+            finish: Box::new(finish),
+        }
+    }
+
+    /// The cut of an engine that needs nothing past its weights.
+    pub(crate) fn of(engine: E, fill: WeightFill) -> Self {
+        Self::new(fill, move |_| Ok(engine))
+    }
+
+    /// The same cut, its engine taken on by `then` once it is made.
+    pub(crate) fn map<F: Send + 'static>(
+        self,
+        then: impl FnOnce(E) -> F + Send + 'static,
+    ) -> EngineCut<F> {
+        let finish = self.finish;
+        EngineCut::new(self.fill, move |fill| finish(fill).map(then))
+    }
+
+    /// **The engine, its weights pulled whole from `source`.**
+    ///
+    /// # Errors
+    /// A tensor the source does not answer as its destination takes it, or the engine's own refusal.
+    pub(crate) fn filled_from(mut self, source: &mut dyn WeightSource) -> R<E> {
+        self.fill.fill_from(source)?;
+        (self.finish)(&mut self.fill)
+    }
+
+    /// **The engine, its weights pulled whole by `pull`.**
+    ///
+    /// # Errors
+    /// As [`Self::filled_from`].
+    pub(crate) fn filled_with(mut self, pull: &mut dyn FnMut(&str, Pull) -> R<Pulled>) -> R<E> {
+        self.fill.fill_with(pull)?;
+        (self.finish)(&mut self.fill)
+    }
+
+    /// **The engine, every destination placed.**
+    ///
+    /// # Errors
+    /// A destination not whole, or the engine's own refusal.
+    pub(crate) fn finished(mut self) -> R<E> {
+        self.fill.finish()?;
+        (self.finish)(&mut self.fill)
     }
 }
 
@@ -1444,23 +1911,50 @@ mod tests {
         let transform = UnitTransform {
             layout: RowLayout::Interleaved {
                 real_rows: 40,
+                stored_rows: 128,
                 unrelay: Unrelay::Same,
             },
             product: WeightForm::Fp8Tiles { k: 256 },
         };
         let tail = transform.tail_at(40).expect("an FP8 tail");
-        assert_eq!(tail, 64 * 256, "two stored groups");
+        assert_eq!(tail, 128 * 256, "the stored rows, padding groups included");
+        let codes = rows(256, 128);
+        for group in 2..4 {
+            let padding = transform
+                .of_units(
+                    group * 32 * 256,
+                    &codes[group as usize * 32 * 256..][..32 * 256],
+                    Some(tail),
+                )
+                .expect("a group of padding");
+            assert_eq!(
+                (padding.data, padding.scale),
+                (None, None),
+                "group {group} places nothing"
+            );
+        }
+        let stored: Vec<u8> = (0..128 * 4).map(|i| i as u8).collect();
+        let past = transform
+            .of_units(tail + 40 * 4, &stored[40 * 4..], Some(tail))
+            .expect("the padding rows' scales");
+        assert_eq!(past.scale, None, "the padding rows' scales land nowhere");
+        let ending = transform
+            .of_units(tail + 32 * 4, &stored[32 * 4..64 * 4], Some(tail))
+            .expect("a run across the real rows' end");
+        assert_eq!(
+            ending.scale,
+            Some((32 * 4, Cow::Borrowed(&stored[32 * 4..40 * 4])))
+        );
         let scales: Vec<u8> = (0..40 * 4).map(|i| i as u8).collect();
         let placed = transform
             .of_units(tail + 16, &scales[16..], Some(tail))
             .expect("a tail run");
         assert_eq!(placed.data, None);
         assert_eq!(placed.scale, Some((16, Cow::Borrowed(&scales[16..]))));
-        let codes = rows(256, 64);
-        let mut across = codes[32 * 256..].to_vec();
+        let mut across = codes[96 * 256..].to_vec();
         across.extend_from_slice(&scales);
         assert!(
-            transform.of_units(32 * 256, &across, Some(tail)).is_err(),
+            transform.of_units(96 * 256, &across, Some(tail)).is_err(),
             "across the tail"
         );
         assert!(
@@ -1469,6 +1963,31 @@ mod tests {
                 .is_err(),
             "part of a scale"
         );
+    }
+
+    /// **An embedding table's K-quant rows are any whole rows**: a vocabulary of 21 rows past its last whole group
+    /// (Qwen3's 151,669) arrives in one run of a padded group, and only a product's codes are held to 16-row tiles.
+    ///
+    /// **Mutation.** Count `EncoderKquant { tiles: false }` as tiled: the table's run is refused.
+    #[test]
+    fn an_untiled_tables_rows_are_any_whole_rows() {
+        for tiles in [false, true] {
+            let transform = UnitTransform {
+                layout: RowLayout::Interleaved {
+                    real_rows: 21,
+                    stored_rows: 128,
+                    unrelay: Unrelay::Same,
+                },
+                product: WeightForm::EncoderKquant {
+                    k: 256,
+                    bits: 4,
+                    second: false,
+                    tiles,
+                },
+            };
+            let answer = transform.of_units(0, &rows(144, 32), None).is_ok();
+            assert_eq!(answer, !tiles, "tiles {tiles}");
+        }
     }
 
     /// **Relayed interleaved groups come back to the source's blocks**: an MXFP4 and a BF16 matrix of 48 rows, relayed
@@ -1515,6 +2034,7 @@ mod tests {
             let transform = UnitTransform {
                 layout: RowLayout::Interleaved {
                     real_rows: real as u64,
+                    stored_rows: real.div_ceil(32) as u64 * 32,
                     unrelay,
                 },
                 product: form,
@@ -1730,6 +2250,307 @@ mod tests {
         );
     }
 
+    /// **A plane's runs are its whole transform there**: a 40-row half-precision product of 40 columns padded to 48
+    /// rows of 64, arriving as half precision, `bfloat16` or `f32` rows, and the same plane kept as `f32` values, give in
+    /// runs of 16, 16 and 8 rows (and in one run) the bytes the whole road writes at each run's place; a 40-row `Q6_K`
+    /// word table gives its groups in runs of 32 and 8 rows. A run that begins inside a tile or a group is refused.
+    ///
+    /// **Mutation.** Place a run's tiles at its first row times the file's columns rather than the padded width: the
+    /// second run lands short of its tiles; widen `bfloat16` as a half: the runs differ from the whole.
+    #[test]
+    fn a_planes_runs_are_its_whole_transform_there() {
+        // 40 rows padded to 64: past the last real tile a whole tile of padding, which the run ending the matrix carries
+        let (rows, columns, padded_rows, k) = (40_usize, 40_usize, 64_usize, 64_usize);
+        let values: Vec<f32> = (0..rows * columns)
+            .map(|i| ((i * 37) % 101) as f32 / 16.0 - 3.0)
+            .collect();
+        for stored in [PlaneStorage::F16, PlaneStorage::Bf16, PlaneStorage::F32] {
+            let arriving: Vec<u8> = match stored {
+                PlaneStorage::F16 => half_of(&values).expect("halves"),
+                PlaneStorage::Bf16 => values
+                    .iter()
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect(),
+                PlaneStorage::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            };
+            let widened = stored.widened(&arriving);
+            for (form, whole_length) in [
+                (
+                    WeightForm::F16Tiles {
+                        rows: rows as u32,
+                        padded_rows: padded_rows as u32,
+                        k: k as u32,
+                        columns: columns as u32,
+                    },
+                    f16_gemm::f16_tile_major_bytes(padded_rows, k),
+                ),
+                (
+                    WeightForm::F32Rows {
+                        rows: rows as u32,
+                        columns: columns as u32,
+                    },
+                    rows * columns * 4,
+                ),
+            ] {
+                let mut fill = WeightFill::default();
+                fill.name_host("m", whole_length, (form, Pull::F32Matrix))
+                    .expect("named");
+                let (floats, half) = (widened.clone(), arriving.clone());
+                fill.fill_with(&mut |_, _| {
+                    Ok(
+                        if stored == PlaneStorage::F16
+                            && matches!(form, WeightForm::F16Tiles { .. })
+                        {
+                            Pulled::F16 {
+                                bytes: half.clone(),
+                                rows,
+                                columns,
+                            }
+                        } else {
+                            Pulled::Floats {
+                                values: floats.clone(),
+                                rows,
+                                columns,
+                            }
+                        },
+                    )
+                })
+                .expect("filled whole");
+                let whole = host_bytes(&fill, "m").remove(0);
+                let transform = UnitTransform {
+                    layout: RowLayout::Plane(stored),
+                    product: form,
+                };
+                let row = columns * stored.bytes();
+                for cuts in [&[0, 16, 32, 40][..], &[0, 40][..]] {
+                    for pair in cuts.windows(2) {
+                        let (from, to) = (pair[0], pair[1]);
+                        let placed = transform
+                            .of_units((from * row) as u64, &arriving[from * row..to * row], None)
+                            .expect("a run of whole units");
+                        let (at, bytes) = placed.data.expect("bytes");
+                        let at = at as usize;
+                        assert_eq!(
+                            *bytes,
+                            whole[at..at + bytes.len()],
+                            "{stored:?} {form:?} rows {from}..{to}"
+                        );
+                    }
+                    // the runs placed through the fill come to the whole bytes, and the fill is whole
+                    let mut runs = WeightFill::default();
+                    runs.name_host("m", whole_length, (form, Pull::F32Matrix))
+                        .expect("named");
+                    runs.lay_out("m", RowLayout::Plane(stored))
+                        .expect("laid out");
+                    for pair in cuts.windows(2) {
+                        let (from, to) = (pair[0], pair[1]);
+                        runs.place("m", (from * row) as u64, &arriving[from * row..to * row])
+                            .expect("placed");
+                    }
+                    runs.finish().expect("every destination whole");
+                    assert_eq!(
+                        host_bytes(&runs, "m")[0],
+                        whole,
+                        "{stored:?} {form:?} {cuts:?}"
+                    );
+                }
+                assert!(
+                    transform
+                        .of_units(8 * row as u64, &arriving[8 * row..24 * row], None)
+                        .is_err()
+                        || matches!(form, WeightForm::F32Rows { .. }),
+                    "{stored:?}: a run inside a tile"
+                );
+            }
+        }
+
+        let mut q6: Vec<u8> = (0..40 * 210).map(|i| (i * 53 + 5) as u8).collect();
+        for block in q6.as_chunks_mut::<210>().0 {
+            block[208..210].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        }
+        let whole = gemma4_head::q6_k_interleave(&q6, 40, 256).expect("finite scales");
+        let transform = UnitTransform {
+            layout: RowLayout::Rows,
+            product: WeightForm::Q6kInterleave { k: 256 },
+        };
+        for (from, to) in [(0, 32), (32, 40)] {
+            let (at, bytes) = transform
+                .of_units((from * 210) as u64, &q6[from * 210..to * 210], None)
+                .expect("whole groups")
+                .data
+                .expect("bytes");
+            assert_eq!(
+                *bytes,
+                whole[at as usize..at as usize + bytes.len()],
+                "rows {from}..{to}"
+            );
+        }
+        assert!(
+            transform
+                .of_units(16 * 210, &q6[16 * 210..40 * 210], None)
+                .is_err(),
+            "inside a group"
+        );
+        // through the fill: a short group that does not end the table is refused before it is written, and the table's
+        // runs come to its whole bytes
+        let mut runs = WeightFill::default();
+        runs.name_host(
+            "t",
+            whole.len(),
+            (WeightForm::Q6kInterleave { k: 256 }, Pull::Record),
+        )
+        .expect("named");
+        assert!(
+            runs.place("t", 0, &q6[..10 * 210]).is_err(),
+            "a short group ahead of another"
+        );
+        runs.place("t", 0, &q6[..32 * 210]).expect("a whole group");
+        runs.place("t", 32 * 210, &q6[32 * 210..])
+            .expect("the short last group");
+        runs.finish().expect("whole");
+        assert_eq!(host_bytes(&runs, "t")[0], whole);
+
+        // a half that is not finite is refused on both roads, whatever the plane arrives as
+        let mut infinite = half_of(&values).expect("halves");
+        infinite[2..4].copy_from_slice(&0x7c00_u16.to_le_bytes());
+        let form = WeightForm::F16Tiles {
+            rows: rows as u32,
+            padded_rows: padded_rows as u32,
+            k: k as u32,
+            columns: columns as u32,
+        };
+        let transform = UnitTransform {
+            layout: RowLayout::Plane(PlaneStorage::F16),
+            product: form,
+        };
+        assert!(
+            transform
+                .of_units(0, &infinite[..16 * columns * 2], None)
+                .is_err()
+        );
+        let mut fill = WeightFill::default();
+        fill.name_host(
+            "m",
+            f16_gemm::f16_tile_major_bytes(padded_rows, k),
+            (form, Pull::F32Matrix),
+        )
+        .expect("named");
+        assert!(
+            fill.fill_with(&mut |_, _| Ok(Pulled::F16 {
+                bytes: infinite.clone(),
+                rows,
+                columns,
+            }))
+            .is_err()
+        );
+    }
+
+    /// **An affine record's runs of groups are the encoder's affine form of its rows**: a 48-row MLX matrix of 256
+    /// columns at 4 bits and groups of 64, written in the resident layout by the artifact's own writer, gives in runs of
+    /// its four 32-row groups (the last half and the two of padding; and in one run) its codes tile-major and as rows, and its scales and biases a 32-element
+    /// block, each at its run's first row, as the matrix's own codes, scales and biases define them.
+    ///
+    /// **Mutation.** Read a group's chunks in stored order rather than half-split: the codes differ; place a run's scales
+    /// at its first row times the codes' row bytes: the second run's scales land elsewhere.
+    #[test]
+    fn an_affine_records_runs_are_its_rows_affine_form() {
+        use tenta_execution_artifact::{
+            AffineResident, AffineScaleEncoding, AffineSource, write_affine_resident,
+        };
+        let (rows, columns, bits, group) = (48_usize, 256_usize, 4_u32, 64_usize);
+        let codes: Vec<u8> = (0..rows * columns)
+            .map(|i| ((i / columns) * 7 + (i % columns) * 3) as u8 % 16)
+            .collect();
+        let per_row = columns / group;
+        let scales: Vec<f32> = (0..rows * per_row).map(|i| 1.0 + i as f32 / 64.0).collect();
+        let biases: Vec<f32> = scales.iter().map(|v| -v / 2.0).collect();
+        // MLX packs a row's codes least significant bits first
+        let words: Vec<u8> = codes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[0] | (pair[1] << 4))
+            .collect();
+        let layout = AffineResident::new(bits, group).expect("a layout");
+        let mut resident = vec![0_u8; layout.tensor_bytes(rows, columns).expect("bytes")];
+        let floats = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        write_affine_resident(
+            &AffineSource {
+                layout,
+                rows,
+                columns,
+                words: &words,
+                scales: &floats(&scales),
+                biases: &floats(&biases),
+                encoding: AffineScaleEncoding::F32,
+            },
+            &mut resident,
+        )
+        .expect("written");
+        // the writer pads the rows to 128: four groups, the last two padding
+        let step_bytes = layout.step_bytes() as u32;
+        let group_bytes = 32 * (columns / 128) * layout.step_bytes();
+        assert_eq!(resident.len(), 4 * group_bytes);
+        for tiles in [false, true] {
+            let transform = UnitTransform {
+                layout: RowLayout::AffineGroups {
+                    real_rows: rows as u64,
+                    step_bytes,
+                },
+                product: WeightForm::Affine {
+                    k: columns as u32,
+                    tiles,
+                },
+            };
+            let want_codes = if tiles {
+                q8_gemm::q8_tile_major_repack(&codes, rows, columns)
+            } else {
+                codes.clone()
+            };
+            let (want_scales, want_biases) = (
+                per_block(&scales, group as u32),
+                per_block(&biases, group as u32),
+            );
+            for cuts in [&[0, 1, 2, 4][..], &[0, 4][..]] {
+                for pair in cuts.windows(2) {
+                    let placed = transform
+                        .of_units(
+                            (pair[0] * group_bytes) as u64,
+                            &resident[pair[0] * group_bytes..pair[1] * group_bytes],
+                            None,
+                        )
+                        .expect("whole groups");
+                    for (which, part, want) in [
+                        ("codes", placed.data, &want_codes),
+                        ("scales", placed.scale, &want_scales),
+                        ("biases", placed.bias, &want_biases),
+                    ] {
+                        let Some((at, bytes)) = part else {
+                            assert!(pair[0] >= 2, "{which}: groups {pair:?} hold real rows");
+                            continue;
+                        };
+                        assert_eq!(
+                            *bytes,
+                            want[at as usize..at as usize + bytes.len()],
+                            "{which}, tiles {tiles}, groups {pair:?}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                transform
+                    .of_units(16, &resident[16..group_bytes + 16], None)
+                    .is_err(),
+                "inside a group"
+            );
+        }
+    }
+
     /// **Interleaved groups come back to their real rows, then their repack**: an 80-row `Q6_K` matrix interleaved in
     /// three groups (the last padded by 16 rows) gives, group by group and in runs of groups, the repack of its rows,
     /// each at its first real row's place, the padding dropped.
@@ -1759,6 +2580,7 @@ mod tests {
         let interleaved = UnitTransform {
             layout: RowLayout::Interleaved {
                 real_rows: real as u64,
+                stored_rows: real.div_ceil(32) as u64 * 32,
                 unrelay: Unrelay::Same,
             },
             product,

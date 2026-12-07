@@ -35,7 +35,7 @@ use super::{
     ResidentMetadataSource, ResidentRegionMetadata, WEIGHTS_SPAN_KIND, align_up, is_zero,
 };
 use crate::{ExecutionArtifactResult, Reader, ResidentFormatRecipe, Writer, refusal};
-use tenta_core_types::encoding_code::Q4_0_SOURCE;
+use tenta_core_types::encoding_code::{MLX_AFFINE_RESIDENT, MLX_AFFINE_SOURCE, Q4_0_SOURCE};
 use tenta_core_types::{AttentionWidths, ContentHash, KvLayout, ModelShape};
 
 /// The domain of metadata version 10, which only this profile carries: one byte longer than the domains of versions 1
@@ -60,6 +60,8 @@ pub const GEMMA4_F32: u32 = 0;
 pub const GEMMA4_F16: u32 = 2;
 pub const GEMMA4_Q6_K: u32 = 4;
 pub const GEMMA4_Q4_0: u32 = Q4_0_SOURCE;
+/// **A `BF16` vector kept as stored** (profile version 2, 2026-12-07): the norms and scalars of a safetensors release.
+pub const GEMMA4_BF16: u32 = 1;
 /// The state role of the two regions: the key/value cache (the dense decoders').
 const KV_STATE_ROLE: u32 = 1;
 /// The weights span's matrices start on this boundary.
@@ -874,6 +876,181 @@ pub fn gemma4_source_tensor(
     })
 }
 
+/// **Where a source lands, as the file stores it** ([`gemma4_stored`]): its span, rows, columns, groups and group
+/// shift, block bytes, alignment, length and destination encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gemma4Placement {
+    pub span: u32,
+    pub rows: u64,
+    pub columns: u64,
+    pub groups: u64,
+    pub group_shift: u32,
+    pub block_bytes: u32,
+    pub alignment: u64,
+    pub length: u64,
+    pub encoding: u32,
+}
+
+/// **A tensor the block names, as the file stores it** (profile version 2): kept in the block's own encoding
+/// ([`gemma4_destination`]); a vector the block keeps as `F32` stored `BF16`, kept so; or a matrix stored as MLX
+/// affine (code 184, its scales' dimensions `scales`) in the affine resident layout (code 185, ADR-0016 amendment of
+/// 2026-10-07): 128-column steps, rows interleaved in 32s, no padding row (its rows whole multiples of 128), exact.
+///
+/// # Errors
+///
+/// A name the block does not determine, or a tensor that is none of the three.
+pub(crate) fn gemma4_stored(
+    block: &Gemma4Metadata,
+    name: &str,
+    stored_dimensions: &[u64],
+    stored: u32,
+    scales: Option<&[u64]>,
+) -> ExecutionArtifactResult<Gemma4Placement> {
+    let (dimensions, encoding) = gemma4_source_tensor(block, name)?;
+    if stored == encoding && stored_dimensions == dimensions.as_slice() {
+        let (span, rows, columns, block_bytes, alignment, length) =
+            gemma4_destination(name, &dimensions, encoding)?;
+        return Ok(Gemma4Placement {
+            span,
+            rows,
+            columns,
+            groups: 0,
+            group_shift: 0,
+            block_bytes,
+            alignment,
+            length,
+            encoding,
+        });
+    }
+    match (encoding, stored, dimensions.as_slice(), scales) {
+        (GEMMA4_F32, GEMMA4_BF16, [count], None) if stored_dimensions == dimensions.as_slice() => {
+            Ok(Gemma4Placement {
+                span: CONSTANTS_SPAN_KIND,
+                rows: *count,
+                columns: 1,
+                groups: 0,
+                group_shift: 0,
+                block_bytes: 2,
+                alignment: 2,
+                length: count
+                    .checked_mul(2)
+                    .ok_or_else(|| refusal("a Gemma 4 tensor's length overflows"))?,
+                encoding: GEMMA4_BF16,
+            })
+        }
+        (_, MLX_AFFINE_SOURCE, [columns, rows], Some(scales))
+            if encoding != GEMMA4_F32 && stored_dimensions.get(1) == Some(rows) =>
+        {
+            let setting = super::affine_setting(*columns, stored_dimensions, scales)?;
+            if !rows.is_multiple_of(crate::AFFINE_ROW_PADDING as u64) {
+                return Err(refusal(
+                    "a Gemma 4 affine matrix's rows are not whole multiples of 128",
+                ));
+            }
+            let rows_usize =
+                usize::try_from(*rows).map_err(|_| refusal("a Gemma 4 tensor's rows overflow"))?;
+            let columns_usize = usize::try_from(*columns)
+                .map_err(|_| refusal("a Gemma 4 tensor's columns overflow"))?;
+            let length = setting.tensor_bytes(rows_usize, columns_usize)? as u64;
+            Ok(Gemma4Placement {
+                span: WEIGHTS_SPAN_KIND,
+                rows: *rows,
+                columns: *columns,
+                groups: rows / crate::INTERLEAVE_ROWS as u64,
+                group_shift: 5,
+                block_bytes: setting.step_bytes() as u32,
+                alignment: if name == GEMMA4_TABLE_SOURCE {
+                    TABLE_ALIGNMENT
+                } else {
+                    WEIGHT_ALIGNMENT
+                },
+                length,
+                encoding: MLX_AFFINE_RESIDENT,
+            })
+        }
+        _ => Err(refusal(
+            "a Gemma 4 tensor is not the block's dimensions in an encoding the profile keeps",
+        )),
+    }
+}
+
+/// **An affine sidecar's place**: its codes' encoding, no bytes of its own (its scales or biases are written into its
+/// codes' steps), in the weights span.
+const fn sidecar_placement() -> Gemma4Placement {
+    Gemma4Placement {
+        span: WEIGHTS_SPAN_KIND,
+        rows: 0,
+        columns: 0,
+        groups: 0,
+        group_shift: 0,
+        block_bytes: 0,
+        alignment: WEIGHT_ALIGNMENT,
+        length: 0,
+        encoding: MLX_AFFINE_RESIDENT,
+    }
+}
+
+/// **The bytes a source holds as stored**: an affine matrix's code words, a sidecar's values in its own type, every
+/// other source its placement's length (kept as stored).
+fn stored_length(
+    source_dimensions: &[u64],
+    stored: u32,
+    placement: &Gemma4Placement,
+) -> Option<u64> {
+    let elements = || {
+        source_dimensions
+            .iter()
+            .try_fold(1_u64, |total, dimension| total.checked_mul(*dimension))
+    };
+    match stored {
+        MLX_AFFINE_SOURCE => elements()?.checked_mul(4),
+        _ if placement.encoding == MLX_AFFINE_RESIDENT => {
+            elements()?.checked_mul(if stored == GEMMA4_F32 { 4 } else { 2 })
+        }
+        _ => Some(placement.length),
+    }
+}
+
+/// **The names of a source list's affine sidecars**: the scales and biases of every matrix stored as MLX affine.
+fn sidecar_names(sources: &[ResidentMetadataSource]) -> ExecutionArtifactResult<Vec<String>> {
+    let mut names = Vec::new();
+    for source in sources
+        .iter()
+        .filter(|source| source.source_encoding == MLX_AFFINE_SOURCE)
+    {
+        let (scales, biases) = super::affine_sidecar_names(&source.name)
+            .ok_or_else(|| refusal("an affine Gemma 4 record is not a matrix"))?;
+        names.push(scales);
+        names.push(biases);
+    }
+    Ok(names)
+}
+
+/// **The scales' dimensions of the affine codes record `codes`** in `sources`.
+fn scales_of<'a>(
+    sources: &'a [ResidentMetadataSource],
+    codes: &str,
+) -> ExecutionArtifactResult<&'a [u64]> {
+    let (scales, biases) = super::affine_sidecar_names(codes)
+        .ok_or_else(|| refusal("an affine Gemma 4 record is not a matrix"))?;
+    let find = |name: &str| sources.iter().find(|source| source.name == name);
+    match (find(&scales), find(&biases)) {
+        (Some(scales), Some(biases))
+            if scales.source_dimensions == biases.source_dimensions
+                && scales.source_encoding == biases.source_encoding
+                && matches!(
+                    scales.source_encoding,
+                    GEMMA4_F32 | GEMMA4_BF16 | GEMMA4_F16
+                ) =>
+        {
+            Ok(&scales.source_dimensions)
+        }
+        _ => Err(refusal(
+            "an affine Gemma 4 matrix lacks its scales and biases of one type and shape",
+        )),
+    }
+}
+
 /// **An encoding's block**: `(values, bytes)` of one block of a row.
 const fn encoding_block(encoding: u32) -> Option<(u64, u64)> {
     match encoding {
@@ -994,6 +1171,9 @@ fn constructor_offsets(
                 WEIGHT_ALIGNMENT,
             )?;
         } else {
+            // each constant at its own alignment: a release's `BF16` vectors leave the cursor on two bytes past an `F32`
+            // word after an odd count of scalars (a GGUF file's constants are all `F32`, so this moves none of them)
+            constants = align_up(constants, source.destination_alignment.max(1))?;
             place(index, constants)?;
             constants = constants
                 .checked_add(source.destination_length)
@@ -1148,10 +1328,19 @@ pub(super) fn validate_structure(
         || metadata.architecture_name != GEMMA4_ARCHITECTURE
         || metadata.schedule_class != GEMMA4_SCHEDULE_CLASS
         || metadata.shape != block.model_shape()?
-        || formats.len() != 4
-        || ![GEMMA4_F32, GEMMA4_F16, GEMMA4_Q6_K, GEMMA4_Q4_0]
-            .into_iter()
-            .all(kept)
+        || formats.len() != 5 + crate::affine_format_recipes().len()
+        || ![
+            GEMMA4_F32,
+            GEMMA4_BF16,
+            GEMMA4_F16,
+            GEMMA4_Q6_K,
+            GEMMA4_Q4_0,
+        ]
+        .into_iter()
+        .all(kept)
+        || !crate::affine_format_recipes()
+            .iter()
+            .all(|row| formats.contains(row))
         || !metadata.layers.is_empty()
         || metadata.regions != regions(block)
     {
@@ -1165,7 +1354,10 @@ pub(super) fn validate_structure(
     {
         return Err(refusal("resident metadata identity is inconsistent"));
     }
-    let names = gemma4_source_names(block);
+    let sidecars = sidecar_names(&metadata.sources)?;
+    let mut names = gemma4_source_names(block);
+    names.extend(sidecars.iter().cloned());
+    names.sort_unstable();
     if metadata.sources.len() != names.len() || metadata.sources.len() > MAX_SOURCES {
         return Err(refusal("the Gemma 4 source count does not match its block"));
     }
@@ -1195,22 +1387,42 @@ pub(super) fn validate_structure(
         {
             return Err(refusal("source identity or bounds are invalid"));
         }
-        let (dimensions, encoding) = gemma4_source_tensor(block, name)?;
-        let (span, rows, columns, block_bytes, alignment, length) =
-            gemma4_destination(name, &dimensions, encoding)?;
-        if source.source_dimensions != dimensions
-            || source.source_encoding != encoding
-            || source.destination_encoding != encoding
-            || source.destination_span != span
-            || u64::from(source.destination_rows) != rows
-            || u64::from(source.destination_columns) != columns
-            || source.destination_groups != 0
-            || source.destination_group_shift != 0
+        let placement = if sidecars.contains(name) {
+            if !matches!(
+                source.source_encoding,
+                GEMMA4_F32 | GEMMA4_BF16 | GEMMA4_F16
+            ) {
+                return Err(refusal("an affine Gemma 4 sidecar is not a float tensor"));
+            }
+            sidecar_placement()
+        } else {
+            let scales = (source.source_encoding == MLX_AFFINE_SOURCE)
+                .then(|| scales_of(&metadata.sources, name))
+                .transpose()?;
+            gemma4_stored(
+                block,
+                name,
+                &source.source_dimensions,
+                source.source_encoding,
+                scales,
+            )?
+        };
+        if source.destination_encoding != placement.encoding
+            || source.destination_span != placement.span
+            || u64::from(source.destination_rows) != placement.rows
+            || u64::from(source.destination_columns) != placement.columns
+            || u64::from(source.destination_groups) != placement.groups
+            || source.destination_group_shift != placement.group_shift
             || source.destination_row_padding != 0
-            || source.destination_block_bytes != block_bytes
-            || source.destination_alignment != alignment
-            || source.destination_length != length
-            || source.source_byte_length != length
+            || source.destination_block_bytes != placement.block_bytes
+            || source.destination_alignment != placement.alignment
+            || source.destination_length != placement.length
+            || Some(source.source_byte_length)
+                != stored_length(
+                    &source.source_dimensions,
+                    source.source_encoding,
+                    &placement,
+                )
             || source.destination_offset != offset
         {
             return Err(refusal("the Gemma 4 source encoding or layout is invalid"));
@@ -1254,50 +1466,78 @@ pub fn gemma4_resident_metadata(
 ) -> ExecutionArtifactResult<ResidentMetadata> {
     block.admit()?;
     let names = gemma4_source_names(&block);
-    if spans.len() != names.len() {
+    let find = |name: &str| {
+        spans
+            .iter()
+            .find(|span| span.name == name)
+            .ok_or_else(|| refusal("the file lacks a tensor the Gemma 4 text block names"))
+    };
+    let record = |span: &Gemma4SourceSpan,
+                  placement: Gemma4Placement|
+     -> ExecutionArtifactResult<ResidentMetadataSource> {
+        if Some(span.length) != stored_length(&span.dimensions, span.encoding, &placement) {
+            return Err(refusal("a Gemma 4 tensor's payload is not its dimensions"));
+        }
+        Ok(ResidentMetadataSource {
+            name: span.name.clone(),
+            source_artifact_hash: source_artifact_hash.clone(),
+            source_byte_offset: span.offset,
+            source_byte_length: span.length,
+            source_dimensions: span.dimensions.clone(),
+            source_encoding: span.encoding,
+            source_content_hash: span.content_hash.clone(),
+            destination_span: placement.span,
+            destination_offset: 0,
+            destination_length: placement.length,
+            destination_rows: u32::try_from(placement.rows)
+                .map_err(|_| refusal("rows exceed limit"))?,
+            destination_columns: u32::try_from(placement.columns)
+                .map_err(|_| refusal("columns exceed limit"))?,
+            destination_groups: u32::try_from(placement.groups)
+                .map_err(|_| refusal("groups exceed limit"))?,
+            destination_encoding: placement.encoding,
+            destination_group_shift: placement.group_shift,
+            destination_row_padding: 0,
+            destination_block_bytes: placement.block_bytes,
+            destination_alignment: placement.alignment,
+        })
+    };
+    let mut sources = Vec::with_capacity(spans.len());
+    for name in &names {
+        let span = find(name)?;
+        if span.encoding == MLX_AFFINE_SOURCE {
+            let (scales_name, biases_name) = super::affine_sidecar_names(name)
+                .ok_or_else(|| refusal("an affine Gemma 4 record is not a matrix"))?;
+            let (scales, biases) = (find(&scales_name)?, find(&biases_name)?);
+            if scales.dimensions != biases.dimensions
+                || scales.encoding != biases.encoding
+                || !matches!(scales.encoding, GEMMA4_F32 | GEMMA4_BF16 | GEMMA4_F16)
+            {
+                return Err(refusal(
+                    "an affine Gemma 4 matrix lacks its scales and biases of one type and shape",
+                ));
+            }
+            let placement = gemma4_stored(
+                &block,
+                name,
+                &span.dimensions,
+                span.encoding,
+                Some(&scales.dimensions),
+            )?;
+            sources.push(record(span, placement)?);
+            sources.push(record(scales, sidecar_placement())?);
+            sources.push(record(biases, sidecar_placement())?);
+        } else {
+            let placement = gemma4_stored(&block, name, &span.dimensions, span.encoding, None)?;
+            sources.push(record(span, placement)?);
+        }
+    }
+    if sources.len() != spans.len() {
         return Err(refusal(
             "the file's tensors are not the set the Gemma 4 text block names",
         ));
     }
-    let mut sources = Vec::with_capacity(names.len());
-    for name in &names {
-        let span = spans
-            .iter()
-            .find(|span| &span.name == name)
-            .ok_or_else(|| refusal("the file lacks a tensor the Gemma 4 text block names"))?;
-        let (dimensions, encoding) = gemma4_source_tensor(&block, name)?;
-        if span.dimensions != dimensions || span.encoding != encoding {
-            return Err(refusal(
-                "a Gemma 4 tensor is not the block's dimensions or encoding",
-            ));
-        }
-        let (span_kind, rows, columns, block_bytes, alignment, length) =
-            gemma4_destination(name, &dimensions, encoding)?;
-        if span.length != length {
-            return Err(refusal("a Gemma 4 tensor's payload is not its dimensions"));
-        }
-        sources.push(ResidentMetadataSource {
-            name: name.clone(),
-            source_artifact_hash: source_artifact_hash.clone(),
-            source_byte_offset: span.offset,
-            source_byte_length: span.length,
-            source_dimensions: dimensions,
-            source_encoding: encoding,
-            source_content_hash: span.content_hash.clone(),
-            destination_span: span_kind,
-            destination_offset: 0,
-            destination_length: length,
-            destination_rows: u32::try_from(rows).map_err(|_| refusal("rows exceed limit"))?,
-            destination_columns: u32::try_from(columns)
-                .map_err(|_| refusal("columns exceed limit"))?,
-            destination_groups: 0,
-            destination_encoding: encoding,
-            destination_group_shift: 0,
-            destination_row_padding: 0,
-            destination_block_bytes: block_bytes,
-            destination_alignment: alignment,
-        });
-    }
+    sources.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     let (offsets, _) = constructor_offsets(&sources)?;
     for (source, offset) in sources.iter_mut().zip(offsets) {
         source.destination_offset = offset;
@@ -1384,6 +1624,10 @@ pub fn gemma4_manifest(
     ];
     let mut tensors = Vec::with_capacity(metadata.sources.len());
     for (source, chunks) in metadata.sources.iter().zip(leaves) {
+        // an affine sidecar has no manifest tensor: its bytes lie in its codes' destination
+        if super::is_affine_sidecar(source) {
+            continue;
+        }
         tensors.push(ManifestTensorDescriptor {
             // the manifest's role is the generic rule's: an `F32` source is role 1
             role: u32::from(source.source_encoding == GEMMA4_F32),

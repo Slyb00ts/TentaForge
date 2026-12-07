@@ -721,59 +721,17 @@ pub(crate) fn retained_gguf_metadata(
         .collect()
 }
 
-/// The text model's per-layer tensors of the composite `google/embeddinggemma-2` release, under
-/// their published names (after `language_model.`) and under the GGUF names `convert_hf_to_gguf.py`
-/// writes. The same table the CPU reference reads (`tenta_reference::embeddinggemma2`), written
-/// again here because the reference is independent of the engine and the converter.
-const GEMMA_LAYER_NAMES: [(&str, &str); 17] = [
-    ("input_layernorm.weight", "attn_norm.weight"),
-    (
-        "post_attention_layernorm.weight",
-        "post_attention_norm.weight",
-    ),
-    ("pre_feedforward_layernorm.weight", "ffn_norm.weight"),
-    ("post_feedforward_layernorm.weight", "post_ffw_norm.weight"),
-    ("self_attn.q_proj.weight", "attn_q.weight"),
-    ("self_attn.k_proj.weight", "attn_k.weight"),
-    ("self_attn.v_proj.weight", "attn_v.weight"),
-    ("self_attn.o_proj.weight", "attn_output.weight"),
-    ("self_attn.q_norm.weight", "attn_q_norm.weight"),
-    ("self_attn.k_norm.weight", "attn_k_norm.weight"),
-    ("mlp.gate_proj.weight", "ffn_gate.weight"),
-    ("mlp.up_proj.weight", "ffn_up.weight"),
-    ("mlp.down_proj.weight", "ffn_down.weight"),
-    ("ple_block.per_layer_input_gate.weight", "inp_gate.weight"),
-    ("ple_block.per_layer_projection.weight", "proj.weight"),
-    (
-        "ple_block.post_per_layer_input_norm.weight",
-        "post_norm.weight",
-    ),
-    ("layer_scalar", "layer_output_scale.weight"),
-];
-
-const GEMMA_GLOBAL_NAMES: [(&str, &str); 5] = [
-    ("embed_tokens.weight", "token_embd.weight"),
-    (
-        "ple.per_layer_model_projection.weight",
-        "per_layer_model_proj.weight",
-    ),
-    (
-        "ple.per_layer_projection_norm.weight",
-        "per_layer_proj_norm.weight",
-    ),
-    ("norm.weight", "output_norm.weight"),
-    ("embedding_projection.weight", "output.weight"),
-];
-
 /// The published name (with `language_model.`) of a GGUF tensor of the text model.
 fn gemma_published_name(gguf: &str) -> Option<String> {
     if let Some(rest) = gguf.strip_prefix("blk.") {
         let (layer, part) = rest.split_once('.')?;
         layer.parse::<usize>().ok()?;
-        let (published, _) = GEMMA_LAYER_NAMES.iter().find(|(_, name)| *name == part)?;
+        let (published, _) = tenta_model_formats::GEMMA_LAYER_NAMES
+            .iter()
+            .find(|(_, name)| *name == part)?;
         return Some(format!("language_model.layers.{layer}.{published}"));
     }
-    GEMMA_GLOBAL_NAMES
+    tenta_model_formats::GEMMA_GLOBAL_NAMES
         .iter()
         .find(|(_, name)| *name == gguf)
         .map(|(published, _)| format!("language_model.{published}"))

@@ -144,10 +144,61 @@ impl<'a, A: NvidiaArena> ResidentWeights<'a, A> {
     }
 }
 
+/// **How a record's bytes arrive in a load's weights writes**, as this source reads them back: an interleaved record
+/// (group shift 5) in ADR-0016's groups of 32 rows, each step relayed as its encoding relays it (an MLX affine record
+/// in its own groups of 128-column steps); a plane (codes 0, 1 and 2: `f32`, `bfloat16` and half precision) row-major
+/// in its own elements; ggml's rows (codes 3 and 4) as they lie.
+///
+/// # Errors
+/// A record of a layout this source does not read.
+pub(crate) fn layout_of(source: &ResidentMetadataSource) -> R<crate::weight_fill::RowLayout> {
+    use crate::weight_fill::{PlaneStorage, RowLayout, Unrelay};
+    use tenta_core_types::encoding_code::{FP8_CHANNEL_RESIDENT, Q5_K_RESIDENT};
+    let bad = |why: String| EngineError(format!("resident tensor {}: {why}", source.name));
+    let encoding = source.destination_encoding;
+    match source.destination_group_shift {
+        0 => match encoding {
+            0 => Ok(RowLayout::Plane(PlaneStorage::F32)),
+            1 => Ok(RowLayout::Plane(PlaneStorage::Bf16)),
+            2 => Ok(RowLayout::Plane(PlaneStorage::F16)),
+            3 | 4 => Ok(RowLayout::Rows),
+            other => Err(bad(format!("encoding {other} row-major"))),
+        },
+        5 => {
+            let real_rows = u64::from(
+                source
+                    .destination_rows
+                    .checked_sub(source.destination_row_padding)
+                    .ok_or_else(|| bad("more padding than rows".to_owned()))?,
+            );
+            let unrelay = match encoding {
+                MLX_AFFINE_RESIDENT => {
+                    return Ok(RowLayout::AffineGroups {
+                        real_rows,
+                        step_bytes: source.destination_block_bytes,
+                    });
+                }
+                7 | 8 | Q5_K_RESIDENT | FP8_CHANNEL_RESIDENT => Unrelay::Same,
+                5 => Unrelay::Nvfp4,
+                6 => Unrelay::Q8,
+                BF16_RESIDENT => Unrelay::Bf16,
+                MXFP4_RESIDENT => Unrelay::Mxfp4,
+                other => return Err(bad(format!("encoding {other} interleaved"))),
+            };
+            Ok(RowLayout::Interleaved {
+                real_rows,
+                stored_rows: u64::from(source.destination_rows),
+                unrelay,
+            })
+        }
+        other => Err(bad(format!("group shift {other}"))),
+    }
+}
+
 /// The widths of a resident affine step of 128 columns: `H + 16 * bits` bytes with `H = 8 * (128 / group)`.
 /// Several settings share a step size; the deployed ones (Jina v5 small, group 64) are tried first, so a size is
 /// read as group 64, then 128, then 32.
-fn affine_setting(step_bytes: usize) -> Option<(u32, u32)> {
+pub(crate) fn affine_setting(step_bytes: usize) -> Option<(u32, u32)> {
     for group in [64_u32, 128, 32] {
         let header = 8 * (128 / group) as usize;
         for bits in [2_u32, 3, 4, 5, 6, 8] {
@@ -157,6 +208,50 @@ fn affine_setting(step_bytes: usize) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// **One resident affine group of 32 interleaved rows laid back into its first `rows` rows**: `columns` codes a row,
+/// and the scales and biases of its `group`-column groups, each step of 128 columns a header of `(scale, bias)` `f32`
+/// pairs and the 16 chunks of 8 codes in half-split order (even chunks, then odd), `step_bytes` a step.
+pub(crate) fn affine_group(
+    block: &[u8],
+    (rows, columns, step_bytes): (usize, usize, usize),
+    (bits, group): (u32, u32),
+    (codes, scales, biases): (&mut [u8], &mut [f32], &mut [f32]),
+) {
+    let steps = columns / 128;
+    let groups_per_step = 128 / group as usize;
+    let header = 8 * groups_per_step;
+    let bits_usize = bits as usize;
+    for row in 0..rows {
+        for step in 0..steps {
+            let resident = &block[(step * INTERLEAVE_ROWS + row) * step_bytes..][..step_bytes];
+            for g in 0..groups_per_step {
+                let at = g * 8;
+                let slot = row * (columns / group as usize) + step * groups_per_step + g;
+                scales[slot] = f32::from_le_bytes(resident[at..at + 4].try_into().expect("four"));
+                biases[slot] =
+                    f32::from_le_bytes(resident[at + 4..at + 8].try_into().expect("four"));
+            }
+            for stored in 0..16 {
+                // chunk `c` covers columns 8c..8c+7; the stored order is the even chunks then the odd ones
+                let chunk = if stored < 8 {
+                    2 * stored
+                } else {
+                    2 * (stored - 8) + 1
+                };
+                let bytes = &resident[header + stored * bits_usize..][..bits_usize];
+                let mut word = 0_u64;
+                for (i, byte) in bytes.iter().enumerate() {
+                    word |= u64::from(*byte) << (8 * i);
+                }
+                for i in 0..8 {
+                    let code = (word >> (i * bits_usize)) & ((1 << bits) - 1);
+                    codes[row * columns + step * 128 + chunk * 8 + i] = code as u8;
+                }
+            }
+        }
+    }
 }
 
 impl<A: NvidiaArena> ResidentWeights<'_, A> {
@@ -202,49 +297,26 @@ impl<A: NvidiaArena> ResidentWeights<'_, A> {
         }
         let at = self.placed(source)?;
         let group_bytes = INTERLEAVE_ROWS * steps * step_bytes;
-        let groups_per_step = 128 / group as usize;
         let mut codes = vec![0_u8; real_rows * columns];
         let mut scales = vec![0_f32; real_rows * columns / group as usize];
         let mut biases = vec![0_f32; real_rows * columns / group as usize];
         let mut block = vec![0_u8; group_bytes];
-        let header = 8 * groups_per_step;
-        let bits_usize = bits as usize;
         for (index, start) in (0..real_rows).step_by(INTERLEAVE_ROWS).enumerate() {
             self.arena
                 .read_at(at + (index * group_bytes) as u64, &mut block)
                 .map_err(|refusal| EngineError(refusal.to_string()))?;
-            for row in 0..(real_rows - start).min(INTERLEAVE_ROWS) {
-                let global = start + row;
-                for step in 0..steps {
-                    let resident =
-                        &block[(step * INTERLEAVE_ROWS + row) * step_bytes..][..step_bytes];
-                    for g in 0..groups_per_step {
-                        let at = g * 8;
-                        let slot = global * (columns / group as usize) + step * groups_per_step + g;
-                        scales[slot] =
-                            f32::from_le_bytes(resident[at..at + 4].try_into().expect("four"));
-                        biases[slot] =
-                            f32::from_le_bytes(resident[at + 4..at + 8].try_into().expect("four"));
-                    }
-                    for stored in 0..16 {
-                        // chunk `c` covers columns 8c..8c+7; the stored order is the even chunks then the odd ones
-                        let chunk = if stored < 8 {
-                            2 * stored
-                        } else {
-                            2 * (stored - 8) + 1
-                        };
-                        let bytes = &resident[header + stored * bits_usize..][..bits_usize];
-                        let mut word = 0_u64;
-                        for (i, byte) in bytes.iter().enumerate() {
-                            word |= u64::from(*byte) << (8 * i);
-                        }
-                        for i in 0..8 {
-                            let code = (word >> (i * bits_usize)) & ((1 << bits) - 1);
-                            codes[global * columns + step * 128 + chunk * 8 + i] = code as u8;
-                        }
-                    }
-                }
-            }
+            let real = (real_rows - start).min(INTERLEAVE_ROWS);
+            let per_row = columns / group as usize;
+            affine_group(
+                &block,
+                (real, columns, step_bytes),
+                (bits, group),
+                (
+                    &mut codes[start * columns..(start + real) * columns],
+                    &mut scales[start * per_row..(start + real) * per_row],
+                    &mut biases[start * per_row..(start + real) * per_row],
+                ),
+            );
         }
         let narrow = |value: usize| u32::try_from(value).map_err(|_| bad("a width past 32 bits"));
         Ok(AffineWeight {

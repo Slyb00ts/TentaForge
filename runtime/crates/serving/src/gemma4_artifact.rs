@@ -52,7 +52,7 @@ pub fn gemma4_profile() -> ServingResult<&'static ResidentProfile> {
     resident_profiles()
         .map_err(|error| refusal(error.to_string()))?
         .iter()
-        .find(|profile| profile.name == GEMMA4_TEXT_PROFILE_NAME && profile.version == 1)
+        .find(|profile| profile.name == GEMMA4_TEXT_PROFILE_NAME && profile.version == 2)
         .ok_or_else(|| refusal("the gemma4-text profile is not registered"))
 }
 
@@ -207,6 +207,9 @@ const fn encoding_of(quantization: QuantizationType) -> Option<u32> {
         QuantizationType::F16 => Some(GEMMA4_F16),
         QuantizationType::Q6K => Some(GEMMA4_Q6_K),
         QuantizationType::Q4_0 => Some(GEMMA4_Q4_0),
+        // a safetensors release (profile version 2): its `BF16` vectors and sidecars, and its MLX affine code words
+        QuantizationType::Bf16 => Some(tenta_execution_artifact::GEMMA4_BF16),
+        QuantizationType::I32 => Some(tenta_core_types::encoding_code::MLX_AFFINE_SOURCE),
         _ => None,
     }
 }
@@ -222,7 +225,7 @@ pub fn gemma4_source_spans(document: &GgufDocument) -> ServingResult<Vec<Gemma4S
     for (index, tensor) in document.tensors().iter().enumerate() {
         let encoding = encoding_of(tensor.quantization).ok_or_else(|| {
             refusal(format!(
-                "{} is stored as {:?}; gemma4-text keeps F32, F16, Q6_K and Q4_0 as stored",
+                "{} is stored as {:?}; gemma4-text keeps F32, BF16, F16, Q6_K, Q4_0 and MLX affine codes as stored",
                 tensor.name, tensor.quantization
             ))
         })?;

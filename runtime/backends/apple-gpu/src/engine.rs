@@ -865,7 +865,8 @@ impl DenseEngine {
                     && self.kernels.nax_decode_serves(format, columns)
                     && (self.rows_mode || rows < crate::kernels::MPP_MIN_TOKENS)
                 {
-                    let shape = GemvShape::new(format, narrow(plane.rows, "plane rows")?, columns)?;
+                    let shape = GemvShape::new(format, narrow(plane.rows, "plane rows")?, columns)?
+                        .with_group_shift(plane.group_shift)?;
                     // A tile that reads the float activations makes no conversion: a product that starts its group
                     // waits for the activations' writer, one that shares them does not wait for the one before. A lone
                     // decode row reads the same floats in its own order.
@@ -935,7 +936,8 @@ impl DenseEngine {
                         ordered = true;
                     }
                     let shape =
-                        GemmShape::new(format, rows, narrow(plane.rows, "plane rows")?, columns)?;
+                        GemmShape::new(format, rows, narrow(plane.rows, "plane rows")?, columns)?
+                            .with_group_shift(plane.group_shift)?;
                     if ordered {
                         batch.encode(move |set| {
                             let ([copy], [output]) = set.slots([half], [output])?;
@@ -982,7 +984,8 @@ impl DenseEngine {
                             move |set| {
                                 let ([source, slot], [output]) =
                                     set.slots([input, index], [output])?;
-                                let shape = GemvShape::new(format, plane_rows, columns)?;
+                                let shape = GemvShape::new(format, plane_rows, columns)?
+                                    .with_group_shift(plane.group_shift)?;
                                 let weights = MetalView::new(slot, offset, plane.bytes)?;
                                 if lone {
                                     self.kernels
@@ -1020,7 +1023,8 @@ impl DenseEngine {
                                 let weights = MetalView::new(slot, offset, plane.bytes)?;
                                 if decode {
                                     self.kernels.gemv_nax_decode(
-                                        GemvShape::new(format, plane_rows, columns)?,
+                                        GemvShape::new(format, plane_rows, columns)?
+                                            .with_group_shift(plane.group_shift)?,
                                         rows,
                                         weights,
                                         copy,
@@ -1028,7 +1032,8 @@ impl DenseEngine {
                                     )
                                 } else {
                                     self.kernels.gemm_mpp_f16(
-                                        GemmShape::new(format, rows, plane_rows, columns)?,
+                                        GemmShape::new(format, rows, plane_rows, columns)?
+                                            .with_group_shift(plane.group_shift)?,
                                         weights,
                                         copy,
                                         output,

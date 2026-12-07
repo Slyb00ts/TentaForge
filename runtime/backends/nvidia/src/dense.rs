@@ -48,7 +48,7 @@ use crate::engine::{
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values};
 use crate::row_staging::TableRuns;
-use crate::weight_fill::{Pull, WeightFill, WeightForm};
+use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use tenta_schedule::shared_kv::RowsRead;
 
 #[path = "dense_gemma4.rs"]
@@ -1076,6 +1076,30 @@ impl DenseEngine {
         kv_e4m3: bool,
         one_budget: bool,
     ) -> R<Self> {
+        Self::cut(
+            card,
+            shape,
+            source,
+            limits,
+            layers_limit,
+            (kv_e4m3, one_budget),
+        )?
+        .filled_from(source)
+    }
+
+    /// **The engine cut, for its weights to be placed as they arrive** ([`EngineCut`]): what [`Self::from_source_kv_budget`]
+    /// builds before a weight is read, `source` asked only each matrix's kind and shape.
+    ///
+    /// # Errors
+    /// As [`Self::from_source_kv_budget`], but for what the weights' bytes refuse.
+    pub(crate) fn cut(
+        card: &Arc<Card>,
+        shape: &DenseShape,
+        source: &mut dyn WeightSource,
+        limits: EngineLimits,
+        layers_limit: Option<usize>,
+        (kv_e4m3, one_budget): (bool, bool),
+    ) -> R<EngineCut<Self>> {
         let shape = *shape;
         shape.check()?;
         if kv_e4m3 && !kv_e4m3_width_served(shape.head_dim) {
@@ -1084,7 +1108,7 @@ impl DenseEngine {
                 shape.head_dim
             )));
         }
-        let (engine, mut fill) = Self::build(
+        let (engine, fill) = Self::build(
             card,
             shape,
             source,
@@ -1103,8 +1127,7 @@ impl DenseEngine {
                 error
             }
         })?;
-        fill.fill_from(source)?;
-        Ok(engine)
+        Ok(EngineCut::of(engine, fill))
     }
 
     /// **The engine cut**: every kernel, step buffer, pool and weight allocated, the weights not yet written; the

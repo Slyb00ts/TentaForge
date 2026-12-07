@@ -110,6 +110,8 @@ impl<'a> OriginalFrozenDirectoryTarget<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrozenInterrupted {
     Read(GgufReadInterrupted),
+    /// A release directory the door does not read (`crate::release`).
+    Release,
     Profile,
     Panic,
     Reentry,
@@ -118,6 +120,7 @@ pub enum FrozenInterrupted {
 pub enum FrozenRefusalView<'a> {
     Io(&'a io::Error),
     Read(GgufRefusalView<'a>),
+    Release(&'a crate::ReleaseError),
     Profile(&'a ProfileError),
     Panic(RetainedPanicView<'a>),
     Reentry,
@@ -142,6 +145,7 @@ impl fmt::Display for FrozenRefusalView<'_> {
                 | GgufRefusalView::Utf8(_)),
             ) => write!(f, "Gguf({cause:?})"),
             Self::Read(cause) => fmt::Display::fmt(cause, f),
+            Self::Release(cause) => write!(f, "Release({cause})"),
             Self::Profile(cause) => write!(f, "Profile({cause:?})"),
             Self::Panic(_) => f.write_str("frozen GGUF open panic"),
             Self::Reentry => f.write_str("frozen GGUF open reentry"),
@@ -160,15 +164,33 @@ pub struct FrozenGgufConstruction {
     pub(crate) interruption: Option<FrozenInterrupted>,
     pub(crate) profile_error: Option<ProfileError>,
     pub(crate) panic: Option<Box<dyn Any + Send>>,
+    /// A release directory to read in place of a GGUF file (`crate::release`), until it is read.
+    pub(crate) release_path: Option<PathBuf>,
+    /// The release's document and bytes, once read.
+    pub(crate) release: Option<(GgufDocument, crate::ReleaseFiles)>,
+    pub(crate) release_error: Option<crate::ReleaseError>,
 }
 
 impl FrozenGgufConstruction {
+    /// Holds a GGUF file, or a release directory ([`crate::is_release_directory`]) read by its own metadata.
     pub fn holding(path: PathBuf, limits: GgufLimits) -> Self {
+        let release = crate::is_release_directory(&path);
+        let (read, release_path) = if release {
+            (None, Some(path))
+        } else {
+            (
+                Some(GgufReadConstruction::holding(
+                    GgufReadInput::Path { path },
+                    limits,
+                )),
+                None,
+            )
+        };
         Self {
-            read: Some(GgufReadConstruction::holding(
-                GgufReadInput::Path { path },
-                limits,
-            )),
+            read,
+            release_path,
+            release: None,
+            release_error: None,
             ready: None,
             entered: false,
             complete: false,
@@ -181,7 +203,9 @@ impl FrozenGgufConstruction {
         }
     }
     pub fn document(&self) -> Option<&GgufDocument> {
-        if let Some(ready) = self.ready.as_ref() {
+        if let Some((document, _)) = self.release.as_ref() {
+            Some(document)
+        } else if let Some(ready) = self.ready.as_ref() {
             Some(ready.document())
         } else {
             self.read.as_ref().and_then(GgufReadConstruction::document)
@@ -190,6 +214,9 @@ impl FrozenGgufConstruction {
     pub fn refusal(&self) -> Option<FrozenRefusalView<'_>> {
         match self.interruption? {
             FrozenInterrupted::Read(_) => self.read.as_ref().and_then(FrozenRefusalView::read),
+            FrozenInterrupted::Release => {
+                self.release_error.as_ref().map(FrozenRefusalView::Release)
+            }
             FrozenInterrupted::Profile => {
                 self.profile_error.as_ref().map(FrozenRefusalView::Profile)
             }

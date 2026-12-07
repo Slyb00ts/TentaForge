@@ -967,10 +967,10 @@ impl<'a> Reader<'a> {
 }
 
 pub const MAX_RESIDENT_PROFILE_BODY_BYTES: usize = 64 * 1024;
-/// **The most format rows one recipe may carry**: `amd-qwen3-dense` version 3's twenty-one — its
-/// three of version 2 and one per MLX affine (bits, group) setting (ADR-0016 amendment of
-/// 2026-10-07, MLX serving). A decoder reads no more before it has compared them.
-const MAX_RESIDENT_FORMAT_ROWS: u32 = 21;
+/// **The most format rows one recipe may carry**: `gemma4-text` version 2's twenty-three — its five
+/// kept rows and one per MLX affine (bits, group) setting (ADR-0016 amendment of 2026-10-07, MLX
+/// serving). A decoder reads no more before it has compared them.
+const MAX_RESIDENT_FORMAT_ROWS: u32 = 23;
 pub const MAX_RESIDENT_PROFILE_METADATA_BYTES: usize = 4 * 1024 * 1024;
 pub const RESIDENT_PROFILE_SCHEMA: &str = "tentaforge-amd-resident-profile";
 pub const RESIDENT_PROFILE_SCHEMA_VERSION: u32 = 1;
@@ -1606,13 +1606,14 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
-                // ADR-0016 amendment of 2026-12-02: Gemma 4's text decoder, four rows kept as stored.
+                // ADR-0016 amendment of 2026-12-02: Gemma 4's text decoder, four rows kept as stored. Version 2
+                // (2026-12-07, MLX releases): the `BF16` vectors kept and the MLX affine rows.
                 ResidentProfile {
                     name: GEMMA4_TEXT_PROFILE_NAME,
-                    version: 1,
+                    version: 2,
                     body: gemma4_body,
                     body_hash: profile_hash(
-                        "711116b45600a3b4631ea519a71ff16173f130014af794816191be554fd40660",
+                        "32bef70d98470e0dc351578746c43d4d46f47cc254921dca67367b2043a234f6",
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
@@ -2014,7 +2015,7 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
         padding_byte: 0,
         group_shift: 0,
     };
-    vec![
+    let mut rows = vec![
         row_major(0, 1, 4),
         row_major(2, 1, 2),
         row_major(4, 256, 210),
@@ -2023,7 +2024,12 @@ fn gemma4_format_recipes() -> Vec<ResidentFormatRecipe> {
             32,
             tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES as u32,
         ),
-    ]
+        // version 2 (the owner's decision of 2026-12-07, MLX releases served in their own encoding): the `BF16`
+        // vectors a release stores, kept, and one row per MLX affine setting, as `amd-qwen3-dense` carries them
+        row_major(1, 1, 2),
+    ];
+    rows.extend(affine_format_recipes());
+    rows
 }
 
 /// **The vision tower's one row** (ADR-0016 amendment of 2026-11-01): a `BF16` matrix kept
@@ -2665,12 +2671,12 @@ mod tests {
             ),
             (
                 "gemma4-text",
-                include_bytes!("../goldens/gemma4-text-v1.bin").as_slice(),
-                "711116b45600a3b4631ea519a71ff16173f130014af794816191be554fd40660",
+                include_bytes!("../goldens/gemma4-text-v2.bin").as_slice(),
+                "32bef70d98470e0dc351578746c43d4d46f47cc254921dca67367b2043a234f6",
             ),
         ];
         // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2; the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1];
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {
