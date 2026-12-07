@@ -896,6 +896,62 @@ impl PrefixBlocks for ScheduleEngine {
     }
 }
 
+/// **Shares `seat`'s first `positions` positions on every card** of a model whose seats share blocks alone, in rank
+/// order (ADR-0052 amendment of 2026-12-07): a first card that fails holds nothing; a later card that fails, or that
+/// shared other blocks than the first (a tensor group's ranks hold one map), fences.
+fn share_blocks_across(
+    cards: &mut [&mut dyn PrefixBlocks],
+    seat: crate::kernels::chunk::Seat,
+    positions: usize,
+) -> Across<Vec<u32>> {
+    let mut first: Option<Vec<u32>> = None;
+    for (index, card) in cards.iter_mut().enumerate() {
+        match (index, card.share_prefix(seat, positions)) {
+            (0, Ok(blocks)) => first = Some(blocks),
+            (0, Err(error)) => return Across::Refused(error),
+            (_, Ok(blocks)) if first.as_ref() == Some(&blocks) => {}
+            (_, Ok(_)) => {
+                return Across::Fenced(format!("card {index} shared other blocks than card 0"));
+            }
+            (_, Err(error)) => return Across::Fenced(format!("card {index}: {error}")),
+        }
+    }
+    first.map_or(Across::Miss, Across::Done)
+}
+
+/// **Maps a handle's `blocks` of `[0, positions)` into the empty `seat` on every card**, in rank order: a first card
+/// that fails holds nothing; a later one fences.
+fn adopt_blocks_across(
+    cards: &mut [&mut dyn PrefixBlocks],
+    seat: crate::kernels::chunk::Seat,
+    positions: usize,
+    blocks: &[u32],
+) -> Across<()> {
+    for (index, card) in cards.iter_mut().enumerate() {
+        if let Err(error) = card.adopt_prefix(seat, positions, blocks) {
+            return if index == 0 {
+                Across::Refused(error)
+            } else {
+                Across::Fenced(format!("card {index}: {error}"))
+            };
+        }
+    }
+    Across::Done(())
+}
+
+/// **Gives a handle's `blocks` back on every card**: a first card that fails holds the handle still; a later one
+/// fences.
+fn unshare_blocks_across(cards: &mut [&mut dyn PrefixBlocks], blocks: &[u32]) -> Across<()> {
+    for (index, card) in cards.iter_mut().enumerate() {
+        match card.unshare_prefix(blocks) {
+            Ok(_) => {}
+            Err(error) if index == 0 => return Across::Refused(error),
+            Err(error) => return Across::Fenced(format!("card {index}: {error}")),
+        }
+    }
+    Across::Done(())
+}
+
 /// **What decides how a model's seats share prefixes**, named so the rule is reached by a test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SharingFacts {
@@ -908,8 +964,9 @@ struct SharingFacts {
     every_card_shares: bool,
 }
 
-/// **How a model's seats share prefixes**, or `None`: the dense engine of an unspanned model whose
-/// seats rewind shares blocks (ADR-0052), and so does the mixed engine of an unspanned model whose
+/// **How a model's seats share prefixes**, or `None`: the dense engine of a model whose seats rewind
+/// shares blocks (ADR-0052), unspanned or on every rank of an in-process tensor group, whose ranks
+/// hold one map (ADR-0052 amendment of 2026-12-07); and so does the mixed engine of an unspanned model whose
 /// seats rewind on one card whose table shares (the routed-experts engine, ADR-0066 slice S9; an
 /// encoder's seats never publish); the mixed engine of a model whose seats fold a recurrence
 /// shares blocks and a snapshot, on one card or on every rank of an in-process tensor group, once
@@ -920,7 +977,7 @@ const fn sharing_of(facts: SharingFacts) -> Option<Sharing> {
         return None;
     }
     if facts.dense {
-        return if facts.rewinds && !facts.spanned && !facts.tensor {
+        return if facts.rewinds && (!facts.spanned || facts.tensor) {
             Some(Sharing::Blocks)
         } else {
             None
@@ -3785,10 +3842,29 @@ impl LoadedModel {
         }
     }
 
-    /// **The dense engine of a model whose seats share prefix blocks alone**, or `None`: the one
-    /// whose prefixes transfer as images (ABI 28; a rewinding mixed model's do not).
-    pub(super) fn sharing_engine(&mut self) -> Option<&mut NativePrefillEngine> {
+    /// **Every card's engine of a model whose seats share prefix blocks alone**, in rank order (the
+    /// loading card's, then each other rank's of an in-process tensor group), or `None`.
+    fn block_engines(&mut self) -> Option<Vec<&mut dyn PrefixBlocks>> {
         if self.sharing() != Some(Sharing::Blocks) {
+            return None;
+        }
+        std::iter::once(&mut self.engine)
+            .chain(self.stages.iter_mut())
+            .map(|engine| match engine {
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
+                ResidentEngine::Dense(engine) => Some(engine.as_mut() as &mut dyn PrefixBlocks),
+                ResidentEngine::Mixed(engine) => Some(engine.as_mut() as &mut dyn PrefixBlocks),
+            })
+            .collect()
+    }
+
+    /// **The dense engine of a model whose seats share prefix blocks alone**, or `None`: the one
+    /// whose prefixes transfer as images (ABI 28; a rewinding mixed model's do not, and neither do a
+    /// tensor group's, whose image would be every rank's).
+    pub(super) fn sharing_engine(&mut self) -> Option<&mut NativePrefillEngine> {
+        if self.sharing() != Some(Sharing::Blocks) || self.tensor {
             return None;
         }
         match &mut self.engine {
@@ -3892,16 +3968,22 @@ impl LoadedModel {
             };
             blocks
         } else {
-            let Some(engine) = self.block_engine() else {
+            let Some(mut cards) = self.block_engines() else {
                 return Ok(false);
             };
-            if engine.held_blocks(seat) < positions / block {
+            if cards
+                .iter()
+                .any(|card| card.held_blocks(seat) < positions / block)
+            {
                 return Ok(false);
             }
-            at_own_end = engine.rings();
-            engine
-                .share_prefix(seat, positions)
-                .map_err(|error| device_refusal(&error))?
+            at_own_end = cards.first().is_some_and(|card| card.rings());
+            let across = share_blocks_across(&mut cards, seat, positions);
+            drop(cards);
+            let Some(blocks) = self.settle_across(across)? else {
+                return Ok(false);
+            };
+            blocks
         };
         self.shares.insert(
             share.handle,
@@ -3984,17 +4066,17 @@ impl LoadedModel {
                 ));
             }
         } else {
-            let Some(engine) = self.block_engine() else {
+            let Some(mut cards) = self.block_engines() else {
                 return Ok((0, Some(import_miss::no_sharing())));
             };
-            if engine.held_blocks(seat) != 0 {
+            if cards.iter().any(|card| card.held_blocks(seat) != 0) {
                 return Err(import_miss::seat_held(
                     "a prefix is attached to a seat that holds nothing",
                 ));
             }
-            engine
-                .adopt_prefix(seat, positions, &blocks)
-                .map_err(|error| device_refusal(&error))?;
+            let across = adopt_blocks_across(&mut cards, seat, positions, &blocks);
+            drop(cards);
+            self.settle_across(across)?;
         }
         self.mark_written(share.slot as usize, Some(share.positions));
         Ok((share.positions, None))
@@ -4080,10 +4162,10 @@ impl LoadedModel {
             let across = drop_across(&mut cards, handle, &blocks);
             drop(cards);
             self.settle_across(across)?;
-        } else if let Some(engine) = self.block_engine() {
-            engine
-                .unshare_prefix(&blocks)
-                .map_err(|error| device_refusal(&error))?;
+        } else if let Some(mut cards) = self.block_engines() {
+            let across = unshare_blocks_across(&mut cards, &blocks);
+            drop(cards);
+            self.settle_across(across)?;
         }
         self.shares.remove(&share.handle);
         if self
@@ -4164,6 +4246,8 @@ impl LoadedModel {
         };
         let layout = match self.sharing() {
             None => None,
+            // a tensor group's handle is every rank's blocks: it moves no image
+            Some(Sharing::Blocks) if self.tensor => None,
             Some(Sharing::Blocks) => match &self.engine {
                 ResidentEngine::Whisper(_) => return Err(whisper_refused("prefix transfer image")),
                 ResidentEngine::Vision(_) => return Err(vision_refused("prefix transfer image")),
@@ -14658,13 +14742,129 @@ mod snapshot_rule_tests {
             ..facts()
         };
         assert_eq!(sharing_of(dense), Some(Sharing::Blocks));
+        // the dense engine's in-process tensor group shares blocks on every rank (ADR-0052 amendment of
+        // 2026-12-07); a pipeline span and a member do not
         assert_eq!(
             sharing_of(SharingFacts {
+                spanned: true,
                 tensor: true,
                 ..dense
             }),
-            None
+            Some(Sharing::Blocks),
+            "a dense tensor group"
         );
+        assert_eq!(
+            sharing_of(SharingFacts {
+                spanned: true,
+                ..dense
+            }),
+            None,
+            "a dense pipeline"
+        );
+        assert_eq!(
+            sharing_of(SharingFacts {
+                member: true,
+                spanned: true,
+                tensor: true,
+                ..dense
+            }),
+            None,
+            "a dense member"
+        );
+    }
+
+    /// A rank of a dense group as the block words see it: the blocks it shares, and whether it fails.
+    struct ScriptedRank {
+        shares: Vec<u32>,
+        fails: bool,
+        adopted: usize,
+        unshared: usize,
+    }
+
+    impl PrefixBlocks for ScriptedRank {
+        fn held_blocks(&self, _seat: crate::kernels::chunk::Seat) -> usize {
+            self.shares.len()
+        }
+        fn share_prefix(
+            &mut self,
+            _seat: crate::kernels::chunk::Seat,
+            _positions: usize,
+        ) -> io::Result<Vec<u32>> {
+            if self.fails {
+                return Err(io::Error::other("scripted"));
+            }
+            Ok(self.shares.clone())
+        }
+        fn adopt_prefix(
+            &mut self,
+            _seat: crate::kernels::chunk::Seat,
+            _positions: usize,
+            _blocks: &[u32],
+        ) -> io::Result<()> {
+            if self.fails {
+                return Err(io::Error::other("scripted"));
+            }
+            self.adopted += 1;
+            Ok(())
+        }
+        fn unshare_prefix(&mut self, blocks: &[u32]) -> io::Result<usize> {
+            if self.fails {
+                return Err(io::Error::other("scripted"));
+            }
+            self.unshared += 1;
+            Ok(blocks.len())
+        }
+        fn prefix_holding(
+            &self,
+            _blocks: &[u32],
+            _seat: crate::kernels::chunk::Seat,
+        ) -> (usize, usize) {
+            (0, 0)
+        }
+        fn rings(&self) -> bool {
+            false
+        }
+    }
+
+    fn rank(shares: &[u32], fails: bool) -> ScriptedRank {
+        ScriptedRank {
+            shares: shares.to_vec(),
+            fails,
+            adopted: 0,
+            unshared: 0,
+        }
+    }
+
+    /// **A dense tensor group's block words run on every rank** (ADR-0052 amendment of 2026-12-07): the ranks hold one
+    /// map, so a handle is one list; a first rank that fails holds nothing (a refusal), a later rank that fails or
+    /// shares another list fences.
+    ///
+    /// **Mutation.** Skip every rank past the first in `share_blocks_across`: the "other blocks" row answers `Done`.
+    #[test]
+    fn a_dense_groups_block_words_run_on_every_rank() {
+        const SEAT: crate::kernels::chunk::Seat = crate::kernels::chunk::Seat::admitted(0);
+        let (mut a, mut b) = (rank(&[4, 5], false), rank(&[4, 5], false));
+        let across = share_blocks_across(&mut [&mut a, &mut b], SEAT, 512);
+        assert!(matches!(across, Across::Done(ref blocks) if blocks == &[4, 5]));
+        let (mut a, mut b) = (rank(&[4, 5], false), rank(&[4, 6], false));
+        let across = share_blocks_across(&mut [&mut a, &mut b], SEAT, 512);
+        assert!(matches!(across, Across::Fenced(_)), "other blocks");
+        let (mut a, mut b) = (rank(&[4, 5], true), rank(&[4, 5], false));
+        let across = share_blocks_across(&mut [&mut a, &mut b], SEAT, 512);
+        assert!(matches!(across, Across::Refused(_)), "the first rank");
+        let (mut a, mut b) = (rank(&[4, 5], false), rank(&[4, 5], true));
+        let across = share_blocks_across(&mut [&mut a, &mut b], SEAT, 512);
+        assert!(matches!(across, Across::Fenced(_)), "a later rank");
+        let (mut a, mut b) = (rank(&[], false), rank(&[], false));
+        let across = adopt_blocks_across(&mut [&mut a, &mut b], SEAT, 512, &[4, 5]);
+        assert!(matches!(across, Across::Done(())));
+        assert_eq!((a.adopted, b.adopted), (1, 1), "every rank maps the handle");
+        let across = unshare_blocks_across(&mut [&mut a, &mut b], &[4, 5]);
+        assert!(matches!(across, Across::Done(())));
+        assert_eq!((a.unshared, b.unshared), (1, 1), "every rank gives it back");
+        let (mut a, mut b) = (rank(&[], false), rank(&[], true));
+        let across = adopt_blocks_across(&mut [&mut a, &mut b], SEAT, 512, &[4, 5]);
+        assert!(matches!(across, Across::Fenced(_)), "a later rank's map");
     }
 
     /// **A spill of a handle the asking scope cannot reach is no spill** (ABI 59: a foreign handle is

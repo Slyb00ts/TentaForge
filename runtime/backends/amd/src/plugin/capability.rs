@@ -501,9 +501,10 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // through the host's exchange link (`kernels::remote`). Offered together with the
     // `tensor_exchange` wrapper in `plugin::tables::tables`.
     capabilities.tensor_exchange = true;
-    // ABI 26 group 28 (ADR-0052): the dense engine shares prompt prefix blocks between seats; the
-    // mixed engine, spanned models and tensor groups answer every publish as a miss. Offered
-    // together with `cache_sharing_table` in `plugin::tables::tables`.
+    // ABI 26 group 28 (ADR-0052): the dense engine shares prompt prefix blocks between seats, on one
+    // card and on every rank of an in-process tensor group (ADR-0052 amendment of 2026-12-07); a
+    // pipeline span and a member across processes answer every publish as a miss. Offered together
+    // with `cache_sharing_table` in `plugin::tables::tables`.
     capabilities.cache_sharing = true;
     // ABI 73 (ADR-0013 amendment of 2026-12-05 on handles at their own end): a Gemma 4 seat of ring lanes shares each
     // lane from its head, so its handle attaches only at its end; declared exactly while the rings are on. The host takes
