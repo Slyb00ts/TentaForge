@@ -3078,7 +3078,8 @@ impl AmdBackend {
             precision.pass = asked;
             precision
         } else {
-            let model_shape = crate::plugin::placement::shape_of(shape)?;
+            // a Gemma 4 shape's plan reads its honest figures (`plan_shape`), as its load's does
+            let model_shape = crate::plugin::placement::plan_shape(shape)?;
             let (planned, _) =
                 match crate::plugin::precision::resolve_plan(plan, Some(&model_shape)) {
                     Ok(value) => value,

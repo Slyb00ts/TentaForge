@@ -908,6 +908,29 @@ fn gemma4_tensor_placement(
             working_budgeted: working.budgeted,
         });
     }
+    // **The layout the ranks' key heads add up to** (the host's rule, `admit_tensor_placement`): shares of the widest
+    // kind's key heads where they sum to the shape's, and whole where every rank caches all of them (a model of one key
+    // head a kind, E2B: its query heads are shared over a replicated key head)
+    let cached: u64 = answer
+        .iter()
+        .map(|rank| u64::from(rank.cached_key_heads))
+        .sum();
+    if cached != repr.kv_heads {
+        if !answer
+            .iter()
+            .all(|rank| u64::from(rank.cached_key_heads) == repr.kv_heads)
+        {
+            return Err(refused(format!(
+                "a Gemma 4 group of {ranks} caches {cached} key heads of the widest kind over its ranks, neither the \
+                 shape's {} in shares nor all of them on every rank",
+                repr.kv_heads
+            )));
+        }
+        for rank in &mut answer {
+            rank.layout = Rank::LAYOUT_WHOLE;
+            rank.whole_reason = Rank::WHOLE_SHAPE;
+        }
+    }
     Ok(answer)
 }
 
@@ -3049,6 +3072,23 @@ mod tests {
                 None,
             )
             .expect("the pair's placement");
+            // the host admits the answer: E2B's one key head a kind is cached whole on both ranks, every other size's
+            // widest kind in shares (a pair's replicated head was a malformed answer on two real cards, 2026-12-07)
+            tenta_device::plugin::repr::admit_tensor_placement(&query, wire.kv_heads, &answer)
+                .expect("the host admits the pair's placement");
+            let replicated = answer
+                .iter()
+                .all(|placed| u64::from(placed.cached_key_heads) == wire.kv_heads);
+            assert_eq!(
+                answer[0].layout,
+                if replicated {
+                    tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_WHOLE
+                } else {
+                    tenta_device::plugin::repr::TensorPlacementRepr::LAYOUT_KEY_HEADS
+                },
+                "{} layers",
+                shape.layers
+            );
             let whole =
                 kv_block_bytes(&wire, query.key_encoding, query.value_encoding).expect("the block");
             assert_eq!(answer.len(), 2);

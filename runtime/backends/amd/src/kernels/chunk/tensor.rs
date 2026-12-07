@@ -1073,13 +1073,19 @@ impl NativePrefillEngine {
         // widest kind (each layer cut by its own rule, `gemma4_rank_shape`), one card the layered cut's name
         if let ProgramPart::Gemma4(part) = &self.program {
             return match &part.share {
-                Some(share) => crate::kernels::gemma4::gemma4_rank_shape(
+                // a rank that caches every key head of the model's widest kind (E2B's one a kind, its query heads shared
+                // over it) holds its attention's cache whole, as the placement answers it (`gemma4_tensor_placement`)
+                Some(share) => match crate::kernels::gemma4::gemma4_rank_shape(
                     &part.metadata.shape,
                     share.rank,
                     share.ranks,
-                )
-                .map(|shape| (shape.kv_heads, 1))
-                .map_err(|_| "gemma4-rank-refused"),
+                ) {
+                    Ok(shape) if shape.kv_heads == part.metadata.shape.kv_heads => {
+                        Err("gemma4-key-heads-replicated")
+                    }
+                    Ok(shape) => Ok((shape.kv_heads, 1)),
+                    Err(_) => Err("gemma4-rank-refused"),
+                },
                 None => Err("gemma4-layers-own-cut"),
             };
         }

@@ -3862,6 +3862,7 @@ extern "C" fn get_tensor_placement(
                     return Status::UNSUPPORTED;
                 }
                 Err(refusal) => {
+                    eprintln!("tenta-backend-amd tensor placement refused: {refusal}");
                     backend.note_refusal(raw, &refusal);
                     return refusal.status();
                 }
