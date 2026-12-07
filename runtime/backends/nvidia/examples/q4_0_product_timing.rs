@@ -9,7 +9,8 @@
 //              bit and every tiling of one shape must print the same digest. Diagnostic: one launch at a time, the weights
 //              rotated over copies past the card's L2; a kernel's time is the median of `--rounds` rounds of `--launches`.
 //              Arguments: `--shapes NxK,..` (E2B's prompt products by default), `--tokens M,..` (1024), `--tilings RxG,..`
-//              or `all` (the seven of the tile family's useful ones by default), `--rounds` (5), `--launches` (20).
+//              or `all` (the seven of the tile family's useful ones by default), `--rounds` (5), `--launches` (20), `--ptx <file>` (the tile read from a PTX file of the same
+//              name and parameters, a diagnostic variant; its digest says whether it kept the bits).
 // Example: cargo run --release -p tenta-backend-nvidia --features nvidia --example q4_0_product_timing -- \
 //              --shapes 6144x1536,1536x6144 --tokens 1024,512 --tilings 4x8,8x8
 // =============================================================================
@@ -59,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let value = words.next().ok_or(format!("--{name} needs a value"))?;
         named.push((name.to_string(), value));
     }
-    const NAMES: [&str; 5] = ["shapes", "tokens", "tilings", "rounds", "launches"];
+    const NAMES: [&str; 6] = ["shapes", "tokens", "tilings", "rounds", "launches", "ptx"];
     if let Some((name, _)) = named.iter().find(|(n, _)| !NAMES.contains(&n.as_str())) {
         return Err(format!("unknown argument --{name}").into());
     }
@@ -149,7 +150,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
     let tiles = tilings
         .iter()
-        .map(|&(row_tiles, groups)| load(q40_gemm(target, row_tiles, groups).map_err(e)?))
+        .map(|&(row_tiles, groups)| {
+            let kernel = q40_gemm(target, row_tiles, groups).map_err(e)?;
+            // a diagnostic variant of the tile, of the same name and parameters, read from a PTX file
+            match text("ptx") {
+                Some(path) => {
+                    let module = card.load_ptx(&std::fs::read_to_string(path)?)?;
+                    let function = module.function(&kernel.descriptor.name)?;
+                    Ok((module, function))
+                }
+                None => load(kernel),
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let quantise = load(q4_0_quantize_f32(target).map_err(e)?)?;
     let mut gemv = std::collections::HashMap::new();

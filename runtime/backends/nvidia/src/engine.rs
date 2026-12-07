@@ -852,21 +852,28 @@ pub(crate) fn pipelined_kernel(
     mxfp4_gemm::mxfp4_w4a4_gemm_pipelined(t, tokens, stages, ksteps, rows)
 }
 
-/// The fused feed-forward products ([`mxfp4_gemm::mxfp4_w4a4_gemm_pipelined_silu`]), `(tokens, stages, ksteps)`:
-/// the 128-token tile where [`pipelined_for`] picks a 128-token tile, else the 64-token tile of 256 elements a stage.
-const PIPELINED_SILU: [(u32, u32, u32); 2] = [(128, 3, 2), (64, 3, 4)];
+/// The fused feed-forward products ([`mxfp4_gemm::mxfp4_w4a4_gemm_pipelined_silu`], and Gemma 4's
+/// [`mxfp4_gemm::mxfp4_w4a4_gemm_pipelined_geglu`]), `(tokens, stages, ksteps)`: the 128-token tile where
+/// [`pipelined_for`] picks a 128-token tile, else the 64-token tile of 256 elements a stage.
+pub(crate) const PIPELINED_FUSED: [(u32, u32, u32); 2] = [(128, 3, 2), (64, 3, 4)];
 
-fn pipelined_silu_kernel(
+/// The fused feed-forward product `i` of [`PIPELINED_FUSED`]: the SiLU's, or Gemma 4's GeGLU where `geglu`.
+pub(crate) fn pipelined_fused_kernel(
     t: Target,
     i: usize,
+    geglu: bool,
 ) -> Result<crate::emitter::PtxKernel, crate::emitter::EmitError> {
-    let (tokens, stages, ksteps) = PIPELINED_SILU[i];
-    mxfp4_gemm::mxfp4_w4a4_gemm_pipelined_silu(t, tokens, stages, ksteps)
+    let (tokens, stages, ksteps) = PIPELINED_FUSED[i];
+    if geglu {
+        mxfp4_gemm::mxfp4_w4a4_gemm_pipelined_geglu(t, tokens, stages, ksteps)
+    } else {
+        mxfp4_gemm::mxfp4_w4a4_gemm_pipelined_silu(t, tokens, stages, ksteps)
+    }
 }
 
-/// Which of [`PIPELINED_SILU`] takes the feed-forward's `gate` and `up` over a pass of `m` tokens and a contraction
+/// Which of [`PIPELINED_FUSED`] takes the feed-forward's `gate` and `up` over a pass of `m` tokens and a contraction
 /// of `k` into `n` columns: the passes [`pipelined_for`] gives a pipelined product, with `n` a multiple of 64.
-const fn pipelined_silu_for(k: u32, n: u32, m: u32) -> Option<usize> {
+pub(crate) const fn pipelined_fused_for(k: u32, n: u32, m: u32) -> Option<usize> {
     if !n.is_multiple_of(64) {
         return None;
     }
@@ -1055,7 +1062,7 @@ enum Gemm {
         /// tile a warp, the 64-token tile with 256 elements of `k` a stage), the same bits as the others.
         pipelined: Option<[Function; 3]>,
         /// MXFP4 only: the feed-forward's `gate` and `up` products with `silu(gate) * up` quantised into the down
-        /// product's activation codes in their epilogue ([`PIPELINED_SILU`]), the bits of the two products and
+        /// product's activation codes in their epilogue ([`PIPELINED_FUSED`]), the bits of the two products and
         /// `mxfp4_silu_quantize_f32`.
         pipelined_silu: Option<[Function; 2]>,
         /// NVFP4 only: the software-pipelined product ([`NVFP4_PIPELINED`]) for the passes [`nvfp4_pipelined_for`]
@@ -3328,8 +3335,8 @@ impl Engine {
                         load_kernel(card, e(pipelined_kernel(t, 2))?, &mut keep)?,
                     ]),
                     pipelined_silu: Some([
-                        load_kernel(card, e(pipelined_silu_kernel(t, 0))?, &mut keep)?,
-                        load_kernel(card, e(pipelined_silu_kernel(t, 1))?, &mut keep)?,
+                        load_kernel(card, e(pipelined_fused_kernel(t, 0, false))?, &mut keep)?,
+                        load_kernel(card, e(pipelined_fused_kernel(t, 1, false))?, &mut keep)?,
                     ]),
                     nvfp4_pipelined: None,
                     nvfp4_pipelined_silu: None,
@@ -9467,7 +9474,7 @@ impl Engine {
                     && layer.ffn_down.k == layer.ffn_gate.n
                     && layer.ffn_gate.n <= shape.feed_forward =>
                 {
-                    pipelined_silu_for(layer.ffn_gate.k, layer.ffn_gate.n, m)
+                    pipelined_fused_for(layer.ffn_gate.k, layer.ffn_gate.n, m)
                         .map(|i| (&fused[i], i))
                 }
                 _ => None,
@@ -9532,7 +9539,7 @@ impl Engine {
                 if normed && !quantised {
                     quantise(&h, hidden, &[gate.kind, up.kind])?;
                 }
-                let (tokens, stages, ksteps) = PIPELINED_SILU[i];
+                let (tokens, stages, ksteps) = PIPELINED_FUSED[i];
                 let g = mxfp4_gemm::launch_config_pipelined_silu(
                     gate.k, gate.n, m, tokens, stages, ksteps,
                 )
@@ -11558,17 +11565,17 @@ mod tests {
             )
             .is_ok()
         );
-        assert_eq!(pipelined_silu_for(5120, 17408, 256), Some(0));
-        assert_eq!(pipelined_silu_for(5120, 17408, 512), Some(0));
-        assert_eq!(pipelined_silu_for(17408, 5120, 512), Some(0));
-        assert_eq!(pipelined_silu_for(5120, 17408, 320), Some(1));
-        assert_eq!(pipelined_silu_for(5120, 17408, 129), Some(1));
+        assert_eq!(pipelined_fused_for(5120, 17408, 256), Some(0));
+        assert_eq!(pipelined_fused_for(5120, 17408, 512), Some(0));
+        assert_eq!(pipelined_fused_for(17408, 5120, 512), Some(0));
+        assert_eq!(pipelined_fused_for(5120, 17408, 320), Some(1));
+        assert_eq!(pipelined_fused_for(5120, 17408, 129), Some(1));
         // short passes keep the products and the quantiser, as do columns not a multiple of 64
-        assert_eq!(pipelined_silu_for(5120, 17408, 128), None);
-        assert_eq!(pipelined_silu_for(5120, 17408, 8), None);
-        assert_eq!(pipelined_silu_for(5120, 17392, 256), None);
-        for i in 0..PIPELINED_SILU.len() {
-            assert!(pipelined_silu_kernel(Target::Sm121a, i).is_ok());
+        assert_eq!(pipelined_fused_for(5120, 17408, 128), None);
+        assert_eq!(pipelined_fused_for(5120, 17408, 8), None);
+        assert_eq!(pipelined_fused_for(5120, 17392, 256), None);
+        for i in 0..PIPELINED_FUSED.len() {
+            assert!(pipelined_fused_kernel(Target::Sm121a, i, false).is_ok());
         }
         assert!(mxfp4_gemm::launch_config_pipelined_silu(5120, 17392, 256, 128, 3, 2).is_err());
     }

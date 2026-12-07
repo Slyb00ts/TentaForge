@@ -61,7 +61,7 @@ pub fn gelu_tanh_reference(x: f32) -> f32 {
 }
 
 /// Emits [`gelu_tanh_reference`] of `x`, returning the result register.
-fn emit_gelu(k: &mut KernelBuilder, x: Reg) -> Reg {
+pub(super) fn emit_gelu(k: &mut KernelBuilder, x: Reg) -> Reg {
     let f = regs(k, RegClass::F32, 3);
     let (cube, u, out) = (f[0], f[1], f[2]);
     k.line(format!("mul.rn.f32 {cube}, {x}, {x};"));

@@ -214,6 +214,10 @@ struct Mxfp4Kernels {
     wide: Function,
     k256: Function,
     pipelined: [Function; 3],
+    /// The feed-forward's `gate` and `up` products with the GeGLU and the down product's quantiser in one kernel
+    /// ([`mxfp4_gemm::mxfp4_w4a4_gemm_pipelined_geglu`]) in `engine::PIPELINED_FUSED`'s shapes: the bytes of the two
+    /// products followed by `gemma4_geglu_mx_f32`.
+    geglu: [Function; 2],
 }
 
 impl Mxfp4Kernels {
@@ -408,36 +412,138 @@ impl Gemma4Part {
         &self.kernels.chain_ids
     }
 
-    /// The `Q4_0` product of `matrix` by the quantised rows of the step's codes into `out`, `m` tokens: the matrix-vector
-    /// build of up to eight tokens, or the dense engine's tile product at the tiling [`super::q40_decode_tiling`] or
-    /// past eight tokens [`super::q40_tiling`] picks, the same bits either way.
+    /// An MXFP4 matrix's product over the MXFP4 activations `x` (codes, scales): the mixed engine's block-scaled
+    /// product of the pass's row count.
+    fn mxfp4_product(
+        &self,
+        matrix: &Gemma4Matrix,
+        [x_codes, x_scales]: [Arg<'_>; 2],
+        out: &DeviceBuffer,
+        m: u32,
+        stream: &Stream,
+    ) -> R<()> {
+        let MatrixWeights::Mxfp4 { data, scale } = &matrix.weights else {
+            return Err("an MXFP4 product of a matrix of another encoding".into());
+        };
+        let kernels = self
+            .kernels
+            .mxfp4
+            .as_ref()
+            .ok_or("an MXFP4 matrix of a program without its products")?;
+        let kernel = block_scaled_kernel(matrix.k, m, true);
+        launch(
+            kernels.of(kernel),
+            block_scaled_launch(kernel, [matrix.k, matrix.n, m], false)?,
+            &[
+                Arg::Ptr(data),
+                Arg::Ptr(scale),
+                x_codes,
+                x_scales,
+                Arg::Ptr(out),
+                Arg::U32(matrix.k),
+                Arg::U32(matrix.n),
+                Arg::U32(m),
+            ],
+            stream,
+        )
+    }
+
+    /// The feed-forward of a layer whose `gate`, `up` and `down` are MXFP4, over a pass the fused product takes
+    /// (`engine::pipelined_fused_for`): `gate` and `up` with the GeGLU and the down's quantiser in one kernel, its codes
+    /// and scales written over the `gate` buffer (its `f32` rows are not formed on this road), then the down product
+    /// from them into `update`. The bytes of the products, the GeGLU and the down product one after another. `false`,
+    /// with nothing launched, where the layer or the pass is not one it takes.
+    fn fused_feed_forward(&self, layer: &Gemma4Layer, m: u32, stream: &Stream) -> R<bool> {
+        let (gate, up, down) = (&layer.gate, &layer.up, &layer.down);
+        let (
+            Some(kernels),
+            MatrixWeights::Mxfp4 {
+                data: gate_data,
+                scale: gate_scale,
+            },
+            MatrixWeights::Mxfp4 {
+                data: up_data,
+                scale: up_scale,
+            },
+            MatrixWeights::Mxfp4 { .. },
+        ) = (
+            self.kernels.mxfp4.as_ref(),
+            &gate.weights,
+            &up.weights,
+            &down.weights,
+        )
+        else {
+            return Ok(false);
+        };
+        if (up.k, up.n) != (gate.k, gate.n) || down.k != gate.n {
+            return Ok(false);
+        }
+        let Some(i) = crate::engine::pipelined_fused_for(gate.k, gate.n, m) else {
+            return Ok(false);
+        };
+        let b = &self.buffers;
+        let (codes_len, scales_len) = (
+            m as usize * gate.n as usize / 2,
+            m as usize * gate.n as usize / 32,
+        );
+        if codes_len + scales_len > b.gate.len() {
+            return Err("the fused feed-forward's activations pass the gate buffer".into());
+        }
+        let (codes, scales) = (
+            view(&b.gate, 0, codes_len)?,
+            view(&b.gate, codes_len, scales_len)?,
+        );
+        let (tokens, stages, ksteps) = crate::engine::PIPELINED_FUSED[i];
+        // a shape the launch refuses keeps the two products and the GeGLU (nothing is launched yet)
+        let Ok(config) =
+            mxfp4_gemm::launch_config_pipelined_silu(gate.k, gate.n, m, tokens, stages, ksteps)
+        else {
+            return Ok(false);
+        };
+        launch(
+            &kernels.geglu[i],
+            config,
+            &[
+                Arg::Ptr(gate_data),
+                Arg::Ptr(gate_scale),
+                Arg::Ptr(up_data),
+                Arg::Ptr(up_scale),
+                Arg::Ptr(&b.codes),
+                Arg::Ptr(&b.records),
+                Arg::View(&codes),
+                Arg::View(&scales),
+                Arg::U32(gate.k),
+                Arg::U32(gate.n),
+                Arg::U32(m),
+            ],
+            stream,
+        )?;
+        self.mxfp4_product(
+            down,
+            [Arg::View(&codes), Arg::View(&scales)],
+            &b.update,
+            m,
+            stream,
+        )?;
+        Ok(true)
+    }
+
+    /// The product of `matrix` by the quantised rows of the step's codes into `out`, `m` tokens. An MXFP4 matrix's is
+    /// [`Self::mxfp4_product`]. A `Q4_0` or affine matrix's is the matrix-vector build of up to eight tokens, or the dense
+    /// engine's tile product at the tiling [`super::q40_decode_tiling`] or past eight tokens [`super::q40_tiling`] picks,
+    /// the same bits either way.
     fn product(&self, matrix: &Gemma4Matrix, out: &DeviceBuffer, m: u32, stream: &Stream) -> R<()> {
         let b = &self.buffers;
         // a `Q4_0` matrix's nibbles and scales, or an affine one's codes and group words, and the builds' code width
         let (weights, scales, bits) = match &matrix.weights {
             MatrixWeights::Q4_0 { nibbles, scales } => (nibbles, scales, 0),
             MatrixWeights::Affine { codes, pairs, bits } => (codes, pairs, *bits),
-            MatrixWeights::Mxfp4 { data, scale } => {
-                // the mixed engine's block-scaled product of the pass's row count, over the step's MXFP4 activations
-                let kernels = self
-                    .kernels
-                    .mxfp4
-                    .as_ref()
-                    .ok_or("an MXFP4 matrix of a program without its products")?;
-                let kernel = block_scaled_kernel(matrix.k, m, true);
-                return launch(
-                    kernels.of(kernel),
-                    block_scaled_launch(kernel, [matrix.k, matrix.n, m], false)?,
-                    &[
-                        Arg::Ptr(data),
-                        Arg::Ptr(scale),
-                        Arg::Ptr(&b.codes),
-                        Arg::Ptr(&b.records),
-                        Arg::Ptr(out),
-                        Arg::U32(matrix.k),
-                        Arg::U32(matrix.n),
-                        Arg::U32(m),
-                    ],
+            MatrixWeights::Mxfp4 { .. } => {
+                return self.mxfp4_product(
+                    matrix,
+                    [Arg::Ptr(&b.codes), Arg::Ptr(&b.records)],
+                    out,
+                    m,
                     stream,
                 );
             }
@@ -2200,8 +2306,11 @@ impl DenseEngine {
             (&layer.post_attention_norm, &layer.feed_forward_norm),
             1.0,
         )?;
-        gemma.product(&layer.gate, &b.gate, m, stream)?;
-        gemma.product(&layer.up, &b.up, m, stream)?;
+        let fused = gemma.fused_feed_forward(layer, m, stream)?;
+        if !fused {
+            gemma.product(&layer.gate, &b.gate, m, stream)?;
+            gemma.product(&layer.up, &b.up, m, stream)?;
+        }
         let geglu = |a: &DeviceBuffer, b_rows: &DeviceView<'_>, w: u32, b_row: u32| {
             launch(
                 &k.geglu,
@@ -2220,8 +2329,10 @@ impl DenseEngine {
             )
         };
         let ffn = layer.feed_forward;
-        geglu(&b.gate, &view(&b.up, 0, b.up.len())?, ffn, ffn)?;
-        gemma.product(&layer.down, &b.update, m, stream)?;
+        if !fused {
+            geglu(&b.gate, &view(&b.up, 0, b.up.len())?, ffn, ffn)?;
+            gemma.product(&layer.down, &b.update, m, stream)?;
+        }
         let next = gemma
             .layers
             .get(index + 1)
@@ -2478,6 +2589,10 @@ impl Gemma4Kernels {
                     load(crate::engine::pipelined_kernel(t, 0))?,
                     load(crate::engine::pipelined_kernel(t, 1))?,
                     load(crate::engine::pipelined_kernel(t, 2))?,
+                ],
+                geglu: [
+                    load(crate::engine::pipelined_fused_kernel(t, 0, true))?,
+                    load(crate::engine::pipelined_fused_kernel(t, 1, true))?,
                 ],
             })
         } else {

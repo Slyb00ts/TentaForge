@@ -252,3 +252,178 @@ fn every_mxfp4_product_kernel_answers_a_row_the_same_bytes() {
     }
     eprintln!("{compared} passes compared");
 }
+
+/// **The fused MXFP4 feed-forward products answer the bytes of the two products followed by their quantiser**: the SiLU's
+/// (`mxfp4_w4a4_gemm_pipelined_silu` against `mxfp4_silu_quantize_f32`) and Gemma 4's GeGLU
+/// (`mxfp4_w4a4_gemm_pipelined_geglu` against `gemma4_geglu_mx_f32`), in both fused shapes, at row counts across the
+/// engine's choice (from 129 rows a pass takes the fused kernel, below it the products and the quantiser) and the tiles'
+/// tails, over a contraction and a width of the 31B's and a small pair. One gate row carries a NaN block, so its column
+/// is NaN for every token and its blocks are the non-finite block on both roads.
+///
+/// **Mutation.** Drop the GeGLU epilogue's `mul.rn` by `up`: the codes differ at the first row count.
+#[test]
+#[ignore = "opens card 0"]
+fn the_fused_feed_forwards_equal_the_two_products_and_their_quantiser() {
+    use tenta_backend_nvidia::emitter::kernels::{
+        gemma4_kernels::{ActivationBlocks, geglu_launch_config, gemma4_geglu_f32},
+        mxfp4_quantize as q,
+    };
+    let card = Driver::load().expect("the driver").open(0).expect("card 0");
+    let t = Target::Sm121a;
+    let (_a, product) = load(&card, g::mxfp4_w4a4_gemm_pipelined(t, 128, 3, 2, 2));
+    let (_b, silu) = load(&card, q::mxfp4_silu_quantize_f32(t));
+    let (_c, geglu) = load(&card, gemma4_geglu_f32(t, ActivationBlocks::Mxfp4));
+    let mut state = 0xbb67_ae85_84ca_a73b_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut compared = 0_usize;
+    for (k, n) in [(5376_usize, 21_504_usize), (1024, 320)] {
+        let most = 1024_usize;
+        let mut bytes = |len: usize, base: u8, spread: u64| -> Vec<u8> {
+            (0..len).map(|_| base + (next() % spread) as u8).collect()
+        };
+        let (gate_codes, up_codes, x_codes) = (
+            bytes(n * k / 2, 0, 256),
+            bytes(n * k / 2, 0, 256),
+            bytes(most * k / 2, 0, 256),
+        );
+        let mut gate_scales = bytes(n * k / 32, 112, 16);
+        // row 37's first block is NaN: its column is NaN for every token
+        gate_scales[37 * k / 32] = 0xff;
+        let (up_scales, x_scales) = (bytes(n * k / 32, 112, 16), bytes(most * k / 32, 112, 16));
+        let gd = upload(&card, &g::tile_major_repack(&gate_codes, n, k));
+        let ud = upload(&card, &g::tile_major_repack(&up_codes, n, k));
+        let (gs, us) = (upload(&card, &gate_scales), upload(&card, &up_scales));
+        let (xd, xs) = (upload(&card, &x_codes), upload(&card, &x_scales));
+        let gate_out = card.alloc(most * n * 4).expect("the gate rows");
+        let up_out = card.alloc(most * n * 4).expect("the up rows");
+        let buffers = || {
+            (
+                card.alloc(most * n / 2).expect("codes"),
+                card.alloc(most * n / 32).expect("scales"),
+            )
+        };
+        let (want_codes, want_scales) = buffers();
+        let (got_codes, got_scales) = buffers();
+        let read = |buffer: &DeviceBuffer, len: usize| {
+            let mut host = vec![0_u8; len];
+            buffer.read(&mut host).expect("read");
+            host
+        };
+        for gelu in [false, true] {
+            for (tokens, stages, ksteps) in [(128_u32, 3_u32, 2_u32), (64, 3, 4)] {
+                let build = if gelu {
+                    g::mxfp4_w4a4_gemm_pipelined_geglu
+                } else {
+                    g::mxfp4_w4a4_gemm_pipelined_silu
+                };
+                let (_d, fused) = load(&card, build(t, tokens, stages, ksteps));
+                for m in [1_usize, 63, 128, 129, 200, 256, 321, 1023, 1024] {
+                    let (ku, nu, mu) = (k as u32, n as u32, m as u32);
+                    for buffer in [&want_codes, &want_scales, &got_codes, &got_scales] {
+                        buffer.fill(0xee).expect("fill");
+                    }
+                    let config = g::launch_config_pipelined(ku, nu, mu, 128, 3, 2)
+                        .expect("the product's launch");
+                    for (data, scale, out) in [(&gd, &gs, &gate_out), (&ud, &us, &up_out)] {
+                        product
+                            .launch(
+                                config.grid,
+                                config.block,
+                                config.dynamic_shared_bytes,
+                                &[
+                                    Arg::Ptr(data),
+                                    Arg::Ptr(scale),
+                                    Arg::Ptr(&xd),
+                                    Arg::Ptr(&xs),
+                                    Arg::Ptr(out),
+                                    Arg::U32(ku),
+                                    Arg::U32(nu),
+                                    Arg::U32(mu),
+                                ],
+                                None,
+                            )
+                            .expect("a product");
+                    }
+                    if gelu {
+                        let c = geglu_launch_config(nu, mu, nu, nu).expect("the GeGLU's launch");
+                        geglu
+                            .launch(
+                                c.grid,
+                                c.block,
+                                0,
+                                &[
+                                    Arg::Ptr(&gate_out),
+                                    Arg::Ptr(&up_out),
+                                    Arg::Ptr(&want_codes),
+                                    Arg::Ptr(&want_scales),
+                                    Arg::U32(nu),
+                                    Arg::U32(nu),
+                                    Arg::U32(nu),
+                                    Arg::U32(mu),
+                                ],
+                                None,
+                            )
+                            .expect("the GeGLU");
+                    } else {
+                        let c = q::launch_config(nu, mu).expect("the quantiser's launch");
+                        silu.launch(
+                            c.grid,
+                            c.block,
+                            0,
+                            &[
+                                Arg::Ptr(&gate_out),
+                                Arg::Ptr(&up_out),
+                                Arg::Ptr(&want_codes),
+                                Arg::Ptr(&want_scales),
+                                Arg::U32(nu),
+                                Arg::U32(mu),
+                            ],
+                            None,
+                        )
+                        .expect("the quantiser");
+                    }
+                    let c = g::launch_config_pipelined_silu(ku, nu, mu, tokens, stages, ksteps)
+                        .expect("the fused launch");
+                    fused
+                        .launch(
+                            c.grid,
+                            c.block,
+                            c.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(&gd),
+                                Arg::Ptr(&gs),
+                                Arg::Ptr(&ud),
+                                Arg::Ptr(&us),
+                                Arg::Ptr(&xd),
+                                Arg::Ptr(&xs),
+                                Arg::Ptr(&got_codes),
+                                Arg::Ptr(&got_scales),
+                                Arg::U32(ku),
+                                Arg::U32(nu),
+                                Arg::U32(mu),
+                            ],
+                            None,
+                        )
+                        .expect("the fused kernel");
+                    card.synchronize().expect("the wait");
+                    let (wc, ws) = (read(&want_codes, m * n / 2), read(&want_scales, m * n / 32));
+                    let (gc, gsb) = (read(&got_codes, m * n / 2), read(&got_scales, m * n / 32));
+                    let what = format!(
+                        "{} {tokens}:{stages}:{ksteps} K {k} N {n} M {m}",
+                        if gelu { "geglu" } else { "silu" }
+                    );
+                    assert!(ws.contains(&0xff), "{what}: no NaN block");
+                    assert_eq!(wc, gc, "{what}: the codes differ");
+                    assert_eq!(ws, gsb, "{what}: the scales differ");
+                    compared += wc.len() + ws.len();
+                }
+            }
+        }
+    }
+    println!("{compared} bytes compared");
+}

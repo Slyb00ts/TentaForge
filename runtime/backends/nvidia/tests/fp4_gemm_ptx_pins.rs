@@ -53,6 +53,14 @@ fn the_pipelined_fp4_and_tiled_fp8_products_are_the_frozen_ptx() {
             hash(g::mxfp4_w4a4_gemm_pipelined_silu(t, 64, 3, 4)),
         ),
         (
+            "mxfp4 pipelined geglu 128:3:2",
+            hash(g::mxfp4_w4a4_gemm_pipelined_geglu(t, 128, 3, 2)),
+        ),
+        (
+            "mxfp4 pipelined geglu 64:3:4",
+            hash(g::mxfp4_w4a4_gemm_pipelined_geglu(t, 64, 3, 4)),
+        ),
+        (
             "nvfp4 pipelined 128:3:2",
             hash(g::nvfp4_w4a4_gemm_pipelined(t, 128, 3, 2)),
         ),
@@ -66,12 +74,14 @@ fn the_pipelined_fp4_and_tiled_fp8_products_are_the_frozen_ptx() {
         ),
         ("fp8 tiled wide 3", hash(q8_gemm::fp8_gemm_tiled_wide(t, 3))),
     ];
-    let frozen: [(&str, u64); 9] = [
+    let frozen: [(&str, u64); 11] = [
         ("mxfp4 pipelined 128:3:2:2", 0xaa84_87a8_eb38_1f95),
         ("mxfp4 pipelined 128:3:2:1", 0x7c06_0672_9f0f_2e79),
         ("mxfp4 pipelined 64:3:4:2", 0x267b_9b5e_e040_2c9e),
         ("mxfp4 pipelined silu 128:3:2", 0xea39_cf7e_deea_c0eb),
         ("mxfp4 pipelined silu 64:3:4", 0xda6e_fb97_4ace_91a2),
+        ("mxfp4 pipelined geglu 128:3:2", 0x8643_9363_26aa_6e0e),
+        ("mxfp4 pipelined geglu 64:3:4", 0xdcc8_d9bb_5856_b077),
         ("nvfp4 pipelined 128:3:2", 0x3e27_d0e1_83ed_7193),
         ("nvfp4 pipelined silu 128:3", 0xfb9b_4767_efe7_5f84),
         ("fp8 tiled stages 3", 0xb3fa_e6a7_79dd_3181),

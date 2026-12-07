@@ -1792,7 +1792,7 @@ pub fn mxfp4_w4a4_gemm_pipelined(
     ksteps: u32,
     row_tiles: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, ksteps, row_tiles, false, false)
+    pipelined(target, tokens, stages, ksteps, row_tiles, None, false)
 }
 
 /// Builds `mxfp4_w4a4_gemm_pipelined_silu`: the feed-forward's `gate` and `up` products and the quantiser of the down
@@ -1816,7 +1816,26 @@ pub fn mxfp4_w4a4_gemm_pipelined_silu(
     stages: u32,
     ksteps: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, ksteps, 4, true, false)
+    pipelined(target, tokens, stages, ksteps, 4, Some(Gate::Silu), false)
+}
+
+/// Builds `mxfp4_w4a4_gemm_pipelined_geglu`: [`mxfp4_w4a4_gemm_pipelined_silu`] with Gemma 4's gated activation, the
+/// feed-forward's `gate` and `up` products and the quantiser of the down product's activations in one kernel. Every
+/// accumulator is the same chain of block-scaled `mma` as [`mxfp4_w4a4_gemm_pipelined`]'s, the same bits as the `f32` it
+/// stores; the epilogue forms `gelu_tanh(gate) * up` with the instructions of `gemma4_geglu_mx_f32`
+/// (`gemma4_kernels::gemma4_geglu_f32` over MXFP4 blocks) and its block scale and codes are `mxfp4_quantize`'s: the
+/// bytes of the two products followed by that kernel. Parameters and launch as [`mxfp4_w4a4_gemm_pipelined_silu`]'s
+/// ([`launch_config_pipelined_silu`]).
+///
+/// # Errors
+/// As [`mxfp4_w4a4_gemm_pipelined`].
+pub fn mxfp4_w4a4_gemm_pipelined_geglu(
+    target: Target,
+    tokens: u32,
+    stages: u32,
+    ksteps: u32,
+) -> Result<PtxKernel, EmitError> {
+    pipelined(target, tokens, stages, ksteps, 4, Some(Gate::Gelu), false)
 }
 
 /// Shared memory a block of [`nvfp4_w4a4_gemm_pipelined`] takes: [`pipelined_shared_bytes`] at two steps a stage with
@@ -1844,7 +1863,7 @@ pub fn nvfp4_w4a4_gemm_pipelined(
     stages: u32,
     row_tiles: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, 2, row_tiles, false, true)
+    pipelined(target, tokens, stages, 2, row_tiles, None, true)
 }
 
 /// Builds `nvfp4_w4a4_gemm_pipelined_silu`: the feed-forward's `gate` and `up` NVFP4 products and the quantiser of
@@ -1865,7 +1884,16 @@ pub fn nvfp4_w4a4_gemm_pipelined_silu(
     tokens: u32,
     stages: u32,
 ) -> Result<PtxKernel, EmitError> {
-    pipelined(target, tokens, stages, 2, 4, true, true)
+    pipelined(target, tokens, stages, 2, 4, Some(Gate::Silu), true)
+}
+
+/// The gated activation a fused feed-forward product forms of its `gate` and `up` products.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// `silu(gate) * up`, `silu_gate_f32`'s bits.
+    Silu,
+    /// `gelu_tanh(gate) * up`, `gemma4_geglu_f32`'s bits (MXFP4 only).
+    Gelu,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1875,9 +1903,11 @@ fn pipelined(
     stages: u32,
     ksteps: u32,
     row_tiles: u32,
-    silu: bool,
+    fused: Option<Gate>,
     nv: bool,
 ) -> Result<PtxKernel, EmitError> {
+    // a fused feed-forward product: the gate and up weights, the down product's activations out
+    let silu = fused.is_some();
     let shared_bytes = if nv {
         nvfp4_pipelined_shared_bytes(tokens, stages)
     } else {
@@ -1889,6 +1919,7 @@ fn pipelined(
         || !(2..=8).contains(&stages)
         || shared_bytes > 99 * 1024
         || (nv && ksteps != 2)
+        || (nv && fused == Some(Gate::Gelu))
     {
         return Err(EmitError::BadOperand(
             "pipelined FP4 product: tokens 64 or 128, ksteps 2 or 4, row tiles 1, 2 or 4, 2..=8 stages within 99 KB; NVFP4 two steps a stage",
@@ -1919,6 +1950,8 @@ fn pipelined(
             "nvfp4_w4a4_gemm_pipelined_silu"
         } else if nv {
             "nvfp4_w4a4_gemm_pipelined"
+        } else if fused == Some(Gate::Gelu) {
+            "mxfp4_w4a4_gemm_pipelined_geglu"
         } else if silu {
             "mxfp4_w4a4_gemm_pipelined_silu"
         } else {
@@ -2327,12 +2360,13 @@ fn pipelined(
         let epilogue = if nv {
             nvfp4_silu_epilogue
         } else {
-            silu_epilogue
+            gated_epilogue
         };
         epilogue(
             &mut k,
             &acc,
-            &SiluEpilogue {
+            &GatedEpilogue {
+                gate: fused.unwrap_or(Gate::Silu),
                 g,
                 t,
                 wr,
@@ -2398,8 +2432,9 @@ fn pipelined(
     k.finish()
 }
 
-/// The registers [`silu_epilogue`] starts from.
-struct SiluEpilogue {
+/// The registers [`gated_epilogue`] starts from, and the activation it forms.
+struct GatedEpilogue {
+    gate: Gate,
     g: Reg,
     t: Reg,
     wr: Reg,
@@ -2479,10 +2514,10 @@ fn silu_products(k: &mut KernelBuilder, items: &[(Reg, Reg)]) -> Vec<Reg> {
 /// The fused product's epilogue: a warp holds 32 output columns (`row_base + 32 wr ..`) of the gate (`acc[0..2]`) and
 /// the up product (`acc[2..4]`) for its tokens, a token's 32 columns in the eight lanes of one `t` (lane `4 g + t`
 /// holding columns `g`, `g + 8`, `16 + g`, `24 + g`). Each value is `silu(gate) * up` by `silu_gate_f32`'s
-/// instructions; the block's largest magnitude is the NaN-propagating maximum over the 32 (the same value whatever
+/// instructions, or `gelu_tanh(gate) * up` by `gemma4_geglu_f32`'s ([`Gate`]); the block's largest magnitude is the NaN-propagating maximum over the 32 (the same value whatever
 /// the order), then scale and codes are `mxfp4_quantize`'s. Byte `g` of the block holds columns `g` (low nibble) and
 /// `16 + g` (high), byte `g + 8` columns `g + 8` and `24 + g`; lane `t` (`g = 0`) writes the scale byte.
-fn silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &SiluEpilogue) {
+fn gated_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &GatedEpilogue) {
     use super::mxfp4_quantize;
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
@@ -2536,7 +2571,17 @@ fn silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &SiluEpilogue)
                 }
             }
         }
-        let results = silu_products(k, &items);
+        let results = match e.gate {
+            Gate::Silu => silu_products(k, &items),
+            Gate::Gelu => items
+                .iter()
+                .map(|&(x, u)| {
+                    let gelu = super::gemma4_kernels::emit_gelu(k, x);
+                    k.line(format!("mul.rn.f32 {gelu}, {gelu}, {u};"));
+                    gelu
+                })
+                .collect(),
+        };
         for (group, pair) in
             (0..per_pass).flat_map(|group| (0..2usize).map(move |pair| (group, pair)))
         {
@@ -2640,13 +2685,13 @@ fn silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &SiluEpilogue)
     k.line(format!("@{again} bra EPILOGUE;"));
 }
 
-/// [`silu_epilogue`] for NVFP4: `silu(gate) * up` quantised as `nvfp4_silu_quantize_f32` quantises it, on registers.
+/// [`gated_epilogue`] for NVFP4: `silu(gate) * up` quantised as `nvfp4_silu_quantize_f32` quantises it, on registers.
 /// A warp's two sixteen-column tiles of a token are two NVFP4 blocks; lane `g` holds columns `g` and `g + 8` of
 /// each, so a block's sixteen values are eight lanes' two registers: the block's largest magnitude is the lane's
 /// own two and the butterfly over the eight lanes (`max.NaN`, whose order moves no bit), the scale is formed in
 /// every lane by the quantiser's own instructions (`amax / 6` to an unsigned E4M3, back to `f32`), each value is
 /// divided by it and counted against the seven thresholds, and byte `g` of the block is this lane's two codes.
-fn nvfp4_silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &SiluEpilogue) {
+fn nvfp4_silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &GatedEpilogue) {
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let pr = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
     let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
@@ -2679,7 +2724,7 @@ fn nvfp4_silu_epilogue(k: &mut KernelBuilder, acc: &[Vec<[Reg; 4]>], e: &SiluEpi
     k.line(format!("mov.u32 {passes}, 0;"));
     k.label("EPILOGUE").expect("a fresh label");
     {
-        // the pass's (gate, up) pairs: [group][pair][tile][row half], as `silu_epilogue` orders them
+        // the pass's (gate, up) pairs: [group][pair][tile][row half], as `gated_epilogue` orders them
         let mut items = Vec::new();
         #[allow(clippy::needless_range_loop)]
         for group in 0..per_pass {

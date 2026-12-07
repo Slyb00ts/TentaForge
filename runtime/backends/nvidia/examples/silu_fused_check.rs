@@ -1,10 +1,12 @@
 // =============================================================================
 // File: silu_fused_check.rs
-// Description: Device check of the fused feed-forward product (`mxfp4_w4a4_gemm_pipelined_silu`): random MXFP4 gate and
-//              up weights and activations; the reference is the pipelined product of each into f32 followed by
-//              `mxfp4_silu_quantize_f32`, and the fused kernel must give every code and scale byte, at each pass width
+// Description: Device check of the fused feed-forward product (`mxfp4_w4a4_gemm_pipelined_silu`, or with a leading
+//              `geglu` Gemma 4's `mxfp4_w4a4_gemm_pipelined_geglu`): random MXFP4 gate and up weights and activations;
+//              the reference is the pipelined product of each into f32 followed by `mxfp4_silu_quantize_f32` (or
+//              `gemma4_geglu_mx_f32`), and the fused kernel must give every code and scale byte, at each pass width
 //              named (default 129 200 256 320 384 512), in both pipelined shapes; each is timed.
 // Example: cargo run --release -p tenta-backend-nvidia --example silu_fused_check -- 5120 17408 256 320 512
+//          cargo run --release -p tenta-backend-nvidia --example silu_fused_check -- geglu 5376 21504 1024
 // =============================================================================
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -15,7 +17,10 @@ mod real {
         driver::{Arg, DeviceBuffer, Driver, Function, LoadedModule},
         emitter::{
             EmitError, PtxKernel,
-            kernels::{mxfp4_gemm as g, mxfp4_quantize as q},
+            kernels::{
+                gemma4_kernels::{self as gemma4, ActivationBlocks},
+                mxfp4_gemm as g, mxfp4_quantize as q,
+            },
         },
         kernel::Target,
     };
@@ -23,7 +28,12 @@ mod real {
     type R<T> = Result<T, Box<dyn std::error::Error>>;
 
     pub fn main() -> R<()> {
-        let args: Vec<String> = env::args().collect();
+        let mut args: Vec<String> = env::args().collect();
+        // Gemma 4's GeGLU in place of the SiLU
+        let geglu = args.get(1).is_some_and(|word| word == "geglu");
+        if geglu {
+            args.remove(1);
+        }
         let num = |i: usize, d: u32| args.get(i).map_or(d, |s| s.parse().unwrap());
         let (k, n) = (num(1, 5120), num(2, 17408));
         let widths: Vec<u32> = if args.len() > 3 {
@@ -83,6 +93,10 @@ mod real {
         let (ref_codes, ref_scales) = (card.alloc(mm * nn / 2)?, card.alloc(mm * nn / 32)?);
         let (got_codes, got_scales) = (card.alloc(mm * nn / 2)?, card.alloc(mm * nn / 32)?);
         let (_qm, silu_quant) = load(q::mxfp4_silu_quantize_f32(Target::Sm121a))?;
+        let (_gm, geglu_quant) = load(gemma4::gemma4_geglu_f32(
+            Target::Sm121a,
+            ActivationBlocks::Mxfp4,
+        ))?;
         let flops_of = |m: u32| 2.0 * 2.0 * f64::from(k) * f64::from(n) * f64::from(m);
 
         for (tokens, stages, ksteps) in [(128u32, 3u32, 2u32), (64, 3, 4)] {
@@ -93,12 +107,12 @@ mod real {
                 ksteps,
                 2,
             ))?;
-            let (_fm, fused) = load(g::mxfp4_w4a4_gemm_pipelined_silu(
-                Target::Sm121a,
-                tokens,
-                stages,
-                ksteps,
-            ))?;
+            let build = if geglu {
+                g::mxfp4_w4a4_gemm_pipelined_geglu
+            } else {
+                g::mxfp4_w4a4_gemm_pipelined_silu
+            };
+            let (_fm, fused) = load(build(Target::Sm121a, tokens, stages, ksteps))?;
             let attributes = fused.attributes()?;
             println!(
                 "fused {tokens}:{stages}:{ksteps}: {} registers, {} local bytes",
@@ -130,20 +144,41 @@ mod real {
                             None,
                         )?;
                     }
-                    silu_quant.launch(
-                        qc.grid,
-                        qc.block,
-                        0,
-                        &[
-                            Arg::Ptr(&gate_f),
-                            Arg::Ptr(&up_f),
-                            Arg::Ptr(&ref_codes),
-                            Arg::Ptr(&ref_scales),
-                            Arg::U32(n),
-                            Arg::U32(m),
-                        ],
-                        None,
-                    )?;
+                    if geglu {
+                        let gc =
+                            gemma4::geglu_launch_config(n, m, n, n).ok_or("a GeGLU's launch")?;
+                        geglu_quant.launch(
+                            gc.grid,
+                            gc.block,
+                            0,
+                            &[
+                                Arg::Ptr(&gate_f),
+                                Arg::Ptr(&up_f),
+                                Arg::Ptr(&ref_codes),
+                                Arg::Ptr(&ref_scales),
+                                Arg::U32(n),
+                                Arg::U32(n),
+                                Arg::U32(n),
+                                Arg::U32(m),
+                            ],
+                            None,
+                        )?;
+                    } else {
+                        silu_quant.launch(
+                            qc.grid,
+                            qc.block,
+                            0,
+                            &[
+                                Arg::Ptr(&gate_f),
+                                Arg::Ptr(&up_f),
+                                Arg::Ptr(&ref_codes),
+                                Arg::Ptr(&ref_scales),
+                                Arg::U32(n),
+                                Arg::U32(m),
+                            ],
+                            None,
+                        )?;
+                    }
                     Ok(())
                 };
                 let fuse = || -> R<()> {
@@ -200,8 +235,9 @@ mod real {
                 let (tr, tf) = (time(&reference)?, time(&fuse)?);
                 println!(
                     "m {m:4} {tokens}:{stages}:{ksteps}: {code_diff} differing code bytes, {scale_diff} differing \
-                     scale bytes ({nan_blocks} NaN blocks); two products + silu_quant {tr:.1} us ({:.1} TFLOP/s), \
+                     scale bytes ({nan_blocks} NaN blocks); two products + {} {tr:.1} us ({:.1} TFLOP/s), \
                      fused {tf:.1} us ({:.1} TFLOP/s), {:.1} %",
+                    if geglu { "geglu" } else { "silu_quant" },
                     flops_of(m) / tr / 1e6,
                     flops_of(m) / tf / 1e6,
                     (tf / tr - 1.0) * 100.0
