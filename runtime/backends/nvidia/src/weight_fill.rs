@@ -1,0 +1,1660 @@
+// =============================================================================
+// File: weight_fill.rs
+// Description: An engine's weights filled where they lie: each tensor a destination on the card (a buffer's range and
+//              the transform its product reads), each arriving run of whole units transformed and written at its own
+//              place, so no host copy of a whole tensor or of the model is ever made.
+// Example: fill.place("blk.0.attn_q.weight", at, units)?;
+// =============================================================================
+
+//! **Cut, then fill.** An engine cut at a load's first weights write allocates every weight it will hold, not yet
+//! written, and names each tensor's [`Destination`] in a [`WeightFill`]: a range of one of its buffers (several tensors
+//! joined into one product share a buffer, each at its own offset) and the [`UnitTransform`] its kernels read. The
+//! load's writes arrive in whole units of each tensor (`plugin::placing`); [`WeightFill::place`] transforms a run of
+//! them and writes the result at the run's own offset in the destination. Every transform here keeps a row's bytes in
+//! the row's place (a 16-row tile of a tile-major repack is the bytes of its sixteen rows), so a run of whole units is
+//! transformed alone and lands where the whole tensor's transform puts it, bit for bit.
+//!
+//! A source read whole (a GGUF file, a test's tensors) fills the same destinations, each tensor as one run.
+
+use crate::driver::DeviceBuffer;
+use crate::emitter::kernels::{f16_gemm, kquant_gemm, mxfp4_gemm, mxfp4_gemm_s8, q8_gemm};
+use crate::encoder_kquant;
+use crate::engine::{EngineError, WeightSource};
+use crate::loader::{split_mxfp4, split_nvfp4, split_q8_0};
+use crate::plugin::resident_weights::{
+    unrelay_bf16_step, unrelay_mxfp4_step, unrelay_nvfp4_step, unrelay_q8_step,
+};
+
+type R<T> = Result<T, EngineError>;
+/// A transform's codes, scales and biases (the last two where they go apart).
+type Outputs<'a> = (Cow<'a, [u8]>, Option<Vec<u8>>, Option<Vec<u8>>);
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+/// **How a resident step is laid back to the source's step** (ADR-0016's relays, undone by `plugin::resident_weights`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unrelay {
+    /// The step as it lies (K-quants, FP8 codes).
+    Same,
+    Mxfp4,
+    Nvfp4,
+    Q8,
+    Bf16,
+}
+
+impl Unrelay {
+    fn apply(self, resident: &[u8], out: &mut [u8]) {
+        match self {
+            Self::Same => out.copy_from_slice(resident),
+            Self::Mxfp4 => unrelay_mxfp4_step(resident, out),
+            Self::Nvfp4 => unrelay_nvfp4_step(resident, out),
+            Self::Q8 => unrelay_q8_step(resident, out),
+            Self::Bf16 => unrelay_bf16_step(resident, out),
+        }
+    }
+}
+
+/// **How a tensor's rows lie as they arrive.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowLayout {
+    /// One row after another, in the source's own blocks.
+    Rows,
+    /// ADR-0016's interleave: groups of 32 stored rows, each 256-element step of every row of a group together
+    /// (`step * 32 * block + row * block`), each step relayed, the last group padded past the matrix's `real_rows`.
+    Interleaved { real_rows: u64, unrelay: Unrelay },
+}
+
+/// **What a tensor's kernels read of its rows** (each row a whole number of 256-element steps of the source's blocks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WeightForm {
+    /// The bytes as they arrive (a norm's values); rows only.
+    Copy,
+    /// The rows as they are, `step` bytes a 256-element step (an embedding table's ggml rows, BF16 rows).
+    Plain { step: u32, k: u32 },
+    /// `Q4_K` rows repacked tile-major (`kquant_gemm::repack_q4k`).
+    Q4kTiles { k: u32 },
+    /// `Q5_K` rows repacked tile-major (`kquant_gemm::repack_q5k`).
+    Q5kTiles { k: u32 },
+    /// `Q6_K` rows repacked tile-major (`kquant_gemm::repack_q6k`).
+    Q6kTiles { k: u32 },
+    /// MXFP4 blocks split, the codes tile-major (`mxfp4_gemm::tile_major_repack`), the scales as rows.
+    Mxfp4Tiles { k: u32 },
+    /// MXFP4 blocks split and repacked for the `s8` product (`mxfp4_gemm_s8::repack_weights`), codes and scales.
+    Mxfp4S8 { k: u32 },
+    /// NVFP4 blocks split, the codes tile-major (`mxfp4_gemm::tile_major_repack`), the scales as rows.
+    Nvfp4Tiles { k: u32 },
+    /// `Q8_0` blocks split, the codes tile-major (`q8_gemm::q8_tile_major_repack`), the scales as `f32` rows.
+    Q8Tiles { k: u32 },
+    /// `Q8_0` blocks split, the codes as rows, the scales as `f32` rows (an embedding table).
+    Q8Rows { k: u32 },
+    /// FP8 codes tile-major (`q8_gemm::q8_tile_major_repack`); the row scales, one `f32` a row, arrive after the
+    /// stored rows.
+    Fp8Tiles { k: u32 },
+    /// A `Q4_K` (`bits` 4), `Q5_K` (5) or `Q6_K` (6) matrix unpacked to the encoder's affine form
+    /// (`encoder_kquant`): codes tile-major (`tiles`, a product's) or as rows (an embedding table's), an `f32` scale and
+    /// bias a 32-element block. A `Q6_K` matrix is two such halves, `second` the odd one.
+    EncoderKquant {
+        k: u32,
+        bits: u8,
+        second: bool,
+        tiles: bool,
+    },
+    /// An MLX affine matrix in the encoder's affine form: codes tile-major (`tiles`) or as rows, its groups' scales and
+    /// biases repeated a 32-element block. Filled from a source read whole only, so far.
+    Affine { k: u32, tiles: bool },
+    /// A half-precision matrix of `rows` rows of `columns`, padded with zeros to `padded_rows` rows of `k`, repacked
+    /// tile-major (`f16_gemm::f16_tile_major_repack`); from a half-precision matrix (Whisper's products) or an `f32` one
+    /// rounded to nearest-even half, a value a half cannot hold refused (the vision and audio towers). Filled from a
+    /// source read whole only, so far.
+    F16Tiles {
+        rows: u32,
+        padded_rows: u32,
+        k: u32,
+        columns: u32,
+    },
+}
+
+impl WeightForm {
+    /// The bytes of one 256-element step of a source row; `None` for a copy.
+    const fn step_bytes(self) -> Option<u64> {
+        match self {
+            Self::Copy => None,
+            Self::Plain { step, .. } => Some(step as u64),
+            Self::Q4kTiles { .. } | Self::Nvfp4Tiles { .. } => Some(144),
+            Self::Q5kTiles { .. } => Some(176),
+            Self::Q6kTiles { .. } => Some(210),
+            Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some(136),
+            Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some(272),
+            Self::Fp8Tiles { .. } => Some(256),
+            Self::EncoderKquant { bits: 4, .. } => Some(144),
+            Self::EncoderKquant { bits: 5, .. } => Some(176),
+            Self::EncoderKquant { .. } => Some(210),
+            Self::Affine { .. } | Self::F16Tiles { .. } => None,
+        }
+    }
+
+    const fn k(self) -> u32 {
+        match self {
+            Self::Copy => 0,
+            Self::Plain { k, .. }
+            | Self::Q4kTiles { k }
+            | Self::Q5kTiles { k }
+            | Self::Q6kTiles { k }
+            | Self::Mxfp4Tiles { k }
+            | Self::Mxfp4S8 { k }
+            | Self::Nvfp4Tiles { k }
+            | Self::Q8Tiles { k }
+            | Self::Q8Rows { k }
+            | Self::Fp8Tiles { k }
+            | Self::EncoderKquant { k, .. }
+            | Self::Affine { k, .. }
+            | Self::F16Tiles { k, .. } => k,
+        }
+    }
+
+    /// Whether a run must be whole 16-row tiles (every repack; plain rows and `Q8_0` rows are any whole rows).
+    const fn tiled(self) -> bool {
+        !matches!(self, Self::Copy | Self::Plain { .. } | Self::Q8Rows { .. })
+    }
+
+    /// The bytes a row gives its codes and its scales, where they go apart; `None` where the row is one output.
+    fn split_row_bytes(self) -> Option<(u64, u64)> {
+        let k = u64::from(self.k());
+        match self {
+            Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some((k / 2, k / 32)),
+            Self::Nvfp4Tiles { .. } => Some((k / 2, k / 16)),
+            Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some((k, k / 32 * 4)),
+            Self::Fp8Tiles { .. } => Some((k, 4)),
+            Self::EncoderKquant { .. } | Self::Affine { .. } => Some((k, k / 32 * 4)),
+            _ => None,
+        }
+    }
+
+    /// **`rows`, `count` whole source rows, in the form the kernels read**: the codes, and the scales where they go
+    /// apart.
+    fn of_rows(self, rows: Cow<'_, [u8]>, count: usize) -> Outputs<'_> {
+        let k = self.k() as usize;
+        let f32_bytes =
+            |values: Vec<f32>| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let tiles = |codes: &[u8]| Cow::Owned(q8_gemm::q8_tile_major_repack(codes, count, k));
+        match self {
+            Self::Q4kTiles { .. } => (
+                Cow::Owned(kquant_gemm::repack_q4k(&rows, count, k)),
+                None,
+                None,
+            ),
+            Self::Q5kTiles { .. } => (
+                Cow::Owned(kquant_gemm::repack_q5k(&rows, count, k)),
+                None,
+                None,
+            ),
+            Self::Q6kTiles { .. } => (
+                Cow::Owned(kquant_gemm::repack_q6k(&rows, count, k)),
+                None,
+                None,
+            ),
+            Self::Mxfp4Tiles { .. } => {
+                let (data, scale) = split_mxfp4(&rows);
+                (
+                    Cow::Owned(mxfp4_gemm::tile_major_repack(&data, count, k)),
+                    Some(scale),
+                    None,
+                )
+            }
+            Self::Mxfp4S8 { .. } => {
+                let (data, scale) = split_mxfp4(&rows);
+                let (data, scale) = mxfp4_gemm_s8::repack_weights(&data, &scale, count, k);
+                (Cow::Owned(data), Some(scale), None)
+            }
+            Self::Nvfp4Tiles { .. } => {
+                let (data, scale) = split_nvfp4(&rows);
+                (
+                    Cow::Owned(mxfp4_gemm::tile_major_repack(&data, count, k)),
+                    Some(scale),
+                    None,
+                )
+            }
+            Self::Q8Tiles { .. } => {
+                let (codes, scales) = split_q8_0(&rows);
+                (tiles(&codes), Some(f32_bytes(scales)), None)
+            }
+            Self::Q8Rows { .. } => {
+                let (codes, scales) = split_q8_0(&rows);
+                (Cow::Owned(codes), Some(f32_bytes(scales)), None)
+            }
+            // an FP8 form's rows give no scales: its row scales arrive in its tail
+            Self::Fp8Tiles { .. } => (tiles(&rows), None, None),
+            Self::EncoderKquant {
+                bits,
+                second,
+                tiles: tiled,
+                ..
+            } => {
+                let unpacked = if bits == 6 {
+                    encoder_kquant::unpack_q6k_half(&rows, count, k, second)
+                } else {
+                    encoder_kquant::unpack_q4_q5(&rows, count, k, bits == 5)
+                };
+                (
+                    if tiled {
+                        tiles(&unpacked.codes)
+                    } else {
+                        Cow::Owned(unpacked.codes)
+                    },
+                    Some(f32_bytes(unpacked.scales)),
+                    Some(f32_bytes(unpacked.biases)),
+                )
+            }
+            Self::Copy | Self::Plain { .. } | Self::Affine { .. } | Self::F16Tiles { .. } => {
+                (rows, None, None)
+            }
+        }
+    }
+}
+
+/// **A run's bytes in the form the kernels read, and where each lies** in the whole tensor's transform: the codes, and
+/// the scales where they go apart (an FP8 tail run is scales only).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Placed<'a> {
+    pub(crate) data: Option<(u64, Cow<'a, [u8]>)>,
+    pub(crate) scale: Option<(u64, Cow<'a, [u8]>)>,
+    pub(crate) bias: Option<(u64, Cow<'a, [u8]>)>,
+}
+
+/// **A tensor's transform**: how its rows arrive and what its kernels read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnitTransform {
+    pub(crate) layout: RowLayout,
+    pub(crate) product: WeightForm,
+}
+
+impl UnitTransform {
+    /// The bytes as they arrive, one row after another.
+    pub(crate) const COPY: Self = Self {
+        layout: RowLayout::Rows,
+        product: WeightForm::Copy,
+    };
+
+    /// The bytes of one source row; `None` for a copy.
+    pub(crate) fn row_bytes(self) -> Option<u64> {
+        self.product
+            .step_bytes()
+            .map(|step| u64::from(self.product.k()) / 256 * step)
+    }
+
+    /// Where an FP8 record's row scales begin among its arriving bytes: past its stored rows (its real rows, padded
+    /// to whole groups where they are interleaved); `rows` the matrix's real rows. `None` for every other form.
+    pub(crate) fn tail_at(self, rows: u64) -> Option<u64> {
+        let WeightForm::Fp8Tiles { k } = self.product else {
+            return None;
+        };
+        let stored = match self.layout {
+            RowLayout::Rows => rows,
+            RowLayout::Interleaved { real_rows, .. } => real_rows.div_ceil(32) * 32,
+        };
+        Some(stored * u64::from(k))
+    }
+
+    /// **`units`, whole units arriving at byte `at` of the tensor, in the form its kernels read, and where that lies**:
+    /// rows as they lie from a tile (or a row, for plain rows), or interleaved groups laid back to their real rows (a
+    /// padded last group gives fewer bytes than it took); then the form's split and repack. An FP8 run at or past
+    /// `tail_at` is row scales, as they come.
+    ///
+    /// # Errors
+    /// A run that is not whole tiles, rows or groups, a copy of interleaved rows, a run across an FP8 tail's start.
+    pub(crate) fn of_units<'a>(
+        self,
+        at: u64,
+        units: &'a [u8],
+        tail_at: Option<u64>,
+    ) -> R<Placed<'a>> {
+        let length = units.len() as u64;
+        if matches!(
+            self.product,
+            WeightForm::Affine { .. } | WeightForm::F16Tiles { .. }
+        ) {
+            return Err(EngineError(format!(
+                "{:?} is filled from a source read whole only",
+                self.product
+            )));
+        }
+        if let Some(tail) = tail_at {
+            if at >= tail {
+                if !(at - tail).is_multiple_of(4) || !length.is_multiple_of(4) {
+                    return Err(EngineError(format!(
+                        "a tail run of {length} bytes at {at} is not whole row scales"
+                    )));
+                }
+                return Ok(Placed {
+                    data: None,
+                    scale: Some((at - tail, Cow::Borrowed(units))),
+                    bias: None,
+                });
+            }
+            if at + length > tail {
+                return Err(EngineError(format!(
+                    "a run of {length} bytes at {at} crosses the row scales at {tail}"
+                )));
+            }
+        }
+        if self.product != WeightForm::Copy && !self.product.k().is_multiple_of(256) {
+            return Err(EngineError(format!(
+                "rows of {} elements are not whole 256-element steps as they arrive",
+                self.product.k()
+            )));
+        }
+        let Some(row) = self.row_bytes().filter(|row| *row > 0) else {
+            return match self.layout {
+                // a copy writes the bytes as they came, never a copy of them on the host
+                RowLayout::Rows => Ok(Placed {
+                    data: Some((at, Cow::Borrowed(units))),
+                    scale: None,
+                    bias: None,
+                }),
+                RowLayout::Interleaved { .. } => {
+                    Err(EngineError("a copy of interleaved rows".to_owned()))
+                }
+            };
+        };
+        let unit = if self.product.tiled() { 16 * row } else { row };
+        let (first, rows) = match self.layout {
+            RowLayout::Rows => {
+                if !at.is_multiple_of(unit) || !length.is_multiple_of(unit) {
+                    return Err(EngineError(format!(
+                        "a run of {length} bytes at {at} is not whole units of {unit} bytes"
+                    )));
+                }
+                (at / row, Cow::Borrowed(units))
+            }
+            RowLayout::Interleaved { real_rows, unrelay } => {
+                let group = 32 * row;
+                if !at.is_multiple_of(group) || !length.is_multiple_of(group) {
+                    return Err(EngineError(format!(
+                        "a run of {length} bytes at {at} is not whole 32-row groups of {row}-byte rows"
+                    )));
+                }
+                let step = self.product.step_bytes().unwrap_or(0) as usize;
+                let steps = row as usize / step;
+                let first = at / group * 32;
+                let mut out = Vec::with_capacity(units.len());
+                for (index, block) in units.chunks_exact(group as usize).enumerate() {
+                    let start = first + index as u64 * 32;
+                    let real = real_rows.saturating_sub(start).min(32) as usize;
+                    for r in 0..real {
+                        for s in 0..steps {
+                            let from = out.len();
+                            out.resize(from + step, 0);
+                            unrelay.apply(&block[(s * 32 + r) * step..][..step], &mut out[from..]);
+                        }
+                    }
+                }
+                (first, Cow::Owned(out))
+            }
+        };
+        let count = rows.len() / row as usize;
+        if self.product.tiled() && !count.is_multiple_of(16) {
+            return Err(EngineError(format!(
+                "{count} rows are not whole 16-row tiles"
+            )));
+        }
+        let (data_row, scale_row) = self.product.split_row_bytes().unwrap_or((row, 0));
+        // an FP8 form's rows give no scales: its row scales arrive in its tail
+        let (data, scale, bias) = self.product.of_rows(rows, count);
+        Ok(Placed {
+            data: Some((first * data_row, data)),
+            scale: scale.map(|scale| (first * scale_row, Cow::Owned(scale))),
+            bias: bias.map(|bias| (first * scale_row, Cow::Owned(bias))),
+        })
+    }
+}
+
+/// **How a source read whole answers a tensor** ([`WeightFill::fill_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pull {
+    /// A K-quant's ggml rows (`WeightSource::kquant`).
+    KQuantRows,
+    /// `f32` values (`WeightSource::f32s`).
+    F32s,
+    /// BF16 rows (`WeightSource::bf16`).
+    Bf16,
+    /// MXFP4 codes and scales (`WeightSource::mxfp4`).
+    Mxfp4,
+    /// NVFP4 codes and scales (`WeightSource::nvfp4`).
+    Nvfp4,
+    /// `Q8_0` codes and `f32` scales (`WeightSource::q8`).
+    Q8,
+    /// FP8 codes and `f32` row scales (`WeightSource::fp8`).
+    Fp8,
+    /// MLX affine codes, group scales and biases (`WeightSource::affine`).
+    Affine,
+    /// A half-precision matrix as its file stores it (`whisper::WhisperTensors::matrix`).
+    F16Matrix,
+    /// A matrix widened to `f32` (`vision::VisionTensors::matrix`).
+    F32Matrix,
+}
+
+/// What a source read whole answered for a tensor.
+pub(crate) enum Pulled {
+    Bytes(Vec<u8>),
+    Split {
+        data: Vec<u8>,
+        scale: Vec<u8>,
+        k: u32,
+        n: u32,
+    },
+    Affine(crate::engine::AffineWeight),
+    /// A half-precision matrix: `rows` rows of `columns`.
+    F16 {
+        bytes: Vec<u8>,
+        rows: usize,
+        columns: usize,
+    },
+    /// An `f32` matrix: `rows` rows of `columns`.
+    Floats {
+        values: Vec<f32>,
+        rows: usize,
+        columns: usize,
+    },
+}
+
+/// **Per-32-block values from per-group ones**: each group's value repeated for the blocks it covers, as `f32` bytes.
+pub(crate) fn per_block(values: &[f32], group: u32) -> Vec<u8> {
+    let repeat = (group / 32) as usize;
+    values
+        .iter()
+        .flat_map(|v| std::iter::repeat_n(v.to_le_bytes(), repeat).flatten())
+        .collect()
+}
+
+/// Where a destination's codes go.
+enum Landing {
+    /// A range of an engine's card buffer (an alias, which frees nothing).
+    Card(DeviceBuffer),
+    /// Host memory the engine takes after the fill (an embedding the host keeps).
+    Host(Vec<u8>),
+}
+
+impl Landing {
+    fn len(&self) -> usize {
+        match self {
+            Self::Card(buffer) => buffer.len(),
+            Self::Host(bytes) => bytes.len(),
+        }
+    }
+
+    fn write(&mut self, at: u64, bytes: &[u8], name: &str) -> R<()> {
+        let at = usize::try_from(at).map_err(|_| EngineError(format!("{name}: past usize")))?;
+        match self {
+            Self::Card(buffer) => buffer
+                .alias(at, bytes.len())
+                .and_then(|window| window.write(bytes))
+                .map_err(|error| EngineError(format!("{name} at {at}: {error}"))),
+            Self::Host(host) => {
+                let held = host.len();
+                host.get_mut(at..at + bytes.len())
+                    .ok_or_else(|| EngineError(format!("{name} at {at}: past its {held} bytes")))?
+                    .copy_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// **Where a tensor's bytes go**: its codes' place, its scales' place where they go apart, its transform, and how a
+/// source read whole answers it.
+struct Destination {
+    into: Landing,
+    scale: Option<DeviceBuffer>,
+    /// The block biases' place, for an affine form.
+    bias: Option<DeviceBuffer>,
+    /// Bytes of the biases written.
+    bias_placed: u64,
+    transform: UnitTransform,
+    pull: Pull,
+    /// Bytes of the codes and of the scales written.
+    placed: (u64, u64),
+}
+
+impl Destination {
+    fn scale_len(&self) -> u64 {
+        self.scale.as_ref().map_or(0, |scale| scale.len() as u64)
+    }
+
+    fn bias_len(&self) -> u64 {
+        self.bias.as_ref().map_or(0, |bias| bias.len() as u64)
+    }
+
+    /// Nothing of the destination written yet.
+    fn untouched(&self) -> bool {
+        self.placed == (0, 0) && self.bias_placed == 0
+    }
+
+    /// The matrix's real rows, as its codes' destination holds them (an FP8 tail's place among the arriving bytes).
+    fn rows(&self) -> u64 {
+        match self.transform.product.split_row_bytes() {
+            Some((data_row, _)) if data_row > 0 => self.into.len() as u64 / data_row,
+            _ => 0,
+        }
+    }
+
+    /// **One run admitted in order**, each output where its last run ended, in the form the kernels read; nothing
+    /// written.
+    fn admit<'a>(&self, name: &str, at: u64, units: &'a [u8]) -> R<Placed<'a>> {
+        let tail_at = self.transform.tail_at(self.rows());
+        let placed = self.transform.of_units(at, units, tail_at)?;
+        // a destination's runs come in order, each beginning where the last ended: a run given twice, or ahead of a
+        // gap, is refused before it is written, so the bytes placed are the destination's from its start
+        let fits = |part: &Option<(u64, Cow<'_, [u8]>)>, done: u64, length: u64| {
+            part.as_ref().is_none_or(|(out_at, bytes)| {
+                *out_at == done && out_at + bytes.len() as u64 <= length
+            })
+        };
+        if !fits(&placed.data, self.placed.0, self.into.len() as u64)
+            || !fits(&placed.scale, self.placed.1, self.scale_len())
+            || !fits(&placed.bias, self.bias_placed, self.bias_len())
+            || (placed.scale.is_some() && self.scale.is_none())
+            || (placed.data.is_some() && placed.bias.is_some() != self.bias.is_some())
+        {
+            return Err(EngineError(format!(
+                "{name}: a run at {at} does not land where {} and {} bytes are placed, inside its destination",
+                self.placed.0, self.placed.1
+            )));
+        }
+        Ok(placed)
+    }
+
+    /// **A run [`Self::admit`] took, written** and counted.
+    fn write(&mut self, name: &str, placed: &Placed<'_>) -> R<()> {
+        if let Some((out_at, bytes)) = &placed.data {
+            self.into.write(*out_at, bytes, name)?;
+            self.placed.0 += bytes.len() as u64;
+        }
+        if let (Some((out_at, bytes)), Some(scale)) = (&placed.scale, &self.scale) {
+            let at = *out_at as usize;
+            scale
+                .alias(at, bytes.len())
+                .and_then(|window| window.write(bytes))
+                .map_err(|error| EngineError(format!("{name}'s scales at {at}: {error}")))?;
+            self.placed.1 += bytes.len() as u64;
+        }
+        if let (Some((out_at, bytes)), Some(bias)) = (&placed.bias, &self.bias) {
+            let at = *out_at as usize;
+            bias.alias(at, bytes.len())
+                .and_then(|window| window.write(bytes))
+                .map_err(|error| EngineError(format!("{name}'s biases at {at}: {error}")))?;
+            self.bias_placed += bytes.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// **The bytes of a tensor read whole, kept as they came, taken into a host destination** without a copy; the
+    /// length checked first.
+    fn take_whole(&mut self, name: &str, bytes: Vec<u8>) -> R<()> {
+        if !self.untouched() {
+            return Err(EngineError(format!("{name} is placed twice")));
+        }
+        if bytes.len() != self.into.len() {
+            return Err(EngineError(format!(
+                "{name} is {} bytes, not its planned {}",
+                bytes.len(),
+                self.into.len()
+            )));
+        }
+        self.placed = (bytes.len() as u64, 0);
+        self.into = Landing::Host(bytes);
+        Ok(())
+    }
+
+    /// **The tensor read whole, in its form, written whole**: the whole transform the runs are held to, the lengths
+    /// checked before anything is written.
+    fn place_whole(&mut self, name: &str, pulled: &Pulled) -> R<()> {
+        if !self.untouched() {
+            return Err(EngineError(format!("{name} is placed twice")));
+        }
+        let form = self.transform.product;
+        let k = form.k() as usize;
+        fn borrowed(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+            Some(Cow::Borrowed(bytes))
+        }
+        type Whole<'a> = (Cow<'a, [u8]>, Option<Cow<'a, [u8]>>, Option<Cow<'a, [u8]>>);
+        let (data, scale, bias): Whole<'_> = match (pulled, form) {
+            (Pulled::Bytes(bytes), WeightForm::Copy | WeightForm::Plain { .. }) => {
+                (Cow::Borrowed(bytes.as_slice()), None, None)
+            }
+            (
+                Pulled::Bytes(bytes),
+                WeightForm::Q4kTiles { .. }
+                | WeightForm::Q5kTiles { .. }
+                | WeightForm::Q6kTiles { .. }
+                | WeightForm::EncoderKquant { .. },
+            ) => {
+                let row = self.transform.row_bytes().unwrap_or(1) as usize;
+                if row == 0 || !bytes.len().is_multiple_of(row) {
+                    return Err(EngineError(format!("{name} is not whole rows")));
+                }
+                let (data, scale, bias) =
+                    form.of_rows(Cow::Borrowed(bytes.as_slice()), bytes.len() / row);
+                (data, scale.map(Cow::Owned), bias.map(Cow::Owned))
+            }
+            (Pulled::F16 { bytes, .. }, WeightForm::Copy) => {
+                (Cow::Borrowed(bytes.as_slice()), None, None)
+            }
+            (Pulled::Floats { values, .. }, WeightForm::Copy) => (
+                Cow::Owned(values.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                None,
+                None,
+            ),
+            (
+                Pulled::F16 { rows, columns, .. } | Pulled::Floats { rows, columns, .. },
+                WeightForm::F16Tiles {
+                    rows: planned_rows,
+                    padded_rows,
+                    k: padded,
+                    columns: planned,
+                },
+            ) => {
+                let (rows, columns) = (*rows, *columns);
+                let (padded_rows, padded) = (padded_rows as usize, padded as usize);
+                let half: Cow<'_, [u8]> = match pulled {
+                    Pulled::F16 { bytes, .. } => Cow::Borrowed(bytes.as_slice()),
+                    Pulled::Floats { values, .. } => {
+                        if values.len() != rows * columns {
+                            return Err(EngineError(format!(
+                                "{name}: {} values, not {rows} by {columns}",
+                                values.len()
+                            )));
+                        }
+                        let mut half = Vec::with_capacity(values.len() * 2);
+                        for value in values {
+                            let bits = crate::vision::f16_bits(*value).ok_or_else(|| {
+                                EngineError(format!(
+                                    "{name}: a weight that half precision cannot hold"
+                                ))
+                            })?;
+                            half.extend_from_slice(&bits.to_le_bytes());
+                        }
+                        Cow::Owned(half)
+                    }
+                    _ => unreachable!("the arm's pattern"),
+                };
+                if rows != planned_rows as usize
+                    || columns != planned as usize
+                    || columns == 0
+                    || padded < columns
+                    || padded_rows < rows
+                    || half.len() != rows * columns * 2
+                {
+                    return Err(EngineError(format!(
+                        "{name} is {rows} rows of {columns} in {} bytes, not {planned_rows} rows of {planned}",
+                        half.len()
+                    )));
+                }
+                let wide = if padded == columns && padded_rows == rows {
+                    half
+                } else {
+                    let mut wide = vec![0_u8; padded_rows * padded * 2];
+                    for (row, out) in half
+                        .chunks_exact(columns * 2)
+                        .zip(wide.chunks_exact_mut(padded * 2))
+                    {
+                        out[..columns * 2].copy_from_slice(row);
+                    }
+                    Cow::Owned(wide)
+                };
+                (
+                    Cow::Owned(f16_gemm::f16_tile_major_repack(&wide, padded_rows, padded)),
+                    None,
+                    None,
+                )
+            }
+            (Pulled::Affine(w), WeightForm::Affine { tiles, .. }) => {
+                if w.k as usize != k || !w.group.is_multiple_of(32) {
+                    return Err(EngineError(format!(
+                        "{name} is {} columns in groups of {}, not {k} in whole blocks",
+                        w.k, w.group
+                    )));
+                }
+                (
+                    if tiles {
+                        Cow::Owned(q8_gemm::q8_tile_major_repack(&w.codes, w.n as usize, k))
+                    } else {
+                        Cow::Borrowed(w.codes.as_slice())
+                    },
+                    Some(Cow::Owned(per_block(&w.scales, w.group))),
+                    Some(Cow::Owned(per_block(&w.biases, w.group))),
+                )
+            }
+            (
+                Pulled::Split {
+                    data,
+                    scale,
+                    k: kk,
+                    n,
+                },
+                _,
+            ) => {
+                if *kk as usize != k {
+                    return Err(EngineError(format!("{name} is {kk} columns, not {k}")));
+                }
+                let n = *n as usize;
+                match form {
+                    WeightForm::Mxfp4Tiles { .. } | WeightForm::Nvfp4Tiles { .. } => (
+                        Cow::Owned(mxfp4_gemm::tile_major_repack(data, n, k)),
+                        borrowed(scale),
+                        None,
+                    ),
+                    WeightForm::Mxfp4S8 { .. } => {
+                        let (data, scale) = mxfp4_gemm_s8::repack_weights(data, scale, n, k);
+                        (Cow::Owned(data), Some(Cow::Owned(scale)), None)
+                    }
+                    WeightForm::Q8Tiles { .. } | WeightForm::Fp8Tiles { .. } => (
+                        Cow::Owned(q8_gemm::q8_tile_major_repack(data, n, k)),
+                        borrowed(scale),
+                        None,
+                    ),
+                    WeightForm::Q8Rows { .. } => {
+                        (Cow::Borrowed(data.as_slice()), borrowed(scale), None)
+                    }
+                    _ => return Err(EngineError(format!("{name}: a split pull for {form:?}"))),
+                }
+            }
+            _ => {
+                return Err(EngineError(format!(
+                    "{name}: its pull does not answer {form:?}"
+                )));
+            }
+        };
+        let length = |part: &Option<Cow<'_, [u8]>>| part.as_ref().map_or(0, |p| p.len() as u64);
+        if data.len() != self.into.len()
+            || length(&scale) != self.scale_len()
+            || length(&bias) != self.bias_len()
+        {
+            return Err(EngineError(format!(
+                "{name} is {}, {} and {} bytes, not its planned {}, {} and {}",
+                data.len(),
+                length(&scale),
+                length(&bias),
+                self.into.len(),
+                self.scale_len(),
+                self.bias_len()
+            )));
+        }
+        self.into.write(0, &data, name)?;
+        for (part, buffer, what) in [
+            (&scale, &self.scale, "scales"),
+            (&bias, &self.bias, "biases"),
+        ] {
+            if let (Some(bytes), Some(buffer)) = (part, buffer) {
+                buffer
+                    .write(bytes)
+                    .map_err(|error| EngineError(format!("{name}'s {what}: {error}")))?;
+            }
+        }
+        self.placed = (data.len() as u64, self.scale_len());
+        self.bias_placed = self.bias_len();
+        Ok(())
+    }
+}
+/// **An engine's destinations, by the tensor's name, in the order the engine named them.** A tensor may fill several
+/// (a head tied to its embedding's rows).
+#[derive(Default)]
+pub(crate) struct WeightFill {
+    destinations: HashMap<String, Vec<Destination>>,
+    order: Vec<String>,
+}
+
+impl WeightFill {
+    fn add(&mut self, name: &str, destination: Destination) -> R<()> {
+        let named = self.destinations.entry(name.to_owned()).or_default();
+        if named.iter().any(|other| other.pull != destination.pull) {
+            return Err(EngineError(format!("{name} is pulled two ways")));
+        }
+        if named.is_empty() {
+            self.order.push(name.to_owned());
+        }
+        named.push(destination);
+        Ok(())
+    }
+
+    /// **Names `length` bytes of `buffer` from `offset` as a destination of `name`**, one output.
+    ///
+    /// # Errors
+    /// A range outside the buffer, a form that splits, a name pulled two ways.
+    pub(crate) fn name(
+        &mut self,
+        name: &str,
+        buffer: &DeviceBuffer,
+        (offset, length): (usize, usize),
+        (product, pull): (WeightForm, Pull),
+    ) -> R<()> {
+        if product.split_row_bytes().is_some() {
+            return Err(EngineError(format!("{name}: {product:?} has scales apart")));
+        }
+        let into = buffer
+            .alias(offset, length)
+            .map_err(|error| EngineError(format!("the destination of {name}: {error}")))?;
+        self.add(
+            name,
+            Destination::new(Landing::Card(into), None, product, pull),
+        )
+    }
+
+    /// **Names `data` and `scale` (each a buffer's first bytes, `lengths`) as a destination of `name`**, codes and
+    /// scales apart.
+    ///
+    /// # Errors
+    /// A range outside a buffer, a form that does not split, a name pulled two ways.
+    pub(crate) fn name_split(
+        &mut self,
+        name: &str,
+        (data, scale): (&DeviceBuffer, &DeviceBuffer),
+        lengths: (usize, usize),
+        (product, pull): (WeightForm, Pull),
+    ) -> R<()> {
+        if product.split_row_bytes().is_none() {
+            return Err(EngineError(format!(
+                "{name}: {product:?} has no scales apart"
+            )));
+        }
+        let alias = |buffer: &DeviceBuffer, length| {
+            buffer
+                .alias(0, length)
+                .map_err(|error| EngineError(format!("the destination of {name}: {error}")))
+        };
+        self.add(
+            name,
+            Destination::new(
+                Landing::Card(alias(data, lengths.0)?),
+                Some(alias(scale, lengths.1)?),
+                product,
+                pull,
+            ),
+        )
+    }
+
+    /// **Names `data`, `scale` and `bias` (each a buffer's first bytes, `lengths`) as a destination of `name`** in an
+    /// affine form: codes, block scales and block biases.
+    ///
+    /// # Errors
+    /// A range outside a buffer, a form that is not affine, a name pulled two ways.
+    pub(crate) fn name_affine(
+        &mut self,
+        name: &str,
+        (data, scale, bias): (&DeviceBuffer, &DeviceBuffer, &DeviceBuffer),
+        lengths: (usize, usize, usize),
+        (product, pull): (WeightForm, Pull),
+    ) -> R<()> {
+        if !matches!(
+            product,
+            WeightForm::EncoderKquant { .. } | WeightForm::Affine { .. }
+        ) {
+            return Err(EngineError(format!("{name}: {product:?} has no biases")));
+        }
+        let alias = |buffer: &DeviceBuffer, length| {
+            buffer
+                .alias(0, length)
+                .map_err(|error| EngineError(format!("the destination of {name}: {error}")))
+        };
+        let mut destination = Destination::new(
+            Landing::Card(alias(data, lengths.0)?),
+            Some(alias(scale, lengths.1)?),
+            product,
+            pull,
+        );
+        destination.bias = Some(alias(bias, lengths.2)?);
+        self.add(name, destination)
+    }
+
+    /// **Names `length` bytes of host memory as a destination of `name`**, taken by [`Self::take_host`] once filled.
+    ///
+    /// # Errors
+    /// A form that splits, a name pulled two ways.
+    pub(crate) fn name_host(
+        &mut self,
+        name: &str,
+        length: usize,
+        (product, pull): (WeightForm, Pull),
+    ) -> R<()> {
+        if product.split_row_bytes().is_some() {
+            return Err(EngineError(format!("{name}: {product:?} has scales apart")));
+        }
+        self.add(
+            name,
+            Destination::new(Landing::Host(vec![0; length]), None, product, pull),
+        )
+    }
+
+    /// **The host memory `name` was filled into**, once; `None` where no host destination names it.
+    pub(crate) fn take_host(&mut self, name: &str) -> Option<Vec<u8>> {
+        self.destinations
+            .get_mut(name)?
+            .iter_mut()
+            .find_map(|destination| match &mut destination.into {
+                Landing::Host(bytes) => Some(std::mem::take(bytes)),
+                Landing::Card(_) => None,
+            })
+    }
+
+    /// **How `name`'s rows arrive**, where they do not arrive one after another (a load's interleaved record).
+    ///
+    /// # Errors
+    /// A tensor no destination names.
+    pub(crate) fn set_layout(&mut self, name: &str, layout: RowLayout) -> R<()> {
+        for destination in self
+            .destinations
+            .get_mut(name)
+            .ok_or_else(|| EngineError(format!("no destination names {name}")))?
+        {
+            destination.transform.layout = layout;
+        }
+        Ok(())
+    }
+
+    /// The names of the destinations, in the order the engine named them.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.order
+    }
+
+    /// **Every destination filled from `source` read whole**, a tensor at a time, and found whole.
+    ///
+    /// # Errors
+    /// What the source refuses, a tensor of another length than planned (before it is written), what [`Self::finish`]
+    /// refuses.
+    pub(crate) fn fill_from(&mut self, source: &mut dyn WeightSource) -> R<()> {
+        let f32_bytes = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.fill_with(&mut |name, pull| {
+            let name = name.to_owned();
+            let pulled = match pull {
+                Pull::KQuantRows => Pulled::Bytes(source.kquant(&name)?.raw),
+                Pull::F32s => Pulled::Bytes(source.f32s(&name)?),
+                Pull::Bf16 => Pulled::Bytes(source.bf16(&name)?),
+                Pull::Mxfp4 => {
+                    let w = source.mxfp4(&name)?;
+                    Pulled::Split {
+                        data: w.data,
+                        scale: w.scale,
+                        k: w.k,
+                        n: w.n,
+                    }
+                }
+                Pull::Nvfp4 => {
+                    let w = source.nvfp4(&name)?;
+                    Pulled::Split {
+                        data: w.data,
+                        scale: w.scale,
+                        k: w.k,
+                        n: w.n,
+                    }
+                }
+                Pull::Q8 => {
+                    let w = source.q8(&name)?;
+                    Pulled::Split {
+                        data: w.codes,
+                        scale: f32_bytes(&w.scales),
+                        k: w.k,
+                        n: w.n,
+                    }
+                }
+                Pull::Affine => Pulled::Affine(source.affine(&name)?),
+                Pull::F16Matrix | Pull::F32Matrix => {
+                    return Err(EngineError(format!(
+                        "{name}: a weight source holds no {pull:?}"
+                    )));
+                }
+                Pull::Fp8 => {
+                    let w = source.fp8(&name)?;
+                    Pulled::Split {
+                        data: w.codes,
+                        scale: f32_bytes(&w.scales),
+                        k: w.k,
+                        n: w.n,
+                    }
+                }
+            };
+            Ok(pulled)
+        })
+    }
+
+    /// **Every destination filled from what `pull` answers for each tensor read whole**, in order, and found whole:
+    /// the road of an engine whose source is not a [`WeightSource`] (Whisper's tensors).
+    ///
+    /// # Errors
+    /// What `pull` refuses, a tensor of another length than planned (before it is written), what [`Self::finish`]
+    /// refuses.
+    pub(crate) fn fill_with(&mut self, pull: &mut dyn FnMut(&str, Pull) -> R<Pulled>) -> R<()> {
+        for name in self.order.clone() {
+            let pulled = pull(&name, self.destinations[&name][0].pull)?;
+            let named = self.destinations.get_mut(&name).into_iter().flatten();
+            // the card's destinations first; a host destination last, which takes the pulled bytes themselves where it
+            // keeps them as they came (an embedding the host keeps is never held twice)
+            let (host, card): (Vec<_>, Vec<_>) =
+                named.partition(|destination| matches!(destination.into, Landing::Host(_)));
+            for destination in card {
+                destination.place_whole(&name, &pulled)?;
+            }
+            let mut pulled = Some(pulled);
+            let last = host.len();
+            for (index, destination) in host.into_iter().enumerate() {
+                match pulled.take() {
+                    Some(Pulled::Bytes(bytes))
+                        if index + 1 == last
+                            && matches!(
+                                destination.transform.product,
+                                WeightForm::Copy | WeightForm::Plain { .. }
+                            ) =>
+                    {
+                        destination.take_whole(&name, bytes)?;
+                    }
+                    Some(whole) => {
+                        destination.place_whole(&name, &whole)?;
+                        pulled = Some(whole);
+                    }
+                    None => return Err(EngineError(format!("{name} is pulled once"))),
+                }
+            }
+        }
+        self.finish()
+    }
+
+    /// The length `name`'s first destination holds, codes and scales; `None` for a tensor no destination names.
+    pub(crate) fn length_of(&self, name: &str) -> Option<(u64, u64)> {
+        self.destinations
+            .get(name)
+            .and_then(|named| named.first())
+            .map(|d| (d.into.len() as u64, d.scale_len()))
+    }
+
+    /// **`units` of `name`, beginning at its byte `at`, transformed and written in place** into each of its
+    /// destinations, in order: a run lands where the destination's last run ended.
+    ///
+    /// # Errors
+    /// A tensor no destination names, a run out of order or past its destination, a run its transform refuses, a
+    /// driver refusal; all before the run is written.
+    pub(crate) fn place(&mut self, name: &str, at: u64, units: &[u8]) -> R<()> {
+        let named = self
+            .destinations
+            .get_mut(name)
+            .ok_or_else(|| EngineError(format!("no destination names {name}")))?;
+        // every destination admits the run before any is written: a tensor that fills several is never half-written
+        let placed = named
+            .iter()
+            .map(|destination| destination.admit(name, at, units))
+            .collect::<R<Vec<_>>>()?;
+        for (destination, placed) in named.iter_mut().zip(&placed) {
+            destination.write(name, placed)?;
+        }
+        Ok(())
+    }
+
+    /// **Every destination whole.**
+    ///
+    /// # Errors
+    /// The first tensor whose bytes were not all placed.
+    pub(crate) fn finish(&self) -> R<()> {
+        for name in &self.order {
+            for destination in &self.destinations[name] {
+                let whole = (destination.into.len() as u64, destination.scale_len());
+                if destination.placed != whole || destination.bias_placed != destination.bias_len()
+                {
+                    return Err(EngineError(format!(
+                        "{name} holds {:?} and {} bias bytes of its {whole:?} and {}",
+                        destination.placed,
+                        destination.bias_placed,
+                        destination.bias_len()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Destination {
+    fn new(into: Landing, scale: Option<DeviceBuffer>, product: WeightForm, pull: Pull) -> Self {
+        Self {
+            into,
+            scale,
+            bias: None,
+            bias_placed: 0,
+            transform: UnitTransform {
+                layout: RowLayout::Rows,
+                product,
+            },
+            pull,
+            placed: (0, 0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(row: usize, n: usize) -> Vec<u8> {
+        (0..row * n).map(|i| (i * 31 + 7) as u8).collect()
+    }
+
+    /// The codes a run placed, and where.
+    fn data(placed: Placed<'_>) -> (u64, Vec<u8>) {
+        let (at, bytes) = placed.data.expect("codes");
+        (at, bytes.into_owned())
+    }
+
+    /// **A run of whole units transforms to the bytes the whole tensor's transform holds there**: a `Q4_K` and a
+    /// `Q6_K` matrix of 80 rows, cut in 32-row units and their last 16 rows, repack to the slices of the whole repack;
+    /// a run that does not begin on a tile or is not whole tiles is refused.
+    ///
+    /// **Mutation.** Repack a run as rows of the whole tensor's count: the lengths differ and the slices with them.
+    #[test]
+    fn a_run_of_units_is_the_whole_transform_there() {
+        for product in [
+            WeightForm::Q4kTiles { k: 512 },
+            WeightForm::Q6kTiles { k: 512 },
+        ] {
+            let transform = UnitTransform {
+                layout: RowLayout::Rows,
+                product,
+            };
+            let row = transform.row_bytes().expect("a row") as usize;
+            let tensor = rows(row, 80);
+            let whole = data(transform.of_units(0, &tensor, None).expect("whole")).1;
+            for (from, to) in [(0, 32), (32, 64), (64, 80), (16, 48)] {
+                let (at, part) = data(
+                    transform
+                        .of_units((from * row) as u64, &tensor[from * row..to * row], None)
+                        .expect("a run of tiles"),
+                );
+                assert_eq!(at, (from * row) as u64);
+                assert_eq!(
+                    *part,
+                    whole[from * row..to * row],
+                    "{product:?} rows {from}..{to}"
+                );
+            }
+            assert!(
+                transform
+                    .of_units(row as u64, &tensor[row..17 * row], None)
+                    .is_err(),
+                "off a tile"
+            );
+            assert!(
+                transform.of_units(0, &tensor[..8 * row], None).is_err(),
+                "half a tile"
+            );
+        }
+        assert_eq!(
+            data(
+                UnitTransform::COPY
+                    .of_units(5, &[1, 2, 3], None)
+                    .expect("a copy")
+            ),
+            (5, vec![1_u8, 2, 3])
+        );
+    }
+
+    /// The whole tensor's codes and scales in `form`, as the engines' whole road writes them from a source read whole.
+    fn whole_of(form: WeightForm, blocks: &[u8], n: usize) -> (Vec<u8>, Vec<u8>) {
+        let k = form.k() as usize;
+        let f32_bytes =
+            |values: Vec<f32>| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        match form {
+            WeightForm::Mxfp4Tiles { .. } => {
+                let (data, scale) = split_mxfp4(blocks);
+                (mxfp4_gemm::tile_major_repack(&data, n, k), scale)
+            }
+            WeightForm::Mxfp4S8 { .. } => {
+                let (data, scale) = split_mxfp4(blocks);
+                mxfp4_gemm_s8::repack_weights(&data, &scale, n, k)
+            }
+            WeightForm::Nvfp4Tiles { .. } => {
+                let (data, scale) = split_nvfp4(blocks);
+                (mxfp4_gemm::tile_major_repack(&data, n, k), scale)
+            }
+            WeightForm::Q8Tiles { .. } => {
+                let (codes, scales) = split_q8_0(blocks);
+                (
+                    q8_gemm::q8_tile_major_repack(&codes, n, k),
+                    f32_bytes(scales),
+                )
+            }
+            WeightForm::Q8Rows { .. } => {
+                let (codes, scales) = split_q8_0(blocks);
+                (codes, f32_bytes(scales))
+            }
+            WeightForm::Fp8Tiles { .. } => {
+                (q8_gemm::q8_tile_major_repack(blocks, n, k), Vec::new())
+            }
+            WeightForm::Q5kTiles { .. } => (kquant_gemm::repack_q5k(blocks, n, k), Vec::new()),
+            WeightForm::EncoderKquant { tiles, .. } => {
+                let unpacked = encoder_unpacked(form, blocks, n);
+                let codes = if tiles {
+                    q8_gemm::q8_tile_major_repack(&unpacked.codes, n, k)
+                } else {
+                    unpacked.codes
+                };
+                (codes, f32_bytes(unpacked.scales))
+            }
+            _ => (blocks.to_vec(), Vec::new()),
+        }
+    }
+
+    fn floats(values: Vec<f32>) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// An encoder K-quant form's whole unpack, as `encoder.rs` ran it before the fill.
+    fn encoder_unpacked(form: WeightForm, blocks: &[u8], n: usize) -> encoder_kquant::Unpacked {
+        let WeightForm::EncoderKquant {
+            k, bits, second, ..
+        } = form
+        else {
+            unreachable!("an encoder form")
+        };
+        if bits == 6 {
+            encoder_kquant::unpack_q6k_half(blocks, n, k as usize, second)
+        } else {
+            encoder_kquant::unpack_q4_q5(blocks, n, k as usize, bits == 5)
+        }
+    }
+
+    /// **Every form's run of whole tiles is the whole transform there, codes and scales**: MXFP4 (both products),
+    /// NVFP4, `Q8_0` (tiles and rows), FP8, `Q5_K` and plain BF16 rows of a 64-row matrix, cut in runs of 16 and 32
+    /// rows, give the slices of the whole tensor's codes and scales as the whole road computes them from the split
+    /// source, each at its first row's place.
+    ///
+    /// **Mutation.** Place a run's scales at its codes' offset: the scale slices land elsewhere.
+    #[test]
+    fn every_forms_run_of_tiles_is_its_whole_transform_there() {
+        let n = 64;
+        for form in [
+            WeightForm::Mxfp4Tiles { k: 512 },
+            WeightForm::Mxfp4S8 { k: 512 },
+            WeightForm::Nvfp4Tiles { k: 512 },
+            WeightForm::Q8Tiles { k: 512 },
+            WeightForm::Q8Rows { k: 512 },
+            WeightForm::Fp8Tiles { k: 512 },
+            WeightForm::Q5kTiles { k: 512 },
+            WeightForm::Plain { step: 512, k: 512 },
+            WeightForm::EncoderKquant {
+                k: 512,
+                bits: 4,
+                second: false,
+                tiles: true,
+            },
+            WeightForm::EncoderKquant {
+                k: 512,
+                bits: 4,
+                second: false,
+                tiles: false,
+            },
+            WeightForm::EncoderKquant {
+                k: 512,
+                bits: 5,
+                second: false,
+                tiles: true,
+            },
+            WeightForm::EncoderKquant {
+                k: 512,
+                bits: 6,
+                second: false,
+                tiles: true,
+            },
+            WeightForm::EncoderKquant {
+                k: 512,
+                bits: 6,
+                second: true,
+                tiles: true,
+            },
+        ] {
+            let transform = UnitTransform {
+                layout: RowLayout::Rows,
+                product: form,
+            };
+            let row = transform.row_bytes().expect("a row") as usize;
+            let blocks = rows(row, n);
+            let (whole_data, whole_scale) = whole_of(form, &blocks, n);
+            let (data_row, scale_row) = form.split_row_bytes().unwrap_or((row as u64, 0));
+            let (data_row, scale_row) = (data_row as usize, scale_row as usize);
+            assert_eq!(whole_data.len(), n * data_row, "{form:?}");
+            for (from, to) in [(0, 16), (16, 48), (48, 64), (0, 64)] {
+                let placed = transform
+                    .of_units((from * row) as u64, &blocks[from * row..to * row], None)
+                    .expect("whole tiles");
+                let (at, codes) = placed.data.expect("codes");
+                assert_eq!(at as usize, from * data_row, "{form:?}");
+                assert_eq!(
+                    *codes,
+                    whole_data[from * data_row..to * data_row],
+                    "{form:?} rows {from}..{to}"
+                );
+                if let WeightForm::EncoderKquant { .. } = form {
+                    let biases = floats(encoder_unpacked(form, &blocks, n).biases);
+                    let (at, part) = placed.bias.as_ref().expect("biases");
+                    assert_eq!(*at as usize, from * scale_row, "{form:?}");
+                    assert_eq!(**part, biases[from * scale_row..to * scale_row], "{form:?}");
+                }
+                match placed.scale {
+                    Some((at, scales)) => {
+                        assert_eq!(at as usize, from * scale_row, "{form:?}");
+                        assert_eq!(
+                            *scales,
+                            whole_scale[from * scale_row..to * scale_row],
+                            "{form:?}"
+                        );
+                    }
+                    None => assert!(
+                        whole_scale.is_empty() || matches!(form, WeightForm::Fp8Tiles { .. }),
+                        "{form:?} lost its scales"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// **An FP8 record's row scales arrive after its stored rows and land as they come**: a run at the tail is scales
+    /// at their own place, a run across the tail's start and a tail run of part of a scale are refused.
+    #[test]
+    fn an_fp8_tail_is_its_row_scales() {
+        let transform = UnitTransform {
+            layout: RowLayout::Interleaved {
+                real_rows: 40,
+                unrelay: Unrelay::Same,
+            },
+            product: WeightForm::Fp8Tiles { k: 256 },
+        };
+        let tail = transform.tail_at(40).expect("an FP8 tail");
+        assert_eq!(tail, 64 * 256, "two stored groups");
+        let scales: Vec<u8> = (0..40 * 4).map(|i| i as u8).collect();
+        let placed = transform
+            .of_units(tail + 16, &scales[16..], Some(tail))
+            .expect("a tail run");
+        assert_eq!(placed.data, None);
+        assert_eq!(placed.scale, Some((16, Cow::Borrowed(&scales[16..]))));
+        let codes = rows(256, 64);
+        let mut across = codes[32 * 256..].to_vec();
+        across.extend_from_slice(&scales);
+        assert!(
+            transform.of_units(32 * 256, &across, Some(tail)).is_err(),
+            "across the tail"
+        );
+        assert!(
+            transform
+                .of_units(tail + 2, &scales[2..6], Some(tail))
+                .is_err(),
+            "part of a scale"
+        );
+    }
+
+    /// **Relayed interleaved groups come back to the source's blocks**: an MXFP4 and a BF16 matrix of 48 rows, relayed
+    /// and interleaved as a load stores them, give group by group the whole transform of their source rows.
+    ///
+    /// **Mutation.** Lay a resident step back as it lies (`Unrelay::Same`): the codes differ.
+    #[test]
+    fn relayed_groups_come_back_to_their_source() {
+        let real = 48_usize;
+        for (form, unrelay, relay) in [
+            (
+                WeightForm::Mxfp4Tiles { k: 512 },
+                Unrelay::Mxfp4,
+                tenta_execution_artifact::relay_mxfp4_step as fn(&[u8], &mut [u8]) -> _,
+            ),
+            (
+                WeightForm::Plain { step: 512, k: 512 },
+                Unrelay::Bf16,
+                tenta_execution_artifact::relay_bf16_step,
+            ),
+        ] {
+            let step = form.step_bytes().expect("a step") as usize;
+            let steps = 2;
+            let row = step * steps;
+            let mut source = rows(row, real);
+            if unrelay == Unrelay::Mxfp4 {
+                // an E8M0 scale the relay admits (104..=128) at each 17-byte block's head
+                for (i, block) in source.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+                    block[0] = 104 + (i % 25) as u8;
+                }
+            }
+            let mut stored = vec![0_u8; real.div_ceil(32) * 32 * row];
+            for r in 0..real {
+                let (g, i) = (r / 32, r % 32);
+                for s in 0..steps {
+                    relay(
+                        &source[r * row + s * step..][..step],
+                        &mut stored[g * 32 * row + (s * 32 + i) * step..][..step],
+                    )
+                    .expect("relayed");
+                }
+            }
+            let (whole_data, whole_scale) = whole_of(form, &source, real);
+            let transform = UnitTransform {
+                layout: RowLayout::Interleaved {
+                    real_rows: real as u64,
+                    unrelay,
+                },
+                product: form,
+            };
+            let group = 32 * row;
+            let (data_row, scale_row) = form.split_row_bytes().unwrap_or((row as u64, 0));
+            for g in 0..2 {
+                let placed = transform
+                    .of_units(
+                        (g * group) as u64,
+                        &stored[g * group..(g + 1) * group],
+                        None,
+                    )
+                    .expect("a group");
+                let (from, to) = (g * 32, ((g + 1) * 32).min(real));
+                let (at, codes) = placed.data.expect("codes");
+                assert_eq!(at, from as u64 * data_row);
+                assert_eq!(
+                    *codes,
+                    whole_data[from * data_row as usize..to * data_row as usize],
+                    "{form:?} group {g}"
+                );
+                if let Some((at, scales)) = placed.scale {
+                    assert_eq!(at, from as u64 * scale_row);
+                    assert_eq!(
+                        *scales,
+                        whole_scale[from * scale_row as usize..to * scale_row as usize]
+                    );
+                }
+            }
+        }
+    }
+
+    /// **A tensor that fills several destinations is written in all or none**: a run of 8 rows that the plain rows
+    /// take and the tiles refuse writes neither; a whole tile is written in both. A tensor read whole moves into a host
+    /// destination that keeps it as it came, after the card's (here a second host) destination took its transform.
+    ///
+    /// **Mutation.** Write each destination as it admits the run: the plain rows count 8 rows placed.
+    #[test]
+    fn a_tensor_of_several_destinations_is_written_in_all_or_none() {
+        let (form, row) = (WeightForm::Q4kTiles { k: 512 }, 288_usize);
+        let plain = WeightForm::Plain { step: 144, k: 512 };
+        let tensor = rows(row, 32);
+        let mut fill = WeightFill::default();
+        fill.name_host("m", tensor.len(), (plain, Pull::KQuantRows))
+            .expect("rows");
+        fill.name_host("m", tensor.len(), (form, Pull::KQuantRows))
+            .expect("tiles");
+        assert!(
+            fill.place("m", 0, &tensor[..8 * row]).is_err(),
+            "half a tile"
+        );
+        assert!(
+            fill.destinations["m"].iter().all(|d| d.placed == (0, 0)),
+            "nothing written"
+        );
+        fill.place("m", 0, &tensor[..16 * row])
+            .expect("a whole tile");
+        assert!(
+            fill.destinations["m"]
+                .iter()
+                .all(|d| d.placed == ((16 * row) as u64, 0))
+        );
+
+        struct Whole(Vec<u8>);
+        impl WeightSource for Whole {
+            fn mxfp4(&mut self, name: &str) -> R<crate::engine::Mxfp4Weight> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn bf16(&mut self, name: &str) -> R<Vec<u8>> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn f32s(&mut self, name: &str) -> R<Vec<u8>> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn kquant(&mut self, _name: &str) -> R<crate::engine::KQuantWeight> {
+                Ok(crate::engine::KQuantWeight {
+                    raw: self.0.clone(),
+                    k: 512,
+                    n: 32,
+                })
+            }
+        }
+        let mut fill = WeightFill::default();
+        fill.name_host("m", tensor.len(), (form, Pull::KQuantRows))
+            .expect("tiles");
+        fill.name_host("m", tensor.len(), (plain, Pull::KQuantRows))
+            .expect("rows");
+        fill.fill_from(&mut Whole(tensor.clone())).expect("filled");
+        let tiles = kquant_gemm::repack_q4k(&tensor, 32, 512);
+        let held: Vec<Vec<u8>> = fill.destinations["m"]
+            .iter()
+            .map(|d| match &d.into {
+                Landing::Host(bytes) => bytes.clone(),
+                Landing::Card(_) => Vec::new(),
+            })
+            .collect();
+        assert!(
+            held.contains(&tiles) && held.contains(&tensor),
+            "the tiles and the rows"
+        );
+    }
+
+    /// **Interleaved groups come back to their real rows, then their repack**: an 80-row `Q6_K` matrix interleaved in
+    /// three groups (the last padded by 16 rows) gives, group by group and in runs of groups, the repack of its rows,
+    /// each at its first real row's place, the padding dropped.
+    ///
+    /// **Mutation.** Read a group's rows step-major as they lie: the bytes differ from the rows' repack.
+    #[test]
+    fn interleaved_groups_come_back_to_their_rows() {
+        let product = WeightForm::Q6kTiles { k: 512 };
+        let (step, steps, real) = (210_usize, 2_usize, 80_usize);
+        let row = step * steps;
+        let tensor = rows(row, real);
+        // interleave by 32 rows, padding the last group with zero rows
+        let groups = real.div_ceil(32);
+        let mut stored = vec![0_u8; groups * 32 * row];
+        for r in 0..real {
+            let (g, i) = (r / 32, r % 32);
+            for s in 0..steps {
+                stored[g * 32 * row + (s * 32 + i) * step..][..step]
+                    .copy_from_slice(&tensor[r * row + s * step..][..step]);
+            }
+        }
+        let flat = UnitTransform {
+            layout: RowLayout::Rows,
+            product,
+        };
+        let whole = data(flat.of_units(0, &tensor, None).expect("the rows' repack")).1;
+        let interleaved = UnitTransform {
+            layout: RowLayout::Interleaved {
+                real_rows: real as u64,
+                unrelay: Unrelay::Same,
+            },
+            product,
+        };
+        let group = 32 * row;
+        for (from, to) in [(0, 1), (1, 2), (2, 3), (0, 3), (1, 3)] {
+            let (at, part) = data(
+                interleaved
+                    .of_units(
+                        (from * group) as u64,
+                        &stored[from * group..to * group],
+                        None,
+                    )
+                    .expect("whole groups"),
+            );
+            let end = (to * 32).min(real) * row;
+            assert_eq!(at as usize, from * 32 * row);
+            assert_eq!(*part, whole[from * 32 * row..end], "groups {from}..{to}");
+        }
+        assert!(
+            interleaved
+                .of_units(row as u64, &stored[row..row + group], None)
+                .is_err(),
+            "off a group"
+        );
+    }
+
+    /// **A fill on the card takes a destination's runs in order and nothing twice**: runs placed in order read back as
+    /// the whole repack; a run given again, a run past a gap and a tensor read whole at another length are refused
+    /// before anything is written; `finish` refuses a destination not whole and accepts one that is.
+    ///
+    /// **Mutation.** Drop the order check in `place`: the repeated run is accepted and `finish` counts it whole.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_fill_on_the_card_takes_runs_in_order_and_nothing_twice() {
+        let card = crate::driver::Driver::load().unwrap().open(0).unwrap();
+        let form = WeightForm::Q4kTiles { k: 512 };
+        let row = 288;
+        let tensor = rows(row, 64);
+        let (_, whole) = data(
+            UnitTransform {
+                layout: RowLayout::Rows,
+                product: form,
+            }
+            .of_units(0, &tensor, None)
+            .expect("the whole repack"),
+        );
+        let buffer = crate::engine::held::weight_of(&card, tensor.len()).expect("a weight");
+        let mut fill = WeightFill::default();
+        fill.name("m", &buffer, (0, tensor.len()), (form, Pull::KQuantRows))
+            .expect("named");
+        fill.place("m", 0, &tensor[..32 * row])
+            .expect("the first group");
+        assert!(
+            fill.place("m", 0, &tensor[..32 * row]).is_err(),
+            "the same run again"
+        );
+        assert!(fill.finish().is_err(), "half placed");
+        assert!(
+            fill.place("m", 48 * row as u64, &tensor[48 * row..])
+                .is_err(),
+            "past a gap"
+        );
+        fill.place("m", 32 * row as u64, &tensor[32 * row..])
+            .expect("the rest");
+        fill.finish().expect("whole");
+        let mut back = vec![0_u8; tensor.len()];
+        buffer.read(&mut back).expect("read back");
+        assert_eq!(back, *whole);
+        // a tensor read whole at another length is refused before it is written
+        struct Short;
+        impl WeightSource for Short {
+            fn mxfp4(&mut self, name: &str) -> R<crate::engine::Mxfp4Weight> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn bf16(&mut self, name: &str) -> R<Vec<u8>> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn f32s(&mut self, name: &str) -> R<Vec<u8>> {
+                Err(EngineError(format!("{name}: none")))
+            }
+            fn kquant(&mut self, _name: &str) -> R<crate::engine::KQuantWeight> {
+                Ok(crate::engine::KQuantWeight {
+                    raw: vec![0; 32 * 288],
+                    k: 512,
+                    n: 32,
+                })
+            }
+        }
+        let other = crate::engine::held::weight_of(&card, tensor.len()).expect("a weight");
+        let mut fill = WeightFill::default();
+        fill.name("m", &other, (0, tensor.len()), (form, Pull::KQuantRows))
+            .expect("named");
+        assert!(fill.fill_from(&mut Short).is_err());
+        assert_eq!(fill.destinations["m"][0].placed, (0, 0), "nothing written");
+    }
+}

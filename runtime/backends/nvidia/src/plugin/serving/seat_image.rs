@@ -221,6 +221,12 @@ fn name_range_miss(detail: &str) {
     )));
 }
 
+/// **The miss of a seat image on a pool of ring lanes** (group 43, and group 44's seat words): the image's header names one
+/// row a seat and no lane, so a seat of ring lanes moves by its prefix image and its park, whose headers name each lane's
+/// head (ADR-0013 amendment of 2026-12-05, ring images), as AMD's dense ring seats do; its limits answer no image.
+pub(super) const RING_SEAT_IMAGE: &str =
+    "a seat of ring lanes moves by its prefix image and its park, never by a seat image";
+
 /// The answer of a completing window whose pool could not give: its code, nothing taken.
 const fn exhausted(code: u32) -> SeatImageAnswerRepr {
     SeatImageAnswerRepr {
@@ -231,9 +237,11 @@ const fn exhausted(code: u32) -> SeatImageAnswerRepr {
 
 impl<E: StepEngine> ServedModel<E> {
     /// Whether this model's seats move as images at all: an engine whose cache is a pool of exported blocks, with no
-    /// region beside it (a tower's rows, a speech model's cross region) that an image does not carry.
+    /// region beside it (a tower's rows, a speech model's cross region) that an image does not carry, laid out by one
+    /// lane ([`RING_SEAT_IMAGE`]).
     fn seat_images_served(&self) -> bool {
-        !self.engine.region_pooled()
+        self.seats.lanes() == 1
+            && !self.engine.region_pooled()
             && self.engine.speech_region().is_none()
             && self.engine.export_blocks(&[], 0, &mut []).is_ok()
     }
@@ -267,6 +275,10 @@ impl<E: StepEngine> ServedModel<E> {
         seat: usize,
         image: &SeatImageRepr,
     ) -> NvidiaResult<Option<(SeatImageLayout, Vec<u32>)>> {
+        if self.seats.lanes() > 1 {
+            name_range_miss(RING_SEAT_IMAGE);
+            return Ok(None);
+        }
         if !self.seat_images_served() || self.seat_has_images(seat) {
             return Ok(None);
         }
@@ -439,7 +451,11 @@ impl<E: StepEngine> ServedModel<E> {
     ) -> NvidiaResult<SeatImageAnswerRepr> {
         let seat = self.seat_image_seat(image.seat.slot)?;
         if !self.seat_images_served() {
-            missed("this model's engine moves no seat image");
+            missed(if self.seats.lanes() > 1 {
+                RING_SEAT_IMAGE
+            } else {
+                "this model's engine moves no seat image"
+            });
             return Ok(SeatImageAnswerRepr::nothing());
         }
         if self.seat_has_images(seat) {

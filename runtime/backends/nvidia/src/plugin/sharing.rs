@@ -715,6 +715,11 @@ impl PrefixShares {
         if held != positions && interior.is_none() && (page_bytes != 0 || held < positions) {
             return Ok(0);
         }
+        // a seat of ring lanes shares the window its own end reads, so it publishes only where it stands (ABI 73's
+        // `prefix-at-own-end`; ADR-0069 amendment of 2026-12-05, decision 7)
+        if seats.lanes() > 1 && held != positions {
+            return Ok(0);
+        }
         let page = if page_bytes == 0 {
             Page::Host(Vec::new())
         } else if self.held.len() as u64 >= self.pages(page_bytes) {
@@ -754,8 +759,10 @@ impl PrefixShares {
 
     /// **`attach_prefix`**: the positions attached, or 0 (no effect) for an unknown handle, a foreign request
     /// or a count other than the handle's own; a seat that holds anything is refused. `ring_room` makes the room the
-    /// seat's drafter ring wants (`ServedModel::make_ring_room`) once the seat's row is written and before a page starts
-    /// its drafter context.
+    /// seat's drafter ring wants (`ServedModel::make_ring_room`) once the seat's rows are written and before a page starts
+    /// its drafter context. A handle of a pool of ring lanes attaches only at its own end (ABI 73), every lane's part
+    /// mapped from the head that end begins it at and each lane's row written with its origin; anywhere behind it is a
+    /// miss.
     pub(crate) fn attach<E: StepEngine>(
         &mut self,
         seats: &mut NvidiaSeatPool,
@@ -766,21 +773,30 @@ impl PrefixShares {
         let seat = usize::try_from(share.slot).map_err(|_| NvidiaRefusal::TooLarge)?;
         seats.admit(seat)?;
         let asking = (share.owner_tenant, share.owner_context);
-        // A hybrid handle attaches only at exactly its own positions (its page is the state there). A dense handle
-        // is its blocks alone: any whole number of its first blocks attaches (the host asks for the longest
-        // prefix of the handle a prompt shares, on its chunk grid).
+        // A hybrid handle attaches only at exactly its own positions (its page is the state there), and so does a
+        // handle of ring lanes (each ring holds only the window its end reads). A dense handle of one lane is its blocks
+        // alone: any whole number of its first blocks attaches (the host asks for the longest prefix of the handle a
+        // prompt shares, on its chunk grid).
+        let ringed = seats.lanes() > 1;
         let Some(held) = self.held.get(&share.handle).filter(|held| {
             PrefixShareRepr::scope_admits(held.scope, held.owner, asking)
                 && (held.positions == share.positions
-                    || (held.page.is_empty()
+                    || (!ringed
+                        && held.page.is_empty()
                         && share.positions != 0
                         && share.positions < held.positions
                         && share.positions.is_multiple_of(BLOCK)))
         }) else {
             return Ok(0);
         };
-        let blocks =
-            usize::try_from(share.positions / BLOCK).map_err(|_| NvidiaRefusal::TooLarge)?;
+        let positions = usize::try_from(share.positions).map_err(|_| NvidiaRefusal::TooLarge)?;
+        // the handle's blocks the positions take: its first `positions / 16` on one lane, all of them on ring lanes
+        let part = seats
+            .image_block_count(positions)
+            .and_then(|blocks| held.blocks.get(..blocks))
+            .ok_or(NvidiaRefusal::InvalidCall(
+                "a prefix handle holds fewer blocks than its positions take",
+            ))?;
         if seats.held(seat) != 0 || seats.held_blocks(seat) != 0 {
             return Err(NvidiaRefusal::InvalidCall(
                 "a prefix is attached to a seat that holds nothing",
@@ -792,11 +808,10 @@ impl PrefixShares {
         {
             return Ok(0);
         }
-        let row = seats.adopt(seat, &held.blocks[..blocks])?;
-        let positions = usize::try_from(share.positions).unwrap_or(usize::MAX);
+        let rows = seats.adopt(seat, positions, part)?;
         let started = std::time::Instant::now();
-        let restored = engine
-            .set_table_row(seat, &row)
+        let restored = crate::plugin::serving::write_lane_rows(engine, &rows, ringed)
+            .map_err(|(_, error)| error)
             .and_then(|()| {
                 if matches!(&held.page, Page::Host(page) if page.is_empty()) {
                     Ok(())

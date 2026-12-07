@@ -25,7 +25,8 @@ use crate::emitter::kernels::{post_norm_kernels, whisper_kernels};
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
-use crate::vision::{VisionTensors, f32_bytes};
+use crate::vision::{VisionTensors, pull_tensor, table_cut, vector_at};
+use crate::weight_fill::{Pull, WeightFill, WeightForm};
 use post_norm_kernels::LinearTile;
 use tenta_device::plugin::repr::{
     ENCODE_OUTPUT_FIRST_HIDDEN, ENCODE_OUTPUT_HIDDEN, ENCODE_OUTPUT_MEAN_HIDDEN,
@@ -260,69 +261,50 @@ pub struct NvidiaPostNormEngine {
     _class_accounts: Vec<tenta_cache::device_ledger::Account>,
 }
 
-fn norm(card: &Arc<Card>, source: &mut dyn VisionTensors, prefix: &str, width: usize) -> R<Norm> {
+fn norm(card: &Arc<Card>, fill: &mut WeightFill, prefix: &str, width: usize) -> R<Norm> {
     let (gain, bias) = (
-        source.vector(&format!("{prefix}.weight"))?,
-        source.vector(&format!("{prefix}.bias"))?,
+        held::weight_of(card, width * 4)?,
+        held::weight_of(card, width * 4)?,
     );
-    if gain.len() != width || bias.len() != width {
-        return Err(EngineError(format!("{prefix}: not {width} values")));
-    }
-    Ok(Norm {
-        gain: held::upload_weight(card, &f32_bytes(&gain))?,
-        bias: held::upload_weight(card, &f32_bytes(&bias))?,
-    })
+    vector_at(fill, &format!("{prefix}.weight"), &gain, 0, width)?;
+    vector_at(fill, &format!("{prefix}.bias"), &bias, 0, width)?;
+    Ok(Norm { gain, bias })
 }
 
-/// The products of `prefixes`, each `outputs` rows of `inputs` columns, as one matrix of their rows in order.
+/// The products of `prefixes`, each `outputs` rows of `inputs` columns, as one matrix of their rows in order: their
+/// `f32` values and biases allocated unwritten and named in `fill` at their offsets.
 fn linear(
     card: &Arc<Card>,
-    source: &mut dyn VisionTensors,
+    fill: &mut WeightFill,
     prefixes: &[String],
     inputs: usize,
     outputs: usize,
 ) -> R<Linear> {
-    let mut values = Vec::with_capacity(prefixes.len() * outputs * inputs);
-    let mut biases = Vec::with_capacity(prefixes.len() * outputs);
-    for prefix in prefixes {
-        let weight = source.matrix(&format!("{prefix}.weight"))?;
-        if weight.rows != outputs || weight.columns != inputs {
-            return Err(EngineError(format!(
-                "{prefix}.weight: {} by {}, not {outputs} by {inputs}",
-                weight.rows, weight.columns
-            )));
-        }
-        let bias = source.vector(&format!("{prefix}.bias"))?;
-        if bias.len() != outputs {
-            return Err(EngineError(format!("{prefix}.bias: not {outputs} values")));
-        }
-        values.extend_from_slice(&weight.values);
-        biases.extend_from_slice(&bias);
+    let part = outputs * inputs * 4;
+    let w = held::weight_of(card, prefixes.len() * part)?;
+    let bias = held::weight_of(card, prefixes.len() * outputs * 4)?;
+    for (index, prefix) in prefixes.iter().enumerate() {
+        fill.name(
+            &format!("{prefix}.weight"),
+            &w,
+            (index * part, part),
+            (WeightForm::Copy, Pull::F32Matrix),
+        )?;
+        vector_at(
+            fill,
+            &format!("{prefix}.bias"),
+            &bias,
+            index * outputs,
+            outputs,
+        )?;
     }
     let narrow = |value: usize| u32::try_from(value).map_err(|_| EngineError("a width".into()));
     Ok(Linear {
-        w: held::upload_weight(card, &f32_bytes(&values))?,
-        bias: held::upload_weight(card, &f32_bytes(&biases))?,
+        w,
+        bias,
         k: narrow(inputs)?,
-        m: narrow(biases.len())?,
+        m: narrow(prefixes.len() * outputs)?,
     })
-}
-
-fn table(
-    card: &Arc<Card>,
-    source: &mut dyn VisionTensors,
-    name: &str,
-    rows: usize,
-    width: usize,
-) -> R<DeviceBuffer> {
-    let matrix = source.matrix(name)?;
-    if matrix.rows != rows || matrix.columns != width {
-        return Err(EngineError(format!(
-            "{name}: {} by {}, not {rows} by {width}",
-            matrix.rows, matrix.columns
-        )));
-    }
-    held::upload_weight(card, &f32_bytes(&matrix.values))
 }
 
 impl NvidiaPostNormEngine {
@@ -388,27 +370,29 @@ impl NvidiaPostNormEngine {
             _modules: keep,
         };
         let (h, ff) = (shape.hidden, shape.feed_forward);
+        let mut fill = WeightFill::default();
         let mut layers = Vec::with_capacity(shape.layers);
         for layer in 0..shape.layers {
             let name = |suffix: &str| format!("blk.{layer}.{suffix}");
             layers.push(Layer {
                 qkv: linear(
                     card,
-                    source,
+                    &mut fill,
                     &[name("attn_q"), name("attn_k"), name("attn_v")],
                     h,
                     h,
                 )?,
-                out: linear(card, source, &[name("attn_output")], h, h)?,
-                attention_norm: norm(card, source, &name("attn_output_norm"), h)?,
-                up: linear(card, source, &[name("ffn_up")], h, ff)?,
-                down: linear(card, source, &[name("ffn_down")], ff, h)?,
-                output_norm: norm(card, source, &name("layer_output_norm"), h)?,
+                out: linear(card, &mut fill, &[name("attn_output")], h, h)?,
+                attention_norm: norm(card, &mut fill, &name("attn_output_norm"), h)?,
+                up: linear(card, &mut fill, &[name("ffn_up")], h, ff)?,
+                down: linear(card, &mut fill, &[name("ffn_down")], ff, h)?,
+                output_norm: norm(card, &mut fill, &name("layer_output_norm"), h)?,
             });
         }
-        let token_table = table(card, source, "token_embd.weight", shape.vocabulary, h)?;
-        let position_table = table(card, source, "position_embd.weight", shape.positions, h)?;
-        let embedding_norm = norm(card, source, "token_embd_norm", h)?;
+        let token_table = table_cut(card, &mut fill, "token_embd.weight", shape.vocabulary, h)?;
+        let position_table =
+            table_cut(card, &mut fill, "position_embd.weight", shape.positions, h)?;
+        let embedding_norm = norm(card, &mut fill, "token_embd_norm", h)?;
         let [x, qkv, context, wide, ids] =
             step_buffer_sizes(h, ff, pass_rows).map(|bytes| bytes as usize);
         let scratch = Scratch {
@@ -421,7 +405,7 @@ impl NvidiaPostNormEngine {
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
-        Ok(Self {
+        let engine = Self {
             card: Arc::clone(card),
             shape,
             pass_rows,
@@ -436,7 +420,9 @@ impl NvidiaPostNormEngine {
             _small_weights: small_weights,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
-        })
+        };
+        fill.fill_with(&mut |name, pull| pull_tensor(source, name, pull))?;
+        Ok(engine)
     }
 
     /// The longest sequence.

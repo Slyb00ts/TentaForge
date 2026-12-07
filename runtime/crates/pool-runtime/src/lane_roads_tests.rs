@@ -351,3 +351,34 @@ fn lane_roads_a_restores_room_is_the_images_blocks_from_each_lanes_head() {
     let one = SeatLanes::one(4, 16);
     assert_eq!(one.image_room(2, 100), [(2, 112)]);
 }
+
+/// **An import's room reads its seat as all its lanes**: seat 1 (regions 2 and 3) imports four blocks on a full card of
+/// two seats of two lanes. Both of seat 1's regions are stamped as used and region 1 is not; the idle seat 0 gives its two
+/// blocks below each lane's tail, and seat 1's own lanes, the least recently used before the import, give nothing.
+///
+/// **Mutation caught:** the import stamping region `seat` (region 1, a lane of seat 0), or its order leaving out region
+/// `seat` alone (seat 1's lanes spilled as another seat's).
+#[test]
+fn lane_roads_an_imports_room_reads_its_seat_as_every_lane() {
+    let mut host = two_lanes(
+        fresh([4, 4, 4, 4], Some(SpillRoad::Compute)),
+        [None, None],
+        &[],
+    );
+    // seat 0's lanes mapped last: seat 1's are the least recently used before the import
+    host.pool.kv_use.stamp(0);
+    host.pool.kv_use.stamp(1);
+    let before = host.pool.kv_use.last_mapped.clone();
+    let room = SeatPool::prepare_import_room(&mut host, 1, 4, true).expect("room");
+    let used = &host.pool.kv_use.last_mapped;
+    assert_eq!(used[1], before[1], "region 1 is a lane of seat 0");
+    assert!(
+        used[2] > before[1] && used[3] > before[1],
+        "both of seat 1's lanes are stamped"
+    );
+    assert_eq!(
+        [0, 1, 2, 3].map(|region| stored(&host, region)),
+        [2, 2, 0, 0]
+    );
+    assert_eq!(room, ImportRoom::Card(4));
+}

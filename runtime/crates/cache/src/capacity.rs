@@ -1325,11 +1325,19 @@ impl BlockTable {
     /// handed is the lowest one free, so a pool whose low blocks are on the card hands out card
     /// blocks while any is free. The list is ordered highest first again only after blocks came back.
     fn lowest_free(&mut self) -> Option<u32> {
+        self.order_free();
+        self.free.pop()
+    }
+
+    /// **Orders the free list highest first again where blocks came back**. The list is still the
+    /// ordered run it was with the given-back blocks appended, so a stable sort, which finds that run
+    /// and merges the few appended into it, takes linear time, where an unstable one sorts the whole
+    /// pool again (131,072 blocks: 2.4 ms against 60 µs), which a ring's drop at every pass asked.
+    fn order_free(&mut self) {
         if self.free_unordered {
-            self.free.sort_unstable_by(|a, b| b.cmp(a));
+            self.free.sort_by(|a, b| b.cmp(a));
             self.free_unordered = false;
         }
-        self.free.pop()
     }
 
     /// **A row's growth keeps its blocks in runs of `blocks`** (a device whose kernels read a row
@@ -1356,10 +1364,7 @@ impl BlockTable {
         if grain < 2 {
             return self.lowest_free();
         }
-        if self.free_unordered {
-            self.free.sort_unstable_by(|a, b| b.cmp(a));
-            self.free_unordered = false;
-        }
+        self.order_free();
         // the block that lengthens the row's last run, inside its grain
         if let Some(next) = last.and_then(|last| last.checked_add(1))
             && !(next as usize).is_multiple_of(grain)
@@ -4441,10 +4446,7 @@ impl BlockTable {
         if self.refs.get(at).copied() != Some(1) || self.is_planned(from) {
             return Ok(None);
         }
-        if self.free_unordered {
-            self.free.sort_unstable_by(|a, b| b.cmp(a));
-            self.free_unordered = false;
-        }
+        self.order_free();
         let Some(&to) = self.free.last() else {
             return Ok(None);
         };

@@ -5,7 +5,7 @@
 //              each seat holds, its promises and shortfalls, and the figures the capacity, report
 //              and ledger words answer.
 // Example: let mut pool = NvidiaSeatPool::for_engine(&shape, &limits)?;
-//          let row = pool.map_and_row(seat, positions)?; engine.set_table_row(seat, &row)?;
+//          for lane in pool.map_and_rows(seat, positions)? { engine.set_table_row(lane.region, &lane.row)?; }
 // =============================================================================
 
 //! **The map is `tenta_cache::BlockTable`'s, held by the shared seat pool, the buffer is the engine's** — the rule the
@@ -18,6 +18,12 @@
 //! **A seat cannot rewind.** The engine folds every position a seat takes into its recurrent state
 //! and convolution window, so a seat is cut to zero or to where it stands and to nothing between
 //! (`tenta_core_types::truncation_is_exact`), and a step starts at zero or where the seat stands.
+//!
+//! **A seat of several lanes** (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05) is `L` regions of the table, lane
+//! `l` of seat `s` region `s * L + l`, every promise, mapping, cut and release of it going through the shared
+//! [`tenta_pool_runtime::SeatLanes`]; a windowed lane is a ring whose head drops at a pass's commit to the pass's mark
+//! ([`tenta_pool_runtime::RingMarks`], held here beside the pool). A pool of one lane is a seat a region, every call the
+//! table's own, so it is what it was.
 
 // Wired into the C tables by the executor in a later slice; the tests exercise every item.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -32,6 +38,8 @@ use tenta_device::plugin::repr::{
 };
 use tenta_pool_runtime::ArenaGeometry;
 use tenta_pool_runtime::SeatPool;
+use tenta_pool_runtime::transfer::LaneLayout;
+use tenta_pool_runtime::{KvLanes, LaneMark, RingMarks, SeatLanes};
 
 /// Positions in one pool block, as the table counts them.
 const BLOCK: usize = CUDA_POOL_BLOCK_POSITIONS as usize;
@@ -73,6 +81,36 @@ pub(crate) struct NvidiaSeatPool {
     /// **The seats whose rows a compaction renamed and could not write to the engine** ([`Self::poison`]): every word
     /// naming one is refused by name until it is released, since its row and the table name different blocks.
     poisoned: Vec<bool>,
+    /// **The marks of the ring passes on the card and the ring fault** (ADR-0069 amendment of 2026-12-05, decision 3): every
+    /// call is empty on a pool of one lane.
+    rings: RingMarks,
+}
+
+/// **One lane's table row of a seat, to write to the engine**: the region (`seat * L + lane`), its row (one pool block id
+/// a block of the window, as [`NvidiaSeatPool::map_and_row`] answers it, on a pool of one lane; on a pool of ring lanes
+/// the blocks the region holds from its origin, none for a region that holds nothing) and the entry the row begins at
+/// (the blocks its ring dropped; zero on a pool of one lane).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaneRow {
+    pub region: usize,
+    pub row: Vec<u32>,
+    pub origin: u32,
+}
+
+/// **The refusal of a one-row road on a seat of ring lanes** (a mapping, a block list or a row of one region): a seat of
+/// several lanes is read lane by lane, its images by [`NvidiaSeatPool::image_blocks`] and
+/// [`NvidiaSeatPool::claim_image`], its handles by [`NvidiaSeatPool::share`] and [`NvidiaSeatPool::adopt`].
+const RING_SEAT_ONE_ROW: &str = "a seat of ring lanes is read lane by lane, not as one row";
+
+/// **The refusal of every step after a ring's head failed to drop after a pass that ran** (decision 3): the card's table
+/// rows may no longer be the host's.
+const RING_FAULT: &str = "a ring's head did not drop after a pass that ran, so the card's table rows may not be the host's";
+
+/// **`W` of a pool of `lanes` for a word of `word_rows` rows** ([`tenta_pool_runtime::ring_word_rows`]), its refusal by
+/// name (`NOT_COMPUTED`: a load the rings cannot be cut for).
+fn ring_word(lanes: &KvLanes, word_rows: usize, widest: usize) -> NvidiaResult<usize> {
+    tenta_pool_runtime::ring_word_rows(lanes.lanes().len(), word_rows, widest)
+        .map_err(|error| NvidiaRefusal::NotComputed(error.to_string()))
 }
 
 /// **How a seat pool with a host store spills** (the ring design note's section 17): the most blocks one step can write
@@ -114,6 +152,40 @@ impl NvidiaSeatPool {
         pool_blocks: usize,
         block_bytes: u64,
     ) -> NvidiaResult<Self> {
+        Self::cut(seats, window, pool_blocks, block_bytes, None)
+    }
+
+    /// **`seats` seats of `lanes`' lanes each** (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05, decisions 2 to
+    /// 4) over a pool of `pool_blocks` blocks of one lane's `block_bytes`: the table cut for `seats * L` regions of
+    /// `window` positions, every windowed lane a ring held on the card and bound for a word of `widest` rows of one seat
+    /// (the engine's widest pass) until the seal binds the host's word ([`Self::bind_word`]). [`Self::new`] for no lanes or
+    /// one lane.
+    ///
+    /// # Errors
+    /// As [`Self::new`], and [`NvidiaRefusal::NotComputed`] for a widest pass the rings cannot be cut for.
+    pub(crate) fn in_lanes(
+        seats: usize,
+        window: usize,
+        pool_blocks: usize,
+        block_bytes: u64,
+        (lanes, widest): (Option<&KvLanes>, usize),
+    ) -> NvidiaResult<Self> {
+        let Some(lanes) = lanes.filter(|lanes| lanes.lanes().len() > 1) else {
+            return Self::new(seats, window, pool_blocks, block_bytes);
+        };
+        let word = ring_word(lanes, widest, widest)?;
+        let seat_lanes = SeatLanes::of(lanes, BLOCK, seats, word).ok_or(NvidiaRefusal::TooLarge)?;
+        Self::cut(seats, window, pool_blocks, block_bytes, Some(seat_lanes))
+    }
+
+    /// The pool of [`Self::new`] and [`Self::in_lanes`]: a region a seat, or a region a lane of a seat of `lanes`.
+    fn cut(
+        seats: usize,
+        window: usize,
+        pool_blocks: usize,
+        block_bytes: u64,
+        lanes: Option<SeatLanes>,
+    ) -> NvidiaResult<Self> {
         if seats == 0 || pool_blocks == 0 {
             return Err(NvidiaRefusal::Empty);
         }
@@ -122,12 +194,20 @@ impl NvidiaSeatPool {
             .max(1)
             .checked_mul(BLOCK)
             .ok_or(NvidiaRefusal::TooLarge)?;
+        let regions = lanes.as_ref().map_or(seats, SeatLanes::regions);
         // One element a position: the table is asked for blocks and rows, never for element
         // offsets, which are the engine's (its pool is addressed by block id).
-        let geometry = CacheGeometry::new(window, seats, 1, BLOCK).map_err(refused)?;
-        let map = BlockTable::pooled(geometry, pool_blocks).map_err(refused)?;
+        let geometry = CacheGeometry::new(window, regions, 1, BLOCK).map_err(refused)?;
+        let mut map = BlockTable::pooled(geometry, pool_blocks).map_err(refused)?;
+        if let Some(lanes) = &lanes {
+            lanes.hold_rings(&mut map).map_err(refused)?;
+        }
+        let mut pool = SeatPool::cut(KvTable::Whole(map), None, regions, None, &[]);
+        if let Some(lanes) = lanes {
+            pool.lay_lanes(lanes).map_err(|_| NvidiaRefusal::TooLarge)?;
+        }
         Ok(Self {
-            pool: SeatPool::cut(KvTable::Whole(map), None, seats, None, &[]),
+            pool,
             held: vec![0; seats],
             window,
             occupancy: vec![u64::MAX; seats],
@@ -137,7 +217,199 @@ impl NvidiaSeatPool {
             store: None,
             card_spills: false,
             poisoned: vec![false; seats],
+            rings: RingMarks::new(seats),
         })
+    }
+
+    /// **Binds a pool of ring lanes to the host's prompt word of `word_rows` rows of one seat** (decision 4: `W`, at most
+    /// `widest`, the engine's widest pass; [`tenta_pool_runtime::ring_word_rows`]): every ring's promise is cut for it.
+    /// Nothing on a pool of one lane. Asked of a fresh pool only (no promise, block, store or extents), as the seal asks it,
+    /// over the regions and the held rings [`Self::in_lanes`] cut.
+    ///
+    /// # Errors
+    /// [`NvidiaRefusal::InvalidCall`] for a pool already in use; [`NvidiaRefusal::NotComputed`] for a word the rings cannot
+    /// be cut for, by name.
+    pub(crate) fn bind_word(
+        &mut self,
+        lanes: &KvLanes,
+        word_rows: usize,
+        widest: usize,
+    ) -> NvidiaResult<()> {
+        if self.lanes() <= 1 {
+            return Ok(());
+        }
+        if self.store.is_some()
+            || self.in_extents()
+            || self.map().promised_regions() > 0
+            || self.held_anywhere() > 0
+        {
+            return Err(NvidiaRefusal::InvalidCall(
+                "a pool's rings are bound to the host's word before anything is promised, mapped, stored or backed",
+            ));
+        }
+        let word = ring_word(lanes, word_rows, widest)?;
+        let seat_lanes =
+            SeatLanes::of(lanes, BLOCK, self.seats(), word).ok_or(NvidiaRefusal::TooLarge)?;
+        self.pool
+            .lay_lanes(seat_lanes)
+            .map_err(|_| NvidiaRefusal::TooLarge)
+    }
+
+    /// **The lanes a seat holds a region of each** (one for every pool but a ring pool's).
+    pub(crate) fn lanes(&self) -> usize {
+        self.pool.lanes.lanes()
+    }
+
+    /// The table and the seats' lanes over it, to borrow together.
+    fn table_and_lanes(&mut self) -> (&mut BlockTable, &mut SeatLanes) {
+        let SeatPool { table, lanes, .. } = &mut self.pool;
+        match table {
+            KvTable::Whole(table) => (table, lanes),
+            KvTable::Sliced { .. } => unreachable!("an NVIDIA seat pool is one card's whole table"),
+        }
+    }
+
+    /// **Region `region`'s row to write to the engine**, with the entry it begins at: the blocks the region holds from
+    /// that entry, none for a region that holds nothing (a lane cut to zero, or a seat released whole behind a dropped
+    /// window), whose row past them names no block. The engine keeps its entries past a row it is sent and reads no entry
+    /// past a row's last mapped block (`emitter::kernels::TABLE_ENTRIES_READ_PAST`); a step maps and sends every lane's
+    /// row through its reach first. Only the held entries are read: a step sends every lane's row of every seat it steps,
+    /// and the window's whole row (8,193 entries at 131,072 positions) built only to be cut cost more than the rows sent.
+    fn lane_row(&self, region: usize) -> NvidiaResult<LaneRow> {
+        let lanes = &self.pool.lanes;
+        let origin = lanes.origin(lanes.seat_of(region), region % lanes.lanes().max(1));
+        let map = self.map();
+        let row = (0..map.held(region).map_err(refused)?)
+            .map(|block| map.card_entry(region, block))
+            .collect::<Result<Vec<u32>, _>>()
+            .map_err(refused)?;
+        Ok(LaneRow {
+            region,
+            row,
+            origin: u32::try_from(origin).map_err(|_| NvidiaRefusal::TooLarge)?,
+        })
+    }
+
+    /// **Every lane's row of `seat` as the table holds it now**, in lane order: what a cut of a seat of several lanes sends
+    /// the engine; none for a pool of one lane, whose seat's row its next step writes.
+    pub(crate) fn lane_rows(&self, seat: usize) -> NvidiaResult<Vec<LaneRow>> {
+        self.admit(seat)?;
+        if self.lanes() == 1 {
+            return Ok(Vec::new());
+        }
+        (0..self.lanes())
+            .map(|lane| self.lane_row(self.pool.lanes.region(seat, lane)))
+            .collect()
+    }
+
+    /// **A step of `rows` rows of `seat` from `first` that a ring pool takes** (decisions 3, 4 and 6), refused by name before
+    /// any effect (`INVALID`, never a lost device): every step after a ring's drop failed, a step at a position whose
+    /// window a ring dropped (a step at zero starts the seat again, [`Self::restart_rings`]), and a run of one seat wider
+    /// than the word the rings are bound for. Nothing is refused on a pool of one lane.
+    ///
+    /// # Errors
+    /// [`NvidiaRefusal::InvalidCall`] naming the case.
+    pub(crate) fn admit_ring_step(
+        &self,
+        seat: usize,
+        first: usize,
+        rows: usize,
+    ) -> NvidiaResult<()> {
+        if self.lanes() == 1 {
+            return Ok(());
+        }
+        if self.rings.fault().is_some() {
+            return Err(NvidiaRefusal::InvalidCall(RING_FAULT));
+        }
+        if first != 0 && !self.pool.lanes.stands_at(seat, first) {
+            return Err(NvidiaRefusal::InvalidCall(
+                "a step of a seat at a position whose window its rings dropped",
+            ));
+        }
+        if rows > self.pool.lanes.word_rows() {
+            return Err(NvidiaRefusal::InvalidCall(
+                "a run of one seat wider than the word its rings are bound for",
+            ));
+        }
+        Ok(())
+    }
+
+    /// **Starts a seat of ring lanes again at position zero** (decision 6): its lanes cut to zero where it stands there,
+    /// released whole (its promise kept) where a ring dropped the window zero reads, and every mark its request took made
+    /// stale either way, and its chain count forgotten ([`RingMarks::forget`]); the step's mapping writes every lane's row.
+    /// Nothing on a pool of one lane, whose step from zero writes over the blocks it holds.
+    ///
+    /// # Errors
+    /// The table's refusal of the cut.
+    pub(crate) fn restart_rings(&mut self, seat: usize) -> NvidiaResult<()> {
+        self.admit(seat)?;
+        if self.lanes() == 1 {
+            return Ok(());
+        }
+        let _returned = self.rewind_lanes(seat, 0, 0)?;
+        self.rings.forget(seat);
+        Ok(())
+    }
+
+    /// **The marks of a pass's runs `(seat, next)`** ([`RingMarks::take`], `next` the first row of the pass after it:
+    /// [`tenta_pool_runtime::next_pass_first`]), taken as the pass is put to the card; none on a pool of one lane.
+    pub(crate) fn take_marks(
+        &mut self,
+        runs: impl Iterator<Item = (usize, usize)>,
+    ) -> Vec<LaneMark> {
+        RingMarks::take(&mut self.pool.lanes, runs)
+    }
+
+    /// **Drops the rings of passes that ran to their `marks`** ([`RingMarks::commit`]) and answers every row a drop moved,
+    /// with its new origin, to send to the engine before any pass reads the lane. Called after the passes' effects, with
+    /// no pass on the card that reads a row a drop moves.
+    ///
+    /// # Errors
+    /// The table's refusal of a drop, or a row past a word: the caller keeps it as the ring fault ([`Self::ring_fault_with`]).
+    pub(crate) fn commit_marks(&mut self, marks: Vec<LaneMark>) -> std::io::Result<Vec<LaneRow>> {
+        let moved = {
+            let SeatPool { table, lanes, .. } = &mut self.pool;
+            let KvTable::Whole(table) = table else {
+                return Err(std::io::Error::other(
+                    "an NVIDIA seat pool is one card's whole table",
+                ));
+            };
+            self.rings.commit(lanes, table, marks)?
+        };
+        moved
+            .iter()
+            .map(|row| {
+                self.lane_row(row.region())
+                    .map_err(|refusal| std::io::Error::other(refusal.to_string()))
+            })
+            .collect()
+    }
+
+    /// **Keeps the first ring fault** ([`RingMarks::fault_with`]): every later step is refused by name.
+    pub(crate) fn ring_fault_with(&mut self, error: &std::io::Error) {
+        self.rings.fault_with(error);
+    }
+
+    /// **Whether a chained pass over `seats` must wait for its chain to drain** (decision 4's `C`,
+    /// [`RingMarks::chain_refused`]); never on a pool of one lane.
+    pub(crate) fn chain_refused(&self, seats: impl Iterator<Item = usize>) -> bool {
+        self.rings.chain_refused(&self.pool.lanes, seats)
+    }
+
+    /// **A chained pass over `seats` is on the card with its `marks`** ([`RingMarks::submitted`]), one entry a chained
+    /// round in the order they were started (none taken for a round whose submission failed).
+    pub(crate) fn chain_submitted(
+        &mut self,
+        marks: Vec<LaneMark>,
+        seats: impl Iterator<Item = usize>,
+    ) {
+        self.rings.submitted(marks, seats);
+    }
+
+    /// **The oldest chained round collected** ([`RingMarks::completed`]): the marks to commit once the chain has drained,
+    /// none for a round that did not complete.
+    pub(crate) fn chain_completed(&mut self, completed: bool, drained: bool) -> Vec<LaneMark> {
+        self.rings.completed(completed, drained)
     }
 
     /// **Gives the pool a host store of `slots` slots** (plan role `kv-host-store`): a seat that needs a block while the
@@ -146,11 +418,14 @@ impl NvidiaSeatPool {
     /// in extents (a seal adds the store first, then puts the pool under its budget).
     ///
     /// # Errors
-    /// [`NvidiaRefusal::TooLarge`] for a second store, no slot, a rule of no block, ids past the table's, or a pool already
-    /// backed in extents ([`Self::back_in_extents`]).
+    /// [`NvidiaRefusal::TooLarge`] for a second store, no slot, a rule of no block, ids past the table's, a pool already
+    /// backed in extents ([`Self::back_in_extents`]) or one laid out by ring lanes ([`Self::in_lanes`]).
     pub(crate) fn add_store(&mut self, slots: usize, rule: SpillRule) -> NvidiaResult<()> {
+        // a seat of ring lanes keeps its rings on the card and has no store below it on NVIDIA (Gemma 4's
+        // `GEMMA4_NO_STORE_BELOW`)
         if self.store.is_some()
             || self.in_extents()
+            || self.lanes() > 1
             || slots == 0
             || rule.keep == 0
             || rule.quantum == 0
@@ -185,6 +460,7 @@ impl NvidiaSeatPool {
         self.map()
             .tiered_region()
             .filter(|_| self.map().store_is_the_tier())
+            .map(|region| self.pool.lanes.seat_of(region))
     }
 
     /// The host store's spill rule, `None` without a store.
@@ -198,9 +474,12 @@ impl NvidiaSeatPool {
         self.store.map_or(0, |rule| rule.keep)
     }
 
-    /// Stamps `seat` as mapped for a step now (the spill order's recency, least recently mapped first).
+    /// Stamps `seat` as mapped for a step now (the spill order's recency, least recently mapped first), every lane region
+    /// of it: the recency is kept a region, so a seat of ring lanes stamped as one region would stamp another seat's lane.
     pub(crate) fn stamp(&mut self, seat: usize) {
-        self.pool.kv_use.stamp(seat);
+        for (region, _) in self.pool.lanes.lane_regions(seat) {
+            self.pool.kv_use.stamp(region);
+        }
     }
 
     /// The first store id (the pool's block count), `None` without a store: an entry at or past it names a store slot.
@@ -247,16 +526,19 @@ impl NvidiaSeatPool {
         arenas: &[ArenaGeometry],
         account_cap: Option<u64>,
     ) -> NvidiaResult<()> {
+        // the pool is cut for the table's regions (a seat's lanes each), and its lanes laid out again as they stood
         let mut pool = SeatPool::cut(
             self.pool.table.clone(),
             Some(extents),
-            self.seats(),
+            self.pool.lanes.regions(),
             account_cap,
             arenas,
         );
         pool.table
             .limit_blocks(extents.limit(extents.backed))
             .map_err(refused)?;
+        pool.lay_lanes(self.pool.lanes.clone())
+            .map_err(|_| NvidiaRefusal::TooLarge)?;
         pool.kv_use = std::mem::take(&mut self.pool.kv_use);
         pool.granted = std::mem::take(&mut self.pool.granted);
         self.pool = pool;
@@ -276,24 +558,31 @@ impl NvidiaSeatPool {
     /// The pool the engine of `shape` was opened with `limits` holds: its seats, `max_blocks`
     /// blocks a seat, `pool_blocks` blocks of every attention layer's f16 keys and values.
     pub(crate) fn for_engine(shape: &EngineShape, limits: &EngineLimits) -> NvidiaResult<Self> {
-        Self::for_engine_in(shape, limits, false)
+        Self::for_engine_in(shape, limits, false, (None, limits.max_rows))
     }
 
-    /// [`Self::for_engine`] for a pool of E4M3 rows (`kv_e4m3`) or half precision.
+    /// [`Self::for_engine`] for a pool of E4M3 rows (`kv_e4m3`) or half precision, laid out by the engine's lanes where
+    /// it has several ([`Self::in_lanes`]: Gemma 4's ring lanes, a block one lane's rows of `shape`, a region a lane of
+    /// each seat).
+    ///
+    /// # Errors
+    /// As [`Self::in_lanes`].
     pub(crate) fn for_engine_in(
         shape: &EngineShape,
         limits: &EngineLimits,
         kv_e4m3: bool,
+        lanes: (Option<&KvLanes>, usize),
     ) -> NvidiaResult<Self> {
         let window = limits
             .max_blocks
             .checked_mul(BLOCK)
             .ok_or(NvidiaRefusal::TooLarge)?;
-        Self::new(
+        Self::in_lanes(
             limits.seats,
             window,
             limits.pool_blocks,
             pool_block_bytes_in(shape, kv_e4m3)?,
+            lanes,
         )
     }
 
@@ -321,7 +610,12 @@ impl NvidiaSeatPool {
 
     /// The seats the host holds a promise for: the requests it has admitted and not finished.
     pub(crate) fn admitted(&self) -> usize {
-        self.map().promised_regions()
+        if self.lanes() == 1 {
+            self.map().promised_regions()
+        } else {
+            // a seat once, whatever its lanes
+            self.pool.lanes.promised_seats(self.map())
+        }
     }
 
     /// The blocks `seat` was promised ([`Self::reserve`]), zero for none.
@@ -359,6 +653,15 @@ impl NvidiaSeatPool {
 
     /// **The blocks promised and not yet held**, over every seat: what the pool may still map for the promises it made.
     pub(crate) fn promised_unheld(&self) -> usize {
+        if self.lanes() > 1 {
+            // every lane's promise less what it holds (a ring is promised its ring's blocks, not the seat's reach)
+            return (0..self.pool.lanes.regions())
+                .map(|region| {
+                    let promised = self.map().promised(region).unwrap_or(0);
+                    promised.saturating_sub(self.map().held(region).unwrap_or(0))
+                })
+                .sum();
+        }
         self.promised
             .iter()
             .enumerate()
@@ -403,12 +706,21 @@ impl NvidiaSeatPool {
                 return Ok(Some((on_card, card)));
             }
         }
-        match self.map_mut().reserve(seat, positions) {
+        let promised = if self.lanes() == 1 {
+            self.map_mut().reserve(seat, positions)
+        } else {
+            // every lane at once (a full lane its reach, a ring its ring's blocks), or none
+            let (table, lanes) = self.table_and_lanes();
+            lanes.reserve(table, seat, positions)
+        };
+        match promised {
             Ok(()) => {
                 self.promised[seat] = blocks;
-                // the shared pool reads a live seat by its granted promise (the spill order's classes)
-                if let Some(granted) = self.pool.granted.get_mut(seat) {
-                    *granted = positions;
+                // the shared pool reads a live seat by its granted promise (the spill order's classes), each lane's region
+                for (region, _) in self.pool.lanes.lane_regions(seat) {
+                    if let Some(granted) = self.pool.granted.get_mut(region) {
+                        *granted = positions;
+                    }
                 }
                 Ok(None)
             }
@@ -420,8 +732,8 @@ impl NvidiaSeatPool {
     /// **The card blocks no spill can move**: every seat's frozen blocks (counted for each seat that holds them) and the
     /// blocks only prefix handles hold.
     fn unspillable(&self) -> usize {
-        let frozen: usize = (0..self.seats())
-            .map(|seat| self.map().frozen_positions(seat).unwrap_or(0) / BLOCK)
+        let frozen: usize = (0..self.pool.lanes.regions())
+            .map(|region| self.map().frozen_positions(region).unwrap_or(0) / BLOCK)
             .sum();
         frozen + self.map().cached_only_blocks()
     }
@@ -450,7 +762,7 @@ impl NvidiaSeatPool {
                 rows.push((row.region(), self.row_of(row.region())?));
             }
         }
-        self.pool.kv_use.stamp(seat);
+        self.stamp(seat);
         Ok(MapSpilled {
             row: self.map_and_row(seat, positions)?,
             moves,
@@ -479,7 +791,7 @@ impl NvidiaSeatPool {
     /// seat's can be; it moves no bit, and lasts until it is lifted or the seat is released.
     pub(crate) fn pin(&mut self, seat: usize, pinned: bool) -> NvidiaResult<()> {
         self.admit(seat)?;
-        self.pool.kv_use.pin(seat, pinned);
+        self.pool.pin_seat(seat, pinned);
         Ok(())
     }
 
@@ -493,6 +805,9 @@ impl NvidiaSeatPool {
     /// answer, with no copy of a table that holds every seat's whole window (8 MB at 128 seats of 262,144 positions,
     /// copied and dropped at every prompt chunk).
     pub(crate) fn admit_batch(&self, reaches: &[(usize, usize)]) -> NvidiaResult<()> {
+        if self.lanes() > 1 {
+            return self.admit_lane_batch(&self.decode_runs(reaches));
+        }
         let mut growing = Vec::new();
         for &(seat, positions) in reaches {
             self.admit(seat)?;
@@ -513,6 +828,115 @@ impl NvidiaSeatPool {
             return Ok(());
         }
         self.trial_batch(reaches)
+    }
+
+    /// **[`Self::admit_batch`] for runs whose first positions are named** (`(seat, first, reach)`): one lane's is the batch
+    /// of their reaches; a pool of ring lanes counts a run from zero on a seat that holds blocks as the restart its step
+    /// makes ([`Self::admit_lane_batch`]).
+    pub(crate) fn admit_runs(&self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+        if self.lanes() > 1 {
+            return self.admit_lane_batch(runs);
+        }
+        let reaches: Vec<(usize, usize)> =
+            runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
+        self.admit_batch(&reaches)
+    }
+
+    /// **The runs of a batch of decode steps and verify runs reaching `reaches`**: a step of one row at position zero starts
+    /// its seat again there, any other writes from where its seat stands.
+    pub(crate) fn decode_runs(&self, reaches: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+        reaches
+            .iter()
+            .map(|&(seat, reach)| {
+                let first = if reach <= 1 {
+                    0
+                } else {
+                    self.held(seat).min(reach - 1)
+                };
+                (seat, first, reach)
+            })
+            .collect()
+    }
+
+    /// **[`Self::admit_runs`] on a pool of ring lanes**: no store and no spill, so a batch none of whose seats grows past
+    /// what its lanes hold and none of whose runs starts a seat holding blocks again needs no trial; any other maps every
+    /// seat's lanes in turn on a copy of the table, a seat that would not map counted by the blocks its lanes lack there
+    /// ([`seat_blocks_short`]). **A batch that restarts no seat is counted on the table itself** ([`lane_batch_counted`]):
+    /// the trial's answer, with no copy of a table that holds every seat's lanes (12.6 MB at E2B's 128 seats of three lanes
+    /// of 131,072 positions, copied at every prompt chunk and at every decode step a seat crosses a block). **A run from
+    /// zero on a seat that holds blocks is counted after its restart** (ADR-0069 amendment of 2026-12-05, decision 6; the
+    /// step's `restart_rings`, made on the copy): the seat's blocks given back (a block a prefix handle holds stays the
+    /// handle's), its heads at zero, each lane's promise kept and the reach from zero asked on top where the copy gives it,
+    /// so a restart its pool cannot map is refused here, before the step releases anything, never at its mapping after.
+    fn admit_lane_batch(&self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+        let mut grows = false;
+        for &(seat, first, positions) in runs {
+            self.admit(seat)?;
+            if positions > self.window {
+                return Err(NvidiaRefusal::TooLarge);
+            }
+            grows |= self.restarts(seat, first)
+                || seat_growth(self.map(), &self.pool.lanes, seat, positions)? > 0;
+        }
+        if !grows {
+            return Ok(());
+        }
+        if self.store_slots() == 0
+            && !runs
+                .iter()
+                .any(|&(seat, first, _)| self.restarts(seat, first))
+            && let Some(answer) = lane_batch_counted(self.map(), &self.pool.lanes, runs)
+        {
+            return answer.map_err(|lacking| self.blocks_short(lacking));
+        }
+        self.trial_lane_batch(runs)
+    }
+
+    /// **[`Self::admit_lane_batch`]'s trial**: every seat's restart and mapping in turn, on a copy of the table and of the
+    /// seats' lanes.
+    fn trial_lane_batch(&self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+        let mut trial = self.map().clone();
+        let mut lanes = self.pool.lanes.clone();
+        let mut lacking = 0usize;
+        for &(seat, first, positions) in runs {
+            if self.restarts(seat, first) {
+                let _restarted = lanes.rewind(&mut trial, seat, 0).map_err(refused)?;
+            }
+            let short = seat_blocks_short(&trial, &lanes, seat, positions)?;
+            if short > 0 {
+                lacking += short;
+                continue;
+            }
+            match lanes.map_and_rows(&mut trial, seat, positions) {
+                Ok(_) => {}
+                Err(CapacityRefusal::PoolExhausted { wanted, .. }) => lacking += wanted.max(1),
+                Err(refusal) => return Err(refused(refusal)),
+            }
+        }
+        if lacking > 0 {
+            return Err(self.blocks_short(lacking));
+        }
+        Ok(())
+    }
+
+    /// **Whether a run from `first` starts `seat` again over blocks it holds**: a run from zero on a seat whose lanes hold
+    /// a block, which its step cuts to zero before it maps ([`Self::restart_rings`]).
+    fn restarts(&self, seat: usize, first: usize) -> bool {
+        first == 0 && self.held_blocks(seat) > 0
+    }
+
+    /// **The blocks a step of `seat` through `positions` lacks of what the table lets it map now** (every lane's growth
+    /// less the seat's room: its lanes' unmapped promises and the free blocks no other seat was promised, the card's
+    /// free blocks at most): what a pool backed in extents backs before the step maps. Zero where it maps.
+    pub(crate) fn step_blocks_short(&self, seat: usize, positions: usize) -> NvidiaResult<usize> {
+        self.admit(seat)?;
+        if self.lanes() == 1 {
+            return Ok(positions
+                .div_ceil(BLOCK)
+                .saturating_sub(self.held_blocks(seat))
+                .saturating_sub(self.room_for(seat)?));
+        }
+        seat_blocks_short(self.map(), &self.pool.lanes, seat, positions)
     }
 
     /// **[`Self::admit_batch`]'s trial of a batch that grows**: every seat's spill trial and mapping in turn, on a copy of
@@ -561,9 +985,13 @@ impl NvidiaSeatPool {
     pub(crate) fn batch_growth(&self, reaches: &[(usize, usize)]) -> NvidiaResult<usize> {
         let mut growth = 0usize;
         for &(seat, positions) in reaches {
-            growth += positions
-                .div_ceil(BLOCK)
-                .saturating_sub(self.map().held(seat).map_err(refused)?);
+            growth += if self.lanes() == 1 {
+                positions
+                    .div_ceil(BLOCK)
+                    .saturating_sub(self.map().held(seat).map_err(refused)?)
+            } else {
+                seat_growth(self.map(), &self.pool.lanes, seat, positions)?
+            };
         }
         Ok(growth)
     }
@@ -623,6 +1051,7 @@ impl NvidiaSeatPool {
     /// past the positions it steps. Refused, with nothing mapped, when the pool cannot hold them.
     pub(crate) fn map_and_row(&mut self, seat: usize, positions: usize) -> NvidiaResult<Vec<u32>> {
         self.admit(seat)?;
+        self.refuse_lanes()?;
         let row = self
             .map_mut()
             .map_and_row(seat, positions)
@@ -635,9 +1064,42 @@ impl NvidiaSeatPool {
         self.row_of(seat)
     }
 
+    /// **Maps every lane of `seat` through `positions` and answers every lane's row** ([`SeatLanes::map_and_rows`]: a
+    /// refusal maps nothing), each with the entry it begins at, in lane order: what a step of a pool of lanes writes to the
+    /// engine before its pass, every lane's row and origin, whether or not the mapping moved it. One lane is
+    /// [`Self::map_and_row`]'s row at origin zero.
+    pub(crate) fn map_and_rows(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> NvidiaResult<Vec<LaneRow>> {
+        self.admit(seat)?;
+        if self.lanes() == 1 {
+            return Ok(vec![LaneRow {
+                region: seat,
+                row: self.map_and_row(seat, positions)?,
+                origin: 0,
+            }]);
+        }
+        let (table, lanes) = self.table_and_lanes();
+        let _moved = lanes
+            .map_and_rows(table, seat, positions)
+            .map_err(refused)?;
+        self.lane_rows(seat)
+    }
+
+    /// **The refusal of a road that reads a seat as one row** on a pool of ring lanes.
+    fn refuse_lanes(&self) -> NvidiaResult<()> {
+        if self.lanes() > 1 {
+            return Err(NvidiaRefusal::InvalidCall(RING_SEAT_ONE_ROW));
+        }
+        Ok(())
+    }
+
     /// The first `count` pool block ids `seat` maps, in position order.
     pub(crate) fn blocks_of(&self, seat: usize, count: usize) -> NvidiaResult<Vec<u32>> {
         self.admit(seat)?;
+        self.refuse_lanes()?;
         let row = self.row_of(seat)?;
         row.get(..count)
             .map(<[u32]>::to_vec)
@@ -658,23 +1120,146 @@ impl NvidiaSeatPool {
 
     /// `seat`'s whole row, as the engine's table holds it ([`Self::row_of`]).
     pub(crate) fn table_row(&self, seat: usize) -> NvidiaResult<Vec<u32>> {
+        self.refuse_lanes()?;
         self.row_of(seat)
     }
 
-    /// `seat`'s row for `Engine::set_table_row`: one pool block id per block of the window, every entry past the table's
-    /// slack repeating it (`pool_device::engine_row`).
-    fn row_of(&self, seat: usize) -> NvidiaResult<Vec<u32>> {
-        let bytes = self.map().row_le_bytes(seat).map_err(refused)?;
+    /// Region `region`'s row for `Engine::set_table_row` (one lane's region is its seat): one pool block id per block of
+    /// the window, every entry past the table's slack repeating it (`pool_device::engine_row`).
+    fn row_of(&self, region: usize) -> NvidiaResult<Vec<u32>> {
+        let bytes = self.map().row_le_bytes(region).map_err(refused)?;
         Ok(crate::engine::pool_device::engine_row(
             &bytes,
             self.window / BLOCK,
         ))
     }
 
+    /// **The blocks an image of `seat` standing at `end` reads, in the image's order** (ADR-0013 amendment of 2026-12-05,
+    /// ring images): on a pool of ring lanes every lane's blocks from the head the image begins it at through the block
+    /// `end` ends in, lane by lane (`SeatLanes::image_runs`, a read: nothing mapped, a lane that dropped past its head or
+    /// holds short of the end refused); on a pool of one lane the seat's first blocks through the block `end` ends in.
+    pub(crate) fn image_blocks(&mut self, seat: usize, end: usize) -> NvidiaResult<Vec<u32>> {
+        self.admit(seat)?;
+        if self.lanes() == 1 {
+            return self.blocks_of(seat, end.div_ceil(BLOCK));
+        }
+        let (table, lanes) = self.table_and_lanes();
+        let (_, runs) = lanes.image_runs(table, seat, end, false).map_err(refused)?;
+        Ok(run_blocks(&runs))
+    }
+
+    /// **Claims the empty `seat` for an image of `[0, end)`** (a restore or an import, its room asked first:
+    /// [`Self::image_blocks_short`]) and answers every lane's row to write to the engine, in lane order, and the blocks the
+    /// image's bytes land in, in the image's order. On a pool of ring lanes every lane's head becomes the one the image
+    /// begins it at and every lane is mapped through the block `end` ends in at once (`SeatLanes::image_runs`, a claim: a
+    /// refusal maps nothing and leaves the heads at zero), so the seat stands at `end` holding each ring's window there; on
+    /// a pool of one lane the seat is mapped through `end` ([`Self::map_and_row`]), its row at origin zero. A pool that
+    /// cannot hold the blocks is [`NvidiaRefusal::OutOfDeviceMemory`], with nothing mapped.
+    pub(crate) fn claim_image(
+        &mut self,
+        seat: usize,
+        end: usize,
+    ) -> NvidiaResult<(Vec<LaneRow>, Vec<u32>)> {
+        self.admit(seat)?;
+        if self.lanes() == 1 {
+            let row = self.map_and_row(seat, end)?;
+            let blocks = row
+                .get(..end.div_ceil(BLOCK))
+                .map(<[u32]>::to_vec)
+                .ok_or(NvidiaRefusal::TooLarge)?;
+            return Ok((
+                vec![LaneRow {
+                    region: seat,
+                    row,
+                    origin: 0,
+                }],
+                blocks,
+            ));
+        }
+        let (table, lanes) = self.table_and_lanes();
+        let (_, runs) = lanes.image_runs(table, seat, end, true).map_err(refused)?;
+        Ok((self.lane_rows(seat)?, run_blocks(&runs)))
+    }
+
+    /// **The blocks a claim of an image of `[0, end)` into the empty `seat` lacks of what the table lets it map now**
+    /// ([`Self::claim_image`]'s room, nothing mapped): each lane's blocks from the head the image begins it at
+    /// (`SeatLanes::image_room`), never a ring's reach from zero (an empty seat's origins are zero until the claim sets
+    /// them), less the seat's room ([`seat_room`]); where that leaves nothing short, what a trial of the claim's mapping
+    /// on a copy of the table lacks. Zero where it maps. One lane's room is the seat's `end` on its block grid.
+    pub(crate) fn image_blocks_short(&self, seat: usize, end: usize) -> NvidiaResult<usize> {
+        self.admit(seat)?;
+        if end > self.window {
+            return Err(NvidiaRefusal::TooLarge);
+        }
+        let room = self.pool.lanes.image_room(seat, end);
+        let mut growth = 0usize;
+        for &(region, positions) in &room {
+            growth += (positions / BLOCK).saturating_sub(self.map().held(region).map_err(refused)?);
+        }
+        let short = growth.saturating_sub(seat_room(self.map(), &self.pool.lanes, seat)?);
+        if short > 0 {
+            return Ok(short);
+        }
+        let mut trial = self.map().clone();
+        match trial.map_and_rows(&room) {
+            Ok(_) => Ok(0),
+            Err(CapacityRefusal::PoolExhausted { wanted, .. }) => Ok(wanted.max(1)),
+            Err(refusal) => Err(refused(refusal)),
+        }
+    }
+
+    /// **The blocks an image of a seat standing at `end` holds** (`tenta_pool_runtime::image_blocks_of`): every lane's from
+    /// its head through the block `end` ends in on a pool of ring lanes, at any position; `end / 16` on a pool of one lane,
+    /// whose prefix images lie on the block grid. `None` for no positions or one lane off the grid.
+    pub(crate) fn image_block_count(&self, end: usize) -> Option<usize> {
+        tenta_pool_runtime::image_blocks_of(&self.pool.lanes, end).ok()
+    }
+
+    /// **The most blocks an image of one seat holds**: its whole window, every ring from the head the window's end leaves
+    /// it (`SeatLanes::image_blocks`); a pool of one lane's window blocks.
+    pub(crate) fn widest_image_blocks(&self) -> usize {
+        self.pool.lanes.image_blocks(self.window)
+    }
+
+    /// **The lanes an image of a seat standing at `end` names in its header** (ADR-0013 amendment of 2026-12-05, ring
+    /// images): each lane of `kv` (the engine's, `tenta_pool_runtime::image_lanes_of`: its window, first layer row and
+    /// rows) with the block its part of the image begins at (`SeatLanes::image_heads`); none on a pool of one lane, whose
+    /// header is what it was. `None` where `kv` is not the pool's lanes or a head is past a header's word.
+    pub(crate) fn image_lanes(&self, kv: Option<&KvLanes>, end: usize) -> Option<Vec<LaneLayout>> {
+        if self.lanes() == 1 {
+            return Some(Vec::new());
+        }
+        let named = tenta_pool_runtime::image_lanes_of(kv?).ok()?;
+        if named.len() != self.lanes() {
+            return None;
+        }
+        named
+            .into_iter()
+            .zip(self.pool.lanes.image_heads(end))
+            .map(|((window, first_row, rows), head)| {
+                Some(LaneLayout {
+                    window,
+                    first_row,
+                    rows,
+                    head: u32::try_from(head).ok()?,
+                })
+            })
+            .collect()
+    }
+
     /// **Takes a prefix handle's reference on `seat`'s first `blocks` blocks** (group 28 `publish_prefix`): the blocks
-    /// become frozen in the seat and are answered, in order, for the handle to hold until [`Self::unshare`].
+    /// become frozen in the seat and are answered, in order, for the handle to hold until [`Self::unshare`]. **A seat of
+    /// ring lanes shares each lane from its head** (`SeatLanes::share_lanes`, ADR-0069 amendment of 2026-12-05, decision
+    /// 7; ABI 73): the handle holds every full lane's blocks of the prefix and each ring's window behind its end, lane by
+    /// lane, so it attaches only at that end; a ring that dropped that window is refused, with no reference taken.
     pub(crate) fn share(&mut self, seat: usize, blocks: usize) -> NvidiaResult<Vec<u32>> {
         self.admit(seat)?;
+        if self.lanes() > 1 {
+            // (a ring pool has no store below it, so no lane holds a store slot)
+            let positions = blocks.checked_mul(BLOCK).ok_or(NvidiaRefusal::TooLarge)?;
+            let (table, lanes) = self.table_and_lanes();
+            return lanes.share_lanes(table, seat, positions).map_err(refused);
+        }
         // **A prefix holding a block of the host store is not published here** (the table shares store slots since
         // AMD's 2026-11-17 slice; this backend's exports and attaches read card blocks): refused by name, as the table
         // refused it before, with nothing changed
@@ -691,14 +1276,30 @@ impl NvidiaSeatPool {
         self.map_mut().share(seat, blocks).map_err(refused)
     }
 
-    /// **Maps a handle's blocks as the beginning of the empty `seat`** (group 28 `attach_prefix`): the seat stands at
-    /// those blocks' positions, all frozen, and the row for the engine is answered.
-    pub(crate) fn adopt(&mut self, seat: usize, physical: &[u32]) -> NvidiaResult<Vec<u32>> {
+    /// **Maps a handle's blocks, the handle of `[0, positions)`, as the beginning of the empty `seat`** (group 28
+    /// `attach_prefix`): the seat stands at `positions`, every block frozen, and every lane's row for the engine is
+    /// answered, in lane order. **A seat of ring lanes takes each lane's part from its head** (`SeatLanes::adopt_lanes`:
+    /// `physical` is a handle of [`Self::share`] at exactly `positions`), so it stands only at the handle's end; one lane
+    /// maps `physical`, its seat's row at origin zero.
+    pub(crate) fn adopt(
+        &mut self,
+        seat: usize,
+        positions: usize,
+        physical: &[u32],
+    ) -> NvidiaResult<Vec<LaneRow>> {
         self.admit(seat)?;
-        if self.held(seat) != 0 || self.map().held(seat).map_err(refused)? != 0 {
+        if self.held(seat) != 0 || self.held_blocks(seat) != 0 {
             return Err(NvidiaRefusal::InvalidCall(
                 "a prefix is attached to a seat that holds nothing",
             ));
+        }
+        if self.lanes() > 1 {
+            let (table, lanes) = self.table_and_lanes();
+            let _adopted = lanes
+                .adopt_lanes(table, seat, positions, physical)
+                .map_err(refused)?;
+            self.set_held(seat, positions);
+            return self.lane_rows(seat);
         }
         let row = self.map_mut().adopt(seat, physical).map_err(refused)?;
         if row.region() != seat {
@@ -707,7 +1308,11 @@ impl NvidiaSeatPool {
             ));
         }
         self.set_held(seat, physical.len() * BLOCK);
-        self.row_of(seat)
+        Ok(vec![LaneRow {
+            region: seat,
+            row: self.row_of(seat)?,
+            origin: 0,
+        }])
     }
 
     /// **Gives a handle's references back** (group 28 `drop_prefix`) and answers the blocks that went to the free list.
@@ -727,6 +1332,10 @@ impl NvidiaSeatPool {
     /// How many of `seat`'s blocks only the seat holds: what cutting it to nothing would free.
     pub(crate) fn seat_sole_held(&self, seat: usize) -> NvidiaResult<usize> {
         self.admit(seat)?;
+        if self.lanes() > 1 {
+            // every lane's blocks the seat is the last holder of (no store below a ring pool)
+            return self.pool.lanes.last_held(self.map(), seat).map_err(refused);
+        }
         let blocks = self.map().held(seat).map_err(refused)?;
         let mut sole = 0;
         for block in 0..blocks {
@@ -753,8 +1362,28 @@ impl NvidiaSeatPool {
                 "a cut between zero and where a recurrent seat stands",
             ));
         }
+        if self.lanes() > 1 {
+            return self.rewind_lanes(seat, positions, held.min(positions));
+        }
         let returned = self.map_mut().truncate(seat, positions).map_err(refused)?;
         self.set_held(seat, held.min(positions));
+        Ok(returned)
+    }
+
+    /// **Cuts a seat of ring lanes to `positions`** ([`SeatLanes::rewind`]), standing at `held` after it: every lane kept
+    /// through `positions` where the seat can stand there, else the seat released whole (its promise kept) and standing
+    /// at zero, its next step from zero. The caller writes every lane's row ([`Self::lane_rows`]) before a pass reads the
+    /// seat. Answers the blocks given back.
+    fn rewind_lanes(&mut self, seat: usize, positions: usize, held: usize) -> NvidiaResult<usize> {
+        let (table, lanes) = self.table_and_lanes();
+        let (rewound, _rows, returned) = lanes.rewind(table, seat, positions).map_err(refused)?;
+        self.set_held(
+            seat,
+            match rewound {
+                tenta_pool_runtime::Rewound::Kept => held,
+                tenta_pool_runtime::Rewound::Released => 0,
+            },
+        );
         Ok(returned)
     }
 
@@ -763,31 +1392,43 @@ impl NvidiaSeatPool {
     /// blocks above the one `positions` ends in go back to the pool.
     pub(crate) fn cut_to(&mut self, seat: usize, positions: usize) -> NvidiaResult<usize> {
         self.admit(seat)?;
+        if self.lanes() > 1 {
+            return self.rewind_lanes(seat, positions, positions);
+        }
         let returned = self.map_mut().truncate(seat, positions).map_err(refused)?;
         self.set_held(seat, positions);
         Ok(returned)
     }
 
     /// **Gives `seat` back whole**: every block it holds and every block it was promised; it holds
-    /// no position and has run no step for whoever takes it next. The caller zeroes the engine's
-    /// state of the seat (`Engine::reset_slot`).
+    /// no position and has run no step for whoever takes it next, and its pin and chain count go with it
+    /// ([`RingMarks::forget`]). The caller zeroes the engine's state of the seat (`Engine::reset_slot`).
     pub(crate) fn release(&mut self, seat: usize) -> NvidiaResult<()> {
         // a poisoned seat's way out: its blocks go back with it
         if let Some(poisoned) = self.poisoned.get_mut(seat) {
             *poisoned = false;
         }
         self.admit(seat)?;
-        self.map_mut().truncate(seat, 0).map_err(refused)?;
-        self.map_mut().reserve(seat, 0).map_err(refused)?;
+        if self.lanes() == 1 {
+            self.map_mut().truncate(seat, 0).map_err(refused)?;
+            self.map_mut().reserve(seat, 0).map_err(refused)?;
+        } else {
+            // every lane's blocks, promise and head
+            let (table, lanes) = self.table_and_lanes();
+            let _released = lanes.release(table, seat).map_err(refused)?;
+        }
         self.promised[seat] = 0;
-        if let Some(granted) = self.pool.granted.get_mut(seat) {
-            *granted = 0;
+        for (region, _) in self.pool.lanes.lane_regions(seat) {
+            if let Some(granted) = self.pool.granted.get_mut(region) {
+                *granted = 0;
+            }
         }
         self.set_held(seat, 0);
         if let Some(slot) = self.occupancy.get_mut(seat) {
             *slot = u64::MAX;
         }
-        self.pool.kv_use.pin(seat, false);
+        self.pool.pin_seat(seat, false);
+        self.rings.forget(seat);
         Ok(())
     }
 
@@ -803,8 +1444,12 @@ impl NvidiaSeatPool {
         }
     }
 
-    /// Blocks `seat` holds now.
+    /// Blocks `seat` holds now: on a pool of ring lanes, one past the last block it holds from position zero
+    /// ([`SeatLanes::held_end`], its reach in blocks, a ring's dropped blocks counted).
     pub(crate) fn held_blocks(&self, seat: usize) -> usize {
+        if self.lanes() > 1 {
+            return self.pool.lanes.held_end(self.map(), seat).unwrap_or(0);
+        }
         self.map().held(seat).unwrap_or(0)
     }
 
@@ -822,9 +1467,10 @@ impl NvidiaSeatPool {
     /// **The blocks `get_seat_capacity` answers**: the pool's and the host store's slots and the deep slots the one staged
     /// seat reaches (the field the kv-in-host pools answer in; a workspace alone on its card under one budget answers its
     /// budget's block limit for the pool's part). A spill moves a held block from the card to the store and never changes
-    /// the sum.
-    pub(crate) fn capacity_blocks(&self) -> usize {
-        self.pool_blocks() + self.store_slots() + self.stage_window()
+    /// the sum. `pool_blocks` is [`Self::pool_blocks`], counted by the caller once for every figure of its word: the count
+    /// walks every block's holders (131,072 blocks on E2B's ring pool, a lane's block a third of a whole one's).
+    pub(crate) fn capacity_blocks(&self, pool_blocks: usize) -> usize {
+        pool_blocks + self.store_slots() + self.stage_window()
     }
 
     /// The deep slots the one staged seat reaches below the store (decision 8 of ADR-0069's amendment of 2026-11-23;
@@ -835,8 +1481,10 @@ impl NvidiaSeatPool {
 
     /// The seat the pool stages from the disk tier now.
     pub(crate) fn staged_seat(&self) -> Option<usize> {
-        // (one lane: the staged region is the seat)
-        self.map().staged_regions().first().copied()
+        self.map()
+            .staged_regions()
+            .first()
+            .map(|region| self.pool.lanes.seat_of(*region))
     }
 
     /// One past the highest store slot a seat holds (zero when none is).
@@ -872,6 +1520,9 @@ impl NvidiaSeatPool {
     /// **The blocks `seat` can map now**: what no other seat was promised, the card's free blocks at most (the bound a
     /// mapping refuses against).
     pub(crate) fn room_for(&self, seat: usize) -> NvidiaResult<usize> {
+        if self.lanes() > 1 {
+            return seat_room(self.map(), &self.pool.lanes, seat);
+        }
         Ok(self
             .map()
             .room_for(seat)
@@ -887,13 +1538,17 @@ impl NvidiaSeatPool {
     /// **`get_seat_capacity`'s seat figures.** No prefix store is kept (every park is a miss), so
     /// every prefix figure is zero; the engine runs a pass of any length up to its rows, so the pool
     /// asks for no minimum prefill chunk (zero: the host keeps its own; the served model answers its engine's
-    /// `StepEngine::prompt_cut_grid` in its place).
-    pub(crate) fn capacity(&self, seat: usize) -> NvidiaResult<SeatCapacityRepr> {
+    /// `StepEngine::prompt_cut_grid` in its place). `pool_blocks` as [`Self::capacity_blocks`] takes it.
+    pub(crate) fn capacity(
+        &self,
+        seat: usize,
+        pool_blocks: usize,
+    ) -> NvidiaResult<SeatCapacityRepr> {
         self.admit(seat)?;
         Ok(SeatCapacityRepr {
             struct_size: std::mem::size_of::<SeatCapacityRepr>(),
             held_blocks: self.held_blocks(seat) as u64,
-            pool_blocks: self.capacity_blocks() as u64,
+            pool_blocks: self.capacity_blocks(pool_blocks) as u64,
             minimum_prefill_chunk: 0,
             prefix_bytes_per_block: 0,
             prefix_block_positions: 0,
@@ -903,8 +1558,13 @@ impl NvidiaSeatPool {
     }
 
     /// **The workspace's placement report**: the pool's blocks and its caches, and what the policy
-    /// asked for. No card reading is carried (`fitted_present` and `card_free_present` zero).
-    pub(crate) fn placement_report(&self, policy: &WorkspacePolicyRepr) -> PlacementReportRepr {
+    /// asked for. No card reading is carried (`fitted_present` and `card_free_present` zero). `pool_blocks` as
+    /// [`Self::capacity_blocks`] takes it.
+    pub(crate) fn placement_report(
+        &self,
+        policy: &WorkspacePolicyRepr,
+        pool_blocks: usize,
+    ) -> PlacementReportRepr {
         let asked_value = match policy.pool_kind {
             WorkspacePolicyRepr::POOL_POSITIONS | WorkspacePolicyRepr::POOL_FIT_BUDGET => {
                 policy.pool_value
@@ -913,7 +1573,7 @@ impl NvidiaSeatPool {
         };
         PlacementReportRepr {
             struct_size: std::mem::size_of::<PlacementReportRepr>(),
-            blocks: self.pool_blocks() as u64,
+            blocks: pool_blocks as u64,
             free: self.free_blocks() as u64,
             cache_bytes: self.cache_bytes(),
             asked_kind: policy.pool_kind,
@@ -979,6 +1639,140 @@ fn one_growth(
     } else {
         Err(wanted - room)
     })
+}
+
+/// **What [`NvidiaSeatPool::admit_lane_batch`]'s trial answers for `runs` `(seat, first, reach)` none of which restarts
+/// its seat, counted on `map` itself** (a table with no store, so no deep slot, stage or tier): `Some(Ok)` where the trial
+/// maps every seat, `Some(Err(lacking))` where it lacks that many blocks; `None` where only a trial answers (a seat named
+/// twice, or a lane's reach past a row, which the mapping refuses by its own name).
+///
+/// A region's room ([`BlockTable::room_for`]) is the free blocks less every other region's unmapped promise, so a region
+/// mapped in the trial takes its blocks off the free list and those of them past its own unmapped promise off every other
+/// region's room; a seat refused in the trial maps nothing. The trial's seats are distinct, so each seat's own lanes are
+/// read on `map` as they stand: the trial's free blocks are `map`'s less the blocks taken, and a lane's room `map`'s less
+/// the blocks overdrawn.
+fn lane_batch_counted(
+    map: &BlockTable,
+    lanes: &SeatLanes,
+    runs: &[(usize, usize, usize)],
+) -> Option<Result<(), usize>> {
+    let free = map.free_blocks();
+    let (mut taken, mut overdrawn, mut lacking) = (0usize, 0usize, 0usize);
+    let mut seats = Vec::with_capacity(runs.len());
+    for &(seat, _, positions) in runs {
+        if seats.contains(&seat) {
+            return None;
+        }
+        seats.push(seat);
+        // each lane's room on `map`, its unmapped promise and its growth, in lane order
+        let mut seat_lanes = Vec::with_capacity(lanes.lanes());
+        for (region, first) in lanes.lane_regions(seat) {
+            let held = map.held(region).ok()?;
+            let needed = positions.saturating_sub(first).div_ceil(BLOCK);
+            if needed > map.blocks_per_region() {
+                return None;
+            }
+            seat_lanes.push((
+                map.room_for(region).ok()?,
+                map.promised(region).ok()?.saturating_sub(held),
+                needed.saturating_sub(held),
+            ));
+        }
+        let growth: usize = seat_lanes.iter().map(|&(_, _, wanted)| wanted).sum();
+        if growth == 0 {
+            continue;
+        }
+        // [`seat_blocks_short`] on the trial: the first lane's room and every other lane's unmapped promise
+        let room = seat_lanes
+            .first()
+            .map_or(0, |&(room, _, _)| room.saturating_sub(overdrawn))
+            + seat_lanes
+                .iter()
+                .skip(1)
+                .map(|&(_, unmapped, _)| unmapped)
+                .sum::<usize>();
+        let short = growth.saturating_sub(room.min(free - taken));
+        if short > 0 {
+            lacking += short;
+            continue;
+        }
+        // `SeatLanes::map_and_rows` on the trial, lane by lane: a lane refused maps none of the seat's lanes
+        let (mut seat_taken, mut seat_overdrawn) = (taken, overdrawn);
+        let mut refused = None;
+        for &(room, unmapped, wanted) in &seat_lanes {
+            if wanted == 0 {
+                continue;
+            }
+            if wanted > room.saturating_sub(seat_overdrawn).min(free - seat_taken) {
+                refused = Some(wanted);
+                break;
+            }
+            seat_taken += wanted;
+            seat_overdrawn += wanted.saturating_sub(unmapped);
+        }
+        match refused {
+            Some(wanted) => lacking += wanted.max(1),
+            None => (taken, overdrawn) = (seat_taken, seat_overdrawn),
+        }
+    }
+    Some(if lacking > 0 { Err(lacking) } else { Ok(()) })
+}
+
+/// **The physical blocks of `runs`** (`SeatLanes::image_runs`'s `(first block, count)` runs), in order.
+fn run_blocks(runs: &[(u32, usize)]) -> Vec<u32> {
+    runs.iter()
+        .flat_map(|&(first, count)| (first..).take(count))
+        .collect()
+}
+
+/// **The blocks every lane of `seat` grows by to reach `positions`**, past what each holds (a lane's positions counted
+/// from its head).
+fn seat_growth(
+    map: &BlockTable,
+    lanes: &SeatLanes,
+    seat: usize,
+    positions: usize,
+) -> NvidiaResult<usize> {
+    let mut growth = 0;
+    for (region, first) in lanes.lane_regions(seat) {
+        growth += positions
+            .saturating_sub(first)
+            .div_ceil(BLOCK)
+            .saturating_sub(map.held(region).map_err(refused)?);
+    }
+    Ok(growth)
+}
+
+/// **The blocks `seat`'s lanes may map now**: each lane's promise it does not hold yet and the free blocks no other seat
+/// was promised (`BlockTable::room_for` of its first lane, which counts that lane's own unmapped promise and takes every
+/// other region's off), the card's free blocks at most.
+fn seat_room(map: &BlockTable, lanes: &SeatLanes, seat: usize) -> NvidiaResult<usize> {
+    let regions = lanes.lane_regions(seat);
+    let Some(&(first, _)) = regions.first() else {
+        return Ok(0);
+    };
+    let mut room = map.room_for(first).map_err(refused)?;
+    for &(region, _) in &regions[1..] {
+        room += map
+            .promised(region)
+            .map_err(refused)?
+            .saturating_sub(map.held(region).map_err(refused)?);
+    }
+    Ok(room.min(map.free_blocks()))
+}
+
+/// **The blocks a mapping of `seat`'s lanes through `positions` lacks on `map`** ([`seat_growth`] less [`seat_room`]).
+fn seat_blocks_short(
+    map: &BlockTable,
+    lanes: &SeatLanes,
+    seat: usize,
+    positions: usize,
+) -> NvidiaResult<usize> {
+    let growth = seat_growth(map, lanes, seat, positions)?;
+    if growth == 0 {
+        return Ok(0);
+    }
+    Ok(growth.saturating_sub(seat_room(map, lanes, seat)?))
 }
 
 /// **Spills what mapping `seat` through `positions` lacks** on `map` with a store of rule `store` (a tensor group's ranks'
@@ -1210,11 +2004,16 @@ pub(crate) mod tests {
         // the placement report names the store from its own accounting (ABI 61), and no block is leaving (ABI 62:
         // map_spilling's spill lands inside its word)
         let store_figures = |pool: &NvidiaSeatPool| {
-            let report = pool.placement_report(&policy_of_positions());
+            let report = pool.placement_report(&policy_of_positions(), pool.pool_blocks());
             (report.store_blocks, report.store_free, report.leaving)
         };
         assert_eq!(store_figures(&pool), (4, 4, 0));
-        assert_eq!(pool.capacity(0).expect("asked").pool_blocks, 10);
+        assert_eq!(
+            pool.capacity(0, pool.pool_blocks())
+                .expect("asked")
+                .pool_blocks,
+            10
+        );
         // seat 1 holds two card blocks, seat 0 four: the card is spent
         assert_eq!(pool.reserve(1, 2 * BLOCK).expect("asked"), None);
         let MapSpilled {
@@ -1257,7 +2056,9 @@ pub(crate) mod tests {
             "the other seat stays"
         );
         assert_eq!(
-            pool.capacity(0).expect("asked").pool_blocks,
+            pool.capacity(0, pool.pool_blocks())
+                .expect("asked")
+                .pool_blocks,
             10,
             "a spill moves a block, not the sum"
         );
@@ -1291,7 +2092,13 @@ pub(crate) mod tests {
         // without a store a dry card refuses as before
         let mut plain = NvidiaSeatPool::new(1, 8 * BLOCK, 2, 1).expect("a pool");
         assert!(plain.map_spilling(0, 3 * BLOCK, 0).is_err());
-        assert_eq!(plain.capacity(0).expect("asked").pool_blocks, 2);
+        assert_eq!(
+            plain
+                .capacity(0, plain.pool_blocks())
+                .expect("asked")
+                .pool_blocks,
+            2
+        );
         assert_eq!(
             store_figures(&plain),
             (0, 0, 0),
@@ -1712,6 +2519,773 @@ pub(crate) mod tests {
         assert_eq!((pool.held(0), pool.held_blocks(0)), (17, 2));
         assert_eq!(pool.truncate(0, 16).expect("on a block edge"), 1);
         assert_eq!((pool.held(0), pool.held_blocks(0)), (16, 1));
+    }
+
+    /// **E2B's ring lanes** (`KvRows::lanes`, the layout its pool is laid out by), its first windowed lane
+    /// and that lane's window.
+    pub(crate) fn e2b_lanes() -> (KvLanes, usize, usize) {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .next()
+            .expect("E2B");
+        let lanes = tenta_pool_runtime::KvRows::of(&shape)
+            .expect("the rows")
+            .lanes();
+        assert!(
+            lanes.lanes().len() > 1,
+            "E2B lays a ring lane beside a full one"
+        );
+        let (ring, window) = lanes
+            .lanes()
+            .iter()
+            .enumerate()
+            .find_map(|(lane, of_lane)| of_lane.window.map(|window| (lane, window)))
+            .expect("a windowed lane");
+        (lanes, ring, window)
+    }
+
+    /// The block each lane of a seat standing at `end` begins at: a windowed lane the tile of its window's first
+    /// position, a full lane zero.
+    fn heads_at(lanes: &KvLanes, end: usize) -> Vec<usize> {
+        lanes
+            .lanes()
+            .iter()
+            .map(|lane| {
+                lane.window
+                    .map_or(0, |window| end.saturating_sub(window - 1) / BLOCK)
+            })
+            .collect()
+    }
+
+    /// A ring pool of E2B's lanes, two seats of four windows each over every lane's whole window, bound for a word of
+    /// `word` rows; seat 0 promised its window and stepped in pieces of `word` through `end`, each piece's marks committed
+    /// as a synchronous pass commits them. Answers the pool and the origins the last commits left, by region.
+    fn stepped_ring_pool(word: usize, end: usize) -> (NvidiaSeatPool, KvLanes, Vec<u32>) {
+        let (lanes, _, window) = e2b_lanes();
+        let count = lanes.lanes().len();
+        stepped_ring_pool_of(word, end, 4 * window, 2 * count * 4 * window / BLOCK)
+    }
+
+    /// [`stepped_ring_pool`] over a pool of `blocks` blocks, seat 0 promised `promise` positions.
+    fn stepped_ring_pool_of(
+        word: usize,
+        end: usize,
+        promise: usize,
+        blocks: usize,
+    ) -> (NvidiaSeatPool, KvLanes, Vec<u32>) {
+        let (lanes, _, window) = e2b_lanes();
+        let count = lanes.lanes().len();
+        let seat_window = 4 * window;
+        let mut pool = NvidiaSeatPool::in_lanes(2, seat_window, blocks, 1, (Some(&lanes), 256))
+            .expect("a ring pool");
+        pool.set_rewinds(true);
+        pool.bind_word(&lanes, word, 256).expect("bound");
+        assert_eq!(pool.reserve(0, promise).expect("asked"), None);
+        let mut origins = vec![0; 2 * count];
+        let mut at = 0;
+        while at < end {
+            pool.admit_ring_step(0, at, word).expect("a piece");
+            let rows = pool.map_and_rows(0, at + word).expect("every lane");
+            assert_eq!(
+                rows.iter().map(|lane| lane.region).collect::<Vec<_>>(),
+                (0..count).collect::<Vec<_>>(),
+                "every lane of seat 0, in lane order"
+            );
+            for lane in &rows {
+                assert_eq!(lane.origin, origins[lane.region], "a mapping moves no head");
+            }
+            let marks = pool.take_marks(std::iter::once((
+                0,
+                tenta_pool_runtime::next_pass_first(at, word, false),
+            )));
+            at += word;
+            pool.set_held(0, at);
+            for lane in pool.commit_marks(marks).expect("committed") {
+                origins[lane.region] = lane.origin;
+            }
+        }
+        (pool, lanes, origins)
+    }
+
+    /// **A ring pool's batch is admitted as its trial on a copy admits it, over generated tables**: 3,000 pools of E2B's
+    /// lanes drawn from a fixed seed (four seats of four ring windows, 60 to 660 blocks; each seat promised a drawn reach
+    /// one time in three and stepped in pieces of the word to a drawn end inside two ring windows, each piece's marks
+    /// committed, so rings drop their heads and the free list takes the dropped blocks back), and on each a drawn batch of
+    /// one to four seats, each from where it stands (from zero, a restart, one time in six) to a drawn reach up to a ring
+    /// window past it, or to its window's end. Every batch is answered by [`NvidiaSeatPool::admit_runs`] exactly as by
+    /// [`NvidiaSeatPool::trial_lane_batch`], and a batch that restarts no seat is counted on the table
+    /// ([`lane_batch_counted`]), never tried. Counted admissions, counted refusals and restarts all occur. **Mutation.**
+    /// Leave a mapped lane's overdraw off the other lanes' room, count a refused seat's lanes as mapped, or read the first
+    /// lane's room without the seat's other lanes' promises: this fails.
+    #[test]
+    fn a_ring_batch_is_admitted_as_its_trial_over_generated_tables() {
+        let (lanes, _, window) = e2b_lanes();
+        let (seats, word) = (4, 64);
+        let seat_window = 4 * window;
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut draw = |below: usize| -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let (mut counted_ok, mut counted_short, mut restarted) = (0usize, 0usize, 0usize);
+        for table in 0..3000 {
+            let blocks = 60 + draw(601);
+            let mut pool =
+                NvidiaSeatPool::in_lanes(seats, seat_window, blocks, 1, (Some(&lanes), 256))
+                    .expect("a ring pool");
+            pool.set_rewinds(true);
+            pool.bind_word(&lanes, word, 256).expect("bound");
+            for seat in 0..seats {
+                if draw(3) == 0 {
+                    let _ = pool.reserve(seat, 1 + draw(seat_window));
+                }
+                let end = draw(2 * window + 1);
+                let mut at = 0;
+                while at + word <= end {
+                    if pool.map_and_rows(seat, at + word).is_err() {
+                        break;
+                    }
+                    let marks = pool.take_marks(std::iter::once((
+                        seat,
+                        tenta_pool_runtime::next_pass_first(at, word, false),
+                    )));
+                    at += word;
+                    pool.set_held(seat, at);
+                    pool.commit_marks(marks).expect("committed");
+                }
+            }
+            let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+            for _ in 0..1 + draw(4) {
+                let seat = draw(seats);
+                if runs.iter().any(|&(other, _, _)| other == seat) {
+                    continue;
+                }
+                let first = if draw(6) == 0 { 0 } else { pool.held(seat) };
+                // a step's reach, a whole window's one time in four
+                let reach = if draw(4) == 0 {
+                    seat_window
+                } else {
+                    (first + 1 + draw(window)).min(seat_window)
+                };
+                runs.push((seat, first, reach));
+            }
+            let answer = pool.admit_runs(&runs);
+            assert_eq!(
+                answer,
+                pool.trial_lane_batch(&runs),
+                "table {table}, runs {runs:?}"
+            );
+            if runs
+                .iter()
+                .any(|&(seat, first, _)| pool.restarts(seat, first))
+            {
+                restarted += 1;
+                continue;
+            }
+            match lane_batch_counted(pool.map(), &pool.pool.lanes, &runs) {
+                Some(Ok(())) => counted_ok += 1,
+                Some(Err(_)) => counted_short += 1,
+                None => panic!("a batch of distinct seats inside the window is counted: {runs:?}"),
+            }
+        }
+        assert!(
+            counted_ok > 300 && counted_short > 300 && restarted > 100,
+            "counted {counted_ok} admitted, {counted_short} refused, {restarted} restarts"
+        );
+    }
+
+    /// **A pool of ring lanes maps every lane of a seat and drops each sliding head at a pass's commit**: E2B's lanes, a
+    /// seat stepped in pieces of 64 through three of its windows; every mapping answers every lane's row in lane order;
+    /// a commit answers exactly the rows its drops moved, each with its lane's new origin, the tile of the window behind the
+    /// seat's end on every windowed lane and zero on the full one; the blocks dropped are back on the free list (each lane
+    /// holds its blocks from its head), and the seat holds its reach from zero. **Mutation.** Commit no mark, drop a full
+    /// lane, answer an old origin or keep the dropped blocks: this fails.
+    #[test]
+    fn a_ring_pool_maps_every_lane_and_its_commits_drop_the_sliding_heads() {
+        let (_, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let (pool, lanes, origins) = stepped_ring_pool(64, end);
+        let count = lanes.lanes().len();
+        let heads = heads_at(&lanes, end);
+        assert_eq!(
+            &origins[..count],
+            heads
+                .iter()
+                .map(|head| *head as u32)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        assert!(
+            heads.iter().any(|head| *head > 0),
+            "a ring dropped: {heads:?}"
+        );
+        assert_eq!(
+            pool.lane_rows(0)
+                .expect("rows")
+                .iter()
+                .map(|lane| lane.origin)
+                .collect::<Vec<_>>(),
+            heads.iter().map(|head| *head as u32).collect::<Vec<_>>(),
+            "the table's origins are the ones answered"
+        );
+        assert_eq!(
+            pool.held_blocks(0),
+            end / BLOCK,
+            "the seat's reach from zero"
+        );
+        let held: usize = heads.iter().map(|head| end / BLOCK - head).sum();
+        assert_eq!(
+            pool.free_blocks(),
+            pool.pool_blocks() - held,
+            "every dropped block is free"
+        );
+        assert_eq!(pool.admitted(), 1, "a seat once, whatever its lanes");
+    }
+
+    /// **A ring seat steps only where its rings hold the window, a piece at most its word**: behind the dropped window a step
+    /// is refused by name (`INVALID`) with nothing changed, at its end it is taken, a piece one row past the word is
+    /// refused, and so is every step once a ring's drop failed. **Mutation.** Drop the stand check, the word's or the
+    /// fault's: this fails.
+    #[test]
+    fn a_ring_seat_steps_only_where_its_rings_hold_the_window() {
+        let (_, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let (mut pool, _, _) = stepped_ring_pool(64, end);
+        assert!(matches!(
+            pool.admit_ring_step(0, BLOCK, 1),
+            Err(NvidiaRefusal::InvalidCall(_))
+        ));
+        pool.admit_ring_step(0, end, 64).expect("at its end");
+        pool.admit_ring_step(0, 0, 64).expect("from zero");
+        assert!(matches!(
+            pool.admit_ring_step(0, end, 65),
+            Err(NvidiaRefusal::InvalidCall(_))
+        ));
+        pool.ring_fault_with(&std::io::Error::other("a drop the table refused"));
+        assert_eq!(
+            pool.admit_ring_step(1, 0, 1),
+            Err(NvidiaRefusal::InvalidCall(RING_FAULT)),
+            "every later step, any seat's"
+        );
+    }
+
+    /// **A cut behind a ring's dropped window releases the seat whole, and its pending marks drop nothing**: a cut the seat
+    /// stands at keeps its lanes; one behind the window leaves it standing at zero with no block, its promise kept and every
+    /// origin back at zero; the marks taken before it commit no row. **Mutation.** Keep the lanes of a seat cut behind its
+    /// window, clear its promise, or let a stale mark drop: this fails.
+    #[test]
+    fn a_cut_behind_a_rings_dropped_window_releases_the_seat_whole() {
+        let (_, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let (mut pool, lanes, _) = stepped_ring_pool(64, end);
+        // the nearest position behind the end every ring still reads its window from
+        let stands = lanes
+            .lanes()
+            .iter()
+            .zip(heads_at(&lanes, end))
+            .filter_map(|(lane, head)| lane.window.map(|window| head * BLOCK + window - 1))
+            .max()
+            .expect("a ring");
+        assert!(stands < end);
+        pool.truncate(0, stands).expect("where it stands");
+        assert_eq!(
+            (pool.held(0), pool.held_blocks(0)),
+            (stands, stands.div_ceil(BLOCK)),
+            "kept"
+        );
+        pool.truncate(0, stands - 1).expect("one behind it");
+        assert_eq!(
+            (pool.held(0), pool.held_blocks(0)),
+            (0, 0),
+            "released whole"
+        );
+        // a pool stepped again to its end, with marks pending
+        let (mut pool, _, _) = stepped_ring_pool(64, end);
+        let marks = pool.take_marks(std::iter::once((0, end)));
+        pool.truncate(0, BLOCK).expect("behind the window");
+        assert_eq!(
+            (pool.held(0), pool.held_blocks(0)),
+            (0, 0),
+            "released whole"
+        );
+        assert_eq!(pool.free_blocks(), pool.pool_blocks());
+        assert_eq!(pool.admitted(), 1, "its promise kept");
+        assert!(
+            pool.lane_rows(0)
+                .expect("rows")
+                .iter()
+                .all(|lane| lane.origin == 0),
+            "every head back at zero"
+        );
+        assert!(
+            pool.commit_marks(marks).expect("stale").is_empty(),
+            "a stale mark drops nothing"
+        );
+        pool.admit_ring_step(0, 0, 64).expect("from zero");
+        pool.map_and_rows(0, 64).expect("mapped again");
+    }
+
+    /// **A failed pass commits nothing; a pass that ran commits its own marks**: a pass's marks taken and never committed (the
+    /// pass failed, its seat starting again at zero) leave every head where it stood, and are stale once the seat starts
+    /// again; the next pass's marks drop the rings. **Mutation.** Commit a failed pass's marks, or keep marks across a
+    /// restart: this fails.
+    #[test]
+    fn a_failed_pass_commits_nothing() {
+        let (_, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let (mut pool, lanes, origins) = stepped_ring_pool(64, end);
+        let count = lanes.lanes().len();
+        let failed = pool.take_marks(std::iter::once((0, end + 64)));
+        // the pass failed: nothing committed, the seat recorded as holding nothing, its next step from zero
+        pool.set_held(0, 0);
+        assert_eq!(
+            pool.lane_rows(0)
+                .expect("rows")
+                .iter()
+                .map(|lane| lane.origin)
+                .collect::<Vec<_>>(),
+            origins[..count].to_vec(),
+            "no head moved"
+        );
+        pool.restart_rings(0).expect("from zero");
+        assert!(pool.commit_marks(failed).expect("stale").is_empty());
+        assert_eq!(pool.free_blocks(), pool.pool_blocks());
+    }
+
+    /// **A seat with a ring runs at most `RING_CHAIN` chained passes before its chain drains** (decision 4): the next is
+    /// refused, another seat's is not; rounds completed before the chain drains commit nothing; once it drains every
+    /// round's marks are answered, and their commit starts the count again. A pool of one lane never refuses a chain.
+    /// **Mutation.** Count no chained pass, answer marks before the chain drains, or keep the count after a commit: this
+    /// fails.
+    #[test]
+    fn a_ring_seats_chain_is_refused_after_ring_chain_passes_until_it_drains() {
+        let (_, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let (mut pool, _, _) = stepped_ring_pool(64, end);
+        for pass in 0..tenta_pool_runtime::RING_CHAIN {
+            assert!(!pool.chain_refused(std::iter::once(0)), "pass {pass}");
+            let marks = pool.take_marks(std::iter::once((0, end + pass)));
+            pool.chain_submitted(marks, std::iter::once(0));
+            pool.set_held(0, end + pass + 1);
+        }
+        assert!(pool.chain_refused(std::iter::once(0)));
+        assert!(
+            !pool.chain_refused(std::iter::once(1)),
+            "another seat's chain"
+        );
+        for _ in 1..tenta_pool_runtime::RING_CHAIN {
+            assert!(pool.chain_completed(true, false).is_empty(), "not drained");
+        }
+        let marks = pool.chain_completed(true, true);
+        assert_eq!(
+            marks.len(),
+            tenta_pool_runtime::RING_CHAIN,
+            "a mark a round"
+        );
+        pool.commit_marks(marks).expect("committed");
+        assert!(
+            !pool.chain_refused(std::iter::once(0)),
+            "the count starts again"
+        );
+
+        let mut plain = NvidiaSeatPool::new(1, 64, 4, 1024).expect("a pool");
+        for _ in 0..2 * tenta_pool_runtime::RING_CHAIN {
+            let marks = plain.take_marks(std::iter::once((0, 0)));
+            assert!(marks.is_empty(), "one lane takes no mark");
+            plain.chain_submitted(marks, std::iter::once(0));
+        }
+        assert!(!plain.chain_refused(std::iter::once(0)));
+    }
+
+    /// **A seat's chain count goes with its request** (decision 4's `C`): `RING_CHAIN` chained passes that failed before
+    /// the chain drained commit nothing, so the count stood and the seat's next request was refused a chain until a plain
+    /// step committed; a restart at zero and a release forget it, another seat's count stands. **Mutation.** Forget no
+    /// count in `restart_rings` or in `release`, or forget every seat's: this fails.
+    #[test]
+    fn a_restarted_or_released_ring_seat_forgets_its_chain() {
+        let (_, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let (mut pool, _, _) = stepped_ring_pool(64, end);
+        let chain = |pool: &mut NvidiaSeatPool| {
+            for _ in 0..tenta_pool_runtime::RING_CHAIN {
+                pool.chain_submitted(Vec::new(), [0, 1].into_iter());
+            }
+            // every round failed: the chain drains with nothing to commit
+            for round in 1..=tenta_pool_runtime::RING_CHAIN {
+                let drained = round == tenta_pool_runtime::RING_CHAIN;
+                assert!(pool.chain_completed(false, drained).is_empty());
+            }
+        };
+        chain(&mut pool);
+        assert!(pool.chain_refused(std::iter::once(0)), "the count stood");
+        pool.set_held(0, 0);
+        pool.restart_rings(0).expect("from zero");
+        assert!(!pool.chain_refused(std::iter::once(0)), "restarted");
+        assert!(
+            pool.chain_refused(std::iter::once(1)),
+            "seat 1's count stands"
+        );
+        chain(&mut pool);
+        assert!(pool.chain_refused(std::iter::once(0)));
+        pool.release(0).expect("released");
+        assert!(!pool.chain_refused(std::iter::once(0)), "released");
+        assert!(pool.chain_refused(std::iter::once(1)));
+        pool.release(1).expect("released");
+        assert!(!pool.chain_refused([0, 1].into_iter()));
+    }
+
+    /// **The spill order's recency and pin are a seat's every lane region** (ABI 53; road (3b), decision 9): the shared
+    /// pool keeps them a region, so a seat of E2B's three lanes stamped or pinned as one region marked another seat's lane.
+    /// Stamping seat 1 stamps its three regions and no other; pinning seat 2 pins its three and no other; its release lifts
+    /// them. A pool of one lane stamps and pins the seat's own region, as before. **Mutation.** Stamp or pin `seat` as a
+    /// region: this fails.
+    #[test]
+    fn a_ring_seat_is_stamped_and_pinned_over_every_lane() {
+        let (lanes, _, window) = e2b_lanes();
+        let count = lanes.lanes().len();
+        let mut pool = NvidiaSeatPool::in_lanes(
+            3,
+            2 * window,
+            3 * count * 2 * window / BLOCK,
+            1,
+            (Some(&lanes), 256),
+        )
+        .expect("a ring pool");
+        let regions = |seat: usize| (seat * count..(seat + 1) * count).collect::<Vec<_>>();
+        assert_eq!(
+            pool.pool
+                .lanes
+                .lane_regions(1)
+                .into_iter()
+                .map(|(region, _)| region)
+                .collect::<Vec<_>>(),
+            regions(1)
+        );
+        pool.stamp(1);
+        let stamped: Vec<usize> = (0..3 * count)
+            .filter(|&region| pool.pool.kv_use.last_mapped[region] > 0)
+            .collect();
+        assert_eq!(stamped, regions(1), "seat 1's lanes and no other seat's");
+        pool.pin(2, true).expect("pinned");
+        let pinned: Vec<usize> = (0..3 * count)
+            .filter(|&region| pool.pool.kv_use.is_pinned(region))
+            .collect();
+        assert_eq!(pinned, regions(2), "seat 2's lanes and no other seat's");
+        pool.release(2).expect("released");
+        assert!((0..3 * count).all(|region| !pool.pool.kv_use.is_pinned(region)));
+
+        let mut plain = NvidiaSeatPool::new(3, 64, 12, 1024).expect("a pool");
+        plain.stamp(1);
+        plain.pin(2, true).expect("pinned");
+        assert_eq!(plain.pool.kv_use.last_mapped, vec![0, 1, 0]);
+        assert_eq!(plain.pool.kv_use.pinned, vec![false, false, true]);
+    }
+
+    /// **The word a ring pool is bound for lies from a chain's rows to the widest pass**, refused by name otherwise
+    /// (`NOT_COMPUTED`, the load's refusal); it is bound before anything is promised (`INVALID` after). One lane takes any
+    /// word. **Mutation.** Bind a ring pool to a word below `RING_CHAIN` or past the widest pass, or rebind a pool in use:
+    /// this fails.
+    #[test]
+    fn a_ring_pools_word_lies_between_a_chain_and_the_widest_pass() {
+        let (lanes, _, window) = e2b_lanes();
+        let count = lanes.lanes().len();
+        assert!(matches!(
+            NvidiaSeatPool::in_lanes(1, window, count * window / BLOCK, 1, (Some(&lanes), 8)),
+            Err(NvidiaRefusal::NotComputed(_))
+        ));
+        let mut pool = NvidiaSeatPool::in_lanes(
+            1,
+            2 * window,
+            2 * count * window / BLOCK,
+            1,
+            (Some(&lanes), 256),
+        )
+        .expect("a ring pool");
+        for word in [tenta_pool_runtime::RING_CHAIN - 1, 257] {
+            assert!(
+                matches!(pool.bind_word(&lanes, word, 256), Err(NvidiaRefusal::NotComputed(why)) if why.contains("decision 4")),
+                "{word} rows"
+            );
+        }
+        pool.bind_word(&lanes, tenta_pool_runtime::RING_CHAIN, 256)
+            .expect("a chain's rows");
+        pool.bind_word(&lanes, 256, 256).expect("the widest pass");
+        pool.set_rewinds(true);
+        pool.map_and_rows(0, 16).expect("a block");
+        assert!(matches!(
+            pool.bind_word(&lanes, 64, 256),
+            Err(NvidiaRefusal::InvalidCall(_))
+        ));
+        let mut plain = NvidiaSeatPool::new(1, 64, 4, 1024).expect("a pool");
+        plain
+            .bind_word(&lanes, 8, 256)
+            .expect("one lane holds no ring");
+        plain
+            .admit_ring_step(0, 0, 4096)
+            .expect("one lane takes any piece");
+    }
+
+    /// **A pool of one lane is the pool it was**: built from no lanes or from one, every mapping answers the seat's own row
+    /// at origin zero as [`NvidiaSeatPool::map_and_row`] does, a cut answers no lane rows, a pass takes no mark and a
+    /// commit of none moves nothing (the rest of this module's tests are the proof of its figures). **Mutation.** Lay a
+    /// pool of one lane out by lanes, or answer a row of another region: this fails.
+    #[test]
+    fn one_lane_is_the_pool_it_was() {
+        let one = tenta_pool_runtime::KvRows::of(
+            &tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes")[0].0,
+        )
+        .expect("the rows")
+        .one_lane();
+        for kv in [None, Some(&one)] {
+            let mut pool = NvidiaSeatPool::in_lanes(2, 60, 5, 1024, (kv, 256)).expect("a pool");
+            let mut twin = NvidiaSeatPool::new(2, 60, 5, 1024).expect("a pool");
+            assert_eq!(pool.lanes(), 1);
+            let rows = pool.map_and_rows(1, 20).expect("two blocks");
+            assert_eq!(
+                rows,
+                vec![LaneRow {
+                    region: 1,
+                    row: twin.map_and_row(1, 20).expect("two blocks"),
+                    origin: 0,
+                }]
+            );
+            assert!(pool.lane_rows(1).expect("rows").is_empty());
+            let marks = pool.take_marks(std::iter::once((1, 20)));
+            assert!(marks.is_empty());
+            assert!(pool.commit_marks(marks).expect("nothing").is_empty());
+            assert_eq!(
+                (pool.held_blocks(1), pool.free_blocks(), pool.admitted()),
+                (twin.held_blocks(1), twin.free_blocks(), twin.admitted())
+            );
+        }
+    }
+
+    /// **A handle of a seat of ring lanes holds every lane from the head its end begins it at, and adopts only there**
+    /// (ADR-0069 amendment of 2026-12-05, decision 7): E2B's lanes, seat 0 stepped through three windows; its handle at
+    /// its end holds exactly the blocks an image of that end reads, in the image's order, and takes no free block; seat 1
+    /// adopts it standing at that end, every lane's row from the handle's part with the lane's head as its origin, no
+    /// block its own; a list of another end's count is refused with seat 1 left empty; a share behind the seat's end,
+    /// past a window a ring dropped, is refused with no reference taken, so dropping the handle and releasing both seats
+    /// gives the whole pool back. **Mutation.** Share a ring from zero, adopt with zero origins, slice the handle by
+    /// `positions / 16`, or keep a reference of a refused share: this fails.
+    #[test]
+    fn a_ring_handle_shares_every_lane_from_its_head_and_adopts_only_at_its_end() {
+        let (_, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let (mut pool, lanes, _) = stepped_ring_pool(64, end);
+        let count = lanes.lanes().len();
+        let heads = heads_at(&lanes, end);
+        let all = pool.pool_blocks();
+        let free = pool.free_blocks();
+        let handle = pool
+            .share(0, end / BLOCK)
+            .expect("a handle at the seat's end");
+        assert_eq!(Some(handle.len()), pool.image_block_count(end));
+        assert!(
+            handle.len() < count * end / BLOCK,
+            "the rings' blocks below their heads are not the handle's"
+        );
+        assert_eq!(
+            handle,
+            pool.image_blocks(0, end).expect("the seat's image"),
+            "the handle is the image's blocks, in its order"
+        );
+        assert_eq!(pool.free_blocks(), free, "a share takes references only");
+
+        let rows = pool.adopt(1, end, &handle).expect("adopted at its end");
+        assert_eq!(
+            rows.iter().map(|lane| lane.region).collect::<Vec<_>>(),
+            (count..2 * count).collect::<Vec<_>>(),
+            "every lane of seat 1, in lane order"
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|lane| lane.origin as usize)
+                .collect::<Vec<_>>(),
+            heads,
+            "each lane's head is its origin"
+        );
+        assert_eq!(rows, pool.lane_rows(1).expect("rows"));
+        assert_eq!((pool.held(1), pool.held_blocks(1)), (end, end / BLOCK));
+        assert_eq!(
+            pool.image_blocks(1, end).expect("the adopted image"),
+            handle
+        );
+        assert_eq!(
+            pool.free_blocks(),
+            free,
+            "an adoption maps the handle's blocks"
+        );
+        assert_eq!(
+            pool.seat_sole_held(1),
+            Ok(0),
+            "every block of seat 1 is shared"
+        );
+
+        pool.release(1).expect("released");
+        assert!(
+            pool.adopt(1, end - BLOCK, &handle).is_err(),
+            "another end's count"
+        );
+        assert_eq!(pool.held_blocks(1), 0);
+        assert!(
+            pool.lane_rows(1)
+                .expect("rows")
+                .iter()
+                .all(|lane| lane.origin == 0),
+            "a refused adoption leaves no head"
+        );
+
+        let behind = pool.share(0, (end - window) / BLOCK);
+        assert!(behind.is_err(), "a ring dropped the window behind that end");
+        assert_eq!(
+            pool.unshare(&handle),
+            Ok(0),
+            "seat 0 still holds every block"
+        );
+        pool.release(0).expect("released");
+        assert_eq!(pool.free_blocks(), all, "no reference outlived its holder");
+    }
+
+    /// **An image of a seat of ring lanes may end inside a block, and its claim takes every lane from its head**
+    /// (ADR-0013 amendment of 2026-12-05, ring images): seat 0 stepped through three windows and cut one position back,
+    /// off the block grid; its image reads every lane from the head that end begins it at through the block the end lies
+    /// in, the count `image_block_count` names; a claim of it into the empty seat 1 lacks nothing, maps exactly that many
+    /// free blocks and answers every lane's row with its head as its origin; a second claim into the seat is refused with
+    /// nothing mapped. A pool of one lane names no image off its grid. **Mutation.** Read a ring from zero, refuse an end
+    /// off the grid, or claim from heads at zero: this fails.
+    #[test]
+    fn a_ring_image_off_the_block_grid_claims_every_lane_from_its_head() {
+        let (_, _, window) = e2b_lanes();
+        let (mut pool, lanes, _) = stepped_ring_pool(64, 3 * window);
+        let end = 3 * window - 1;
+        pool.truncate(0, end).expect("a cut the seat stands at");
+        assert_eq!(pool.held(0), end);
+        let heads = heads_at(&lanes, end);
+        let image = pool.image_blocks(0, end).expect("the seat's image");
+        let blocks = end.div_ceil(BLOCK);
+        assert_eq!(
+            image.len(),
+            heads.iter().map(|head| blocks - head).sum::<usize>()
+        );
+        assert_eq!(pool.image_block_count(end), Some(image.len()));
+
+        let free = pool.free_blocks();
+        assert_eq!(pool.image_blocks_short(1, end), Ok(0));
+        let (rows, claimed) = pool.claim_image(1, end).expect("claimed");
+        assert_eq!(claimed.len(), image.len());
+        assert_eq!(free - pool.free_blocks(), image.len());
+        assert!(claimed.iter().all(|block| !image.contains(block)));
+        assert_eq!(
+            rows.iter()
+                .map(|lane| lane.origin as usize)
+                .collect::<Vec<_>>(),
+            heads
+        );
+        assert_eq!(
+            pool.image_blocks(1, end).expect("the claimed image"),
+            claimed
+        );
+        let free = pool.free_blocks();
+        assert!(
+            pool.claim_image(1, end).is_err(),
+            "the seat holds the image"
+        );
+        assert_eq!(pool.free_blocks(), free);
+
+        let one = NvidiaSeatPool::new(2, 64, 8, 1024).expect("a pool of one lane");
+        assert_eq!(one.image_block_count(2 * BLOCK), Some(2));
+        assert_eq!(one.image_block_count(2 * BLOCK - 1), None);
+    }
+
+    /// **A step that starts a seat of ring lanes again from zero is admitted from its heads at zero** (ADR-0069 amendment
+    /// of 2026-12-05, decision 6): seat 0 stepped through three windows on a pool of exactly its promise, its handle held
+    /// at its end, so its restart gives no block back and its lanes from zero need fresh ones the pool lacks; the
+    /// admission of a run from zero (a prompt's and a decode step's at position zero) refuses it as short of blocks, with
+    /// nothing changed, where the seat's reach alone would grow by nothing; with the handle dropped the same run is admitted
+    /// and its restart maps. **Mutation.** Count a restart's growth from where the seat stands: this fails.
+    #[test]
+    fn a_restart_of_a_ring_seat_is_admitted_from_its_heads_at_zero() {
+        let (lanes, _, window) = e2b_lanes();
+        let end = 3 * window;
+        let word = 64;
+        let asked = lanes.request_blocks(end, word, BLOCK);
+        let (mut pool, _, _) =
+            stepped_ring_pool_of(word, end, end, asked.may_go_below + asked.card_only);
+        let count = lanes.lanes().len();
+        let handle = pool
+            .share(0, end / BLOCK)
+            .expect("a handle at the seat's end");
+        assert!(
+            pool.free_blocks() < count * word / BLOCK,
+            "the pool cannot map a restart beside the handle"
+        );
+        let (free, rows) = (pool.free_blocks(), pool.lane_rows(0).expect("rows"));
+        assert!(matches!(
+            pool.admit_runs(&[(0, 0, word)]),
+            Err(NvidiaRefusal::PoolBlocksShort { .. })
+        ));
+        assert!(matches!(
+            pool.admit_batch(&[(0, 1)]),
+            Err(NvidiaRefusal::PoolBlocksShort { .. })
+        ));
+        assert_eq!(
+            (
+                pool.free_blocks(),
+                pool.held(0),
+                pool.lane_rows(0).expect("rows")
+            ),
+            (free, end, rows),
+            "a refusal changes nothing"
+        );
+        assert_eq!(
+            pool.admit_runs(&[(0, end, end)]),
+            Ok(()),
+            "no growth past its end"
+        );
+
+        pool.unshare(&handle).expect("dropped");
+        assert_eq!(pool.admit_runs(&[(0, 0, word)]), Ok(()));
+        pool.restart_rings(0).expect("restarted");
+        let rows = pool.map_and_rows(0, word).expect("the restart maps");
+        assert!(rows.iter().all(|lane| lane.origin == 0));
+    }
+
+    /// **One lane shares, images and restarts as it did**: on a pool of one lane a handle is the seat's first blocks, an
+    /// adoption maps them as one row at origin zero, an image's blocks are the seat's first through its end and its claim
+    /// the row a mapping answers, and a run from zero is admitted as the batch of its reach.
+    #[test]
+    fn one_lane_shares_images_and_restarts_as_it_did() {
+        let mut pool = NvidiaSeatPool::new(3, 64, 12, 1024).expect("a pool");
+        pool.set_rewinds(true);
+        let row = pool.map_and_row(0, 40).expect("three blocks");
+        pool.set_held(0, 40);
+        assert_eq!(pool.image_blocks(0, 40).expect("blocks"), row[..3].to_vec());
+        let handle = pool.share(0, 2).expect("two blocks");
+        assert_eq!(handle, row[..2].to_vec());
+        let adopted = pool.adopt(1, 32, &handle).expect("adopted");
+        assert_eq!(
+            adopted,
+            vec![LaneRow {
+                region: 1,
+                row: pool.table_row(1).expect("row"),
+                origin: 0,
+            }]
+        );
+        assert_eq!(pool.held(1), 32);
+        let (rows, blocks) = pool.claim_image(2, 20).expect("claimed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].region, rows[0].origin), (2, 0));
+        assert_eq!(blocks, rows[0].row[..2].to_vec());
+        assert_eq!(pool.image_blocks_short(2, 20), Ok(0));
+        assert_eq!(
+            pool.admit_runs(&[(0, 0, 40)]),
+            pool.admit_batch(&[(0, 40)]),
+            "one lane's runs are its reaches"
+        );
     }
 
     /// **The ledger holds to the ABI's own admission**, and its cache is the pool's.

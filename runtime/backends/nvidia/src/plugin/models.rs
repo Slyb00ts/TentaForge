@@ -603,6 +603,73 @@ pub fn workspace_pool_blocks(
     Some(blocks.min(seats.saturating_mul(per_seat)))
 }
 
+/// **A policy over a pool laid out by `lanes`** (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05, decisions 2 and
+/// 5), answered as the regions (a lane of each of `seats` seats of `per_seat` blocks a region) and the policy over them, for
+/// [`workspace_pool_blocks`] in blocks of `block` positions. Both kinds the host names are cut at the blocks the regions and
+/// the programs address (`addressable`), the bytes past them memory no claim can reach:
+/// - **named positions** (`POOL_POSITIONS`) are `L` lane positions a position (`tenta_pool_runtime::lane_pool`);
+/// - **every seat's whole window** (`POOL_WHOLE`) is what a seat's request at its window is promised, the shared
+///   definition `SeatLanes::reserve` promises by (`KvLanes::request_blocks`: a full lane its window, a ring its ring for
+///   the prompt word the seal binds, the policy's chunk under the engine's widest pass `widest`), named in lane positions.
+///   Every lane's whole window priced E2B's rings as full lanes, so a 131,072-position window passed the table's reach
+///   from six seats.
+///
+/// # Errors
+/// [`NvidiaRefusal::NotComputed`] for a prompt word the rings cannot be cut for (the seal's refusal, by name);
+/// [`NvidiaRefusal::TooLarge`] for a figure past the address space.
+fn lane_pool_policy(
+    policy: &WorkspacePolicyRepr,
+    lanes: &tenta_pool_runtime::KvLanes,
+    (seats, per_seat): (u64, u64),
+    (block, addressable): (u64, u64),
+    widest: usize,
+) -> NvidiaResult<(u64, WorkspacePolicyRepr)> {
+    let count = lanes.lanes().len();
+    let regions = seats.saturating_mul(count as u64);
+    let most_blocks = regions.saturating_mul(per_seat).min(addressable);
+    let most =
+        usize::try_from(most_blocks.saturating_mul(block)).map_err(|_| NvidiaRefusal::TooLarge)?;
+    let positions_of = |value: u64| usize::try_from(value).map_err(|_| NvidiaRefusal::TooLarge);
+    let mut asked = *policy;
+    match policy.pool_kind {
+        WorkspacePolicyRepr::POOL_POSITIONS => {
+            let tenta_placement_host::KvPoolSize::Positions(lane_positions) =
+                tenta_pool_runtime::lane_pool(
+                    tenta_placement_host::KvPoolSize::Positions(positions_of(policy.pool_value)?),
+                    count,
+                    most,
+                )
+                .map_err(|_| NvidiaRefusal::TooLarge)?
+            else {
+                return Err(NvidiaRefusal::TooLarge);
+            };
+            asked.pool_value = lane_positions as u64;
+        }
+        WorkspacePolicyRepr::POOL_WHOLE => {
+            let word = tenta_pool_runtime::ring_word_rows(
+                count,
+                positions_of(policy.prefill_chunk_tokens)?,
+                widest,
+            )
+            .map_err(|error| NvidiaRefusal::NotComputed(error.to_string()))?;
+            let seat_blocks = lanes
+                .request_blocks(
+                    positions_of(per_seat.saturating_mul(block))?,
+                    word,
+                    positions_of(block)?,
+                )
+                .total() as u64;
+            asked.pool_kind = WorkspacePolicyRepr::POOL_POSITIONS;
+            asked.pool_value = seats
+                .saturating_mul(seat_blocks)
+                .min(most_blocks)
+                .saturating_mul(block);
+        }
+        _ => {}
+    }
+    Ok((regions, asked))
+}
+
 /// **The pool the seal builds**: the workspace's (`limits.pool_blocks`), but for a decoder's (a profile `seal_engine` builds
 /// the hybrid or the dense engine for: no Whisper, vision tower or encoder) E4M3 pool under one budget, which
 /// holds what [`workspace_pool_blocks`] answers `policy` at its E4M3 block's bytes over every attention layer of `shape`,
@@ -770,9 +837,23 @@ fn plan_workspace(
             u64::from(shape.kv_heads) * u64::from(shape.head_dim)
         })
     };
+    // **a Gemma 4 pool laid out by lanes** (ADR-0069 amendment of 2026-12-05, decision 2) holds a table region a lane of
+    // each seat, its block one lane's rows (`block_bytes` over the engine shape's lane width): its policy is asked in lane
+    // terms ([`lane_pool_policy`]). Every other model's pool is asked as it is.
+    let lanes = crate::plugin::placement::gemma4_kv_lanes(&snapshot.shape);
+    let (regions, asked) = match &lanes {
+        Some(lanes) => lane_pool_policy(
+            policy,
+            lanes,
+            (seats, per_seat),
+            (block, addressable),
+            limits.max_rows,
+        )?,
+        None => (seats, *policy),
+    };
     let mut blocks = workspace_pool_blocks(
-        policy,
-        (seats, per_seat),
+        &asked,
+        (regions, per_seat),
         block,
         block_bytes,
         spare,
@@ -1503,10 +1584,17 @@ impl Models {
             _ => None,
         };
         let reuse_grid = StepEngine::prompt_cut_grid(&engine);
+        // the host's prompt word of one seat, what a ring pool's rings are cut for
+        let word_rows = self
+            .workspaces
+            .get(&workspace_raw)
+            .map_or(placement::NVIDIA_PROMPT_PASS, |workspace| {
+                workspace.policy.prefill_chunk_tokens
+            });
         let (served, taken_store) = crate::plugin::span::served_for_seal(
             engine,
             &shape,
-            &limits,
+            (&limits, word_rows),
             pool_budget,
             planned_store.map(|granted| (granted, kv_e4m3)),
             planned_cap,
@@ -3312,6 +3400,58 @@ mod tests {
             blocks(WorkspacePolicyRepr::POOL_POSITIONS, 458_591 * 16, 0),
             458_591
         );
+    }
+
+    /// **A whole pool of ring lanes is every seat's promise, at most the table's reach** (decision 5): E2B (two rings of
+    /// 512 positions beside one full lane) at a 131,072-position window was priced at every lane's whole window, 3 × 8,193
+    /// blocks a seat, so six seats passed the table's 131,072 blocks and the plan refused `PoolPastTheAddressable`; a seat
+    /// now costs its full lane's 8,193 blocks and two rings of 49 (a 256-row prompt word), so eight seats take exactly
+    /// their promises and sixteen are admitted at the table's reach (their full lanes alone are 131,088 blocks). A word the
+    /// rings cannot be cut for is the seal's refusal, by name. **Mutation.** Price every lane at its whole window, or drop
+    /// the cap: this fails.
+    #[test]
+    fn a_whole_pool_of_ring_lanes_is_every_seats_promise() {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .next()
+            .expect("E2B");
+        let lanes = tenta_pool_runtime::KvRows::of(&shape)
+            .expect("rows")
+            .lanes();
+        assert_eq!(lanes.lanes().len(), 3);
+        let addressable = crate::dense::GEMMA4_BLOCK_OFFSET.addressable_blocks(&[]) as u64;
+        assert_eq!(addressable, 131_072);
+        let per_seat = 131_072 / 16 + 1;
+        let ring = tenta_pool_runtime::ring_blocks(512, 256, 16) as u64;
+        assert_eq!(ring, 49);
+        let blocks = |seats: u32, chunk: u64| {
+            let mut policy = pool_policy(WorkspacePolicyRepr::POOL_WHOLE, 0);
+            policy.seats = seats;
+            policy.selected_context = 131_072;
+            policy.prefill_chunk_tokens = chunk;
+            let (regions, asked) = lane_pool_policy(
+                &policy,
+                &lanes,
+                (u64::from(seats), per_seat),
+                (16, addressable),
+                512,
+            )?;
+            assert_eq!(regions, 3 * u64::from(seats));
+            Ok::<_, NvidiaRefusal>(
+                workspace_pool_blocks(&asked, (regions, per_seat), 16, 1, 0, addressable)
+                    .expect("a pool"),
+            )
+        };
+        assert!(
+            6 * 3 * per_seat > addressable,
+            "every lane's window refused"
+        );
+        assert_eq!(blocks(8, 256).expect("eight"), 8 * (per_seat + 2 * ring));
+        let sixteen = blocks(16, 256).expect("sixteen");
+        assert!(16 * per_seat > addressable);
+        assert_eq!(sixteen, addressable, "admitted at the table's reach");
+        assert!(matches!(blocks(16, 8), Err(NvidiaRefusal::NotComputed(_))));
     }
 
     /// **A drafter's image is lent to one attach and given back with it** (TF-P02-104, 2026-11-16), through the

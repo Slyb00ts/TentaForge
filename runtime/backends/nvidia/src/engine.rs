@@ -85,6 +85,7 @@ use crate::emitter::kernels::{
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values, split_mxfp4};
 use crate::row_staging::TableRuns;
+use crate::weight_fill::{Pull, WeightFill, WeightForm};
 use lane::SideLane;
 use tenta_cache::one_budget::PoolMode;
 
@@ -388,6 +389,61 @@ pub trait WeightSource {
     fn kind(&mut self, _name: &str) -> R<WeightKind> {
         Ok(WeightKind::Mxfp4)
     }
+    /// **A matrix's `k` (elements a row) and `n` (rows)**, as an engine cut before its weights arrive plans their
+    /// buffers by; a vector's elements and one row. The default reads a matrix whole as its kind (an MXFP4 kind,
+    /// the default's, tried as a K-quant first), so it answers no vector or BF16 table of a source that keeps the default
+    /// kind; every source that serves (a GGUF file, a load's records, a tensor group's shard) answers from the
+    /// tensors' shapes without reading them.
+    ///
+    /// # Errors
+    /// An unknown tensor, or one the default cannot read.
+    fn dims(&mut self, name: &str) -> R<(u32, u32)> {
+        Ok(match self.kind(name)? {
+            WeightKind::Nvfp4 => {
+                let w = self.nvfp4(name)?;
+                (w.k, w.n)
+            }
+            WeightKind::Q8 => {
+                let w = self.q8(name)?;
+                (w.k, w.n)
+            }
+            WeightKind::Fp8 => {
+                let w = self.fp8(name)?;
+                (w.k, w.n)
+            }
+            WeightKind::Bf16 => {
+                let w = self.bf16_matrix(name)?;
+                (w.k, w.n)
+            }
+            WeightKind::Mxfp4 => match self.kquant(name) {
+                Ok(w) => (w.k, w.n),
+                Err(_) => {
+                    let w = self.mxfp4(name)?;
+                    (w.k, w.n)
+                }
+            },
+            WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K => {
+                let w = self.kquant(name)?;
+                (w.k, w.n)
+            }
+        })
+    }
+    /// **An MLX affine matrix's `k`, `n` and group**, as a cut plans it. The default reads the matrix whole.
+    ///
+    /// # Errors
+    /// What [`Self::affine`] refuses.
+    fn affine_shape(&mut self, name: &str) -> R<(u32, u32, u32)> {
+        let w = self.affine(name)?;
+        Ok((w.k, w.n, w.group))
+    }
+    /// **An NVFP4 matrix's tensor scale** (its `.scale` companion, 1 where it has none), without its codes. The
+    /// default reads the matrix whole.
+    ///
+    /// # Errors
+    /// What [`Self::nvfp4`] refuses.
+    fn nvfp4_scale2(&mut self, name: &str) -> R<f32> {
+        Ok(self.nvfp4(name)?.scale2)
+    }
     /// A matrix stored as NVFP4.
     ///
     /// # Errors
@@ -486,6 +542,22 @@ impl WeightSource for GgufSource<'_> {
         }
     }
 
+    fn nvfp4_scale2(&mut self, name: &str) -> R<f32> {
+        if !self.0.tensors.contains_key(name) {
+            return Err(EngineError(format!("no tensor {name}")));
+        }
+        let scale_name = name.replace(".weight", ".scale");
+        // a matrix with no tensor scale is unscaled
+        if self.0.tensors.contains_key(&scale_name) {
+            f32_values(&self.0.read_tensor(&scale_name).map_err(fail)?)
+                .first()
+                .copied()
+                .ok_or_else(|| EngineError(format!("{scale_name} is empty")))
+        } else {
+            Ok(1.0)
+        }
+    }
+
     fn nvfp4(&mut self, name: &str) -> R<Nvfp4Weight> {
         let dims = self
             .0
@@ -512,6 +584,20 @@ impl WeightSource for GgufSource<'_> {
             k: u32::try_from(dims[0]).map_err(fail)?,
             n: u32::try_from(dims[1]).map_err(fail)?,
         })
+    }
+
+    fn dims(&mut self, name: &str) -> R<(u32, u32)> {
+        let dims = &self
+            .0
+            .tensors
+            .get(name)
+            .ok_or_else(|| EngineError(format!("no tensor {name}")))?
+            .dims;
+        Ok((
+            u32::try_from(dims[0]).map_err(fail)?,
+            // a vector is one row
+            u32::try_from(dims.get(1).copied().unwrap_or(1)).map_err(fail)?,
+        ))
     }
 
     fn kquant(&mut self, name: &str) -> R<KQuantWeight> {
@@ -1604,141 +1690,164 @@ enum Table {
     Q6KRows(DeviceBuffer),
 }
 
-fn weight(card: &Arc<Card>, source: &mut dyn WeightSource, name: &str) -> R<Mxfp4> {
-    weight_cut(card, source, name, mxfp4_gemm_s8::CANONICAL_PIECES)
+fn weight(
+    card: &Arc<Card>,
+    source: &mut dyn WeightSource,
+    fill: &mut WeightFill,
+    name: &str,
+) -> R<Mxfp4> {
+    weight_cut(card, source, fill, name, mxfp4_gemm_s8::CANONICAL_PIECES)
 }
 
+/// **A matrix cut**: planned from the source's kind and shape (nothing of it read), its codes and scales allocated
+/// unwritten, and named in `fill` in the form its product reads.
 fn weight_cut(
     card: &Arc<Card>,
     source: &mut dyn WeightSource,
+    fill: &mut WeightFill,
     name: &str,
     pieces: u32,
 ) -> R<Mxfp4> {
-    match source.kind(name)? {
+    let kind = source.kind(name)?;
+    let (k, n) = source.dims(name)?;
+    let (ku, nu) = (k as usize, n as usize);
+    let whole = |rows: u32, columns: u32| n.is_multiple_of(rows) && k.is_multiple_of(columns);
+    let mut split = |form: WeightForm,
+                     pull: Pull,
+                     (data, scale): (usize, usize)|
+     -> R<(DeviceBuffer, DeviceBuffer)> {
+        let codes = held::weight_of(card, data)?;
+        let scales = held::weight_of(card, scale)?;
+        fill.name_split(name, (&codes, &scales), (data, scale), (form, pull))?;
+        Ok((codes, scales))
+    };
+    let matrix = |data, scale, kind, scale2| Mxfp4 {
+        data,
+        scale,
+        k,
+        n,
+        pieces,
+        kind,
+        scale2,
+    };
+    match kind {
         WeightKind::Nvfp4 => {
-            let w = source.nvfp4(name)?;
             if matches!(target_of(card)?, Target::Sm86 | Target::Sm89) {
                 return Err(EngineError(format!(
                     "{name}: NVFP4 needs the block-scaled matrix unit"
                 )));
             }
-            return Ok(Mxfp4 {
-                data: held::upload_weight(
-                    card,
-                    &mxfp4_gemm::tile_major_repack(&w.data, w.n as usize, w.k as usize),
-                )?,
-                scale: held::upload_weight(card, &w.scale)?,
-                k: w.k,
-                n: w.n,
-                pieces,
-                kind: WeightKind::Nvfp4,
-                scale2: w.scale2,
-            });
-        }
-        WeightKind::Q8 => {
-            let w = source.q8(name)?;
-            let scales: Vec<u8> = w.scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-            return Ok(Mxfp4 {
-                data: held::upload_weight(
-                    card,
-                    &q8_gemm::q8_tile_major_repack(&w.codes, w.n as usize, w.k as usize),
-                )?,
-                scale: held::upload_weight(card, &scales)?,
-                k: w.k,
-                n: w.n,
-                pieces,
-                kind: WeightKind::Q8,
-                scale2: 1.0,
-            });
-        }
-        WeightKind::Bf16 => {
-            let w = source.bf16_matrix(name)?;
-            if w.n % 16 != 0 || w.k % 64 != 0 || pieces != 8 {
+            if !whole(16, 64) {
                 return Err(EngineError(format!(
-                    "{name}: a BF16 matrix of {} rows by {} columns",
-                    w.n, w.k
+                    "{name}: an NVFP4 matrix of {n} rows by {k} columns"
                 )));
             }
-            return Ok(Mxfp4 {
-                data: held::upload_weight(card, &w.bytes)?,
-                scale: held::upload_weight(card, &[0u8; 16])?,
-                k: w.k,
-                n: w.n,
-                pieces,
-                kind: WeightKind::Bf16,
-                scale2: 1.0,
-            });
+            let scale2 = source.nvfp4_scale2(name)?;
+            let (data, scale) = split(
+                WeightForm::Nvfp4Tiles { k },
+                Pull::Nvfp4,
+                (nu * ku / 2, nu * ku / 16),
+            )?;
+            Ok(matrix(data, scale, WeightKind::Nvfp4, scale2))
+        }
+        WeightKind::Q8 => {
+            if !whole(16, 32) {
+                return Err(EngineError(format!(
+                    "{name}: a Q8_0 matrix of {n} rows by {k} columns"
+                )));
+            }
+            let (data, scale) = split(
+                WeightForm::Q8Tiles { k },
+                Pull::Q8,
+                (nu * ku, nu * ku / 32 * 4),
+            )?;
+            Ok(matrix(data, scale, WeightKind::Q8, 1.0))
+        }
+        WeightKind::Bf16 => {
+            if !whole(16, 64) || pieces != 8 {
+                return Err(EngineError(format!(
+                    "{name}: a BF16 matrix of {n} rows by {k} columns"
+                )));
+            }
+            let data = held::weight_of(card, nu * ku * 2)?;
+            fill.name(
+                name,
+                &data,
+                (0, nu * ku * 2),
+                (WeightForm::Plain { step: 512, k }, Pull::Bf16),
+            )?;
+            Ok(matrix(
+                data,
+                held::upload_weight(card, &[0u8; 16])?,
+                WeightKind::Bf16,
+                1.0,
+            ))
         }
         WeightKind::Fp8 => {
-            let w = source.fp8(name)?;
             if !target_of(card)?.supports_fp8_mma() || pieces != 8 {
                 return Err(EngineError(format!(
                     "{name}: FP8 needs the E4M3 matrix unit and a whole card"
                 )));
             }
-            let scales: Vec<u8> = w.scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-            return Ok(Mxfp4 {
-                data: held::upload_weight(
-                    card,
-                    &q8_gemm::q8_tile_major_repack(&w.codes, w.n as usize, w.k as usize),
-                )?,
-                scale: held::upload_weight(card, &scales)?,
-                k: w.k,
-                n: w.n,
-                pieces,
-                kind: WeightKind::Fp8,
-                scale2: 1.0,
-            });
-        }
-        kind @ (WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K) => {
-            let w = source.kquant(name)?;
-            if !w.k.is_multiple_of(256) || !w.n.is_multiple_of(16) {
+            if !whole(16, 32) {
                 return Err(EngineError(format!(
-                    "{name}: a K-quant matrix of {} by {}",
-                    w.n, w.k
+                    "{name}: an FP8 matrix of {n} rows by {k} columns"
                 )));
             }
-            let tiles = if kind == WeightKind::Q4K {
-                kquant_gemm::repack_q4k(&w.raw, w.n as usize, w.k as usize)
-            } else if kind == WeightKind::Q5K {
-                kquant_gemm::repack_q5k(&w.raw, w.n as usize, w.k as usize)
-            } else {
-                kquant_gemm::repack_q6k(&w.raw, w.n as usize, w.k as usize)
-            };
-            return Ok(Mxfp4 {
-                data: held::upload_weight(card, &tiles)?,
-                scale: held::upload_weight(card, &[0u8; 16])?,
-                k: w.k,
-                n: w.n,
-                pieces,
-                kind,
-                scale2: 1.0,
-            });
+            let (data, scale) = split(WeightForm::Fp8Tiles { k }, Pull::Fp8, (nu * ku, nu * 4))?;
+            Ok(matrix(data, scale, WeightKind::Fp8, 1.0))
         }
-        WeightKind::Mxfp4 => {}
+        kind @ (WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K) => {
+            if !whole(16, 256) {
+                return Err(EngineError(format!(
+                    "{name}: a K-quant matrix of {n} by {k}"
+                )));
+            }
+            let (form, block) = match kind {
+                WeightKind::Q4K => (WeightForm::Q4kTiles { k }, 144),
+                WeightKind::Q5K => (WeightForm::Q5kTiles { k }, 176),
+                _ => (WeightForm::Q6kTiles { k }, 210),
+            };
+            let bytes = nu * ku / 256 * block;
+            let data = held::weight_of(card, bytes)?;
+            fill.name(name, &data, (0, bytes), (form, Pull::KQuantRows))?;
+            Ok(matrix(
+                data,
+                held::upload_weight(card, &[0u8; 16])?,
+                kind,
+                1.0,
+            ))
+        }
+        WeightKind::Mxfp4 => {
+            let s8 = matches!(target_of(card)?, Target::Sm86 | Target::Sm89);
+            if !whole(16, if s8 { 32 } else { 64 }) {
+                return Err(EngineError(format!(
+                    "{name}: an MXFP4 matrix of {n} rows by {k} columns"
+                )));
+            }
+            let form = if s8 {
+                WeightForm::Mxfp4S8 { k }
+            } else {
+                WeightForm::Mxfp4Tiles { k }
+            };
+            let (data, scale) = split(form, Pull::Mxfp4, (nu * ku / 2, nu * ku / 32))?;
+            Ok(matrix(data, scale, WeightKind::Mxfp4, 1.0))
+        }
     }
-    let w = source.mxfp4(name)?;
-    let (data, scale) = if matches!(target_of(card)?, Target::Sm86 | Target::Sm89) {
-        mxfp4_gemm_s8::repack_weights(&w.data, &w.scale, w.n as usize, w.k as usize)
-    } else {
-        (
-            mxfp4_gemm::tile_major_repack(&w.data, w.n as usize, w.k as usize),
-            w.scale,
-        )
-    };
-    Ok(Mxfp4 {
-        data: held::upload_weight(card, &data)?,
-        scale: held::upload_weight(card, &scale)?,
-        k: w.k,
-        n: w.n,
-        pieces,
-        kind: WeightKind::Mxfp4,
-        scale2: 1.0,
-    })
 }
 
-fn vector(card: &Arc<Card>, source: &mut dyn WeightSource, name: &str) -> R<DeviceBuffer> {
-    held::upload_weight(card, &source.f32s(name)?)
+/// **A vector cut**: its `f32` values' bytes allocated unwritten and named in `fill`.
+fn vector(
+    card: &Arc<Card>,
+    source: &mut dyn WeightSource,
+    fill: &mut WeightFill,
+    name: &str,
+) -> R<DeviceBuffer> {
+    let (k, n) = source.dims(name)?;
+    let bytes = k as usize * n as usize * 4;
+    let buffer = held::weight_of(card, bytes)?;
+    fill.name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::F32s))?;
+    Ok(buffer)
 }
 
 enum Mixer {
@@ -2686,6 +2795,7 @@ impl Engine {
                 error
             }
         })
+        .and_then(|(engine, fill)| engine.filled(fill, file))
     }
 
     /// [`Self::from_source`] for one rank of a tensor group: `source` answers the rank's shards, `shape` is the
@@ -2727,8 +2837,24 @@ impl Engine {
                 error
             }
         })
+        .and_then(|(engine, fill)| engine.filled(fill, file))
     }
 
+    /// **The cut engine filled from `source` read whole**: every destination its cut named, an embedding the host
+    /// keeps taken from its host destination.
+    fn filled(mut self, mut fill: WeightFill, source: &mut dyn WeightSource) -> R<Self> {
+        fill.fill_from(source)?;
+        if let Some(host) = self.host_embedding.as_mut() {
+            host.bytes = fill
+                .take_host("token_embd.weight")
+                .ok_or("the host embedding has no destination")?;
+        }
+        Ok(self)
+    }
+
+    /// **The engine cut**: every kernel, step buffer, pool and weight allocated, the weights not yet written; the
+    /// [`WeightFill`] names each weight's destination, by its name, for its bytes as they arrive. `file` is asked only
+    /// each tensor's kind and shape (and an NVFP4 matrix's tensor scale).
     #[allow(clippy::too_many_arguments)]
     fn build(
         card: &Arc<Card>,
@@ -2740,7 +2866,7 @@ impl Engine {
         state_format: recurrence::StateFormat,
         kv_e4m3: bool,
         one_budget: bool,
-    ) -> R<Self> {
+    ) -> R<(Self, WeightFill)> {
         let shape = *shape;
         let split_pieces = exchange
             .as_ref()
@@ -3319,39 +3445,59 @@ impl Engine {
             },
             _modules: keep,
         };
+        let mut fill = WeightFill::default();
         let mut host_embedding: Option<HostEmbedding> = None;
-        let mut tied_embedding: Option<KQuantWeight> = None;
+        // a model with no `output.weight` ties its head to the Q6_K embedding's rows: their `(k, n)`
+        let mut tied_embedding: Option<(u32, u32)> = None;
         let embedding = match file.kind("token_embd.weight") {
             Ok(WeightKind::Q8) => {
-                let w = file.q8("token_embd.weight")?;
-                let scales: Vec<u8> = w.scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-                Table::Q8 {
-                    codes: held::upload_weight(card, &w.codes)?,
-                    scales: held::upload_weight(card, &scales)?,
-                }
-            }
-            Ok(kind @ (WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K)) => {
-                let w = file.kquant("token_embd.weight")?;
-                if w.k != shape.hidden || !w.k.is_multiple_of(256) {
+                let (k, n) = file.dims("token_embd.weight")?;
+                if !k.is_multiple_of(32) {
                     return Err(EngineError(format!(
-                        "a K-quant embedding of {} columns does not fit the model",
-                        w.k
+                        "a Q8_0 embedding of {k} columns is not whole blocks"
                     )));
                 }
-                // a model with no `output.weight` ties its head to the Q6_K embedding's rows
+                let (data, scale) = (n as usize * k as usize, n as usize * k as usize / 32 * 4);
+                let codes = held::weight_of(card, data)?;
+                let scales = held::weight_of(card, scale)?;
+                fill.name_split(
+                    "token_embd.weight",
+                    (&codes, &scales),
+                    (data, scale),
+                    (WeightForm::Q8Rows { k }, Pull::Q8),
+                )?;
+                Table::Q8 { codes, scales }
+            }
+            Ok(kind @ (WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K)) => {
+                let (k, n) = file.dims("token_embd.weight")?;
+                if k != shape.hidden || !k.is_multiple_of(256) {
+                    return Err(EngineError(format!(
+                        "a K-quant embedding of {k} columns does not fit the model"
+                    )));
+                }
                 let tied = kind == WeightKind::Q6K && file.kind("output.weight").is_err();
                 let (block_bytes, d_at) = match kind {
                     WeightKind::Q4K => (144_usize, 0_usize),
                     WeightKind::Q5K => (176, 0),
                     _ => (210, 208),
                 };
+                let row_bytes = k as usize / 256 * block_bytes;
+                let raw_bytes = n as usize * row_bytes;
+                let form = (
+                    WeightForm::Plain {
+                        step: block_bytes as u32,
+                        k,
+                    },
+                    Pull::KQuantRows,
+                );
+                if tied {
+                    tied_embedding = Some((k, n));
+                }
                 let table = if host_embedding_requested() {
                     // **A K-quant embedding kept in host memory** (the drafter's room): each step copies the rows its tokens name, raw ggml blocks,
                     // into a small device table and the table's own gather kernel reads them by position: the same bits as the whole table on the card
-                    let row_bytes = w.k as usize / 256 * block_bytes;
                     eprintln!(
-                        "tenta host_embedding=on bytes={} format={kind:?} (the host asked for the drafter's room)",
-                        w.raw.len()
+                        "tenta host_embedding=on bytes={raw_bytes} format={kind:?} (the host asked for the drafter's room)"
                     );
                     let stage_rows = limits.max_rows.max(1);
                     let identity: Vec<u8> =
@@ -3361,21 +3507,18 @@ impl Engine {
                         block[d_at..d_at + 2].copy_from_slice(&0x7e00_u16.to_le_bytes());
                     }
                     let stage = zeros(card, stage_rows * row_bytes)?;
-                    if tied {
-                        tied_embedding = Some(w.clone());
-                    }
+                    fill.name_host("token_embd.weight", raw_bytes, form)?;
                     host_embedding = Some(HostEmbedding {
-                        bytes: w.raw,
+                        // filled from the fill's host destination once the weights are in
+                        bytes: Vec::new(),
                         row_bytes,
                         identity: held::upload_weight(card, &identity)?,
                         nan_row,
                     });
                     stage
                 } else {
-                    let table = held::upload_weight(card, &w.raw)?;
-                    if tied {
-                        tied_embedding = Some(w);
-                    }
+                    let table = held::weight_of(card, raw_bytes)?;
+                    fill.name("token_embd.weight", &table, (0, raw_bytes), form)?;
                     table
                 };
                 match kind {
@@ -3385,20 +3528,22 @@ impl Engine {
                 }
             }
             _ => {
-                let bytes = file.bf16("token_embd.weight")?;
+                let (k, n) = file.dims("token_embd.weight")?;
+                let bytes = k as usize * n as usize * 2;
+                let form = (WeightForm::Plain { step: 512, k }, Pull::Bf16);
                 // A BF16 embedding is read one row a token. Where the host asks, the table stays in host memory:
                 // each step copies the rows its tokens name into a small device table (`rows x hidden` BF16) and the same
                 // gather kernel reads them by position, the same bits with 2.5 GB of the 27B off the card.
                 if host_embedding_requested() {
                     eprintln!(
-                        "tenta host_embedding=on bytes={} (the host asked for the drafter's room)",
-                        bytes.len()
+                        "tenta host_embedding=on bytes={bytes} (the host asked for the drafter's room)"
                     );
                     let stage_rows = limits.max_rows.max(1);
                     let identity: Vec<u8> =
                         (0..stage_rows as u32).flat_map(u32::to_le_bytes).collect();
+                    fill.name_host("token_embd.weight", bytes, form)?;
                     host_embedding = Some(HostEmbedding {
-                        bytes,
+                        bytes: Vec::new(),
                         row_bytes: 2 * shape.hidden as usize,
                         identity: held::upload_weight(card, &identity)?,
                         nan_row: std::iter::repeat_n([0xc0u8, 0x7f], shape.hidden as usize)
@@ -3407,107 +3552,116 @@ impl Engine {
                     });
                     Table::Bf16(zeros(card, stage_rows * 2 * shape.hidden as usize)?)
                 } else {
-                    Table::Bf16(held::upload_weight(card, &bytes)?)
+                    let table = held::weight_of(card, bytes)?;
+                    fill.name("token_embd.weight", &table, (0, bytes), form)?;
+                    Table::Bf16(table)
                 }
             }
         };
         let (head, head_rows) = match file.kind("output.weight") {
             Ok(WeightKind::Q8) => {
-                let w = file.q8("output.weight")?;
-                if w.k != shape.hidden || w.n > shape.vocabulary || !w.n.is_multiple_of(16) {
-                    return Err(EngineError(format!(
-                        "a Q8_0 head of {} rows by {} columns does not fit the model",
-                        w.n, w.k
-                    )));
-                }
-                let scales: Vec<u8> = w.scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-                (
-                    Table::Q8 {
-                        codes: held::upload_weight(
-                            card,
-                            &q8_gemm::q8_tile_major_repack(&w.codes, w.n as usize, w.k as usize),
-                        )?,
-                        scales: held::upload_weight(card, &scales)?,
-                    },
-                    w.n,
-                )
-            }
-            Ok(WeightKind::Fp8) => {
-                let w = file.fp8("output.weight")?;
-                if !target_of(card)?.supports_fp8_mma()
-                    || w.k != shape.hidden
-                    || w.n > shape.vocabulary
-                    || !w.n.is_multiple_of(16)
+                let (k, n) = file.dims("output.weight")?;
+                if k != shape.hidden
+                    || n > shape.vocabulary
+                    || !n.is_multiple_of(16)
+                    || !k.is_multiple_of(32)
                 {
                     return Err(EngineError(format!(
-                        "an FP8 head of {} rows by {} columns does not fit the model or the card",
-                        w.n, w.k
+                        "a Q8_0 head of {n} rows by {k} columns does not fit the model"
                     )));
                 }
-                let scales: Vec<u8> = w.scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-                (
-                    Table::Fp8 {
-                        codes: held::upload_weight(
-                            card,
-                            &q8_gemm::q8_tile_major_repack(&w.codes, w.n as usize, w.k as usize),
-                        )?,
-                        scales: held::upload_weight(card, &scales)?,
-                    },
-                    w.n,
-                )
+                let (data, scale) = (n as usize * k as usize, n as usize * k as usize / 32 * 4);
+                let codes = held::weight_of(card, data)?;
+                let scales = held::weight_of(card, scale)?;
+                fill.name_split(
+                    "output.weight",
+                    (&codes, &scales),
+                    (data, scale),
+                    (WeightForm::Q8Tiles { k }, Pull::Q8),
+                )?;
+                (Table::Q8 { codes, scales }, n)
+            }
+            Ok(WeightKind::Fp8) => {
+                let (k, n) = file.dims("output.weight")?;
+                if !target_of(card)?.supports_fp8_mma()
+                    || k != shape.hidden
+                    || n > shape.vocabulary
+                    || !n.is_multiple_of(16)
+                    || !k.is_multiple_of(32)
+                {
+                    return Err(EngineError(format!(
+                        "an FP8 head of {n} rows by {k} columns does not fit the model or the card"
+                    )));
+                }
+                let (data, scale) = (n as usize * k as usize, n as usize * 4);
+                let codes = held::weight_of(card, data)?;
+                let scales = held::weight_of(card, scale)?;
+                fill.name_split(
+                    "output.weight",
+                    (&codes, &scales),
+                    (data, scale),
+                    (WeightForm::Fp8Tiles { k }, Pull::Fp8),
+                )?;
+                (Table::Fp8 { codes, scales }, n)
             }
             Ok(WeightKind::Q6K) => {
-                let w = file.kquant("output.weight")?;
-                if w.k != shape.hidden || w.n > shape.vocabulary || !w.n.is_multiple_of(16) {
+                let (k, n) = file.dims("output.weight")?;
+                if k != shape.hidden
+                    || n > shape.vocabulary
+                    || !n.is_multiple_of(16)
+                    || !k.is_multiple_of(256)
+                {
                     return Err(EngineError(format!(
-                        "a Q6_K head of {} rows by {} columns does not fit the model",
-                        w.n, w.k
+                        "a Q6_K head of {n} rows by {k} columns does not fit the model"
                     )));
                 }
-                (
-                    Table::Q6K(held::upload_weight(
-                        card,
-                        &kquant_gemm::repack_q6k(&w.raw, w.n as usize, w.k as usize),
-                    )?),
-                    w.n,
-                )
+                let bytes = n as usize * k as usize / 256 * 210;
+                let tiles = held::weight_of(card, bytes)?;
+                fill.name(
+                    "output.weight",
+                    &tiles,
+                    (0, bytes),
+                    (WeightForm::Q6kTiles { k }, Pull::KQuantRows),
+                )?;
+                (Table::Q6K(tiles), n)
             }
             Err(_) if tied_embedding.is_some() => {
                 // a model that ties its head to a Q6_K embedding: the embedding's own rows are the head
-                let w = tied_embedding.take().ok_or("no embedding")?;
-                if w.n > shape.vocabulary || !w.n.is_multiple_of(16) {
+                let (k, n) = tied_embedding.take().ok_or("no embedding")?;
+                if n > shape.vocabulary || !n.is_multiple_of(16) {
                     return Err(EngineError(format!(
-                        "a tied Q6_K head of {} rows does not fit the model",
-                        w.n
+                        "a tied Q6_K head of {n} rows does not fit the model"
                     )));
                 }
-                (
-                    Table::Q6K(held::upload_weight(
-                        card,
-                        &kquant_gemm::repack_q6k(&w.raw, w.n as usize, w.k as usize),
-                    )?),
-                    w.n,
-                )
+                let bytes = n as usize * k as usize / 256 * 210;
+                let tiles = held::weight_of(card, bytes)?;
+                fill.name(
+                    "token_embd.weight",
+                    &tiles,
+                    (0, bytes),
+                    (WeightForm::Q6kTiles { k }, Pull::KQuantRows),
+                )?;
+                (Table::Q6K(tiles), n)
             }
             _ => {
-                let head_bytes = file.bf16("output.weight")?;
-                let head_rows =
-                    u32::try_from(head_bytes.len() / (shape.hidden as usize * 2)).map_err(fail)?;
-                if head_bytes.len() != head_rows as usize * shape.hidden as usize * 2
-                    || head_rows > shape.vocabulary
-                {
+                let (k, head_rows) = file.dims("output.weight")?;
+                if k != shape.hidden || head_rows > shape.vocabulary {
                     return Err(EngineError(format!(
-                        "a head of {} bytes is not whole rows of the vocabulary",
-                        head_bytes.len()
+                        "a head of {head_rows} rows by {k} columns is not whole rows of the vocabulary"
                     )));
                 }
-                (
-                    Table::Bf16(held::upload_weight(card, &head_bytes)?),
-                    head_rows,
-                )
+                let bytes = head_rows as usize * k as usize * 2;
+                let table = held::weight_of(card, bytes)?;
+                fill.name(
+                    "output.weight",
+                    &table,
+                    (0, bytes),
+                    (WeightForm::Plain { step: 512, k }, Pull::Bf16),
+                )?;
+                (Table::Bf16(table), head_rows)
             }
         };
-        let output_norm = vector(card, file, "output_norm.weight")?;
+        let output_norm = vector(card, file, &mut fill, "output_norm.weight")?;
         // the pool's blocks and one more, the scratch block a padded row's key and value go to
         let pool_bytes = (limits.pool_blocks + 1)
             * if kv_e4m3 {
@@ -3527,12 +3681,18 @@ impl Engine {
             let full = (layer + 1) % shape.interval == 0;
             let mixer = if full {
                 Mixer::Attention {
-                    q: weight(card, file, &n("attn_q.weight"))?,
-                    k: weight(card, file, &n("attn_k.weight"))?,
-                    v: weight(card, file, &n("attn_v.weight"))?,
-                    out: weight_cut(card, file, &n("attn_output.weight"), split_pieces)?,
-                    q_norm: vector(card, file, &n("attn_q_norm.weight"))?,
-                    k_norm: vector(card, file, &n("attn_k_norm.weight"))?,
+                    q: weight(card, file, &mut fill, &n("attn_q.weight"))?,
+                    k: weight(card, file, &mut fill, &n("attn_k.weight"))?,
+                    v: weight(card, file, &mut fill, &n("attn_v.weight"))?,
+                    out: weight_cut(
+                        card,
+                        file,
+                        &mut fill,
+                        &n("attn_output.weight"),
+                        split_pieces,
+                    )?,
+                    q_norm: vector(card, file, &mut fill, &n("attn_q_norm.weight"))?,
+                    k_norm: vector(card, file, &mut fill, &n("attn_k_norm.weight"))?,
                     k_pool: pool_buffer(
                         card,
                         pool_bytes,
@@ -3550,15 +3710,15 @@ impl Engine {
                 }
             } else {
                 Mixer::Delta {
-                    qkv: weight(card, file, &n("attn_qkv.weight"))?,
-                    gate: weight(card, file, &n("attn_gate.weight"))?,
-                    alpha: weight(card, file, &n("ssm_alpha.weight"))?,
-                    beta: weight(card, file, &n("ssm_beta.weight"))?,
-                    out: weight_cut(card, file, &n("ssm_out.weight"), split_pieces)?,
-                    conv: vector(card, file, &n("ssm_conv1d.weight"))?,
-                    a: vector(card, file, &n("ssm_a"))?,
-                    dt_bias: vector(card, file, &n("ssm_dt.bias"))?,
-                    norm: vector(card, file, &n("ssm_norm.weight"))?,
+                    qkv: weight(card, file, &mut fill, &n("attn_qkv.weight"))?,
+                    gate: weight(card, file, &mut fill, &n("attn_gate.weight"))?,
+                    alpha: weight(card, file, &mut fill, &n("ssm_alpha.weight"))?,
+                    beta: weight(card, file, &mut fill, &n("ssm_beta.weight"))?,
+                    out: weight_cut(card, file, &mut fill, &n("ssm_out.weight"), split_pieces)?,
+                    conv: vector(card, file, &mut fill, &n("ssm_conv1d.weight"))?,
+                    a: vector(card, file, &mut fill, &n("ssm_a"))?,
+                    dt_bias: vector(card, file, &mut fill, &n("ssm_dt.bias"))?,
+                    norm: vector(card, file, &mut fill, &n("ssm_norm.weight"))?,
                     window: arena_buffer(
                         card,
                         limits.pages() * (shape.taps * channels(&shape)) as usize * 4,
@@ -3576,11 +3736,11 @@ impl Engine {
                 }
             };
             layers.push(Layer {
-                attn_norm: vector(card, file, &n("attn_norm.weight"))?,
-                post_norm: vector(card, file, &n("post_attention_norm.weight"))?,
-                ffn_gate: weight(card, file, &n("ffn_gate.weight"))?,
-                ffn_up: weight(card, file, &n("ffn_up.weight"))?,
-                ffn_down: weight_cut(card, file, &n("ffn_down.weight"), split_pieces)?,
+                attn_norm: vector(card, file, &mut fill, &n("attn_norm.weight"))?,
+                post_norm: vector(card, file, &mut fill, &n("post_attention_norm.weight"))?,
+                ffn_gate: weight(card, file, &mut fill, &n("ffn_gate.weight"))?,
+                ffn_up: weight(card, file, &mut fill, &n("ffn_up.weight"))?,
+                ffn_down: weight_cut(card, file, &mut fill, &n("ffn_down.weight"), split_pieces)?,
                 mixer,
             });
         }
@@ -3716,7 +3876,7 @@ impl Engine {
             .count()
             * ((shape.taps * channels(&shape)) as usize * 4
                 + state_page_bytes(&shape, state_format))) as u64;
-        Ok(Self {
+        let engine = Self {
             transfer: transfer::TransferJobs::new(card, moves_images)
                 .map_err(|e| EngineError(format!("the card's transfer side: {e}")))?,
             card: card.clone(),
@@ -3750,7 +3910,7 @@ impl Engine {
             row_staging: std::sync::Mutex::new(
                 crate::row_staging::RowStaging::new(
                     card,
-                    crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks),
+                    crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks, 1),
                 )
                 .map_err(fail)?,
             ),
@@ -3825,7 +3985,8 @@ impl Engine {
             _small_weights: small_weights,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
-        })
+        };
+        Ok((engine, fill))
     }
 
     /// Turns the half-probability tensor-core prompt attention on or off for an engine without the one-row tensor-core
@@ -5999,10 +6160,12 @@ impl Engine {
             pages.extend_from_slice(&(self.page_for(r.slot as usize)? as u32).to_le_bytes());
         }
         put(slots_d, slots, pages)?;
-        // the host's tables hold a seat's row at `max_blocks`; the step uploads each row's first `table_stride`, one row
-        // a run of rows that read the same table (a seat's prompt rows), the card copying it into the run's other rows
+        // the host's tables hold a seat's row at `max_blocks`; the step uploads each row's first `table_stride`, a run
+        // of rows that read the same table (a seat's prompt rows) from its first rows, the card copying them on
         let (seat_bytes, row_bytes) = (4 * limits.max_blocks, 4 * self.table_stride);
-        let runs = TableRuns::of(rows, row_bytes, |row| self.kv.pool_table_cut(row));
+        let runs = TableRuns::of(rows, (row_bytes, row_bytes), |row| {
+            self.kv.pool_table_cut(row)
+        });
         let changed = last.build_table(&runs, |blocks| {
             runs.build(blocks, |row, bytes| {
                 let at = rows[row].slot as usize * seat_bytes;
@@ -10462,19 +10625,19 @@ impl EngineShape {
     /// function of the pass's widths (no slope in the seats): the logits block the rows are read into (the hybrid engine's
     /// [`EngineLimits::logit_rows`] rows, the dense engine's every pass row, of the vocabulary's `f32`s: an upper bound
     /// where a trimmed head has fewer rows), the two pick staging buffers (16 bytes a pass row each) and the two row
-    /// staging regions ([`crate::row_staging::region_bytes`]) and the card transfer's two staging banks
-    /// ([`tenta_pool_runtime::transfer::STREAM_BANKS`] of [`tenta_pool_runtime::transfer::STREAM_BANK_BYTES`]). Host
-    /// memory, priced in the working set's `host_held_bytes`, never in its card bytes: the sum of
+    /// staging regions ([`crate::row_staging::region_bytes`], for a pool of `lanes` lanes) and the card transfer's two
+    /// staging banks ([`tenta_pool_runtime::transfer::STREAM_BANKS`] of [`tenta_pool_runtime::transfer::STREAM_BANK_BYTES`]).
+    /// Host memory, priced in the working set's `host_held_bytes`, never in its card bytes: the sum of
     /// [`Self::host_pinned_pieces`].
     #[must_use]
-    pub fn host_pinned_bytes(&self, limits: &EngineLimits) -> u64 {
-        self.host_pinned_pieces(limits).iter().sum()
+    pub fn host_pinned_bytes(&self, limits: &EngineLimits, lanes: usize) -> u64 {
+        self.host_pinned_pieces(limits, lanes).iter().sum()
     }
 
     /// **The page-locked buffers of [`Self::host_pinned_bytes`], one entry a registration**: the logits block, the two pick
-    /// staging buffers, the two row staging regions and each staging bank.
+    /// staging buffers, the two row staging regions (a table row a lane of `lanes`) and each staging bank.
     #[must_use]
-    pub fn host_pinned_pieces(&self, limits: &EngineLimits) -> Vec<u64> {
+    pub fn host_pinned_pieces(&self, limits: &EngineLimits, lanes: usize) -> Vec<u64> {
         let logit_rows = if self.is_dense() {
             limits.max_rows
         } else {
@@ -10482,7 +10645,8 @@ impl EngineShape {
         } as u64;
         let logits = logit_rows * u64::from(self.vocabulary) * 4;
         let pick = 16 * limits.max_rows as u64;
-        let staging = crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks) as u64;
+        let staging =
+            crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks, lanes) as u64;
         let bank = tenta_pool_runtime::transfer::STREAM_BANK_BYTES as u64;
         [logits, pick, pick, staging, staging]
             .into_iter()
@@ -10824,6 +10988,41 @@ mod tests {
             s8_product_cut(5120, 256, 128, 4, width),
             S8Product::Tiled(8)
         );
+    }
+
+    /// **An embedding the host keeps is the file's rows, filled after the cut**: Qwen3.5 0.8B cut with the host asked
+    /// for the drafter's room holds the embedding's raw rows in host memory, byte for byte the file's, and its head
+    /// (tied to those rows where the file has no `output.weight`) on the card.
+    ///
+    /// **Mutation.** Drop the host bytes' assignment in `filled`: the host embedding holds nothing.
+    #[test]
+    #[ignore = "opens card 0 and reads Qwen3.5 0.8B"]
+    fn an_embedding_the_host_keeps_is_the_files_rows() {
+        let card = crate::driver::Driver::load().unwrap().open(0).unwrap();
+        let path = tenta_test_models::path("bench/Qwen3.5-0.8B-Q4_K_M.gguf");
+        let mut file = GgufFile::open(path).expect("the model file");
+        let shape = Engine::shape_of(&file).expect("a hybrid shape");
+        let limits = EngineLimits {
+            seats: 1,
+            pool_blocks: 8,
+            max_blocks: 8,
+            max_rows: 8,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        keep_host_embedding_for_drafter(true);
+        let engine =
+            Engine::from_source(&card, &shape, &mut GgufSource(&mut file), limits, Some(1));
+        keep_host_embedding_for_drafter(false);
+        let engine = engine.expect("the engine");
+        let raw = GgufSource(&mut file)
+            .kquant("token_embd.weight")
+            .expect("the rows")
+            .raw;
+        let host = engine.host_embedding.as_ref().expect("a host embedding");
+        assert_eq!(host.bytes.len(), raw.len());
+        assert!(host.bytes == raw, "the host embedding is the file's rows");
     }
 
     /// The grid is the splits of the longest row at the effective split the kernels use: given another rule (the cap of

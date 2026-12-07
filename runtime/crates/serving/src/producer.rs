@@ -3732,7 +3732,11 @@ impl ProducedManifest {
     /// writes, so a write's receiver-side check overlaps the next write's conversion. A weights
     /// write's hash is the `tentaforge-model-chunk`/2 node over the manifest's own leaves for that
     /// range: the loader hashes no weight byte, and the receiver hashes each one exactly once.
-    /// Writes arrive in no fixed tensor order; each names its own offset.
+    ///
+    /// **Order** (the contract of `write_model_chunk`, ADR-0013 amendment of 2026-12-06): every
+    /// write lies inside one tensor, and a tensor's writes ascend, each beginning where the last
+    /// ended ([`TensorWriteOrder`] holds it before each write); the writes of different tensors
+    /// interleave in no fixed order.
     pub fn upload<E: From<ServingRefusal>>(
         &self,
         model: &AdmittedModel,
@@ -3773,6 +3777,7 @@ impl ProducedManifest {
                 .map_or(0, |source| source.destination_offset)
         });
         let workers = worker_count(order.len()).min(8);
+        let mut written = TensorWriteOrder::new(self.resident.sources.len());
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
@@ -3822,7 +3827,10 @@ impl ProducedManifest {
                         return Err(error.into());
                     }
                 };
-                let outcome = self.write_converted(&tensors, &converted, &mut write);
+                let outcome = written
+                    .admit(converted.source, converted.offset, converted.length)
+                    .map_err(E::from)
+                    .and_then(|()| self.write_converted(&tensors, &converted, &mut write));
                 if outcome.is_err() {
                     stop.store(true, AtomicOrdering::Relaxed);
                     return outcome;
@@ -3931,6 +3939,41 @@ impl ProducedManifest {
             })?;
         }
         Ok(constants)
+    }
+}
+
+/// **Each tensor's writes ascend** (the contract of `write_model_chunk`, ADR-0013 amendment of
+/// 2026-12-06): where each source's next write must begin, held on the host's own side before a
+/// write leaves it, so a receiver that places a tensor as it arrives never meets a gap.
+struct TensorWriteOrder {
+    next: Vec<u64>,
+}
+
+impl TensorWriteOrder {
+    fn new(sources: usize) -> Self {
+        Self {
+            next: vec![0; sources],
+        }
+    }
+
+    /// Admits a write of `length` bytes at `offset` within source `source`'s destination: refused
+    /// where the source has no entry, where the write does not begin where the source's last write
+    /// ended, or where its end overflows.
+    fn admit(&mut self, source: usize, offset: u64, length: usize) -> ServingResult<()> {
+        let next = self
+            .next
+            .get_mut(source)
+            .ok_or_else(|| refusal("a write names no source"))?;
+        if offset != *next {
+            return Err(refusal(format!(
+                "source {source}'s write at {offset} does not begin where its last ended, {next}: a tensor's \
+                 writes ascend"
+            )));
+        }
+        *next = offset
+            .checked_add(length as u64)
+            .ok_or_else(|| refusal("a write's end overflows"))?;
+        Ok(())
     }
 }
 
@@ -4109,6 +4152,34 @@ fn align_up(value: u64, alignment: u64) -> ServingResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A tensor's writes ascend, and different tensors' interleave** (ADR-0013 amendment of
+    /// 2026-12-06): each source's first write begins at zero and every later one where the last
+    /// ended; another source's writes come between freely; a write that skips ahead, steps back,
+    /// repeats or names no source is refused.
+    ///
+    /// **Mutation.** Track one cursor for every source: the interleaved writes are refused.
+    #[test]
+    fn a_tensors_writes_ascend_and_tensors_interleave() {
+        let mut order = TensorWriteOrder::new(2);
+        order
+            .admit(0, 0, 16)
+            .expect("the first tensor's first write");
+        order
+            .admit(1, 0, 8)
+            .expect("the second tensor's first write, between");
+        order
+            .admit(0, 16, 16)
+            .expect("the first tensor's second write");
+        order
+            .admit(1, 8, 8)
+            .expect("the second tensor's second write");
+        assert!(order.admit(0, 64, 16).is_err(), "a skip ahead");
+        assert!(order.admit(1, 8, 8).is_err(), "a repeat");
+        assert!(order.admit(1, 0, 8).is_err(), "a step back");
+        assert!(order.admit(2, 0, 8).is_err(), "no such source");
+        order.admit(0, 32, 4).expect("the refusals moved no cursor");
+    }
 
     /// **The routed binding schema the host seals is the one the codec pins** (ADR-0016 amendment
     /// of 2026-11-05): `tenta-plan`'s canonical hash of `decode-routed`/1 with no fields equals

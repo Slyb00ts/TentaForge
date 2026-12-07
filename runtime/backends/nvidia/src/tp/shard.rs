@@ -218,6 +218,59 @@ fn suffix(name: &str) -> &str {
 }
 
 impl WeightSource for ShardSource<'_> {
+    /// The rank's shard's `(k, n)` from the whole tensor's, cut as [`Self::mxfp4`], [`Self::bf16`] and [`Self::f32s`]
+    /// cut it, without reading it: rows the share's rows, columns its columns, `ssm_alpha` and `ssm_beta` padded to
+    /// a whole tile, a vector's channels or heads the share's.
+    fn dims(&mut self, name: &str) -> R<(u32, u32)> {
+        let (k, n) = self.inner.dims(name)?;
+        let shape = self.shape;
+        let model = own_heads_shape(&shape);
+        let share = &self.plan.share;
+        let length = |ranges: &[Range<usize>]| ranges.iter().map(Range::len).sum::<usize>();
+        let narrow = |value: usize| {
+            u32::try_from(value).map_err(|_| refused(format!("{name}: a shard past 32 bits")))
+        };
+        let rows = |ranges: &[Range<usize>]| -> R<(u32, u32)> {
+            if ranges.iter().any(|range| range.end > n as usize) {
+                return Err(refused(format!("rows {ranges:?} of a matrix of {n} rows")));
+            }
+            Ok((k, narrow(length(ranges))?))
+        };
+        let columns = |range: &Range<usize>| -> R<(u32, u32)> {
+            if !range.start.is_multiple_of(32)
+                || !range.end.is_multiple_of(32)
+                || range.end > k as usize
+            {
+                return Err(refused(format!(
+                    "columns {range:?} of a contraction of {k} are not whole blocks"
+                )));
+            }
+            Ok((narrow(range.len())?, n))
+        };
+        match suffix(name) {
+            "ffn_gate.weight" | "ffn_up.weight" => rows(std::slice::from_ref(&share.feed_forward)),
+            "ffn_down.weight" => columns(&share.feed_forward),
+            "attn_qkv.weight" => rows(&share.qkv_rows(&model)),
+            "attn_gate.weight" => rows(&[share.value_rows(&model)]),
+            "ssm_alpha.weight" | "ssm_beta.weight" => {
+                let (k, own) = rows(std::slice::from_ref(&share.value_heads))?;
+                Ok((
+                    k,
+                    own.max((share.value_heads.len() as u32).next_multiple_of(ROW_TILE as u32)),
+                ))
+            }
+            "ssm_out.weight" => columns(&share.value_rows(&model)),
+            "attn_q.weight" => rows(&[share.query_rows(&model)]),
+            "attn_k.weight" | "attn_v.weight" => rows(&[share.kv_rows(&model)]),
+            "attn_output.weight" => columns(&share.output_columns(&model)),
+            "output.weight" => rows(std::slice::from_ref(&share.head)),
+            // the file's `(taps, channels)`: the rank's channels, taps whole
+            "ssm_conv1d.weight" => Ok((k, narrow(length(&share.qkv_rows(&model)))?)),
+            "ssm_a" | "ssm_dt.bias" => Ok((narrow(share.value_heads.len())?, 1)),
+            _ => Ok((k, n)),
+        }
+    }
+
     fn mxfp4(&mut self, name: &str) -> R<Mxfp4Weight> {
         let w = self.inner.mxfp4(name)?;
         let shape = self.shape;
@@ -402,6 +455,23 @@ mod tests {
     }
 
     impl WeightSource for Fake {
+        /// The dims a GGUF states: a matrix `(k, n)`, the head `(hidden, vocabulary)`, the conv `(taps, channels)`,
+        /// a vector `(length, 1)`.
+        fn dims(&mut self, name: &str) -> R<(u32, u32)> {
+            if let Some(&(k, n)) = self.mxfp4.get(name) {
+                return Ok((k, n));
+            }
+            if name == "output.weight" || name == "token_embd.weight" {
+                return Ok((1024, 64));
+            }
+            let len = *self.f32s.get(name).ok_or("unknown")? as u32 / 4;
+            Ok(if name.ends_with("ssm_conv1d.weight") {
+                (4, len / 4)
+            } else {
+                (len, 1)
+            })
+        }
+
         fn mxfp4(&mut self, name: &str) -> R<Mxfp4Weight> {
             let &(k, n) = self.mxfp4.get(name).ok_or("unknown")?;
             Ok(Mxfp4Weight {
@@ -479,6 +549,39 @@ mod tests {
             w.data[r * d..(r + 1) * d].to_vec(),
             w.scale[r * s..(r + 1) * s].to_vec(),
         )
+    }
+
+    /// **A shard's dims are what its cut reads**: every tensor of the small model, on every rank of a group of four,
+    /// has the `(k, n)` the cut gives it (a matrix's, a vector's elements as `k * n`), without reading it.
+    ///
+    /// **Mutation.** Drop the padding of `ssm_alpha` to a whole tile: its rows differ from the cut's.
+    #[test]
+    fn a_shards_dims_are_what_its_cut_reads() {
+        let (shape, mut fake) = small();
+        let plans = plans(&shape, 4).unwrap();
+        let names: Vec<String> = fake.mxfp4.keys().chain(fake.f32s.keys()).cloned().collect();
+        for plan in &plans {
+            let mut shard = ShardSource {
+                inner: &mut fake,
+                shape,
+                plan,
+            };
+            for name in &names {
+                let (k, n) = shard.dims(name).unwrap();
+                if name.ends_with(".weight") && !name.contains("norm") && !name.contains("conv1d") {
+                    let w = shard.mxfp4(name).unwrap();
+                    assert_eq!((k, n), (w.k, w.n), "{name}");
+                } else {
+                    let bytes = shard.f32s(name).unwrap();
+                    assert_eq!(k as usize * n as usize * 4, bytes.len(), "{name}");
+                }
+            }
+            let (k, n) = shard.dims("output.weight").unwrap();
+            assert_eq!(
+                k as usize * n as usize * 2,
+                shard.bf16("output.weight").unwrap().len()
+            );
+        }
     }
 
     #[test]
@@ -667,7 +770,7 @@ mod tests {
     struct Zeros27b(EngineShape);
 
     impl Zeros27b {
-        fn dims(&self, name: &str) -> (u32, u32) {
+        fn matrix_shape(&self, name: &str) -> (u32, u32) {
             let s = self.0;
             let (h, w) = (s.hidden, s.width);
             let inner = s.value_heads * w;
@@ -688,7 +791,7 @@ mod tests {
 
     impl WeightSource for Zeros27b {
         fn mxfp4(&mut self, name: &str) -> R<Mxfp4Weight> {
-            let (k, n) = self.dims(name);
+            let (k, n) = self.matrix_shape(name);
             Ok(Mxfp4Weight {
                 data: vec![0; (k as usize / 2) * n as usize],
                 scale: vec![0; (k as usize / 32) * n as usize],

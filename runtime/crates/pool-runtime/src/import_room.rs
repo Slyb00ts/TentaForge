@@ -190,7 +190,7 @@ impl SeatPool {
     }
 
     /// **Makes this card's room for an import of `blocks` blocks into `seat`, before any card maps**
-    /// (groups 30 and 44, under a host store): the seat stamped as used; the budget backing what the
+    /// (groups 30 and 44, under a host store): the seat stamped as used, every lane of it; the budget backing what the
     /// image wants of the card past the promised seats' states and shadows (the drafter rings left
     /// out); where the card's free blocks are then short of the keep tail, the other seats' oldest
     /// unshared blocks spilled for exactly the difference in the one order with no asker (idle
@@ -291,7 +291,10 @@ impl SeatPool {
         blocks: usize,
         wait: bool,
     ) -> Result<ImportRoom, H::Error> {
-        host.pool_mut().kv_use.stamp(seat);
+        let pool = host.pool_mut();
+        for (region, _) in pool.lanes.lane_regions(seat) {
+            pool.kv_use.stamp(region);
+        }
         Self::advance_spill_jobs(host)?;
         // the budget backs what it can past the promised seats' records and drafter rings (a ring
         // a seat drafts with keeps its bytes: the import's surplus goes to the store, not a seat's
@@ -380,15 +383,17 @@ impl SeatPool {
     }
 
     /// **The one spill order with no asker** over every seat but the importing `seat` (it is the
-    /// import's), `keep` the keep tail.
+    /// import's, every lane of it: [`crate::SeatLanes::seat_of`] of a hold's region), `keep` the keep tail.
     fn import_order<H: RoomHost>(
         host: &mut H,
         seat: usize,
         keep: usize,
     ) -> Result<crate::spill_order::SpillOrder, H::Error> {
-        let holds: Vec<_> = Self::holds_of(host, keep, &[])?
+        let holds: Vec<_> = Self::holds_of(host, keep, &[])?;
+        let lanes = &host.pool_mut().lanes;
+        let holds: Vec<_> = holds
             .into_iter()
-            .filter(|hold| hold.seat != seat)
+            .filter(|hold| lanes.seat_of(hold.seat) != seat)
             .collect();
         Ok(spill_order(&[], &holds))
     }

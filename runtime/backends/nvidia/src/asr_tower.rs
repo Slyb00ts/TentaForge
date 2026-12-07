@@ -24,7 +24,10 @@ use crate::emitter::kernels::{
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
-use crate::vision::{Norm, ProductMat, VisionMatrix, VisionTensors, f32_bytes, make_mat};
+use crate::vision::{
+    Norm, ProductMat, VisionTensors, f32_bytes, norm_cut, product_cut, pull_tensor, table_cut,
+};
+use crate::weight_fill::WeightFill;
 use crate::whisper::{HEAD_DIM as HEAD, Products, Weights, launch_product};
 use tenta_execution_artifact::AsrMetadata;
 
@@ -110,42 +113,23 @@ fn half_to_f32(bits: u16) -> f32 {
     f32::from_bits(value)
 }
 
-fn norm(card: &Arc<Card>, source: &mut dyn VisionTensors, prefix: &str, width: usize) -> R<Norm> {
-    let (gain, bias) = (
-        source.vector(&format!("{prefix}.weight"))?,
-        source.vector(&format!("{prefix}.bias"))?,
-    );
-    if gain.len() != width || bias.len() != width {
-        return Err(EngineError(format!("{prefix}: not {width} values")));
-    }
-    Ok(Norm {
-        gain: held::upload_weight(card, &f32_bytes(&gain))?,
-        bias: held::upload_weight(card, &f32_bytes(&bias))?,
-    })
-}
-
-/// A matrix `name` (`rows` by `columns`) with its bias (zeros when `bias` is `None`), as a product's weights.
+/// A matrix `name` (`rows` by `columns`) with its bias (zeros when `bias` is `None`), cut as a product's weights.
 fn product_weights(
     card: &Arc<Card>,
-    source: &mut dyn VisionTensors,
+    fill: &mut WeightFill,
     name: &str,
     bias: Option<&str>,
     rows: usize,
     columns: usize,
     padded_columns: usize,
 ) -> R<ProductMat> {
-    let weight = source.matrix(name)?;
-    if weight.rows != rows || weight.columns != columns {
-        return Err(EngineError(format!(
-            "{name}: {} by {}, not {rows} by {columns}",
-            weight.rows, weight.columns
-        )));
-    }
-    let bias = match bias {
-        Some(bias) => source.vector(bias)?,
-        None => vec![0.0; rows],
-    };
-    make_mat(card, name, &weight, &bias, rows, padded_columns)
+    product_cut(
+        card,
+        fill,
+        &[(name, bias)],
+        (rows, columns),
+        (rows, padded_columns),
+    )
 }
 
 impl NvidiaAsrTower {
@@ -238,10 +222,11 @@ impl NvidiaAsrTower {
             _residual: load_kernel(card, e(elementwise::residual_add_f32(t))?, &mut keep)?,
             _modules: keep,
         };
+        let mut fill = WeightFill::default();
         let convs = [
             product_weights(
                 card,
-                source,
+                &mut fill,
                 "a.conv1.weight",
                 Some("a.conv1.bias"),
                 c,
@@ -250,7 +235,7 @@ impl NvidiaAsrTower {
             )?,
             product_weights(
                 card,
-                source,
+                &mut fill,
                 "a.conv2.weight",
                 Some("a.conv2.bias"),
                 c,
@@ -259,7 +244,7 @@ impl NvidiaAsrTower {
             )?,
             product_weights(
                 card,
-                source,
+                &mut fill,
                 "a.conv3.weight",
                 Some("a.conv3.bias"),
                 c,
@@ -270,7 +255,7 @@ impl NvidiaAsrTower {
         let conv_out_width = audio.conv_out_width() as usize;
         let conv_out = product_weights(
             card,
-            source,
+            &mut fill,
             "a.conv_out.weight",
             None,
             d,
@@ -278,55 +263,40 @@ impl NvidiaAsrTower {
             conv_out_width,
         )?;
         let rows_per_chunk = audio.rows_per_chunk() as usize;
-        let table = source.matrix("a.position_embd.weight")?;
-        if table.rows != rows_per_chunk || table.columns != d {
-            return Err(EngineError(
-                "a.position_embd.weight is not one chunk's rows by the width".into(),
-            ));
-        }
-        let positions = held::upload_weight(card, &f32_bytes(&table.values))?;
+        let positions = table_cut(card, &mut fill, "a.position_embd.weight", rows_per_chunk, d)?;
         let mut layers = Vec::with_capacity(audio.tower_layers as usize);
         for l in 0..audio.tower_layers {
             let p = format!("a.blk.{l}");
-            let mut stacked = VisionMatrix {
-                rows: 3 * d,
-                columns: d,
-                values: Vec::with_capacity(3 * d * d),
-            };
-            let mut stacked_bias = Vec::with_capacity(3 * d);
-            for part in ["q", "k", "v"] {
-                let m = source.matrix(&format!("{p}.attn_{part}.weight"))?;
-                if m.rows != d || m.columns != d {
-                    return Err(EngineError(format!(
-                        "{p}.attn_{part}.weight is not {d} by {d}"
-                    )));
-                }
-                stacked.values.extend_from_slice(&m.values);
-                stacked_bias.extend(source.vector(&format!("{p}.attn_{part}.bias"))?);
-            }
             layers.push(Layer {
-                ln1: norm(card, source, &format!("{p}.ln1"), d)?,
-                qkv: make_mat(
-                    card,
-                    &format!("{p}.attn_qkv"),
-                    &stacked,
-                    &stacked_bias,
-                    3 * d,
-                    d,
-                )?,
+                ln1: norm_cut(card, &mut fill, &format!("{p}.ln1"), d)?,
+                qkv: {
+                    let [(q, qb), (k, kb), (v, vb)] = ["q", "k", "v"].map(|part| {
+                        (
+                            format!("{p}.attn_{part}.weight"),
+                            format!("{p}.attn_{part}.bias"),
+                        )
+                    });
+                    product_cut(
+                        card,
+                        &mut fill,
+                        &[(&q, Some(&qb)), (&k, Some(&kb)), (&v, Some(&vb))],
+                        (d, d),
+                        (d, d),
+                    )?
+                },
                 out: product_weights(
                     card,
-                    source,
+                    &mut fill,
                     &format!("{p}.attn_out.weight"),
                     Some(&format!("{p}.attn_out.bias")),
                     d,
                     d,
                     d,
                 )?,
-                ln2: norm(card, source, &format!("{p}.ln2"), d)?,
+                ln2: norm_cut(card, &mut fill, &format!("{p}.ln2"), d)?,
                 up: product_weights(
                     card,
-                    source,
+                    &mut fill,
                     &format!("{p}.ffn_up.weight"),
                     Some(&format!("{p}.ffn_up.bias")),
                     ffn,
@@ -335,7 +305,7 @@ impl NvidiaAsrTower {
                 )?,
                 down: product_weights(
                     card,
-                    source,
+                    &mut fill,
                     &format!("{p}.ffn_down.weight"),
                     Some(&format!("{p}.ffn_down.bias")),
                     d,
@@ -344,10 +314,10 @@ impl NvidiaAsrTower {
                 )?,
             });
         }
-        let ln_post = norm(card, source, "a.ln_post", d)?;
+        let ln_post = norm_cut(card, &mut fill, "a.ln_post", d)?;
         let proj1 = product_weights(
             card,
-            source,
+            &mut fill,
             "a.proj1.weight",
             Some("a.proj1.bias"),
             d,
@@ -356,7 +326,7 @@ impl NvidiaAsrTower {
         )?;
         let proj2 = product_weights(
             card,
-            source,
+            &mut fill,
             "a.proj2.weight",
             Some("a.proj2.bias"),
             projection,
@@ -384,7 +354,7 @@ impl NvidiaAsrTower {
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
-        Ok(Self {
+        let tower = Self {
             stream: card
                 .create_stream(crate::driver::StreamKind::blocking())
                 .map_err(fail)?,
@@ -404,7 +374,9 @@ impl NvidiaAsrTower {
             _small_weights: small_weights,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
-        })
+        };
+        fill.fill_with(&mut |name, pull| pull_tensor(source, name, pull))?;
+        Ok(tower)
     }
 
     /// **The bytes the tower's weights and its step buffers hold on the card**, as the build counted them

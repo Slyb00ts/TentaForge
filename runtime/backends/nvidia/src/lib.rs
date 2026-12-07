@@ -99,6 +99,11 @@ pub mod engine;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod row_staging;
 
+// the engines' cut at a load's first weights write fills its destinations through it (the load series' step ii)
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[allow(dead_code)]
+mod weight_fill;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod sampled_picker;
 

@@ -36,6 +36,7 @@ use crate::engine::graphs::DecodeGraphSet;
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, StepRow, e, f, fail, load_kernel};
 use crate::kernel::Target;
+use crate::weight_fill::{Pull, Pulled, WeightFill, WeightForm};
 
 type R<T> = Result<T, EngineError>;
 
@@ -149,6 +150,15 @@ pub trait WhisperTensors {
     /// # Errors
     /// A missing tensor or one of another storage.
     fn matrix(&mut self, name: &str) -> R<WhisperMatrix>;
+    /// **A half-precision matrix's rows and columns**, as a cut plans it. The default reads the matrix whole; a source
+    /// that knows its tensors' shapes answers without reading them.
+    ///
+    /// # Errors
+    /// What [`Self::matrix`] refuses.
+    fn matrix_shape(&mut self, name: &str) -> R<(usize, usize)> {
+        let m = self.matrix(name)?;
+        Ok((m.rows, m.columns))
+    }
     /// An `f32` vector or table (norms, biases, position tables) as little-endian bytes.
     ///
     /// # Errors
@@ -423,140 +433,156 @@ struct EngineTiming {
     row_count: u32,
 }
 
-/// A product's weights on the host: tile-major bytes, the `f32` bias bytes when the layer has one, and the shape.
-struct HostMat {
-    w: Vec<u8>,
-    bias: Option<Vec<u8>>,
-    k: usize,
-    n: usize,
+/// **A vector cut**: `values` `f32` values allocated unwritten and named in `fill` (its length is the fill's to hold).
+fn vector_cut(
+    card: &Arc<Card>,
+    fill: &mut WeightFill,
+    name: &str,
+    values: usize,
+) -> R<DeviceBuffer> {
+    let buffer = held::weight_of(card, values * 4)?;
+    fill.name(
+        name,
+        &buffer,
+        (0, values * 4),
+        (WeightForm::Copy, Pull::F32s),
+    )?;
+    Ok(buffer)
 }
 
-fn host_mat(
+/// **A product's shape planned**: its rows and its columns, padded to `columns_padded` where given; refused where the
+/// padding is narrower than the file's columns or the product's width is not whole 32-element steps.
+fn planned(
     source: &mut dyn WhisperTensors,
     weight: &str,
-    bias: Option<&str>,
     columns_padded: Option<usize>,
-) -> R<HostMat> {
-    let m = source.matrix(weight)?;
-    let (n, mut k) = (m.rows, m.columns);
-    let mut bytes = m.bytes;
-    if let Some(padded) = columns_padded.filter(|p| *p != k) {
-        if padded < k || bytes.len() != n * k * 2 {
-            return Err(EngineError(format!("{weight}: a matrix of {n} by {k}")));
-        }
-        let mut wide = vec![0u8; n * padded * 2];
-        for r in 0..n {
-            wide[r * padded * 2..r * padded * 2 + k * 2]
-                .copy_from_slice(&bytes[r * k * 2..(r + 1) * k * 2]);
-        }
-        bytes = wide;
-        k = padded;
-    }
-    if !k.is_multiple_of(32) || bytes.len() != n * k * 2 {
+) -> R<(usize, usize, usize)> {
+    let (n, columns) = source.matrix_shape(weight)?;
+    let k = columns_padded.unwrap_or(columns);
+    if k < columns || !k.is_multiple_of(32) {
         return Err(EngineError(format!(
-            "{weight}: a half-precision matrix of {n} by {k} ({} bytes)",
-            bytes.len()
+            "{weight}: a half-precision matrix of {n} by {columns}, padded to {k}"
         )));
     }
-    let bias = bias
-        .map(|name| -> R<Vec<u8>> {
-            let b = source.vector(name)?;
-            if b.len() != n * 4 {
-                return Err(EngineError(format!(
-                    "{name}: {} bytes, not {n} values",
-                    b.len()
-                )));
-            }
-            Ok(b)
-        })
-        .transpose()?;
-    Ok(HostMat {
-        w: f16_gemm::f16_tile_major_repack(&bytes, n, k),
-        bias,
-        k,
-        n,
-    })
+    Ok((n, columns, k))
 }
 
-fn device_mat(card: &Arc<Card>, host: &HostMat) -> R<Mat> {
-    Ok(Mat {
-        w: held::upload_weight(card, &host.w)?,
-        bias: host
-            .bias
-            .as_deref()
-            .map(|b| held::upload_weight(card, b))
-            .transpose()?,
-        k: u32::try_from(host.k).map_err(fail)?,
-        n: u32::try_from(host.n).map_err(fail)?,
-    })
-}
-
+/// **A product cut**: its tile-major weights (and its `f32` bias when the layer has one) allocated unwritten and named
+/// in `fill`.
 fn mat(
     card: &Arc<Card>,
     source: &mut dyn WhisperTensors,
-    weight: &str,
-    bias: Option<&str>,
+    fill: &mut WeightFill,
+    (weight, bias): (&str, Option<&str>),
     columns_padded: Option<usize>,
 ) -> R<Mat> {
-    device_mat(card, &host_mat(source, weight, bias, columns_padded)?)
+    let (n, columns, k) = planned(source, weight, columns_padded)?;
+    let bytes = f16_gemm::f16_tile_major_bytes(n, k);
+    let w = held::weight_of(card, bytes)?;
+    fill.name(
+        weight,
+        &w,
+        (0, bytes),
+        (
+            WeightForm::F16Tiles {
+                rows: u32::try_from(n).map_err(fail)?,
+                padded_rows: u32::try_from(n).map_err(fail)?,
+                k: u32::try_from(k).map_err(fail)?,
+                columns: u32::try_from(columns).map_err(fail)?,
+            },
+            Pull::F16Matrix,
+        ),
+    )?;
+    Ok(Mat {
+        w,
+        bias: bias
+            .map(|name| vector_cut(card, fill, name, n))
+            .transpose()?,
+        k: u32::try_from(k).map_err(fail)?,
+        n: u32::try_from(n).map_err(fail)?,
+    })
 }
 
 /// Weights of products over one input stacked into one matrix: the tile-major rows of each part one after the other
 /// (every part `part_rows` rows, a multiple of 16), the biases joined with `-0.0` for a part without one (`x + (-0.0)` is `x`
-/// exactly, so that part's outputs keep their bits).
+/// exactly, so that part's outputs keep their bits), written at the cut.
 fn stacked_mat(
     card: &Arc<Card>,
     source: &mut dyn WhisperTensors,
+    fill: &mut WeightFill,
     parts: &[(&str, Option<&str>)],
     part_rows: usize,
 ) -> R<Mat> {
-    let hosts = parts
+    let shapes = parts
         .iter()
-        .map(|(weight, bias)| host_mat(source, weight, *bias, None))
+        .map(|(weight, _)| planned(source, weight, None))
         .collect::<R<Vec<_>>>()?;
-    let k = hosts[0].k;
-    if hosts.iter().any(|h| h.k != k || h.n != part_rows) || !part_rows.is_multiple_of(16) {
+    let k = shapes[0].2;
+    if shapes
+        .iter()
+        .any(|&(n, _, width)| width != k || n != part_rows)
+        || !part_rows.is_multiple_of(16)
+    {
         return Err(EngineError(
             "stacked products of other widths or of other row counts than the part's, a multiple of 16".into(),
         ));
     }
-    let any_bias = hosts.iter().any(|h| h.bias.is_some());
-    let mut stacked = HostMat {
-        w: Vec::new(),
-        bias: any_bias.then(Vec::new),
-        k,
-        n: 0,
-    };
-    for h in &hosts {
-        stacked.w.extend_from_slice(&h.w);
-        stacked.n += h.n;
-        if let Some(joined) = stacked.bias.as_mut() {
-            match &h.bias {
-                Some(b) => joined.extend_from_slice(b),
-                None => joined.extend((0..h.n).flat_map(|_| (-0.0_f32).to_le_bytes())),
+    let part_bytes = f16_gemm::f16_tile_major_bytes(part_rows, k);
+    let w = held::weight_of(card, part_bytes * parts.len())?;
+    let form = (
+        WeightForm::F16Tiles {
+            rows: u32::try_from(part_rows).map_err(fail)?,
+            padded_rows: u32::try_from(part_rows).map_err(fail)?,
+            k: u32::try_from(k).map_err(fail)?,
+            columns: u32::try_from(k).map_err(fail)?,
+        },
+        Pull::F16Matrix,
+    );
+    for (index, (weight, _)) in parts.iter().enumerate() {
+        fill.name(weight, &w, (index * part_bytes, part_bytes), form)?;
+    }
+    let bias = if parts.iter().any(|(_, bias)| bias.is_some()) {
+        let joined = held::weight_of(card, part_rows * parts.len() * 4)?;
+        for (index, (_, bias)) in parts.iter().enumerate() {
+            let range = (index * part_rows * 4, part_rows * 4);
+            match bias {
+                Some(name) => {
+                    fill.name(name, &joined, range, (WeightForm::Copy, Pull::F32s))?;
+                }
+                None => {
+                    let zeros: Vec<u8> = (0..part_rows)
+                        .flat_map(|_| (-0.0_f32).to_le_bytes())
+                        .collect();
+                    joined
+                        .alias(range.0, range.1)
+                        .and_then(|window| window.write(&zeros))
+                        .map_err(|error| EngineError(format!("a stacked part's bias: {error}")))?;
+                }
             }
         }
-    }
-    device_mat(card, &stacked)
+        Some(joined)
+    } else {
+        None
+    };
+    Ok(Mat {
+        w,
+        bias,
+        k: u32::try_from(k).map_err(fail)?,
+        n: u32::try_from(part_rows * parts.len()).map_err(fail)?,
+    })
 }
 
-fn norm(card: &Arc<Card>, source: &mut dyn WhisperTensors, prefix: &str, width: usize) -> R<Norm> {
-    let (gain, bias) = (
-        source.vector(&format!("{prefix}.weight"))?,
-        source.vector(&format!("{prefix}.bias"))?,
-    );
-    if gain.len() != width * 4 || bias.len() != width * 4 {
-        return Err(EngineError(format!("{prefix}: not {width} values")));
-    }
+fn norm(card: &Arc<Card>, fill: &mut WeightFill, prefix: &str, width: usize) -> R<Norm> {
     Ok(Norm {
-        gain: held::upload_weight(card, &gain)?,
-        bias: held::upload_weight(card, &bias)?,
+        gain: vector_cut(card, fill, &format!("{prefix}.weight"), width)?,
+        bias: vector_cut(card, fill, &format!("{prefix}.bias"), width)?,
     })
 }
 
 fn attention(
     card: &Arc<Card>,
     source: &mut dyn WhisperTensors,
+    fill: &mut WeightFill,
     prefix: &str,
     width: usize,
 ) -> R<Attention> {
@@ -564,6 +590,7 @@ fn attention(
         qkv: stacked_mat(
             card,
             source,
+            fill,
             &[
                 (
                     &format!("{prefix}.query.weight"),
@@ -580,8 +607,11 @@ fn attention(
         out: mat(
             card,
             source,
-            &format!("{prefix}.out.weight"),
-            Some(&format!("{prefix}.out.bias")),
+            fill,
+            (
+                &format!("{prefix}.out.weight"),
+                Some(&format!("{prefix}.out.bias")),
+            ),
             None,
         )?,
     })
@@ -590,6 +620,7 @@ fn attention(
 fn cross_attention(
     card: &Arc<Card>,
     source: &mut dyn WhisperTensors,
+    fill: &mut WeightFill,
     prefix: &str,
     width: usize,
 ) -> R<CrossAttention> {
@@ -597,13 +628,17 @@ fn cross_attention(
         query: mat(
             card,
             source,
-            &format!("{prefix}.query.weight"),
-            Some(&format!("{prefix}.query.bias")),
+            fill,
+            (
+                &format!("{prefix}.query.weight"),
+                Some(&format!("{prefix}.query.bias")),
+            ),
             None,
         )?,
         kv: stacked_mat(
             card,
             source,
+            fill,
             &[
                 (&format!("{prefix}.key.weight"), None),
                 (
@@ -616,8 +651,11 @@ fn cross_attention(
         out: mat(
             card,
             source,
-            &format!("{prefix}.out.weight"),
-            Some(&format!("{prefix}.out.bias")),
+            fill,
+            (
+                &format!("{prefix}.out.weight"),
+                Some(&format!("{prefix}.out.bias")),
+            ),
             None,
         )?,
     })
@@ -720,19 +758,20 @@ impl NvidiaWhisperEngine {
             _modules: keep,
         };
         let (da, dt) = (shape.audio_state, shape.text_state);
+        let mut fill = WeightFill::default();
         let conv1_channels = shape.mel_bins.div_ceil(32) * 32;
         let conv1 = mat(
             card,
             source,
-            "encoder.conv1.weight",
-            Some("encoder.conv1.bias"),
+            &mut fill,
+            ("encoder.conv1.weight", Some("encoder.conv1.bias")),
             Some(conv1_channels * 3),
         )?;
         let conv2 = mat(
             card,
             source,
-            "encoder.conv2.weight",
-            Some("encoder.conv2.bias"),
+            &mut fill,
+            ("encoder.conv2.weight", Some("encoder.conv2.bias")),
             None,
         )?;
         if conv1.n as usize != da || conv2.n as usize != da || conv2.k as usize != da * 3 {
@@ -750,21 +789,27 @@ impl NvidiaWhisperEngine {
         for l in 0..shape.audio_layers {
             let p = format!("encoder.blocks.{l}");
             let layer = EncoderLayer {
-                attn_ln: norm(card, source, &format!("{p}.attn_ln"), da)?,
-                attn: attention(card, source, &format!("{p}.attn"), da)?,
-                mlp_ln: norm(card, source, &format!("{p}.mlp_ln"), da)?,
+                attn_ln: norm(card, &mut fill, &format!("{p}.attn_ln"), da)?,
+                attn: attention(card, source, &mut fill, &format!("{p}.attn"), da)?,
+                mlp_ln: norm(card, &mut fill, &format!("{p}.mlp_ln"), da)?,
                 up: mat(
                     card,
                     source,
-                    &format!("{p}.mlp.0.weight"),
-                    Some(&format!("{p}.mlp.0.bias")),
+                    &mut fill,
+                    (
+                        &format!("{p}.mlp.0.weight"),
+                        Some(&format!("{p}.mlp.0.bias")),
+                    ),
                     None,
                 )?,
                 down: mat(
                     card,
                     source,
-                    &format!("{p}.mlp.2.weight"),
-                    Some(&format!("{p}.mlp.2.bias")),
+                    &mut fill,
+                    (
+                        &format!("{p}.mlp.2.weight"),
+                        Some(&format!("{p}.mlp.2.bias")),
+                    ),
                     None,
                 )?,
             };
@@ -778,15 +823,16 @@ impl NvidiaWhisperEngine {
             }
             encoder_layers.push(layer);
         }
-        let ln_post = norm(card, source, "encoder.ln_post", da)?;
+        let ln_post = norm(card, &mut fill, "encoder.ln_post", da)?;
         let mut decoder_layers = Vec::with_capacity(shape.text_layers);
         for l in 0..shape.text_layers {
             let p = format!("decoder.blocks.{l}");
             let layer = DecoderLayer {
-                attn_ln: norm(card, source, &format!("{p}.attn_ln"), dt)?,
+                attn_ln: norm(card, &mut fill, &format!("{p}.attn_ln"), dt)?,
                 qkv: stacked_mat(
                     card,
                     source,
+                    &mut fill,
                     &[
                         (
                             &format!("{p}.attn.query.weight"),
@@ -803,25 +849,34 @@ impl NvidiaWhisperEngine {
                 attn_out: mat(
                     card,
                     source,
-                    &format!("{p}.attn.out.weight"),
-                    Some(&format!("{p}.attn.out.bias")),
+                    &mut fill,
+                    (
+                        &format!("{p}.attn.out.weight"),
+                        Some(&format!("{p}.attn.out.bias")),
+                    ),
                     None,
                 )?,
-                cross_ln: norm(card, source, &format!("{p}.cross_attn_ln"), dt)?,
-                cross: cross_attention(card, source, &format!("{p}.cross_attn"), dt)?,
-                mlp_ln: norm(card, source, &format!("{p}.mlp_ln"), dt)?,
+                cross_ln: norm(card, &mut fill, &format!("{p}.cross_attn_ln"), dt)?,
+                cross: cross_attention(card, source, &mut fill, &format!("{p}.cross_attn"), dt)?,
+                mlp_ln: norm(card, &mut fill, &format!("{p}.mlp_ln"), dt)?,
                 up: mat(
                     card,
                     source,
-                    &format!("{p}.mlp.0.weight"),
-                    Some(&format!("{p}.mlp.0.bias")),
+                    &mut fill,
+                    (
+                        &format!("{p}.mlp.0.weight"),
+                        Some(&format!("{p}.mlp.0.bias")),
+                    ),
                     None,
                 )?,
                 down: mat(
                     card,
                     source,
-                    &format!("{p}.mlp.2.weight"),
-                    Some(&format!("{p}.mlp.2.bias")),
+                    &mut fill,
+                    (
+                        &format!("{p}.mlp.2.weight"),
+                        Some(&format!("{p}.mlp.2.bias")),
+                    ),
                     None,
                 )?,
             };
@@ -837,25 +892,43 @@ impl NvidiaWhisperEngine {
             }
             decoder_layers.push(layer);
         }
-        let table = source.matrix("decoder.token_embedding.weight")?;
-        if table.rows != shape.vocabulary
-            || table.columns != dt
-            || table.bytes.len() != table.rows * table.columns * 2
-        {
+        let token_table = "decoder.token_embedding.weight";
+        let (rows, columns) = source.matrix_shape(token_table)?;
+        if rows != shape.vocabulary || columns != dt || !dt.is_multiple_of(32) {
             return Err(EngineError(
                 "the token embedding is not the vocabulary by the decoder's width".into(),
             ));
         }
+        // the head and the embedding are one tensor's: its tiles and its rows
+        let head_bytes = f16_gemm::f16_tile_major_bytes(shape.vocabulary, dt);
         let head = Mat {
-            w: held::upload_weight(
-                card,
-                &f16_gemm::f16_tile_major_repack(&table.bytes, shape.vocabulary, dt),
-            )?,
+            w: held::weight_of(card, head_bytes)?,
             bias: None,
             k: u32::try_from(dt).map_err(fail)?,
             n: u32::try_from(shape.vocabulary).map_err(fail)?,
         };
-        let embedding = held::upload_weight(card, &table.bytes)?;
+        fill.name(
+            token_table,
+            &head.w,
+            (0, head_bytes),
+            (
+                WeightForm::F16Tiles {
+                    rows: head.n,
+                    padded_rows: head.n,
+                    k: head.k,
+                    columns: head.k,
+                },
+                Pull::F16Matrix,
+            ),
+        )?;
+        let table_bytes = shape.vocabulary * dt * 2;
+        let embedding = held::weight_of(card, table_bytes)?;
+        fill.name(
+            token_table,
+            &embedding,
+            (0, table_bytes),
+            (WeightForm::Copy, Pull::F16Matrix),
+        )?;
         let decoder_positions_bytes = source.vector("decoder.positional_embedding")?;
         if decoder_positions_bytes.len() != shape.text_context * dt * 4 {
             return Err(EngineError(
@@ -866,7 +939,7 @@ impl NvidiaWhisperEngine {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        let decoder_ln = norm(card, source, "decoder.ln", dt)?;
+        let decoder_ln = norm(card, &mut fill, "decoder.ln", dt)?;
 
         // the caches and the scratch
         let cache = shape.text_context * dt * 2;
@@ -924,7 +997,7 @@ impl NvidiaWhisperEngine {
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
-        Ok(Self {
+        let engine = Self {
             card: Arc::clone(card),
             stream: card
                 .create_stream(crate::driver::StreamKind::blocking())
@@ -962,7 +1035,22 @@ impl NvidiaWhisperEngine {
             _small_weights: small_weights,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
-        })
+        };
+        fill.fill_with(&mut |name, pull| match pull {
+            Pull::F16Matrix => {
+                let m = source.matrix(name)?;
+                Ok(Pulled::F16 {
+                    bytes: m.bytes,
+                    rows: m.rows,
+                    columns: m.columns,
+                })
+            }
+            Pull::F32s => Ok(Pulled::Bytes(source.vector(name)?)),
+            other => Err(EngineError(format!(
+                "{name}: Whisper's tensors hold no {other:?}"
+            ))),
+        })?;
+        Ok(engine)
     }
 
     /// **The bytes the engine's weights and its step buffers hold on the card**, as the build counted them

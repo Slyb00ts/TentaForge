@@ -184,6 +184,34 @@ const MEM_LOCATION_TYPE_DEVICE: c_uint = 1;
 const MEM_ACCESS_FLAGS_PROT_READWRITE: c_uint = 3;
 const MEM_ALLOC_GRANULARITY_MINIMUM: c_uint = 0;
 
+/// `CUDA_MEMCPY2D`: `height` rows of `width_in_bytes` bytes, each row of the source `src_pitch` bytes past the one before
+/// and each of the destination `dst_pitch` bytes past it.
+#[repr(C)]
+struct Memcpy2d {
+    src_x_in_bytes: usize,
+    src_y: usize,
+    src_memory_type: c_uint,
+    src_host: *const c_void,
+    src_device: CuDevicePtr,
+    src_array: *mut c_void,
+    src_pitch: usize,
+    dst_x_in_bytes: usize,
+    dst_y: usize,
+    dst_memory_type: c_uint,
+    dst_host: *mut c_void,
+    dst_device: CuDevicePtr,
+    dst_array: *mut c_void,
+    dst_pitch: usize,
+    width_in_bytes: usize,
+    height: usize,
+}
+
+// the driver reads the descriptor at the C layout's 128 bytes
+const _: () = assert!(std::mem::size_of::<Memcpy2d>() == 128);
+
+const MEMORY_TYPE_HOST: c_uint = 1;
+const MEMORY_TYPE_DEVICE: c_uint = 2;
+
 macro_rules! entry_points {
     ($($field:ident : $symbol:literal => fn($($arg:ty),*) ;)*) => {
         struct Entries {
@@ -243,6 +271,7 @@ entry_points! {
     memcpy_htod_async: "cuMemcpyHtoDAsync_v2" => fn(CuDevicePtr, *const c_void, usize, CuStream);
     memcpy_dtod_async: "cuMemcpyDtoDAsync_v2" => fn(CuDevicePtr, CuDevicePtr, usize, CuStream);
     memcpy_async: "cuMemcpyAsync" => fn(CuDevicePtr, CuDevicePtr, usize, CuStream);
+    memcpy_2d_async: "cuMemcpy2DAsync_v2" => fn(*const Memcpy2d, CuStream);
     pointer_get_attribute: "cuPointerGetAttribute" => fn(*mut c_void, c_uint, CuDevicePtr);
     memset_d8: "cuMemsetD8_v2" => fn(CuDevicePtr, u8, usize);
     module_load_data_ex: "cuModuleLoadDataEx" => fn(*mut CuModule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
@@ -3404,6 +3433,129 @@ impl DeviceView<'_> {
 }
 
 impl DeviceView<'_> {
+    /// **Queues a copy of `rows` rows of `width` bytes, packed in `host` from `host_offset`, into rows `pitch` bytes apart
+    /// from the view's start** (`cuMemcpy2DAsync`) on `stream` and returns without waiting: the bytes of each row past
+    /// `width` keep what they held. Ordered as [`Self::write_async`]; `host` must stay allocated and unwritten until the
+    /// copy completes. No row: nothing is queued.
+    pub fn write_rows_async(
+        &self,
+        host: &PinnedBuffer,
+        host_offset: usize,
+        (width, rows, pitch): (usize, usize, usize),
+        stream: &Stream,
+    ) -> Result<(), DriverError> {
+        if width == 0 || rows == 0 {
+            return Ok(());
+        }
+        let source_end = width
+            .checked_mul(rows)
+            .and_then(|bytes| bytes.checked_add(host_offset));
+        if source_end.is_none_or(|end| end > host.bytes) {
+            return Err(refusal(
+                "cuMemcpy2DAsync",
+                "the rows leave the pinned buffer",
+            ));
+        }
+        let destination_end = pitch
+            .checked_mul(rows - 1)
+            .and_then(|bytes| bytes.checked_add(width));
+        if width > pitch || destination_end.is_none_or(|end| end > self.len) {
+            return Err(refusal(
+                "cuMemcpy2DAsync",
+                "the rows are wider than their pitch or leave the view",
+            ));
+        }
+        if !Arc::ptr_eq(&stream.card, &self.buffer.card) {
+            return Err(refusal(
+                "cuMemcpy2DAsync",
+                "the stream belongs to another card than the view",
+            ));
+        }
+        let copy = Memcpy2d {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_memory_type: MEMORY_TYPE_HOST,
+            // SAFETY: `host_offset` lies inside the pinned allocation (checked above).
+            src_host: unsafe { host.pointer.cast::<u8>().add(host_offset).cast() },
+            src_device: 0,
+            src_array: std::ptr::null_mut(),
+            src_pitch: width,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_memory_type: MEMORY_TYPE_DEVICE,
+            dst_host: std::ptr::null_mut(),
+            dst_device: self.address(),
+            dst_array: std::ptr::null_mut(),
+            dst_pitch: pitch,
+            width_in_bytes: width,
+            height: rows,
+        };
+        self.buffer.card.bind()?;
+        // SAFETY: the source rows lie inside the live pinned buffer and the destination rows inside the view (checked
+        // above), the descriptor is read before the call returns, and the stream is live; the caller keeps the source
+        // allocated and unwritten until the copy completes.
+        self.buffer.card.driver.check("cuMemcpy2DAsync", unsafe {
+            (self.buffer.card.driver.entries.memcpy_2d_async)(&raw const copy, stream.handle)
+        })
+    }
+
+    /// **Queues a copy of `rows` rows of `width` bytes, `pitch` bytes apart from the view's start, into rows as far apart
+    /// from `destination`'s start** (`cuMemcpy2DAsync`, same card) on `stream` and returns without waiting: the bytes of
+    /// each destination row past `width` keep what they held. Ordered as [`Self::copy_to_async`]; the two ranges must not
+    /// overlap. No row: nothing is queued.
+    pub fn copy_rows_to_async(
+        &self,
+        destination: &DeviceView<'_>,
+        (width, rows, pitch): (usize, usize, usize),
+        stream: &Stream,
+    ) -> Result<(), DriverError> {
+        if width == 0 || rows == 0 {
+            return Ok(());
+        }
+        let end = pitch
+            .checked_mul(rows - 1)
+            .and_then(|bytes| bytes.checked_add(width));
+        if width > pitch || end.is_none_or(|end| end > self.len || end > destination.len) {
+            return Err(refusal(
+                "cuMemcpy2DAsync",
+                "the rows are wider than their pitch or leave a view",
+            ));
+        }
+        if !Arc::ptr_eq(&stream.card, &self.buffer.card)
+            || !Arc::ptr_eq(&destination.buffer.card, &self.buffer.card)
+        {
+            return Err(refusal(
+                "cuMemcpy2DAsync",
+                "the views and the stream are not of one card",
+            ));
+        }
+        let copy = Memcpy2d {
+            src_x_in_bytes: 0,
+            src_y: 0,
+            src_memory_type: MEMORY_TYPE_DEVICE,
+            src_host: std::ptr::null(),
+            src_device: self.address(),
+            src_array: std::ptr::null_mut(),
+            src_pitch: pitch,
+            dst_x_in_bytes: 0,
+            dst_y: 0,
+            dst_memory_type: MEMORY_TYPE_DEVICE,
+            dst_host: std::ptr::null_mut(),
+            dst_device: destination.address(),
+            dst_array: std::ptr::null_mut(),
+            dst_pitch: pitch,
+            width_in_bytes: width,
+            height: rows,
+        };
+        self.buffer.card.bind()?;
+        // SAFETY: the rows lie inside both live views of this card's context (checked above), the descriptor is read
+        // before the call returns, and the stream is live; the caller keeps the ranges apart and allocated until the
+        // stream passes the copy.
+        self.buffer.card.driver.check("cuMemcpy2DAsync", unsafe {
+            (self.buffer.card.driver.entries.memcpy_2d_async)(&raw const copy, stream.handle)
+        })
+    }
+
     /// Queues a copy of the view into `destination` (same length, same card) on `stream` and returns without
     /// waiting. The copy is ordered with everything already queued on the stream and before everything queued after
     /// it; the two ranges must not overlap.

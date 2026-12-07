@@ -3316,7 +3316,7 @@ mod tests {
                 cut.apply(bytes);
             }
         };
-        let runs = TableRuns::of(&steps, row_bytes, cut);
+        let runs = TableRuns::of(&steps, (row_bytes, row_bytes), cut);
         assert!(
             runs.runs().contains(&(1, 40)),
             "the prompt run is one run: {:?}",
@@ -3326,7 +3326,7 @@ mod tests {
         runs.build(&mut host, row_of);
         assert!(
             table_on_the_card(&runs, &host, rows.len())
-                == table_row_by_row(rows.len(), row_bytes, row_of),
+                == table_row_by_row(rows.len(), (row_bytes, row_bytes), row_of),
             "the card's table is the row-by-row table"
         );
     }

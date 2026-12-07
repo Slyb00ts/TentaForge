@@ -32,9 +32,10 @@ use crate::emitter::kernels::{
     elementwise, embedding_gather, encoder_attention, encoder_elementwise, encoder_flash, q8_gemm,
     q8_gemm_f16, rms_norm, rotary,
 };
-use crate::encoder_kquant::{self, EncoderKQuant, Unpacked};
+use crate::encoder_kquant::{self, EncoderKQuant};
 use crate::engine::{EngineError, WeightKind, WeightSource, e, f, fail, load_kernel};
 use crate::kernel::Target;
+use crate::weight_fill::{Pull, WeightFill, WeightForm};
 
 type R<T> = Result<T, EngineError>;
 
@@ -344,6 +345,12 @@ struct Kernels {
     _modules: Vec<Arc<LoadedModule>>,
 }
 
+/// **What a tied head keeps of the embedding**, decided at the cut and taken once the weights are in.
+enum TiedRows {
+    KQuant { quant: EncoderKQuant, k: usize },
+    Q8 { k: usize },
+}
+
 /// The head of a model that ties it to the embedding, kept on the host for the logits at named ids.
 enum HeadRows {
     /// A Q8_0 embedding: the codes and the block scales.
@@ -580,128 +587,144 @@ pub struct NvidiaEncoderEngine {
     _class_accounts: Vec<tenta_cache::device_ledger::Account>,
 }
 
-/// Per-32-block values from per-group ones: each group's value repeated for the blocks it covers.
-fn per_block(values: &[f32], group: u32) -> Vec<u8> {
-    let repeat = (group / 32) as usize;
-    values
-        .iter()
-        .flat_map(|v| std::iter::repeat_n(v.to_le_bytes(), repeat).flatten())
-        .collect()
+/// **An affine destination cut**: codes, block scales and block biases of `n` rows of `k` allocated unwritten and
+/// named in `fill` in `form`.
+fn affine_cut(
+    card: &Arc<Card>,
+    fill: &mut WeightFill,
+    name: &str,
+    (n, k): (u32, u32),
+    (form, pull): (WeightForm, Pull),
+) -> R<(DeviceBuffer, DeviceBuffer, DeviceBuffer)> {
+    let (codes, blocks) = (n as usize * k as usize, n as usize * k as usize / 32 * 4);
+    let data = crate::engine::held::weight_of(card, codes)?;
+    let scale = crate::engine::held::weight_of(card, blocks)?;
+    let bias = crate::engine::held::weight_of(card, blocks)?;
+    fill.name_affine(
+        name,
+        (&data, &scale, &bias),
+        (codes, blocks, blocks),
+        (form, pull),
+    )?;
+    Ok((data, scale, bias))
 }
 
-fn matrix(card: &Arc<Card>, source: &mut dyn WeightSource, name: &str) -> R<Matrix> {
+/// **A matrix cut**: planned from the source's kind and shape (nothing of it read), allocated unwritten and named in
+/// `fill` in the form the encoder's product reads.
+fn matrix(
+    card: &Arc<Card>,
+    source: &mut dyn WeightSource,
+    fill: &mut WeightFill,
+    name: &str,
+) -> R<Matrix> {
     if source.is_affine(name)? {
-        let w = source.affine(name)?;
-        if !w.k.is_multiple_of(64) || !w.n.is_multiple_of(16) || !w.group.is_multiple_of(32) {
+        let (k, n, group) = source.affine_shape(name)?;
+        if !k.is_multiple_of(64) || !n.is_multiple_of(16) || !group.is_multiple_of(32) {
             return Err(EngineError(format!(
-                "{name}: an affine matrix of {} by {} in groups of {}",
-                w.n, w.k, w.group
+                "{name}: an affine matrix of {n} by {k} in groups of {group}"
             )));
         }
+        let (data, scale, bias) = affine_cut(
+            card,
+            fill,
+            name,
+            (n, k),
+            (WeightForm::Affine { k, tiles: true }, Pull::Affine),
+        )?;
         return Ok(Matrix {
-            data: crate::engine::held::upload_weight(
-                card,
-                &q8_gemm::q8_tile_major_repack(&w.codes, w.n as usize, w.k as usize),
-            )?,
-            scale: crate::engine::held::upload_weight(card, &per_block(&w.scales, w.group))?,
-            bias: Some(crate::engine::held::upload_weight(
-                card,
-                &per_block(&w.biases, w.group),
-            )?),
-            k: w.k,
-            n: w.n,
+            data,
+            scale,
+            bias: Some(bias),
+            k,
+            n,
             second: None,
         });
     }
     let kind = source.kind(name)?;
     if matches!(kind, WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K) {
-        return kquant_matrix(card, source, name, kind);
+        return kquant_matrix(card, source, fill, name, kind);
     }
     if kind != WeightKind::Q8 {
         return Err(EngineError(format!(
             "{name}: the encoder reads Q8_0, K-quant and MLX affine matrices"
         )));
     }
-    let w = source.q8(name)?;
-    if !w.k.is_multiple_of(32) || !w.n.is_multiple_of(16) {
-        return Err(EngineError(format!(
-            "{name}: a Q8_0 matrix of {} by {}",
-            w.n, w.k
-        )));
+    let (k, n) = source.dims(name)?;
+    if !k.is_multiple_of(32) || !n.is_multiple_of(16) {
+        return Err(EngineError(format!("{name}: a Q8_0 matrix of {n} by {k}")));
     }
-    let scales: Vec<u8> = w.scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (codes, scales) = (n as usize * k as usize, n as usize * k as usize / 32 * 4);
+    let data = crate::engine::held::weight_of(card, codes)?;
+    let scale = crate::engine::held::weight_of(card, scales)?;
+    fill.name_split(
+        name,
+        (&data, &scale),
+        (codes, scales),
+        (WeightForm::Q8Tiles { k }, Pull::Q8),
+    )?;
     Ok(Matrix {
-        data: crate::engine::held::upload_weight(
-            card,
-            &q8_gemm::q8_tile_major_repack(&w.codes, w.n as usize, w.k as usize),
-        )?,
-        scale: crate::engine::held::upload_weight(card, &scales)?,
+        data,
+        scale,
         bias: None,
-        k: w.k,
-        n: w.n,
-        second: None,
-    })
-}
-
-fn floats_le(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-/// One unpacked K-quant matrix as the affine matrix the half-precision product reads (scale and bias a 32-element block).
-fn affine_matrix(card: &Arc<Card>, unpacked: &Unpacked, n: u32, k: u32) -> R<Matrix> {
-    Ok(Matrix {
-        data: crate::engine::held::upload_weight(
-            card,
-            &q8_gemm::q8_tile_major_repack(&unpacked.codes, n as usize, k as usize),
-        )?,
-        scale: crate::engine::held::upload_weight(card, &floats_le(&unpacked.scales))?,
-        bias: Some(crate::engine::held::upload_weight(
-            card,
-            &floats_le(&unpacked.biases),
-        )?),
         k,
         n,
         second: None,
     })
 }
 
-/// **A Q4_K, Q5_K or Q6_K matrix**, unpacked on the host (`encoder_kquant`) into the affine form of the encoder's own product.
+/// **A Q4_K, Q5_K or Q6_K matrix cut**, to be unpacked on the host (`encoder_kquant`) into the affine form of the
+/// encoder's own product; a Q6_K matrix is two such halves of one tensor.
 fn kquant_matrix(
     card: &Arc<Card>,
     source: &mut dyn WeightSource,
+    fill: &mut WeightFill,
     name: &str,
     kind: WeightKind,
 ) -> R<Matrix> {
-    let w = source.kquant(name)?;
-    if !w.k.is_multiple_of(256) || !w.n.is_multiple_of(16) {
+    let (k, n) = source.dims(name)?;
+    if !k.is_multiple_of(256) || !n.is_multiple_of(16) {
         return Err(EngineError(format!(
-            "{name}: a K-quant matrix of {} by {}",
-            w.n, w.k
+            "{name}: a K-quant matrix of {n} by {k}"
         )));
     }
-    let (n, k) = (w.n as usize, w.k as usize);
-    if kind == WeightKind::Q6K {
-        let (first, second) = encoder_kquant::unpack_q6k(&w.raw, n, k);
-        let mut matrix = affine_matrix(card, &first, w.n, w.k)?;
-        matrix.second = Some(Box::new(affine_matrix(card, &second, w.n, w.k)?));
-        return Ok(matrix);
+    let bits = match kind {
+        WeightKind::Q4K => 4,
+        WeightKind::Q5K => 5,
+        _ => 6,
+    };
+    let mut half = |second: bool| -> R<Matrix> {
+        let form = WeightForm::EncoderKquant {
+            k,
+            bits,
+            second,
+            tiles: true,
+        };
+        let (data, scale, bias) = affine_cut(card, fill, name, (n, k), (form, Pull::KQuantRows))?;
+        Ok(Matrix {
+            data,
+            scale,
+            bias: Some(bias),
+            k,
+            n,
+            second: None,
+        })
+    };
+    let mut matrix = half(false)?;
+    if bits == 6 {
+        matrix.second = Some(Box::new(half(true)?));
     }
-    affine_matrix(
-        card,
-        &encoder_kquant::unpack_q4_q5(&w.raw, n, k, kind == WeightKind::Q5K),
-        w.n,
-        w.k,
-    )
+    Ok(matrix)
 }
 
 fn sized_matrix(
     card: &Arc<Card>,
     source: &mut dyn WeightSource,
+    fill: &mut WeightFill,
     name: &str,
     k: u32,
     n: u32,
 ) -> R<Matrix> {
-    let w = matrix(card, source, name)?;
+    let w = matrix(card, source, fill, name)?;
     if w.k != k || w.n != n {
         return Err(EngineError(format!(
             "{name}: {} by {}, not {n} by {k}",
@@ -711,20 +734,12 @@ fn sized_matrix(
     Ok(w)
 }
 
-fn gain(
-    card: &Arc<Card>,
-    source: &mut dyn WeightSource,
-    name: &str,
-    values: u32,
-) -> R<DeviceBuffer> {
-    let bytes = source.f32s(name)?;
-    if bytes.len() != values as usize * 4 {
-        return Err(EngineError(format!(
-            "{name}: {} bytes, not {values} values",
-            bytes.len()
-        )));
-    }
-    crate::engine::held::upload_weight(card, &bytes)
+/// **A gain cut**: `values` `f32` values allocated unwritten and named in `fill` (its length is the fill's to hold).
+fn gain(card: &Arc<Card>, fill: &mut WeightFill, name: &str, values: u32) -> R<DeviceBuffer> {
+    let bytes = values as usize * 4;
+    let buffer = crate::engine::held::weight_of(card, bytes)?;
+    fill.name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::F32s))?;
+    Ok(buffer)
 }
 
 fn scalar(source: &mut dyn WeightSource, name: &str) -> R<f32> {
@@ -846,37 +861,47 @@ impl NvidiaEncoderEngine {
             mean: load_kernel(card, e(encoder_attention::mean_rows_f32(t))?, &mut keep)?,
             _modules: keep,
         };
+        let mut fill = WeightFill::default();
         let mut layers = Vec::with_capacity(shape.layers);
         for (i, g) in shape.geometry.iter().enumerate() {
             let (qd, kvd) = (g.q_heads * g.head_dim, g.kv_heads * g.head_dim);
             let n = |part: &str| format!("blk.{i}.{part}.weight");
             let (q, k, v) = (
-                sized_matrix(card, source, &n("attn_q"), shape.hidden, qd)?,
-                sized_matrix(card, source, &n("attn_k"), shape.hidden, kvd)?,
-                sized_matrix(card, source, &n("attn_v"), shape.hidden, kvd)?,
+                sized_matrix(card, source, &mut fill, &n("attn_q"), shape.hidden, qd)?,
+                sized_matrix(card, source, &mut fill, &n("attn_k"), shape.hidden, kvd)?,
+                sized_matrix(card, source, &mut fill, &n("attn_v"), shape.hidden, kvd)?,
             );
-            let out = sized_matrix(card, source, &n("attn_output"), qd, shape.hidden)?;
+            let out = sized_matrix(card, source, &mut fill, &n("attn_output"), qd, shape.hidden)?;
             let (gate, up) = (
                 sized_matrix(
                     card,
                     source,
+                    &mut fill,
                     &n("ffn_gate"),
                     shape.hidden,
                     shape.feed_forward,
                 )?,
-                sized_matrix(card, source, &n("ffn_up"), shape.hidden, shape.feed_forward)?,
+                sized_matrix(
+                    card,
+                    source,
+                    &mut fill,
+                    &n("ffn_up"),
+                    shape.hidden,
+                    shape.feed_forward,
+                )?,
             );
             let down = sized_matrix(
                 card,
                 source,
+                &mut fill,
                 &n("ffn_down"),
                 shape.feed_forward,
                 shape.hidden,
             )?;
             let (q_norm, k_norm) = if shape.head_norms {
                 (
-                    Some(gain(card, source, &n("attn_q_norm"), g.head_dim)?),
-                    Some(gain(card, source, &n("attn_k_norm"), g.head_dim)?),
+                    Some(gain(card, &mut fill, &n("attn_q_norm"), g.head_dim)?),
+                    Some(gain(card, &mut fill, &n("attn_k_norm"), g.head_dim)?),
                 )
             } else {
                 (None, None)
@@ -885,14 +910,15 @@ impl NvidiaEncoderEngine {
                 Some(GemmaLayer {
                     post_attention_norm: gain(
                         card,
-                        source,
+                        &mut fill,
                         &n("post_attention_norm"),
                         shape.hidden,
                     )?,
-                    post_feed_norm: gain(card, source, &n("post_ffw_norm"), shape.hidden)?,
+                    post_feed_norm: gain(card, &mut fill, &n("post_ffw_norm"), shape.hidden)?,
                     input_gate: sized_matrix(
                         card,
                         source,
+                        &mut fill,
                         &n("inp_gate"),
                         shape.hidden,
                         spec.per_layer_input,
@@ -900,25 +926,26 @@ impl NvidiaEncoderEngine {
                     projection: sized_matrix(
                         card,
                         source,
+                        &mut fill,
                         &n("proj"),
                         spec.per_layer_input,
                         shape.hidden,
                     )?,
-                    post_input_norm: gain(card, source, &n("post_norm"), shape.hidden)?,
+                    post_input_norm: gain(card, &mut fill, &n("post_norm"), shape.hidden)?,
                     scalar: scalar(source, &n("layer_output_scale"))?,
                 })
             } else {
                 None
             };
             layers.push(Layer {
-                attn_norm: gain(card, source, &n("attn_norm"), shape.hidden)?,
+                attn_norm: gain(card, &mut fill, &n("attn_norm"), shape.hidden)?,
                 q,
                 k,
                 v,
                 q_norm,
                 k_norm,
                 out,
-                ffn_norm: gain(card, source, &n("ffn_norm"), shape.hidden)?,
+                ffn_norm: gain(card, &mut fill, &n("ffn_norm"), shape.hidden)?,
                 gate,
                 up,
                 down,
@@ -926,112 +953,119 @@ impl NvidiaEncoderEngine {
             });
         }
         let mut embedding_second = None;
+        // a tied head keeps the embedding's rows on the host: a K-quant's raw rows by the fill's host destination, a
+        // Q8_0's codes and scales read back from the table once filled
+        let mut tied_rows: Option<TiedRows> = None;
         let embedding_kind = source.kind("token_embd.weight")?;
-        let (embedding_codes, embedding_scales, embedding_biases, head) = if matches!(
+        let embedding = "token_embd.weight";
+        let (embedding_codes, embedding_scales, embedding_biases) = if matches!(
             embedding_kind,
             WeightKind::Q4K | WeightKind::Q5K | WeightKind::Q6K
         ) {
-            let table = source.kquant("token_embd.weight")?;
-            if table.k != shape.hidden
-                || table.n != shape.vocabulary
-                || !table.k.is_multiple_of(256)
-            {
+            let (k, n) = source.dims(embedding)?;
+            if k != shape.hidden || n != shape.vocabulary || !k.is_multiple_of(256) {
                 return Err(EngineError(format!(
-                    "the embedding is {} by {}, not {} by {}",
-                    table.n, table.k, shape.vocabulary, shape.hidden
+                    "the embedding is {n} by {k}, not {} by {}",
+                    shape.vocabulary, shape.hidden
                 )));
             }
-            let (n, k) = (table.n as usize, table.k as usize);
-            let (quant, first) = match embedding_kind {
-                WeightKind::Q6K => {
-                    let (first, second) = encoder_kquant::unpack_q6k(&table.raw, n, k);
-                    embedding_second = Some((
-                        crate::engine::held::upload_weight(card, &second.codes)?,
-                        crate::engine::held::upload_weight(card, &floats_le(&second.scales))?,
-                        crate::engine::held::upload_weight(card, &floats_le(&second.biases))?,
-                    ));
-                    (EncoderKQuant::Q6, first)
-                }
-                kind => {
-                    let five = kind == WeightKind::Q5K;
-                    (
-                        if five {
-                            EncoderKQuant::Q5
-                        } else {
-                            EncoderKQuant::Q4
-                        },
-                        encoder_kquant::unpack_q4_q5(&table.raw, n, k, five),
-                    )
-                }
+            let (quant, bits, block) = match embedding_kind {
+                WeightKind::Q6K => (EncoderKQuant::Q6, 6, 210),
+                WeightKind::Q5K => (EncoderKQuant::Q5, 5, 176),
+                _ => (EncoderKQuant::Q4, 4, 144),
             };
-            (
-                crate::engine::held::upload_weight(card, &first.codes)?,
-                crate::engine::held::upload_weight(card, &floats_le(&first.scales))?,
-                Some(crate::engine::held::upload_weight(
-                    card,
-                    &floats_le(&first.biases),
-                )?),
-                shape.tied_head.then_some(HeadRows::KQuant {
-                    raw: table.raw,
+            let half = |second: bool| {
+                (
+                    WeightForm::EncoderKquant {
+                        k,
+                        bits,
+                        second,
+                        tiles: false,
+                    },
+                    Pull::KQuantRows,
+                )
+            };
+            let first = affine_cut(card, &mut fill, embedding, (n, k), half(false))?;
+            if bits == 6 {
+                embedding_second =
+                    Some(affine_cut(card, &mut fill, embedding, (n, k), half(true))?);
+            }
+            if shape.tied_head {
+                let raw = n as usize * k as usize / 256 * block;
+                fill.name_host(
+                    embedding,
+                    raw,
+                    (
+                        WeightForm::Plain {
+                            step: block as u32,
+                            k,
+                        },
+                        Pull::KQuantRows,
+                    ),
+                )?;
+                tied_rows = Some(TiedRows::KQuant {
                     quant,
-                    k,
-                }),
-            )
-        } else if source.is_affine("token_embd.weight")? {
-            let table = source.affine("token_embd.weight")?;
-            if table.k != shape.hidden || table.n != shape.vocabulary {
+                    k: k as usize,
+                });
+            }
+            (first.0, first.1, Some(first.2))
+        } else if source.is_affine(embedding)? {
+            let (k, n, group) = source.affine_shape(embedding)?;
+            if k != shape.hidden || n != shape.vocabulary {
                 return Err(EngineError(format!(
-                    "the embedding is {} by {}, not {} by {}",
-                    table.n, table.k, shape.vocabulary, shape.hidden
+                    "the embedding is {n} by {k}, not {} by {}",
+                    shape.vocabulary, shape.hidden
                 )));
             }
             // an affine table keeps no host rows, so a tied head (a reranker's selected logits) is not served from it
-            if !table.group.is_multiple_of(32) {
+            if !group.is_multiple_of(32) {
                 return Err(EngineError(
                     "an affine embedding needs groups of whole 32-blocks".into(),
                 ));
             }
-            (
-                crate::engine::held::upload_weight(card, &table.codes)?,
-                crate::engine::held::upload_weight(card, &per_block(&table.scales, table.group))?,
-                Some(crate::engine::held::upload_weight(
-                    card,
-                    &per_block(&table.biases, table.group),
-                )?),
-                None,
-            )
+            let (data, scale, bias) = affine_cut(
+                card,
+                &mut fill,
+                embedding,
+                (n, k),
+                (WeightForm::Affine { k, tiles: false }, Pull::Affine),
+            )?;
+            (data, scale, Some(bias))
         } else {
-            let table = source.q8("token_embd.weight")?;
-            if table.k != shape.hidden || table.n != shape.vocabulary {
+            let (k, n) = source.dims(embedding)?;
+            if k != shape.hidden || n != shape.vocabulary || !k.is_multiple_of(32) {
                 return Err(EngineError(format!(
-                    "the embedding is {} by {}, not {} by {}",
-                    table.n, table.k, shape.vocabulary, shape.hidden
+                    "the embedding is {n} by {k}, not {} by {}",
+                    shape.vocabulary, shape.hidden
                 )));
             }
-            let scale_bytes: Vec<u8> = table.scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-            (
-                crate::engine::held::upload_weight(card, &table.codes)?,
-                crate::engine::held::upload_weight(card, &scale_bytes)?,
-                None,
-                shape.tied_head.then_some(HeadRows::Q8 {
-                    k: table.k as usize,
-                    codes: table.codes,
-                    scales: table.scales,
-                }),
-            )
+            let (codes, scales) = (n as usize * k as usize, n as usize * k as usize / 32 * 4);
+            let data = crate::engine::held::weight_of(card, codes)?;
+            let scale = crate::engine::held::weight_of(card, scales)?;
+            fill.name_split(
+                embedding,
+                (&data, &scale),
+                (codes, scales),
+                (WeightForm::Q8Rows { k }, Pull::Q8),
+            )?;
+            if shape.tied_head {
+                tied_rows = Some(TiedRows::Q8 { k: k as usize });
+            }
+            (data, scale, None)
         };
-        let output_norm = gain(card, source, "output_norm.weight", shape.hidden)?;
+        let output_norm = gain(card, &mut fill, "output_norm.weight", shape.hidden)?;
         let per_layer = if let Some(spec) = shape.gemma {
             let width = spec.per_layer_input;
             Some(PerLayerInput {
                 projection: sized_matrix(
                     card,
                     source,
+                    &mut fill,
                     "per_layer_model_proj.weight",
                     shape.hidden,
                     width * u32::try_from(shape.layers).map_err(fail)?,
                 )?,
-                norm: gain(card, source, "per_layer_proj_norm.weight", width)?,
+                norm: gain(card, &mut fill, "per_layer_proj_norm.weight", width)?,
                 width,
             })
         } else {
@@ -1224,7 +1258,7 @@ impl NvidiaEncoderEngine {
         } else {
             None
         };
-        Ok(Self {
+        let mut engine = Self {
             card: card.clone(),
             shape: shape.clone(),
             weights_held,
@@ -1239,14 +1273,49 @@ impl NvidiaEncoderEngine {
             embedding_biases,
             embedding_second,
             output_norm,
-            head,
             per_layer,
             ropes,
             scratch,
             region,
             longest: shape.max_positions,
             integer,
-        })
+            head: None,
+        };
+        fill.fill_from(source)?;
+        engine.head = match tied_rows {
+            Some(TiedRows::KQuant { quant, k }) => Some(HeadRows::KQuant {
+                raw: fill
+                    .take_host(embedding)
+                    .ok_or("the tied head's rows have no destination")?,
+                quant,
+                k,
+            }),
+            Some(TiedRows::Q8 { k }) => {
+                // the table's planned rows, never a buffer's rounding past them
+                let mut codes = vec![0_u8; shape.vocabulary as usize * k];
+                engine
+                    .embedding_codes
+                    .read(&mut codes)
+                    .map_err(|error| EngineError(format!("the tied head's codes: {error}")))?;
+                let mut scales = vec![0_u8; shape.vocabulary as usize * k / 32 * 4];
+                engine
+                    .embedding_scales
+                    .read(&mut scales)
+                    .map_err(|error| EngineError(format!("the tied head's scales: {error}")))?;
+                Some(HeadRows::Q8 {
+                    codes,
+                    scales: scales
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect(),
+                    k,
+                })
+            }
+            None => None,
+        };
+        Ok(engine)
     }
 
     /// The card the encoder runs on.

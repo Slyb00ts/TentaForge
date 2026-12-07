@@ -385,8 +385,28 @@ impl<E: StepEngine> ServedModel<E> {
             ) => return Err(refusal),
             Err(miss) => return Ok(Err(Err(miss))),
         }
-        let row = match self.seats.map_and_row(seat, end) {
-            Ok(row) => row,
+        // an image of the whole range claims the empty seat (a ring's lanes from the heads its end begins them at); a seat
+        // image past its start continues a seat of one lane's row
+        let claimed = if start == 0 {
+            self.seats.claim_image(seat, end)
+        } else {
+            self.seats.map_and_row(seat, end).map(|row| {
+                let blocks = row
+                    .get(start / BLOCK..end.div_ceil(BLOCK))
+                    .map(<[u32]>::to_vec)
+                    .unwrap_or_default();
+                (
+                    vec![crate::plugin::seats::LaneRow {
+                        region: seat,
+                        row,
+                        origin: 0,
+                    }],
+                    blocks,
+                )
+            })
+        };
+        let (rows, blocks) = match claimed {
+            Ok(claimed) => claimed,
             // what the room mapped (an image's lead placed in store slots) is given back with the answer
             Err(NvidiaRefusal::OutOfDeviceMemory) => {
                 let short = match self.blocks_short(seat, end) {
@@ -406,7 +426,9 @@ impl<E: StepEngine> ServedModel<E> {
         } else {
             self.engine.take_state_page_spots(seat)
         };
-        let taken = self.engine.set_table_row(seat, &row).and(state);
+        let taken = super::write_lane_rows(&mut self.engine, &rows, self.seats.lanes() > 1)
+            .map_err(|(_, error)| error)
+            .and(state);
         let state = match taken {
             Ok(state) => state,
             Err(_) => {
@@ -417,10 +439,6 @@ impl<E: StepEngine> ServedModel<E> {
                 });
             }
         };
-        let blocks = row
-            .get(start / BLOCK..end.div_ceil(BLOCK))
-            .map(<[u32]>::to_vec)
-            .unwrap_or_default();
         let kv = usize::try_from(self.engine.kv_image_bytes(blocks.len()))
             .map_err(|_| NvidiaRefusal::TooLarge)?;
         let dma = kv
@@ -783,6 +801,7 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::TransferWords for ServedModel<
         }
         Ok(super::transfer::image_layout(
             &self.engine,
+            &self.seats,
             positions as u64,
             0,
         ))
@@ -1022,7 +1041,8 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::SeatWords for ServedModel<E> {
     /// (an engine that moves none, image rows, nothing held, blocks of the host store).
     fn seat_parts(&mut self, slot: u32, flags: u32) -> NvidiaResult<Option<Vec<NvidiaSeatPart>>> {
         let seat = self.seat_admitted(slot)?;
-        if !self.moves_images() || self.seat_has_images(seat) {
+        // a seat of ring lanes moves by its prefix image and its park (`RING_SEAT_IMAGE`)
+        if !self.moves_images() || self.seat_has_images(seat) || self.seats.lanes() > 1 {
             return Ok(None);
         }
         let held = self.seats.held(seat);
@@ -1099,6 +1119,11 @@ impl<E: StepEngine> tenta_pool_runtime::transfer::SeatWords for ServedModel<E> {
         if !self.moves_images() || self.seat_has_images(seat) {
             return Ok(SeatTaken::Missed(NvidiaRefusal::ImportMissed(
                 "this model's engine moves no seat image",
+            )));
+        }
+        if self.seats.lanes() > 1 {
+            return Ok(SeatTaken::Missed(NvidiaRefusal::ImportMissed(
+                super::seat_image::RING_SEAT_IMAGE,
             )));
         }
         let start = usize::try_from(image.start).map_err(|_| NvidiaRefusal::TooLarge)?;

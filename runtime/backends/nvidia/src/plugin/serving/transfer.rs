@@ -28,6 +28,7 @@
 
 use crate::engine::CUDA_POOL_BLOCK_POSITIONS;
 use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+use crate::plugin::seats::NvidiaSeatPool;
 use crate::plugin::serving::{ServedModel, StepEngine};
 use std::io;
 use tenta_device::plugin::refusal::{BackendRefusal, ReasonRule};
@@ -45,16 +46,28 @@ const BLOCK: u64 = CUDA_POOL_BLOCK_POSITIONS as u64;
 /// The miss of an image whose header is not this model's layout for its positions.
 const NOT_THIS_LAYOUT: &str = "the image is not this model's layout for its positions";
 
+/// **The miss of an image of one lane offered to a pool of ring lanes**: its blocks are a seat's first, not each lane's
+/// from the head the image's end begins it at.
+const ONE_LANE_IMAGE: &str = "an image of one lane is no image of this pool's ring lanes";
+
+/// **The miss of an image of ring lanes offered to a pool of one lane**: its lanes begin at their heads, not at zero.
+const RING_IMAGE: &str = "an image of ring lanes is no image of this pool of one lane";
+
 /// **The layout this engine writes for a prefix of `positions` positions** whose state part carries `ring` drafter
-/// positions, or `None` for a count that is not whole blocks or figures past a header's words.
+/// positions, or `None` for no positions, for a count off the block grid on a pool of one lane, or figures past a
+/// header's words. **On a pool of ring lanes** (ADR-0013 amendment of 2026-12-05, ring images) the header names every
+/// lane with the block its part begins at (`NvidiaSeatPool::image_lanes`) and the key/value part holds every lane's
+/// blocks from there, at any position; on a pool of one lane it names no lane and the part is the seat's first blocks,
+/// as it was.
 pub(super) fn image_layout<E: StepEngine>(
     engine: &E,
+    seats: &NvidiaSeatPool,
     positions: u64,
     ring: u32,
 ) -> Option<ImageLayout> {
-    if positions == 0 || !positions.is_multiple_of(BLOCK) {
-        return None;
-    }
+    let end = usize::try_from(positions).ok()?;
+    let blocks = seats.image_block_count(end)?;
+    let lanes = seats.image_lanes(engine.kv_lanes(), end)?;
     let (key, value) = engine.kv_block_bytes();
     let word = |figure: u64| u32::try_from(figure).ok();
     Some(ImageLayout {
@@ -64,9 +77,9 @@ pub(super) fn image_layout<E: StepEngine>(
             ENGINE_MIXED
         },
         positions,
-        lanes: Vec::new(),
+        lanes,
         cards: vec![CardLayout {
-            kv_bytes: engine.kv_image_bytes(usize::try_from(positions / BLOCK).ok()?),
+            kv_bytes: engine.kv_image_bytes(blocks),
             state_bytes: super::page_bytes(engine),
             key_block: word(key)?,
             value_block: word(value)?,
@@ -341,6 +354,12 @@ impl<E: StepEngine> ServedModel<E> {
         }
     }
 
+    /// **The blocks a prefix image of `positions` holds** (`NvidiaSeatPool::image_block_count`), `None` past a word.
+    fn image_block_count(&self, positions: u64) -> Option<usize> {
+        self.seats
+            .image_block_count(usize::try_from(positions).ok()?)
+    }
+
     /// **The room an image reaching `positions` needs in `seat`** (an import's, an unpark's, a seat image's): its blocks,
     /// then its state page, nothing mapped; **into an empty seat of a card that spills, the image's blocks past the card's
     /// share are placed in store slots and the seat mapped through `positions`** ([`Self::image_room_over_store`]), so the
@@ -358,6 +377,9 @@ impl<E: StepEngine> ServedModel<E> {
     ) -> NvidiaResult<()> {
         if self.seats.card_spills() && self.seats.held_blocks(seat) == 0 && positions > 0 {
             return self.image_room_over_store(seat, positions, wait);
+        }
+        if self.seats.lanes() > 1 {
+            return self.ring_image_room(seat, positions);
         }
         match self.admit_blocks(&[(seat, positions)]) {
             Ok(()) => {}
@@ -377,6 +399,28 @@ impl<E: StepEngine> ServedModel<E> {
                 });
             }
             Err(refusal) => return Err(refusal),
+        }
+        self.admit_state_pages(&[(seat, positions)])?;
+        Ok(())
+    }
+
+    /// **[`Self::image_room`] on a pool of ring lanes** (no store below it): the blocks a claim of the image into the empty
+    /// `seat` maps, each lane from the head the image's end begins it at (`NvidiaSeatPool::image_blocks_short`, never a
+    /// ring's reach from zero), a pool backed in extents backing what they lack first, then its state page.
+    fn ring_image_room(&mut self, seat: usize, positions: usize) -> NvidiaResult<()> {
+        let short = match self.seats.image_blocks_short(seat, positions) {
+            Err(NvidiaRefusal::TooLarge) => {
+                return Err(NvidiaRefusal::ImportMissed(
+                    "the pool cannot map the image's positions",
+                ));
+            }
+            short => short?,
+        };
+        if short > 0 {
+            self.back_for_step(short)?;
+            if self.seats.image_blocks_short(seat, positions)? > 0 {
+                return Err(self.blocks_short(seat, positions));
+            }
         }
         self.admit_state_pages(&[(seat, positions)])?;
         Ok(())
@@ -436,6 +480,13 @@ impl<E: StepEngine> ServedModel<E> {
     /// **The room sentence of `seat`'s mapping through `positions` refused after its admission passed**: the blocks it
     /// wants past what it holds less those it can map now, as bytes, at least one block's.
     pub(super) fn blocks_short(&self, seat: usize, positions: usize) -> NvidiaRefusal {
+        if self.seats.lanes() > 1 {
+            // an image's claim on ring lanes, each lane from its head
+            let short = self.seats.image_blocks_short(seat, positions).unwrap_or(0);
+            return NvidiaRefusal::PoolBlocksShort {
+                bytes_short: (short.max(1) as u64).saturating_mul(self.seats.block_bytes().max(1)),
+            };
+        }
         let wanted = positions
             .div_ceil(BLOCK as usize)
             .saturating_sub(self.seats.held_blocks(seat));
@@ -515,9 +566,16 @@ impl<E: StepEngine> ServedModel<E> {
     /// The image's whole length for a handle whose blocks and page this model can read out, or `None` for a miss.
     fn query_export(&mut self, share: &tenta_device::plugin::repr::PrefixShareRepr) -> Option<u64> {
         let (blocks, page_len) = self.shares.image_parts(share)?;
-        let layout = image_layout(&self.engine, share.positions, self.page_ring(share)?)?;
+        let layout = image_layout(
+            &self.engine,
+            &self.seats,
+            share.positions,
+            self.page_ring(share)?,
+        )?;
         let card = layout.cards.first()?;
-        if blocks.len() as u64 * BLOCK != share.positions || page_len != card.state_bytes {
+        if Some(blocks.len()) != self.image_block_count(share.positions)
+            || page_len != card.state_bytes
+        {
             return None;
         }
         // an engine whose card moves no image (a tensor group) misses at no cost
@@ -537,7 +595,7 @@ impl<E: StepEngine> ServedModel<E> {
     ) -> bool {
         // the drafter positions are the header's alone, read only where the window reaches the header
         let ring = if start
-            < image_layout(&self.engine, share.positions, 0)
+            < image_layout(&self.engine, &self.seats, share.positions, 0)
                 .map_or(0, |layout| layout.header_bytes())
         {
             self.page_ring(share)
@@ -548,7 +606,7 @@ impl<E: StepEngine> ServedModel<E> {
             self.shares
                 .image_parts(share)
                 .map(|(blocks, page_len)| (blocks.to_vec(), page_len)),
-            ring.and_then(|ring| image_layout(&self.engine, share.positions, ring)),
+            ring.and_then(|ring| image_layout(&self.engine, &self.seats, share.positions, ring)),
         ) else {
             return false;
         };
@@ -562,7 +620,7 @@ impl<E: StepEngine> ServedModel<E> {
         else {
             return false;
         };
-        if blocks.len() as u64 * BLOCK != share.positions
+        if Some(blocks.len()) != self.image_block_count(share.positions)
             || layout.image_bytes() != Some(length as u64)
             || page_len != card.state_bytes
         {
@@ -612,8 +670,18 @@ impl<E: StepEngine> ServedModel<E> {
                 .map_or(NOT_THIS_LAYOUT, |name| self.transfer.superseded(name)));
         };
         let ring_bound = self.engine.context_positions();
-        let admitted = image_layout(&self.engine, positions, 0)
-            .is_some_and(|expected| parsed.same_shape(&expected))
+        let expected = image_layout(&self.engine, &self.seats, positions, 0);
+        // an image of one lane and one of ring lanes lay their blocks out differently: each is refused by name by the other
+        if let Some(expected) = &expected
+            && parsed.lanes.is_empty() != expected.lanes.is_empty()
+        {
+            return Err(if parsed.lanes.is_empty() {
+                ONE_LANE_IMAGE
+            } else {
+                RING_IMAGE
+            });
+        }
+        let admitted = expected.is_some_and(|expected| parsed.same_shape(&expected))
             && parsed.image_bytes() == Some(image_bytes)
             && parsed
                 .cards
@@ -758,8 +826,9 @@ impl<E: StepEngine> ServedModel<E> {
             ) => return Err(refusal),
             Err(refusal) => return Ok(Err(Miss::Room(refusal))),
         }
-        let row = match self.seats.map_and_row(seat, positions) {
-            Ok(row) => row,
+        // a ring's lanes are claimed from the heads the image's end begins them at, and stand only there
+        let (rows, blocks) = match self.seats.claim_image(seat, positions) {
+            Ok(claimed) => claimed,
             // what the room mapped (an image's lead placed in store slots) is given back with the miss
             Err(NvidiaRefusal::OutOfDeviceMemory) => {
                 let short = self.blocks_short(seat, positions);
@@ -771,11 +840,8 @@ impl<E: StepEngine> ServedModel<E> {
                 return Ok(Err(Miss::Room(refusal)));
             }
         };
-        let blocks = row[..positions / BLOCK as usize].to_vec();
-        let begun = self
-            .engine
-            .set_table_row(seat, &row)
-            .map_err(|error| io::Error::other(error.to_string()))
+        let begun = super::write_lane_rows(&mut self.engine, &rows, self.seats.lanes() > 1)
+            .map_err(|(_, error)| io::Error::other(error.to_string()))
             .and_then(|()| self.begin_kv_import(StreamOf::Prefix, (&blocks, kv_bytes)));
         if begun.is_err() {
             self.give_prefix_seat_back(seat);
@@ -812,10 +878,11 @@ impl<E: StepEngine> ServedModel<E> {
                 .first()
                 .map_or(0, |card| card.kv_bytes as usize);
         let blocks = landing.blocks.clone();
+        let positions = landing.positions;
         let end = at + source.len();
         let (from, upto) = (at.max(header), end.min(kv_end));
         if from < upto {
-            let now = self.seats.blocks_of(seat, blocks.len())?;
+            let now = self.seats.image_blocks(seat, positions)?;
             let written = if now == blocks {
                 self.write_kv(
                     StreamOf::Prefix,

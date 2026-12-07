@@ -50,7 +50,7 @@ const MODELS: [&str; 4] = [MODEL, MODEL_E4B, MODEL_12B, MODEL_31B];
 /// definition and NVIDIA's declared attention in half (ADR-0016 amendment of 2026-12-05, its note of 2026-12-06).
 const ORACLE_MODELS: [&str; 4] = MODELS;
 
-/// The seats and their blocks: each seat its own run of `MAX_BLOCKS` blocks.
+/// The seats and their blocks: each seat's lane its own run of `MAX_BLOCKS` blocks.
 const SEATS: usize = 3;
 const MAX_BLOCKS: usize = 40;
 
@@ -202,7 +202,7 @@ impl Image {
             card,
             EngineLimits {
                 seats: SEATS,
-                pool_blocks: SEATS * MAX_BLOCKS,
+                pool_blocks: SEATS * self.lanes() * MAX_BLOCKS,
                 max_blocks: MAX_BLOCKS,
                 max_rows: LONG_PROMPT,
                 verify_lanes: 0,
@@ -212,7 +212,18 @@ impl Image {
         )
     }
 
-    /// The engine under `limits`, each seat its own run of `limits.max_blocks` blocks.
+    /// **The lanes the engine lays this model's pool out by** (`KvRows::lanes` over its shape): a seat holds a table region
+    /// a lane, `seat * lanes + lane`, so a pool that gives every region its own blocks takes `lanes` runs a seat.
+    fn lanes(&self) -> usize {
+        tenta_pool_runtime::KvRows::of(&self.metadata.shape)
+            .expect("the rows")
+            .lanes()
+            .lanes()
+            .len()
+    }
+
+    /// The engine under `limits`, each region (a seat's lane, [`Self::lanes`]) its own run of `limits.max_blocks` blocks
+    /// from entry 0 at origin 0: a sliding lane keeps every block it wrote, so it reads what a pool of one lane read.
     fn engine_with(&self, card: &Arc<Card>, limits: EngineLimits) -> DenseEngine {
         let (seats, max_blocks) = (limits.seats, limits.max_blocks);
         let mut engine = DenseEngine::from_gemma4(
@@ -223,11 +234,15 @@ impl Image {
             false,
         )
         .expect("the engine");
-        for seat in 0..seats {
+        let lanes = engine.kv_lanes().expect("Gemma 4's lanes").lanes().len();
+        assert_eq!(lanes, self.lanes(), "the engine's lanes are its shape's");
+        for region in 0..seats * lanes {
             let blocks: Vec<u32> = (0..max_blocks)
-                .map(|block| (seat * max_blocks + block) as u32)
+                .map(|block| (region * max_blocks + block) as u32)
                 .collect();
-            engine.set_table_row(seat, &blocks).expect("the table row");
+            engine
+                .set_table_row(region, &blocks)
+                .expect("the table row");
         }
         engine
     }
@@ -840,7 +855,7 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
         &card,
         EngineLimits {
             seats: 1,
-            pool_blocks: max_blocks,
+            pool_blocks: image.lanes() * max_blocks,
             max_blocks,
             max_rows: CUT_PASS,
             verify_lanes: 0,

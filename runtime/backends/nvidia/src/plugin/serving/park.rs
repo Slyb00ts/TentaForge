@@ -72,17 +72,17 @@ impl<E: StepEngine> ServedModel<E> {
         self.engine.snapshot_page_bytes() == 0
     }
 
-    /// The most bytes one parked seat takes: every block of a window and a snapshot page.
+    /// The most bytes one parked seat takes: every block an image of a whole window holds (a ring's from its head) and a
+    /// snapshot page.
     pub(crate) fn widest_parked_bytes(&self) -> u64 {
-        let window_blocks = self.seats.window_blocks();
         self.engine
-            .kv_image_bytes(window_blocks)
+            .kv_image_bytes(self.seats.widest_image_blocks())
             .saturating_add(super::page_bytes(&self.engine))
     }
 
     /// **`park_prefix`**: copies seat `slot`, standing at `positions` (a rewinding seat: at most `positions`, on
-    /// the block grid) to host memory under `handle`. `true` when the copy landed, `false` for a miss with nothing
-    /// moved.
+    /// the block grid; a seat of ring lanes: exactly at `positions`, anywhere, its rings from the heads that end begins
+    /// them at) to host memory under `handle`. `true` when the copy landed, `false` for a miss with nothing moved.
     pub(crate) fn park_prefix(
         &mut self,
         slot: u32,
@@ -100,7 +100,10 @@ impl<E: StepEngine> ServedModel<E> {
         };
         let held = self.seats.held(seat);
         let blocks_held = self.seats.held_blocks(seat);
-        let standing = if self.seats_rewind() {
+        let standing = if self.seats.lanes() > 1 {
+            // a ring holds only the window its own end reads (ADR-0069 amendment of 2026-12-05, decision 9)
+            held == positions
+        } else if self.seats_rewind() {
             // parked through the grid, standing where it stood
             positions.is_multiple_of(BLOCK)
                 && held <= positions
@@ -114,7 +117,16 @@ impl<E: StepEngine> ServedModel<E> {
         if self.parked.seats.contains_key(&handle) {
             return Ok(false);
         }
-        let blocks = held.div_ceil(BLOCK);
+        // a seat of one lane is copied through the block it stands in, its first blocks; a seat of ring lanes every lane
+        // from the head its end begins it at
+        let blocks = if self.seats.lanes() > 1 {
+            let Some(blocks) = self.seats.image_block_count(held) else {
+                return Ok(false);
+            };
+            blocks
+        } else {
+            held.div_ceil(BLOCK)
+        };
         let wanted = self
             .engine
             .kv_image_bytes(blocks)
@@ -122,7 +134,7 @@ impl<E: StepEngine> ServedModel<E> {
         if self.parked.bytes.saturating_add(wanted) > self.prefix_budget {
             return Ok(false);
         }
-        let ids = self.seats.blocks_of(seat, blocks)?;
+        let ids = self.seats.image_blocks(seat, held)?;
         // a block of the host key/value store is no block of the card's pool: a seat that streams is not parked (the 3090's
         // two-model cell without the page fix: a streamed seat's park read a store id out of the pool, and the driver's
         // refusal poisoned the backend)
@@ -201,8 +213,9 @@ impl<E: StepEngine> ServedModel<E> {
         restored
     }
 
-    /// **Writes `parked` into the empty `seat`, its room made** ([`Self::unpark_prefix`]): the seat mapped through
-    /// `positions`, its key/value part written through the card's banks into the blocks where they lie (store slots
+    /// **Writes `parked` into the empty `seat`, its room made** ([`Self::unpark_prefix`]): the seat claimed for the image
+    /// of `[0, positions)` (`NvidiaSeatPool::claim_image`: a ring's lanes from the heads that end begins them at) and every
+    /// lane's row written, its key/value part written through the card's banks into the blocks where they lie (store slots
     /// included, the image's lead on a card that spills), then its page; the seat stands at `positions`. A mapping the pool
     /// refuses is a miss, what the room mapped given back; a write that fails ends the stream and gives the seat back.
     fn restore_parked(
@@ -211,8 +224,8 @@ impl<E: StepEngine> ServedModel<E> {
         positions: usize,
         parked: &ParkedSeat,
     ) -> NvidiaResult<u64> {
-        let row = match self.seats.map_and_row(seat, positions) {
-            Ok(row) => row,
+        let (rows, blocks) = match self.seats.claim_image(seat, positions) {
+            Ok(claimed) => claimed,
             Err(NvidiaRefusal::OutOfDeviceMemory) => {
                 import_missed(&self.blocks_short(seat, positions));
                 let _ = self.seats.truncate(seat, 0);
@@ -224,13 +237,15 @@ impl<E: StepEngine> ServedModel<E> {
                 return Ok(0);
             }
         };
-        let blocks = row[..positions.div_ceil(BLOCK)].to_vec();
-        let written = self.engine.set_table_row(seat, &row).and_then(|()| {
-            self.begin_kv_import(StreamOf::Seat, (&blocks, parked.kv.len()))
-                .and_then(|()| self.write_kv(StreamOf::Seat, &blocks, 0, &parked.kv))
-                .and_then(|()| self.finish_kv_import(StreamOf::Seat, &blocks))
-                .map_err(|error| crate::engine::EngineError(error.to_string()))
-        });
+        let ringed = self.seats.lanes() > 1;
+        let written = super::write_lane_rows(&mut self.engine, &rows, ringed)
+            .map_err(|(_, error)| error)
+            .and_then(|()| {
+                self.begin_kv_import(StreamOf::Seat, (&blocks, parked.kv.len()))
+                    .and_then(|()| self.write_kv(StreamOf::Seat, &blocks, 0, &parked.kv))
+                    .and_then(|()| self.finish_kv_import(StreamOf::Seat, &blocks))
+                    .map_err(|error| crate::engine::EngineError(error.to_string()))
+            });
         let in_flight = self.pool_in_flight();
         let written = written.and_then(|()| {
             // the page starts the seat's drafter context, which takes a ring: its room first, the row's blocks written

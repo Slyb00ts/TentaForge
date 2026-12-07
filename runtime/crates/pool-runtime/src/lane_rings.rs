@@ -251,6 +251,20 @@ impl RingMarks {
         if completed { marks } else { Vec::new() }
     }
 
+    /// **Forgets `seat`'s chain count**: its request ended (a release) or its rings start again at position zero (a
+    /// restart), and the count bounds how far the rings of the request that owns them grow between drops, which a
+    /// released or restarted seat's rings no longer hold anything of. Without it, a request that ran [`RING_CHAIN`]
+    /// chained passes that never drained (failed or abandoned) left the seat's next request refused by
+    /// [`Self::chain_refused`] until a plain step committed. The passes still on the card keep their marks in the chain,
+    /// answered by [`Self::completed`] as before: a mark taken before a release, or before a cut below its head, is stale
+    /// and drops nothing, and [`SeatLanes::commit_marks`] refuses nothing for it, so committing it beside the next
+    /// request's marks moves none of that request's rings.
+    pub fn forget(&mut self, seat: usize) {
+        if let Some(count) = self.since_drop.get_mut(seat) {
+            *count = 0;
+        }
+    }
+
     /// **The chained passes whose marks wait on the card.**
     #[must_use]
     pub fn chained(&self) -> usize {

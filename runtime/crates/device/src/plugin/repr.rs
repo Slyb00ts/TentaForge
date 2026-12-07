@@ -348,6 +348,13 @@ pub struct ModelArtifactLoadCapabilityRepr {
 
 impl ModelArtifactLoadCapabilityRepr {
     pub const MAX_MODEL_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+    /// **The most bytes a receiver holds of writes that arrived ahead of their tensor's order**
+    /// (ADR-0013 amendment of 2026-12-06): a tensor's bytes are written ascending, so a receiver that
+    /// places each tensor as it arrives holds nothing aside from a host that keeps the contract; one
+    /// that places so may hold a write that does not begin where its tensor's bytes end until the gap
+    /// fills, at most this many bytes a load, and refuses one past it as `INVALID` before any effect.
+    /// Not a layout word: no version moves with it.
+    pub const MOST_HELD_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
     /// ADR-0035: the chunk-tree manifest. Version 1 is refused at registration and by the codec.
     pub const MANIFEST_VERSION: u32 = 2;
     pub const KNOWN_ENCODINGS: u64 = 0b1_1111_1111;

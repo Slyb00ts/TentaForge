@@ -133,10 +133,24 @@ impl<E: StepEngine> ServedModel<E> {
             for &(seat, reach) in &reaches {
                 served.prepare(seat, reach, reach == 1)?;
             }
+            let marks = served
+                .seats
+                .take_marks(reaches.iter().map(|&(seat, reach)| {
+                    (
+                        seat,
+                        tenta_pool_runtime::next_pass_first(reach - 1, 1, false),
+                    )
+                }));
             served
                 .engine
                 .step_submit(&rows)
+                .map(|flight| (flight, marks))
                 .map_err(engine_failed("engine-step"))
+        });
+        // the pass's marks wait for its collect (none for a refused pass, which commits nothing)
+        let submitted = submitted.map(|(flight, marks)| {
+            self.flight_marks = marks;
+            flight
         });
         // each step's position is the one it writes (its seat reaches one past it); a refused pass leaves the seats
         // recorded as holding nothing (`run`) and the ticket answers the refusal
@@ -285,15 +299,18 @@ impl<E: StepEngine> ServedModel<E> {
                         self.seats.set_held(seat, reach_of(position));
                         self.seats.set_occupancy(seat, share);
                     }
+                    let marks = std::mem::take(&mut self.flight_marks);
+                    self.commit_ring_marks(marks);
                 }
                 Ok(steps as u64)
             }
             Err(refusal) => {
-                // a refusal that retired the ticket is the pass's: its seats are left holding nothing
-                if !self.flight.is_live()
-                    && let Some(seats) = seats
-                {
-                    self.forget_seats(&seats);
+                // a refusal that retired the ticket is the pass's: its seats are left holding nothing, and its marks go
+                if !self.flight.is_live() {
+                    self.flight_marks.clear();
+                    if let Some(seats) = seats {
+                        self.forget_seats(&seats);
+                    }
                 }
                 Err(refusal)
             }
@@ -321,6 +338,8 @@ impl<E: StepEngine> ServedModel<E> {
         let engine = &mut self.engine;
         self.flight
             .abandon(key, |pass, rows| settle_pass(engine, pass, rows));
+        // a pass never collected commits nothing: its seats start again at zero
+        self.flight_marks.clear();
         if !applied {
             self.forget_seats(&seats);
         }

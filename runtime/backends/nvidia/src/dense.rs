@@ -40,14 +40,15 @@ use crate::emitter::kernels::{
 use crate::engine::kv_stream::{KvStreamSide, StreamAttention};
 use crate::engine::pass_attention::{KeyAppend, KeyRows, PassAttention, layer_rounds, write_runs};
 use crate::engine::{
-    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode, GgufSource, KQuantWeight,
-    StepRow, WeightKind, WeightSource, e, f, fail, flash_decode_allocation, flash_decode_bytes,
+    CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode, GgufSource, StepRow,
+    WeightKind, WeightSource, e, f, fail, flash_decode_allocation, flash_decode_bytes,
     flash_decode_plan, held, kv_e4m3_width_served, load_kernel, target_of, unserved_attention,
     zeros as plain_zeros,
 };
 use crate::kernel::Target;
 use crate::loader::{GgufFile, f32_values};
 use crate::row_staging::TableRuns;
+use crate::weight_fill::{Pull, WeightFill, WeightForm};
 use tenta_schedule::shared_kv::RowsRead;
 
 #[path = "dense_gemma4.rs"]
@@ -393,12 +394,9 @@ struct KMatrix {
     n: u32,
 }
 
-/// A K-quant matrix repacked on the host: whether it is Q6_K, its `k` and `n`, the repacked bytes.
-type Repacked = (bool, u32, u32, Vec<u8>);
-
-/// The ggml rows of the K-quant matrix `name` (`k` elements a row, `n` rows) as `source` answers them, checked
-/// against its kind and its length: `n * k / 256` blocks of 144 (Q4_K) or 210 (Q6_K) bytes.
-fn kquant_rows(source: &mut dyn WeightSource, name: &str) -> R<(bool, KQuantWeight)> {
+/// **A K-quant matrix's plan**: whether it is Q6_K, its `k` and `n`, as `source` states them without reading the
+/// matrix; refused unless it is a K-quant of the dense engine's products whose rows are whole 256-element blocks.
+fn kquant_plan(source: &mut dyn WeightSource, name: &str) -> R<(bool, u32, u32)> {
     let q6 = match source.kind(name)? {
         WeightKind::Q4K => false,
         WeightKind::Q6K => true,
@@ -408,43 +406,44 @@ fn kquant_rows(source: &mut dyn WeightSource, name: &str) -> R<(bool, KQuantWeig
             )));
         }
     };
-    let weight = source.kquant(name)?;
-    let block = if q6 { 210 } else { 144 };
-    let expected = u64::from(weight.n) * u64::from(weight.k / 256) * block;
-    if !weight.k.is_multiple_of(256) || weight.raw.len() as u64 != expected {
+    let (k, n) = source.dims(name)?;
+    if k == 0 || !k.is_multiple_of(256) {
         return Err(EngineError(format!(
-            "{name} ({} x {}) holds {} bytes, not whole {block}-byte blocks of 256 elements a row",
-            weight.k,
-            weight.n,
-            weight.raw.len()
+            "{name} ({k} x {n}) is not whole blocks of 256 elements a row"
         )));
     }
-    Ok((q6, weight))
+    Ok((q6, k, n))
 }
 
-/// The K-quant matrix `name` of `source` in the tile-major layout of its product (`kquant_gemm::repack_q4k` or
-/// `repack_q6k` of the ggml rows), with whether it is Q6_K and its `k` and `n`.
-fn kquant_tiles(source: &mut dyn WeightSource, name: &str) -> R<(bool, Vec<u8>, u32, u32)> {
-    let (q6, weight) = kquant_rows(source, name)?;
-    let (k, n) = (weight.k, weight.n);
+/// The bytes of `n` K-quant rows of `k` elements: 144 (Q4_K) or 210 (Q6_K) a block of 256.
+fn kquant_bytes(q6: bool, k: u32, n: u32) -> usize {
+    n as usize * (k as usize / 256) * if q6 { 210 } else { 144 }
+}
+
+/// The product a K-quant matrix's rows are repacked for.
+const fn tiles_of(q6: bool, k: u32) -> WeightForm {
+    if q6 {
+        WeightForm::Q6kTiles { k }
+    } else {
+        WeightForm::Q4kTiles { k }
+    }
+}
+
+/// **The K-quant matrix `name`, cut**: its buffer allocated and named in `fill` as the tile-major repack of its rows
+/// (`kquant_gemm::repack_q4k` or `repack_q6k`), written as they arrive.
+fn kmatrix(
+    card: &Arc<Card>,
+    source: &mut dyn WeightSource,
+    fill: &mut WeightFill,
+    name: &str,
+) -> R<KMatrix> {
+    let (q6, k, n) = kquant_plan(source, name)?;
     kquant_gemm::product_launch_config(k, n, 1, 2, 1)
         .map_err(|r| EngineError(format!("{name} ({k} x {n}): {r:?}")))?;
-    let data = if q6 {
-        kquant_gemm::repack_q6k(&weight.raw, n as usize, k as usize)
-    } else {
-        kquant_gemm::repack_q4k(&weight.raw, n as usize, k as usize)
-    };
-    Ok((q6, data, k, n))
-}
-
-fn kmatrix(card: &Arc<Card>, source: &mut dyn WeightSource, name: &str) -> R<KMatrix> {
-    let (q6, data, k, n) = kquant_tiles(source, name)?;
-    Ok(KMatrix {
-        data: held::upload_weight(card, &data)?,
-        q6,
-        k,
-        n,
-    })
+    let bytes = kquant_bytes(q6, k, n);
+    let data = held::weight_of(card, bytes)?;
+    fill.name(name, &data, (0, bytes), (tiles_of(q6, k), Pull::KQuantRows))?;
+    Ok(KMatrix { data, q6, k, n })
 }
 
 /// Matrices over one input whose rows are one product: one [`KMatrix`] of their rows one after another (the
@@ -454,45 +453,56 @@ struct Joined {
     parts: Vec<u32>,
 }
 
+/// One planned part of a joined product: its name, whether Q6_K, its `k` and `n`.
+type PlannedPart = (String, bool, u32, u32);
+
 /// `parts` (of one `k`) joined in order, each run of one K-quant type into one matrix (at most three parts, the
-/// outputs of a split product).
-fn joined(card: &Arc<Card>, parts: Vec<Repacked>) -> R<Vec<Joined>> {
-    let mut out: Vec<(bool, u32, Vec<u32>, Vec<u8>)> = Vec::new();
-    for (q6, k, n, data) in parts {
-        match out.last_mut() {
-            Some(last) if last.0 == q6 && last.2.len() < 3 => {
-                last.2.push(n);
-                last.3.extend_from_slice(&data);
-            }
-            _ => out.push((q6, k, vec![n], data)),
+/// outputs of a split product), each part named in `fill` at its place in its run's buffer.
+fn joined(card: &Arc<Card>, fill: &mut WeightFill, parts: Vec<PlannedPart>) -> R<Vec<Joined>> {
+    let mut runs: Vec<(bool, u32, Vec<PlannedPart>)> = Vec::new();
+    for part in parts {
+        match runs.last_mut() {
+            Some(last) if last.0 == part.1 && last.2.len() < 3 => last.2.push(part),
+            _ => runs.push((part.1, part.2, vec![part])),
         }
     }
-    out.into_iter()
-        .map(|(q6, k, parts, data)| {
+    runs.into_iter()
+        .map(|(q6, k, parts)| {
+            let total = parts
+                .iter()
+                .map(|(_, _, k, n)| kquant_bytes(q6, *k, *n))
+                .sum();
+            let data = held::weight_of(card, total)?;
+            let mut at = 0;
+            for (name, _, k, n) in &parts {
+                let bytes = kquant_bytes(q6, *k, *n);
+                fill.name(
+                    name,
+                    &data,
+                    (at, bytes),
+                    (tiles_of(q6, *k), Pull::KQuantRows),
+                )?;
+                at += bytes;
+            }
             Ok(Joined {
                 matrix: KMatrix {
-                    data: held::upload_weight(card, &data)?,
+                    data,
                     q6,
                     k,
-                    n: parts.iter().sum(),
+                    n: parts.iter().map(|(_, _, _, n)| n).sum(),
                 },
-                parts,
+                parts: parts.iter().map(|(_, _, _, n)| *n).collect(),
             })
         })
         .collect()
 }
 
-fn norm(
-    card: &Arc<Card>,
-    source: &mut dyn WeightSource,
-    name: &str,
-    width: u32,
-) -> R<DeviceBuffer> {
-    let bytes = source.f32s(name)?;
-    if bytes.len() as u64 != u64::from(width) * 4 {
-        return Err(EngineError(format!("{name} is not {width} f32 values")));
-    }
-    held::upload_weight(card, &bytes)
+/// The norm `name` of `width` `f32` values, its buffer allocated and named in `fill`.
+fn norm(card: &Arc<Card>, fill: &mut WeightFill, name: &str, width: u32) -> R<DeviceBuffer> {
+    let bytes = width as usize * 4;
+    let buffer = held::weight_of(card, bytes)?;
+    fill.name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::F32s))?;
+    Ok(buffer)
 }
 
 struct DenseLayer {
@@ -786,6 +796,24 @@ impl DenseProgram {
         }
     }
 
+    /// **The lanes a seat's table holds a region of each** (Gemma 4's, `KvRows::lanes`): one for every other
+    /// program.
+    fn lanes(&self) -> usize {
+        match self {
+            Self::Llama(_) => 1,
+            Self::Gemma4(gemma) => gemma.lanes(),
+        }
+    }
+
+    /// **The lanes Gemma 4's pool is laid out by** (`KvRows::lanes`); `None` for every other program, a pool of
+    /// one lane.
+    fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
+        match self {
+            Self::Llama(_) => None,
+            Self::Gemma4(gemma) => Some(gemma.kv_lanes()),
+        }
+    }
+
     /// The query heads of an attention layer.
     fn q_heads(&self) -> u32 {
         self.shape().q_heads
@@ -889,10 +917,20 @@ pub struct DenseEngine {
     card: Arc<Card>,
     limits: EngineLimits,
     program: DenseProgram,
-    /// **The key and value pools, one pair a key/value row**, in row order (the order of every image and of
-    /// [`crate::engine::pool_device::PoolEngine::kv_pools`]); a layer reads its pair through its row.
+    /// **The key and value pools, one pair a key/value row** (Gemma 4's: a lane's slot, `KvRows::lanes`), in
+    /// row order (the order of every image and of [`crate::engine::pool_device::PoolEngine::kv_pools`]); a layer reads its
+    /// pair through its row (its slot).
     pools: Vec<[DeviceBuffer; 2]>,
+    /// **The lanes a seat holds a table region of each** ([`DenseProgram::lanes`]): one for every program but Gemma 4's.
+    lanes: usize,
+    /// The block-table rows, one a region (`seat * lanes + lane`), `max_blocks` entries each.
     tables: Vec<u8>,
+    /// **The entry each region's table row begins at** (`seat * lanes + lane`): zero until the host writes it
+    /// ([`Self::write_lane_origin`]); uploaded only where the pool has more than one lane.
+    origins: Vec<u32>,
+    /// **The entries each region's table row was last written with** (`seat * lanes + lane`): a ring lane's rows go up
+    /// only as wide as the widest of a step's ([`Self::write_rows`]).
+    table_entries: Vec<usize>,
     /// Rows a seat had in the last step: above one only each seat's last row has logits.
     last_per_seat: usize,
     /// **The rows of each seat of the last step whose logits it answered**: each seat's last (every row of a decode step),
@@ -1038,7 +1076,7 @@ impl DenseEngine {
                 shape.head_dim
             )));
         }
-        Self::build(
+        let (engine, mut fill) = Self::build(
             card,
             shape,
             source,
@@ -1056,9 +1094,14 @@ impl DenseEngine {
             } else {
                 error
             }
-        })
+        })?;
+        fill.fill_from(source)?;
+        Ok(engine)
     }
 
+    /// **The engine cut**: every kernel, step buffer, pool and weight allocated, the weights not yet written; the
+    /// [`WeightFill`] names each weight's destination, by its GGUF name, for its bytes as they arrive. `source` is asked
+    /// only each matrix's kind and shape.
     fn build(
         card: &Arc<Card>,
         shape: DenseShape,
@@ -1066,7 +1109,7 @@ impl DenseEngine {
         limits: EngineLimits,
         layers_limit: Option<usize>,
         (kv_e4m3, one_budget): (bool, bool),
-    ) -> R<Self> {
+    ) -> R<(Self, WeightFill)> {
         // every weight and step buffer the build allocates is counted at what its allocation takes (the memory
         // contract's C6); the key and value pools are not: under one budget they are the pool account's, and a pool
         // cut whole for the seats goes onto the ledger with the hybrid engine's, in its own slice
@@ -1216,25 +1259,31 @@ impl DenseEngine {
         };
         kquant_gemm::gather_launch_config(1, shape.hidden)
             .map_err(|r| EngineError(format!("the embedding gather: {r:?}")))?;
-        let (q6, table) = kquant_rows(source, "token_embd.weight")?;
-        if q6 || table.k != shape.hidden || table.n != shape.vocabulary {
+        let mut fill = WeightFill::default();
+        let (q6, table_k, table_n) = kquant_plan(source, "token_embd.weight")?;
+        if q6 || table_k != shape.hidden || table_n != shape.vocabulary {
             return Err(EngineError(format!(
-                "the embedding is {} rows of {} ({}); the gather reads Q4_K rows of the hidden width, one a token",
-                table.n,
-                table.k,
+                "the embedding is {table_n} rows of {table_k} ({}); the gather reads Q4_K rows of the hidden width, one \
+                 a token",
                 if q6 { "Q6_K" } else { "Q4_K" }
             )));
         }
-        let embedding = held::upload_weight(card, &table.raw)?;
-        drop(table);
-        let head = kmatrix(card, source, "output.weight")?;
+        let table_bytes = kquant_bytes(false, table_k, table_n);
+        let embedding = held::weight_of(card, table_bytes)?;
+        fill.name(
+            "token_embd.weight",
+            &embedding,
+            (0, table_bytes),
+            (WeightForm::Copy, Pull::KQuantRows),
+        )?;
+        let head = kmatrix(card, source, &mut fill, "output.weight")?;
         if head.k != shape.hidden || head.n != shape.vocabulary {
             return Err(EngineError(format!(
                 "the head is {} x {}, not the hidden width by the vocabulary",
                 head.k, head.n
             )));
         }
-        let output_norm = norm(card, source, "output_norm.weight", shape.hidden)?;
+        let output_norm = norm(card, &mut fill, "output_norm.weight", shape.hidden)?;
         let pool_block_bytes = if kv_e4m3 {
             kv_e4m3::block_bytes(shape.kv_heads, CUDA_POOL_BLOCK_POSITIONS, shape.head_dim) as usize
         } else {
@@ -1257,22 +1306,22 @@ impl DenseEngine {
         let mut pool_maps: Vec<crate::driver::GrowableBuffer> = Vec::new();
         for layer in 0..shape.layers.min(layers_limit.unwrap_or(usize::MAX)) {
             let n = |s: &str| format!("blk.{layer}.{s}");
-            let mut host = |s: &str, k: u32, rows: u32| -> R<Repacked> {
-                let (q6, data, mk, mn) = kquant_tiles(source, &n(s))?;
-                let m = (q6, mk, mn, data);
-                if m.1 != k || m.2 != rows {
+            let mut host = |s: &str, k: u32, rows: u32| -> R<PlannedPart> {
+                let (q6, mk, mn) = kquant_plan(source, &n(s))?;
+                if mk != k || mn != rows {
                     return Err(EngineError(format!(
-                        "{} is {} x {}, not {k} x {rows}",
-                        n(s),
-                        m.1,
-                        m.2
+                        "{} is {mk} x {mn}, not {k} x {rows}",
+                        n(s)
                     )));
                 }
-                Ok(m)
+                kquant_gemm::product_launch_config(k, rows, 1, 2, 1)
+                    .map_err(|r| EngineError(format!("{} ({k} x {rows}): {r:?}", n(s))))?;
+                Ok((n(s), q6, mk, mn))
             };
             let (hidden, ffn) = (shape.hidden, shape.feed_forward);
             let qkv = joined(
                 card,
+                &mut fill,
                 vec![
                     host("attn_q.weight", hidden, attention_width)?,
                     host("attn_k.weight", hidden, kv_width)?,
@@ -1281,25 +1330,29 @@ impl DenseEngine {
             )?;
             let gate_up = joined(
                 card,
+                &mut fill,
                 vec![
                     host("ffn_gate.weight", hidden, ffn)?,
                     host("ffn_up.weight", hidden, ffn)?,
                 ],
             )?;
             let mut matrix = |s: &str, k: u32, rows: u32| -> R<KMatrix> {
-                let (q6, k, n, data) = host(s, k, rows)?;
-                Ok(KMatrix {
-                    data: held::upload_weight(card, &data)?,
-                    q6,
-                    k,
-                    n,
-                })
+                let (name, q6, k, n) = host(s, k, rows)?;
+                let bytes = kquant_bytes(q6, k, n);
+                let data = held::weight_of(card, bytes)?;
+                fill.name(
+                    &name,
+                    &data,
+                    (0, bytes),
+                    (tiles_of(q6, k), Pull::KQuantRows),
+                )?;
+                Ok(KMatrix { data, q6, k, n })
             };
             let out = matrix("attn_output.weight", attention_width, hidden)?;
             let down = matrix("ffn_down.weight", ffn, hidden)?;
             layers.push(DenseLayer {
-                attn_norm: norm(card, source, &n("attn_norm.weight"), hidden)?,
-                ffn_norm: norm(card, source, &n("ffn_norm.weight"), hidden)?,
+                attn_norm: norm(card, &mut fill, &n("attn_norm.weight"), hidden)?,
+                ffn_norm: norm(card, &mut fill, &n("ffn_norm.weight"), hidden)?,
                 qkv,
                 out,
                 gate_up,
@@ -1372,14 +1425,15 @@ impl DenseEngine {
             buffers: forward,
             min_blocks: dense_min_blocks(card.info().compute_capability),
         }));
-        Self::assemble(
+        let engine = Self::assemble(
             card,
             limits,
             program,
             (pools, pool_maps),
             (buffers, kv_kernels),
             (weights_held, steps_held),
-        )
+        )?;
+        Ok((engine, fill))
     }
 
     /// **The engine around `program`**: its pools (`pools`, and their maps under one budget), its step buffers and the E4M3
@@ -1398,6 +1452,7 @@ impl DenseEngine {
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
+        let lanes = program.lanes();
         Ok(Self {
             transfer: crate::engine::transfer::TransferJobs::new(card, true)
                 .map_err(|e| EngineError(format!("the card's transfer side: {e}")))?,
@@ -1407,7 +1462,10 @@ impl DenseEngine {
             limits,
             program,
             pools,
-            tables: vec![0; 4 * limits.seats * limits.max_blocks],
+            lanes,
+            tables: vec![0; 4 * limits.seats * lanes * limits.max_blocks],
+            origins: vec![0; limits.seats * lanes],
+            table_entries: vec![0; limits.seats * lanes],
             half_prompt: false,
             pass_firsts: Vec::new(),
             kv_e4m3: kv_kernels,
@@ -1420,7 +1478,7 @@ impl DenseEngine {
             row_staging: std::sync::Mutex::new(
                 crate::row_staging::RowStaging::new(
                     card,
-                    crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks),
+                    crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks, lanes),
                 )
                 .map_err(fail)?,
             ),
@@ -1469,18 +1527,14 @@ impl DenseEngine {
         matches!(self.program, DenseProgram::Gemma4(_))
     }
 
-    /// Writes seat `slot`'s block-table row (pool block ids of its positions, in order); entries past `row` keep
-    /// their old value, which the kernels never read.
+    /// Writes table region `region`'s block-table row (pool block ids of its positions, in order; a region is
+    /// `seat * lanes + lane`, a seat's own with one lane); entries past `row` keep their old value, which the kernels
+    /// never read.
     ///
     /// # Errors
-    /// A slot or a row longer than the limits.
-    pub fn set_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
-        if slot >= self.limits.seats || row.len() > self.limits.max_blocks {
-            return Err(EngineError(format!(
-                "table row of seat {slot} with {} entries is outside the limits",
-                row.len()
-            )));
-        }
+    /// A region past the seats' lanes or a row longer than the limits.
+    pub fn set_table_row(&mut self, region: usize, row: &[u32]) -> R<()> {
+        self.check_region(region, row.len())?;
         // past the pool, only an id of the store that is the key/value disk tier (one depth): its blocks are read through
         // the streaming's bounce sets, never mapped
         let tier = self
@@ -1501,22 +1555,28 @@ impl DenseEngine {
             )));
         }
         self.map_pool_for(row)?;
-        self.write_table_row(slot, row)
+        self.write_table_row(region, row)
     }
 
-    /// **Writes seat `slot`'s table row** with no map of its own (the shared pool manager maps the extents a row names
-    /// itself), held to the table's limits.
-    ///
-    /// # Errors
-    /// A slot or a row outside the limits.
-    pub(crate) fn write_table_row(&mut self, slot: usize, row: &[u32]) -> R<()> {
-        if slot >= self.limits.seats || row.len() > self.limits.max_blocks {
+    /// The refusal of a table row of `entries` entries for region `region` past the seats' lanes or the limits.
+    fn check_region(&self, region: usize, entries: usize) -> R<()> {
+        if region >= self.limits.seats * self.lanes || entries > self.limits.max_blocks {
             return Err(EngineError(format!(
-                "table row of seat {slot} with {} entries is outside the limits",
-                row.len()
+                "table row of region {region} with {entries} entries is outside the limits"
             )));
         }
-        let at = 4 * slot * self.limits.max_blocks;
+        Ok(())
+    }
+
+    /// **Writes table region `region`'s row** (`seat * lanes + lane`) with no map of its own (the shared pool manager
+    /// maps the extents a row names itself), held to the table's limits.
+    ///
+    /// # Errors
+    /// A region past the seats' lanes or a row outside the limits.
+    pub(crate) fn write_table_row(&mut self, region: usize, row: &[u32]) -> R<()> {
+        self.check_region(region, row.len())?;
+        let at = 4 * region * self.limits.max_blocks;
+        self.table_entries[region] = row.len();
         for (cell, block) in self.tables[at..at + 4 * row.len()]
             .as_chunks_mut::<4>()
             .0
@@ -1526,6 +1586,25 @@ impl DenseEngine {
             *cell = block.to_le_bytes();
         }
         Ok(())
+    }
+
+    /// **Writes the entry table region `region`'s row begins at** (`seat * lanes + lane`; ADR-0069 amendment of
+    /// 2026-12-05): a row of the region reads entry `(p >> 4) - origin` for position `p`, so a ring that dropped its head
+    /// keeps its live blocks at the row's start.
+    ///
+    /// # Errors
+    /// A region past the seats' lanes.
+    pub fn write_lane_origin(&mut self, region: usize, origin: u32) -> R<()> {
+        self.check_region(region, 0)?;
+        self.origins[region] = origin;
+        Ok(())
+    }
+
+    /// **The lanes the pool is laid out by** (Gemma 4's, `KvRows::lanes`): what the seat pool cuts a seat's
+    /// regions by; `None` for a program of one lane.
+    #[must_use]
+    pub fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
+        self.program.kv_lanes()
     }
 
     /// **The bytes one block takes in one pool** (a layer's keys or its values): the kernels' own block
@@ -2111,23 +2190,48 @@ impl DenseEngine {
 
     /// Writes a step's rows (tokens, positions, lengths and each row's block-table row) to the device buffers the
     /// launches read, as copies queued on the engine's stream from pinned staging. A run of rows that read one table row
-    /// (a seat's prompt rows) uploads it once and the card copies it into the run's other rows ([`TableRuns`]).
+    /// (a seat's prompt rows) uploads its first rows and the card copies them into the run's other rows ([`TableRuns`]).
+    /// A pool of several lanes (Gemma 4's, `KvRows::lanes`) writes each lane's table rows from its seat's region of that
+    /// lane, and each lane's origins, one a row; a pool of one lane writes lane 0's table alone. A ring lane's rows go up
+    /// by the same runs only as wide as the step's widest row of that lane (pitched copies), since its row holds at most
+    /// the ring's bound of a window's blocks and no launch reads an entry past a row's last block: a whole row of 8,193
+    /// entries a ring lane at 131,072 positions sent three times the bytes of the one lane before the rings, on the
+    /// stream ahead of the pass; and the card waits for these copies at a prompt chunk's start, so a run's row is packed
+    /// once, not once a pass row.
     fn write_rows(&self, rows: &[StepRow]) -> R<()> {
+        // a ring lane's row goes up no wider than its entries: what lies past them on the card is another step's
+        const _: () = assert!(
+            crate::emitter::kernels::TABLE_ENTRIES_READ_PAST == 0,
+            "a ring lane's rows are uploaded without the entries a kernel reads past a row"
+        );
         let words = |v: &mut dyn Iterator<Item = u32>| -> Vec<u8> {
             v.flat_map(u32::to_le_bytes).collect()
         };
         let b = &self.buffers;
-        let per = 4 * self.limits.max_blocks;
+        let (per, lanes) = (4 * self.limits.max_blocks, self.lanes);
         // a streamed row's ring span names block zero: its host blocks' ids lie past the layer's pool
-        let runs = TableRuns::of(rows, per, |row| self.kv.pool_table_cut(row));
+        let runs = TableRuns::of(rows, (per, per), |row| self.kv.pool_table_cut(row));
+        let lane_table = |lane: usize, into: &mut Vec<u8>| {
+            runs.build(into, |row, bytes| {
+                let at = (rows[row].slot as usize * lanes + lane) * per;
+                bytes.copy_from_slice(&self.tables[at..at + per]);
+                if let Some(cut) = self.kv.pool_table_cut(row) {
+                    cut.apply(bytes);
+                }
+            });
+        };
+        let ring = |lane: usize| match &self.program {
+            DenseProgram::Gemma4(gemma) if lanes > 1 => gemma
+                .kv_lanes()
+                .lanes()
+                .get(lane)
+                .is_some_and(|lane| lane.window.is_some()),
+            _ => false,
+        };
         let mut table = Vec::new();
-        runs.build(&mut table, |row, bytes| {
-            let at = rows[row].slot as usize * per;
-            bytes.copy_from_slice(&self.tables[at..at + per]);
-            if let Some(cut) = self.kv.pool_table_cut(row) {
-                cut.apply(bytes);
-            }
-        });
+        if !ring(0) {
+            lane_table(0, &mut table);
+        }
         let mut staging = self
             .row_staging
             .lock()
@@ -2143,8 +2247,61 @@ impl DenseEngine {
         if let Some(plan) = &self.chain {
             put(&b.chain_src, &words(&mut plan.sources.iter().copied()))?;
         }
-        runs.upload(&table, &b.table, &mut staging, &self.stream)
-            .map_err(fail)?;
+        if !ring(0) {
+            runs.upload(&table, &b.table, &mut staging, &self.stream)
+                .map_err(fail)?;
+        }
+        if lanes > 1 {
+            let DenseProgram::Gemma4(gemma) = &self.program else {
+                return Err("a pool of several lanes outside Gemma 4's program".into());
+            };
+            let step = gemma.step_lanes(&b.table);
+            for lane in 0..lanes {
+                if !ring(lane) {
+                    if lane > 0 {
+                        lane_table(lane, &mut table);
+                        runs.upload(&table, step.table(lane)?, &mut staging, &self.stream)
+                            .map_err(fail)?;
+                    }
+                    continue;
+                }
+                let width = rows
+                    .iter()
+                    .map(|row| self.table_entries[row.slot as usize * lanes + lane])
+                    .max()
+                    .unwrap_or(0);
+                if width == 0 {
+                    continue;
+                }
+                let narrow = runs.of_width(4 * width);
+                narrow.build(&mut table, |row, bytes| {
+                    let at = (rows[row].slot as usize * lanes + lane) * per;
+                    bytes.copy_from_slice(&self.tables[at..at + 4 * width]);
+                    if let Some(cut) = self.kv.pool_table_cut(row) {
+                        cut.apply(bytes);
+                    }
+                });
+                narrow
+                    .upload(&table, step.table(lane)?, &mut staging, &self.stream)
+                    .map_err(fail)?;
+            }
+            for lane in 0..lanes {
+                let origins = rows
+                    .iter()
+                    .map(|row| {
+                        self.origins
+                            .get(row.slot as usize * lanes + lane)
+                            .copied()
+                            .ok_or_else(|| {
+                                EngineError(format!("seat {} is outside the limits", row.slot))
+                            })
+                    })
+                    .collect::<R<Vec<u32>>>()?;
+                let bytes = words(&mut origins.into_iter());
+                let view = step.origins(lane)?.view(0, bytes.len()).map_err(fail)?;
+                staging.put(&view, &bytes, &self.stream).map_err(fail)?;
+            }
+        }
         staging.seal(&self.stream).map_err(fail)
     }
 
@@ -3113,6 +3270,8 @@ mod tests {
         assert_eq!(set.budget(), super::DENSE_GRAPH_COUNTS);
     }
     use super::*;
+    use crate::engine::KQuantWeight;
+    use crate::weight_fill::{RowLayout, UnitTransform};
 
     fn bielik_7b() -> DenseShape {
         DenseShape {
@@ -3234,14 +3393,30 @@ mod tests {
         }
     }
 
+    /// The rows `source` answers for `name`, transformed as the cut's destination transforms them.
+    fn filled(source: &mut Rows, name: &str) -> R<(bool, u32, u32, Vec<u8>)> {
+        let (q6, k, n) = kquant_plan(source, name)?;
+        let transform = UnitTransform {
+            layout: RowLayout::Rows,
+            product: tiles_of(q6, k),
+        };
+        let raw = source.kquant(name)?.raw;
+        let tiles = transform.of_units(0, &raw, None)?.data.ok_or("no codes")?.1;
+        if tiles.len() != kquant_bytes(q6, k, n) {
+            return Err(EngineError(format!("{name} is not its planned bytes")));
+        }
+        Ok((q6, k, n, tiles.into_owned()))
+    }
+
     /// A source's ggml rows reach the product as `repack_q4k` / `repack_q6k` of exactly those bytes, so a
-    /// resident plane that holds the GGUF bytes loads the same matrix as the file.
+    /// resident plane that holds the GGUF bytes loads the same matrix as the file: the cut plans the matrix from its
+    /// kind and shape, and its destination's transform of the rows is the whole repack.
     #[test]
     fn a_sources_rows_are_repacked_as_the_files() {
         for q6 in [false, true] {
             let mut source = rows(q6, 512, 32);
             let raw = source.raw.clone();
-            let (is_q6, tiles, k, n) = kquant_tiles(&mut source, "blk.0.attn_v.weight").unwrap();
+            let (is_q6, k, n, tiles) = filled(&mut source, "blk.0.attn_v.weight").unwrap();
             let expected = if q6 {
                 kquant_gemm::repack_q6k(&raw, 32, 512)
             } else {
@@ -3252,20 +3427,20 @@ mod tests {
         }
     }
 
-    /// Rows of another length, a width not a whole number of blocks and another format are refused before any
-    /// repack.
+    /// Another format and a width not a whole number of blocks are refused by the plan; rows of another length are
+    /// refused by the destination's transform or found short of the planned bytes.
     #[test]
     fn a_source_of_the_wrong_size_or_format_is_refused() {
         let mut short = rows(false, 512, 32);
-        short.raw.pop();
-        assert!(kquant_tiles(&mut short, "m").is_err());
+        short.raw.truncate(short.raw.len() - 288);
+        assert!(filled(&mut short, "m").is_err());
         let mut q4_as_q6 = rows(false, 512, 32);
         q4_as_q6.q6 = true;
-        assert!(kquant_tiles(&mut q4_as_q6, "m").is_err());
+        assert!(filled(&mut q4_as_q6, "m").is_err());
         let mut ragged = rows(false, 512, 32);
         ragged.k = 300;
-        assert!(kquant_tiles(&mut ragged, "m").is_err());
-        assert!(kquant_tiles(&mut rows(false, 512, 32), "q8").is_err());
+        assert!(kquant_plan(&mut ragged, "m").is_err());
+        assert!(kquant_plan(&mut rows(false, 512, 32), "q8").is_err());
     }
 
     /// The shape of plain fields is checked as the GGUF's is.

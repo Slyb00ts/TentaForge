@@ -167,6 +167,7 @@ impl<E: StepEngine> ServedModel<E> {
             if first != self.seats.held(seat) {
                 return Err(malformed("a run that does not start where its seat stands"));
             }
+            self.seats.admit_ring_step(seat, first, run.tokens.len())?;
             let reach = first
                 .checked_add(run.tokens.len())
                 .filter(|reach| *reach <= self.seats.window())
@@ -239,6 +240,19 @@ impl<E: StepEngine> ServedModel<E> {
             for &(seat, reach) in &reaches {
                 served.prepare(seat, reach, false)?;
             }
+            // a verify run may be rolled back to its own first row: its mark stands there
+            let marks = served
+                .seats
+                .take_marks(engine_runs.iter().zip(&reaches).map(|(run, &(seat, _))| {
+                    (
+                        seat,
+                        tenta_pool_runtime::next_pass_first(
+                            run.first as usize,
+                            run.tokens.len(),
+                            true,
+                        ),
+                    )
+                }));
             let verify_rows: Vec<crate::engine::StepRow> = engine_runs
                 .iter()
                 .flat_map(|run| {
@@ -361,9 +375,9 @@ impl<E: StepEngine> ServedModel<E> {
                     next_drawn += 1;
                 }
             }
-            Ok((logits, records, draws))
+            Ok(((logits, records, draws), marks))
         });
-        let answer = match answer {
+        let (answer, marks) = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 for run in &engine_runs {
@@ -381,6 +395,7 @@ impl<E: StepEngine> ServedModel<E> {
             self.pending
                 .insert(seat, (position(run.first)?, run.tokens.len(), pass));
         }
+        self.commit_ring_marks(marks);
         Ok(answer)
     }
 
@@ -422,6 +437,7 @@ impl<E: StepEngine> ServedModel<E> {
         for &(seat, first, len, kept) in &plan {
             if kept < len {
                 self.seats.cut_to(seat, first + kept)?;
+                self.send_lane_rows(seat)?;
             }
             self.pending.remove(&seat);
         }

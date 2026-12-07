@@ -1,6 +1,6 @@
 // =============================================================================
 // File: lane_rings_tests.rs
-// Description: Tests of an engine's side of the ring: the prompt word a ring is cut for, where a run's mark stands, a pool asked in positions as lane positions, an image's lanes, and the marks of ring passes (taken only over rings, a chained pass's kept with it until the chain drains, none of a failed pass committed, the chain broken once a block, the first fault kept).
+// Description: Tests of an engine's side of the ring: the prompt word a ring is cut for, where a run's mark stands, a pool asked in positions as lane positions, an image's lanes, and the marks of ring passes (taken only over rings, a chained pass's kept with it until the chain drains, none of a failed pass committed, the chain broken once a block, a released seat's chain count forgotten, the first fault kept).
 // Example: cargo test -p tenta-pool-runtime lane_rings
 // =============================================================================
 
@@ -244,4 +244,66 @@ fn a_lane_tables_bytes_are_what_its_table_writes() {
         }
     }
     assert!(block_table_bytes(1, 1, 4_096, 0).is_err());
+}
+
+/// **A released seat forgets its chain count, and only its own**: a request whose [`RING_CHAIN`] chained passes failed
+/// before the chain drained left the seat refused a chain; once the seat is released and its count forgotten, its next
+/// request chains again while another seat's count stands. The pass still on the card keeps its marks: committed beside
+/// the next request, the released request's stale mark drops nothing of it and refuses nothing, and the other seat's mark
+/// drops its ring.
+///
+/// **Mutation caught:** a count kept across the release, every seat's count forgotten, or the chain's marks dropped with the
+/// count.
+#[test]
+fn a_released_seat_forgets_its_chain_count() {
+    let mut lanes = gemma(2, 2);
+    let geometry = CacheGeometry::new(131_072, lanes.regions(), 8, LANE_BLOCK).expect("a geometry");
+    let mut table = BlockTable::pooled(
+        geometry,
+        2 * (20 * ring_blocks(1_024, 256, LANE_BLOCK) + 8_200),
+    )
+    .expect("a pool");
+    let ring = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    for seat in 0..2 {
+        lanes.reserve(&mut table, seat, 4_096).expect("promised");
+        lanes.map_and_rows(&mut table, seat, 2_048).expect("mapped");
+    }
+    let mut rings = RingMarks::new(2);
+    for _ in 1..RING_CHAIN {
+        rings.submitted(Vec::new(), [0, 1].into_iter());
+    }
+    let marks = RingMarks::take(&mut lanes, [(0, 2_048), (1, 2_048)].into_iter());
+    rings.submitted(marks, [0, 1].into_iter());
+    // every round but the last failed before the chain drained: no commit, so no count was reset
+    for _ in 1..RING_CHAIN {
+        assert!(rings.completed(false, false).is_empty());
+    }
+    assert_eq!(rings.chained(), 1);
+    assert!(rings.chain_refused(&lanes, [0].into_iter()));
+    assert!(rings.chain_refused(&lanes, [1].into_iter()));
+    let _released = lanes.release(&mut table, 0).expect("released");
+    rings.forget(0);
+    assert!(
+        !rings.chain_refused(&lanes, [0].into_iter()),
+        "seat 0 chains again"
+    );
+    assert!(
+        rings.chain_refused(&lanes, [1].into_iter()),
+        "seat 1's count stands"
+    );
+    // seat 0's next request, then the last round lands and the chain drains
+    lanes.reserve(&mut table, 0, 4_096).expect("promised again");
+    lanes
+        .map_and_rows(&mut table, 0, 2_048)
+        .expect("mapped again");
+    let marks = rings.completed(true, true);
+    assert_eq!(marks.len(), 2, "the chain's marks stayed with it");
+    let _rows = rings
+        .commit(&mut lanes, &mut table, marks)
+        .expect("a stale mark refuses nothing");
+    assert_eq!(lanes.origin(0, ring), 0, "the stale mark dropped nothing");
+    assert_eq!(lanes.origin(1, ring), 64, "seat 1's mark dropped its ring");
+    assert!(!rings.chain_refused(&lanes, [0, 1].into_iter()));
 }

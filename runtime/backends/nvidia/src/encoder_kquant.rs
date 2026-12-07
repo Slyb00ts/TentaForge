@@ -4,7 +4,7 @@
 //              form the encoder's half-precision product already reads: unsigned 8-bit codes under an `f32` scale and an
 //              `f32` bias a 32-element block (`w = scale * code + bias`), so no new device kernel is needed. A Q6_K block
 //              (16-element sub-blocks, each with its own scale) becomes two such matrices whose outputs add.
-// Example: let (first, second) = unpack_q6k(&raw, n, k);
+// Example: let first = unpack_q6k_half(&raw, n, k, false);
 // =============================================================================
 
 //! **Q4_K / Q5_K.** A ggml super-block of 256 elements holds eight sub-blocks of 32, each `d * sc * q - dmin * m` with `q` the 4- or
@@ -111,15 +111,29 @@ pub(crate) fn unpack_q4_q5(raw: &[u8], n: usize, k: usize, five_bit: bool) -> Un
     out
 }
 
-/// Unpacks `n` ggml rows of `k` elements of Q6_K (210-byte blocks) into the pair of matrices that add up to it.
+/// **One of the pair of matrices that add up to `n` ggml rows of `k` elements of Q6_K** (210-byte blocks): the even
+/// half, or the odd one where `second`, unpacking no other.
 ///
 /// # Panics
 /// When `raw` is not `n * k / 256` whole blocks or `k` is not a multiple of 256.
 #[must_use]
+pub(crate) fn unpack_q6k_half(raw: &[u8], n: usize, k: usize, second: bool) -> Unpacked {
+    let (even, odd) = unpack_q6k_halves(raw, n, k, (!second, second));
+    if second { odd } else { even }.expect("the half asked is built")
+}
+
 #[allow(clippy::chunks_exact_to_as_chunks)]
-pub(crate) fn unpack_q6k(raw: &[u8], n: usize, k: usize) -> (Unpacked, Unpacked) {
+fn unpack_q6k_halves(
+    raw: &[u8],
+    n: usize,
+    k: usize,
+    (want_even, want_odd): (bool, bool),
+) -> (Option<Unpacked>, Option<Unpacked>) {
     assert!(k.is_multiple_of(SUPER) && raw.len() == n * (k / SUPER) * 210);
-    let (mut even, mut odd) = (Unpacked::new(n, k), Unpacked::new(n, k));
+    let (mut even, mut odd) = (
+        want_even.then(|| Unpacked::new(n, k)),
+        want_odd.then(|| Unpacked::new(n, k)),
+    );
     for (index, block) in raw.chunks_exact(210).enumerate() {
         let (low, high, scales) = (&block[0..128], &block[128..192], &block[192..208]);
         let d = half(block, 208);
@@ -147,6 +161,9 @@ pub(crate) fn unpack_q6k(raw: &[u8], n: usize, k: usize) -> (Unpacked, Unpacked)
             let (a, b) = (d * scale_at(0), d * scale_at(1));
             let at = (first + group * AFFINE_GROUP) / AFFINE_GROUP;
             for (matrix, scale, own_half) in [(&mut even, a, 0), (&mut odd, b, 1)] {
+                let Some(matrix) = matrix.as_mut() else {
+                    continue;
+                };
                 matrix.scales[at] = scale;
                 matrix.biases[at] = -32.0 * scale;
                 for lane in 0..AFFINE_GROUP {
@@ -260,6 +277,31 @@ impl EncoderKQuant {
 mod tests {
     use super::*;
 
+    /// Both halves of one unpack.
+    fn both(raw: &[u8], n: usize, k: usize) -> (Unpacked, Unpacked) {
+        let (even, odd) = unpack_q6k_halves(raw, n, k, (true, true));
+        (even.expect("the even half"), odd.expect("the odd half"))
+    }
+
+    /// **One half of a Q6_K unpack is the pair's half**, bit for bit, the other never built.
+    ///
+    /// **Mutation.** Return the even half where the odd is asked: no even half was built, so the odd differs.
+    #[test]
+    fn one_q6k_half_is_the_pairs_half() {
+        let (n, k) = (16, 512);
+        let raw: Vec<u8> = (0..n * k / 256 * 210)
+            .map(|i| (i * 131 + 17) as u8)
+            .collect();
+        let (even, odd) = both(&raw, n, k);
+        for (second, pair) in [(false, &even), (true, &odd)] {
+            let half = unpack_q6k_half(&raw, n, k, second);
+            assert_eq!(half.codes, pair.codes, "second {second}");
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&half.scales), bits(&pair.scales), "second {second}");
+            assert_eq!(bits(&half.biases), bits(&pair.biases), "second {second}");
+        }
+    }
+
     fn block(seed: &mut u64, bytes: usize) -> Vec<u8> {
         (0..bytes)
             .map(|_| {
@@ -278,7 +320,7 @@ mod tests {
         let mut raw = block(&mut seed, 210);
         // a plain f16 scale
         raw[208..210].copy_from_slice(&0x2c00_u16.to_le_bytes());
-        let (even, odd) = unpack_q6k(&raw, 1, 256);
+        let (even, odd) = both(&raw, 1, 256);
         let low = &raw[0..128];
         let high = &raw[128..192];
         let scales = &raw[192..208];

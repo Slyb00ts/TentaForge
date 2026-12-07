@@ -313,7 +313,7 @@ impl Geometry {
 /// `j mod 16` of sixteen-element group `2b + j / 16`, whose element `e` sits at dword
 /// `8 + 64 * (e / 8) + 4 * group`, byte `e mod 4`, low nibble for `e mod 8 < 4` and high nibble
 /// otherwise; in the block, element `j < 16` is the low nibble of `qs[j]` and `j + 16` its high.
-fn unrelay_mxfp4_step(resident: &[u8], blocks: &mut [u8]) {
+pub(crate) fn unrelay_mxfp4_step(resident: &[u8], blocks: &mut [u8]) {
     let code = |group: usize, element: usize| {
         let byte = resident[8 + 64 * (element / 8) + 4 * group + element % 4];
         if element % 8 < 4 {
@@ -340,7 +340,7 @@ fn unrelay_mxfp4_step(resident: &[u8], blocks: &mut [u8]) {
 /// nibble for `e mod 8 < 4` and high otherwise; in block `g / 4` the group `g mod 4` has its scale at byte `g mod 4`
 /// and its eight code bytes at `4 + 8 * (g mod 4)`, element `j < 8` in the low nibble of byte `j`, element `j + 8` in
 /// the high.
-fn unrelay_nvfp4_step(resident: &[u8], blocks: &mut [u8]) {
+pub(crate) fn unrelay_nvfp4_step(resident: &[u8], blocks: &mut [u8]) {
     let code = |group: usize, element: usize| {
         let byte = resident[16 + 64 * (element / 8) + 4 * group + element % 4];
         if element % 8 < 4 {
@@ -361,7 +361,7 @@ fn unrelay_nvfp4_step(resident: &[u8], blocks: &mut [u8]) {
 
 /// **One resident Q8_0 step back to ggml's eight 34-byte blocks**: the eight `f16` scales are bytes 0 to 15 and block
 /// `b`'s 32 codes bytes `16 + 32 b ..`, each biased by `0x80`.
-fn unrelay_q8_step(resident: &[u8], blocks: &mut [u8]) {
+pub(crate) fn unrelay_q8_step(resident: &[u8], blocks: &mut [u8]) {
     for block in 0..8 {
         let out = &mut blocks[34 * block..34 * (block + 1)];
         out[..2].copy_from_slice(&resident[2 * block..2 * block + 2]);
@@ -372,18 +372,16 @@ fn unrelay_q8_step(resident: &[u8], blocks: &mut [u8]) {
 }
 
 /// **One resident BF16 step back to 256 row-major values**, the inverse of `relay_bf16_step`.
-fn unrelay_bf16_step(resident: &[u8], values: &mut [u8]) {
+pub(crate) fn unrelay_bf16_step(resident: &[u8], values: &mut [u8]) {
     for (element, value) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let at = bf16_resident_offset(element);
         value.copy_from_slice(&resident[at..at + 2]);
     }
 }
 
-/// **The Whisper tensors of a sealed arena** (ADR-0016's Whisper amendment): a half-precision plane is code 2, row-major
-/// as the GGML file stores it, `rows` its last dimension and `columns` the product of the others, at the offset of its
-/// record; the F32 constants are code 0.
-impl<A: NvidiaArena> crate::whisper::WhisperTensors for ResidentWeights<'_, A> {
-    fn matrix(&mut self, name: &str) -> R<crate::whisper::WhisperMatrix> {
+impl<A: NvidiaArena> ResidentWeights<'_, A> {
+    /// **A Whisper half-precision plane's record**, rows, columns and length, checked as its matrix is read.
+    fn half_plane(&self, name: &str) -> R<(&ResidentMetadataSource, usize, usize, usize)> {
         let source = self.record(name, 2)?;
         let dims = &source.source_dimensions;
         let narrow = |value: u64| {
@@ -416,6 +414,21 @@ impl<A: NvidiaArena> crate::whisper::WhisperTensors for ResidentWeights<'_, A> {
                 "resident tensor {name}: its length is not its rows of columns"
             )));
         }
+        Ok((source, rows, columns, length))
+    }
+}
+
+/// **The Whisper tensors of a sealed arena** (ADR-0016's Whisper amendment): a half-precision plane is code 2, row-major
+/// as the GGML file stores it, `rows` its last dimension and `columns` the product of the others, at the offset of its
+/// record; the F32 constants are code 0.
+impl<A: NvidiaArena> crate::whisper::WhisperTensors for ResidentWeights<'_, A> {
+    fn matrix_shape(&mut self, name: &str) -> R<(usize, usize)> {
+        let (_, rows, columns, _) = self.half_plane(name)?;
+        Ok((rows, columns))
+    }
+
+    fn matrix(&mut self, name: &str) -> R<crate::whisper::WhisperMatrix> {
+        let (source, rows, columns, length) = self.half_plane(name)?;
         let at = self.placed(source)?;
         let mut bytes = vec![0_u8; length];
         self.arena
@@ -561,6 +574,21 @@ impl<A: NvidiaArena> WeightSource for ResidentWeights<'_, A> {
         Ok(source.destination_encoding == MLX_AFFINE_RESIDENT)
     }
 
+    fn affine_shape(&mut self, name: &str) -> R<(u32, u32, u32)> {
+        let source = self.record(name, MLX_AFFINE_RESIDENT)?;
+        let (_, group) =
+            affine_setting(source.destination_block_bytes as usize).ok_or_else(|| {
+                EngineError(format!(
+                    "resident tensor {name}: a step of no affine setting"
+                ))
+            })?;
+        let rows = source
+            .destination_rows
+            .checked_sub(source.destination_row_padding)
+            .ok_or_else(|| EngineError(format!("resident tensor {name}: padding past its rows")))?;
+        Ok((source.destination_columns, rows, group))
+    }
+
     fn affine(&mut self, name: &str) -> R<AffineWeight> {
         let source = self.record(name, MLX_AFFINE_RESIDENT)?;
         self.affine_rows(source)
@@ -581,16 +609,8 @@ impl<A: NvidiaArena> WeightSource for ResidentWeights<'_, A> {
         })
     }
 
-    fn nvfp4(&mut self, name: &str) -> R<Nvfp4Weight> {
-        let source = self.record(name, 5)?;
-        let blocks = self.rows(source, 144, 144, unrelay_nvfp4_step)?;
-        let (data, scale) = split_nvfp4(&blocks);
-        let [k, n] = [0, 1].map(|axis| source.source_dimensions[axis]);
-        let narrow = |value: u64| {
-            u32::try_from(value).map_err(|_| EngineError(format!("{name}: a width past 32 bits")))
-        };
-        // the tensor scale is a constant record named like the matrix with `.scale` for `.weight`; a matrix with
-        // none is unscaled
+    fn nvfp4_scale2(&mut self, name: &str) -> R<f32> {
+        self.record(name, 5)?;
         let scale_name = name.replace(".weight", ".scale");
         let scale2 = match source_named(self.sources, &scale_name) {
             Some(_) => {
@@ -602,6 +622,20 @@ impl<A: NvidiaArena> WeightSource for ResidentWeights<'_, A> {
             }
             None => 1.0,
         };
+        Ok(scale2)
+    }
+
+    fn nvfp4(&mut self, name: &str) -> R<Nvfp4Weight> {
+        let source = self.record(name, 5)?;
+        let blocks = self.rows(source, 144, 144, unrelay_nvfp4_step)?;
+        let (data, scale) = split_nvfp4(&blocks);
+        let [k, n] = [0, 1].map(|axis| source.source_dimensions[axis]);
+        let narrow = |value: u64| {
+            u32::try_from(value).map_err(|_| EngineError(format!("{name}: a width past 32 bits")))
+        };
+        // the tensor scale is a constant record named like the matrix with `.scale` for `.weight`; a matrix with
+        // none is unscaled
+        let scale2 = self.nvfp4_scale2(name)?;
         Ok(Nvfp4Weight {
             data,
             scale,
@@ -609,6 +643,21 @@ impl<A: NvidiaArena> WeightSource for ResidentWeights<'_, A> {
             k: narrow(k)?,
             n: narrow(n)?,
         })
+    }
+
+    fn dims(&mut self, name: &str) -> R<(u32, u32)> {
+        let source = source_named(self.sources, name)
+            .ok_or_else(|| EngineError(format!("no resident tensor {name}")))?;
+        let narrow = |value: u64| {
+            u32::try_from(value).map_err(|_| EngineError(format!("{name}: a width past 32 bits")))
+        };
+        match source.source_dimensions.as_slice() {
+            [k] => Ok((narrow(*k)?, 1)),
+            [k, n] => Ok((narrow(*k)?, narrow(*n)?)),
+            other => Err(EngineError(format!(
+                "resident tensor {name} has dimensions {other:?}, not a matrix's"
+            ))),
+        }
     }
 
     fn kquant(&mut self, name: &str) -> R<KQuantWeight> {

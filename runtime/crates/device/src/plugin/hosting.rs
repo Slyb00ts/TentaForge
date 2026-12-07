@@ -833,6 +833,19 @@ pub trait TrustedModelTransport {
         policy: &WorkspacePolicyRepr,
         original_reply: &mut Option<SourceModelBeginReply>,
     ) -> PluginResult<ModelLoadWorkspacePairRepr>;
+    /// **Writes `bytes` at `offset` of a load's `component`** (group 13), verified against
+    /// `chunk_hash` before any effect; writes never overlap.
+    ///
+    /// **Order** (ADR-0013 amendment of 2026-12-06): the metadata (component 2) and the constants
+    /// (component 1) are written before the first weights write (component 0); within the weights,
+    /// **each tensor's bytes are written ascending**, a tensor being one record of the resident
+    /// metadata (one manifest tensor) and its destination range: the part of a write that lies in a
+    /// tensor's range begins where that tensor's earlier writes ended. A write may span several
+    /// tensors' ranges, and the writes of different tensors interleave in no fixed order. So a
+    /// backend may place a tensor as it arrives, carrying at most one unit of its transform between
+    /// writes. A receiver that does may hold a write ahead of its tensor's order up to
+    /// [`ModelArtifactLoadCapabilityRepr::MOST_HELD_AHEAD_BYTES`] a load and refuses one past that as
+    /// `INVALID` before any effect; a receiver that keeps a whole image accepts any order.
     fn write_model_chunk(
         &mut self,
         load: ModelLoadHandle,

@@ -100,6 +100,44 @@ impl SnapshotCopy {
     }
 }
 
+/// **An origin an engine of one lane takes**: zero, since it reads every table row from its first entry.
+///
+/// # Errors
+/// Any other origin.
+pub(crate) fn one_lane_origin(origin: u32) -> Result<(), EngineError> {
+    if origin == 0 {
+        Ok(())
+    } else {
+        Err(EngineError(
+            "an engine of one lane reads every table row from its first entry".into(),
+        ))
+    }
+}
+
+/// **Writes lane rows to `engine`**, each row and, on a pool of ring lanes (`ringed`), the entry it begins at: a pool of
+/// one lane writes its seat's row alone (origin zero, which the engine takes as it always read). A refusal names the call
+/// that refused.
+///
+/// # Errors
+/// The engine's refusal of a row or an origin, with its call's name.
+pub(crate) fn write_lane_rows<E: StepEngine>(
+    engine: &mut E,
+    rows: &[crate::plugin::seats::LaneRow],
+    ringed: bool,
+) -> Result<(), (&'static str, EngineError)> {
+    for lane in rows {
+        engine
+            .set_table_row(lane.region, &lane.row)
+            .map_err(|error| ("engine-set-table-row", error))?;
+        if ringed {
+            engine
+                .write_lane_origin(lane.region, lane.origin)
+                .map_err(|error| ("engine-write-lane-origin", error))?;
+        }
+    }
+    Ok(())
+}
+
 /// A decode batch admitted: the engine's rows and, per step, `(seat, positions it reaches)`.
 type AdmittedDecode = (Vec<StepRow>, Vec<(usize, usize)>);
 
@@ -111,6 +149,19 @@ pub(crate) trait StepEngine {
     /// # Errors
     /// A slot or a row outside the engine's limits, or a driver refusal.
     fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError>;
+    /// **Writes the entry table region `region`'s row begins at** (a ring lane's dropped blocks, ADR-0069 amendment of
+    /// 2026-12-05): an engine whose pool is one lane reads every row from its first entry, so it takes zero alone.
+    ///
+    /// # Errors
+    /// A region outside the engine's lanes, or an origin an engine of one lane does not read.
+    fn write_lane_origin(&mut self, _region: usize, origin: u32) -> Result<(), EngineError> {
+        one_lane_origin(origin)
+    }
+    /// **The lanes the engine's pool is laid out by** (Gemma 4's program's), `None` for a pool of one lane: the seat
+    /// pool cuts a seat's regions by them ([`ServedModel::new`], `NvidiaSeatPool::in_lanes`).
+    fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
+        None
+    }
     /// Zeroes seat `slot`'s recurrent state and convolution window.
     ///
     /// # Errors
@@ -2089,6 +2140,9 @@ pub(crate) struct ServedModel<E: StepEngine> {
     state_short_named: Option<String>,
     /// The decode step left in flight (ABI 36 group 35), at most one: [`flight`].
     flight: flight::NvidiaFlightSlot,
+    /// **The ring marks of the step left in flight** (ADR-0069 amendment of 2026-12-05, decision 3), taken at its submit and
+    /// committed at its collect; none on a pool of one lane.
+    flight_marks: Vec<tenta_pool_runtime::LaneMark>,
     /// The chained greedy rounds left in flight (ABI 44 group 41), at most two: [`chained`].
     chained: chained::ChainedBook,
     /// The seats swapped out to host memory (group 16).
@@ -2129,8 +2183,12 @@ impl<E: StepEngine> ServedModel<E> {
         if limits.max_rows == 0 || shape.vocabulary == 0 {
             return Err(NvidiaRefusal::Empty);
         }
+        // an engine laid out by lanes (Gemma 4's ring lanes, the dense engine's) holds a table region a lane of each seat;
+        // its rings are bound for its widest pass, [`EngineLimits::max_rows`], until the seal binds the host's word
+        // ([`Self::bind_word`])
+        let lanes = (engine.kv_lanes(), limits.max_rows);
         let mut seats = match engine.pool_block_bytes() {
-            Some(block_bytes) => NvidiaSeatPool::new(
+            Some(block_bytes) => NvidiaSeatPool::in_lanes(
                 limits.seats,
                 limits
                     .max_blocks
@@ -2138,8 +2196,9 @@ impl<E: StepEngine> ServedModel<E> {
                     .ok_or(NvidiaRefusal::TooLarge)?,
                 limits.pool_blocks,
                 block_bytes,
+                lanes,
             )?,
-            None => NvidiaSeatPool::for_engine_in(shape, limits, engine.kv_e4m3())?,
+            None => NvidiaSeatPool::for_engine_in(shape, limits, engine.kv_e4m3(), lanes)?,
         };
         // A seat with no snapshot page has no state that folds positions: a cut inside it is exact.
         let recurrent = engine.snapshot_page_bytes() > 0;
@@ -2160,6 +2219,8 @@ impl<E: StepEngine> ServedModel<E> {
                 .record_decode_graphs(warm)
                 .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
         }
+        // a row a lane of the seat
+        let table_row_bytes = 4 * limits.max_blocks as u64 * seats.lanes() as u64;
         Ok(Self {
             engine,
             seats,
@@ -2171,6 +2232,7 @@ impl<E: StepEngine> ServedModel<E> {
             rings_priced: 0,
             shares: crate::plugin::sharing::PrefixShares::default(),
             flight: flight::NvidiaFlightSlot::default(),
+            flight_marks: Vec::new(),
             chained: chained::ChainedBook::default(),
             pending: BTreeMap::new(),
             verify_passes: 0,
@@ -2182,7 +2244,7 @@ impl<E: StepEngine> ServedModel<E> {
             state_short_named: None,
             parked: park::NvidiaParkedStore::default(),
             taken: vec![SeatTaken::Free; limits.seats],
-            table_row_bytes: 4 * limits.max_blocks as u64,
+            table_row_bytes,
             budget: None,
             images: None,
             tower_consumed: None,
@@ -2191,6 +2253,21 @@ impl<E: StepEngine> ServedModel<E> {
             pending_tier: None,
             card_key: next_card_key(),
         })
+    }
+
+    /// **Binds a seat pool of ring lanes to the host's prompt word of `word_rows` rows of one seat** (Gemma 4's ring lanes,
+    /// ADR-0069 amendment of 2026-12-05, decision 4): each ring's promise is cut for it, at most the engine's widest pass,
+    /// [`EngineLimits::max_rows`] (the rows one pass carries: a seat's piece is mapped whole before its passes run and its
+    /// mark taken for the piece, so a word past a pass is a ring the shared rule does not bound). Nothing for an engine of
+    /// one lane. Asked at the seal, before a store or the one byte budget's extents.
+    ///
+    /// # Errors
+    /// As [`NvidiaSeatPool::bind_word`]: a word the rings cannot be cut for refuses the load by name.
+    pub(crate) fn bind_word(&mut self, word_rows: usize) -> NvidiaResult<()> {
+        let Some(lanes) = self.engine.kv_lanes() else {
+            return Ok(());
+        };
+        self.seats.bind_word(lanes, word_rows, self.max_rows)
     }
 
     /// **Gives the seat pool the engine's host store** of `slots` slots (plan role `kv-host-store`): a seat that needs a block
@@ -2615,20 +2692,28 @@ impl<E: StepEngine> ServedModel<E> {
 
     /// [`Self::reserve_backed`]'s promise and its backing.
     fn reserve_in_extents(&mut self, seat: usize, positions: usize) -> NvidiaResult<BlocksShort> {
-        let short = self.seats.reserve(seat, positions)?;
-        let Some((wanted, room)) = short.filter(|_| self.seats.in_extents()) else {
+        let mut short = self.seats.reserve(seat, positions)?;
+        if short.is_none() || !self.seats.in_extents() {
             return Ok(short);
-        };
+        }
         // backed only past the records the promised seats still want (their pages, the rings priced and not made), which
-        // the account's own hold does not keep from its own backing
-        let _ = tenta_pool_runtime::back_kv_past_records(self, wanted.saturating_sub(room), false)?;
+        // the account's own hold does not keep from its own backing; a seat of several lanes is refused by its first lane
+        // short, with that lane's own lack, so it is backed and asked again once a lane at most (`promise_backed`'s rule)
+        for _ in 0..self.seats.lanes() {
+            let Some((wanted, room)) = short else {
+                break;
+            };
+            let _ =
+                tenta_pool_runtime::back_kv_past_records(self, wanted.saturating_sub(room), false)?;
+            short = self.seats.reserve(seat, positions)?;
+        }
         let records =
             tenta_pool_runtime::RecordDemand::records_still_wanted(&*self, Some(seat), false);
         let account = self
             .budget
             .as_ref()
             .and_then(|budget| budget.account.as_deref());
-        Ok(self.seats.reserve(seat, positions)?.map(|(wanted, room)| {
+        Ok(short.map(|(wanted, room)| {
             (
                 wanted,
                 self.seats
@@ -2974,8 +3059,9 @@ impl<E: StepEngine> ServedModel<E> {
         // card and the store's free slots hold them the rings' sentence stands and the card lacks no block of the ask's
         // own (`blocks_wanted` is `blocks_available`): the host's gap is then the record's alone, given once a record
         let block = self.seats.block_bytes();
-        let cached_only = self.seats.cached_only();
         let rings_short = rings_short.zip(shortfall).and_then(|(positional, _)| {
+            // counted only for a shortfall to explain: a walk of every block's holders and every row
+            let cached_only = self.seats.cached_only();
             // both against the room without rings (the standing streaming rings counted as given back, as the rings'
             // road prices them), the card's cap applied where the promises fit on the card
             let card = self.card_limit_with_rings(0)?;
@@ -3216,6 +3302,8 @@ impl<E: StepEngine> ServedModel<E> {
             ));
         }
         let returned = self.seats.truncate(seat, position(positions)?)?;
+        // a seat of ring lanes cut behind a dropped window was released whole: it stands at zero, its next step from there
+        self.send_lane_rows(seat)?;
         self.drop_unused_rings()?;
         if positions == 0 {
             self.engine.dflash_release(seat);
@@ -3687,7 +3775,9 @@ impl<E: StepEngine> ServedModel<E> {
                 code: -1,
             });
         }
-        let mut capacity = self.seats.capacity(index(slot)?)?;
+        // the pool's blocks counted once for the seat's figures, the limit and the report (a walk of every block's holders)
+        let pool_blocks = self.seats.pool_blocks();
+        let mut capacity = self.seats.capacity(index(slot)?, pool_blocks)?;
         capacity.minimum_prefill_chunk = self.engine.prompt_cut_grid();
         // **A workspace alone on its card answers the blocks its budget can ever hold** (the 3090's 32,867-token request on
         // a 2,383-block range was answered 429 "fits when a request in flight finishes" with nothing in flight: `P` less the
@@ -3712,7 +3802,7 @@ impl<E: StepEngine> ServedModel<E> {
                     self.engine.one_budget_fixed_slack(),
                 )
                 .max(self.seats.block_limit())
-                .min(self.seats.pool_blocks());
+                .min(pool_blocks);
             // a card whose `P` holds no streaming ring beside a step's write tail cannot stream: a request past its blocks
             // never fits (a 400 named by the host, not a 429 that waits for room that never comes)
             let tile = crate::emitter::kernels::paged_flash::PAGED_FLASH_ROWS;
@@ -3748,7 +3838,7 @@ impl<E: StepEngine> ServedModel<E> {
                 .checked_div(widest)
                 .unwrap_or(0);
         }
-        let mut report = self.seats.placement_report(policy);
+        let mut report = self.seats.placement_report(policy, pool_blocks);
         // **Under one byte budget the report reads the card now and names what the pool has mapped** (the memory plan's S3,
         // its backend half): `card_free` a fresh read of the card's free memory, `cache_bytes` the pool's mapped bytes (its
         // granules, the scratch blocks included) and the recurrent pages and drafter ring records mapped, which the host's
@@ -4063,10 +4153,19 @@ impl<E: StepEngine> ServedModel<E> {
         // Admitted: from here a failure leaves the named seats unknown.
         let seats: Vec<usize> = reaches.iter().map(|&(seat, _)| seat).collect();
         let started = Instant::now();
-        self.run(&seats, |served| {
+        let marks = self.run(&seats, |served| {
             for &(seat, reach) in &reaches {
                 served.prepare(seat, reach, reach == 1)?;
             }
+            // each decode row's mark stands at its own row (a chained round given up steps that position again)
+            let marks = served
+                .seats
+                .take_marks(reaches.iter().map(|&(seat, reach)| {
+                    (
+                        seat,
+                        tenta_pool_runtime::next_pass_first(reach - 1, 1, false),
+                    )
+                }));
             // A step wider than the engine's pass is cut in step order into calls of at most `pass_rows`
             // rows; each row is the same single-token step whichever call carries it, and the logits of a
             // call are read before the next call overwrites them.
@@ -4082,13 +4181,14 @@ impl<E: StepEngine> ServedModel<E> {
                 readback(&mut served.engine, stepped, range)
                     .map_err(engine_failed("engine-logits"))?;
             }
-            Ok(())
+            Ok(marks)
         })?;
         let share = started.elapsed().as_nanos() / steps.len() as u128;
         for &(seat, reach) in &reaches {
             self.seats.set_held(seat, reach);
             self.seats.set_occupancy(seat, share);
         }
+        self.commit_ring_marks(marks);
         presence.fill(1);
         Ok(())
     }
@@ -4136,30 +4236,32 @@ impl<E: StepEngine> ServedModel<E> {
     /// 27B beside the 0.8B on one 3090: the page of the seat the host had retired kept 80 MB of the limit from the one seat
     /// left, whose prefill chunk found no free block with nothing else in flight; the host answered 500.)
     pub(crate) fn admit_blocks(&mut self, reaches: &[(usize, usize)]) -> NvidiaResult<()> {
+        // a decode step writes from where its seat stands (a step at zero from zero), a verify run too
+        let runs = self.seats.decode_runs(reaches);
+        self.admit_blocks_from(&runs)
+    }
+
+    /// **[`Self::admit_blocks`] for runs whose first positions are named** (`(seat, first, reach)`: a prompt chunk may start
+    /// a seat again at zero), so the shared room road spills no block of a seat its own step rewrites, and a pool of ring
+    /// lanes counts a seat its step starts again from its heads at zero ([`NvidiaSeatPool::admit_runs`]).
+    ///
+    /// # Errors
+    /// As [`Self::admit_blocks`].
+    pub(crate) fn admit_blocks_from(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
         if self.seats.card_spills() {
-            // a decode step writes from where its seat stands (a step at zero from zero), a verify run too
-            let runs: Vec<(usize, usize, usize)> = reaches
-                .iter()
-                .map(|&(seat, reach)| {
-                    let first = if reach <= 1 {
-                        0
-                    } else {
-                        self.seats.held(seat).min(reach - 1)
-                    };
-                    (seat, first, reach)
-                })
-                .collect();
-            return self.admit_room(&runs);
+            return self.admit_room(runs);
         }
-        if self.budget.is_some() && self.seats.batch_outgrows_free(reaches)? {
+        let reaches: Vec<(usize, usize)> =
+            runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
+        if self.budget.is_some() && self.seats.batch_outgrows_free(&reaches)? {
             let _ = self.engine.trim_state_pages();
         }
-        let answer = match self.seats.admit_batch(reaches) {
+        let answer = match self.seats.admit_runs(runs) {
             // a growth the free blocks hold that other seats' promises refuse
             Err(NvidiaRefusal::PoolBlocksShort { .. })
                 if self.budget.is_some() && self.engine.trim_state_pages().unwrap_or(0) > 0 =>
             {
-                self.seats.admit_batch(reaches)
+                self.seats.admit_runs(runs)
             }
             answer => answer,
         };
@@ -4171,24 +4273,10 @@ impl<E: StepEngine> ServedModel<E> {
                 self.back_for_step(
                     usize::try_from(bytes_short.div_ceil(block)).unwrap_or(usize::MAX),
                 )?;
-                self.seats.admit_batch(reaches)
+                self.seats.admit_runs(runs)
             }
             answer => answer,
         }
-    }
-
-    /// **[`Self::admit_blocks`] for runs whose first positions are named** (`(seat, first, reach)`: a prompt chunk may start
-    /// a seat again at zero), so the shared room road spills no block of a seat its own step rewrites.
-    ///
-    /// # Errors
-    /// As [`Self::admit_blocks`].
-    pub(crate) fn admit_blocks_from(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
-        if self.seats.card_spills() {
-            return self.admit_room(runs);
-        }
-        let reaches: Vec<(usize, usize)> =
-            runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
-        self.admit_blocks(&reaches)
     }
 
     /// **A step of a seat staged from the key/value disk tier refused by name before anything moves** (a peek at the
@@ -4366,7 +4454,13 @@ impl<E: StepEngine> ServedModel<E> {
     /// A cut the table refuses, or a row the engine refuses.
     fn cut_for_write(&mut self, seat: usize, positions: usize) -> NvidiaResult<()> {
         self.seats.truncate(seat, positions)?;
-        let row = self.seats.table_row(seat)?;
+        if self.seats.lanes() > 1 {
+            return self.send_lane_rows(seat);
+        }
+        // the blocks the seat holds after the cut, none at zero: the row past them names no block, and the engine keeps its
+        // entries past a row it is sent until the step's mapping writes the row through its reach
+        let mut row = self.seats.table_row(seat)?;
+        row.truncate(self.seats.held_blocks(seat));
         self.engine
             .set_table_row(seat, &row)
             .map_err(engine_failed("engine-set-table-row"))
@@ -4473,8 +4567,13 @@ impl<E: StepEngine> ServedModel<E> {
         // with nothing written (the lone prefill word had stepped a streamed seat with no ring made, a device loss)
         self.admit_rings(&[(seat, first, reach)])?;
         let started = Instant::now();
-        let logits = self.run(&[seat], |served| {
+        let (logits, marks) = self.run(&[seat], |served| {
             served.prepare(seat, reach, first == 0)?;
+            // a prompt piece's mark stands at its end: no road gives a written piece back
+            let marks = served.seats.take_marks(std::iter::once((
+                seat,
+                tenta_pool_runtime::next_pass_first(first, tokens.len(), false),
+            )));
             let mut at = first;
             let mut last = Vec::new();
             for pass in tokens.chunks(served.max_rows) {
@@ -4497,8 +4596,9 @@ impl<E: StepEngine> ServedModel<E> {
                 served.seats.set_held(seat, at);
                 last = served.read_row(rows.len() - 1)?;
             }
-            Ok(last)
+            Ok((last, marks))
         })?;
+        self.commit_ring_marks(marks);
         self.seats.set_occupancy(seat, started.elapsed().as_nanos());
         Ok(logits)
     }
@@ -5081,6 +5181,8 @@ impl<E: StepEngine> ServedModel<E> {
                 "a step that neither starts again at zero nor continues where its seat stands",
             ));
         }
+        // a seat of ring lanes steps only where its rings hold the window, a piece at most the word they were cut for
+        self.seats.admit_ring_step(seat, first, tokens.len())?;
         if first
             .checked_add(tokens.len())
             .is_none_or(|end| end > self.seats.window())
@@ -5100,6 +5202,11 @@ impl<E: StepEngine> ServedModel<E> {
     /// seat's state first.
     fn prepare(&mut self, seat: usize, reach: usize, from_zero: bool) -> NvidiaResult<()> {
         self.refuse_a_staged_seat([seat])?;
+        // a seat of ring lanes that starts at zero starts its rings again (released whole where a ring dropped position
+        // zero's window), and the marks its request took go stale
+        if from_zero {
+            self.seats.restart_rings(seat)?;
+        }
         // the step writes from where the seat stands (or from zero): only blocks below it may spill
         let before = if from_zero {
             0
@@ -5122,11 +5229,16 @@ impl<E: StepEngine> ServedModel<E> {
         // a pool backed in extents backs what the mapping lacks (a room road between the batch's admission and its
         // mapping may have given unpromised room back)
         if self.seats.in_extents() {
-            let lacking = reach
-                .div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize)
-                .saturating_sub(self.seats.held_blocks(seat))
-                .saturating_sub(self.seats.room_for(seat)?);
+            let lacking = self.seats.step_blocks_short(seat, reach)?;
             self.back_for_step(lacking)?;
+        }
+        if self.seats.lanes() > 1 {
+            // **a pool of ring lanes has no store and spills nothing**: every lane mapped, every lane's row and origin
+            // written (a ring's drop at a commit and a rewind move rows the mapping does not)
+            let rows = self.seats.map_and_rows(seat, reach)?;
+            self.seats.stamp(seat);
+            self.send_rows(&rows)?;
+            return self.prepared(seat, from_zero);
         }
         let crate::plugin::seats::MapSpilled {
             row,
@@ -5150,6 +5262,38 @@ impl<E: StepEngine> ServedModel<E> {
             .set_table_row(seat, &row)
             .map_err(engine_failed("engine-set-table-row"))?;
         self.prepared(seat, from_zero)
+    }
+
+    /// **Writes lane rows to the engine** ([`write_lane_rows`]).
+    fn send_rows(&mut self, rows: &[crate::plugin::seats::LaneRow]) -> NvidiaResult<()> {
+        write_lane_rows(&mut self.engine, rows, self.seats.lanes() > 1)
+            .map_err(|(call, error)| engine_failed(call)(error))
+    }
+
+    /// **Writes every lane's row of `seat` as the table holds it now** (a cut of a seat of ring lanes moves rows no step's
+    /// mapping moves back); nothing on a pool of one lane, whose cut seat's row its next step writes.
+    pub(crate) fn send_lane_rows(&mut self, seat: usize) -> NvidiaResult<()> {
+        let rows = self.seats.lane_rows(seat)?;
+        self.send_rows(&rows)
+    }
+
+    /// **Drops the rings of passes whose effects stand to their `marks`** and writes every row a drop moved, with its new
+    /// origin, before any later pass reads the lane (ADR-0069 amendment of 2026-12-05, decision 3). A drop or a row's
+    /// write that fails leaves the passes' answers standing and is kept as the pool's ring fault, which refuses every
+    /// later step of a ring pool by name; its detail is written to stderr once here. Nothing on a pool of one lane, whose
+    /// marks are none.
+    pub(crate) fn commit_ring_marks(&mut self, marks: Vec<tenta_pool_runtime::LaneMark>) {
+        if marks.is_empty() {
+            return;
+        }
+        let sent = self.seats.commit_marks(marks).and_then(|rows| {
+            self.send_rows(&rows)
+                .map_err(|refusal| std::io::Error::other(refusal.to_string()))
+        });
+        if let Err(error) = sent {
+            eprintln!("tenta-backend-nvidia gemma4_ring_fault {error}");
+            self.seats.ring_fault_with(&error);
+        }
     }
 
     /// The rest of [`Self::prepare`] once the seat's row is written: an id nobody acquired is taken implicitly, and a run
@@ -5306,6 +5450,12 @@ mod tests {
         images: bool,
         /// A tower whose region rows are drawn from the seat pool (the vision engine).
         pooled: bool,
+        /// **Gemma 4's ring lanes the pool is laid out by** (`None`: one lane): a row reads every lane's table region at
+        /// entry `block - origin`, from the tile of its window's first position (a full lane from zero), and a block its
+        /// ring dropped or never mapped is the pass's error.
+        ring_lanes: Option<tenta_pool_runtime::KvLanes>,
+        /// Each region's origin, as [`StepEngine::write_lane_origin`] wrote it.
+        origins: Vec<u32>,
         /// The next table-row write is refused (a map the card could not make).
         fail_table_row: bool,
         /// Table-row writes left before one is refused (`None`: none is).
@@ -5713,6 +5863,50 @@ mod tests {
             }
             self.rings_made = rings;
             Ok(())
+        }
+
+        /// **The reads of a row of seat `seat` at `position` over `lanes`**: every block of each lane's window through the
+        /// position's own, at entry `block - origin` of the lane's region.
+        fn read_lanes(
+            &self,
+            lanes: &tenta_pool_runtime::KvLanes,
+            seat: usize,
+            position: usize,
+        ) -> Result<(), EngineError> {
+            let block = CUDA_POOL_BLOCK_POSITIONS as usize;
+            let count = lanes.lanes().len();
+            for (lane, of_lane) in lanes.lanes().iter().enumerate() {
+                let region = seat * count + lane;
+                let origin = self.origins.get(region).copied().unwrap_or(0) as usize;
+                let from = of_lane
+                    .window
+                    .map_or(0, |window| position.saturating_sub(window - 1))
+                    / block;
+                for read in from..=position / block {
+                    let entry = read
+                        .checked_sub(origin)
+                        .ok_or("a row reads a block its ring dropped")?;
+                    if self.tables[region]
+                        .get(entry)
+                        .is_none_or(|entry| *entry == u32::MAX)
+                    {
+                        return Err("a row whose block was never mapped".into());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// A fake of `seats` seats over `lanes` (Gemma 4's ring lanes): a table and an origin a lane of each seat.
+        fn in_lanes(seats: usize, lanes: tenta_pool_runtime::KvLanes) -> Self {
+            let regions = seats * lanes.lanes().len();
+            Self {
+                tables: vec![Vec::new(); regions],
+                origins: vec![0; regions],
+                ring_lanes: Some(lanes),
+                rewinds: true,
+                ..Self::new(seats)
+            }
         }
 
         fn new(seats: usize) -> Self {
@@ -6340,6 +6534,16 @@ mod tests {
                 Some(left) => self.rows_before_failing = Some(left - 1),
                 None => {}
             }
+            // the table's unmapped mark names a block past every pool, which the engine refuses as it refuses any id past
+            // its own
+            if let Some(block) = row
+                .iter()
+                .find(|&&block| block == tenta_cache::capacity::UNMAPPED)
+            {
+                return Err(EngineError(format!(
+                    "pool block {block} is outside the blocks of the pool"
+                )));
+            }
             let table = self.tables.get_mut(slot).ok_or("slot")?;
             *table = row.to_vec();
             Ok(())
@@ -6402,7 +6606,21 @@ mod tests {
         }
 
         fn pool_block_bytes(&self) -> Option<u64> {
+            // a fake of ring lanes states no block of its own, as the dense engine it stands for: its seat pool is laid out
+            // by its lanes over the shape's block
             self.pooled.then_some(16 * 5120 * 2)
+        }
+
+        fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
+            self.ring_lanes.as_ref()
+        }
+
+        fn write_lane_origin(&mut self, region: usize, origin: u32) -> Result<(), EngineError> {
+            if self.ring_lanes.is_none() {
+                return crate::plugin::serving::one_lane_origin(origin);
+            }
+            *self.origins.get_mut(region).ok_or("region")? = origin;
+            Ok(())
         }
 
         fn has_cross(&self, slot: usize) -> bool {
@@ -6541,7 +6759,9 @@ mod tests {
                     .into());
                 }
                 let block = (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize;
-                if self.tables[slot]
+                if let Some(lanes) = &self.ring_lanes {
+                    self.read_lanes(lanes, slot, row.position as usize)?;
+                } else if self.tables[slot]
                     .get(block)
                     .is_none_or(|entry| *entry == u32::MAX)
                 {
@@ -8443,7 +8663,10 @@ mod tests {
         assert!(served.open_disk_tier(&ask(8_500)).expect("opened"));
         assert_eq!(served.seats().store_slots(), 8);
         assert_eq!(served.seats().spill_keep(), 2);
-        assert_eq!(served.seats().capacity_blocks(), 12 + 8);
+        assert_eq!(
+            served.seats().capacity_blocks(served.seats().pool_blocks()),
+            12 + 8
+        );
         assert_eq!(
             served.engine.tier_opened, None,
             "the engine's tier opens after the cut"
@@ -9285,6 +9508,483 @@ mod tests {
             ..FakeEngine::default()
         };
         assert!(opens_store_as_the_tier(&opens, Some(&ask), false, true).expect("asked"));
+    }
+
+    /// **A served model over a pool of E2B's ring lanes steps past a ring's window, refuses a piece past its word and a
+    /// failed pass drops no head** (ADR-0069 amendment of 2026-12-05): a seat bound for words of 32 rows is prefilled in
+    /// pieces of 32 through two windows and decoded a block on; the fake engine reads every lane's window of every row at
+    /// entry `block - origin` of the rows and origins the model wrote, so no ring dropped a block a row read and every read
+    /// block was mapped; the ring's origin written is the tile of the window behind the seat's end. A piece of 33 rows is
+    /// refused `INVALID` with nothing written; a pass that fails leaves every origin where it stood and the seat at zero,
+    /// and its next step from zero starts the rings again at origin zero. **Mutation.** Drop no head, drop one at a mark
+    /// past the window, write no origin, commit a failed pass's marks or skip the word's refusal: this fails.
+    #[test]
+    fn a_ring_pool_serves_past_its_window_and_a_failed_pass_drops_no_head() {
+        let (lanes, ring, window) = crate::plugin::seats::tests::e2b_lanes();
+        let count = lanes.lanes().len();
+        let max_blocks = 3 * window / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let limits = EngineLimits {
+            seats: 1,
+            pool_blocks: count * max_blocks,
+            max_blocks,
+            max_rows: 64,
+            verify_lanes: 1,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut served = ServedModel::new(
+            FakeEngine::in_lanes(1, lanes.clone()),
+            &small_shape(),
+            &limits,
+        )
+        .expect("served");
+        assert_eq!(served.seats().lanes(), count);
+        served.bind_word(32).expect("bound");
+        let row = served.row_bytes();
+        let mut end = 0;
+        while end < 2 * window {
+            served
+                .prefill(0, end as u64, &[1; 32], row)
+                .expect("a piece");
+            end += 32;
+        }
+        for _ in 0..CUDA_POOL_BLOCK_POSITIONS {
+            let mut presence = [0];
+            served
+                .decode_batched(&[step(0, 2, end as u64)], &mut presence, row)
+                .expect("a decode row");
+            end += 1;
+        }
+        let origin_at = |end: usize| {
+            ((end - 1).saturating_sub(window - 1) / CUDA_POOL_BLOCK_POSITIONS as usize) as u32
+        };
+        assert_eq!(
+            served.engine.origins[ring],
+            origin_at(end),
+            "the ring's origin, at the last row's tile"
+        );
+        assert!(served.engine.origins[ring] > 0);
+        for (lane, of_lane) in lanes.lanes().iter().enumerate() {
+            if of_lane.window.is_none() {
+                assert_eq!(served.engine.origins[lane], 0, "a full lane never drops");
+            }
+        }
+        let origins = served.engine.origins.clone();
+        assert!(matches!(
+            served.prefill(0, end as u64, &[1; 33], row),
+            Err(NvidiaRefusal::InvalidCall(_))
+        ));
+        assert_eq!(
+            (served.seats().held(0), &served.engine.origins),
+            (end, &origins),
+            "refused before any effect"
+        );
+        served.engine.fail_next = true;
+        assert!(served.prefill(0, end as u64, &[1; 32], row).is_err());
+        assert_eq!(
+            served.engine.origins, origins,
+            "a failed pass drops no head"
+        );
+        assert_eq!(served.seats().held(0), 0);
+        served.prefill(0, 0, &[1; 32], row).expect("from zero");
+        assert!(
+            served.engine.origins.iter().all(|origin| *origin == 0),
+            "the rings start again"
+        );
+    }
+
+    /// **A served pool of E2B's ring lanes**, `seats` seats of four windows each over every lane, bound for a word of 32
+    /// rows; answers the model, the lanes and the ring's window.
+    fn ring_served(seats: usize) -> (ServedModel<FakeEngine>, tenta_pool_runtime::KvLanes, usize) {
+        let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
+        let count = lanes.lanes().len();
+        let max_blocks = 4 * window / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let limits = EngineLimits {
+            seats,
+            pool_blocks: seats * count * max_blocks,
+            max_blocks,
+            max_rows: 64,
+            verify_lanes: seats,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut served = ServedModel::new(
+            FakeEngine::in_lanes(seats, lanes.clone()),
+            &small_shape(),
+            &limits,
+        )
+        .expect("served");
+        served.bind_word(32).expect("bound");
+        (served, lanes, window)
+    }
+
+    /// Seat `seat` of `served` prompted from zero through `end` in chunks of 32, then decoded one row at a time through
+    /// `past` more positions.
+    fn ring_prompted(served: &mut ServedModel<FakeEngine>, seat: u32, end: usize, past: usize) {
+        let row = served.row_bytes();
+        let mut at = 0;
+        while at < end {
+            served
+                .prefill(seat, at as u64, &[1; 32], row)
+                .expect("a chunk");
+            at += 32;
+        }
+        for _ in 0..past {
+            let mut presence = [0];
+            served
+                .decode_batched(&[step(seat, 2, at as u64)], &mut presence, row)
+                .expect("a decode row");
+            at += 1;
+        }
+    }
+
+    /// The block each lane of a seat standing at `end` begins at: a windowed lane the tile of its window's first
+    /// position, a full lane zero.
+    fn ring_heads(lanes: &tenta_pool_runtime::KvLanes, end: usize) -> Vec<u32> {
+        lanes
+            .lanes()
+            .iter()
+            .map(|lane| {
+                lane.window.map_or(0, |window| {
+                    (end.saturating_sub(window - 1) / CUDA_POOL_BLOCK_POSITIONS as usize) as u32
+                })
+            })
+            .collect()
+    }
+
+    /// The key/value bytes the fake holds for `blocks`, in order.
+    fn kv_bytes_of(served: &ServedModel<FakeEngine>, blocks: &[u32]) -> Vec<u8> {
+        let mut bytes = vec![0; 4 * blocks.len()];
+        served
+            .engine
+            .export_blocks(blocks, 0, &mut bytes)
+            .expect("the blocks' bytes");
+        bytes
+    }
+
+    /// **A prefix of a seat of ring lanes is published and attached only at its own end** (ABI 73's
+    /// `prefix-at-own-end`, ADR-0069 amendment of 2026-12-05, decision 7): seat 0 prompted through three windows publishes
+    /// nothing behind where it stands and a handle at its end; an attach behind that end is a miss with no effect; the
+    /// attach at the end maps seat 1's every lane over the handle's blocks, writes each lane's row with its head as its
+    /// origin. The pool's seats move as no seat image (group 43), its limits answering none.
+    /// **Mutation.** Attach a ring handle behind its end, slice it by `positions / 16`, or write no origin: this fails.
+    #[test]
+    fn a_ring_prefix_is_published_and_attached_only_at_its_own_end() {
+        let (mut served, lanes, window) = ring_served(2);
+        let count = lanes.lanes().len();
+        let end = 3 * window;
+        let pass = crate::plugin::placement::NVIDIA_PROMPT_PASS;
+        assert!(end.is_multiple_of(pass as usize));
+        ring_prompted(&mut served, 0, end, 0);
+        let behind = end as u64 - pass;
+        assert_eq!(served.publish_prefix(&share_of(0, 6, behind, 5)), Ok(0));
+        assert_eq!(served.publish_prefix(&share_of(0, 7, end as u64, 5)), Ok(1));
+        let free = served.seats().free_blocks();
+
+        assert_eq!(served.attach_prefix(&share_of(1, 7, behind, 5)), Ok(0));
+        assert_eq!(
+            (served.seats().held(1), served.seats().held_blocks(1)),
+            (0, 0)
+        );
+        assert_eq!(
+            served.attach_prefix(&share_of(1, 7, end as u64, 5)),
+            Ok(end as u64)
+        );
+        assert_eq!(served.seats().held(1), end);
+        assert_eq!(
+            served.seats().free_blocks(),
+            free,
+            "the handle's blocks, none taken"
+        );
+        assert_eq!(
+            &served.engine.origins[count..],
+            ring_heads(&lanes, end).as_slice()
+        );
+        let rows = served.seats.lane_rows(1).expect("rows");
+        for lane in &rows {
+            assert_eq!(
+                served.engine.tables[lane.region], lane.row,
+                "lane {}",
+                lane.region
+            );
+        }
+        assert_eq!(
+            served.seats.image_blocks(1, end).expect("seat 1's blocks"),
+            served.seats.image_blocks(0, end).expect("seat 0's blocks")
+        );
+
+        let limits = served.seat_image_limits(0).expect("limits");
+        assert_eq!((limits.max_image_bytes, limits.ranged), (0, 0));
+    }
+
+    /// **A seat of ring lanes parks and unparks off the block grid** (group 16 over lanes): seat 0 prompted through two
+    /// windows and five decode rows parks only exactly where it stands; the copy is every lane's blocks from the head that
+    /// end begins it at, and its unpark into seat 1 claims as many blocks, writes every lane's row with its head as its
+    /// origin and the same bytes. **Mutation.** Park a ring from zero, require the grid, or restore a ring from heads at
+    /// zero: this fails.
+    #[test]
+    fn a_ring_seat_parks_and_unparks_off_the_block_grid() {
+        let (mut served, lanes, window) = ring_served(2);
+        let count = lanes.lanes().len();
+        let end = 2 * window + 5;
+        ring_prompted(&mut served, 0, 2 * window, 5);
+        assert_eq!(served.seats().held(0), end);
+        served.set_prefix_store_budget(0, 1 << 24).expect("budget");
+        assert_eq!(served.park_prefix(0, end as u64 + 11, 10), Ok(false));
+        assert_eq!(served.park_prefix(0, end as u64, 11), Ok(true));
+        let parked = served.seats.image_blocks(0, end).expect("seat 0's image");
+        let free = served.seats().free_blocks();
+        assert_eq!(served.unpark_prefix(1, 11), Ok(end as u64));
+        assert_eq!(served.seats().held(1), end);
+        let restored = served.seats.image_blocks(1, end).expect("seat 1's image");
+        assert_eq!(restored.len(), parked.len());
+        assert_eq!(free - served.seats().free_blocks(), parked.len());
+        assert_eq!(
+            kv_bytes_of(&served, &restored),
+            kv_bytes_of(&served, &parked)
+        );
+        assert_eq!(
+            &served.engine.origins[count..],
+            ring_heads(&lanes, end).as_slice()
+        );
+        let rows = served.seats.lane_rows(1).expect("rows");
+        for lane in &rows {
+            assert_eq!(
+                served.engine.tables[lane.region], lane.row,
+                "lane {}",
+                lane.region
+            );
+        }
+    }
+
+    /// **A seat of ring lanes cut and released through the words writes each lane's blocks and nothing past them**
+    /// (`truncate_seat`, `release_seat`): a seat prompted through two windows and five decode rows cut where it stands keeps
+    /// every lane, the engine holding each lane's blocks from its origin; a cut behind a ring's dropped window releases it
+    /// whole and every lane's row is written with no block, at origin zero; the seat steps again from zero, is cut to zero
+    /// and released, and steps from zero once more. The fake refuses the table's unmapped mark as the engine refuses a block
+    /// past its pool. **Mutation.** Send a region that holds nothing its whole row (every entry the unmapped mark): the cut
+    /// is refused and this fails.
+    #[test]
+    fn a_ring_seat_cut_and_released_writes_only_the_blocks_its_lanes_hold() {
+        let (mut served, lanes, window) = ring_served(1);
+        let count = lanes.lanes().len();
+        let block = CUDA_POOL_BLOCK_POSITIONS as usize;
+        let end = 2 * window + 5;
+        ring_prompted(&mut served, 0, 2 * window, 5);
+        served
+            .truncate_seat(0, end as u64)
+            .expect("a cut where it stands");
+        assert_eq!(served.seats().held(0), end, "kept");
+        let rows = served.seats.lane_rows(0).expect("rows");
+        assert_eq!(rows.len(), count);
+        for lane in &rows {
+            assert!(!lane.row.is_empty(), "lane {} holds blocks", lane.region);
+            assert_eq!(
+                (
+                    &served.engine.tables[lane.region],
+                    served.engine.origins[lane.region]
+                ),
+                (&lane.row, lane.origin),
+                "lane {}",
+                lane.region
+            );
+        }
+        assert!(
+            served.engine.origins[..count]
+                .iter()
+                .any(|origin| *origin > 0),
+            "a ring dropped its head"
+        );
+        assert!(
+            served
+                .truncate_seat(0, block as u64)
+                .expect("released whole")
+                > 0,
+            "the blocks given back"
+        );
+        assert_eq!(served.seats().held(0), 0);
+        for region in 0..count {
+            assert_eq!(
+                (
+                    served.engine.tables[region].len(),
+                    served.engine.origins[region]
+                ),
+                (0, 0),
+                "region {region} names no block"
+            );
+        }
+        ring_prompted(&mut served, 0, window, 0);
+        assert!(served.truncate_seat(0, 0).expect("cut to zero") > 0);
+        assert!(served.engine.tables[..count].iter().all(Vec::is_empty));
+        served.release_seat(0).expect("released");
+        ring_prompted(&mut served, 0, 64, 1);
+        assert_eq!(served.seats().held(0), 65);
+    }
+
+    /// **A seat of one lane parks off the block grid as it did**: a hybrid seat standing at 250 positions parks exactly
+    /// there and a dense one parks through the grid's 256, each copied through the block it stands in and restored into an
+    /// empty seat standing at 250. **Mutation.** Count a seat of one lane's copy by an image's grid rule: this fails.
+    #[test]
+    fn a_seat_of_one_lane_parks_off_the_block_grid_as_it_did() {
+        let mut hybrid = served_with_prompt(250);
+        hybrid.set_prefix_store_budget(0, 1 << 20).expect("budget");
+        assert_eq!(hybrid.park_prefix(0, 250, 11), Ok(true));
+        assert_eq!(hybrid.unpark_prefix(1, 11), Ok(250));
+        assert_eq!(hybrid.seats().held_blocks(1), 16);
+
+        let limits = EngineLimits {
+            seats: 2,
+            pool_blocks: 64,
+            max_blocks: 32,
+            max_rows: 16,
+            verify_lanes: 2,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut dense = ServedModel::new(
+            FakeEngine {
+                rewinds: true,
+                ..FakeEngine::new(2)
+            },
+            &small_shape(),
+            &limits,
+        )
+        .expect("served");
+        let row = dense.row_bytes();
+        let tokens: Vec<u32> = (0..250).map(|n| (n % 8) as u32).collect();
+        dense
+            .execute_payload(true, &payload(0, 0, &tokens), row)
+            .expect("a prompt");
+        dense.set_prefix_store_budget(0, 1 << 20).expect("budget");
+        assert_eq!(dense.park_prefix(0, 256, 11), Ok(true));
+        assert_eq!(dense.unpark_prefix(1, 11), Ok(250));
+        assert_eq!(dense.seats().held_blocks(1), 16);
+    }
+
+    /// **A prefix image of a seat of ring lanes crosses with every lane's head, and an image of one lane and one of ring
+    /// lanes refuse each other by name** (group 30, ADR-0013 amendment of 2026-12-05, ring images): the image of seat 0's
+    /// handle at its end names every lane with the block its part begins at and holds that many blocks; imported into seat
+    /// 1 in windows it stands there with each lane's head as its origin and the same bytes. An image of a pool of one lane
+    /// imported into the ring pool, and the ring image into a pool of one lane, are misses whose records name the two
+    /// layouts. **Mutation.** Write no lane, read a ring from zero, or answer either cross as a plain layout miss: this
+    /// fails.
+    #[test]
+    fn a_ring_prefix_image_crosses_with_its_lane_heads_and_one_lane_images_refuse_it_by_name() {
+        use crate::plugin::reason;
+        use tenta_device::plugin::repr::RefusalReasonRepr as Reason;
+        /// The device's record and this thread's device, given back however the test ends.
+        struct Recording(u64);
+        impl Drop for Recording {
+            fn drop(&mut self) {
+                reason::clear(self.0);
+                reason::forget_current();
+            }
+        }
+        let device = Recording(0x7105);
+        reason::set_current(device.0);
+        reason::clear(device.0);
+        let recorded = |text: &str| {
+            let record = reason::last(device.0);
+            assert_eq!(
+                (record.code, record.text()),
+                (Reason::OTHER, Some(text)),
+                "{text}"
+            );
+        };
+        let (mut served, lanes, window) = ring_served(3);
+        let count = lanes.lanes().len();
+        let end = 3 * window;
+        ring_prompted(&mut served, 0, end, 0);
+        assert_eq!(served.publish_prefix(&share_of(0, 7, end as u64, 5)), Ok(1));
+        let length = served
+            .export_prefix(&transfer_of(share_of(0, 7, end as u64, 5), 0, 0), &mut [])
+            .expect("a query");
+        let mut image = vec![0u8; length as usize];
+        for (index, window) in image.chunks_mut(1000).enumerate() {
+            let read = transfer_of(share_of(0, 7, end as u64, 5), index as u64 * 1000, length);
+            assert_eq!(served.export_prefix(&read, window), Ok(length));
+        }
+        let layout =
+            tenta_pool_runtime::transfer::ImageLayout::parse_header(&image).expect("a header");
+        assert_eq!(layout.lanes.len(), count);
+        assert_eq!(
+            layout
+                .lanes
+                .iter()
+                .map(|lane| lane.head)
+                .collect::<Vec<_>>(),
+            ring_heads(&lanes, end)
+        );
+        let source = served.seats.image_blocks(0, end).expect("seat 0's image");
+        assert_eq!(layout.cards[0].kv_bytes, 4 * source.len() as u64);
+
+        let mut at = 0;
+        for window in image.chunks(1000) {
+            let write = transfer_of(share_of(1, 8, end as u64, 5), at, length);
+            let answered = served.import_prefix(&write, window).expect("a window");
+            at += window.len() as u64;
+            assert_eq!(answered, if at == length { end as u64 } else { 0 });
+        }
+        assert_eq!(served.seats().held(1), end);
+        assert_eq!(
+            &served.engine.origins[count..2 * count],
+            ring_heads(&lanes, end).as_slice()
+        );
+        let landed = served.seats.image_blocks(1, end).expect("seat 1's image");
+        assert_eq!(kv_bytes_of(&served, &landed), kv_bytes_of(&served, &source));
+
+        let limits = EngineLimits {
+            seats: 3,
+            pool_blocks: 256,
+            max_blocks: 128,
+            max_rows: 16,
+            verify_lanes: 3,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut one = ServedModel::new(
+            FakeEngine {
+                rewinds: true,
+                ..FakeEngine::new(3)
+            },
+            &small_shape(),
+            &limits,
+        )
+        .expect("served");
+        let row = one.row_bytes();
+        let tokens: Vec<u32> = (0..256).map(|n| (n % 8) as u32).collect();
+        one.execute_payload(true, &payload(0, 0, &tokens), row)
+            .expect("a prompt");
+        assert_eq!(one.publish_prefix(&share_of(0, 7, 256, 5)), Ok(1));
+        let one_length = one
+            .export_prefix(&transfer_of(share_of(0, 7, 256, 5), 0, 0), &mut [])
+            .expect("a query");
+        let mut one_image = vec![0u8; one_length as usize];
+        assert_eq!(
+            one.export_prefix(
+                &transfer_of(share_of(0, 7, 256, 5), 0, one_length),
+                &mut one_image
+            ),
+            Ok(one_length)
+        );
+        assert_eq!(
+            served.import_prefix(
+                &transfer_of(share_of(2, 9, 256, 5), 0, one_length),
+                &one_image
+            ),
+            Ok(0)
+        );
+        recorded("import-missed: an image of one lane is no image of this pool's ring lanes");
+        assert_eq!(served.seats().held_blocks(2), 0);
+        assert_eq!(
+            one.import_prefix(
+                &transfer_of(share_of(1, 9, end as u64, 5), 0, length),
+                &image
+            ),
+            Ok(0)
+        );
+        recorded("import-missed: an image of ring lanes is no image of this pool of one lane");
+        assert_eq!(one.seats().held_blocks(1), 0);
     }
 
     fn served(seats: usize, pool_blocks: usize, max_rows: usize) -> ServedModel<FakeEngine> {
@@ -13312,7 +14012,7 @@ mod tests {
         let (served, taken) = served_for_seal(
             engine,
             &shape,
-            &limits,
+            (&limits, crate::plugin::placement::NVIDIA_PROMPT_PASS),
             budget,
             store.map(|bytes| (bytes, false)),
             cap,
@@ -15587,7 +16287,7 @@ mod tests {
         let (served, taken) = crate::plugin::span::served_for_seal(
             crate::plugin::span::NvidiaResidentEngine::Dense(Box::new(engine)),
             &shape,
-            &limits,
+            (&limits, crate::plugin::placement::NVIDIA_PROMPT_PASS),
             Some(4 << 30),
             store.map(|bytes| (bytes, false)),
             None,
@@ -16124,7 +16824,7 @@ mod tests {
             let (mut served, _) = crate::plugin::span::served_for_seal(
                 NvidiaResidentEngine::Card(Box::new(engine)),
                 &shape,
-                &limits,
+                (&limits, crate::plugin::placement::NVIDIA_PROMPT_PASS),
                 Some(4_u64 << 30),
                 None,
                 None,

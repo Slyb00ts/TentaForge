@@ -325,6 +325,10 @@ struct Counted<S> {
 }
 
 impl<S: WeightSource> WeightSource for Counted<S> {
+    fn dims(&mut self, name: &str) -> R<(u32, u32)> {
+        self.inner.dims(name)
+    }
+
     fn mxfp4(&mut self, name: &str) -> R<Mxfp4Weight> {
         let weight = self.inner.mxfp4(name)?;
         self.read.insert(

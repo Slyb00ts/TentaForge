@@ -27,6 +27,9 @@ tenta-cache = { path = "../../crates/cache", default-features = false }
 # and the engine views this backend answers (`engine::pool_device`), so one seat and key/value pool manager runs over every
 # backend's primitives.
 tenta-pool-runtime = { path = "../../crates/pool-runtime" }
+# The host's pool ask (`KvPoolSize`), which the shared lane rule turns into lane positions for a pool of Gemma 4's ring
+# lanes (`tenta_pool_runtime::lane_pool`).
+tenta-placement-host = { path = "../../crates/placement-host" }
 # The conformance matrix vocabulary. This crate produces rows; it does not define what a row is.
 tenta-conformance = { path = "../../crates/conformance", optional = true }
 # The partition core of tensor parallelism (ADR-0049): the feed-forward, recurrence and key-head shares a rank of

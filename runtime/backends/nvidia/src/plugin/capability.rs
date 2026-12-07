@@ -77,6 +77,11 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     capabilities.speculative_verify = true;
     capabilities.speculative_draft = true;
     capabilities.cache_sharing = true;
+    // ABI 73 (ADR-0013 amendment of 2026-12-05 on handles at their own end): a Gemma 4 seat of ring lanes shares each
+    // lane from its head, so its handle attaches only at its end, as AMD's. It means something only beside
+    // `cache_sharing`, and the host takes the end rule only for a model whose layers name a window: on this backend
+    // Gemma 4 alone (one card, never a tensor group), so every other model keeps its tree of blocks.
+    capabilities.prefix_at_own_end = true;
     capabilities.recurrent_snapshots = true;
     capabilities.seat_lifecycle = true;
     // ABI 50: the pool kind `POOL_ONE_BUDGET` and the plan role `pool-accounting` (the engine's one-budget mode on a card)

@@ -623,9 +623,15 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
         .expect("the image");
     let card = Driver::load().expect("the driver").open(0).expect("card 0");
     let blocks = WINDOW as usize / crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
+    // the one seat's every lane its own blocks from entry 0, at origin 0
+    let lanes = tenta_pool_runtime::KvRows::of(&metadata.shape)
+        .expect("the rows")
+        .lanes()
+        .lanes()
+        .len();
     let limits = crate::engine::EngineLimits {
         seats: 1,
-        pool_blocks: blocks,
+        pool_blocks: lanes * blocks,
         max_blocks: blocks,
         max_rows: prompt.len(),
         verify_lanes: 0,
@@ -640,8 +646,17 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
         false,
     )
     .expect("the program");
-    let table: Vec<u32> = (0..u32::try_from(blocks).expect("blocks")).collect();
-    engine.set_table_row(0, &table).expect("the table row");
+    assert_eq!(
+        engine.kv_lanes().map(|of| of.lanes().len()),
+        Some(lanes),
+        "the program's lanes are its shape's"
+    );
+    for lane in 0..lanes {
+        let table: Vec<u32> = (lane * blocks..(lane + 1) * blocks)
+            .map(|block| u32::try_from(block).expect("a block"))
+            .collect();
+        engine.set_table_row(lane, &table).expect("the table row");
+    }
     let rows = |tokens: &[u32], first: usize| -> Vec<crate::engine::StepRow> {
         tokens
             .iter()
@@ -900,10 +915,10 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     let target = held_now();
     let after_target = holds();
     // the host bytes the engine page-locks for the workspace are what the word's host part prices beside the id tables
-    // (no snapshot budget is set here, so no snapshot page is pinned)
+    // and a Gemma 4 pool's tables past its first lane (no snapshot budget is set here, so no snapshot page is pinned)
     let pinned = crate::driver::pinned_live_bytes() - pinned_before;
     let profile = snapshot.profile.name().ok();
-    let (pinned_priced, id_tables) = {
+    let (pinned_priced, host_tables) = {
         let mut state = crate::plugin::models::models();
         let dev = state.device_of_model(seat.model).expect("the device");
         let (shape, limits, ..) = state.ledger_inputs(&dev, &seat).expect("the limits");
@@ -911,11 +926,16 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
             super::placement::page_locked_pieces(&snapshot.shape, &shape, &limits, profile)
                 .iter()
                 .sum::<u64>(),
-            shape.id_table_bytes(&limits),
+            shape.id_table_bytes(&limits)
+                + super::placement::gemma4_lane_table_bytes(
+                    &limits,
+                    super::placement::gemma4_lane_count(&snapshot.shape),
+                )
+                .expect("the lane tables"),
         )
     };
     eprintln!(
-        "part=host_pinned held={pinned} priced={pinned_priced} id_tables={id_tables} host_held={}",
+        "part=host_pinned held={pinned} priced={pinned_priced} host_tables={host_tables} host_held={}",
         working.host_held_bytes
     );
     assert_eq!(
@@ -924,8 +944,8 @@ fn measure(path: &std::path::Path, drafter: Option<&str>, parts: bool) {
     );
     assert_eq!(
         working.host_held_bytes,
-        pinned_priced + id_tables,
-        "the word's host part is the page-locked bytes and the id tables"
+        pinned_priced + host_tables,
+        "the word's host part is the page-locked bytes and the host tables"
     );
     if !parts {
         return;

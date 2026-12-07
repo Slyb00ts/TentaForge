@@ -228,6 +228,9 @@ impl<E: StepEngine> ServedModel<E> {
                 (ask.token, self.admit_run(seat, ask.position, &[ask.token])?)
             };
             admit_chained_window(&self.seats, at as u64)?;
+            // a ring pool's fault, its dropped windows and its word refuse a step that reads the previous pick as they
+            // refuse every other
+            self.seats.admit_ring_step(seat, at, 1)?;
             step.position = at as u64;
             step.reach = at as u64 + 1;
             reaches.push((seat, at + 1));
@@ -237,6 +240,16 @@ impl<E: StepEngine> ServedModel<E> {
                 token,
                 position: u32::try_from(at).map_err(|_| NvidiaRefusal::TooLarge)?,
             });
+        }
+        // a seat with a ring runs at most `RING_CHAIN` chained passes before its chain drains and its rings drop
+        // (ADR-0069 amendment of 2026-12-05, decision 4): a wait on the chain, refused before any effect
+        if self
+            .seats
+            .chain_refused(reaches.iter().map(|&(seat, _)| seat))
+        {
+            return Err(NvidiaRefusal::StepInFlight(
+                "a seat with a ring drains its chain once a block",
+            ));
         }
         // admitted: the settle before the first effect (the pool's blocks mapped)
         self.settle_before_enqueue();
@@ -273,12 +286,29 @@ impl<E: StepEngine> ServedModel<E> {
             for &(seat, reach) in &reaches {
                 served.prepare(seat, reach, reach == 1)?;
             }
+            // each row's mark stands at its own row: a round settled into staging may be given up and stepped again
+            let marks = served
+                .seats
+                .take_marks(reaches.iter().map(|&(seat, reach)| {
+                    (
+                        seat,
+                        tenta_pool_runtime::next_pass_first(reach - 1, 1, false),
+                    )
+                }));
             served
                 .engine
                 .submit_greedy(&rows, plan, pick_slot)
+                .map(|flight| (flight, marks))
                 .map_err(engine_failed("engine-step"))
         });
         self.chained.next_slot += 1;
+        // the round's marks wait beside it until the chain drains (none for a round whose submission failed, which its
+        // collect answers as failed)
+        let (submitted, marks) = match submitted {
+            Ok((flight, marks)) => (Ok(flight), marks),
+            Err(refusal) => (Err(refusal), Vec::new()),
+        };
+        self.seats.chain_submitted(marks, seats.iter().copied());
         self.chained.rounds.start(
             key,
             tenta_pool_runtime::ChainedWord::Greedy,
@@ -358,16 +388,24 @@ impl<E: StepEngine> ServedModel<E> {
                         .set_held(step.seat, usize::try_from(step.reach).unwrap_or(usize::MAX));
                     self.seats.set_occupancy(step.seat, share);
                 }
+                // the rings drop once no chained pass is left to read a row a drop moves
+                let marks = self
+                    .seats
+                    .chain_completed(true, !self.chained.rounds.is_live());
+                self.commit_ring_marks(marks);
                 Ok(steps as u64)
             }
             Err(refusal) => {
-                // a refusal that retired the ticket is the pass's: its seats are left holding nothing
-                if !self.chained.rounds.holds(key)
-                    && let Some(seats) = seats
-                {
-                    for seat in seats {
-                        self.seats.set_held(seat, 0);
-                        self.reset_images(seat);
+                // a refusal that retired the ticket is the pass's: its seats are left holding nothing, and its marks go
+                if !self.chained.rounds.holds(key) {
+                    let _none = self
+                        .seats
+                        .chain_completed(false, !self.chained.rounds.is_live());
+                    if let Some(seats) = seats {
+                        for seat in seats {
+                            self.seats.set_held(seat, 0);
+                            self.reset_images(seat);
+                        }
                     }
                 }
                 Err(refusal)
@@ -387,6 +425,12 @@ impl<E: StepEngine> ServedModel<E> {
             .rounds
             .abandon(key, |pass| settle_round(engine, &pass));
         self.chained.forget_slot(key);
+        // the oldest round's marks go, whichever round was abandoned: a mark lost only keeps a ring longer, and every
+        // seat of the abandoned round starts again at zero, so its marks committed in the oldest's place drop nothing such
+        // a seat reads
+        let _none = self
+            .seats
+            .chain_completed(false, !self.chained.rounds.is_live());
         for seat in dropped {
             self.seats.set_held(seat, 0);
             self.reset_images(seat);

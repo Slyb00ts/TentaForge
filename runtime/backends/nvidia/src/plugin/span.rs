@@ -510,7 +510,8 @@ pub(crate) fn stream_past_the_pool(
 pub(crate) fn served_for_seal(
     mut engine: NvidiaResidentEngine,
     shape: &crate::engine::EngineShape,
-    limits: &EngineLimits,
+    // the engine's limits and the host's prompt word of one seat, which a ring pool's rings are bound to
+    (limits, word_rows): (&EngineLimits, u64),
     pool_budget: Option<u64>,
     store: Option<(u64, bool)>,
     account_cap: Option<u64>,
@@ -536,6 +537,8 @@ pub(crate) fn served_for_seal(
     let one_depth = opens_store_as_the_tier(&engine, disk, spill.is_some(), pool_budget.is_some())?;
     let taken = spill.map(|(_, _, bytes)| bytes);
     let mut served = crate::plugin::serving::ServedModel::new(engine, shape, limits)?;
+    // the rings bound to the host's word before anything is promised, stored or backed
+    served.bind_word(usize::try_from(word_rows).map_err(|_| NvidiaRefusal::TooLarge)?)?;
     // the store first: a pool with a host store stays on the block limit's road, and one without is cut in extents of the
     // one byte budget (ABI 50) by `hold_under_budget`
     if let Some((slots, rule, _)) = spill {
@@ -1106,6 +1109,20 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Whisper(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Vision(engine) => StepEngine::set_table_row(&mut **engine, slot, row),
             Self::Group(group) => group.engine.set_table_row(slot, row),
+        }
+    }
+
+    fn write_lane_origin(&mut self, region: usize, origin: u32) -> Result<(), EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::write_lane_origin(&mut **engine, region, origin),
+            _ => crate::plugin::serving::one_lane_origin(origin),
+        }
+    }
+
+    fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
+        match self {
+            Self::Dense(engine) => StepEngine::kv_lanes(&**engine),
+            _ => None,
         }
     }
 

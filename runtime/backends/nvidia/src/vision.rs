@@ -39,6 +39,7 @@ use crate::emitter::kernels::{
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{EngineError, e, f, fail, load_kernel};
 use crate::kernel::Target;
+use crate::weight_fill::{Pull, Pulled, WeightFill, WeightForm};
 
 type R<T> = Result<T, EngineError>;
 
@@ -217,6 +218,9 @@ pub struct VisionMatrix {
     pub columns: usize,
     pub values: Vec<f32>,
 }
+
+/// The patch projection's two temporal taps, summed into its one weight.
+const PATCH_TAPS: [&str; 2] = ["v.patch_embd.weight", "v.patch_embd.weight.1"];
 
 /// Where the tower's tensors come from, by their GGUF names (`v.blk.0.attn_qkv.weight`, `mm.0.weight`, ...).
 pub trait VisionTensors {
@@ -398,114 +402,167 @@ impl From<EngineError> for NvidiaVisionError {
     }
 }
 
-/// `values` (`rows` of `columns`) as tile-major half precision padded to `padded_rows` rows of `padded_columns`.
-fn half_tile_major(
-    what: &str,
-    values: &[f32],
-    rows: usize,
-    columns: usize,
-    padded_rows: usize,
-    padded_columns: usize,
-) -> R<Vec<u8>> {
-    if values.len() != rows * columns || padded_rows < rows || padded_columns < columns {
-        return Err(EngineError(format!(
-            "{what}: {} values, not {rows} by {columns}",
-            values.len()
-        )));
+/// **`bytes` of zeros written at the cut** into `buffer` from `at`: a padding the fill never names.
+pub(crate) fn zeros_at(buffer: &DeviceBuffer, at: usize, bytes: usize) -> R<()> {
+    if bytes == 0 {
+        return Ok(());
     }
-    let mut bytes = vec![0u8; padded_rows * padded_columns * 2];
-    for r in 0..rows {
-        for c in 0..columns {
-            let bits = f16_bits(values[r * columns + c]).ok_or_else(|| {
-                EngineError(format!("{what}: a weight that half precision cannot hold"))
-            })?;
-            let at = (r * padded_columns + c) * 2;
-            bytes[at..at + 2].copy_from_slice(&bits.to_le_bytes());
-        }
-    }
-    Ok(f16_gemm::f16_tile_major_repack(
-        &bytes,
-        padded_rows,
-        padded_columns,
-    ))
+    buffer
+        .alias(at, bytes)
+        .and_then(|window| window.write(&vec![0_u8; bytes]))
+        .map_err(|error| EngineError(format!("a padding written at the cut: {error}")))
 }
 
-pub(crate) fn make_mat(
+/// **A vector cut**: `values` `f32` values named in `fill` at `at` of `buffer` (their length is the fill's to hold).
+pub(crate) fn vector_at(
+    fill: &mut WeightFill,
+    name: &str,
+    buffer: &DeviceBuffer,
+    at: usize,
+    values: usize,
+) -> R<()> {
+    fill.name(
+        name,
+        buffer,
+        (at * 4, values * 4),
+        (WeightForm::Copy, Pull::F32s),
+    )
+}
+
+/// **A norm cut**: its gain and its bias, `width` values each, allocated unwritten and named in `fill`.
+pub(crate) fn norm_cut(
     card: &Arc<Card>,
-    what: &str,
-    weight: &VisionMatrix,
-    bias: &[f32],
-    padded_rows: usize,
-    padded_columns: usize,
-) -> R<ProductMat> {
-    if bias.len() != weight.rows {
-        return Err(EngineError(format!(
-            "{what}: a bias of {} values for {} rows",
-            bias.len(),
-            weight.rows
-        )));
-    }
-    if !padded_columns.is_multiple_of(32) {
-        return Err(EngineError(format!(
-            "{what}: a contraction of {padded_columns} is not a multiple of 32"
-        )));
-    }
-    let tile_major = half_tile_major(
-        what,
-        &weight.values,
-        weight.rows,
-        weight.columns,
-        padded_rows,
-        padded_columns,
+    fill: &mut WeightFill,
+    prefix: &str,
+    width: usize,
+) -> R<Norm> {
+    let (gain, bias) = (
+        held::weight_of(card, width * 4)?,
+        held::weight_of(card, width * 4)?,
+    );
+    vector_at(fill, &format!("{prefix}.weight"), &gain, 0, width)?;
+    vector_at(fill, &format!("{prefix}.bias"), &bias, 0, width)?;
+    Ok(Norm { gain, bias })
+}
+
+/// **A table cut**: an `f32` matrix of `rows` by `columns` kept as its values, allocated unwritten and named in `fill`.
+pub(crate) fn table_cut(
+    card: &Arc<Card>,
+    fill: &mut WeightFill,
+    name: &str,
+    rows: usize,
+    columns: usize,
+) -> R<DeviceBuffer> {
+    let bytes = rows * columns * 4;
+    let table = held::weight_of(card, bytes)?;
+    fill.name(
+        name,
+        &table,
+        (0, bytes),
+        (WeightForm::Copy, Pull::F32Matrix),
     )?;
-    let mut padded_bias = vec![0u8; padded_rows * 4];
-    for (i, b) in bias.iter().enumerate() {
-        padded_bias[i * 4..i * 4 + 4].copy_from_slice(&b.to_le_bytes());
+    Ok(table)
+}
+
+/// **A product cut** of the parts `parts` stacked in order, each `rows` rows of `columns` (`f32` in the file) with its
+/// bias or zeros: their half-precision tiles padded to `padded_rows` rows of `padded_columns` (stacked parts are
+/// padded by neither, and their rows are whole tiles), the bias padded with zeros, all allocated unwritten and named in
+/// `fill`; the zeros are written at the cut.
+pub(crate) fn product_cut(
+    card: &Arc<Card>,
+    fill: &mut WeightFill,
+    parts: &[(&str, Option<&str>)],
+    (rows, columns): (usize, usize),
+    (padded_rows, padded_columns): (usize, usize),
+) -> R<ProductMat> {
+    let stacked = parts.len() > 1;
+    if !padded_columns.is_multiple_of(32)
+        || padded_columns < columns
+        || padded_rows < rows
+        || parts.is_empty()
+        || (stacked
+            && (padded_rows != rows || padded_columns != columns || !rows.is_multiple_of(16)))
+    {
+        return Err(EngineError(format!(
+            "{}: {} parts of {rows} by {columns} padded to {padded_rows} by {padded_columns}",
+            parts.first().map_or("a product", |(weight, _)| weight),
+            parts.len()
+        )));
+    }
+    let part_bytes = f16_gemm::f16_tile_major_bytes(padded_rows, padded_columns);
+    let narrow = |value: usize| u32::try_from(value).map_err(fail);
+    let form = (
+        WeightForm::F16Tiles {
+            rows: narrow(rows)?,
+            padded_rows: narrow(padded_rows)?,
+            k: narrow(padded_columns)?,
+            columns: narrow(columns)?,
+        },
+        Pull::F32Matrix,
+    );
+    let w = held::weight_of(card, part_bytes * parts.len())?;
+    let bias = held::weight_of(card, padded_rows * parts.len() * 4)?;
+    for (index, (weight, part_bias)) in parts.iter().enumerate() {
+        fill.name(weight, &w, (index * part_bytes, part_bytes), form)?;
+        let at = index * padded_rows;
+        match part_bias {
+            Some(name) => {
+                vector_at(fill, name, &bias, at, rows)?;
+                zeros_at(&bias, (at + rows) * 4, (padded_rows - rows) * 4)?;
+            }
+            None => zeros_at(&bias, at * 4, padded_rows * 4)?,
+        }
     }
     Ok(ProductMat {
-        w: held::upload_weight(card, &tile_major)?,
-        bias: held::upload_weight(card, &padded_bias)?,
-        k: u32::try_from(padded_columns).map_err(fail)?,
-        n: u32::try_from(padded_rows).map_err(fail)?,
+        w,
+        bias,
+        k: narrow(padded_columns)?,
+        n: narrow(padded_rows * parts.len())?,
     })
+}
+
+/// **What a tower's tensors answer for a tensor the fill pulls**: an `f32` matrix or an `f32` vector's bytes.
+///
+/// # Errors
+/// What the source refuses, or a pull of another kind.
+pub(crate) fn pull_tensor(source: &mut dyn VisionTensors, name: &str, pull: Pull) -> R<Pulled> {
+    match pull {
+        Pull::F32Matrix => {
+            let m = source.matrix(name)?;
+            Ok(Pulled::Floats {
+                values: m.values,
+                rows: m.rows,
+                columns: m.columns,
+            })
+        }
+        Pull::F32s => Ok(Pulled::Bytes(f32_bytes(&source.vector(name)?))),
+        other => Err(EngineError(format!(
+            "{name}: a tower's tensors hold no {other:?}"
+        ))),
+    }
 }
 
 pub(crate) fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn norm(card: &Arc<Card>, source: &mut dyn VisionTensors, prefix: &str, width: usize) -> R<Norm> {
-    let (gain, bias) = (
-        source.vector(&format!("{prefix}.weight"))?,
-        source.vector(&format!("{prefix}.bias"))?,
-    );
-    if gain.len() != width || bias.len() != width {
-        return Err(EngineError(format!("{prefix}: not {width} values")));
-    }
-    Ok(Norm {
-        gain: held::upload_weight(card, &f32_bytes(&gain))?,
-        bias: held::upload_weight(card, &f32_bytes(&bias))?,
-    })
-}
-
+/// The product `{prefix}.weight` with its bias `{prefix}.bias`, cut.
 fn matrix_of(
     card: &Arc<Card>,
-    source: &mut dyn VisionTensors,
+    fill: &mut WeightFill,
     prefix: &str,
     inputs: usize,
     outputs: usize,
     padded_outputs: usize,
     padded_inputs: usize,
 ) -> R<ProductMat> {
-    let weight = source.matrix(&format!("{prefix}.weight"))?;
-    if weight.rows != outputs || weight.columns != inputs {
-        return Err(EngineError(format!(
-            "{prefix}.weight: {} by {}, not {outputs} by {inputs}",
-            weight.rows, weight.columns
-        )));
-    }
-    let bias = source.vector(&format!("{prefix}.bias"))?;
-    make_mat(card, prefix, &weight, &bias, padded_outputs, padded_inputs)
+    product_cut(
+        card,
+        fill,
+        &[(&format!("{prefix}.weight"), Some(&format!("{prefix}.bias")))],
+        (outputs, inputs),
+        (padded_outputs, padded_inputs),
+    )
 }
 
 /// ggml's aligned-corners source coordinate of destination index `i` (of `destination`) in a table of `source` cells: the
@@ -612,57 +669,31 @@ impl NvidiaVisionEngine {
         let (hidden, ffn, ffn_padded) = (shape.hidden, shape.ffn, shape.ffn_padded());
         let merged = PATCH_MERGE * PATCH_MERGE * hidden;
 
-        // the patch projection: the two temporal taps share one input, so the weight is their sum
-        let first = source.matrix("v.patch_embd.weight")?;
-        let second = source.matrix("v.patch_embd.weight.1")?;
-        if first.rows != hidden
-            || first.columns != shape.patch_values
-            || second.rows != first.rows
-            || second.columns != first.columns
-        {
-            return Err(EngineError(
-                "the patch projection is not hidden by the patch vector".into(),
-            ));
-        }
-        let summed = VisionMatrix {
-            rows: first.rows,
-            columns: first.columns,
-            values: first
-                .values
-                .iter()
-                .zip(&second.values)
-                .map(|(a, b)| a + b)
-                .collect(),
-        };
-        drop((first, second));
-        let patch_bias = source.vector("v.patch_embd.bias")?;
-        let patch = make_mat(
+        // the patch projection: the two temporal taps share one input, so the weight is their sum (taken in the pull)
+        let mut fill = WeightFill::default();
+        let patch = product_cut(
             card,
-            "v.patch_embd",
-            &summed,
-            &patch_bias,
-            hidden,
-            shape.patch_values,
+            &mut fill,
+            &[(PATCH_TAPS[0], Some("v.patch_embd.bias"))],
+            (hidden, shape.patch_values),
+            (hidden, shape.patch_values),
         )?;
-        drop(summed);
-
-        let table = source.matrix("v.position_embd.weight")?;
-        if table.rows != shape.position_side * shape.position_side || table.columns != hidden {
-            return Err(EngineError(
-                "the position table is not side * side rows of hidden".into(),
-            ));
-        }
-        let positions = held::upload_weight(card, &f32_bytes(&table.values))?;
-        drop(table);
+        let positions = table_cut(
+            card,
+            &mut fill,
+            "v.position_embd.weight",
+            shape.position_side * shape.position_side,
+            hidden,
+        )?;
 
         let mut blocks = Vec::with_capacity(shape.blocks);
         for l in 0..shape.blocks {
             let p = format!("v.blk.{l}");
             blocks.push(Block {
-                ln1: norm(card, source, &format!("{p}.ln1"), hidden)?,
+                ln1: norm_cut(card, &mut fill, &format!("{p}.ln1"), hidden)?,
                 qkv: matrix_of(
                     card,
-                    source,
+                    &mut fill,
                     &format!("{p}.attn_qkv"),
                     hidden,
                     3 * hidden,
@@ -671,17 +702,17 @@ impl NvidiaVisionEngine {
                 )?,
                 out: matrix_of(
                     card,
-                    source,
+                    &mut fill,
                     &format!("{p}.attn_out"),
                     hidden,
                     hidden,
                     hidden,
                     hidden,
                 )?,
-                ln2: norm(card, source, &format!("{p}.ln2"), hidden)?,
+                ln2: norm_cut(card, &mut fill, &format!("{p}.ln2"), hidden)?,
                 up: matrix_of(
                     card,
-                    source,
+                    &mut fill,
                     &format!("{p}.ffn_up"),
                     hidden,
                     ffn,
@@ -690,7 +721,7 @@ impl NvidiaVisionEngine {
                 )?,
                 down: matrix_of(
                     card,
-                    source,
+                    &mut fill,
                     &format!("{p}.ffn_down"),
                     ffn,
                     hidden,
@@ -699,11 +730,11 @@ impl NvidiaVisionEngine {
                 )?,
             });
         }
-        let post_ln = norm(card, source, "v.post_ln", hidden)?;
-        let merger_up = matrix_of(card, source, "mm.0", merged, merged, merged, merged)?;
+        let post_ln = norm_cut(card, &mut fill, "v.post_ln", hidden)?;
+        let merger_up = matrix_of(card, &mut fill, "mm.0", merged, merged, merged, merged)?;
         let merger_down = matrix_of(
             card,
-            source,
+            &mut fill,
             "mm.2",
             merged,
             shape.projection,
@@ -740,7 +771,7 @@ impl NvidiaVisionEngine {
         let (weights_held, small_weights) = weights_held.close();
         let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
-        Ok(Self {
+        let engine = Self {
             card: Arc::clone(card),
             stream: card
                 .create_stream(crate::driver::StreamKind::blocking())
@@ -767,7 +798,30 @@ impl NvidiaVisionEngine {
             _small_weights: small_weights,
             _small_steps: small_steps,
             _class_accounts: class_accounts,
-        })
+        };
+        fill.fill_with(&mut |name, pull| {
+            if name != PATCH_TAPS[0] {
+                return pull_tensor(source, name, pull);
+            }
+            let [first, second] = PATCH_TAPS.map(|tap| source.matrix(tap));
+            let (first, second) = (first?, second?);
+            if second.rows != first.rows || second.columns != first.columns {
+                return Err(EngineError(
+                    "the patch projection's two taps are not one shape".into(),
+                ));
+            }
+            Ok(Pulled::Floats {
+                values: first
+                    .values
+                    .iter()
+                    .zip(&second.values)
+                    .map(|(a, b)| a + b)
+                    .collect(),
+                rows: first.rows,
+                columns: first.columns,
+            })
+        })?;
+        Ok(engine)
     }
 
     /// **The bytes the tower's weights and its step buffers hold on the card**, as the build counted them

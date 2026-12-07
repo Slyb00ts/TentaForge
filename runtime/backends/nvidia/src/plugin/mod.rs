@@ -42,6 +42,9 @@ mod pass_cost;
 mod pinned_pool;
 pub use pass_cost::pass_cost_of;
 mod placement;
+// the load series (ii) places through it; until then only its tests read it
+#[allow(dead_code)]
+mod placing;
 mod runtime_overhead;
 #[cfg(test)]
 pub(crate) use placement::planned_streamed_cut;
@@ -63,7 +66,7 @@ mod precision;
 mod reason;
 #[cfg(test)]
 mod refusal_golden_tests;
-mod resident_weights;
+pub(crate) mod resident_weights;
 mod seats;
 mod serving;
 mod sharing;

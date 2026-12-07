@@ -265,12 +265,17 @@ impl<E: StepEngine> ServedModel<E> {
             let answered = self
                 .run(&members, |served| {
                     let mut step = Vec::with_capacity(group.len * members.len());
+                    let mut marks = Vec::new();
                     for &at in &group.members {
                         let chunk = &chunks[at];
                         let seat = index(chunk.slot)?;
                         let first =
                             usize::try_from(chunk.first).map_err(|_| NvidiaRefusal::TooLarge)?;
                         served.prepare(seat, first + group.len, first == 0)?;
+                        marks.extend(served.seats.take_marks(std::iter::once((
+                            seat,
+                            tenta_pool_runtime::next_pass_first(first, group.len, false),
+                        ))));
                         for (token, position) in chunk.tokens.iter().zip(first..) {
                             step.push(StepRow {
                                 slot: chunk.slot,
@@ -330,10 +335,12 @@ impl<E: StepEngine> ServedModel<E> {
                             (None, _) => {}
                         }
                     }
-                    Ok(read)
+                    Ok((read, marks))
                 })
                 .map_err(|refusal| partial(refusal, true))?;
             ran = true;
+            let (answered, marks) = answered;
+            self.commit_ring_marks(marks);
             for (at, got) in answered {
                 match (got, destination[at]) {
                     (Got::Picked(record), Some(Answer::Pick(record_at))) => {
@@ -384,11 +391,16 @@ impl<E: StepEngine> ServedModel<E> {
         let answered = self
             .run(seats, |served| {
                 let mut runs = Vec::with_capacity(chunks.len());
+                let mut marks = Vec::new();
                 for chunk in chunks {
                     let seat = index(chunk.slot)?;
                     let first =
                         usize::try_from(chunk.first).map_err(|_| NvidiaRefusal::TooLarge)?;
                     served.prepare(seat, first + chunk.tokens.len(), first == 0)?;
+                    marks.extend(served.seats.take_marks(std::iter::once((
+                        seat,
+                        tenta_pool_runtime::next_pass_first(first, chunk.tokens.len(), false),
+                    ))));
                     runs.push(MixedRun {
                         slot: chunk.slot,
                         first: u32::try_from(first).map_err(|_| NvidiaRefusal::TooLarge)?,
@@ -422,10 +434,11 @@ impl<E: StepEngine> ServedModel<E> {
                         read.push(served.read_row(head)?);
                     }
                 }
-                Ok((picks, read))
+                Ok((picks, read, marks))
             })
             .map_err(partial)?;
-        let (picks, read) = answered;
+        let (picks, read, marks) = answered;
+        self.commit_ring_marks(marks);
         let mut read = read.into_iter();
         for (head, answer) in answer_of.into_iter().enumerate() {
             match (answer, &picks) {

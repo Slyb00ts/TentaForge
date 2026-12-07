@@ -29,6 +29,14 @@ impl StepEngine for DenseEngine {
         Self::set_table_row(self, slot, row)
     }
 
+    fn write_lane_origin(&mut self, region: usize, origin: u32) -> Result<(), EngineError> {
+        Self::write_lane_origin(self, region, origin)
+    }
+
+    fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
+        Self::kv_lanes(self)
+    }
+
     fn reset_slot(&self, slot: usize) -> Result<(), EngineError> {
         self.check_seat(slot)
     }
@@ -1388,11 +1396,18 @@ mod tests {
         }
     }
 
-    /// The seats and the blocks of each of the headless-chunk tests: seat `s` holds blocks `s * blocks..(s + 1) * blocks`.
+    /// **The table regions a seat of `engine` holds**: one a lane of Gemma 4's pool (`seat * lanes + lane`), one for every
+    /// other program.
+    fn region_lanes(engine: &dyn StepEngine) -> usize {
+        engine.kv_lanes().map_or(1, |lanes| lanes.lanes().len())
+    }
+
+    /// The seats and the blocks of each of the headless-chunk tests: region `r` (a seat's lane, [`region_lanes`]) holds
+    /// blocks `r * blocks..(r + 1) * blocks` from entry 0, its origin 0.
     fn own_blocks(engine: &mut DenseEngine, seats: usize, blocks: usize) {
-        for seat in 0..seats {
-            let row: Vec<u32> = (0..blocks).map(|b| (seat * blocks + b) as u32).collect();
-            engine.set_table_row(seat, &row).unwrap();
+        for region in 0..seats * region_lanes(engine) {
+            let row: Vec<u32> = (0..blocks).map(|b| (region * blocks + b) as u32).collect();
+            engine.set_table_row(region, &row).unwrap();
         }
     }
 
@@ -1463,11 +1478,15 @@ mod tests {
                 "row {read} read (0 the prompt's last, then the decodes) differs after headless chunks"
             );
         }
-        // the blocks every position of which the run wrote: the prompt and every decode step but the last's token
+        // the blocks every position of which the run wrote: the prompt and every decode step but the last's token, in each
+        // of the seat's lanes
         let filled = (prompt.len() + decodes) / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let lanes = region_lanes(stepper);
         let image = |seat: usize| {
-            let table: Vec<u32> = (0..filled).map(|b| (seat * blocks + b) as u32).collect();
-            let mut bytes = vec![0_u8; stepper.kv_image_bytes(filled) as usize];
+            let table: Vec<u32> = (seat * lanes..(seat + 1) * lanes)
+                .flat_map(|region| (0..filled).map(move |b| (region * blocks + b) as u32))
+                .collect();
+            let mut bytes = vec![0_u8; stepper.kv_image_bytes(table.len()) as usize];
             stepper.export_blocks(&table, 0, &mut bytes).unwrap();
             bytes
         };
@@ -1593,9 +1612,15 @@ mod tests {
             .chain((1..600).map(|i| 1_000 + token_of(23, i, 30_000)))
             .collect();
         let blocks = (prompt.len() + decodes + 1).div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize);
+        // every seat's lane its own blocks ([`own_blocks`])
+        let lanes = tenta_pool_runtime::KvRows::of(&metadata.shape)
+            .unwrap()
+            .lanes()
+            .lanes()
+            .len();
         let limits = EngineLimits {
             seats,
-            pool_blocks: seats * blocks,
+            pool_blocks: seats * lanes * blocks,
             max_blocks: blocks,
             max_rows: chunk,
             verify_lanes: 0,

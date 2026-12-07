@@ -440,12 +440,20 @@ fn counted(
 /// # Errors
 /// A driver refusal.
 pub(crate) fn upload_weight(card: &Arc<Card>, bytes: &[u8]) -> super::R<DeviceBuffer> {
-    match counted(card, HeldKind::Weights, bytes.len().max(16), reserve_small)? {
-        Some(range) => {
-            range.write(bytes).map_err(super::fail)?;
-            Ok(range)
-        }
-        None => super::upload(card, bytes),
+    let buffer = weight_of(card, bytes.len())?;
+    buffer.write(bytes).map_err(super::fail)?;
+    Ok(buffer)
+}
+
+/// **A weight of `bytes` bytes on `card`, not yet written**, counted as [`upload_weight`] counts one: what a build cut
+/// at a load's first weights write allocates, its bytes placed as the load's writes arrive (`weight_fill`).
+///
+/// # Errors
+/// A driver refusal.
+pub(crate) fn weight_of(card: &Arc<Card>, bytes: usize) -> super::R<DeviceBuffer> {
+    match counted(card, HeldKind::Weights, bytes.max(16), reserve_small)? {
+        Some(range) => Ok(range),
+        None => card.alloc(bytes.max(16)).map_err(super::fail),
     }
 }
 
