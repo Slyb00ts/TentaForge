@@ -66,6 +66,7 @@ use tenta_tensor_parallel::partition::{
 };
 use tenta_tensor_parallel::residency::{
     AttentionInputs, ShapeFacts, ShardAttention, ShardEngine, ShardLayer, ShardModel,
+    layered_output_splits,
 };
 
 /// The widest pass that runs tensor-parallel: a chunk of a prompt, 256 rows (a verify pass is 64).
@@ -261,7 +262,7 @@ pub(crate) fn admit_packed_shards(
     attention: bool,
 ) -> io::Result<()> {
     let model = shard_model(layers, window.arena, shape);
-    let output_steps = if attention && attention_output_splits(group.ranks()) {
+    let output_steps = if attention && layered_output_splits(&shape, group.ranks()) {
         let share = key_head_shares(shape.query_heads, shape.kv_heads, group.ranks())
             .map_err(|error| refused(error.to_string()))?
             .into_iter()
@@ -307,11 +308,6 @@ pub(crate) fn admit_packed_shards(
         }
     }
     Ok(())
-}
-
-/// Whether a split attention's output projection is split by its contraction: past a pair.
-const fn attention_output_splits(ranks: usize) -> bool {
-    tenta_tensor_parallel::residency::attention_output_splits(ranks)
 }
 
 /// **The shape facts the residency rule reads of the dense engine's model**: thirty-two query heads
@@ -540,15 +536,12 @@ impl NativePrefillEngine {
         let window = tiers
             .window()
             .ok_or_else(|| refused("a sharded card holds a window of the arena"))?;
-        let model = shard_model(
-            &layers,
-            window.arena,
-            dense_facts(layers.len(), self.query_heads, None),
-        );
+        let facts = dense_facts(layers.len(), self.query_heads, None);
+        let model = shard_model(&layers, window.arena, facts);
         // **This card's heads** (slice S24-7b): the cut chose them with its cache; a share of the
         // key heads is cut out of the attention's planes below, the whole model reads them whole
         let heads = self.heads;
-        let output_splits = !heads.whole() && attention_output_splits(group.ranks());
+        let output_splits = !heads.whole() && layered_output_splits(&facts, group.ranks());
         let residency =
             |error: tenta_tensor_parallel::TensorParallelError| refused(error.to_string());
         // **A shard is an address of the arena**: a row share is one run of it, a contraction
@@ -968,6 +961,25 @@ impl NativePrefillEngine {
                 Err("query-heads-not-run")
             }
         }
+    }
+
+    /// **Whether this card's attention output projection splits by its contraction in a group of `ranks`**, as the
+    /// residency's one answer reads the resident model's shape (`residency::layered_output_splits`): past a pair for the
+    /// Bielik plan's one kind, at every size, a pair included, for a Gemma 4 program's layer kinds.
+    #[must_use]
+    pub fn output_splits(&self, ranks: usize) -> bool {
+        let layer_kinds = match &self.program {
+            ProgramPart::Gemma4(part) => part
+                .metadata
+                .gemma4
+                .as_ref()
+                .and_then(|block| block.kv_layout().ok()),
+            ProgramPart::Bielik(_) => None,
+        };
+        layered_output_splits(
+            &dense_facts(self.resident_layers(), self.query_heads, layer_kinds),
+            ranks,
+        )
     }
 
     /// The layers a resident model has, zero before one is.

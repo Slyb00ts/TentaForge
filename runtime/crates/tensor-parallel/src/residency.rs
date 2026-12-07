@@ -379,7 +379,8 @@ pub struct ShardMixer {
 }
 
 /// One full-attention layer's split tensors: `attn_q`, `attn_k` and `attn_v`, and `attn_output`,
-/// whose contraction a group of more than two cards splits ([`attention_output_splits`]). `key` and `value` are
+/// whose contraction the group splits where [`layered_output_splits`] says so (past a pair for a shape of one kind, at
+/// every size for one of layer kinds). `key` and `value` are
 /// always present for a shape of one kind; a shape that names layer kinds ([`ShapeFacts::layer_kinds`]) may lack them:
 /// a shared layer reads an earlier layer's cache and projects neither, and Gemma 4's 12B and 31B full layers take
 /// their values from their keys and carry no `attn_v`.
@@ -733,14 +734,15 @@ impl AttentionSplit {
         }
     }
 
-    /// **Whether the attention output projection splits by its contraction**: past a pair for the
-    /// key-head shares (a pair gathers its attended rows whole), always on a grid, whose slices'
-    /// merged heads are each one card's ([`attention_output_splits`]).
+    /// **Whether the attention output projection splits by its contraction**: for the key-head and
+    /// query-head shares as `shape` answers it ([`layered_output_splits`]: past a pair for a shape of one kind, whose
+    /// pair gathers its attended rows whole; at every size for a shape of layer kinds), always on a grid, whose slices'
+    /// merged heads are each one card's.
     #[must_use]
-    pub fn output_splits(&self, ranks: usize) -> bool {
+    pub const fn output_splits(&self, shape: &ShapeFacts, ranks: usize) -> bool {
         match self {
             Self::Whole(_) => false,
-            Self::KeyHeads(_) | Self::QueryHeads(_) => attention_output_splits(ranks),
+            Self::KeyHeads(_) | Self::QueryHeads(_) => layered_output_splits(shape, ranks),
             Self::Grid(_) => true,
         }
     }
@@ -1022,13 +1024,12 @@ pub fn layer_cache_key_heads(
         .cache_key_heads(ranks, shape.of_layer(layer).kv_heads)
 }
 
-/// **Whether a key-head split's output projection is split by its contraction** (ADR-0049 slice
-/// S24-7): past a pair each card projects its own heads' columns of the attended row into a partial
+/// **Whether a key-head split's output projection is split by its contraction, for a shape of one kind** (ADR-0049
+/// slice S24-7): past a pair each card projects its own heads' columns of the attended row into a partial
 /// that is all-reduced by the rank tree, as a feed-forward's down projection is; a pair gathers the
 /// attended rows whole on both cards and projects them whole, as it always did (its bits are one
-/// card's). A grid always splits it ([`AttentionSplit::output_splits`]).
-#[must_use]
-pub const fn attention_output_splits(ranks: usize) -> bool {
+/// card's). Asked only through [`layered_output_splits`], which reads the shape.
+const fn attention_output_splits(ranks: usize) -> bool {
     ranks > 2
 }
 
@@ -1036,7 +1037,8 @@ pub const fn attention_output_splits(ranks: usize) -> bool {
 /// design 1 of (b)): a shape that names layer kinds (Gemma 4) has one road at every group size, a pair included: each
 /// card projects its own query heads' columns of its attended rows into a partial the group all-reduces, so no pair
 /// gathers its attended rows (a pair's sum is not one card's bits there; its bar is the oracle's bound and solo
-/// against batch). A shape of one kind keeps [`attention_output_splits`].
+/// against batch). A shape of one kind keeps its pair whole and splits past it. **The one answer**: every caller, the
+/// residency's runs, [`AttentionSplit::output_splits`] and a backend's engines, asks this.
 #[must_use]
 pub const fn layered_output_splits(shape: &ShapeFacts, ranks: usize) -> bool {
     if shape.layer_kinds.is_some() {
@@ -1456,7 +1458,9 @@ impl ShardModel {
         let cut = attention.into();
         let output_splits = match cut {
             AttentionCut::Whole => false,
-            AttentionCut::Split => attention_output_splits(ranks) || ranks > self.shape.kv_heads,
+            AttentionCut::Split => {
+                layered_output_splits(&self.shape, ranks) || ranks > self.shape.kv_heads
+            }
             // a layer's own: at every size for a shape of layer kinds, past a pair for one of one kind
             AttentionCut::Layered => layered_output_splits(&self.shape, ranks),
             AttentionCut::Grid { .. } => true,
@@ -1713,7 +1717,7 @@ fn subtract(base: &[(u64, u64)], holes: &[(u64, u64)]) -> Vec<(u64, u64)> {
 ///   ([`partition::key_head_shares`](crate::partition::key_head_shares)): their rows of `attn_k` and
 ///   `attn_v`, the rows of `attn_q` of the query heads that read them (each query head's query and
 ///   gate rows, `2 · head_dim`), and those query heads' contraction columns of `attn_output` — at
-///   every group size, a pair included (where the arena rule's [`attention_output_splits`] keeps a
+///   every group size, a pair included (where [`layered_output_splits`] keeps a shape of one kind's
 ///   pair's output projection whole);
 /// - its rows of the **vocabulary head**
 ///   ([`partition::row_tile_shares`](crate::partition::row_tile_shares) over `row_tile`), so each
@@ -3338,9 +3342,15 @@ mod tests {
     /// 2026-12-06): every query head on exactly one card, a card holding exactly the key heads its
     /// query heads read, and a key head cut through counted on every card that caches it. The
     /// shapes are the four sizes' own (query heads over key heads): E2B 8/1, E4B 8/2, the 12B's
-    /// sliding 16/8 and full 16/1, the 31B's sliding 32/16 and full 32/4, over two to eight cards.
+    /// sliding 16/8 and full 16/1, the 31B's sliding 32/16 and full 32/4, over two to eight cards; their output
+    /// projection splits as the shape answers it, at every size under a shape of layer kinds.
     #[test]
     fn query_head_shares_cover_every_query_head_once_and_charge_every_held_key_head() {
+        let layered = gemma4_facts()[0].1;
+        let one_kind = ShapeFacts {
+            layer_kinds: None,
+            ..layered
+        };
         for (query_heads, key_heads) in [(8, 1), (8, 2), (16, 8), (16, 1), (32, 16), (32, 4)] {
             let group = query_heads / key_heads;
             for ranks in 2..=8 {
@@ -3381,7 +3391,10 @@ mod tests {
                 );
                 assert!(charged >= key_heads);
                 assert_eq!(split.cut(), AttentionCut::Layered);
-                assert_eq!(split.output_splits(ranks), ranks > 2);
+                // one answer, from the shape: a shape of layer kinds splits at every size, a pair included; the
+                // same shares under a shape of one kind keep a pair whole
+                assert!(split.output_splits(&layered, ranks));
+                assert_eq!(split.output_splits(&one_kind, ranks), ranks > 2);
             }
         }
         // the 12B's one full key head over a pair: each card 8 query heads and the whole key head
@@ -3729,11 +3742,12 @@ mod tests {
     /// **A Gemma 4 rank keeps each layer's runs by the layer's own cut** (ADR-0049 amendment of 2026-12-06, slice a2's
     /// runs): each rank's kept runs of a layer are, position for position, its share's query rows at the layer's width,
     /// its share's key heads' rows (a replicated key head on each card that reads it) of the keys and, where the layer
-    /// owns them, the values, nothing of keys or values for a shared layer, and past a pair the output projection's
-    /// steps over its query heads' columns; the 31B's full layer at three cards is pinned.
+    /// owns them, the values, nothing of keys or values for a shared layer, and at every group size, a pair included,
+    /// the output projection's steps over its query heads' columns; the 31B's full layer at three cards is pinned.
     ///
     /// **Mutation caught:** the model's widest width used for a layer's rows, a missing `attn_v` refused or cut, a
-    /// share's rows shifted, the output cut at a pair, or a replicated key head kept by one card alone.
+    /// share's rows shifted, a pair's output kept whole (gathered) instead of cut to its columns, or a replicated key
+    /// head kept by one card alone.
     #[test]
     fn a_gemma4_rank_keeps_each_layers_runs_by_its_own_cut() {
         let none = AttentionInputs::default();

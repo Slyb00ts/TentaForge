@@ -1661,13 +1661,16 @@ impl ScheduleEngine {
         // heads alone, so its passes must split, and every shard must cut.
         let splits_attention = self.cache_split;
         // **Past a pair the output projection splits by its contraction**: each card projects its
-        // heads' columns, and the rank tree adds the partials (`residency::attention_output_splits`);
-        // on a grid (ADR-0049 S24-8) always — each card projects its slice's share of its key-head
-        // group's heads, whose slices' records it merged
+        // heads' columns, and the rank tree adds the partials (`residency::layered_output_splits`, which
+        // the shape answers); on a grid (ADR-0049 S24-8) always — each card projects its slice's share
+        // of its key-head group's heads, whose slices' records it merged
         let place = self.attention_place.clone();
         let sliced = place.as_ref().is_some_and(|place| place.sliced());
-        let output_splits =
-            sliced || tenta_tensor_parallel::residency::attention_output_splits(group.ranks());
+        let output_splits = sliced
+            || tenta_tensor_parallel::residency::layered_output_splits(
+                &shape_facts(&shape, &self.recurrence),
+                group.ranks(),
+            );
         let attention: Vec<Option<AttentionShard>> = if splits_attention {
             let share = place
                 .clone()
@@ -2685,6 +2688,16 @@ impl ScheduleEngine {
                 && state.meeting.is_some()
                 && width <= max_tensor_width(self.chunk())
         })
+    }
+
+    /// **Whether this card's attention output projection splits by its contraction in a group of `ranks`**, as the
+    /// residency's one answer reads this engine's shape (`residency::layered_output_splits`).
+    #[must_use]
+    pub fn output_splits(&self, ranks: usize) -> bool {
+        tenta_tensor_parallel::residency::layered_output_splits(
+            &shape_facts(&self.shape, &self.recurrence),
+            ranks,
+        )
     }
 
     /// **How this card of a group of `ranks` lays its attention out**, as the startup line names it

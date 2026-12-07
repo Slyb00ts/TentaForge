@@ -560,8 +560,13 @@ fn first_error<A, B>(lead: io::Result<A>, followers: Vec<io::Result<B>>) -> io::
 /// **The attention layout's spelling on the startup line** (ADR-0049 slice S24-7): every card's
 /// key heads and how its output projection is combined — `key-heads:2,2/gather` for a pair,
 /// `key-heads:1,1,2/rank-tree` past it — or `whole:<reason>` when every card attends every head
-/// (the first card's reason; the cut refuses a load whose cards would disagree).
-fn attention_label(layouts: &[Result<(usize, usize), &'static str>], ranks: usize) -> String {
+/// (the first card's reason; the cut refuses a load whose cards would disagree). `output_splits` is the lead card's
+/// answer from its model's shape (`residency::layered_output_splits`).
+fn attention_label(
+    layouts: &[Result<(usize, usize), &'static str>],
+    ranks: usize,
+    output_splits: bool,
+) -> String {
     match layouts
         .iter()
         .copied()
@@ -575,11 +580,7 @@ fn attention_label(layouts: &[Result<(usize, usize), &'static str>], ranks: usiz
         }
         Ok(places) => {
             let keys: Vec<String> = places.iter().map(|(keys, _)| keys.to_string()).collect();
-            let output = if tenta_tensor_parallel::residency::attention_output_splits(ranks) {
-                "rank-tree"
-            } else {
-                "gather"
-            };
+            let output = if output_splits { "rank-tree" } else { "gather" };
             format!("key-heads:{}/{output}", keys.join(","))
         }
         Err(reason) => format!("whole:{reason}"),
@@ -900,7 +901,16 @@ impl LoadedModel {
                 ResidentEngine::Mixed(engine) => engine.attention_layout(ranks),
             })
             .collect();
-        let attention = attention_label(&layouts, ranks);
+        let output_splits = match &self.engine {
+            ResidentEngine::Whisper(_)
+            | ResidentEngine::Vision(_)
+            | ResidentEngine::PostNorm(_) => unreachable!(
+                "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
+            ),
+            ResidentEngine::Dense(engine) => engine.output_splits(ranks),
+            ResidentEngine::Mixed(engine) => engine.output_splits(ranks),
+        };
+        let attention = attention_label(&layouts, ranks, output_splits);
         // **What the group is composed as** (ABI 24 group 26): the facts its load settled, which the
         // host records with the model's pinned versions
         let compressed = match &self.engine {
@@ -3548,34 +3558,52 @@ mod group_tests {
     #[test]
     fn the_startup_line_names_the_attention_layout() {
         assert_eq!(
-            attention_label(&[Ok((2, 1)), Ok((2, 1))], 2),
+            attention_label(&[Ok((2, 1)), Ok((2, 1))], 2, false),
             "key-heads:2,2/gather"
         );
         assert_eq!(
-            attention_label(&[Ok((1, 1)), Ok((1, 1)), Ok((2, 1))], 3),
+            attention_label(&[Ok((1, 1)), Ok((1, 1)), Ok((2, 1))], 3, true),
             "key-heads:1,1,2/rank-tree"
         );
         assert_eq!(
-            attention_label(&[Err("grid-needs-half-cache"); 5], 5),
+            attention_label(&[Err("grid-needs-half-cache"); 5], 5, true),
             "whole:grid-needs-half-cache"
         );
         assert_eq!(
-            attention_label(&[Ok((1, 1)), Err("narrow-cache")], 2),
+            attention_label(&[Ok((1, 1)), Err("narrow-cache")], 2, false),
             "whole:narrow-cache"
         );
         // the grid (S24-8): Qwen 3.8 over five, six and eight cards, and the pair's diagnostic grid
-        assert_eq!(attention_label(&[Ok((4, 5)); 5], 5), "grid:1x5/rank-tree");
-        assert_eq!(attention_label(&[Ok((2, 3)); 6], 6), "grid:2x3/rank-tree");
-        assert_eq!(attention_label(&[Ok((1, 2)); 8], 8), "grid:4x2/rank-tree");
-        assert_eq!(attention_label(&[Ok((4, 2)); 2], 2), "grid:1x2/rank-tree");
+        assert_eq!(
+            attention_label(&[Ok((4, 5)); 5], 5, true),
+            "grid:1x5/rank-tree"
+        );
+        assert_eq!(
+            attention_label(&[Ok((2, 3)); 6], 6, true),
+            "grid:2x3/rank-tree"
+        );
+        assert_eq!(
+            attention_label(&[Ok((1, 2)); 8], 8, true),
+            "grid:4x2/rank-tree"
+        );
+        assert_eq!(
+            attention_label(&[Ok((4, 2)); 2], 2, false),
+            "grid:1x2/rank-tree"
+        );
         // the dense engine's (S24-7b): Bielik's eight key heads over a pair and over three cards
         assert_eq!(
-            attention_label(&[Ok((4, 1)), Ok((4, 1))], 2),
+            attention_label(&[Ok((4, 1)), Ok((4, 1))], 2, false),
             "key-heads:4,4/gather"
         );
         assert_eq!(
-            attention_label(&[Ok((2, 1)), Ok((3, 1)), Ok((3, 1))], 3),
+            attention_label(&[Ok((2, 1)), Ok((3, 1)), Ok((3, 1))], 3, true),
             "key-heads:2,3,3/rank-tree"
+        );
+        // a shape of layer kinds (Gemma 4, ADR-0049 amendment of 2026-12-06): its pair splits the output by its
+        // contraction, as the shape answers it
+        assert_eq!(
+            attention_label(&[Ok((1, 1)), Ok((1, 1))], 2, true),
+            "key-heads:1,1/rank-tree"
         );
     }
 
