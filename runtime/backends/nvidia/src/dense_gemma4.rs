@@ -1303,6 +1303,7 @@ impl DenseEngine {
             card,
             (&layers, &word_table),
             (sliding_width, full_width),
+            hidden,
             per_layer > 0,
             &limits,
         )?;
@@ -1925,11 +1926,13 @@ impl DenseEngine {
 
 impl Gemma4Kernels {
     /// The kernels of `layers` on `card`: every `Q4_0` product build their contractions take at up to eight tokens,
-    /// the attention of the sliding layers' heads (`widths.0`, windowed) and the full layers' (`widths.1`).
+    /// the attention of the sliding layers' heads (`widths.0`, windowed) and the full layers' (`widths.1`), and the
+    /// sandwiches in the register form of rows `hidden` wide where it holds them.
     fn load(
         card: &Arc<Card>,
         (layers, word_table): (&[Gemma4Layer], &WordTable),
         (sliding_width, full_width): (u32, u32),
+        hidden: u32,
         per_layer_input: bool,
         limits: &EngineLimits,
     ) -> R<Self> {
@@ -2093,16 +2096,19 @@ impl Gemma4Kernels {
                 t,
                 SandwichThen::Norm,
                 false,
+                gemma4_kernels::register_columns(hidden),
             ))?,
             sandwich_scaled: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
                 SandwichThen::Norm,
                 true,
+                gemma4_kernels::register_columns(hidden),
             ))?,
             sandwich_plain: load(gemma4_kernels::gemma4_sandwich_f32(
                 t,
                 SandwichThen::Plain,
                 false,
+                gemma4_kernels::register_columns(hidden),
             ))?,
             geglu: load(gemma4_kernels::gemma4_geglu_q8_f32(t))?,
             kv_write: load(gemma4_kernels::gemma4_kv_write_f16(t))?,

@@ -18,8 +18,8 @@ use tenta_backend_nvidia::emitter::kernels::gemma4_kernels::{
     PER_LAYER_WIDTH, SandwichThen, geglu_launch_config, gelu_tanh_reference, gemma4_geglu_q8_f32,
     gemma4_head_prep_f32, gemma4_kv_write_f16, gemma4_norm_q8_f32, gemma4_per_layer_inputs_f32,
     gemma4_sandwich_f32, head_prep_launch_config, head_reference, kv_write_launch_config,
-    per_layer_constants, per_layer_launch_config, per_layer_reference, row_launch_config,
-    sandwich_reference,
+    per_layer_constants, per_layer_launch_config, per_layer_reference, register_columns,
+    row_launch_config, sandwich_reference,
 };
 use tenta_backend_nvidia::emitter::kernels::rms_norm::rms_norm_reference;
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
@@ -191,7 +191,13 @@ fn bench() -> Bench {
 fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
     let bench = bench();
     let mut draw = Draw(0x9e37_79b9);
-    for (w, m) in [(1536_usize, 1_usize), (1536, 7), (2560, 3)] {
+    for (w, m) in [
+        (1536_usize, 1_usize),
+        (1536, 7),
+        (2560, 3),
+        (3840, 1),
+        (3840, 4),
+    ] {
         let x = draw.values(w * m);
         let u = draw.values(w * m);
         let (gain, next_gain) = (draw.gains(w), draw.gains(w));
@@ -227,13 +233,17 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
             assert_floats(&what, &read_floats(&xb, w * m), &state);
             assert_blocks(&what, &codes, &records, &normed, m, w);
         }
-        for (then, scaled) in [
+        for (then, scaled, columns) in [
             (SandwichThen::Norm, false),
             (SandwichThen::Norm, true),
             (SandwichThen::Plain, false),
-        ] {
-            let (_module, function) =
-                bench.load(gemma4_sandwich_f32(bench.target, then, scaled).expect("sandwich"));
+        ]
+        .into_iter()
+        .flat_map(|(then, scaled)| {
+            [None, register_columns(w as u32)].map(|columns| (then, scaled, columns))
+        }) {
+            let (_module, function) = bench
+                .load(gemma4_sandwich_f32(bench.target, then, scaled, columns).expect("sandwich"));
             let (xb, ub, pb, nb) = (
                 bench.floats(&x),
                 bench.floats(&u),
@@ -269,7 +279,7 @@ fn the_norms_and_sandwiches_answer_their_references_bit_for_bit() {
                     .collect(),
                 SandwichThen::Plain => state.clone(),
             };
-            let what = format!("sandwich {then:?} scaled {scaled} {w}x{m}");
+            let what = format!("sandwich {then:?} scaled {scaled} columns {columns:?} {w}x{m}");
             assert_floats(&what, &read_floats(&xb, w * m), &state);
             assert_blocks(&what, &codes, &records, &fed, m, w);
         }

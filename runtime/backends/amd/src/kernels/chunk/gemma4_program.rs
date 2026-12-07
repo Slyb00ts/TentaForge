@@ -782,15 +782,6 @@ impl NativePrefillEngine {
         {
             return Err(busy("a staged seat's step reads the disk tier"));
         }
-        // a chained pass captures no context for Gemma 4's drafter (ADR-0016 amendment of 2026-12-07)
-        if self
-            .gemma4_chain_refusal(streams)
-            .is_some_and(|why| why.starts_with("a drafter is attached"))
-        {
-            return Err(busy(
-                "a drafter is attached: a chained pass captures no drafter context",
-            ));
-        }
         let rows: Vec<(usize, usize, usize)> = streams
             .iter()
             .map(|stream| {
@@ -848,6 +839,13 @@ impl NativePrefillEngine {
             }
         };
         engine.group = group;
+        // a chained pass captures for Gemma 4's drafter as a step does, appended at its collect
+        engine.name_run_seats(
+            streams
+                .iter()
+                .map(|stream| stream.region as usize)
+                .collect(),
+        );
         let submitted = engine.chained_submit(&view, &stepped, sources, draws);
         let group = engine.group.take();
         self.tensor = group;
@@ -885,12 +883,17 @@ impl NativePrefillEngine {
         if engine.chained_in_flight() == crate::kernels::whisper_runner::CHAIN_LANES {
             return Some("every chained lane holds a pass on the card".to_owned());
         }
-        // a chained pass captures no context for Gemma 4's drafter (ADR-0016 amendment of 2026-12-07): with one
-        // attached the host runs its rounds unchained, so every row the target writes reaches the drafter
-        if engine.dflash().is_some() {
-            return Some(
-                "a drafter is attached: a chained pass captures no drafter context".to_owned(),
-            );
+        // a seat that drafts takes no chained step (`Gemma4Drafter::chain_refusal`)
+        if let Some(drafter) = engine.dflash()
+            && let Some(reason) = streams.iter().find_map(|stream| {
+                drafter.chain_refusal(
+                    stream.region as usize,
+                    stream.position as usize,
+                    engine.chained_in_flight(),
+                )
+            })
+        {
+            return Some(reason.to_owned());
         }
         if engine.ranks() > 1 {
             match self.tensor.as_ref() {

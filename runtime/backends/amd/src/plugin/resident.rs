@@ -2537,9 +2537,23 @@ impl LoadedModel {
         }
     }
 
-    /// **A seat an image was imported into stands at `positions`** as after its own steps.
+    /// **A seat an image was imported into stands at `positions`** as after its own steps. Gemma 4's drafter holds no
+    /// context for it: the seat drafts nothing until it starts from zero.
     pub(crate) fn note_imported(&mut self, seat: usize, positions: u64) {
         self.mark_written(seat, Some(positions));
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.release(seat);
+        }
+    }
+
+    /// **Gemma 4's DFlash drafter**, where one is attached to this model's program (ADR-0016 amendment of 2026-12-07).
+    fn gemma4_drafter_mut(&mut self) -> Option<&mut crate::kernels::gemma4::dflash::Gemma4Drafter> {
+        match &mut self.engine {
+            ResidentEngine::Dense(engine) => engine
+                .gemma4_program_mut()
+                .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut),
+            _ => None,
+        }
     }
 
     pub fn admit_not_pending(&self, slot: u32) -> AmdPluginResult<()> {
@@ -3386,8 +3400,13 @@ impl LoadedModel {
         if let Ok(seat) = self.seat_of(slot) {
             self.set_pin(seat, false);
         }
-        // A released seat has run no step for whoever takes it next.
+        // A released seat has run no step for whoever takes it next, and Gemma 4's drafter holds no context for it.
         apply_occupancy(&mut self.occupancy, &[slot as usize], None);
+        if let Ok(seat) = self.seat_of(slot)
+            && let Some(drafter) = self.gemma4_drafter_mut()
+        {
+            drafter.release(seat.index());
+        }
         gave_back.and(released)
     }
 
@@ -4058,6 +4077,10 @@ impl LoadedModel {
                 at_own_end,
             },
         );
+        // Gemma 4's drafter keeps its own blocks of the prefix, for the seats that attach it
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.publish(seat.index(), share.handle, positions);
+        }
         Ok(true)
     }
 
@@ -4141,6 +4164,10 @@ impl LoadedModel {
             self.settle_across(across)?;
         }
         self.mark_written(share.slot as usize, Some(share.positions));
+        // Gemma 4's drafter adopts its blocks of the prefix, so the seat drafts from its first new row
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.attach(seat.index(), share.handle, positions);
+        }
         Ok((share.positions, None))
     }
 
@@ -4230,6 +4257,9 @@ impl LoadedModel {
             self.settle_across(across)?;
         }
         self.shares.remove(&share.handle);
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.drop_prefix(share.handle);
+        }
         if self
             .transfer
             .staged

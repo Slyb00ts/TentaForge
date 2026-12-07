@@ -122,7 +122,9 @@ fn main() {
     norms.add(&gemma4_norm_q8_f32(target, false));
     for then in [SandwichThen::Norm, SandwichThen::Plain] {
         for scaled in [false, true] {
-            norms.add(&gemma4_sandwich_f32(target, then, scaled));
+            for columns in [None, Some(6), Some(10), Some(15), Some(21)] {
+                norms.add(&gemma4_sandwich_f32(target, then, scaled, columns));
+            }
         }
     }
     norms.add(&gemma4_geglu_q8_f32(target));

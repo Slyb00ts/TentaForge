@@ -266,22 +266,35 @@ pub enum SandwichThen {
 /// scale` (the layer's output scale), written back; then the activation blocks of `rms(x) * next_gain` ([`SandwichThen::Norm`])
 /// or of `x` ([`SandwichThen::Plain`], `next_gain` unread). Block `(256, 1, 1)`, grid [`row_launch_config`].
 ///
+/// `columns`, a row's elements a thread ([`register_columns`] of the row's width), builds the register form for rows of
+/// exactly `256 * columns` (`_c{columns}` in the name): each thread loads all of its elements of `u`, `x` and both gains
+/// at once and keeps the state in registers between the passes, so its loads are in flight together where the loop
+/// form waits on each in turn; every operation, and the order of every sum, is the loop form's, bit for bit. `None`
+/// builds the loop form, for any width a multiple of 256.
+///
 /// # Errors
-/// Only a builder error.
+/// A `columns` of zero or past [`REGISTER_COLUMNS_MOST`], or a builder error.
 #[allow(clippy::too_many_lines)]
 pub fn gemma4_sandwich_f32(
     target: Target,
     then: SandwichThen,
     scaled: bool,
+    columns: Option<u32>,
 ) -> Result<PtxKernel, EmitError> {
+    if columns.is_some_and(|c| c == 0 || c > REGISTER_COLUMNS_MOST) {
+        return Err(EmitError::BadOperand(
+            "a sandwich's register form of 1 to 32 elements a thread",
+        ));
+    }
     let name = format!(
-        "gemma4_sandwich_{}{}_f32",
+        "gemma4_sandwich_{}{}{}_f32",
         if then == SandwichThen::Norm {
             "norm"
         } else {
             "plain"
         },
-        if scaled { "_scaled" } else { "" }
+        if scaled { "_scaled" } else { "" },
+        columns.map_or(String::new(), |c| format!("_c{c}"))
     );
     let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([ROW_THREADS, 1, 1])?;
@@ -301,6 +314,17 @@ pub fn gemma4_sandwich_f32(
     let (codes, records) = (k.ld_param("x_codes")?, k.ld_param("x_blocks")?);
     let (w, eps, scale) = (k.ld_param("w")?, k.ld_param("eps")?, k.ld_param("scale")?);
     let (tid, lane, wid) = emit_thread(&mut k);
+    if let Some(columns) = columns {
+        emit_sandwich_registers(
+            &mut k,
+            (then, scaled, columns),
+            [x, u, post_gain, next_gain, codes, records],
+            (w, eps, scale),
+            (tid, lane, wid),
+        );
+        k.line("ret;");
+        return k.finish();
+    }
     let r = regs(&mut k, RegClass::B32, 2);
     let (row, i) = (r[0], r[1]);
     let d = regs(&mut k, RegClass::B64, 4);
@@ -379,6 +403,117 @@ pub fn gemma4_sandwich_f32(
     }
     k.line("ret;");
     k.finish()
+}
+
+/// The most elements a thread of a row kernel's register form holds: 32, a row of 8,192.
+pub const REGISTER_COLUMNS_MOST: u32 = 32;
+
+/// The elements a thread of [`gemma4_sandwich_f32`]'s register form holds for rows of `w`, the model's own width:
+/// `w / 256` where `w` is a multiple of 256 and the form holds it, `None` (the loop form) elsewhere. A function of the
+/// row's width alone, never of a pass's rows.
+#[must_use]
+pub const fn register_columns(w: u32) -> Option<u32> {
+    if w > 0 && w.is_multiple_of(ROW_THREADS) && w / ROW_THREADS <= REGISTER_COLUMNS_MOST {
+        Some(w / ROW_THREADS)
+    } else {
+        None
+    }
+}
+
+/// The body of [`gemma4_sandwich_f32`]'s register form: the loop form's operations in its order, element `tid + 256 j`
+/// at turn `j`, with every load issued before the first sum.
+fn emit_sandwich_registers(
+    k: &mut KernelBuilder,
+    (then, scaled, columns): (SandwichThen, bool, u32),
+    [x, u, post_gain, next_gain, codes, records]: [Reg; 6],
+    (w, eps, scale): (Reg, Reg, Reg),
+    (tid, lane, wid): (Reg, Reg, Reg),
+) {
+    let n = columns as usize;
+    let (row, i) = (k.reg(RegClass::B32), k.reg(RegClass::B32));
+    let (offset, x_at, u_at, gain_at, next_at) = (
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+        k.reg(RegClass::B64),
+    );
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("mul.wide.u32 {offset}, {row}, {w};"));
+    k.line(format!("shl.b64 {offset}, {offset}, 2;"));
+    // this thread's first element of each row: `x` and `u` at the row, the gains at element `tid`
+    k.line(format!("mul.wide.u32 {gain_at}, {tid}, 4;"));
+    k.line(format!("add.u64 {u_at}, {gain_at}, {offset};"));
+    k.line(format!("add.u64 {x_at}, {u_at}, {x};"));
+    k.line(format!("add.u64 {u_at}, {u_at}, {u};"));
+    k.line(format!("add.u64 {next_at}, {gain_at}, {next_gain};"));
+    k.line(format!("add.u64 {gain_at}, {gain_at}, {post_gain};"));
+    let (uv, xv, gv) = (
+        regs(k, RegClass::F32, n),
+        regs(k, RegClass::F32, n),
+        regs(k, RegClass::F32, n),
+    );
+    let nv = if then == SandwichThen::Norm {
+        regs(k, RegClass::F32, n)
+    } else {
+        Vec::new()
+    };
+    let stride = 4 * ROW_THREADS;
+    for (j, value) in (0_u32..).zip(&uv) {
+        let at = stride * j;
+        k.line(format!("ld.global.f32 {value}, [{u_at}+{at}];"));
+    }
+    for (j, (state, gain)) in (0_u32..).zip(xv.iter().zip(&gv)) {
+        let at = stride * j;
+        k.line(format!("ld.global.f32 {state}, [{x_at}+{at}];"));
+        k.line(format!("ld.global.nc.f32 {gain}, [{gain_at}+{at}];"));
+        if let Some(next) = nv.get(j as usize) {
+            k.line(format!("ld.global.nc.f32 {next}, [{next_at}+{at}];"));
+        }
+    }
+    let f = regs(k, RegClass::F32, 3);
+    let (partial, v, square) = (f[0], f[1], f[2]);
+    k.line(format!("mov.b32 {partial}, 0f00000000;"));
+    for value in &uv {
+        k.line(format!("mul.rn.f32 {v}, {value}, {value};"));
+        k.line(format!("add.rn.f32 {partial}, {partial}, {v};"));
+    }
+    let inverse = emit_inverse(k, partial, lane, wid, w, eps, 0);
+    let state_partial = k.reg(RegClass::F32);
+    k.line(format!("mov.b32 {state_partial}, 0f00000000;"));
+    for (j, ((&xj, value), gain)) in (0_u32..).zip(xv.iter().zip(&uv).zip(&gv)) {
+        let at = stride * j;
+        k.line(format!("mul.rn.f32 {v}, {value}, {inverse};"));
+        k.line(format!("mul.rn.f32 {v}, {v}, {gain};"));
+        k.line(format!("add.rn.f32 {xj}, {xj}, {v};"));
+        if scaled {
+            k.line(format!("mul.rn.f32 {xj}, {xj}, {scale};"));
+        }
+        k.line(format!("st.global.f32 [{x_at}+{at}], {xj};"));
+        match then {
+            SandwichThen::Norm => {
+                k.line(format!("mul.rn.f32 {square}, {xj}, {xj};"));
+                k.line(format!(
+                    "add.rn.f32 {state_partial}, {state_partial}, {square};"
+                ));
+            }
+            SandwichThen::Plain => {
+                k.line(format!("add.u32 {i}, {tid}, {};", ROW_THREADS * j));
+                let (code_at, record_at) = emit_q8_addresses(k, codes, records, row, w, i);
+                emit_q8_block(k, xj, lane, code_at, record_at);
+            }
+        }
+    }
+    if then == SandwichThen::Norm {
+        let inverse = emit_inverse(k, state_partial, lane, wid, w, eps, 32);
+        for (j, (&xj, next)) in (0_u32..).zip(xv.iter().zip(&nv)) {
+            k.line(format!("mul.rn.f32 {xj}, {xj}, {inverse};"));
+            k.line(format!("mul.rn.f32 {xj}, {xj}, {next};"));
+            k.line(format!("add.u32 {i}, {tid}, {};", ROW_THREADS * j));
+            let (code_at, record_at) = emit_q8_addresses(k, codes, records, row, w, i);
+            emit_q8_block(k, xj, lane, code_at, record_at);
+        }
+    }
 }
 
 /// The host reference of [`gemma4_sandwich_f32`]'s state: `(x + rms(u) * post_gain) * scale`, `scale` where the layer
@@ -999,9 +1134,12 @@ mod tests {
         for kernel in [
             gemma4_norm_q8_f32(Target::Sm86, false),
             gemma4_norm_q8_f32(Target::Sm86, true),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true),
-            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, None),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, None),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, None),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, Some(15)),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, true, Some(6)),
+            gemma4_sandwich_f32(Target::Sm86, SandwichThen::Plain, false, Some(32)),
             gemma4_head_prep_f32(Target::Sm86, 256, true),
             gemma4_head_prep_f32(Target::Sm86, 512, false),
             gemma4_per_layer_inputs_f32(Target::Sm86),
@@ -1013,6 +1151,17 @@ mod tests {
                 kernel.descriptor.name
             );
         }
+        for columns in [0, REGISTER_COLUMNS_MOST + 1] {
+            assert!(
+                gemma4_sandwich_f32(Target::Sm86, SandwichThen::Norm, false, Some(columns))
+                    .is_err()
+            );
+        }
+        // the register form by the row's width alone: Gemma 4's widths, and the loop past the form or off the grid
+        assert_eq!(
+            [1536, 2560, 3840, 5376, 8192, 8448, 1000].map(register_columns),
+            [Some(6), Some(10), Some(15), Some(21), Some(32), None, None]
+        );
         let geglu = gemma4_geglu_q8_f32(Target::Sm86).expect("geglu");
         // the exp's nine `fma.rn` and nothing else fused
         assert_eq!(geglu.image.text().matches("fma.rn.f32").count(), 9);

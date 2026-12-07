@@ -400,6 +400,8 @@ struct ChainedPass {
     lane: usize,
     draws: Vec<RowDraw>,
     started: std::time::Instant,
+    /// **Each row's seat and position**, for the drafter's append at the collect (none without a drafter).
+    rows: Vec<(usize, usize)>,
 }
 
 /// **How a row a step reads is answered** (ADR-0063, ABI 45 group 42): whole, its logits copied to the host, or
@@ -2212,6 +2214,8 @@ impl Gemma4Engine {
         staged: Option<&mut StagedReads<'_>>,
         draws: &[RowDraw],
     ) -> io::Result<StepAnswers> {
+        // the drafter's seats of this step, taken whatever it answers
+        let seats = self.take_run_seats();
         let read: usize = runs
             .iter()
             .map(|run| match run.logits {
@@ -2238,8 +2242,14 @@ impl Gemma4Engine {
         }
         self.admit(pool, runs)?;
         self.runner.stage(staged.is_some());
-        let answered = self.waves(pool, runs, staged, draws);
+        let answered = self.waves(pool, runs, staged, draws, &seats);
         self.runner.stage(false);
+        if let Ok((_, picked)) = &answered {
+            self.expect_drafts(runs, &seats, draws, picked);
+            if let Some(drafter) = self.dflash.as_mut() {
+                drafter.note_steps(&seats, false);
+            }
+        }
         answered
     }
 
@@ -2262,6 +2272,8 @@ impl Gemma4Engine {
         sources: &[u32],
         draws: &[RowDraw],
     ) -> Result<(), ChainRefused> {
+        // the drafter's seats of this pass, taken whatever it answers
+        let seats = self.take_run_seats();
         let refuse = |kind: io::ErrorKind, reason: &str| {
             ChainRefused::Refused(io::Error::new(kind, reason.to_owned()))
         };
@@ -2276,6 +2288,16 @@ impl Gemma4Engine {
                 io::ErrorKind::ResourceBusy,
                 "the margin instrument reads every row a pass picks",
             ));
+        }
+        // **a seat that drafts takes no chained step** (ADR-0016 amendment of 2026-12-07): the host's gate would find its
+        // step prepared and draft nothing after it
+        if let Some(drafter) = self.dflash.as_ref()
+            && let Some(reason) = seats
+                .iter()
+                .zip(runs)
+                .find_map(|(seat, run)| drafter.chain_refusal(*seat, run.first, self.chained.len()))
+        {
+            return Err(refuse(io::ErrorKind::ResourceBusy, reason));
         }
         // **a rank's chained pass is its group's** (ABI 44 group 41): met and gated on every card through its lane's
         // page of the bank, so no pass of one rank chains alone, nor a group that chains none
@@ -2354,10 +2376,24 @@ impl Gemma4Engine {
             self.runner.discard();
             ChainRefused::Failed(error)
         })?;
+        // each row's seat, where the drafter's capture of the pass is appended at its collect
+        if let Some(drafter) = self.dflash.as_mut() {
+            drafter.note_steps(&seats, true);
+        }
+        let rows = if self.dflash.is_some() && seats.len() == runs.len() {
+            seats
+                .iter()
+                .zip(runs)
+                .map(|(seat, run)| (*seat, run.first))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.chained.push_back(ChainedPass {
             lane,
             draws: draws.to_vec(),
             started: std::time::Instant::now(),
+            rows,
         });
         Ok(())
     }
@@ -2399,6 +2435,18 @@ impl Gemma4Engine {
         }
         let read = self.read_chained(&pass);
         let _ = self.selection.set_page(0);
+        // the drafter's context after the pass's rows, from the pass's own lane's capture
+        // (a drafter that fails its append leaves those seats drafting nothing; the pass's picks are the target's)
+        if read.is_ok()
+            && let Err(error) = self.append_chained(&pass.rows, pass.lane)
+        {
+            eprintln!("tenta-backend-amd gemma4_drafter_append_failed {error}");
+            if let Some(drafter) = self.dflash.as_mut() {
+                for (seat, _) in &pass.rows {
+                    drafter.release(*seat);
+                }
+            }
+        }
         read.map(|records| (records, pass.started.elapsed()))
     }
 
@@ -2450,6 +2498,7 @@ impl Gemma4Engine {
         runs: &[Gemma4Run<'_>],
         mut staged: Option<&mut StagedReads<'_>>,
         draws: &[RowDraw],
+        seats: &[usize],
     ) -> io::Result<StepAnswers> {
         let mut answers: Vec<Option<Vec<f32>>> = vec![None; runs.len()];
         let mut picked = Vec::new();
@@ -2524,7 +2573,7 @@ impl Gemma4Engine {
                 }
             };
             // the drafter's context after the wave's rows, on its own queue behind the wave's completion
-            self.append_wave(wave)?;
+            self.append_wave(wave, seats, 0)?;
             // (a verify run's rows, wave after wave, in its positions' order)
             for ((run, _), row) in deciding.iter().zip(logits) {
                 if let Some(row) = row {

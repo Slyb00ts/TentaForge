@@ -119,9 +119,14 @@ fn gemma4_dflash_device_bytes(
     let layout = tenta_execution_artifact::DFlashLayout::of(shape).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
     })?;
+    // the drafter's own queue's save area is the card's: the selected card's topology names it (none on a host
+    // without a card, where nothing is placed)
+    let cwsr_size = crate::discovery::probe_primary().map_or(0, |profile| profile.cwsr_size);
+    let granule = crate::kernels::chunk::DEVICE_ALLOCATION_GRANULE_BYTES;
     Ok(
-        crate::kernels::qwen::allocation_bytes(layout.device_bytes() as u64)
-            + crate::kernels::gemma4::dflash::Gemma4Drafter::device_bytes(shape),
+        crate::kernels::qwen::allocation_bytes(layout.device_bytes() as u64).div_ceil(granule)
+            * granule
+            + crate::kernels::gemma4::dflash::Gemma4Drafter::device_bytes(shape, cwsr_size),
     )
 }
 
