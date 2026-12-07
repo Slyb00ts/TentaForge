@@ -44,8 +44,8 @@ use crate::emitter::gemma4_program::{
     GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
     NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
-    TiledShape, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
-    tiled_attention_arguments, tiled_attention_workgroups,
+    TiledShape, attention_for_rows, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
+    tiled_attention_arguments, tiled_attention_workgroups, tiled_slot_tiles,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
@@ -690,6 +690,60 @@ pub(crate) fn gemma4_working_set(
     )
 }
 
+/// **The FP8 prompt products' bytes rank `rank` of a group of `ranks` holds** (`Fp8Prompt::new` over the rank's planes,
+/// [`layer_planes`]' cut): a wave's E4M3 tile, its scales and maxima (the whole model's figures, as the engine's), one
+/// reference byte a row of each MXFP4 plane the rank reads (`mxfp4`: the release's resident planes) and the split region
+/// of its widest split `Q4_0` plane. One card is the group of one.
+///
+/// # Errors
+///
+/// A share the rule refuses, or a feed-forward the partition does not cut.
+pub(crate) fn gemma4_rank_fp8_prompt_bytes(
+    block: &Gemma4Metadata,
+    shape: &ModelShape,
+    (rank, ranks): (usize, usize),
+    mxfp4: bool,
+) -> io::Result<Vec<usize>> {
+    let heads = gemma4_rank_heads(shape, rank, ranks)?;
+    let count = |value: u32| value as usize;
+    let (hidden, per_layer) = (count(block.hidden), count(block.per_layer_input));
+    let (mut rows, mut split) = (0_usize, 0_usize);
+    for (index, layer) in block.layers.iter().enumerate() {
+        let share = heads
+            .get(index)
+            .ok_or_else(|| invalid("a Gemma 4 layer past the rank's heads"))?;
+        let head = count(layer.head_width);
+        let owned = match (count(layer.producer) == index, layer.values) {
+            (false, _) => 0,
+            (true, GEMMA4_VALUES_FROM_KEYS) => 1,
+            (true, _) => 2,
+        };
+        let queries = share.query.len() * head;
+        let feed_forward = feed_forward_share(count(layer.feed_forward), rank, ranks)?.len();
+        let mut planes = vec![
+            (queries + owned * share.key.len() * head, hidden),
+            (hidden, queries),
+            (feed_forward, hidden),
+            (feed_forward, hidden),
+            (hidden, feed_forward),
+        ];
+        if per_layer > 0 {
+            planes.extend([(per_layer, hidden), (hidden, per_layer)]);
+        }
+        for (plane_rows, columns) in planes {
+            if mxfp4 {
+                rows += plane_rows;
+            } else {
+                split = split.max(q4_0_w4a8_split_bytes(plane_rows, columns / 256));
+            }
+        }
+    }
+    Ok(fp8_prompt_bytes(&Figures::of(block), rows, split)
+        .into_iter()
+        .filter(|bytes| *bytes > 0)
+        .collect())
+}
+
 /// [`gemma4_working_set`] of a Gemma 4 `block` and its `shape` whose constants span holds `constants` bytes: what a
 /// group's placement word prices a rank by (a rank's scratch, lanes and tables are the whole model's,
 /// `Gemma4Engine::new`), read off the shape and the manifest where no metadata is at hand.
@@ -1107,11 +1161,12 @@ impl Fp8Prompt {
 /// own gates, which a group wave's marks would run past.
 pub(crate) const GROUP_STAGED_REFUSED: &str = "a Gemma 4 group step with staged reads";
 
-/// **The refusal of a tensor group over a release's resident planes** (AMD's Quark MXFP4 release, ADR-0012 amendment of
-/// 2026-12-07): a rank cuts a plane by rows and columns of the row-major layout, and a resident plane's rows lie
-/// interleaved in groups of 32; one card serves it.
+/// **The refusal of a rank's cut of a release's resident plane that is not whole groups** (AMD's Quark MXFP4 release,
+/// ADR-0012 amendment of 2026-12-07): a resident plane's rows lie interleaved in groups of 32, so a rank holds whole
+/// groups of its rows (a head's 256 or 512 rows, a feed-forward share's units of 256) and, of its columns, each group's
+/// run of their steps (`ShardTensor::step_runs` of an interleaved tensor).
 pub(crate) const RESIDENT_RANK_REFUSED: &str =
-    "a Gemma 4 tensor group over MXFP4 or BF16 resident planes (one card serves the Quark release)";
+    "a Gemma 4 rank's cut of an MXFP4 or BF16 resident plane that is not whole groups of 32 rows";
 
 /// The refusal of a rank's step outside its group: a rank's partial sums are its group's.
 pub(crate) const RANK_ALONE_REFUSED: &str = "a Gemma 4 rank's step outside its group";
@@ -1578,7 +1633,8 @@ fn held(plane: Plane, share: Option<&Gemma4Share>) -> io::Result<Plane> {
     let Some(share) = share else {
         return Ok(plane);
     };
-    if plane.resident {
+    // (a resident plane's rows a rank holds are whole groups: `layer_planes` cuts them so, and a replicated one whole)
+    if plane.resident && !plane.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS) {
         return Err(refused(RESIDENT_RANK_REFUSED));
     }
     let bytes = plane.rows as u64 * plane.row_bytes();
@@ -1609,9 +1665,6 @@ fn held_columns(
             "a Gemma 4 plane's columns that are not whole steps of it",
         ));
     }
-    if share.is_some() && plane.resident {
-        return Err(refused(RESIDENT_RANK_REFUSED));
-    }
     let Some(share) = share else {
         if columns != (0..plane.columns) {
             return Err(invalid(
@@ -1620,20 +1673,31 @@ fn held_columns(
         }
         return Ok(plane);
     };
-    let step = kernel_block_bytes(plane.kind) as u64;
+    // **a resident plane's unit is a group of 32 rows** whose steps lie step-major, so its columns are one run a group
+    // (`ShardTensor::step_runs` of an interleaved tensor), and the runs packed are the interleaved plane of those
+    // columns; a row-major plane's unit is a row
+    let unit_rows = if plane.resident {
+        if !plane.rows.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS) {
+            return Err(refused(RESIDENT_RANK_REFUSED));
+        }
+        GEMMA4_INTERLEAVE_GROUP_ROWS
+    } else {
+        1
+    };
+    let step = (unit_rows * kernel_block_bytes(plane.kind)) as u64;
     let (skipped, kept) = (
         (columns.start / 256) as u64 * step,
         (columns.len() / 256) as u64 * step,
     );
-    let local = |row: usize| {
-        share.window.local(
-            plane.offset + row as u64 * plane.row_bytes() + skipped,
-            kept,
-        )
+    let unit_bytes = unit_rows as u64 * plane.row_bytes();
+    let local = |unit: usize| {
+        share
+            .window
+            .local(plane.offset + unit as u64 * unit_bytes + skipped, kept)
     };
     let first = local(0);
     let packed = first.is_some_and(|first| {
-        (1..plane.rows).all(|row| local(row) == Some(first + row as u64 * kept))
+        (1..plane.rows / unit_rows).all(|unit| local(unit) == Some(first + unit as u64 * kept))
     });
     match (first, packed) {
         (Some(offset), true) => Ok(Plane {
@@ -1747,12 +1811,12 @@ fn layer_planes(
         heads.key.start * head..heads.key.end * head,
     );
     let rows_of = |source: &str, rows: usize, kept: std::ops::Range<usize>| -> io::Result<Plane> {
-        held(
-            sources
-                .matrix(&name(source), Q4_0_SOURCE, rows, hidden)?
-                .rows_of(kept),
-            share,
-        )
+        let plane = sources.matrix(&name(source), Q4_0_SOURCE, rows, hidden)?;
+        // (a resident plane's rows of a rank start on a group: its groups are then the rows' run)
+        if plane.resident && !kept.start.is_multiple_of(GEMMA4_INTERLEAVE_GROUP_ROWS) {
+            return Err(refused(RESIDENT_RANK_REFUSED));
+        }
+        held(plane.rows_of(kept), share)
     };
     let mut query = rows_of("attn_q.weight", queries, query_rows.clone())?;
     if count(row.producer) == index {
@@ -2175,9 +2239,12 @@ impl Gemma4Engine {
             "tenta-backend-amd gemma4_interleaved planes={laid} bytes={laid_bytes} seconds={:.3}",
             began.elapsed().as_secs_f64()
         );
-        // **the FP8 prompt products** where the model's precision names them, on a whole card (a rank keeps the exact
-        // prompt: its share of an MXFP4 plane is refused by name, and its partials are the group's sums)
-        let fp8_prompt = (fp8_prompt && ranks == 1)
+        // **the FP8 prompt products** where the model's precision names them, on a whole card and on a rank of a group
+        // (ADR-0016 amendment of 2026-12-07, the group's note): a rank quantizes its products' tile a token under the
+        // largest value of the inputs it holds (its share of the attention's and the feed-forward's for the output and
+        // down products), one scale a row, so a row's bits are the same alone and in any batch; its partials are the
+        // group's sums
+        let fp8_prompt = fp8_prompt
             .then(|| Fp8Prompt::new(context, &mut runner, weights.card, &figures, &planes))
             .transpose()?;
         Ok(Self {
@@ -3754,12 +3821,22 @@ impl Gemma4Engine {
         self.records.write(records_at, &block)?;
         let seats = segments.len() as u32;
         let last_rows = segments.last().map_or(0, |segment| segment.rows) as u32;
+        // a seat's slot is the tiles of the wave's widest seat (one for a decode wave): no workgroup a slot holds past
+        // them is dispatched only to end at once
+        let widest = segments
+            .iter()
+            .map(|segment| segment.rows)
+            .max()
+            .unwrap_or(0);
+        // (the 31B's full layers: a decode or verify wave runs the head-rows program, the shared walk's bits)
+        let attention = attention_for_rows(attention, widest);
+        let slot_tiles = tiled_slot_tiles(attention, widest as u32);
         let records = self.records.va() + records_at as u64;
         // the layer's program, chosen at the load by its shape, over the tiles its seats' rows hold
         self.runner.push_loading(
             attention,
-            tiled_attention_workgroups(attention, seats, last_rows),
-            &tiled_attention_arguments(records, self.spread.va()),
+            tiled_attention_workgroups(attention, seats, slot_tiles, last_rows),
+            &tiled_attention_arguments(attention, records, self.spread.va(), slot_tiles),
             load,
         )?;
         // h += rms(O · a) · w_post_attn (the attention wrote a's tile); a rank's O · a is its heads' partial, summed
@@ -4506,6 +4583,87 @@ pub(crate) mod rank_tests {
         assert!(held_columns(plane, 512..1024, Some(&whole)).is_err());
         assert!(held_columns(plane, 512..1024, None).is_err());
         assert_eq!(held_columns(plane, 0..1024, None).expect("whole").offset, 0);
+    }
+
+    /// **A rank's columns of a resident plane are one run a group of 32 rows** (ADR-0012 amendment of 2026-12-07, the
+    /// group's note): the release's MXFP4 rows lie interleaved in groups whose steps are step-major, so a share of the
+    /// columns is each group's run of its steps, packed as the interleaved plane of those columns; rows that are not
+    /// whole groups are refused by name.
+    ///
+    /// **Mutation caught:** a resident share's packing checked a row at a time (the row-major stride), which refuses
+    /// every window the residency cuts, or a resident plane of a partial group admitted.
+    #[test]
+    fn a_ranks_resident_columns_are_one_run_a_group() {
+        let step = kernel_block_bytes(Kind::Mxfp4) as u64;
+        // two groups of 32 rows, four steps a row
+        let plane = Plane {
+            offset: 0,
+            rows: 64,
+            columns: 1024,
+            kind: Kind::Mxfp4,
+            head: false,
+            resident: true,
+        };
+        let group = 32 * 4 * step;
+        let arena = 2 * group;
+        let stage = StageWindow::of(&[0, arena], 0..1, arena).expect("the stage");
+        // rank 1 of a pair: steps 2..4 of each group, its 32 rows' blocks of a step adjacent
+        let ranges: Vec<(u64, u64)> = (0..2)
+            .map(|at| (at * group + 2 * 32 * step, at * group + 4 * 32 * step))
+            .collect();
+        let window = stage.narrowed(&ranges).expect("the window");
+        let share = Gemma4Share {
+            rank: 1,
+            ranks: 2,
+            window,
+            bf16: false,
+        };
+        let columns = held_columns(plane, 512..1024, Some(&share)).expect("packed");
+        assert_eq!(
+            (columns.offset, columns.columns, columns.rows),
+            (0, 512, 64)
+        );
+        assert!(held_columns(plane, 0..512, Some(&share)).is_err());
+        let partial = Plane { rows: 48, ..plane };
+        let refusal = held_columns(partial, 512..1024, Some(&share)).expect_err("a partial group");
+        assert!(refusal.to_string().contains(super::RESIDENT_RANK_REFUSED));
+        assert!(held(partial, Some(&share)).is_err());
+    }
+
+    /// **A rank's FP8 prompt buffers are priced over its own planes** (ADR-0016 amendment of 2026-12-07, the group's
+    /// note): over every closed shape a pair cuts, each rank's tile, scales and maxima are the whole card's (the wave's
+    /// figures) and its MXFP4 reference bytes fewer than the whole card's (a rank's `Q4_0` split region is its own
+    /// planes' widest, which may pass the whole card's: a share of fewer rows is cut into more parts).
+    ///
+    /// **Mutation caught:** a rank priced over the whole model's planes, or its share's rows dropped from the count.
+    #[test]
+    fn a_ranks_fp8_prompt_bytes_are_its_own_planes() {
+        let closed = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+        let mut priced = 0;
+        for (shape, block) in &closed {
+            let Ok(whole) = super::gemma4_rank_fp8_prompt_bytes(block, shape, (0, 1), true) else {
+                continue;
+            };
+            let whole_q4 = super::gemma4_rank_fp8_prompt_bytes(block, shape, (0, 1), false)
+                .expect("a whole card's Q4_0 buffers");
+            for rank in 0..2 {
+                let (Ok(mine), Ok(mine_q4)) = (
+                    super::gemma4_rank_fp8_prompt_bytes(block, shape, (rank, 2), true),
+                    super::gemma4_rank_fp8_prompt_bytes(block, shape, (rank, 2), false),
+                ) else {
+                    continue;
+                };
+                assert_eq!(mine.len(), whole.len(), "{} layers", shape.layers);
+                assert_eq!(mine[..3], whole[..3], "{} layers", shape.layers);
+                assert!(mine[3] < whole[3], "{} layers rank {rank}", shape.layers);
+                assert_eq!(mine_q4[..3], whole_q4[..3], "{} layers", shape.layers);
+                priced += 1;
+            }
+        }
+        assert!(
+            priced >= 2,
+            "a pair's ranks of some closed shape are priced"
+        );
     }
 }
 

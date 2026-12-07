@@ -534,6 +534,16 @@ fn group_outcome<A, B>(lead: &io::Result<A>, followers: &[io::Result<B>]) -> Gro
     }
 }
 
+/// **Whether a Gemma 4 rank's error is a refusal that moved nothing**: one an engine makes itself, or a room shortfall
+/// (`PoolRoomShort`) of the step's mapping, which runs before its first wave.
+fn gemma4_refused_for_room(error: &io::Error) -> bool {
+    refused_before_moving(error)
+        || (error.raw_os_error().is_none()
+            && error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<crate::kernels::schedule::PoolRoomShort>()))
+}
+
 /// **The cause of a group's failure**: the first error in rank order that is not a card's answer to
 /// a meeting another card broke (S24-E: a failing card breaks the meeting at once, so the cards
 /// before it in rank order answer that) nor to a member's link another card released (a member's
@@ -1523,7 +1533,19 @@ impl LoadedModel {
         results: (io::Result<A>, Vec<io::Result<B>>),
     ) -> AmdPluginResult<(A, Vec<B>)> {
         let (lead, followers) = results;
-        match group_outcome(&lead, &followers) {
+        let mut outcome = group_outcome(&lead, &followers);
+        // **a Gemma 4 group's room shortfall on every rank is its ordinary `BUSY`**, as one card's is: its step maps
+        // every lane's rows before any wave runs or any rank meets, so ranks that all refused for room moved nothing
+        // (the rows a rank mapped before its refusal stay, as a refused rehearsal's do)
+        if matches!(outcome, GroupOutcome::Broken)
+            && self.gemma4_group()
+            && std::iter::once(lead.as_ref().err())
+                .chain(followers.iter().map(|result| result.as_ref().err()))
+                .all(|error| error.is_some_and(gemma4_refused_for_room))
+        {
+            outcome = GroupOutcome::Refused;
+        }
+        match outcome {
             GroupOutcome::Answered => {
                 let lead = lead.map_err(|error| refusal(&error))?;
                 let followers = followers
@@ -1600,6 +1622,16 @@ impl LoadedModel {
     /// other hosts before it runs them, so a refusal of its own is the group's break as before.
     fn rehearses(&self) -> bool {
         self.member.is_none() && self.member_link.is_none()
+    }
+
+    /// **Whether this group is Gemma 4's program on every rank in this process**: its first rank answers a step's
+    /// picks and rows as one card does (`resident::gemma4_answers`).
+    fn gemma4_group(&self) -> bool {
+        self.member.is_none()
+            && self.member_link.is_none()
+            && std::iter::once(&self.engine).chain(self.stages.iter()).all(
+                |engine| matches!(engine, ResidentEngine::Dense(engine) if engine.runs_gemma4()),
+            )
     }
 
     /// **One step of a tensor-parallel model on `seat`**: a decode of one token, as a batch of one
@@ -1825,6 +1857,11 @@ impl LoadedModel {
         }
         // The other cards leave their rows on the card and take no destinations (review L5).
         let n = tokens.len();
+        // **a Gemma 4 group answers on its first rank** as one card does (`gemma4_answers`: a pick drawn on the card,
+        // a row copied whole); every other rank draws its picks on its own card and answers nothing
+        let gemma4 = self.gemma4_group();
+        let follower_draws = gemma4_follower_draws(answers);
+        let follower_draws = follower_draws.as_slice();
         let follow = |engine: &mut ResidentEngine| {
             engine.select(chosen)?;
             match engine {
@@ -1833,6 +1870,11 @@ impl LoadedModel {
                 | ResidentEngine::PostNorm(_) => unreachable!(
                     "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                 ),
+                ResidentEngine::Dense(engine) if gemma4 => {
+                    let began = std::time::Instant::now();
+                    engine.gemma4_decode_drawn(tokens, streams, follower_draws)?;
+                    Ok(began.elapsed())
+                }
                 ResidentEngine::Dense(engine) => engine.decode_batch(tokens, streams),
                 ResidentEngine::Mixed(engine) => {
                     engine.decode_batch_logits_rows(tokens, streams, &mut [])
@@ -1849,6 +1891,11 @@ impl LoadedModel {
                     | ResidentEngine::PostNorm(_) => unreachable!(
                         "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
                     ),
+                    ResidentEngine::Dense(engine) if gemma4 => {
+                        let began = std::time::Instant::now();
+                        super::resident::gemma4_answers(engine, tokens, streams, answers, false)?;
+                        Ok(began.elapsed())
+                    }
                     ResidentEngine::Dense(engine) => engine.decode_batch(tokens, streams),
                     ResidentEngine::Mixed(engine) => {
                         engine.decode_batch_answers(tokens, streams, answers)
@@ -1865,6 +1912,7 @@ impl LoadedModel {
             | ResidentEngine::PostNorm(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
+            ResidentEngine::Dense(_) if gemma4 => n,
             ResidentEngine::Dense(engine) => {
                 let mut rows = super::resident::rows_only(answers)?;
                 engine
@@ -2158,6 +2206,20 @@ impl LoadedModel {
         let first = usize::try_from(position)
             .map_err(|_| AmdPluginRefusal::MalformedStepPayload("a position past the host"))?;
         let chosen = Seat::admitted(seat);
+        // **a Gemma 4 group's single pick is its batched step of one stream** (its first rank's pick)
+        if self.gemma4_group() {
+            let stream = BatchStream {
+                position: u32::try_from(first).map_err(|_| {
+                    AmdPluginRefusal::MalformedStepPayload("a position past the device")
+                })?,
+                region: u32::try_from(seat).map_err(|_| {
+                    AmdPluginRefusal::MalformedStepPayload("a seat past the device")
+                })?,
+            };
+            let (elapsed, _) =
+                self.decode_on_every_card(&[token], &[stream], std::slice::from_mut(pick), chosen)?;
+            return Ok(elapsed);
+        }
         if !matches!(&self.engine, ResidentEngine::Mixed(_)) {
             return Err(AmdPluginRefusal::MalformedStepPayload(
                 "a greedy pick asked of a model that answers rows only",
@@ -2526,12 +2588,21 @@ impl LoadedModel {
         let ranks = self.stages.len() + 1;
         let meeting = AheadMeeting::new(ranks);
         let meeting = &meeting;
+        // **a Gemma 4 group verifies as its decode steps answer** (`decode_on_every_card`): its first rank's picks
+        let gemma4 = self.gemma4_group();
+        let follower_draws = gemma4_follower_draws(answers);
+        let follower_draws = follower_draws.as_slice();
         let results = run_group(
             &mut self.engine,
             |engine| {
                 let start = began.elapsed().as_micros();
                 let result = match engine {
                     ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
+                    ResidentEngine::Dense(engine) if gemma4 => {
+                        let began = std::time::Instant::now();
+                        super::resident::gemma4_answers(engine, tokens, streams, answers, true)
+                            .map(|()| (began.elapsed(), AheadPart::default()))
+                    }
                     ResidentEngine::Dense(engine) => engine
                         .verify_rows(tokens, streams)
                         .map(|elapsed| (elapsed, AheadPart::default())),
@@ -2554,6 +2625,12 @@ impl LoadedModel {
                     let start = began.elapsed().as_micros();
                     let result = match engine {
                         ResidentEngine::Whisper(_) | ResidentEngine::Vision(_) | ResidentEngine::PostNorm(_) => unreachable!("a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"),
+                        ResidentEngine::Dense(engine) if gemma4 => {
+                            let began = std::time::Instant::now();
+                            engine
+                                .gemma4_verify_drawn(tokens, streams, follower_draws)
+                                .map(|_| (began.elapsed(), AheadPart::default()))
+                        }
                         ResidentEngine::Dense(engine) => engine
                             .verify_rows(tokens, streams)
                             .map(|elapsed| (elapsed, AheadPart::default())),
@@ -2624,6 +2701,7 @@ impl LoadedModel {
             | ResidentEngine::PostNorm(_) => unreachable!(
                 "a Whisper model or a vision tower is never spanned nor a tensor group: `plan_now` refuses both"
             ),
+            ResidentEngine::Dense(_) if gemma4 => Ok(total),
             ResidentEngine::Dense(engine) => {
                 let mut rows = super::resident::rows_only(answers)?;
                 engine
@@ -2644,6 +2722,14 @@ impl LoadedModel {
             }
         }
     }
+}
+
+/// **The draws a Gemma 4 group's ranks past the first make** (`decode_on_every_card`, `tensor_verify`): a greedy pick a
+/// row the first rank reads, so no rank but the first copies a row out; the last rank's drafter reads its own greedy
+/// picks for the draft it runs ahead (`Gemma4Engine::expect_drafts`), which a draft keeps only where its position and
+/// anchor are the ones the host then asks for.
+fn gemma4_follower_draws(answers: &[RowAnswer<'_>]) -> Vec<crate::kernels::gemma4::RowDraw> {
+    vec![crate::kernels::gemma4::RowDraw::Greedy; answers.len()]
 }
 
 /// **What a card of a hybrid group did of the draft run ahead in the verify's word** (L11 slice 2):
@@ -3387,6 +3473,28 @@ mod ahead_meeting_tests {
 #[cfg(test)]
 mod group_tests {
     use super::*;
+
+    /// **A Gemma 4 rank's room shortfall is a refusal that moved nothing** ([`gemma4_refused_for_room`]): the
+    /// step's mapping refuses before its first wave, so a group whose every rank answered it is the ordinary `BUSY`;
+    /// a driver's error or another card's break is not.
+    ///
+    /// **Mutation caught:** a room shortfall read as a fault (the group fenced where one card waits), or any `Other`
+    /// error read as a refusal.
+    #[test]
+    fn a_gemma4_ranks_room_shortfall_moved_nothing() {
+        let short = io::Error::other(crate::kernels::schedule::PoolRoomShort {
+            detail: "pool_room_short: seat 1's step through 1280 needs 16 blocks".to_owned(),
+        });
+        assert!(gemma4_refused_for_room(&short));
+        assert!(gemma4_refused_for_room(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a refusal"
+        )));
+        assert!(!gemma4_refused_for_room(&io::Error::other(
+            "a card's fault"
+        )));
+        assert!(!gemma4_refused_for_room(&io::Error::from_raw_os_error(22)));
+    }
 
     /// **A rehearsal refused on one rank is the group's refusal, a fault on one rank breaks it**
     /// ([`rehearsal_outcome`], the ordinary `BUSY` contract): a room shortfall (a verify shadow's

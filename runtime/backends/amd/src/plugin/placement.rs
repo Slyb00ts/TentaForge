@@ -731,7 +731,14 @@ pub(crate) fn tensor_placement(
     // the host never plans a group a rank's cut would refuse
     if facts.layer_kinds.is_some() {
         admit_gemma4_shares(&facts, ranks).map_err(|error| refused(error.to_string()))?;
-        return gemma4_tensor_placement(repr, &manifest, &facts, query, ranks, cwsr_size);
+        return gemma4_tensor_placement(
+            repr,
+            &manifest,
+            &facts,
+            query,
+            (ranks, precision.w4a8()),
+            cwsr_size,
+        );
     }
     // **the engine the shape reads**, not the class's: a shape of layer kinds is the dense
     // engine's whatever its schedule class names (ADR-0049 amendment of 2026-12-06)
@@ -865,7 +872,7 @@ fn gemma4_tensor_placement(
     manifest: &tenta_execution_artifact::ExecutionManifest,
     facts: &tenta_tensor_parallel::residency::ShapeFacts,
     query: &tenta_device::plugin::repr::TensorPlacementQueryRepr,
-    ranks: usize,
+    (ranks, fp8_prompt): (usize, bool),
     cwsr_size: u32,
 ) -> AmdPluginResult<Vec<tenta_device::plugin::repr::TensorPlacementRepr>> {
     use tenta_device::plugin::repr::TensorPlacementRepr as Rank;
@@ -897,19 +904,36 @@ fn gemma4_tensor_placement(
         usize::try_from(value).map_err(|_| unanswered("a figure past this platform's word"))
     };
     let exchange = crate::kernels::gemma4::gemma4_group_state_bytes(block.hidden as usize, ranks);
+    // (the release's resident MXFP4 planes: the FP8 prompt holds one reference byte a row of them)
+    let mxfp4 = manifest.tensors.iter().any(|tensor| {
+        tensor.span == tenta_execution_artifact::COMPONENT_WEIGHTS
+            && tensor.encoding == tenta_core_types::encoding_code::MXFP4_RESIDENT
+    });
     let mut answer = Vec::with_capacity(ranks);
     for rank in 0..ranks {
         let own = crate::kernels::gemma4::gemma4_rank_shape(&shape, rank, ranks)
             .map_err(|error| refused(error.to_string()))?;
         let mine = gemma4_block_bytes(&own, encodings.0, encodings.1)?;
-        // (the whole program's scratch and tables, its row table a lane of the rank's own pool)
+        // (the whole program's scratch and tables, its row table a lane of the rank's own pool, and the FP8 prompt
+        // products' buffers over the rank's planes where the plan names them)
+        let fp8 = if fp8_prompt {
+            crate::kernels::gemma4::gemma4_rank_fp8_prompt_bytes(
+                &block,
+                &shape,
+                (rank, ranks),
+                mxfp4,
+            )
+            .map_err(|error| refused(error.to_string()))?
+        } else {
+            Vec::new()
+        };
         let working = crate::kernels::gemma4::gemma4_working_set_of(
             &block,
             &own,
             constants,
             (figure(query.seats)?, figure(query.positions)?),
             cwsr_size,
-            &[],
+            &fp8,
         )
         .map_err(|error| unanswered(error.to_string()))?;
         // the rank's bytes a block over every row it caches, a row of the model's word

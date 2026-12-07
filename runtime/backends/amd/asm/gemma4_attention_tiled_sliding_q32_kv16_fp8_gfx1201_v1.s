@@ -9,8 +9,12 @@
         s_load_dwordx2 s[12:13], s[0:1], 0x0
         // s[70:71] the spread region, the dispatch's second argument
         s_load_dwordx2 s[70:71], s[0:1], 0x8
+        // s15 the slot's shift, the dispatch's third argument: the workgroups of a seat's slot, as
+        // a shift, of the tiles of the wave's widest seat (`gemma4_slot_shift`); a tile past a seat's
+        // tokens ends at once, so a slot is only as wide as the wave's rows need
+        s_load_dword s15, s[0:1], 0x10
         s_wait_kmcnt 0x0
-        s_lshr_b32 s14, ttmp9, 10
+        s_lshr_b32 s14, ttmp9, s15
         s_lshl_b32 s14, s14, 6
         s_add_u32 s0, s12, s14
         s_addc_u32 s1, s13, 0
@@ -25,8 +29,9 @@
         v_lshrrev_b32 v3, 4, v1
         // The head count is not a power of two here, so the tile of queries and the head come
         // out of a division rather than a shift and a mask.
-        // the workgroup within its seat
-        s_and_b32 s19, ttmp9, 1023
+        // the workgroup within its seat's slot
+        s_bfm_b32 s19, s15, 0
+        s_and_b32 s19, ttmp9, s19
         // s68 the workgroup of the head's spread walk, then the tile and the head
         s_and_b32 s68, s19, 1
         s_lshr_b32 s19, s19, 1

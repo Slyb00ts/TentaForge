@@ -2186,9 +2186,10 @@ impl LoadedModel {
             true
         };
         // **Gemma 4's program picks on its one card** (ADR-0063, ABI 45 group 42): a wave's rows read are at most a
-        // selection page's records, so any count of streams
-        let gemma4 = !self.spanned()
-            && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4());
+        // selection page's records, so any count of streams; and on an in-process group's first rank, which holds the
+        // whole head and the whole rows every rank holds (`tensor_batch_answers`, `tensor_verify`)
+        let gemma4 =
+            whole && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4());
         gemma4
             || whole
                 && matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.answers_picks_in(streams))
@@ -2204,7 +2205,8 @@ impl LoadedModel {
         streams: usize,
         params: &[tenta_device::plugin::repr::SamplingParamsRepr],
     ) -> bool {
-        let caps_on_card = !self.spanned()
+        // (a Gemma 4 group's first rank caps its rows as one card does)
+        let caps_on_card = (!self.spanned() || self.tensor)
             && matches!(&self.engine, ResidentEngine::Dense(engine) if engine.runs_gemma4());
         self.decode_picks_on_card(streams)
             && (caps_on_card || !tenta_device::plugin::repr::any_soft_cap(params))
@@ -2546,9 +2548,10 @@ impl LoadedModel {
         }
     }
 
-    /// **Gemma 4's DFlash drafter**, where one is attached to this model's program (ADR-0016 amendment of 2026-12-07).
+    /// **Gemma 4's DFlash drafter**, where one is attached to this model's program (ADR-0016 amendment of 2026-12-07):
+    /// on its one card, or on a tensor group's last rank.
     fn gemma4_drafter_mut(&mut self) -> Option<&mut crate::kernels::gemma4::dflash::Gemma4Drafter> {
-        match &mut self.engine {
+        match self.last_stage() {
             ResidentEngine::Dense(engine) => engine
                 .gemma4_program_mut()
                 .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut),
@@ -5917,16 +5920,20 @@ impl LoadedModel {
     /// **Why `drafter` cannot attach to this model now**, asked before anything moves (ABI 20: a
     /// refused `attach_drafter` has no effect): every check [`Self::attach_drafter`] makes, with
     /// a drafter lent elsewhere answered `DrafterSeatsHeld` (BUSY).
-    /// **Whether Gemma 4's drafter can attach to this model**: a Gemma 4 program whole on one card (no span, no
-    /// group) holding no drafter, the drafter not lent elsewhere and its figures the model's.
+    /// **Whether Gemma 4's drafter can attach to this model**: a Gemma 4 program whole on one card, or an in-process
+    /// tensor group whose last rank (the drafter's card, `tenta_tensor_parallel::drafter`) holds it whole: every rank
+    /// holds the residual whole after each layer's sums and the tied head and word table whole, so the drafter drafts
+    /// there alone, as a whole card's does (ADR-0049 decision 7, the mixed group's drafter that is not split). A span by
+    /// layers and a member of a group across processes are refused; the drafter not lent elsewhere and its figures the
+    /// model's.
     fn admit_gemma4_drafter(&self, drafter: &LoadedDrafter) -> AmdPluginResult<()> {
         if drafter.gemma4.is_none() {
             return Err(AmdPluginRefusal::DrafterSeatsHeld);
         }
-        if self.spanned() || self.tensor {
+        if (self.spanned() && !self.tensor) || self.member.is_some() || self.member_link.is_some() {
             return Err(gemma4_drafter_refused());
         }
-        let ResidentEngine::Dense(engine) = &self.engine else {
+        let ResidentEngine::Dense(engine) = self.drafting_engine() else {
             return Err(gemma4_drafter_refused());
         };
         if !engine.runs_gemma4() {
@@ -5998,7 +6005,8 @@ impl LoadedModel {
                 .gemma4
                 .take()
                 .ok_or(AmdPluginRefusal::DrafterSeatsHeld)?;
-            let ResidentEngine::Dense(engine) = &mut self.engine else {
+            // (the drafter's card: the whole card, or a group's last rank)
+            let ResidentEngine::Dense(engine) = self.last_stage() else {
                 drafter.gemma4 = Some(lent);
                 return Err(gemma4_drafter_refused());
             };
@@ -6414,7 +6422,7 @@ impl LoadedModel {
                 return DetachedDrafter::SplitKept;
             }
         }
-        if let ResidentEngine::Dense(engine) = &mut self.engine
+        if let ResidentEngine::Dense(engine) = self.last_stage()
             && let Some(drafter) = engine
                 .gemma4_program_mut()
                 .and_then(crate::kernels::gemma4::Gemma4Engine::detach_dflash)
@@ -7617,7 +7625,7 @@ pub(super) fn rows_only<'a>(
 /// **A batched decode or a verify pass of Gemma 4's program answering `answers`** (ADR-0063, ABI 45 group 42), one
 /// a stream: a greedy or sampled pick drawn on the card, only its record crossing; a row, and a speculative pick (its
 /// one definition read on the host from its row), answered from the row copied whole.
-fn gemma4_answers(
+pub(super) fn gemma4_answers(
     engine: &mut crate::kernels::chunk::NativePrefillEngine,
     tokens: &[u32],
     streams: &[crate::kernels::chunk::BatchStream],
@@ -8232,6 +8240,13 @@ pub(super) fn commit_on(
                     .flatten()
                     .unwrap_or((0, 0));
                 engine.truncate_sequence(*seat, first as usize + kept)?;
+                // Gemma 4's drafter (a group's last rank) keeps the context its target kept
+                if let Some(drafter) = engine
+                    .gemma4_program_mut()
+                    .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+                {
+                    drafter.keep(seat.index(), first as usize + kept);
+                }
             }
             Ok(())
         }
@@ -8801,7 +8816,8 @@ fn drafts_in_gemma4(drafter: &LoadedDrafter) -> bool {
 
 fn gemma4_drafter_refused() -> AmdPluginRefusal {
     AmdPluginRefusal::VerifyRefused(
-        "Gemma 4's drafter drafts only beside Gemma 4's program whole on one card".to_owned(),
+        "Gemma 4's drafter drafts only beside Gemma 4's program on one card or a tensor group in this process"
+            .to_owned(),
     )
 }
 
@@ -8969,11 +8985,6 @@ pub fn resident_bytes_of_manifest(
         .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
     Ok(end - start)
 }
-
-/// **The refusal of a written FP8 prompt on a Gemma 4 tensor group** (ADR-0016 amendment of 2026-12-07): a rank
-/// computes the exact prompt.
-const GEMMA4_GROUP_FP8_PROMPT_REFUSED: &str =
-    "a Gemma 4 tensor group computes the exact prompt: serve it with --prompt-precision exact";
 
 /// **A written FP8 cache over a Gemma 4 tensor group** (ADR-0050 amendment of 2026-12-07): the FP8 cache's programs read
 /// a whole card's heads; a group's ranks keep half precision, the model's own FP8 default falling back to it.
@@ -10067,13 +10078,6 @@ impl PendingLoad {
                     budget.move_pool,
                 ));
         }
-        // **a written FP8 prompt is refused by name** (a rank computes the exact prompt: its partials are the group's
-        // sums); the model's own FP8 default falls back to exact, as the effective plan reports
-        if self.precision.prompt_demanded() {
-            return Err(AmdPluginRefusal::ModelManifest(
-                GEMMA4_GROUP_FP8_PROMPT_REFUSED.to_owned(),
-            ));
-        }
         let word_rows = usize::try_from(self.policy.prefill_chunk_tokens).unwrap_or(usize::MAX);
         let asked = self.weights_on_card()?;
         let mut engines = Vec::with_capacity(ranks);
@@ -10092,8 +10096,8 @@ impl PendingLoad {
                     window: window.clone(),
                     bf16: self.precision.exchange_bf16_runs_on(ranks),
                 }),
-                // (a rank keeps the exact prompt: its partials are the group's sums)
-                false,
+                // (the FP8 prompt products where the model's precision names them, each rank over its own planes)
+                self.precision.w4a8(),
                 cache,
             )
             .map_err(|error| load_refusal(&error))?;

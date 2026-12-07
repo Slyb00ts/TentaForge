@@ -485,6 +485,11 @@ pub fn write_gemma_sliding() -> String {
 /// 256 rows (`GEMMA4_WAVE_ROWS`, the dense engine's prompt pass), so a seat's rows of it are at most
 /// sixteen tiles.
 pub const GEMMA4_SEAT_TILES: usize = 16;
+/// **Where a Gemma 4 all-seats dispatch names its slot's shift** (2026-12-07): the third word of its argument block,
+/// after the seat records and the spread region. A slot is the workgroups of the wave's widest seat's tiles rounded up
+/// to a power of two (at most [`GEMMA4_SEAT_TILES`]), so a decode wave of one row a seat dispatches one tile a seat
+/// and not sixteen that end at once. A row's work and its bits are the workgroups' it always had.
+pub const GEMMA4_SLOT_SHIFT_ARGUMENT: usize = 16;
 
 /// **The shape of a Gemma 4 attention program** (ADR-0016 amendments of 2026-12-02 and 2026-12-04): one emitter
 /// writes the sliding and the full layers of every file the profile admits from these four figures. Causal,
@@ -864,14 +869,38 @@ fn widen_value_run(out: &mut Source, slot: usize, temporary: usize) {
 /// **Gemma 4 31B's sliding layers' attention over its FP8 cache** (ADR-0050 amendment of 2026-12-07): the program of
 /// [`write_gemma4_attention`] at [`GEMMA4_SLIDING_FP8_SHAPE`], a pool row of 4,096 bytes.
 pub fn write_gemma4_attention_fp8(shape: Gemma4Attention) -> String {
-    emit_body(shape.geometry(), false, true, false, true)
+    emit_body(shape.geometry(), false, true, false, true, false)
 }
 
 /// **Gemma 4 31B's full layers' shared walk over its FP8 cache**: the program of [`write_gemma4_shared_attention`]
 /// reading the FP8 cache, each tile widened as it is staged through local memory, so the staged operands and every
 /// read of them are that program's.
 pub fn write_gemma4_shared_attention_fp8(shape: Gemma4Attention) -> String {
-    emit_body(shape.geometry(), false, true, true, true)
+    emit_body(shape.geometry(), false, true, true, true, false)
+}
+
+/// **Gemma 4 31B's full layers' decode attention over its FP8 cache, a tile's rows a key head's query heads**
+/// (2026-12-07): the per-head program of the full layers' spread walk ([`write_gemma4_attention`]'s, over the FP8 cache
+/// as [`write_gemma4_shared_attention_fp8`] reads it) whose sixteen rows are the key head's eight query heads over two
+/// tokens, so a decode wave of one row a seat reads each key and value tile once a key head, in a workgroup of the
+/// walk's four pairs, where the shared walk's sixteen waves used one row of sixteen. Every row's products, softmax and
+/// folds are the shared walk's, so a row answers its bits (the AMD backend's permanent test holds both programs to it).
+pub fn write_gemma4_head_rows_attention_fp8(shape: Gemma4Attention) -> String {
+    emit_body(shape.geometry(), false, true, false, true, true)
+}
+
+/// The kernel-forge name and source file of [`write_gemma4_head_rows_attention_fp8`].
+pub const GEMMA4_HEAD_ROWS_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-head-rows-full-q32-kv4-fp8",
+    "gemma4_attention_head_rows_full_q32_kv4_fp8_gfx1201_v1.s",
+);
+
+fn gemma4_head_rows_file(geometry: Geometry) -> &'static str {
+    assert!(
+        geometry == GEMMA4_SHARED_SHAPE.geometry(),
+        "the head-rows program is written for the 31B's full layers"
+    );
+    GEMMA4_HEAD_ROWS_ATTENTION_FP8.1
 }
 
 /// The kernel-forge name and source file of [`write_gemma4_attention_fp8`].
@@ -1071,7 +1100,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
 }
 
 fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> String {
-    emit_body(geometry, narrow, seats, shared, false)
+    emit_body(geometry, narrow, seats, shared, false, false)
 }
 
 /// **The body of every program of this module**; `codes` reads Gemma 4's FP8 cache (ADR-0050 amendment of
@@ -1081,9 +1110,21 @@ fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> Str
 /// `gemma4::GEMMA4_FP8_VALUE_RUN`, a run of 32 dimensions read by one transposed load and widened into its two
 /// operands. Every product, the softmax and the folds are the half-precision program's: over a cache that holds the
 /// same numbers (keys `16 · k`), a row answers that program's bits.
+///
+/// `head_rows` (2026-12-07, [`write_gemma4_head_rows_attention_fp8`]): a tile's sixteen rows are a key head's query heads
+/// times `16 / group` tokens (row `r` the token `r / group` of the tile, the head `group · k + r mod group`), so a
+/// workgroup is a tile, a key head and a workgroup of the spread walk. Every row's products, softmax and folds are the
+/// per-head program's, so a row answers its bits.
 // The geometry's fields keep the names the program body has always used for its constants.
 #[allow(clippy::too_many_lines, non_snake_case)]
-fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes: bool) -> String {
+fn emit_body(
+    geometry: Geometry,
+    narrow: bool,
+    seats: bool,
+    shared: bool,
+    codes: bool,
+    head_rows: bool,
+) -> String {
     let Geometry {
         head_dim: HEAD_DIM,
         query_stride: QUERY_STRIDE,
@@ -1130,6 +1171,23 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
                 && tile_out),
         "a walk whose key tiles a key head's query heads share is the full layers' split-head walk"
     );
+    assert!(
+        !head_rows
+            || (codes
+                && !shared
+                && split_head
+                && radius.is_none()
+                && walk.is_some_and(|walk| walk.groups == 2)
+                && GROUP.is_power_of_two()
+                && GROUP < TILE),
+        "a tile of a key head's query heads is the full layers' split-head spread walk over the FP8 cache"
+    );
+    // tokens a query tile holds, as a shift: sixteen, or the tile's share of a key head's query heads
+    let row_shift = if head_rows {
+        (TILE / GROUP).ilog2()
+    } else {
+        TILE.ilog2()
+    };
     // **A unit of the walk** is the split head's pair of waves, or one wave of a sliding head: its
     // ranges are walked without the pair's exchange, so a unit past its last range just stops
     let units_of_one = walk.is_some() && !split_head;
@@ -1249,6 +1307,8 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
         Source::new(
             if shared {
                 GEMMA4_SHARED_ATTENTION_FP8.1
+            } else if head_rows {
+                gemma4_head_rows_file(geometry)
             } else {
                 gemma4_sliding_fp8_file(geometry)
             },
@@ -1261,6 +1321,8 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
                 ),
                 if shared {
                     ", each key and value tile staged once through local memory for a key head's query heads"
+                } else if head_rows {
+                    ", a tile's sixteen rows a key head's query heads over two tokens (the per-head program's rows, read once a key head)"
                 } else {
                     ""
                 }
@@ -1410,11 +1472,23 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
             out.comment("s[70:71] the spread region, the dispatch's second argument");
             out.line("s_load_dwordx2 s[70:71], s[0:1], 0x8");
         }
+        if seat_tiles > 1 {
+            out.comment("s15 the slot's shift, the dispatch's third argument: the workgroups of a seat's slot, as");
+            out.comment("a shift, of the tiles of the wave's widest seat (`gemma4_slot_shift`); a tile past a seat's");
+            out.comment("tokens ends at once, so a slot is only as wide as the wave's rows need");
+            out.line(&format!(
+                "s_load_dword s15, s[0:1], 0x{GEMMA4_SLOT_SHIFT_ARGUMENT:x}"
+            ));
+        }
         out.line("s_waitcnt lgkmcnt(0)");
-        out.line(&format!(
-            "s_lshr_b32 s14, ttmp9, {}",
-            seat_shift_of(geometry, shared)
-        ));
+        if seat_tiles > 1 {
+            out.line("s_lshr_b32 s14, ttmp9, s15");
+        } else {
+            out.line(&format!(
+                "s_lshr_b32 s14, ttmp9, {}",
+                seat_shift_of(geometry, shared)
+            ));
+        }
         out.line(&format!(
             "s_lshl_b32 s14, s14, {}",
             SEAT_RECORD_BYTES.trailing_zeros()
@@ -1445,7 +1519,11 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
         "The head count is not a power of two here, so the tile of queries and the head come",
     );
     out.comment("out of a division rather than a shift and a mask.");
-    if seats {
+    if seats && seat_tiles > 1 {
+        out.comment("the workgroup within its seat's slot");
+        out.line("s_bfm_b32 s19, s15, 0");
+        out.line("s_and_b32 s19, ttmp9, s19");
+    } else if seats {
         out.comment("the workgroup within its seat");
         out.line(&format!(
             "s_and_b32 s19, ttmp9, {}",
@@ -1499,8 +1577,18 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
             out.line(&format!("s_and_b32 s68, s19, {}", spread - 1));
             out.line(&format!("s_lshr_b32 s19, s19, {}", spread.ilog2()));
         }
-        out.line(&format!("s_lshr_b32 s30, s19, {}", HEADS.ilog2()));
-        out.line(&format!("s_and_b32 s20, {}, s19", HEADS - 1));
+        if head_rows {
+            out.comment(
+                "s30 the tile, s20 the first query head of the key head the tile's rows read",
+            );
+            let key_heads = HEADS / GROUP;
+            out.line(&format!("s_lshr_b32 s30, s19, {}", key_heads.ilog2()));
+            out.line(&format!("s_and_b32 s20, {}, s19", key_heads - 1));
+            out.line(&format!("s_lshl_b32 s20, s20, {}", GROUP.ilog2()));
+        } else {
+            out.line(&format!("s_lshr_b32 s30, s19, {}", HEADS.ilog2()));
+            out.line(&format!("s_and_b32 s20, {}, s19", HEADS - 1));
+        }
     } else {
         if geometry.key_splits > 1 {
             out.comment("the split of the head's key walk this workgroup takes, then its head");
@@ -1515,7 +1603,7 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
         out.line("v_readfirstlane_b32 s20, v6");
     }
     if !grouped {
-        out.line(&format!("s_lshl_b32 s21, s30, {tile_shift}"));
+        out.line(&format!("s_lshl_b32 s21, s30, {row_shift}"));
         if seat_tiles > 1 {
             out.comment("a tile of the seat's slot past its tokens has no row to answer");
             out.line("s_cmp_lt_u32 s21, s16");
@@ -1592,7 +1680,7 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
     }
     out.comment("this lane's query, absolute, and the first key its row of the score tile holds");
     out.line(&format!("v_lshlrev_b32 v{keyidx}, 3, v3"));
-    out.line(&format!("v_add_u32 v{qidx}, s21, v2"));
+    row_token(&mut out, qidx, head_rows.then_some(GROUP));
     out.line(&format!("v_add_u32 v{qidx}, s14, v{qidx}"));
     out.line(&format!("v_mov_b32 v{negbig}, 0xf149f2ca"));
     out.comment("the identity lane pattern, so the exchange swaps the two halves of the wave");
@@ -1606,7 +1694,7 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
         "there is, so nothing they read leaves the buffer, and their answers are not stored.",
     );
     out.line("s_sub_u32 s17, s16, 1");
-    out.line(&format!("v_add_u32 v{tmp}, s21, v2"));
+    row_token(&mut out, tmp, head_rows.then_some(GROUP));
     out.line(&format!("v_min_u32 v{}, s17, v{tmp}", tmp + 1));
     out.comment("query operand: loaded as single precision, converted once");
     out.line(&format!(
@@ -1614,6 +1702,7 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
         tmp + 1
     ));
     out.line(&format!("v_add_u32 v{qaddr}, s23, v{qaddr}"));
+    row_head(&mut out, qaddr, tmp, head_rows.then_some(GROUP), HEAD_DIM);
     // **The depth may be permuted, as long as both operands are permuted alike.** The product sums
     // over the depth, so which slot of an operand carries which element is free — and the narrow
     // variant spends that freedom on making a lane's hundred and twenty-eight elements *contiguous*
@@ -1781,7 +1870,10 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
             "a tile boundary would otherwise stop one tile short of what its last row can see.",
         );
         out.line("s_add_u32 s24, s14, s21");
-        out.line(&format!("s_add_u32 s25, s24, {}", TILE - 1));
+        out.line(&format!(
+            "s_add_u32 s25, s24, {}",
+            (1usize << row_shift) - 1
+        ));
         if seat_tiles > 1 {
             out.comment(
                 "a seat's last query is its last token's: its blocks are mapped that far and no",
@@ -2730,6 +2822,7 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
                     bank: (kv, maxv - kv),
                 },
                 DIM_TILES,
+                head_rows,
             );
         }
     }
@@ -2747,12 +2840,13 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
         out.line(&format!("v_mul_f32 v{0}, v{0}, v{tmp}", o + index));
     }
     out.comment("a row past the last token of the chunk is computed and not stored");
-    out.line(&format!("v_add_u32 v{tmp}, s21, v2"));
+    row_token(&mut out, tmp, head_rows.then_some(GROUP));
     out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{tmp}"));
     out.line("s_and_saveexec_b32 s33, vcc_lo");
     out.line("s_cbranch_execz .Ldone");
     out.line(&format!("v_mul_u32_u24 v{qaddr}, {QUERY_STRIDE}, v{tmp}"));
     out.line(&format!("v_add_u32 v{qaddr}, s23, v{qaddr}"));
+    row_head(&mut out, qaddr, tmp, head_rows.then_some(GROUP), HEAD_DIM);
     out.line(&format!(
         "v_lshlrev_b32 v{tmp}, {}, v3",
         if narrow { 4 } else { 3 }
@@ -2810,7 +2904,7 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
                 "row t's place: (t >> 4) · 32 W + (t & 15) · 16; this lane's eight columns c (a multiple of",
             );
             out.comment("eight): (c >> 7) · 4096 + ((c >> 4) & 7) · 512 + ((c >> 3) & 1) · 256");
-            out.line(&format!("v_add_u32 v{place}, s21, v2"));
+            row_token(&mut out, place, head_rows.then_some(GROUP));
             out.line(&format!("v_add_u32 v{place}, s66, v{place}"));
             out.line(&format!("v_lshrrev_b32 v{}, 4, v{place}", place + 1));
             out.line(&format!(
@@ -2827,6 +2921,13 @@ fn emit_body(geometry: Geometry, narrow: bool, seats: bool, shared: bool, codes:
             out.comment("the head's first column s23, a multiple of 128: 32 bytes a column");
             out.line("s_lshl_b32 s67, s23, 5");
             out.line(&format!("v_add_u32 v{place}, s67, v{place}"));
+            row_head(
+                &mut out,
+                place,
+                place + 1,
+                head_rows.then_some(GROUP),
+                32 * HEAD_DIM,
+            );
             for dimension in 0..DIM_TILES {
                 out.comment("within a lane the eight values in the order 0, 2, 1, 3, 4, 6, 5, 7, as PrefillHalf stores them");
                 for (slot, value) in [0, 2, 1, 3, 4, 6, 5, 7].into_iter().enumerate() {
@@ -3512,6 +3613,29 @@ struct SpreadRegisters {
     bank: (usize, usize),
 }
 
+/// **The token of this lane's query row, `s21` the tile's first** (into `v{dest}`): the row itself, or with `rows_of`
+/// (a head-rows tile of a key head's `group` query heads) the row divided by the group.
+fn row_token(out: &mut Source, dest: usize, rows_of: Option<usize>) {
+    match rows_of {
+        Some(group) => {
+            out.line(&format!("v_lshrrev_b32 v{dest}, {}, v2", group.ilog2()));
+            out.line(&format!("v_add_u32 v{dest}, s21, v{dest}"));
+        }
+        None => out.line(&format!("v_add_u32 v{dest}, s21, v2")),
+    }
+}
+
+/// **This lane's query head past the tile's first, as `stride` units added to `v{dest}`** (`v{scratch}` free): nothing
+/// unless `rows_of` names a head-rows tile, whose row `r` is the head `r mod group` past `s20`.
+fn row_head(out: &mut Source, dest: usize, scratch: usize, rows_of: Option<usize>, stride: usize) {
+    if let Some(group) = rows_of {
+        out.line(&format!("v_and_b32 v{scratch}, {}, v2", group - 1));
+        out.line(&format!(
+            "v_mad_u32_u24 v{dest}, v{scratch}, {stride}, v{dest}"
+        ));
+    }
+}
+
 /// **The fold of a walk spread over two workgroups** ([`Walk::groups`]). The workgroup's first unit (both waves of
 /// a split head's pair, each its half) holds the workgroup's fold and arrives on its tile's counter first. The first
 /// to arrive stores its rows' unnormalized sums at its wave rows of its workgroup's slot of the spread region, the
@@ -3527,7 +3651,9 @@ fn spread_fold(
     walk: Walk,
     registers: SpreadRegisters,
     dim_tiles: usize,
+    head_rows: bool,
 ) {
+    let rows_of = head_rows.then_some(geometry.group);
     let SpreadRegisters {
         o,
         maxv,
@@ -3567,13 +3693,14 @@ fn spread_fold(
     out.comment("last where the lane's row is past the seat's tokens)");
     out.line("s_load_dword s66, s[0:1], 0x3c");
     out.line("s_waitcnt lgkmcnt(0)");
-    out.line(&format!("v_add_u32 v{row}, s21, v2"));
+    row_token(out, row, rows_of);
     out.line("s_sub_u32 s73, s16, 1");
     out.line(&format!("v_min_u32 v{}, s73, v{row}", row + 1));
     out.line(&format!("v_add_u32 v{0}, s66, v{0}", row + 1));
     out.comment("the lane's sums at its wave row: the output's place in the row-major slot");
     out.line(&format!("v_mul_u32_u24 v{address}, {stride}, v{}", row + 1));
     out.line(&format!("v_add_u32 v{address}, s23, v{address}"));
+    row_head(out, address, pairs, rows_of, geometry.head_dim);
     out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v3"));
     out.line(&format!("v_add_u32 v{address}, v{pairs}, v{address}"));
     out.line(&format!("v_lshlrev_b32 v{address}, 2, v{address}"));
@@ -3586,6 +3713,7 @@ fn spread_fold(
     out.line("s_lshl_b32 s77, s20, 1");
     out.line("s_add_u32 s77, s77, s45");
     out.line(&format!("v_add_u32 v{pairs}, s77, v{pairs}"));
+    row_head(out, pairs, one, rows_of, 2);
     out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v{pairs}"));
     out.line(&format!("v_add_u32 v{pairs}, {pairs_at}, v{pairs}"));
     out.comment("the tile's counter: ((tile's first wave row · heads + head) · 2 + half) · 4");
@@ -4105,16 +4233,18 @@ mod tests {
             } else {
                 super::GEMMA4_FULL_WALK_GROUPS
             };
-            // a slot of sixteen tiles of the heads, each its walk's workgroups
-            let seat = 16 * shape.heads * groups;
-            let (mask, shift, group) = (seat - 1, seat.ilog2(), groups - 1);
+            // a slot the dispatch's shift names (its third argument), each tile's heads its walk's workgroups
+            let group = groups - 1;
             assert!(
-                has(&format!("s_and_b32 s19, ttmp9, {mask}")),
-                "{}: a slot of sixteen tiles of {} heads",
-                program.kernel,
-                shape.heads
+                has(&format!(
+                    "s_load_dword s15, s[0:1], 0x{:x}",
+                    super::GEMMA4_SLOT_SHIFT_ARGUMENT
+                )) && has("s_bfm_b32 s19, s15, 0")
+                    && has("s_and_b32 s19, ttmp9, s19"),
+                "{}: a slot the dispatch names",
+                program.kernel
             );
-            assert!(has(&format!("s_lshr_b32 s14, ttmp9, {shift}")));
+            assert!(has("s_lshr_b32 s14, ttmp9, s15"));
             assert!(has(&format!("s_and_b32 s68, s19, {group}")));
             assert!(has(&format!(
                 "s_lshr_b32 s30, s19, {}",

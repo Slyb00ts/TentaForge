@@ -969,11 +969,14 @@ fn geometry_blocks(window: usize, seats: usize) -> usize {
 }
 
 impl Gemma4Engine {
-    /// **Attaches the drafter** to this program: every later wave captures its layers and appends its rows.
+    /// **Attaches the drafter** to this program: every later wave captures its layers and appends its rows. On a rank of
+    /// a tensor group (the group's last, the drafter's card) the residual a captured layer leaves is whole (its sums
+    /// queued before the capture, on the rank's own queue) and the word table and the tied head are replicated, so the
+    /// drafter captures, appends and drafts there as on a whole card.
     pub(crate) fn attach_dflash(&mut self, drafter: Box<Gemma4Drafter>) -> io::Result<()> {
-        if self.ranks > 1 || self.skip_from.is_some() {
+        if self.skip_from.is_some() {
             return Err(refused(
-                "Gemma 4's drafter drafts beside a model whole on its card with no shared-key layers",
+                "Gemma 4's drafter drafts beside a model with no shared-key layers",
             ));
         }
         if drafter.shape.model_dim != self.figures.hidden

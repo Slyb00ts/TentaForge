@@ -3226,7 +3226,14 @@ impl NativePrefillEngine {
     /// # Errors
     /// A card that refuses a wait, a copy or a row.
     pub(crate) fn spill_seat_on_word(&mut self, seat: usize, blocks: usize) -> io::Result<usize> {
-        self.one_lane("a spill of a seat on the host's word")?;
+        // **a pool of ring lanes spills nothing on the word yet** (ADR-0069 amendment of 2026-12-05: its roads are not
+        // carried): the word is advisory, so it answers no block moved, never a refusal the host reads as a lost device
+        if self.pool.lanes.lanes() > 1 {
+            eprintln!(
+                "tenta-backend-amd spill_seat seat={seat} moved=0 reason=ring-lanes-spill-nothing-yet"
+            );
+            return Ok(0);
+        }
         tenta_pool_runtime::SeatPool::spill_seat_on_word(
             &mut crate::kernels::schedule::AmdPoolHost(self),
             seat,
@@ -7203,22 +7210,6 @@ impl NativePrefillEngine {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("a prompt chunk at {base}: {refusal}"),
-            ));
-        }
-        Ok(())
-    }
-
-    /// **Refuses a road a pool of ring lanes does not take yet** (ADR-0069 amendment of 2026-12-05: the series' roads
-    /// commit carries each lane's head in the seat and prefix images; a prefix handle holds its window only then): by
-    /// name, with nothing moved. Nothing on a pool of one lane.
-    fn one_lane(&self, road: &str) -> io::Result<()> {
-        if self.pool.lanes.lanes() > 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "{road} of a Gemma 4 pool of ring lanes is not carried yet (ADR-0069 amendment of 2026-12-05: the \
-                     roads commit); serve it with --prefix-cache off"
-                ),
             ));
         }
         Ok(())

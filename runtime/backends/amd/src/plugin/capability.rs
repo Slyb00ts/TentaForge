@@ -268,7 +268,8 @@ pub fn dflash_group_one_budget_bytes(
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
     shares[last] = dflash_drafter_one_budget_bytes(shape, seats, append_rows)?.0;
-    if last > 0 {
+    // (Gemma 4's drafter drafts whole on the last card: no rank shares its feed-forwards)
+    if last > 0 && !shape.has_layer_windows() {
         shares[0] = crate::kernels::dflash::DFlashDrafter::mlp_shard_device_bytes(shape)?;
     }
     Ok(shares)
@@ -385,7 +386,8 @@ pub fn dflash_group_device_bytes(
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
     shares[last] = dflash_drafter_device_bytes(shape, seats, append_rows)?;
-    if last > 0 {
+    // (Gemma 4's drafter drafts whole on the last card: no rank shares its feed-forwards)
+    if last > 0 && !shape.has_layer_windows() {
         shares[0] = crate::kernels::dflash::DFlashDrafter::mlp_shard_device_bytes(shape)?;
     }
     Ok(shares)
@@ -400,6 +402,10 @@ pub fn dflash_unlent_device_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
     append_rows: usize,
 ) -> std::io::Result<u64> {
+    // Gemma 4's drafter appends from its own capture and buffers, which its device bytes already price
+    if shape.has_layer_windows() {
+        return Ok(0);
+    }
     crate::kernels::dflash::DFlashDrafter::unlent_bytes(shape, append_rows)
 }
 

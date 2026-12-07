@@ -195,6 +195,7 @@ use super::{
     gelu_tanh_half_program,
 };
 use super::{
+    gemma4_attention_head_rows_full_q32_kv4_fp8_program,
     gemma4_attention_shared_full_q32_kv4_fp8_program, gemma4_attention_shared_full_q32_kv4_program,
     gemma4_attention_tiled_full_kv2_program, gemma4_attention_tiled_full_program,
     gemma4_attention_tiled_full_q4_kv1_program, gemma4_attention_tiled_full_q8_kv1_row1024_program,
@@ -1333,6 +1334,9 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8 => {
             gemma4_attention_shared_full_q32_kv4_fp8_spec()
         }
+        Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8 => {
+            gemma4_attention_head_rows_full_q32_kv4_fp8_spec()
+        }
         Gemma4Kernel::AttentionTiledFullQ16Kv2 => gemma4_attention_tiled_full_q16_kv2_spec(),
         Gemma4Kernel::AttentionTiledSlidingQ8Kv4 => gemma4_attention_tiled_sliding_q8_kv4_spec(),
         Gemma4Kernel::AttentionTiledFullQ8Kv1Row1024 => {
@@ -1505,6 +1509,19 @@ fn gemma4_attention_shared_full_q32_kv4_fp8_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001f,
         source_bytes: Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8.source_ir(),
         program: gemma4_attention_shared_full_q32_kv4_fp8_program().to_vec(),
+    }
+}
+
+/// The 31B's full layers' decode attention over its FP8 cache, a tile's rows a key head's query heads (2026-12-07):
+/// thirty-two granules, denormals kept.
+fn gemma4_attention_head_rows_full_q32_kv4_fp8_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-head-rows-full-q32-kv4-fp8-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8.source_ir(),
+        program: gemma4_attention_head_rows_full_q32_kv4_fp8_program().to_vec(),
     }
 }
 
@@ -6743,6 +6760,9 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         }
         "gfx1201-gemma4-attention-shared-full-q32-kv4-fp8-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8))
+        }
+        "gfx1201-gemma4-attention-head-rows-full-q32-kv4-fp8-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8))
         }
         "gfx1201-gemma4-attention-tiled-full-q16-kv2-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledFullQ16Kv2))

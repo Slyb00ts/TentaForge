@@ -46,6 +46,10 @@ pub struct SeatLanes {
     generations: Vec<u64>,
     /// One a region: the highest head a mark of the seat's generation names (zero for none).
     marked: Vec<usize>,
+    /// **One a seat: the word its rings are promised for** (2026-12-07): `word_rows` while its runs write a prompt, the
+    /// decode word ([`Self::decode_word`]) once they are decode runs and its rings have dropped to that word's bound
+    /// ([`Self::word_of_run`]); `word_rows` again whenever the seat is released (a cut that keeps it keeps its word).
+    words: Vec<usize>,
 }
 
 /// **What [`SeatLanes::image_runs`] answers**: the rows a claim mapped (to send, in lane order; none for a read) and the
@@ -186,6 +190,7 @@ impl SeatLanes {
             origins: vec![0; seats],
             generations: vec![0; seats],
             marked: vec![0; seats],
+            words: vec![0; seats],
         }
     }
 
@@ -213,6 +218,7 @@ impl SeatLanes {
             origins: vec![0; regions],
             generations: vec![0; seats],
             marked: vec![0; regions],
+            words: vec![if ringed { rows } else { 0 }; seats],
         })
     }
 
@@ -238,6 +244,7 @@ impl SeatLanes {
             origins: vec![0; regions],
             generations: vec![0; seats],
             marked: vec![0; regions],
+            words: vec![rows; seats],
         };
         for (region, &origin) in origins.iter().enumerate() {
             lanes.origins[region] = origin;
@@ -361,10 +368,113 @@ impl SeatLanes {
     /// reach, a ring's blocks from its head and at most its bound (decision 5).
     fn lane_promise(&self, seat: usize, lane: usize, positions: usize) -> usize {
         lane_reach(
-            self.rings.get(lane).copied().unwrap_or(0),
+            self.seat_ring(seat, lane),
             self.lane_positions(seat, lane, positions),
             self.block,
         )
+    }
+
+    /// **The blocks lane `lane` of `seat` is promised as a ring** for the seat's word ([`Self::word_of_run`]): its
+    /// bound over `word_rows` while the seat writes a prompt, the decode bound ([`Self::decode_ring`]) once it decodes;
+    /// zero for a full lane.
+    fn seat_ring(&self, seat: usize, lane: usize) -> usize {
+        match (self.window(lane), self.words.get(seat).copied()) {
+            (Some(window), Some(word @ 1..)) if word < self.word_rows => self.decode_ring(window),
+            _ => self.rings.get(lane).copied().unwrap_or(0),
+        }
+    }
+
+    /// **A decoding seat's ring bound at `window`**: the ring's blocks over two decode words. A decode, verify or chained
+    /// run marks at its own first row (`next_pass_first`), so once it commits its ring still holds every row it wrote,
+    /// and the next run (another verify block, or a chain) writes up to a decode word past them before its own drop;
+    /// never past the prompt word's bound.
+    fn decode_ring(&self, window: usize) -> usize {
+        let rows = 2 * self.decode_word();
+        ring_blocks(
+            window,
+            if rows < self.word_rows {
+                rows
+            } else {
+                self.word_rows
+            },
+            self.block,
+        )
+    }
+
+    /// **The decode word**: the rows a seat's ring grows by between drops once its runs are decode runs, a chain's
+    /// ([`crate::RING_CHAIN`]: a decode row, a verify run and a chained round each write at most that many before a
+    /// drop), never past the prompt word.
+    #[must_use]
+    pub const fn decode_word(&self) -> usize {
+        if crate::RING_CHAIN < self.word_rows {
+            crate::RING_CHAIN
+        } else {
+            self.word_rows
+        }
+    }
+
+    /// **A run of `rows` rows of `seat` is about to be mapped: its rings are promised for its word** (2026-12-07, the
+    /// 32-client note's lever). A seat's rings are cut for the prompt word `W` (decision 4: 81 blocks of a window of 1,024
+    /// at `W` 256), but a decoding seat's ring holds at most the decode bound ([`Self::decode_ring`], 67: a run marks at its
+    /// own first row, so the ring holds two decode words past the window) once its head dropped, so the rest of the
+    /// promise was dead room no other seat could be promised: about 14 % of a Gemma 4 31B seat. A decode run (at most
+    /// [`Self::decode_word`] rows) lowers the promise once every ring of the seat holds no more than the decode bound (its
+    /// head dropped there: a ring above it would ask a new block past its promise before its next drop); a prompt run of
+    /// a seat promised for the decode word asks the prompt word's promise back first, the table's refusal (`BUSY`, the
+    /// pool short) leaving the seat's word as it was. A lowering refused (it asks no new block) leaves the promise.
+    /// Nothing on a pool with no ring.
+    ///
+    /// # Errors
+    ///
+    /// The table's refusal of a raised promise.
+    pub fn word_of_run(
+        &mut self,
+        table: &mut BlockTable,
+        seat: usize,
+        rows: usize,
+    ) -> CapacityResult<()> {
+        self.check(seat)?;
+        let decode = self.decode_word();
+        let Some(word) = self.words.get(seat).copied() else {
+            return Ok(());
+        };
+        if self.word_rows == 0 || decode >= self.word_rows {
+            return Ok(());
+        }
+        let target = if rows <= decode {
+            decode
+        } else {
+            self.word_rows
+        };
+        if target == word {
+            return Ok(());
+        }
+        let reach = self.promised_reach(table, seat)?;
+        if target < word {
+            // (only once every ring dropped to the decode bound)
+            for lane in 0..self.lanes() {
+                if let Some(window) = self.window(lane)
+                    && table.held(self.region(seat, lane))? > self.decode_ring(window)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(slot) = self.words.get_mut(seat) {
+            *slot = target;
+        }
+        if reach == 0 {
+            return Ok(());
+        }
+        match self.reserve(table, seat, reach) {
+            Ok(()) => Ok(()),
+            Err(refusal) => {
+                if let Some(slot) = self.words.get_mut(seat) {
+                    *slot = word;
+                }
+                if target < word { Ok(()) } else { Err(refusal) }
+            }
+        }
     }
 
     /// **Promises a seat enough blocks to reach `positions`, every lane at once** (ADR-0055 by lane): a full lane its
@@ -882,6 +992,12 @@ impl SeatLanes {
     ) -> CapacityResult<(Vec<MappedRow>, usize)> {
         self.check(seat)?;
         self.new_generation(seat);
+        // (a seat released writes a prompt next: its rings are promised for the prompt word again, whether its promise
+        // is cleared here or asked again by a rewind; a cut that keeps the seat keeps its word with its promise)
+        let prompt = self.word_rows;
+        if let Some(word) = self.words.get_mut(seat) {
+            *word = prompt;
+        }
         let mut rows = Vec::with_capacity(self.lanes());
         let mut returned = 0;
         for lane in 0..self.lanes() {

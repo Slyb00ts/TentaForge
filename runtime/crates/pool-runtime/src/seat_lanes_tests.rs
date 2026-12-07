@@ -1251,3 +1251,95 @@ fn the_hosts_request_figure_is_the_devices_promise_at_a_rings_bound() {
     }
     assert!(checked >= 24, "every shape, both W, each edge: {checked}");
 }
+
+/// **A decoding seat's rings are promised at the decode bound once their heads dropped there** (2026-12-07): the 12B's
+/// seat writes a 1,536-position prompt in 256-row chunks, promised the prompt word's bound (81 blocks a ring); a decode
+/// run whose rings still hold more than the decode bound (67: two decode words past the window, a prompt piece mapped and
+/// not committed) keeps the promise, and once the piece committed a decode run lowers every ring's promise to 67, the
+/// full lanes' promise unchanged. Decode rows, verify blocks of sixteen and runs of a chain, each marked at its own first
+/// row as the engine marks them (`next_pass_first`), never hold a ring past its promise; a prompt run raises it back to
+/// 81, a cut that keeps the seat keeps its word with its promise, and a release forgets it.
+///
+/// **Mutation caught:** a lowering taken before the head dropped, a decode bound of one decode word (a verify after a
+/// verify asks a block past it), a full lane's promise lowered, a prompt run left at the decode word, or a word reset by a
+/// cut that keeps the promise.
+#[test]
+fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
+    let lanes = gemma(2, 1, 256);
+    let prompt_ring = ring_blocks(1_024, 256, LANE_BLOCK);
+    let decode_ring = ring_blocks(1_024, 2 * crate::RING_CHAIN, LANE_BLOCK);
+    assert_eq!((prompt_ring, decode_ring), (81, 67));
+    let total: usize = 4_096;
+    let mut table = table(&lanes, 8_192, 20 * prompt_ring + total.div_ceil(LANE_BLOCK));
+    let mut lanes = lanes;
+    lanes.reserve(&mut table, 0, total).expect("promised");
+    let ring = (0..21)
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let full = (0..21)
+        .find(|lane| lanes.window(*lane).is_none())
+        .expect("a full lane");
+    let promised = |lanes: &SeatLanes, table: &BlockTable, lane: usize| {
+        table.promised(lanes.region(0, lane)).expect("promised")
+    };
+    let full_promise = promised(&lanes, &table, full);
+    assert_eq!(promised(&lanes, &table, ring), prompt_ring);
+    // a run as the engine runs it: its word, its rows mapped, its mark at the next pass's first row, its commit; every
+    // ring within its promise once mapped
+    let step =
+        |lanes: &mut SeatLanes, table: &mut BlockTable, first: usize, rows: usize, every: bool| {
+            lanes.word_of_run(table, 0, rows).expect("the word");
+            lanes.map_and_rows(table, 0, first + rows).expect("mapped");
+            for lane in 0..21 {
+                let region = lanes.region(0, lane);
+                assert!(
+                    table.held(region).expect("held") <= table.promised(region).expect("promised"),
+                    "lane {lane} past its promise at {first} + {rows}"
+                );
+            }
+            let mark = lanes.mark(0, crate::next_pass_first(first, rows, every), first + rows);
+            lanes.commit(table, mark).expect("committed");
+        };
+    for chunk in 0..5 {
+        step(&mut lanes, &mut table, chunk * 256, 256, false);
+    }
+    // a prompt piece mapped and not yet committed holds its ring past the decode bound: a decode run keeps the promise
+    lanes.map_and_rows(&mut table, 0, 1_536).expect("mapped");
+    assert!(table.held(lanes.region(0, ring)).expect("held") > decode_ring);
+    lanes.word_of_run(&mut table, 0, 1).expect("the word");
+    assert_eq!(promised(&lanes, &table, ring), prompt_ring);
+    let mark = lanes.mark(0, 1_536, 1_536);
+    lanes.commit(&mut table, mark).expect("committed");
+    // committed, the ring holds the window: the decode run lowers every ring's promise, never a full lane's
+    step(&mut lanes, &mut table, 1_536, 1, false);
+    assert_eq!(promised(&lanes, &table, ring), decode_ring);
+    assert_eq!(promised(&lanes, &table, full), full_promise);
+    // decode rows, verify blocks of sixteen after one another at every alignment, and single rows again
+    let mut position = 1_537;
+    for round in 0..40 {
+        let rows = if round % 3 == 0 { 1 } else { crate::RING_CHAIN };
+        step(&mut lanes, &mut table, position, rows, true);
+        position += if rows == 1 { 1 } else { 1 + round % rows };
+    }
+    assert_eq!(promised(&lanes, &table, ring), decode_ring);
+    // a cut that keeps the seat below a pending mark (a pass mapped and marked two blocks on, not committed: the mark
+    // goes stale) keeps the word with the promise
+    lanes
+        .map_and_rows(&mut table, 0, position + 32)
+        .expect("mapped");
+    let _pending = lanes.mark(0, position + 32, position + 32);
+    let (rewound, ..) = lanes.rewind(&mut table, 0, position).expect("cut");
+    assert_eq!(rewound, Rewound::Kept);
+    assert_eq!(promised(&lanes, &table, ring), decode_ring);
+    step(&mut lanes, &mut table, position, crate::RING_CHAIN, true);
+    assert_eq!(promised(&lanes, &table, ring), decode_ring);
+    // a prompt run asks the prompt word's promise back
+    lanes.word_of_run(&mut table, 0, 256).expect("raised");
+    assert_eq!(promised(&lanes, &table, ring), prompt_ring);
+    // a release forgets the decode word: the next request is promised for its prompt
+    lanes.word_of_run(&mut table, 0, 1).expect("the word");
+    assert_eq!(promised(&lanes, &table, ring), decode_ring);
+    lanes.release(&mut table, 0).expect("released");
+    lanes.reserve(&mut table, 0, total).expect("promised");
+    assert_eq!(promised(&lanes, &table, ring), prompt_ring);
+}

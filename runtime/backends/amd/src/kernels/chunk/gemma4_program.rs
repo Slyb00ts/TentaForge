@@ -757,6 +757,24 @@ impl NativePrefillEngine {
                 "a Gemma 4 run starting past what its seat holds",
             )));
         }
+        // **a decoding seat's rings are promised at the decode word** (`SeatLanes::word_of_run`): a decode run lowers
+        // the promise once the rings' heads dropped there, a prompt run asks the prompt word's back (its refusal an
+        // ordinary `BUSY` that changed nothing)
+        if self.pool.lanes.lanes() > 1 {
+            for &(seat, tokens, ..) in runs {
+                let worded = {
+                    let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+                    let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                        return Err(Self::not_one_table());
+                    };
+                    lanes.word_of_run(table, seat.index(), tokens.len())
+                };
+                if let Err(refusal) = worded {
+                    let region = self.pool.lanes.region(seat.index(), 0);
+                    return Err(self.mapping_refusal(region, tokens.len(), refusal));
+                }
+            }
+        }
         let ready: Vec<(Seat, usize, usize)> = runs
             .iter()
             .map(|&(seat, tokens, first, _)| (seat, first, first + tokens.len()))
