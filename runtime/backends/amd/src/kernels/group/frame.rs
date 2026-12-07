@@ -101,35 +101,92 @@ pub(crate) fn rank_tree(
     steps
 }
 
-/// The sum of two f32 buffers of `elements` values into a third.
-pub(crate) fn add(output: u64, a: u64, b: u64, elements: usize) -> Dispatch {
+/// **One add of the rank tree**, `output = left + right` over `count` values, its operands read in `forms` (zero for
+/// `f32`; [`tree_forms`]).
+pub(crate) fn tree_add(
+    output: u64,
+    (left, right): (u64, u64),
+    count: usize,
+    forms: u64,
+) -> Dispatch {
+    let mut arguments = elementwise_flat(output, left, right, 0, count, ElementwiseOp::Add);
+    if forms != 0 {
+        arguments.push((crate::kernels::qwen::ELEMENTWISE_EXCHANGE_ARGUMENT, forms));
+    }
     Dispatch {
         program: Program::Elementwise,
-        workgroups: elements.div_ceil(256) as u32,
         barrier: true,
-        arguments: elementwise_flat(output, a, b, 0, elements, ElementwiseOp::Add),
+        workgroups: count.div_ceil(256) as u32,
+        arguments,
     }
+}
+
+/// **The copy road's BF16 exchange** (TF-P02-104): this card's `count` `f32` values at `partial` rounded to BF16 into
+/// the slot at `peer` (or a card's staging), two bytes a value: the values a mirrored MXFP4 product's
+/// [`crate::kernels::qwen::GEMM_MXFP4_MIRROR_BF16`] stores, so a sum reads one format whichever product wrote the
+/// partial.
+pub(crate) fn pack_bf16(peer: u64, partial: u64, count: usize) -> Dispatch {
+    Dispatch {
+        program: Program::Elementwise,
+        barrier: true,
+        workgroups: count.div_ceil(256) as u32,
+        arguments: elementwise_flat(peer, partial, partial, 0, count, ElementwiseOp::PackBf16),
+    }
+}
+
+/// **The form a leaf of the rank tree is read in** (TF-P02-104): `f32` as it stands, or under the BF16 exchange this
+/// card's own partial rounded and a peer's stored BF16 values.
+pub(crate) const fn leaf_form(bf16: bool, own: bool) -> u64 {
+    match (bf16, own) {
+        (false, _) => 0,
+        (true, true) => crate::kernels::qwen::OPERAND_ROUNDED,
+        (true, false) => crate::kernels::qwen::OPERAND_STORED,
+    }
+}
+
+/// **The operand forms of the rank tree's adds** (TF-P02-104): each add's elementwise forms word, a leaf in
+/// `leaf(rank)`'s form and an inner sum `f32`, the inner adds in plan order and the root's apart; `None` for a tree of
+/// no adds.
+pub(crate) fn tree_forms(adds: &[TreeAdd], leaf: impl Fn(usize) -> u64) -> Option<(Vec<u64>, u64)> {
+    use tenta_tensor_parallel::partition::TreeOperand;
+    let form = |operand: TreeOperand| match operand {
+        TreeOperand::Leaf(rank) => leaf(rank),
+        TreeOperand::Node(_) => 0,
+    };
+    let word =
+        |add: &TreeAdd| form(add.left) | (form(add.right) << crate::kernels::qwen::OPERAND_B_SHIFT);
+    let (root, inner) = adds.split_last()?;
+    Some((inner.iter().map(word).collect(), word(root)))
 }
 
 /// **The owner's half of a two-shot all-reduce** (ADR-0049 S24-9), between its two cuts: the rank
 /// tree over this card's slice of every card's partial (`partial` its own, the slots of `parity`
 /// the peers'), the intermediate sums into the tree's scratch at the slice's offset (`stride` a
 /// node) and the root into its slice of `output`, then that slice copied into every peer's slot of
-/// `gathered`.
+/// `gathered`. Under the BF16 exchange (`bf16`) a peer's slice is its stored BF16 values and this card's own is read
+/// rounded, as the mixed engine's sum reads them (TF-P02-104).
 pub(crate) fn two_shot_sum(
     map: &ExchangeMap,
     (adds, tree, stride): (&[TreeAdd], u64, u64),
     partial: u64,
     (parity, gathered): (usize, usize),
     output: u64,
-    two: &TwoShot,
+    (two, bf16): (&TwoShot, bool),
 ) -> (Vec<Dispatch>, Vec<(u64, u64, usize)>) {
     let mine = two.mine();
     let offset = (mine.start * 4) as u64;
-    let leaves = two.leaves(map, parity, partial);
+    let leaves = if bf16 {
+        two.bf16_leaves(map, parity, partial)
+    } else {
+        two.leaves(map, parity, partial)
+    };
+    let own = map.group().rank();
+    let (inner, root) = tree_forms(adds, |rank| leaf_form(bf16, rank == own)).unwrap_or_default();
+    let forms = inner.into_iter().chain(std::iter::once(root));
     let mut plan: Vec<Dispatch> = rank_tree(adds, &leaves, tree + offset, stride, output + offset)
         .into_iter()
-        .map(|(sum, left, right)| add(sum, left, right, mine.len()))
+        .zip(forms)
+        .map(|((sum, left, right), forms)| tree_add(sum, (left, right), mine.len(), forms))
         .collect();
     let gather = two.gather_ranges(map, gathered, output);
     plan.extend(copy_list(&gather));
@@ -180,6 +237,10 @@ pub(crate) struct GroupFrame {
     width: usize,
     /// **What this pass's segments write for remote peers** (ABI 25).
     remote: Option<crate::kernels::remote::RemoteCuts>,
+    /// **Whether the partials travel as BF16** (TF-P02-104, the group default): packed two bytes a value into a peer's
+    /// slot (past a pair, once into the tree's first sum as staging and copied from there), every sum reading this
+    /// card's own partial rounded and a peer's stored values, in `f32`.
+    bf16: bool,
 }
 
 /// What a [`GroupFrame`] is made of.
@@ -196,6 +257,7 @@ pub(crate) struct FrameParts {
     pub(crate) gathers: Option<usize>,
     pub(crate) width: usize,
     pub(crate) remote: Option<crate::kernels::remote::RemoteCuts>,
+    pub(crate) bf16: bool,
 }
 
 impl GroupFrame {
@@ -219,6 +281,7 @@ impl GroupFrame {
             gathers: parts.gathers,
             width: parts.width,
             remote: parts.remote,
+            bf16: parts.bf16,
         }
     }
 
@@ -361,12 +424,31 @@ impl GroupFrame {
         }
         if self.map.group().pair_peer().is_some() {
             // the pair's one copy, exact: a row of a width that is not whole copy workgroups (Gemma 4 E2B's 1,536 values
-            // a row) is copied whole and nothing past it written; whole workgroups are `copy`'s dispatch
+            // a row) is copied whole and nothing past it written; whole workgroups are `copy`'s dispatch; under the
+            // BF16 exchange the partial is packed straight into the peer's slot, two bytes a value
             for peer in self.map.group().peers() {
                 let slot = self.map.slot_on[peer][parity];
-                plan.push(copy_exact(slot, self.partial, values * 4));
-                self.wrote(slot, (values * 4, 0, 1))?;
+                if self.bf16 {
+                    plan.push(pack_bf16(slot, self.partial, values));
+                    self.wrote(slot, (values * 2, 0, 1))?;
+                } else {
+                    plan.push(copy_exact(slot, self.partial, values * 4));
+                    self.wrote(slot, (values * 4, 0, 1))?;
+                }
             }
+        } else if self.bf16 {
+            // past a pair under the BF16 exchange: packed once into the tree's first sum (no add writes it before every
+            // copy out of it has run: the copies come first in this card's queue, the adds behind the exchange's gate),
+            // then copied into every peer's slot in list copies
+            plan.push(pack_bf16(self.tree, self.partial, values));
+            let ranges: Vec<(u64, u64, usize)> = self
+                .map
+                .group()
+                .peers()
+                .map(|peer| (self.map.slot_on[peer][parity], self.tree, values * 2))
+                .collect();
+            self.wrote_ranges(&ranges)?;
+            plan.extend(copy_list(&ranges));
         } else {
             // **Past a pair, every peer's copy in list copies** (ADR-0049 S24-12b): one dispatch
             // for seven peers, so a group past eight cards keeps its pass inside the argument
@@ -381,13 +463,20 @@ impl GroupFrame {
             plan.extend(copy_list(&ranges));
         }
         self.cut_segment(road, plan, exchange)?;
+        let own = self.rank;
+        let (inner_forms, root_forms) = tree_forms(&self.adds, |rank| {
+            leaf_form(self.bf16, rank == own)
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a rank tree of no adds"))?;
         if self.map.group().pair_peer().is_some() {
-            // the pair's two-operand sum, exact in both directions
-            plan.push(add(
+            // the pair's two-operand sum, exact in both directions (this card's own the left operand, as the tree's
+            // forms read a pair's root)
+            plan.push(tree_add(
                 output,
-                self.partial,
-                self.map.pair_from(parity),
+                (self.partial, self.map.pair_from(parity)),
                 values,
+                (leaf_form(self.bf16, true))
+                    | (leaf_form(self.bf16, false) << crate::kernels::qwen::OPERAND_B_SHIFT),
             ));
             return road.queue(plan);
         }
@@ -402,10 +491,13 @@ impl GroupFrame {
                 }
             })
             .collect();
-        for (output, left, right) in
+        let forms = inner_forms.into_iter().chain(std::iter::once(root_forms));
+        for ((output, left, right), forms) in
             rank_tree(&self.adds, &leaves, self.tree, self.slot_bytes, output)
+                .into_iter()
+                .zip(forms)
         {
-            plan.push(add(output, left, right, values));
+            plan.push(tree_add(output, (left, right), values, forms));
         }
         road.queue(plan)
     }
@@ -427,7 +519,19 @@ impl GroupFrame {
     ) -> io::Result<()> {
         #[cfg(test)]
         TWO_SHOT_REDUCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let scatter = two.scatter_ranges(&self.map, parity, self.partial);
+        // under the BF16 exchange a pair packs the other card's slice straight into its slot, a larger group packs the
+        // partial once into the tree's first sum and copies each slice of the packed values (two bytes a value)
+        let scatter = if self.bf16 && self.map.group().ranks() == 2 {
+            let (slot, source, values) = two.pair_bf16_slice(&self.map, parity, self.partial);
+            plan.push(pack_bf16(slot, source, values));
+            self.wrote(slot, (values * 2, 0, 1))?;
+            Vec::new()
+        } else if self.bf16 {
+            plan.push(pack_bf16(self.tree, self.partial, two.elements()));
+            two.scatter_bf16_ranges(&self.map, parity, self.tree)
+        } else {
+            two.scatter_ranges(&self.map, parity, self.partial)
+        };
         self.wrote_ranges(&scatter)?;
         plan.extend(copy_list(&scatter));
         self.cut_segment(road, plan, exchange)?;
@@ -438,7 +542,7 @@ impl GroupFrame {
             self.partial,
             (parity, gathered),
             output,
-            two,
+            (two, self.bf16),
         );
         self.wrote_ranges(&gathering)?;
         plan.extend(sum);
@@ -587,6 +691,7 @@ mod tests {
             gathers: None,
             width: 4,
             remote: None,
+            bf16: false,
         })
     }
 
@@ -599,7 +704,7 @@ mod tests {
     /// the next layer read its output), or a queue before the cut (the sum gated on nothing).
     #[test]
     fn an_all_reduces_sums_drain_into_a_wave_before_the_next_dispatch() {
-        let product = || add(0x1, 0x2, 0x3, 256);
+        let product = || tree_add(0x1, (0x2, 0x3), 256, 0);
         for (ranks, sums) in [(2, 1), (3, 2)] {
             for queues in [true, false] {
                 let mut frame = frame(0, ranks);
@@ -643,6 +748,133 @@ mod tests {
         }
     }
 
+    /// A road that keeps every dispatch it is handed, published or queued, in order.
+    #[derive(Default)]
+    struct Kept(Vec<Dispatch>);
+
+    impl SegmentRoad for Kept {
+        fn admit(&self, _: usize, _: usize, _: usize, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn publish(
+            &mut self,
+            plan: &[Dispatch],
+            _: usize,
+            _: &[u64],
+            _: &[u64],
+            _: bool,
+        ) -> io::Result<u64> {
+            self.0.extend_from_slice(plan);
+            Ok(0)
+        }
+
+        fn wait(&mut self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn queue(&mut self, plan: &mut Vec<Dispatch>) -> io::Result<()> {
+            self.0.append(plan);
+            Ok(())
+        }
+    }
+
+    /// **Under the BF16 exchange the frame packs a partial two bytes a value and every sum reads the forms**
+    /// (TF-P02-104, a Gemma 4 group's default): a pair packs its partial straight into the peer's slot and adds its own
+    /// rounded to the peer's stored values; a group of three packs it once into the tree's first sum, copies two bytes
+    /// a value into each peer's slot, and every add of the rank tree reads each leaf in its form (this card's own
+    /// rounded, a peer's stored, an inner sum `f32`). Every rank of each.
+    ///
+    /// **Mutation caught:** a BF16 frame that copies the `f32` partial (four bytes a value), a sum that reads a peer's
+    /// two-byte values as `f32` (no forms word), the own and the peer's forms swapped, or the staging that is not the
+    /// tree's first sum.
+    #[test]
+    fn a_bf16_frame_packs_its_partial_and_sums_in_the_forms() {
+        use crate::kernels::qwen::{OPERAND_B_SHIFT, OPERAND_ROUNDED, OPERAND_STORED};
+        const ROWS: usize = 4;
+        let values = ROWS * 256;
+        for ranks in [2, 3] {
+            for rank in 0..ranks {
+                let mut frame = frame(rank, ranks);
+                frame.bf16 = true;
+                let mut road = Kept::default();
+                let parity = frame.next_parity();
+                frame
+                    .all_reduce(&mut road, &mut Vec::new(), (0, parity), 0x7000_0000, ROWS)
+                    .expect("the all-reduce");
+                let arguments: Vec<Vec<(usize, u64)>> = road
+                    .0
+                    .iter()
+                    .map(|dispatch| dispatch.arguments.clone())
+                    .collect();
+                let peers: Vec<usize> = (0..ranks).filter(|peer| *peer != rank).collect();
+                if ranks == 2 {
+                    let slot = frame.map.slot_on[peers[0]][parity];
+                    assert_eq!(arguments[0], pack_bf16(slot, 0x9000_0000, values).arguments);
+                    assert_eq!(
+                        arguments[1],
+                        tree_add(
+                            0x7000_0000,
+                            (0x9000_0000, frame.map.pair_from(parity)),
+                            values,
+                            OPERAND_ROUNDED | (OPERAND_STORED << OPERAND_B_SHIFT),
+                        )
+                        .arguments,
+                        "rank {rank}"
+                    );
+                    assert_eq!(arguments.len(), 2);
+                    continue;
+                }
+                // packed into the tree's first sum, then two bytes a value into every peer
+                assert_eq!(
+                    arguments[0],
+                    pack_bf16(0xa000_0000, 0x9000_0000, values).arguments
+                );
+                let ranges: Vec<(u64, u64, usize)> = peers
+                    .iter()
+                    .map(|peer| (frame.map.slot_on[*peer][parity], 0xa000_0000, values * 2))
+                    .collect();
+                let copies = copy_list(&ranges);
+                assert_eq!(
+                    arguments[1..=copies.len()],
+                    copies
+                        .iter()
+                        .map(|copy| copy.arguments.clone())
+                        .collect::<Vec<_>>()[..]
+                );
+                let leaves: Vec<u64> = (0..ranks)
+                    .map(|leaf| {
+                        if leaf == rank {
+                            0x9000_0000
+                        } else {
+                            frame.map.slot_from[leaf][parity]
+                        }
+                    })
+                    .collect();
+                let (inner, root) =
+                    tree_forms(&frame.adds, |leaf| leaf_form(true, leaf == rank)).expect("forms");
+                let expected: Vec<Vec<(usize, u64)>> = rank_tree(
+                    &frame.adds,
+                    &leaves,
+                    0xa000_0000,
+                    frame.slot_bytes,
+                    0x7000_0000,
+                )
+                .into_iter()
+                .zip(inner.into_iter().chain(std::iter::once(root)))
+                .map(|((output, left, right), forms)| {
+                    tree_add(output, (left, right), values, forms).arguments
+                })
+                .collect();
+                assert_eq!(arguments[1 + copies.len()..], expected[..], "rank {rank}");
+                // every leaf's form is in some add's word: one own rounded, every peer's stored
+                assert!(expected.iter().all(|add| add.iter().any(|(at, _)| {
+                    *at == crate::kernels::qwen::ELEMENTWISE_EXCHANGE_ARGUMENT
+                })));
+            }
+        }
+    }
+
     /// **A failed segment discards the road's step, and the next group step starts clean** (the review of
     /// `74aaf0dd8`, M1): a road that refuses a segment (Gemma 4's arena) has the step discarded before the error is
     /// answered, by `all_reduce` and `finish` alike; a new step's frame on the same road then publishes its first
@@ -652,7 +884,7 @@ mod tests {
     /// dispatches left queued and marked, the next step's first segment published behind them).
     #[test]
     fn a_failed_segment_discards_the_step_and_the_next_step_starts_clean() {
-        let product = || add(0x1, 0x2, 0x3, 256);
+        let product = || tree_add(0x1, (0x2, 0x3), 256, 0);
         let mut road = Recorded {
             queues: true,
             refuse_once: true,

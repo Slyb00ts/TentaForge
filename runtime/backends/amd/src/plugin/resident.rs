@@ -489,10 +489,11 @@ impl ResidentEngine {
     }
 
     /// **Whether this engine's tensor group sends its partials as BF16** (TF-P02-104): the mixed
-    /// engine's pair by default; the dense engine's groups exchange `f32` rows.
+    /// engine's groups and a Gemma 4 rank's by default; the Bielik plan's groups exchange `f32` rows.
     pub(super) fn tensor_exchange_bf16(&self) -> bool {
         match self {
-            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) | Self::Dense(_) => false,
+            Self::Whisper(_) | Self::Vision(_) | Self::PostNorm(_) => false,
+            Self::Dense(engine) => engine.tensor_exchange_bf16(),
             Self::Mixed(engine) => engine.tensor_exchange_bf16(),
         }
     }
@@ -9747,6 +9748,7 @@ impl PendingLoad {
                     rank,
                     ranks,
                     window: window.clone(),
+                    bf16: self.precision.exchange_bf16_runs_on(ranks),
                 }),
             )
             .map_err(|error| load_refusal(&error))?;

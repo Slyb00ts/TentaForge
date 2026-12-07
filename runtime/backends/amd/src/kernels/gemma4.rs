@@ -912,6 +912,9 @@ pub(crate) struct Gemma4Share {
     pub(crate) rank: usize,
     pub(crate) ranks: usize,
     pub(crate) window: crate::kernels::tiers::StageWindow,
+    /// **Whether the group's partials travel as BF16** (TF-P02-104, the group default; `--exchange-precision f32` the
+    /// exact rows): the model's plan for a group of `ranks` (`ModelPrecision::exchange_bf16_runs_on`).
+    pub(crate) bf16: bool,
 }
 
 /// **The bytes one exchange slot of a Gemma 4 rank holds**: a wave's rows of the hidden width in `f32` (the partial,
@@ -3541,6 +3544,7 @@ pub(crate) mod rank_tests {
                         rank,
                         ranks,
                         window,
+                        bf16: false,
                     };
                     let whole_at = |plane: Plane, model_offset: u64, what: &str| {
                         let bytes = plane.rows as u64 * plane.row_bytes();
@@ -3726,6 +3730,7 @@ pub(crate) mod rank_tests {
             rank: 1,
             ranks: 2,
             window,
+            bf16: false,
         };
         let columns = held_columns(plane, 512..1024, Some(&share)).expect("packed");
         assert_eq!((columns.offset, columns.columns, columns.rows), (0, 512, 4));

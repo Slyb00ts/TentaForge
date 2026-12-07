@@ -70,6 +70,7 @@
 //! Passes up to a chunk of a prompt wide (256 rows).
 
 use super::*;
+use crate::kernels::group::frame::{leaf_form, pack_bf16, tree_add, tree_forms};
 use crate::kernels::group::{
     Compressed, ExchangeMap, Gate, GroupCards, MAX_GROUP_CARDS, ReceiveSlots, SIGNAL_KIND_USER,
     SIGNAL_STRIDE, TensorMeeting, TensorPeer, TensorRank, TwoShot, admit_cards, keep_mapped,
@@ -1052,19 +1053,6 @@ fn mirror_partial(
         last.arguments.push((GEMM_MXFP4_EXCHANGE_ARGUMENT, offset));
     }
     Some(compressed.unwrap_or(0))
-}
-
-/// **The copy road's BF16 exchange** (TF-P02-104): this card's `count` `f32` values at `partial`,
-/// left by a product that does not mirror, rounded to BF16 into the other card's slot at `peer`,
-/// two bytes a value — the values a mirrored product's [`crate::kernels::qwen::GEMM_MXFP4_MIRROR_BF16`]
-/// stores, so the sum reads one format whichever product wrote the partial.
-fn pack_bf16(peer: u64, partial: u64, count: usize) -> Dispatch {
-    Dispatch {
-        program: Program::Elementwise,
-        barrier: true,
-        workgroups: count.div_ceil(256) as u32,
-        arguments: elementwise_flat(peer, partial, partial, 0, count, ElementwiseOp::PackBf16),
-    }
 }
 
 /// The tokens a compressed exchange holds codes for, two tiles of the sixteen-token product: its
@@ -4038,46 +4026,6 @@ fn exchange_sum_arguments(
         arguments.push((crate::kernels::qwen::ELEMENTWISE_EXCHANGE_ARGUMENT, word));
     }
     arguments
-}
-
-/// **One inner add of the rank tree**, `output = left + right` over `count` values, its operands
-/// read in `forms` (zero for `f32`).
-fn tree_add(output: u64, (left, right): (u64, u64), count: usize, forms: u64) -> Dispatch {
-    let mut arguments = elementwise_flat(output, left, right, 0, count, ElementwiseOp::Add);
-    if forms != 0 {
-        arguments.push((crate::kernels::qwen::ELEMENTWISE_EXCHANGE_ARGUMENT, forms));
-    }
-    Dispatch {
-        program: Program::Elementwise,
-        barrier: true,
-        workgroups: count.div_ceil(256) as u32,
-        arguments,
-    }
-}
-
-/// **The form a leaf of the rank tree is read in** (TF-P02-104): `f32` as it stands, or under the
-/// BF16 exchange this card's own partial rounded and a peer's stored BF16 values.
-const fn leaf_form(bf16: bool, own: bool) -> u64 {
-    match (bf16, own) {
-        (false, _) => 0,
-        (true, true) => crate::kernels::qwen::OPERAND_ROUNDED,
-        (true, false) => crate::kernels::qwen::OPERAND_STORED,
-    }
-}
-
-/// **The operand forms of the rank tree's adds** (TF-P02-104): each add's elementwise forms word,
-/// a leaf in `leaf(rank)`'s form and an inner sum `f32`, the inner adds in plan order and the
-/// root's apart; `None` for a tree of no adds.
-fn tree_forms(adds: &[TreeAdd], leaf: impl Fn(usize) -> u64) -> Option<(Vec<u64>, u64)> {
-    use tenta_tensor_parallel::partition::TreeOperand;
-    let form = |operand: TreeOperand| match operand {
-        TreeOperand::Leaf(rank) => leaf(rank),
-        TreeOperand::Node(_) => 0,
-    };
-    let word =
-        |add: &TreeAdd| form(add.left) | (form(add.right) << crate::kernels::qwen::OPERAND_B_SHIFT);
-    let (root, inner) = adds.split_last()?;
-    Some((inner.iter().map(word).collect(), word(root)))
 }
 
 /// Whether every pair plan is printed (`--diagnostics plan-dump`).

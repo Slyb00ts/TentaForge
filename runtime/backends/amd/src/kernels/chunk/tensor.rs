@@ -140,6 +140,9 @@ pub(crate) struct TensorState {
     /// **The remote road** (ABI 25 group 27, ADR-0049 slice S24-13a), when a rank of the group runs
     /// in another plugin instance.
     remote: Option<crate::kernels::remote::RemoteSide>,
+    /// **Whether the partials travel as BF16** (TF-P02-104): a Gemma 4 rank's share says so; the Bielik plan's groups
+    /// exchange `f32` rows.
+    bf16: bool,
 }
 
 /// **The handoff signals a dense card's bank holds**: one an exchange, two exchanges a layer (the
@@ -717,7 +720,7 @@ impl NativePrefillEngine {
         group: TensorRank,
         cards: &GroupCards<'_>,
     ) -> io::Result<TensorPeer> {
-        let (layers, hidden) = match &self.program {
+        let (layers, hidden, bf16) = match &self.program {
             ProgramPart::Gemma4(part) => {
                 let block = part
                     .metadata
@@ -743,13 +746,18 @@ impl NativePrefillEngine {
                         "a Gemma 4 rank whose program runs another count of layers than its block names",
                     ));
                 }
-                (block.layers.len(), block.hidden as usize)
+                (
+                    block.layers.len(),
+                    block.hidden as usize,
+                    part.share.as_ref().is_some_and(|share| share.bf16),
+                )
             }
             ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),
         };
         let slot_bytes = crate::kernels::gemma4::gemma4_exchange_slot_bytes(hidden);
-        let state =
+        let mut state =
             self.open_group_state(group, cards, Vec::new(), (layers, hidden, slot_bytes))?;
+        state.bf16 = bf16;
         // **what the state holds on the card is no more than the placement priced** (the review of `eb021eace`, L2):
         // the partial, the rank tree's sums and the receive slots in the card's memory, read off the buffers
         // themselves (a slot on the host road holds less, never more)
@@ -840,6 +848,7 @@ impl NativePrefillEngine {
             frames: 0,
             exchange: ExchangeChoice::unmeasured(group.ranks()),
             remote,
+            bf16: false,
         })
     }
 
@@ -982,6 +991,12 @@ impl NativePrefillEngine {
     #[must_use]
     pub const fn tensor_exchange_compressed(&self) -> bool {
         false
+    }
+
+    /// **Whether this card's group sends its partials as BF16** (TF-P02-104): a Gemma 4 rank under the group default;
+    /// the Bielik plan's groups exchange `f32` rows.
+    pub fn tensor_exchange_bf16(&self) -> bool {
+        self.tensor.as_ref().is_some_and(|state| state.bf16)
     }
 
     /// **Sets the exchange algorithm of each pass width** the host chose for every card of the
@@ -1219,6 +1234,7 @@ impl TensorState {
                 .remote
                 .as_ref()
                 .map(|remote| remote.cuts(state.group.rank())),
+            bf16: state.bf16,
         }))
     }
 }
@@ -1625,7 +1641,7 @@ mod bank_tests {
                     partial(rank),
                     (1, 0),
                     output(rank),
-                    two,
+                    (two, false),
                 );
                 run(&plan, &mut memory);
             }
