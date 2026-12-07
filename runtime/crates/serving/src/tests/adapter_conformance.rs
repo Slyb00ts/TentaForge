@@ -920,7 +920,7 @@ fn a_bound_executor_parks_unparks_reads_admits_restores_and_grafts_a_prefix() {
             .expect("a miss, not an error"),
         None
     );
-    assert!(!executor.drop_parked_prefix(77));
+    assert!(!executor.drop_parked_prefix(77).expect("a drop"));
     assert_eq!(
         executor
             .read_parked_prefix(77, positions)
@@ -996,8 +996,11 @@ fn a_bound_executor_parks_unparks_reads_admits_restores_and_grafts_a_prefix() {
         "the graft wrote into seat 1"
     );
     assert_eq!(executor.held_blocks(first), 0, "and not into seat 0");
-    assert!(executor.drop_parked_prefix(77));
-    assert!(!executor.drop_parked_prefix(77), "it is gone now");
+    assert!(executor.drop_parked_prefix(77).expect("a drop"));
+    assert!(
+        !executor.drop_parked_prefix(77).expect("a drop"),
+        "it is gone now"
+    );
     fixture.shutdown();
 }
 
@@ -3987,7 +3990,7 @@ fn a_prefix_budget_from_the_composition_reaches_the_store_and_zero_refuses_every
         executor.set_prefix_store_budget(0).is_err(),
         "the budget moved under a parked prefix"
     );
-    assert!(executor.drop_parked_prefix(77));
+    assert!(executor.drop_parked_prefix(77).expect("a drop"));
     executor
         .set_prefix_store_budget(0)
         .expect("an empty store takes a new budget");

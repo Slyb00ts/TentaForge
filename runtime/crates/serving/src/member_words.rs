@@ -500,7 +500,8 @@ impl MirroredWord {
                 executor.unpark_prefix(slot(*seat), *handle).map(drop)
             }
             Self::DropParkedPrefix { handle } => {
-                executor.drop_parked_prefix(*handle);
+                // (a member's answer is its own: the leader's record follows the leader's word)
+                let _dropped = executor.drop_parked_prefix(*handle);
                 Ok(())
             }
             Self::AdmitParkedPrefix {
@@ -746,12 +747,12 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         )
     }
 
-    fn drop_parked_prefix(&mut self, handle: u64) -> bool {
-        // a drop that cannot be told is not made either (review M1): the members' tiers stay alike
+    fn drop_parked_prefix(&mut self, handle: u64) -> ServingResult<bool> {
+        // a drop that cannot be told is not made either (review M1): the members' tiers stay alike, and the refusal is
+        // the caller's (its record stays)
         self.run(&MirroredWord::DropParkedPrefix { handle }, |inner| {
-            Ok(inner.drop_parked_prefix(handle))
+            inner.drop_parked_prefix(handle)
         })
-        .unwrap_or(false)
     }
 
     fn seats_rewind(&self) -> bool {
@@ -1493,7 +1494,10 @@ mod tests {
         assert!(refused.to_string().contains("broken"), "{refused}");
         assert_eq!(stated.borrow().len(), 1, "the later word not stated");
         assert_eq!(ran.borrow().len(), 1, "nor run");
-        assert!(!leader.drop_parked_prefix(3), "a drop refused alike");
+        assert!(
+            leader.drop_parked_prefix(3).is_err(),
+            "a drop refused alike"
+        );
         // an injected fault after the second stated word: stated, not run, the group broken
         let (leading, ran) = Recording::new();
         let (sink, stated, broken) = Listed::new(false);
@@ -1582,7 +1586,7 @@ mod tests {
         );
         assert!(ran.borrow().is_empty(), "nothing ran");
         assert_eq!(broken.borrow().len(), 1);
-        assert!(!cut_off.drop_parked_prefix(1));
+        assert!(cut_off.drop_parked_prefix(1).is_err());
         assert!(cut_off.reserve_seat(seat, 1).is_err());
         assert_eq!(broken.borrow().len(), 1, "broken once");
         let (leading, ran) = Recording::new();

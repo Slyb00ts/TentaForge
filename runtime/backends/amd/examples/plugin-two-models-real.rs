@@ -982,7 +982,7 @@ fn run_prefix(
             identical += 1;
         }
         if parked {
-            executor.drop_parked_prefix(handle);
+            let _dropped = executor.drop_parked_prefix(handle);
         }
         executor
             .release_seat(second)

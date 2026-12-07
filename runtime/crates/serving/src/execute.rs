@@ -1308,9 +1308,11 @@ pub trait ModelStepExecutor: fmt::Debug {
         Ok(None)
     }
 
-    /// Forgets one parked prefix, answering whether this store held it.
-    fn drop_parked_prefix(&mut self, _handle: u64) -> bool {
-        false
+    /// **Forgets one parked prefix, answering whether this store held it**: `Ok(false)` is a copy that is gone (never
+    /// held, given back already, or no model bound), which a caller's record follows; a refusal is a word that failed,
+    /// after which the copy may still stand.
+    fn drop_parked_prefix(&mut self, _handle: u64) -> ServingResult<bool> {
+        Ok(false)
     }
 
     /// **The block grid a swapped-out seat of a model that rewinds is parked on**: the store's
@@ -1359,7 +1361,7 @@ pub trait ModelStepExecutor: fmt::Debug {
             return Ok(false);
         }
         if let Err(refusal) = self.release_seat(slot) {
-            self.drop_parked_prefix(handle);
+            let _dropped = self.drop_parked_prefix(handle);
             return Err(refusal);
         }
         Ok(true)
@@ -1382,19 +1384,19 @@ pub trait ModelStepExecutor: fmt::Debug {
         if restored < positions {
             // A copy shorter than the seat stood at is not that seat: given back, and a miss.
             let _released = self.release_seat(slot);
-            self.drop_parked_prefix(handle);
+            let _dropped = self.drop_parked_prefix(handle);
             return Ok(None);
         }
         if restored > positions && self.seats_rewind() {
             if self.seats_stand_only_at_their_end() {
                 // a cut behind the copy's end would give the whole seat back: a miss, as a shorter copy is
                 let _released = self.release_seat(slot);
-                self.drop_parked_prefix(handle);
+                let _dropped = self.drop_parked_prefix(handle);
                 return Ok(None);
             }
             self.truncate_seat(slot, positions)?;
         }
-        self.drop_parked_prefix(handle);
+        let _dropped = self.drop_parked_prefix(handle);
         Ok(Some(positions))
     }
 
@@ -10434,21 +10436,19 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         Ok((positions != 0).then(|| usize::try_from(positions).unwrap_or(usize::MAX)))
     }
 
-    fn drop_parked_prefix(&mut self, handle: u64) -> bool {
+    fn drop_parked_prefix(&mut self, handle: u64) -> ServingResult<bool> {
         self.flush_commits();
         if self.model_binding.is_none() {
-            return false;
+            return Ok(false);
         }
         self.parked_ahead.retain(|(held, _, _)| *held != handle);
-        let Ok(prefix) = self.prefix_context(RequestSlotId::new(0), handle, 0, 0, 0) else {
-            return false;
-        };
+        let prefix = self.prefix_context(RequestSlotId::new(0), handle, 0, 0, 0)?;
         let answer = self.resources.execution().drop_parked_prefix(&prefix);
         self.capacity.replace(None);
-        if answer.is_err() {
+        answer.map(|held| held == 1).map_err(|refusal| {
             self.forget_capacity();
-        }
-        answer.is_ok_and(|held| held == 1)
+            plugin_refused("dropping a parked prefix", &refusal)
+        })
     }
 
     fn read_parked_prefix(
@@ -12770,6 +12770,41 @@ pub const fn window_reach(window: usize, padding: usize) -> usize {
     window
         .saturating_add(padding)
         .saturating_add(TOP_UP_QUANTUM)
+}
+
+/// **Clears the ring park an open spares** ([`ExecutorFlowRuntime::spared_park`]) when the open ends, by whichever exit:
+/// a park spared past its open would be kept from every later give-back for room.
+struct SparedPark(Rc<Cell<Option<u64>>>);
+
+impl Drop for SparedPark {
+    fn drop(&mut self) {
+        self.0.set(None);
+    }
+}
+
+/// **Who asks for a ring park** ([`ExecutorFlowRuntime::park_ring_seat`]; ADR-0069 amendment of 2026-12-06): the
+/// ladder's rule differs by road.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingPark {
+    /// The idle timer and the watermark: a seat whose park was refused stays warm (they move or park, never drop), and a
+    /// refusal for room is remembered so they do not ask it at every pass ([`RingParkRefusal`]).
+    Idle,
+    /// A request's room or its seating (its own room, a step short of room, another model's want, the joint victims,
+    /// the room road, an open displacing the seat): the park is asked once, its memory never read, and a seat it did
+    /// not take is dropped.
+    Room,
+}
+
+/// **A ring park the device's store refused for room, as the idle roads remember it** (ADR-0069 amendment of
+/// 2026-12-06): the context it was asked for (the seat's residency stamp and positions), how many copies the store had
+/// freed then ([`ExecutorFlowRuntime::note_ring_store_freed`]) and when. It stands only while all three are unchanged
+/// and the idle timer's period has not passed ([`ExecutorFlowRuntime::ring_park_refusal_stands`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RingParkRefusal {
+    stamp: u64,
+    positions: usize,
+    freed: u64,
+    at: std::time::Instant,
 }
 
 /// **What a ring park of `positions` occupies in the device's store**: the seat at its end, in the store's whole blocks
@@ -17622,14 +17657,16 @@ pub struct ExecutorFlowRuntime {
     /// same tokens and must not collide, and a handle that carried its own meaning would be the
     /// second copy of the record above.
     next_handle: std::cell::Cell<u64>,
-    /// **The ring parks the device's store refused, by seat** (ADR-0069 amendment of 2026-12-06): the positions the seat
-    /// held and [`Self::ring_store_freed`] at the refusal. Not asked again until the seat's context or the store changed.
-    ring_park_refused: RefCell<std::collections::HashMap<u32, (usize, u64)>>,
+    /// **The ring parks the device's store refused for room, by seat, as the idle roads remember them** (ADR-0069
+    /// amendment of 2026-12-06, [`RingParkRefusal`]): not asked again by the idle timer or the watermark until the seat's
+    /// context or the store changed or the timer's period passed. Removed when the seat's residency goes.
+    ring_park_refused: RefCell<std::collections::HashMap<u32, RingParkRefusal>>,
     /// **How many times the device's store freed a copy** (a ring park given back or restored, a swapped seat back or
     /// lost): a refused ring park is asked again only after it moved.
     ring_store_freed: Cell<u64>,
-    /// **The ring park an open is restoring**, which no give-back for room takes while the open makes its room.
-    spared_park: Cell<Option<u64>>,
+    /// **The ring park an open is restoring**, which no give-back for room takes while the open makes its room. Cleared
+    /// by [`SparedPark`] at every exit of the open.
+    spared_park: Rc<Cell<Option<u64>>>,
     /// A tick that moves on every use, which is what a least-recently-used eviction compares.
     used_at: std::cell::Cell<u64>,
     /// **The persistent tier: where a prefix goes when host memory gives it up.**
@@ -18313,7 +18350,7 @@ impl ExecutorFlowRuntime {
             next_handle: std::cell::Cell::new(1),
             ring_park_refused: RefCell::new(std::collections::HashMap::new()),
             ring_store_freed: Cell::new(0),
-            spared_park: Cell::new(None),
+            spared_park: Rc::new(Cell::new(None)),
             used_at: std::cell::Cell::new(0),
             stores: RefCell::new(std::collections::BTreeMap::new()),
             keys: RefCell::new(crate::prefix_seal::PrefixKeyRing::default()),
@@ -20882,7 +20919,7 @@ impl ExecutorFlowRuntime {
                     // boundary with one live, only on the quiet pass or with none live, ADR-0069 amendment of 2026-12-06)
                     let rings = self.seats_stand_only_at_their_end();
                     if self.cache_live() && (!rings || quiet || !self.any_seat_live()) {
-                        let _taken = self.take_idle_seat_back(slot)?;
+                        let _taken = self.take_idle_seat_back(slot, RingPark::Idle)?;
                     }
                 } else if !self.enqueue_seat_spill(slot, crate::tier_moves::MoveClass::Idle)? {
                     left_on_device = true;
@@ -21079,7 +21116,7 @@ impl ExecutorFlowRuntime {
                     .map_or(0, |held| held.tokens.len())
             });
             let began = std::time::Instant::now();
-            if !self.take_idle_seat_back(slot)? {
+            if !self.take_idle_seat_back(slot, RingPark::Idle)? {
                 continue;
             }
             if let Ok(executor) = self.executor.try_borrow() {
@@ -23032,8 +23069,10 @@ impl ExecutorFlowRuntime {
         // **a seat that stands only at its end is parked at its end** (ADR-0069 amendment of 2026-12-06, the ring park):
         // a prefix on the chunk grid lies behind its rings' end, which the device refuses (its window dropped), so such
         // a seat is parked whole, at exactly what it holds, in the device's own store, as a swap parks a live one
+        // (a seat displaced by a request or taken for its room: [`RingPark::Room`]; the watermark asks
+        // [`Self::park_ring_seat`] itself)
         if self.seats_stand_only_at_their_end() {
-            let _parked = self.park_ring_seat(slot, keeping, None)?;
+            let _parked = self.park_ring_seat(slot, keeping, None, RingPark::Room)?;
             return Ok(());
         }
         if !self.reusing
@@ -23107,7 +23146,7 @@ impl ExecutorFlowRuntime {
             used,
         };
         if landing != PrefixTier::HostMemory && !self.demote(&mut *executor, &mut record, landing) {
-            executor.drop_parked_prefix(handle);
+            let _dropped = self.drop_store_copy(&mut *executor, handle);
             return Ok(());
         }
         store.push(record);
@@ -23123,8 +23162,13 @@ impl ExecutorFlowRuntime {
     /// store's widest copy, the executor does not say the refusal is about something else
     /// ([`ModelStepExecutor::last_park_short_of_room`]), a give-back freed a copy, and what was given back is still
     /// short of the seat's bytes (one give-back where either size is unknown). The park `sparing` names, and the one an
-    /// open is restoring ([`Self::spared_park`]), are never given back. A refused park is remembered with the seat's
-    /// positions and is not asked again until the context grew or the store freed a copy.
+    /// open is restoring ([`Self::spared_park`]), are never given back.
+    ///
+    /// **`why` says who asks** ([`RingPark`]): the idle timer and the watermark ([`RingPark::Idle`]) keep a seat warm
+    /// whose park was refused, and a refusal the store says is about room ([`ModelStepExecutor::last_park_short_of_room`])
+    /// is remembered for them ([`RingParkRefusal`]), so they do not ask it again until the seat's context changed, the
+    /// store freed a copy or the idle timer's own period passed. A request's room and its seating
+    /// ([`RingPark::Room`]) never read that memory: they ask once and drop the seat where the park did not land.
     ///
     /// Answers whether a park of the seat's whole context stands (it landed now, or a record of exactly that context
     /// stood already); `false` for a seat that holds nothing, one the asking request keeps whole (`keeping`), and a park
@@ -23135,15 +23179,16 @@ impl ExecutorFlowRuntime {
         slot: RequestSlotId,
         keeping: usize,
         sparing: Option<u64>,
+        why: RingPark,
     ) -> ServingResult<bool> {
         if !self.reusing || !self.seats_stand_only_at_their_end() {
             return Ok(false);
         }
-        let Some((wrote, tokens)) = self.residency.try_borrow().ok().and_then(|residency| {
+        let Some((wrote, tokens, stamp)) = self.residency.try_borrow().ok().and_then(|residency| {
             residency
                 .get(slot.get() as usize)
                 .and_then(Option::as_ref)
-                .map(|held| (held.wrote, held.tokens.clone()))
+                .map(|held| (held.wrote, held.tokens.clone(), held.stamp))
         }) else {
             return Ok(false);
         };
@@ -23151,12 +23196,7 @@ impl ExecutorFlowRuntime {
         if positions == 0 || positions <= keeping {
             return Ok(false);
         }
-        let freed_now = self.ring_store_freed.get();
-        if self
-            .ring_park_refused
-            .try_borrow()
-            .is_ok_and(|refused| refused.get(&slot.get()) == Some(&(positions, freed_now)))
-        {
+        if why == RingPark::Idle && self.ring_park_refusal_stands(slot, stamp, positions) {
             return Ok(false);
         }
         let mut store =
@@ -23186,9 +23226,22 @@ impl ExecutorFlowRuntime {
         let handle = self.next_handle.get();
         let parking = std::time::Instant::now();
         let mut given: Option<u64> = None;
-        let refused = |runtime: &Self| {
-            if let Ok(mut refused) = runtime.ring_park_refused.try_borrow_mut() {
-                refused.insert(slot.get(), (positions, runtime.ring_store_freed.get()));
+        // (only a refusal about room is remembered, and only for the idle roads: a word refused for something that may
+        // pass, a `BUSY`, is asked again at the next pass)
+        let refused_for_room = |runtime: &Self, executor: &dyn ModelStepExecutor| {
+            if why == RingPark::Idle
+                && executor.last_park_short_of_room()
+                && let Ok(mut refused) = runtime.ring_park_refused.try_borrow_mut()
+            {
+                refused.insert(
+                    slot.get(),
+                    RingParkRefusal {
+                        stamp,
+                        positions,
+                        freed: runtime.ring_store_freed.get(),
+                        at: std::time::Instant::now(),
+                    },
+                );
             }
         };
         loop {
@@ -23206,14 +23259,13 @@ impl ExecutorFlowRuntime {
                     match gave {
                         Some(freed) => given = Some(given.unwrap_or(0).saturating_add(freed)),
                         None => {
-                            refused(self);
+                            refused_for_room(self, &*executor);
                             return Ok(false);
                         }
                     }
                 }
                 Err(ServingRefusal::ExecutorRefused { .. }) => {
                     self.next_handle.set(handle.saturating_add(1));
-                    refused(self);
                     return Ok(false);
                 }
                 Err(refusal) => {
@@ -23243,37 +23295,81 @@ impl ExecutorFlowRuntime {
 
     /// **Gives back the least recently used ring park** ([`Self::park_ring_seat`]) from the device's store, but never
     /// `sparing`: the store's own LRU, for a newer idle context or a live seat's swap. Answers the bytes the record said
-    /// it held (zero where its size was unknown), or `None` where there was none to give, or the device kept the copy
-    /// (its record then stays).
+    /// it held (zero where its size was unknown), or `None` where there was none to give, or the device's word failed
+    /// (its record then stays, the copy may stand). A record whose copy the device answers gone is removed, frees
+    /// nothing, and the next oldest is given instead.
     fn give_back_oldest_ring_park(
         &self,
         executor: &mut dyn ModelStepExecutor,
         store: &mut Vec<ParkedRecord>,
         sparing: Option<u64>,
     ) -> Option<u64> {
-        let index = store
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| {
-                record.at == PrefixTier::HostMemory && Some(record.handle) != sparing
-            })
-            .min_by_key(|(_, record)| record.used)
-            .map(|(index, _)| index)?;
-        let handle = store.get(index)?.handle;
-        if !executor.drop_parked_prefix(handle) {
-            return None;
+        loop {
+            let index = store
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| {
+                    record.at == PrefixTier::HostMemory && Some(record.handle) != sparing
+                })
+                .min_by_key(|(_, record)| record.used)
+                .map(|(index, _)| index)?;
+            let handle = store.get(index)?.handle;
+            let held = self.drop_store_copy(executor, handle).ok()?;
+            let record = store.swap_remove(index);
+            if held {
+                return Some(record.bytes);
+            }
         }
-        let record = store.swap_remove(index);
-        self.ring_store_freed
-            .set(self.ring_store_freed.get().saturating_add(1));
-        Some(record.bytes)
     }
 
-    /// **The store freed a copy** (a swapped seat back or lost, a restored ring park): a refused ring park may be asked
-    /// again.
+    /// **Gives the copy `handle` names back to the device's store** ([`ModelStepExecutor::drop_parked_prefix`]): the one
+    /// road every copy leaving the store goes through, so a refused ring park may be asked again
+    /// ([`Self::note_ring_store_freed`]) wherever one left, or may have (a failed word). `Ok(false)` is a copy already
+    /// gone.
+    fn drop_store_copy(
+        &self,
+        executor: &mut dyn ModelStepExecutor,
+        handle: u64,
+    ) -> ServingResult<bool> {
+        let answer = executor.drop_parked_prefix(handle);
+        if !matches!(answer, Ok(false)) {
+            self.note_ring_store_freed();
+        }
+        answer
+    }
+
+    /// **The store freed a copy** (a swapped seat back or lost, a restored ring park, any copy given back): a refused
+    /// ring park may be asked again.
     fn note_ring_store_freed(&self) {
         self.ring_store_freed
             .set(self.ring_store_freed.get().saturating_add(1));
+    }
+
+    /// **Whether the idle roads' memory of a ring park refused for room still stands for `slot`'s context**
+    /// ([`RingParkRefusal`]): the same context (its stamp and positions), no copy freed since, and less than the idle
+    /// timer's own period past (the owner's thirty minutes where no timer is set), so a stale memory cannot outlive one
+    /// turn of the timer. A memory that no longer stands is removed.
+    fn ring_park_refusal_stands(&self, slot: RequestSlotId, stamp: u64, positions: usize) -> bool {
+        let Ok(mut refused) = self.ring_park_refused.try_borrow_mut() else {
+            return false;
+        };
+        let Some(refusal) = refused.get(&slot.get()).copied() else {
+            return false;
+        };
+        let period = self
+            .idle_demotion
+            .get()
+            .to_ram
+            .or(crate::prefix_tiers::IdleDemotion::DEFAULT.to_ram)
+            .unwrap_or_default();
+        let stands = refusal.stamp == stamp
+            && refusal.positions == positions
+            && refusal.freed == self.ring_store_freed.get()
+            && refusal.at.elapsed() < period;
+        if !stands {
+            refused.remove(&slot.get());
+        }
+        stands
     }
 
     /// **Whether a seat of this model is live**: the ring park is a synchronous copy whose word settles every live
@@ -23285,12 +23381,17 @@ impl ExecutorFlowRuntime {
             .map_or(true, |active| active.iter().any(|live| *live))
     }
 
-    /// **Takes an idle seat that stands only at its end back only once its whole context is parked**
-    /// ([`Self::park_ring_seat`]): `Ok(true)` where it was parked and cut to nothing, `Ok(false)` where no park
-    /// landed and the seat stays warm (the idle timer, the watermark and the model's own step move or park, never
-    /// drop). A seat that holds no residency is cut, as any seat is (it holds no context to keep).
-    fn take_ring_seat_back(&self, slot: RequestSlotId) -> ServingResult<bool> {
-        if self.seat_holds_residency(slot) && !self.park_ring_seat(slot, 0, None)? {
+    /// **Takes an idle seat that stands only at its end back, its whole context parked first** ([`Self::park_ring_seat`]):
+    /// `Ok(true)` where it was cut to nothing. For the idle timer and the watermark ([`RingPark::Idle`]) only once the
+    /// park landed: where none did, `Ok(false)` and the seat stays warm (they move or park, never drop). For a request's
+    /// room ([`RingPark::Room`]) the park is asked once and the seat is cut whether it landed or not, the ladder's last
+    /// rung: a request never waits on an idle seat that can be neither parked nor cut, and a ring seat dropped is cold,
+    /// never wrong. A seat that holds no residency is cut, as any seat is (it holds no context to keep).
+    fn take_ring_seat_back(&self, slot: RequestSlotId, why: RingPark) -> ServingResult<bool> {
+        if self.seat_holds_residency(slot)
+            && !self.park_ring_seat(slot, 0, None, why)?
+            && why == RingPark::Idle
+        {
             return Ok(false);
         }
         self.cut_idle_seat(slot)?;
@@ -23828,7 +23929,7 @@ impl ExecutorFlowRuntime {
     ) {
         match tier {
             PrefixTier::HostMemory => {
-                executor.drop_parked_prefix(record.handle);
+                let _dropped = self.drop_store_copy(executor, record.handle);
             }
             tier => self.erase_sealed(record, tier),
         }
@@ -24143,10 +24244,11 @@ impl ExecutorFlowRuntime {
             let index = store.iter().position(|record| record.handle == handle)?;
             Some(store.swap_remove(index))
         });
-        if let Some(record) = gone
-            && record.at != PrefixTier::HostMemory
-        {
-            self.erase_sealed(&record, record.at);
+        match gone {
+            // (the device's store no longer holds its copy, or holds it under no record: a refused ring park may fit)
+            Some(record) if record.at == PrefixTier::HostMemory => self.note_ring_store_freed(),
+            Some(record) => self.erase_sealed(&record, record.at),
+            None => {}
         }
     }
 
@@ -24684,7 +24786,7 @@ impl ExecutorFlowRuntime {
             if let Some(handle) = record.handle.take()
                 && let Ok(mut executor) = self.executor.try_borrow_mut()
             {
-                executor.drop_parked_prefix(handle);
+                let _dropped = self.drop_store_copy(&mut *executor, handle);
             }
             self.set_swap_record(slot, Some(record));
         }
@@ -24699,7 +24801,8 @@ impl ExecutorFlowRuntime {
         if let Some(handle) = record.handle
             && let Ok(mut executor) = self.executor.try_borrow_mut()
         {
-            executor.drop_parked_prefix(handle);
+            // (the copy leaves the device's store: a refused ring park may fit now)
+            let _dropped = self.drop_store_copy(&mut *executor, handle);
         }
         self.set_swap_record(slot, None);
         true
@@ -24887,8 +24990,8 @@ impl ExecutorFlowRuntime {
             && let Some(&victim) = self.idle_warm_seats(RequestSlotId::new(u32::MAX)).first()
             && self.cut_rewinding_seat_for_a_give(victim)?
         {
-            // an idle seat that can rewind is cut back (a cut, nothing moved); one that stands only at its end only once
-            // it was parked at its end, else it gives by the ladder below
+            // an idle seat that can rewind is cut back (a cut, nothing moved); one that stands only at its end is parked at
+            // its end first where the device's store takes it
             true
         } else {
             // **an idle seat that cannot rewind, as a giver: the ladder** ([`Self::move_idle_seat_whole`] for its
@@ -24967,9 +25070,7 @@ impl ExecutorFlowRuntime {
                         .executor
                         .try_borrow()
                         .map_or(0, |executor| executor.held_blocks_now(victim));
-                    if !self.take_idle_seat_back(victim)? {
-                        self.drop_idle_seat(victim)?;
-                    }
+                    let _cut = self.take_idle_seat_back(victim, RingPark::Room)?;
                     self.note_room_given("seat", "synchronous", held);
                     true
                 }
@@ -25218,7 +25319,7 @@ impl ExecutorFlowRuntime {
         // **a seat that stands only at its end is parked at its end first where the device's store takes it** (R4 after
         // the ring park was tried, ADR-0069 amendment of 2026-12-06): the drop then loses nothing a later turn reads
         if self.seats_stand_only_at_their_end() {
-            let _parked = self.park_ring_seat(slot, 0, None)?;
+            let _parked = self.park_ring_seat(slot, 0, None, RingPark::Room)?;
         }
         // **cut first, forgotten after, and an executor that cannot be asked gave nothing** (the review of d6b376e93:
         // the residency was forgotten before the cut, and a failed borrow answered `Ok`, so a give was counted with
@@ -25340,7 +25441,13 @@ impl ExecutorFlowRuntime {
             if self.is_active(slot) {
                 continue;
             }
-            let _parked = self.park_what_the_seat_holds(slot, 0, 1, None);
+            // (the watermark is an idle road: a ring seat whose park is refused stays warm, [`RingPark::Idle`])
+            let _parked = if self.seats_stand_only_at_their_end() {
+                self.park_ring_seat(slot, 0, None, RingPark::Idle)
+                    .map(|_| ())
+            } else {
+                self.park_what_the_seat_holds(slot, 0, 1, None)
+            };
             if self.kept_below(slot) {
                 self.cut_idle_seat(slot)?;
                 return Ok(true);
@@ -25351,14 +25458,16 @@ impl ExecutorFlowRuntime {
 
     /// **Takes an idle seat back**: what it holds parked where a tier has room, its residency
     /// forgotten and its region cut to nothing, so its blocks are the pool's again, and answers whether it was cut. A
-    /// seat that has become live again is left alone. **A seat that stands only at its end is cut only once its park
-    /// landed** ([`Self::take_ring_seat_back`]; ADR-0069 amendment of 2026-12-06): where none did it stays warm.
-    fn take_idle_seat_back(&self, slot: RequestSlotId) -> ServingResult<bool> {
+    /// seat that has become live again is left alone. **A seat that stands only at its end is parked at its end first**
+    /// ([`Self::take_ring_seat_back`]; ADR-0069 amendment of 2026-12-06): for the idle roads ([`RingPark::Idle`]) it is
+    /// cut only once its park landed, and stays warm where none did; for a request's room ([`RingPark::Room`]) it is cut
+    /// either way.
+    fn take_idle_seat_back(&self, slot: RequestSlotId, why: RingPark) -> ServingResult<bool> {
         if self.is_active(slot) {
             return Ok(false);
         }
         if self.seats_stand_only_at_their_end() {
-            return self.take_ring_seat_back(slot);
+            return self.take_ring_seat_back(slot, why);
         }
         let _parked = self.park_what_the_seat_holds(slot, 0, 1, None);
         self.cut_idle_seat(slot)?;
@@ -25366,14 +25475,14 @@ impl ExecutorFlowRuntime {
     }
 
     /// **Another model's want takes an idle seat that rewinds by a cut** ([`Self::take_idle_seat_back`]), noting the
-    /// room given, and answers whether it was cut: a seat that stands only at its end is not where its park did not
-    /// land, and then gives by the ladder's rungs.
+    /// room given, and answers whether it was cut: a seat that stands only at its end is parked at its end first, and
+    /// cut whether its park landed or not (a want is a request's room, [`RingPark::Room`]).
     fn cut_rewinding_seat_for_a_give(&self, victim: RequestSlotId) -> ServingResult<bool> {
         let held = self
             .executor
             .try_borrow()
             .map_or(0, |executor| executor.held_blocks_now(victim));
-        if !self.take_idle_seat_back(victim)? {
+        if !self.take_idle_seat_back(victim, RingPark::Room)? {
             return Ok(false);
         }
         self.note_room_given("seat", "synchronous", held);
@@ -25801,10 +25910,8 @@ impl ExecutorFlowRuntime {
                     let mut may_give = false;
                     for seat in givers {
                         if !asynchronous {
-                            if !self.take_idle_seat_back(seat)? {
-                                // a ring seat no park took: dropped, its park refused (R4)
-                                self.drop_idle_seat(seat)?;
-                            }
+                            // (a ring seat no park took is dropped, its park refused: R4)
+                            let _cut = self.take_idle_seat_back(seat, RingPark::Room)?;
                             given = true;
                         } else if self
                             .enqueue_seat_spill(seat, crate::tier_moves::MoveClass::Request)?
@@ -25885,15 +25992,14 @@ impl ExecutorFlowRuntime {
                     // back (decided first, all at once) and the room asked again: each prefix is
                     // then the last holder of its blocks and goes like any cached prefix.
                     let victims = joint_victims(gap, cached_frees, &idle, &shared_idle);
-                    // (a seat that stands only at its end is cut only once its park landed: the ring park of ADR-0069's
-                    // amendment of 2026-12-06; where none of them was, the request waits as for no victim)
+                    // (a seat that stands only at its end is parked at its end first, the ring park of ADR-0069's amendment
+                    // of 2026-12-06, and cut whether it landed or not: the request never waits on an idle seat that can
+                    // be neither parked nor cut)
                     let rings = self.seats_stand_only_at_their_end();
                     let mut cut = false;
                     for victim in victims {
                         if rings {
-                            if !self.park_ring_seat(victim, 0, None)? {
-                                continue;
-                            }
+                            let _parked = self.park_ring_seat(victim, 0, None, RingPark::Room)?;
                         } else {
                             let _parked =
                                 self.park_what_the_seat_holds(victim, 0, chunk_tokens, None);
@@ -26894,6 +27000,11 @@ impl ExecutorFlowRuntime {
         if let Ok(mut unnamed) = self.unnamed_refusals.try_borrow_mut() {
             unnamed.remove(&slot.get());
         }
+        // the idle roads' memory of its refused ring park described the context that went (ADR-0069 amendment of
+        // 2026-12-06)
+        if let Ok(mut refused) = self.ring_park_refused.try_borrow_mut() {
+            refused.remove(&slot.get());
+        }
         // **and the give it was part of, where its retire has not answered** (the review of c0ccd85d1: a seat owed
         // its retire was taken by a new request before the boundary, the entry stood for that request's whole
         // life, every boundary retired cold seats and a request that truly never fits was held at the wait): the
@@ -27134,7 +27245,7 @@ impl ExecutorFlowRuntime {
                 let taken = self
                     .enqueue_seat_spill(victim, crate::tier_moves::MoveClass::Request)
                     .unwrap_or(false)
-                    || matches!(self.take_idle_seat_back(victim), Ok(true));
+                    || matches!(self.take_idle_seat_back(victim, RingPark::Room), Ok(true));
                 if taken {
                     ask.seats_given = true;
                     gave = true;
@@ -27237,7 +27348,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // 500, `encode_features answered busy`). Only such a seat: one a residency describes read no image row, and
         // it is the open's to park, cut or leave as it was where the request is refused for room.
         if !self.seat_holds_residency(slot) {
-            let _cut = self.take_idle_seat_back(slot)?;
+            let _cut = self.take_idle_seat_back(slot, RingPark::Room)?;
         }
         // Marked before anything is written: from here to `release_images` this seat is not
         // reused, attached to or published (ADR-0065 §5).
@@ -27384,12 +27495,13 @@ impl FlowRuntime for ExecutorFlowRuntime {
         // admitted first and holds its seat; a newcomer taking the blocks it waits for would be
         // the starvation the swap exists to bound. Refused before anything is touched, so the
         // newcomer waits at the head of its queue like any request the pool cannot hold now.
+        // (no ring park is spared past the open that restores it, by any exit: an open refused before its restore, or
+        // after it, spares nothing more)
+        let _spared = SparedPark(Rc::clone(&self.spared_park));
         if let Some(refusal) = self.held_for_swapped(&plan) {
             return Err(refusal);
         }
         self.note_snapshot_store(chunk_tokens);
-        // (no ring park is spared past the open that restores it: one refused before its restore spares nothing more)
-        self.spared_park.set(None);
         // **The best prefix this seat can be given, from the seat itself or from the RAM tier.**
         // **A request with images reuses nothing** (ADR-0065 §5): every image spells the same pad
         // ids, so no resident prefix, parked copy or published prefix can be known to hold this
@@ -27622,7 +27734,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
             self.touch_parked(handle);
             // spared until it is in the seat: the reserve below may give idle ring seats for room
             self.spared_park.set(Some(handle));
-            if let Err(refusal) = self.park_ring_seat(plan.slot, 0, Some(handle)) {
+            if let Err(refusal) = self.park_ring_seat(plan.slot, 0, Some(handle), RingPark::Room) {
                 self.set_active(plan.slot, false);
                 return Err(refusal);
             }
@@ -27769,13 +27881,13 @@ impl FlowRuntime for ExecutorFlowRuntime {
             {
                 // **a ring park restored goes back to the device's store** (as a swapped seat's copy does once it is
                 // in the seat): the context stands in the seat again, and is parked anew when it leaves. The record
-                // goes only with the copy: where the executor cannot be asked both stay, and the store's LRU takes them
-                if executor.drop_parked_prefix(handle) {
-                    drop(executor);
+                // goes with the copy, or where the device answers it gone already; only a failed word keeps both, and
+                // the store's LRU takes them
+                let dropped = self.drop_store_copy(&mut *executor, handle);
+                drop(executor);
+                if dropped.is_ok() {
                     self.forget_parked(handle);
-                    self.note_ring_store_freed();
                 } else {
-                    drop(executor);
                     self.touch_parked(handle);
                 }
             } else {
@@ -29262,8 +29374,23 @@ impl ExecutorFlowRuntime {
         &self,
         slot: RequestSlotId,
         sparing: Option<u64>,
+        why: RingPark,
     ) -> ServingResult<bool> {
-        self.park_ring_seat(slot, 0, sparing)
+        self.park_ring_seat(slot, 0, sparing, why)
+    }
+
+    /// [`Self::spared_park`], for a test of the open's exits.
+    pub(crate) fn spared_park_for_test(&self) -> Option<u64> {
+        self.spared_park.get()
+    }
+
+    /// Moves every remembered ring-park refusal `by` into the past, for a test of the idle timer's period.
+    pub(crate) fn age_ring_park_refusals_for_test(&self, by: std::time::Duration) {
+        if let Ok(mut refused) = self.ring_park_refused.try_borrow_mut() {
+            for refusal in refused.values_mut() {
+                refusal.at = refusal.at.checked_sub(by).unwrap_or(refusal.at);
+            }
+        }
     }
 
     /// [`Self::best_prefix`], for a test.
