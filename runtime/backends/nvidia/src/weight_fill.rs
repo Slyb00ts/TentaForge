@@ -1435,22 +1435,39 @@ impl WeightFill {
         self.destinations.contains_key(name)
     }
 
-    /// **How `name`'s record arrives, laid on each of its destinations** (`plugin::resident_weights::layout_of`): a
-    /// plane's storage is the plane forms' layout; a form that takes the bytes as they are takes a plane of the elements
-    /// its pull reads (an `f32` vector, a half-precision table) as rows, and refuses any other before a byte arrives.
+    /// **How `name`'s record of `dimensions` (ggml's order, the innermost first) arrives, laid on each of its
+    /// destinations** (`plugin::resident_weights::layout_of`): a plane's storage is the plane forms' layout; a form that
+    /// takes the bytes as they are takes a plane of the elements its pull reads (an `f32` vector, a half-precision
+    /// table) as rows, and refuses any other before a byte arrives. A plane form's rows and columns are the record's own,
+    /// as the whole road holds the matrix it reads: its columns the inner dimensions and its rows the outer ones.
     ///
     /// # Errors
-    /// No destination names `name`, or a destination that cannot take the record's bytes.
-    pub(crate) fn lay_out(&mut self, name: &str, layout: RowLayout) -> R<()> {
+    /// No destination names `name`, a destination that cannot take the record's bytes, or a plane form of another shape.
+    pub(crate) fn lay_out(&mut self, name: &str, layout: RowLayout, dimensions: &[u64]) -> R<()> {
         for destination in self
             .destinations
             .get_mut(name)
             .ok_or_else(|| EngineError(format!("no destination names {name}")))?
         {
-            let plane_form = matches!(
-                destination.transform.product,
-                WeightForm::F16Tiles { .. } | WeightForm::F32Rows { .. }
-            );
+            let planned = match destination.transform.product {
+                WeightForm::F16Tiles { rows, columns, .. }
+                | WeightForm::F32Rows { rows, columns } => {
+                    Some((u64::from(rows), u64::from(columns)))
+                }
+                _ => None,
+            };
+            if let Some((rows, columns)) = planned {
+                let split = (0..=dimensions.len()).any(|at| {
+                    dimensions[..at].iter().product::<u64>() == columns
+                        && dimensions[at..].iter().product::<u64>() == rows
+                });
+                if !split {
+                    return Err(EngineError(format!(
+                        "{name} of dimensions {dimensions:?} is not {rows} rows of {columns}"
+                    )));
+                }
+            }
+            let plane_form = planned.is_some();
             destination.transform.layout = match layout {
                 RowLayout::Plane(_) if plane_form => layout,
                 RowLayout::Plane(stored) => match (stored, destination.pull) {
@@ -2340,8 +2357,21 @@ mod tests {
                     let mut runs = WeightFill::default();
                     runs.name_host("m", whole_length, (form, Pull::F32Matrix))
                         .expect("named");
-                    runs.lay_out("m", RowLayout::Plane(stored))
-                        .expect("laid out");
+                    assert!(
+                        runs.lay_out(
+                            "m",
+                            RowLayout::Plane(stored),
+                            &[2 * columns as u64, rows as u64 / 2]
+                        )
+                        .is_err(),
+                        "a record of the same size and another shape"
+                    );
+                    runs.lay_out(
+                        "m",
+                        RowLayout::Plane(stored),
+                        &[columns as u64, rows as u64],
+                    )
+                    .expect("laid out");
                     for pair in cuts.windows(2) {
                         let (from, to) = (pair[0], pair[1]);
                         runs.place("m", (from * row) as u64, &arriving[from * row..to * row])

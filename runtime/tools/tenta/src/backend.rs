@@ -3600,9 +3600,9 @@ const fn memory_shared_by(integrated: Option<bool>, by_architecture: Option<bool
 /// in an arena of that whole length and builds its weights from it at the seal holds both together until the seal ends
 /// (NVIDIA, by Spark's reading of 2026-11-19 on the GB10: about 38 GB against 19.4 GB of weights for the 27B Q4_K_M); on
 /// a card that shares the host's memory the arena is the card's memory, on a discrete card host memory. **NVIDIA stages
-/// only where `whole_arena`** (Gemma 4's program, or a load spanned over several cards): every other load of it places
-/// each weights write in its engine's buffers as it arrives and holds its constants alone (Spark, 2026-12-07: the 27B
-/// Q4_K_M's start held 4.5 GB of host memory at its peak where it held 22.3 GB). **A row a
+/// only where `whole_arena`** (a load spanned over several cards): every load of one card places each weights write in
+/// its engine's buffers as it arrives and holds its constants alone (Spark, 2026-12-07: the 27B Q4_K_M's start held
+/// 4.5 GB of host memory at its peak where it held 22.3 GB; Gemma 4's program since the same series). **A row a
 /// backend, each stated by its own session from its code**: `(0, 0)` for AMD, the Apple GPU and the CPU until theirs
 /// answer. The host holds the instant to the device's room before the load
 /// ([`crate::memory_ceiling::LoadPeak`]). **Whether the card's memory is the host's** is, for this row, the driver's

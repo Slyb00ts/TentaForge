@@ -1068,9 +1068,14 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         if !cut.fill.names_tensor(&source.name) {
             continue;
         }
-        let layout = crate::plugin::resident_weights::layout_of(source).map_err(not_computed)?;
+        // Gemma 4's program reads its records row-major as they lie, whatever their encoding
+        let layout = if view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
+            crate::weight_fill::RowLayout::Rows
+        } else {
+            crate::plugin::resident_weights::layout_of(source).map_err(not_computed)?
+        };
         cut.fill
-            .lay_out(&source.name, layout)
+            .lay_out(&source.name, layout, &source.source_dimensions)
             .map_err(not_computed)?;
     }
     let placing = crate::plugin::placing::Placing::new(

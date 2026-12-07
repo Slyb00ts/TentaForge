@@ -73,6 +73,26 @@ impl<'a, A: NvidiaArena> ResidentWeights<'a, A> {
         }
     }
 
+    /// **The bytes of the record `name` as its span stores them** (Gemma 4's program reads its records as they lie).
+    ///
+    /// # Errors
+    /// A record the metadata does not name, one past its span, or the arena's refusal.
+    pub(crate) fn record_bytes(&self, name: &str) -> R<Vec<u8>> {
+        let source = source_named(self.sources, name)
+            .ok_or_else(|| EngineError(format!("no resident tensor {name}")))?;
+        let at = self.placed(source)?;
+        let mut bytes = vec![
+            0_u8;
+            usize::try_from(source.destination_length).map_err(|_| EngineError(
+                format!("{name}: a length past the address space")
+            ))?
+        ];
+        self.arena
+            .read_at(at, &mut bytes)
+            .map_err(|refusal| EngineError(refusal.to_string()))?;
+        Ok(bytes)
+    }
+
     /// The record of `name`, held to destination encoding `encoding`.
     fn record(&self, name: &str, encoding: u32) -> R<&'a ResidentMetadataSource> {
         let source = source_named(self.sources, name)

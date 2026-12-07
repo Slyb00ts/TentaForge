@@ -672,10 +672,9 @@ impl<A: NvidiaArena> crate::dense::Gemma4Source for SealedImage<'_, A> {
 }
 
 /// **Whether a load of the profile named `name` places its weights in its engine's buffers as they arrive** (its arena
-/// its constants alone): every one-card engine cut by [`cut_engine`]; Gemma 4's program and a voice read a sealed arena.
+/// its constants alone): every one-card engine cut by [`cut_engine`], Gemma 4's program included; a voice reads a sealed arena.
 pub(crate) fn streams(name: &str) -> bool {
-    name != crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
-        && name != crate::plugin::model_load::NVIDIA_VOICE_PROFILE
+    name != crate::plugin::model_load::NVIDIA_VOICE_PROFILE
 }
 
 /// **How an engine's tensors are read whole from a load's records** (the whole road's read, and a streamed load's
@@ -687,6 +686,8 @@ pub(crate) enum WholePull {
     Whisper,
     Tower,
     PostNorm,
+    /// A record as its span stores it (Gemma 4's program).
+    Record,
 }
 
 impl WholePull {
@@ -702,6 +703,9 @@ impl WholePull {
             Self::Whisper => crate::whisper::whisper_pull(weights, name, pull),
             Self::Tower => crate::vision::tower_pull(weights, name, pull),
             Self::PostNorm => crate::vision::pull_tensor(weights, name, pull),
+            Self::Record => weights
+                .record_bytes(name)
+                .map(crate::weight_fill::Pulled::Bytes),
         }
     }
 }
@@ -745,6 +749,34 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
 )> {
     let mut weights = ResidentWeights::of(sealed);
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
+    // **Gemma 4's program**: a half-precision pool, under the one byte budget where the plan names it; its cut reads
+    // the image's constants alone (the layers' output scales, the rotary factors), in place, and its records arrive as
+    // they lie
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
+        if kv_e4m3 {
+            return Err(NvidiaRefusal::NotComputed(
+                placement::GEMMA4_HALF_POOL.to_owned(),
+            ));
+        }
+        let source = SealedImage {
+            arena: &sealed.arena,
+            spans: [sealed.weights_span, sealed.constants_span],
+        };
+        return crate::dense::DenseEngine::cut_gemma4(
+            card,
+            &sealed.metadata,
+            &source,
+            limits,
+            one_budget,
+        )
+        .map(|cut| {
+            (
+                cut.map(|engine| NvidiaResidentEngine::Dense(Box::new(engine))),
+                WholePull::Record,
+            )
+        })
+        .map_err(not_computed);
+    }
     if sealed.profile.name == crate::plugin::model_load::NVIDIA_WHISPER_PROFILE {
         let speech = sealed.metadata.speech.as_ref().ok_or_else(|| {
             NvidiaRefusal::NotComputed("a Whisper model carries the speech block".to_owned())
@@ -915,35 +947,12 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     attention: crate::encoder::EncoderAttention,
 ) -> NvidiaResult<NvidiaResidentEngine> {
     let not_computed = |error: EngineError| NvidiaRefusal::NotComputed(error.0);
-    // **Gemma 4's text program on the dense engine** (profile kind 16, ADR-0016 amendment of 2026-12-02): one card, a
-    // half-precision pool, built from the sealed arena's two spans, read in place one tensor at a time as the image the program reads (each source
-    // at its destination offset in its span), its pool under the one byte budget where the plan names it
-    if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE {
-        if cards.is_some() {
-            return Err(NvidiaRefusal::NotComputed(
-                placement::GEMMA4_ONE_CARD.to_owned(),
-            ));
-        }
-        if kv_e4m3 {
-            return Err(NvidiaRefusal::NotComputed(
-                placement::GEMMA4_HALF_POOL.to_owned(),
-            ));
-        }
-        // (the image reads the sealed arena in place, one tensor at a time: a whole read-back of its weights span held a
-        // second copy of them beside the arena, 34.0 GiB of the GB10's host memory for the 31B's 17.6 GB, 2026-12-06)
-        let source = SealedImage {
-            arena: &sealed.arena,
-            spans: [sealed.weights_span, sealed.constants_span],
-        };
-        return crate::dense::DenseEngine::from_gemma4(
-            card,
-            &sealed.metadata,
-            &source,
-            limits,
-            one_budget,
-        )
-        .map(|engine| NvidiaResidentEngine::Dense(Box::new(engine)))
-        .map_err(not_computed);
+    // **Gemma 4's text program on the dense engine** (profile kind 16, ADR-0016 amendment of 2026-12-02) runs on one
+    // card ([`cut_engine`] cuts it, its records read whole and in place one at a time)
+    if sealed.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE && cards.is_some() {
+        return Err(NvidiaRefusal::NotComputed(
+            placement::GEMMA4_ONE_CARD.to_owned(),
+        ));
     }
     let Some(cards) = cards else {
         let (cut, pull) = cut_engine(

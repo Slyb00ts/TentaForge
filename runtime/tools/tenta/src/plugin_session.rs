@@ -7744,7 +7744,7 @@ impl PluginHost {
             self.chosen,
             artifact.resident_weight_bytes(),
             card,
-            artifact.gemma4_text() || plan.span.is_some(),
+            plan.span.is_some(),
         );
         // **a backend that stages nothing is not checked at all** (the review of fb0342a71, High 1)
         if card_stage == 0 && host_stage == 0 {

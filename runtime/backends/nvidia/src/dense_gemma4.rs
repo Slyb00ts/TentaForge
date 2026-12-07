@@ -68,7 +68,7 @@ use crate::engine::{
 };
 use crate::kernel::LaunchConfig;
 use crate::kernel::Target;
-use crate::weight_fill::{Pull, Pulled, WeightFill, WeightForm};
+use crate::weight_fill::{EngineCut, Pull, Pulled, WeightFill, WeightForm};
 use tenta_quant::Q6_K_BLOCK_BYTES;
 
 /// **The refusal of a staged pass of Gemma 4's program** (a request past the card and the host store, staged from the
@@ -868,6 +868,25 @@ impl DenseEngine {
         limits: EngineLimits,
         one_budget: bool,
     ) -> R<Self> {
+        let image = Image { metadata, source };
+        Self::cut_gemma4(card, metadata, source, limits, one_budget)?
+            .filled_with(&mut |name, _| image.record_bytes(name).map(Pulled::Bytes))
+    }
+
+    /// **Gemma 4's program cut, for its weights to be placed as they arrive** ([`EngineCut`]): what
+    /// [`Self::from_gemma4`] builds, every buffer allocated and the engine assembled, its matrices and vectors named in
+    /// the cut's fill as their records store them, row-major. `source` is read for the constants alone (the layers'
+    /// output scales and the rotary factors): a load cuts it over its constants span before its first weights write.
+    ///
+    /// # Errors
+    /// As [`Self::from_gemma4`], but a source's weights.
+    pub(crate) fn cut_gemma4(
+        card: &Arc<Card>,
+        metadata: &ResidentMetadata,
+        source: &dyn Gemma4Source,
+        limits: EngineLimits,
+        one_budget: bool,
+    ) -> R<EngineCut<Self>> {
         let weights_held = held::Held::open(card, held::HeldKind::Weights);
         let steps_held = held::Held::open(card, held::HeldKind::Steps);
         let t = target_of(card)?;
@@ -1216,16 +1235,16 @@ impl DenseEngine {
             ]);
         }
         let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?)?;
-        // every buffer is cut: the weights are written now, before anything reads them
-        fill.fill_with(&mut |name, _| image.record_bytes(name).map(Pulled::Bytes))?;
-        Self::assemble(
+        // every buffer is cut and nothing is launched: the weights are written into `fill` before anything reads them
+        let engine = Self::assemble(
             card,
             limits,
             DenseProgram::Gemma4(Box::new(part)),
             (pools, maps),
             (buffers, None),
             (weights_held, steps_held),
-        )
+        )?;
+        Ok(EngineCut::of(engine, fill))
     }
 
     /// **Queues Gemma 4's forward pass** for `m` rows of `per_seat` a seat on the engine's stream, the logits of the rows
