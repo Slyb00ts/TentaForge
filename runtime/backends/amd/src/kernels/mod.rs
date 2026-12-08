@@ -22,6 +22,8 @@ pub mod dspine;
 pub mod fp8_channel;
 #[cfg(test)]
 mod fp8_channel_device_tests;
+// which packets of a chain acquire: the dispatches' stated ranges (2026-12-08)
+pub(crate) mod fences;
 pub mod gemm;
 // the engine core of Gemma 4 (ADR-0016 amendment of 2026-12-02, slice 5); the Plugin ABI's road to it is the next step
 #[cfg_attr(not(test), allow(dead_code))]
@@ -32,6 +34,8 @@ mod gemma4_device_tests;
 pub(crate) mod gemma4_engine_device_tests;
 #[cfg(test)]
 mod gemma4_fp8_prompt_device_tests;
+#[cfg(test)]
+mod gemma4_gelu_device_tests;
 #[cfg(test)]
 mod gemma4_head_norm_device_tests;
 pub mod group;

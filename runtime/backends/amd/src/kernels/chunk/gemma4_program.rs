@@ -1576,6 +1576,7 @@ mod tests {
         // on the load: the head norm's, or the norm's chain)
         assert!(flat.contains(
             "let (kernel, (chain, workgroups)) = head_norms(&[keys, values, queries])?; \
+             self.state_next(&chained_addresses(&[keys, values, queries]), false); \
              self.runner.push_loading(kernel, workgroups, &chain, load)?;"
         ));
         // and the runner's plain push is reached only through the program's one wrapper

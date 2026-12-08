@@ -996,6 +996,48 @@ impl NormArguments {
     pub(crate) const fn workgroups(&self) -> u32 {
         self.segments
     }
+
+    /// **The addresses it reads and writes** (zero where an argument is absent), and whether it writes the paged pool:
+    /// the input, the weights, the scale, the angle table and the row table read, the output read where it adds into it
+    /// or a second norm reads it, the second norm's weight; the output, the tile, the FP8 codes and token scales and
+    /// the second norm's output written.
+    pub(crate) fn addresses(&self) -> Addresses {
+        let (then_weight, then_out) = self.then.unwrap_or((0, 0));
+        let (angles, rotary_table) = self
+            .rotary
+            .map_or((0, 0), |(angles, _, table)| (angles, table));
+        let pool_table = self.pool.map_or(0, |(.., table, _)| table);
+        let (codes, scales) = self.codes.unwrap_or((0, 0));
+        let out_read = if self.add || self.then.is_some() {
+            self.out
+        } else {
+            0
+        };
+        Addresses {
+            reads: vec![
+                self.x,
+                self.weight,
+                self.scale,
+                out_read,
+                then_weight,
+                angles,
+                rotary_table,
+                pool_table,
+            ],
+            writes: vec![self.out, self.tile, codes, scales, then_out],
+            pool: self.pool.is_some(),
+        }
+    }
+}
+
+/// **What one dispatch's arguments name** (`kernels::fences`): the addresses it reads and writes, zero where an
+/// argument is absent, and whether it writes the paged key/value pool (reached through a row table, which the reads
+/// name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Addresses {
+    pub(crate) reads: Vec<u64>,
+    pub(crate) writes: Vec<u64>,
+    pub(crate) pool: bool,
 }
 
 /// **One GELU gate's arguments**: `out[i] = gelu(gate[i]) · other[j]` over `count` values, `j = i` or, with
@@ -1128,6 +1170,16 @@ impl GeluArguments {
 
     pub(crate) fn workgroups(&self) -> u32 {
         self.count.div_ceil(GEMMA4_GELU_THREADS as u32)
+    }
+
+    /// **The addresses it reads and writes** (zero where an argument is absent): the gate and the other operand read,
+    /// the output and the tile written.
+    pub(crate) fn addresses(&self) -> Addresses {
+        Addresses {
+            reads: vec![self.gate, self.other],
+            writes: vec![self.out, self.tile],
+            pool: false,
+        }
     }
 }
 

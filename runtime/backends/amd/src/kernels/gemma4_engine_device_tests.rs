@@ -2156,6 +2156,36 @@ fn one_seat_step_stamped(model: &str) {
     }
 }
 
+/// **The packets of a one-seat decode step that acquire nothing** (`kernels::fences`, a diagnostic): eight decode steps
+/// past a 2,048-token prompt on the first card, the packets published and those that skipped their acquire.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn gemma4_31b_one_seat_steps_skip_their_acquires_diagnostic() {
+    for model in [E2B, THIRTY_ONE] {
+        let context = NativeContext::open(crate::discovery::Device::First).expect("card 0");
+        let image = Image::read(model);
+        let (mut engine, seat) = one_seat_past_a_prompt(&context, &image);
+        let before = engine.engine.acquires_skipped();
+        for at in 2_048..2_048 + 8 {
+            let token = [tokens(1, at as u64)[0]];
+            engine
+                .step(&[Ask {
+                    seat,
+                    tokens: &token,
+                    first: at,
+                    logits: true,
+                }])
+                .expect("a decode step");
+        }
+        let after = engine.engine.acquires_skipped();
+        println!(
+            "gemma4_acquires model={model} steps=8 packets={} skipped={}",
+            after.1 - before.1,
+            after.0 - before.0
+        );
+    }
+}
+
 fn one_seat_step_by_family(model: &str) {
     one_seat_step_by_family_on(model, crate::discovery::Device::First);
 }

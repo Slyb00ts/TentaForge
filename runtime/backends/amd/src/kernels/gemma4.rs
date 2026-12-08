@@ -29,6 +29,7 @@
 
 use super::chunk::TensorState;
 use super::chunk::{COPY_QUAD_BYTES, COPY_QUADS_PER_WORKGROUP, dense_geometry_of};
+use super::fences::Access;
 use super::group::frame::{GroupFrame, SegmentRoad};
 use super::product::{Product, batch_width, matrix_product, q6_tile_column};
 use super::program::{Dispatch, Program};
@@ -41,7 +42,7 @@ use super::selection::{
 };
 use super::whisper_runner::{CHAIN_LANES, GROUP_WAVE_DISPATCHES, WhisperRunner};
 use crate::emitter::gemma4_program::{
-    GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
+    Addresses, GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
     NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
     TiledShape, attention_for_rows, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
@@ -50,6 +51,7 @@ use crate::emitter::gemma4_program::{
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 use std::io;
+use std::ops::Range;
 use tenta_core_types::ModelShape;
 use tenta_core_types::encoding_code::{BF16_RESIDENT, MXFP4_RESIDENT, Q4_0_SOURCE};
 use tenta_device::plugin::repr::{GreedyPickRepr, SampledPickRepr, SamplingParamsRepr};
@@ -3250,6 +3252,85 @@ impl Gemma4Engine {
         self.next_beside = true;
     }
 
+    /// **The engine's own memory, a range a buffer**: the scratch buffers, the constants, the angle tables, the
+    /// attention's records and spread region, the FP8 prompt's operand, the weights.
+    fn extents(&self) -> Vec<Range<u64>> {
+        let scratch = &self.scratch;
+        let mut held: Vec<Range<u64>> = [
+            &scratch.tokens,
+            &scratch.row_table,
+            &scratch.state,
+            &scratch.kept,
+            &scratch.normed,
+            &scratch.tile,
+            &scratch.query,
+            &scratch.query_normed,
+            &scratch.key_normed,
+            &scratch.value_normed,
+            &scratch.attended,
+            &scratch.projected,
+            &scratch.gate,
+            &scratch.up,
+            &scratch.inputs,
+            &scratch.kept_inputs,
+            &scratch.first,
+            &scratch.second,
+            &scratch.small,
+            &scratch.head,
+            &scratch.logits,
+            &scratch.chain_ids,
+            &self.constants,
+            &self.angles,
+            &self.records,
+            &self.spread,
+        ]
+        .into_iter()
+        .chain(
+            self.fp8_prompt
+                .iter()
+                .flat_map(|fp8| [&fp8.codes, &fp8.scales]),
+        )
+        .map(|buffer| buffer.va()..buffer.va() + buffer.size() as u64)
+        .collect();
+        held.push(self.weights.card..self.weights.card + self.weights.card_bytes);
+        if let Some((table, bytes)) = self.weights.table {
+            held.push(table..table + bytes);
+        }
+        held
+    }
+
+    /// **The packets published that acquired nothing, and every packet published** (`WhisperRunner`'s counts).
+    #[cfg(test)]
+    pub(crate) const fn acquires_skipped(&self) -> (u64, u64) {
+        (self.runner.skipped_acquires(), self.runner.dispatched())
+    }
+
+    /// **States what the next dispatch reads and writes** (`WhisperRunner::access_next`): the engine's memory holding
+    /// each nonzero address of `addresses` (the pool, which the engine does not own, as [`GEMMA4_POOL_RANGE`]).
+    /// Nothing is stated where an address lies outside the engine's memory: the dispatch then acquires.
+    fn state_next(&mut self, addresses: &Addresses, reads_pool: bool) {
+        let held = self.extents();
+        // (the buffer holding each nonzero address; `None` where one lies outside the engine's memory)
+        let extents = |list: &[u64]| -> Option<Vec<Range<u64>>> {
+            list.iter()
+                .filter(|va| **va != 0)
+                .map(|va| held.iter().find(|range| range.contains(va)).cloned())
+                .collect()
+        };
+        let (Some(mut reads), Some(mut writes)) =
+            (extents(&addresses.reads), extents(&addresses.writes))
+        else {
+            return;
+        };
+        if reads_pool {
+            reads.push(GEMMA4_POOL_RANGE);
+        }
+        if addresses.pool {
+            writes.push(GEMMA4_POOL_RANGE);
+        }
+        self.runner.access_next(Access::new(reads, writes));
+    }
+
     /// **`values` (rows of `k`) into the products' half-precision tile**: the dense engine's `PrefillHalf` over the
     /// pass's width ([`batch_width`]). The tile's rows past `rows` hold what lies past the values here, and an earlier
     /// tile's halves where a norm or a gate wrote the tile ([`NormArguments::tiling`], [`GeluArguments::tiling`] write
@@ -3313,6 +3394,15 @@ impl Gemma4Engine {
         self.fp8_codes_current = false;
         if plane.kind == Kind::Mxfp4 && !self.next_beside && !folded {
             let blocks = rows * plane.columns / 32;
+            let tile = self.scratch.tile.va();
+            self.state_next(
+                &Addresses {
+                    reads: vec![tile],
+                    writes: vec![tile],
+                    pool: false,
+                },
+                false,
+            );
             self.dense(&Dispatch {
                 program: Program::MxQuantizeHalf,
                 barrier: true,
@@ -3332,9 +3422,16 @@ impl Gemma4Engine {
         } else {
             None
         };
+        // (a product reads its plane and the tile, and writes its output)
+        let product = Addresses {
+            reads: vec![weights, self.scratch.tile.va()],
+            writes: vec![out],
+            pool: false,
+        };
         if let Some(dispatch) = column {
             self.runner
                 .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
+            self.state_next(&product, false);
             return self.dense(&dispatch);
         }
         let tokens = if rows == 1 && dense.kind == Kind::Q40 {
@@ -3355,6 +3452,7 @@ impl Gemma4Engine {
         })?;
         self.runner
             .name_next(|| format!("{:?}:{}x{}", plane.kind, plane.rows, plane.columns));
+        self.state_next(&product, false);
         self.dense(&dispatch)
     }
 
@@ -3543,6 +3641,7 @@ impl Gemma4Engine {
         if let Some(offset) = scale {
             args = args.scaled_by(self.constants.va() + offset);
         }
+        self.state_next(&args.addresses(), false);
         self.push(args.kernel(), args.workgroups(), &args.kernarg())
     }
 
@@ -3580,6 +3679,7 @@ impl Gemma4Engine {
             args = args.quantizing_tile().map_err(argument)?;
         }
         let (args, codes) = self.norm_codes(args, reader, rows)?;
+        self.state_next(&args.addresses(), false);
         self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
         self.tile_quantized = quantized;
         self.fp8_codes_written = codes;
@@ -4214,9 +4314,11 @@ impl Gemma4Engine {
                 .and_then(|args| args.reading_rows(heads_a_row as u64))
                 .map_err(argument)?;
                 let (kernel, (chain, workgroups)) = head_norms(&[keys, values, queries])?;
+                self.state_next(&chained_addresses(&[keys, values, queries]), false);
                 self.runner.push_loading(kernel, workgroups, &chain, load)?;
             } else {
                 let (kernel, (chain, workgroups)) = head_norms(&[queries])?;
+                self.state_next(&queries.addresses(), false);
                 self.push(kernel, workgroups, &chain)?;
             }
             // the tiled attention: one record a segment of the piece's rows (each a seat's consecutive rows)
@@ -4267,6 +4369,16 @@ impl Gemma4Engine {
             let attention = attention_for_rows(attention, widest);
             let slot_tiles = tiled_slot_tiles(attention, widest as u32);
             let records = self.records.va() + records_at as u64;
+            // (it reads its records, the normed queries (and the normed keys and values beside them), the row tables and
+            // the pool through them, and the spread region; it writes the attended rows, their tile and the spread region)
+            self.state_next(
+                &Addresses {
+                    reads: vec![records, qn, kn, vn, piece_table, self.spread.va()],
+                    writes: vec![attended, piece_tile, self.spread.va()],
+                    pool: false,
+                },
+                true,
+            );
             // the layer's program, chosen at the load by its shape, over the tiles its seats' rows hold
             self.runner.push_loading(
                 attention,
@@ -4297,6 +4409,7 @@ impl Gemma4Engine {
         .and_then(|args| norm_quantizing(args, self.quantizes_tile(gate, rows)))
         .map_err(argument)?;
         let (args, codes) = self.norm_codes(args, gate, rows)?;
+        self.state_next(&args.addresses(), false);
         self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
         self.tile_quantized = self.quantizes_tile(gate, rows);
         self.fp8_codes_written = codes;
@@ -4313,6 +4426,7 @@ impl Gemma4Engine {
                 .and_then(|args| args.tiling(tile, feed_forward as u64))
                 .and_then(|args| gate_quantizing(args, self.quantizes_tile(down, rows)))
                 .map_err(argument)?;
+            self.state_next(&args.addresses(), false);
             self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
             self.tile_quantized = self.quantizes_tile(down, rows);
         }
@@ -4341,6 +4455,7 @@ impl Gemma4Engine {
         .and_then(|args| args.tiling(tile, per_layer as u64))
         .and_then(|args| gate_quantizing(args, self.quantizes_tile(projection, rows)))
         .map_err(argument)?;
+        self.state_next(&args.addresses(), false);
         self.push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())?;
         self.tile_quantized = self.quantizes_tile(projection, rows);
         self.product(projection, projected, rows)?;
@@ -4400,6 +4515,27 @@ impl Gemma4Engine {
 
 /// **A layer's head norms as one dispatch**: the head norm's, one wave a head ([`NormArguments::head_chained`], the
 /// norm's bits), or the norm's chain where a head is not one the head norm takes.
+/// **What a chain of norms reads and writes**: every block's addresses.
+fn chained_addresses(norms: &[NormArguments]) -> Addresses {
+    let mut all = Addresses {
+        reads: Vec::new(),
+        writes: Vec::new(),
+        pool: false,
+    };
+    for norm in norms {
+        let addresses = norm.addresses();
+        all.reads.extend(addresses.reads);
+        all.writes.extend(addresses.writes);
+        all.pool |= addresses.pool;
+    }
+    all
+}
+
+/// **The key/value pool's range in a dispatch's stated access** (`WhisperRunner::access_next`): the pool's arenas
+/// are the dense machinery's, so every dispatch that reaches them names this range, which no address of the card's
+/// (below 2^48) overlaps.
+const GEMMA4_POOL_RANGE: Range<u64> = u64::MAX - 1..u64::MAX;
+
 fn head_norms(norms: &[NormArguments]) -> io::Result<(Gemma4Kernel, (Vec<u8>, u32))> {
     if let Some(chain) = NormArguments::head_chained(norms).map_err(argument)? {
         return Ok((Gemma4Kernel::HeadNorm, chain));

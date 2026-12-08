@@ -9,6 +9,11 @@
 //! the one before it wrote), the first acquires and the last releases at system scope, and only the
 //! last signals. A chain longer than the argument arena is flushed in parts, each waited for.
 //!
+//! **An acquire only where a cache can hold a stale line** ([`super::fences`]): every other packet acquires at agent
+//! scope, except one whose dispatch states its ranges ([`WhisperRunner::access_next`]) and reads no byte read and
+//! then written since the last acquire. A staged pass and a tensor group's wave state nothing: what lands behind
+//! their gates is not a dispatch of the chain.
+//!
 //! **One road, two program lists** ([`RunnerProgram`]): the Whisper engine and the vision tower run
 //! the Whisper programs; the post-norm encoder (ADR-0043 amendment of 2026-12-01) runs the
 //! tensor-graph programs, the same packets over a code buffer of that list.
@@ -21,6 +26,7 @@
 use std::io;
 use std::time::Duration;
 
+use super::fences::{Access, Fences};
 use crate::aql::{BarrierAndPacket, FenceScope, KernelDispatchPacket};
 use crate::emitter::gemma4_program::Gemma4Kernel;
 use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GRAPH_MODULE_BYTES, GraphKernel};
@@ -245,6 +251,10 @@ impl RunnerProgram for Gemma4Kernel {
     }
 }
 
+/// **One queued dispatch**: its program, its workgroups, its argument slot, whether it waits for every dispatch
+/// before it (the barrier bit), the load of a staged pass it reads and the ranges it states.
+type Pending<K> = (K, u32, usize, bool, Option<usize>, Option<Access>);
+
 /// **The dispatch road**: code, queue, signal and the argument arena of one engine on one card,
 /// over the program list `K` (the Whisper programs unless named).
 pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
@@ -254,9 +264,13 @@ pub(crate) struct WhisperRunner<K: RunnerProgram = WhisperKernel> {
     descriptors: Vec<u64>,
     kernargs: MemoryBuffer,
     /// The dispatches pushed since the last flush: the program, its workgroups, its slot,
-    /// whether it waits for every dispatch before it (the barrier bit) and the load of a staged
-    /// pass it reads ([`Self::push_reading`]).
-    pending: Vec<(K, u32, usize, bool, Option<usize>)>,
+    /// whether it waits for every dispatch before it (the barrier bit), the load of a staged
+    /// pass it reads ([`Self::push_reading`]) and the ranges it states ([`Self::access_next`]).
+    pending: Vec<Pending<K>>,
+    /// **The ranges the next dispatch queued reads and writes** ([`Self::access_next`]).
+    next_access: Option<Access>,
+    /// The packets published that acquired nothing ([`super::fences`]).
+    skipped_acquires: u64,
     /// **Whether the queued pass is a staged one** ([`Self::stage`]): a full argument arena then
     /// refuses the next dispatch instead of flushing part of the pass ungated.
     staging: bool,
@@ -375,6 +389,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             descriptors,
             kernargs,
             pending: Vec::new(),
+            next_access: None,
+            skipped_acquires: 0,
             staging: false,
             wave: GroupWave::default(),
             dispatched: 0,
@@ -493,6 +509,19 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.queue_dispatch(kernel, workgroups, args, false, None)
     }
 
+    /// **States what the next dispatch queued reads and writes** ([`super::fences`]): it acquires nothing where it
+    /// reads no byte read and then written since the last acquire. A dispatch queued without one acquires, and so does
+    /// the next. Kept for the next dispatch only, whatever its push answers.
+    pub(crate) fn access_next(&mut self, access: Access) {
+        self.next_access = Some(access);
+    }
+
+    /// The packets published so far that acquired nothing.
+    #[cfg(test)]
+    pub(crate) const fn skipped_acquires(&self) -> u64 {
+        self.skipped_acquires
+    }
+
     fn queue_dispatch(
         &mut self,
         kernel: K,
@@ -501,6 +530,11 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         barrier: bool,
         load: Option<usize>,
     ) -> io::Result<()> {
+        // (a staged pass's and a group wave's dispatches state nothing: their gates order what is not a dispatch)
+        let access = self
+            .next_access
+            .take()
+            .filter(|_| !self.staging && !self.wave.is_open());
         if args.len() != usize::from(kernel.kernarg_bytes()) || workgroups == 0 {
             return Err(invalid(&format!(
                 "a Whisper dispatch of another argument block ({kernel:?}: {} bytes where it takes {}, {workgroups} \
@@ -533,7 +567,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             }
             let slot = lane * LANE_SLOTS + self.pending.len();
             self.kernargs.write(slot * K::KERNARG_SLOT, args)?;
-            self.pending.push((kernel, workgroups, slot, barrier, load));
+            self.pending
+                .push((kernel, workgroups, slot, barrier, load, access));
             return Ok(());
         }
         if self.pending.len() == KERNARG_SLOTS {
@@ -553,7 +588,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         }
         let slot = self.pending.len();
         self.kernargs.write(slot * K::KERNARG_SLOT, args)?;
-        self.pending.push((kernel, workgroups, slot, barrier, load));
+        self.pending
+            .push((kernel, workgroups, slot, barrier, load, access));
         if let Some(stamps) = self.stamps.as_mut() {
             let name = stamps.named.take().unwrap_or_else(|| format!("{kernel:?}"));
             stamps.labels.push((name, workgroups));
@@ -583,6 +619,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// nothing for the next word's flush to run.
     pub(crate) fn discard(&mut self) {
         self.pending.clear();
+        self.next_access = None;
         self.lane = None;
         self.wave.clear();
         if let Some(stamps) = self.stamps.as_mut() {
@@ -686,9 +723,10 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         self.signal.arm()?;
         let last = pending.len() - 1;
         let mut submitted = None;
-        for (position, (kernel, workgroups, slot, barrier, _)) in
-            pending.iter().copied().enumerate()
+        let mut fences = Fences::default();
+        for (position, (kernel, workgroups, slot, barrier, _, access)) in pending.iter().enumerate()
         {
+            let (kernel, workgroups, slot, barrier) = (*kernel, *workgroups, *slot, *barrier);
             let gated = gates.iter().any(|(at, _)| *at == position);
             for (_, signal) in gates.iter().filter(|(at, _)| *at == position) {
                 let gate =
@@ -715,11 +753,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             )
             .map_err(|error| io::Error::other(format!("a Whisper packet: {error:?}")))?;
             // (what the tier read behind a gate is fresh to the dispatch after it)
-            let acquire = if position == 0 || gated {
-                FenceScope::System
-            } else {
-                FenceScope::Agent
-            };
+            let waits = barrier || gated || ends;
+            let acquire = fences.decide(position == 0 || gated, waits, access.as_ref());
             let release = if ends {
                 FenceScope::System
             } else {
@@ -728,7 +763,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             let mut packet = packet.with_fence_scopes(acquire, release);
             // the last packet signals the chain's end, so it always waits for every one before it;
             // a dispatch behind a gate waits for the gate
-            if !barrier && !gated && !ends {
+            if !waits {
                 packet = packet.without_barrier();
             }
             packet.group_segment_size = kernel.group_segment();
@@ -748,6 +783,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         let Some(submitted) = submitted else {
             return Ok(());
         };
+        self.skipped_acquires += fences.skipped();
         self.queue.commit_deferred(submitted)?;
         let committed = std::time::Instant::now();
         self.queue.wait_completion(&self.signal, submitted, wait)?;
@@ -841,7 +877,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// (`marks`, a group wave's) and no stamps, committed and not waited; the queue's index of the last packet.
     fn publish(
         &mut self,
-        pending: &[(K, u32, usize, bool, Option<usize>)],
+        pending: &[Pending<K>],
         lane: usize,
         (gates, handoffs): (&[Mark], &[Mark]),
     ) -> io::Result<u64> {
@@ -849,9 +885,10 @@ impl<K: RunnerProgram> WhisperRunner<K> {
         let signal = self.lanes[lane].signal.va();
         let last = pending.len() - 1;
         let mut submitted = 0;
-        for (position, (kernel, workgroups, slot, barrier, _)) in
-            pending.iter().copied().enumerate()
+        let mut fences = Fences::default();
+        for (position, (kernel, workgroups, slot, barrier, _, access)) in pending.iter().enumerate()
         {
+            let (kernel, workgroups, slot, barrier) = (*kernel, *workgroups, *slot, *barrier);
             let gated = gates.iter().any(|(at, _)| *at == position);
             for (_, gate) in gates.iter().filter(|(at, _)| *at == position) {
                 let gate = BarrierAndPacket::new(&[*gate], 0, FenceScope::System, FenceScope::None)
@@ -869,11 +906,8 @@ impl<K: RunnerProgram> WhisperRunner<K> {
             )
             .map_err(|error| io::Error::other(format!("a chained packet: {error:?}")))?;
             // (what a peer wrote behind a gate is fresh to the dispatch after it)
-            let acquire = if position == 0 || gated {
-                FenceScope::System
-            } else {
-                FenceScope::Agent
-            };
+            let waits = barrier || position == 0 || ends || gated;
+            let acquire = fences.decide(position == 0 || gated, waits, access.as_ref());
             let release = if ends {
                 FenceScope::System
             } else {
@@ -895,6 +929,7 @@ impl<K: RunnerProgram> WhisperRunner<K> {
                 submitted = self.queue.publish_barrier_deferred(handoff)?;
             }
         }
+        self.skipped_acquires += fences.skipped();
         self.queue.commit_deferred(submitted)?;
         Ok(submitted)
     }
@@ -971,7 +1006,10 @@ impl<K: RunnerProgram> WhisperRunner<K> {
 
 impl<K: RunnerProgram> crate::kernels::schedule::kv_stage::StagedPublish for WhisperRunner<K> {
     fn staged_loads(&self) -> Vec<Option<usize>> {
-        self.pending.iter().map(|(.., load)| *load).collect()
+        self.pending
+            .iter()
+            .map(|(_, _, _, _, load, _)| *load)
+            .collect()
     }
 
     fn publish_staged(
