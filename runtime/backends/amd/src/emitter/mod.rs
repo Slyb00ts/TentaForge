@@ -147,6 +147,7 @@ mod gemma4_attention_tiled_sliding_q4_kv1;
 mod gemma4_attention_tiled_sliding_q8_kv4;
 mod gemma4_gather;
 mod gemma4_gelu_gate;
+mod gemma4_head_norm;
 mod gemma4_interleave;
 mod gemma4_norm;
 mod gemma4_norm_wide;
@@ -709,6 +710,7 @@ pub enum Instruction {
     // Gemma 4's products (ADR-0016 amendment of 2026-12-02, slice 5).
     Gemma4NormProgram,
     Gemma4NormWideProgram,
+    Gemma4HeadNormProgram,
     Gemma4GeluGateProgram,
     Gemma4AttentionTiledSlidingProgram,
     Gemma4AttentionTiledFullProgram,
@@ -7697,6 +7699,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_norm_wide::program());
                 return Ok(());
             }
+            Instruction::Gemma4HeadNormProgram => {
+                output.extend_from_slice(&gemma4_head_norm::program());
+                return Ok(());
+            }
             Instruction::Gemma4GeluGateProgram => {
                 output.extend_from_slice(&gemma4_gelu_gate::program());
                 return Ok(());
@@ -9257,6 +9263,11 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::NormWide)
     }
 
+    /// **Gemma 4: the head norm**, a layer's query, key and value heads, one wave a head.
+    pub fn emit_gemma4_head_norm(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::HeadNorm)
+    }
+
     /// **Gemma 4: the GELU-tanh gate in binary32.**
     pub fn emit_gemma4_gelu_gate(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::GeluGate)
@@ -10793,6 +10804,10 @@ fn gemma4_norm_program() -> [Instruction; 1] {
 
 fn gemma4_norm_wide_program() -> [Instruction; 1] {
     [Instruction::Gemma4NormWideProgram]
+}
+
+fn gemma4_head_norm_program() -> [Instruction; 1] {
+    [Instruction::Gemma4HeadNormProgram]
 }
 
 fn gemma4_gelu_gate_program() -> [Instruction; 1] {

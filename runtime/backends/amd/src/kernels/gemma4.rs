@@ -1148,7 +1148,7 @@ const fn gated_maxima_at(tokens: usize) -> usize {
 
 /// **The E4M3 quantization of the `tokens`-token half-precision tile at `tile`** (`columns` a token): each token's
 /// maximum over `W4A8_QUANTIZE_PARTS` parts into `maxima`, then its codes into `codes` and its scale into `scales`.
-fn fp8_quantize(
+pub(crate) fn fp8_quantize(
     tile: u64,
     (maxima, codes, scales): (u64, u64, u64),
     columns: usize,
@@ -3206,6 +3206,9 @@ impl Gemma4Engine {
     /// only their rows); a product's rows from them are rows no one reads.
     fn tile(&mut self, values: u64, rows: usize, k: usize) -> io::Result<()> {
         self.tile_quantized = false;
+        // (a fresh tile: no norm's codes are its own, whatever a failed wave left set)
+        self.fp8_codes_written = false;
+        self.fp8_codes_current = false;
         let width = batch_width(rows);
         self.dense(&Dispatch {
             program: Program::PrefillHalf,
@@ -3409,12 +3412,18 @@ impl Gemma4Engine {
         ) else {
             return Ok(false);
         };
-        let operand = fp8_quantize(
-            tile,
-            (fp8.maxima.va(), fp8.codes.va(), fp8.scales.va()),
-            gate.columns,
-            tokens,
-        );
+        // (the norm before wrote the operand where it quantized its tile: [`Self::norm_codes`])
+        let operand = if self.fp8_codes_written {
+            Vec::new()
+        } else {
+            fp8_quantize(
+                tile,
+                (fp8.maxima.va(), fp8.codes.va(), fp8.scales.va()),
+                gate.columns,
+                tokens,
+            )
+            .to_vec()
+        };
         let clear =
             ScaleAddArguments::new(gated, zeros, None, tokens as u64, 1.0).map_err(argument)?;
         self.beside();
@@ -3511,9 +3520,33 @@ impl Gemma4Engine {
         if quantized {
             args = args.quantizing_tile().map_err(argument)?;
         }
+        let (args, codes) = self.norm_codes(args, reader, rows)?;
         self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
         self.tile_quantized = quantized;
+        self.fp8_codes_written = codes;
         Ok(())
+    }
+
+    /// **A tiling norm's arguments with the FP8 prompt products' operand written by the same dispatch** where the
+    /// product of `reader` over `rows` rows takes the eight-bit road (the codes and token scales `fp8_quantize` would
+    /// write from the tile next, bit for bit: `the_norm_writes_the_fp8_operand_the_quantization_writes`), and whether
+    /// it does: the next product (or the fused feed-forward) then runs no quantization.
+    fn norm_codes(
+        &self,
+        args: NormArguments,
+        reader: Plane,
+        rows: usize,
+    ) -> io::Result<(NormArguments, bool)> {
+        let Some(fp8) = &self.fp8_prompt else {
+            return Ok((args, false));
+        };
+        if self.fp8_tokens(rows).is_none() || !matches!(reader.kind, Kind::Mxfp4 | Kind::Q40) {
+            return Ok((args, false));
+        }
+        let args = args
+            .quantizing_codes(fp8.codes.va(), fp8.scales.va())
+            .map_err(argument)?;
+        Ok((args, true))
     }
 
     fn scale_add(
@@ -4123,12 +4156,11 @@ impl Gemma4Engine {
                 .and_then(|args| args.pooling(pool_place, true, piece_table, key_heads))
                 .and_then(|args| args.reading_rows(heads_a_row as u64))
                 .map_err(argument)?;
-                let (chain, workgroups) =
-                    NormArguments::chained(&[keys, values, queries]).map_err(argument)?;
-                self.runner
-                    .push_loading(Gemma4Kernel::Norm, workgroups, &chain, load)?;
+                let (kernel, (chain, workgroups)) = head_norms(&[keys, values, queries])?;
+                self.runner.push_loading(kernel, workgroups, &chain, load)?;
             } else {
-                self.push(queries.kernel(), queries.workgroups(), &queries.kernarg())?;
+                let (kernel, (chain, workgroups)) = head_norms(&[queries])?;
+                self.push(kernel, workgroups, &chain)?;
             }
             // the tiled attention: one record a segment of the piece's rows (each a seat's consecutive rows)
             let row_bytes = (heads * head * 4) as u64;
@@ -4207,8 +4239,10 @@ impl Gemma4Engine {
         .and_then(|args| args.tiling(tile))
         .and_then(|args| norm_quantizing(args, self.quantizes_tile(gate, rows)))
         .map_err(argument)?;
+        let (args, codes) = self.norm_codes(args, gate, rows)?;
         self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
         self.tile_quantized = self.quantizes_tile(gate, rows);
+        self.fp8_codes_written = codes;
         self.read_stage(ordinal, 0, state)?;
         // h += rms(D · (gelu(G · x') ⊙ U · x')) · w_post_ffn
         if !self.fused_feed_forward((gate, up, down), rows)? {
@@ -4298,10 +4332,24 @@ impl Gemma4Engine {
         .and_then(|args| args.tiling(tile))
         .and_then(|args| norm_quantizing(args, self.quantizes_tile(reader, rows)))
         .map_err(argument)?;
+        let (args, codes) = self.norm_codes(args, reader, rows)?;
         self.push(args.kernel(), args.workgroups(), &args.kernarg())?;
         self.tile_quantized = self.quantizes_tile(reader, rows);
+        self.fp8_codes_written = codes;
         Ok(())
     }
+}
+
+/// **A layer's head norms as one dispatch**: the head norm's, one wave a head ([`NormArguments::head_chained`], the
+/// norm's bits), or the norm's chain where a head is not one the head norm takes.
+fn head_norms(norms: &[NormArguments]) -> io::Result<(Gemma4Kernel, (Vec<u8>, u32))> {
+    if let Some(chain) = NormArguments::head_chained(norms).map_err(argument)? {
+        return Ok((Gemma4Kernel::HeadNorm, chain));
+    }
+    Ok((
+        Gemma4Kernel::Norm,
+        NormArguments::chained(norms).map_err(argument)?,
+    ))
 }
 
 /// A norm's arguments with its tile MXFP4-quantized where `quantize`.

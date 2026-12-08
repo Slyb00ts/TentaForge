@@ -41,6 +41,9 @@ pub(crate) const GEMMA4_FP8_LARGEST: f32 = 448.0;
 pub(crate) const GEMMA4_NORM_WIDEST: u64 = 3840;
 /// The widest segment the wide norm takes (the 31B's hidden row): its own program, so the norm keeps eleven granules.
 pub(crate) const GEMMA4_NORM_WIDE_WIDEST: u64 = 5376;
+/// **The head norm's segments a workgroup** (one a wave) and the widest head it takes: heads of 256 and of 512.
+pub(crate) const GEMMA4_HEAD_NORM_SEGMENTS: u64 = 8;
+pub(crate) const GEMMA4_HEAD_NORM_WIDEST: u64 = 512;
 /// The GELU gate's argument block and workgroup.
 const GELU_KERNARG_BYTES: u16 = 56;
 pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
@@ -123,6 +126,9 @@ pub(crate) enum Gemma4Kernel {
     /// The norm of segments past [`GEMMA4_NORM_WIDEST`] up to [`GEMMA4_NORM_WIDE_WIDEST`] (the 31B's hidden row): the
     /// norm's program with its lane's values in higher registers.
     NormWide,
+    /// **The head norm** (a layer's query, key and value heads, their rotary and their pool write): one wave a head of
+    /// 256 or 512 and [`GEMMA4_HEAD_NORM_SEGMENTS`] a workgroup, the norm's bits ([`NormArguments::head_chained`]).
+    HeadNorm,
     /// The 31B's sliding layers' attention (thirty-two heads over sixteen key heads, a window of 1,024), a pool row of
     /// 4,096 halves.
     AttentionTiledSlidingQ32Kv16,
@@ -197,7 +203,7 @@ pub(crate) enum Gemma4Kernel {
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 58] = [
+    pub(crate) const ALL: [Self; 59] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -225,6 +231,7 @@ impl Gemma4Kernel {
         Self::AttentionTiledSlidingQ16Kv8,
         Self::AttentionTiledFullQ16Kv1,
         Self::NormWide,
+        Self::HeadNorm,
         Self::AttentionTiledSlidingQ32Kv16,
         Self::AttentionTiledFullQ16Kv2,
         Self::AttentionTiledSlidingQ8Kv4,
@@ -313,7 +320,7 @@ impl Gemma4Kernel {
             return program.threads();
         }
         match self {
-            Self::Norm | Self::NormWide => GEMMA4_NORM_THREADS as u16,
+            Self::Norm | Self::NormWide | Self::HeadNorm => GEMMA4_NORM_THREADS as u16,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
             Self::Interleave => GEMMA4_INTERLEAVE_THREADS as u16,
@@ -381,7 +388,7 @@ impl Gemma4Kernel {
             Self::Mxfp4W4a8 => super::Mxfp4W4a8T256KernelIr::V1.kernarg_bytes,
             Self::Q40W4a8 => super::Q40W4a8T256KernelIr::V1.kernarg_bytes,
             Self::HalfFp8 => super::HalfFp8KernelIr::V1.kernarg_bytes,
-            Self::Norm | Self::NormWide => NORM_KERNARG_BYTES,
+            Self::Norm | Self::NormWide | Self::HeadNorm => NORM_KERNARG_BYTES,
             Self::GeluGate => GELU_KERNARG_BYTES,
             Self::Gather => GATHER_KERNARG_BYTES,
             Self::ScaleAdd => SCALE_ADD_KERNARG_BYTES,
@@ -416,8 +423,9 @@ impl Gemma4Kernel {
             return program.group_segment();
         }
         match self {
-            Self::Norm => 64 + 4 * GEMMA4_NORM_WIDEST as u32,
-            Self::NormWide => 64 + 4 * GEMMA4_NORM_WIDE_WIDEST as u32,
+            // (the sums, the tile's values, then the eight waves' largest magnitudes of the FP8 codes)
+            Self::Norm => 64 + 4 * GEMMA4_NORM_WIDEST as u32 + 32,
+            Self::NormWide => 64 + 4 * GEMMA4_NORM_WIDE_WIDEST as u32 + 32,
             // a workgroup's values on their way to the tile
             Self::GeluGate => 4 * GEMMA4_GELU_THREADS as u32,
             // the walk's exchange of partial scores, then the fold, in the same bytes
@@ -452,6 +460,7 @@ impl Gemma4Kernel {
         let name: &[u8] = match self {
             Self::Norm => b"tf.gemma4.norm",
             Self::NormWide => b"tf.gemma4.norm_wide",
+            Self::HeadNorm => b"tf.gemma4.head_norm",
             Self::GeluGate => b"tf.gemma4.gelu",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
@@ -496,6 +505,7 @@ impl Gemma4Kernel {
         match self {
             Self::Norm => emitter.emit_gemma4_norm(),
             Self::NormWide => emitter.emit_gemma4_norm_wide(),
+            Self::HeadNorm => emitter.emit_gemma4_head_norm(),
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),
@@ -585,6 +595,9 @@ pub(crate) struct NormArguments {
     tile: u64,
     /// The tile's halves MXFP4-quantized (flag bit 7), the W4A4 activation of the product that reads it.
     tile_mx: bool,
+    /// **The FP8 prompt's codes and token scales of the tile** (flag bit 8, at the rotary's `0x50` and `0x60`), where
+    /// asked ([`NormArguments::quantizing_codes`]).
+    codes: Option<(u64, u64)>,
     /// The second norm's weight (or 0) and output, where one is asked.
     then: Option<(u64, u64)>,
     /// The rotary's angle table (a row a position), `log2` of the segments a row and the row table, where one is
@@ -642,6 +655,7 @@ impl NormArguments {
             add: false,
             tile: 0,
             tile_mx: false,
+            codes: None,
             then: None,
             rotary: None,
             pool: None,
@@ -682,14 +696,35 @@ impl NormArguments {
     /// for bit (the W4A4 profile's activation of an MXFP4 product, folded into the tile's writer).
     ///
     /// # Errors
-    /// No tile.
+    /// No tile, or a tile whose FP8 codes are written.
     pub(crate) fn quantizing_tile(mut self) -> Result<Self, Gemma4ArgumentError> {
-        if self.tile == 0 {
+        if self.tile == 0 || self.codes.is_some() {
             return Err(Gemma4ArgumentError(
                 "a Gemma 4 norm's MXFP4 tile without a tile",
             ));
         }
         self.tile_mx = true;
+        Ok(self)
+    }
+
+    /// **The tile also quantized to the FP8 prompt products' operand** in the same dispatch: each token's E4M3 codes
+    /// into `codes` (the eight-bit tile, half the half tile's bytes) and its scale into `scales` (`f32` a token), bit
+    /// for bit what `MxActivationFp8Maximum` and `MxActivationFp8` write from the plain tile, for the tokens the norm
+    /// stores (a token past them keeps what the buffers held).
+    ///
+    /// # Errors
+    /// No tile, or a tile the MXFP4 quantization rewrites.
+    pub(crate) fn quantizing_codes(
+        mut self,
+        codes: u64,
+        scales: u64,
+    ) -> Result<Self, Gemma4ArgumentError> {
+        if self.tile == 0 || self.tile_mx {
+            return Err(Gemma4ArgumentError(
+                "a Gemma 4 norm's FP8 codes without a plain tile",
+            ));
+        }
+        self.codes = Some((codes, scales));
         Ok(self)
     }
 
@@ -866,6 +901,33 @@ impl NormArguments {
         Ok((arguments, workgroups))
     }
 
+    /// **Up to three head norms as one dispatch of the head norm** ([`Gemma4Kernel::HeadNorm`]): [`Self::chained`]'s
+    /// blocks, one wave a segment and [`GEMMA4_HEAD_NORM_SEGMENTS`] a workgroup, every segment bit for bit what the
+    /// norm's chain answers (`the_head_norm_answers_the_norms_bits`). `None` where a norm is not a head norm the program
+    /// takes: a width other than 256 or 512, or an add, a scale, a second norm or a tile.
+    ///
+    /// # Errors
+    /// [`Self::chained`]'s.
+    pub(crate) fn head_chained(
+        norms: &[Self],
+    ) -> Result<Option<(Vec<u8>, u32)>, Gemma4ArgumentError> {
+        let takes = |norm: &Self| {
+            (norm.width == 256 || u64::from(norm.width) == GEMMA4_HEAD_NORM_WIDEST)
+                && !norm.add
+                && norm.scale == 0
+                && norm.then.is_none()
+                && norm.tile == 0
+        };
+        if !norms.iter().all(takes) {
+            return Ok(None);
+        }
+        let (arguments, segments) = Self::chained(norms)?;
+        Ok(Some((
+            arguments,
+            segments.div_ceil(GEMMA4_HEAD_NORM_SEGMENTS as u32),
+        )))
+    }
+
     /// One block of arguments; `followed` sets flag bit 4 (another block follows).
     fn block(&self, followed: bool) -> Vec<u8> {
         let mut block = vec![0_u8; NORM_BLOCK_BYTES];
@@ -885,7 +947,8 @@ impl NormArguments {
                 | (u32::from(self.pool.is_some()) << 3)
                 | (u32::from(followed) << 4)
                 | self.pool.map_or(0, |(.., codes)| codes)
-                | (u32::from(self.tile_mx) << 7),
+                | (u32::from(self.tile_mx) << 7)
+                | (u32::from(self.codes.is_some()) << 8),
         );
         #[allow(clippy::cast_precision_loss)]
         put_u32(&mut block, 0x30, (self.width as f32).to_bits());
@@ -905,6 +968,11 @@ impl NormArguments {
             put_u64(&mut block, 0x68, pool);
             put_u32(&mut block, 0x70, row_bytes);
             put_u32(&mut block, 0x74, offset);
+        }
+        // (a tile has no rotary and no pool: the codes take their words)
+        if let Some((codes, scales)) = self.codes {
+            put_u64(&mut block, 0x50, codes);
+            put_u64(&mut block, 0x60, scales);
         }
         put_u32(&mut block, 0x78, self.input_row);
         block

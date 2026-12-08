@@ -2177,7 +2177,7 @@ fn ablation_families() -> Vec<(&'static str, Vec<String>)> {
             names(&["Q40", "Q40T32", "Q40T16", "Q40T1c"]),
         ),
         ("head-q6_k", names(&["Q6", "Q6T32", "Q6T16", "Q6T1c"])),
-        ("norms", names(&["Norm", "NormWide"])),
+        ("norms", names(&["Norm", "NormWide", "HeadNorm"])),
         ("attention", attention),
         ("gelu", names(&["GeluGate"])),
         ("gather-scale", names(&["Gather", "ScaleAdd", "Half"])),

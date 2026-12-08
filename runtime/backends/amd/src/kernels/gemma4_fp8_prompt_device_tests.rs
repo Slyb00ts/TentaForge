@@ -597,6 +597,158 @@ fn the_fused_feed_forward_answers_the_products_gate_and_quantization_apart() {
     }
 }
 
+/// **The norm that writes the FP8 prompt products' operand writes the bits the separate quantization writes**
+/// (`NormArguments::quantizing_codes`): for the narrow and the wide norm, over a whole wave of 256 and of 512 tokens,
+/// alone, adding into the output with a second norm, and scaled as well, every token's E4M3 codes and scale, the
+/// stored rows, the second norm's rows and the half tile are bit for bit those of the same norm with its plain tile
+/// followed by `MxActivationFp8Maximum` and `MxActivationFp8`. The rows include a NaN, an infinity, a row of zeros (the
+/// scale's floor), a row whose weighted values pass half precision's range, and subnormal halves.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_norm_writes_the_fp8_operand_the_quantization_writes() {
+    use super::gemma4::fp8_quantize;
+    use crate::emitter::gemma4_program::NormArguments;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    for (width, tokens) in [(5376_usize, 256_usize), (5376, 512), (2560, 256)] {
+        let mut input = activations(tokens, width, 71 + width as u64);
+        input[7 * width + 300] = f32::NAN;
+        input[9 * width + 11] = f32::INFINITY;
+        input[11 * width..12 * width].fill(0.0);
+        input[200 * width + 5] = f32::from_bits(0x7fa0_0001);
+        input[200 * width + 4000 % width] = f32::from_bits(0xffc0_0123);
+        // (row 13's weighted values pass 65,504 at the weight below: half infinities, an infinite scale)
+        input[13 * width + 17] = 40.0;
+        let mut residual = activations(tokens, width, 91 + width as u64);
+        residual[13 * width + 23] = 50.0;
+        let mut weight: Vec<f32> = activations(1, width, 81).iter().map(|w| 1.0 + w).collect();
+        weight[17] = 3.0e5;
+        let mut second: Vec<f32> = activations(1, width, 82).iter().map(|w| 0.5 + w).collect();
+        second[23] = 3.0e5;
+        let scale = [0.75_f32];
+        let (input_buffer, weight_buffer, second_buffer, scale_buffer) = (
+            buffer(&context, &floats(&input)),
+            buffer(&context, &floats(&weight)),
+            buffer(&context, &floats(&second)),
+            buffer(&context, &floats(&scale)),
+        );
+        let zeros = |bytes: usize| buffer(&context, &vec![0; bytes]);
+        let maxima = zeros(tokens * W4A8_QUANTIZE_PARTS * 4);
+        let modes: [(bool, bool, bool); 3] = [
+            (false, false, false),
+            (true, true, false),
+            (true, true, true),
+        ];
+        for (add, then, scaled) in modes {
+            // [apart, fused]: the output (the residual where it adds), the second norm's rows, the tile, codes, scales
+            let roads: Vec<_> = (0..2)
+                .map(|_| {
+                    (
+                        buffer(&context, &floats(&residual)),
+                        zeros(tokens * width * 4),
+                        buffer(&context, &vec![0x5a; tokens * width * 2]),
+                        buffer(&context, &vec![0xa5; tokens * width]),
+                        buffer(&context, &vec![0x77; tokens * 4]),
+                    )
+                })
+                .collect();
+            for (fused, (out, normed, tile, codes, scales)) in roads.iter().enumerate() {
+                let mut args = NormArguments::new(
+                    out.va(),
+                    input_buffer.va(),
+                    Some(weight_buffer.va()),
+                    tokens as u64,
+                    width as u64,
+                    1e-6,
+                )
+                .expect("a norm");
+                if add {
+                    args = args.adding();
+                }
+                if scaled {
+                    args = args.scaled_by(scale_buffer.va());
+                }
+                if then {
+                    args = args
+                        .then_norm(Some(second_buffer.va()), normed.va())
+                        .expect("a second norm");
+                }
+                args = args.tiling(tile.va()).expect("a tile");
+                if fused == 1 {
+                    args = args
+                        .quantizing_codes(codes.va(), scales.va())
+                        .expect("the codes");
+                }
+                runner
+                    .push(args.kernel(), args.workgroups(), &args.kernarg())
+                    .expect("pushed");
+                if fused == 0 {
+                    for dispatch in fp8_quantize(
+                        tile.va(),
+                        (maxima.va(), codes.va(), scales.va()),
+                        width,
+                        tokens,
+                    ) {
+                        push(&mut runner, &dispatch);
+                    }
+                }
+            }
+            runner.flush().expect("ran");
+            let read = |buffer: &MemoryBuffer, bytes: usize| {
+                let mut out = vec![0_u8; bytes];
+                buffer.read(0, &mut out).expect("read");
+                out
+            };
+            let steps = width / 256;
+            let (apart, fused) = (&roads[0], &roads[1]);
+            let (codes_a, codes_b) = (
+                read(&apart.3, tokens * width),
+                read(&fused.3, tokens * width),
+            );
+            let differing: Vec<(usize, usize)> = (0..tokens)
+                .map(|t| {
+                    let count = (0..width)
+                        .filter(|c| {
+                            code_of(&codes_a, steps, t, *c) != code_of(&codes_b, steps, t, *c)
+                        })
+                        .count();
+                    (t, count)
+                })
+                .filter(|(_, count)| *count > 0)
+                .collect();
+            let (scales_a, scales_b) = (read(&apart.4, tokens * 4), read(&fused.4, tokens * 4));
+            let scales_differing: Vec<usize> = (0..tokens)
+                .filter(|t| scales_a[4 * t..4 * t + 4] != scales_b[4 * t..4 * t + 4])
+                .collect();
+            let scale_of = |bytes: &[u8], t: usize| {
+                f32::from_le_bytes(bytes[4 * t..4 * t + 4].try_into().expect("a word"))
+            };
+            println!(
+                "gemma4_norm_fp8_codes width={width} tokens={tokens} add={add} then={then} scaled={scaled} \
+                 codes_differing={differing:?} scales_differing={scales_differing:?} \
+                 nan_row={} inf_row={} zero_row={} wide_row={}",
+                scale_of(&scales_b, 7),
+                scale_of(&scales_b, 9),
+                scale_of(&scales_b, 11),
+                scale_of(&scales_b, 13),
+            );
+            assert!(scale_of(&scales_b, 7).is_nan(), "the NaN row's scale");
+            assert!(differing.is_empty(), "codes differ: {differing:?}");
+            assert!(
+                scales_differing.is_empty(),
+                "scales differ: {scales_differing:?}"
+            );
+            for (name, a, b, bytes) in [
+                ("out", &apart.0, &fused.0, tokens * width * 4),
+                ("normed", &apart.1, &fused.1, tokens * width * 4),
+                ("tile", &apart.2, &fused.2, tokens * width * 2),
+            ] {
+                assert!(read(a, bytes) == read(b, bytes), "the {name} rows differ");
+            }
+        }
+    }
+}
+
 /// **Diagnostic, never a gate figure: the FP8 prompt products of Gemma 4 31B's planes over a 2,048-token prompt, as
 /// waves of 256 tokens against waves of 512, 1,024 and 2,048** (the wave-width question of 2026-12-08): wall time of
 /// whole submissions on one queue, the best of five, each holding the 2,048 tokens' products of one plane (eight

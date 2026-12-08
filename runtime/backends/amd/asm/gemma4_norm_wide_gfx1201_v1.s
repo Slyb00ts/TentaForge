@@ -2515,11 +2515,196 @@
         s_cbranch_scc1 .Ln_passed20
         ds_store_b32 v30, v102 offset:20544
 .Ln_passed20:
+        s_bitcmp1_b32 s15, 8
+        s_cbranch_scc0 .Ln_no_maximum
+        v_mov_b32 v24, 0
+        s_cmp_ge_u32 0, s18
+        s_cbranch_scc1 .Ln_m_done0
+        v_cvt_f16_f32 v25, v82
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done0:
+        s_cmp_ge_u32 1, s18
+        s_cbranch_scc1 .Ln_m_done1
+        v_cvt_f16_f32 v25, v83
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done1:
+        s_cmp_ge_u32 2, s18
+        s_cbranch_scc1 .Ln_m_done2
+        v_cvt_f16_f32 v25, v84
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done2:
+        s_cmp_ge_u32 3, s18
+        s_cbranch_scc1 .Ln_m_done3
+        v_cvt_f16_f32 v25, v85
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done3:
+        s_cmp_ge_u32 4, s18
+        s_cbranch_scc1 .Ln_m_done4
+        v_cvt_f16_f32 v25, v86
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done4:
+        s_cmp_ge_u32 5, s18
+        s_cbranch_scc1 .Ln_m_done5
+        v_cvt_f16_f32 v25, v87
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done5:
+        s_cmp_ge_u32 6, s18
+        s_cbranch_scc1 .Ln_m_done6
+        v_cvt_f16_f32 v25, v88
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done6:
+        s_cmp_ge_u32 7, s18
+        s_cbranch_scc1 .Ln_m_done7
+        v_cvt_f16_f32 v25, v89
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done7:
+        s_cmp_ge_u32 8, s18
+        s_cbranch_scc1 .Ln_m_done8
+        v_cvt_f16_f32 v25, v90
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done8:
+        s_cmp_ge_u32 9, s18
+        s_cbranch_scc1 .Ln_m_done9
+        v_cvt_f16_f32 v25, v91
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done9:
+        s_cmp_ge_u32 10, s18
+        s_cbranch_scc1 .Ln_m_done10
+        v_cvt_f16_f32 v25, v92
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done10:
+        s_cmp_ge_u32 11, s18
+        s_cbranch_scc1 .Ln_m_done11
+        v_cvt_f16_f32 v25, v93
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done11:
+        s_cmp_ge_u32 12, s18
+        s_cbranch_scc1 .Ln_m_done12
+        v_cvt_f16_f32 v25, v94
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done12:
+        s_cmp_ge_u32 13, s18
+        s_cbranch_scc1 .Ln_m_done13
+        v_cvt_f16_f32 v25, v95
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done13:
+        s_cmp_ge_u32 14, s18
+        s_cbranch_scc1 .Ln_m_done14
+        v_cvt_f16_f32 v25, v96
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done14:
+        s_cmp_ge_u32 15, s18
+        s_cbranch_scc1 .Ln_m_done15
+        v_cvt_f16_f32 v25, v97
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done15:
+        s_cmp_ge_u32 16, s18
+        s_cbranch_scc1 .Ln_m_done16
+        v_cvt_f16_f32 v25, v98
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done16:
+        s_cmp_ge_u32 17, s18
+        s_cbranch_scc1 .Ln_m_done17
+        v_cvt_f16_f32 v25, v99
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done17:
+        s_cmp_ge_u32 18, s18
+        s_cbranch_scc1 .Ln_m_done18
+        v_cvt_f16_f32 v25, v100
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done18:
+        s_cmp_ge_u32 19, s18
+        s_cbranch_scc1 .Ln_m_done19
+        v_cvt_f16_f32 v25, v101
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done19:
+        s_cmp_ge_u32 20, s18
+        s_cbranch_scc1 .Ln_m_done20
+        v_cvt_f16_f32 v25, v102
+        v_cvt_f32_f16 v25, v25
+        v_maximum_f32 v24, |v25|, v24
+.Ln_m_done20:
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,1)
+        s_wait_dscnt 0x0
+        v_maximum_f32 v24, v25, v24
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,2)
+        s_wait_dscnt 0x0
+        v_maximum_f32 v24, v25, v24
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,4)
+        s_wait_dscnt 0x0
+        v_maximum_f32 v24, v25, v24
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,8)
+        s_wait_dscnt 0x0
+        v_maximum_f32 v24, v25, v24
+        ds_swizzle_b32 v25, v24 offset:swizzle(SWAP,16)
+        s_wait_dscnt 0x0
+        v_maximum_f32 v24, v25, v24
+        v_and_b32 v4, 31, v0
+        v_cmp_eq_u32 vcc_lo, 0, v4
+        s_and_saveexec_b32 s19, vcc_lo
+        v_lshrrev_b32 v3, 5, v0
+        v_lshlrev_b32 v3, 2, v3
+        ds_store_b32 v3, v24 offset:21568
+        s_mov_b32 exec_lo, s19
+.Ln_no_maximum:
         s_wait_dscnt 0x0
         s_barrier_signal -1
         s_barrier_wait -1
         s_lshr_b32 s24, s13, 3
         s_wait_dscnt 0x0
+        s_bitcmp1_b32 s15, 8
+        s_cbranch_scc0 .Ln_scaled
+        v_mov_b32 v3, 0
+        ds_load_b32 v40, v3 offset:21568
+        ds_load_b32 v41, v3 offset:21572
+        ds_load_b32 v42, v3 offset:21576
+        ds_load_b32 v43, v3 offset:21580
+        ds_load_b32 v44, v3 offset:21584
+        ds_load_b32 v45, v3 offset:21588
+        ds_load_b32 v46, v3 offset:21592
+        ds_load_b32 v47, v3 offset:21596
+        s_wait_dscnt 0x0
+        v_mov_b32 v24, 0
+        v_maximum_f32 v24, v40, v24
+        v_maximum_f32 v24, v41, v24
+        v_maximum_f32 v24, v42, v24
+        v_maximum_f32 v24, v43, v24
+        v_maximum_f32 v24, v44, v24
+        v_maximum_f32 v24, v45, v24
+        v_maximum_f32 v24, v46, v24
+        v_maximum_f32 v24, v47, v24
+        v_maximum_f32 v24, 0x0da24260, v24
+        v_mul_f32 v26, 0x3b124925, v24
+        v_rcp_f32 v27, v26
+        s_mov_b32 s28, 0xc3e00000
+        s_mov_b32 s29, 0x43e00000
+        v_cmp_eq_u32 vcc_lo, 0, v0
+        s_and_saveexec_b32 s19, vcc_lo
+        s_lshl_b32 s27, s61, 2
+        v_mov_b32 v3, s27
+        global_store_dword v3, v26, s[42:43]
+        s_mov_b32 exec_lo, s19
+.Ln_scaled:
         // s25 segment t's place: (t >> 4) * 32 W + (t & 15) * 16
         s_lshr_b32 s25, s61, 4
         s_lshl_b32 s26, s13, 5
@@ -2749,6 +2934,55 @@
         v_cvt_pk_rtz_f16_f32 v51, v37, v39
 .Ln_tile_store0:
         global_store_dwordx4 v31, v[48:51], s[22:23]
+        s_bitcmp1_b32 s15, 8
+        s_cbranch_scc0 .Ln_codes_passed0
+        v_cvt_f16_f32 v52, v32
+        v_cvt_f32_f16 v52, v52
+        v_mul_f32 v52, v27, v52
+        v_maximum_f32 v52, s28, v52
+        v_minimum_f32 v52, s29, v52
+        v_cvt_f16_f32 v53, v33
+        v_cvt_f32_f16 v53, v53
+        v_mul_f32 v53, v27, v53
+        v_maximum_f32 v53, s28, v53
+        v_minimum_f32 v53, s29, v53
+        v_cvt_f16_f32 v54, v34
+        v_cvt_f32_f16 v54, v54
+        v_mul_f32 v54, v27, v54
+        v_maximum_f32 v54, s28, v54
+        v_minimum_f32 v54, s29, v54
+        v_cvt_f16_f32 v55, v35
+        v_cvt_f32_f16 v55, v55
+        v_mul_f32 v55, v27, v55
+        v_maximum_f32 v55, s28, v55
+        v_minimum_f32 v55, s29, v55
+        v_cvt_f16_f32 v56, v36
+        v_cvt_f32_f16 v56, v56
+        v_mul_f32 v56, v27, v56
+        v_maximum_f32 v56, s28, v56
+        v_minimum_f32 v56, s29, v56
+        v_cvt_f16_f32 v57, v37
+        v_cvt_f32_f16 v57, v57
+        v_mul_f32 v57, v27, v57
+        v_maximum_f32 v57, s28, v57
+        v_minimum_f32 v57, s29, v57
+        v_cvt_f16_f32 v58, v38
+        v_cvt_f32_f16 v58, v58
+        v_mul_f32 v58, v27, v58
+        v_maximum_f32 v58, s28, v58
+        v_minimum_f32 v58, s29, v58
+        v_cvt_f16_f32 v59, v39
+        v_cvt_f32_f16 v59, v59
+        v_mul_f32 v59, v27, v59
+        v_maximum_f32 v59, s28, v59
+        v_minimum_f32 v59, s29, v59
+        v_cvt_pk_fp8_f32 v60, v52, v53
+        v_cvt_pk_fp8_f32 v60, v54, v55 op_sel:[0,0,1]
+        v_cvt_pk_fp8_f32 v61, v56, v57
+        v_cvt_pk_fp8_f32 v61, v58, v59 op_sel:[0,0,1]
+        v_lshrrev_b32 v62, 1, v31
+        global_store_dwordx2 v62, v[60:61], s[40:41]
+.Ln_codes_passed0:
 .Ln_tile_passed0:
         s_mov_b32 exec_lo, s19
         // pass 1: lane q = 256 + the lane converts values 8q .. 8q + 7 where q < W / 8
@@ -2973,6 +3207,55 @@
         v_cvt_pk_rtz_f16_f32 v51, v37, v39
 .Ln_tile_store1:
         global_store_dwordx4 v31, v[48:51], s[22:23]
+        s_bitcmp1_b32 s15, 8
+        s_cbranch_scc0 .Ln_codes_passed1
+        v_cvt_f16_f32 v52, v32
+        v_cvt_f32_f16 v52, v52
+        v_mul_f32 v52, v27, v52
+        v_maximum_f32 v52, s28, v52
+        v_minimum_f32 v52, s29, v52
+        v_cvt_f16_f32 v53, v33
+        v_cvt_f32_f16 v53, v53
+        v_mul_f32 v53, v27, v53
+        v_maximum_f32 v53, s28, v53
+        v_minimum_f32 v53, s29, v53
+        v_cvt_f16_f32 v54, v34
+        v_cvt_f32_f16 v54, v54
+        v_mul_f32 v54, v27, v54
+        v_maximum_f32 v54, s28, v54
+        v_minimum_f32 v54, s29, v54
+        v_cvt_f16_f32 v55, v35
+        v_cvt_f32_f16 v55, v55
+        v_mul_f32 v55, v27, v55
+        v_maximum_f32 v55, s28, v55
+        v_minimum_f32 v55, s29, v55
+        v_cvt_f16_f32 v56, v36
+        v_cvt_f32_f16 v56, v56
+        v_mul_f32 v56, v27, v56
+        v_maximum_f32 v56, s28, v56
+        v_minimum_f32 v56, s29, v56
+        v_cvt_f16_f32 v57, v37
+        v_cvt_f32_f16 v57, v57
+        v_mul_f32 v57, v27, v57
+        v_maximum_f32 v57, s28, v57
+        v_minimum_f32 v57, s29, v57
+        v_cvt_f16_f32 v58, v38
+        v_cvt_f32_f16 v58, v58
+        v_mul_f32 v58, v27, v58
+        v_maximum_f32 v58, s28, v58
+        v_minimum_f32 v58, s29, v58
+        v_cvt_f16_f32 v59, v39
+        v_cvt_f32_f16 v59, v59
+        v_mul_f32 v59, v27, v59
+        v_maximum_f32 v59, s28, v59
+        v_minimum_f32 v59, s29, v59
+        v_cvt_pk_fp8_f32 v60, v52, v53
+        v_cvt_pk_fp8_f32 v60, v54, v55 op_sel:[0,0,1]
+        v_cvt_pk_fp8_f32 v61, v56, v57
+        v_cvt_pk_fp8_f32 v61, v58, v59 op_sel:[0,0,1]
+        v_lshrrev_b32 v62, 1, v31
+        global_store_dwordx2 v62, v[60:61], s[40:41]
+.Ln_codes_passed1:
 .Ln_tile_passed1:
         s_mov_b32 exec_lo, s19
         // pass 2: lane q = 512 + the lane converts values 8q .. 8q + 7 where q < W / 8
@@ -3197,6 +3480,55 @@
         v_cvt_pk_rtz_f16_f32 v51, v37, v39
 .Ln_tile_store2:
         global_store_dwordx4 v31, v[48:51], s[22:23]
+        s_bitcmp1_b32 s15, 8
+        s_cbranch_scc0 .Ln_codes_passed2
+        v_cvt_f16_f32 v52, v32
+        v_cvt_f32_f16 v52, v52
+        v_mul_f32 v52, v27, v52
+        v_maximum_f32 v52, s28, v52
+        v_minimum_f32 v52, s29, v52
+        v_cvt_f16_f32 v53, v33
+        v_cvt_f32_f16 v53, v53
+        v_mul_f32 v53, v27, v53
+        v_maximum_f32 v53, s28, v53
+        v_minimum_f32 v53, s29, v53
+        v_cvt_f16_f32 v54, v34
+        v_cvt_f32_f16 v54, v54
+        v_mul_f32 v54, v27, v54
+        v_maximum_f32 v54, s28, v54
+        v_minimum_f32 v54, s29, v54
+        v_cvt_f16_f32 v55, v35
+        v_cvt_f32_f16 v55, v55
+        v_mul_f32 v55, v27, v55
+        v_maximum_f32 v55, s28, v55
+        v_minimum_f32 v55, s29, v55
+        v_cvt_f16_f32 v56, v36
+        v_cvt_f32_f16 v56, v56
+        v_mul_f32 v56, v27, v56
+        v_maximum_f32 v56, s28, v56
+        v_minimum_f32 v56, s29, v56
+        v_cvt_f16_f32 v57, v37
+        v_cvt_f32_f16 v57, v57
+        v_mul_f32 v57, v27, v57
+        v_maximum_f32 v57, s28, v57
+        v_minimum_f32 v57, s29, v57
+        v_cvt_f16_f32 v58, v38
+        v_cvt_f32_f16 v58, v58
+        v_mul_f32 v58, v27, v58
+        v_maximum_f32 v58, s28, v58
+        v_minimum_f32 v58, s29, v58
+        v_cvt_f16_f32 v59, v39
+        v_cvt_f32_f16 v59, v59
+        v_mul_f32 v59, v27, v59
+        v_maximum_f32 v59, s28, v59
+        v_minimum_f32 v59, s29, v59
+        v_cvt_pk_fp8_f32 v60, v52, v53
+        v_cvt_pk_fp8_f32 v60, v54, v55 op_sel:[0,0,1]
+        v_cvt_pk_fp8_f32 v61, v56, v57
+        v_cvt_pk_fp8_f32 v61, v58, v59 op_sel:[0,0,1]
+        v_lshrrev_b32 v62, 1, v31
+        global_store_dwordx2 v62, v[60:61], s[40:41]
+.Ln_codes_passed2:
 .Ln_tile_passed2:
         s_mov_b32 exec_lo, s19
 .Ln_end:

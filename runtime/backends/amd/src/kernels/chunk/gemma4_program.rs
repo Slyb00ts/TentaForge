@@ -1556,10 +1556,10 @@ mod tests {
         assert_eq!(flat.matches("push_loading( attention,").count(), 1);
         assert!(flat.contains("self.runner.push_loading( attention,"));
         // (the norms that write the pool, the key's and the value's, chained with the query's in one dispatch gated
-        // on the load)
+        // on the load: the head norm's, or the norm's chain)
         assert!(flat.contains(
-            "NormArguments::chained(&[keys, values, queries]).map_err(argument)?; \
-             self.runner.push_loading(Gemma4Kernel::Norm, workgroups, &chain, load)?;"
+            "let (kernel, (chain, workgroups)) = head_norms(&[keys, values, queries])?; \
+             self.runner.push_loading(kernel, workgroups, &chain, load)?;"
         ));
         // and the runner's plain push is reached only through the program's one wrapper
         assert_eq!(program.matches("self.runner.push(").count(), 1);
@@ -1567,7 +1567,7 @@ mod tests {
 
     /// **The programs that read and write a Gemma 4 pool address it as [`GEMMA4_BLOCK_OFFSET`] says**: every tiled
     /// attention program places its tile by 64-bit bases (no 32-bit block offset of the table's entry is left), and
-    /// both norms write the pool row at a 64-bit offset; a program whose block offset is 32-bit says `Bits32`, and the
+    /// the norms write the pool row at a 64-bit offset; a program whose block offset is 32-bit says `Bits32`, and the
     /// pool is cut to `2^32` bytes of an arena.
     ///
     /// **Mutation caught:** the `far` tile turned off in kernel-forge (the attention before 2026-12-06), or
@@ -1610,7 +1610,7 @@ mod tests {
             assert!(tile != narrow, "{shape}: one way of placing a tile");
             wide &= tile;
         }
-        for norm in ["gemma4_norm", "gemma4_norm_wide"] {
+        for norm in ["gemma4_norm", "gemma4_norm_wide", "gemma4_head_norm"] {
             let source = read(norm);
             wide &= source.contains("s_mul_hi_u32 s57, s51, s46")
                 && source.contains("s_addc_u32 s57, s45, s57");

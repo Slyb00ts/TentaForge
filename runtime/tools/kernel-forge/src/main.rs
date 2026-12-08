@@ -611,6 +611,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemma4::norm_wide(),
             "gemma4_norm_wide_gfx1201_v1.s",
         ),
+        "gemma4-head-norm" => (
+            kernels::gemma4::head_norm(),
+            "gemma4_head_norm_gfx1201_v1.s",
+        ),
         "gemma4-gelu-gate" => (
             kernels::gemma4::gelu_gate(),
             "gemma4_gelu_gate_gfx1201_v1.s",
@@ -1474,6 +1478,7 @@ const EVERY: &[(&str, &str)] = &[
     ("stream-attention", "stream_attention"),
     ("gemma4-norm", "gemma4_norm"),
     ("gemma4-norm-wide", "gemma4_norm_wide"),
+    ("gemma4-head-norm", "gemma4_head_norm"),
     ("gemma4-gelu-gate", "gemma4_gelu_gate"),
     (
         "gemma4-attention-tiled-sliding",
@@ -3163,6 +3168,16 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::gemma4::NORM_WIDE_WIDEST),
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_NORM_WIDE_WIDEST",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::HEAD_NORM_SEGMENTS),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_HEAD_NORM_SEGMENTS",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemma4::HEAD_NORM_WIDEST),
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_HEAD_NORM_WIDEST",
         },
         HostConstant {
             generated: u64::from(kernels::gemma4::GELU_THREADS),
