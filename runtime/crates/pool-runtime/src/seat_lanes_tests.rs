@@ -1433,3 +1433,59 @@ fn a_pool_that_spills_nothing_promises_every_lane_from_the_card() {
     assert!(promised(false), "counted against the store");
     assert!(!promised(true), "the card holds two seats but a block");
 }
+
+/// **A lone prompt's wide word promises its rings for that run alone** (`SeatLanes::widen`, the ADR-0013 amendment of
+/// 2026-12-08): the 12B's seat widened to 512 rows is promised the prompt word's bound (81 blocks a ring) for a run of
+/// 256, the wide bound (97) for a run of 512 whose rings stay within it, and back the prompt word's bound for the next
+/// run of 256 once its heads dropped there; a run wider than `W` is promised nothing past `W` on a seat never widened.
+///
+/// **Mutation caught:** a wide run promised the prompt word's bound (its rings past their promise), a wide word kept for
+/// the next word's run, or `widen` taking a word no wider than `W`.
+#[test]
+fn a_wide_word_promises_its_rings_for_its_run_alone() {
+    let mut lanes = gemma(2, 1, 256);
+    let narrow = lanes.clone();
+    lanes.widen(256);
+    assert_eq!(
+        lanes.widest_word(),
+        256,
+        "a word no wider than W widens nothing"
+    );
+    lanes.widen(512);
+    assert_eq!((lanes.widest_word(), narrow.widest_word()), (512, 256));
+    let prompt_ring = ring_blocks(1_024, 256, LANE_BLOCK);
+    let wide_ring = ring_blocks(1_024, 512, LANE_BLOCK);
+    assert_eq!((prompt_ring, wide_ring), (81, 97));
+    let total: usize = 4_096;
+    let mut table = table(&lanes, 8_192, 20 * wide_ring + total.div_ceil(LANE_BLOCK));
+    lanes.reserve(&mut table, 0, total).expect("promised");
+    let ring = (0..21)
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let promised = |lanes: &SeatLanes, table: &BlockTable| {
+        table.promised(lanes.region(0, ring)).expect("promised")
+    };
+    let mut first = 0;
+    for rows in [256, 512, 512, 256, 256] {
+        lanes.word_of_run(&mut table, 0, rows).expect("the word");
+        let bound = if rows == 512 { wide_ring } else { prompt_ring };
+        assert_eq!(
+            promised(&lanes, &table),
+            bound,
+            "a run of {rows} at {first}"
+        );
+        lanes
+            .map_and_rows(&mut table, 0, first + rows)
+            .expect("mapped");
+        for lane in 0..21 {
+            let region = lanes.region(0, lane);
+            assert!(
+                table.held(region).expect("held") <= table.promised(region).expect("promised"),
+                "lane {lane} past its promise at {first} + {rows}"
+            );
+        }
+        let mark = lanes.mark(0, first + rows, first + rows);
+        lanes.commit(&mut table, mark).expect("committed");
+        first += rows;
+    }
+}

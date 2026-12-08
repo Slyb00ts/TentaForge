@@ -2257,6 +2257,96 @@ extern "C" fn prefill_rows(
     })
 }
 
+/// **ABI 72 group 48 `prefill_chunk_run`** (the ADR-0013 amendments of 2026-12-04 and 2026-12-08): one seat's
+/// consecutive prompt chunks in one word, each bit for bit the `prefill_rows` call of that one chunk after the ones
+/// before it. The run is admitted whole before any chunk moves; past admission the count of chunks written whole is
+/// written on every answer, the first failure's own status beside it (`PARTIAL` where the seat stands where nothing
+/// can say).
+extern "C" fn prefill_chunk_run(
+    executable: ExecutableHandle,
+    seat: *const SeatContextRepr,
+    chunks: SliceRepr<tenta_device::plugin::repr::PrefillChunkRepr>,
+    rows: SliceRepr<MutSliceRepr<f32>>,
+    out: *mut u64,
+) -> Status {
+    core_ffi::guard(|| {
+        let function = GroupFunction::PrefillChunkRun;
+        let seat = match model_in(seat) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        const MOST_CHUNKS: usize = tenta_device::plugin::repr::BATCHED_PREFILL_MAX_CHUNKS as usize;
+        let Ok(chunks) = core_ffi::with_slice_bounded(function, chunks, MOST_CHUNKS, |borrowed| {
+            Ok(borrowed.to_vec())
+        }) else {
+            return Status::INVALID;
+        };
+        let destinations = if rows.len == 0 {
+            Vec::new()
+        } else {
+            let Ok(destinations) =
+                core_ffi::with_slice_bounded(function, rows, MOST_CHUNKS, |borrowed| {
+                    Ok(borrowed.to_vec())
+                })
+            else {
+                return Status::INVALID;
+            };
+            destinations
+        };
+        let widths: Vec<usize> = destinations.iter().map(|row| row.len).collect();
+        if tenta_device::plugin::repr::admit_prefill_chunk_run(&chunks, &widths, None).is_err() {
+            return Status::INVALID;
+        }
+        let mut planned = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let Ok(tokens) = core_ffi::read_slice(function, chunk.tokens) else {
+                return Status::INVALID;
+            };
+            planned.push(crate::plugin::resident::SeatPrefillChunk {
+                slot: chunk.slot,
+                decides: chunk.deciding(),
+                first: chunk.first_position,
+                tokens,
+                prompt_end: chunk.prompt_end,
+            });
+        }
+        if !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        let run = |words: &mut [&mut [f32]]| {
+            let (written, answered) =
+                executor::prefill_chunk_run_unlocked(executable, &seat, &planned, words);
+            match answered {
+                Ok(()) => answer(out, written),
+                Err(refusal) => {
+                    if !ffi::write_out(out, written) {
+                        return Status::INVALID;
+                    }
+                    refusal.status()
+                }
+            }
+        };
+        // (a run whose last chunk decides nothing has no destination)
+        if destinations.is_empty() {
+            return run(&mut []);
+        }
+        let Some(status) = ffi::with_out_rows(&destinations, run) else {
+            return Status::INVALID;
+        };
+        status
+    })
+}
+
+/// The prompt chunk run group (ABI 72 group 48): one seat's chunks in one word, a lone prompt's pairs of whole chunks
+/// joined into one wide pass where the engine runs one ([`crate::plugin::resident`]'s `prefill_chunk_run`).
+#[must_use]
+pub fn prompt_chunk_run_table() -> tenta_device::plugin::api::PromptChunkRunApi {
+    tenta_device::plugin::api::PromptChunkRunApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::PromptChunkRunApi>(),
+        prefill_chunk_run: Some(prefill_chunk_run),
+    }
+}
+
 /// The batched-prefill group (ABI 30 group 31, ADR-0058): one prompt chunk on each of several
 /// seats in one call.
 #[must_use]
@@ -4765,6 +4855,8 @@ pub fn tables() -> PluginTables {
         seat_lifecycle: OptionalApiTable::present(seat_lifecycle_table()),
         prefix_transfer: OptionalApiTable::present(prefix_transfer_table()),
         batched_prefill: OptionalApiTable::present(batched_prefill_table()),
+        // ABI 72 group 48: one seat's prompt chunks in one word (a lone prompt, no decode waiting).
+        prompt_chunk_run: OptionalApiTable::present(prompt_chunk_run_table()),
         // ABI 31 group 32 (ADR-0060, TF-P02-129): the Whisper encoder's product kept in the seat.
         speech_window: OptionalApiTable::present(speech_window_table()),
         // ABI 32/33 group 33 (ADR-0063): a greedy step, chunk or verify run answers its pick.

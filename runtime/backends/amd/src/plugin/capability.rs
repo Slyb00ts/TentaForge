@@ -576,6 +576,10 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // engine packing the narrower ones into one pass, each chunk bit for bit its ordinary prefill.
     // Offered together with `batched_prefill_table` in `plugin::tables::tables`.
     capabilities.batched_prefill = true;
+    // ABI 72 group 48 (ADR-0013 amendments of 2026-12-04 and 2026-12-08): one seat's prompt chunks in one word, beside
+    // the batched prefill; a Gemma 4 FP8 prompt on a whole card joins pairs of whole chunks into one wide pass, every
+    // other model runs the chunks one after another. Offered together with `prompt_chunk_run_table`.
+    capabilities.prompt_chunk_run = true;
     // ABI 32/33 group 33 (ADR-0063): a decode step, a deciding prompt chunk or a verify run flagged
     // greedy answers the pick of its row (`GreedyPickRepr::of_row`) in place of the row. The
     // mixed engine on one card makes it on the card (`Program::F32ArgmaxPick`) and copies no row

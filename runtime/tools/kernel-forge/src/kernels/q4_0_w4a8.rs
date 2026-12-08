@@ -24,7 +24,9 @@
 //! ([`SPLIT_ARGUMENT`]). Each part's sum runs from zero over its own blocks as above; every wave stores its unscaled
 //! sums in the split region and counts itself in, and the last of a wave's `P` parts to arrive adds the parts in part
 //! order, `(acc_0 + acc_1) + acc_2`, before the token's scale. So a row's bits are a function of its plane's split,
-//! which is a function of the plane's rows and the card's units, never of the batch.
+//! which is a function of the plane's rows and the card's units, never of the batch. A wave's slot is its row group's
+//! token tile's (2026-12-08): a pass of several 256-token tiles splits each tile as one tile alone, so a row's bits do
+//! not depend on the tiles beside it.
 //!
 //! **The weights** are staged a 64-value slab (two 32-blocks) at a time through the group segment in fragment order,
 //! two buffers, one barrier a slab: thread `t` the row `t % 128` and the slab's block `t / 128` (a wave-uniform
@@ -54,15 +56,15 @@ const TILE_BYTES: usize = 256;
 pub const TOKEN_SCALES_ARGUMENT: usize = 0x30;
 /// Where it writes the plane's row-group shift (zero row-major, five for groups of 32 rows).
 pub const GROUP_SHIFT_ARGUMENT: usize = 0x28;
-/// Where it writes the split's region: a counter a row group's wave ([`SPLIT_COUNTER_BYTES`]), then each row group's
-/// waves' sums of each part, 16 KiB a wave's part (the backend's `q4_0_w4a8_split_bytes`).
+/// Where it writes the split's region: a counter a row group's token tile's wave ([`SPLIT_COUNTER_BYTES`]), then each
+/// row group's token tile's waves' sums of each part, 16 KiB a wave's part (the backend's `q4_0_w4a8_split_bytes`).
 pub const SPLIT_REGION_ARGUMENT: usize = 0x38;
 /// Where it writes the split: byte 3 the parts `P` (1 to [`MOST_PARTS`]), bytes 0 and 1 the steps parts 1 and 2 start
 /// at (part 0 starts at step 0, the last ends at the row's steps).
 pub const SPLIT_ARGUMENT: usize = 0x40;
 /// The most parts a row's steps are split into.
 pub const MOST_PARTS: usize = 3;
-/// Bytes of the split region's counters (one a row group's wave, 2,048 row groups at most).
+/// Bytes of the split region's counters (one a row group's token tile's wave, 2,048 such workgroups at most).
 pub const SPLIT_COUNTER_BYTES: usize = 65_536;
 /// Bytes of one wave's partial sums of one part: its 128 accumulators, lane-major in fours.
 const PARTIAL_BYTES: usize = 128 * 32 * 4;
@@ -484,8 +486,10 @@ fn split_fold(out: &mut Source, (temp, t0, t1, zero): (usize, usize, usize, usiz
     const ACC: usize = 8;
     out.line("s_cmp_gt_u32 s51, 1");
     out.line("s_cbranch_scc0 .Lwhole");
-    out.comment("s58 the wave's slot (row group * 8 + wave), s[60:61] its counter, s[62:63] its part 0's sums");
-    out.line("s_lshl_b32 s58, s18, 3");
+    out.comment(
+        "s58 the wave's slot ((row group's token tile: the workgroup's number past its part) * 8 + wave), s[60:61] its counter, s[62:63] its part 0's sums",
+    );
+    out.line("s_lshl_b32 s58, s15, 3");
     out.line("s_add_u32 s58, s58, s28");
     out.line("s_lshl_b32 s59, s58, 2");
     out.line("s_add_u32 s60, s48, s59");

@@ -734,7 +734,9 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
 
     /// **What this flow's next `most` prefill chunks would ask the device for** (ABI 72, group 48): the prompt's next
     /// pinned chunks in order, each cut where [`Self::prefill_chunks`] would cut it, as the backend spells them; fewer
-    /// where the prompt ends first or the backend cannot name one, empty where [`Self::pending_prefill`] is `None`.
+    /// where the prompt ends first or the backend cannot name one, empty where [`Self::pending_prefill`] is `None`. The
+    /// run ends with the chunk ending where the backend publishes a handle ([`crate::stub::FlowBackend::publishes_at`]):
+    /// the seat stands exactly there when that chunk lands.
     #[must_use]
     pub fn pending_prefill_run(&self, most: usize) -> Vec<crate::stub::PendingPrefill> {
         let mut run = Vec::new();
@@ -750,6 +752,9 @@ impl<S: StepCommitStore, B: FlowBackend> RequestFlow<S, B> {
             };
             run.push(chunk);
             from = to;
+            if self.backend.publishes_at(to as u64) {
+                break;
+            }
         }
         run
     }

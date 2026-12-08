@@ -299,9 +299,15 @@ impl NativePrefillEngine {
             account_cap,
             &crate::kernels::schedule::arena_geometry(&key_cache, &value_cache, kv_extents),
         );
-        let seat_lanes =
+        let mut seat_lanes =
             tenta_pool_runtime::SeatLanes::of(&lanes, KV_BLOCK_POSITIONS, sequences, word_rows)
                 .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
+        // **a lone prompt's wide waves** (2026-12-08): a whole card's FP8 prompt runs two of the host's words in one
+        // pass, its seat's rings promised for them only for that run (`SeatLanes::word_of_run`)
+        seat_lanes.widen(crate::kernels::gemma4::gemma4_wave_rows(
+            fp8_prompt,
+            if share.is_some() { 2 } else { 1 },
+        ));
         if let tenta_cache::kv_table::KvTable::Whole(table) = &mut seat_pool.table {
             seat_lanes.hold_rings(table).map_err(io::Error::other)?;
             // (a ring pool spills nothing yet, `spill_seat_on_word`: its seats are promised from the card alone)
@@ -740,13 +746,13 @@ impl NativePrefillEngine {
                         ),
                     )));
                 }
-                if tokens.len() > self.pool.lanes.word_rows() {
+                if tokens.len() > self.pool.lanes.widest_word() {
                     return Err(crate::kernels::schedule::step_refused(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
                             "a Gemma 4 run of {} rows past the {} its rings are bound for",
                             tokens.len(),
-                            self.pool.lanes.word_rows()
+                            self.pool.lanes.widest_word()
                         ),
                     )));
                 }
@@ -1086,6 +1092,19 @@ impl NativePrefillEngine {
         }
     }
 
+    /// **The prompt words a lone run of one seat may join into one pass** (the ADR-0013 amendment of 2026-12-08): the
+    /// host's word `W` and the widest run the seat's rings may be promised for, where that is wider (a whole card's
+    /// FP8 prompt, `SeatLanes::widen`); `None` for every other program and pool, and for a word that is not a whole
+    /// wave (two narrower words joined would run the FP8 products, where each alone runs the exact ones).
+    pub(crate) fn joined_prompt_words(&self) -> Option<(usize, usize)> {
+        let (word, widest) = (self.pool.lanes.word_rows(), self.pool.lanes.widest_word());
+        (self.runs_gemma4()
+            && self.pool.lanes.lanes() > 1
+            && word == GEMMA4_WAVE_ROWS
+            && widest > word)
+            .then_some((word, widest))
+    }
+
     /// **[`Self::prefill_span`] for Gemma 4**: the prompt `tokens` at `base` of the selected seat as one step of the
     /// program (it runs a prompt of any length in its own waves), no written block of a published prefix overwritten,
     /// the last row answered where `decide` asks for it.
@@ -1098,10 +1117,11 @@ impl NativePrefillEngine {
         let seat = self.active_sequence;
         self.admit_unfrozen(seat.index(), base)?;
         let began = std::time::Instant::now();
-        // **a ring's prompt word is one piece** (decision 4): a word wider than a ring's `W` is the host's composition
-        // error, refused by name before any effect (`INVALID`, never the room's `BUSY`): pieces committed one by one
-        // would drop the rings below the word's base, where the host's retry of a later piece's wait cannot stand
-        if self.pool.lanes.lanes() > 1 && tokens.len() > self.pool.lanes.word_rows() {
+        // **a ring's prompt word is one piece** (decision 4): a word wider than the widest its rings may be promised for
+        // (`W`, or a lone run's joined words, `SeatLanes::widest_word`) is the host's composition error, refused by name
+        // before any effect (`INVALID`, never the room's `BUSY`): pieces committed one by one would drop the rings below
+        // the word's base, where the host's retry of a later piece's wait cannot stand
+        if self.pool.lanes.lanes() > 1 && tokens.len() > self.pool.lanes.widest_word() {
             return Err(io::Error::other(
                 crate::plugin::AmdPluginRefusal::MalformedStepPayload(
                     "a Gemma 4 prompt word wider than its rings' piece",
@@ -1365,7 +1385,7 @@ mod tests {
         // **a ring's prompt word is one piece**: a wider word is refused by name before its step
         let span = body("fn gemma4_prefill_span(");
         let refused = span
-            .find("tokens.len() > self.pool.lanes.word_rows()")
+            .find("tokens.len() > self.pool.lanes.widest_word()")
             .expect("a wide word refused");
         let stepped = span.find("self.gemma4_step(").expect("the step");
         assert!(refused < stepped);

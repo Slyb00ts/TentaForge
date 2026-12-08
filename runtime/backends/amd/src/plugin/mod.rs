@@ -100,6 +100,8 @@ mod exchange_bf16_card_tests;
 #[cfg(test)]
 mod fp8_prompt_card_tests;
 #[cfg(test)]
+mod gemma4_chunk_run_card_tests;
+#[cfg(test)]
 mod greedy_card_tests;
 #[cfg(test)]
 mod head_skip_card_tests;

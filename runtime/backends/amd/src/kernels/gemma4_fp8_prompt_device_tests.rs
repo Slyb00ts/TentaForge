@@ -216,7 +216,7 @@ fn run(
     let mut plane = Plane::row_major(0, rows, k, Kind::Q40, kernel_block_bytes(Kind::Q40));
     plane.group_shift = group_shift;
     // the split's region, its counters zero, as the engine cuts it
-    let split = q4_0_w4a8_split_bytes(rows, steps);
+    let split = q4_0_w4a8_split_bytes(rows, steps, TOKENS);
     let mut region =
         MemoryBuffer::allocate(context, split.max(4096) as u64, MemoryKind::DeviceData)
             .expect("the split region");
@@ -258,6 +258,7 @@ fn run(
             out.va(),
             (codes.va(), scales.va()),
             Some(&region),
+            TOKENS,
         )
         .expect("a whole tile"),
         matrix_product(Product {
@@ -547,6 +548,7 @@ fn the_fused_feed_forward_answers_the_products_gate_and_quantization_apart() {
             tile.va(),
             (codes_fused.va(), scales_fused.va()),
             gated_maxima.va(),
+            TOKENS,
         )
         .expect("the fused shape");
         for dispatch in &fused {
@@ -696,6 +698,7 @@ fn wide_waves_of_the_fp8_prompt_products_diagnostic() {
                                 output,
                                 (codes, scales),
                                 Some(&region),
+                                256,
                             )
                             .expect("a whole plane");
                             if !split || tiles > 1 {

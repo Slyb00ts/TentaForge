@@ -75,16 +75,44 @@ use tenta_tensor_parallel::residency::{
 /// host's pass ceiling of 128 rows bounds a step's seats, not this.
 pub(crate) const GEMMA4_WAVE_ROWS: usize = 256;
 
+/// **Rows of a lone prompt's wide wave** (2026-12-08, `evidence/TF-P02-104/gemma4-31b-amd-wide-waves-20261208.md`): the
+/// FP8 prompt products of two whole 256-row pieces of one seat's prompt in one dispatch each, which reads each weight
+/// plane once for both (a 5,376-row plane's 42 workgroups left 22 of 64 units idle at 256). The attention and its
+/// key/value write run a piece at a time ([`GEMMA4_WAVE_ROWS`]), and every other stage is a row's own, so a row's bits
+/// are the same in a wide wave as in its own piece's (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`).
+pub(crate) const GEMMA4_WIDE_WAVE_ROWS: usize = 512;
+
+/// **The rows a Gemma 4 engine's widest wave holds**, which its scratch is cut and priced for: a lone prompt's wide wave
+/// ([`GEMMA4_WIDE_WAVE_ROWS`]) on a whole card whose prompt runs the FP8 prompt products, [`GEMMA4_WAVE_ROWS`] otherwise
+/// (a rank of a group, whose exchange slots hold a piece, and the exact prompt).
+#[must_use]
+pub(crate) const fn gemma4_wave_rows(fp8_prompt: bool, ranks: usize) -> usize {
+    if fp8_prompt && ranks == 1 {
+        GEMMA4_WIDE_WAVE_ROWS
+    } else {
+        GEMMA4_WAVE_ROWS
+    }
+}
+
 /// Rows of logits one wave reads at most: the head's rows on the card and across the bus. A wave is cut where its
 /// rows read would pass them ([`wave_ends`]), so the head is priced at what a step reads, never at a wave's rows.
 pub(crate) const GEMMA4_HEAD_ROWS: usize = 128;
 
 /// **Where each wave of a step's `rows` ends** (one past its last row): at most [`GEMMA4_WAVE_ROWS`] rows and at most
 /// [`GEMMA4_HEAD_ROWS`] rows read (a run's every row where it asks for every row's logits, its last where it asks for
-/// the last). A row's bits do not depend on the rows beside it, so where a wave is cut changes no answer.
-fn wave_ends(runs: &[Gemma4Run<'_>], rows: &[(usize, usize, u32)]) -> Vec<usize> {
+/// the last). A row's bits do not depend on the rows beside it, so where a wave is cut changes no answer. Where `wide`,
+/// a wave that has [`GEMMA4_WIDE_WAVE_ROWS`] rows left takes them all (two whole pieces: the cuts lie on the pieces'
+/// grid, so which rows run the FP8 prompt products, a wave past 128 rows, is the same as a piece at a time).
+fn wave_ends(runs: &[Gemma4Run<'_>], rows: &[(usize, usize, u32)], wide: bool) -> Vec<usize> {
     let mut ends = Vec::new();
     let (mut start, mut read) = (0, 0);
+    let widest = |start: usize| {
+        if wide && rows.len() - start >= GEMMA4_WIDE_WAVE_ROWS {
+            GEMMA4_WIDE_WAVE_ROWS
+        } else {
+            GEMMA4_WAVE_ROWS
+        }
+    };
     for (at, (run, position, _)) in rows.iter().enumerate() {
         let last = position + 1 == runs[*run].first + runs[*run].tokens.len();
         let reads = match runs[*run].logits {
@@ -92,7 +120,7 @@ fn wave_ends(runs: &[Gemma4Run<'_>], rows: &[(usize, usize, u32)]) -> Vec<usize>
             RowsRead::Last if last => 1,
             RowsRead::Last | RowsRead::None => 0,
         };
-        if at - start == GEMMA4_WAVE_ROWS || read + reads > GEMMA4_HEAD_ROWS {
+        if at - start == widest(start) || read + reads > GEMMA4_HEAD_ROWS {
             ends.push(at);
             (start, read) = (at, 0);
         }
@@ -536,9 +564,9 @@ impl Figures {
 const LOGITS_AT: usize = 22;
 
 /// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures`, a per-layer input of
-/// `width` and a pool of `lanes` lanes (the row table holds a table a lane): a wave's rows of each.
-fn scratch_bytes(figures: &Figures, width: usize, lanes: usize) -> [usize; 24] {
-    let rows = GEMMA4_WAVE_ROWS;
+/// `width` and a pool of `lanes` lanes (the row table holds a table a lane): `rows` rows of each, the engine's widest
+/// wave ([`gemma4_wave_rows`]).
+fn scratch_bytes(figures: &Figures, width: usize, lanes: usize, rows: usize) -> [usize; 24] {
     let f32s = |count: usize| rows * count * 4;
     [
         rows * 4,
@@ -669,11 +697,12 @@ pub(crate) fn gemma4_working_set(
                 q4_0_w4a8_split_bytes(
                     source.destination_rows as usize,
                     source.destination_columns as usize / 256,
+                    gemma4_wave_rows(true, 1),
                 )
             })
             .max()
             .unwrap_or(0);
-        fp8_prompt_bytes(&Figures::of(block), rows, split)
+        fp8_prompt_bytes(&Figures::of(block), rows, split, gemma4_wave_rows(true, 1))
             .into_iter()
             .filter(|bytes| *bytes > 0)
             .collect()
@@ -685,7 +714,7 @@ pub(crate) fn gemma4_working_set(
         &metadata.shape,
         constants,
         (seats, window),
-        cwsr_size,
+        (cwsr_size, gemma4_wave_rows(fp8_prompt, 1)),
         &fp8,
     )
 }
@@ -745,14 +774,23 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
             if resident(&format!("blk.{index}.{source}")) {
                 rows += plane_rows;
             } else {
-                split = split.max(q4_0_w4a8_split_bytes(plane_rows, columns / 256));
+                split = split.max(q4_0_w4a8_split_bytes(
+                    plane_rows,
+                    columns / 256,
+                    gemma4_wave_rows(true, ranks),
+                ));
             }
         }
     }
-    Ok(fp8_prompt_bytes(&Figures::of(block), rows, split)
-        .into_iter()
-        .filter(|bytes| *bytes > 0)
-        .collect())
+    Ok(fp8_prompt_bytes(
+        &Figures::of(block),
+        rows,
+        split,
+        gemma4_wave_rows(true, ranks),
+    )
+    .into_iter()
+    .filter(|bytes| *bytes > 0)
+    .collect())
 }
 
 /// [`gemma4_working_set`] of a Gemma 4 `block` and its `shape` whose constants span holds `constants` bytes: what a
@@ -762,12 +800,14 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
 /// # Errors
 ///
 /// What [`gemma4_working_set`] refuses.
+///
+/// `wave_rows` is the engine's widest wave ([`gemma4_wave_rows`]), which its scratch holds.
 pub(crate) fn gemma4_working_set_of(
     block: &Gemma4Metadata,
     shape: &ModelShape,
     constants: u64,
     (seats, window): (usize, usize),
-    cwsr_size: u32,
+    (cwsr_size, wave_rows): (u32, usize),
     fp8_prompt: &[usize],
 ) -> io::Result<tenta_device::plugin::repr::WorkingSetRepr> {
     let figures = Figures::of(block);
@@ -785,7 +825,7 @@ pub(crate) fn gemma4_working_set_of(
         cwsr_size,
         DispatchRunner::kernarg_kind(),
     ));
-    let bytes = scratch_bytes(&figures, width, lanes);
+    let bytes = scratch_bytes(&figures, width, lanes, wave_rows);
     let mut scratch: Vec<u64> = bytes
         .iter()
         .enumerate()
@@ -914,6 +954,9 @@ pub(crate) struct Gemma4Engine {
     /// **The FP8 prompt products' buffers** (ADR-0016 amendment of 2026-12-07), `None` where the model's precision
     /// names the exact prompt.
     fp8_prompt: Option<Fp8Prompt>,
+    /// **The rows of the widest wave the scratch holds** ([`gemma4_wave_rows`]): a lone prompt's wide waves run only
+    /// where it is [`GEMMA4_WIDE_WAVE_ROWS`].
+    wave_rows: usize,
     /// **The largest magnitude a head-normed key can take** (`sqrt(head) · max |w|` over every owning layer's
     /// `attn_k_norm`): what the FP8 cache's fixed key scale is checked against at the cut ([`Self::key_bound`]).
     key_bound: f32,
@@ -971,14 +1014,20 @@ pub(crate) const fn q4_0_w4a8_parts(rows: usize, steps: usize) -> usize {
     best
 }
 
-/// **Bytes of the split region a plane of `rows` rows and `steps` steps takes**: the counters, then each row group's
-/// eight waves' sums of each part; none where the plane keeps one part.
-pub(crate) const fn q4_0_w4a8_split_bytes(rows: usize, steps: usize) -> usize {
+/// **Bytes of the split region a plane of `rows` rows and `steps` steps takes over `tokens` tokens** (whole 256-token
+/// tiles): the counters, then each row group's token tile's eight waves' sums of each part; none where the plane keeps
+/// one part.
+pub(crate) const fn q4_0_w4a8_split_bytes(rows: usize, steps: usize, tokens: usize) -> usize {
     let parts = q4_0_w4a8_parts(rows, steps);
     if parts == 1 {
         return 0;
     }
-    Q4_0_W4A8_SPLIT_COUNTER_BYTES + rows / Q4_0_W4A8_ROWS * 8 * parts * Q4_0_W4A8_PARTIAL_BYTES
+    Q4_0_W4A8_SPLIT_COUNTER_BYTES
+        + rows / Q4_0_W4A8_ROWS
+            * (tokens / GEMMA4_FP8_PROMPT_TOKENS)
+            * 8
+            * parts
+            * Q4_0_W4A8_PARTIAL_BYTES
 }
 
 /// **The split's word** (kernel-forge's `q4_0_w4a8::SPLIT_ARGUMENT`): the parts in byte 3, the first steps of parts 1
@@ -993,32 +1042,41 @@ const fn q4_0_w4a8_split_word(parts: usize, steps: usize) -> u64 {
     word
 }
 
-/// **The `Q4_0` eight-bit product's dispatch** of the plane `dense` (at `weights`) into `output` over the E4M3 tile and
-/// its token scales (`codes`, `scales`), split by [`q4_0_w4a8_parts`] over `split` (the region the load cut for the
-/// widest split plane); `None` where the plane's rows or columns are not whole tiles or a split plane finds no region.
+/// **The `Q4_0` eight-bit product's dispatch** of the plane `dense` (at `weights`) into `output` over the E4M3 tile of
+/// `tokens` tokens (whole 256-token tiles, a power of two of them) and its token scales (`codes`, `scales`), split by
+/// [`q4_0_w4a8_parts`] over `split` (the region the load cut for the widest split plane), each token tile split as one
+/// alone; `None` where the plane's rows or columns are not whole tiles, the tokens are not, or a split plane finds no
+/// region.
 pub(crate) fn q4_0_w4a8_dispatch(
     dense: super::resident::Plane,
     weights: u64,
     output: u64,
     (codes, scales): (u64, u64),
     split: Option<&MemoryBuffer>,
+    tokens: usize,
 ) -> Option<Dispatch> {
-    if !dense.rows.is_multiple_of(Q4_0_W4A8_ROWS) || !dense.columns.is_multiple_of(256) {
+    let tiles = tokens / GEMMA4_FP8_PROMPT_TOKENS;
+    if !dense.rows.is_multiple_of(Q4_0_W4A8_ROWS)
+        || !dense.columns.is_multiple_of(256)
+        || tiles == 0
+        || !tokens.is_multiple_of(GEMMA4_FP8_PROMPT_TOKENS)
+        || !tiles.is_power_of_two()
+    {
         return None;
     }
     let steps = dense.columns / 256;
     let parts = q4_0_w4a8_parts(dense.rows, steps);
     let region = if parts > 1 {
         let region = split?;
-        if region.size() < q4_0_w4a8_split_bytes(dense.rows, steps) {
+        if region.size() < q4_0_w4a8_split_bytes(dense.rows, steps, tokens) {
             return None;
         }
         region.va()
     } else {
         0
     };
-    // a split's workgroup numbers its part in its two lowest bits
-    let workgroups = dense.rows / Q4_0_W4A8_ROWS * if parts > 1 { 4 } else { 1 };
+    // a split's workgroup numbers its part in its two lowest bits, above them its row group and its token tile
+    let workgroups = dense.rows / Q4_0_W4A8_ROWS * tiles * if parts > 1 { 4 } else { 1 };
     Some(Dispatch {
         program: Program::Q40W4a8T256,
         barrier: true,
@@ -1028,8 +1086,11 @@ pub(crate) fn q4_0_w4a8_dispatch(
             (8, weights),
             (16, codes),
             (24, steps as u64 | ((dense.rows as u64) << 32)),
-            // one 256-token tile: a shift and a mask of zero
-            (32, 0),
+            // the 256-token tiles: a shift and a mask
+            (
+                32,
+                u64::from(tiles.trailing_zeros()) | (((tiles - 1) as u64) << 32),
+            ),
             (40, u64::from(dense.group_shift)),
             (48, scales),
             (56, region),
@@ -1051,37 +1112,51 @@ struct Fp8Prompt {
     references: Option<MemoryBuffer>,
     /// `(the plane's weights on the card, its references' offset in `references`)`, one an MXFP4 plane.
     planes: Vec<(u64, u64)>,
-    /// **The `Q4_0` product's split region** ([`q4_0_w4a8_split_bytes`] of its widest split plane), its counters zero
-    /// (each dispatch's last arrival sets its counter back); `None` where no plane splits.
+    /// **The `Q4_0` product's split region** ([`q4_0_w4a8_split_bytes`] of its widest split plane over the widest
+    /// wave), its counters zero (each dispatch's last arrival sets its counter back); `None` where no plane splits.
     split: Option<MemoryBuffer>,
+    /// **The rows of the widest wave the buffers hold** ([`gemma4_wave_rows`]).
+    tokens: usize,
 }
 
-/// **The FP8 prompt products' bytes on the card** beside a wave's scratch, for `figures` and `mxfp4_rows` rows of MXFP4
-/// planes (their references): the E4M3 tile of a wave's widest input, its token scales and partial maxima, then the
-/// gated product's maxima and a row of zeros that clears them ([`GATED_MAXIMA_AT`]).
-fn fp8_prompt_bytes(figures: &Figures, mxfp4_rows: usize, split: usize) -> [usize; 5] {
-    let rows = GEMMA4_FP8_PROMPT_TOKENS;
+/// **The FP8 prompt products' bytes on the card** beside a wave's scratch, for `figures`, `mxfp4_rows` rows of MXFP4
+/// planes (their references) and the engine's widest wave of `tokens` rows ([`gemma4_wave_rows`]): the E4M3 tile of
+/// a wave's widest input, its token scales and partial maxima, then the gated product's maxima and a row of zeros that
+/// clears them ([`gated_maxima_at`]).
+fn fp8_prompt_bytes(
+    figures: &Figures,
+    mxfp4_rows: usize,
+    split: usize,
+    tokens: usize,
+) -> [usize; 5] {
     [
-        rows * figures.widest_input,
-        rows * 4,
-        GATED_MAXIMA_AT + 2 * rows * 4,
+        tokens * figures.widest_input,
+        tokens * 4,
+        gated_maxima_at(tokens) + 2 * tokens * 4,
         mxfp4_rows,
         split,
     ]
 }
 
-/// **Where the gated product's maxima lie in the maxima buffer** (past the quantization's partial maxima): a word a
-/// token of the wave, which the GELU-tanh form of the W4A8 product's gated mode folds by an atomic maximum; a row of
-/// as many zeros follows them, never written, which clears them before each feed-forward.
-const GATED_MAXIMA_AT: usize = GEMMA4_FP8_PROMPT_TOKENS * super::schedule::W4A8_QUANTIZE_PARTS * 4;
+/// **Where the gated product's maxima lie in the maxima buffer** of an engine whose widest wave holds `tokens` rows
+/// (past the quantization's partial maxima): a word a token of the wave, which the GELU-tanh form of the W4A8 product's
+/// gated mode folds by an atomic maximum; a row of as many zeros follows them, never written, which clears them before
+/// each feed-forward.
+const fn gated_maxima_at(tokens: usize) -> usize {
+    tokens * super::schedule::W4A8_QUANTIZE_PARTS * 4
+}
 
-/// **The E4M3 quantization of the 256-token half-precision tile at `tile`** (its two halves, `columns` a token): each
-/// token's maximum over `W4A8_QUANTIZE_PARTS` parts into `maxima`, then its codes into `codes` and its scale into
-/// `scales`.
-fn fp8_quantize(tile: u64, maxima: u64, codes: u64, scales: u64, columns: usize) -> [Dispatch; 2] {
+/// **The E4M3 quantization of the `tokens`-token half-precision tile at `tile`** (`columns` a token): each token's
+/// maximum over `W4A8_QUANTIZE_PARTS` parts into `maxima`, then its codes into `codes` and its scale into `scales`.
+fn fp8_quantize(
+    tile: u64,
+    (maxima, codes, scales): (u64, u64, u64),
+    columns: usize,
+    tokens: usize,
+) -> [Dispatch; 2] {
     let steps = (columns / 256) as u64;
     let parts = super::schedule::W4A8_QUANTIZE_PARTS;
-    let workgroups = (GEMMA4_FP8_PROMPT_TOKENS / 16 * parts) as u32;
+    let workgroups = (tokens / 16 * parts) as u32;
     [
         Dispatch {
             program: Program::MxActivationFp8Maximum,
@@ -1120,6 +1195,7 @@ pub(crate) fn fused_feed_forward(
     tile: u64,
     (codes, scales): (u64, u64),
     gated_maxima: u64,
+    tokens: usize,
 ) -> Option<[Dispatch; 2]> {
     let features = gate.rows;
     if gate.kind != Kind::Mxfp4
@@ -1137,7 +1213,7 @@ pub(crate) fn fused_feed_forward(
         scales: 0,
         output: tile,
         activation: tile,
-        tokens: GEMMA4_FP8_PROMPT_TOKENS,
+        tokens,
         residual: 0,
         accumulate: false,
         narrow_long: false,
@@ -1161,14 +1237,12 @@ pub(crate) fn fused_feed_forward(
         (0x90, gated_maxima),
         (0x9c, 1),
     ]);
-    glu.workgroups = u32::try_from(
-        features / super::qwen::GEMM_MXFP4_W4A8_GLU_FEATURES * GEMMA4_FP8_PROMPT_TOKENS / 256,
-    )
-    .ok()?;
+    glu.workgroups =
+        u32::try_from(features / super::qwen::GEMM_MXFP4_W4A8_GLU_FEATURES * tokens / 256).ok()?;
     let fp8 = Dispatch {
         program: Program::HalfFp8,
         barrier: true,
-        workgroups: u32::try_from(GEMMA4_FP8_PROMPT_TOKENS * features / 2048).ok()?,
+        workgroups: u32::try_from(tokens * features / 2048).ok()?,
         arguments: vec![
             (0, tile),
             (8, gated_maxima),
@@ -1187,7 +1261,7 @@ impl Fp8Prompt {
         context: &NativeContext,
         runner: &mut WhisperRunner<Gemma4Kernel>,
         card: u64,
-        figures: &Figures,
+        (figures, tokens): (&Figures, usize),
         planes: &[Plane],
     ) -> io::Result<Self> {
         let mut mxfp4: Vec<Plane> = Vec::new();
@@ -1202,11 +1276,12 @@ impl Fp8Prompt {
             .filter(|plane| plane.kind == Kind::Q40)
             .map(|plane| {
                 let dense = plane.dense();
-                q4_0_w4a8_split_bytes(dense.rows, dense.columns / 256)
+                q4_0_w4a8_split_bytes(dense.rows, dense.columns / 256, tokens)
             })
             .max()
             .unwrap_or(0);
-        let [codes, scales, maxima, references, split] = fp8_prompt_bytes(figures, rows, split);
+        let [codes, scales, maxima, references, split] =
+            fp8_prompt_bytes(figures, rows, split, tokens);
         let split = (split > 0)
             .then(|| -> io::Result<MemoryBuffer> {
                 let mut buffer = device(context, split)?;
@@ -1222,7 +1297,7 @@ impl Fp8Prompt {
             let mut at = 0;
             for plane in &mxfp4 {
                 let weights = card + plane.offset;
-                let half = Self::half(*plane, weights, 0, 0)?;
+                let half = Self::half(*plane, weights, 0, 0, GEMMA4_FP8_PROMPT_TOKENS)?;
                 let write =
                     super::product::w4a8_references(&half, buffer.va() + at).ok_or_else(|| {
                         refused(
@@ -1248,19 +1323,26 @@ impl Fp8Prompt {
             references,
             planes: held,
             split,
+            tokens,
         })
     }
 
-    /// The 256-token MXFP4 product of `plane` (at `weights`) into `output` over `activation`, which the W4A8 product
-    /// takes the place of.
-    fn half(plane: Plane, weights: u64, output: u64, activation: u64) -> io::Result<Dispatch> {
+    /// The `tokens`-token MXFP4 product of `plane` (at `weights`) into `output` over `activation`, which the W4A8
+    /// product takes the place of.
+    fn half(
+        plane: Plane,
+        weights: u64,
+        output: u64,
+        activation: u64,
+        tokens: usize,
+    ) -> io::Result<Dispatch> {
         matrix_product(Product {
             plane: plane.dense(),
             weights,
             scales: 0,
             output,
             activation,
-            tokens: GEMMA4_FP8_PROMPT_TOKENS,
+            tokens,
             residual: 0,
             accumulate: false,
             narrow_long: false,
@@ -1268,15 +1350,22 @@ impl Fp8Prompt {
     }
 
     /// **The `Q4_0` product on the eight-bit matrix instruction** of `plane` (at `weights`) into `output` (`f32`, token
-    /// major, a row stride of the plane's rows) over the 256-token E4M3 tile, `None` for a plane whose rows are not whole
-    /// 128-row groups (it keeps the half-precision product, the same at every width).
-    fn q4_0(plane: Plane, weights: u64, output: u64, fp8: &Self) -> Option<Dispatch> {
+    /// major, a row stride of the plane's rows) over the `tokens`-token E4M3 tile, `None` for a plane whose rows are not
+    /// whole 128-row groups (it keeps the half-precision product, the same at every width).
+    fn q4_0(
+        plane: Plane,
+        weights: u64,
+        output: u64,
+        fp8: &Self,
+        tokens: usize,
+    ) -> Option<Dispatch> {
         q4_0_w4a8_dispatch(
             plane.dense(),
             weights,
             output,
             (fp8.codes.va(), fp8.scales.va()),
             fp8.split.as_ref(),
+            tokens,
         )
     }
 
@@ -2030,6 +2119,37 @@ pub(crate) struct TiledRows {
     pub(crate) rows: usize,
 }
 
+/// **The pieces a wave's attention runs in** (`(first row, rows)`): the wave whole where it holds at most
+/// [`GEMMA4_WAVE_ROWS`] rows, a wide wave's pieces of that many otherwise.
+fn attention_pieces(rows: usize) -> Vec<(usize, usize)> {
+    if rows <= GEMMA4_WAVE_ROWS {
+        return vec![(0, rows)];
+    }
+    (0..rows)
+        .step_by(GEMMA4_WAVE_ROWS)
+        .map(|start| (start, GEMMA4_WAVE_ROWS.min(rows - start)))
+        .collect()
+}
+
+/// **The part of a wave's `segments` that lies in its rows `start..start + rows`**: each segment cut to them, its
+/// first row and position moved with its cut.
+fn piece_segments(segments: &[TiledRows], start: usize, rows: usize) -> Vec<TiledRows> {
+    let end = start + rows;
+    segments
+        .iter()
+        .filter_map(|segment| {
+            let from = segment.row.max(start);
+            let to = (segment.row + segment.rows).min(end);
+            (from < to).then(|| TiledRows {
+                row: from,
+                table: segment.table,
+                first: segment.first + (from - segment.row),
+                rows: to - from,
+            })
+        })
+        .collect()
+}
+
 /// The segments of `places` (each row's seat table and position, in the half's order).
 pub(crate) fn segments_of(places: &[(u64, usize)]) -> Vec<TiledRows> {
     let mut segments: Vec<TiledRows> = Vec::new();
@@ -2303,7 +2423,14 @@ impl Gemma4Engine {
         }
         let mut on_card = device(context, constants.len())?;
         on_card.write(0, constants)?;
-        let scratch = Self::scratch(context, &figures, all * per_layer, priced_lanes)?;
+        // (a whole card's FP8 prompt runs a lone prompt's wide waves: its scratch holds one)
+        let wave_rows = gemma4_wave_rows(fp8_prompt, ranks);
+        let scratch = Self::scratch(
+            context,
+            &figures,
+            all * per_layer,
+            (priced_lanes, wave_rows),
+        )?;
         let positions = angle_positions(window)?;
         let angles = angle_tables(context, positions, &sliding_frequencies, &full_frequencies)?;
         let mut records = MemoryBuffer::allocate(
@@ -2342,7 +2469,15 @@ impl Gemma4Engine {
         // down products), one scale a row, so a row's bits are the same alone and in any batch; its partials are the
         // group's sums
         let fp8_prompt = fp8_prompt
-            .then(|| Fp8Prompt::new(context, &mut runner, weights.card, &figures, &planes))
+            .then(|| {
+                Fp8Prompt::new(
+                    context,
+                    &mut runner,
+                    weights.card,
+                    (&figures, wave_rows),
+                    &planes,
+                )
+            })
             .transpose()?;
         Ok(Self {
             runner,
@@ -2377,6 +2512,7 @@ impl Gemma4Engine {
             group: None,
             frame: None,
             fp8_prompt,
+            wave_rows,
             key_bound,
             prompt_word: false,
             #[cfg(test)]
@@ -2404,7 +2540,7 @@ impl Gemma4Engine {
         context: &NativeContext,
         figures: &Figures,
         width: usize,
-        lanes: usize,
+        (lanes, rows): (usize, usize),
     ) -> io::Result<Scratch> {
         let [
             tokens,
@@ -2433,7 +2569,7 @@ impl Gemma4Engine {
             chain_ids,
         ] = {
             let mut at = 0;
-            scratch_bytes(figures, width, lanes).map(|bytes| {
+            scratch_bytes(figures, width, lanes, rows).map(|bytes| {
                 at += 1;
                 if at - 1 == LOGITS_AT {
                     MemoryBuffer::allocate(
@@ -2888,8 +3024,15 @@ impl Gemma4Engine {
                     .map(move |(offset, token)| (index, run.first + offset, *token))
             })
             .collect();
+        // **a lone prompt's wide waves** (two whole pieces a wave, [`GEMMA4_WIDE_WAVE_ROWS`]): one run of a prompt (no
+        // row but its last read), on an engine whose scratch holds them, read from no tier
+        let wide = self.wave_rows >= GEMMA4_WIDE_WAVE_ROWS
+            && self.prompt_word
+            && staged.is_none()
+            && self.dflash.is_none()
+            && matches!(runs, [run] if !matches!(run.logits, RowsRead::Every));
         let mut begin = 0;
-        for end in wave_ends(runs, &rows) {
+        for end in wave_ends(runs, &rows, wide) {
             let wave = &rows[begin..end];
             begin = end;
             // the wave's segments: each run's rows in it, read where they end the run and it asks for logits
@@ -2989,7 +3132,7 @@ impl Gemma4Engine {
     /// queued.
     fn row_table_at(&self, half: usize, pool_lane: usize) -> usize {
         ((self.lane * 2 + half) * self.lanes.lanes().len() + pool_lane)
-            * GEMMA4_WAVE_ROWS
+            * self.wave_rows
             * GEMMA4_ROW_ENTRY_BYTES
     }
 
@@ -3088,9 +3231,8 @@ impl Gemma4Engine {
         let written = std::mem::take(&mut self.fp8_codes_written);
         let dense = plane.dense();
         let weights = self.weights.card + plane.offset;
-        if self.prompt_word
-            && batch_width(rows) == GEMMA4_FP8_PROMPT_TOKENS
-            && let Some(dispatches) = self.fp8_product(plane, weights, out, written)?
+        if let Some(tokens) = self.fp8_tokens(rows)
+            && let Some(dispatches) = self.fp8_product(plane, weights, out, written, tokens)?
         {
             self.fp8_codes_current = true;
             for dispatch in dispatches {
@@ -3160,10 +3302,23 @@ impl Gemma4Engine {
     /// dispatch a product: three of a layer's four of a one-row decode step (the attention writes the output
     /// product's tile).
     fn quantizes_tile(&self, plane: Plane, rows: usize) -> bool {
-        plane.kind == Kind::Mxfp4
-            && !(self.prompt_word
-                && batch_width(rows) == GEMMA4_FP8_PROMPT_TOKENS
-                && self.fp8_prompt.is_some())
+        plane.kind == Kind::Mxfp4 && self.fp8_tokens(rows).is_none()
+    }
+
+    /// **The tokens a prompt wave of `rows` rows runs the FP8 prompt products over**, `None` where it runs the exact
+    /// ones: a piece past 128 rows over the 256-token tile ([`batch_width`]), a lone prompt's wide wave over its
+    /// [`GEMMA4_WIDE_WAVE_ROWS`] (two whole pieces, [`wave_ends`]), on an engine whose prompt word runs them.
+    fn fp8_tokens(&self, rows: usize) -> Option<usize> {
+        if !self.prompt_word || self.fp8_prompt.is_none() {
+            return None;
+        }
+        match batch_width(rows) {
+            GEMMA4_FP8_PROMPT_TOKENS => Some(GEMMA4_FP8_PROMPT_TOKENS),
+            GEMMA4_WIDE_WAVE_ROWS if rows == GEMMA4_WIDE_WAVE_ROWS && self.wave_rows >= rows => {
+                Some(GEMMA4_WIDE_WAVE_ROWS)
+            }
+            _ => None,
+        }
     }
 
     /// **A prompt wave's product of `plane` (at `weights`) into `out` on the FP8 prompt products** (ADR-0016 amendment of
@@ -3176,6 +3331,7 @@ impl Gemma4Engine {
         weights: u64,
         out: u64,
         written: bool,
+        tokens: usize,
     ) -> io::Result<Option<Vec<Dispatch>>> {
         let Some(fp8) = &self.fp8_prompt else {
             return Ok(None);
@@ -3185,7 +3341,7 @@ impl Gemma4Engine {
                 let references = fp8.references_of(weights).ok_or_else(|| {
                     refused("an MXFP4 plane of Gemma 4 with no references written")
                 })?;
-                let half = Fp8Prompt::half(plane, weights, out, self.scratch.tile.va())?;
+                let half = Fp8Prompt::half(plane, weights, out, self.scratch.tile.va(), tokens)?;
                 super::product::w4a8_product(&half, fp8.codes.va(), fp8.scales.va(), references)
                     .ok_or_else(|| {
                         refused(
@@ -3193,7 +3349,7 @@ impl Gemma4Engine {
                         )
                     })?
             }
-            Kind::Q40 => match Fp8Prompt::q4_0(plane, weights, out, fp8) {
+            Kind::Q40 => match Fp8Prompt::q4_0(plane, weights, out, fp8, tokens) {
                 Some(dispatch) => dispatch,
                 None => return Ok(None),
             },
@@ -3203,10 +3359,9 @@ impl Gemma4Engine {
         if !(self.next_beside && self.fp8_codes_current) && !written {
             dispatches.extend(fp8_quantize(
                 self.scratch.tile.va(),
-                fp8.maxima.va(),
-                fp8.codes.va(),
-                fp8.scales.va(),
+                (fp8.maxima.va(), fp8.codes.va(), fp8.scales.va()),
                 plane.columns,
+                tokens,
             ));
         }
         dispatches.push(product);
@@ -3226,11 +3381,10 @@ impl Gemma4Engine {
         let Some(fp8) = &self.fp8_prompt else {
             return Ok(false);
         };
-        if !self.prompt_word
-            || batch_width(rows) != GEMMA4_FP8_PROMPT_TOKENS
-            || down.kind != Kind::Mxfp4
-            || down.columns != gate.rows
-        {
+        let Some(tokens) = self.fp8_tokens(rows) else {
+            return Ok(false);
+        };
+        if down.kind != Kind::Mxfp4 || down.columns != gate.rows {
             return Ok(false);
         }
         let card = self.weights.card;
@@ -3241,8 +3395,9 @@ impl Gemma4Engine {
         ) else {
             return Ok(false);
         };
-        let gated = fp8.maxima.va() + GATED_MAXIMA_AT as u64;
-        let zeros = gated + (GEMMA4_FP8_PROMPT_TOKENS * 4) as u64;
+        // (the gated maxima of the buffers' widest wave, a word a token, and the zeros past them)
+        let gated = fp8.maxima.va() + gated_maxima_at(fp8.tokens) as u64;
+        let zeros = gated + (fp8.tokens * 4) as u64;
         let tile = self.scratch.tile.va();
         let Some([glu, quantize]) = fused_feed_forward(
             (gate.dense(), gate_weights, gate_references),
@@ -3250,19 +3405,18 @@ impl Gemma4Engine {
             tile,
             (fp8.codes.va(), fp8.scales.va()),
             gated,
+            tokens,
         ) else {
             return Ok(false);
         };
         let operand = fp8_quantize(
             tile,
-            fp8.maxima.va(),
-            fp8.codes.va(),
-            fp8.scales.va(),
+            (fp8.maxima.va(), fp8.codes.va(), fp8.scales.va()),
             gate.columns,
+            tokens,
         );
         let clear =
-            ScaleAddArguments::new(gated, zeros, None, GEMMA4_FP8_PROMPT_TOKENS as u64, 1.0)
-                .map_err(argument)?;
+            ScaleAddArguments::new(gated, zeros, None, tokens as u64, 1.0).map_err(argument)?;
         self.beside();
         self.push(Gemma4Kernel::ScaleAdd, clear.workgroups(), &clear.kernarg())?;
         for dispatch in &operand {
@@ -3916,97 +4070,122 @@ impl Gemma4Engine {
         } else {
             attention
         };
-        // the query's head norm and its rotary
-        let queries = NormArguments::new(
-            qn,
-            q,
-            Some(self.constants.va() + norms.1),
-            (rows * heads) as u64,
-            head as u64,
-            figures.epsilon,
-        )
-        .and_then(|args| args.rotating(angles, self.positions as u64, row_table, heads as u64))
-        .and_then(|args| args.reading_rows(heads_a_row as u64))
-        .map_err(argument)?;
-        if let Some(key_norm) = key_value {
-            // **the key's head norm and its rotary, the value's norm and the query's in one dispatch** (the norm's
-            // chain: each workgroup its own block's program, bit for bit): the key's and the value's written into the
-            // pool by the same workgroups (the key/value write's rounding and place); a load of a staged pass (the
-            // pool's row it names)
-            let key_heads = kv_heads as u64;
-            let keys = NormArguments::new(
-                kn,
-                k,
-                Some(self.constants.va() + key_norm),
-                rows as u64 * key_heads,
+        // **the attention a piece at a time** (at most [`GEMMA4_WAVE_ROWS`] rows: a wide wave's two): each piece's
+        // key/value write before its own attention, so a ring holds what each piece reads, and every dispatch the one
+        // a wave of that piece alone runs (a row's own blocks of the same programs: the same bits)
+        let mut written_records = 0;
+        for (start, count) in attention_pieces(rows) {
+            let piece_table = row_table + (start * GEMMA4_ROW_ENTRY_BYTES) as u64;
+            let input = (start * heads_a_row * head * 4) as u64;
+            // the query's head norm and its rotary
+            let queries = NormArguments::new(
+                qn + (start * heads * head * 4) as u64,
+                q + input,
+                Some(self.constants.va() + norms.1),
+                (count * heads) as u64,
                 head as u64,
                 figures.epsilon,
             )
-            .and_then(|args| args.rotating(angles, self.positions as u64, row_table, key_heads))
-            .and_then(|args| args.pooling(pool_place, false, row_table, key_heads))
+            .and_then(|args| {
+                args.rotating(angles, self.positions as u64, piece_table, heads as u64)
+            })
             .and_then(|args| args.reading_rows(heads_a_row as u64))
             .map_err(argument)?;
-            let values = NormArguments::new(
-                vn,
-                v,
-                None,
-                rows as u64 * key_heads,
-                head as u64,
-                figures.epsilon,
-            )
-            .and_then(|args| args.pooling(pool_place, true, row_table, key_heads))
-            .and_then(|args| args.reading_rows(heads_a_row as u64))
-            .map_err(argument)?;
-            let (chain, workgroups) =
-                NormArguments::chained(&[keys, values, queries]).map_err(argument)?;
-            self.runner
-                .push_loading(Gemma4Kernel::Norm, workgroups, &chain, load)?;
-        } else {
-            self.push(queries.kernel(), queries.workgroups(), &queries.kernarg())?;
+            if let Some(key_norm) = key_value {
+                // **the key's head norm and its rotary, the value's norm and the query's in one dispatch** (the norm's
+                // chain: each workgroup its own block's program, bit for bit): the key's and the value's written into
+                // the pool by the same workgroups (the key/value write's rounding and place); a load of a staged pass
+                // (the pool's row it names)
+                let key_heads = kv_heads as u64;
+                let stored = (start * kv_heads * head * 4) as u64;
+                let keys = NormArguments::new(
+                    kn + stored,
+                    k + input,
+                    Some(self.constants.va() + key_norm),
+                    count as u64 * key_heads,
+                    head as u64,
+                    figures.epsilon,
+                )
+                .and_then(|args| {
+                    args.rotating(angles, self.positions as u64, piece_table, key_heads)
+                })
+                .and_then(|args| args.pooling(pool_place, false, piece_table, key_heads))
+                .and_then(|args| args.reading_rows(heads_a_row as u64))
+                .map_err(argument)?;
+                let values = NormArguments::new(
+                    vn + stored,
+                    v + input,
+                    None,
+                    count as u64 * key_heads,
+                    head as u64,
+                    figures.epsilon,
+                )
+                .and_then(|args| args.pooling(pool_place, true, piece_table, key_heads))
+                .and_then(|args| args.reading_rows(heads_a_row as u64))
+                .map_err(argument)?;
+                let (chain, workgroups) =
+                    NormArguments::chained(&[keys, values, queries]).map_err(argument)?;
+                self.runner
+                    .push_loading(Gemma4Kernel::Norm, workgroups, &chain, load)?;
+            } else {
+                self.push(queries.kernel(), queries.workgroups(), &queries.kernarg())?;
+            }
+            // the tiled attention: one record a segment of the piece's rows (each a seat's consecutive rows)
+            let row_bytes = (heads * head * 4) as u64;
+            let segments = piece_segments(
+                self.segments[half]
+                    .get(lane)
+                    .ok_or_else(|| refused("a Gemma 4 layer's lane past the wave's tables"))?,
+                start,
+                count,
+            );
+            if written_records + segments.len() > GEMMA4_WAVE_ROWS {
+                return Err(refused("a Gemma 4 layer's segments past its records"));
+            }
+            let records_at = self.lane * lane_records_bytes(self.layers.len())
+                + ((2 * ordinal + half) * GEMMA4_WAVE_ROWS + written_records)
+                    * GEMMA4_SEAT_RECORD_BYTES;
+            written_records += segments.len();
+            let mut block = Vec::with_capacity(segments.len() * GEMMA4_SEAT_RECORD_BYTES);
+            let piece_tile = tile + start as u64 * row_bytes / 2;
+            for segment in &segments {
+                let at = segment.row as u64 * row_bytes;
+                let record = TiledAttentionRecord::new(
+                    attended + at,
+                    qn + at,
+                    pool_place,
+                    segment.table,
+                    segment.first,
+                    segment.rows,
+                )
+                // (a piece's records count their tokens from its first row, the tile moved to it: the walks' spread
+                // region holds one piece's 256 rows, and sixteen rows of the lane-major tile are one run of its width)
+                .and_then(|record| record.tiling(piece_tile, segment.row - start))
+                .map_err(argument)?;
+                block.extend_from_slice(&record.bytes());
+            }
+            self.records.write(records_at, &block)?;
+            let seats = segments.len() as u32;
+            let last_rows = segments.last().map_or(0, |segment| segment.rows) as u32;
+            // a seat's slot is the tiles of the piece's widest seat (one for a decode wave): no workgroup a slot holds
+            // past them is dispatched only to end at once
+            let widest = segments
+                .iter()
+                .map(|segment| segment.rows)
+                .max()
+                .unwrap_or(0);
+            // (the 31B's full layers: a decode or verify wave runs the head-rows program, the shared walk's bits)
+            let attention = attention_for_rows(attention, widest);
+            let slot_tiles = tiled_slot_tiles(attention, widest as u32);
+            let records = self.records.va() + records_at as u64;
+            // the layer's program, chosen at the load by its shape, over the tiles its seats' rows hold
+            self.runner.push_loading(
+                attention,
+                tiled_attention_workgroups(attention, seats, slot_tiles, last_rows),
+                &tiled_attention_arguments(attention, records, self.spread.va(), slot_tiles),
+                load,
+            )?;
         }
-        // the tiled attention: one record a segment of the half's rows (each a seat's consecutive rows)
-        let row_bytes = (heads * head * 4) as u64;
-        let records_at = self.lane * lane_records_bytes(self.layers.len())
-            + (2 * ordinal + half) * GEMMA4_WAVE_ROWS * GEMMA4_SEAT_RECORD_BYTES;
-        let segments = self.segments[half]
-            .get(lane)
-            .ok_or_else(|| refused("a Gemma 4 layer's lane past the wave's tables"))?;
-        let mut block = Vec::with_capacity(segments.len() * GEMMA4_SEAT_RECORD_BYTES);
-        for segment in segments {
-            let at = segment.row as u64 * row_bytes;
-            let record = TiledAttentionRecord::new(
-                attended + at,
-                qn + at,
-                pool_place,
-                segment.table,
-                segment.first,
-                segment.rows,
-            )
-            .and_then(|record| record.tiling(tile, segment.row))
-            .map_err(argument)?;
-            block.extend_from_slice(&record.bytes());
-        }
-        self.records.write(records_at, &block)?;
-        let seats = segments.len() as u32;
-        let last_rows = segments.last().map_or(0, |segment| segment.rows) as u32;
-        // a seat's slot is the tiles of the wave's widest seat (one for a decode wave): no workgroup a slot holds past
-        // them is dispatched only to end at once
-        let widest = segments
-            .iter()
-            .map(|segment| segment.rows)
-            .max()
-            .unwrap_or(0);
-        // (the 31B's full layers: a decode or verify wave runs the head-rows program, the shared walk's bits)
-        let attention = attention_for_rows(attention, widest);
-        let slot_tiles = tiled_slot_tiles(attention, widest as u32);
-        let records = self.records.va() + records_at as u64;
-        // the layer's program, chosen at the load by its shape, over the tiles its seats' rows hold
-        self.runner.push_loading(
-            attention,
-            tiled_attention_workgroups(attention, seats, slot_tiles, last_rows),
-            &tiled_attention_arguments(attention, records, self.spread.va(), slot_tiles),
-            load,
-        )?;
         // h += rms(O · a) · w_post_attn (the attention wrote a's tile); a rank's O · a is its heads' partial, summed
         // over the group (exchange 2l) before the norm reads it
         let partial = self.partial_or(projected);
@@ -4875,10 +5054,13 @@ pub(crate) mod rank_tests {
                 ) else {
                     continue;
                 };
+                // (a whole card's tiles hold its wide wave, two of a rank's words; a rank's hold one)
+                let doubled =
+                    |tiles: &[usize]| tiles[..3].iter().map(|bytes| 2 * bytes).collect::<Vec<_>>();
                 assert_eq!(mine.len(), whole.len(), "{} layers", shape.layers);
-                assert_eq!(mine[..3], whole[..3], "{} layers", shape.layers);
+                assert_eq!(doubled(&mine), whole[..3], "{} layers", shape.layers);
                 assert!(mine[3] < whole[3], "{} layers rank {rank}", shape.layers);
-                assert_eq!(mine_q4[..3], whole_q4[..3], "{} layers", shape.layers);
+                assert_eq!(doubled(&mine_q4), whole_q4[..3], "{} layers", shape.layers);
                 // **a mixed release prices both**: the feed-forwards' references and the attention's split region
                 assert_eq!(mixed.len(), 5, "{} layers rank {rank}", shape.layers);
                 assert!(
@@ -4984,11 +5166,14 @@ mod wave_tests {
     fn a_wave_ends_at_its_rows_or_at_the_heads_rows_read() {
         let chunk = vec![7_u32; GEMMA4_WAVE_ROWS];
         let runs = [run(&chunk, 0, RowsRead::Last)];
-        assert_eq!(wave_ends(&runs, &rows(&runs)), vec![GEMMA4_WAVE_ROWS]);
+        assert_eq!(
+            wave_ends(&runs, &rows(&runs), false),
+            vec![GEMMA4_WAVE_ROWS]
+        );
         let prompt = vec![7_u32; GEMMA4_WAVE_ROWS + 3];
         let runs = [run(&prompt, 40, RowsRead::Last)];
         assert_eq!(
-            wave_ends(&runs, &rows(&runs)),
+            wave_ends(&runs, &rows(&runs), false),
             vec![GEMMA4_WAVE_ROWS, GEMMA4_WAVE_ROWS + 3]
         );
         let verify = vec![7_u32; GEMMA4_HEAD_ROWS + 5];
@@ -4998,13 +5183,41 @@ mod wave_tests {
             run(&one, 3, RowsRead::Last),
         ];
         assert_eq!(
-            wave_ends(&runs, &rows(&runs)),
+            wave_ends(&runs, &rows(&runs), false),
             vec![GEMMA4_HEAD_ROWS, GEMMA4_HEAD_ROWS + 6]
         );
         let quiet = vec![7_u32; GEMMA4_HEAD_ROWS + 5];
         let runs = [run(&quiet, 0, RowsRead::None), run(&one, 3, RowsRead::Last)];
-        assert_eq!(wave_ends(&runs, &rows(&runs)), vec![GEMMA4_HEAD_ROWS + 6]);
-        assert!(wave_ends(&[], &[]).is_empty());
+        assert_eq!(
+            wave_ends(&runs, &rows(&runs), false),
+            vec![GEMMA4_HEAD_ROWS + 6]
+        );
+        assert!(wave_ends(&[], &[], false).is_empty());
+    }
+
+    /// **A lone prompt's wide waves are cut on the word grid**: two whole words are one wave, a word and a part of one
+    /// two waves cut where the word ends, three words a wide wave and a word; narrow, every case is cut a word a wave.
+    ///
+    /// **Mutation caught:** a wide wave taken with fewer than its rows left (a cut off the word grid, so a part's rows
+    /// would run another product than their own word's pass), or `wide` ignored.
+    #[test]
+    fn a_wide_wave_takes_two_whole_words_and_is_cut_on_their_grid() {
+        let word = GEMMA4_WAVE_ROWS;
+        for (tokens, wide, ends) in [
+            (2 * word, true, vec![2 * word]),
+            (2 * word, false, vec![word, 2 * word]),
+            (word + 40, true, vec![word, word + 40]),
+            (3 * word, true, vec![2 * word, 3 * word]),
+            (2 * word - 1, true, vec![word, 2 * word - 1]),
+        ] {
+            let prompt = vec![7_u32; tokens];
+            let runs = [run(&prompt, 0, RowsRead::Last)];
+            assert_eq!(
+                wave_ends(&runs, &rows(&runs), wide),
+                ends,
+                "{tokens} {wide}"
+            );
+        }
     }
 }
 
@@ -5032,10 +5245,15 @@ mod split_tests {
         assert_eq!(q4_0_w4a8_split_word(3, 84), 3 << 24 | 28 | 56 << 8);
         assert_eq!(q4_0_w4a8_split_word(3, 32), 3 << 24 | 10 | 21 << 8);
         assert_eq!(q4_0_w4a8_split_word(1, 84), 1 << 24);
-        assert_eq!(q4_0_w4a8_split_bytes(21504, 21), 0);
+        assert_eq!(q4_0_w4a8_split_bytes(21504, 21, 256), 0);
         assert_eq!(
-            q4_0_w4a8_split_bytes(5376, 84),
+            q4_0_w4a8_split_bytes(5376, 84, 256),
             65_536 + 42 * 8 * 3 * 16_384
+        );
+        // a wide wave's two token tiles take a slot each
+        assert_eq!(
+            q4_0_w4a8_split_bytes(5376, 84, 512),
+            65_536 + 2 * 42 * 8 * 3 * 16_384
         );
     }
 }

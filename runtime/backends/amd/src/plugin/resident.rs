@@ -6803,6 +6803,88 @@ impl LoadedModel {
         self.prefill_answers(chunks, &mut answers)
     }
 
+    /// **ABI 72 group 48's `prefill_chunk_run`** (the ADR-0013 amendments of 2026-12-04 and 2026-12-08): one seat's
+    /// consecutive chunks, admitted whole at the boundary (`repr::admit_prefill_chunk_run`), each bit for bit the
+    /// [`Self::prefill_rows`] call of that one chunk. Where the engine runs a lone prompt's joined words in one pass
+    /// (Gemma 4's FP8 prompt on a whole card, `joined_prompt_words`), a whole word that decides nothing and the chunk
+    /// after it run as one chunk: every wave of that pass is cut on the word grid and every row reads what its own
+    /// word's pass reads (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`). A joined pass the room cannot promise
+    /// (an ordinary `BUSY`, nothing moved) runs its two chunks one after the other. `completed` counts the chunks
+    /// written whole, whatever the answer.
+    pub(crate) fn prefill_chunk_run(
+        &mut self,
+        chunks: &[SeatPrefillChunk],
+        rows: &mut [&mut [f32]],
+        completed: &std::cell::Cell<usize>,
+    ) -> AmdPluginResult<()> {
+        let joined = match &self.engine {
+            ResidentEngine::Dense(engine) if !self.tensor && !self.spanned() => {
+                engine.joined_prompt_words()
+            }
+            _ => None,
+        };
+        let mut rows = rows.iter_mut();
+        let mut at = 0_usize;
+        while let Some(chunk) = chunks.get(at) {
+            let next = chunks.get(at + 1);
+            if let (Some((word, widest)), Some(next)) = (joined, next)
+                && !chunk.decides
+                && chunk.tokens.len() == word
+                && word + next.tokens.len() <= widest
+            {
+                let pair = SeatPrefillChunk {
+                    tokens: [chunk.tokens.as_slice(), next.tokens.as_slice()].concat(),
+                    decides: next.decides,
+                    ..chunk.clone()
+                };
+                let mut destination: Vec<&mut [f32]> = Vec::new();
+                if next.decides {
+                    let row = rows.next().ok_or(AmdPluginRefusal::MalformedStepPayload(
+                        "a prompt chunk run's destination",
+                    ))?;
+                    destination.push(&mut **row);
+                }
+                match self.prefill_rows(std::slice::from_ref(&pair), &mut destination) {
+                    Ok(_) => {
+                        completed.set(completed.get() + 2);
+                        at += 2;
+                        continue;
+                    }
+                    Err(refusal)
+                        if refusal.status() == tenta_device::plugin::status::Status::BUSY =>
+                    {
+                        // the joined pass moved nothing: its chunks run one a pass below
+                        if next.decides {
+                            let row =
+                                destination
+                                    .pop()
+                                    .ok_or(AmdPluginRefusal::MalformedStepPayload(
+                                        "a prompt chunk run's destination",
+                                    ))?;
+                            self.prefill_rows(std::slice::from_ref(chunk), &mut [])?;
+                            completed.set(completed.get() + 1);
+                            self.prefill_rows(std::slice::from_ref(next), &mut [row])?;
+                            completed.set(completed.get() + 1);
+                            return Ok(());
+                        }
+                    }
+                    Err(refusal) => return Err(refusal),
+                }
+            }
+            let mut destination: Vec<&mut [f32]> = Vec::new();
+            if chunk.decides {
+                let row = rows.next().ok_or(AmdPluginRefusal::MalformedStepPayload(
+                    "a prompt chunk run's destination",
+                ))?;
+                destination.push(&mut **row);
+            }
+            self.prefill_rows(std::slice::from_ref(chunk), &mut destination)?;
+            completed.set(completed.get() + 1);
+            at += 1;
+        }
+        Ok(())
+    }
+
     /// **[`Self::prefill_rows`] with a greedy pick in place of any deciding chunk's row**
     /// (ADR-0063, ABI 32 `prefill_greedy`), on a model that answers picks on the card: a packed
     /// group's picks are made on the card; a chunk on its own road answers its row into scratch and

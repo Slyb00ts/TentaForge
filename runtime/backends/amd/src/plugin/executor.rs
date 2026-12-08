@@ -8214,6 +8214,39 @@ pub(crate) fn prefill_rows_unlocked(
     result
 }
 
+/// **ABI 72 group 48's `prefill_chunk_run`** (the ADR-0013 amendments of 2026-12-04 and 2026-12-08): the admission
+/// `prefill_rows` makes, then the model's run of one seat's chunks ([`crate::plugin::resident::ResidentModel`]'s
+/// `prefill_chunk_run`), with the lock released across it ([`step_unlocked`]). Answers the chunks written whole and
+/// the run's answer. A call that carries image rows is refused before any effect: the host then runs its chunks one a
+/// word.
+pub(crate) fn prefill_chunk_run_unlocked(
+    executable: ExecutableHandle,
+    seat: &SeatContextRepr,
+    chunks: &[crate::plugin::resident::SeatPrefillChunk],
+    rows: &mut [&mut [f32]],
+) -> (u64, AmdPluginResult<()>) {
+    let completed = std::cell::Cell::new(0_usize);
+    let raw = seat.model.0.raw;
+    let (result, _guard) = step_unlocked(
+        raw,
+        |state| {
+            state.admit_step(executable, seat, GroupFunction::PrefillChunkRun)?;
+            let calls: Vec<(u32, u64, &[u32])> = chunks
+                .iter()
+                .map(|chunk| (chunk.slot, chunk.first, chunk.tokens.as_slice()))
+                .collect();
+            if state.image_feed(raw, &calls)?.is_some() {
+                return Err(AmdPluginRefusal::MalformedStepPayload(
+                    "a prompt chunk run carries image rows",
+                ));
+            }
+            Ok(())
+        },
+        |model| model.prefill_chunk_run(chunks, rows, &completed),
+    );
+    (completed.get() as u64, result)
+}
+
 /// **ABI 20 group 22's `draft`** (TF-P02-021): the admission `verify_rows` makes, then up to
 /// `out.len()` proposals after `last_token` on the seat's attached drafter, with the lock released
 /// across the drafter's pass ([`step_unlocked`]); a failed pass gives the drafter back with the lock

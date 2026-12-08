@@ -36,6 +36,8 @@ fn drain(world: &mut ConcurrentWorld) {
 /// What one served world wrote: the runs it was handed, every chunk written (first position, tokens, decides), every
 /// position written with its token, and each request's committed tokens in request order.
 struct Served {
+    /// The positions each published handle stands at.
+    published: Vec<usize>,
     runs: Vec<Vec<(u32, u64, usize, bool)>>,
     prefilled: Vec<(u64, usize, bool)>,
     wrote: Vec<(u32, u64, u32)>,
@@ -48,13 +50,29 @@ fn serve(prompts: &[usize], chunk_run: bool, runs: Option<Option<usize>>) -> Ser
     serve_with(prompts, chunk_run, runs, (0, 0))
 }
 
+/// [`serve`] over an executor whose handles attach only at their own end (ABI 73, a ring's).
+fn serve_at_own_end(prompts: &[usize], chunk_run: bool) -> Served {
+    serve_over(prompts, chunk_run, Some(None), (0, 0), true)
+}
+
 /// [`serve`] with `queued` requests told queued before every turn, and an executor whose run answers count `overcount`
 /// chunks past what it held.
 fn serve_with(
     prompts: &[usize],
     chunk_run: bool,
     runs: Option<Option<usize>>,
+    counts: (usize, usize),
+) -> Served {
+    serve_over(prompts, chunk_run, runs, counts, false)
+}
+
+/// [`serve_with`] over an executor whose handles attach only at their own end where `own_end`.
+fn serve_over(
+    prompts: &[usize],
+    chunk_run: bool,
+    runs: Option<Option<usize>>,
     (queued, overcount): (usize, usize),
+    own_end: bool,
 ) -> Served {
     // two seats at least: the world declares two
     let scripts: Vec<Vec<u32>> = (0..prompts.len().max(2))
@@ -67,6 +85,9 @@ fn serve_with(
         steps = steps.running_chunks(stop);
     }
     steps.chunk_run_overcount = overcount;
+    if own_end {
+        steps = steps.sharing_at_own_end();
+    }
     let mut world = ConcurrentWorld::over(steps).expect("a world");
     world.serving.set_prefill_slice(Duration::from_secs(3600));
     world.serving.set_rules(&crate::concurrent::BackendRules {
@@ -82,8 +103,13 @@ fn serve_with(
     drain(&mut world);
     let mut answers = world.serving.take_answers();
     answers.sort_by_key(|answer| answer.request().get());
+    let published = super::share_words(&world, "publish")
+        .iter()
+        .map(|(_, _, at)| *at)
+        .collect();
     let steps = world.steps.borrow();
     Served {
+        published,
         runs: steps.chunk_run_calls.clone(),
         prefilled: steps.prefilled.clone(),
         wrote: steps.wrote.clone(),
@@ -186,4 +212,30 @@ fn a_count_past_the_run_commits_no_more_than_the_run() {
     assert_eq!(over.prefilled, one_a_word.prefilled);
     assert_eq!(over.wrote, one_a_word.wrote);
     assert_eq!(over.answers, one_a_word.answers);
+}
+
+/// **A run ends where a handle at its own end stands** (ABI 72 beside ABI 73, ADR-0013 amendment of 2026-12-08): a
+/// ring's lone 720-token prompt cut at 128 is a run of its first five chunks, ending at its last chunk point, where its
+/// handle is published while the seat stands exactly there; its last chunk is written alone. Every chunk, position,
+/// publication and answer is the road's with no run.
+///
+/// **Mutation.** `pending_prefill_run` not ending at `publishes_at`: the run passes the point, the seat no longer
+/// stands there when its chunk lands, and the handle is published nowhere.
+#[test]
+fn a_run_ends_where_a_handle_at_its_own_end_stands() {
+    let one_a_word = serve_at_own_end(&[120], false);
+    let run = serve_at_own_end(&[120], true);
+    assert_eq!(
+        one_a_word.published,
+        vec![640],
+        "one handle at the last chunk point"
+    );
+    assert_eq!(run.runs.len(), 1, "{:?}", run.runs);
+    let chunks = &run.runs[0];
+    assert_eq!(chunks.len(), 5, "{chunks:?}");
+    assert_eq!(chunks.iter().map(|chunk| chunk.2).sum::<usize>(), 640);
+    assert_eq!(run.published, one_a_word.published);
+    assert_eq!(run.prefilled, one_a_word.prefilled);
+    assert_eq!(run.wrote, one_a_word.wrote);
+    assert_eq!(run.answers, one_a_word.answers);
 }

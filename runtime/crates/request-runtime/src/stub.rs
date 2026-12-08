@@ -194,6 +194,14 @@ pub trait FlowBackend {
         None
     }
 
+    /// **Whether this backend publishes a handle that stands at prompt position `through`** when the chunk ending there
+    /// lands (ABI 72 beside ABI 73, ADR-0013 amendment of 2026-12-08): a handle published only at its own end is taken
+    /// while the seat stands exactly there, so a prompt chunk run ends at it and never passes it. `false` from any
+    /// backend that publishes nothing there, the default.
+    fn publishes_at(&self, _through: u64) -> bool {
+        false
+    }
+
     /// **Takes back a row this backend answered, once the step that read it is over.**
     ///
     /// The one way a logit vector gets back to the layer that allocated it. A row crosses this

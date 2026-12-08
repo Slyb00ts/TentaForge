@@ -2512,6 +2512,13 @@ pub trait ModelStepExecutor: fmt::Debug {
         0
     }
 
+    /// **Whether a prompt chunk run already wrote `slot` past `through`** (ABI 72, the ADR-0013 amendment of
+    /// 2026-12-08): a chunk the executor holds for the seat begins at or past it, so the seat no longer stands there and
+    /// no handle that stands only at its own end may be published at `through`. `false` where nothing is held.
+    fn written_past(&self, _slot: RequestSlotId, _through: u64) -> bool {
+        false
+    }
+
     /// **The blocks of a promise of `positions` that lie past the card and the host store together, where the pool's one
     /// staged seat reaches a disk tier below them** ([`staged_gap_of`]): past zero the request is staged from the tier
     /// by its backend, and the host keeps it outside the prefix cache, drafts nothing for it and never swaps it. Zero
@@ -9865,6 +9872,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.request_blocks(positions).total()
     }
 
+    fn written_past(&self, slot: RequestSlotId, through: u64) -> bool {
+        self.prepared_prefill
+            .iter()
+            .any(|(chunk, _)| chunk.slot == slot && chunk.first_position >= through)
+    }
+
     fn card_gap(&self, slot: RequestSlotId, positions: usize) -> usize {
         let Some((capacity, placement)) = self.workspace_figures() else {
             return 0;
@@ -15904,8 +15917,17 @@ impl ExecutorBackend {
             let Ok(mut shared) = shared.try_borrow_mut() else {
                 return;
             };
+            // a point a prompt chunk run wrote past (one its plan did not weigh as wanted) is not published: its seat no
+            // longer stands there (ADR-0013 amendment of 2026-12-08)
+            let passed = self.executor.try_borrow().map_or(true, |executor| {
+                executor.written_past(self.slot, through as u64)
+            });
             due.into_iter()
                 .filter_map(|(point, branch)| {
+                    if passed {
+                        shared.publication_skipped();
+                        return None;
+                    }
                     let want = crate::prefix_cache::SnapshotWant {
                         key: publisher.key,
                         keys: &publisher.keys,
@@ -17179,6 +17201,36 @@ impl FlowBackend for ExecutorBackend {
             first_position: from,
             decides: to == self.prompt_tokens,
             prompt_end: self.prompt_tokens,
+        })
+    }
+
+    /// **Whether a handle of this request stands at `through`** (ADR-0013 amendment of 2026-12-08): a tree of snapshots
+    /// (a recurrent model's, or a ring's that attaches at its own end, ABI 73) publishes a boundary the moment the chunk
+    /// ending exactly there lands, so a prompt chunk run ends at every boundary still owed. A tree of blocks alone
+    /// publishes once the prompt is written, past every chunk of a run.
+    fn publishes_at(&self, through: u64) -> bool {
+        let Some(publisher) = self.publisher.as_ref() else {
+            return false;
+        };
+        let Ok(point) = usize::try_from(through) else {
+            return false;
+        };
+        if !publisher.snapshots || !publisher.boundaries.iter().any(|(at, _)| *at == point) {
+            return false;
+        }
+        // weighed as its landing will weigh it (no prompt is opened inside a run: a run is planned only where nothing
+        // else is seated or queued); a tree borrowed now is taken as wanting it, so the run stops there
+        publisher.shared.try_borrow().map_or(true, |shared| {
+            shared.wanted_snapshot(crate::prefix_cache::SnapshotWant {
+                key: publisher.key,
+                keys: &publisher.keys,
+                tokens: &publisher.tokens,
+                prompt: publisher.prompt,
+                point,
+                chunk: publisher.grid,
+                end: publisher.end,
+                leader: publisher.leader,
+            })
         })
     }
 

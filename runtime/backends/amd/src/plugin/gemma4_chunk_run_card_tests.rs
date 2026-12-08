@@ -1,0 +1,138 @@
+// =============================================================================
+// File: gemma4_chunk_run_card_tests.rs
+// Description: Gemma 4 31B's prompt chunk run on the card (ABI 72 group 48, ADR-0013 amendment of 2026-12-08): a lone
+// prompt's whole words joined into one wide FP8 prompt pass answer the bits of the same prompt run a word a call, its
+// last row and the decode steps after it, on both 31B files.
+// Example: cargo test --release -p tenta-backend-amd --lib plugin::gemma4_chunk_run_card_tests -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+use super::executor;
+use super::vision_card_tests::Host;
+use tenta_core_types::encoding_code::PLAN_FP8_E4M3;
+use tenta_device::plugin::hosting::TrustedModelTransport;
+use tenta_device::plugin::repr::{PrecisionRoleRepr, PrefillChunkInput, precision_role as role};
+
+/// The host's prompt word.
+const WORD: usize = crate::kernels::gemma4::GEMMA4_WAVE_ROWS;
+
+/// Decode steps compared after the prompt.
+const STEPS: usize = 8;
+
+fn bits(row: &[f32]) -> Vec<u32> {
+    row.iter().map(|value| value.to_bits()).collect()
+}
+
+fn argmax(row: &[f32]) -> u32 {
+    let mut best = 0;
+    for (at, value) in row.iter().enumerate() {
+        if *value > row[best] {
+            best = at;
+        }
+    }
+    best as u32
+}
+
+/// **One file**: seat 0 runs a prompt of three words and a part in one `prefill_chunk_run` word (two joined pairs: a
+/// wide wave of two words, then a word and the part), seat 1 the same prompt a word a `prefill_rows` call; the last
+/// rows and [`STEPS`] greedy steps after them are the same bits.
+fn joined_words_answer_a_word_a_call(name: &str) {
+    let file = std::path::PathBuf::from(tenta_test_models::path(name));
+    if !file.exists() {
+        eprintln!("SKIPPED: {} is absent", file.display());
+        return;
+    }
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut host = Host::open();
+    host.plan = Some(vec![PrecisionRoleRepr::request(
+        role::PROMPT_ACTIVATION,
+        PrecisionRoleRepr::PREFERRED,
+        PLAN_FP8_E4M3,
+        [0; 4],
+    )]);
+    let (text, vocabulary, prompts) =
+        super::exchange_bf16_card_tests::try_load_gemma4_spanning(&mut host, &file, 2, 2048, false)
+            .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let length = 3 * WORD + 40;
+    let prompt: Vec<u32> = prompts
+        .iter()
+        .flatten()
+        .copied()
+        .cycle()
+        .take(length)
+        .collect();
+    for slot in [0, 1] {
+        host.fresh_seat(&text, slot, (length + STEPS + 16) as u64);
+    }
+    let chunks: Vec<PrefillChunkInput<'_>> = prompt
+        .chunks(WORD)
+        .scan(0_usize, |first, piece| {
+            let chunk = PrefillChunkInput {
+                slot: 0,
+                decides: *first + piece.len() == length,
+                decode_row: false,
+                first_position: *first as u64,
+                tokens: piece,
+                prompt_end: length as u64,
+            };
+            *first += piece.len();
+            Some(chunk)
+        })
+        .collect();
+    // (the word road first: a run that fails is then the joined road's)
+    let alone = host
+        .prompt(&text, 1, &prompt, WORD, vocabulary)
+        .expect("the prompt a word a call");
+    let mut joined = vec![0.0_f32; vocabulary];
+    let mut completed = 0_u64;
+    {
+        let seat = host.seat(&text, 0);
+        host.adapter
+            .prefill_chunk_run(
+                text.executable,
+                &seat,
+                &chunks,
+                &mut [joined.as_mut_slice()],
+                &mut completed,
+            )
+            .expect("the run");
+    }
+    assert_eq!(
+        completed,
+        chunks.len() as u64,
+        "{name}: every chunk written"
+    );
+    assert!(
+        joined.iter().all(|value| value.is_finite()),
+        "{name}: a row of numbers"
+    );
+    assert_eq!(bits(&joined), bits(&alone), "{name}: the prompt's last row");
+    let (mut token, mut position) = (argmax(&alone), length as u64);
+    for step in 0..STEPS {
+        let one = host
+            .step(&text, 0, token, position, vocabulary)
+            .expect("the joined seat's step");
+        let two = host
+            .step(&text, 1, token, position, vocabulary)
+            .expect("the word seat's step");
+        assert_eq!(bits(&one), bits(&two), "{name}: step {step}");
+        token = argmax(&two);
+        position += 1;
+    }
+    drop(host);
+    executor::reset();
+}
+
+/// **The official QAT `Q4_0` file**: its products run the `Q4_0` W4A8 split by token tile.
+#[test]
+#[ignore = "opens /dev/kfd and needs gemma-4-31B_q4_0-it.gguf"]
+fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_q4_0() {
+    joined_words_answer_a_word_a_call("bench/gemma-4-31B_q4_0-it.gguf");
+}
+
+/// **AMD's MXFP4 release**: its products run the MXFP4 W4A8 tile.
+#[test]
+#[ignore = "opens /dev/kfd and needs hf/gemma-4-31B-it-MXFP4"]
+fn a_wide_waves_rows_are_its_pieces_rows_bit_for_bit_mxfp4() {
+    joined_words_answer_a_word_a_call("hf/gemma-4-31B-it-MXFP4");
+}

@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4_device_tests.rs
-// Description: Gemma 4's own programs on the card (ADR-0016 amendment of 2026-12-02, slice 5; its products are the dense engine's, held by q4_0_product_device_tests): the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch; the rotary from the host's angle tables and the Q6_K tables' gather held to the oracle's bits, and the per-layer inputs composed of the programs held to the oracle's within a stated tolerance; the attention over a pool laid out by tenta_pool_runtime::KvRows held to an f64 reference within a stated tolerance, alone equal to batch, a NaN or an infinity in a key or a query answering a NaN head. Opens /dev/kfd on card 0 and is ignored by the gate.
+// Description: Gemma 4's own programs on the card (ADR-0016 amendment of 2026-12-02, slice 5; its products are the dense engine's, held by q4_0_product_device_tests): the norm and the GELU-tanh gate held to the oracle's within a stated tolerance, alone equal to batch; the rotary from the host's angle tables and the Q6_K tables' gather held to the oracle's bits, and the per-layer inputs composed of the programs held to the oracle's within a stated tolerance; the attention over a pool laid out by tenta_pool_runtime::KvRows held to an f64 reference within a stated tolerance, alone equal to batch, a NaN or an infinity in a key or a query answering a NaN head. Opens /dev/kfd (card 0, the attention on card 1) and is ignored by the gate.
 // Example: cargo test --release -p tenta-backend-amd --features amd --lib gemma4_device -- --ignored --nocapture --test-threads=1
 // =============================================================================
 
@@ -109,6 +109,11 @@ fn activations(tokens: usize, k: usize, seed: u64) -> Vec<f32> {
 
 fn card() -> NativeContext {
     NativeContext::open(crate::discovery::Device::First).expect("card 0")
+}
+
+/// **The attention tests' card: card 1**, beside the products' and the norms' on card 0.
+fn attention_card() -> NativeContext {
+    NativeContext::open(crate::discovery::Device::Second).expect("card 1")
 }
 
 fn buffer(context: &NativeContext, bytes: &[u8]) -> MemoryBuffer {
@@ -2052,7 +2057,7 @@ fn attention_queries(rows: usize, width: usize, seed: u64) -> Vec<f32> {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_attention_answers_the_reference_alone_and_in_a_batch() {
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let twelve = tenta_execution_artifact::gemma4_12b_block()
         .and_then(|block| block.model_shape())
@@ -2109,7 +2114,7 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chunks() {
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     // the 31B's pool row: 4,096 halves, the full layers' four key heads of 512 at its start
     let pool = Pool::of_arenas(1, 4096, 960, &[130, 316, 510], 512);
@@ -2260,7 +2265,7 @@ fn pair_rank(shape: &ModelShape) -> (ModelShape, KvRows) {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_pair_ranks_attention_answers_the_reference_alone_and_in_a_batch() {
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let block_shape = |block: tenta_execution_artifact::ExecutionArtifactResult<
         tenta_execution_artifact::Gemma4Metadata,
@@ -2449,7 +2454,7 @@ impl PoolCards {
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn a_pool_past_four_gib_answers_the_near_pools_bits() {
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let twelve = tenta_execution_artifact::gemma4_12b_block()
         .and_then(|block| block.model_shape())
@@ -2517,7 +2522,7 @@ fn a_nan_or_an_infinity_in_a_key_or_a_query_answers_a_nan_head() {
     const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
     const POSITIVE_INFINITY: u16 = 0x7c00;
     const HALF_NAN: u16 = 0x7e00;
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let (_, rows) = layout(E2B.1, E2B.2, E2B.3, E2B.4);
     let mut pool = Pool::new(&rows);
@@ -2644,7 +2649,7 @@ fn run_of(seat: usize, first: usize, last: usize) -> Vec<(usize, usize)> {
 #[ignore = "opens /dev/kfd"]
 fn a_full_layers_walk_shared_over_fixed_ranges_answers_the_reference_alone_and_in_a_batch() {
     const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     for model in [E2B, E4B] {
         let (rows, readings) = readings(model);
@@ -2719,7 +2724,7 @@ fn a_full_layers_walk_shared_over_fixed_ranges_answers_the_reference_alone_and_i
 #[ignore = "opens /dev/kfd"]
 fn consecutive_rows_in_full_and_partial_tiles_answer_the_reference_alone_and_in_a_batch() {
     const TOLERANCE: f64 = 1.0 / (1 << 7) as f64;
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     for model in [E2B, E4B] {
         let (rows, readings) = readings(model);
@@ -2781,7 +2786,7 @@ fn consecutive_rows_in_full_and_partial_tiles_answer_the_reference_alone_and_in_
 fn a_recycled_blocks_values_past_a_seats_last_token_change_none_of_its_bits() {
     const HALF_NAN: u16 = 0x7e00;
     const NEGATIVE_INFINITY: u16 = 0xfc00;
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     for model in [E2B, E4B] {
         let (rows, readings) = readings(model);
@@ -3138,7 +3143,7 @@ fn the_soft_cap_program_answers_the_host_bits_over_a_stride_of_every_binary32() 
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_fp8_caches_programs_answer_the_half_programs_bits_over_the_numbers_it_holds() {
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let mut pool = Pool::of_arenas(1, 4096, 960, &[130, 316, 510], 512);
     let codes = pool.coded();
@@ -3244,7 +3249,7 @@ fn the_fp8_caches_programs_answer_the_half_programs_bits_over_the_numbers_it_hol
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
-    let context = card();
+    let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let mut pool = Pool::of_arenas(1, 4096, 960, &[130, 316, 510], 512);
     let codes = pool.coded();
@@ -3631,4 +3636,174 @@ fn a_norms_fp8_pool_write_stores_the_host_codecs_codes() {
         assert_eq!(nans_held, nans, "{name}");
         assert_eq!(differing, 0, "{name}");
     }
+}
+
+/// **The 31B's prompt attention timed on card 1, a 256-row wave of one seat at several depths** (diagnostic, never a
+/// gate result: host wall time over `repeats` back-to-back dispatches of one plan, so a dispatch's launch is in it). The
+/// sliding layers' program and the full layers' shared walk over the FP8 cache, the rows at positions `d .. d + 256`;
+/// the rate counts the multiply-adds of both products over the keys each row sees.
+#[test]
+#[ignore = "opens /dev/kfd on card 1; a GPU process, diagnostic timing"]
+fn the_31b_prompt_attention_timed_on_card_one() {
+    let context = attention_card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let mut pool = Pool::of_arenas(1, 4096, 2100, &[2060], 2060);
+    let codes = pool.coded();
+    let cards = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
+    let sliding = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 0,
+            width: 4096,
+        },
+        heads: 32,
+        key_heads: 16,
+        head: 256,
+        window: Some(1024),
+    };
+    let full = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 2048,
+            width: 2048,
+        },
+        heads: 32,
+        key_heads: 4,
+        head: 512,
+        window: None,
+    };
+    for (name, reading) in [("full", full), ("sliding", sliding)] {
+        for depth in [0_usize, 768, 1792, 7936, 32512] {
+            let rows: Vec<(usize, usize)> = (depth..depth + 256).map(|p| (0, p)).collect();
+            let width = reading.heads * reading.head;
+            let queries = attention_queries(rows.len(), width, 79);
+            let flops: f64 = rows
+                .iter()
+                .map(|(_, p)| {
+                    let seen = reading.window.map_or(p + 1, |w| (p + 1).min(w));
+                    4.0 * seen as f64 * width as f64
+                })
+                .sum();
+            let ms = attention_timed(
+                &context,
+                &mut runner,
+                (&pool, &cards),
+                &queries,
+                &rows,
+                reading,
+                40,
+            );
+            println!(
+                "gemma4_attention_timing {name} depth={depth} rows=256 ms_a_call={ms:.4} tflops={:.1}",
+                flops / ms / 1e9
+            );
+        }
+    }
+}
+
+/// [`attention_on_card_by`]'s dispatch at the engine's choice of program, pushed `repeats` times and flushed once:
+/// milliseconds a dispatch (diagnostic).
+fn attention_timed(
+    context: &NativeContext,
+    runner: &mut WhisperRunner<Gemma4Kernel>,
+    (pool, cards): (&Pool, &PoolCards),
+    queries: &[f32],
+    rows: &[(usize, usize)],
+    reading: Reading,
+    repeats: usize,
+) -> f64 {
+    let q = buffer(context, &floats(queries));
+    let out = buffer(context, &floats(&vec![0.5_f32; queries.len()]));
+    let width = reading.heads * reading.head;
+    let tile = buffer(
+        context,
+        &vec![0_u8; rows.len().next_multiple_of(16) * width * 2],
+    );
+    let element_bytes = if cards.codes { 1 } else { 2 };
+    let arena = reading.place.row as u64 * pool.arena_bytes() / 2 * element_bytes;
+    let place = PoolPlace {
+        keys: cards.keys.va() + arena,
+        values: cards.values.va() + arena,
+        row_bytes: pool.row as u64 * element_bytes,
+        offset: reading.place.offset as u64,
+        codes: cards.codes,
+    };
+    let places: Vec<(u64, usize)> = rows
+        .iter()
+        .map(|(seat, position)| {
+            (
+                cards.table.va() + (seat * pool.entries * 4) as u64,
+                *position,
+            )
+        })
+        .collect();
+    let row_bytes = (reading.heads * reading.head * 4) as u64;
+    let segments = super::gemma4::segments_of(&places);
+    let records: Vec<u8> = segments
+        .iter()
+        .flat_map(|segment| {
+            let at = segment.row as u64 * row_bytes;
+            TiledAttentionRecord::new(
+                out.va() + at,
+                q.va() + at,
+                place,
+                segment.table,
+                segment.first,
+                segment.rows,
+            )
+            .and_then(|record| record.tiling(tile.va(), segment.row))
+            .expect("a record")
+            .bytes()
+        })
+        .collect();
+    let records = buffer(context, &records);
+    let kernel = crate::emitter::gemma4_program::tiled_attention(
+        crate::emitter::gemma4_program::TiledShape {
+            heads: reading.heads as u32,
+            key_heads: reading.key_heads as u32,
+            window: reading.window.map(|window| window as u32),
+            row_halves: pool.row as u32,
+        },
+    )
+    .expect("a program reads the shape");
+    let kernel = if cards.codes {
+        kernel.over_codes().expect("an FP8 program reads the shape")
+    } else {
+        kernel
+    };
+    let widest = segments
+        .iter()
+        .map(|segment| segment.rows)
+        .max()
+        .unwrap_or(0);
+    let kernel = crate::emitter::gemma4_program::attention_for_rows(kernel, widest);
+    let slot = crate::emitter::gemma4_program::tiled_slot_tiles(kernel, widest as u32);
+    let spread = buffer(
+        context,
+        &vec![
+            0_u8;
+            crate::emitter::gemma4_program::gemma4_spread_region_bytes(reading.heads as u32)
+                as usize
+        ],
+    );
+    let workgroups = tiled_attention_workgroups(
+        kernel,
+        segments.len() as u32,
+        slot,
+        segments.last().map_or(0, |segment| segment.rows) as u32,
+    );
+    let arguments = crate::emitter::gemma4_program::tiled_attention_arguments(
+        kernel,
+        records.va(),
+        spread.va(),
+        slot,
+    );
+    // one warm dispatch, then the timed ones
+    run(runner, kernel, workgroups, &arguments);
+    let start = std::time::Instant::now();
+    for _ in 0..repeats {
+        runner.push(kernel, workgroups, &arguments).expect("pushed");
+    }
+    runner.flush().expect("ran");
+    start.elapsed().as_secs_f64() * 1e3 / repeats as f64
 }

@@ -945,7 +945,10 @@ fn gemma4_tensor_placement(
             &own,
             constants,
             (figure(query.seats)?, figure(query.positions)?),
-            cwsr_size,
+            (
+                cwsr_size,
+                crate::kernels::gemma4::gemma4_wave_rows(fp8_prompt, ranks),
+            ),
             &fp8,
         )
         .map_err(|error| unanswered(error.to_string()))?;
@@ -3266,7 +3269,7 @@ mod tests {
                     &own,
                     constants,
                     (4, 4096),
-                    0,
+                    (0, crate::kernels::gemma4::GEMMA4_WAVE_ROWS),
                     &[],
                 )
                 .expect("the working set");

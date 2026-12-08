@@ -1644,8 +1644,8 @@
         s_cbranch_scc1 .Lstep
         s_cmp_gt_u32 s51, 1
         s_cbranch_scc0 .Lwhole
-        // s58 the wave's slot (row group * 8 + wave), s[60:61] its counter, s[62:63] its part 0's sums
-        s_lshl_b32 s58, s18, 3
+        // s58 the wave's slot ((row group's token tile: the workgroup's number past its part) * 8 + wave), s[60:61] its counter, s[62:63] its part 0's sums
+        s_lshl_b32 s58, s15, 3
         s_add_u32 s58, s58, s28
         s_lshl_b32 s59, s58, 2
         s_add_u32 s60, s48, s59

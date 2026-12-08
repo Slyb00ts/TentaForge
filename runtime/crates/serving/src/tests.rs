@@ -6342,6 +6342,12 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         Ok(chunks.len())
     }
 
+    fn written_past(&self, slot: tenta_executor::slot::RequestSlotId, through: u64) -> bool {
+        self.prefill_prepared
+            .iter()
+            .any(|chunk| chunk.slot == slot && chunk.first_position >= through)
+    }
+
     fn prepare_chunk_run(
         &mut self,
         chunks: &[crate::execute::PrefillChunk],

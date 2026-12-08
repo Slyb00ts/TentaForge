@@ -51,6 +51,10 @@ pub struct SeatLanes {
     /// ([`Self::word_of_run`]); `word_rows` again whenever the seat is released or cut to nothing (a cut that keeps
     /// positions keeps its word).
     words: Vec<usize>,
+    /// **The wide word** (2026-12-08): the rows of a lone prompt's run of several words in one pass the device runs
+    /// ([`Self::widen`]), past `word_rows`; zero for none. A seat is promised its rings for it only for such a run
+    /// ([`Self::word_of_run`]), never at its cut, so the pool's figures are the prompt word's.
+    wide_rows: usize,
 }
 
 /// **What [`SeatLanes::image_runs`] answers**: the rows a claim mapped (to send, in lane order; none for a read) and the
@@ -191,6 +195,7 @@ impl SeatLanes {
             origins: vec![0; seats],
             generations: vec![0; seats],
             marked: vec![0; seats],
+            wide_rows: 0,
             words: vec![0; seats],
         }
     }
@@ -219,6 +224,7 @@ impl SeatLanes {
             origins: vec![0; regions],
             generations: vec![0; seats],
             marked: vec![0; regions],
+            wide_rows: 0,
             words: vec![if ringed { rows } else { 0 }; seats],
         })
     }
@@ -245,6 +251,7 @@ impl SeatLanes {
             origins: vec![0; regions],
             generations: vec![0; seats],
             marked: vec![0; regions],
+            wide_rows: 0,
             words: vec![rows; seats],
         };
         for (region, &origin) in origins.iter().enumerate() {
@@ -277,6 +284,27 @@ impl SeatLanes {
     #[must_use]
     pub const fn word_rows(&self) -> usize {
         self.word_rows
+    }
+
+    /// **The device runs a lone prompt's run of up to `rows` rows of one seat in one pass** (2026-12-08, the wide word;
+    /// ADR-0013 amendment of 2026-12-08): a run past `W` and no wider than `rows` asks its seat's rings promised for
+    /// `rows` ([`Self::word_of_run`], refused without effect where the pool is short of the blocks). Nothing on a pool
+    /// with no ring or for `rows` no wider than `W`.
+    pub fn widen(&mut self, rows: usize) {
+        if self.word_rows > 0 && rows > self.word_rows {
+            self.wide_rows = rows;
+        }
+    }
+
+    /// **The widest run of one seat the rings may be promised for**: the wide word where the device runs one
+    /// ([`Self::widen`]), `W` otherwise. A run wider than it is the composition's error.
+    #[must_use]
+    pub const fn widest_word(&self) -> usize {
+        if self.wide_rows > self.word_rows {
+            self.wide_rows
+        } else {
+            self.word_rows
+        }
     }
 
     /// The lanes a seat holds (`L`).
@@ -380,8 +408,20 @@ impl SeatLanes {
     /// zero for a full lane.
     fn seat_ring(&self, seat: usize, lane: usize) -> usize {
         match (self.window(lane), self.words.get(seat).copied()) {
-            (Some(window), Some(word @ 1..)) if word < self.word_rows => self.decode_ring(window),
+            (Some(window), Some(word @ 1..)) if word != self.word_rows => {
+                self.ring_of_word(window, word)
+            }
             _ => self.rings.get(lane).copied().unwrap_or(0),
+        }
+    }
+
+    /// **A ring's bound at `window` for a seat promised for `word`**: the decode bound below `W`, the wide word's bound
+    /// past it ([`Self::widen`]), the bound the rings were cut for at `W`.
+    fn ring_of_word(&self, window: usize, word: usize) -> usize {
+        if (1..self.word_rows).contains(&word) {
+            self.decode_ring(window)
+        } else {
+            ring_blocks(window, word.max(self.word_rows), self.block)
         }
     }
 
@@ -444,6 +484,9 @@ impl SeatLanes {
         }
         let target = if rows <= decode {
             decode
+        } else if rows > self.word_rows && rows <= self.wide_rows {
+            // (a lone prompt's run of several words in one pass: its rings promised for the wide word)
+            self.wide_rows
         } else {
             self.word_rows
         };
@@ -452,10 +495,10 @@ impl SeatLanes {
         }
         let reach = self.promised_reach(table, seat)?;
         if target < word {
-            // (only once every ring dropped to the decode bound)
+            // (only once every ring dropped to the lower word's bound)
             for lane in 0..self.lanes() {
                 if let Some(window) = self.window(lane)
-                    && table.held(self.region(seat, lane))? > self.decode_ring(window)
+                    && table.held(self.region(seat, lane))? > self.ring_of_word(window, target)
                 {
                     return Ok(());
                 }

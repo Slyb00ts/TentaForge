@@ -75,239 +75,234 @@
         v_lshlrev_b32 v248, 3, v3
         v_add_u32 v244, v248, v244
         v_lshlrev_b32 v244, 2, v244
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:0
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:16
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:64
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:80
+        // **the query in one round trip**: the lane's whole query in single precision lands in the output's
+        // registers, idle until the walk, then each dimension tile is converted and packed as before
+        global_load_dwordx4 v[72:75], v244, s[6:7] offset:0
+        global_load_dwordx4 v[76:79], v244, s[6:7] offset:16
+        global_load_dwordx4 v[80:83], v244, s[6:7] offset:64
+        global_load_dwordx4 v[84:87], v244, s[6:7] offset:80
+        global_load_dwordx4 v[88:91], v244, s[6:7] offset:128
+        global_load_dwordx4 v[92:95], v244, s[6:7] offset:144
+        global_load_dwordx4 v[96:99], v244, s[6:7] offset:192
+        global_load_dwordx4 v[100:103], v244, s[6:7] offset:208
+        global_load_dwordx4 v[104:107], v244, s[6:7] offset:256
+        global_load_dwordx4 v[108:111], v244, s[6:7] offset:272
+        global_load_dwordx4 v[112:115], v244, s[6:7] offset:320
+        global_load_dwordx4 v[116:119], v244, s[6:7] offset:336
+        global_load_dwordx4 v[120:123], v244, s[6:7] offset:384
+        global_load_dwordx4 v[124:127], v244, s[6:7] offset:400
+        global_load_dwordx4 v[128:131], v244, s[6:7] offset:448
+        global_load_dwordx4 v[132:135], v244, s[6:7] offset:464
+        global_load_dwordx4 v[136:139], v244, s[6:7] offset:512
+        global_load_dwordx4 v[140:143], v244, s[6:7] offset:528
+        global_load_dwordx4 v[144:147], v244, s[6:7] offset:576
+        global_load_dwordx4 v[148:151], v244, s[6:7] offset:592
+        global_load_dwordx4 v[152:155], v244, s[6:7] offset:640
+        global_load_dwordx4 v[156:159], v244, s[6:7] offset:656
+        global_load_dwordx4 v[160:163], v244, s[6:7] offset:704
+        global_load_dwordx4 v[164:167], v244, s[6:7] offset:720
+        global_load_dwordx4 v[168:171], v244, s[6:7] offset:768
+        global_load_dwordx4 v[172:175], v244, s[6:7] offset:784
+        global_load_dwordx4 v[176:179], v244, s[6:7] offset:832
+        global_load_dwordx4 v[180:183], v244, s[6:7] offset:848
+        global_load_dwordx4 v[184:187], v244, s[6:7] offset:896
+        global_load_dwordx4 v[188:191], v244, s[6:7] offset:912
+        global_load_dwordx4 v[192:195], v244, s[6:7] offset:960
+        global_load_dwordx4 v[196:199], v244, s[6:7] offset:976
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v8, v208, v209
-        v_pack_b32_f16 v9, v210, v211
-        v_pack_b32_f16 v10, v212, v213
-        v_pack_b32_f16 v11, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v12, v216, v217
-        v_pack_b32_f16 v13, v218, v219
-        v_pack_b32_f16 v14, v220, v221
-        v_pack_b32_f16 v15, v222, v223
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:128
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:144
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:192
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:208
-        s_wait_loadcnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v16, v208, v209
-        v_pack_b32_f16 v17, v210, v211
-        v_pack_b32_f16 v18, v212, v213
-        v_pack_b32_f16 v19, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v20, v216, v217
-        v_pack_b32_f16 v21, v218, v219
-        v_pack_b32_f16 v22, v220, v221
-        v_pack_b32_f16 v23, v222, v223
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:256
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:272
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:320
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:336
-        s_wait_loadcnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v24, v208, v209
-        v_pack_b32_f16 v25, v210, v211
-        v_pack_b32_f16 v26, v212, v213
-        v_pack_b32_f16 v27, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v28, v216, v217
-        v_pack_b32_f16 v29, v218, v219
-        v_pack_b32_f16 v30, v220, v221
-        v_pack_b32_f16 v31, v222, v223
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:384
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:400
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:448
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:464
-        s_wait_loadcnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v32, v208, v209
-        v_pack_b32_f16 v33, v210, v211
-        v_pack_b32_f16 v34, v212, v213
-        v_pack_b32_f16 v35, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v36, v216, v217
-        v_pack_b32_f16 v37, v218, v219
-        v_pack_b32_f16 v38, v220, v221
-        v_pack_b32_f16 v39, v222, v223
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:512
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:528
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:576
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:592
-        s_wait_loadcnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v40, v208, v209
-        v_pack_b32_f16 v41, v210, v211
-        v_pack_b32_f16 v42, v212, v213
-        v_pack_b32_f16 v43, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v44, v216, v217
-        v_pack_b32_f16 v45, v218, v219
-        v_pack_b32_f16 v46, v220, v221
-        v_pack_b32_f16 v47, v222, v223
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:640
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:656
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:704
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:720
-        s_wait_loadcnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v48, v208, v209
-        v_pack_b32_f16 v49, v210, v211
-        v_pack_b32_f16 v50, v212, v213
-        v_pack_b32_f16 v51, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v52, v216, v217
-        v_pack_b32_f16 v53, v218, v219
-        v_pack_b32_f16 v54, v220, v221
-        v_pack_b32_f16 v55, v222, v223
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:768
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:784
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:832
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:848
-        s_wait_loadcnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v56, v208, v209
-        v_pack_b32_f16 v57, v210, v211
-        v_pack_b32_f16 v58, v212, v213
-        v_pack_b32_f16 v59, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v60, v216, v217
-        v_pack_b32_f16 v61, v218, v219
-        v_pack_b32_f16 v62, v220, v221
-        v_pack_b32_f16 v63, v222, v223
-        global_load_dwordx4 v[208:211], v244, s[6:7] offset:896
-        global_load_dwordx4 v[212:215], v244, s[6:7] offset:912
-        global_load_dwordx4 v[216:219], v244, s[6:7] offset:960
-        global_load_dwordx4 v[220:223], v244, s[6:7] offset:976
-        s_wait_loadcnt 0x0
-        v_cvt_f16_f32 v208, v208
-        v_cvt_f16_f32 v209, v209
-        v_cvt_f16_f32 v210, v210
-        v_cvt_f16_f32 v211, v211
-        v_cvt_f16_f32 v212, v212
-        v_cvt_f16_f32 v213, v213
-        v_cvt_f16_f32 v214, v214
-        v_cvt_f16_f32 v215, v215
-        v_pack_b32_f16 v64, v208, v209
-        v_pack_b32_f16 v65, v210, v211
-        v_pack_b32_f16 v66, v212, v213
-        v_pack_b32_f16 v67, v214, v215
-        v_cvt_f16_f32 v216, v216
-        v_cvt_f16_f32 v217, v217
-        v_cvt_f16_f32 v218, v218
-        v_cvt_f16_f32 v219, v219
-        v_cvt_f16_f32 v220, v220
-        v_cvt_f16_f32 v221, v221
-        v_cvt_f16_f32 v222, v222
-        v_cvt_f16_f32 v223, v223
-        v_pack_b32_f16 v68, v216, v217
-        v_pack_b32_f16 v69, v218, v219
-        v_pack_b32_f16 v70, v220, v221
-        v_pack_b32_f16 v71, v222, v223
+        v_cvt_f16_f32 v72, v72
+        v_cvt_f16_f32 v73, v73
+        v_cvt_f16_f32 v74, v74
+        v_cvt_f16_f32 v75, v75
+        v_cvt_f16_f32 v76, v76
+        v_cvt_f16_f32 v77, v77
+        v_cvt_f16_f32 v78, v78
+        v_cvt_f16_f32 v79, v79
+        v_pack_b32_f16 v8, v72, v73
+        v_pack_b32_f16 v9, v74, v75
+        v_pack_b32_f16 v10, v76, v77
+        v_pack_b32_f16 v11, v78, v79
+        v_cvt_f16_f32 v80, v80
+        v_cvt_f16_f32 v81, v81
+        v_cvt_f16_f32 v82, v82
+        v_cvt_f16_f32 v83, v83
+        v_cvt_f16_f32 v84, v84
+        v_cvt_f16_f32 v85, v85
+        v_cvt_f16_f32 v86, v86
+        v_cvt_f16_f32 v87, v87
+        v_pack_b32_f16 v12, v80, v81
+        v_pack_b32_f16 v13, v82, v83
+        v_pack_b32_f16 v14, v84, v85
+        v_pack_b32_f16 v15, v86, v87
+        v_cvt_f16_f32 v88, v88
+        v_cvt_f16_f32 v89, v89
+        v_cvt_f16_f32 v90, v90
+        v_cvt_f16_f32 v91, v91
+        v_cvt_f16_f32 v92, v92
+        v_cvt_f16_f32 v93, v93
+        v_cvt_f16_f32 v94, v94
+        v_cvt_f16_f32 v95, v95
+        v_pack_b32_f16 v16, v88, v89
+        v_pack_b32_f16 v17, v90, v91
+        v_pack_b32_f16 v18, v92, v93
+        v_pack_b32_f16 v19, v94, v95
+        v_cvt_f16_f32 v96, v96
+        v_cvt_f16_f32 v97, v97
+        v_cvt_f16_f32 v98, v98
+        v_cvt_f16_f32 v99, v99
+        v_cvt_f16_f32 v100, v100
+        v_cvt_f16_f32 v101, v101
+        v_cvt_f16_f32 v102, v102
+        v_cvt_f16_f32 v103, v103
+        v_pack_b32_f16 v20, v96, v97
+        v_pack_b32_f16 v21, v98, v99
+        v_pack_b32_f16 v22, v100, v101
+        v_pack_b32_f16 v23, v102, v103
+        v_cvt_f16_f32 v104, v104
+        v_cvt_f16_f32 v105, v105
+        v_cvt_f16_f32 v106, v106
+        v_cvt_f16_f32 v107, v107
+        v_cvt_f16_f32 v108, v108
+        v_cvt_f16_f32 v109, v109
+        v_cvt_f16_f32 v110, v110
+        v_cvt_f16_f32 v111, v111
+        v_pack_b32_f16 v24, v104, v105
+        v_pack_b32_f16 v25, v106, v107
+        v_pack_b32_f16 v26, v108, v109
+        v_pack_b32_f16 v27, v110, v111
+        v_cvt_f16_f32 v112, v112
+        v_cvt_f16_f32 v113, v113
+        v_cvt_f16_f32 v114, v114
+        v_cvt_f16_f32 v115, v115
+        v_cvt_f16_f32 v116, v116
+        v_cvt_f16_f32 v117, v117
+        v_cvt_f16_f32 v118, v118
+        v_cvt_f16_f32 v119, v119
+        v_pack_b32_f16 v28, v112, v113
+        v_pack_b32_f16 v29, v114, v115
+        v_pack_b32_f16 v30, v116, v117
+        v_pack_b32_f16 v31, v118, v119
+        v_cvt_f16_f32 v120, v120
+        v_cvt_f16_f32 v121, v121
+        v_cvt_f16_f32 v122, v122
+        v_cvt_f16_f32 v123, v123
+        v_cvt_f16_f32 v124, v124
+        v_cvt_f16_f32 v125, v125
+        v_cvt_f16_f32 v126, v126
+        v_cvt_f16_f32 v127, v127
+        v_pack_b32_f16 v32, v120, v121
+        v_pack_b32_f16 v33, v122, v123
+        v_pack_b32_f16 v34, v124, v125
+        v_pack_b32_f16 v35, v126, v127
+        v_cvt_f16_f32 v128, v128
+        v_cvt_f16_f32 v129, v129
+        v_cvt_f16_f32 v130, v130
+        v_cvt_f16_f32 v131, v131
+        v_cvt_f16_f32 v132, v132
+        v_cvt_f16_f32 v133, v133
+        v_cvt_f16_f32 v134, v134
+        v_cvt_f16_f32 v135, v135
+        v_pack_b32_f16 v36, v128, v129
+        v_pack_b32_f16 v37, v130, v131
+        v_pack_b32_f16 v38, v132, v133
+        v_pack_b32_f16 v39, v134, v135
+        v_cvt_f16_f32 v136, v136
+        v_cvt_f16_f32 v137, v137
+        v_cvt_f16_f32 v138, v138
+        v_cvt_f16_f32 v139, v139
+        v_cvt_f16_f32 v140, v140
+        v_cvt_f16_f32 v141, v141
+        v_cvt_f16_f32 v142, v142
+        v_cvt_f16_f32 v143, v143
+        v_pack_b32_f16 v40, v136, v137
+        v_pack_b32_f16 v41, v138, v139
+        v_pack_b32_f16 v42, v140, v141
+        v_pack_b32_f16 v43, v142, v143
+        v_cvt_f16_f32 v144, v144
+        v_cvt_f16_f32 v145, v145
+        v_cvt_f16_f32 v146, v146
+        v_cvt_f16_f32 v147, v147
+        v_cvt_f16_f32 v148, v148
+        v_cvt_f16_f32 v149, v149
+        v_cvt_f16_f32 v150, v150
+        v_cvt_f16_f32 v151, v151
+        v_pack_b32_f16 v44, v144, v145
+        v_pack_b32_f16 v45, v146, v147
+        v_pack_b32_f16 v46, v148, v149
+        v_pack_b32_f16 v47, v150, v151
+        v_cvt_f16_f32 v152, v152
+        v_cvt_f16_f32 v153, v153
+        v_cvt_f16_f32 v154, v154
+        v_cvt_f16_f32 v155, v155
+        v_cvt_f16_f32 v156, v156
+        v_cvt_f16_f32 v157, v157
+        v_cvt_f16_f32 v158, v158
+        v_cvt_f16_f32 v159, v159
+        v_pack_b32_f16 v48, v152, v153
+        v_pack_b32_f16 v49, v154, v155
+        v_pack_b32_f16 v50, v156, v157
+        v_pack_b32_f16 v51, v158, v159
+        v_cvt_f16_f32 v160, v160
+        v_cvt_f16_f32 v161, v161
+        v_cvt_f16_f32 v162, v162
+        v_cvt_f16_f32 v163, v163
+        v_cvt_f16_f32 v164, v164
+        v_cvt_f16_f32 v165, v165
+        v_cvt_f16_f32 v166, v166
+        v_cvt_f16_f32 v167, v167
+        v_pack_b32_f16 v52, v160, v161
+        v_pack_b32_f16 v53, v162, v163
+        v_pack_b32_f16 v54, v164, v165
+        v_pack_b32_f16 v55, v166, v167
+        v_cvt_f16_f32 v168, v168
+        v_cvt_f16_f32 v169, v169
+        v_cvt_f16_f32 v170, v170
+        v_cvt_f16_f32 v171, v171
+        v_cvt_f16_f32 v172, v172
+        v_cvt_f16_f32 v173, v173
+        v_cvt_f16_f32 v174, v174
+        v_cvt_f16_f32 v175, v175
+        v_pack_b32_f16 v56, v168, v169
+        v_pack_b32_f16 v57, v170, v171
+        v_pack_b32_f16 v58, v172, v173
+        v_pack_b32_f16 v59, v174, v175
+        v_cvt_f16_f32 v176, v176
+        v_cvt_f16_f32 v177, v177
+        v_cvt_f16_f32 v178, v178
+        v_cvt_f16_f32 v179, v179
+        v_cvt_f16_f32 v180, v180
+        v_cvt_f16_f32 v181, v181
+        v_cvt_f16_f32 v182, v182
+        v_cvt_f16_f32 v183, v183
+        v_pack_b32_f16 v60, v176, v177
+        v_pack_b32_f16 v61, v178, v179
+        v_pack_b32_f16 v62, v180, v181
+        v_pack_b32_f16 v63, v182, v183
+        v_cvt_f16_f32 v184, v184
+        v_cvt_f16_f32 v185, v185
+        v_cvt_f16_f32 v186, v186
+        v_cvt_f16_f32 v187, v187
+        v_cvt_f16_f32 v188, v188
+        v_cvt_f16_f32 v189, v189
+        v_cvt_f16_f32 v190, v190
+        v_cvt_f16_f32 v191, v191
+        v_pack_b32_f16 v64, v184, v185
+        v_pack_b32_f16 v65, v186, v187
+        v_pack_b32_f16 v66, v188, v189
+        v_pack_b32_f16 v67, v190, v191
+        v_cvt_f16_f32 v192, v192
+        v_cvt_f16_f32 v193, v193
+        v_cvt_f16_f32 v194, v194
+        v_cvt_f16_f32 v195, v195
+        v_cvt_f16_f32 v196, v196
+        v_cvt_f16_f32 v197, v197
+        v_cvt_f16_f32 v198, v198
+        v_cvt_f16_f32 v199, v199
+        v_pack_b32_f16 v68, v192, v193
+        v_pack_b32_f16 v69, v194, v195
+        v_pack_b32_f16 v70, v196, v197
+        v_pack_b32_f16 v71, v198, v199
         // key operand address: key is the lane modulo sixteen, eight dimensions of one position
         v_mul_u32_u24 v254, 1024, v2
         v_add_u32 v254, s22, v254
