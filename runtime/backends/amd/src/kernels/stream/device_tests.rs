@@ -293,7 +293,7 @@ fn f16_value(bits: u16) -> f32 {
 
 /// The converted `Q4_0` table file read in place (ADR-0068 §4.4's disk home): each shard's first
 /// row's byte offset from the file's header, the rows read by sixteen threads a pass.
-fn table_file(path: &Path) -> super::ngram::TableFile {
+fn table_file(path: &Path) -> tenta_ngram::TableFile {
     let header = ReferenceGguf::open(path).expect("the table file");
     let mut shards = vec![0_u64; 128];
     for name in header.tensor_names() {
@@ -307,7 +307,7 @@ fn table_file(path: &Path) -> super::ngram::TableFile {
         }
     }
     let file = std::fs::File::open(path).expect("the table file");
-    super::ngram::TableFile::new(file, shards, 2_500_012, 16)
+    tenta_ngram::TableFile::new(file, shards, 2_500_012, 90, 16)
 }
 
 /// A ggml `MXFP4` matrix (17-byte blocks: the E8M0 byte, element `j` in the low nibble and `j + 16`
@@ -444,7 +444,12 @@ fn load_engine(plan: StreamPlan) -> Option<StreamEngine> {
         }
     }
     let table = table_file(&artifact.join(TABLE));
-    let engine = loading.seal(Box::new(table)).expect("seal");
+    // Flash-Next's table: its derivation (the converter's `I64` buffers are held to it), the `Q4_0` rows of 160
+    let hash = tenta_ngram::NgramHash::derive(&tenta_ngram::NgramConfig::flash_next(), 248_044)
+        .expect("Flash-Next's table");
+    let ngram = tenta_ngram::NgramGather::new(hash, tenta_ngram::RowEncoding::Q4_0, 160)
+        .expect("the gather");
+    let engine = loading.seal(Box::new(table), ngram).expect("seal");
     println!(
         "stream loaded seconds={:.1}",
         started.elapsed().as_secs_f64()

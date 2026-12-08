@@ -21,6 +21,13 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-08, TF-P02-140, kind 14 shape-general and the shared n-gram crate (ADR-0068 amendment of 2026-12-08).**
+  `tenta-ngram` new at **2**: `NgramError`, read by callers through its message, and `TableFile`, the
+  sharded table reader AMD's device tests open (a test is no consumer; the engine takes any `TableRows`). `tenta-backend-amd` 443 -> **440**: its `NgramHash`, `TableRows` and `TableFile`
+  moved into `tenta-ngram`. `tenta-model-formats` 72 -> **76**: the `qwen4exp` reader's `Qwen4ExpGguf`,
+  `Qwen4ExpGgufError`, `Qwen4ExpRole` and `Qwen4ExpTensor`, which the NVIDIA engine of the family will read.
+  `tenta-execution-artifact` 15 -> **14**: `StreamTable` is named by `tenta-serving`. `tenta-serving` 152 -> **151**:
+  the converter's `RowDecodeRefusal` is gone, the row encodings are `tenta-ngram`'s. The scanner is unchanged.
 - **2026-12-07, a lone decode row's own `Q4_K` product (plan role 23, ADR-0050 amendment of 2026-12-07).**
   `tenta-backend-amd` 441 -> **442**: `emitter::Q4LoneRowKernelIr`, the kernel record of the two lone-row programs,
   named only by its own module specs as every kernel record is. The scanner is unchanged.
@@ -1220,7 +1227,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
-- `tenta-backend-amd` — 443
+- `tenta-backend-amd` — 440
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
 - `tenta-backend-cpu` — 18
@@ -1234,7 +1241,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-cpu-simd` — 9
 - `tenta-device` — 186
 - `tenta-distributed` — 53
-- `tenta-execution-artifact` — 15
+- `tenta-execution-artifact` — 14
 - `tenta-executor` — 75
 - `tenta-fetch` — 6
 - `tenta-graph` — 1
@@ -1242,8 +1249,9 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 72
+- `tenta-model-formats` — 76
 - `tenta-model-runtime` — 147
+- `tenta-ngram` — 2
 - `tenta-placement` — 1
 - `tenta-placement-host` — 0
 - `tenta-plan` — 10
@@ -1256,7 +1264,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-schedule` — 6
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
-- `tenta-serving` — 152 (151 until TF-P02-104, 2026-12-08: `slots::RingWord`, the prompt word a ring pool's start chose and whether it holds the window, is read by the host through its fields)
+- `tenta-serving` — 151 (151 until TF-P02-104, 2026-12-08: `slots::RingWord`, the prompt word a ring pool's start chose and whether it holds the window, is read by the host through its fields; 152 until TF-P02-140, 2026-12-08: the converter's `RowDecodeRefusal` gave way to `tenta-ngram`'s row encodings)
 - `tenta-speculative` — 42
 - `tenta-state` — 106
 - `tenta-structured-output` — 18

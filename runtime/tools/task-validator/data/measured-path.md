@@ -156,6 +156,11 @@ renders a template, tokenizes, admits, schedules, samples, applies a constraint,
 detokenizes. A backend that owns physical representations reaches exactly these — which is why the
 reach is argued and not the crate.
 
+    conduit tenta-backend-amd -> tenta-ngram = the n-gram layer's host half of profile kind 14 (ADR-0068 amendment of
+    2026-12-08): the hash of a token's table rows, a seat's token history, the table's row encodings and
+    the gather from the table's file, one definition every backend serving the family calls; `tenta-serving`
+    reaches the same crate to derive and decode the table it converts. Arithmetic and positional reads over
+    bytes, no step of `ARCH-REQUEST-FLOW`.
     conduit tenta-backend-amd -> tenta-core-types = the workspace's identity and secure-clock
     vocabulary. Every crate in the tree reaches it, including the core; it holds no step of the
     request flow and nothing a measurement is taken against.
@@ -259,6 +264,9 @@ reach is argued and not the crate.
     conduit tenta-catalog -> tenta-core-types = the workspace's identity vocabulary: the catalogue points at a `ReleasePin` for the length and SHA-256 of every
     served file and does not copy them. Every crate reaches it and it holds no step of the request flow (TF-P02-137).
     conduit tenta-fetch -> tenta-core-types = the same vocabulary, reached through `tenta-catalog` (TF-P02-137); the downloader names none of it.
+    conduit tenta-backend-cpu -> tenta-ngram = reached only through `tenta-execution-artifact` and
+    `tenta-model-formats`, which admit a kind-14 table's buffers with the n-gram hash (ADR-0068 amendment
+    of 2026-12-08); the backend draws no row through this road. A leaf crate of no dependency.
     conduit tenta-backend-cpu -> tenta-core-types = the workspace's identity vocabulary, on the
     `tenta-backend-amd` line's argument: every crate reaches it and it holds no step of the request
     flow (TF-P02-068 slice S6).
@@ -324,6 +332,9 @@ reach is argued and not the crate.
     tokenizes, samples or executes.
     conduit tenta-backend-cpu -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
     on the same road as that line and calls none of it.
+    conduit tenta-backend-nvidia -> tenta-ngram = reached only through `tenta-execution-artifact` and
+    `tenta-model-formats`, which admit a kind-14 table's buffers with the n-gram hash (ADR-0068 amendment
+    of 2026-12-08); the backend draws no row through this road. A leaf crate of no dependency.
     conduit tenta-backend-nvidia -> tenta-core-types = the workspace's identity vocabulary, on the
     `tenta-backend-amd` line's argument (TF-P02-105).
     conduit tenta-backend-nvidia -> tenta-device = the plugin ABI this backend implements and the
@@ -381,6 +392,9 @@ reach is argued and not the crate.
     tokenizes, samples or executes.
     conduit tenta-backend-nvidia -> tenta-spill = reached only through `tenta-pool-runtime`, whose weight streaming it is; `tenta-serving` reaches it
     on the same road as that line and calls none of it.
+    conduit tenta-backend-apple-gpu -> tenta-ngram = reached only through `tenta-execution-artifact` and
+    `tenta-model-formats`, which admit a kind-14 table's buffers with the n-gram hash (ADR-0068 amendment
+    of 2026-12-08); the backend draws no row through this road. A leaf crate of no dependency.
     conduit tenta-backend-apple-gpu -> tenta-core-types = the workspace's identity vocabulary, on
     the `tenta-backend-amd` line's argument (TF-P02-077).
     conduit tenta-backend-apple-gpu -> tenta-rng = reached only through `tenta-device`, as the

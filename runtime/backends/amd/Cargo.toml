@@ -288,6 +288,10 @@ tenta-tts = { path = "../../crates/tts" }
 # instruction-set token and the shared worker pool the miss workers split an expert over. Both are
 # leaves of no serving concept (`tenta-w4a8` depends on `tenta-cpu-simd` alone).
 tenta-w4a8 = { path = "../../crates/w4a8" }
+# **The n-gram layer's host half** (ADR-0068 amendment of 2026-12-08): the hash, a seat's token history, the table's
+# row encodings and the gather from the table's file, shared by every backend that serves profile kind 14. A leaf crate
+# of no dependency.
+tenta-ngram = { path = "../../crates/ngram" }
 tenta-cpu-simd = { path = "../../crates/cpu-simd" }
 sha2 = { workspace = true }
 

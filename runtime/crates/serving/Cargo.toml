@@ -54,6 +54,9 @@ tenta-pool-runtime = { path = "../pool-runtime" }
 # product reads, which the routed-stream producer re-lays the converted file's expert units and dense
 # MXFP4 matrices into at load (ADR-0016 amendment of 2026-11-12). A leaf crate of `tenta-cpu-simd`.
 tenta-w4a8 = { path = "../w4a8" }
+# **The n-gram layer's one hash and row registry** (ADR-0068 amendment of 2026-12-08): the routed-stream
+# producer holds a file's table buffers to it and the converter derives Flash-Next's table with it. A leaf crate.
+tenta-ngram = { path = "../ngram" }
 # The identities, the secure clock and the content hash. One vocabulary, not a second one.
 tenta-core-types = { path = "../core-types" }
 # Chapter 38.1 itself: the twenty-six steps, the recorder that refuses one out of order, the commit,

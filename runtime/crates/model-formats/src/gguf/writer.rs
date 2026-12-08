@@ -28,6 +28,8 @@ pub enum WrittenValue {
     Int32Array(Vec<i32>),
     Float32Array(Vec<f32>),
     BoolArray(Vec<bool>),
+    /// An array of `u64` (llama.cpp's `qwen4exp.ple.*` hash buffers).
+    Uint64Array(Vec<u64>),
 }
 
 /// One tensor as the directory declares it: `dimensions` innermost first, as GGUF stores them.
@@ -182,6 +184,14 @@ fn value(out: &mut impl Write, written: &WrittenValue) -> io::Result<()> {
             flags
                 .iter()
                 .try_for_each(|flag| out.write_all(&[u8::from(*flag)]))
+        }
+        WrittenValue::Uint64Array(numbers) => {
+            kind(out, ValueType::Array)?;
+            kind(out, ValueType::Uint64)?;
+            out.write_all(&(numbers.len() as u64).to_le_bytes())?;
+            numbers
+                .iter()
+                .try_for_each(|number| out.write_all(&number.to_le_bytes()))
         }
     }
 }

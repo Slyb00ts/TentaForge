@@ -15,6 +15,7 @@ mod hf;
 mod json;
 mod mlx;
 mod profile;
+mod qwen4exp;
 mod recognise;
 mod release;
 mod safetensors;
@@ -68,6 +69,10 @@ pub use profile::{
 pub use mlx::{
     MlxError, MlxMode, MlxQuantization, MlxQuantizedTensor, MlxSetting, mlx_quantized_tensors,
     read_mlx_quantization,
+};
+pub use qwen4exp::{
+    QWEN4EXP_ARCHITECTURE, Qwen4ExpGguf, Qwen4ExpGgufError, Qwen4ExpRole, Qwen4ExpTensor,
+    read_qwen4exp,
 };
 pub use recognise::{
     Lineage, MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor,

@@ -44,6 +44,7 @@ members = [
     "crates/vision-tower",
     "crates/cpu-simd",
     "crates/w4a8",
+    "crates/ngram",
     "crates/templates",
     "crates/structured-output",
     "crates/speculative",

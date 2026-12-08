@@ -19,7 +19,6 @@
 #[cfg(all(test, feature = "amd"))]
 mod device_tests;
 pub mod engine;
-pub mod ngram;
 pub mod route;
 
 use std::io;
@@ -54,8 +53,13 @@ pub const STREAM_ATTENTION_GROUP_MOST: usize = 16;
 pub const STREAM_ATTENTION_HEAD: usize = 256;
 /// Halves of one cache position (`stream::STREAM_CACHE_POSITION`): two key heads, then two value heads.
 pub const STREAM_CACHE_POSITION: usize = 1_024;
-/// Rows of the n-gram convolution's history (`stream::STREAM_PLE_HISTORY`).
-pub const STREAM_PLE_HISTORY: usize = 9;
+/// Rows of the n-gram convolution's history (`stream::STREAM_PLE_HISTORY`): four taps at a dilation of three, by the
+/// shared crate's one rule.
+pub const STREAM_PLE_HISTORY: usize = tenta_ngram::PleConvolution {
+    kernel: 4,
+    dilation: 3,
+}
+.history_rows();
 
 /// The elementwise family's operations (`kernel-forge` `stream::OP_*`).
 pub const STREAM_OP_SILU: u32 = 0;

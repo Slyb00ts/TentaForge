@@ -43,17 +43,16 @@ use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, ChunkDigest, ROUTED_STREAM_PROFILE_NAME,
     ResidentMetadata, ResidentMetadataContext, ResidentMetadataSource, ResidentProfile,
     STREAM_ARCHITECTURE, STREAM_BF16_ENCODING, STREAM_UNIT_SOURCE, StreamMetadata,
-    StreamSourceSpan, StreamTableShard, TABLE_ROWS_BF16, TABLE_ROWS_Q4_0, TREE_CHUNK_BYTES,
-    chunk_leaves, flash_next_shape, resident_profiles, stream_resident_metadata, tensor_tree_hash,
+    StreamSourceSpan, StreamTable, StreamTableShard, TABLE_ROWS_BF16, TABLE_ROWS_Q4_0,
+    TREE_CHUNK_BYTES, admit_stream_shape, chunk_leaves, resident_profiles,
+    stream_resident_metadata, tensor_tree_hash,
 };
 use tenta_model_formats::{
     GgufByteOrder, GgufDocument, JsonValue, MetadataArray, MetadataValue, QuantizationType,
 };
 use tenta_w4a8::{ExpertShape, pack_plane, plane_bytes, unpack_plane};
 
-use crate::convert_flash_next::table::{
-    DIRECT_PAGE_BYTES, NgramDerivation, RowEncoding, ShardRecord, page_check,
-};
+use crate::convert_flash_next::table::{DIRECT_PAGE_BYTES, RowEncoding, ShardRecord, page_check};
 use crate::convert_flash_next::{FROZEN_FILE, MANIFEST_FILE, TABLE_Q4_0_FILE};
 use crate::error::{ServingRefusal, ServingResult};
 
@@ -67,12 +66,22 @@ const READ_BYTES: usize = 16 * 1024 * 1024;
 const PAGE_BYTES: usize = DIRECT_PAGE_BYTES as usize;
 /// Elements under one E8M0 scale.
 const MX_BLOCK: usize = tenta_w4a8::BLOCK_LEN;
-/// The PLE's three `I64` buffers: the table's derivation, checked here and not sources.
+/// The PLE's three `I64` buffers under the table layer's `layers.L.ple.ple_embedding.`: the table's own constants,
+/// held to the stream block here and not sources.
 const NGRAM_BUFFERS: [&str; 3] = [
-    "layers.1.ple.ple_embedding.layer_multipliers",
-    "layers.1.ple.ple_embedding.ngram_heads_offsets",
-    "layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+    "layer_multipliers",
+    "ngram_heads_offsets",
+    "ngram_heads_vocab_sizes",
 ];
+
+/// Whether `name` is one of the table layer's three `I64` buffers.
+fn is_ngram_buffer(name: &str) -> bool {
+    name.strip_prefix("layers.")
+        .and_then(|rest| rest.split_once(".ple.ple_embedding."))
+        .is_some_and(|(layer, buffer)| {
+            layer.bytes().all(|byte| byte.is_ascii_digit()) && NGRAM_BUFFERS.contains(&buffer)
+        })
+}
 
 fn refusal(reason: impl Into<String>) -> ServingRefusal {
     ServingRefusal::ModelAdmissionRefused {
@@ -320,20 +329,27 @@ pub fn stream_shape(document: &GgufDocument) -> ServingResult<ModelShape> {
     if unsigned(document, "attention.value_length")? != head_dim {
         return Err(refusal("the key and value widths differ"));
     }
-    let interval = 4;
-    let pattern_matches = match document.array(&format!("{STREAM_ARCHITECTURE}.layer_types")) {
-        Some(MetadataArray::Int32(types)) => {
-            types.len() == layers
-                && types
+    // the interval is the file's: one past the first sparse attention layer, and every layer of the pattern holds to it
+    let (interval, pattern_matches) =
+        match document.array(&format!("{STREAM_ARCHITECTURE}.layer_types")) {
+            Some(MetadataArray::Int32(types)) => {
+                let interval = types
                     .iter()
-                    .enumerate()
-                    .all(|(layer, kind)| *kind == i32::from((layer + 1) % interval == 0))
-        }
-        _ => false,
-    };
+                    .position(|kind| *kind == 1)
+                    .map_or(0, |at| at + 1);
+                let matches = interval > 1
+                    && types.len() == layers
+                    && types
+                        .iter()
+                        .enumerate()
+                        .all(|(layer, kind)| *kind == i32::from((layer + 1) % interval == 0));
+                (interval, matches)
+            }
+            _ => (0, false),
+        };
     if !pattern_matches {
         return Err(refusal(
-            "qwen4exp.layer_types is not every fourth layer sparse attention",
+            "qwen4exp.layer_types is not one sparse attention layer every interval",
         ));
     }
     let stream = tenta_model_formats::read_stream_shape(document, STREAM_ARCHITECTURE)
@@ -395,11 +411,7 @@ pub fn stream_shape(document: &GgufDocument) -> ServingResult<ModelShape> {
         }),
         stream: Some(stream),
     };
-    if shape != flash_next_shape() {
-        return Err(refusal(
-            "the file's shape is not Qwen3.8-Flash-Next's, the one shape qwen4-exp admits",
-        ));
-    }
+    admit_stream_shape(&shape).map_err(|error| refusal(error.to_string()))?;
     Ok(shape)
 }
 
@@ -484,7 +496,7 @@ fn source_encoding(name: &str, quantization: QuantizationType) -> Option<u32> {
 pub fn stream_source_spans(document: &GgufDocument) -> ServingResult<Vec<StreamSourceSpan>> {
     let mut spans = Vec::with_capacity(document.tensors().len());
     for (index, tensor) in document.tensors().iter().enumerate() {
-        if NGRAM_BUFFERS.contains(&tensor.name.as_str()) {
+        if is_ngram_buffer(&tensor.name) {
             continue;
         }
         let encoding = source_encoding(&tensor.name, tensor.quantization).ok_or_else(|| {
@@ -511,9 +523,9 @@ pub fn stream_source_spans(document: &GgufDocument) -> ServingResult<Vec<StreamS
     Ok(spans)
 }
 
-/// **The table's derivation buffers equal the derivation**: the file's three `I64` buffers (its
-/// multipliers, sub-table offsets and sizes) are the ones `NgramDerivation` computes and the stream
-/// block's constants carry, or the file is refused, as the oracle refuses its source.
+/// **The table's buffers are the stream block's**: the file's three `I64` buffers at the table layer (its
+/// multipliers, sub-table offsets and sizes) are the ones the stream block's table carries, or the file is refused, as
+/// the oracle refuses its source.
 ///
 /// # Errors
 ///
@@ -523,21 +535,16 @@ pub fn hold_ngram_buffers(
     file: &File,
     block: &StreamMetadata,
 ) -> ServingResult<()> {
-    let derived = NgramDerivation::of_flash_next();
-    if derived.sizes != block.table.sizes
-        || derived.offsets != block.table.offsets
-        || derived.multipliers != block.table.multipliers
-        || Some(derived.rows) != block.table.padded_rows()
-    {
-        return Err(refusal(
-            "the stream block's table constants are not the table's derivation",
-        ));
-    }
-    for (name, expected) in
+    let table = &block.table;
+    for (buffer, expected) in
         NGRAM_BUFFERS
             .iter()
-            .zip([&derived.multipliers, &derived.offsets, &derived.sizes])
+            .zip([&table.multipliers, &table.offsets, &table.sizes])
     {
+        let name = &format!(
+            "layers.{}.ple.ple_embedding.{buffer}",
+            block.stream.table_layer
+        );
         let tensor = document
             .tensors()
             .iter()
@@ -557,7 +564,7 @@ pub fn hold_ngram_buffers(
             .map(|word| u64::from_le_bytes(*word))
             .collect();
         if values != **expected {
-            return Err(refusal(format!("{name} is not the table's derivation")));
+            return Err(refusal(format!("{name} is not the stream block's table")));
         }
     }
     Ok(())
@@ -611,9 +618,17 @@ pub(crate) fn stream_resident(
     converter.hold(document)?;
     let profile = stream_profile()?;
     let shape = stream_shape(document)?;
-    let block = StreamMetadata::flash_next(stream_shards(document, converter)?)
+    // the converted file is the Flash-Next converter's encoding of the family, whose table it derives from its
+    // checkpoint's configuration; the shape is the file's own
+    let block = StreamMetadata::of_shape(
+        &shape,
+        StreamTable::flash_next(),
+        stream_shards(document, converter)?,
+    )
+    .map_err(|error| refusal(error.to_string()))?;
+    block
+        .admit(&shape)
         .map_err(|error| refusal(error.to_string()))?;
-    block.admit().map_err(|error| refusal(error.to_string()))?;
     let spans = stream_source_spans(document)?;
     let admitted = AdmittedSourceDescriptor {
         identity: content_hash("gguf-artifact", document.sha256())?,

@@ -12,6 +12,8 @@ miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-
 # backend knows the Bielik rotary base and parses no format — so they live in the workspace leaf and
 # this crate holds only what reads a file against them.
 tenta-core-types = { path = "../core-types" }
+# The n-gram table's one hash (ADR-0068 amendment of 2026-12-08): a qwen4exp file's buffers are read into it. A leaf.
+tenta-ngram = { path = "../ngram" }
 
 [features]
 fixture = []

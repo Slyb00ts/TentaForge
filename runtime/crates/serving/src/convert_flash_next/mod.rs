@@ -1067,8 +1067,9 @@ fn converted_records(
     let file = File::open(&written.path)
         .map_err(|error| refused(format!("{}: {error}", written.path.display())))?;
     let stride = RowEncoding::Q4_0
-        .row_bytes(TABLE_WIDTH as u64)
-        .ok_or_else(|| refused("a 160-wide row is whole Q4_0 blocks"))?;
+        .row_bytes(TABLE_WIDTH)
+        .map(|bytes| bytes as u64)
+        .map_err(|_| refused("a 160-wide row is whole Q4_0 blocks"))?;
     let mut records = Vec::with_capacity(TABLE_PARTS);
     for (shard, tensor) in document.tensors().iter().enumerate() {
         if tensor.name != format!("ngram.shard_{shard}") || tensor.byte_len != rows * stride {

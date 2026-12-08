@@ -8,6 +8,8 @@ rust-version.workspace = true
 [dependencies]
 sha2.workspace = true
 tenta-core-types = { path = "../core-types" }
+# The n-gram table's one hash (ADR-0068 amendment of 2026-12-08): the stream block's table is admitted by it. A leaf.
+tenta-ngram = { path = "../ngram" }
 
 [lib]
 path = "src/lib.rs"

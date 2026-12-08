@@ -136,21 +136,22 @@ pub const NGRAM_LAYER_ROLES: [u32; 6] = [91, 92, 93, 94, 95, 96];
 /// The roles this profile names, every other profile refuses.
 pub const STREAM_ROLES: core::ops::RangeInclusive<u32> = 61..=96;
 
-/// **The router record of metadata version 8**: ADR-0066 §2's twenty words, as version 6 lays them,
-/// with this profile's one closed value: 512 experts, 10 used, 640 wide, one sigmoid-gated shared
-/// expert of 640, every main layer routed, a softmax over every expert renormalised over the chosen
-/// ten, scale 1.0, no bias, no groups, SwiGLU experts, a per-head zero-centred Q/K norm, rotate-half,
-/// ties to the lower index. The MTP layer's router has the same record.
+/// **The router record of metadata version 8** for a shape's routed block: ADR-0066 §2's twenty words, as
+/// version 6 lays them, with the family's one rule (the reference code's, transformers `qwen4_moe` /
+/// `qwen4_exp` read on 2026-12-08: `Qwen4MoeTextTopKRouter`): a softmax in `f32` over every expert, the top `k`
+/// probabilities renormalised to sum one (`norm_topk_prob`, true), scale 1.0, no bias, no groups, SwiGLU experts,
+/// one sigmoid-gated shared expert, every layer routed, a per-head zero-centred Q/K norm, rotate-half, ties to the
+/// lower index. Only the counts and widths are the file's; the MTP layer's router has the same record.
 #[must_use]
-pub const fn flash_next_router() -> MoeMetadata {
+pub const fn stream_router(moe: &MoeShape) -> MoeMetadata {
     MoeMetadata {
-        expert_count: 512,
-        top_k: 10,
-        expert_width: 640,
-        shared_experts: 1,
-        shared_width: 640,
-        shared_gate: 1,
-        moe_layers: 48,
+        expert_count: moe.expert_count as u32,
+        top_k: moe.top_k as u32,
+        expert_width: moe.expert_width as u32,
+        shared_experts: moe.shared_experts as u32,
+        shared_width: moe.shared_width as u32,
+        shared_gate: moe.shared_gate as u32,
+        moe_layers: moe.moe_layers as u32,
         leading_dense_layers: 0,
         scoring: super::SCORING_SOFTMAX,
         softmax_scope: super::SCOPE_ALL_EXPERTS,
@@ -165,6 +166,21 @@ pub const fn flash_next_router() -> MoeMetadata {
         rotary_form: super::ROTARY_ROTATE_HALF,
         tie_break: super::TIE_BREAK_LOWER_INDEX,
     }
+}
+
+/// Qwen3.8-Flash-Next's router record: [`stream_router`] of its routed block (512 experts, 10 used, 640 wide,
+/// one shared expert of 640, 48 routed layers).
+#[must_use]
+pub const fn flash_next_router() -> MoeMetadata {
+    stream_router(&MoeShape {
+        expert_count: 512,
+        top_k: 10,
+        expert_width: 640,
+        shared_experts: 1,
+        shared_width: 640,
+        moe_layers: 48,
+        shared_gate: true,
+    })
 }
 
 /// **The expert unit's layout** (ADR-0068 §4.1, `mxfp4-unit-r16`): the unit's page-padded bytes, the
@@ -265,38 +281,77 @@ pub struct StreamTable {
 }
 
 impl StreamTable {
-    /// **Qwen3.8-Flash-Next's table** (`config.json`; the derivation `tenta-serving`'s
-    /// `NgramDerivation::of_flash_next` computes, which its test compares with this one).
+    /// **Qwen3.8-Flash-Next's table** (`config.json`; the one derivation of `tenta-ngram`, which its test holds to
+    /// the checkpoint's buffers), in 128 shards, its end-of-text id 248,044.
+    ///
+    /// # Panics
+    ///
+    /// Never: the derivation of a published configuration.
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "a published configuration, held by the tests"
+    )]
     pub fn flash_next() -> Self {
-        let sizes = vec![
-            20_000_003, 20_000_023, 20_000_033, 20_000_047, 20_000_059, 20_000_063, 20_000_069,
-            20_000_077, 20_000_081, 20_000_093, 20_000_107, 20_000_147, 20_000_153, 20_000_159,
-            20_000_161, 20_000_171,
-        ];
-        let mut offsets = Vec::with_capacity(sizes.len());
-        let mut total = 0_u64;
-        for size in &sizes {
-            offsets.push(total);
-            total += size;
-        }
+        let config = tenta_ngram::NgramConfig::flash_next();
+        let hash = tenta_ngram::NgramHash::derive(&config, 248_044).expect("Flash-Next's table");
+        Self::of_hash(&hash, config.base, config.divisor as u32, config.seed, 128)
+    }
+
+    /// **The table of `hash`** in `parts` shards. `base`, `divisor` and `seed` are the configuration's words where the
+    /// source states them (a checkpoint's `config.json`), and the block is then held to their derivation; a file that
+    /// states only its buffers (llama.cpp's `qwen4exp.ple.*`) records zero for the three, and its buffers are its own
+    /// (ADR-0068 amendment of 2026-12-08: never recomputed from a seed).
+    #[must_use]
+    pub fn of_hash(
+        hash: &tenta_ngram::NgramHash,
+        base: u64,
+        divisor: u32,
+        seed: u64,
+        parts: u32,
+    ) -> Self {
+        let (multipliers, sizes, offsets) = hash.constants();
         Self {
-            order: 3,
-            heads_per_order: 8,
-            base: 20_000_000,
-            divisor: 128,
-            seed: 1_234,
-            parts: 128,
-            eos: 248_044,
-            sizes,
-            offsets,
-            multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            order: hash.order() as u32,
+            heads_per_order: hash.heads_per_order() as u32,
+            base,
+            divisor,
+            seed,
+            parts,
+            eos: hash.eos(),
+            sizes: sizes.to_vec(),
+            offsets: offsets.to_vec(),
+            multipliers: multipliers
+                .iter()
+                .map(|value| value.cast_unsigned())
+                .collect(),
         }
     }
 
-    /// The rows the table holds, padded to its divisor.
+    /// **The hash this table's buffers state** over `rows` padded rows.
+    ///
+    /// # Errors
+    ///
+    /// Buffers that are not a table (`tenta_ngram::NgramHash::from_buffers`).
+    pub fn hash(&self, rows: u64) -> ExecutionArtifactResult<tenta_ngram::NgramHash> {
+        tenta_ngram::NgramHash::from_buffers(
+            self.order as usize,
+            self.heads_per_order as usize,
+            &self.multipliers,
+            &self.sizes,
+            &self.offsets,
+            rows,
+            self.eos,
+        )
+        .map_err(|error| refusal(&error.to_string()))
+    }
+
+    /// The rows the table holds, padded to its divisor (`None` where the block records no divisor).
     #[must_use]
     pub fn padded_rows(&self) -> Option<u64> {
+        if self.divisor == 0 {
+            return None;
+        }
         let total = self
             .sizes
             .iter()
@@ -520,6 +575,87 @@ pub const fn flash_next_shape() -> ModelShape {
     }
 }
 
+/// **The shapes profile kind 14 admits** (ADR-0068 amendment of 2026-12-08: shape-general, every width the file's
+/// own): a hybrid of Gated DeltaNet and sparse attention (a recurrence whose value heads are whole key groups, a gated
+/// query of whole key/value groups, a rotary of even width inside the head and inside the indexer's head), a routed
+/// feed-forward in every layer with one sigmoid-gated shared expert as wide as a routed expert (one unit layout), the
+/// residual stream's block (more than one branch, an indexer of whole key groups whose budget is whole blocks, one
+/// n-gram table of `table_heads · table_width = hidden` values at a recurrent layer, at most one drafter layer), and
+/// every layer record within the metadata's bound. Qwen3.8-Flash-Next and Qwen4-35B-A3B are two of its members.
+///
+/// # Errors
+///
+/// The first rule the shape breaks, by name.
+pub fn admit_stream_shape(shape: &ModelShape) -> ExecutionArtifactResult<()> {
+    let refuse = |why: &str| {
+        Err(refusal(&format!(
+            "qwen4-exp does not admit the shape: {why}"
+        )))
+    };
+    let (Some(recurrence), Some(moe), Some(stream)) = (
+        shape.recurrence.as_ref(),
+        shape.moe.as_ref(),
+        shape.stream.as_ref(),
+    ) else {
+        return refuse("it lacks its recurrence, routed or stream block");
+    };
+    if shape.layers == 0
+        || shape.layers + stream.draft_layers > MAX_RESIDENT_LAYER_RECORDS
+        || stream.draft_layers > 1
+    {
+        return refuse("its layers and drafter layers are not within the metadata's records");
+    }
+    if shape.hidden == 0
+        || shape.vocabulary == 0
+        || shape.kv_heads == 0
+        || shape.query_heads == 0
+        || !shape.query_heads.is_multiple_of(shape.kv_heads)
+        || shape.kv_elements != shape.kv_heads * shape.head_dim
+        || shape.rotary_dim == 0
+        || !shape.rotary_dim.is_multiple_of(2)
+        || shape.rotary_dim > shape.head_dim
+        || shape.rotary_dim > stream.index_head_dim
+    {
+        return refuse("its attention heads, key/value width or rotary width");
+    }
+    if recurrence.key_heads == 0
+        || recurrence.state == 0
+        || recurrence.conv_kernel == 0
+        || !recurrence.value_heads.is_multiple_of(recurrence.key_heads)
+        || recurrence.full_attention_interval < 2
+    {
+        return refuse("its recurrence");
+    }
+    if moe.moe_layers != shape.layers
+        || moe.shared_experts != 1
+        || !moe.shared_gate
+        || moe.shared_width != moe.expert_width
+        || moe.top_k == 0
+        || moe.top_k > moe.expert_count
+        || shape.feed_forward != moe.expert_width
+        || StreamUnitLayout::of(shape.hidden as u64, moe.expert_width as u64).is_none()
+    {
+        return refuse(
+            "its routed block: every layer routed, one gated shared expert of a unit's widths",
+        );
+    }
+    if stream.branches < 2
+        || stream.branch_rank == 0
+        || stream.index_kv_heads == 0
+        || !stream.index_heads.is_multiple_of(stream.index_kv_heads)
+        || stream.index_block < 2
+        || !stream.index_budget.is_multiple_of(stream.index_block)
+        || stream.table_width * stream.table_heads != shape.hidden
+        || stream.table_layer >= shape.layers
+        || recurrence.attends(stream.table_layer)
+        || stream.table_conv_kernel == 0
+        || stream.table_conv_dilation < 2
+    {
+        return refuse("its residual stream, indexer or n-gram table");
+    }
+    Ok(())
+}
+
 fn stream_words(stream: &StreamShape) -> [u64; STREAM_WORDS] {
     [
         stream.branches,
@@ -541,44 +677,98 @@ fn stream_words(stream: &StreamShape) -> [u64; STREAM_WORDS] {
 }
 
 impl StreamMetadata {
+    /// **The block of a routed-stream shape** with its table and the shard records `shards`.
+    ///
+    /// # Errors
+    ///
+    /// A shape without its routed and stream blocks, or whose unit layout does not exist.
+    pub fn of_shape(
+        shape: &ModelShape,
+        table: StreamTable,
+        shards: Vec<StreamTableShard>,
+    ) -> ExecutionArtifactResult<Self> {
+        let moe = shape
+            .moe
+            .as_ref()
+            .ok_or_else(|| refusal("the shape carries no routed block"))?;
+        let stream = shape
+            .stream
+            .ok_or_else(|| refusal("the shape carries no stream block"))?;
+        Ok(Self {
+            router: stream_router(moe),
+            stream,
+            unit: StreamUnitLayout::of(shape.hidden as u64, moe.expert_width as u64)
+                .ok_or_else(|| refusal("the expert unit has no layout"))?,
+            table,
+            shards,
+        })
+    }
+
     /// **The block of Qwen3.8-Flash-Next** with the shard records `shards`.
     ///
     /// # Errors
     ///
     /// A shape whose unit layout does not exist.
     pub fn flash_next(shards: Vec<StreamTableShard>) -> ExecutionArtifactResult<Self> {
-        let shape = flash_next_shape();
-        Ok(Self {
-            router: flash_next_router(),
-            stream: flash_next_stream(),
-            unit: StreamUnitLayout::of(shape.hidden as u64, shape.feed_forward as u64)
-                .ok_or_else(|| refusal("the expert unit has no layout"))?,
-            table: StreamTable::flash_next(),
-            shards,
-        })
+        Self::of_shape(&flash_next_shape(), StreamTable::flash_next(), shards)
     }
 
-    /// **Admits a block this version describes**: the router record, the stream shape, the unit
-    /// layout and the table's constants each Qwen3.8-Flash-Next's exactly (the profile is closed), and
-    /// the shard records the 128 BF16 shards then the 128 `Q4_0` shards of that table, the `Q4_0`
-    /// shards in one file, back to back.
-    pub fn admit(&self) -> ExecutionArtifactResult<()> {
-        let closed = Self::flash_next(Vec::new())?;
-        if self.router != closed.router
-            || self.stream != closed.stream
-            || self.unit != closed.unit
-            || self.table != closed.table
+    /// **Admits a block of `shape`** (ADR-0068 amendment of 2026-12-08: kind 14 is shape-general): the shape
+    /// [`admit_stream_shape`] admits; the router record [`stream_router`]'s of its routed block, the stream block its
+    /// stream block, the unit layout its widths'; the table's buffers a table of the stream's heads and padded rows, its
+    /// order the convolution's dilation, and held to their derivation where the block records one (`base` not zero);
+    /// the shard records every shard of both table variants (BF16 then `Q4_0`), the `Q4_0` shards in one file, back to
+    /// back.
+    pub fn admit(&self, shape: &ModelShape) -> ExecutionArtifactResult<()> {
+        admit_stream_shape(shape)?;
+        let closed = Self::of_shape(shape, self.table.clone(), Vec::new())?;
+        if self.router != closed.router || self.stream != closed.stream || self.unit != closed.unit
         {
             return Err(refusal(
-                "the stream block is not the one profile qwen4-exp defines",
+                "the stream block is not the one profile qwen4-exp defines for its shape",
             ));
         }
+        let table_rows = self.stream.table_rows as u64;
+        let hash = self.table.hash(table_rows)?;
+        if hash.heads() != self.stream.table_heads
+            || self.table.order as usize != self.stream.table_conv_dilation
+        {
+            return Err(refusal(
+                "the table's heads or order are not the stream block's",
+            ));
+        }
+        if self.table.base != 0 {
+            // a base past the rows the block states is no derivation of them; refusing it first keeps the prime
+            // search bounded by the table
+            if self.table.base > table_rows {
+                return Err(refusal(
+                    "the table's base is past the rows the stream block states",
+                ));
+            }
+            let derived = tenta_ngram::NgramHash::derive(
+                &tenta_ngram::NgramConfig {
+                    vocabulary: shape.vocabulary as u64,
+                    order: self.table.order as usize,
+                    heads_per_order: self.table.heads_per_order as usize,
+                    base: self.table.base,
+                    divisor: u64::from(self.table.divisor),
+                    seed: self.table.seed,
+                    ple_index: 0,
+                },
+                self.table.eos,
+            )
+            .map_err(|error| refusal(&error.to_string()))?;
+            if derived != hash || Some(table_rows) != self.table.padded_rows() {
+                return Err(refusal(
+                    "the table's buffers are not the derivation the block records",
+                ));
+            }
+        }
         let parts = u64::from(self.table.parts);
-        let rows = self
-            .table
-            .padded_rows()
-            .filter(|rows| *rows == self.stream.table_rows as u64 && rows.is_multiple_of(parts))
-            .ok_or_else(|| refusal("the table's rows are not its shards' rows"))?;
+        if parts == 0 || !table_rows.is_multiple_of(parts) {
+            return Err(refusal("the table's rows are not its shards' rows"));
+        }
+        let rows = table_rows;
         let per_shard = rows / parts;
         let variants = [TABLE_ROWS_BF16, TABLE_ROWS_Q4_0];
         if self.shards.len() != variants.len() * self.table.parts as usize {
@@ -1298,8 +1488,8 @@ pub(super) fn validate_structure(
         .routed_stream
         .as_ref()
         .ok_or_else(|| refusal("a qwen4-exp manifest carries the stream block"))?;
-    block.admit()?;
     let shape = &metadata.shape;
+    block.admit(shape)?;
     if metadata.metadata_version != 8
         || metadata.speech.is_some()
         || metadata.voice.is_some()
@@ -1314,8 +1504,6 @@ pub(super) fn validate_structure(
         || formats != stream_format_recipes().as_slice()
         || shape.moe != Some(block.moe_shape())
         || shape.stream != Some(block.stream)
-        || *shape != flash_next_shape()
-        || shape.layers + block.stream.draft_layers > MAX_RESIDENT_LAYER_RECORDS
     {
         return Err(refusal("the qwen4-exp metadata header is not canonical"));
     }
@@ -1422,11 +1610,8 @@ pub fn stream_resident_metadata(
     source_artifact_hash: &ContentHash,
     spans: &[StreamSourceSpan],
 ) -> ExecutionArtifactResult<ResidentMetadata> {
-    block.admit()?;
-    if shape != flash_next_shape()
-        || shape.moe != Some(block.moe_shape())
-        || shape.stream != Some(block.stream)
-    {
+    block.admit(&shape)?;
+    if shape.moe != Some(block.moe_shape()) || shape.stream != Some(block.stream) {
         return Err(refusal("the shape is not one qwen4-exp admits"));
     }
     let names = stream_source_names(&shape)?;

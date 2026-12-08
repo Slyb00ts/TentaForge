@@ -1,0 +1,13 @@
+[package]
+name = "tenta-ngram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# No dependency: the hash, the row encodings and the positional reads are std alone, so every backend and the
+# host's admission reach the one definition without reaching anything else (ADR-0068 amendment of 2026-12-08).
+[dependencies]

@@ -5,6 +5,7 @@
 // =============================================================================
 
 use super::*;
+use crate::convert_flash_next::NgramDerivation;
 use crate::producer::ManifestProducer;
 use tenta_execution_artifact::{
     ResidentProfileKind, STREAM_BINDING_SCHEMA_DIGEST, STREAM_BINDING_SCHEMA_ID, StreamTable,

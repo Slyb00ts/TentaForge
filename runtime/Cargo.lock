@@ -505,6 +505,7 @@ dependencies = [
  "tenta-executor",
  "tenta-model-formats",
  "tenta-model-runtime",
+ "tenta-ngram",
  "tenta-numerics",
  "tenta-placement",
  "tenta-plan",
@@ -767,6 +768,7 @@ version = "0.4.0"
 dependencies = [
  "sha2",
  "tenta-core-types",
+ "tenta-ngram",
 ]
 
 [[package]]
@@ -869,6 +871,7 @@ dependencies = [
  "miniz_oxide",
  "sha2",
  "tenta-core-types",
+ "tenta-ngram",
  "tenta-test-models",
 ]
 
@@ -896,6 +899,10 @@ dependencies = [
  "tenta-test-models",
  "tenta-tokenizer",
 ]
+
+[[package]]
+name = "tenta-ngram"
+version = "0.4.0"
 
 [[package]]
 name = "tenta-numerics"
@@ -1060,6 +1067,7 @@ dependencies = [
  "tenta-memory",
  "tenta-model-formats",
  "tenta-model-runtime",
+ "tenta-ngram",
  "tenta-numerics",
  "tenta-placement-host",
  "tenta-plan",

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: engine.rs
 // Description: The Flash-Next class-5 engine on the AMD pair (ADR-0068, TF-P02-138 F3b): the four-branch f32 stream, the gated residual reads and writes and the final mixer, Gated DeltaNet at 16/48 heads, QSA's dense attention below its sparse threshold, the n-gram layer from the host table, the routed feed-forward with its sigmoid-gated shared expert, experts owned by rank e mod N with their homes on the card or in host memory, the dense part replicated on every rank, and the BF16 exchange of the routed partials.
-// Example: let mut loading = StreamEngine::open(config, plan, cards)?; ...; let mut engine = loading.seal(table)?; let rows = engine.forward(&pass, LogitRows::Last)?;
+// Example: let mut loading = StreamEngine::open(config, plan, cards)?; ...; let mut engine = loading.seal(table, ngram)?; let rows = engine.forward(&pass, LogitRows::Last)?;
 // =============================================================================
 
 //! **The composition of this first slice** (ADR-0068 §3, written down where it differs). Every rank
@@ -30,7 +30,6 @@ use std::io;
 
 use tenta_core_types::ModelShape;
 
-use super::ngram::{NgramHash, Q4_0_ROW_BYTES, TABLE_ROW_VALUES, TableRows, dequantize_q4_0};
 use super::route::{RankTables, RouterShape, RowRoute, rank_tables, route_row};
 use super::{
     NormStrides, Operand, STREAM_OP_ADD, STREAM_OP_BROADCAST, STREAM_OP_COPY, STREAM_OP_KV_APPEND,
@@ -42,6 +41,7 @@ use super::{
 use crate::kernels::w4a8::{COMBINE_SLOTS, ROWS_PER_PASS, SLOT_BYTES, TILE_PAIRS, W4a8Dispatch};
 use crate::memory::MemoryBuffer;
 use crate::submit::NativeContext;
+use tenta_ngram::{NgramGather, NgramSeat, TableRows};
 
 /// Bytes of one expert unit (ADR-0068 §4.1).
 pub const UNIT_BYTES: usize = 2_613_248;
@@ -558,7 +558,7 @@ pub struct StreamEngine {
     ranks: Vec<Rank>,
     embedding: Vec<u8>,
     table: Box<dyn TableRows>,
-    hash: NgramHash,
+    ngram: NgramGather,
     seats: Vec<SeatState>,
     counters: HomeCounters,
 }
@@ -566,7 +566,7 @@ pub struct StreamEngine {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SeatState {
     position: usize,
-    previous: [Option<u32>; 2],
+    ngram: NgramSeat,
 }
 
 fn bf16_to_f32(bits: u16) -> f32 {
@@ -777,13 +777,26 @@ impl StreamLoading {
     /// norms as `1 + w`, the read gate's down map and write scalars scaled by `1/4`, the up map
     /// padded, the recurrence's value heads in the delta rule's order, the router with the shared
     /// gate as its last row), each rank's share of the mixers cut out, and written to every rank's
-    /// card; the table's reader kept.
+    /// card; the table's reader kept, with `ngram`, the gather of the artifact's own table (its hash from the stream
+    /// block's buffers, its rows' encoding and width: ADR-0068 amendment of 2026-12-08, never assumed from one model).
     ///
     /// # Errors
     ///
-    /// A missing tensor, units not all written, or memory refused.
-    pub fn seal(mut self, table: Box<dyn TableRows>) -> io::Result<StreamEngine> {
+    /// A missing tensor, units not all written, memory refused, or a table whose heads are not the model's width or
+    /// whose end-of-text id is not the model's.
+    pub fn seal(
+        mut self,
+        table: Box<dyn TableRows>,
+        ngram: NgramGather,
+    ) -> io::Result<StreamEngine> {
         let config = self.config.clone();
+        if ngram.token_values() != config.hidden || ngram.hash().eos() != config.eos {
+            return Err(invalid(format!(
+                "the n-gram table gives {} values a token where the model is {} wide, or another end-of-text id",
+                ngram.token_values(),
+                config.hidden
+            )));
+        }
         let expected = config.attends.len() * config.experts;
         if self.written_units != expected {
             return Err(invalid(format!(
@@ -809,16 +822,6 @@ impl StreamLoading {
             rank.dense = Some(arena);
         }
         self.staged.clear();
-        let hash = NgramHash::derive(
-            config.vocabulary as u64,
-            3,
-            8,
-            20_000_000,
-            128,
-            1234,
-            config.eos,
-            0,
-        );
         Ok(StreamEngine {
             seats: vec![SeatState::default(); self.plan.seats],
             config,
@@ -826,7 +829,7 @@ impl StreamLoading {
             ranks: self.ranks,
             embedding: self.embedding,
             table,
-            hash,
+            ngram,
             counters: HomeCounters::default(),
         })
     }
@@ -1413,7 +1416,7 @@ impl StreamEngine {
         let mut slots = Vec::with_capacity(count);
         let mut records = Vec::with_capacity(2 * count);
         let mut seat_words = Vec::with_capacity(count);
-        let mut table_rows: Vec<u64> = Vec::with_capacity(count * 16);
+        let mut table_rows: Vec<u64> = Vec::with_capacity(count * self.ngram.hash().heads());
         for (index, row) in rows.iter().enumerate() {
             let seat = self
                 .seats
@@ -1436,25 +1439,18 @@ impl StreamEngine {
             {
                 *value = bf16_to_f32(u16::from_le_bytes(*pair));
             }
-            let context = self.hash.context(row.token, seat.previous);
-            table_rows.extend(self.hash.rows(context));
+            self.ngram
+                .rows_of(row.token, &mut seat.ngram, &mut table_rows);
             positions.push(seat.position as u32);
             let first = row.seat * self.plan.window;
             slots.push((first + seat.position) as u32);
             records.extend([first as u32, seat.position as u32]);
             seat_words.push(row.seat as u32);
-            seat.previous = [Some(row.token), seat.previous[0]];
             seat.position += 1;
         }
         // the pass's n-gram rows, read at once, each head's values in head order
-        let mut read = vec![[0_u8; Q4_0_ROW_BYTES]; table_rows.len()];
-        self.table.rows(&table_rows, &mut read)?;
-        let heads = table_rows.len() / count.max(1);
-        for (at, bytes) in read.iter().enumerate() {
-            let (index, head) = (at / heads, at % heads);
-            let start = index * hidden + head * TABLE_ROW_VALUES;
-            ngram[start..start + TABLE_ROW_VALUES].copy_from_slice(&dequantize_q4_0(bytes));
-        }
+        self.ngram
+            .gather(self.table.as_mut(), &table_rows, &mut ngram)?;
         for rank in &mut self.ranks {
             rank.pages
                 .inputs

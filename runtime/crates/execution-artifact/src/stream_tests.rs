@@ -410,7 +410,9 @@ fn the_flash_next_stream_block_is_the_golden() {
     let block = block();
     assert_eq!(block.fixed_bytes(), BLOCK_GOLDEN);
     assert_eq!(BLOCK_GOLDEN.len(), 532);
-    block.admit().expect("Flash-Next's block is admitted");
+    block
+        .admit(&flash_next_shape())
+        .expect("Flash-Next's block is admitted");
     let mut writer = crate::Writer { bytes: Vec::new() };
     block.encode(&mut writer).expect("encoded");
     let mut length = 0;
@@ -681,14 +683,17 @@ fn hostile_stream_blocks_are_refused() {
     for (index, mutate) in mutations.iter().enumerate() {
         let mut block = block();
         mutate(&mut block);
-        assert!(block.admit().is_err(), "mutation {index}");
+        assert!(
+            block.admit(&flash_next_shape()).is_err(),
+            "mutation {index}"
+        );
     }
     let mut hidden = block();
     hidden.shards[3].file = "../model.safetensors".to_owned();
-    assert!(hidden.admit().is_err());
+    assert!(hidden.admit(&flash_next_shape()).is_err());
     let mut zero = block();
     zero.shards[7].region_tree = [0; 32];
-    assert!(zero.admit().is_err());
+    assert!(zero.admit(&flash_next_shape()).is_err());
 }
 
 /// **A file whose tensors are not the shape's is refused**: a missing tensor, another dimension, a
@@ -738,4 +743,154 @@ fn a_file_of_other_tensors_is_refused() {
         )
         .is_err()
     );
+}
+
+/// **Qwen4-35B-A3B's shape, as its own file states it** (`config.json`, the GGUF's `qwen4exp.*` keys): 40 layers of
+/// 2,048, every fourth sparse attention of 16 query heads over two key heads of 256 (a rotary of 64), Gated DeltaNet
+/// of 16 key and 32 value heads of 128, 256 experts of 512 (8 used) and a shared one of 512, a stream of four
+/// branches of rank 256, an indexer of four heads and one key of 128 over blocks of four within 2,048, the table of
+/// 16 heads of 128 at layer 1 (160,003,584 rows), one drafter layer.
+fn qwen4_35b_a3b_shape() -> ModelShape {
+    ModelShape {
+        kv_layout: None,
+        layers: 40,
+        hidden: 2_048,
+        feed_forward: 512,
+        query_heads: 16,
+        kv_heads: 2,
+        head_dim: 256,
+        kv_elements: 512,
+        rotary_dim: 64,
+        rope_base: 10_000_000.0,
+        epsilon: 1.0e-6,
+        context: 1_048_576,
+        vocabulary: 248_320,
+        recurrence: Some(RecurrenceShape {
+            state: 128,
+            key_heads: 16,
+            value_heads: 32,
+            conv_kernel: 4,
+            full_attention_interval: 4,
+        }),
+        moe: Some(MoeShape {
+            expert_count: 256,
+            top_k: 8,
+            expert_width: 512,
+            shared_experts: 1,
+            shared_width: 512,
+            moe_layers: 40,
+            shared_gate: true,
+        }),
+        stream: Some(StreamShape {
+            table_rows: 160_003_584,
+            table_width: 128,
+            branch_rank: 256,
+            ..flash_next_stream()
+        }),
+    }
+}
+
+/// Every shard of both variants of a table of `rows` rows of `width` values in 128 shards, laid as
+/// [`shard_records`] lays Flash-Next's.
+fn shard_records_of(rows: u64, width: u64) -> Vec<StreamTableShard> {
+    let per = rows / 128;
+    let (bf16, q4) = (width * 2, width / 32 * 18);
+    let region = |offset: u64, length: u64| {
+        let start = offset / 4_096 * 4_096;
+        (start, (offset + length).div_ceil(4_096) * 4_096 - start)
+    };
+    let mut records = Vec::new();
+    for (encoding, stride) in [(TABLE_ROWS_BF16, bf16), (TABLE_ROWS_Q4_0, q4)] {
+        for shard in 0..128_u32 {
+            let offset = if encoding == TABLE_ROWS_BF16 {
+                8
+            } else {
+                61_440 + u64::from(shard) * per * q4
+            };
+            let (region_offset, region_length) = region(offset, per * stride);
+            records.push(StreamTableShard {
+                encoding,
+                shard,
+                file: if encoding == TABLE_ROWS_BF16 {
+                    format!("model-{shard:05}.safetensors")
+                } else {
+                    "table-q4_0.gguf".to_owned()
+                },
+                file_sha256: if encoding == TABLE_ROWS_BF16 {
+                    [shard as u8 + 1; 32]
+                } else {
+                    [0x44; 32]
+                },
+                offset,
+                rows: per,
+                stride,
+                region_offset,
+                region_length,
+                region_tree: [shard as u8 + 2; 32],
+            });
+        }
+    }
+    records
+}
+
+/// **Kind 14 is shape-general** (ADR-0068 amendment of 2026-12-08): Qwen4-35B-A3B's block, its table from the
+/// derivation its `config.json` records or from the buffers its GGUF states alone, is admitted at its own shape; its
+/// sources are named and sized by that shape; and neither member's block is admitted at the other's shape.
+#[test]
+fn a_second_member_of_the_family_is_admitted_at_its_own_shape() {
+    let shape = qwen4_35b_a3b_shape();
+    admit_stream_shape(&shape).expect("Qwen4-35B-A3B's shape");
+    let config = tenta_ngram::NgramConfig::qwen4_35b_a3b();
+    let hash = tenta_ngram::NgramHash::derive(&config, 248_044).expect("derive");
+    let derived = StreamTable::of_hash(&hash, config.base, config.divisor as u32, config.seed, 128);
+    let block = StreamMetadata::of_shape(&shape, derived, shard_records_of(160_003_584, 128))
+        .expect("the block");
+    block.admit(&shape).expect("the derived table");
+    assert_eq!(block.router.top_k, 8);
+    assert_eq!(block.router.normalise_topk, 1);
+    assert_eq!(
+        block.unit,
+        StreamUnitLayout::of(2_048, 512).expect("a unit")
+    );
+    let stated = StreamMetadata::of_shape(
+        &shape,
+        StreamTable::of_hash(&hash, 0, 0, 0, 128),
+        shard_records_of(160_003_584, 128),
+    )
+    .expect("the block");
+    stated.admit(&shape).expect("the file's own buffers");
+    let mut wrong_seed = block.clone();
+    wrong_seed.table.seed = 1;
+    assert!(wrong_seed.admit(&shape).is_err());
+    let mut wrong_heads = stated.clone();
+    wrong_heads.table.sizes.pop();
+    assert!(wrong_heads.admit(&shape).is_err());
+    assert!(block.admit(&flash_next_shape()).is_err());
+    assert!(self::block().admit(&shape).is_err());
+    let names = stream_source_names(&shape).expect("names");
+    // 40 layers and the drafter: two gated residuals of four sources, four routed sources and nine mixer sources each;
+    // the table layer's six; twelve globals
+    assert_eq!(names.len(), 41 * (8 + 4 + 9) + 6 + 12);
+    let dims = |name: &str| source_dimensions(&shape, name).expect(name).0;
+    assert_eq!(
+        dims("layers.0.linear_attn.in_proj_qkv.weight"),
+        [2_048, 8_192]
+    );
+    assert_eq!(dims("layers.3.self_attn.q_proj.weight"), [2_048, 8_192]);
+    assert_eq!(dims("layers.1.ple.key_proj.weight"), [2_048, 8_192]);
+    assert_eq!(dims("layers.39.mlp.gate.weight"), [2_048, 256]);
+    assert_eq!(
+        dims("layers.3.self_attn.indexer.index_qk_proj.weight"),
+        [2_048, 640]
+    );
+    let mut wide_table = shape;
+    if let Some(stream) = wide_table.stream.as_mut() {
+        stream.table_width = 160;
+    }
+    assert!(admit_stream_shape(&wide_table).is_err());
+    let mut unshared = shape;
+    if let Some(moe) = unshared.moe.as_mut() {
+        moe.shared_width = 640;
+    }
+    assert!(admit_stream_shape(&unshared).is_err());
 }

@@ -238,3 +238,55 @@ fn a_configuration_the_oracle_does_not_compute_is_refused() {
         "\"output_gate_type\": \"tanh\""
     ));
 }
+
+/// **Qwen4-35B-A3B's configuration is the family's at its own widths** (`Qwen/Qwen4-35B-A3B` `config.json`'s
+/// `text_config`, `model_type = qwen4_moe_text`): 40 layers of 2,048, 256 experts of 512, a stream rank of 256, and
+/// its n-gram table derived with base 10,000,000 and divisor 512 to the GGUF's buffers (160,003,584 rows).
+#[test]
+fn qwen4_35b_a3b_reads_as_a_member_of_the_family() {
+    let text = PUBLISHED
+        .replace(
+            "\"model_type\": \"qwen4_exp\"",
+            "\"model_type\": \"qwen4_moe\"",
+        )
+        .replace("qwen4_exp_text", "qwen4_moe_text")
+        .replace("\"hidden_size\": 2560", "\"hidden_size\": 2048")
+        .replace("\"num_hidden_layers\": 48", "\"num_hidden_layers\": 40")
+        .replace("\"num_attention_heads\": 24", "\"num_attention_heads\": 16")
+        .replace(
+            "\"linear_num_value_heads\": 48",
+            "\"linear_num_value_heads\": 32",
+        )
+        .replace("\"num_experts\": 512", "\"num_experts\": 256")
+        .replace("\"num_experts_per_tok\": 10", "\"num_experts_per_tok\": 8")
+        .replace(
+            "\"moe_intermediate_size\": 640",
+            "\"moe_intermediate_size\": 512",
+        )
+        .replace(
+            "\"shared_expert_intermediate_size\": 640",
+            "\"shared_expert_intermediate_size\": 512",
+        )
+        .replace("\"hc_lowrank\": 320", "\"hc_lowrank\": 256")
+        .replace("\"ple_embed_dim\": 2560", "\"ple_embed_dim\": 2048")
+        .replace(
+            "\"ngram_vocab_size_base\": 20000000",
+            "\"ngram_vocab_size_base\": 10000000",
+        )
+        .replace(
+            "\"make_ngram_vocab_size_divisible_by\": 128",
+            "\"make_ngram_vocab_size_divisible_by\": 512",
+        );
+    let config = Qwen4ExpConfig::from_json(&Json::parse(&text).expect("JSON")).expect("admitted");
+    assert_eq!(config.layers.len(), 40);
+    assert_eq!(
+        (config.hidden, config.experts, config.top_k),
+        (2_048, 256, 8)
+    );
+    assert_eq!((config.expert_width, config.branch_rank), (512, 256));
+    assert_eq!(config.stream_width(), 8_192);
+    assert!(config.normalise_topk);
+    let table = config.ngram_table(0);
+    assert_eq!(table.rows, 160_003_584);
+    assert_eq!(table.offsets.last(), Some(&150_002_747));
+}

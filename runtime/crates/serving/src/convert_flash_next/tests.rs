@@ -716,10 +716,10 @@ fn the_converted_artifact_holds_the_exports_bytes() {
         let (mut original, mut decoded) = (vec![0.0_f32; 160], vec![0.0_f32; 160]);
         for row in 0..checked_rows {
             RowEncoding::Bf16
-                .decode_row(&bf16_rows[row * 320..(row + 1) * 320], &mut original)
+                .decode(&bf16_rows[row * 320..(row + 1) * 320], &mut original)
                 .expect("a BF16 row");
             RowEncoding::Q4_0
-                .decode_row(&q4_rows[row * 90..(row + 1) * 90], &mut decoded)
+                .decode(&q4_rows[row * 90..(row + 1) * 90], &mut decoded)
                 .expect("a Q4_0 row");
             for (value, reference) in decoded.iter().zip(&original) {
                 table_error.add(*value, *reference);

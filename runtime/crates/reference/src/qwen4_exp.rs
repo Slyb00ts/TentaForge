@@ -58,6 +58,11 @@ use crate::safetensors::{Json, ReferenceSafetensors, ReferenceSafetensorsError, 
 /// The Hugging Face `model_type` this oracle runs (its text configuration is `qwen4_exp_text`).
 pub const QWEN4_EXP_MODEL_TYPE: &str = "qwen4_exp";
 
+/// The family's other `model_type`, Qwen4-35B-A3B's (`qwen4_moe`, text configuration `qwen4_moe_text`): transformers'
+/// `modular_qwen4_moe.py` inherits every module of `qwen4_exp` (its router `Qwen4MoeTextTopKRouter` the same softmax
+/// over every expert, top-k renormalised under `norm_topk_prob`), so one oracle computes both at their own widths.
+pub const QWEN4_MOE_MODEL_TYPE: &str = "qwen4_moe";
+
 /// The L2 norm's epsilon of the delta rule (fixed in the modelling code, not the config's).
 const DELTA_L2_EPSILON: f32 = 1e-6;
 /// The floor of `|gate|` under the PLE gate's square root.
@@ -198,10 +203,12 @@ impl Qwen4ExpConfig {
         let model_type = config.get("model_type").and_then(Json::as_text);
         if !matches!(
             model_type,
-            None | Some("qwen4_exp_text" | QWEN4_EXP_MODEL_TYPE)
+            None | Some(
+                "qwen4_exp_text" | QWEN4_EXP_MODEL_TYPE | "qwen4_moe_text" | QWEN4_MOE_MODEL_TYPE
+            )
         ) {
             return Err(Qwen4ExpError::Config(format!(
-                "model_type {model_type:?} is not qwen4_exp_text"
+                "model_type {model_type:?} is not qwen4_exp_text or qwen4_moe_text"
             )));
         }
         let hidden = need(config, "hidden_size")?;

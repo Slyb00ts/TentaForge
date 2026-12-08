@@ -18,9 +18,8 @@
 //! leaves the process, so a word cannot be forged from outside it; the leaves are what binds the
 //! bytes to the pinned file. [`page_check`] and [`page_checks`] are that function.
 //!
-//! **Row encodings** are a registry ([`RowEncoding`]): BF16 and `Q4_0` are decoded here; `Q8_0`,
-//! `Q5_1` and `IQ4_NL` (the published table files) are registered by their GGUF storage and row
-//! size, and their decoder answers [`RowDecodeRefusal::NotYet`] until slice F10 writes it.
+//! **Row encodings** are `tenta-ngram`'s registry ([`RowEncoding`]): BF16, `Q4_0`, `Q8_0`, `Q5_1`,
+//! `IQ4_NL` (the published table files) and the plain floats, each with its exact decoder.
 
 use sha2::{Digest, Sha256};
 
@@ -41,33 +40,20 @@ pub struct NgramDerivation {
     pub rows: u64,
 }
 
-const MIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-
-fn splitmix64(value: u64) -> u64 {
-    let mut z = value.wrapping_add(MIX_GAMMA);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-fn is_prime(value: u64) -> bool {
-    if value < 2 {
-        return false;
-    }
-    let mut divisor = 2_u64;
-    while divisor * divisor <= value {
-        if value.is_multiple_of(divisor) {
-            return false;
-        }
-        divisor += 1;
-    }
-    true
-}
-
 impl NgramDerivation {
     /// The table of PLE layer `ple_index` for a vocabulary of `vocab` ids: `heads` sub-tables,
-    /// `order` ids hashed, primes above `base - 1`, padded to `divisor`, multipliers from `seed`.
+    /// `order` ids hashed, primes above `base - 1`, padded to `divisor`, multipliers from `seed`, by the
+    /// one derivation every road shares (`tenta_ngram::NgramHash::derive`).
+    ///
+    /// # Panics
+    ///
+    /// Never for the configuration of a published checkpoint: a count of zero or a base below two is a
+    /// caller's error, refused by the shared derivation.
     #[must_use]
+    #[allow(
+        clippy::expect_used,
+        reason = "the converter's own constants, held by its tests"
+    )]
     pub fn derive(
         vocab: u64,
         heads: usize,
@@ -77,37 +63,26 @@ impl NgramDerivation {
         seed: u64,
         ple_index: u64,
     ) -> Self {
-        let mut prime = base.saturating_sub(1);
-        let mut next_prime = || {
-            prime += 1;
-            while !is_prime(prime) {
-                prime += 1;
-            }
-            prime
+        let config = tenta_ngram::NgramConfig {
+            vocabulary: vocab,
+            order,
+            heads_per_order: heads / order.saturating_sub(1).max(1),
+            base,
+            divisor,
+            seed,
+            ple_index,
         };
-        for _ in 0..ple_index * heads as u64 {
-            next_prime();
-        }
-        let (mut sizes, mut offsets, mut total) = (Vec::new(), Vec::new(), 0_u64);
-        for _ in 0..heads {
-            let size = next_prime();
-            sizes.push(size);
-            offsets.push(total);
-            total += size;
-        }
-        let half = ((i64::MAX as u64) / vocab.max(1) / 2).max(1);
-        let base_seed = seed.wrapping_add(10_007_u64.wrapping_mul(ple_index));
-        let multipliers = (0..order as u64)
-            .map(|index| {
-                2 * (splitmix64(base_seed.wrapping_add(MIX_GAMMA.wrapping_mul(index + 1))) % half)
-                    + 1
-            })
-            .collect();
+        let hash =
+            tenta_ngram::NgramHash::derive(&config, 0).expect("a converter's table configuration");
+        let (multipliers, sizes, offsets) = hash.constants();
         Self {
-            sizes,
-            offsets,
-            multipliers,
-            rows: total.div_ceil(divisor.max(1)) * divisor.max(1),
+            sizes: sizes.to_vec(),
+            offsets: offsets.to_vec(),
+            multipliers: multipliers
+                .iter()
+                .map(|value| value.cast_unsigned())
+                .collect(),
+            rows: hash.table_rows(),
         }
     }
 
@@ -120,115 +95,8 @@ impl NgramDerivation {
 }
 
 /// **A registered encoding of one table row** (owner decision 4: the table is served in the
-/// published row formats as they are). Each has its GGUF storage code and its bytes a row; the
-/// decoders of BF16 and `Q4_0` exist, the others are named and refuse until F10.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowEncoding {
-    /// The source's own rows: `width` BF16 values, read in place from the pinned shards.
-    Bf16,
-    /// This converter's 4-bit rows (ADR-0068 §1.4): five `Q4_0` blocks a 160-wide row.
-    Q4_0,
-    /// `Q8_0` blocks (an f16 scale and 32 int8 codes), as published.
-    Q8_0,
-    /// `Q5_1` blocks, as published.
-    Q5_1,
-    /// `IQ4_NL` blocks (an f16 scale and 32 codes into the non-linear table), as published.
-    Iq4Nl,
-}
-
-/// Why a row could not be decoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowDecodeRefusal {
-    /// The row's bytes are not the encoding's row size for the width.
-    Length { expected: usize, actual: usize },
-    /// The encoding is registered but its decoder is written by a later slice.
-    NotYet(RowEncoding),
-}
-
-impl RowEncoding {
-    /// Every registered encoding.
-    pub const ALL: [Self; 5] = [Self::Bf16, Self::Q4_0, Self::Q8_0, Self::Q5_1, Self::Iq4Nl];
-
-    /// The name the artifact's records spell.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Bf16 => "bf16",
-            Self::Q4_0 => "q4_0",
-            Self::Q8_0 => "q8_0",
-            Self::Q5_1 => "q5_1",
-            Self::Iq4Nl => "iq4_nl",
-        }
-    }
-
-    /// The encoding a record names.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|encoding| encoding.name() == name)
-    }
-
-    /// The GGUF storage code of the encoding's blocks.
-    #[must_use]
-    pub const fn storage(self) -> tenta_model_formats::QuantizationType {
-        use tenta_model_formats::QuantizationType as Q;
-        match self {
-            Self::Bf16 => Q::Bf16,
-            Self::Q4_0 => Q::Q4_0,
-            Self::Q8_0 => Q::Q8_0,
-            Self::Q5_1 => Q::Q5_1,
-            Self::Iq4Nl => Q::Iq4Nl,
-        }
-    }
-
-    /// Bytes one row of `width` values takes, or `None` for a width that is not whole blocks.
-    #[must_use]
-    pub fn row_bytes(self, width: u64) -> Option<u64> {
-        let (block, bytes) = self.storage().storage();
-        width.is_multiple_of(block).then(|| width / block * bytes)
-    }
-
-    /// **Decodes one row** into `out` (`width` values).
-    ///
-    /// # Errors
-    ///
-    /// [`RowDecodeRefusal`].
-    pub fn decode_row(self, row: &[u8], out: &mut [f32]) -> Result<(), RowDecodeRefusal> {
-        let expected = self
-            .row_bytes(out.len() as u64)
-            .map_or(usize::MAX, |bytes| bytes as usize);
-        if row.len() != expected {
-            return Err(RowDecodeRefusal::Length {
-                expected,
-                actual: row.len(),
-            });
-        }
-        match self {
-            Self::Bf16 => {
-                for (value, pair) in out.iter_mut().zip(row.as_chunks::<2>().0) {
-                    *value = f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16);
-                }
-                Ok(())
-            }
-            Self::Q4_0 => {
-                for (values, block) in out
-                    .as_chunks_mut::<{ super::q4_0::Q4_0_BLOCK }>()
-                    .0
-                    .iter_mut()
-                    .zip(
-                        row.as_chunks::<{ tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES }>()
-                            .0,
-                    )
-                {
-                    values.copy_from_slice(&super::q4_0::dequantize_block(block));
-                }
-                Ok(())
-            }
-            Self::Q8_0 | Self::Q5_1 | Self::Iq4Nl => Err(RowDecodeRefusal::NotYet(self)),
-        }
-    }
-}
+/// published row formats as they are): the shared crate's one registry and its exact decoders.
+pub use tenta_ngram::RowEncoding;
 
 /// **Where one shard of one table variant lies**, as the artifact records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -448,39 +316,32 @@ mod tests {
         assert_eq!(page_checks(&key, &[0_u8; 4097]).len(), 2);
     }
 
-    /// **Every registered encoding names its storage and row size**; BF16 and `Q4_0` decode, the
-    /// rest refuse by name, and a row of the wrong length is refused whatever the encoding.
+    /// **Every registered encoding names its row size** and reads back from its name; the decoders
+    /// are the shared crate's, held by its own tests.
     #[test]
     fn the_row_encodings_are_registered() {
-        let bytes: Vec<u64> = RowEncoding::ALL
-            .iter()
-            .map(|encoding| encoding.row_bytes(160).expect("whole blocks"))
-            .collect();
+        let bytes: Vec<usize> = [
+            RowEncoding::Bf16,
+            RowEncoding::Q4_0,
+            RowEncoding::Q8_0,
+            RowEncoding::Q5_1,
+            RowEncoding::Iq4Nl,
+        ]
+        .iter()
+        .map(|encoding| encoding.row_bytes(160).expect("whole blocks"))
+        .collect();
         assert_eq!(bytes, vec![320, 90, 170, 120, 90]);
         for encoding in RowEncoding::ALL {
             assert_eq!(RowEncoding::from_name(encoding.name()), Some(encoding));
         }
         let mut out = vec![0.0_f32; 160];
-        let row: Vec<u8> = (0..160_u16).flat_map(|i| (i << 4).to_le_bytes()).collect();
-        RowEncoding::Bf16.decode_row(&row, &mut out).expect("a row");
-        assert_eq!(out[1].to_bits(), 16 << 16);
         let q4 = [
             0x00, 0x3c, 0x9a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let row: Vec<u8> = q4.repeat(5);
-        RowEncoding::Q4_0.decode_row(&row, &mut out).expect("a row");
+        RowEncoding::Q4_0.decode(&row, &mut out).expect("a row");
         assert_eq!((out[0], out[16], out[1]), (2.0, 1.0, -8.0));
-        assert_eq!(
-            RowEncoding::Q8_0.decode_row(&[0; 170], &mut out),
-            Err(RowDecodeRefusal::NotYet(RowEncoding::Q8_0))
-        );
-        assert_eq!(
-            RowEncoding::Q4_0.decode_row(&row[1..], &mut out),
-            Err(RowDecodeRefusal::Length {
-                expected: 90,
-                actual: 89
-            })
-        );
+        assert!(RowEncoding::Q4_0.decode(&row[1..], &mut out).is_err());
     }
 
     /// A record reads back from its line, and nothing else does.
