@@ -1523,6 +1523,29 @@ pub(crate) struct Gemma4WalkRule {
     pub(crate) groups: u32,
     /// Workgroups a sliding layer's walk is spread over, by the same rule over its waves.
     pub(crate) sliding_groups: u32,
+    /// **Positions from which a row of the 31B's full layers walks its keys by [`Self::deep_units`] units** (2026-12-08):
+    /// range `k` below `deep_from_positions / range_positions` is unit `k mod (groups · pairs)`'s, range `k` from it unit
+    /// `k mod deep_units`'s, the units past the first folded as workgroups of `pairs` after the first workgroups. A row
+    /// shorter than it is the walk's bits without it; every program of the 31B's full layers walks a row by its own
+    /// length, never by its seat count or its wave.
+    pub(crate) deep_from_positions: u32,
+    /// Units of the 31B's full layers' walk past [`Self::deep_from_positions`].
+    pub(crate) deep_units: u32,
+}
+
+impl Gemma4WalkRule {
+    /// **The units a row of the 31B's full layers of `length` positions walks its keys by**: the walk's units, or past
+    /// the depth the deep walk's. A function of the row's own length alone (the programs carry it as emitted
+    /// constants; the tests read it here).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn full_units_of_row(self, length: u32) -> u32 {
+        if length > self.deep_from_positions {
+            self.deep_units
+        } else {
+            self.pairs * self.groups
+        }
+    }
 }
 
 /// **The rule of `target`.** gfx1201: four pairs over ranges of 128 positions (256 until 2026-12-04: measured again on
@@ -1554,9 +1577,19 @@ pub(crate) const fn gemma4_walk_rule(target: Gemma4Target) -> Gemma4WalkRule {
             sliding_range_positions: GEMMA4_SLIDING_RANGE_POSITIONS,
             groups: GEMMA4_FULL_WALK_GROUPS,
             sliding_groups: GEMMA4_SLIDING_WALK_GROUPS,
+            deep_from_positions: GEMMA4_DEEP_FROM_POSITIONS,
+            deep_units: GEMMA4_DEEP_UNITS,
         },
     }
 }
+
+/// gfx1201's depth of the 31B's deep walk (kernel-forge's `GEMMA4_DEEP_FROM_POSITIONS`, emitted into the programs),
+/// 2026-12-08: a lone decode row's full layers at 64K and 120K walked eight chains of 64 and 120 ranges, each tile's loads
+/// waiting one after another (`evidence/TF-P02-104/gemma4-31b-amd-lone-decode-walk-20261208.md`); past 8,192 positions
+/// sixteen chains walk them. Below it every row keeps its bits (the goldens' rows all lie there).
+pub(crate) const GEMMA4_DEEP_FROM_POSITIONS: u32 = 8192;
+/// gfx1201's units of the deep walk (kernel-forge's `GEMMA4_DEEP_UNITS`).
+pub(crate) const GEMMA4_DEEP_UNITS: u32 = 16;
 
 /// gfx1201's pairs (kernel-forge's `GEMMA4_FULL_WALK_PAIRS`, emitted into the program).
 pub(crate) const GEMMA4_FULL_WALK_PAIRS: u32 = 4;
@@ -1584,9 +1617,9 @@ pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 1058816;
 /// Local memory of the shared full walk (kernel-forge's `GEMMA4_SHARED_GROUP_SEGMENT`): the exchange of partial scores
 /// (16 KiB), then one staged tile of keys and of values (16 KiB each).
 pub(crate) const GEMMA4_SHARED_GROUP_SEGMENT: u32 = 49152;
-/// **Bytes of the shared full walk's region** (kernel-forge's `gemma4_shared_layout(32, 512, 8)`'s end): the counters,
+/// **Bytes of the shared full walk's region** (kernel-forge's `gemma4_shared_layout(32, 512, 16)`'s end, the deep walk's units): the counters,
 /// then every unit's maxima and totals and its sums at a wave's rows.
-pub(crate) const GEMMA4_SHARED_REGION_BYTES: u64 = 135_331_840;
+pub(crate) const GEMMA4_SHARED_REGION_BYTES: u64 = 270_598_144;
 
 /// **Bytes of the spread region of a model of `heads` query heads**: E2B's and E4B's eight take 8,470,528, the 12B's
 /// sixteen twice that; the 31B's thirty-two the shared full walk's region, the larger.
@@ -1830,13 +1863,13 @@ pub(crate) const fn attention_for_rows(
     }
 }
 
-/// **The most seats a wave runs the spread program for** (gfx1201, measured 2026-12-08 on card 0, one call of the full
-/// layers' decode attention, seats one row each at a depth, diagnostic: `evidence/TF-P02-104/gemma4-31b-amd-lone-decode-
-/// walk-20261208.md`): one seat 0.0317 against 0.0387 ms at 2,047 positions and 1.471 against 1.867 at 122,879; two
-/// seats 1.488 against 1.839 there; four 0.068 against 0.068 at 4,095 and 1.594 against 1.818 at 122,879; eight 3.025
-/// against 2.877, sixteen 6.318 against 5.613 (the head-rows program's eight workgroups of four pairs a seat fill the
-/// card from eight seats on, where the spread program's units pay their fold).
-pub(crate) const GEMMA4_HEAD_ROWS_SPREAD_SEATS: usize = 4;
+/// **The most seats a wave runs the spread program for** (gfx1201, measured again 2026-12-08 on card 0 after the deep
+/// walk, one call of the full layers' decode attention, seats one row each at a depth, diagnostic:
+/// `evidence/TF-P02-104/gemma4-31b-amd-deep-walk-20261208.md`): one seat 0.0319 against 0.0392 ms at 2,047 positions and
+/// 0.886 against 1.071 at 122,879; two seats 0.940 against 1.074 there and 0.0674 against 0.0673 at 4,095; four 0.118
+/// against 0.112 at 4,095, 0.579 against 0.539 at 32,767 and 2.029 against 1.717 at 122,879 (past the depth the head-rows
+/// program's sixteen workgroups a seat fill the card from four seats on, where the spread program's units pay their fold).
+pub(crate) const GEMMA4_HEAD_ROWS_SPREAD_SEATS: usize = 2;
 /// **Positions from which the deepest seat of such a wave runs the spread program** (gfx1201, the same measurement:
 /// ahead from the shallowest depth measured, 2,047; a shallower walk is a few ranges, where every unit's publication
 /// and the fold are most of the call).
@@ -1864,10 +1897,11 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
     // (the head-rows programs: a tile's key heads times the walk's workgroups, or its units where each is one)
     if head_rows(kernel) {
-        let groups = if matches!(kernel, Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8) {
-            rule.pairs * rule.groups
-        } else {
-            rule.groups
+        // (the 31B's: its deep walk's units; a pair's rank's: the walk's workgroups)
+        let groups = match kernel {
+            Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => rule.deep_units,
+            Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8 => rule.deep_units / rule.pairs,
+            _ => rule.groups,
         };
         return match kernel.tiled_shape() {
             Some(shape) => shape.key_heads * groups,
@@ -1878,7 +1912,7 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     let kernel = kernel.over_half();
     if matches!(kernel, Gemma4Kernel::AttentionSharedFullQ32Kv4) {
         return match Gemma4Kernel::AttentionSharedFullQ32Kv4.tiled_shape() {
-            Some(shape) => shape.key_heads * rule.pairs * rule.groups,
+            Some(shape) => shape.key_heads * rule.deep_units,
             None => 0,
         };
     }
@@ -2088,19 +2122,20 @@ mod tests {
             tiled_attention_workgroups(Gemma4Kernel::Norm, 3, 16, 256),
             0
         );
-        // the shared full walk: a tile's four key heads times its eight units, a seat's slot of sixteen tiles
+        // the shared full walk: a tile's four key heads times its deep walk's sixteen units, a seat's slot of sixteen
+        // tiles (a unit with no range of its tile ends at once)
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4, 2, 16, 17),
-            16 * 32 + 2 * 32
+            16 * 64 + 2 * 64
         );
         // its last seat's tiles rounded up to a power of two, the lowest bits of a workgroup's number
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4, 1, 16, 33),
-            4 * 32
+            4 * 64
         );
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4, 1, 16, 129),
-            16 * 32
+            16 * 64
         );
         let tile = 8 * GEMMA4_FULL_WALK_GROUPS;
         // the last seat's slot cut at its rows' tiles: one row a tile, seventeen two, thirty-three three, a whole slot
@@ -2132,8 +2167,9 @@ mod tests {
         assert_eq!(tiled_slot_tiles(full, 17), 2);
         assert_eq!(tiled_slot_tiles(full, 33), 4);
         assert_eq!(tiled_slot_tiles(full, 256), 16);
-        // the head-rows program: two tokens a tile, a tile's key heads times the walk's workgroups; a one-row wave of
-        // eighteen seats is 18 · 8 workgroups of four pairs where the shared walk's was 18 · 32 of sixteen waves
+        // the head-rows program: two tokens a tile, a tile's key heads times the deep walk's workgroups (those past the
+        // first two end at once where they hold no range); a one-row wave of eighteen seats is 18 · 16 workgroups of
+        // four pairs where the shared walk's is 18 · 64 of sixteen waves
         let rows = Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8;
         let shared = Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8;
         let spread = Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8;
@@ -2153,16 +2189,16 @@ mod tests {
             rows
         );
         assert_eq!(attention_for_rows(shared, 17, (1, deep)), shared);
-        assert_eq!(tiled_attention_workgroups(spread, 1, 1, 1), 32);
+        assert_eq!(tiled_attention_workgroups(spread, 1, 1, 1), 64);
         assert_eq!(tiled_slot_tiles(spread, 16), 8);
         assert_eq!(tiled_slot_tiles(rows, 1), 1);
         assert_eq!(tiled_slot_tiles(rows, 3), 2);
         assert_eq!(tiled_slot_tiles(rows, 16), 8);
-        assert_eq!(tiled_attention_workgroups(rows, 18, 1, 1), 18 * 8);
-        assert_eq!(tiled_attention_workgroups(rows, 2, 8, 5), 8 * 8 + 3 * 8);
+        assert_eq!(tiled_attention_workgroups(rows, 18, 1, 1), 18 * 16);
+        assert_eq!(tiled_attention_workgroups(rows, 2, 8, 5), 8 * 16 + 3 * 16);
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8, 18, 1, 1),
-            18 * 32
+            18 * 64
         );
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionTiledSlidingQ32Kv16Fp8, 18, 1, 1),
@@ -2181,12 +2217,17 @@ mod tests {
                     .expect("4"),
             )
         };
-        assert_eq!(shift(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8, 1), 5);
-        assert_eq!(shift(Gemma4Kernel::AttentionSharedFullQ32Kv4, 16), 9);
+        assert_eq!(shift(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8, 1), 6);
+        assert_eq!(shift(Gemma4Kernel::AttentionSharedFullQ32Kv4, 16), 10);
         assert_eq!(shift(Gemma4Kernel::AttentionTiledSlidingQ32Kv16Fp8, 1), 6);
         assert_eq!(shift(Gemma4Kernel::AttentionTiledFull, 16), 8);
-        assert_eq!(shift(rows, 1), 3);
-        assert_eq!(shift(rows, 8), 6);
+        assert_eq!(shift(rows, 1), 4);
+        assert_eq!(shift(rows, 8), 7);
+        // the deep walk keyed by a row's own length: its keys from 8,192 on walked by sixteen units
+        let rule = gemma4_walk_rule(GEMMA4_TARGET);
+        assert_eq!(rule.full_units_of_row(8192), 8);
+        assert_eq!(rule.full_units_of_row(8193), 16);
+        assert_eq!(rule.full_units_of_row(122_880), 16);
         assert_eq!(gemma4_spread_region_bytes(8), 8_470_528);
         assert_eq!(gemma4_spread_region_bytes(16), 2 * 8_470_528);
         assert_eq!(GEMMA4_SEAT_RECORD_BYTES, 64);

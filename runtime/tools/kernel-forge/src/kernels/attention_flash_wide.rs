@@ -102,12 +102,42 @@ struct Walk {
     /// workgroup order, the first's sums scaled and every other's added, and stores the rows. A row within the
     /// first workgroup's ranges keeps the one-workgroup walk's bits.
     groups: usize,
+    /// **The deep walk** (gfx1201's row of the AMD backend's `gemma4_walk_rule`, 2026-12-08): past its first ranges a
+    /// row's keys are walked by more units. `None` walks every range by [`Walk::units`].
+    deep: Option<DeepWalk>,
+}
+
+/// **More units for the keys past a depth** (the 31B's full layers, 2026-12-08). Range `k` below `from_ranges` is unit
+/// `k mod units()`'s as before; range `k` from it is unit `k mod units`'s, so the walk's first units go on from their
+/// last range below the depth (`from_ranges` a multiple of `units`, the step from it `units()` ranges) and the units
+/// past them start at it. The units past the first fold as workgroups of `pairs` after the first workgroups, each such
+/// workgroup a row saw no key of left out of the row. A row whose keys all lie below the depth answers the walk's bits
+/// without it; a row's bits are a function of its own position.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DeepWalk {
+    /// The first range the units past the first walk.
+    from_ranges: usize,
+    /// The walk's units from that range on.
+    units: usize,
 }
 
 impl Walk {
-    /// The units of the whole walk: every workgroup's.
+    /// The units of the whole walk below the depth: every workgroup's.
     const fn units(self) -> usize {
         self.pairs * self.groups
+    }
+
+    /// The units of the whole walk, past the depth too: the workgroups' a deep walk adds.
+    const fn all_units(self) -> usize {
+        match self.deep {
+            Some(deep) => deep.units,
+            None => self.units(),
+        }
+    }
+
+    /// The workgroups the whole walk runs in: [`Walk::all_units`] over its pairs.
+    const fn all_groups(self) -> usize {
+        self.all_units() / self.pairs
     }
 }
 
@@ -115,7 +145,7 @@ impl Geometry {
     /// Workgroups one seat of an all-seats dispatch takes, as a shift: its tiles, heads and splits.
     const fn seat_shift(self) -> u32 {
         let groups = match self.walk {
-            Some(walk) => walk.groups,
+            Some(walk) => walk.all_groups(),
             None => 1,
         };
         (self.seat_tiles * self.heads * self.key_splits * groups).trailing_zeros()
@@ -534,6 +564,7 @@ impl Gemma4Attention {
                     pairs: GEMMA4_SLIDING_WALK_WAVES,
                     range_tiles: GEMMA4_SLIDING_RANGE_POSITIONS / TILE,
                     groups: GEMMA4_SLIDING_WALK_GROUPS,
+                    deep: None,
                 },
             ),
             None => (
@@ -543,6 +574,15 @@ impl Gemma4Attention {
                     pairs: GEMMA4_FULL_WALK_PAIRS,
                     range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
                     groups: GEMMA4_FULL_WALK_GROUPS,
+                    // (the 31B's full layers, thirty-two heads over four key heads: the deep walk)
+                    deep: if self.heads == 32 && self.key_heads == 4 {
+                        Some(DeepWalk {
+                            from_ranges: GEMMA4_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS,
+                            units: GEMMA4_DEEP_UNITS,
+                        })
+                    } else {
+                        None
+                    },
                 },
             ),
         };
@@ -762,6 +802,18 @@ pub const GEMMA4_FULL_RANGE_POSITIONS: usize = 128;
 /// **Workgroups the full layers' walk is spread over** (gfx1201's row of the same rule, 2026-12-04).
 pub const GEMMA4_FULL_WALK_GROUPS: usize = 2;
 
+/// **Positions from which the 31B's full layers' walk takes [`GEMMA4_DEEP_UNITS`] units** (gfx1201's row of the AMD
+/// backend's `gemma4_walk_rule`, 2026-12-08, [`DeepWalk`]): a row whose keys all lie below it walks the eight units of
+/// [`GEMMA4_FULL_WALK_PAIRS`] times [`GEMMA4_FULL_WALK_GROUPS`]; its keys from here on are spread over sixteen.
+pub const GEMMA4_DEEP_FROM_POSITIONS: usize = 8192;
+/// **Units of the 31B's full layers' walk past [`GEMMA4_DEEP_FROM_POSITIONS`]** (gfx1201's row of the same rule).
+pub const GEMMA4_DEEP_UNITS: usize = 16;
+const _: () = assert!(
+    (GEMMA4_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS).is_multiple_of(GEMMA4_DEEP_UNITS)
+        && GEMMA4_DEEP_UNITS.is_multiple_of(GEMMA4_FULL_WALK_PAIRS * GEMMA4_FULL_WALK_GROUPS)
+        && GEMMA4_DEEP_UNITS / GEMMA4_FULL_WALK_PAIRS <= 4
+);
+
 /// **Rows of a wave Gemma 4's spread walk publishes its workgroups' sums for** (the engine's `GEMMA4_WAVE_ROWS`).
 pub const GEMMA4_SPREAD_ROWS: usize = 256;
 
@@ -923,6 +975,7 @@ const fn head_rows_spread(geometry: Geometry) -> Geometry {
             pairs: 1,
             groups: walk.pairs * walk.groups,
             range_tiles: walk.range_tiles,
+            deep: walk.deep,
         }),
         ..geometry
     }
@@ -1288,7 +1341,7 @@ fn emit_body(
     // ranges are walked without the pair's exchange, so a unit past its last range just stops
     let units_of_one = walk.is_some() && !split_head;
     // workgroups a head's walk is spread over
-    let spread = walk.map_or(1, |walk| walk.groups);
+    let spread = walk.map_or(1, Walk::all_groups);
     // **A pool past 2^32 bytes** (Gemma 4's lane blocks, 2026-12-06): a tile's block is placed by 64-bit bases of the
     // key and value arenas (`s[36:37]`, `s[38:39]`), never by a 32-bit offset from them; the other programs keep the
     // offset, their reach the arena's first 2^32 bytes (`chunk::BlockOffset`)
@@ -1642,7 +1695,7 @@ fn emit_body(
         out.line("s_add_u32 s20, s20, s48");
         out.line(&format!("s_lshl_b32 s21, s30, {tile_shift}"));
     } else if shared {
-        let units = walk.map_or(1, Walk::units);
+        let units = walk.map_or(1, Walk::all_units);
         let key_heads = HEADS / GROUP;
         out.comment("**The seat's tiles run together**: s30 the tile, the lowest of the workgroup's bits, among the");
         out.comment("seat's tiles rounded up to a power of two (s47 its bits), then s69 the unit of the walk and s31 the");
@@ -1710,11 +1763,12 @@ fn emit_body(
             out.label(".Lseat_tile");
         }
         if let Some(walk) = walk
-            && (shared || spread_units)
+            && (shared || spread_units || (head_rows && walk.deep.is_some()))
         {
             out.comment("**a unit with no range of its tile ends at once**: its key tiles start past every row's last key, so");
             out.comment("it would publish an empty sum that the fold leaves out of every row; the fold counts only the units");
-            out.comment("that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile)");
+            out.comment("that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile); a head-rows");
+            out.comment("workgroup of the first two always runs, one past them (the deep walk's) is its first unit's");
             out.line("s_add_u32 s58, s14, s21");
             out.line(&format!(
                 "s_add_u32 s58, s58, {}",
@@ -1725,12 +1779,19 @@ fn emit_body(
             out.line("s_min_u32 s58, s58, s59");
             out.line(&format!("s_lshr_b32 s58, s58, {tile_shift}"));
             out.line("s_add_u32 s58, s58, 1");
-            // (a spread program's unit is its workgroup of the walk, s69 not yet made of it)
-            out.line(&format!(
-                "s_mul_i32 s59, {}, {}",
-                if shared { "s69" } else { "s68" },
-                walk.range_tiles
-            ));
+            // (a spread program's unit is its workgroup of the walk, s69 not yet made of it; a head-rows workgroup's
+            // first unit is its pairs past the workgroups before it)
+            let unit = if shared {
+                "s69"
+            } else if spread_units {
+                "s68"
+            } else {
+                out.line(&format!("s_mul_i32 s89, s68, {}", walk.pairs));
+                out.line(&format!("s_cmp_lt_u32 s68, {}", walk.groups));
+                out.line("s_cbranch_scc1 .Lunit_holds");
+                "s89"
+            };
+            unit_first_tile(&mut out, walk, unit, "s59");
             out.line("s_cmp_lt_u32 s59, s58");
             out.line("s_cbranch_scc1 .Lunit_holds");
             out.line("s_endpgm");
@@ -2106,9 +2167,9 @@ fn emit_body(
     } else if let Some(walk) = walk
         && shared
     {
-        out.comment("**the unit's ranges**: range k of the absolute key grid is unit k mod units'; s27 the tile, s26");
-        out.comment("its position; a unit with no range of the seat's tile publishes an empty sum");
-        out.line(&format!("s_mul_i32 s27, {unit}, {}", walk.range_tiles));
+        out.comment("**the unit's ranges**: range k of the absolute key grid is unit k mod units' (past a deep walk's depth");
+        out.comment("its units'); s27 the tile, s26 its position; a unit with no range of the seat's tile publishes an empty sum");
+        unit_first_tile(&mut out, walk, unit, "s27");
         out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
         out.line("s_cmp_ge_u32 s27, s25");
         out.line("s_cbranch_scc1 .Lwalk_done");
@@ -2136,21 +2197,49 @@ fn emit_body(
         out.comment(
             "every pair of the workgroup steps through, its first pair's tile count, s57 the iteration.",
         );
-        out.line(&format!("s_mul_i32 s27, {unit}, {range_tiles}"));
+        unit_first_tile(&mut out, walk, unit, "s27");
         out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
-        out.line(&format!("s_lshr_b32 s56, s25, {}", cycle.ilog2()));
-        out.line(&format!("s_lshl_b32 s56, s56, {}", range_tiles.ilog2()));
-        out.line(&format!("s_and_b32 s57, s25, {}", cycle - 1));
-        if spread > 1 {
-            out.comment(
-                "the tiles of the last cycle past the ranges of the workgroups before this one",
-            );
+        if let Some(deep) = walk.deep {
+            out.comment("**the deep walk's count**: the first unit's tiles below the depth (none past the first units), then");
+            out.comment("its tiles of the cycles of the deep walk's units past it");
             out.line(&format!("s_mul_i32 s72, s68, {}", walk.pairs * range_tiles));
+            let depth = deep.from_ranges * range_tiles;
+            let deep_cycle = deep.units * range_tiles;
+            out.line(&format!("s_min_u32 s87, s25, {depth}"));
+            out.line(&format!("s_lshr_b32 s56, s87, {}", cycle.ilog2()));
+            out.line(&format!("s_lshl_b32 s56, s56, {}", range_tiles.ilog2()));
+            out.line(&format!("s_and_b32 s57, s87, {}", cycle - 1));
             out.line("s_sub_i32 s57, s57, s72");
             out.line("s_max_i32 s57, s57, 0");
+            out.line(&format!("s_min_u32 s57, s57, {range_tiles}"));
+            out.line("s_add_u32 s56, s56, s57");
+            out.line(&format!("s_cmp_ge_u32 s72, {cycle}"));
+            out.line("s_cselect_b32 s56, 0, s56");
+            out.line(&format!("s_sub_i32 s87, s25, {depth}"));
+            out.line("s_max_i32 s87, s87, 0");
+            out.line(&format!("s_lshr_b32 s88, s87, {}", deep_cycle.ilog2()));
+            out.line(&format!("s_lshl_b32 s88, s88, {}", range_tiles.ilog2()));
+            out.line(&format!("s_and_b32 s57, s87, {}", deep_cycle - 1));
+            out.line("s_sub_i32 s57, s57, s72");
+            out.line("s_max_i32 s57, s57, 0");
+            out.line(&format!("s_min_u32 s57, s57, {range_tiles}"));
+            out.line("s_add_u32 s56, s56, s88");
+            out.line("s_add_u32 s56, s56, s57");
+        } else {
+            out.line(&format!("s_lshr_b32 s56, s25, {}", cycle.ilog2()));
+            out.line(&format!("s_lshl_b32 s56, s56, {}", range_tiles.ilog2()));
+            out.line(&format!("s_and_b32 s57, s25, {}", cycle - 1));
+            if spread > 1 {
+                out.comment(
+                    "the tiles of the last cycle past the ranges of the workgroups before this one",
+                );
+                out.line(&format!("s_mul_i32 s72, s68, {}", walk.pairs * range_tiles));
+                out.line("s_sub_i32 s57, s57, s72");
+                out.line("s_max_i32 s57, s57, 0");
+            }
+            out.line(&format!("s_min_u32 s57, s57, {range_tiles}"));
+            out.line("s_add_u32 s56, s56, s57");
         }
-        out.line(&format!("s_min_u32 s57, s57, {range_tiles}"));
-        out.line("s_add_u32 s56, s56, s57");
         out.line("s_mov_b32 s57, 0");
     } else {
         out.line("s_mov_b32 s26, 0");
@@ -2198,6 +2287,17 @@ fn emit_body(
         out.line("s_cmp_ge_u32 s26, s25");
         out.line("s_cbranch_scc1 .Lwalked");
     }
+    // **the block table read a tile ahead** (a deep walk's per-head programs, 2026-12-08): a tile's entry is in s99 when
+    // its walk starts, and the next tile's entry is asked for at once, so its load runs behind the tile's
+    let entry_ahead = !shared && !narrow && !grid && walk.is_some_and(|walk| walk.deep.is_some());
+    if entry_ahead {
+        out.comment("the first tile's block entry, a tile ahead of its walk (s99)");
+        out.line("s_cmp_lt_u32 s27, s25");
+        out.line("s_cbranch_scc0 .Lentry_first");
+        out.line("s_lshl_b32 s42, s27, 2");
+        out.line("s_load_dword s99, s[40:41], s42");
+        out.label(".Lentry_first");
+    }
     out.label(".Lkeytile");
     if walk.is_some() && !units_of_one && !shared {
         out.comment("a pair past its last range steps through the exchange's barriers alone");
@@ -2207,17 +2307,10 @@ fn emit_body(
     if let Some(walk) = walk
         && shared
     {
-        let (units, range_tiles) = (walk.units(), walk.range_tiles);
         out.comment("**the next tile in flight behind this one**: s82 its tile, past the other units' ranges at the end of");
         out.comment("one of this unit's, s83 its position; its operands load while this tile's products run");
         out.line("s_add_u32 s82, s27, 1");
-        out.line(&format!("s_and_b32 s59, s82, {}", range_tiles - 1));
-        out.line("s_cmp_eq_u32 s59, 0");
-        out.line(&format!(
-            "s_cselect_b32 s59, {}, 0",
-            (units - 1) * range_tiles
-        ));
-        out.line("s_add_u32 s82, s82, s59");
+        step_past_ranges(&mut out, walk, "s82");
         out.line(&format!("s_lshl_b32 s83, s82, {tile_shift}"));
         out.line("s_cmp_lt_u32 s82, s25");
         out.line("s_cbranch_scc0 .Lno_next");
@@ -2263,12 +2356,27 @@ fn emit_body(
         if grid {
             out.comment("a slice's table holds its own blocks one after another: entry s27");
             out.line("s_lshl_b32 s42, s27, 2");
-        } else {
+        } else if !entry_ahead {
             out.line(&format!("s_lshr_b32 s42, s26, {}", BLOCK_POSITIONS.ilog2()));
             out.line("s_lshl_b32 s42, s42, 2");
         }
-        out.line("s_load_dword s43, s[40:41], s42");
-        out.line("s_waitcnt lgkmcnt(0)");
+        if let Some(walk) = walk
+            && entry_ahead
+        {
+            out.comment("this tile's entry, read a tile ahead; the next tile's asked for now (s98 that tile)");
+            out.line("s_waitcnt lgkmcnt(0)");
+            out.line("s_mov_b32 s43, s99");
+            out.line("s_add_u32 s98, s27, 1");
+            step_past_ranges(&mut out, walk, "s98");
+            out.line("s_cmp_lt_u32 s98, s25");
+            out.line("s_cbranch_scc0 .Lentry_next");
+            out.line("s_lshl_b32 s42, s98, 2");
+            out.line("s_load_dword s99, s[40:41], s42");
+            out.label(".Lentry_next");
+        } else {
+            out.line("s_load_dword s43, s[40:41], s42");
+            out.line("s_waitcnt lgkmcnt(0)");
+        }
         let shift = block_shift;
         if far {
             out.comment("**the block's bytes in 64 bits**: block · 16 · the row's bytes passes 2^32 past the");
@@ -2904,16 +3012,9 @@ fn emit_body(
         out.label(".Lwalk_end");
         out.line("s_cmp_lt_u32 s27, s25");
     } else if let Some(walk) = walk {
-        let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
         out.comment("the next tile, past the other pairs' ranges at the end of one of this pair's");
         out.line("s_add_u32 s27, s27, 1");
-        out.line(&format!("s_and_b32 s59, s27, {}", range_tiles - 1));
-        out.line("s_cmp_eq_u32 s59, 0");
-        out.line(&format!(
-            "s_cselect_b32 s59, {}, 0",
-            (pairs - 1) * range_tiles
-        ));
-        out.line("s_add_u32 s27, s27, s59");
+        step_past_ranges(&mut out, walk, "s27");
         out.line(&format!("s_lshl_b32 s26, s27, {tile_shift}"));
         if units_of_one {
             out.line("s_cmp_lt_u32 s27, s25");
@@ -2972,6 +3073,7 @@ fn emit_body(
                 pairs: GEMMA4_FULL_WALK_PAIRS,
                 groups: GEMMA4_FULL_WALK_GROUPS,
                 range_tiles: walk.range_tiles,
+                deep: walk.deep,
             },
             SpreadRegisters {
                 o,
@@ -3019,7 +3121,7 @@ fn emit_body(
                     free: s,
                     bank: (kv, maxv - kv),
                 },
-                DIM_TILES,
+                (negbig, DIM_TILES),
                 head_rows,
             );
         }
@@ -3160,6 +3262,67 @@ fn emit_body(
     out.line("s_mov_b32 exec_lo, s33");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **The first tile of the walk's unit in `unit`** (a scalar register) into `dest`: its first range's, the unit's own
+/// index, or past a deep walk's depth for a unit past the first units.
+fn unit_first_tile(out: &mut Source, walk: Walk, unit: &str, dest: &str) {
+    out.line(&format!("s_mul_i32 {dest}, {unit}, {}", walk.range_tiles));
+    if let Some(deep) = walk.deep {
+        out.line(&format!("s_cmp_ge_u32 {unit}, {}", walk.units()));
+        out.line(&format!(
+            "s_cselect_b32 s86, {}, 0",
+            deep.from_ranges * walk.range_tiles
+        ));
+        out.line(&format!("s_add_u32 {dest}, {dest}, s86"));
+    }
+}
+
+/// **A unit's next tile** (`tile` already one past the tile walked): at a range's end, past the other units' ranges, the
+/// units below the depth or, past it, the deep walk's (s59 and s86 scratch).
+fn step_past_ranges(out: &mut Source, walk: Walk, tile: &str) {
+    let range_tiles = walk.range_tiles;
+    out.line(&format!("s_and_b32 s59, {tile}, {}", range_tiles - 1));
+    out.line("s_cmp_eq_u32 s59, 0");
+    out.line(&format!(
+        "s_cselect_b32 s59, {}, 0",
+        (walk.units() - 1) * range_tiles
+    ));
+    if let Some(deep) = walk.deep {
+        assert!(walk.units() > 1);
+        out.comment("past the depth the deep walk's units step further (the first units' step lands on their first deep range)");
+        out.line(&format!(
+            "s_cmp_gt_u32 {tile}, {}",
+            deep.from_ranges * range_tiles
+        ));
+        out.line(&format!(
+            "s_cselect_b32 s86, {}, 0",
+            (deep.units - walk.units()) * range_tiles
+        ));
+        out.line("s_cmp_eq_u32 s59, 0");
+        out.line("s_cselect_b32 s86, 0, s86");
+        out.line(&format!("s_add_u32 {tile}, {tile}, s86"));
+    }
+    out.line(&format!("s_add_u32 {tile}, {tile}, s59"));
+}
+
+/// **The units that hold a range of the tile** into `dest` (s87 and s88 scratch): the tile's walk end s25 in ranges, at most
+/// the walk's units below the depth; past it, the first units and the deep walk's whose first range lies below the end.
+/// They are the units from zero.
+fn holding_units(out: &mut Source, walk: Walk, dest: &str) {
+    out.line(&format!("s_add_u32 s88, s25, {}", walk.range_tiles - 1));
+    out.line(&format!(
+        "s_lshr_b32 s88, s88, {}",
+        walk.range_tiles.ilog2()
+    ));
+    out.line(&format!("s_min_u32 {dest}, s88, {}", walk.units()));
+    if let Some(deep) = walk.deep {
+        out.line(&format!("s_sub_i32 s87, s88, {}", deep.from_ranges));
+        out.line(&format!("s_max_i32 s87, s87, {}", walk.units()));
+        out.line(&format!("s_min_u32 s87, s87, {}", deep.units));
+        out.line(&format!("s_cmp_gt_u32 s88, {}", deep.from_ranges));
+        out.line(&format!("s_cselect_b32 {dest}, s87, {dest}"));
+    }
 }
 
 /// **The fold of a walk shared by pairs** ([`Walk`]). Every wave publishes its rows' maximum and
@@ -3310,7 +3473,7 @@ pub const GEMMA4_SHARED_GROUP_SEGMENT: usize = SHARED_VALUES_AT + 32 * 512;
 /// ([`Geometry::seat_shift`]), or a shared walk's tiles, key heads and units.
 fn seat_shift_of(geometry: Geometry, shared: bool) -> u32 {
     if shared {
-        let units = geometry.walk.map_or(1, Walk::units);
+        let units = geometry.walk.map_or(1, Walk::all_units);
         (geometry.seat_tiles * (geometry.heads / geometry.group) * units).trailing_zeros()
     } else {
         geometry.seat_shift()
@@ -3529,7 +3692,7 @@ fn shared_fold(
         bank: (bank, bank_len),
     } = registers;
     assert!(den == maxv + 1 && bank_len >= 13);
-    let units = walk.units();
+    let units = walk.all_units();
     let per_group = walk.pairs;
     assert_eq!(
         walk.groups, 2,
@@ -3633,13 +3796,9 @@ fn shared_fold(
     out.line("s_mov_b32 exec_lo, s80");
     out.line(&format!("v_readfirstlane_b32 s81, v{old}"));
     out.comment("s84 the units that hold a range of the tile (the others ended at once): the tile's walk end s25 in ranges,");
-    out.comment("at most the walk's units; the last of them to arrive folds");
-    out.line(&format!("s_add_u32 s84, s25, {}", walk.range_tiles - 1));
-    out.line(&format!(
-        "s_lshr_b32 s84, s84, {}",
-        walk.range_tiles.ilog2()
-    ));
-    out.line(&format!("s_min_u32 s84, s84, {units}"));
+    out.comment("at most the walk's units (past a deep walk's depth, every unit whose first range lies below the end); the");
+    out.comment("last of them to arrive folds");
+    holding_units(out, walk, "s84");
     out.line("s_sub_u32 s85, s84, 1");
     out.line("s_cmp_eq_u32 s81, s85");
     out.line("s_cbranch_scc1 .Lshared_last");
@@ -3661,113 +3820,149 @@ fn shared_fold(
         out.line(&format!("v_exp_f32 v{factor}, v{factor}"));
         out.line("s_nop 1");
     };
-    for group in 0..2 {
-        let first = group * per_group;
-        out.comment(&format!(
-            "**workgroup {group}'s fold**: its units {first} to {} as its pairs are folded",
-            first + per_group - 1
-        ));
+    // the workgroups past the first two (the deep walk's), at most two
+    let groups = walk.all_units() / per_group;
+    assert!(groups == 2 || groups == 4);
+    let deep_maximum = |group: usize| bank + 2 * (group - 2);
+    // the units' pairs' address of a workgroup's first unit
+    let unit_pairs_at = row + 2;
+    out.comment("**every workgroup's fold of its units**, one workgroup an iteration (s92 its first unit), in the order the deep");
+    out.comment("walk's workgroups, then workgroup 0, then workgroup 1: each but the last set aside where its first unit lay,");
+    out.comment("the last's in the walk's registers; a workgroup of the deep walk that holds no range of the tile is skipped");
+    out.line("s_mov_b32 s90, 0");
+    out.label(".Lgroup_loop");
+    out.line("s_add_u32 s91, s90, 2");
+    out.line(&format!("s_sub_u32 s97, s91, {groups}"));
+    out.line(&format!("s_cmp_ge_u32 s91, {groups}"));
+    out.line("s_cselect_b32 s91, s97, s91");
+    out.line(&format!("s_lshl_b32 s92, s91, {}", per_group.ilog2()));
+    out.line("s_cmp_eq_u32 s91, 1");
+    out.line("s_cbranch_scc0 .Lgroup_held");
+    out.comment("**no unit of workgroup 1 holds a range**: its fold is an empty sum (maximum the walk's start, total and sums");
+    out.comment(
+        "zero), so the two workgroups' fold is taken with those values, in registers (below)",
+    );
+    out.line(&format!("s_cmp_le_u32 s84, {per_group}"));
+    out.line("s_cbranch_scc1 .Lsecond_empty");
+    out.line("s_branch .Lgroup_fold");
+    out.label(".Lgroup_held");
+    out.line("s_cmp_le_u32 s84, s92");
+    out.line("s_cbranch_scc1 .Lgroup_next");
+    out.label(".Lgroup_fold");
+    out.comment("the workgroup's units s92 onward as its pairs are folded: s93 the first's sums, v{unit_pairs_at} their pairs");
+    out.line(&format!("s_mul_i32 s93, s92, {unit_sums}"));
+    out.line(&format!("s_add_u32 s93, s93, {sums_at}"));
+    out.line(&format!("v_add_u32 v{lane}, s93, v{address}"));
+    out.line(&format!("s_mul_i32 s94, s92, {unit_pairs}"));
+    out.line(&format!("v_add_u32 v{unit_pairs_at}, s94, v{pairs}"));
+    out.line(&format!(
+        "global_load_dwordx2 v[{maxv}:{den}], v{unit_pairs_at}, s[70:71] scope:SCOPE_DEV"
+    ));
+    // (a load's offset is 24 bits: the sums' addresses are added, the pairs' fit)
+    for quad in 0..quads {
         out.line(&format!(
-            "v_add_u32 v{lane}, {}, v{address}",
-            sums_at + first * unit_sums
+            "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
+            o + 4 * quad,
+            o + 4 * quad + 3,
+            quad_offset(quad)
         ));
-        out.line(&format!(
-            "global_load_dwordx2 v[{maxv}:{den}], v{pairs}, s[70:71] offset:{} scope:SCOPE_DEV",
-            first * unit_pairs
-        ));
-        // (a load's offset is 24 bits: the sums' addresses are added, the pairs' fit)
-        for quad in 0..quads {
-            out.line(&format!(
-                "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
-                o + 4 * quad,
-                o + 4 * quad + 3,
-                quad_offset(quad)
-            ));
-        }
-        // (a unit past the count published nothing: it is neither read nor folded, as an empty sum is left out)
-        let holds = |out: &mut Source, unit: usize, label: &str| {
-            out.line(&format!("s_cmp_le_u32 s84, {}", first + unit));
-            out.line(&format!("s_cbranch_scc1 {label}"));
-        };
-        for unit in 1..per_group {
-            let held = bank + 2 * (unit - 1);
-            holds(out, unit, &format!(".Lpair_read{}", first + unit));
-            out.line(&format!(
-                "global_load_dwordx2 v[{held}:{}], v{pairs}, s[70:71] offset:{} scope:SCOPE_DEV",
-                held + 1,
-                (first + unit) * unit_pairs
-            ));
-            out.label(&format!(".Lpair_read{}", first + unit));
-        }
-        out.line("s_waitcnt vmcnt(0)");
-        out.comment("the first unit: the largest maximum of the units, in unit order");
-        out.line(&format!("v_mov_b32 v{top}, v{maxv}"));
-        for unit in 1..per_group {
-            holds(out, unit, &format!(".Lpair_max{}", first + unit));
-            out.line(&format!(
-                "v_max_f32 v{top}, v{top}, v{}",
-                bank + 2 * (unit - 1)
-            ));
-            out.label(&format!(".Lpair_max{}", first + unit));
-        }
-        exponent(out, maxv);
-        out.line(&format!("v_mul_f32 v{den}, v{den}, v{factor}"));
-        for index in 0..8 * dim_tiles {
-            out.line(&format!("v_mul_f32 v{0}, v{0}, v{factor}", o + index));
-        }
-        for unit in 1..per_group {
-            let held = bank + 2 * (unit - 1);
-            out.comment(&format!("unit {}'s sums", first + unit));
-            holds(out, unit, &format!(".Lunit_folded{}", first + unit));
-            exponent(out, held);
-            out.line(&format!(
-                "v_add_u32 v{lane}, {}, v{address}",
-                sums_at + (first + unit) * unit_sums
-            ));
-            for start in (0..quads).step_by(batch) {
-                for quad in 0..batch {
-                    out.line(&format!(
-                        "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
-                        partial + 4 * quad,
-                        partial + 4 * quad + 3,
-                        quad_offset(start + quad)
-                    ));
-                }
-                out.line("s_waitcnt vmcnt(0)");
-                out.comment("a row this unit saw no key of is left out");
-                out.line(&format!("v_cmp_ne_u32_e32 vcc_lo, v{held}, v{negbig}"));
-                out.line(&format!("v_cmp_neq_f32_e64 s34, 0, v{}", held + 1));
-                out.line("s_or_b32 vcc_lo, vcc_lo, s34");
-                out.line("s_and_saveexec_b32 s35, vcc_lo");
-                if start == 0 {
-                    out.line(&format!("v_fmac_f32 v{den}, v{}, v{factor}", held + 1));
-                }
-                for index in 0..4 * batch {
-                    out.line(&format!(
-                        "v_fmac_f32 v{}, v{}, v{factor}",
-                        o + 4 * start + index,
-                        partial + index
-                    ));
-                }
-                out.line("s_mov_b32 exec_lo, s35");
-            }
-            out.label(&format!(".Lunit_folded{}", first + unit));
-        }
-        if group == 0 {
-            out.comment("**no unit of workgroup 1 holds a range**: its fold is an empty sum (maximum the walk's start, total");
-            out.comment("and sums zero), so the two workgroups' fold below is taken here with those values, in registers");
-            out.line(&format!("s_cmp_le_u32 s84, {per_group}"));
-            out.line("s_cbranch_scc1 .Lsecond_empty");
-            out.comment("workgroup 0's fold set aside where its first unit lay: its maximum the units' largest");
-            publish(out, "0", top, den);
-            out.line("s_wait_storecnt 0x0");
-        }
     }
-    out.comment("**the two workgroups' fold**, as the second of them folds: workgroup 0's from memory, scaled, and");
-    out.comment("workgroup 1's added in one rounding");
+    // (a unit past the count published nothing: it is neither read nor folded, as an empty sum is left out)
+    let holds = |out: &mut Source, unit: usize, label: &str| {
+        out.line(&format!("s_add_u32 s95, s92, {unit}"));
+        out.line("s_cmp_le_u32 s84, s95");
+        out.line(&format!("s_cbranch_scc1 {label}"));
+    };
+    for unit in 1..per_group {
+        let held = bank + 2 * (unit - 1);
+        holds(out, unit, &format!(".Lpair_read{unit}"));
+        out.line(&format!(
+            "global_load_dwordx2 v[{held}:{}], v{unit_pairs_at}, s[70:71] offset:{} scope:SCOPE_DEV",
+            held + 1,
+            unit * unit_pairs
+        ));
+        out.label(&format!(".Lpair_read{unit}"));
+    }
+    out.line("s_waitcnt vmcnt(0)");
+    out.comment("the first unit: the largest maximum of the units, in unit order");
+    out.line(&format!("v_mov_b32 v{top}, v{maxv}"));
+    for unit in 1..per_group {
+        holds(out, unit, &format!(".Lpair_max{unit}"));
+        out.line(&format!(
+            "v_max_f32 v{top}, v{top}, v{}",
+            bank + 2 * (unit - 1)
+        ));
+        out.label(&format!(".Lpair_max{unit}"));
+    }
+    exponent(out, maxv);
+    out.line(&format!("v_mul_f32 v{den}, v{den}, v{factor}"));
+    for index in 0..8 * dim_tiles {
+        out.line(&format!("v_mul_f32 v{0}, v{0}, v{factor}", o + index));
+    }
+    for unit in 1..per_group {
+        let held = bank + 2 * (unit - 1);
+        out.comment(&format!("the workgroup's unit {unit}'s sums"));
+        holds(out, unit, &format!(".Lunit_folded{unit}"));
+        exponent(out, held);
+        out.line(&format!("s_add_u32 s96, s93, {}", unit * unit_sums));
+        out.line(&format!("v_add_u32 v{lane}, s96, v{address}"));
+        for start in (0..quads).step_by(batch) {
+            for quad in 0..batch {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
+                    partial + 4 * quad,
+                    partial + 4 * quad + 3,
+                    quad_offset(start + quad)
+                ));
+            }
+            out.line("s_waitcnt vmcnt(0)");
+            out.comment("a row this unit saw no key of is left out");
+            out.line(&format!("v_cmp_ne_u32_e32 vcc_lo, v{held}, v{negbig}"));
+            out.line(&format!("v_cmp_neq_f32_e64 s34, 0, v{}", held + 1));
+            out.line("s_or_b32 vcc_lo, vcc_lo, s34");
+            out.line("s_and_saveexec_b32 s35, vcc_lo");
+            if start == 0 {
+                out.line(&format!("v_fmac_f32 v{den}, v{}, v{factor}", held + 1));
+            }
+            for index in 0..4 * batch {
+                out.line(&format!(
+                    "v_fmac_f32 v{}, v{}, v{factor}",
+                    o + 4 * start + index,
+                    partial + index
+                ));
+            }
+            out.line("s_mov_b32 exec_lo, s35");
+        }
+        out.label(&format!(".Lunit_folded{unit}"));
+    }
+    out.comment("workgroup 1, the last, stays in the walk's registers; every other is set aside where its first unit lay");
+    out.line("s_cmp_eq_u32 s91, 1");
+    out.line("s_cbranch_scc1 .Lgroups_folded");
+    publish(out, "s92", top, den);
+    out.line("s_wait_storecnt 0x0");
+    out.label(".Lgroup_next");
+    out.line("s_add_u32 s90, s90, 1");
+    out.line("s_branch .Lgroup_loop");
+    out.label(".Lgroups_folded");
+    out.comment("**the workgroups' fold**, as the last of them folds: workgroup 0's from memory, scaled, workgroup 1's added in");
+    out.comment("one rounding, then each workgroup of the deep walk that holds a range of the tile and saw a key of the row");
     out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
     let other = bank + 8;
     let (factor0, factor1, t) = (bank + 10, bank + 11, bank + 12);
+    let deep_holds = |out: &mut Source, group: usize, label: &str| {
+        out.line(&format!("s_cmp_le_u32 s84, {}", group * per_group));
+        out.line(&format!("s_cbranch_scc1 {label}"));
+    };
+    for group in 2..groups {
+        deep_holds(out, group, &format!(".Ldeep_pair{group}"));
+        out.line(&format!(
+            "global_load_dwordx2 v[{}:{}], v{pairs}, s[70:71] offset:{} scope:SCOPE_DEV",
+            deep_maximum(group),
+            deep_maximum(group) + 1,
+            group * per_group * unit_pairs
+        ));
+        out.label(&format!(".Ldeep_pair{group}"));
+    }
     out.line(&format!("v_add_u32 v{lane}, {sums_at}, v{address}"));
     let item = 8;
     let chunks = quads / item;
@@ -3793,6 +3988,14 @@ fn shared_fold(
     out.line(&format!("v_mov_b32 v{top}, 0xff800000"));
     out.line(&format!("v_max_f32 v{top}, v{top}, v{other}"));
     out.line(&format!("v_max_f32 v{top}, v{top}, v{maxv}"));
+    for group in 2..groups {
+        deep_holds(out, group, &format!(".Ldeep_top{group}"));
+        out.line(&format!(
+            "v_max_f32 v{top}, v{top}, v{}",
+            deep_maximum(group)
+        ));
+        out.label(&format!(".Ldeep_top{group}"));
+    }
     for (into, maximum) in [(factor0, other), (factor1, maxv)] {
         out.line(&format!("v_sub_f32 v{into}, v{maximum}, v{top}"));
         out.line(&format!("v_mul_f32 v{into}, 0x3fb8aa3b, v{into}"));
@@ -3818,12 +4021,58 @@ fn shared_fold(
             issue(out, chunk + 2);
         }
     }
+    for group in 2..groups {
+        let label = format!(".Ldeep_added{group}");
+        let (maximum, deep_factor) = (deep_maximum(group), bank + 4);
+        out.comment(&format!(
+            "the deep walk's workgroup {group} (its units {} onward), added in one rounding where it saw a key of the row",
+            group * per_group
+        ));
+        deep_holds(out, group, &label);
+        out.line(&format!("v_sub_f32 v{deep_factor}, v{maximum}, v{top}"));
+        out.line(&format!(
+            "v_mul_f32 v{deep_factor}, 0x3fb8aa3b, v{deep_factor}"
+        ));
+        out.line(&format!("v_exp_f32 v{deep_factor}, v{deep_factor}"));
+        out.line("s_nop 1");
+        out.line(&format!("v_cmp_ne_u32_e32 vcc_lo, v{maximum}, v{negbig}"));
+        out.line(&format!("v_cmp_neq_f32_e64 s34, 0, v{}", maximum + 1));
+        out.line("s_or_b32 vcc_lo, vcc_lo, s34");
+        out.line("s_and_saveexec_b32 s35, vcc_lo");
+        out.line(&format!(
+            "v_fmac_f32 v{den}, v{}, v{deep_factor}",
+            maximum + 1
+        ));
+        out.line(&format!(
+            "v_add_u32 v{lane}, {}, v{address}",
+            sums_at + group * per_group * unit_sums
+        ));
+        for chunk in 0..chunks {
+            for quad in 0..item {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
+                    partial + 4 * quad,
+                    partial + 4 * quad + 3,
+                    quad_offset(chunk * item + quad)
+                ));
+            }
+            out.line("s_wait_loadcnt 0x0");
+            for element in 0..4 * item {
+                out.line(&format!(
+                    "v_fmac_f32 v{}, v{}, v{deep_factor}",
+                    o + 4 * chunk * item + element,
+                    partial + element
+                ));
+            }
+        }
+        out.line("s_mov_b32 exec_lo, s35");
+        out.label(&label);
+    }
     out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
     out.line("s_branch .Lsecond_folded");
     out.label(".Lsecond_empty");
     out.comment("workgroup 0's fold (its maximum v{top}, total v{den}, sums in place) against workgroup 1's empty one: the");
     out.comment("same operations as the fold above, the second workgroup's maximum the walk's start and its sums zero");
-    let (factor0, factor1, t) = (bank + 10, bank + 11, bank + 12);
     out.line(&format!("v_mov_b32 v{other}, v{top}"));
     out.line(&format!("v_mov_b32 v{top}, 0xff800000"));
     out.line(&format!("v_max_f32 v{top}, v{top}, v{other}"));
@@ -3842,6 +4091,184 @@ fn shared_fold(
     }
     out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
     out.label(".Lsecond_folded");
+}
+
+/// The registers [`fold_slots`] works in.
+struct SlotRegisters {
+    o: usize,
+    maxv: usize,
+    den: usize,
+    /// Thirty-two registers a later workgroup's sums are loaded into, a chunk of eight quads at a time.
+    partial: usize,
+    /// The lane's address of its sums within a slot, and of its row's maximum and total.
+    address: usize,
+    pairs: usize,
+    /// Two registers the sums' addresses are made in.
+    lanes: (usize, usize),
+    /// Twelve registers: each workgroup's maximum and total, then each workgroup's factor.
+    bank: usize,
+    top: usize,
+    negbig: usize,
+}
+
+/// **The fold of a deep walk's workgroups from their folds set aside** (2026-12-08, [`DeepWalk`]): each workgroup's fold
+/// (its units folded as [`walk_fold`] folds a workgroup's pairs) lies in its slot (`slot_sums(g)` past the lane's sums
+/// address, `slot_pairs(g)` past its maximum's and total's), and the fold is [`spread_fold`]'s formula over every
+/// workgroup in order: the largest maximum, workgroup 0's total and sums scaled to it and rounded, workgroup 1's added in
+/// one rounding, then each later workgroup's added in one rounding where it holds a range of the tile (s84 past its first
+/// unit, `per_group` units a workgroup) and saw a key of the row. A row whose keys all lie below the depth, whose later
+/// workgroups are left out, answers the two workgroups' fold bit for bit.
+fn fold_slots(
+    out: &mut Source,
+    groups: usize,
+    per_group: usize,
+    slot_sums: &dyn Fn(usize) -> usize,
+    slot_pairs: &dyn Fn(usize) -> usize,
+    registers: SlotRegisters,
+    dim_tiles: usize,
+) {
+    let SlotRegisters {
+        o,
+        maxv,
+        den,
+        partial,
+        address,
+        pairs,
+        lanes: (first_lane, second_lane),
+        bank,
+        top,
+        negbig,
+    } = registers;
+    assert!((2..=4).contains(&groups) && den == maxv + 1);
+    let maximum = |group: usize| bank + 2 * group;
+    let factor = |group: usize| bank + 2 * groups + group;
+    let quads = 2 * dim_tiles;
+    let item = 8;
+    assert!(quads.is_multiple_of(item));
+    let quad_offset = |quad: usize| 64 * (quad / 2) + 16 * (quad % 2);
+    // a workgroup past the first two that holds no range of the tile is skipped
+    let holds = |out: &mut Source, group: usize, label: &str| {
+        if group >= 2 {
+            out.line(&format!("s_cmp_le_u32 s84, {}", group * per_group));
+            out.line(&format!("s_cbranch_scc1 {label}"));
+        }
+    };
+    // a row the workgroup saw no key of is left out (s35 the lanes before)
+    let saw = |out: &mut Source, group: usize| {
+        out.line(&format!(
+            "v_cmp_ne_u32_e32 vcc_lo, v{}, v{negbig}",
+            maximum(group)
+        ));
+        out.line(&format!(
+            "v_cmp_neq_f32_e64 s34, 0, v{}",
+            maximum(group) + 1
+        ));
+        out.line("s_or_b32 vcc_lo, vcc_lo, s34");
+        out.line("s_and_saveexec_b32 s35, vcc_lo");
+    };
+    out.comment("**the workgroups' fold from their folds set aside**: every maximum and total, then the largest maximum");
+    for group in 0..groups {
+        holds(out, group, &format!(".Lslot_pair{group}"));
+        out.line(&format!(
+            "global_load_dwordx2 v[{}:{}], v{pairs}, s[70:71] offset:{} scope:SCOPE_DEV",
+            maximum(group),
+            maximum(group) + 1,
+            slot_pairs(group)
+        ));
+        if group >= 2 {
+            out.label(&format!(".Lslot_pair{group}"));
+        }
+    }
+    out.line("s_wait_loadcnt 0x0");
+    out.line(&format!("v_mov_b32 v{top}, 0xff800000"));
+    for group in 0..groups {
+        holds(out, group, &format!(".Lslot_top{group}"));
+        out.line(&format!("v_max_f32 v{top}, v{top}, v{}", maximum(group)));
+        if group >= 2 {
+            out.label(&format!(".Lslot_top{group}"));
+        }
+    }
+    for group in 0..groups {
+        let into = factor(group);
+        out.line(&format!("v_sub_f32 v{into}, v{}, v{top}", maximum(group)));
+        out.line(&format!("v_mul_f32 v{into}, 0x3fb8aa3b, v{into}"));
+        out.line(&format!("v_exp_f32 v{into}, v{into}"));
+    }
+    out.line("s_nop 1");
+    out.comment("the total: workgroup 0's scaled, each later one's added in one rounding");
+    out.line(&format!(
+        "v_mul_f32 v{den}, v{}, v{}",
+        maximum(0) + 1,
+        factor(0)
+    ));
+    out.line(&format!(
+        "v_fmac_f32 v{den}, v{}, v{}",
+        maximum(1) + 1,
+        factor(1)
+    ));
+    for group in 2..groups {
+        holds(out, group, &format!(".Lslot_total{group}"));
+        saw(out, group);
+        out.line(&format!(
+            "v_fmac_f32 v{den}, v{}, v{}",
+            maximum(group) + 1,
+            factor(group)
+        ));
+        out.line("s_mov_b32 exec_lo, s35");
+        out.label(&format!(".Lslot_total{group}"));
+    }
+    let load = |out: &mut Source, lane: usize, group: usize, chunk: usize, into: usize| {
+        out.line(&format!(
+            "v_add_u32 v{lane}, {}, v{address}",
+            slot_sums(group)
+        ));
+        for quad in 0..item {
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v{lane}, s[70:71] offset:{} scope:SCOPE_DEV",
+                into + 4 * quad,
+                into + 4 * quad + 3,
+                quad_offset(chunk * item + quad)
+            ));
+        }
+    };
+    for chunk in 0..quads / item {
+        let mine = o + 4 * item * chunk;
+        out.comment(&format!("the sums' chunk {chunk}"));
+        load(out, first_lane, 0, chunk, mine);
+        load(out, second_lane, 1, chunk, partial);
+        out.line("s_wait_loadcnt 0x0");
+        for element in 0..4 * item {
+            out.line(&format!(
+                "v_mul_f32 v{0}, v{0}, v{1}",
+                mine + element,
+                factor(0)
+            ));
+            out.line(&format!(
+                "v_fmac_f32 v{}, v{}, v{}",
+                mine + element,
+                partial + element,
+                factor(1)
+            ));
+        }
+        for group in 2..groups {
+            let label = format!(".Lslot_sums{group}_{chunk}");
+            holds(out, group, &label);
+            load(out, first_lane, group, chunk, partial);
+            out.line("s_wait_loadcnt 0x0");
+            saw(out, group);
+            for element in 0..4 * item {
+                out.line(&format!(
+                    "v_fmac_f32 v{}, v{}, v{}",
+                    mine + element,
+                    partial + element,
+                    factor(group)
+                ));
+            }
+            out.line("s_mov_b32 exec_lo, s35");
+            out.label(&label);
+        }
+    }
+    out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
 }
 
 /// The registers [`spread_fold`] works in: the walk's accumulator, maximum and total, and those the walk no longer
@@ -3902,7 +4329,7 @@ fn spread_fold(
     geometry: Geometry,
     walk: Walk,
     registers: SpreadRegisters,
-    dim_tiles: usize,
+    (negbig, dim_tiles): (usize, usize),
     head_rows: bool,
 ) {
     let rows_of = head_rows.then_some(geometry.group);
@@ -3922,13 +4349,16 @@ fn spread_fold(
         maxv + 1,
         "the maximum and the total are one pair of registers"
     );
-    let groups = walk.groups;
+    let groups = walk.all_groups();
     let heads = geometry.heads;
     let stride = geometry.query_stride;
     let [pairs_at, sums_at, _] = gemma4_spread_layout(heads, geometry.head_dim, groups);
     let group_sums = GEMMA4_SPREAD_ROWS * stride * 4;
     let group_pairs = GEMMA4_SPREAD_ROWS * heads * 2 * 8;
-    assert_eq!(groups, 2, "the fold is the second of two workgroups'");
+    assert_eq!(
+        walk.groups, 2,
+        "the fold below the depth is the second of two workgroups'"
+    );
     // the top is the register [`walk_fold`] leaves its largest maximum in
     let (top, one, old) = (free + 1, free + 2, free + 3);
     // the wave row's register once the addresses are made of it
@@ -3938,6 +4368,32 @@ fn spread_fold(
     assert!(quads.is_multiple_of(batch));
     // quad q of a lane's sums: the dimension tile q / 2, its first or second four
     let quad_offset = |quad: usize| 64 * (quad / 2) + 16 * (quad % 2);
+    // the workgroup's sums at its wave rows of its slot, by the lanes of the seat's rows, the maximum and total once a
+    // row (`lane` the address register, the row's token in it on entry)
+    let publish = |out: &mut Source, lane: usize| {
+        out.line(&format!("s_mul_i32 s75, s68, {group_sums}"));
+        out.line(&format!("s_add_u32 s75, s75, {sums_at}"));
+        out.line(&format!("s_mul_i32 s76, s68, {group_pairs}"));
+        out.line("s_mov_b32 s78, exec_lo");
+        out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{lane}"));
+        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+        out.line(&format!("v_add_u32 v{lane}, s75, v{address}"));
+        for quad in 0..quads {
+            out.line(&format!(
+                "global_store_dwordx4 v{lane}, v[{}:{}], s[70:71] offset:{} scope:SCOPE_DEV",
+                o + 4 * quad,
+                o + 4 * quad + 3,
+                quad_offset(quad)
+            ));
+        }
+        out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v3");
+        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+        out.line(&format!("v_add_u32 v{lane}, s76, v{pairs}"));
+        out.line(&format!(
+            "global_store_dwordx2 v{lane}, v[{maxv}:{den}], s[70:71] scope:SCOPE_DEV"
+        ));
+        out.line("s_mov_b32 exec_lo, s78");
+    };
     out.comment("the workgroup's fold scaled its sums to the largest maximum of its units, which it left in the");
     out.comment("top register and not in the maximum's: that is the maximum it publishes");
     out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
@@ -3974,6 +4430,13 @@ fn spread_fold(
     out.line("s_add_u32 s79, s79, s77");
     out.line("s_lshl_b32 s79, s79, 2");
     out.line(&format!("v_mov_b32 v{counter}, s79"));
+    if walk.deep.is_some() {
+        out.comment("**a unit of the deep walk holds a range of the tile** (s84 the units that do): every workgroup that holds");
+        out.comment("one publishes its fold, and the last of them folds them all (below)");
+        holding_units(out, walk, "s84");
+        out.line(&format!("s_cmp_gt_u32 s84, {}", walk.units()));
+        out.line("s_cbranch_scc1 .Lspread_deep");
+    }
     out.comment("**arrival first**: the first of the two workgroups publishes, the second folds");
     out.line(&format!("v_mov_b32 v{one}, 1"));
     out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
@@ -3989,28 +4452,7 @@ fn spread_fold(
     out.line("s_cbranch_scc1 .Lspread_second");
     out.comment("the first: its sums at its wave rows of its workgroup's slot, by the lanes of the seat's rows,");
     out.comment("the maximum and total once a row");
-    out.line(&format!("s_mul_i32 s75, s68, {group_sums}"));
-    out.line(&format!("s_add_u32 s75, s75, {sums_at}"));
-    out.line(&format!("s_mul_i32 s76, s68, {group_pairs}"));
-    out.line("s_mov_b32 s78, exec_lo");
-    out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{row}"));
-    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
-    out.line(&format!("v_add_u32 v{row}, s75, v{address}"));
-    for quad in 0..quads {
-        out.line(&format!(
-            "global_store_dwordx4 v{row}, v[{}:{}], s[70:71] offset:{} scope:SCOPE_DEV",
-            o + 4 * quad,
-            o + 4 * quad + 3,
-            quad_offset(quad)
-        ));
-    }
-    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v3");
-    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
-    out.line(&format!("v_add_u32 v{row}, s76, v{pairs}"));
-    out.line(&format!(
-        "global_store_dwordx2 v{row}, v[{maxv}:{den}], s[70:71] scope:SCOPE_DEV"
-    ));
-    out.line("s_mov_b32 exec_lo, s78");
+    publish(out, row);
     out.comment(
         "published before announced: a release at device scope, then the counter's second step",
     );
@@ -4155,9 +4597,71 @@ fn spread_fold(
             }
         }
         out.line(&format!("v_mov_b32 v{maxv}, v{top}"));
-        if own == 0 {
+        if own == 0 || walk.deep.is_some() {
             out.line("s_branch .Lspread_folded");
         }
+    }
+    if let Some(deep) = walk.deep {
+        let per_group = walk.pairs;
+        out.label(".Lspread_deep");
+        out.comment("**past the depth**: this workgroup's fold published, then its arrival; the last of the workgroups that");
+        out.comment(
+            "hold a range of the tile (s84 over the pairs a workgroup, rounded up) folds them all",
+        );
+        out.line(&format!("v_mov_b32 v{}, v{row}", row + 2));
+        publish(out, row + 2);
+        out.line("global_wb scope:SCOPE_DEV");
+        out.line("s_wait_storecnt 0x0");
+        out.line(&format!("v_mov_b32 v{one}, 1"));
+        out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+        out.line("s_mov_b32 s80, exec_lo");
+        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+        out.line(&format!(
+            "global_atomic_add_u32 v{old}, v{counter}, v{one}, s[70:71] th:TH_ATOMIC_RETURN scope:SCOPE_DEV"
+        ));
+        out.line("s_wait_loadcnt 0x0");
+        out.line("s_mov_b32 exec_lo, s80");
+        out.line(&format!("v_readfirstlane_b32 s81, v{old}"));
+        out.line(&format!("s_add_u32 s85, s84, {}", per_group - 1));
+        out.line(&format!("s_lshr_b32 s85, s85, {}", per_group.ilog2()));
+        out.line("s_sub_u32 s85, s85, 1");
+        out.line("s_cmp_eq_u32 s81, s85");
+        out.line("s_cbranch_scc1 .Lspread_deep_last");
+        out.line("s_endpgm");
+        out.label(".Lspread_deep_last");
+        out.comment(
+            "an acquire at device scope: what every workgroup published; the counter back to zero",
+        );
+        out.line("global_inv scope:SCOPE_DEV");
+        out.line("s_wait_loadcnt 0x0");
+        out.line(&format!("v_mov_b32 v{one}, 0"));
+        out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v1");
+        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+        out.line(&format!(
+            "global_store_dword v{counter}, v{one}, s[70:71] scope:SCOPE_DEV"
+        ));
+        out.line("s_mov_b32 exec_lo, s80");
+        assert!(bank_len >= 12);
+        fold_slots(
+            out,
+            deep.units / per_group,
+            per_group,
+            &|group| sums_at + group * group_sums,
+            &|group| group * group_pairs,
+            SlotRegisters {
+                o,
+                maxv,
+                den,
+                partial,
+                address,
+                pairs,
+                lanes: (row + 2, row + 3),
+                bank,
+                top,
+                negbig,
+            },
+            dim_tiles,
+        );
     }
     out.label(".Lspread_folded");
 }

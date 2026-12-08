@@ -731,7 +731,45 @@ fn the_engines_logits_answer_the_gfx1201_golden() {
     for (model, golden) in GOLDEN {
         moved += golden_moved(&context, model, golden);
     }
+    moved += deep_golden_moved(&context);
     assert_eq!(moved, 0, "a golden digest moved");
+}
+
+/// **The 31B's deep golden** (2026-12-08, the deep walk of `gemma4_walk_rule`): the digest of every logits row's bits, each
+/// row finite, for a prompt of 8,300 tokens in steps of 512 with four decode tokens after it, its last rows and its
+/// decode rows past the full layers' depth of 8,192 positions (their keys from there walked by sixteen units); frozen
+/// from card 0 (an R9700, gfx1201) on 2026-12-08 from finite rows. The deep walk moved no other digest: every row of
+/// the two cases above lies below the depth.
+const THIRTY_ONE_DEEP: u64 = 0xcd26_bf0d_b97d_73d5;
+
+/// The digest of [`THIRTY_ONE_DEEP`]'s case: 1 where it moved.
+fn deep_golden_moved(context: &NativeContext) -> usize {
+    let image = Image::read(THIRTY_ONE);
+    let mut engine = image.engine(
+        context,
+        PoolSize {
+            blocks: 640,
+            seats: 1,
+            positions: 8320,
+        },
+    );
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for (row, values) in seat_rows(&mut engine, &tokens(8300, 37), 512, &tokens(4, 41))
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            values.iter().all(|value| value.is_finite()),
+            "deep row {row}"
+        );
+        for byte in values.iter().flat_map(|value| value.to_le_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    println!(
+        "gemma4_golden model={THIRTY_ONE} case=tokens-8300 digest={hash:#018x} frozen={THIRTY_ONE_DEEP:#018x}"
+    );
+    usize::from(hash != THIRTY_ONE_DEEP)
 }
 
 /// The digests of `model`'s cases against `golden`: how many moved.

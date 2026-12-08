@@ -33,8 +33,8 @@
         s_bfm_b32 s19, s15, 0
         s_and_b32 s19, ttmp9, s19
         // s68 the workgroup of the head's spread walk, then the tile and the head
-        s_and_b32 s68, s19, 1
-        s_lshr_b32 s19, s19, 1
+        s_and_b32 s68, s19, 3
+        s_lshr_b32 s19, s19, 2
         // s30 the tile, s20 the first query head of the key head the tile's rows read
         s_lshr_b32 s30, s19, 2
         s_and_b32 s20, 3, s19
@@ -45,6 +45,28 @@
         s_cbranch_scc1 .Lseat_tile
         s_endpgm
 .Lseat_tile:
+        // **a unit with no range of its tile ends at once**: its key tiles start past every row's last key, so
+        // it would publish an empty sum that the fold leaves out of every row; the fold counts only the units
+        // that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile); a head-rows
+        // workgroup of the first two always runs, one past them (the deep walk's) is its first unit's
+        s_add_u32 s58, s14, s21
+        s_add_u32 s58, s58, 1
+        s_add_u32 s59, s14, s16
+        s_sub_u32 s59, s59, 1
+        s_min_u32 s58, s58, s59
+        s_lshr_b32 s58, s58, 4
+        s_add_u32 s58, s58, 1
+        s_mul_i32 s89, s68, 4
+        s_cmp_lt_u32 s68, 2
+        s_cbranch_scc1 .Lunit_holds
+        s_mul_i32 s59, s89, 8
+        s_cmp_ge_u32 s89, 8
+        s_cselect_b32 s86, 512, 0
+        s_add_u32 s59, s59, s86
+        s_cmp_lt_u32 s59, s58
+        s_cbranch_scc1 .Lunit_holds
+        s_endpgm
+.Lunit_holds:
         // the key head these query heads share
         s_lshr_b32 s31, s20, 3
         s_mul_i32 s22, s31, 512
@@ -478,17 +500,40 @@
         // pair starts at its first, s27 the tile and s26 its position. s56 is the iterations
         // every pair of the workgroup steps through, its first pair's tile count, s57 the iteration.
         s_mul_i32 s27, s69, 8
+        s_cmp_ge_u32 s69, 8
+        s_cselect_b32 s86, 512, 0
+        s_add_u32 s27, s27, s86
         s_lshl_b32 s26, s27, 4
-        s_lshr_b32 s56, s25, 6
-        s_lshl_b32 s56, s56, 3
-        s_and_b32 s57, s25, 63
-        // the tiles of the last cycle past the ranges of the workgroups before this one
+        // **the deep walk's count**: the first unit's tiles below the depth (none past the first units), then
+        // its tiles of the cycles of the deep walk's units past it
         s_mul_i32 s72, s68, 32
+        s_min_u32 s87, s25, 512
+        s_lshr_b32 s56, s87, 6
+        s_lshl_b32 s56, s56, 3
+        s_and_b32 s57, s87, 63
         s_sub_i32 s57, s57, s72
         s_max_i32 s57, s57, 0
         s_min_u32 s57, s57, 8
         s_add_u32 s56, s56, s57
+        s_cmp_ge_u32 s72, 64
+        s_cselect_b32 s56, 0, s56
+        s_sub_i32 s87, s25, 512
+        s_max_i32 s87, s87, 0
+        s_lshr_b32 s88, s87, 7
+        s_lshl_b32 s88, s88, 3
+        s_and_b32 s57, s87, 127
+        s_sub_i32 s57, s57, s72
+        s_max_i32 s57, s57, 0
+        s_min_u32 s57, s57, 8
+        s_add_u32 s56, s56, s88
+        s_add_u32 s56, s56, s57
         s_mov_b32 s57, 0
+        // the first tile's block entry, a tile ahead of its walk (s99)
+        s_cmp_lt_u32 s27, s25
+        s_cbranch_scc0 .Lentry_first
+        s_lshl_b32 s42, s27, 2
+        s_load_dword s99, s[40:41], s42
+.Lentry_first:
 .Lkeytile:
         // a pair past its last range steps through the exchange's barriers alone
         s_cmp_ge_u32 s27, s25
@@ -497,11 +542,26 @@
         // is sixteen positions, and the walk starts at zero, so a tile is exactly one block and
         // one entry places it; the lane's own part is added to it and nothing is
         // advanced from tile to tile.
-        s_lshr_b32 s42, s26, 4
-        s_lshl_b32 s42, s42, 2
-        s_load_dword s43, s[40:41], s42
+        // this tile's entry, read a tile ahead; the next tile's asked for now (s98 that tile)
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
+        s_mov_b32 s43, s99
+        s_add_u32 s98, s27, 1
+        s_and_b32 s59, s98, 7
+        s_cmp_eq_u32 s59, 0
+        s_cselect_b32 s59, 56, 0
+        // past the depth the deep walk's units step further (the first units' step lands on their first deep range)
+        s_cmp_gt_u32 s98, 512
+        s_cselect_b32 s86, 64, 0
+        s_cmp_eq_u32 s59, 0
+        s_cselect_b32 s86, 0, s86
+        s_add_u32 s98, s98, s86
+        s_add_u32 s98, s98, s59
+        s_cmp_lt_u32 s98, s25
+        s_cbranch_scc0 .Lentry_next
+        s_lshl_b32 s42, s98, 2
+        s_load_dword s99, s[40:41], s42
+.Lentry_next:
         // **the block's bytes in 64 bits**: block · 16 · the row's bytes passes 2^32 past the
         // pool's first 2^32 bytes, so the tile's key and value bases are 64-bit sums of their
         // arenas' bases, s[36:37] and s[38:39], and the lane's part stays the 32-bit offset
@@ -690,6 +750,7 @@
         ds_store_b128 v248, v[200:203]
         ds_store_b128 v248, v[204:207] offset:16
         s_wait_dscnt 0x0
+        s_wait_kmcnt 0x0
         s_barrier_signal -1
         s_barrier_wait -1
         v_xor_b32 v248, 1024, v248
@@ -1246,6 +1307,12 @@
         s_and_b32 s59, s27, 7
         s_cmp_eq_u32 s59, 0
         s_cselect_b32 s59, 56, 0
+        // past the depth the deep walk's units step further (the first units' step lands on their first deep range)
+        s_cmp_gt_u32 s27, 512
+        s_cselect_b32 s86, 64, 0
+        s_cmp_eq_u32 s59, 0
+        s_cselect_b32 s86, 0, s86
+        s_add_u32 s27, s27, s86
         s_add_u32 s27, s27, s59
         s_lshl_b32 s26, s27, 4
 .Lnext:
@@ -2143,6 +2210,18 @@
         s_add_u32 s79, s79, s77
         s_lshl_b32 s79, s79, 2
         v_mov_b32 v249, s79
+        // **a unit of the deep walk holds a range of the tile** (s84 the units that do): every workgroup that holds
+        // one publishes its fold, and the last of them folds them all (below)
+        s_add_u32 s88, s25, 7
+        s_lshr_b32 s88, s88, 3
+        s_min_u32 s84, s88, 8
+        s_sub_i32 s87, s88, 64
+        s_max_i32 s87, s87, 8
+        s_min_u32 s87, s87, 16
+        s_cmp_gt_u32 s88, 64
+        s_cselect_b32 s84, s87, s84
+        s_cmp_gt_u32 s84, 8
+        s_cbranch_scc1 .Lspread_deep
         // **arrival first**: the first of the two workgroups publishes, the second folds
         v_mov_b32 v202, 1
         v_cmp_eq_u32_e32 vcc_lo, 0, v1
@@ -2157,7 +2236,7 @@
         // the first: its sums at its wave rows of its workgroup's slot, by the lanes of the seat's rows,
         // the maximum and total once a row
         s_mul_i32 s75, s68, 16777216
-        s_add_u32 s75, s75, 327680
+        s_add_u32 s75, s75, 589824
         s_mul_i32 s76, s68, 131072
         s_mov_b32 s78, exec_lo
         v_cmp_gt_u32_e32 vcc_lo, s16, v248
@@ -2235,7 +2314,7 @@
         // the other workgroup's slot: s75 its sums, s76 its maxima and totals
         s_sub_u32 s74, 1, s68
         s_mul_i32 s75, s74, 16777216
-        s_add_u32 s75, s75, 327680
+        s_add_u32 s75, s75, 589824
         s_mul_i32 s76, s74, 131072
         v_add_u32 v248, s75, v242
         v_add_u32 v243, s76, v243
@@ -2841,6 +2920,874 @@
         v_fma_f32 v198, v198, v211, v70
         v_mul_f32 v71, v71, v210
         v_fma_f32 v199, v199, v211, v71
+        v_mov_b32 v240, v201
+        s_branch .Lspread_folded
+.Lspread_deep:
+        // **past the depth**: this workgroup's fold published, then its arrival; the last of the workgroups that
+        // hold a range of the tile (s84 over the pairs a workgroup, rounded up) folds them all
+        v_mov_b32 v250, v248
+        s_mul_i32 s75, s68, 16777216
+        s_add_u32 s75, s75, 589824
+        s_mul_i32 s76, s68, 131072
+        s_mov_b32 s78, exec_lo
+        v_cmp_gt_u32_e32 vcc_lo, s16, v250
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        v_add_u32 v250, s75, v242
+        global_store_dwordx4 v250, v[72:75], s[70:71] offset:0 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[76:79], s[70:71] offset:16 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[80:83], s[70:71] offset:64 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[84:87], s[70:71] offset:80 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[88:91], s[70:71] offset:128 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[92:95], s[70:71] offset:144 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[96:99], s[70:71] offset:192 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[100:103], s[70:71] offset:208 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[104:107], s[70:71] offset:256 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[108:111], s[70:71] offset:272 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[112:115], s[70:71] offset:320 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[116:119], s[70:71] offset:336 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[120:123], s[70:71] offset:384 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[124:127], s[70:71] offset:400 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[128:131], s[70:71] offset:448 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[132:135], s[70:71] offset:464 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[136:139], s[70:71] offset:512 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[140:143], s[70:71] offset:528 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[144:147], s[70:71] offset:576 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[148:151], s[70:71] offset:592 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[152:155], s[70:71] offset:640 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[156:159], s[70:71] offset:656 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[160:163], s[70:71] offset:704 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[164:167], s[70:71] offset:720 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[168:171], s[70:71] offset:768 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[172:175], s[70:71] offset:784 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[176:179], s[70:71] offset:832 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[180:183], s[70:71] offset:848 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[184:187], s[70:71] offset:896 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[188:191], s[70:71] offset:912 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[192:195], s[70:71] offset:960 scope:SCOPE_DEV
+        global_store_dwordx4 v250, v[196:199], s[70:71] offset:976 scope:SCOPE_DEV
+        v_cmp_eq_u32_e32 vcc_lo, 0, v3
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        v_add_u32 v250, s76, v243
+        global_store_dwordx2 v250, v[240:241], s[70:71] scope:SCOPE_DEV
+        s_mov_b32 exec_lo, s78
+        global_wb scope:SCOPE_DEV
+        s_wait_storecnt 0x0
+        v_mov_b32 v202, 1
+        v_cmp_eq_u32_e32 vcc_lo, 0, v1
+        s_mov_b32 s80, exec_lo
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        global_atomic_add_u32 v203, v249, v202, s[70:71] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        s_mov_b32 exec_lo, s80
+        v_readfirstlane_b32 s81, v203
+        s_add_u32 s85, s84, 3
+        s_lshr_b32 s85, s85, 2
+        s_sub_u32 s85, s85, 1
+        s_cmp_eq_u32 s81, s85
+        s_cbranch_scc1 .Lspread_deep_last
+        s_endpgm
+.Lspread_deep_last:
+        // an acquire at device scope: what every workgroup published; the counter back to zero
+        global_inv scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mov_b32 v202, 0
+        v_cmp_eq_u32_e32 vcc_lo, 0, v1
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        global_store_dword v249, v202, s[70:71] scope:SCOPE_DEV
+        s_mov_b32 exec_lo, s80
+        // **the workgroups' fold from their folds set aside**: every maximum and total, then the largest maximum
+        global_load_dwordx2 v[208:209], v243, s[70:71] offset:0 scope:SCOPE_DEV
+        global_load_dwordx2 v[210:211], v243, s[70:71] offset:131072 scope:SCOPE_DEV
+        s_cmp_le_u32 s84, 8
+        s_cbranch_scc1 .Lslot_pair2
+        global_load_dwordx2 v[212:213], v243, s[70:71] offset:262144 scope:SCOPE_DEV
+.Lslot_pair2:
+        s_cmp_le_u32 s84, 12
+        s_cbranch_scc1 .Lslot_pair3
+        global_load_dwordx2 v[214:215], v243, s[70:71] offset:393216 scope:SCOPE_DEV
+.Lslot_pair3:
+        s_wait_loadcnt 0x0
+        v_mov_b32 v201, 0xff800000
+        v_max_f32 v201, v201, v208
+        v_max_f32 v201, v201, v210
+        s_cmp_le_u32 s84, 8
+        s_cbranch_scc1 .Lslot_top2
+        v_max_f32 v201, v201, v212
+.Lslot_top2:
+        s_cmp_le_u32 s84, 12
+        s_cbranch_scc1 .Lslot_top3
+        v_max_f32 v201, v201, v214
+.Lslot_top3:
+        v_sub_f32 v216, v208, v201
+        v_mul_f32 v216, 0x3fb8aa3b, v216
+        v_exp_f32 v216, v216
+        v_sub_f32 v217, v210, v201
+        v_mul_f32 v217, 0x3fb8aa3b, v217
+        v_exp_f32 v217, v217
+        v_sub_f32 v218, v212, v201
+        v_mul_f32 v218, 0x3fb8aa3b, v218
+        v_exp_f32 v218, v218
+        v_sub_f32 v219, v214, v201
+        v_mul_f32 v219, 0x3fb8aa3b, v219
+        v_exp_f32 v219, v219
+        s_nop 1
+        // the total: workgroup 0's scaled, each later one's added in one rounding
+        v_mul_f32 v241, v209, v216
+        v_fmac_f32 v241, v211, v217
+        s_cmp_le_u32 s84, 8
+        s_cbranch_scc1 .Lslot_total2
+        v_cmp_ne_u32_e32 vcc_lo, v212, v247
+        v_cmp_neq_f32_e64 s34, 0, v213
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v241, v213, v218
+        s_mov_b32 exec_lo, s35
+.Lslot_total2:
+        s_cmp_le_u32 s84, 12
+        s_cbranch_scc1 .Lslot_total3
+        v_cmp_ne_u32_e32 vcc_lo, v214, v247
+        v_cmp_neq_f32_e64 s34, 0, v215
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v241, v215, v219
+        s_mov_b32 exec_lo, s35
+.Lslot_total3:
+        // the sums' chunk 0
+        v_add_u32 v250, 589824, v242
+        global_load_dwordx4 v[72:75], v250, s[70:71] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[76:79], v250, s[70:71] offset:16 scope:SCOPE_DEV
+        global_load_dwordx4 v[80:83], v250, s[70:71] offset:64 scope:SCOPE_DEV
+        global_load_dwordx4 v[84:87], v250, s[70:71] offset:80 scope:SCOPE_DEV
+        global_load_dwordx4 v[88:91], v250, s[70:71] offset:128 scope:SCOPE_DEV
+        global_load_dwordx4 v[92:95], v250, s[70:71] offset:144 scope:SCOPE_DEV
+        global_load_dwordx4 v[96:99], v250, s[70:71] offset:192 scope:SCOPE_DEV
+        global_load_dwordx4 v[100:103], v250, s[70:71] offset:208 scope:SCOPE_DEV
+        v_add_u32 v251, 17367040, v242
+        global_load_dwordx4 v[8:11], v251, s[70:71] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v251, s[70:71] offset:16 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v251, s[70:71] offset:64 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v251, s[70:71] offset:80 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v251, s[70:71] offset:128 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v251, s[70:71] offset:144 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v251, s[70:71] offset:192 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v251, s[70:71] offset:208 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v72, v72, v216
+        v_fmac_f32 v72, v8, v217
+        v_mul_f32 v73, v73, v216
+        v_fmac_f32 v73, v9, v217
+        v_mul_f32 v74, v74, v216
+        v_fmac_f32 v74, v10, v217
+        v_mul_f32 v75, v75, v216
+        v_fmac_f32 v75, v11, v217
+        v_mul_f32 v76, v76, v216
+        v_fmac_f32 v76, v12, v217
+        v_mul_f32 v77, v77, v216
+        v_fmac_f32 v77, v13, v217
+        v_mul_f32 v78, v78, v216
+        v_fmac_f32 v78, v14, v217
+        v_mul_f32 v79, v79, v216
+        v_fmac_f32 v79, v15, v217
+        v_mul_f32 v80, v80, v216
+        v_fmac_f32 v80, v16, v217
+        v_mul_f32 v81, v81, v216
+        v_fmac_f32 v81, v17, v217
+        v_mul_f32 v82, v82, v216
+        v_fmac_f32 v82, v18, v217
+        v_mul_f32 v83, v83, v216
+        v_fmac_f32 v83, v19, v217
+        v_mul_f32 v84, v84, v216
+        v_fmac_f32 v84, v20, v217
+        v_mul_f32 v85, v85, v216
+        v_fmac_f32 v85, v21, v217
+        v_mul_f32 v86, v86, v216
+        v_fmac_f32 v86, v22, v217
+        v_mul_f32 v87, v87, v216
+        v_fmac_f32 v87, v23, v217
+        v_mul_f32 v88, v88, v216
+        v_fmac_f32 v88, v24, v217
+        v_mul_f32 v89, v89, v216
+        v_fmac_f32 v89, v25, v217
+        v_mul_f32 v90, v90, v216
+        v_fmac_f32 v90, v26, v217
+        v_mul_f32 v91, v91, v216
+        v_fmac_f32 v91, v27, v217
+        v_mul_f32 v92, v92, v216
+        v_fmac_f32 v92, v28, v217
+        v_mul_f32 v93, v93, v216
+        v_fmac_f32 v93, v29, v217
+        v_mul_f32 v94, v94, v216
+        v_fmac_f32 v94, v30, v217
+        v_mul_f32 v95, v95, v216
+        v_fmac_f32 v95, v31, v217
+        v_mul_f32 v96, v96, v216
+        v_fmac_f32 v96, v32, v217
+        v_mul_f32 v97, v97, v216
+        v_fmac_f32 v97, v33, v217
+        v_mul_f32 v98, v98, v216
+        v_fmac_f32 v98, v34, v217
+        v_mul_f32 v99, v99, v216
+        v_fmac_f32 v99, v35, v217
+        v_mul_f32 v100, v100, v216
+        v_fmac_f32 v100, v36, v217
+        v_mul_f32 v101, v101, v216
+        v_fmac_f32 v101, v37, v217
+        v_mul_f32 v102, v102, v216
+        v_fmac_f32 v102, v38, v217
+        v_mul_f32 v103, v103, v216
+        v_fmac_f32 v103, v39, v217
+        s_cmp_le_u32 s84, 8
+        s_cbranch_scc1 .Lslot_sums2_0
+        v_add_u32 v250, 34144256, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:16 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:64 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:80 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:128 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:144 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:192 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:208 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v212, v247
+        v_cmp_neq_f32_e64 s34, 0, v213
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v72, v8, v218
+        v_fmac_f32 v73, v9, v218
+        v_fmac_f32 v74, v10, v218
+        v_fmac_f32 v75, v11, v218
+        v_fmac_f32 v76, v12, v218
+        v_fmac_f32 v77, v13, v218
+        v_fmac_f32 v78, v14, v218
+        v_fmac_f32 v79, v15, v218
+        v_fmac_f32 v80, v16, v218
+        v_fmac_f32 v81, v17, v218
+        v_fmac_f32 v82, v18, v218
+        v_fmac_f32 v83, v19, v218
+        v_fmac_f32 v84, v20, v218
+        v_fmac_f32 v85, v21, v218
+        v_fmac_f32 v86, v22, v218
+        v_fmac_f32 v87, v23, v218
+        v_fmac_f32 v88, v24, v218
+        v_fmac_f32 v89, v25, v218
+        v_fmac_f32 v90, v26, v218
+        v_fmac_f32 v91, v27, v218
+        v_fmac_f32 v92, v28, v218
+        v_fmac_f32 v93, v29, v218
+        v_fmac_f32 v94, v30, v218
+        v_fmac_f32 v95, v31, v218
+        v_fmac_f32 v96, v32, v218
+        v_fmac_f32 v97, v33, v218
+        v_fmac_f32 v98, v34, v218
+        v_fmac_f32 v99, v35, v218
+        v_fmac_f32 v100, v36, v218
+        v_fmac_f32 v101, v37, v218
+        v_fmac_f32 v102, v38, v218
+        v_fmac_f32 v103, v39, v218
+        s_mov_b32 exec_lo, s35
+.Lslot_sums2_0:
+        s_cmp_le_u32 s84, 12
+        s_cbranch_scc1 .Lslot_sums3_0
+        v_add_u32 v250, 50921472, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:16 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:64 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:80 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:128 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:144 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:192 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:208 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v214, v247
+        v_cmp_neq_f32_e64 s34, 0, v215
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v72, v8, v219
+        v_fmac_f32 v73, v9, v219
+        v_fmac_f32 v74, v10, v219
+        v_fmac_f32 v75, v11, v219
+        v_fmac_f32 v76, v12, v219
+        v_fmac_f32 v77, v13, v219
+        v_fmac_f32 v78, v14, v219
+        v_fmac_f32 v79, v15, v219
+        v_fmac_f32 v80, v16, v219
+        v_fmac_f32 v81, v17, v219
+        v_fmac_f32 v82, v18, v219
+        v_fmac_f32 v83, v19, v219
+        v_fmac_f32 v84, v20, v219
+        v_fmac_f32 v85, v21, v219
+        v_fmac_f32 v86, v22, v219
+        v_fmac_f32 v87, v23, v219
+        v_fmac_f32 v88, v24, v219
+        v_fmac_f32 v89, v25, v219
+        v_fmac_f32 v90, v26, v219
+        v_fmac_f32 v91, v27, v219
+        v_fmac_f32 v92, v28, v219
+        v_fmac_f32 v93, v29, v219
+        v_fmac_f32 v94, v30, v219
+        v_fmac_f32 v95, v31, v219
+        v_fmac_f32 v96, v32, v219
+        v_fmac_f32 v97, v33, v219
+        v_fmac_f32 v98, v34, v219
+        v_fmac_f32 v99, v35, v219
+        v_fmac_f32 v100, v36, v219
+        v_fmac_f32 v101, v37, v219
+        v_fmac_f32 v102, v38, v219
+        v_fmac_f32 v103, v39, v219
+        s_mov_b32 exec_lo, s35
+.Lslot_sums3_0:
+        // the sums' chunk 1
+        v_add_u32 v250, 589824, v242
+        global_load_dwordx4 v[104:107], v250, s[70:71] offset:256 scope:SCOPE_DEV
+        global_load_dwordx4 v[108:111], v250, s[70:71] offset:272 scope:SCOPE_DEV
+        global_load_dwordx4 v[112:115], v250, s[70:71] offset:320 scope:SCOPE_DEV
+        global_load_dwordx4 v[116:119], v250, s[70:71] offset:336 scope:SCOPE_DEV
+        global_load_dwordx4 v[120:123], v250, s[70:71] offset:384 scope:SCOPE_DEV
+        global_load_dwordx4 v[124:127], v250, s[70:71] offset:400 scope:SCOPE_DEV
+        global_load_dwordx4 v[128:131], v250, s[70:71] offset:448 scope:SCOPE_DEV
+        global_load_dwordx4 v[132:135], v250, s[70:71] offset:464 scope:SCOPE_DEV
+        v_add_u32 v251, 17367040, v242
+        global_load_dwordx4 v[8:11], v251, s[70:71] offset:256 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v251, s[70:71] offset:272 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v251, s[70:71] offset:320 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v251, s[70:71] offset:336 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v251, s[70:71] offset:384 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v251, s[70:71] offset:400 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v251, s[70:71] offset:448 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v251, s[70:71] offset:464 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v104, v104, v216
+        v_fmac_f32 v104, v8, v217
+        v_mul_f32 v105, v105, v216
+        v_fmac_f32 v105, v9, v217
+        v_mul_f32 v106, v106, v216
+        v_fmac_f32 v106, v10, v217
+        v_mul_f32 v107, v107, v216
+        v_fmac_f32 v107, v11, v217
+        v_mul_f32 v108, v108, v216
+        v_fmac_f32 v108, v12, v217
+        v_mul_f32 v109, v109, v216
+        v_fmac_f32 v109, v13, v217
+        v_mul_f32 v110, v110, v216
+        v_fmac_f32 v110, v14, v217
+        v_mul_f32 v111, v111, v216
+        v_fmac_f32 v111, v15, v217
+        v_mul_f32 v112, v112, v216
+        v_fmac_f32 v112, v16, v217
+        v_mul_f32 v113, v113, v216
+        v_fmac_f32 v113, v17, v217
+        v_mul_f32 v114, v114, v216
+        v_fmac_f32 v114, v18, v217
+        v_mul_f32 v115, v115, v216
+        v_fmac_f32 v115, v19, v217
+        v_mul_f32 v116, v116, v216
+        v_fmac_f32 v116, v20, v217
+        v_mul_f32 v117, v117, v216
+        v_fmac_f32 v117, v21, v217
+        v_mul_f32 v118, v118, v216
+        v_fmac_f32 v118, v22, v217
+        v_mul_f32 v119, v119, v216
+        v_fmac_f32 v119, v23, v217
+        v_mul_f32 v120, v120, v216
+        v_fmac_f32 v120, v24, v217
+        v_mul_f32 v121, v121, v216
+        v_fmac_f32 v121, v25, v217
+        v_mul_f32 v122, v122, v216
+        v_fmac_f32 v122, v26, v217
+        v_mul_f32 v123, v123, v216
+        v_fmac_f32 v123, v27, v217
+        v_mul_f32 v124, v124, v216
+        v_fmac_f32 v124, v28, v217
+        v_mul_f32 v125, v125, v216
+        v_fmac_f32 v125, v29, v217
+        v_mul_f32 v126, v126, v216
+        v_fmac_f32 v126, v30, v217
+        v_mul_f32 v127, v127, v216
+        v_fmac_f32 v127, v31, v217
+        v_mul_f32 v128, v128, v216
+        v_fmac_f32 v128, v32, v217
+        v_mul_f32 v129, v129, v216
+        v_fmac_f32 v129, v33, v217
+        v_mul_f32 v130, v130, v216
+        v_fmac_f32 v130, v34, v217
+        v_mul_f32 v131, v131, v216
+        v_fmac_f32 v131, v35, v217
+        v_mul_f32 v132, v132, v216
+        v_fmac_f32 v132, v36, v217
+        v_mul_f32 v133, v133, v216
+        v_fmac_f32 v133, v37, v217
+        v_mul_f32 v134, v134, v216
+        v_fmac_f32 v134, v38, v217
+        v_mul_f32 v135, v135, v216
+        v_fmac_f32 v135, v39, v217
+        s_cmp_le_u32 s84, 8
+        s_cbranch_scc1 .Lslot_sums2_1
+        v_add_u32 v250, 34144256, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:256 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:272 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:320 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:336 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:384 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:400 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:448 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:464 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v212, v247
+        v_cmp_neq_f32_e64 s34, 0, v213
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v104, v8, v218
+        v_fmac_f32 v105, v9, v218
+        v_fmac_f32 v106, v10, v218
+        v_fmac_f32 v107, v11, v218
+        v_fmac_f32 v108, v12, v218
+        v_fmac_f32 v109, v13, v218
+        v_fmac_f32 v110, v14, v218
+        v_fmac_f32 v111, v15, v218
+        v_fmac_f32 v112, v16, v218
+        v_fmac_f32 v113, v17, v218
+        v_fmac_f32 v114, v18, v218
+        v_fmac_f32 v115, v19, v218
+        v_fmac_f32 v116, v20, v218
+        v_fmac_f32 v117, v21, v218
+        v_fmac_f32 v118, v22, v218
+        v_fmac_f32 v119, v23, v218
+        v_fmac_f32 v120, v24, v218
+        v_fmac_f32 v121, v25, v218
+        v_fmac_f32 v122, v26, v218
+        v_fmac_f32 v123, v27, v218
+        v_fmac_f32 v124, v28, v218
+        v_fmac_f32 v125, v29, v218
+        v_fmac_f32 v126, v30, v218
+        v_fmac_f32 v127, v31, v218
+        v_fmac_f32 v128, v32, v218
+        v_fmac_f32 v129, v33, v218
+        v_fmac_f32 v130, v34, v218
+        v_fmac_f32 v131, v35, v218
+        v_fmac_f32 v132, v36, v218
+        v_fmac_f32 v133, v37, v218
+        v_fmac_f32 v134, v38, v218
+        v_fmac_f32 v135, v39, v218
+        s_mov_b32 exec_lo, s35
+.Lslot_sums2_1:
+        s_cmp_le_u32 s84, 12
+        s_cbranch_scc1 .Lslot_sums3_1
+        v_add_u32 v250, 50921472, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:256 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:272 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:320 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:336 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:384 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:400 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:448 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:464 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v214, v247
+        v_cmp_neq_f32_e64 s34, 0, v215
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v104, v8, v219
+        v_fmac_f32 v105, v9, v219
+        v_fmac_f32 v106, v10, v219
+        v_fmac_f32 v107, v11, v219
+        v_fmac_f32 v108, v12, v219
+        v_fmac_f32 v109, v13, v219
+        v_fmac_f32 v110, v14, v219
+        v_fmac_f32 v111, v15, v219
+        v_fmac_f32 v112, v16, v219
+        v_fmac_f32 v113, v17, v219
+        v_fmac_f32 v114, v18, v219
+        v_fmac_f32 v115, v19, v219
+        v_fmac_f32 v116, v20, v219
+        v_fmac_f32 v117, v21, v219
+        v_fmac_f32 v118, v22, v219
+        v_fmac_f32 v119, v23, v219
+        v_fmac_f32 v120, v24, v219
+        v_fmac_f32 v121, v25, v219
+        v_fmac_f32 v122, v26, v219
+        v_fmac_f32 v123, v27, v219
+        v_fmac_f32 v124, v28, v219
+        v_fmac_f32 v125, v29, v219
+        v_fmac_f32 v126, v30, v219
+        v_fmac_f32 v127, v31, v219
+        v_fmac_f32 v128, v32, v219
+        v_fmac_f32 v129, v33, v219
+        v_fmac_f32 v130, v34, v219
+        v_fmac_f32 v131, v35, v219
+        v_fmac_f32 v132, v36, v219
+        v_fmac_f32 v133, v37, v219
+        v_fmac_f32 v134, v38, v219
+        v_fmac_f32 v135, v39, v219
+        s_mov_b32 exec_lo, s35
+.Lslot_sums3_1:
+        // the sums' chunk 2
+        v_add_u32 v250, 589824, v242
+        global_load_dwordx4 v[136:139], v250, s[70:71] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[140:143], v250, s[70:71] offset:528 scope:SCOPE_DEV
+        global_load_dwordx4 v[144:147], v250, s[70:71] offset:576 scope:SCOPE_DEV
+        global_load_dwordx4 v[148:151], v250, s[70:71] offset:592 scope:SCOPE_DEV
+        global_load_dwordx4 v[152:155], v250, s[70:71] offset:640 scope:SCOPE_DEV
+        global_load_dwordx4 v[156:159], v250, s[70:71] offset:656 scope:SCOPE_DEV
+        global_load_dwordx4 v[160:163], v250, s[70:71] offset:704 scope:SCOPE_DEV
+        global_load_dwordx4 v[164:167], v250, s[70:71] offset:720 scope:SCOPE_DEV
+        v_add_u32 v251, 17367040, v242
+        global_load_dwordx4 v[8:11], v251, s[70:71] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v251, s[70:71] offset:528 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v251, s[70:71] offset:576 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v251, s[70:71] offset:592 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v251, s[70:71] offset:640 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v251, s[70:71] offset:656 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v251, s[70:71] offset:704 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v251, s[70:71] offset:720 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v136, v136, v216
+        v_fmac_f32 v136, v8, v217
+        v_mul_f32 v137, v137, v216
+        v_fmac_f32 v137, v9, v217
+        v_mul_f32 v138, v138, v216
+        v_fmac_f32 v138, v10, v217
+        v_mul_f32 v139, v139, v216
+        v_fmac_f32 v139, v11, v217
+        v_mul_f32 v140, v140, v216
+        v_fmac_f32 v140, v12, v217
+        v_mul_f32 v141, v141, v216
+        v_fmac_f32 v141, v13, v217
+        v_mul_f32 v142, v142, v216
+        v_fmac_f32 v142, v14, v217
+        v_mul_f32 v143, v143, v216
+        v_fmac_f32 v143, v15, v217
+        v_mul_f32 v144, v144, v216
+        v_fmac_f32 v144, v16, v217
+        v_mul_f32 v145, v145, v216
+        v_fmac_f32 v145, v17, v217
+        v_mul_f32 v146, v146, v216
+        v_fmac_f32 v146, v18, v217
+        v_mul_f32 v147, v147, v216
+        v_fmac_f32 v147, v19, v217
+        v_mul_f32 v148, v148, v216
+        v_fmac_f32 v148, v20, v217
+        v_mul_f32 v149, v149, v216
+        v_fmac_f32 v149, v21, v217
+        v_mul_f32 v150, v150, v216
+        v_fmac_f32 v150, v22, v217
+        v_mul_f32 v151, v151, v216
+        v_fmac_f32 v151, v23, v217
+        v_mul_f32 v152, v152, v216
+        v_fmac_f32 v152, v24, v217
+        v_mul_f32 v153, v153, v216
+        v_fmac_f32 v153, v25, v217
+        v_mul_f32 v154, v154, v216
+        v_fmac_f32 v154, v26, v217
+        v_mul_f32 v155, v155, v216
+        v_fmac_f32 v155, v27, v217
+        v_mul_f32 v156, v156, v216
+        v_fmac_f32 v156, v28, v217
+        v_mul_f32 v157, v157, v216
+        v_fmac_f32 v157, v29, v217
+        v_mul_f32 v158, v158, v216
+        v_fmac_f32 v158, v30, v217
+        v_mul_f32 v159, v159, v216
+        v_fmac_f32 v159, v31, v217
+        v_mul_f32 v160, v160, v216
+        v_fmac_f32 v160, v32, v217
+        v_mul_f32 v161, v161, v216
+        v_fmac_f32 v161, v33, v217
+        v_mul_f32 v162, v162, v216
+        v_fmac_f32 v162, v34, v217
+        v_mul_f32 v163, v163, v216
+        v_fmac_f32 v163, v35, v217
+        v_mul_f32 v164, v164, v216
+        v_fmac_f32 v164, v36, v217
+        v_mul_f32 v165, v165, v216
+        v_fmac_f32 v165, v37, v217
+        v_mul_f32 v166, v166, v216
+        v_fmac_f32 v166, v38, v217
+        v_mul_f32 v167, v167, v216
+        v_fmac_f32 v167, v39, v217
+        s_cmp_le_u32 s84, 8
+        s_cbranch_scc1 .Lslot_sums2_2
+        v_add_u32 v250, 34144256, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:528 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:576 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:592 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:640 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:656 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:704 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:720 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v212, v247
+        v_cmp_neq_f32_e64 s34, 0, v213
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v136, v8, v218
+        v_fmac_f32 v137, v9, v218
+        v_fmac_f32 v138, v10, v218
+        v_fmac_f32 v139, v11, v218
+        v_fmac_f32 v140, v12, v218
+        v_fmac_f32 v141, v13, v218
+        v_fmac_f32 v142, v14, v218
+        v_fmac_f32 v143, v15, v218
+        v_fmac_f32 v144, v16, v218
+        v_fmac_f32 v145, v17, v218
+        v_fmac_f32 v146, v18, v218
+        v_fmac_f32 v147, v19, v218
+        v_fmac_f32 v148, v20, v218
+        v_fmac_f32 v149, v21, v218
+        v_fmac_f32 v150, v22, v218
+        v_fmac_f32 v151, v23, v218
+        v_fmac_f32 v152, v24, v218
+        v_fmac_f32 v153, v25, v218
+        v_fmac_f32 v154, v26, v218
+        v_fmac_f32 v155, v27, v218
+        v_fmac_f32 v156, v28, v218
+        v_fmac_f32 v157, v29, v218
+        v_fmac_f32 v158, v30, v218
+        v_fmac_f32 v159, v31, v218
+        v_fmac_f32 v160, v32, v218
+        v_fmac_f32 v161, v33, v218
+        v_fmac_f32 v162, v34, v218
+        v_fmac_f32 v163, v35, v218
+        v_fmac_f32 v164, v36, v218
+        v_fmac_f32 v165, v37, v218
+        v_fmac_f32 v166, v38, v218
+        v_fmac_f32 v167, v39, v218
+        s_mov_b32 exec_lo, s35
+.Lslot_sums2_2:
+        s_cmp_le_u32 s84, 12
+        s_cbranch_scc1 .Lslot_sums3_2
+        v_add_u32 v250, 50921472, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:512 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:528 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:576 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:592 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:640 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:656 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:704 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:720 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v214, v247
+        v_cmp_neq_f32_e64 s34, 0, v215
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v136, v8, v219
+        v_fmac_f32 v137, v9, v219
+        v_fmac_f32 v138, v10, v219
+        v_fmac_f32 v139, v11, v219
+        v_fmac_f32 v140, v12, v219
+        v_fmac_f32 v141, v13, v219
+        v_fmac_f32 v142, v14, v219
+        v_fmac_f32 v143, v15, v219
+        v_fmac_f32 v144, v16, v219
+        v_fmac_f32 v145, v17, v219
+        v_fmac_f32 v146, v18, v219
+        v_fmac_f32 v147, v19, v219
+        v_fmac_f32 v148, v20, v219
+        v_fmac_f32 v149, v21, v219
+        v_fmac_f32 v150, v22, v219
+        v_fmac_f32 v151, v23, v219
+        v_fmac_f32 v152, v24, v219
+        v_fmac_f32 v153, v25, v219
+        v_fmac_f32 v154, v26, v219
+        v_fmac_f32 v155, v27, v219
+        v_fmac_f32 v156, v28, v219
+        v_fmac_f32 v157, v29, v219
+        v_fmac_f32 v158, v30, v219
+        v_fmac_f32 v159, v31, v219
+        v_fmac_f32 v160, v32, v219
+        v_fmac_f32 v161, v33, v219
+        v_fmac_f32 v162, v34, v219
+        v_fmac_f32 v163, v35, v219
+        v_fmac_f32 v164, v36, v219
+        v_fmac_f32 v165, v37, v219
+        v_fmac_f32 v166, v38, v219
+        v_fmac_f32 v167, v39, v219
+        s_mov_b32 exec_lo, s35
+.Lslot_sums3_2:
+        // the sums' chunk 3
+        v_add_u32 v250, 589824, v242
+        global_load_dwordx4 v[168:171], v250, s[70:71] offset:768 scope:SCOPE_DEV
+        global_load_dwordx4 v[172:175], v250, s[70:71] offset:784 scope:SCOPE_DEV
+        global_load_dwordx4 v[176:179], v250, s[70:71] offset:832 scope:SCOPE_DEV
+        global_load_dwordx4 v[180:183], v250, s[70:71] offset:848 scope:SCOPE_DEV
+        global_load_dwordx4 v[184:187], v250, s[70:71] offset:896 scope:SCOPE_DEV
+        global_load_dwordx4 v[188:191], v250, s[70:71] offset:912 scope:SCOPE_DEV
+        global_load_dwordx4 v[192:195], v250, s[70:71] offset:960 scope:SCOPE_DEV
+        global_load_dwordx4 v[196:199], v250, s[70:71] offset:976 scope:SCOPE_DEV
+        v_add_u32 v251, 17367040, v242
+        global_load_dwordx4 v[8:11], v251, s[70:71] offset:768 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v251, s[70:71] offset:784 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v251, s[70:71] offset:832 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v251, s[70:71] offset:848 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v251, s[70:71] offset:896 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v251, s[70:71] offset:912 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v251, s[70:71] offset:960 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v251, s[70:71] offset:976 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v168, v168, v216
+        v_fmac_f32 v168, v8, v217
+        v_mul_f32 v169, v169, v216
+        v_fmac_f32 v169, v9, v217
+        v_mul_f32 v170, v170, v216
+        v_fmac_f32 v170, v10, v217
+        v_mul_f32 v171, v171, v216
+        v_fmac_f32 v171, v11, v217
+        v_mul_f32 v172, v172, v216
+        v_fmac_f32 v172, v12, v217
+        v_mul_f32 v173, v173, v216
+        v_fmac_f32 v173, v13, v217
+        v_mul_f32 v174, v174, v216
+        v_fmac_f32 v174, v14, v217
+        v_mul_f32 v175, v175, v216
+        v_fmac_f32 v175, v15, v217
+        v_mul_f32 v176, v176, v216
+        v_fmac_f32 v176, v16, v217
+        v_mul_f32 v177, v177, v216
+        v_fmac_f32 v177, v17, v217
+        v_mul_f32 v178, v178, v216
+        v_fmac_f32 v178, v18, v217
+        v_mul_f32 v179, v179, v216
+        v_fmac_f32 v179, v19, v217
+        v_mul_f32 v180, v180, v216
+        v_fmac_f32 v180, v20, v217
+        v_mul_f32 v181, v181, v216
+        v_fmac_f32 v181, v21, v217
+        v_mul_f32 v182, v182, v216
+        v_fmac_f32 v182, v22, v217
+        v_mul_f32 v183, v183, v216
+        v_fmac_f32 v183, v23, v217
+        v_mul_f32 v184, v184, v216
+        v_fmac_f32 v184, v24, v217
+        v_mul_f32 v185, v185, v216
+        v_fmac_f32 v185, v25, v217
+        v_mul_f32 v186, v186, v216
+        v_fmac_f32 v186, v26, v217
+        v_mul_f32 v187, v187, v216
+        v_fmac_f32 v187, v27, v217
+        v_mul_f32 v188, v188, v216
+        v_fmac_f32 v188, v28, v217
+        v_mul_f32 v189, v189, v216
+        v_fmac_f32 v189, v29, v217
+        v_mul_f32 v190, v190, v216
+        v_fmac_f32 v190, v30, v217
+        v_mul_f32 v191, v191, v216
+        v_fmac_f32 v191, v31, v217
+        v_mul_f32 v192, v192, v216
+        v_fmac_f32 v192, v32, v217
+        v_mul_f32 v193, v193, v216
+        v_fmac_f32 v193, v33, v217
+        v_mul_f32 v194, v194, v216
+        v_fmac_f32 v194, v34, v217
+        v_mul_f32 v195, v195, v216
+        v_fmac_f32 v195, v35, v217
+        v_mul_f32 v196, v196, v216
+        v_fmac_f32 v196, v36, v217
+        v_mul_f32 v197, v197, v216
+        v_fmac_f32 v197, v37, v217
+        v_mul_f32 v198, v198, v216
+        v_fmac_f32 v198, v38, v217
+        v_mul_f32 v199, v199, v216
+        v_fmac_f32 v199, v39, v217
+        s_cmp_le_u32 s84, 8
+        s_cbranch_scc1 .Lslot_sums2_3
+        v_add_u32 v250, 34144256, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:768 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:784 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:832 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:848 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:896 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:912 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:960 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:976 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v212, v247
+        v_cmp_neq_f32_e64 s34, 0, v213
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v168, v8, v218
+        v_fmac_f32 v169, v9, v218
+        v_fmac_f32 v170, v10, v218
+        v_fmac_f32 v171, v11, v218
+        v_fmac_f32 v172, v12, v218
+        v_fmac_f32 v173, v13, v218
+        v_fmac_f32 v174, v14, v218
+        v_fmac_f32 v175, v15, v218
+        v_fmac_f32 v176, v16, v218
+        v_fmac_f32 v177, v17, v218
+        v_fmac_f32 v178, v18, v218
+        v_fmac_f32 v179, v19, v218
+        v_fmac_f32 v180, v20, v218
+        v_fmac_f32 v181, v21, v218
+        v_fmac_f32 v182, v22, v218
+        v_fmac_f32 v183, v23, v218
+        v_fmac_f32 v184, v24, v218
+        v_fmac_f32 v185, v25, v218
+        v_fmac_f32 v186, v26, v218
+        v_fmac_f32 v187, v27, v218
+        v_fmac_f32 v188, v28, v218
+        v_fmac_f32 v189, v29, v218
+        v_fmac_f32 v190, v30, v218
+        v_fmac_f32 v191, v31, v218
+        v_fmac_f32 v192, v32, v218
+        v_fmac_f32 v193, v33, v218
+        v_fmac_f32 v194, v34, v218
+        v_fmac_f32 v195, v35, v218
+        v_fmac_f32 v196, v36, v218
+        v_fmac_f32 v197, v37, v218
+        v_fmac_f32 v198, v38, v218
+        v_fmac_f32 v199, v39, v218
+        s_mov_b32 exec_lo, s35
+.Lslot_sums2_3:
+        s_cmp_le_u32 s84, 12
+        s_cbranch_scc1 .Lslot_sums3_3
+        v_add_u32 v250, 50921472, v242
+        global_load_dwordx4 v[8:11], v250, s[70:71] offset:768 scope:SCOPE_DEV
+        global_load_dwordx4 v[12:15], v250, s[70:71] offset:784 scope:SCOPE_DEV
+        global_load_dwordx4 v[16:19], v250, s[70:71] offset:832 scope:SCOPE_DEV
+        global_load_dwordx4 v[20:23], v250, s[70:71] offset:848 scope:SCOPE_DEV
+        global_load_dwordx4 v[24:27], v250, s[70:71] offset:896 scope:SCOPE_DEV
+        global_load_dwordx4 v[28:31], v250, s[70:71] offset:912 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v250, s[70:71] offset:960 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v250, s[70:71] offset:976 scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_cmp_ne_u32_e32 vcc_lo, v214, v247
+        v_cmp_neq_f32_e64 s34, 0, v215
+        s_or_b32 vcc_lo, vcc_lo, s34
+        s_and_saveexec_b32 s35, vcc_lo
+        v_fmac_f32 v168, v8, v219
+        v_fmac_f32 v169, v9, v219
+        v_fmac_f32 v170, v10, v219
+        v_fmac_f32 v171, v11, v219
+        v_fmac_f32 v172, v12, v219
+        v_fmac_f32 v173, v13, v219
+        v_fmac_f32 v174, v14, v219
+        v_fmac_f32 v175, v15, v219
+        v_fmac_f32 v176, v16, v219
+        v_fmac_f32 v177, v17, v219
+        v_fmac_f32 v178, v18, v219
+        v_fmac_f32 v179, v19, v219
+        v_fmac_f32 v180, v20, v219
+        v_fmac_f32 v181, v21, v219
+        v_fmac_f32 v182, v22, v219
+        v_fmac_f32 v183, v23, v219
+        v_fmac_f32 v184, v24, v219
+        v_fmac_f32 v185, v25, v219
+        v_fmac_f32 v186, v26, v219
+        v_fmac_f32 v187, v27, v219
+        v_fmac_f32 v188, v28, v219
+        v_fmac_f32 v189, v29, v219
+        v_fmac_f32 v190, v30, v219
+        v_fmac_f32 v191, v31, v219
+        v_fmac_f32 v192, v32, v219
+        v_fmac_f32 v193, v33, v219
+        v_fmac_f32 v194, v34, v219
+        v_fmac_f32 v195, v35, v219
+        v_fmac_f32 v196, v36, v219
+        v_fmac_f32 v197, v37, v219
+        v_fmac_f32 v198, v38, v219
+        v_fmac_f32 v199, v39, v219
+        s_mov_b32 exec_lo, s35
+.Lslot_sums3_3:
         v_mov_b32 v240, v201
 .Lspread_folded:
         // the output transposed back by the address rather than by a shuffle

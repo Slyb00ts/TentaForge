@@ -2113,11 +2113,11 @@ fn the_attention_answers_the_reference_alone_and_in_a_batch() {
 
 /// **The 31B's full layers' attention answers the reference alone, in a batch and cut into chunks** (each key head's
 /// tiles staged once for its eight query heads, every unit of the fixed walk a workgroup of its own, the units' sums
-/// folded in a fixed order): one arena of a pool of 960 blocks, three seats whose rows reach 8,100 positions (lone rows
-/// at a range's and a walk cycle's edges, and 200 consecutive rows of a prompt's wave). The rows against the `f64`
-/// reference within the tiled bound, each lone row alone the bits it has in the batch, and the 200 rows cut into two
-/// chunks the bits they have as one wave. When this program replaced the per-head one (2026-12-07) it moved no bit of
-/// these 209 rows.
+/// folded in a fixed order): one arena of a pool of 3,100 blocks, three seats whose rows reach 41,600 positions (lone
+/// rows at a range's and a walk cycle's edges and past the deep walk's depth, and 200 consecutive rows of a prompt's wave
+/// across it). The rows against the `f64` reference within the tiled bound, the deep walk's rows apart, each lone row
+/// alone the bits it has in the batch, and the 200 rows cut into two chunks the bits they have as one wave. When this
+/// program replaced the per-head one (2026-12-07) it moved no bit of its 209 rows then (positions to 8,099).
 ///
 /// **Mutation caught.** A unit folded out of order, a value tile staged at another key head's columns, or the last
 /// tile's values left unmasked moves rows past the bound or moves bits between the batch and the chunks.
@@ -2127,7 +2127,8 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
     let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     // the 31B's pool row: 4,096 halves, the full layers' four key heads of 512 at its start
-    let pool = Pool::of_arenas(1, 4096, 960, &[130, 316, 510], 512);
+    // (a third seat of 41,600 positions, deep in the walk past its depth)
+    let pool = Pool::of_arenas(1, 4096, 3100, &[130, 316, 2600], 2600);
     let cards = PoolCards::new(&context, &pool);
     let reading = Reading {
         place: RowPlace {
@@ -2145,11 +2146,14 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
         [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 1100), (0, 2047)]
             .into_iter()
             .chain([(1, 4095), (1, 4096), (1, 5000)])
+            .chain([8192, 9216, 9728, 20_000, 41_599].map(|position| (2, position)))
             .collect();
-    rows.extend((7900..8100).map(|position| (2, position)));
+    let lone = rows.len();
+    // (a prompt's wave across the deep walk's depth)
+    rows.extend((8100..8300).map(|position| (2, position)));
     let queries = attention_queries(rows.len(), width, 61);
     // the reference at the lone rows and every twentieth of the wave's
-    let sampled: Vec<usize> = (0..9).chain((9..rows.len()).step_by(20)).collect();
+    let sampled: Vec<usize> = (0..lone).chain((lone..rows.len()).step_by(20)).collect();
     let sampled_rows: Vec<(usize, usize)> = sampled.iter().map(|&row| rows[row]).collect();
     let sampled_queries: Vec<f32> = sampled
         .iter()
@@ -2184,18 +2188,28 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
             };
         let batch = by(&rows, &queries, &mut runner);
         let finite = batch.iter().filter(|value| value.is_finite()).count();
-        let worst = sampled
-            .iter()
-            .enumerate()
-            .flat_map(|(at, &row)| {
-                batch[row * width..(row + 1) * width]
-                    .iter()
-                    .zip(&want[at * width..(at + 1) * width])
-                    .map(|(got, want)| (f64::from(*got) - want).abs())
-            })
-            .fold(0.0_f64, f64::max)
-            / 0.8;
-        let alone: usize = (0..9)
+        // (each sampled row's largest distance, the deep walk's rows apart from the others)
+        let distance = |at: usize, row: usize| {
+            batch[row * width..(row + 1) * width]
+                .iter()
+                .zip(&want[at * width..(at + 1) * width])
+                .map(|(got, want)| (f64::from(*got) - want).abs())
+                .fold(0.0_f64, f64::max)
+                / 0.8
+        };
+        let (mut worst, mut worst_deep) = (0.0_f64, 0.0_f64);
+        for (at, &row) in sampled.iter().enumerate() {
+            let length = rows[row].1 as u32 + 1;
+            let rule = crate::emitter::gemma4_program::gemma4_walk_rule(
+                crate::emitter::gemma4_program::GEMMA4_TARGET,
+            );
+            if rule.full_units_of_row(length) > rule.pairs * rule.groups {
+                worst_deep = worst_deep.max(distance(at, row));
+            } else {
+                worst = worst.max(distance(at, row));
+            }
+        }
+        let alone: usize = (0..lone)
             .map(|row| {
                 by(
                     &rows[row..=row],
@@ -2208,7 +2222,7 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
                 .count()
             })
             .sum();
-        let chunked: usize = [(9, 109), (109, rows.len())]
+        let chunked: usize = [(lone, lone + 100), (lone + 100, rows.len())]
             .into_iter()
             .map(|(from, to)| {
                 by(
@@ -2223,12 +2237,16 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
             })
             .sum();
         println!(
-            "gemma4_shared_full {program:?} rows={} finite={finite}/{} worst_relative={worst:.3e} alone_against_batch={alone} chunks_against_wave={chunked}",
+            "gemma4_shared_full {program:?} rows={} finite={finite}/{} worst_relative={worst:.3e} worst_relative_deep={worst_deep:.3e} alone_against_batch={alone} chunks_against_wave={chunked}",
             rows.len(),
             batch.len()
         );
         assert_eq!(finite, batch.len(), "{program:?}");
         assert!(worst <= bound, "{program:?}: worst {worst:e}");
+        assert!(
+            worst_deep <= bound,
+            "{program:?}: worst deep {worst_deep:e}"
+        );
         assert_eq!(alone, 0, "{program:?}");
         assert_eq!(chunked, 0, "{program:?}");
     }
@@ -3246,24 +3264,27 @@ fn the_fp8_caches_programs_answer_the_half_programs_bits_over_the_numbers_it_hol
 }
 
 /// **The 31B's full layers' head-rows programs answer the shared walk's bits** (2026-12-07; the spread program
-/// 2026-12-08): the programs a decode or verify wave runs (a tile's sixteen rows a key head's eight query heads over two
-/// tokens; the spread one's eight units of the walk eight workgroups whose raw sums the last folds) against the shared walk over
-/// the same FP8 cache, on waves of one-row seats at a range's and a walk cycle's edges (positions 0 to 8,099), of
-/// verify blocks of 2, 7 and 16 rows, of a seat whose rows start on an odd position, and of the widest seat first with the
-/// last seat narrower than the slot (its tiles past its rows answer nothing), every row's bits equal; the
-/// engine runs any of the three by the wave's widest seat, its seats and their depth
+/// 2026-12-08, the deep walk the same day): the programs a decode or verify wave runs (a tile's sixteen rows a key head's
+/// eight query heads over two tokens; the spread one's units of the walk each a workgroup whose raw sums the last folds)
+/// against the shared walk over the same FP8 cache, on waves of one-row seats at a range's and a walk cycle's edges
+/// (positions 0 to 8,099), at the deep walk's depth and its later units' first ranges (8,191 to 10,240) and deep in it
+/// (30,000 and 41,599), of verify blocks of 2, 7 and 16 rows (one across the depth, one across the first range of the
+/// units past the first, one at 40,000), of a seat whose rows start on an odd position, and of the widest seat first with
+/// the last seat narrower than the slot (its tiles past its rows answer nothing), every row's bits equal; the engine runs
+/// any of the three by the wave's widest seat, its seats and their depth
 /// ([`crate::emitter::gemma4_program::attention_for_rows`]), so this is what lets that choice follow the wave.
 ///
 /// **Mutation caught:** a row's token taken as the lane's row (every head but the first reading another token's
 /// query), a head's column left out of the store or of the spread fold's records, the walk ending at the sixteenth
-/// row's position, or the spread program's units folded in another order (one workgroup of eight, or the second
-/// workgroup's units first).
+/// row's position, the spread program's units folded in another order (one workgroup of eight, or the second
+/// workgroup's units first), or a deep workgroup added to a row it saw no key of.
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
     let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let mut pool = Pool::of_arenas(1, 4096, 960, &[130, 316, 510], 512);
+    // (a third seat of 41,600 positions, deep in the walk past its depth)
+    let mut pool = Pool::of_arenas(1, 4096, 3100, &[130, 316, 2600], 2600);
     let codes = pool.coded();
     let coded = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
     let reading = Reading {
@@ -3281,6 +3302,12 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
     let lone: Vec<(usize, usize)> = [(0, 0), (0, 127), (0, 128), (0, 1023), (0, 2047)]
         .into_iter()
         .chain([(1, 4095), (1, 4096), (2, 8099)])
+        .chain(
+            [
+                8191, 8192, 9215, 9216, 9727, 9728, 10239, 10240, 30_000, 41_599,
+            ]
+            .map(|position| (2, position)),
+        )
         .collect();
     let verify =
         |seat: usize, first: usize, count: usize| (first..first + count).map(move |p| (seat, p));
@@ -3293,7 +3320,16 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
                 .chain(verify(2, 8000, 16))
                 .collect(),
         ),
+        (
+            "verify-deep",
+            verify(2, 8185, 16)
+                .chain(verify(1, 4090, 2))
+                .chain(verify(2, 9210, 7))
+                .chain(verify(2, 40_000, 16))
+                .collect(),
+        ),
         ("odd", verify(2, 7777, 15).collect()),
+        ("odd-deep", verify(2, 9213, 15).collect()),
         (
             "narrow-last",
             verify(2, 8000, 16)

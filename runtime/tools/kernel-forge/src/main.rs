@@ -3271,6 +3271,17 @@ fn host_constants() -> Vec<HostConstant> {
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_FULL_RANGE_POSITIONS",
         },
+        // **The 31B's deep walk** (2026-12-08): gfx1201's row of the same rule.
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_DEEP_FROM_POSITIONS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_DEEP_FROM_POSITIONS",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_DEEP_UNITS as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_DEEP_UNITS",
+        },
         HostConstant {
             generated: kernels::attention_flash_wide::GEMMA4_FULL_GROUP_SEGMENT as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
@@ -3322,7 +3333,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "GEMMA4_SHARED_GROUP_SEGMENT",
         },
         HostConstant {
-            generated: kernels::attention_flash_wide::gemma4_shared_layout(32, 512, 8)[2] as u64,
+            generated: kernels::attention_flash_wide::gemma4_shared_layout(
+                32,
+                512,
+                kernels::attention_flash_wide::GEMMA4_DEEP_UNITS,
+            )[2] as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_SHARED_REGION_BYTES",
         },
