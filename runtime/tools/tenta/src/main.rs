@@ -6394,6 +6394,36 @@ fn plan_at_the_widest_window<T>(
     }
 }
 
+/// **A window plan at the widest prompt word, else at the widest narrower word that holds one** (the coordinator's order of
+/// 2026-12-08: a refusal for room, the host allowance's "does not fit card and host memory together" among them, is cured
+/// by a cut word as by a cut window): `plan_at` is asked at the widest of `words` (the window cut first there, as before),
+/// and where it refuses for room at each narrower word in turn, widest first, the first plan that holds answering. A
+/// refusal not for room is the start's at once; where no word holds a plan the narrowest word's refusal is (a written
+/// `--positions` keeps its refusal only there). With no words `plan_at` is asked once, at none.
+///
+/// # Errors
+///
+/// `plan_at`'s refusal not for room, or the narrowest word's refusal where none holds.
+fn plan_at_the_widest_word<T>(
+    words: &[usize],
+    mut plan_at: impl FnMut(Option<usize>) -> io::Result<T>,
+) -> io::Result<T> {
+    let Some((&widest, narrower)) = words.split_first() else {
+        return plan_at(None);
+    };
+    let mut planned = plan_at(Some(widest));
+    for &word in narrower {
+        match planned {
+            Err(refusal) if is_a_room_refusal(&refusal) => {
+                memory_ceiling::clear_store_defaults();
+                planned = plan_at(Some(word));
+            }
+            done => return done,
+        }
+    }
+    planned
+}
+
 /// **The pool an encoder's `P` keeps before its prepared tiles** (the coordinator's ruling of 2026-11-22 on the review of
 /// 683d6fefd: the tiles are an optimisation and never cost the model its served window; the floor of one pass let them crowd
 /// a 4B Q8 reranker's window at ~`--vram 9GiB` from ~7K positions to a few hundred): its requests at once, each with a cache
@@ -14697,20 +14727,22 @@ fn execute_serve(
         });
         let chosen_word = std::cell::Cell::new(None);
         let mut plan = || {
-            if let Some(&widest) = words.first() {
-                precision::cut_the_prompt_word(widest, 0);
-            }
-            let (planned, window) = plan_at_the_widest_window(
-                (
-                    declared_window,
-                    backend::prefill_chunk_tokens(),
-                    arguments.positions_named,
-                ),
-                |positions| {
-                    let need = PlanNeed::serving(arguments, positions)?;
-                    one_model_plan(arguments, &host, &admitted, seats, slots_on_card, &need)
-                },
-            )?;
+            let (planned, window) = plan_at_the_widest_word(&words, |word| {
+                if let Some(word) = word {
+                    precision::cut_the_prompt_word(word, 0);
+                }
+                plan_at_the_widest_window(
+                    (
+                        declared_window,
+                        backend::prefill_chunk_tokens(),
+                        arguments.positions_named,
+                    ),
+                    |positions| {
+                        let need = PlanNeed::serving(arguments, positions)?;
+                        one_model_plan(arguments, &host, &admitted, seats, slots_on_card, &need)
+                    },
+                )
+            })?;
             planned_window.set(window);
             if words.len() < 2 {
                 return Ok(planned);
@@ -34550,6 +34582,76 @@ mod ",
         );
         // a refusal the probe answers is the start's
         assert!(widest_planned_window(8_192, 1_024, |_| Err(io::Error::other("unread"))).is_err());
+    }
+
+    /// **The host allowance's refusal is cured by a narrower prompt word as by a cut window** (the coordinator's order of
+    /// 2026-12-08; the 31B on one 3090 at `--vram 20686MiB`: the window cut at the widest word found no window, the host
+    /// allowance refusing every one, and the start was refused where the floor word's smaller working set held the window):
+    /// the window is planned first at the widest word; a refusal for room, the host allowance's among them, asks the next
+    /// word, widest first, the first that holds answering; a written window keeps its refusal only where no word holds it;
+    /// a refusal not for room is the start's at once; a pool of one word or none is planned once.
+    ///
+    /// **Mutation caught:** the words left untried after the widest word's refusal (the series' gap), the host allowance's
+    /// sentence read as not for room, a narrower word asked before the widest, or a refusal not for room cured by a word.
+    #[test]
+    fn a_host_allowance_refusal_is_cured_by_a_narrower_prompt_word() {
+        let host_short = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "model `m` does not fit card and host memory together: 1 GiB, which leaves 1 bytes of weights for host \
+                 memory, and its host budget is 0",
+            )
+        };
+        assert!(is_a_room_refusal(&host_short()));
+        // (the working set grows with the word: at 1,024 no window holds, at 512 the native window, at 256 as well)
+        let serve = |holds_at: usize, named: bool, words: &[usize]| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let planned = plan_at_the_widest_word(words, |word| {
+                asked.borrow_mut().push(word);
+                plan_at_the_widest_window((262_144, 1_024, named), |positions| {
+                    if word.is_some_and(|word| word <= holds_at) {
+                        Ok((word, positions))
+                    } else {
+                        Err(host_short())
+                    }
+                })
+            });
+            (planned.ok(), asked.into_inner())
+        };
+        let words = [1_024, 512, 256];
+        assert_eq!(
+            serve(512, false, &words),
+            (
+                Some(((Some(512), 262_144), 262_144)),
+                vec![Some(1_024), Some(512)]
+            ),
+            "the widest word that holds, after the window cut at the widest"
+        );
+        assert_eq!(
+            serve(512, true, &words).0,
+            Some(((Some(512), 262_144), 262_144)),
+            "a written window is held by a narrower word"
+        );
+        assert_eq!(
+            serve(128, true, &words),
+            (None, vec![Some(1_024), Some(512), Some(256)]),
+            "a written window no word holds keeps its refusal"
+        );
+        assert_eq!(serve(512, false, &[1_024]).0, None, "one word: no other");
+        assert_eq!(
+            serve(512, false, &[]),
+            (None, vec![None]),
+            "no words: one plan"
+        );
+        // a refusal not for room is the start's at once
+        let mut asked = 0;
+        let refused = plan_at_the_widest_word(&words, |_| -> io::Result<()> {
+            asked += 1;
+            Err(io::Error::other("the card is lost"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(asked, 1);
+        memory_ceiling::clear_store_defaults();
     }
 
     /// **A cut start keeps a drafter that fits at the cut window, and every plan cuts the stores from their defaults**

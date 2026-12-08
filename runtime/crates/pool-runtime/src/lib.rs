@@ -87,6 +87,7 @@ pub mod kv_rows;
 pub mod lane_rings;
 pub mod paired;
 pub mod park_store;
+pub mod pass_scratch;
 pub mod place;
 pub mod pricing;
 pub mod record_demand;
@@ -141,6 +142,7 @@ pub use lane_rings::{
 };
 pub use paired::Paired;
 pub use park_store::{ParkRange, ParkRanges};
+pub use pass_scratch::PassScratchWords;
 pub use place::{ArenaGeometry, ArenaId, ArenaKind, CopyOp, DeviceAddr, Fence, HostRegionId, Loc};
 pub use pricing::{
     AllocationCharge, PricedPastSixtyFourBits, Pricing, SeatRecords, WorkingParts, price, without,

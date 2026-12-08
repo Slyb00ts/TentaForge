@@ -222,6 +222,7 @@ impl Image {
                 state_pages: 0,
                 attention_accumulate: accumulate,
             },
+            None,
         )
     }
 
@@ -236,15 +237,21 @@ impl Image {
     }
 
     /// The engine under `limits`, each region (a seat's lane, [`Self::lanes`]) its own run of `limits.max_blocks` blocks
-    /// from entry 0 at origin 0: a sliding lane keeps every block it wrote, so it reads what a pool of one lane read.
-    fn engine_with(&self, card: &Arc<Card>, limits: EngineLimits) -> DenseEngine {
+    /// from entry 0 at origin 0: a sliding lane keeps every block it wrote, so it reads what a pool of one lane read. With
+    /// `scratch_floor` its step buffers grow past that floor (the pass scratch's tails, mapped at the floor).
+    fn engine_with(
+        &self,
+        card: &Arc<Card>,
+        limits: EngineLimits,
+        scratch_floor: Option<usize>,
+    ) -> DenseEngine {
         let (seats, max_blocks) = (limits.seats, limits.max_blocks);
         let mut engine = DenseEngine::from_gemma4(
             card,
             &self.metadata,
             &(&self.weights[..], &self.constants[..]),
             limits,
-            false,
+            (false, scratch_floor),
         )
         .expect("the engine");
         let lanes = engine.kv_lanes().expect("Gemma 4's lanes").lanes().len();
@@ -918,6 +925,7 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
             state_pages: 0,
             attention_accumulate: None,
         },
+        None,
     );
     let decodes = prompt(61, 5)[1..].to_vec();
     for (index, &length) in CUT_PROMPTS.iter().enumerate() {
@@ -1044,6 +1052,7 @@ fn rows_and_pool_under_every_word(card: &Arc<Card>, model: &'static str) {
             state_pages: 0,
             attention_accumulate: None,
         },
+        None,
     );
     let tokens = prompt(71, WORD_PROMPT);
     let decodes = prompt(72, 5)[1..].to_vec();
@@ -1099,6 +1108,97 @@ fn rows_and_pool_under_every_word(card: &Arc<Card>, model: &'static str) {
     }
 }
 
+/// **The pass scratch's tails keep every row's bits** (ignored: a card and the E2B file; every other model where present;
+/// the coordinator's design of 2026-12-08): an engine whose step buffers grow past a floor of 256 rows (the tails a
+/// one-card server maps from `P` while a seat seated wider writes its prompt) refuses a pass wider than the rows it has
+/// mapped before any effect, and once mapped to 1,024 runs [`WORD_PROMPT`] tokens in passes of 1,024 three times: on tails
+/// freshly mapped (zeroed), on the same tails after that run left its rows in them (what a tile's padding past a pass's
+/// rows reads), and on tails given back and mapped again. Every prompt row, the decode steps and every byte of the pool
+/// are the same each time, and the same as an engine whose step buffers are whole.
+#[test]
+#[ignore = "a card and the E2B file; every other model where present"]
+fn the_pass_scratchs_tails_keep_every_rows_bits() {
+    let card = card();
+    for model in present(&MODELS) {
+        println!("== {model}");
+        tails_keep_the_bits(&card, model);
+    }
+}
+
+/// [`the_pass_scratchs_tails_keep_every_rows_bits`] on `model`.
+fn tails_keep_the_bits(card: &Arc<Card>, model: &'static str) {
+    const FLOOR: usize = 256;
+    let image = Image::of(model);
+    let max_blocks = (WORD_PROMPT + 8).div_ceil(16);
+    let pool_blocks = image.lanes() * max_blocks;
+    let limits = EngineLimits {
+        seats: 1,
+        pool_blocks,
+        max_blocks,
+        max_rows: PROMPT_WORDS[0],
+        verify_lanes: 0,
+        state_pages: 0,
+        attention_accumulate: None,
+    };
+    let tokens = prompt(91, WORD_PROMPT);
+    let decodes = prompt(92, 5)[1..].to_vec();
+    let widths = [PROMPT_WORDS[0]];
+    let (want_rows, want_decodes, want_pool) = {
+        let mut whole = image.engine_with(card, limits, None);
+        let (rows, decoded) = cut_run(&mut whole, (&tokens, max_blocks), &widths, true, &decodes);
+        (rows, decoded, pool_hash(&whole, pool_blocks))
+    };
+    let mut engine = image.engine_with(card, limits, Some(FLOOR));
+    assert_eq!(
+        engine.pass_rows(),
+        FLOOR,
+        "{model}: the floor mapped at the build"
+    );
+    assert!(
+        engine
+            .step_reading(
+                &rows_of(0, &tokens[..PROMPT_WORDS[0]], 0),
+                PROMPT_WORDS[0],
+                RowsRead::Every
+            )
+            .is_err(),
+        "{model}: a pass past the rows mapped is refused"
+    );
+    assert!(engine.map_pass_scratch(PROMPT_WORDS[0]).expect("the tails"));
+    let tail_bytes = engine.pass_scratch_mapped();
+    assert!(tail_bytes > 0, "{model}: the tails mapped");
+    for round in ["zeroed", "stale", "mapped again"] {
+        if round == "mapped again" {
+            assert_eq!(engine.unmap_pass_scratch().expect("given back"), tail_bytes);
+            assert_eq!(engine.pass_rows(), FLOOR);
+            assert!(
+                engine
+                    .map_pass_scratch(PROMPT_WORDS[0])
+                    .expect("the tails again")
+            );
+        }
+        let (rows, decoded) = cut_run(&mut engine, (&tokens, max_blocks), &widths, true, &decodes);
+        if let Some(row) = (0..WORD_PROMPT).find(|&row| rows[row] != want_rows[row]) {
+            panic!("{model}: row {row} on {round} tails differs from the whole buffers'");
+        }
+        assert!(
+            decoded == want_decodes,
+            "{model}: the decode steps on {round} tails differ"
+        );
+        assert_eq!(
+            pool_hash(&engine, pool_blocks),
+            want_pool,
+            "{model}: the pool on {round} tails differs"
+        );
+        println!(
+            "{WORD_PROMPT} tokens in passes of {} on {round} tails ({tail_bytes} bytes past the floor of {FLOOR}): every \
+             row, {} decode steps and the pool the whole buffers' bits",
+            PROMPT_WORDS[0],
+            decodes.len()
+        );
+    }
+}
+
 /// **Two seats at different prompt words in one pass answer each its own rows alone** (ignored: a card and the E2B file;
 /// E4B, the 12B and the 31B where present): a one-card Gemma 4 server seats each request at the widest offered word its
 /// own promise fits (the coordinator's ruling of 2026-12-08), so one pass may hold a seat of 1,024 beside a seat of 256.
@@ -1132,6 +1232,7 @@ fn two_words_in_one_pass(card: &Arc<Card>, model: &'static str) {
             state_pages: 0,
             attention_accumulate: None,
         },
+        None,
     );
     let prompts = [prompt(81, WORD_PROMPT), prompt(82, WORD_PROMPT)];
     let words = [PROMPT_WORDS[0], PROMPT_WORDS[2]];

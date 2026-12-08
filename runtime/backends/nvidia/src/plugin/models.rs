@@ -968,8 +968,9 @@ impl SealPlan {
 
 /// **The limits a load's engine is built under**: the workspace's, its pool cut at the seal ([`sealed_pool_blocks`]), its
 /// lanes and attention width the plan's, a tensor group's pass the one its ranks' bytes admit; and the one-budget pool's
-/// value and the workspace's policy. The same at a load's first weights write as at its seal: nothing it reads changes
-/// after the first chunk. **A Gemma 4 group's ranks lay their pools out by their own rows' lanes** (`rank_lanes`,
+/// value and the workspace's policy, and the pass scratch's floor word ([`placement::pass_scratch_floor`]: one card under
+/// the one budget whose plan offers a word wider than its chunk). The same at a load's first weights write as at its seal:
+/// nothing it reads changes after the first chunk. **A Gemma 4 group's ranks lay their pools out by their own rows' lanes** (`rank_lanes`,
 /// `crate::tp::gemma4_group::rank_lanes`), which may be fewer than the model's the workspace was planned by (the 12B's
 /// eleven against twenty-one): a pool the host named (`POOL_POSITIONS`, `POOL_WHOLE`) is asked again in their terms
 /// ([`lane_pool_policy`]), as the workspace asked it, so its blocks are the bytes the host priced. A lane's block is the
@@ -984,7 +985,7 @@ fn engine_limits(
         &Card,
         Option<&tenta_pool_runtime::KvLanes>,
     ),
-) -> NvidiaResult<(EngineLimits, Option<u64>)> {
+) -> NvidiaResult<(EngineLimits, Option<u64>, Option<usize>)> {
     let (mut limits, pool_budget, policy) = {
         let one_budget_pool = workspace.policy.pool_kind == WorkspacePolicyRepr::POOL_ONE_BUDGET;
         // the pool kind and the plan's accounting are one statement (ABI 50): a load of one without the other prices
@@ -1053,7 +1054,13 @@ fn engine_limits(
             .unwrap_or(0),
         );
     }
-    Ok((limits, pool_budget))
+    let floor = placement::pass_scratch_floor(
+        (plan.one_budget && tensor.is_none(), card.info().integrated),
+        plan.offered,
+        limits.max_rows,
+        policy.prefill_chunk_tokens,
+    )?;
+    Ok((limits, pool_budget, floor))
 }
 
 /// **The engine cut at a load's first weights write** ([`crate::plugin::span::cut_engine`]), over the load's metadata and
@@ -1070,7 +1077,7 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         .as_ref()
         .ok_or(NvidiaRefusal::ModelLoadPoisoned)?;
     let view = session.view()?;
-    let (limits, _) = engine_limits(
+    let (limits, _, scratch_floor) = engine_limits(
         workspace,
         SealPlan::of(record),
         &view.shape,
@@ -1087,7 +1094,7 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         &view,
         limits,
         record.state_store,
-        (record.kv_e4m3, record.one_budget),
+        (record.kv_e4m3, record.one_budget, scratch_floor),
         record.activation,
         attention,
     )?;
@@ -1716,7 +1723,7 @@ impl Models {
             ),
             _ => None,
         };
-        let (limits, pool_budget) = engine_limits(
+        let (limits, pool_budget, scratch_floor) = engine_limits(
             self.workspaces
                 .get(&workspace_raw)
                 .ok_or(NvidiaRefusal::UnknownHandle(NvidiaHandleKind::Model))?,
@@ -1743,7 +1750,7 @@ impl Models {
                 limits,
                 state_format,
                 kv_e4m3,
-                planned_one_budget,
+                (planned_one_budget, scratch_floor),
                 planned_exchange.map(|(wire, _)| wire),
                 planned_activation,
                 if wanted == crate::plugin::precision::PromptAttention::F32 {

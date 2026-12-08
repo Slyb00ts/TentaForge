@@ -363,12 +363,18 @@ impl TensorGroup<DenseEngine> {
                 replicated_key_heads: cut.replicates_key_heads(block),
             };
             let mut held = Vec::new();
-            let engine =
-                DenseEngine::cut_gemma4(card, cut.metadata(), source, limits, false, Some(place))?
-                    .filled_with(&mut |name, _| {
-                        cut.pull(metadata, name, source, &mut held)
-                            .map(Pulled::Bytes)
-                    })?;
+            let engine = DenseEngine::cut_gemma4(
+                card,
+                cut.metadata(),
+                source,
+                limits,
+                (false, None),
+                Some(place),
+            )?
+            .filled_with(&mut |name, _| {
+                cut.pull(metadata, name, source, &mut held)
+                    .map(Pulled::Bytes)
+            })?;
             cut.hold_to_residency(metadata, &held)?;
             built.push((engine, cut.rank_weight_bytes()?));
         }

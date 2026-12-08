@@ -727,13 +727,19 @@ impl DenseBuffers {
     }
 
     /// The buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits, table rows of `table_blocks`
-    /// entries.
+    /// entries, each with its tail past `tails`' floor where it grows ([`held::StepTails::zeros`]).
     fn new(
         card: &Arc<Card>,
         limits: &EngineLimits,
         vocabulary: u32,
         table_blocks: usize,
+        tails: &mut held::StepTails,
     ) -> R<Self> {
+        let floor = EngineLimits {
+            max_rows: tails.floor_rows().min(limits.max_rows),
+            ..*limits
+        };
+        let low = Self::sizes(&floor, vocabulary, table_blocks);
         let [
             logits,
             first,
@@ -745,19 +751,18 @@ impl DenseBuffers {
             table,
             _,
             _,
-        ] = Self::sizes(limits, vocabulary, table_blocks)
-            .map(|bytes| usize::try_from(bytes).map_err(fail));
+        ] = Self::sizes(limits, vocabulary, table_blocks);
         Ok(Self {
-            logits: held::step_zeros(card, logits?)?,
+            logits: tails.zeros(card, low[0], logits)?,
             picked: [
-                held::step_zeros(card, first?)?,
-                held::step_zeros(card, second?)?,
+                tails.zeros(card, low[1], first)?,
+                tails.zeros(card, low[2], second)?,
             ],
-            ids: held::step_zeros(card, ids?)?,
-            chain_src: held::step_zeros(card, chain_src?)?,
-            pos: held::step_zeros(card, pos?)?,
-            lens: held::step_zeros(card, lens?)?,
-            table: held::step_zeros(card, table?)?,
+            ids: tails.zeros(card, low[3], ids)?,
+            chain_src: tails.zeros(card, low[4], chain_src)?,
+            pos: tails.zeros(card, low[5], pos)?,
+            lens: tails.zeros(card, low[6], lens)?,
+            table: tails.zeros(card, low[7], table)?,
             sampler: crate::sampled_picker::SampledPicker::new(
                 card,
                 target_of(card)?,
@@ -1057,6 +1062,9 @@ pub struct DenseEngine {
     /// every row, or none (Gemma 4's program, [`Self::step_reading`]; the Llama-family program answers the last).
     read: RowsRead,
     buffers: DenseBuffers,
+    /// **The pass scratch's growable step-buffer tails** ([`held::StepTails`]): a pass carries at most their mapped rows;
+    /// every buffer is a plain step buffer where no floor was named.
+    tails: held::StepTails,
     /// The stream every launch of a step is queued on (blocking, so ordered against the legacy stream's copies).
     stream: Stream,
     /// The pinned regions a step's row uploads are staged through, alternating by step.
@@ -1688,7 +1696,14 @@ impl DenseEngine {
                 )
             })
             .transpose()?;
-        let buffers = DenseBuffers::new(card, &limits, shape.vocabulary, limits.max_blocks)?;
+        let mut tails = held::StepTails::new(limits.max_rows, limits.max_rows);
+        let buffers = DenseBuffers::new(
+            card,
+            &limits,
+            shape.vocabulary,
+            limits.max_blocks,
+            &mut tails,
+        )?;
         let (cos, sin) = (
             held::step_upload(card, &words(&cos))?,
             held::step_upload(card, &words(&sin))?,
@@ -1710,7 +1725,7 @@ impl DenseEngine {
             limits,
             program,
             (pools, pool_maps),
-            (buffers, kv_kernels),
+            (buffers, kv_kernels, tails),
             (weights_held, steps_held),
         )?;
         engine.group = group;
@@ -1726,7 +1741,7 @@ impl DenseEngine {
         limits: EngineLimits,
         program: DenseProgram,
         (pools, pool_maps): (Vec<[DeviceBuffer; 2]>, Vec<crate::driver::GrowableBuffer>),
-        (buffers, kv_kernels): (DenseBuffers, Option<KvE4m3Kernels>),
+        (buffers, kv_kernels, tails): (DenseBuffers, Option<KvE4m3Kernels>, held::StepTails),
         (weights_held, steps_held): (held::Held, held::Held),
     ) -> R<Self> {
         let rows = limits.max_rows;
@@ -1755,6 +1770,7 @@ impl DenseEngine {
             last_per_seat: 1,
             read: RowsRead::Last,
             buffers,
+            tails,
             stream: card
                 .create_stream(crate::driver::StreamKind::blocking())
                 .map_err(fail)?,
@@ -1985,8 +2001,63 @@ impl DenseEngine {
         for pool in &mut self.pool_maps {
             pool.attach_account(Arc::clone(account)).map_err(fail)?;
         }
+        self.tails.attach_account(account)?;
         self.ledger = Some(Arc::clone(account));
         Ok(())
+    }
+
+    /// **The rows one pass may carry now** (the pass scratch's mapped rows, [`held::StepTails`]): the widest pass where the
+    /// build named no floor.
+    #[must_use]
+    pub const fn pass_rows(&self) -> usize {
+        self.tails.mapped_rows()
+    }
+
+    /// **The bytes the pass scratch takes past the floor for each of `words`** (the record's bytes a word, in whole
+    /// granules), with the floor's rows; `None` where no buffer grows.
+    #[must_use]
+    pub fn pass_scratch_words(
+        &self,
+        words: &[usize],
+    ) -> Option<tenta_pool_runtime::PassScratchWords> {
+        if self.tails.is_empty() {
+            return None;
+        }
+        Some(tenta_pool_runtime::PassScratchWords::new(
+            self.tails.floor_rows(),
+            words.iter().map(|&word| (word, self.tails.bytes_at(word))),
+        ))
+    }
+
+    /// **The pass scratch's bytes mapped past the floor now**, a record of `P` beside the blocks.
+    #[must_use]
+    pub fn pass_scratch_mapped(&self) -> u64 {
+        self.tails.mapped_past_the_floor()
+    }
+
+    /// **Maps the pass scratch for passes of `rows` rows**, all or nothing: `false` with nothing mapped where `P` or the
+    /// card cannot back it now.
+    ///
+    /// # Errors
+    /// A driver refusal that is not for room.
+    pub fn map_pass_scratch(&mut self, rows: usize) -> R<bool> {
+        self.tails.map_to(rows)
+    }
+
+    /// **Zeroes the pass scratch's rows past the floor** (a spare taken again).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub fn zero_pass_scratch(&self) -> R<()> {
+        self.tails.zero_past_the_floor()
+    }
+
+    /// **Unmaps the pass scratch back to the floor** (after the card's work), its bytes back to `P`; answers them.
+    ///
+    /// # Errors
+    /// A driver refusal of the unmap's wait.
+    pub fn unmap_pass_scratch(&mut self) -> R<u64> {
+        self.tails.unmap_to_the_floor()
     }
 
     /// **The attention this engine's streamed history is read by** ([`StreamAttention`]).
@@ -2762,12 +2833,12 @@ impl DenseEngine {
         if rows.is_empty()
             || per_seat == 0
             || !rows.len().is_multiple_of(per_seat)
-            || rows.len() > self.limits.max_rows
+            || rows.len() > self.tails.mapped_rows()
         {
             return Err(EngineError(format!(
-                "{} rows of {per_seat} per seat do not fit a step of at most {}",
+                "{} rows of {per_seat} per seat do not fit a step of at most {} (the pass scratch's rows mapped)",
                 rows.len(),
-                self.limits.max_rows
+                self.tails.mapped_rows()
             )));
         }
         let positions = self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;

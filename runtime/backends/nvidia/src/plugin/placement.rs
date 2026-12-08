@@ -1654,7 +1654,7 @@ pub(crate) fn gemma4_working_bytes(
         Err(why) => return Some(Err(NvidiaRefusal::PlacementUnanswered(why))),
     };
     Some(
-        crate::dense::gemma4_step_buffer_sizes(&honest, &block, limits, target)
+        crate::dense::gemma4_step_buffer_sizes(&honest, &block, limits, target, limits.max_rows)
             .map(|sizes| crate::engine::held::held_bytes(sizes, integrated))
             .ok_or(NvidiaRefusal::PlacementUnanswered(
                 "a Gemma 4 program's step buffers past 64 bits",
@@ -1745,18 +1745,48 @@ pub(crate) fn gemma4_working_parts(
         query.compute_capability,
     )?;
     // the passes cut to the widest word the plan offers a seat, as the seal cuts them (`models::engine_limits`)
-    if let Some(offered) = query
+    let offered = query
         .beside
         .as_ref()
-        .and_then(|beside| crate::plugin::precision::offered_prompt_word(&beside.plan))
-    {
+        .and_then(|beside| crate::plugin::precision::offered_prompt_word(&beside.plan));
+    if let Some(offered) = offered {
         limits.max_rows = offered_pass_rows(limits.max_rows, query.chunk_tokens, offered)?;
     }
-    gemma4_parts_at((honest, block), &engine, &limits, query)
+    let floor = pass_scratch_floor(
+        (query.mode == PoolMode::OneBudget, query.integrated),
+        offered,
+        limits.max_rows,
+        query.chunk_tokens,
+    )?;
+    gemma4_parts_at((honest, block), &engine, &limits, floor, query)
+}
+
+/// **The floor word of the pass scratch** (the coordinator's design of 2026-12-08): under the one byte budget on a
+/// discrete card, where the plan offers a seat words wider than its chunk, the rows the permanent scratch holds (the
+/// chunk, or the logit rows: [`offered_pass_rows`] with nothing offered), the rows past it up to the engine's widest pass
+/// `max_rows` a record of `P` mapped while a seat seated wider writes its prompt (`StepTails`); `None` where the scratch
+/// is whole (another mode, a card that shares the host's memory, no offered word, or a floor that is the widest). The one
+/// rule the working set's price and the seal's build read.
+///
+/// # Errors
+/// A figure past the host width.
+pub(crate) fn pass_scratch_floor(
+    (one_budget, integrated): (bool, bool),
+    offered: Option<u64>,
+    max_rows: usize,
+    chunk_tokens: u64,
+) -> NvidiaResult<Option<usize>> {
+    if !one_budget || integrated || offered.is_none() {
+        return Ok(None);
+    }
+    let floor = offered_pass_rows(max_rows, chunk_tokens, 0)?;
+    Ok((floor < max_rows).then_some(floor))
 }
 
 /// **[`gemma4_working_parts`] at `limits`** for the program of `(honest, block)`, whose engine shape is `engine`: a tensor
-/// group's rank is priced at the limits of the whole model its load plans (`span::gemma4_tensor_placement`).
+/// group's rank is priced at the limits of the whole model its load plans (`span::gemma4_tensor_placement`). With
+/// `scratch_floor` ([`pass_scratch_floor`]) the pass scratch is priced at the floor word: a buffer with a tail
+/// (`held::StepTails`) at its floor's bytes, its rows past them a record of `P`.
 ///
 /// # Errors
 /// A block that names no sliding and full layers, or a figure past 64 bits.
@@ -1767,16 +1797,27 @@ pub(crate) fn gemma4_parts_at(
     ),
     engine: &EngineShape,
     limits: &EngineLimits,
+    scratch_floor: Option<usize>,
     query: &NvidiaCardQuery,
 ) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
     let target = query
         .compute_capability
         .and_then(|capability| crate::engine::target_of_capability(capability).ok());
-    let sizes = crate::dense::gemma4_step_buffer_sizes(honest, block, limits, target).ok_or(
+    let unanswered = || {
         NvidiaRefusal::PlacementUnanswered(
             "the Gemma 4 block names no sliding and full layers, or its shape no key/value rows",
-        ),
-    )?;
+        )
+    };
+    let at = |rows: usize| {
+        crate::dense::gemma4_step_buffer_sizes(honest, block, limits, target, rows)
+            .ok_or_else(unanswered)
+    };
+    let widest = at(limits.max_rows)?;
+    let floor = scratch_floor
+        .unwrap_or(limits.max_rows)
+        .min(limits.max_rows);
+    let sizes =
+        crate::engine::held::held_at_the_floor(&at(floor)?, &widest, (floor, limits.max_rows));
     let mut parts = tenta_pool_runtime::WorkingParts {
         pass_scratch: crate::engine::held::held_allocations(sizes, query.integrated),
         ..tenta_pool_runtime::WorkingParts::default()
@@ -3678,6 +3719,7 @@ mod tests {
                 &block,
                 &limits,
                 Some(crate::kernel::Target::Sm86),
+                limits.max_rows,
             )
             .expect("sizes");
             assert_eq!(

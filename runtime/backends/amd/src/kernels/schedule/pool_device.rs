@@ -1695,7 +1695,7 @@ impl RecordDevice for EngineRecords<'_> {
                 Some(drafter) => drafter.ring_cache_mut().back(slot)?,
                 None => false,
             },
-            RecordTable::Lanes | RecordTable::Replay => {
+            RecordTable::Lanes | RecordTable::Replay | RecordTable::PassScratch => {
                 return Err(pool_refusal_error(PoolRefusal::Fault {
                     detail: format!("AMD holds no {:?} record", ask.slot.table),
                 }));
@@ -1743,7 +1743,7 @@ impl RecordDevice for EngineRecords<'_> {
                 }
                 None => Ok(0),
             },
-            RecordTable::Lanes | RecordTable::Replay => Ok(0),
+            RecordTable::Lanes | RecordTable::Replay | RecordTable::PassScratch => Ok(0),
         }
     }
 

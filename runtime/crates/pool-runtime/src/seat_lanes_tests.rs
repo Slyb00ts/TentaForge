@@ -1711,3 +1711,42 @@ fn a_seat_takes_the_widest_word_its_promise_fits_and_keeps_it() {
         .expect("raised");
     assert_eq!(lanes.prompt_word(1), 1_024);
 }
+
+/// **A seat leans on the pass scratch from a seating past the floor until its first decode run or its release** (the
+/// coordinator's design of 2026-12-08): on the 31B's lanes offering 1,024 down to 256, a seat seated at 1,024 leans and
+/// one at the floor does not; the region is held for the widest word a leaning seat was seated at; a prompt run keeps the
+/// lean, a decode run ends it; a release ends it; a room road's take ends every lean and leaves the words standing.
+///
+/// **Mutation caught:** a lean taken at the floor, a lean a decode run keeps, a lean a release keeps, a held word that is
+/// not the widest leaning seat's, or words a room road's take moves.
+#[test]
+fn a_seat_leans_on_the_pass_scratch_from_a_wide_seating_to_its_first_decode_run() {
+    let mut lanes = gemma(3, 3, 1_024).offering(256).expect("a floor");
+    let mut table = table(&lanes, 8_192, 4_096);
+    assert_eq!(lanes.wide_scratch_word(), None);
+    for (seat, word) in [(0, 1_024), (1, 512), (2, 256)] {
+        assert!(lanes.seat_word(&table, seat, word).expect("seated"));
+    }
+    assert_eq!(
+        (lanes.leans(0), lanes.leans(1), lanes.leans(2)),
+        (true, true, false)
+    );
+    assert_eq!(lanes.wide_scratch_word(), Some(1_024));
+    for seat in 0..3 {
+        lanes.reserve(&mut table, seat, 2_304).expect("promised");
+    }
+    lanes
+        .word_of_run(&mut table, 0, 1_024)
+        .expect("a prompt run");
+    assert!(lanes.leans(0), "a prompt run keeps the lean");
+    lanes.word_of_run(&mut table, 0, 1).expect("a decode run");
+    assert!(!lanes.leans(0), "a decode run ends it");
+    assert_eq!(lanes.wide_scratch_word(), Some(512));
+    lanes.release(&mut table, 1).expect("released");
+    assert_eq!(lanes.wide_scratch_word(), None);
+    assert!(lanes.seat_word(&table, 1, 1_024).expect("seated again"));
+    assert_eq!(lanes.wide_scratch_word(), Some(1_024));
+    lanes.end_leans();
+    assert_eq!(lanes.wide_scratch_word(), None);
+    assert_eq!(lanes.prompt_word(1), 1_024, "the words stand");
+}

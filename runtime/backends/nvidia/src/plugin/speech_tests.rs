@@ -489,7 +489,7 @@ fn a_whisper_load_is_admitted_written_sealed_and_its_arena_runs() {
         limits,
         crate::emitter::kernels::recurrence::StateFormat::F32,
         false,
-        false,
+        (false, None),
         None,
         None,
         crate::encoder::EncoderAttention::Half,

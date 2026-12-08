@@ -22,7 +22,10 @@
 //! - [`RecordKind::Ring`]: a drafter ring;
 //! - [`RecordKind::Replay`]: the Apple GPU's verify replay rows (the convolution inputs and the two
 //!   gates of up to 32 rows a recurrent layer), pool-scoped, one a verify call, of the call's width
-//!   ([`PoolRecords::take_replay`], [`PoolRecords::give_replay`]: one spare kept, the widest).
+//!   ([`PoolRecords::take_replay`], [`PoolRecords::give_replay`]: one spare kept, the widest);
+//! - [`RecordKind::PassScratch`]: the rows of a prompt pass wider than the floor word (NVIDIA's growable step-buffer
+//!   tails), pool-scoped, one region at most, held while a seat seated at a wider word writes its prompt
+//!   ([`PoolRecords::take_pass_scratch`], [`PoolRecords::give_pass_scratch`]: kept as the one spare, or given back).
 //!
 //! State and Shadow share one slot table ([`RecordTable::States`]) as AMD's `StatePages` does, so a
 //! shadow adopted at a commit swaps slots and copies nothing.
@@ -57,6 +60,12 @@ pub enum RecordKind {
     /// call's width. Taken by [`PoolRecords::take_replay`] ("at least this size") and given by
     /// [`PoolRecords::give_replay`] (one spare kept, the widest); the per-seat words answer none.
     Replay,
+    /// **The wide prompt word's pass scratch** (the coordinator's design of 2026-12-08, ADR-0067 note of 2026-12-08): the
+    /// rows of a pass past the floor word, pool-scoped (no seat owns it: every seat seated wider shares the one region, its
+    /// passes running one at a time), at most one region, sized for the widest word it was taken for. Taken by
+    /// [`PoolRecords::take_pass_scratch`] ("at least this size", a narrower region resized), given by
+    /// [`PoolRecords::give_pass_scratch`] (kept as the spare, or unmapped); the per-seat words answer none.
+    PassScratch,
 }
 
 impl RecordKind {
@@ -68,7 +77,14 @@ impl RecordKind {
             Self::Lane => RecordTable::Lanes,
             Self::Ring => RecordTable::Rings,
             Self::Replay => RecordTable::Replay,
+            Self::PassScratch => RecordTable::PassScratch,
         }
+    }
+
+    /// Whether no seat owns a record of the kind (the replay rows and the pass scratch).
+    #[must_use]
+    pub const fn pool_scoped(self) -> bool {
+        matches!(self, Self::Replay | Self::PassScratch)
     }
 }
 
@@ -83,6 +99,8 @@ pub enum RecordTable {
     Rings,
     /// Verify replay rows (pool-scoped).
     Replay,
+    /// The wide word's pass scratch (pool-scoped, one region at most).
+    PassScratch,
 }
 
 impl RecordTable {
@@ -94,6 +112,7 @@ impl RecordTable {
             Self::Lanes => RecordKind::Lane,
             Self::Rings => RecordKind::Ring,
             Self::Replay => RecordKind::Replay,
+            Self::PassScratch => RecordKind::PassScratch,
         }
     }
 }
@@ -197,7 +216,7 @@ impl RecordCaps {
             RecordKind::Shadow => self.shadow,
             RecordKind::Lane => self.lane,
             RecordKind::Ring => self.ring,
-            RecordKind::Replay => None,
+            RecordKind::Replay | RecordKind::PassScratch => None,
         }
     }
 
@@ -210,7 +229,7 @@ impl RecordCaps {
             },
             RecordTable::Lanes => self.lane,
             RecordTable::Rings => self.ring,
-            RecordTable::Replay => None,
+            RecordTable::Replay | RecordTable::PassScratch => None,
         }
     }
 }
@@ -446,6 +465,7 @@ pub struct PoolRecords {
     pub(crate) lanes: SlotTable,
     pub(crate) rings: SlotTable,
     pub(crate) replays: SlotTable,
+    pub(crate) scratches: SlotTable,
     own: Vec<Option<u32>>,
     shadow: Vec<Option<u32>>,
     lane: Vec<Option<u32>>,
@@ -482,6 +502,7 @@ impl PoolRecords {
             lanes: SlotTable::new(FreeOrder::Lowest, caps.table(RecordTable::Lanes)),
             rings: SlotTable::new(FreeOrder::Oldest, caps.table(RecordTable::Rings)),
             replays: SlotTable::new(FreeOrder::Lowest, None),
+            scratches: SlotTable::new(FreeOrder::Lowest, None),
             own: vec![None; seats],
             shadow: vec![None; seats],
             lane: vec![None; seats],
@@ -575,6 +596,7 @@ impl PoolRecords {
             RecordTable::Lanes => &self.lanes,
             RecordTable::Rings => &self.rings,
             RecordTable::Replay => &self.replays,
+            RecordTable::PassScratch => &self.scratches,
         }
     }
 
@@ -584,17 +606,18 @@ impl PoolRecords {
             RecordTable::Lanes => &mut self.lanes,
             RecordTable::Rings => &mut self.rings,
             RecordTable::Replay => &mut self.replays,
+            RecordTable::PassScratch => &mut self.scratches,
         }
     }
 
-    /// The per-seat slots of `kind`; `None` for the pool-scoped replay rows.
+    /// The per-seat slots of `kind`; `None` for the pool-scoped replay rows and pass scratch.
     const fn held_of(&self, kind: RecordKind) -> Option<&Vec<Option<u32>>> {
         match kind {
             RecordKind::State => Some(&self.own),
             RecordKind::Shadow => Some(&self.shadow),
             RecordKind::Lane => Some(&self.lane),
             RecordKind::Ring => Some(&self.ring),
-            RecordKind::Replay => None,
+            RecordKind::Replay | RecordKind::PassScratch => None,
         }
     }
 
@@ -604,12 +627,12 @@ impl PoolRecords {
             RecordKind::Shadow => Some(&mut self.shadow),
             RecordKind::Lane => Some(&mut self.lane),
             RecordKind::Ring => Some(&mut self.ring),
-            RecordKind::Replay => None,
+            RecordKind::Replay | RecordKind::PassScratch => None,
         }
     }
 
     /// **The slot `seat` holds of `kind`**, `None` while it holds none (and always for the
-    /// pool-scoped replay rows).
+    /// pool-scoped replay rows and pass scratch).
     #[must_use]
     pub fn slot(&self, kind: RecordKind, seat: usize) -> Option<u32> {
         self.held_of(kind)?.get(seat).copied().flatten()
@@ -628,14 +651,16 @@ impl PoolRecords {
         self.table(slot.table).backing_of(slot.slot)
     }
 
-    /// **How many seats hold a record of `kind`** (for the replay rows, how many verify calls).
+    /// **How many seats hold a record of `kind`** (for the replay rows, how many verify calls; for the pass scratch,
+    /// whether a pass holds it).
     #[must_use]
     pub fn held(&self, kind: RecordKind) -> usize {
         self.held_of(kind).map_or_else(
             || {
-                (0..self.replays.len())
+                let table = self.table(kind.table());
+                (0..table.len())
                     .filter_map(|slot| u32::try_from(slot).ok())
-                    .filter(|&slot| self.replays.is_held(slot))
+                    .filter(|&slot| table.is_held(slot))
                     .count()
             },
             |held| held.iter().flatten().count(),
@@ -682,7 +707,7 @@ impl PoolRecords {
         if let Some(held) = self.slot(kind, seat) {
             return Some(held);
         }
-        if kind == RecordKind::Replay || seat >= self.seats || self.takeable(kind) == 0 {
+        if kind.pool_scoped() || seat >= self.seats || self.takeable(kind) == 0 {
             return None;
         }
         self.table(kind.table()).peek(prefer)
@@ -931,6 +956,136 @@ impl PoolRecords {
             .filter_map(|slot| u32::try_from(slot).ok())
             .filter_map(|slot| table.backing_of(slot))
             .any(|backing| backing.reserve >= bytes)
+    }
+
+    /// **Takes the pass scratch for a pass wider than the floor word, "at least this size"** (the coordinator's design of
+    /// 2026-12-08): the one region, held or spare, whose parts hold at least `parts` at every place is taken as it stands (a
+    /// spare zeroed first); a narrower region is resized to `parts` (the device maps the difference); with no region a new
+    /// one is mapped at `parts`, `backed` of `reserve` allocated now. Answers its slot; [`TakeOutcome::Dry`] where the device
+    /// needs room, nothing taken and a narrower region left as it stood, held or spare.
+    ///
+    /// # Errors
+    /// The device's refusal to map, resize or zero.
+    pub fn take_pass_scratch<D: crate::RecordDevice>(
+        &mut self,
+        device: &mut D,
+        parts: &[RecordPart],
+        (backed, reserve): (u64, u64),
+    ) -> Result<TakeOutcome, D::Error> {
+        let at = |slot| RecordSlot {
+            table: RecordTable::PassScratch,
+            slot,
+        };
+        let owner = (RecordKind::PassScratch, crate::RecordAsk::POOL_SCOPED);
+        let asked = SlotBacking {
+            parts: parts.to_vec(),
+            backed,
+            reserve,
+        };
+        if let Some((slot, standing, held)) = self.scratch_region() {
+            if holds_at_least(&standing.parts, parts) {
+                if !held {
+                    device.zero_record(at(slot))?;
+                }
+            } else {
+                match device.resize_record(crate::RecordResize {
+                    slot: at(slot),
+                    from: &standing.parts,
+                    to: parts,
+                    backed,
+                    reserve,
+                })? {
+                    crate::RecordMapped::Mapped => self.scratches.set_backing(slot, Some(asked)),
+                    crate::RecordMapped::NeedsRoom { short } => {
+                        return Ok(TakeOutcome::Dry { short });
+                    }
+                }
+            }
+            if !held {
+                self.scratches.claim(slot, owner);
+            }
+            return Ok(TakeOutcome::Taken { slot, backed: true });
+        }
+        let table = &self.scratches;
+        let Some(slot) = table
+            .free_slots()
+            .next()
+            .or_else(|| u32::try_from(table.len()).ok())
+        else {
+            return Ok(TakeOutcome::NoSlot);
+        };
+        match device.map_record(crate::RecordAsk {
+            slot: at(slot),
+            kind: RecordKind::PassScratch,
+            owner: crate::RecordAsk::POOL_SCOPED,
+            parts,
+            backed,
+            reserve,
+        })? {
+            crate::RecordMapped::Mapped => {
+                self.scratches.claim(slot, owner);
+                self.scratches.set_backing(slot, Some(asked));
+                Ok(TakeOutcome::Taken { slot, backed: true })
+            }
+            crate::RecordMapped::NeedsRoom { short } => Ok(TakeOutcome::Dry { short }),
+        }
+    }
+
+    /// **The pass scratch goes back** (no seat seated at a wider word writes its prompt, or a room road takes the region):
+    /// released, and kept mapped as the one spare where `keep`, else unmapped (an unmap refused with the ordinary `BUSY`
+    /// leaves it the spare). Answers the bytes unmapped; nothing where no region is mapped or held.
+    ///
+    /// # Errors
+    /// A device refusal of the unmap that is not the ordinary `BUSY`.
+    pub fn give_pass_scratch<D: crate::RecordDevice>(
+        &mut self,
+        device: &mut D,
+        keep: bool,
+    ) -> Result<u64, D::Error> {
+        let table = &self.scratches;
+        let Some(slot) = (0..table.len())
+            .filter_map(|slot| u32::try_from(slot).ok())
+            .find(|&slot| table.backed(slot) || table.is_held(slot))
+        else {
+            return Ok(0);
+        };
+        if self.scratches.is_held(slot) {
+            self.scratches.release(slot);
+        }
+        if keep || !self.scratches.backed(slot) {
+            return Ok(0);
+        }
+        match device.unmap_record(RecordSlot {
+            table: RecordTable::PassScratch,
+            slot,
+        }) {
+            Ok(bytes) => {
+                self.scratches.set_backing(slot, None);
+                Ok(bytes)
+            }
+            Err(error) if D::is_ordinary_busy(&error) => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// **The pass scratch's region**: its slot, its memory and whether a pass holds it (`false`: the spare); `None` with no
+    /// region mapped.
+    #[must_use]
+    pub fn pass_scratch(&self) -> Option<(u32, &SlotBacking, bool)> {
+        let table = &self.scratches;
+        (0..table.len())
+            .filter_map(|slot| u32::try_from(slot).ok())
+            .find_map(|slot| {
+                table
+                    .backing_of(slot)
+                    .map(|backing| (slot, backing, table.is_held(slot)))
+            })
+    }
+
+    /// [`Self::pass_scratch`] with its memory cloned, for a take that moves the table.
+    fn scratch_region(&self) -> Option<(u32, SlotBacking, bool)> {
+        self.pass_scratch()
+            .map(|(slot, backing, held)| (slot, backing.clone(), held))
     }
 
     /// **Notes that `slot` holds memory** (a caller that mapped after a bookkeeping

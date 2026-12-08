@@ -59,6 +59,10 @@ pub struct SeatLanes {
     /// ([`Self::widen`]), past `word_rows`; zero for none. A seat is promised its rings for it only for such a run
     /// ([`Self::word_of_run`]), never at its cut, so the pool's figures are the prompt word's.
     wide_rows: usize,
+    /// **One a seat: whether it leans on the pass scratch** (the coordinator's design of 2026-12-08): seated at a word past
+    /// the floor ([`Self::seat_word`]) and writing its prompt, until its first decode run ([`Self::word_of_run`]) or its
+    /// release; the pool-scoped region stays held while any seat leans ([`Self::wide_scratch_word`]).
+    leans: Vec<bool>,
 }
 
 /// **What [`SeatLanes::image_runs`] answers**: the rows a claim mapped (to send, in lane order; none for a read) and the
@@ -202,6 +206,7 @@ impl SeatLanes {
             marked: vec![0; seats],
             wide_rows: 0,
             words: vec![0; seats],
+            leans: vec![false; seats],
         }
     }
 
@@ -229,6 +234,7 @@ impl SeatLanes {
             marked: vec![0; regions],
             wide_rows: 0,
             words: vec![word; seats],
+            leans: vec![false; seats],
         })
     }
 
@@ -278,6 +284,7 @@ impl SeatLanes {
             marked: vec![0; regions],
             wide_rows: 0,
             words: vec![rows; seats],
+            leans: vec![false; seats],
         };
         for (region, &origin) in origins.iter().enumerate() {
             lanes.origins[region] = origin;
@@ -560,7 +567,34 @@ impl SeatLanes {
         if let Some(slot) = self.words.get_mut(seat) {
             *slot = word;
         }
+        if let Some(lean) = self.leans.get_mut(seat) {
+            *lean = word > self.floor_rows;
+        }
         Ok(true)
+    }
+
+    /// **Whether seat `seat` leans on the pass scratch** (seated past the floor and writing its prompt).
+    #[must_use]
+    pub fn leans(&self, seat: usize) -> bool {
+        self.leans.get(seat).copied().unwrap_or(false)
+    }
+
+    /// **The word the pass scratch is held for**: the widest prompt word of a seat that leans on it, `None` where no seat
+    /// does (the region then goes back, kept as the one spare).
+    #[must_use]
+    pub fn wide_scratch_word(&self) -> Option<usize> {
+        self.leans
+            .iter()
+            .enumerate()
+            .filter(|(_, lean)| **lean)
+            .map(|(seat, _)| self.prompt_word(seat))
+            .max()
+    }
+
+    /// **No seat leans on the pass scratch any more** (a room road took the region between passes): the seats that leant
+    /// run their remaining chunks at the floor's passes, the same bits, and their words stand.
+    pub fn end_leans(&mut self) {
+        self.leans.fill(false);
     }
 
     /// **The prompt word a prompt run of `rows` rows of a seat at prompt word `prompt` is promised for**: its own word
@@ -600,6 +634,12 @@ impl SeatLanes {
     ) -> CapacityResult<()> {
         self.check(seat)?;
         let decode = self.decode_word();
+        // (a decode run: the seat's prompt is written, so it leans on the pass scratch no more)
+        if rows <= decode
+            && let Some(lean) = self.leans.get_mut(seat)
+        {
+            *lean = false;
+        }
         let Some(word) = self.words.get(seat).copied() else {
             return Ok(());
         };
@@ -1245,6 +1285,9 @@ impl SeatLanes {
         // request seated anew; a cut that keeps the seat keeps its word with its promise)
         if clear && let Some(word) = self.prompt_words.get_mut(seat) {
             *word = self.floor_rows;
+        }
+        if clear && let Some(lean) = self.leans.get_mut(seat) {
+            *lean = false;
         }
         let prompt = self.prompt_word(seat);
         if let Some(word) = self.words.get_mut(seat) {

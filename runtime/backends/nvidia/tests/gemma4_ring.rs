@@ -361,7 +361,7 @@ fn a_ring_that_dropped_its_head_answers_the_bits_of_one_that_kept_it() {
             state_pages: 0,
             attention_accumulate: None,
         },
-        false,
+        (false, None),
     )
     .expect("the engine");
     let layout = Layout::of(&engine, max_blocks);

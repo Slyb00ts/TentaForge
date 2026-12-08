@@ -583,6 +583,8 @@ pub(crate) fn served_for_seal(
     if let Some(p) = pool_budget {
         served.hold_under_budget(p, account_cap)?;
     }
+    // the pass scratch's record, once the budget's account is joined
+    served.open_pass_scratch();
     served.hold_the_store_for_one_region()?;
     // the disk tier below the store (ABI 66 role 21), on a pool under the one byte budget with a store
     if let Some(ask) = disk.filter(|_| !one_depth) {
@@ -775,7 +777,9 @@ fn one_card_only<A: NvidiaArena>(sealed: &NvidiaSealedModel<A>) -> Option<&'stat
 /// **The engine of a model on one card, cut before its weights are read** ([`crate::weight_fill::EngineCut`]), and how its
 /// tensors are read whole: `sealed` is asked only its records' shapes and its constants. A sealed load fills it from its
 /// arena ([`seal_engine`]); a load that places its weights as they arrive fills its constants at once and its weights
-/// as they come. Gemma 4 and a tensor group are not cut here.
+/// as they come. Gemma 4 and a tensor group are not cut here. `scratch_floor` is the rows Gemma 4's permanent pass scratch
+/// holds where its step buffers grow past them from `P` ([`crate::plugin::placement::pass_scratch_floor`]); `None`
+/// holds them whole.
 ///
 /// # Errors
 /// What the engine refuses before a weight is read (crossing as `NotComputed` with its message), or a driver refusal.
@@ -784,7 +788,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
     sealed: &NvidiaSealedModel<A>,
     limits: EngineLimits,
     state_format: crate::emitter::kernels::recurrence::StateFormat,
-    (kv_e4m3, one_budget): (bool, bool),
+    (kv_e4m3, one_budget, scratch_floor): (bool, bool, Option<usize>),
     activation: Option<crate::encoder::Activation>,
     attention: crate::encoder::EncoderAttention,
 ) -> NvidiaResult<(
@@ -811,7 +815,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             &sealed.metadata,
             &source,
             limits,
-            one_budget,
+            (one_budget, scratch_floor),
             None,
         )
         .map(|cut| {
@@ -990,7 +994,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
     limits: EngineLimits,
     state_format: crate::emitter::kernels::recurrence::StateFormat,
     kv_e4m3: bool,
-    one_budget: bool,
+    (one_budget, scratch_floor): (bool, Option<usize>),
     exchange_wire: Option<crate::tp::ExchangeWire>,
     activation: Option<crate::encoder::Activation>,
     attention: crate::encoder::EncoderAttention,
@@ -1002,7 +1006,7 @@ pub(crate) fn seal_engine<A: NvidiaArena>(
             sealed,
             limits,
             state_format,
-            (kv_e4m3, one_budget),
+            (kv_e4m3, one_budget, scratch_floor),
             activation,
             attention,
         )?;
@@ -1518,6 +1522,49 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => StepEngine::kv_lanes(&**engine),
             Self::DenseGroup(group) => group.engine.kv_lanes(),
             _ => None,
+        }
+    }
+
+    // the pass scratch is one card's dense engine's alone: a group's ranks keep their scratch whole
+    fn pass_scratch_words(&self, words: &[usize]) -> Option<tenta_pool_runtime::PassScratchWords> {
+        match self {
+            Self::Dense(engine) => StepEngine::pass_scratch_words(&**engine, words),
+            _ => None,
+        }
+    }
+
+    fn pass_scratch_rows(&self) -> Option<usize> {
+        match self {
+            Self::Dense(engine) => StepEngine::pass_scratch_rows(&**engine),
+            _ => None,
+        }
+    }
+
+    fn pass_scratch_mapped(&self) -> u64 {
+        match self {
+            Self::Dense(engine) => StepEngine::pass_scratch_mapped(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn map_pass_scratch(&mut self, rows: usize) -> Result<bool, EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::map_pass_scratch(&mut **engine, rows),
+            _ => Ok(true),
+        }
+    }
+
+    fn zero_pass_scratch(&self) -> Result<(), EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::zero_pass_scratch(&**engine),
+            _ => Ok(()),
+        }
+    }
+
+    fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::unmap_pass_scratch(&mut **engine),
+            _ => Ok(0),
         }
     }
 
@@ -3155,7 +3202,7 @@ pub(crate) fn gemma4_tensor_placement(
             let engine =
                 placement::gemma4_engine_of(&own_shape, &own).map_err(|e| e.to_string())?;
             let parts =
-                placement::gemma4_parts_at((&own_shape, &own), &engine, &limits, &card_query)
+                placement::gemma4_parts_at((&own_shape, &own), &engine, &limits, None, &card_query)
                     .map_err(|e| e.to_string())?;
             let working = tenta_pool_runtime::price(&parts, placement::nvidia_charge())
                 .map_err(|past| past.to_string())?;

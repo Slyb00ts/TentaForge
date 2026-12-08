@@ -643,7 +643,7 @@ fn gemma4_through_the_words_decodes_its_programs_greedy_tokens() {
         &metadata,
         &(&weights[..], &constants[..]),
         limits,
-        false,
+        (false, None),
     )
     .expect("the program");
     assert_eq!(

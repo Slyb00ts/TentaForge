@@ -43,6 +43,7 @@ pub(crate) mod transfer;
 mod verify;
 #[cfg(test)]
 pub(crate) use dflash::ring_room_asked;
+pub(crate) use dflash::take_ring_room;
 pub(crate) use dflash::{
     DFLASH_CONTEXT_POSITIONS, DFLASH_RING_POSITIONS, DrafterShare, dflash_follow_seats,
 };

@@ -438,8 +438,9 @@ impl RingRecords {
 /// take is refused before `map` runs where the bytes pass [`ring_room`] (beside the account's hold for its promised
 /// blocks and the pool's `slack`), and after `map` (whose grant draws first on the account's own hold) the hold is
 /// stated again as it was. `map` makes and answers the grant: mapped, or refused with nothing left mapped (a refused
-/// grant gives back what it drew from the hold). Answers whether the record is mapped.
-fn take_ring_room(
+/// grant gives back what it drew from the hold). Answers whether the record is mapped. The rule of every record of `P`
+/// taken beside the promises: a ring's, and the pass scratch's (`plugin::serving::pass_scratch`).
+pub(crate) fn take_ring_room(
     account: Option<&tenta_cache::device_ledger::Account>,
     bytes: u64,
     slack: u64,

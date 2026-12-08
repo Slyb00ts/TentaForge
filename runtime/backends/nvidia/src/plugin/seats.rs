@@ -328,6 +328,22 @@ impl NvidiaSeatPool {
         self.pool.lanes.prompt_word(seat)
     }
 
+    /// **The prompt words the pool offers a seat, widest first** (`SeatLanes::offered_words`).
+    pub(crate) fn offered_words(&self) -> Vec<usize> {
+        self.pool.lanes.offered_words()
+    }
+
+    /// **The word the pass scratch is held for** (`SeatLanes::wide_scratch_word`): the widest prompt word of a seat seated
+    /// past the floor that still writes its prompt, `None` where no seat does.
+    pub(crate) fn wide_scratch_word(&self) -> Option<usize> {
+        self.pool.lanes.wide_scratch_word()
+    }
+
+    /// **No seat leans on the pass scratch any more** (`SeatLanes::end_leans`: a room road took it between passes).
+    pub(crate) fn end_leans(&mut self) {
+        self.pool.lanes.end_leans();
+    }
+
     /// **The lanes a seat holds a region of each** (one for every pool but a ring pool's).
     pub(crate) fn lanes(&self) -> usize {
         self.pool.lanes.lanes()

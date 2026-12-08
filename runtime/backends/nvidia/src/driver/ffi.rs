@@ -1933,6 +1933,18 @@ impl GrowableBuffer {
         Ok(())
     }
 
+    /// **Charges this buffer's later maps to `account`**, the bytes it holds mapped now left to the count that holds them
+    /// (a step buffer's floor, counted among the step buffers): every later map is a grant and every unmap of it gives back.
+    pub fn charge_later_maps(&mut self, account: Arc<tenta_cache::device_ledger::Account>) {
+        self.account = Some(account);
+    }
+
+    /// **Ends [`Self::charge_later_maps`]' charge**: nothing later is granted or given back through the account (a buffer
+    /// whose charged maps are unmapped already, before it drops with bytes another count holds).
+    pub fn detach_account(&mut self) {
+        self.account = None;
+    }
+
     /// **The bytes of one extent**: no mapped run crosses an extent's boundary, so an unmap of a whole extent gives every run
     /// in it back.
     pub fn extent_bytes(&self) -> usize {

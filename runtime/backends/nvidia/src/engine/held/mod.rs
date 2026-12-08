@@ -18,8 +18,10 @@ use crate::driver::{Card, DeviceBuffer, GrowableBuffer};
 
 mod drafter;
 mod steps;
+mod tails;
 pub(crate) use drafter::{drafter_alloc, drafter_upload};
 pub(crate) use steps::{step_upload, step_zeros};
+pub(crate) use tails::{StepTails, held_at_the_floor};
 
 /// A discrete card's allocation granule: an allocation of at least this many bytes is its own, and takes whole granules
 /// there. It is also what a kind's reservation of small buffers maps by, on every card.

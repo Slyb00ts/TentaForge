@@ -40,6 +40,7 @@ mod encode;
 pub(crate) mod flight;
 mod images;
 mod park;
+mod pass_scratch;
 mod pool_views;
 mod seat_image;
 mod speech;
@@ -161,6 +162,41 @@ pub(crate) trait StepEngine {
     /// pool cuts a seat's regions by them ([`ServedModel::new`], `NvidiaSeatPool::in_lanes`).
     fn kv_lanes(&self) -> Option<&tenta_pool_runtime::KvLanes> {
         None
+    }
+    /// **The pass scratch's bytes past the floor for each of `words`** (the coordinator's design of 2026-12-08): `None` for
+    /// an engine whose step buffers are whole (no floor named at its build).
+    fn pass_scratch_words(&self, _words: &[usize]) -> Option<tenta_pool_runtime::PassScratchWords> {
+        None
+    }
+    /// **The rows one pass may carry now** (the pass scratch's mapped rows), `None` for an engine whose step buffers are
+    /// whole: [`ServedModel`] cuts its passes to it.
+    fn pass_scratch_rows(&self) -> Option<usize> {
+        None
+    }
+    /// The pass scratch's bytes mapped past the floor now, a record of `P` beside the blocks (zero with none).
+    fn pass_scratch_mapped(&self) -> u64 {
+        0
+    }
+    /// **Maps the pass scratch for passes of `rows` rows**, all or nothing; `false` where `P` or the card cannot back it.
+    ///
+    /// # Errors
+    /// A driver refusal that is not for room.
+    fn map_pass_scratch(&mut self, _rows: usize) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+    /// **Zeroes the pass scratch's rows past the floor** (a spare taken again).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn zero_pass_scratch(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+    /// **Unmaps the pass scratch back to the floor** after the card's work, answering the bytes given back to `P`.
+    ///
+    /// # Errors
+    /// A driver refusal of the unmap's wait.
+    fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
+        Ok(0)
     }
     /// Zeroes seat `slot`'s recurrent state and convolution window.
     ///
@@ -2172,6 +2208,9 @@ pub(crate) struct ServedModel<E: StepEngine> {
     /// **The model's key in its card's record of steps in flight** ([`crate::driver::CardSteps`]): unique in the
     /// process.
     card_key: u64,
+    /// **The wide prompt word's pass scratch record** ([`pass_scratch::ServedScratch`]), `None` where the engine's step
+    /// buffers are whole.
+    scratch: Option<pass_scratch::ServedScratch>,
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -2253,6 +2292,7 @@ impl<E: StepEngine> ServedModel<E> {
             tier_card: None,
             pending_tier: None,
             card_key: next_card_key(),
+            scratch: None,
         })
     }
 
@@ -3013,11 +3053,24 @@ impl<E: StepEngine> ServedModel<E> {
         } else {
             Vec::new()
         };
+        self.settle_pass_scratch();
+        // (a wide word's promise is taken with the pass scratch its passes need: where the scratch finds no room the
+        // promise is taken back and the next word tried)
         let wide = tenta_pool_runtime::seat_at_the_widest_word(
             self,
             &seating,
             |served, word| served.seats.seat_word(seat, word),
-            |served| served.promise_fits(seat, positions),
+            |served| {
+                if !served.promise_fits(seat, positions)? {
+                    return Ok(false);
+                }
+                if served.scratch_fits()? {
+                    return Ok(true);
+                }
+                served.seats.reserve(seat, 0)?;
+                let _ = served.hold_promises();
+                Ok(false)
+            },
         )?;
         let (mut shortfall, mut rings_short) = match wide {
             Some(_) => (None, None),
@@ -3219,6 +3272,19 @@ impl<E: StepEngine> ServedModel<E> {
         if shortfall.is_some() && self.give_back_spare_rings() {
             shortfall = self.reserve_backed(seat, position(positions)?)?;
         }
+        // **and so does the pass scratch** (the coordinator's design of 2026-12-08): its spare first, then, between
+        // passes, the region seats seated wider lean on, whose remaining chunks run at the floor's passes. Only past what
+        // the cached prefixes free: the host's road gives those first and asks again, so a 2K request after an 8K one is
+        // seated at the widest word with the spare (given back for its 21 blocks, it was seated at the floor, 1.71 s
+        // against 1.42)
+        for revoke in [false, true] {
+            let past_the_cache = shortfall.is_some_and(|(wanted, room)| {
+                wanted.saturating_sub(room) > self.seats.cached_only()
+            });
+            if past_the_cache && self.give_back_pass_scratch(revoke)? {
+                shortfall = self.reserve_backed(seat, position(positions)?)?;
+            }
+        }
         // the promises' rings are priced and held, never made here: a promise that never streams takes no byte of `P`
         let mut rings = self.rings_for_the_promises(self.seats.longest_reach(), false, &[])?;
         if rings.is_err() && self.give_back_spare_rings() {
@@ -3392,6 +3458,7 @@ impl<E: StepEngine> ServedModel<E> {
     /// The drafter's spare rings count as such room (ruling 2's hysteresis: records no seat holds, given back on demand).
     fn idle_room_beside(&self, asking: usize) -> bool {
         self.engine.dflash_spare_ring_bytes() > 0
+            || self.pass_scratch_spare_bytes() > 0
             || (0..self.taken.len()).any(|seat| {
                 seat != asking
                     && self.seats.promised_blocks(seat) == 0
@@ -3431,6 +3498,7 @@ impl<E: StepEngine> ServedModel<E> {
             .map(|seat| self.engine.seat_record_bytes(seat))
             .sum::<u64>()
             .saturating_add(self.engine.dflash_spare_ring_bytes())
+            .saturating_add(self.pass_scratch_spare_bytes())
     }
 
     /// The blocks `P` itself holds beside the recurrent pages and the records with `rings` bytes of streaming rings in
@@ -3782,6 +3850,7 @@ impl<E: StepEngine> ServedModel<E> {
         self.drop_seat_import(seat);
         self.forget_pending(seat);
         self.seats.release(seat)?;
+        self.settle_pass_scratch();
         self.drop_unused_rings()?;
         if crate::diagnostics::memory_audit_on()
             && let Some(free) = self.engine.card_free_now()
@@ -4322,6 +4391,8 @@ impl<E: StepEngine> ServedModel<E> {
             }
             answer => answer,
         };
+        // a decode run ended its seat's lean on the pass scratch
+        self.settle_pass_scratch();
         // **a pool backed in extents backs what the batch lacks first** (ADR-0069 N1, AMD's ruling: `P` is backed before
         // anything else makes room), past the records the promised seats still map, and the batch is asked again
         match answer {
@@ -4614,7 +4685,7 @@ impl<E: StepEngine> ServedModel<E> {
                     position: position as u32,
                 })
                 .collect();
-            let passes: Vec<&[StepRow]> = every.chunks(self.max_rows).collect();
+            let passes: Vec<&[StepRow]> = every.chunks(self.prompt_pass_rows()).collect();
             let restarted: &[usize] = if first == 0 { &[seat] } else { &[] };
             self.precheck_images(&passes, restarted, false)?;
         }
@@ -4633,7 +4704,7 @@ impl<E: StepEngine> ServedModel<E> {
             )));
             let mut at = first;
             let mut last = Vec::new();
-            for pass in tokens.chunks(served.max_rows) {
+            for pass in tokens.chunks(served.prompt_pass_rows()) {
                 let rows = pass
                     .iter()
                     .zip(at..)
@@ -5594,6 +5665,9 @@ mod tests {
         ring_room_slack: u64,
         /// The pool's mapped frontier as each pass found it when it started.
         frontier_at_pass: Vec<usize>,
+        /// **A pass scratch past a floor** (`None`: whole step buffers): its tails' bytes a row past the floor, the room
+        /// `P` or the card leaves them, and the rows mapped; a pass wider than the rows mapped is the engine's error.
+        scratch: Option<FakeScratch>,
         /// The account the pool joined (`join_device_ledger`): the scripted arenas' maps and the drafter's ring records
         /// are its grants, so a ring is taken only where the account has its room.
         account: Option<std::sync::Arc<tenta_cache::device_ledger::Account>>,
@@ -6054,9 +6128,63 @@ mod tests {
         }
     }
 
+    /// The fake's pass scratch ([`FakeEngine::scratch`]).
+    #[derive(Clone, Copy, Debug)]
+    struct FakeScratch {
+        floor: usize,
+        per_row: u64,
+        room: u64,
+        mapped_rows: usize,
+    }
+
     impl StepEngine for FakeEngine {
         fn card_steps(&self) -> Option<&crate::driver::CardSteps> {
             self.card_steps.as_deref()
+        }
+
+        fn pass_scratch_words(
+            &self,
+            words: &[usize],
+        ) -> Option<tenta_pool_runtime::PassScratchWords> {
+            let scratch = self.scratch?;
+            Some(tenta_pool_runtime::PassScratchWords::new(
+                scratch.floor,
+                words.iter().map(|&word| {
+                    (
+                        word,
+                        scratch.per_row * word.saturating_sub(scratch.floor) as u64,
+                    )
+                }),
+            ))
+        }
+
+        fn pass_scratch_rows(&self) -> Option<usize> {
+            self.scratch.map(|scratch| scratch.mapped_rows)
+        }
+
+        fn pass_scratch_mapped(&self) -> u64 {
+            self.scratch.map_or(0, |scratch| {
+                scratch.per_row * (scratch.mapped_rows - scratch.floor) as u64
+            })
+        }
+
+        fn map_pass_scratch(&mut self, rows: usize) -> Result<bool, EngineError> {
+            let Some(scratch) = self.scratch.as_mut() else {
+                return Ok(true);
+            };
+            if scratch.per_row * rows.saturating_sub(scratch.floor) as u64 > scratch.room {
+                return Ok(false);
+            }
+            scratch.mapped_rows = scratch.mapped_rows.max(rows);
+            Ok(true)
+        }
+
+        fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
+            let freed = StepEngine::pass_scratch_mapped(self);
+            if let Some(scratch) = self.scratch.as_mut() {
+                scratch.mapped_rows = scratch.floor;
+            }
+            Ok(freed)
         }
         fn prompt_cut_grid(&self) -> u64 {
             self.cut_grid
@@ -6145,6 +6273,7 @@ mod tests {
 
         fn one_budget_state_mapped(&self) -> u64 {
             self.rings_made
+                + StepEngine::pass_scratch_mapped(self)
                 + self.seat_records.iter().sum::<u64>()
                 + self.drafter_ring_bytes
                     * (self.drafter_ring_holders.len() + self.drafter_spare_rings_now()) as u64
@@ -6858,6 +6987,16 @@ mod tests {
                         self.drafter_ring_holders.push(slot);
                     }
                 }
+            }
+            if let Some(scratch) = self.scratch
+                && rows.len() > scratch.mapped_rows
+            {
+                return Err(format!(
+                    "a pass of {} rows past the {} the pass scratch maps",
+                    rows.len(),
+                    scratch.mapped_rows
+                )
+                .into());
             }
             self.calls.push((rows.len(), per_seat));
             let mut history = self.history.borrow_mut();
@@ -9766,6 +9905,188 @@ mod tests {
         }
         let wide = served.reserve_seat(1, reach as u64).expect("asked");
         assert_eq!((wide.granted, wide.prompt_word), (1, 64));
+    }
+
+    /// **A wide word is seated only with its pass scratch, and the scratch goes back between passes** (the coordinator's
+    /// design of 2026-12-08): over E2B's lanes offering 64 down to a floor of 32 under one budget, a fake whose step buffers
+    /// grow 100 bytes a row past the floor:
+    ///
+    /// - with no room for the scratch a request whose wide promise fits is seated at the floor;
+    /// - with room it is seated at 64, the scratch mapped to 64 rows and its 64-row piece one pass; a second request at 64
+    ///   maps nothing more;
+    /// - a seat's first decode run ends its lean, and a release the last one: the region is the spare, counted as idle
+    ///   room, and a room road gives it back;
+    /// - a room road revokes a region a seat leans on only when asked to: the seat's next 64-row piece runs as two passes
+    ///   of 32, the rows a pass carries being the rows mapped.
+    ///
+    /// **Mutation caught:** the wide word seated without the scratch (the first request answers 64 with no room), a
+    /// second map for a region that holds the word, a lean a decode run or a release keeps (no spare), a held region
+    /// given back unasked, or a pass wider than the rows mapped (the fake's step refuses it).
+    #[test]
+    fn a_wide_word_is_seated_with_its_pass_scratch_and_given_back_between_passes() {
+        let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
+        let max_blocks = 3 * window / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let block = CUDA_POOL_BLOCK_POSITIONS as usize;
+        let reach = 2 * window;
+        let promise = |word: usize| lanes.request_blocks(reach, word, block).total();
+        let limits = EngineLimits {
+            seats: 2,
+            pool_blocks: 2 * promise(64),
+            max_blocks,
+            max_rows: 64,
+            verify_lanes: 1,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let served_with = |room: u64| {
+            let mut served = ServedModel::new(
+                FakeEngine {
+                    scratch: Some(FakeScratch {
+                        floor: 32,
+                        per_row: 100,
+                        room,
+                        mapped_rows: 32,
+                    }),
+                    ..FakeEngine::in_lanes(2, lanes.clone())
+                },
+                &small_shape(),
+                &limits,
+            )
+            .expect("served");
+            served.bind_word(64).expect("bound");
+            served.offer_floor(32).expect("offered");
+            let p = served.seats().block_bytes() * limits.pool_blocks as u64;
+            served.hold_under_budget(p, None).expect("a budget");
+            served.open_pass_scratch();
+            served
+        };
+        let row = |served: &ServedModel<FakeEngine>| served.row_bytes();
+        // no room for the scratch: the floor
+        let mut served = served_with(0);
+        let seated = served.reserve_seat(0, reach as u64).expect("asked");
+        assert_eq!((seated.granted, seated.prompt_word), (1, 32));
+        assert_eq!(served.prompt_pass_rows(), 32);
+        // room for it: seated wide, one pass a 64-row piece
+        let mut served = served_with(3_200);
+        let seated = served.reserve_seat(0, reach as u64).expect("asked");
+        assert_eq!((seated.granted, seated.prompt_word), (1, 64));
+        assert_eq!(served.prompt_pass_rows(), 64);
+        let bytes = row(&served);
+        served
+            .prefill(0, 0, &[1; 64], bytes)
+            .expect("one wide pass");
+        assert_eq!(served.engine.calls.last(), Some(&(64, 64)));
+        let second = served.reserve_seat(1, reach as u64).expect("asked");
+        assert_eq!((second.granted, second.prompt_word), (1, 64));
+        assert_eq!(served.engine.pass_scratch_mapped(), 3_200, "one region");
+        // the first decode run ends seat 0's lean, seat 1's release the last
+        let mut presence = [0];
+        served
+            .decode_batched(&[step(0, 2, 64)], &mut presence, bytes)
+            .expect("a decode row");
+        assert_eq!(served.pass_scratch_spare_bytes(), 0, "seat 1 still leans");
+        served.release_seat(1).expect("released");
+        assert_eq!(served.pass_scratch_spare_bytes(), 3_200);
+        assert!(served.idle_room_beside(0));
+        assert!(served.give_back_pass_scratch(false).expect("a room road"));
+        assert_eq!(
+            (served.pass_scratch_spare_bytes(), served.prompt_pass_rows()),
+            (0, 32)
+        );
+        // a region a seat leans on goes only when revoked, and its next piece runs at the floor's passes
+        served.release_seat(0).expect("released");
+        let seated = served.reserve_seat(0, reach as u64).expect("asked");
+        assert_eq!(seated.prompt_word, 64);
+        assert!(!served.give_back_pass_scratch(false).expect("unasked"));
+        assert!(served.give_back_pass_scratch(true).expect("revoked"));
+        served.engine.calls.clear();
+        served
+            .prefill(0, 0, &[1; 64], bytes)
+            .expect("two floor passes");
+        assert_eq!(served.engine.calls, [(32, 32), (32, 32)]);
+    }
+
+    /// **The pass scratch's spare is given back only past what the cached prefixes free** (the 31B's 2K request after an
+    /// 8K one, 2026-12-08: the spare given back for 21 blocks seated it at the floor, 1.71 s against 1.42, where the host's
+    /// road would have given the 8K's cached prefix and seated it wide). E2B's lanes, a word of 64 over a floor of 32, a
+    /// scratch of 8 blocks past the floor, a limit of 160 blocks: seat 0 seated wide, four passes of 64 rows published and
+    /// released, so its 48 blocks are the cache's alone and the scratch the spare. Seat 1's promise of two windows is
+    /// short at the floor by fewer blocks than the cache frees: answered short with the spare standing. A promise of three
+    /// windows, short past what the cache frees, gives the spare back. The prefix dropped (the host's road), two windows
+    /// are seated wide. (The fake's limit does not follow the scratch's bytes: the test reads whether the spare stands.)
+    /// **Mutation caught:** the spare given back for any shortfall (the first ask leaves no spare), or never (the second
+    /// keeps it).
+    #[test]
+    fn the_spare_scratch_waits_for_the_cached_prefixes() {
+        let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
+        let block = CUDA_POOL_BLOCK_POSITIONS as usize;
+        let promise = |reach: usize| lanes.request_blocks(reach, 32, block).total();
+        let limits = EngineLimits {
+            seats: 2,
+            pool_blocks: 300,
+            max_blocks: 3 * window / block,
+            max_rows: 64,
+            verify_lanes: 1,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut served = ServedModel::new(
+            FakeEngine {
+                scratch: Some(FakeScratch {
+                    floor: 32,
+                    per_row: 256,
+                    room: 1 << 20,
+                    mapped_rows: 32,
+                }),
+                ..FakeEngine::in_lanes(2, lanes.clone())
+            },
+            &small_shape(),
+            &limits,
+        )
+        .expect("served");
+        served.bind_word(64).expect("bound");
+        served.offer_floor(32).expect("offered");
+        let block_bytes = served.seats().block_bytes();
+        let spare = 8 * block_bytes;
+        assert_eq!(32 * 256, spare, "the scratch is 8 blocks");
+        served
+            .hold_under_budget(160 * block_bytes, None)
+            .expect("a budget");
+        served.open_pass_scratch();
+        let seated = served.reserve_seat(0, 2 * window as u64).expect("asked");
+        assert_eq!((seated.granted, seated.prompt_word), (1, 64));
+        let row = served.row_bytes();
+        for first in (0..256).step_by(64) {
+            served
+                .prefill(0, first, &[1; 64], row)
+                .expect("a wide pass");
+        }
+        let share = share_of(0, 7, 256, 5);
+        assert_eq!(served.publish_prefix(&share), Ok(1));
+        served.release_seat(0).expect("released");
+        let cached = served.seats().cached_only();
+        assert_eq!((cached, served.pass_scratch_spare_bytes()), (48, spare));
+        let room = 160 - cached;
+        assert!(promise(2 * window) > room && promise(2 * window) - room <= cached);
+        let short = served.reserve_seat(1, 2 * window as u64).expect("asked");
+        assert_eq!(
+            (short.granted, served.pass_scratch_spare_bytes()),
+            (0, spare),
+            "short by fewer blocks than the cache frees: the spare stands"
+        );
+        assert!(promise(3 * window) - room > cached);
+        let short = served.reserve_seat(1, 3 * window as u64).expect("asked");
+        assert_eq!(
+            (short.granted, served.pass_scratch_spare_bytes()),
+            (0, 0),
+            "short past what the cache frees: the spare goes"
+        );
+        served.drop_prefix(&share).expect("the host's road");
+        let seated = served
+            .reserve_seat(1, 2 * window as u64)
+            .expect("asked again");
+        assert_eq!((seated.granted, seated.prompt_word), (1, 64));
+        assert_eq!(served.prompt_pass_rows(), 64);
     }
 
     /// **A served pool of E2B's ring lanes**, `seats` seats of four windows each over every lane, bound for a word of 32

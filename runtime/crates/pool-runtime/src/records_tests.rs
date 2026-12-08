@@ -1894,3 +1894,70 @@ fn records_rings_lent_to_a_target_and_taken_back_keep_their_state() {
     );
     assert_eq!(ring(&own, 0), Some(0));
 }
+
+/// **The pass scratch is one region, taken "at least this size" and kept as the one spare** (the coordinator's design of
+/// 2026-12-08): the first take maps the region at the word's bytes; a take while it stands and holds the word maps
+/// nothing; a wider word resizes the one region (never a second); a give keeps it the spare, counted among the spare
+/// record bytes, and a spare taken again is zeroed; a give that does not keep it unmaps it; a take short of room takes
+/// nothing and leaves a narrower region as it stood.
+///
+/// **Mutation.** Map a new slot for a wider word in place of the resize (`take_pass_scratch` past its region): the wide
+/// take answers slot 1 and two regions are mapped. Unmap on a kept give: the spare's bytes read zero. Drop the pass
+/// scratch from `spare_record_bytes`: the kept spare is not counted.
+#[test]
+fn records_the_pass_scratch_is_one_region_taken_at_least_its_word_and_kept_as_the_spare() {
+    let mut device = Scripted {
+        budget: 10_000,
+        ..Scripted::default()
+    };
+    let mut pool = PoolRecords::new(4, RecordCaps::ONE_BUDGET, rule());
+    let take = |pool: &mut PoolRecords, device: &mut Scripted, bytes: u64| {
+        pool.take_pass_scratch(device, &card(bytes), (bytes, bytes))
+            .expect("no device error")
+    };
+    let reserve = |pool: &PoolRecords| pool.pass_scratch().map(|(_, backing, _)| backing.reserve);
+    assert_eq!(taken(take(&mut pool, &mut device, 400)), Some(0));
+    assert_eq!(pool.held(RecordKind::PassScratch), 1);
+    assert_eq!(
+        pool.slot(RecordKind::PassScratch, 0),
+        None,
+        "no seat owns it"
+    );
+    // held and holding the word: nothing mapped
+    assert_eq!(taken(take(&mut pool, &mut device, 300)), Some(0));
+    // a wider word: the one region resized
+    assert_eq!(taken(take(&mut pool, &mut device, 1_200)), Some(0));
+    assert_eq!(reserve(&pool), Some(1_200));
+    assert_eq!(pool.table_slots(RecordTable::PassScratch), 1);
+    assert_eq!(device.budget, 10_000 - 1_200);
+    // given back and kept: the spare, counted, zeroed when it is taken again
+    assert_eq!(pool.give_pass_scratch(&mut device, true), Ok(0));
+    assert_eq!(pool.held(RecordKind::PassScratch), 0);
+    assert_eq!(pool.spare_record_bytes(), 1_200);
+    assert_eq!(taken(take(&mut pool, &mut device, 400)), Some(0));
+    assert_eq!(
+        device.log,
+        ["map PassScratch 0", "resize 0", "zero PassScratch 0"]
+    );
+    // given back for good: unmapped
+    assert_eq!(pool.give_pass_scratch(&mut device, false), Ok(1_200));
+    assert_eq!(reserve(&pool), None);
+    assert_eq!(device.budget, 10_000);
+    assert_eq!(
+        pool.give_pass_scratch(&mut device, false),
+        Ok(0),
+        "nothing stands"
+    );
+    // short of room: nothing taken, a narrower spare left as it stood
+    assert_eq!(taken(take(&mut pool, &mut device, 400)), Some(0));
+    assert_eq!(pool.give_pass_scratch(&mut device, true), Ok(0));
+    device.budget = 100;
+    assert_eq!(
+        take(&mut pool, &mut device, 1_200),
+        TakeOutcome::Dry {
+            short: Short::Device
+        }
+    );
+    assert_eq!(pool.held(RecordKind::PassScratch), 0);
+    assert_eq!(reserve(&pool), Some(400));
+}

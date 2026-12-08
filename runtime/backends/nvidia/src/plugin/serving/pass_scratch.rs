@@ -1,0 +1,263 @@
+// =============================================================================
+// File: pass_scratch.rs
+// Description: The wide prompt word's pass scratch on a served model (the coordinator's design of 2026-12-08, ADR-0067
+//              note of 2026-12-08): a record of P in the shared PoolRecords (RecordKind::PassScratch), taken with a
+//              seat's promise where it is seated past the floor, given back as the one spare when no seat leans on it,
+//              and unmapped by a room road between passes; the engine's growable step-buffer tails are its memory.
+// Example: if served.promise_fits(seat, positions)? && served.scratch_fits(seat)? { /* seated wide */ }
+// =============================================================================
+
+use tenta_pool_runtime::{
+    DeviceErrors, PassScratchWords, PoolRecords, PoolRefusal, RecordAsk, RecordCaps, RecordDevice,
+    RecordMapped, RecordResize, RecordRule, RecordSlot, Short, TakeOutcome,
+};
+
+use super::{ServedModel, StepEngine};
+use crate::engine::EngineError;
+use crate::plugin::error::{NvidiaRefusal, NvidiaResult};
+
+/// **A served model's pass scratch**: the bytes its engine states for each offered word past the floor, and the shared
+/// record table its one region is accounted in.
+pub(crate) struct ServedScratch {
+    words: PassScratchWords,
+    records: PoolRecords,
+}
+
+/// **The pass scratch's memory behind the shared [`RecordDevice`]**: the engine's tails, each map a grant of the
+/// workspace's account beside the promises' hold ([`crate::engine::take_ring_room`], the rule every record of `P` is taken
+/// by).
+struct ScratchDevice<'a, E> {
+    engine: &'a mut E,
+    words: &'a PassScratchWords,
+    account: Option<&'a tenta_cache::device_ledger::Account>,
+    slack: u64,
+}
+
+impl<E> DeviceErrors for ScratchDevice<'_, E> {
+    type Error = EngineError;
+
+    fn pool_refusal(refusal: PoolRefusal) -> EngineError {
+        EngineError(refusal.to_string())
+    }
+
+    fn is_ordinary_busy(_error: &EngineError) -> bool {
+        false
+    }
+
+    fn torn(error: EngineError) -> EngineError {
+        error
+    }
+}
+
+impl<E: StepEngine> ScratchDevice<'_, E> {
+    /// Maps the tails for the widest word `reserve` bytes hold, beside the promises' hold.
+    fn map(&mut self, reserve: u64) -> Result<RecordMapped, EngineError> {
+        let rows = self.words.pass_rows(reserve);
+        let growth = reserve.saturating_sub(self.engine.pass_scratch_mapped());
+        let mut failed = None;
+        let engine = &mut *self.engine;
+        let mapped =
+            crate::engine::take_ring_room(self.account, growth, self.slack, || {
+                match engine.map_pass_scratch(rows) {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        failed = Some(error);
+                        false
+                    }
+                }
+            });
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        Ok(if mapped {
+            RecordMapped::Mapped
+        } else {
+            RecordMapped::NeedsRoom {
+                short: Short::Device,
+            }
+        })
+    }
+}
+
+impl<E: StepEngine> RecordDevice for ScratchDevice<'_, E> {
+    fn map_record(&mut self, ask: RecordAsk<'_>) -> Result<RecordMapped, EngineError> {
+        self.map(ask.reserve)
+    }
+
+    fn resize_record(&mut self, ask: RecordResize<'_>) -> Result<RecordMapped, EngineError> {
+        self.map(ask.reserve)
+    }
+
+    fn unmap_record(&mut self, _slot: RecordSlot) -> Result<u64, EngineError> {
+        self.engine.unmap_pass_scratch()
+    }
+
+    fn zero_record(&mut self, _slot: RecordSlot) -> Result<(), EngineError> {
+        self.engine.zero_pass_scratch()
+    }
+}
+
+impl<E: StepEngine> ServedModel<E> {
+    /// **Opens the pass scratch record** where the engine's step buffers grow past a floor under the one byte budget and
+    /// the pool offers its seats words past it (asked at the seal after the budget's hold), and says the bytes a seating
+    /// at each offered word takes from `P` on a start line. Nothing otherwise.
+    pub(crate) fn open_pass_scratch(&mut self) {
+        if self.budget.is_none() {
+            return;
+        }
+        let Some(words) = self
+            .engine
+            .pass_scratch_words(&self.seats.offered_words())
+            .filter(|words| !words.is_empty())
+        else {
+            return;
+        };
+        println!(
+            "tenta-backend-nvidia pass_scratch {} rows_mapped={} record=P",
+            words.line(),
+            self.prompt_pass_rows()
+        );
+        self.scratch = Some(ServedScratch {
+            words,
+            records: PoolRecords::new(1, RecordCaps::ONE_BUDGET, RecordRule::default()),
+        });
+    }
+
+    /// **The rows one pass carries now**: the engine's widest, cut to the pass scratch's rows mapped where it has one.
+    pub(crate) fn prompt_pass_rows(&self) -> usize {
+        self.engine
+            .pass_scratch_rows()
+            .map_or(self.max_rows, |rows| rows.min(self.max_rows))
+    }
+
+    /// **Takes the pass scratch for the seats that lean on it** (asked right after a wide word's promise fits, the seat
+    /// seated at it): nothing where no seat leans or the region holds the widest word already; else the region is taken or
+    /// grown, the free top extents of the pool given back for it once where the budget lacks the room. `false` with nothing
+    /// taken where it still lacks it: the caller takes the promise back and the seat is tried at a narrower word.
+    ///
+    /// # Errors
+    /// A device refusal that is not for room.
+    pub(crate) fn scratch_fits(&mut self) -> NvidiaResult<bool> {
+        let Some(word) = self.seats.wide_scratch_word() else {
+            return Ok(true);
+        };
+        if self.scratch.is_none() {
+            return Ok(true);
+        }
+        for asked in 0..2 {
+            if self.take_scratch_for(word)? {
+                return Ok(true);
+            }
+            if asked == 0 {
+                let wanted = self
+                    .scratch
+                    .as_ref()
+                    .map_or(0, |scratch| scratch.words.bytes_at(word))
+                    .saturating_sub(self.engine.pass_scratch_mapped());
+                if wanted == 0 || !self.seats.in_extents() {
+                    return Ok(false);
+                }
+                let in_flight = self.pool_in_flight();
+                let mut device = self.engine.pool_device(in_flight);
+                self.seats
+                    .shared_mut()
+                    .give_back_kv_for(&mut device, wanted, 0, true)?;
+            }
+        }
+        Ok(false)
+    }
+
+    /// One take of the region for `word` (the shared `take_pass_scratch`): whether it is held now.
+    fn take_scratch_for(&mut self, word: usize) -> NvidiaResult<bool> {
+        let slack = self.engine.one_budget_fixed_slack();
+        let account = self
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.account.clone());
+        let Some(scratch) = self.scratch.as_mut() else {
+            return Ok(true);
+        };
+        let bytes = scratch.words.bytes_at(word);
+        let parts = scratch.words.parts(word);
+        let mut device = ScratchDevice {
+            engine: &mut self.engine,
+            words: &scratch.words,
+            account: account.as_deref(),
+            slack,
+        };
+        let taken = scratch
+            .records
+            .take_pass_scratch(&mut device, &parts, (bytes, bytes))
+            .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+        Ok(matches!(taken, TakeOutcome::Taken { .. }))
+    }
+
+    /// **The region goes back as the one spare where no seat leans on it any more** (a seat's first decode run or its
+    /// release ended the last lean): released, kept mapped, a later wide seating taking it with no map. Nothing otherwise.
+    pub(crate) fn settle_pass_scratch(&mut self) {
+        if self.seats.wide_scratch_word().is_some() {
+            return;
+        }
+        let Some(scratch) = self.scratch.as_mut() else {
+            return;
+        };
+        if scratch
+            .records
+            .pass_scratch()
+            .is_some_and(|(_, _, held)| held)
+        {
+            let mut device = ScratchDevice {
+                engine: &mut self.engine,
+                words: &scratch.words,
+                account: None,
+                slack: 0,
+            };
+            let _ = scratch.records.give_pass_scratch(&mut device, true);
+        }
+    }
+
+    /// **Gives the pass scratch's region back to `P`** (a room road between passes): the spare always; a region seats lean
+    /// on only where `revoke`, every lean ended first (their remaining chunks run at the floor's passes, the same bits a
+    /// row). Answers whether bytes came back.
+    ///
+    /// # Errors
+    /// A driver refusal of the unmap's wait.
+    pub(crate) fn give_back_pass_scratch(&mut self, revoke: bool) -> NvidiaResult<bool> {
+        let Some(scratch) = self.scratch.as_mut() else {
+            return Ok(false);
+        };
+        let held = scratch
+            .records
+            .pass_scratch()
+            .is_some_and(|(_, _, held)| held);
+        if held && !revoke {
+            return Ok(false);
+        }
+        if held {
+            self.seats.end_leans();
+        }
+        let mut device = ScratchDevice {
+            engine: &mut self.engine,
+            words: &scratch.words,
+            account: None,
+            slack: 0,
+        };
+        let freed = scratch
+            .records
+            .give_pass_scratch(&mut device, false)
+            .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+        if freed > 0 {
+            eprintln!("tenta-backend-nvidia pass_scratch_given_back bytes={freed} revoked={held}");
+        }
+        Ok(freed > 0)
+    }
+
+    /// **The bytes of the pass scratch's spare** (mapped, no seat leaning on it): room a room road gives back on demand.
+    pub(crate) fn pass_scratch_spare_bytes(&self) -> u64 {
+        self.scratch
+            .as_ref()
+            .and_then(|scratch| scratch.records.pass_scratch())
+            .filter(|(_, _, held)| !held)
+            .map_or(0, |_| self.engine.pass_scratch_mapped())
+    }
+}

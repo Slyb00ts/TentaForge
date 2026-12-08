@@ -211,7 +211,7 @@ impl<E: StepEngine> ServedModel<E> {
             chunks.iter().flat_map(|chunk| chunk.tokens.iter()),
         );
         if lengths_differ
-            && total_rows <= self.max_rows
+            && total_rows <= self.prompt_pass_rows()
             && self.engine.mixed_pass()
             && !images_involved
         {
@@ -224,7 +224,7 @@ impl<E: StepEngine> ServedModel<E> {
         let mut groups: Vec<Group> = Vec::new();
         for (at, chunk) in chunks.iter().enumerate() {
             let len = chunk.tokens.len();
-            let room = (self.max_rows / len).max(1);
+            let room = (self.prompt_pass_rows() / len).max(1);
             let decode = chunk.decode_row;
             match groups.iter_mut().find(|group| {
                 group.len == len && group.decode == decode && group.members.len() < room
@@ -251,7 +251,7 @@ impl<E: StepEngine> ServedModel<E> {
         for group in &groups {
             let started = Instant::now();
             let members: Vec<usize> = group.members.iter().map(|at| seats[*at]).collect();
-            if group.len > self.max_rows {
+            if group.len > self.prompt_pass_rows() {
                 // a chunk wider than a pass runs the ordinary way, in passes of its own
                 let at = group.members[0];
                 let chunk = &chunks[at];

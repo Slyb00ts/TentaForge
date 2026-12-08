@@ -217,7 +217,7 @@ impl PoolRecords {
         self.rule
     }
 
-    /// **The bytes of the spare state records, lanes and replay rows still mapped**: free slots
+    /// **The bytes of the spare state records, lanes, replay rows and pass scratch still mapped**: free slots
     /// with memory behind them, which a map that finds the budget out gives back first (AMD's
     /// `spare_record_bytes`; the spare rings are counted apart, by the ring rule). Zero where the
     /// records are backed at the cut.
@@ -240,6 +240,7 @@ impl PoolRecords {
         spare(RecordTable::States, self.rule.state.is_some())
             + spare(RecordTable::Lanes, self.rule.lane.is_some())
             + spare(RecordTable::Replay, self.rule.replay.is_some())
+            + spare(RecordTable::PassScratch, true)
     }
 
     /// Whether `seat` counts as promised for the demand (`region` too).
@@ -462,6 +463,7 @@ impl PoolRecords {
                 RecordKind::State,
                 RecordKind::Shadow,
                 RecordKind::Replay,
+                RecordKind::PassScratch,
             ],
             &floor,
             &mut placed,
