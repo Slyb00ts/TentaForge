@@ -2303,6 +2303,14 @@ pub trait ModelStepExecutor: fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// **Whether the last export this executor was asked to enqueue found no image to move** (the backend's query answered
+    /// a length of zero: a model whose handles move no image, as an AMD tensor group's do, or a handle it no longer
+    /// holds): such a prefix is kept by no tier below, so the room road gives it back rather than waiting for a move that
+    /// never comes. `false` by default.
+    fn export_found_no_image(&self) -> bool {
+        false
+    }
+
     /// Whether `handle` is being moved (a move in flight holds it).
     fn moving_prefix(&self, _handle: u64) -> bool {
         false
@@ -3414,6 +3422,8 @@ pub struct AdapterModelStepExecutor {
     /// **Whether the backend declares ABI 54 group 44 `PrefixTransferAsync`** beside group 30: demotions are enqueued
     /// and collected at round boundaries instead of the serve loop waiting for them.
     moves_offered: bool,
+    /// Whether the last export enqueued found no image (its query answered zero), [`ModelStepExecutor::export_found_no_image`].
+    export_found_no_image: bool,
     /// **Whether the backend lends the move pool's memory** (ABI 76, group 49 `RegionLending`): its chunks are then the
     /// backend's memory, out of the system's reclaim, never the host's pages registered with it.
     regions_lent: bool,
@@ -4006,6 +4016,7 @@ impl AdapterModelStepExecutor {
             acquired: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             transfer_offered: false,
             moves_offered: false,
+            export_found_no_image: false,
             regions_lent: false,
             tier_moves: crate::tier_moves::TierMoves::default(),
             move_refusals: std::collections::BTreeMap::new(),
@@ -8755,6 +8766,8 @@ fn enqueue_prefix_export(
 ) -> ServingResult<Option<(u64, u64)>> {
     use crate::tier_moves::{MOVE_CHUNK_BYTES, TierMoves};
     use tenta_device::plugin::repr::PrefixTransferRepr;
+    // said only by this ask's own query
+    executor.export_found_no_image = false;
     if !executor.moves_asynchronously()
         || !executor.transfers_prefixes()
         || executor.tier_moves.moving(handle)
@@ -8794,6 +8807,8 @@ fn enqueue_prefix_export(
         .execution()
         .export_prefix(&transfer, &mut [])
         .map_err(refused)?;
+    // a query that answers no image: nothing of this handle will ever move ([`ModelStepExecutor::export_found_no_image`])
+    executor.export_found_no_image = total == 0;
     let Some((offset, length)) = (total > 0).then(|| decide(total)).flatten() else {
         return Ok(None);
     };
@@ -10222,6 +10237,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn moving_prefix(&self, handle: u64) -> bool {
         self.tier_moves.moving(handle)
+    }
+
+    fn export_found_no_image(&self) -> bool {
+        self.export_found_no_image
     }
 
     fn moves_in_flight(&self) -> bool {
@@ -22453,6 +22472,16 @@ impl ExecutorFlowRuntime {
                     },
                     Some(bytes),
                 )
+            }
+            // **the backend's query found no image to move** (an AMD tensor group's handle is every rank's blocks and
+            // moves none): no tier will ever keep it, so it is given back like one the tier declines, never left standing
+            // while a step waits for room it holds (the group's decode ended for want of three blocks with 352 cached)
+            None if self
+                .executor
+                .try_borrow()
+                .is_ok_and(|executor| executor.export_found_no_image()) =>
+            {
+                (Leaving::Unkept, None)
             }
             // the executor read nothing (its moves' bound full, this handle already moving, a chunk it cannot take): later
             // while a move is in flight, else the synchronous road as before

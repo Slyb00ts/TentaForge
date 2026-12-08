@@ -3164,6 +3164,12 @@ impl NativePrefillEngine {
     /// it writes inside a block of the card.
     #[must_use]
     pub(crate) fn pass_takes_room(&self, rows: &[(usize, usize, usize)]) -> bool {
+        // **a Gemma 4 rank maps its lanes' new blocks inside its step** (`lane_tables`), on a pool with a store or none,
+        // and a mapping may be refused for room where cached prefixes hold the blocks its promise counts on: its group
+        // rehearses such a pass, and chains none (one card's refusal of its own step moves nothing, so it asks nothing)
+        if self.runs_gemma4() && self.tensor.is_some() && self.gemma4_maps_new_blocks(rows) {
+            return true;
+        }
         if !self.pool.table.has_store() {
             return false;
         }

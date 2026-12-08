@@ -465,8 +465,9 @@ pub(crate) enum Backend {
 /// processes or not (ADR-0023; the audits of 2026-11-18 and the Mac's of 2026-11-21): the step words (a decode step, a
 /// verify, a step after a verified row) and a prefill chunk.
 /// - NVIDIA answers every such word's `BUSY` from admission, on one card and on the in-process group (2a92ecbde).
-/// - AMD on one card and on an in-process group of its mixed engine (7dd5cc06a), not yet on a span by layers or a dense
-///   engine's group, which do not rehearse.
+/// - AMD on one card, on an in-process group of its mixed engine (7dd5cc06a) and on an in-process group of Gemma 4 (its
+///   ranks rehearse every pass that maps a new block before any rank meets), not yet on a span by layers or another
+///   dense engine's group, which do not rehearse.
 /// - The Apple GPU (ea8c461f5, the Mac's list): its verify words (`verify_rows`, `verify_greedy`, `verify_sampled`,
 ///   `verify_speculative`) on both engines, resident and streamed, refuse every ordinary `BUSY` before the pass opens its
 ///   first command buffer; its step words (`step_rows`, `step_greedy`, `step_sampled`, and the asynchronous enqueue that
@@ -479,7 +480,7 @@ pub(crate) enum Backend {
 pub(crate) fn busy_has_no_effect(
     backend: Backend,
     (cards, ranks): (usize, u32),
-    seats_rewind: bool,
+    (seats_rewind, gemma4): (bool, bool),
     member: bool,
 ) -> tenta_serving::BusyWithoutEffect {
     let both = |no_effect: bool| tenta_serving::BusyWithoutEffect {
@@ -499,7 +500,7 @@ pub(crate) fn busy_has_no_effect(
         };
     }
     match backend {
-        Backend::Amd => both(cards <= 1 || (ranks as usize == cards && !seats_rewind)),
+        Backend::Amd => both(cards <= 1 || (ranks as usize == cards && (!seats_rewind || gemma4))),
         _ => tenta_serving::BusyWithoutEffect::NONE,
     }
 }

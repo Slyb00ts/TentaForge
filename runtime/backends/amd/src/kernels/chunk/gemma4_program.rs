@@ -596,6 +596,29 @@ impl NativePrefillEngine {
         }
     }
 
+    /// **Whether a pass over `rows` (each a seat, the position its rows begin at and the position they reach) maps a
+    /// block some lane of its seat does not hold yet** ([`Self::pass_takes_room`] for Gemma 4): each lane is read from its
+    /// own head, as [`Self::lane_tables`] maps it. A pass that maps no new block cannot be refused for room; one that
+    /// does is rehearsed on every rank of a group. A seat this engine does not hold answers `true`: its own pass refuses.
+    pub(crate) fn gemma4_maps_new_blocks(&self, rows: &[(usize, usize, usize)]) -> bool {
+        rows.iter().any(|&(seat, _, reach)| {
+            if seat >= self.sequences {
+                return true;
+            }
+            (0..self.pool.lanes.lanes()).any(|lane| {
+                let region = self.pool.lanes.region(seat, lane);
+                let from = self.pool.lanes.origin(seat, lane) * KV_BLOCK_POSITIONS;
+                let needed = reach
+                    .saturating_sub(from)
+                    .div_ceil(self.geometry.block_positions());
+                self.pool
+                    .table
+                    .held(region)
+                    .map_or(true, |held| needed > held)
+            })
+        })
+    }
+
     /// **The table rows of each of `seat`'s lanes a pass reads through `positions`**, each lane mapped through its own
     /// positions from its head (`SeatLanes::map_and_rows`) and its row sent, answered as the address the program reads
     /// position `p` at entry `p / 16` from: the lane's row based its origin's entries before it. A pool of one lane
@@ -794,7 +817,19 @@ impl NativePrefillEngine {
             .iter()
             .map(|&(seat, tokens, first, _)| (seat, first, first + tokens.len()))
             .collect();
+        // **a rehearsal maps every lane's rows too** (the ordinary `BUSY` contract of an in-process group,
+        // `plugin::tensor::rehearse_dense_cards`): Gemma 4's room is taken where its lanes map, past the store's word, so a
+        // rehearsal that answered before them would let a rank refuse for room after another rank met; mapped here, the
+        // pass that follows on every rank finds its rows mapped (a refusal maps nothing of that seat, and every seat
+        // before it keeps its rows, as a refused rehearsal's do)
+        let rehearsal = std::mem::take(&mut self.rehearse_next);
         self.ready_rows(&ready)?;
+        if rehearsal {
+            for &(seat, first, reach) in &ready {
+                let _tables = self.lane_tables(seat, first, reach)?;
+            }
+            return Err(io::Error::other(crate::kernels::schedule::Rehearsed));
+        }
         let mut stepped = Vec::with_capacity(runs.len());
         for (&(seat, tokens, first, logits), held) in runs.iter().zip(held) {
             let tables = self.lane_tables(seat, first, first + tokens.len())?;

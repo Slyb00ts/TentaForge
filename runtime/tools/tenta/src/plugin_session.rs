@@ -9032,9 +9032,14 @@ impl PluginSession {
         let busy_without_effect = crate::backend::busy_has_no_effect(
             self.chosen,
             (self.peer_devices.len() + 1, ranks),
-            self.model
-                .as_deref()
-                .is_some_and(AdmittedModel::seats_rewind),
+            (
+                self.model
+                    .as_deref()
+                    .is_some_and(AdmittedModel::seats_rewind),
+                self.model.as_deref().is_some_and(|model| {
+                    model.recognised().family == tenta_serving::ModelFamily::Gemma4Text
+                }),
+            ),
             self.member_relay.is_some(),
         );
         let Self {
