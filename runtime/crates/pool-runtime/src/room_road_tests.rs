@@ -968,3 +968,42 @@ fn room_road_the_spill_word_moves_a_tail_that_cannot_rewind_into_a_lower_extent(
         assert!(answer > 0, "rewinds={rewinds}: room answered");
     }
 }
+
+/// **The host's spill word beside another account moves nothing where its plan empties no extent** (the coordinator's
+/// word of 2026-12-08: a 972-block spill answered 0 on the card): an idle seat holds blocks 0 to 11 and another seat's
+/// published block 12 sits in the top extent, so no aim stands; then the seat holds blocks 0 to 12 and an import's
+/// chain has planned block 12, which the give-back cannot move. Each word answers 0 with no block in the store and
+/// every extent still backed. **Mutation caught:** the oldest blocks spilled where no aim stands (the road before), or
+/// an aim over a chain block spilled.
+#[test]
+fn room_road_the_spill_word_moves_nothing_where_no_extent_empties() {
+    let ledger = DeviceLedger::with_room(RoomRule::BeforeMap, Arc::new(|| 1 << 40));
+    let account: &'static tenta_cache::device_ledger::Account = Box::leak(Box::new(
+        ledger.account(1 << 30, 1 << 20).expect("an account"),
+    ));
+    let _other = ledger.account(1 << 30, 1 << 20).expect("another account");
+    let mut shared = with_extents(host([12, 1, 0, 0], Some(SpillRoad::Compute)));
+    shared.arenas.account = Some(account);
+    let _handle = shared
+        .pool
+        .table
+        .share(1, 1)
+        .expect("seat 1's block published");
+    let mut chained = with_extents(host([13, 0, 0, 0], Some(SpillRoad::Compute)));
+    chained.arenas.account = Some(account);
+    chained.chain.insert(12);
+    for (case, mut host) in [("a published block", shared), ("a chain block", chained)] {
+        assert_eq!(
+            SeatPool::spill_seat_on_word(&mut host, 0, 4),
+            Ok(0),
+            "{case}: nothing answered"
+        );
+        assert_eq!(stored(&host, 0), 0, "{case}: nothing moved");
+        assert!(host.compute.copies.is_empty(), "{case}: no copy");
+        assert_eq!(
+            host.pool.extents.map(|extents| extents.backed),
+            Some(4),
+            "{case}: every extent kept"
+        );
+    }
+}

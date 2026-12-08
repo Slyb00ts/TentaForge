@@ -275,9 +275,9 @@ impl SeatPool {
     /// blocks of the seat's `regions` (each `(region, before)`) the spill moves, the seat's relocatable blocks spilled
     /// only where the free blocks below fall short, and past them the seat's oldest blocks below the boundary spilled to
     /// free the blocks the rest lands on (a seat that cannot rewind keeps its tail on the card so: the tail moves into a
-    /// lower extent, the extent empties). Where even that leaves too few blocks below, fewer extents are aimed at, down
-    /// to one. `None` where no aim stands: no extents, a block there neither road moves (another seat's frozen block, a
-    /// block a handle alone holds), or too few blocks below for one extent.
+    /// lower extent, the extent empties). Where even that leaves too few blocks below, or the spill would pass the
+    /// store's free slots, fewer extents are aimed at, down to one. `None` where no aim stands: no extents, a block there neither road moves (another seat's frozen block, a
+    /// block a handle alone holds), too few blocks below for one extent, or too few store slots for its spill.
     ///
     /// # Errors
     /// The table's refusal of a seat's blocks.
@@ -304,7 +304,12 @@ impl SeatPool {
                 relocate: 0,
             }));
         }
-        // (the top extent is in every aim: a block there neither road moves stands no aim at all)
+        // (the top extent is in every aim: a block there neither road moves stands no aim at all; a spill past the
+        // store's free slots stops where the store is full and empties nothing, so an aim spills no more than they hold)
+        let store_room = self
+            .table
+            .store_slots()
+            .saturating_sub(self.table.store_held());
         for want in (1..=want).rev() {
             let boundary = extents.limit(held - want);
             let past: tenta_cache::BlocksPast = self.table.blocks_past(boundary, regions)?;
@@ -314,6 +319,9 @@ impl SeatPool {
             let relocatable = past.relocatable + past.seat_relocatable;
             let short = relocatable.saturating_sub(past.free_below);
             if short <= past.seat_relocatable {
+                if past.seat_spills + short > store_room {
+                    continue;
+                }
                 return Ok(Some(ExtentAim {
                     boundary,
                     spill: past.seat_spills + short,
@@ -323,7 +331,9 @@ impl SeatPool {
             }
             // every block of the seat there spills, and its oldest below free the rest's landing
             let below = short - past.seat_relocatable;
-            if below <= past.seat_below {
+            if below <= past.seat_below
+                && past.seat_spills + past.seat_relocatable + below <= store_room
+            {
                 return Ok(Some(ExtentAim {
                     boundary,
                     spill: past.seat_spills + past.seat_relocatable,
@@ -1087,9 +1097,48 @@ impl SeatPool {
         // cheaper road) and spilling the seat's other blocks there, frozen ones with their handles; the seat's oldest
         // blocks are asked only where no such aim stands (another holder's block in those extents)
         let aim = if shares && rule == GiveRule::InPlace {
-            host.pool_mut()
+            let aim = host
+                .pool_mut()
                 .aim_at_whole_extents(&spillable.0, blocks)
-                .map_err(table_error::<H>)?
+                .map_err(table_error::<H>)?;
+            // **the plan stands before any block moves** (the coordinator's word of 2026-12-08: a spill that gives no
+            // room costs the link and the store for nothing): an aim whose give-back cannot run (a pass in flight
+            // keeps every block where it is, an import's chain holds a block past its boundary) is no aim, and with
+            // no aim no extent empties, so nothing moves and the word answers 0 at once
+            let planned = aim;
+            let aim = aim.filter(|aim| Self::aim_can_give(host, aim));
+            if aim.is_none() {
+                let pool = host.pool_mut();
+                // (what the top extent holds, for the reader: why not even one extent empties)
+                let top = pool.extents.and_then(|extents| {
+                    let held = extents.extents_for(pool.table.held_extent());
+                    pool.table
+                        .blocks_past(extents.limit(held.saturating_sub(1)), &spillable.0)
+                        .ok()
+                });
+                let (held, backed, extent_blocks) = pool.extents.map_or((0, 0, 0), |extents| {
+                    (
+                        extents.extents_for(pool.table.held_extent()),
+                        extents.backed,
+                        extents.extent_blocks,
+                    )
+                });
+                eprintln!(
+                    "{prefix} spill_seat seat={seat} moved=0 reason=no-extent-empties asked={blocks} aim={} \
+                     held_extents={held} backed={backed} extent_blocks={extent_blocks} in_use={} store_free={} top={top:?}",
+                    if planned.is_some() {
+                        "cannot-give"
+                    } else {
+                        "none"
+                    },
+                    pool.table.blocks_in_use(),
+                    pool.table
+                        .store_slots()
+                        .saturating_sub(pool.table.store_held()),
+                );
+                return Ok(0);
+            }
+            aim
         } else {
             None
         };
@@ -1158,6 +1207,22 @@ impl SeatPool {
              extents_given={given} given_bytes={given_bytes} answered={answered}"
         );
         Ok(answered)
+    }
+
+    /// **Whether the give-back after an aimed spill can empty what `aim` plans** ([`Self::spill_seat_on_word`]): the
+    /// compaction runs only at rest (no chained pass, draft run ahead or verify waiting for its commit), so an aim that
+    /// moves a block needs it, and a block an import's chain has planned (`chain_blocks`) stays where it is, so none may
+    /// lie past the aim's boundary.
+    fn aim_can_give<H: RoomHost>(host: &mut H, aim: &ExtentAim) -> bool {
+        let moves = aim.spill + aim.spill_below + aim.relocate > 0;
+        let chain = host.chain_blocks();
+        let (pool, device) = host.spill_parts();
+        let held = pool.table.held_extent();
+        let at_rest = device.compute().in_flight().at_rest();
+        (!moves || at_rest)
+            && !chain
+                .iter()
+                .any(|&block| (aim.boundary..held).contains(&(block as usize)))
     }
 
     /// **The pool's shared tail given back after a spill on the host's word** (ABI 56, for another

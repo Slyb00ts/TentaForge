@@ -1637,3 +1637,44 @@ fn a_seat_that_cannot_rewind_keeps_its_tail_on_the_card_under_the_spill_word() {
         Ok(None)
     );
 }
+
+/// **An aim at whole extents spills no more than the store's free slots hold** (the card-0 cell of 2026-12-08: an aim
+/// spilled 2,698 blocks into a store with as many free slots left, the store filled before its extents emptied, and
+/// nothing was given): seat 0 holds blocks 0 to 11, three extents, with no free block below. Asked two extents over a
+/// store of eight slots, the aim empties two; over four slots, the top one alone; over three, none.
+///
+/// **Mutation caught:** the store's free slots not read (an aim of two extents over four slots).
+#[test]
+fn an_aim_at_whole_extents_spills_no_more_than_the_store_holds() {
+    let device = Dev::default();
+    for (slots, aim) in [
+        (
+            8,
+            Some(ExtentAim {
+                boundary: 4,
+                spill: 8,
+                spill_below: 0,
+                relocate: 0,
+            }),
+        ),
+        (
+            4,
+            Some(ExtentAim {
+                boundary: 8,
+                spill: 4,
+                spill_below: 0,
+                relocate: 0,
+            }),
+        ),
+        (3, None),
+    ] {
+        let mut table = table();
+        table.add_store(slots).expect("a store");
+        table.map_through(0, 192).expect("blocks 0 to 11");
+        assert_eq!(
+            pool(&device, 3, table).aim_at_whole_extents(&[(0, 12)], 8),
+            Ok(aim),
+            "{slots} store slots"
+        );
+    }
+}

@@ -535,6 +535,8 @@ pub(crate) struct Host {
     pub(crate) asked_past_rings: std::cell::Cell<usize>,
     /// Whether the pool's seats rewind (`RoomHost::seats_rewind`).
     pub(crate) rewinds: bool,
+    /// The card blocks an import's chain has planned (`MoveHolds::chain_blocks`).
+    pub(crate) chain: BTreeSet<u32>,
 }
 
 impl RecordDemand for Host {
@@ -587,7 +589,7 @@ impl MoveHolds for Host {
     }
 
     fn chain_blocks(&self) -> BTreeSet<u32> {
-        BTreeSet::new()
+        self.chain.clone()
     }
 }
 
@@ -696,6 +698,7 @@ pub(crate) fn host_over(
         records: 0,
         asked_past_rings: std::cell::Cell::new(0),
         rewinds: true,
+        chain: BTreeSet::new(),
     }
 }
 
