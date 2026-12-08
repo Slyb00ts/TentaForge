@@ -491,6 +491,12 @@ impl<'owner> FrozenPayloadSource<'owner> {
     /// the architecture prefix the profile names, and a model with no recurrence is a schedule of
     /// full attention rather than a separate kind of thing.
     pub fn shape(&self) -> Result<tenta_core_types::ModelShape, PayloadError> {
+        // a `qwen4exp` file's shape is its own reader's (the residual stream, the routed block and the table)
+        if self.recognised.family == tenta_core_types::ModelFamily::Qwen4Exp {
+            return crate::read_qwen4exp(self.document)
+                .map(|model| model.shape)
+                .map_err(|error| PayloadError::Shape(error.to_string()));
+        }
         crate::read_shape(self.document, self.recognised.family)
             .map_err(|error| PayloadError::Shape(error.to_string()))
     }

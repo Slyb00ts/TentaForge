@@ -46,6 +46,11 @@ pub enum TokenizerAlgorithm {
     LlamaSentencePiece,
     /// `gpt2` + `qwen35`: byte-level byte-pair encoding behind the Qwen 3.5 pre-tokenizer.
     QwenByteLevel,
+    /// `gpt2` + `qwen4` (Qwen4-35B-A3B, ADR-0068 amendment of 2026-12-08): the Qwen 3.5 pre-tokenizer, and a
+    /// pre-tokenized word the vocabulary holds whole is that one token before any merge runs. llama.cpp
+    /// (`src/llama-vocab.cpp`, `tokenizer_pre == "qwen4"`) maps the name to `LLAMA_VOCAB_PRE_TYPE_QWEN35`, the same
+    /// expression, with `ignore_merges = true` (and `clean_spaces = false`, which only its detokenizer reads).
+    Qwen4ByteLevel,
     /// `gpt2` + `qwen2`: byte-level byte-pair encoding behind the Qwen 2 pre-tokenizer, which
     /// Qwen3 models declare (TF-P02-079). It differs from [`Self::QwenByteLevel`] only in that a
     /// combining mark does not join a word.
@@ -77,6 +82,7 @@ impl TokenizerAlgorithm {
         let algorithm = match (contract.model.as_str(), contract.pre_tokenizer.as_str()) {
             ("llama", "default") => Self::LlamaSentencePiece,
             ("gpt2", "qwen35") => Self::QwenByteLevel,
+            ("gpt2", "qwen4") => Self::Qwen4ByteLevel,
             ("gpt2", "qwen2") => Self::Qwen2ByteLevel,
             ("gpt2", "llama-bpe") => Self::Llama3ByteLevel,
             ("gpt2", "olmo") => Self::Gpt2ByteLevel,
@@ -98,6 +104,7 @@ impl TokenizerAlgorithm {
         let (from_metadata, expected, merges) = match algorithm {
             Self::LlamaSentencePiece => ("llama/default", TokenizerKind::SentencePiece, false),
             Self::QwenByteLevel => ("gpt2/qwen35", TokenizerKind::BytePairEncoding, true),
+            Self::Qwen4ByteLevel => ("gpt2/qwen4", TokenizerKind::BytePairEncoding, true),
             Self::Qwen2ByteLevel => ("gpt2/qwen2", TokenizerKind::BytePairEncoding, true),
             Self::Llama3ByteLevel => ("gpt2/llama-bpe", TokenizerKind::BytePairEncoding, true),
             Self::Gpt2ByteLevel => ("gpt2/olmo", TokenizerKind::BytePairEncoding, true),
@@ -148,6 +155,7 @@ impl TokenizerAlgorithm {
             Self::LlamaSentencePiece
             | Self::Gemma4
             | Self::QwenByteLevel
+            | Self::Qwen4ByteLevel
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
             | Self::Gpt2ByteLevel => None,
@@ -173,6 +181,7 @@ impl TokenizerAlgorithm {
         match self {
             Self::LlamaSentencePiece | Self::Gemma4 | Self::Unigram => TokenizerKind::SentencePiece,
             Self::QwenByteLevel
+            | Self::Qwen4ByteLevel
             | Self::Qwen2ByteLevel
             | Self::Llama3ByteLevel
             | Self::Gpt2ByteLevel => TokenizerKind::BytePairEncoding,
@@ -825,6 +834,7 @@ impl Tokenizer {
                         ))?
                 }
                 TokenizerAlgorithm::QwenByteLevel
+                | TokenizerAlgorithm::Qwen4ByteLevel
                 | TokenizerAlgorithm::Qwen2ByteLevel
                 | TokenizerAlgorithm::Llama3ByteLevel
                 | TokenizerAlgorithm::Gpt2ByteLevel => {
@@ -1078,9 +1088,15 @@ impl Tokenizer {
                 }
             }
             TokenizerAlgorithm::QwenByteLevel
+            | TokenizerAlgorithm::Qwen4ByteLevel
             | TokenizerAlgorithm::Qwen2ByteLevel
             | TokenizerAlgorithm::Llama3ByteLevel
             | TokenizerAlgorithm::Gpt2ByteLevel => {
+                let words = if self.algorithm == TokenizerAlgorithm::Qwen4ByteLevel {
+                    bpe::WholeWords::TakenFirst
+                } else {
+                    bpe::WholeWords::Merged
+                };
                 let pre_tokenizer = match self.algorithm {
                     TokenizerAlgorithm::Qwen2ByteLevel => bpe::QwenPreTokenizer::Qwen2,
                     TokenizerAlgorithm::Llama3ByteLevel => bpe::QwenPreTokenizer::Llama3,
@@ -1100,7 +1116,13 @@ impl Tokenizer {
                                     offset: start + error.valid_up_to(),
                                 }
                             })?;
-                            bpe::encode(&self.vocabulary, piece, pre_tokenizer, &mut output)?;
+                            bpe::encode(
+                                &self.vocabulary,
+                                piece,
+                                pre_tokenizer,
+                                words,
+                                &mut output,
+                            )?;
                         }
                     }
                 }

@@ -4054,7 +4054,6 @@ impl<B> GraphModel for ServedGraph<'_, '_, B> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::Aligned;
     use super::{GraphSessionRefusal, GraphStep, is_invalid, run_refusal, sharing_declared};
     use crate::error::ServingRefusal;

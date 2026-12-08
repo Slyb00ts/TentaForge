@@ -1,7 +1,7 @@
 // =============================================================================
 // File: bpe.rs
 // Description: Byte-level byte-pair encoding with the pre-tokenizer Qwen's own metadata names.
-// Example: bpe::encode(&vocabulary, "Zażółć", &mut tokens)
+// Example: bpe::encode(&vocabulary, "Zażółć", QwenPreTokenizer::Qwen35, WholeWords::Merged, &mut tokens)
 // =============================================================================
 
 //! Byte-level BPE in three steps, in this order and no other: split the text where the model's
@@ -90,11 +90,24 @@ pub(crate) enum QwenPreTokenizer {
     Gpt2,
 }
 
+/// **Whether a pre-tokenized word the vocabulary holds whole is taken before merging** (llama.cpp's
+/// `ignore_merges`): `qwen4` says so, and every other byte-level pre-tokenizer this crate reads merges
+/// every word by rank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WholeWords {
+    /// Every word is merged by rank (`qwen35`, `qwen2`, `llama-bpe`, `olmo`).
+    Merged,
+    /// A word whose whole spelling is a token is that token; any other word is merged by rank
+    /// (`qwen4`, as `llm_tokenizer_bpe_session::tokenize` checks `ignore_merges` and `text_to_token(word)`).
+    TakenFirst,
+}
+
 /// Encodes one raw-text fragment, appending its tokens.
 pub(crate) fn encode(
     vocabulary: &Vocabulary,
     text: &str,
     pre_tokenizer: QwenPreTokenizer,
+    words: WholeWords,
     output: &mut Vec<u32>,
 ) -> Result<(), TokenizerError> {
     let codepoints: Vec<char> = text.chars().collect();
@@ -109,7 +122,7 @@ pub(crate) fn encode(
     for length in lengths {
         let word = &codepoints[start..start + length];
         start += length;
-        encode_word(vocabulary, word, &mut merge, &mut spelled, output)?;
+        encode_word(vocabulary, word, words, &mut merge, &mut spelled, output)?;
     }
     Ok(())
 }
@@ -118,6 +131,7 @@ pub(crate) fn encode(
 fn encode_word(
     vocabulary: &Vocabulary,
     word: &[char],
+    words: WholeWords,
     merge: &mut RankMerge,
     spelled: &mut String,
     output: &mut Vec<u32>,
@@ -128,6 +142,12 @@ fn encode_word(
         for byte in character.encode_utf8(&mut utf8).as_bytes() {
             spelled.push(byte_to_alphabet(*byte));
         }
+    }
+    if words == WholeWords::TakenFirst
+        && let Some(token) = vocabulary.token_for(spelled.as_bytes())
+    {
+        output.push(token);
+        return Ok(());
     }
     merge.merge(vocabulary, spelled);
 

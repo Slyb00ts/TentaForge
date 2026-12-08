@@ -37,11 +37,17 @@ pub enum ModelFamily {
     /// Gemma 4's text decoder (`gemma4`): sliding and full layers of two head widths, shared key/value layers,
     /// per-layer embeddings and a soft-capped tied head.
     Gemma4Text,
+    /// The `qwen4_exp` / `qwen4_moe` family as llama.cpp stores it (`qwen4exp`; Qwen4-35B-A3B, profile kind 14, ADR-0068
+    /// amendment of 2026-12-08): Gated DeltaNet and sparse attention over a residual stream of four branches, routed
+    /// experts with a sigmoid-gated shared expert, an n-gram table. Its keys and tensors are read by its own reader
+    /// (`tenta_model_formats::read_qwen4exp`), not by the generic shape reader, so the generic geometry's predicates
+    /// below (recurrence, prediction blocks, routed experts) answer false for it.
+    Qwen4Exp,
 }
 
 impl ModelFamily {
     /// Every family, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::LlamaDense,
         Self::LlamaBidirectional,
         Self::Qwen35Hybrid,
@@ -50,6 +56,7 @@ impl ModelFamily {
         Self::OlmoeRouted,
         Self::RobertaPostNorm,
         Self::Gemma4Text,
+        Self::Qwen4Exp,
     ];
 
     /// **The `general.architecture` this family answers to**, which is also the prefix of every one of its keys.
@@ -63,6 +70,7 @@ impl ModelFamily {
             Self::OlmoeRouted => "olmoe",
             Self::RobertaPostNorm => "roberta",
             Self::Gemma4Text => "gemma4",
+            Self::Qwen4Exp => "qwen4exp",
         }
     }
 

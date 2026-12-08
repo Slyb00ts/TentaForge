@@ -1,6 +1,6 @@
 // =============================================================================
 // File: stream.rs
-// Description: The routed-stream resident profile's metadata (`qwen4-exp`, kind 14, ADR-0016 amendment of 2026-11-12, ADR-0068): the stream block of metadata version 8 (the router record, the residual-stream and indexer constants, the expert unit's layout, the n-gram table's constants and every table shard record), the closed source table of Qwen3.8-Flash-Next, the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
+// Description: The routed-stream resident profile's metadata (`qwen4-exp`, kind 14, ADR-0016 amendment of 2026-11-12, ADR-0068): the stream block of metadata version 8 (the router record, the residual-stream and indexer constants, the expert unit's layout, the n-gram table's constants and every table shard record), the closed source table of Qwen3.8-Flash-Next, version 2's source table of a llama.cpp `qwen4exp` GGUF (every tensor as the file stores it, the n-gram table one GGUF tensor read in place), the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
 // Example: let metadata = stream_resident_metadata(block, shape, snapshot, &identity, &spans)?;
 // =============================================================================
 
@@ -39,6 +39,17 @@
 //! **Placement.** Every source is in the weights span, in source order (byte order of the names),
 //! each at the cursor rounded up to 4 KiB, so every expert unit starts and ends on a page in every
 //! home. The constants span holds the metadata section alone.
+//!
+//! **A llama.cpp `qwen4exp` GGUF is version 2 of the profile** (ADR-0068 amendment of 2026-12-08,
+//! decision 2; Qwen4-35B-A3B `Q4_K_M` first). Its rows keep every tensor row-major exactly as the file
+//! stores it: `F32` (0), `BF16` (1), `F16` (2), `Q4_K` (3), `Q6_K` (4) and raw `Q8_0` (9). Its sources
+//! are the file's own tensor names (no layer records, as Gemma 4's), the routed experts one 3-D tensor a
+//! plane or the merged `ffn_gate_up_exps`; llama.cpp's tensor grammar is `tenta-model-formats`'
+//! `read_qwen4exp`, and this module holds the structure (names within the shape's blocks, each payload
+//! its dimensions' bytes, the head, the final norm and the embedding by name). Its block carries no
+//! unit layout (six zero words where a converted block's stand) and, in place of the shard records,
+//! one [`StreamTableTensor`]: `per_layer_token_embd.weight` in its file's row encoding (`IQ4_NL`),
+//! read in place through the system's file cache and never a source.
 
 use super::{
     CONSTANTS_SPAN_KIND, ConstructorLayout, MAX_RESIDENT_LAYER_RECORDS, MAX_SOURCES,
@@ -497,18 +508,131 @@ impl StreamTableShard {
     }
 }
 
+/// The one tensor a llama.cpp `qwen4exp` file stores its n-gram table in (`width × rows`, any row encoding).
+pub const STREAM_TABLE_TENSOR: &str = "per_layer_token_embd.weight";
+
+/// **The n-gram table of a GGUF member, one tensor of the file** (ADR-0068 amendment of 2026-12-08, decisions 2 and 8):
+/// the tensor's name, its rows' encoding (`IQ4_NL` in the published `Q4_K_M` and `Q8_0` files), the absolute byte offset
+/// of its row zero in the file, its rows and their stride, and the reader's SHA-256 of its payload (the digest of the
+/// tensor's `tentaforge-model-source`/1 hash, which admission took from the stream that hashed the whole file). The
+/// table is never a source and never copied into the arena: it stays on the host and is read in place through the
+/// system's file cache (`tenta_ngram::TableFile::whole`), as the converted artifact's shards are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamTableTensor {
+    pub name: String,
+    pub encoding: tenta_ngram::RowEncoding,
+    pub offset: u64,
+    pub rows: u64,
+    pub stride: u64,
+    pub content_sha256: [u8; 32],
+}
+
+impl StreamTableTensor {
+    fn encode(&self, writer: &mut Writer) -> ExecutionArtifactResult<()> {
+        writer.string_u16(&self.name)?;
+        writer.string_u16(self.encoding.name())?;
+        writer.u64(self.offset);
+        writer.u64(self.rows);
+        writer.u64(self.stride);
+        writer.bytes(&self.content_sha256);
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> ExecutionArtifactResult<Self> {
+        let name = reader.string_u16()?;
+        let encoding = tenta_ngram::RowEncoding::from_name(&reader.string_u16()?)
+            .ok_or_else(|| refusal("the table tensor's row encoding is not a registered one"))?;
+        let offset = reader.u64()?;
+        let rows = reader.u64()?;
+        let stride = reader.u64()?;
+        let content_sha256 = reader
+            .take(32)?
+            .try_into()
+            .map_err(|_| refusal("the table tensor's digest is truncated"))?;
+        Ok(Self {
+            name,
+            encoding,
+            offset,
+            rows,
+            stride,
+            content_sha256,
+        })
+    }
+
+    fn encoded_len(&self) -> ExecutionArtifactResult<usize> {
+        let mut length = 0;
+        checked_string_len(&mut length, &self.name)?;
+        checked_string_len(&mut length, self.encoding.name())?;
+        checked_add(&mut length, 3 * 8 + 32)?;
+        Ok(length)
+    }
+
+    /// **Admits the record as the table of `rows` rows of `width` values**: the one tensor's name, its rows, the stride
+    /// its encoding gives a row, a digest and a span inside the address space.
+    fn admit(&self, rows: u64, width: u64) -> ExecutionArtifactResult<()> {
+        let stride = usize::try_from(width)
+            .ok()
+            .and_then(|width| self.encoding.row_bytes(width).ok())
+            .map(|stride| stride as u64);
+        if self.name != STREAM_TABLE_TENSOR
+            || self.rows != rows
+            || Some(self.stride) != stride
+            || is_zero(&self.content_sha256)
+            || self
+                .rows
+                .checked_mul(self.stride)
+                .and_then(|length| length.checked_add(self.offset))
+                .is_none()
+        {
+            return Err(refusal(
+                "the table tensor record is not the table the stream block places",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The byte range the table's rows take in the file.
+    #[must_use]
+    pub fn span(&self) -> (u64, u64) {
+        (
+            self.offset,
+            self.offset
+                .saturating_add(self.rows.saturating_mul(self.stride)),
+        )
+    }
+}
+
+/// **What the block's sources are** (ADR-0068 amendment of 2026-12-08, decision 1: Flash-Next's units are one encoding of
+/// the family, not the family).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamEncoding {
+    /// **Qwen3.8-Flash-Next's converted artifact** (ADR-0068): the closed source table of the checkpoint's names, the
+    /// expert units of `unit`'s layout and the dense MXFP4 matrices in the `mxfp4-unit-r16` tile, BF16 as stored, and the
+    /// n-gram table's 128 BF16 shards in order then its 128 `Q4_0` shards in order (profile `qwen4-exp` version 1).
+    Converted {
+        unit: StreamUnitLayout,
+        shards: Vec<StreamTableShard>,
+    },
+    /// **A llama.cpp `qwen4exp` GGUF** (decision 2, profile `qwen4-exp` version 2): every tensor of the file but the
+    /// table a source under its own name, kept in the encoding the file stores it in, byte for byte (the routed experts
+    /// as the file's 3-D ggml planes, `ffn_{gate,up,down}_exps` or the merged `ffn_gate_up_exps`); the table one tensor
+    /// of the file, read in place.
+    Gguf { table: StreamTableTensor },
+}
+
 /// **The stream block of metadata version 8**: the router record, the residual-stream and indexer
-/// constants (ABI 47's stream shape block, word for word), the expert unit's layout, the n-gram
-/// table's constants and every table shard record.
+/// constants (ABI 47's stream shape block, word for word), the n-gram table's constants, and what the sources are: the
+/// expert unit's layout and every table shard record of a converted artifact, or a GGUF member's table tensor.
+///
+/// On the wire a converted artifact's block is the one version 8 always held (its golden is unchanged); a GGUF member's
+/// writes six zero words where the unit's layout stands (no layout has a zero unit) and its table tensor's record where
+/// the shard records' count and records stand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamMetadata {
     pub router: MoeMetadata,
     pub stream: StreamShape,
-    pub unit: StreamUnitLayout,
     pub table: StreamTable,
-    /// Every shard of every served variant: the 128 BF16 shards in order, then the 128 `Q4_0`
-    /// shards in order.
-    pub shards: Vec<StreamTableShard>,
+    pub encoding: StreamEncoding,
 }
 
 /// **Qwen3.8-Flash-Next's stream shape** (ADR-0068 §13.1's column; the converter writes it word for
@@ -578,7 +702,8 @@ pub const fn flash_next_shape() -> ModelShape {
 /// **The shapes profile kind 14 admits** (ADR-0068 amendment of 2026-12-08: shape-general, every width the file's
 /// own): a hybrid of Gated DeltaNet and sparse attention (a recurrence whose value heads are whole key groups, a gated
 /// query of whole key/value groups, a rotary of even width inside the head and inside the indexer's head), a routed
-/// feed-forward in every layer with one sigmoid-gated shared expert as wide as a routed expert (one unit layout), the
+/// feed-forward in every layer with one sigmoid-gated shared expert as wide as a routed expert (a converted artifact's
+/// block further needs the widths' unit layout, [`StreamMetadata::of_shape`]), the
 /// residual stream's block (more than one branch, an indexer of whole key groups whose budget is whole blocks, one
 /// n-gram table of `table_heads · table_width = hidden` values at a recurrent layer, at most one drafter layer), and
 /// every layer record within the metadata's bound. Qwen3.8-Flash-Next and Qwen4-35B-A3B are two of its members.
@@ -633,7 +758,6 @@ pub fn admit_stream_shape(shape: &ModelShape) -> ExecutionArtifactResult<()> {
         || moe.top_k == 0
         || moe.top_k > moe.expert_count
         || shape.feed_forward != moe.expert_width
-        || StreamUnitLayout::of(shape.hidden as u64, moe.expert_width as u64).is_none()
     {
         return refuse(
             "its routed block: every layer routed, one gated shared expert of a unit's widths",
@@ -697,11 +821,72 @@ impl StreamMetadata {
         Ok(Self {
             router: stream_router(moe),
             stream,
-            unit: StreamUnitLayout::of(shape.hidden as u64, moe.expert_width as u64)
-                .ok_or_else(|| refusal("the expert unit has no layout"))?,
             table,
-            shards,
+            encoding: StreamEncoding::Converted {
+                unit: StreamUnitLayout::of(shape.hidden as u64, moe.expert_width as u64)
+                    .ok_or_else(|| refusal("the expert unit has no layout"))?,
+                shards,
+            },
         })
+    }
+
+    /// **The block of a llama.cpp `qwen4exp` file of `shape`** with its table and the table's tensor `tensor`
+    /// ([`StreamEncoding::Gguf`]).
+    ///
+    /// # Errors
+    ///
+    /// A shape without its routed and stream blocks.
+    pub fn of_gguf(
+        shape: &ModelShape,
+        table: StreamTable,
+        tensor: StreamTableTensor,
+    ) -> ExecutionArtifactResult<Self> {
+        let moe = shape
+            .moe
+            .as_ref()
+            .ok_or_else(|| refusal("the shape carries no routed block"))?;
+        let stream = shape
+            .stream
+            .ok_or_else(|| refusal("the shape carries no stream block"))?;
+        Ok(Self {
+            router: stream_router(moe),
+            stream,
+            table,
+            encoding: StreamEncoding::Gguf { table: tensor },
+        })
+    }
+
+    /// The expert unit's layout of a converted artifact; `None` for a GGUF member, whose experts are the file's planes.
+    #[must_use]
+    pub const fn unit(&self) -> Option<&StreamUnitLayout> {
+        match &self.encoding {
+            StreamEncoding::Converted { unit, .. } => Some(unit),
+            StreamEncoding::Gguf { .. } => None,
+        }
+    }
+
+    /// The table shard records of a converted artifact; none for a GGUF member.
+    #[must_use]
+    pub fn shards(&self) -> &[StreamTableShard] {
+        match &self.encoding {
+            StreamEncoding::Converted { shards, .. } => shards,
+            StreamEncoding::Gguf { .. } => &[],
+        }
+    }
+
+    /// The table's tensor of a GGUF member; `None` for a converted artifact.
+    #[must_use]
+    pub const fn table_tensor(&self) -> Option<&StreamTableTensor> {
+        match &self.encoding {
+            StreamEncoding::Converted { .. } => None,
+            StreamEncoding::Gguf { table } => Some(table),
+        }
+    }
+
+    /// Whether the block is a llama.cpp GGUF member's (profile `qwen4-exp` version 2).
+    #[must_use]
+    pub const fn is_gguf(&self) -> bool {
+        matches!(self.encoding, StreamEncoding::Gguf { .. })
     }
 
     /// **The block of Qwen3.8-Flash-Next** with the shard records `shards`.
@@ -718,11 +903,21 @@ impl StreamMetadata {
     /// stream block, the unit layout its widths'; the table's buffers a table of the stream's heads and padded rows, its
     /// order the convolution's dilation, and held to their derivation where the block records one (`base` not zero);
     /// the shard records every shard of both table variants (BF16 then `Q4_0`), the `Q4_0` shards in one file, back to
-    /// back.
+    /// back; a GGUF member's table one shard, its tensor's record that table's ([`StreamEncoding::Gguf`]).
     pub fn admit(&self, shape: &ModelShape) -> ExecutionArtifactResult<()> {
         admit_stream_shape(shape)?;
-        let closed = Self::of_shape(shape, self.table.clone(), Vec::new())?;
-        if self.router != closed.router || self.stream != closed.stream || self.unit != closed.unit
+        // a converted block's unit is its widths' layout, which must exist; a GGUF member's experts are its file's planes
+        let closed = match &self.encoding {
+            StreamEncoding::Converted { .. } => {
+                Self::of_shape(shape, self.table.clone(), Vec::new())?
+            }
+            StreamEncoding::Gguf { table } => {
+                Self::of_gguf(shape, self.table.clone(), table.clone())?
+            }
+        };
+        if self.router != closed.router
+            || self.stream != closed.stream
+            || self.unit().is_some_and(|unit| Some(unit) != closed.unit())
         {
             return Err(refusal(
                 "the stream block is not the one profile qwen4-exp defines for its shape",
@@ -768,16 +963,23 @@ impl StreamMetadata {
         if parts == 0 || !table_rows.is_multiple_of(parts) {
             return Err(refusal("the table's rows are not its shards' rows"));
         }
+        let width = self.stream.table_width as u64;
+        if let StreamEncoding::Gguf { table } = &self.encoding {
+            if parts != 1 {
+                return Err(refusal("a GGUF member's table is one tensor, one shard"));
+            }
+            return table.admit(table_rows, width);
+        }
+        let shards = self.shards();
         let rows = table_rows;
         let per_shard = rows / parts;
         let variants = [TABLE_ROWS_BF16, TABLE_ROWS_Q4_0];
-        if self.shards.len() != variants.len() * self.table.parts as usize {
+        if shards.len() != variants.len() * self.table.parts as usize {
             return Err(refusal(
                 "the stream block does not record every shard of both table variants",
             ));
         }
-        let width = self.stream.table_width as u64;
-        for (index, record) in self.shards.iter().enumerate() {
+        for (index, record) in shards.iter().enumerate() {
             let variant = variants
                 .get(index / self.table.parts as usize)
                 .copied()
@@ -786,10 +988,7 @@ impl StreamMetadata {
                 .map_err(|_| refusal("a shard index exceeds limit"))?;
             record.admit(variant, shard, per_shard, width)?;
         }
-        let q4 = self
-            .shards
-            .get(self.table.parts as usize..)
-            .unwrap_or_default();
+        let q4 = shards.get(self.table.parts as usize..).unwrap_or_default();
         if q4.windows(2).any(|pair| {
             matches!(pair, [left, right] if left.file != right.file
                 || left.file_sha256 != right.file_sha256
@@ -838,7 +1037,8 @@ impl StreamMetadata {
         for word in stream_words(&self.stream) {
             writer.u64(word);
         }
-        for word in self.unit.words() {
+        // a GGUF member has no unit: six zero words, which no layout is
+        for word in self.unit().map_or([0; UNIT_WORDS], StreamUnitLayout::words) {
             writer.u32(word);
         }
         writer.u32(self.table.order);
@@ -861,11 +1061,17 @@ impl StreamMetadata {
 
     pub(super) fn encode(&self, writer: &mut Writer) -> ExecutionArtifactResult<()> {
         self.encode_fixed(writer);
-        writer.u32(
-            u32::try_from(self.shards.len()).map_err(|_| refusal("shard count exceeds limit"))?,
-        );
-        for shard in &self.shards {
-            shard.encode(writer)?;
+        match &self.encoding {
+            StreamEncoding::Converted { shards, .. } => {
+                writer.u32(
+                    u32::try_from(shards.len())
+                        .map_err(|_| refusal("shard count exceeds limit"))?,
+                );
+                for shard in shards {
+                    shard.encode(writer)?;
+                }
+            }
+            StreamEncoding::Gguf { table } => table.encode(writer)?,
         }
         Ok(())
     }
@@ -945,25 +1151,35 @@ impl StreamMetadata {
         let sizes = values(stream.table_heads)?;
         let offsets = values(stream.table_heads)?;
         let multipliers = values(order as usize)?;
-        let count = reader.u32()? as usize;
-        if count > MAX_SHARD_RECORDS || count.saturating_mul(114) > reader.remaining() {
-            return Err(refusal("shard record count is too large"));
-        }
-        let mut shards = try_vec_with_capacity(count, "shard record allocation failed")?;
-        for _ in 0..count {
-            shards.push(StreamTableShard::decode(reader)?);
-        }
+        let encoding = if unit == [0; UNIT_WORDS] {
+            StreamEncoding::Gguf {
+                table: StreamTableTensor::decode(reader)?,
+            }
+        } else {
+            let count = reader.u32()? as usize;
+            if count > MAX_SHARD_RECORDS || count.saturating_mul(114) > reader.remaining() {
+                return Err(refusal("shard record count is too large"));
+            }
+            let mut shards = try_vec_with_capacity(count, "shard record allocation failed")?;
+            for _ in 0..count {
+                shards.push(StreamTableShard::decode(reader)?);
+            }
+            StreamEncoding::Converted {
+                unit: StreamUnitLayout {
+                    unit_bytes,
+                    payload_bytes,
+                    tile_rows,
+                    tile_bytes,
+                    gate_up_bytes,
+                    down_bytes,
+                },
+                shards,
+            }
+        };
         Ok(Self {
             router,
             stream,
-            unit: StreamUnitLayout {
-                unit_bytes,
-                payload_bytes,
-                tile_rows,
-                tile_bytes,
-                gate_up_bytes,
-                down_bytes,
-            },
+            encoding,
             table: StreamTable {
                 order,
                 heads_per_order,
@@ -976,7 +1192,6 @@ impl StreamMetadata {
                 offsets,
                 multipliers,
             },
-            shards,
         })
     }
 
@@ -991,9 +1206,14 @@ impl StreamMetadata {
                 .checked_mul(8)
                 .ok_or_else(|| refusal("table constants length overflow"))?,
         )?;
-        checked_add(length, 4)?;
-        for shard in &self.shards {
-            checked_add(length, shard.encoded_len()?)?;
+        match &self.encoding {
+            StreamEncoding::Converted { shards, .. } => {
+                checked_add(length, 4)?;
+                for shard in shards {
+                    checked_add(length, shard.encoded_len()?)?;
+                }
+            }
+            StreamEncoding::Gguf { table } => checked_add(length, table.encoded_len()?)?,
         }
         Ok(())
     }
@@ -1501,7 +1721,13 @@ pub(super) fn validate_structure(
         || metadata.per_layer_input != 0
         || metadata.architecture_name != STREAM_ARCHITECTURE
         || metadata.schedule_class != STREAM_SCHEDULE_CLASS
-        || formats != stream_format_recipes().as_slice()
+        || formats
+            != if block.is_gguf() {
+                stream_gguf_format_recipes()
+            } else {
+                stream_format_recipes()
+            }
+            .as_slice()
         || shape.moe != Some(block.moe_shape())
         || shape.stream != Some(block.stream)
     {
@@ -1519,6 +1745,9 @@ pub(super) fn validate_structure(
         })
     {
         return Err(refusal("resident metadata identity is inconsistent"));
+    }
+    if let StreamEncoding::Gguf { table } = &block.encoding {
+        return validate_gguf_sources(metadata, context, table);
     }
     let names = stream_source_names(shape)?;
     if metadata.sources.len() != names.len() || metadata.sources.len() > MAX_SOURCES {
@@ -1586,6 +1815,323 @@ pub(super) fn validate_structure(
         return Err(refusal("the qwen4-exp associations are not canonical"));
     }
     Ok(layout)
+}
+
+// ---- a llama.cpp `qwen4exp` GGUF (profile `qwen4-exp` version 2) ---------------------------------
+
+/// `F32`, kept as stored (the norms, the routers, `ssm_a`, `ssm_dt`).
+pub const STREAM_GGUF_F32: u32 = 0;
+/// `BF16`, kept as stored (the gated residual's maps, `ssm_beta_alpha`, the n-gram convolution).
+pub const STREAM_GGUF_BF16: u32 = STREAM_BF16_ENCODING;
+/// `F16`, kept as stored.
+pub const STREAM_GGUF_F16: u32 = 2;
+/// ggml `Q4_K` (256 values in 144 bytes), kept as stored: the published `Q4_K_M` file's routed experts.
+pub const STREAM_GGUF_Q4_K: u32 = 3;
+/// ggml `Q6_K` (256 values in 210 bytes), kept as stored.
+pub const STREAM_GGUF_Q6_K: u32 = 4;
+/// ggml `Q8_0` (32 values in 34 bytes), kept as stored: attention, the GDN projections, the shared expert, the
+/// embedding and the head.
+pub const STREAM_GGUF_Q8_0: u32 = 9;
+
+/// `(code, values a block, bytes a block)` of every encoding a GGUF member's source keeps as stored.
+const GGUF_KEPT: [(u32, u64, u64); 6] = [
+    (STREAM_GGUF_F32, 1, 4),
+    (STREAM_GGUF_BF16, 1, 2),
+    (STREAM_GGUF_F16, 1, 2),
+    (STREAM_GGUF_Q4_K, 256, 144),
+    (STREAM_GGUF_Q6_K, 256, 210),
+    (STREAM_GGUF_Q8_0, 32, 34),
+];
+
+/// The tensors outside the blocks a GGUF member may carry as sources (the table's tensor is not a source).
+const GGUF_GLOBAL_SOURCES: [&str; 6] = [
+    "output.weight",
+    "output_hc_down.weight",
+    "output_hc_norm.weight",
+    "output_hc_up.weight",
+    "per_layer_token_embd.scale",
+    "token_embd.weight",
+];
+
+/// The head, the final mixer's norm (the output norm's place) and the embedding of a GGUF member.
+const GGUF_HEAD: &str = "output.weight";
+const GGUF_OUTPUT_NORM: &str = "output_hc_norm.weight";
+const GGUF_EMBEDDING: &str = "token_embd.weight";
+
+/// **The rows of profile `qwen4-exp` version 2** (ADR-0068 amendment of 2026-12-08, decision 2): every encoding a
+/// llama.cpp `qwen4exp` file stores its tensors in kept row-major exactly as stored, byte for byte, one row an encoding
+/// (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `Q8_0`). The resident bytes are the file's; a backend reads each tensor in the
+/// encoding the file chose, and refuses by name one whose product it does not compute.
+#[must_use]
+pub fn stream_gguf_format_recipes() -> Vec<ResidentFormatRecipe> {
+    GGUF_KEPT
+        .iter()
+        .map(|(code, elements, bytes)| ResidentFormatRecipe {
+            source_encoding: *code,
+            destination_encoding: *code,
+            block_elements: *elements as u32,
+            block_bytes: *bytes as u32,
+            interleave_rows: 1,
+            row_padding_multiple: 1,
+            scale_prefix_bytes: 0,
+            value_bytes: *bytes as u32,
+            padding_byte: 0,
+            group_shift: 0,
+        })
+        .collect()
+}
+
+/// **Where a GGUF member's source lands**: a tensor `[c, r…]` of a kept encoding is `r…` rows of `c` values as stored
+/// (whole blocks a row), its bytes the file's.
+fn gguf_placement(dimensions: &[u64], encoding: u32) -> ExecutionArtifactResult<Placement> {
+    let (_, elements, bytes) = GGUF_KEPT
+        .iter()
+        .copied()
+        .find(|(code, _, _)| *code == encoding)
+        .ok_or_else(|| {
+            refusal("a qwen4-exp GGUF source is in an encoding profile version 2 does not keep")
+        })?;
+    let narrow =
+        |value: u64| u32::try_from(value).map_err(|_| refusal("a dimension exceeds limit"));
+    let product = dimensions
+        .iter()
+        .try_fold(1_u64, |product, dimension| product.checked_mul(*dimension))
+        .filter(|product| *product > 0)
+        .ok_or_else(|| refusal("a qwen4-exp tensor has no elements or overflows"))?;
+    let [columns, ..] = dimensions else {
+        return Err(refusal("a qwen4-exp tensor has no dimensions"));
+    };
+    if !columns.is_multiple_of(elements) {
+        return Err(refusal(
+            "a qwen4-exp GGUF source's rows are not whole blocks of its encoding",
+        ));
+    }
+    let length = (product / elements)
+        .checked_mul(bytes)
+        .ok_or_else(|| refusal("a tensor's length overflows"))?;
+    Ok(Placement {
+        source_encoding: encoding,
+        source_length: length,
+        rows: narrow(product / columns)?,
+        columns: narrow(*columns)?,
+        groups: 0,
+        group_shift: 0,
+        block_bytes: bytes as u32,
+        length,
+        destination_encoding: encoding,
+    })
+}
+
+/// **Whether `name` is a source a GGUF member of `shape` may carry**: one of the globals, or `blk.<n>.<suffix>` of a
+/// block the shape holds (a decoder layer or a prediction block). Which tensor each block holds, and its dimensions, is
+/// the format crate's one reading of llama.cpp's grammar (`tenta_model_formats::read_qwen4exp`), which recognised the
+/// file before its metadata was placed; the codec holds the structure that reading leaves.
+fn gguf_name_admitted(shape: &ModelShape, name: &str) -> bool {
+    if GGUF_GLOBAL_SOURCES.contains(&name) {
+        return true;
+    }
+    let blocks = shape.layers
+        + shape
+            .stream
+            .as_ref()
+            .map_or(0, |stream| stream.draft_layers);
+    name.strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(digits, suffix)| {
+            !suffix.is_empty()
+                && !digits.is_empty()
+                && digits.len() <= 4
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && (digits == "0" || !digits.starts_with('0'))
+                && digits.parse::<usize>().is_ok_and(|block| block < blocks)
+        })
+}
+
+/// **Holds a GGUF member's sources to profile version 2**: sources in byte order of their names, each a name the shape
+/// admits in a kept encoding with the file's bytes, placed at the weights cursor; none of them the table's tensor, whose
+/// rows lie inside the file and outside every source; no layer records (the sources are found by name, as Gemma 4's
+/// are); the head, the final mixer's norm and the embedding by their names; the two decoder regions.
+fn validate_gguf_sources(
+    metadata: &ResidentMetadata,
+    context: &ResidentMetadataContext<'_>,
+    table: &StreamTableTensor,
+) -> ExecutionArtifactResult<ConstructorLayout> {
+    let shape = &metadata.shape;
+    if metadata.sources.is_empty() || metadata.sources.len() > MAX_SOURCES {
+        return Err(refusal("the qwen4-exp source count is out of bounds"));
+    }
+    if metadata
+        .sources
+        .windows(2)
+        .any(|pair| matches!(pair, [left, right] if left.name.as_bytes() >= right.name.as_bytes()))
+    {
+        return Err(refusal(
+            "the qwen4-exp GGUF sources are not in byte order of their names, once each",
+        ));
+    }
+    let (offsets, layout) = constructor_offsets(&metadata.sources)?;
+    let (table_start, table_end) = table.span();
+    if table_end > context.admitted_source.length {
+        return Err(refusal("the n-gram table lies past the admitted file"));
+    }
+    let mut ranges = Vec::with_capacity(metadata.sources.len() + 1);
+    ranges.push((table_start, table_end));
+    for (source, offset) in metadata.sources.iter().zip(offsets) {
+        if source.name == table.name || !gguf_name_admitted(shape, &source.name) {
+            return Err(refusal(&format!(
+                "{} is not a source a qwen4-exp GGUF member carries",
+                source.name
+            )));
+        }
+        let end = source
+            .source_byte_offset
+            .checked_add(source.source_byte_length)
+            .filter(|end| *end <= context.admitted_source.length)
+            .ok_or_else(|| refusal("source identity or bounds are invalid"))?;
+        if source.source_artifact_hash != context.admitted_source.identity
+            || source.source_content_hash.domain().name() != "tentaforge-model-source"
+            || source.source_content_hash.domain().version() != 1
+            || is_zero(source.source_content_hash.digest())
+        {
+            return Err(refusal("source identity or bounds are invalid"));
+        }
+        let expected = gguf_placement(&source.source_dimensions, source.source_encoding)?;
+        if source.source_byte_length != expected.source_length
+            || source.destination_encoding != expected.destination_encoding
+            || source.destination_span != WEIGHTS_SPAN_KIND
+            || source.destination_rows != expected.rows
+            || source.destination_columns != expected.columns
+            || source.destination_groups != expected.groups
+            || source.destination_group_shift != expected.group_shift
+            || source.destination_row_padding != 0
+            || source.destination_block_bytes != expected.block_bytes
+            || source.destination_alignment != STREAM_WEIGHT_ALIGNMENT
+            || source.destination_length != expected.length
+            || source.destination_offset != offset
+        {
+            return Err(refusal(&format!(
+                "the qwen4-exp GGUF source {} is not kept as stored",
+                source.name
+            )));
+        }
+        ranges.push((source.source_byte_offset, end));
+    }
+    ranges.sort_unstable_by_key(|(offset, _)| *offset);
+    if ranges
+        .windows(2)
+        .any(|pair| matches!(pair, [left, right] if left.1 > right.0))
+    {
+        return Err(refusal("source ranges overlap"));
+    }
+    if !metadata.layers.is_empty()
+        || metadata.head_source_index != index_of(&metadata.sources, GGUF_HEAD)?
+        || metadata.output_norm_source_index != index_of(&metadata.sources, GGUF_OUTPUT_NORM)?
+        || metadata.embedding_source_index != index_of(&metadata.sources, GGUF_EMBEDDING)?
+        || metadata.regions != regions(shape)?
+    {
+        return Err(refusal("the qwen4-exp associations are not canonical"));
+    }
+    Ok(layout)
+}
+
+/// **The resident metadata of a llama.cpp `qwen4exp` file** (profile `qwen4-exp` version 2): `block` a GGUF member's
+/// ([`StreamMetadata::of_gguf`]), `spans` every tensor of the file but the table's, each kept in the encoding the file
+/// stores it in and placed in byte order of the names at the weights cursor. The result still passes through
+/// [`ResidentMetadata::encode`], which checks every rule again.
+///
+/// # Errors
+///
+/// A block that is not a GGUF member's of `shape`, the table among the spans, a name twice, or a span whose encoding
+/// the profile does not keep or whose bytes are not its dimensions'.
+pub fn stream_gguf_resident_metadata(
+    block: StreamMetadata,
+    shape: ModelShape,
+    model_snapshot_hash: ContentHash,
+    source_artifact_hash: &ContentHash,
+    spans: &[StreamSourceSpan],
+) -> ExecutionArtifactResult<ResidentMetadata> {
+    block.admit(&shape)?;
+    if !block.is_gguf()
+        || shape.moe != Some(block.moe_shape())
+        || shape.stream != Some(block.stream)
+    {
+        return Err(refusal(
+            "the block is not a qwen4-exp GGUF member's of the shape",
+        ));
+    }
+    let mut ordered: Vec<&StreamSourceSpan> = spans.iter().collect();
+    ordered.sort_unstable_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    let mut sources = Vec::with_capacity(ordered.len());
+    for (at, span) in ordered.iter().enumerate() {
+        if at > 0 && ordered[at - 1].name == span.name {
+            return Err(refusal(&format!("{} is named twice", span.name)));
+        }
+        if block
+            .table_tensor()
+            .is_some_and(|table| table.name == span.name)
+            || !gguf_name_admitted(&shape, &span.name)
+        {
+            return Err(refusal(&format!(
+                "{} is not a source a qwen4-exp GGUF member carries",
+                span.name
+            )));
+        }
+        let placed = gguf_placement(&span.dimensions, span.encoding)?;
+        if span.length != placed.source_length {
+            return Err(refusal(&format!(
+                "{}'s payload is not its dimensions' bytes in its encoding",
+                span.name
+            )));
+        }
+        sources.push(ResidentMetadataSource {
+            name: span.name.clone(),
+            source_artifact_hash: source_artifact_hash.clone(),
+            source_byte_offset: span.offset,
+            source_byte_length: span.length,
+            source_dimensions: span.dimensions.clone(),
+            source_encoding: span.encoding,
+            source_content_hash: span.content_hash.clone(),
+            destination_span: WEIGHTS_SPAN_KIND,
+            destination_offset: 0,
+            destination_length: placed.length,
+            destination_rows: placed.rows,
+            destination_columns: placed.columns,
+            destination_groups: placed.groups,
+            destination_encoding: placed.destination_encoding,
+            destination_group_shift: placed.group_shift,
+            destination_row_padding: 0,
+            destination_block_bytes: placed.block_bytes,
+            destination_alignment: STREAM_WEIGHT_ALIGNMENT,
+        });
+    }
+    let (offsets, _) = constructor_offsets(&sources)?;
+    for (source, offset) in sources.iter_mut().zip(offsets) {
+        source.destination_offset = offset;
+    }
+    Ok(ResidentMetadata {
+        metadata_version: 8,
+        model_snapshot_hash,
+        architecture_name: STREAM_ARCHITECTURE.to_owned(),
+        attention_kinds: Vec::new(),
+        embedding_scale_bits: 1.0_f32.to_bits(),
+        per_layer_input: 0,
+        speech: None,
+        voice: None,
+        vision: None,
+        audio: None,
+        moe: None,
+        routed_stream: Some(block),
+        post_norm: None,
+        gemma4: None,
+        head_source_index: index_of(&sources, GGUF_HEAD)?,
+        output_norm_source_index: index_of(&sources, GGUF_OUTPUT_NORM)?,
+        embedding_source_index: index_of(&sources, GGUF_EMBEDDING)?,
+        regions: regions(&shape)?,
+        shape,
+        sources,
+        layers: Vec::new(),
+        schedule_class: STREAM_SCHEDULE_CLASS,
+    })
 }
 
 /// **One tensor as the file holds it**: its name, where its payload is, its dimensions (GGUF order)
@@ -1746,7 +2292,8 @@ pub fn stream_manifest(
     let mut tensors = Vec::with_capacity(metadata.sources.len());
     for (source, chunks) in metadata.sources.iter().zip(leaves) {
         tensors.push(ManifestTensorDescriptor {
-            role: 0,
+            // an `F32` source is a constant, as in every manifest (a GGUF member's norms; Flash-Next has none)
+            role: u32::from(source.source_encoding == STREAM_GGUF_F32),
             name: source.name.clone(),
             dimensions: source.source_dimensions.clone(),
             encoding: source.destination_encoding,

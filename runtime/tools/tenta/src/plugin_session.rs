@@ -1979,6 +1979,7 @@ impl PreparedModelConstruction {
                         SequentialCause::RoutedExperts
                             | SequentialCause::PostNormEncoder
                             | SequentialCause::Gemma4Text
+                            | SequentialCause::Qwen4Exp
                     )
                 )
             }) {
@@ -2087,6 +2088,17 @@ impl PreparedModelConstruction {
                 // a Gemma 4 text load begins with its resident metadata's snapshot, the one
                 // `produce_gemma4`'s manifest names
                 match tenta_serving::gemma4_artifact::gemma4_load_snapshot(model) {
+                    Ok(snapshot) => self.snapshot_repr = Some(snapshot),
+                    Err(refusal) => {
+                        self.snapshot_refusal = Some(refusal);
+                        self.refuse(SourceSlotCause::Snapshot);
+                        return false;
+                    }
+                }
+            } else if model.recognised().family == tenta_serving::ModelFamily::Qwen4Exp {
+                // a `qwen4exp` load begins with its resident metadata's snapshot, the one
+                // `produce_qwen4exp`'s manifest names
+                match tenta_serving::qwen4exp_artifact::qwen4exp_load_snapshot(model) {
                     Ok(snapshot) => self.snapshot_repr = Some(snapshot),
                     Err(refusal) => {
                         self.snapshot_refusal = Some(refusal);
@@ -8664,6 +8676,11 @@ impl PluginSession {
             return tenta_serving::gemma4_artifact::gemma4_load_snapshot(&model)
                 .map(|snapshot| snapshot.shape)
                 .map_err(|refusal| refused("the Gemma 4 text model's load snapshot", &refusal));
+        }
+        if model.recognised().family == tenta_serving::ModelFamily::Qwen4Exp {
+            return tenta_serving::qwen4exp_artifact::qwen4exp_load_snapshot(&model)
+                .map(|snapshot| snapshot.shape)
+                .map_err(|refusal| refused("the qwen4exp model's load snapshot", &refusal));
         }
         let snapshot = model
             .snapshot()

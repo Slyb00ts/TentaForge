@@ -183,6 +183,7 @@ pub mod producer;
 pub mod products;
 pub mod quota;
 pub mod qwen3_asr_artifact;
+pub mod qwen4exp_artifact;
 pub mod rank_ledger;
 pub mod reasoning;
 pub mod receive;

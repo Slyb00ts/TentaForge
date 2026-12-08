@@ -898,6 +898,8 @@ pub(crate) const fn tensor_rules(family: ModelFamily) -> &'static [TensorRule] {
         ModelFamily::OlmoeRouted => OLMOE_ROUTED,
         ModelFamily::RobertaPostNorm => ROBERTA_POST_NORM,
         ModelFamily::Gemma4Text => GEMMA4_TEXT,
+        // its grammar is `read_qwen4exp`'s, which `recognise` hands the file to
+        ModelFamily::Qwen4Exp => &[],
     }
 }
 
@@ -1097,6 +1099,7 @@ fn family_named<'a>(
         "olmoe" => ModelFamily::OlmoeRouted,
         "roberta" => ModelFamily::RobertaPostNorm,
         "gemma4" => ModelFamily::Gemma4Text,
+        crate::qwen4exp::QWEN4EXP_ARCHITECTURE => ModelFamily::Qwen4Exp,
         other => {
             return Err(RecognitionError::UnsupportedArchitecture {
                 name: other.to_owned(),
@@ -1639,6 +1642,9 @@ pub fn vocabulary_digest(document: &dyn GgufMetadata) -> [u8; 32] {
 /// The first thing that does not fit the family the file names, by name.
 pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, RecognitionError> {
     let family = family_of(document)?;
+    if family == ModelFamily::Qwen4Exp {
+        return recognise_qwen4exp(document);
+    }
     rotary_scaling(document, family)?;
     refuse_foreign_geometry(document, family)?;
     let geometry = if family.has_sliding_layers() {
@@ -1864,6 +1870,55 @@ pub fn recognise(document: &dyn GgufMetadata) -> Result<RecognisedModel, Recogni
         hidden: geometry.hidden,
         vocabulary: geometry.vocabulary,
         tensors: recognised,
+        lineage: Lineage::read(document),
+    })
+}
+
+/// **A `qwen4exp` file is recognised by its own reader** (`read_qwen4exp`: llama.cpp's grammar at the file's shape, the
+/// table's hash from its own buffers), each tensor's rule its role's name; its refusals keep their names.
+fn recognise_qwen4exp(document: &dyn GgufMetadata) -> Result<RecognisedModel, RecognitionError> {
+    use crate::qwen4exp::Qwen4ExpGgufError;
+    let model = crate::qwen4exp::read_qwen4exp(document).map_err(|error| match error {
+        Qwen4ExpGgufError::Architecture(name) => RecognitionError::UnsupportedArchitecture { name },
+        Qwen4ExpGgufError::Key { key, reason } => RecognitionError::Key { key, reason },
+        Qwen4ExpGgufError::Inconsistent(what) => RecognitionError::Key {
+            key: crate::qwen4exp::QWEN4EXP_ARCHITECTURE.to_owned(),
+            reason: format!("the file declares {what}"),
+        },
+        Qwen4ExpGgufError::Tensor { name, reason } => {
+            RecognitionError::MisplacedTensor { name, reason }
+        }
+        Qwen4ExpGgufError::Missing(name) => RecognitionError::MissingTensor { name },
+    })?;
+    if !model.has_decoder {
+        return Err(RecognitionError::Key {
+            key: "qwen4exp.nextn_predict_layers".to_owned(),
+            reason:
+                "the file carries prediction blocks alone (a sidecar), never a model of its own"
+                    .to_owned(),
+        });
+    }
+    let shape = &model.shape;
+    let draft_layers = shape.stream.map_or(0, |stream| stream.draft_layers);
+    let vocabulary = bounded("the vocabulary", shape.vocabulary)?;
+    let tensors = model
+        .tensors
+        .iter()
+        .map(|tensor| RecognisedTensor {
+            index: tensor.index,
+            layer: tensor.block,
+            rule: tensor.role.name(),
+            part: TensorPart::Whole,
+            quantization: tensor.quantization,
+        })
+        .collect();
+    Ok(RecognisedModel {
+        family: ModelFamily::Qwen4Exp,
+        blocks: shape.layers + draft_layers,
+        decoder_layers: shape.layers,
+        hidden: shape.hidden,
+        vocabulary,
+        tensors,
         lineage: Lineage::read(document),
     })
 }

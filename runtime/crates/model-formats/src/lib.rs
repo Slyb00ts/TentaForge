@@ -16,6 +16,9 @@ mod json;
 mod mlx;
 mod profile;
 mod qwen4exp;
+/// A small synthetic `qwen4exp` file, for this crate's tests and (under `fixture`) the serving host's.
+#[cfg(any(test, feature = "fixture"))]
+pub mod qwen4exp_fixture;
 mod recognise;
 mod release;
 mod safetensors;

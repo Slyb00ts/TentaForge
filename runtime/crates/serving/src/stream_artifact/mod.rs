@@ -1336,7 +1336,7 @@ pub fn table_page_checks(
         StreamTableSource::Bf16 { export } => (TABLE_ROWS_BF16, export),
     };
     let records: Vec<&StreamTableShard> = block
-        .shards
+        .shards()
         .iter()
         .filter(|record| record.encoding == encoding)
         .collect();

@@ -950,6 +950,14 @@ impl AdmittedModel {
                     .to_owned(),
             });
         }
+        if self.recognised().family == tenta_core_types::ModelFamily::Qwen4Exp {
+            // one snapshot a model: a `qwen4exp` file's is its resident metadata's
+            return Err(ServingRefusal::ModelAdmissionRefused {
+                subject: "model snapshot",
+                reason: "a qwen4exp model's load snapshot is its resident metadata's                          (qwen4exp_artifact::qwen4exp_load_snapshot)"
+                    .to_owned(),
+            });
+        }
         if self.recognised().family == tenta_core_types::ModelFamily::RobertaPostNorm {
             // one snapshot a model: a post-norm file's is its resident metadata's
             return Err(ServingRefusal::ModelAdmissionRefused {
@@ -1167,6 +1175,8 @@ pub fn resident_profile_kind(
         ModelFamily::OlmoeRouted => ResidentProfileKind::RoutedExperts,
         ModelFamily::RobertaPostNorm => ResidentProfileKind::PostNormEncoder,
         ModelFamily::Gemma4Text => ResidentProfileKind::Gemma4Text,
+        // a llama.cpp `qwen4exp` file: the routed-stream kind's version 2 (ADR-0068 amendment of 2026-12-08)
+        ModelFamily::Qwen4Exp => ResidentProfileKind::RoutedStream,
         ModelFamily::Qwen35Hybrid => hybrid_kind(tensors),
     }
 }

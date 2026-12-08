@@ -23,7 +23,7 @@ fn profile() -> &'static ResidentProfile {
     resident_profiles()
         .expect("profiles")
         .iter()
-        .find(|profile| profile.name == "qwen4-exp")
+        .find(|profile| profile.name == "qwen4-exp" && profile.version == 1)
         .expect("the qwen4-exp profile is registered")
 }
 
@@ -296,6 +296,22 @@ fn shard_records() -> Vec<StreamTableShard> {
     records
 }
 
+/// A converted block's unit layout, for a mutation.
+fn unit_mut(block: &mut StreamMetadata) -> &mut StreamUnitLayout {
+    match &mut block.encoding {
+        StreamEncoding::Converted { unit, .. } => unit,
+        StreamEncoding::Gguf { .. } => panic!("a converted block"),
+    }
+}
+
+/// A converted block's shard records, for a mutation.
+fn shards_mut(block: &mut StreamMetadata) -> &mut Vec<StreamTableShard> {
+    match &mut block.encoding {
+        StreamEncoding::Converted { shards, .. } => shards,
+        StreamEncoding::Gguf { .. } => panic!("a converted block"),
+    }
+}
+
 fn block() -> StreamMetadata {
     StreamMetadata::flash_next(shard_records()).expect("the block")
 }
@@ -428,15 +444,15 @@ fn the_flash_next_stream_block_is_the_golden() {
     assert_eq!(shape.moe, Some(block.moe_shape()));
     assert_eq!(shape.stream, Some(block.stream));
     assert_eq!(
-        block.unit,
-        StreamUnitLayout {
+        block.unit(),
+        Some(&StreamUnitLayout {
             unit_bytes: 2_613_248,
             payload_bytes: 2_611_200,
             tile_rows: 16,
             tile_bytes: 272,
             gate_up_bytes: 1_740_800,
             down_bytes: 870_400,
-        }
+        })
     );
     assert_eq!(block.table.padded_rows(), Some(320_001_536));
 }
@@ -668,17 +684,17 @@ fn hostile_stream_blocks_are_refused() {
         |block| block.router.qk_norm = 1,
         |block| block.stream.branch_rank = 256,
         |block| block.stream.table_rows += 128,
-        |block| block.unit.unit_bytes = 2_611_200,
+        |block| unit_mut(block).unit_bytes = 2_611_200,
         |block| block.table.seed = 1,
         |block| block.table.multipliers[0] += 2,
         |block| {
-            block.shards.pop();
+            shards_mut(block).pop();
         },
-        |block| block.shards.swap(0, 1),
-        |block| block.shards[130].stride = 92,
-        |block| block.shards[5].region_offset += 4_096,
-        |block| block.shards[200].file = "other.gguf".to_owned(),
-        |block| block.shards[140].offset -= 90,
+        |block| shards_mut(block).swap(0, 1),
+        |block| shards_mut(block)[130].stride = 92,
+        |block| shards_mut(block)[5].region_offset += 4_096,
+        |block| shards_mut(block)[200].file = "other.gguf".to_owned(),
+        |block| shards_mut(block)[140].offset -= 90,
     ];
     for (index, mutate) in mutations.iter().enumerate() {
         let mut block = block();
@@ -689,10 +705,10 @@ fn hostile_stream_blocks_are_refused() {
         );
     }
     let mut hidden = block();
-    hidden.shards[3].file = "../model.safetensors".to_owned();
+    shards_mut(&mut hidden)[3].file = "../model.safetensors".to_owned();
     assert!(hidden.admit(&flash_next_shape()).is_err());
     let mut zero = block();
-    zero.shards[7].region_tree = [0; 32];
+    shards_mut(&mut zero)[7].region_tree = [0; 32];
     assert!(zero.admit(&flash_next_shape()).is_err());
 }
 
@@ -848,10 +864,7 @@ fn a_second_member_of_the_family_is_admitted_at_its_own_shape() {
     block.admit(&shape).expect("the derived table");
     assert_eq!(block.router.top_k, 8);
     assert_eq!(block.router.normalise_topk, 1);
-    assert_eq!(
-        block.unit,
-        StreamUnitLayout::of(2_048, 512).expect("a unit")
-    );
+    assert_eq!(block.unit(), StreamUnitLayout::of(2_048, 512).as_ref());
     let stated = StreamMetadata::of_shape(
         &shape,
         StreamTable::of_hash(&hash, 0, 0, 0, 128),
@@ -893,4 +906,444 @@ fn a_second_member_of_the_family_is_admitted_at_its_own_shape() {
         moe.shared_width = 640;
     }
     assert!(admit_stream_shape(&unshared).is_err());
+}
+
+// ---- a llama.cpp `qwen4exp` GGUF (profile version 2) ----------------------------------------------
+
+const PROFILE_V2_GOLDEN: &[u8] = include_bytes!("../goldens/qwen4-exp-v2.bin");
+
+/// The profile version 2 a GGUF member's metadata is encoded under.
+fn gguf_profile() -> &'static ResidentProfile {
+    resident_profiles()
+        .expect("profiles")
+        .iter()
+        .find(|profile| profile.name == "qwen4-exp" && profile.version == 2)
+        .expect("qwen4-exp version 2 is registered")
+}
+
+/// Qwen4-35B-A3B as the published `Q4_K_M` file states it: the prediction block is the sidecar's, so none here.
+fn qwen4_35b_a3b_gguf_shape() -> ModelShape {
+    let mut shape = qwen4_35b_a3b_shape();
+    if let Some(stream) = shape.stream.as_mut() {
+        stream.draft_layers = 0;
+    }
+    shape
+}
+
+/// Where the synthetic file's table lies (its first byte; the tensors follow it).
+const GGUF_TABLE_OFFSET: u64 = 8_192;
+
+/// The table tensor of the published file: `IQ4_NL`, 72 bytes a row of 128.
+fn gguf_table_tensor() -> StreamTableTensor {
+    StreamTableTensor {
+        name: STREAM_TABLE_TENSOR.to_owned(),
+        encoding: tenta_ngram::RowEncoding::Iq4Nl,
+        offset: GGUF_TABLE_OFFSET,
+        rows: 160_003_584,
+        stride: 72,
+        content_sha256: [0x51; 32],
+    }
+}
+
+/// The GGUF member's block: the table's buffers the file's own (no derivation recorded), one shard.
+fn gguf_block(shape: &ModelShape) -> StreamMetadata {
+    let config = tenta_ngram::NgramConfig::qwen4_35b_a3b();
+    let hash = tenta_ngram::NgramHash::derive(&config, 248_044).expect("derive");
+    StreamMetadata::of_gguf(
+        shape,
+        StreamTable::of_hash(&hash, 0, 0, 0, 1),
+        gguf_table_tensor(),
+    )
+    .expect("the block")
+}
+
+/// The test's own table of a kept encoding's block: `(values, bytes)`, written out here.
+fn kept_block(encoding: u32) -> (u64, u64) {
+    match encoding {
+        0 => (1, 4),
+        1 | 2 => (1, 2),
+        3 => (256, 144),
+        4 => (256, 210),
+        9 => (32, 34),
+        _ => unreachable!("the test's table"),
+    }
+}
+
+/// **Qwen4-35B-A3B's `Q4_K_M` tensors** (the published header and `convert.log`, ADR-0068 amendment of 2026-12-08
+/// decision 2): routed experts `Q4_K` as three 3-D planes a layer; attention, the GDN projections, the shared expert,
+/// the n-gram projections, the embedding and the head `Q8_0`; the gated residual's maps, `ssm_beta_alpha` and the n-gram
+/// convolution `BF16`; norms, routers, `ssm_a` and `ssm_dt` `F32`. Each laid after the table, back to back.
+fn qwen4_35b_a3b_gguf_spans() -> Vec<StreamSourceSpan> {
+    const F32: u32 = 0;
+    const BF16: u32 = 1;
+    const Q4_K: u32 = 3;
+    const Q8_0: u32 = 9;
+    let (hidden, width, rank, vocabulary) = (2_048_u64, 8_192_u64, 256_u64, 248_320_u64);
+    let (experts, expert) = (256_u64, 512_u64);
+    let (channels, inner, value_heads) = ((2 * 16 + 32) * 128_u64, 32 * 128_u64, 32_u64);
+    let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![
+        ("token_embd.weight".into(), vec![hidden, vocabulary], Q8_0),
+        ("output.weight".into(), vec![hidden, vocabulary], Q8_0),
+        ("output_hc_norm.weight".into(), vec![width], F32),
+        ("output_hc_down.weight".into(), vec![width, rank], BF16),
+        ("output_hc_up.weight".into(), vec![rank, width], BF16),
+    ];
+    for layer in 0..40_u64 {
+        let mut push = |suffix: &str, dimensions: Vec<u64>, encoding: u32| {
+            tensors.push((format!("blk.{layer}.{suffix}"), dimensions, encoding));
+        };
+        for part in ["attn", "ffn"] {
+            push(&format!("hc_{part}_norm.weight"), vec![width], F32);
+            push(&format!("hc_{part}_up.weight"), vec![rank, width], BF16);
+            push(
+                &format!("hc_{part}_down_inject.weight"),
+                vec![width, rank + 4],
+                BF16,
+            );
+        }
+        if (layer + 1) % 4 == 0 {
+            push("attn_q.weight", vec![hidden, 2 * 16 * 256], Q8_0);
+            push("attn_k.weight", vec![hidden, 512], Q8_0);
+            push("attn_v.weight", vec![hidden, 512], Q8_0);
+            push("attn_output.weight", vec![16 * 256, hidden], Q8_0);
+            push("attn_q_norm.weight", vec![256], F32);
+            push("attn_k_norm.weight", vec![256], F32);
+            push("indexer.q_proj.weight", vec![hidden, 4 * 128], Q8_0);
+            push("indexer.k_proj.weight", vec![hidden, 128], Q8_0);
+            push("indexer.q_norm.weight", vec![128], F32);
+            push("indexer.k_norm.weight", vec![128], F32);
+        } else {
+            push("attn_qkv_gate.weight", vec![hidden, channels + inner], Q8_0);
+            push("ssm_beta_alpha.weight", vec![hidden, 2 * value_heads], BF16);
+            push("ssm_conv1d.weight", vec![4, channels], F32);
+            push("ssm_dt.bias", vec![value_heads], F32);
+            push("ssm_a", vec![value_heads], F32);
+            push("ssm_norm.weight", vec![128], F32);
+            push("ssm_out.weight", vec![inner, hidden], Q8_0);
+        }
+        if layer == 1 {
+            push("ple_key.weight", vec![hidden, width], Q8_0);
+            push("ple_value.weight", vec![hidden, hidden], Q8_0);
+            push("ple_norm_key.weight", vec![width], F32);
+            push("ple_norm_query.weight", vec![width], F32);
+            push("ple_norm_conv.weight", vec![width], F32);
+            push("ple_conv1d.weight", vec![4, width], BF16);
+        }
+        push("ffn_gate_inp.weight", vec![hidden, experts], F32);
+        push("ffn_gate_exps.weight", vec![hidden, expert, experts], Q4_K);
+        push("ffn_up_exps.weight", vec![hidden, expert, experts], Q4_K);
+        push("ffn_down_exps.weight", vec![expert, hidden, experts], Q4_K);
+        push("ffn_gate_inp_shexp.weight", vec![hidden], F32);
+        push("ffn_gate_shexp.weight", vec![hidden, expert], Q8_0);
+        push("ffn_up_shexp.weight", vec![hidden, expert], Q8_0);
+        push("ffn_down_shexp.weight", vec![expert, hidden], Q8_0);
+    }
+    let table = gguf_table_tensor();
+    let mut cursor = table.span().1.div_ceil(32) * 32;
+    tensors
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, dimensions, encoding))| {
+            let (values, bytes) = kept_block(encoding);
+            let length = dimensions.iter().product::<u64>() / values * bytes;
+            let span = StreamSourceSpan {
+                name,
+                offset: cursor,
+                length,
+                dimensions,
+                encoding,
+                content_hash: hash("tentaforge-model-source", (index % 250) as u8 + 1),
+            };
+            cursor = (cursor + length).div_ceil(32) * 32;
+            span
+        })
+        .collect()
+}
+
+fn gguf_metadata(spans: &[StreamSourceSpan]) -> ResidentMetadata {
+    let shape = qwen4_35b_a3b_gguf_shape();
+    stream_gguf_resident_metadata(
+        gguf_block(&shape),
+        shape,
+        hash("model-snapshot", 9),
+        &admitted(spans).identity,
+        spans,
+    )
+    .expect("the GGUF member's metadata")
+}
+
+fn gguf_context<'a>(
+    admitted: &'a AdmittedSourceDescriptor,
+    snapshot: &'a ContentHash,
+    binding: &'a BindingSchemaExpectation,
+) -> ResidentMetadataContext<'a> {
+    ResidentMetadataContext {
+        profile: gguf_profile(),
+        ..encode_context(admitted, snapshot, binding)
+    }
+}
+
+/// **`qwen4-exp` version 2 is kind 14 with the GGUF member's kept rows, the independent golden byte for byte**
+/// (`pack_profile_bodies.py`), registered beside version 1, whose body is unchanged.
+///
+/// **Mutation caught.** A row added, dropped or re-laid; version 1's body moved.
+#[test]
+fn the_gguf_profile_is_version_two_of_kind_fourteen() {
+    let profile = gguf_profile();
+    assert_eq!(profile.body, PROFILE_V2_GOLDEN);
+    assert_eq!(profile.body.len(), 316);
+    let body = profile.decode_body().expect("profile body");
+    assert_eq!(body.profile_kind, ResidentProfileKind::RoutedStream);
+    assert_eq!(body.recipes[0].recipe_kind, 14);
+    assert_eq!(body.recipes[0].formats, stream_gguf_format_recipes());
+    let rows: Vec<(u32, u32, u32, u32)> = body.recipes[0]
+        .formats
+        .iter()
+        .map(|row| {
+            assert_eq!(
+                (
+                    row.interleave_rows,
+                    row.row_padding_multiple,
+                    row.group_shift
+                ),
+                (1, 1, 0),
+                "row-major as stored"
+            );
+            assert_eq!(row.value_bytes, row.block_bytes);
+            (
+                row.source_encoding,
+                row.destination_encoding,
+                row.block_elements,
+                row.block_bytes,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (0, 0, 1, 4),
+            (1, 1, 1, 2),
+            (2, 2, 1, 2),
+            (3, 3, 256, 144),
+            (4, 4, 256, 210),
+            (9, 9, 32, 34)
+        ]
+    );
+    assert_eq!(self::profile().version, 1);
+    assert_eq!(self::profile().body, PROFILE_GOLDEN);
+}
+
+/// **A GGUF member's block** is admitted at its shape, round-trips through its bytes, writes six zero words where a
+/// unit's layout stands and its table tensor's record where the shard records stand; its fixed part is a converted
+/// block's of the same shape but for those six words, and Flash-Next's fixed part is still the golden.
+#[test]
+fn a_gguf_block_round_trips_and_leaves_the_converted_bytes_alone() {
+    let shape = qwen4_35b_a3b_gguf_shape();
+    let block = gguf_block(&shape);
+    block.admit(&shape).expect("the GGUF member's block");
+    assert!(block.is_gguf() && block.unit().is_none() && block.shards().is_empty());
+    assert_eq!(block.table_tensor(), Some(&gguf_table_tensor()));
+    let bytes = block.to_bytes().expect("bytes");
+    let mut reader = crate::Reader {
+        bytes: &bytes,
+        pos: 0,
+    };
+    assert_eq!(StreamMetadata::decode(&mut reader).expect("decoded"), block);
+    assert_eq!(reader.pos, bytes.len());
+    let converted = StreamMetadata::of_shape(&shape, block.table.clone(), Vec::new())
+        .expect("a converted block of the shape");
+    let (gguf, unit) = (block.fixed_bytes(), converted.fixed_bytes());
+    assert_eq!(gguf.len(), unit.len());
+    // the router record, then the fourteen stream words, then the unit's six words
+    let at = MoeMetadata::encoded_len() + STREAM_WORDS * 8;
+    assert_eq!(gguf[..at], unit[..at]);
+    assert_eq!(gguf[at..at + 24], [0; 24]);
+    assert_ne!(unit[at..at + 24], [0; 24]);
+    assert_eq!(gguf[at + 24..], unit[at + 24..]);
+    assert_eq!(self::block().fixed_bytes(), BLOCK_GOLDEN);
+}
+
+/// **The hostile GGUF blocks**: another tensor named, a stride not its encoding's, rows not the stream's, no digest, a
+/// table in two parts, a span past the address space, or a converted block's layout beside a GGUF table.
+#[test]
+fn hostile_gguf_blocks_are_refused() {
+    let shape = qwen4_35b_a3b_gguf_shape();
+    fn table(block: &mut StreamMetadata) -> &mut StreamTableTensor {
+        match &mut block.encoding {
+            StreamEncoding::Gguf { table } => table,
+            StreamEncoding::Converted { .. } => panic!("a GGUF block"),
+        }
+    }
+    let mutations: [fn(&mut StreamTableTensor); 6] = [
+        |table| table.name = "token_embd.weight".to_owned(),
+        |table| table.encoding = tenta_ngram::RowEncoding::Q8_0,
+        |table| table.stride = 64,
+        |table| table.rows += 1,
+        |table| table.content_sha256 = [0; 32],
+        |table| table.offset = u64::MAX - 8,
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut block = gguf_block(&shape);
+        mutate(table(&mut block));
+        assert!(block.admit(&shape).is_err(), "mutation {index}");
+    }
+    let mut parts = gguf_block(&shape);
+    parts.table.parts = 2;
+    assert!(parts.admit(&shape).is_err());
+    let mut routed = gguf_block(&shape);
+    routed.router.top_k = 10;
+    assert!(routed.admit(&shape).is_err());
+}
+
+/// **Qwen4-35B-A3B's `Q4_K_M` file becomes kind-14 metadata with every tensor in its file's encoding**: the sources in
+/// byte order of their names, each kept as stored on a page of the weights span (the routed experts 17,280 MiB of
+/// `Q4_K`), no layer records, the head, the final mixer's norm and the embedding by name; it encodes under version 2,
+/// finalizes into a class-5 manifest and decodes back.
+#[test]
+fn qwen4_35b_a3b_gguf_metadata_round_trips_through_a_manifest() {
+    let spans = qwen4_35b_a3b_gguf_spans();
+    let metadata = gguf_metadata(&spans);
+    assert_eq!(metadata.sources.len(), spans.len());
+    assert!(metadata.layers.is_empty());
+    let q4_k: u64 = metadata
+        .sources
+        .iter()
+        .filter(|source| source.source_encoding == 3)
+        .map(|source| source.source_byte_length)
+        .sum();
+    assert_eq!(q4_k, 17_280 << 20);
+    for source in &metadata.sources {
+        assert_eq!(source.destination_encoding, source.source_encoding);
+        assert_eq!(source.destination_length, source.source_byte_length);
+        assert_eq!(source.destination_offset % 4_096, 0, "{}", source.name);
+    }
+    let name_at = |index: u32| metadata.sources[index as usize].name.as_str();
+    assert_eq!(name_at(metadata.head_source_index), "output.weight");
+    assert_eq!(
+        name_at(metadata.output_norm_source_index),
+        "output_hc_norm.weight"
+    );
+    assert_eq!(
+        name_at(metadata.embedding_source_index),
+        "token_embd.weight"
+    );
+    let admitted = admitted(&spans);
+    let snapshot = hash("model-snapshot", 9);
+    let binding = stream_binding();
+    let bytes = metadata
+        .encode(&gguf_context(&admitted, &snapshot, &binding))
+        .expect("encoded");
+    let manifest = stream_manifest(
+        &metadata,
+        &bytes,
+        gguf_profile(),
+        &binding,
+        leaves(&metadata),
+    )
+    .expect("manifest");
+    assert_eq!(manifest.schedule_class, 5);
+    assert_eq!(manifest.tensors.len(), spans.len());
+    let decoded = ResidentMetadata::decode(
+        &bytes,
+        &ResidentMetadataContext {
+            manifest: Some(&manifest),
+            ..gguf_context(&admitted, &snapshot, &binding)
+        },
+    )
+    .expect("decoded");
+    assert_eq!(decoded, metadata);
+    assert_eq!(decoded.shape, qwen4_35b_a3b_gguf_shape());
+    // the converted profile does not read a GGUF member's metadata, nor version 2 a converted artifact's
+    assert!(
+        metadata
+            .encode(&encode_context(&admitted, &snapshot, &binding))
+            .is_err()
+    );
+    let converted = flash_next_spans();
+    let flash_next = flash_next_metadata(&converted);
+    let converted_admitted = self::admitted(&converted);
+    assert!(
+        flash_next
+            .encode(&gguf_context(&converted_admitted, &snapshot, &binding))
+            .is_err()
+    );
+}
+
+/// **A GGUF member's sources are refused by name**: the table's tensor among them, an encoding the profile does not
+/// keep (`IQ4_NL` as a source), a payload not its dimensions' bytes, a block past the shape's, a name twice, a source
+/// lying over the table, and the head missing.
+#[test]
+fn gguf_sources_are_refused_by_name() {
+    let shape = qwen4_35b_a3b_gguf_shape();
+    let spans = qwen4_35b_a3b_gguf_spans();
+    let build = |spans: &[StreamSourceSpan]| {
+        stream_gguf_resident_metadata(
+            gguf_block(&shape),
+            shape,
+            hash("model-snapshot", 9),
+            &admitted(spans).identity,
+            spans,
+        )
+    };
+    build(&spans).expect("the base file");
+    let first = |spans: &mut Vec<StreamSourceSpan>, name: &str| -> usize {
+        spans.iter().position(|span| span.name == name).expect(name)
+    };
+    let mut table = spans.clone();
+    table.push(StreamSourceSpan {
+        name: STREAM_TABLE_TENSOR.to_owned(),
+        offset: GGUF_TABLE_OFFSET,
+        length: 160_003_584 * 72,
+        dimensions: vec![128, 160_003_584],
+        encoding: 20,
+        content_hash: hash("tentaforge-model-source", 3),
+    });
+    assert!(
+        build(&table)
+            .expect_err("the table is no source")
+            .to_string()
+            .contains(STREAM_TABLE_TENSOR)
+    );
+    let mut iq4 = spans.clone();
+    let at = first(&mut iq4, "blk.0.ffn_gate_exps.weight");
+    iq4[at].encoding = 20;
+    assert!(build(&iq4).is_err());
+    let mut short = spans.clone();
+    let at = first(&mut short, "blk.3.attn_q.weight");
+    short[at].length -= 34;
+    assert!(
+        build(&short)
+            .expect_err("short")
+            .to_string()
+            .contains("blk.3.attn_q.weight")
+    );
+    let mut past = spans.clone();
+    let at = first(&mut past, "blk.0.ssm_a");
+    past[at].name = "blk.40.ssm_a".to_owned();
+    assert!(build(&past).is_err());
+    let mut padded = spans.clone();
+    let at = first(&mut padded, "blk.0.ssm_a");
+    padded[at].name = "blk.01.ssm_a".to_owned();
+    assert!(build(&padded).is_err());
+    let mut twice = spans.clone();
+    let copy = twice[3].clone();
+    twice.push(copy);
+    assert!(build(&twice).is_err());
+    let mut no_head = spans.clone();
+    let at = first(&mut no_head, "output.weight");
+    no_head.remove(at);
+    assert!(build(&no_head).is_err());
+    // a source over the table's rows is refused when the metadata is encoded
+    let mut over = spans.clone();
+    let at = first(&mut over, "blk.0.ssm_a");
+    over[at].offset = GGUF_TABLE_OFFSET + 72;
+    let metadata = build(&over).expect("placed");
+    let admitted = admitted(&over);
+    let snapshot = hash("model-snapshot", 9);
+    let binding = stream_binding();
+    assert!(
+        metadata
+            .encode(&gguf_context(&admitted, &snapshot, &binding))
+            .is_err()
+    );
 }

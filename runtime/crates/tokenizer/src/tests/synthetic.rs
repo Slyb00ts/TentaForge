@@ -535,3 +535,43 @@ fn the_earliest_of_two_rules_for_one_pair_wins() {
         vec![256, u32::from(b'c')]
     );
 }
+
+/// **`qwen4` takes a word the vocabulary holds whole before it merges** (llama.cpp's `ignore_merges`, which
+/// `src/llama-vocab.cpp` sets for `tokenizer_pre == "qwen4"` beside `LLAMA_VOCAB_PRE_TYPE_QWEN35`): `abc` is a token
+/// no rule reaches (`a b` gives `ab`, and nothing joins `ab` and `c`), so `qwen35` spells `ab` + `c` and `qwen4` the one
+/// token; a word that is no token (`abd`) is merged by rank under both; the split itself is Qwen 3.5's under both.
+///
+/// **Mutation caught.** `qwen4` read as `qwen35` (no whole-word lookup): `abc` became two tokens; the lookup applied to
+/// every algorithm: `qwen35`'s `abc` became one.
+#[test]
+fn qwen4_takes_a_whole_word_token_before_it_merges() {
+    let build = |pre_tokenizer: &str| {
+        let mut builder = Builder::byte_level()
+            .byte_alphabet()
+            .text("ab", 0.0)
+            .text("abc", 0.0)
+            .merge("a", "b");
+        builder.pre_tokenizer = pre_tokenizer.to_owned();
+        builder.build()
+    };
+    let (qwen35, qwen4) = (build("qwen35"), build("qwen4"));
+    let qwen35 = qwen35.tokenizer().expect("a qwen35 vocabulary");
+    let qwen4 = qwen4.tokenizer().expect("a qwen4 vocabulary");
+    assert_eq!(
+        qwen4.algorithm(),
+        crate::tokenizer::TokenizerAlgorithm::Qwen4ByteLevel
+    );
+    let ids = |tokenizer: &crate::tokenizer::Tokenizer, text: &[u8]| {
+        tokenizer
+            .encode(text, EncodeOptions::without_framing())
+            .expect("an encode")
+    };
+    assert_eq!(ids(&qwen35, b"abc"), vec![256, u32::from(b'c')]);
+    assert_eq!(ids(&qwen4, b"abc"), vec![257]);
+    assert_eq!(ids(&qwen4, b"abd"), vec![256, u32::from(b'd')]);
+    // the space joins the word as Qwen 3.5's pattern joins it; " abc" is no token, so it is merged
+    assert_eq!(
+        ids(&qwen4, b"abc abc"),
+        vec![257, u32::from(b' '), 256, u32::from(b'c')]
+    );
+}

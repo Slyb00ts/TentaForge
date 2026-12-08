@@ -1241,7 +1241,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-cpu-simd` — 9
 - `tenta-device` — 186
 - `tenta-distributed` — 53
-- `tenta-execution-artifact` — 14
+- `tenta-execution-artifact` — 15 (14 until TF-P02-140's producer road, 2026-12-08: a GGUF member's stream block types)
 - `tenta-executor` — 75
 - `tenta-fetch` — 6
 - `tenta-graph` — 1
@@ -1249,9 +1249,9 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 76
+- `tenta-model-formats` — 75 (76 until TF-P02-140's producer road, 2026-12-08: `recognise` hands a `qwen4exp` file to `read_qwen4exp`, whose types the serving crate now names)
 - `tenta-model-runtime` — 147
-- `tenta-ngram` — 2
+- `tenta-ngram` — 1 (2 until TF-P02-140's producer road, 2026-12-08: the execution artifact's table tensor record names its row encoding)
 - `tenta-placement` — 1
 - `tenta-placement-host` — 0
 - `tenta-plan` — 10
@@ -1264,7 +1264,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-schedule` — 6
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
-- `tenta-serving` — 151 (151 until TF-P02-104, 2026-12-08: `slots::RingWord`, the prompt word a ring pool's start chose and whether it holds the window, is read by the host through its fields; 152 until TF-P02-140, 2026-12-08: the converter's `RowDecodeRefusal` gave way to `tenta-ngram`'s row encodings)
+- `tenta-serving` — 152 (151 until TF-P02-104, 2026-12-08: `slots::RingWord`, the prompt word a ring pool's start chose and whether it holds the window, is read by the host through its fields; 152 until TF-P02-140, 2026-12-08: the converter's `RowDecodeRefusal` gave way to `tenta-ngram`'s row encodings; 152 since TF-P02-140's producer road, 2026-12-08: the `qwen4exp_artifact` module's types)
 - `tenta-speculative` — 42
 - `tenta-state` — 106
 - `tenta-structured-output` — 18

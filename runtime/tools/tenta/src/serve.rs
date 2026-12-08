@@ -1615,7 +1615,8 @@ impl EncoderDeclaration {
             ModelFamily::LlamaDense
             | ModelFamily::Qwen35Hybrid
             | ModelFamily::OlmoeRouted
-            | ModelFamily::Gemma4Text => Ok(Self::None),
+            | ModelFamily::Gemma4Text
+            | ModelFamily::Qwen4Exp => Ok(Self::None),
             ModelFamily::GemmaEmbedding2 => Ok(Self::ProjectedMeanPooling),
             ModelFamily::LlamaBidirectional if recognised.has_score_head() => Ok(Self::ScoreRow),
             ModelFamily::LlamaBidirectional => Ok(Self::MeanPooling {

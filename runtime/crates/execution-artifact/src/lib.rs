@@ -768,8 +768,11 @@ fn valid_alignment(value: u64) -> bool {
 /// mask, an unregistered ordinal, and the registry spelling of a fixed pair are refused here,
 /// before any profile is consulted. Which of the admitted codes a manifest may actually name is
 /// the selected profile's decision.
+/// A fixed code 0-9 or a registry weight encoding. Fixed code 9 (raw `Q8_0`, ggml's 34-byte block, row-major) is a
+/// destination only where a profile keeps a GGUF file's `Q8_0` as stored: `qwen4-exp` version 2 (ADR-0068 amendment of
+/// 2026-12-08, decision 2); every other profile's rows still re-lay it into code 6 or widen it.
 fn valid_destination_encoding(value: u32) -> bool {
-    value <= 8
+    value < tenta_core_types::encoding_code::FIXED_ENCODING_CODES
         || (value >= tenta_core_types::encoding_code::REGISTRY_ENCODING_BASE
             && tenta_core_types::encoding_code::is_weight_encoding_code(value))
 }
@@ -1277,9 +1280,13 @@ impl ResidentProfileBody {
             .first()
             .ok_or_else(|| refusal("resident recipe is missing"))?;
         let (recipe_kind, expected) = profile_recipe(self.profile_kind);
-        // the vision tower is the one kind with two registered rows lists: version 1 (BF16) and version 2 (BF16, F16, raw Q8_0)
-        let widened = self.profile_kind == ResidentProfileKind::QwenVisionTower
-            && recipe.formats.as_slice() == vision_quantized_format_recipes().as_slice();
+        // two kinds have two registered rows lists: the vision tower's version 1 (BF16) and version 2 (BF16, F16, raw
+        // Q8_0), and the routed stream's version 1 (the converted Flash-Next artifact) and version 2 (a llama.cpp GGUF's
+        // encodings kept as stored)
+        let widened = (self.profile_kind == ResidentProfileKind::QwenVisionTower
+            && recipe.formats.as_slice() == vision_quantized_format_recipes().as_slice())
+            || (self.profile_kind == ResidentProfileKind::RoutedStream
+                && recipe.formats.as_slice() == stream_gguf_format_recipes().as_slice());
         if recipe.recipe_kind != recipe_kind
             || recipe.recipe_flags != 0
             || (recipe.formats.as_slice() != expected.as_slice() && !widened)
@@ -1414,8 +1421,8 @@ impl ResidentProfile {
     }
 }
 
-pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 17]> {
-    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 17]>> =
+pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile; 18]> {
+    static PROFILES: std::sync::OnceLock<ExecutionArtifactResult<[ResidentProfile; 18]>> =
         std::sync::OnceLock::new();
     PROFILES
         .get_or_init(|| {
@@ -1435,6 +1442,7 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
             let routed_body = fixed_profile_body(ResidentProfileKind::RoutedExperts)?;
             let asr_body = fixed_profile_body(ResidentProfileKind::Qwen3Asr)?;
             let stream_body = fixed_profile_body(ResidentProfileKind::RoutedStream)?;
+            let stream_gguf_body = fixed_stream_gguf_body()?;
             let post_norm_body = fixed_profile_body(ResidentProfileKind::PostNormEncoder)?;
             let gemma4_body = fixed_profile_body(ResidentProfileKind::Gemma4Text)?;
             Ok([
@@ -1597,6 +1605,16 @@ pub fn resident_profiles() -> ExecutionArtifactResult<&'static [ResidentProfile;
                     )?,
                     schema_ref: profile_schema_ref()?,
                 },
+                // Version 2 of the same profile (ADR-0068 amendment of 2026-12-08, decision 2): a llama.cpp `qwen4exp`
+                // GGUF, every tensor kept in its file's encoding (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `Q8_0`). Version 1
+                // stays beside it for the converted Flash-Next artifact, as the vision tower's two versions do.
+                ResidentProfile {
+                    name: ROUTED_STREAM_PROFILE_NAME,
+                    version: 2,
+                    body: stream_gguf_body,
+                    body_hash: profile_hash(STREAM_GGUF_PROFILE_HASH)?,
+                    schema_ref: profile_schema_ref()?,
+                },
                 // ADR-0043 amendment of 2026-12-01: the post-norm cross-encoder, one `F32` row.
                 ResidentProfile {
                     name: POST_NORM_PROFILE_NAME,
@@ -1657,6 +1675,29 @@ fn fixed_profile_body(profile_kind: ResidentProfileKind) -> ExecutionArtifactRes
         recipes: vec![ResidentRecipe {
             recipe_kind,
             formats,
+            recipe_flags: 0,
+        }],
+    }
+    .encode()?;
+    Ok(Box::leak(body.into_boxed_slice()))
+}
+
+/// The SHA-256 of `qwen4-exp` version 2's body (`goldens/qwen4-exp-v2.bin`).
+const STREAM_GGUF_PROFILE_HASH: &str =
+    "f4b32015125536787e4d81488a10512f37b5420187c12c41ba5c72b2dfcb2b60";
+
+/// The body of `qwen4-exp` version 2: the routed-stream kind with the GGUF member's kept rows
+/// ([`stream_gguf_format_recipes`]).
+fn fixed_stream_gguf_body() -> ExecutionArtifactResult<&'static [u8]> {
+    let (recipe_kind, _) = profile_recipe(ResidentProfileKind::RoutedStream);
+    let body = ResidentProfileBody {
+        body_version: 1,
+        profile_kind: ResidentProfileKind::RoutedStream,
+        schema_name: RESIDENT_PROFILE_SCHEMA.to_owned(),
+        schema_version: RESIDENT_PROFILE_SCHEMA_VERSION,
+        recipes: vec![ResidentRecipe {
+            recipe_kind,
+            formats: stream_gguf_format_recipes(),
             recipe_flags: 0,
         }],
     }
@@ -2592,7 +2633,7 @@ mod tests {
     #[test]
     fn resident_profile_goldens_decode_with_all_fixed_fields() {
         let profiles = resident_profiles().expect("fixed profile registry");
-        assert_eq!(profiles.len(), 17);
+        assert_eq!(profiles.len(), 18);
         let expected = [
             (
                 "amd-dense-native",
@@ -2670,6 +2711,11 @@ mod tests {
                 "69e5c66060f66dc6757bb175adde2d28ed2eea696e6e6724a8d2eebd0dcdee75",
             ),
             (
+                "qwen4-exp",
+                include_bytes!("../goldens/qwen4-exp-v2.bin").as_slice(),
+                "f4b32015125536787e4d81488a10512f37b5420187c12c41ba5c72b2dfcb2b60",
+            ),
+            (
                 "post-norm-encoder",
                 include_bytes!("../goldens/post-norm-encoder-v1.bin").as_slice(),
                 "a9c5c42bfe92383d5781c28aa6f194731076bc5c2b219fc1137a5631570658b1",
@@ -2680,8 +2726,9 @@ mod tests {
                 "6c0ccf58ff9e04d0875a807745eee1e34be76467bf5d554e6fca94927e2a1d9c",
             ),
         ];
-        // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's second entry is its version 2; the rest at 1.
-        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 1, 3];
+        // `amd-qwen3-dense` is at version 3 since its MLX affine rows, the vision tower's and the routed stream's second
+        // entries are their versions 2; the rest at 1.
+        let versions = [1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 1, 2, 1, 1, 1, 2, 1, 3];
         for ((profile, (name, golden, hash)), version) in
             profiles.iter().zip(expected).zip(versions)
         {
@@ -2924,8 +2971,13 @@ mod tests {
             manifest = manifest.with_derived_hashes().expect("derived hashes");
             assert!(manifest.encode().is_ok());
         }
+        // raw `Q8_0` kept as stored is a destination too (`qwen4-exp` version 2); a reserved fixed code is not
         let mut manifest = valid_manifest();
         manifest.tensors[0].encoding = 9;
+        manifest = manifest.with_derived_hashes().expect("derived hashes");
+        assert!(manifest.encode().is_ok());
+        let mut manifest = valid_manifest();
+        manifest.tensors[0].encoding = 10;
         assert!(manifest.encode().is_err());
     }
 

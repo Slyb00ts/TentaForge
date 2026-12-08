@@ -695,6 +695,58 @@ impl ManifestProducer {
         })
     }
 
+    /// **The routed-stream manifest of a llama.cpp `qwen4exp` file** (`qwen4-exp` version 2, kind 14, schedule class 5,
+    /// ADR-0068 amendment of 2026-12-08): [`crate::qwen4exp_artifact::qwen4exp_resident`]'s metadata of the admitted
+    /// document under `decode-routed-stream` (the binding `binding_schema` names is not the class's and is not read),
+    /// every source copied as the file stores it (`Q4_K`, `Q8_0`, `BF16`, `F32`, ...), cut into leaves through the same
+    /// pass every other manifest's leaves come from, then the manifest [`tenta_execution_artifact::stream_manifest`]
+    /// finalizes over them. The n-gram table is no source: the stream block records it, read in place.
+    ///
+    /// # Errors
+    ///
+    /// A document that is not a `qwen4exp` file version 2 admits, or a tensor whose bytes are not the ones admission
+    /// hashed.
+    pub fn produce_qwen4exp(model: &AdmittedModel) -> ServingResult<ProducedManifest> {
+        let schema = Self::stream_decoder_binding_schema()?;
+        let expected = BindingSchemaExpectation {
+            id: schema.id().as_str().to_owned(),
+            version: schema.version().get(),
+            hash: schema.canonical_hash().clone(),
+        };
+        let resident = crate::qwen4exp_artifact::qwen4exp_resident_of(model, &expected)?;
+        let sources = resident.metadata.sources.clone();
+        let leaves = leaves_of(model, &sources, None)?;
+        let profile = crate::qwen4exp_artifact::qwen4exp_profile()?;
+        let manifest = tenta_execution_artifact::stream_manifest(
+            &resident.metadata,
+            &resident.metadata_bytes,
+            profile,
+            &expected,
+            leaves,
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let decoded = ResidentMetadata::decode(
+            &resident.metadata_bytes,
+            &ResidentMetadataContext {
+                profile,
+                manifest: Some(&manifest),
+                admitted_source: &resident.admitted,
+                expected_model_snapshot: &resident.metadata.model_snapshot_hash,
+                expected_binding_schema: &expected,
+            },
+        )
+        .map_err(|error| refusal(error.to_string()))?;
+        let content_address = manifest
+            .content_address()
+            .map_err(|error| refusal(error.to_string()))?;
+        Ok(ProducedManifest {
+            manifest,
+            metadata: resident.metadata_bytes,
+            resident: decoded,
+            content_address,
+        })
+    }
+
     /// **The binding schema a routed-stream manifest is produced against**: `decode-routed-stream`,
     /// version 1, with no fields (ADR-0068 §13.4, the ADR-0016 amendment of 2026-11-12: schedule
     /// class 5 has a binding schema of its own). `tenta-execution-artifact` pins its canonical hash
@@ -817,6 +869,11 @@ impl ManifestProducer {
         // overlapped pass and no weight bridge (every tensor is kept in the encoding the file stores it in)
         if model.recognised().family == tenta_core_types::ModelFamily::Gemma4Text {
             return Self::produce_gemma4(model, binding_schema);
+        }
+        // a llama.cpp `qwen4exp` file places its tensors by its own table under its class's binding (ADR-0068 amendment
+        // of 2026-12-08); it has no overlapped pass and no weight bridge (every tensor is kept as the file stores it)
+        if model.recognised().family == tenta_core_types::ModelFamily::Qwen4Exp {
+            return Self::produce_qwen4exp(model);
         }
         let snapshot = model.snapshot()?;
         let descriptors = sorted_descriptors(model);
@@ -996,6 +1053,9 @@ pub enum SequentialCause {
     /// Gemma 4's text decoder (ADR-0016 amendment of 2026-12-02): its producer places the file's tensors by its own
     /// table after admission, so no overlapped pass runs (by design, not a fallback).
     Gemma4Text,
+    /// A llama.cpp `qwen4exp` file (ADR-0068 amendment of 2026-12-08): its producer places the file's tensors by its own
+    /// table after admission, so no overlapped pass runs (by design, not a fallback).
+    Qwen4Exp,
     /// The header names no family this engine recognises: the whole file's recognition refuses it by name, so no
     /// overlapped pass runs.
     UnrecognisedFamily,
@@ -1153,6 +1213,10 @@ fn overlap_admission<M, E>(
                 }
                 if family == tenta_core_types::ModelFamily::Gemma4Text {
                     cause = SequentialCause::Gemma4Text;
+                    return;
+                }
+                if family == tenta_core_types::ModelFamily::Qwen4Exp {
+                    cause = SequentialCause::Qwen4Exp;
                     return;
                 }
                 // A Windows duplicate shares the file cursor (`seek_read` moves it), so the
