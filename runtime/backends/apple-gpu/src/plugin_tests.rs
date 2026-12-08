@@ -103,6 +103,14 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
     );
 }
 
+/// **A Gemma 4 seat of ring lanes shares at its own end** (ABI 73, ADR-0013 amendment of 2026-12-05): the device declares
+/// `prefix-at-own-end` beside the cache sharing it qualifies, and nowhere it shares nothing.
+#[test]
+fn a_device_that_shares_declares_its_handles_at_their_own_end() {
+    assert!(capability::declared_predicates(Some(&M4)).holds(CapabilityPredicate::PrefixAtOwnEnd));
+    assert!(!capability::declared_predicates(None).holds(CapabilityPredicate::PrefixAtOwnEnd));
+}
+
 /// **A device's facts are what is declared**: the limits are the device's working set and buffer
 /// maximum, and nothing the device does not have is claimed.
 #[test]

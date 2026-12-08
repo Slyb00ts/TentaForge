@@ -938,13 +938,11 @@ pub(crate) const fn rewinding_seats_take_stores(
 ///   pool's (`dense_disk_tier_card_tests::a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows`);
 ///   and the served requests from the host store and staged from the tier answer a resident start's texts
 ///   (`evidence/TF-P02-104/gemma4-amd-stores-20261203.md`). One card only: Gemma 4 forms no tensor group.
-/// - The Apple GPU: yes (2026-12-04). A unified device plans no host store (role 19), so its store is the disk tier
-///   alone, one depth, under a written `--nvme`. Its Gemma 4 program reads a seat's blocks on the tier through the
-///   stream window (`kv_stream::encode_gemma4_attention`, `fa73f653e`): a seat reused below its blocks on the tier
-///   answers a resident pool's rows bit for bit, sealed or not
-///   (`real_model_tests::gemma4_e2b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows`), and a
-///   served request past the card answers a resident start's texts
-///   (`evidence/TF-P02-104/apple-gemma4-disk-tier-served-20261204.md`).
+/// - The Apple GPU: no (2026-12-08). Its Gemma 4 pool is laid out by ring lanes (ADR-0069 amendment of 2026-12-05):
+///   a ring holds the window behind a seat's end on the device, and the one-region tier and its stream window read a
+///   seat as one row of blocks, so a pool of rings refuses the disk store by name (`seats::RING_NO_STORE_BELOW`), as
+///   NVIDIA's does. The tier it served before the rings (2026-12-04,
+///   `evidence/TF-P02-104/apple-gemma4-disk-tier-served-20261204.md`) waits for the tier's lane roads.
 /// - The CPU: no. Its Gemma 4 program is the oracle (the dense decoder's, not served to users) and reads no tier.
 /// - NVIDIA: no. Its program of its dense engine
 ///   (`4a41a2c80`) attends only over the card's pool by its block tables (`DenseEngine::gemma4_launches`): the
@@ -956,7 +954,7 @@ pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
         Backend::Amd => true,
         Backend::Cpu => false,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => true,
+        Backend::AppleGpu => false,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => false,
     }
@@ -2146,6 +2144,14 @@ pub(crate) fn mixed_pass_spans_cards(backend: Backend) -> bool {
     }
 }
 
+/// **Whether `backend`'s prompt chunk run feeds an attached drafter as its words would** (ABI 72, group 48): AMD's run
+/// is its chunks' own `prefill_rows` calls, a joined pair one wave, and its drafter captures and appends every wave on
+/// the card, so a run leaves the drafter's context as the words would (2026-12-08,
+/// `evidence/TF-P02-104/gemma4-31b-amd-drafter-cells-20261208.md`). Elsewhere a drafter keeps a lone prompt off the run.
+pub(crate) const fn chunk_run_feeds_drafter(backend: Backend) -> bool {
+    matches!(backend, Backend::Amd)
+}
+
 /// Whether `backend`'s mixed pass extends an attached drafter's context (the NVIDIA hybrid engine does).
 pub(crate) fn mixed_pass_feeds_drafter(backend: Backend) -> bool {
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
@@ -2492,9 +2498,12 @@ pub(crate) fn compose_pass_rules(
         drafter_verify_rows,
         pass_cost: card_pass_cost(backend, &facts, compute_capability),
         // one seat's chunks in one word (ABI 72): where the plugin declares it, on seats that rewind, with no drafter
-        // attached (a drafter's context is fed by the chunk words it knows); a handle at its own end (a ring's, ABI 73)
-        // ends the run whose last chunk lands there (`FlowBackend::publishes_at`, ADR-0013 amendment of 2026-12-08)
-        chunk_run: facts.chunk_run && facts.seats_rewind && !facts.drafter_attached,
+        // attached unless the backend's run feeds it as the words would (`chunk_run_feeds_drafter`); a handle at its own
+        // end (a ring's, ABI 73) ends the run whose last chunk lands there (`FlowBackend::publishes_at`, ADR-0013
+        // amendment of 2026-12-08)
+        chunk_run: facts.chunk_run
+            && facts.seats_rewind
+            && (!facts.drafter_attached || chunk_run_feeds_drafter(backend)),
         decode_gap: decode_gap(backend),
     };
     (rules, line)
@@ -7124,17 +7133,20 @@ mod pass_rules_tests {
         }
     }
 
-    /// **A prompt chunk run is ruled in only where the plugin declares it, the seats rewind and no drafter is attached**
-    /// (ABI 72, group 48; a handle at its own end, ABI 73, ends the run whose last chunk lands there, the flow's rule,
-    /// ADR-0013 amendment of 2026-12-08).
+    /// **A prompt chunk run is ruled in only where the plugin declares it, the seats rewind and no drafter is attached
+    /// that the run would not feed** (ABI 72, group 48; a handle at its own end, ABI 73, ends the run whose last chunk
+    /// lands there, the flow's rule, ADR-0013 amendment of 2026-12-08): AMD's run feeds its drafter
+    /// (`chunk_run_feeds_drafter`), the CPU's does not.
     #[test]
-    fn a_chunk_run_follows_the_declaration_rewinding_seats_and_no_drafter() {
+    fn a_chunk_run_follows_the_declaration_rewinding_seats_and_the_drafter() {
         let shape = qwen38_27b();
-        for (declared, rewinds, drafter, ruled) in [
-            (true, true, false, true),
-            (false, true, false, false),
-            (true, false, false, false),
-            (true, true, true, false),
+        for (backend, declared, rewinds, drafter, ruled) in [
+            (Backend::Amd, true, true, false, true),
+            (Backend::Amd, false, true, false, false),
+            (Backend::Amd, true, false, false, false),
+            (Backend::Amd, true, true, true, true),
+            (Backend::Cpu, true, true, true, false),
+            (Backend::Cpu, true, true, false, true),
         ] {
             let table = if drafter {
                 DrafterTable::DFlash { devices: 1 }
@@ -7146,8 +7158,11 @@ mod pass_rules_tests {
                 chunk_run: declared,
                 ..hybrid(&shape, table)
             };
-            let (rules, _) = compose_pass_rules(Backend::Amd, facts, fixed());
-            assert_eq!(rules.chunk_run, ruled, "{declared} {rewinds} {drafter}");
+            let (rules, _) = compose_pass_rules(backend, facts, fixed());
+            assert_eq!(
+                rules.chunk_run, ruled,
+                "{backend:?} {declared} {rewinds} {drafter}"
+            );
         }
     }
 

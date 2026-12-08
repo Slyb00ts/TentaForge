@@ -354,11 +354,16 @@ pub(super) fn expected_layout(
     } else {
         (ENGINE_DENSE, 0)
     };
-    let kv_bytes = shape.block_pair_bytes()?.checked_mul(positions / block)?;
+    // a pool of ring lanes: every lane's blocks from the head a step at the image's end reads (ring images)
+    let (lanes, blocks) = match engine.ring_image(usize::try_from(positions).ok()?) {
+        Some((lanes, blocks)) => (lanes, blocks as u64),
+        None => (Vec::new(), positions / block),
+    };
+    let kv_bytes = shape.block_pair_bytes()?.checked_mul(blocks)?;
     let layout = ImageLayout {
         engine: kind,
         positions,
-        lanes: Vec::new(),
+        lanes,
         cards: vec![CardLayout {
             kv_bytes,
             state_bytes,

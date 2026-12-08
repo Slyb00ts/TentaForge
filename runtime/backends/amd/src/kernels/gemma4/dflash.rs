@@ -46,13 +46,17 @@ use crate::kernels::dflash::{
     CACHE_ROW, add, copy, gemm, half, head_norm_rotary, q8_plane, rms, silu, vector_va,
 };
 use crate::kernels::program::{Dispatch, Program};
-use crate::kernels::qwen::{DispatchRunner, attention_flash_wide_arguments, kv_append_arguments};
+use crate::kernels::qwen::{
+    DispatchRunner, SubmittedPlan, attention_flash_wide_arguments, kv_append_arguments,
+};
 use crate::kernels::resident::{Kind, Plane};
 use crate::memory::{MemoryBuffer, MemoryKind};
 use crate::submit::NativeContext;
 
-/// **The target layers' rows one capture holds**: a wave of Gemma's program (`GEMMA4_WAVE_ROWS`).
-pub(crate) const CAPTURE_ROWS: usize = 256;
+/// **The target layers' rows one capture holds**: Gemma's widest wave, a lone prompt's wide wave
+/// ([`super::GEMMA4_WIDE_WAVE_ROWS`]), which runs with the drafter attached since 2026-12-08 (its capture and append
+/// take the wave's two words at once).
+pub(crate) const CAPTURE_ROWS: usize = super::GEMMA4_WIDE_WAVE_ROWS;
 /// **The rows a chained lane's capture holds** (lanes past zero; lane zero is the ordinary step's capture): a chained
 /// pass's rows (`CHAIN_ROWS`).
 const CHAINED_CAPTURE_ROWS: usize = crate::kernels::schedule::CHAIN_ROWS;
@@ -140,8 +144,10 @@ struct DeviceBuffers {
 
 impl DeviceBuffers {
     fn of(shape: &DFlashShape) -> Self {
-        let capture_rows =
-            CAPTURE_ROWS + (crate::kernels::whisper_runner::CHAIN_LANES - 1) * CHAINED_CAPTURE_ROWS;
+        // lane zero's two captures (a wave's append runs behind the next wave, [`Gemma4Drafter::append`]), then
+        // every later chained lane's
+        let capture_rows = 2 * CAPTURE_ROWS
+            + (crate::kernels::whisper_runner::CHAIN_LANES - 1) * CHAINED_CAPTURE_ROWS;
         Self {
             shared: DrafterBuffers::of(shape, CAPTURE_ROWS, capture_rows),
             split: DRAFT_REQUESTS * SPLIT_REGION,
@@ -190,8 +196,14 @@ pub(crate) struct Gemma4Drafter {
     /// **The context pool's table and every seat's figures** (the shared bookkeeping).
     pub(super) contexts: DraftContexts,
     /// The target's residual after each captured layer: lane zero's `[taps][CAPTURE_ROWS][model_dim]` f32, then each
-    /// later chained lane's `[taps][CHAINED_CAPTURE_ROWS][model_dim]`.
+    /// later chained lane's `[taps][CHAINED_CAPTURE_ROWS][model_dim]`, then lane zero's second capture.
     pub(super) capture: MemoryBuffer,
+    /// **Whether lane zero's next wave captures into its second capture**: turned at every append left in flight, so
+    /// the wave behind it writes the capture the append does not read.
+    second_capture: bool,
+    /// **An ordinary step's append left in flight** ([`Self::append`]): its submission, its plan and the seats it
+    /// appends to. Waited for ([`Self::settle`]) before anything else writes the drafter's tables or submits.
+    in_flight: Option<(SubmittedPlan, Vec<Dispatch>, Vec<usize>)>,
     accumulated: MemoryBuffer,
     part: MemoryBuffer,
     tile: MemoryBuffer,
@@ -213,6 +225,13 @@ pub(crate) struct Gemma4Drafter {
     pub(super) picks: MemoryBuffer,
     /// The seats of the step Gemma's program runs now, run by run (set by the dense engine before a step).
     pub(super) run_seats: Vec<usize>,
+}
+
+/// An append left in flight finishes before the drafter's buffers and queue are given back.
+impl Drop for Gemma4Drafter {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 impl Gemma4Drafter {
@@ -294,6 +313,8 @@ impl Gemma4Drafter {
         Ok(Self {
             runner: DispatchRunner::open_on(context.clone())?,
             capture: device(context, sizes.capture)?,
+            second_capture: false,
+            in_flight: None,
             accumulated: device(context, sizes.accumulated)?,
             part: device(context, sizes.part)?,
             tile: device(context, sizes.tile)?,
@@ -330,8 +351,17 @@ impl Gemma4Drafter {
         let row = self.shape.model_dim * 4;
         let taps = self.shape.target_layers.len();
         if lane == 0 {
+            let second = if self.second_capture {
+                taps * CAPTURE_ROWS * row
+                    + (crate::kernels::whisper_runner::CHAIN_LANES - 1)
+                        * taps
+                        * CHAINED_CAPTURE_ROWS
+                        * row
+            } else {
+                0
+            };
             return (
-                self.capture.va() + (index * CAPTURE_ROWS * row) as u64,
+                self.capture.va() + (second + index * CAPTURE_ROWS * row) as u64,
                 CAPTURE_ROWS,
             );
         }
@@ -379,8 +409,23 @@ impl Gemma4Drafter {
         self.contexts.publish(seat, handle, positions);
     }
 
+    /// **Waits for the append left in flight**, if any: a failed one leaves its seats drafting nothing (the target's
+    /// picks never read the drafter).
+    pub(crate) fn settle(&mut self) {
+        let Some((submitted, plan, seats)) = self.in_flight.take() else {
+            return;
+        };
+        if let Err(error) = self.runner.wait_deferred(&submitted, &plan) {
+            eprintln!("tenta-backend-amd gemma4_drafter_append_failed {error}");
+            for seat in seats {
+                self.contexts.release(seat);
+            }
+        }
+    }
+
     /// **A prefix attached to the empty `seat`** (`attach_prefix`; the shared bookkeeping's, its row written here).
     pub(crate) fn attach(&mut self, seat: usize, handle: u64, positions: usize) {
+        self.settle();
         let Self {
             contexts,
             table_buffer,
@@ -398,6 +443,7 @@ impl Gemma4Drafter {
 
     /// **The row of `seat`'s table mapped through `positions`**, sent to the card where it moved.
     fn row(&mut self, seat: usize, positions: usize) -> io::Result<RowVa> {
+        self.settle();
         let Self {
             contexts,
             table_buffer,
@@ -411,11 +457,17 @@ impl Gemma4Drafter {
     /// pass's own lane at its collect): `runs` are `(seat, first position, rows, row of the wave)`, every run's rows
     /// one after another in the wave. A run that does not continue its seat's context (a gap past what it holds, or a
     /// write below a published prefix) leaves that seat drafting nothing; a run from position zero starts it.
+    ///
+    /// **An ordinary step's append (lane zero) is left in flight** on the drafter's own queue (NVIDIA's lesson of
+    /// 47543d92a, AMD's form): the step answers its picks, and a prompt's next wave runs, while it runs; the wave behind
+    /// it captures into lane zero's other capture, and anything that next writes the drafter's tables or submits waits
+    /// for it first ([`Self::settle`]). A chained lane's append waits as before.
     pub(super) fn append(
         &mut self,
         runs: &[(usize, usize, usize, usize)],
         lane: usize,
     ) -> io::Result<()> {
+        self.settle();
         let count = runs.iter().map(|run| run.3 + run.2).max().unwrap_or(0);
         if count == 0 || count > self.capture_slot(0, lane).1 {
             return Ok(());
@@ -518,7 +570,14 @@ impl Gemma4Drafter {
                 });
             }
         }
-        self.runner.submit(&plan)?;
+        if lane == 0 {
+            let submitted = self.runner.submit_deferred(&plan)?;
+            let seats = planned.iter().map(|run| run.seat).collect();
+            self.in_flight = Some((submitted, plan, seats));
+            self.second_capture = !self.second_capture;
+        } else {
+            self.runner.submit(&plan)?;
+        }
         self.contexts.appended(&planned);
         Ok(())
     }
@@ -774,6 +833,9 @@ impl Gemma4Engine {
 
     /// The drafter, taken back.
     pub(crate) fn detach_dflash(&mut self) -> Option<Box<Gemma4Drafter>> {
+        if let Some(drafter) = self.dflash.as_mut() {
+            drafter.settle();
+        }
         self.dflash.take()
     }
 
@@ -903,6 +965,7 @@ impl Gemma4Engine {
         if !self.chained.is_empty() {
             return Ok(vec![Vec::new(); requests.len()]);
         }
+        drafter.settle();
         let mut plan = {
             let Gemma4Drafter {
                 contexts,

@@ -382,8 +382,16 @@ fn raw_prefix_fits(
     let Ok(shape) = engine.transfer_shape() else {
         return false;
     };
+    // a pool of ring lanes holds every lane's blocks from its head ([`crate::platform::PlatformEngine::ring_image`])
+    let blocks = match usize::try_from(positions)
+        .ok()
+        .and_then(|positions| engine.ring_image(positions))
+    {
+        Some((_, blocks)) => blocks as u64,
+        None => positions / block,
+    };
     shape
         .block_pair_bytes()
-        .and_then(|pair| pair.checked_mul(positions / block))
+        .and_then(|pair| pair.checked_mul(blocks))
         == Some(length as u64)
 }

@@ -422,6 +422,11 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // encoder answer every publish 0, so declaring the group is true for the backend and a miss for
     // those models.
     capabilities.cache_sharing = facts.unified_memory;
+    // ABI 73 (ADR-0013 amendment of 2026-12-05 on handles at their own end): a Gemma 4 seat of ring lanes shares each
+    // lane from its head, so its handle attaches only at its end, as AMD's and NVIDIA's. It means something only beside
+    // `cache_sharing`, and the host takes the end rule only for a model whose layers name a window: on this backend
+    // Gemma 4 alone, so every other model keeps its tree of blocks.
+    capabilities.prefix_at_own_end = capabilities.cache_sharing;
     // ABI 27 group 29 (ADR-0053): the hybrid engine keeps one snapshot page of recurrent state in
     // host memory with each prefix handle (`crate::executor::snapshot_words`); declared with the
     // group it extends, and a miss for a model whose seats rewind.

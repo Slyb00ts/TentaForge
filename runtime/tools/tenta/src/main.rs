@@ -22188,9 +22188,8 @@ mod tests {
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             crate::backend::Backend::Nvidia,
         ] {
+            // (the Apple GPU's pool of ring lanes refuses a store below it since 2026-12-08)
             let takes = backend == crate::backend::Backend::Amd;
-            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-            let takes = takes || backend == crate::backend::Backend::AppleGpu;
             assert_eq!(
                 crate::backend::gemma4_text_takes_stores(backend),
                 takes,
@@ -22407,12 +22406,11 @@ mod tests {
 
     /// **Gemma 4 E2B's own load snapshot's shape through the store offers** (the review of d97a44251): the shape the
     /// session plans with (`gemma4_artifact::gemma4_load_snapshot`) under the profile's word is offered the host and
-    /// the disk store on AMD and the Apple GPU alone (`backend::gemma4_text_takes_stores`; a unified device plans no
-    /// host store, so the Apple GPU's offer is the disk store's), never as a tensor group, and the CPU's dense row would
-    /// have offered it one.
+    /// the disk store on AMD alone (`backend::gemma4_text_takes_stores`; the Apple GPU's pool of ring lanes refuses the
+    /// disk store since 2026-12-08), never as a tensor group, and the CPU's dense row would have offered it one.
     #[test]
     #[ignore = "admits Gemma 4 E2B's 3.3 GB QAT file without a device"]
-    fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_on_amd_and_the_apple_gpu() {
+    fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_on_amd_alone() {
         use crate::backend::Backend;
         let path = std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
         assert!(path.is_file(), "Gemma 4 E2B's GGUF at {}", path.display());
@@ -22444,8 +22442,6 @@ mod tests {
             Backend::Nvidia,
         ] {
             let amd = backend == Backend::Amd;
-            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-            let amd = amd || backend == Backend::AppleGpu;
             assert_eq!(
                 offered_a_store_below(backend, false, true, &shape),
                 amd,

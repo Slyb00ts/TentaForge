@@ -13065,46 +13065,6 @@ fn bielik_7b_a_seat_reused_below_its_blocks_on_a_sealed_tier_answers_the_residen
     assert_eq!(read, 0, "nothing of a sealed tier is read in place");
 }
 
-/// **Gemma 4 E2B's seat reused below its blocks on the tier answers the resident rows, bit for bit** (ADR-0069 B3 over
-/// `KvRows`, `kv_stream::encode_gemma4_attention`): the script of
-/// [`bielik_7b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows`] on Gemma 4's program, its pool's
-/// nine rows a block, a budget of about 130 blocks, so the 3,000-token prompt's oldest blocks leave for the tier. The
-/// sliding layers read only their window of 512 (a round wholly below it is neither staged nor dispatched), the full
-/// layers every block; the prompt's walks carry between their parts, the decode rows' partials take the tier's leading
-/// blocks in place. Every row is compared with a pool that holds everything.
-///
-/// **Mutation.** Mark a part after a skipped round as not the walk's first, or skip a round a full layer reads: the rows
-/// differ. Read a sliding layer's window part from the window of the round before: the rows differ.
-#[test]
-#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
-fn gemma4_e2b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows() {
-    let (in_place, read) = dense_tier_reuses_answer_the_resident_rows(
-        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
-        40 << 20,
-        tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_NONE,
-    );
-    assert_eq!(
-        in_place,
-        Some(true),
-        "an unsealed tier is mapped at the cut"
-    );
-    assert!(read > 0, "blocks of the tier were read in place: {read}");
-}
-
-/// [`gemma4_e2b_a_seat_reused_below_its_blocks_on_the_tier_answers_the_resident_rows`] over a sealed tier: every block
-/// of the tier takes the copy road, and the rows are the same.
-#[test]
-#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
-fn gemma4_e2b_a_seat_reused_below_its_blocks_on_a_sealed_tier_answers_the_resident_rows() {
-    let (in_place, read) = dense_tier_reuses_answer_the_resident_rows(
-        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
-        40 << 20,
-        tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_AES_256_GCM,
-    );
-    assert_eq!(in_place, Some(false), "a sealed tier is never mapped");
-    assert_eq!(read, 0, "nothing of a sealed tier is read in place");
-}
-
 /// The script of the tests above for the model at `path` under a tiered budget of `budget` bytes, over a tier sealed as
 /// `seal` says: every row compared with a pool that holds everything. Answers whether the dense window read the tier in
 /// place and the blocks it read so.
@@ -16465,16 +16425,44 @@ fn gemma4_chained_rounds_are_the_greedy_stream_and_keep_the_books_rules() {
     let mut chained = [Vec::new(), Vec::new(), Vec::new()];
     let mut picks = [GreedyPickRepr::of_row(&[0.0]); 3];
     for index in 0..STEPS {
-        stepping
-            .adapter
-            .enqueue_step_greedy(
-                stepping.executable,
-                &seat,
-                &round(index),
-                2_000 + index as u64,
-            )
-            .expect("enqueued");
-        if index > 0 {
+        let enqueued = stepping.adapter.enqueue_step_greedy(
+            stepping.executable,
+            &seat,
+            &round(index),
+            2_000 + index as u64,
+        );
+        // **a ring breaks its chain every `RING_CHAIN` rounds** (ADR-0069 amendment of 2026-12-05, decision 4): the round
+        // is `BUSY` while one stands on the device, so the round before it is collected (the chain drains) and it is
+        // enqueued again
+        let drained = matches!(&enqueued, Err(tenta_device::plugin::error::PluginRefusal::PluginRefused { status, .. }) if *status == Status::BUSY)
+            && index > 0;
+        if drained {
+            let collected = stepping
+                .adapter
+                .collect_step_greedy(stepping.executable, 2_000 + index as u64 - 1, &mut picks)
+                .expect("collected");
+            assert_eq!(collected, 3);
+            for (slot, pick) in picks.iter().enumerate() {
+                chained[slot].push(pick.token);
+            }
+            // the drained chain holds no pick on the device: the round is given the tokens read back
+            let given: Vec<ChainedStepRepr> = round(index)
+                .into_iter()
+                .zip(picks.iter())
+                .map(|(step, pick)| ChainedStepRepr {
+                    token: pick.token,
+                    token_source: CHAINED_TOKEN_GIVEN,
+                    ..step
+                })
+                .collect();
+            stepping
+                .adapter
+                .enqueue_step_greedy(stepping.executable, &seat, &given, 2_000 + index as u64)
+                .expect("enqueued once the chain drained");
+        } else {
+            enqueued.expect("enqueued");
+        }
+        if index > 0 && !drained {
             let collected = stepping
                 .adapter
                 .collect_step_greedy(stepping.executable, 2_000 + index as u64 - 1, &mut picks)

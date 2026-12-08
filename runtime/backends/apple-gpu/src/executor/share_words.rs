@@ -161,6 +161,10 @@ impl AppleBackend {
         {
             return Ok(0);
         }
+        // **a seat of ring lanes is published only at its own end** (ABI 73): its rings hold the window there alone
+        if record.engine.rings_laid_out() && figures.held_positions != share.positions {
+            return Ok(0);
+        }
         // **A seat that folds a recurrence is published only where it stands** (ADR-0053): its
         // state is the fold of every position it took, so a seat past `positions` holds the
         // state of a later one. The page is taken before the blocks are shared, so a store that
@@ -253,10 +257,12 @@ impl AppleBackend {
             .ok_or(AppleRefusal::NoEngine("no engine for this model"))?;
         // A snapshot is valid at one position: a handle with a page attaches at exactly its own
         // positions and at no shorter prefix of them.
+        // a ring handle holds the window at its own end alone (ABI 73): it attaches there and nowhere shorter
+        let at_own_end = record.engine.rings_laid_out();
         let Some(held) = record.shares.get(&share.handle).filter(|held| {
             PrefixShareRepr::scope_admits(held.scope, held.owner, asking)
                 && share.positions.is_multiple_of(block)
-                && if held.page.is_some() {
+                && if held.page.is_some() || at_own_end {
                     share.positions == held.positions
                 } else {
                     share.positions <= held.positions
@@ -266,7 +272,12 @@ impl AppleBackend {
         };
         let count =
             usize::try_from(share.positions / block).map_err(|_| AppleRefusal::OutOfRange)?;
-        let blocks: Vec<u32> = held.blocks.iter().take(count).copied().collect();
+        let blocks: Vec<u32> = if at_own_end {
+            held.blocks.clone()
+        } else {
+            held.blocks.iter().take(count).copied().collect()
+        };
+        let positions = usize::try_from(share.positions).map_err(|_| AppleRefusal::OutOfRange)?;
         let device = &self
             .devices
             .get(&device_handle)
@@ -284,7 +295,9 @@ impl AppleBackend {
             Some(page) => record
                 .engine
                 .attach_state(device, seat, &blocks, page.bytes())?,
-            None => record.engine.adopt_prefix(device, seat, &blocks)?,
+            None => record
+                .engine
+                .adopt_prefix(device, seat, positions, &blocks)?,
         }
         Ok(share.positions)
     }

@@ -489,6 +489,37 @@ pub(crate) fn lent_to_a_backing() -> AppleRefusal {
 /// Blocks the cache buffers start with: a pass that maps past them grows them.
 pub(crate) const INITIAL_COMMIT_BLOCKS: usize = 1024;
 
+/// **A road that reads a seat of ring lanes as one row** (a block list, a stream plan, a seat image, ADR-0069 amendment of
+/// 2026-12-05): refused by name; a ring seat is read lane by lane.
+pub(crate) const RING_SEAT_ONE_ROW: &str = "a Gemma 4 seat laid out by ring lanes is read lane by lane: this road reads \
+     a seat as one row of blocks and is refused for it";
+
+/// **A Gemma 4 pool of ring lanes takes no key/value store below the device** (the one-region disk tier): a ring's
+/// blocks stay on the device, as NVIDIA's (`GEMMA4_NO_STORE_BELOW`), refused by name.
+pub(crate) const RING_NO_STORE_BELOW: &str = "a Gemma 4 pool of ring lanes holds its rings on the device and takes no \
+     key/value store below it (--nvme): serve it without the disk tier";
+
+/// **The refusal of every step after a ring's head failed to drop** (decision 3): the device's rows may no longer be
+/// the table's.
+pub(crate) const RING_FAULT: &str =
+    "a ring's head failed to drop after a pass that ran; the model's steps are refused";
+
+/// **A step of a ring seat at a position whose window its rings dropped** (decision 6): refused by name, never a read of a
+/// block the ring gave back.
+pub(crate) const RING_DROPPED: &str =
+    "a step of a seat at a position whose window its rings dropped";
+
+/// **A run of one seat wider than the word its rings are bound for** (decision 4): refused by name.
+pub(crate) const RING_RUN_PAST_WORD: &str =
+    "a run of one seat wider than the prompt word its rings are bound for";
+
+/// The blocks of `(first, count)` runs, in order.
+fn expand_runs(runs: &[(u32, usize)]) -> Vec<u32> {
+    runs.iter()
+        .flat_map(|&(first, count)| (0..count).map(move |at| first + at as u32))
+        .collect()
+}
+
 /// **The blocks of one extent of the pool** (ADR-0069 A2-3): the unit the shared backing maps in. This device has no
 /// physical extent (a growth re-cuts every buffer whole, [`crate::pool_view`]), and a growth goes past the extents
 /// asked ([`SeatPool::growth_margin`]), so an extent is one block: a budget backs every block it can pay for, as the
@@ -503,9 +534,24 @@ pub(crate) struct SeatPool {
     /// cache buffers already hold. `None` only while a backing has it lent ([`Self::lend_shared`]): the re-cut it
     /// runs reads nothing of the table, what it needs having been read before the map.
     shared: Option<tenta_pool_runtime::SeatPool>,
+    /// **The marks of the ring passes on the device and the ring fault** (ADR-0069 amendment of 2026-12-05, decision 3;
+    /// the shared `RingMarks`): every call is empty on a pool of one lane.
+    rings: tenta_pool_runtime::RingMarks,
+    /// **The marks of a pipelined prompt's passes on the device, oldest first** (one entry a pass, empty where it marked
+    /// no ring): each committed once its pass completed and before the next pass maps ([`Self::prompt_completed`]).
+    prompt_marks: std::collections::VecDeque<Vec<tenta_pool_runtime::LaneMark>>,
+    /// **A pipelined prompt's deciding pass is running behind passes still on the device**: its marks wait in
+    /// `prompt_marks` too, committed only once every pass before it completed ([`Self::defer_marks`]).
+    deferring: bool,
+    /// Tests: the seats whose rings never drop their heads (the reference a ring seat's bits are held against).
+    #[cfg(test)]
+    kept_heads: Vec<bool>,
     /// The blocks the pool's range holds (the table's, kept here so a re-cut reads it while the table is lent).
     pool_blocks: usize,
-    /// Every seat's row, as the paged kernels read it: `seats × row_entries` little-endian `u32`s.
+    /// Every seat's row, as the paged kernels read it: `seats × row_entries` little-endian `u32`s (on a pool of lanes,
+    /// a row a lane of a seat, `regions × row_entries`, each **by absolute position**: entry `p / 16` names position `p`'s
+    /// block, the shared row's entry `i` written at `origin + i` and the entries a walk reads below the origin naming
+    /// the ring's head, [`device_row_writes`]).
     table: MetalBuffer,
     paging: KvPaging,
     /// Positions each seat holds.
@@ -740,6 +786,25 @@ impl SeatPool {
         head_width: u32,
         plan: SeatPlan,
     ) -> AppleResult<Self> {
+        Self::new_in_lanes(device, row_elements, head_width, plan, None)
+    }
+
+    /// **[`Self::new`] laid out by a model's lanes** (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05, decisions
+    /// 2 to 6): `lanes` and the prompt word `W` its rings are cut for, the rows of one seat's prompt word (the policy's
+    /// prefill chunk, decision 5). A seat is `L` regions of the one table, lane `l` of seat `s` region `s · L + l`, and a
+    /// block is one lane's rows (`plan.pool_blocks` counts lane blocks); each windowed lane is a ring
+    /// (`SeatLanes::hold_rings`). `None`, or lanes of one lane, is [`Self::new`]'s pool byte for byte.
+    ///
+    /// # Errors
+    /// A word a ring cannot be cut for ([`tenta_pool_runtime::RING_WORD_REFUSED`], by name), and what [`Self::new`]
+    /// refuses.
+    pub(crate) fn new_in_lanes(
+        device: &MetalDevice,
+        row_elements: u32,
+        head_width: u32,
+        plan: SeatPlan,
+        lanes: Option<(&tenta_pool_runtime::KvLanes, usize)>,
+    ) -> AppleResult<Self> {
         let SeatPlan {
             seats,
             window,
@@ -751,9 +816,30 @@ impl SeatPool {
         } = plan;
         let block = CACHE_BLOCK_POSITIONS as usize;
         let window = window.div_ceil(block).max(1) * block;
+        let seat_lanes = match lanes.filter(|(lanes, _)| lanes.lanes().len() > 1) {
+            Some((lanes, word)) => {
+                let word = tenta_pool_runtime::ring_word_rows(
+                    lanes.lanes().len(),
+                    word,
+                    crate::placement::METAL_PROMPT_PASS as usize,
+                )
+                .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
+                Some(
+                    tenta_pool_runtime::SeatLanes::of(lanes, block, seats, word)
+                        .ok_or(AppleRefusal::OutOfRange)?,
+                )
+            }
+            None => None,
+        };
+        let regions = seat_lanes
+            .as_ref()
+            .map_or(seats, tenta_pool_runtime::SeatLanes::regions);
         let geometry =
-            CacheGeometry::new(window, seats, row_elements as usize, block).map_err(refused)?;
-        let map = BlockTable::pooled(geometry, pool_blocks).map_err(refused)?;
+            CacheGeometry::new(window, regions, row_elements as usize, block).map_err(refused)?;
+        let mut map = BlockTable::pooled(geometry, pool_blocks).map_err(refused)?;
+        if let Some(lanes) = &seat_lanes {
+            lanes.hold_rings(&mut map).map_err(refused)?;
+        }
         let paging = KvPaging::with_format(
             row_elements,
             CACHE_BLOCK_POSITIONS,
@@ -763,14 +849,23 @@ impl SeatPool {
         let mut table = device.allocate(map.to_le_bytes().len().max(4))?;
         table.write(&map.to_le_bytes())?;
         let range = map.pool_blocks();
+        let mut shared = tenta_pool_runtime::SeatPool::cut(
+            tenta_cache::kv_table::KvTable::Whole(map),
+            None,
+            regions,
+            None,
+            &[],
+        );
+        if let Some(lanes) = seat_lanes {
+            shared.lay_lanes(lanes).map_err(refused)?;
+        }
         Ok(Self {
-            shared: Some(tenta_pool_runtime::SeatPool::cut(
-                tenta_cache::kv_table::KvTable::Whole(map),
-                None,
-                seats,
-                None,
-                &[],
-            )),
+            shared: Some(shared),
+            rings: tenta_pool_runtime::RingMarks::new(seats),
+            prompt_marks: std::collections::VecDeque::new(),
+            deferring: false,
+            #[cfg(test)]
+            kept_heads: vec![false; seats],
             pool_blocks: range,
             table,
             paging,
@@ -1368,18 +1463,21 @@ impl SeatPool {
             host_extents: 0,
         };
         let geometry = self.arena_geometry(cache_buffers, extents.extents);
-        let seats = self.held.len();
-        let table = self.lend_shared()?.table;
-        self.shared = Some(tenta_pool_runtime::SeatPool::cut(
-            table,
+        let lent = self.lend_shared()?;
+        let lanes = lent.lanes.clone();
+        // the pool is cut for the table's regions (a seat's lanes each), and its lanes laid out again as they stood
+        let mut shared = tenta_pool_runtime::SeatPool::cut(
+            lent.table,
             Some(extents),
-            seats,
+            lanes.regions(),
             None,
             &geometry,
-        ));
+        );
+        shared.lay_lanes(lanes).map_err(refused)?;
+        self.shared = Some(shared);
         // the promises this pool holds are the new shared pool's grants too ([`Self::set_promise`])
         for seat in 0..self.promised.len() {
-            self.set_promise(seat, self.promised[seat]);
+            self.sync_grants(seat);
         }
         self.sync_extents();
         Ok(())
@@ -1446,6 +1544,7 @@ impl SeatPool {
     /// never short of the blocks the promises keep beside the pass.
     pub(crate) fn backing_for(&self, reaches: &[(usize, usize)]) -> Option<usize> {
         self.shared().extents?;
+        let reaches = &self.region_reaches(reaches);
         if crate::placement::admit_batch_capacity(self.map(), reaches).is_ok() {
             return None;
         }
@@ -1824,6 +1923,27 @@ impl SeatPool {
     /// the pool cannot hold them.
     pub(crate) fn map_through(&mut self, seat: usize, positions: usize) -> AppleResult<()> {
         self.admit(seat)?;
+        if self.laned() {
+            // every lane at once, a refusal mapping nothing (`SeatLanes::map_and_rows`)
+            let mapped = {
+                let (table, lanes) = self.table_and_lanes();
+                lanes.map_and_rows(table, seat, positions)
+            };
+            let rows = match mapped {
+                Ok(rows) => rows,
+                Err(refusal) => {
+                    let region = self.shared().lanes.region(seat, 0);
+                    return Err(self.claim_refusal(region, positions, refusal));
+                }
+            };
+            self.mark_live(seat);
+            for row in rows {
+                if let Some(bytes) = row.to_send() {
+                    self.send(row.at(), bytes)?;
+                }
+            }
+            return Ok(());
+        }
         let row = match self.map_mut().map_and_row(seat, positions) {
             Ok(row) => row,
             Err(refusal) => return Err(self.claim_refusal(seat, positions, refusal)),
@@ -1881,12 +2001,12 @@ impl SeatPool {
         reaches: &[(usize, usize)],
     ) -> AppleResult<()> {
         let mut trial = self.map().clone();
-        for &seat in given {
-            self.admit(seat)?;
-            trial.truncate_and_row(seat, 0).map_err(refused)?;
+        let given = self.given_regions(given)?;
+        for &region in &given {
+            trial.truncate_and_row(region, 0).map_err(refused)?;
         }
-        for &(seat, positions) in reaches {
-            trial.map_and_row(seat, positions).map_err(refused)?;
+        for (region, positions) in self.region_reaches(reaches) {
+            trial.map_and_row(region, positions).map_err(refused)?;
         }
         Ok(())
     }
@@ -1904,17 +2024,18 @@ impl SeatPool {
         reaches: &[(usize, usize)],
     ) -> AppleResult<usize> {
         let mut trial = self.map().clone();
-        for &seat in given {
-            self.admit(seat)?;
-            trial.truncate_and_row(seat, 0).map_err(refused)?;
+        let given = self.given_regions(given)?;
+        for &region in &given {
+            trial.truncate_and_row(region, 0).map_err(refused)?;
         }
         let block = self.paging().block_positions() as usize;
-        let wanted: usize = reaches
-            .iter()
-            .map(|&(seat, reach)| {
+        let wanted: usize = self
+            .region_reaches(reaches)
+            .into_iter()
+            .map(|(region, reach)| {
                 reach
                     .div_ceil(block)
-                    .saturating_sub(trial.held(seat).unwrap_or(0))
+                    .saturating_sub(trial.held(region).unwrap_or(0))
             })
             .sum();
         Ok(wanted.saturating_sub(trial.free_blocks()))
@@ -1924,6 +2045,7 @@ impl SeatPool {
     /// `crate::placement::admit_batch_capacity`): a claim the table could not give answers as the step's own map would
     /// ([`Self::claim_refusal`]: an ordinary `BUSY` for room, nothing moved).
     pub(crate) fn admit_batch(&self, reaches: &[(usize, usize)]) -> AppleResult<()> {
+        let reaches = &self.region_reaches(reaches);
         let map = self.map();
         let block = map.geometry().block_positions();
         let mut grows = false;
@@ -1989,7 +2111,7 @@ impl SeatPool {
 
     /// Whether `reaches` fit now, wait for room, or can never fit ([`crate::placement::batch_room`]).
     pub(crate) fn batch_room(&self, reaches: &[(usize, usize)]) -> crate::placement::BatchRoom {
-        crate::placement::batch_room(self.map(), reaches)
+        crate::placement::batch_room(self.map(), &self.region_reaches(reaches))
     }
 
     /// The bytes of `seat`'s row the kernels read, as a view of the shared table.
@@ -1999,6 +2121,7 @@ impl SeatPool {
     /// ([`step_on_disk`]); a step reads such a seat only through the stream window's parts.
     pub(crate) fn row(&self, seat: usize) -> AppleResult<MetalView<'_>> {
         self.admit(seat)?;
+        self.refuse_lanes()?;
         self.refuse_a_row_on_disk(seat)?;
         let at = self.map().row_offset_bytes(seat).map_err(refused)?;
         Ok(MetalView::new(
@@ -2012,6 +2135,7 @@ impl SeatPool {
     /// position zero at that block, so an input whose keys start there is addressed as if alone.
     pub(crate) fn row_from(&self, seat: usize, first_block: usize) -> AppleResult<MetalView<'_>> {
         self.admit(seat)?;
+        self.refuse_lanes()?;
         self.refuse_a_row_on_disk(seat)?;
         let at = self.map().row_offset_bytes(seat).map_err(refused)?;
         let skipped = first_block
@@ -2027,6 +2151,10 @@ impl SeatPool {
     /// it): every shared road reads a seat's promise there (`fill_ahead`'s promised seats, `spill_ahead`'s idle ones,
     /// the spill order's live class), so a promise this pool alone knows reads as an idle seat on all of them.
     fn set_promise(&mut self, seat: usize, blocks: usize) {
+        if self.laned() {
+            self.sync_grants(seat);
+            return;
+        }
         if let Some(promise) = self.promised.get_mut(seat) {
             *promise = blocks;
         }
@@ -2036,6 +2164,40 @@ impl SeatPool {
             .and_then(|shared| shared.granted.get_mut(seat))
         {
             *granted = blocks * CACHE_BLOCK_POSITIONS as usize;
+        }
+    }
+
+    /// **`seat`'s promise as the table holds it, every lane's** (a pool of lanes): the seat's blocks the sum of its lanes'
+    /// promises, each region's grant its own lane's positions, so every shared road reads a lane's promise as a seat's.
+    /// A pool of one lane: the promise this pool holds, written into the grants again ([`Self::set_promise`]).
+    fn sync_grants(&mut self, seat: usize) {
+        if !self.laned() {
+            let blocks = self.promised.get(seat).copied().unwrap_or(0);
+            self.set_promise(seat, blocks);
+            return;
+        }
+        let Some(shared) = self.shared.as_mut() else {
+            return;
+        };
+        let tenta_pool_runtime::SeatPool {
+            table,
+            lanes,
+            granted,
+            ..
+        } = shared;
+        let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+            return;
+        };
+        let mut total = 0;
+        for (region, _) in lanes.lane_regions(seat) {
+            let promised = table.promised(region).unwrap_or(0);
+            total += promised;
+            if let Some(grant) = granted.get_mut(region) {
+                *grant = promised * CACHE_BLOCK_POSITIONS as usize;
+            }
+        }
+        if let Some(promise) = self.promised.get_mut(seat) {
+            *promise = total;
         }
     }
 
@@ -2049,6 +2211,9 @@ impl SeatPool {
         self.admit(seat)?;
         if positions != 0 {
             self.mark_live(seat);
+        }
+        if self.laned() {
+            return self.reserve_lanes(seat, positions);
         }
         let before = self.promised.get(seat).copied().unwrap_or(0);
         let shortfall = tenta_schedule::seat::shortfall(self.map_mut().reserve(seat, positions))
@@ -2089,6 +2254,498 @@ impl SeatPool {
             )));
         }
         Ok(None)
+    }
+
+    // ---- a seat of several lanes (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05) ------------------------
+
+    /// **Whether the pool is laid out by several lanes** (a seat `L` regions of the table): Gemma 4's ring lanes. Every
+    /// other pool is one lane, a seat its region, and every road below is what it was.
+    pub(crate) fn laned(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_some_and(|shared| shared.lanes.lanes() > 1)
+    }
+
+    /// **Cuts the rings again for the prompt word `word`** (decision 4: `W`, the policy's prefill chunk, named at the
+    /// seal after the pool was cut for the widest pass): refused by name for a word a ring cannot be cut for, and while
+    /// any seat holds or is promised a block; nothing on a pool of one lane.
+    ///
+    /// # Errors
+    /// [`tenta_pool_runtime::RING_WORD_REFUSED`], or a seat that holds blocks.
+    pub(crate) fn set_ring_word(
+        &mut self,
+        lanes: &tenta_pool_runtime::KvLanes,
+        word: usize,
+    ) -> AppleResult<()> {
+        if !self.laned() {
+            return Ok(());
+        }
+        let word = tenta_pool_runtime::ring_word_rows(
+            lanes.lanes().len(),
+            word,
+            crate::placement::METAL_PROMPT_PASS as usize,
+        )
+        .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
+        if (0..self.seats()).any(|seat| self.held_blocks(seat) != 0)
+            || self.promised.iter().any(|promise| *promise != 0)
+        {
+            return Err(AppleRefusal::NotComputed(
+                "a ring pool's prompt word is cut before any seat holds a block".to_owned(),
+            ));
+        }
+        let mut laid = tenta_pool_runtime::SeatLanes::of(
+            lanes,
+            CACHE_BLOCK_POSITIONS as usize,
+            self.seats(),
+            word,
+        )
+        .ok_or(AppleRefusal::OutOfRange)?;
+        // **a lone prompt's pipelined passes are one wide run** (the wide word, 2026-12-08): the passes on the device and
+        // the one being mapped read at once, so its rings are promised for all of them ([`Self::ring_run`])
+        laid.widen(crate::engine::PIPELINED_PROMPT_PASSES * word);
+        self.shared_mut().lay_lanes(laid).map_err(refused)
+    }
+
+    /// **`W`, the rows of one seat's prompt word the rings are cut for** (decision 4); zero on a pool of one lane.
+    pub(crate) fn ring_word(&self) -> usize {
+        self.shared().lanes.word_rows()
+    }
+
+    /// The table and the seats' lanes over it, to borrow together.
+    fn table_and_lanes(&mut self) -> (&mut BlockTable, &mut tenta_pool_runtime::SeatLanes) {
+        let tenta_pool_runtime::SeatPool { table, lanes, .. } = self.shared_mut();
+        match table {
+            tenta_cache::kv_table::KvTable::Whole(table) => (table, lanes),
+            tenta_cache::kv_table::KvTable::Sliced { .. } => {
+                unreachable!("this device cuts only whole pools")
+            }
+        }
+    }
+
+    /// **[`Self::reserve`] over a seat's lanes** (ADR-0055 by lane, decision 5): a full lane promised its whole reach, a
+    /// ring its bound (`SeatLanes::reserve`, every lane at once, a refusal changing nothing); the seat's blocks and each
+    /// region's grant read back from the table ([`Self::sync_grants`]), and the promise held in the device's ledger as a
+    /// seat of one lane's is.
+    fn reserve_lanes(
+        &mut self,
+        seat: usize,
+        positions: usize,
+    ) -> AppleResult<Option<(usize, usize)>> {
+        let before = self.promised.get(seat).copied().unwrap_or(0);
+        let before_reach = {
+            let (table, lanes) = self.table_and_lanes();
+            lanes.promised_reach(table, seat).map_err(refused)?
+        };
+        let shortfall = {
+            let (table, lanes) = self.table_and_lanes();
+            tenta_schedule::seat::shortfall(lanes.reserve(table, seat, positions))
+                .map_err(refused)?
+        };
+        if let Some((wanted, room)) = shortfall {
+            self.note_room_short(wanted, room);
+            return Ok(shortfall);
+        }
+        self.sync_grants(seat);
+        let needed = self.promised.get(seat).copied().unwrap_or(0);
+        if needed <= before {
+            let _ = self.hold_promises();
+            return Ok(None);
+        }
+        if let Err(short) = self.hold_promises() {
+            {
+                let (table, lanes) = self.table_and_lanes();
+                lanes.reserve(table, seat, before_reach).map_err(refused)?;
+            }
+            self.sync_grants(seat);
+            let _ = self.hold_promises();
+            if short.why == tenta_cache::one_budget::ShortOf::Room {
+                self.refuse_promise_for_room(&short);
+            }
+            let block_bytes = self
+                .budget
+                .as_ref()
+                .map_or(1, |budget| budget.block_bytes.max(1));
+            return Ok(Some((
+                usize::try_from(short.asked.div_ceil(block_bytes)).unwrap_or(usize::MAX),
+                usize::try_from(short.free / block_bytes).unwrap_or(usize::MAX),
+            )));
+        }
+        Ok(None)
+    }
+
+    /// **The regions of the seats `given`** (every lane of each), each seat admitted.
+    fn given_regions(&self, given: &[usize]) -> AppleResult<Vec<usize>> {
+        let mut regions = Vec::new();
+        for &seat in given {
+            self.admit(seat)?;
+            regions.extend(
+                self.shared()
+                    .lanes
+                    .lane_regions(seat)
+                    .into_iter()
+                    .map(|(region, _)| region),
+            );
+        }
+        Ok(regions)
+    }
+
+    /// **Each seat's reach as its lanes' regions reach it** (`(region, positions from the lane's first position)`), the
+    /// one form the table's trials take: a seat of one lane is its own region at its own reach. A lane's first position
+    /// is its origin's; a seat of ring lanes that holds nothing is read from the heads an image of its reach claims
+    /// (`SeatLanes::image_heads`: zero for a pass from zero inside the window, a ring's window for an import).
+    fn region_reaches(&self, reaches: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        let lanes = &self.shared().lanes;
+        let block = CACHE_BLOCK_POSITIONS as usize;
+        reaches
+            .iter()
+            .flat_map(|&(seat, positions)| {
+                let heads = (lanes.lanes() > 1 && self.held_blocks(seat) == 0)
+                    .then(|| lanes.image_heads(positions));
+                lanes.lane_regions(seat).into_iter().enumerate().map(
+                    move |(lane, (region, first))| {
+                        let first = heads
+                            .as_ref()
+                            .and_then(|heads| heads.get(lane))
+                            .map_or(first, |head| head * block);
+                        (region, positions.saturating_sub(first))
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// **`seat` stands at `first` for a step** (a step at or below what it holds; a step past it is refused before): a
+    /// pool of one lane records it ([`Self::set_held`]). Over ring lanes (decision 6) a step at zero starts the seat
+    /// again (every lane cut to zero, or released whole with its promise kept, its chain count forgotten), and a step
+    /// inside what the seat holds is refused by name where a ring dropped the window it reads.
+    ///
+    /// # Errors
+    /// A ring seat at a position whose window its rings dropped; the table's refusal of the restart.
+    pub(crate) fn step_at(&mut self, seat: usize, first: usize) -> AppleResult<()> {
+        if !self.laned() {
+            self.set_held(seat, first);
+            return Ok(());
+        }
+        if first == 0 {
+            if self.held_blocks(seat) != 0 {
+                self.rewind_lanes(seat, 0)?;
+            }
+            self.rings.forget(seat);
+            self.set_held(seat, 0);
+            return Ok(());
+        }
+        if !self.stands_at(seat, first) {
+            return Err(AppleRefusal::NotComputed(format!(
+                "{RING_DROPPED}: position {first}"
+            )));
+        }
+        self.set_held(seat, first);
+        Ok(())
+    }
+
+    /// **What a pass of `runs` `(seat, first, rows)` over ring lanes must satisfy before anything moves** (decisions 3, 4
+    /// and 6): no ring fault, every run standing where its rings hold its window, and no run wider than the word the rings
+    /// are bound for. Nothing on a pool of one lane.
+    ///
+    /// # Errors
+    /// [`RING_FAULT`], [`RING_DROPPED`], or [`RING_RUN_PAST_WORD`], by name.
+    pub(crate) fn admit_ring_runs(
+        &self,
+        runs: impl Iterator<Item = (usize, usize, usize)>,
+    ) -> AppleResult<()> {
+        if !self.laned() {
+            return Ok(());
+        }
+        self.ring_fault()?;
+        let word = self.ring_word();
+        for (seat, first, rows) in runs {
+            if first != 0 && !self.stands_at(seat, first) {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "{RING_DROPPED}: position {first}"
+                )));
+            }
+            if rows > word {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "{RING_RUN_PAST_WORD}: {rows} rows past {word}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// **Whether `seat` can stand at `position`** (decision 6: every ring holds the tile a step there reads from);
+    /// always on a pool of one lane.
+    pub(crate) fn stands_at(&self, seat: usize, position: usize) -> bool {
+        self.shared().lanes.stands_at(seat, position)
+    }
+
+    /// **The bytes of lane `lane`'s row of `seat` the kernels read**, by absolute position (entry `p / 16` names position
+    /// `p`'s block). Lane 0 of a pool of one lane is [`Self::row`].
+    pub(crate) fn lane_row(&self, seat: usize, lane: usize) -> AppleResult<MetalView<'_>> {
+        if !self.laned() {
+            return self.row(seat);
+        }
+        self.admit(seat)?;
+        let region = self.shared().lanes.region(seat, lane);
+        let at = self.map().row_offset_bytes(region).map_err(refused)?;
+        Ok(MetalView::new(
+            &self.table,
+            at,
+            self.map().row_entries() * 4,
+        )?)
+    }
+
+    /// **The refusal of a road that reads a seat of ring lanes as one row** (a block list, a stream plan, a seat image):
+    /// the seat is read lane by lane, its images by [`Self::image_blocks`] and [`Self::claim_image`].
+    fn refuse_lanes(&self) -> AppleResult<()> {
+        if self.laned() {
+            return Err(AppleRefusal::NotComputed(RING_SEAT_ONE_ROW.to_owned()));
+        }
+        Ok(())
+    }
+
+    /// **The refusal of every step after a ring's head failed to drop after a pass that ran** (decision 3): the device's
+    /// table rows may no longer be the host's; `None` while none failed.
+    pub(crate) fn ring_fault(&self) -> AppleResult<()> {
+        match self.rings.fault() {
+            Some(fault) => Err(AppleRefusal::NotComputed(format!("{RING_FAULT}: {fault}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// **The marks of a pass's runs `(seat, next)`** (`next` the first row of the pass after it,
+    /// `tenta_pool_runtime::next_pass_first`), taken as the pass is put to the device; none on a pool of one lane. A
+    /// test's kept seat takes none.
+    pub(crate) fn take_marks(
+        &mut self,
+        runs: impl Iterator<Item = (usize, usize)>,
+    ) -> Vec<tenta_pool_runtime::LaneMark> {
+        #[cfg(test)]
+        let kept = self.kept_heads.clone();
+        #[cfg(test)]
+        let runs = runs.filter(move |(seat, _)| !kept.get(*seat).copied().unwrap_or(false));
+        let lanes = &mut self.shared_mut().lanes;
+        tenta_pool_runtime::RingMarks::take(lanes, runs)
+    }
+
+    /// **Drops the rings of passes that ran to their `marks`** (`RingMarks::commit`) and writes every row the drops moved
+    /// into the kernels' table, before any pass reads the lanes at their new origins; called only where no pass in flight
+    /// reads a row a drop moves. A failure is kept as the ring fault ([`Self::ring_fault`]), never the passes' answer: the
+    /// passes ran.
+    pub(crate) fn commit_marks(&mut self, marks: Vec<tenta_pool_runtime::LaneMark>) {
+        if marks.is_empty() {
+            return;
+        }
+        let committed = {
+            let Some(shared) = self.shared.as_mut() else {
+                return;
+            };
+            let tenta_pool_runtime::SeatPool { table, lanes, .. } = shared;
+            let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+                return;
+            };
+            self.rings.commit(lanes, table, marks)
+        };
+        let sent = committed.and_then(|rows| {
+            for row in rows {
+                if let Some(bytes) = row.to_send() {
+                    self.send(row.at(), bytes)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                }
+            }
+            Ok(())
+        });
+        match sent {
+            Ok(()) => {
+                // blocks the drops gave back lower what the promises may still map
+                let _ = self.hold_promises();
+            }
+            Err(error) => self.rings.fault_with(&error),
+        }
+    }
+
+    /// **Whether a chained round over `seats` waits for its chain to drain** (decision 4: a ring breaks its chain every
+    /// `RING_CHAIN` chained steps); never on a pool of one lane.
+    pub(crate) fn chain_refused(&self, seats: impl Iterator<Item = usize>) -> bool {
+        self.rings.chain_refused(&self.shared().lanes, seats)
+    }
+
+    /// **A chained round over `seats` is on the device with its `marks`**, kept with it until the chain drains.
+    pub(crate) fn chain_submitted(
+        &mut self,
+        marks: Vec<tenta_pool_runtime::LaneMark>,
+        seats: impl Iterator<Item = usize>,
+    ) {
+        self.rings.submitted(marks, seats);
+    }
+
+    /// **The oldest chained round completed** (`completed`) or did not; nothing is committed before the chain drains.
+    pub(crate) fn chain_completed(&mut self, completed: bool) {
+        let _none = self.rings.completed(completed, false);
+    }
+
+    /// **`seat`'s rings promised for a run of `rows` rows** (`SeatLanes::word_of_run`): a pipelined prompt asks the wide
+    /// word before its first pass and its own word after its last, once its rings dropped back under that word's bound.
+    /// A raise the pool cannot promise is refused (`BUSY`) with the seat's promise as it was. Nothing on a pool of one
+    /// lane.
+    pub(crate) fn ring_run(&mut self, seat: usize, rows: usize) -> AppleResult<()> {
+        if !self.laned() {
+            return Ok(());
+        }
+        {
+            let (table, lanes) = self.table_and_lanes();
+            lanes.word_of_run(table, seat, rows).map_err(refused)?;
+        }
+        self.sync_grants(seat);
+        Ok(())
+    }
+
+    /// **The passes that follow keep their marks in the pipelined prompt's queue** (`defer`) or commit them as they run:
+    /// a pipelined prompt's deciding pass runs while a pass before it may still fail, and a ring cannot rise again once
+    /// dropped, so its marks commit only after every pass before it completed ([`Self::prompt_completed`]).
+    pub(crate) fn defer_marks(&mut self, defer: bool) {
+        self.deferring = defer;
+    }
+
+    /// The passes whose marks wait in the pipelined prompt's queue.
+    pub(crate) fn prompt_marks_queued(&self) -> usize {
+        self.prompt_marks.len()
+    }
+
+    /// Whether a pass's marks wait in the pipelined prompt's queue ([`Self::defer_marks`]).
+    pub(crate) fn defers_marks(&self) -> bool {
+        self.deferring
+    }
+
+    /// **A pipelined prompt's pass is on the device with its `marks`** ([`Self::prompt_completed`] commits them).
+    pub(crate) fn prompt_submitted(&mut self, marks: Vec<tenta_pool_runtime::LaneMark>) {
+        self.prompt_marks.push_back(marks);
+    }
+
+    /// **The oldest pipelined prompt pass completed** (`completed`) or did not. A pass that completed drops its seat's
+    /// rings to where the pass after it reads (decision 3), before any later pass maps: the passes run in the queue's
+    /// order, so a block it frees is written only by a pass enqueued after this commit, which runs after every pass still
+    /// on the device read it; the kernel rows stand by absolute position, so the one change a pass in flight can read is
+    /// the fill below the new origin, which names live blocks (masked positions, exact zeros). A pass that did not
+    /// complete commits nothing.
+    pub(crate) fn prompt_completed(&mut self, completed: bool) {
+        if let Some(marks) = self.prompt_marks.pop_front()
+            && completed
+        {
+            self.commit_marks(marks);
+        }
+    }
+
+    /// **Every chained round has completed**: the marks of the rounds that completed are committed
+    /// ([`Self::commit_marks`]).
+    pub(crate) fn chains_drained(&mut self) {
+        if self.rings.chained() == 0 {
+            return;
+        }
+        let marks = self.rings.completed(true, true);
+        self.commit_marks(marks);
+    }
+
+    /// Tests: **`seat`'s rings never drop their heads** (every lane keeps every block from its origin, zero): the
+    /// reference a ring seat's bits are held against.
+    #[cfg(test)]
+    pub(crate) fn keep_heads(&mut self, seat: usize) {
+        if let Some(kept) = self.kept_heads.get_mut(seat) {
+            *kept = true;
+        }
+    }
+
+    /// Tests: **the entries of lane `lane`'s row of `seat` as the kernels read them** (by absolute position).
+    #[cfg(test)]
+    pub(crate) fn device_row(&self, seat: usize, lane: usize) -> Vec<u32> {
+        let region = self.shared().lanes.region(seat, lane);
+        let at = self.map().row_offset_bytes(region).expect("a region");
+        let bytes = &self.table.as_bytes()[at..at + self.map().row_entries() * 4];
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
+    }
+
+    /// Tests: the block lane `lane` of `seat` holds at its `index`-th entry from its origin.
+    #[cfg(test)]
+    pub(crate) fn lane_block(&self, seat: usize, lane: usize, index: usize) -> Option<u32> {
+        let region = self.shared().lanes.region(seat, lane);
+        self.map().mapped(region, index).ok().flatten()
+    }
+
+    /// Tests: the blocks lane `lane` of `seat` dropped (its origin).
+    #[cfg(test)]
+    pub(crate) fn lane_origin(&self, seat: usize, lane: usize) -> usize {
+        self.shared().lanes.origin(seat, lane)
+    }
+
+    /// **The blocks an image of `seat`'s `[0, end)` holds over its lanes** (ADR-0013 amendment of 2026-12-05, ring
+    /// images): lane by lane, each lane's blocks from the head a step at `end` reads it from through the block `end` ends
+    /// in (`SeatLanes::image_heads`, the order `SeatLanes::image_runs` reads them in; a read, nothing mapped); a lane that
+    /// dropped past its head, or holds short of `end`, is refused. A pool of one lane: the seat's first `end / 16` blocks
+    /// ([`Self::mapped_blocks`]), as before.
+    pub(crate) fn image_blocks(&self, seat: usize, end: usize) -> AppleResult<Vec<u32>> {
+        self.admit(seat)?;
+        if !self.laned() {
+            return self.mapped_blocks(seat, end / CACHE_BLOCK_POSITIONS as usize);
+        }
+        let lanes = &self.shared().lanes;
+        let map = self.map();
+        let blocks = end.div_ceil(CACHE_BLOCK_POSITIONS as usize);
+        let mut image = Vec::with_capacity(lanes.image_blocks(end));
+        for (lane, head) in lanes.image_heads(end).into_iter().enumerate() {
+            let (region, origin) = (lanes.region(seat, lane), lanes.origin(seat, lane));
+            if head < origin {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "{RING_DROPPED}: an image to position {end}"
+                )));
+            }
+            for block in head..blocks {
+                image.push(
+                    map.mapped(region, block - origin)
+                        .map_err(refused)?
+                        .ok_or_else(|| refused("a block of this seat's image is not mapped"))?,
+                );
+            }
+        }
+        Ok(image)
+    }
+
+    /// **Maps the empty `seat` for an image of `[0, end)` over its lanes and answers the blocks the image's bytes land in**,
+    /// in the order [`Self::image_blocks`] reads them (`SeatLanes::image_runs`, a claim: every lane's head becomes its
+    /// origin and every lane is mapped through `end` at once, a refusal mapping nothing); the rows are written into the
+    /// kernels' table. A pool of one lane: the seat mapped through `end` and its blocks, as an import did.
+    pub(crate) fn claim_image(&mut self, seat: usize, end: usize) -> AppleResult<Vec<u32>> {
+        self.admit(seat)?;
+        if !self.laned() {
+            self.map_through(seat, end)?;
+            return self.mapped_blocks(seat, end / CACHE_BLOCK_POSITIONS as usize);
+        }
+        let (rows, runs) = {
+            let (table, lanes) = self.table_and_lanes();
+            lanes.image_runs(table, seat, end, true).map_err(refused)?
+        };
+        self.mark_live(seat);
+        for row in rows {
+            if let Some(bytes) = row.to_send() {
+                self.send(row.at(), bytes)?;
+            }
+        }
+        let _ = self.hold_promises();
+        Ok(expand_runs(&runs))
+    }
+
+    /// **The blocks an image of a seat standing at `end` holds**: over ring lanes every lane's blocks from its head
+    /// (`SeatLanes::image_blocks`); over one lane `end`'s whole blocks.
+    pub(crate) fn image_block_count(&self, end: usize) -> usize {
+        if self.laned() {
+            self.shared().lanes.image_blocks(end)
+        } else {
+            end / CACHE_BLOCK_POSITIONS as usize
+        }
     }
 
     /// **A promise whose hold the device's room refused** (the ledger's [`tenta_cache::one_budget::ShortOf::Room`]
@@ -2217,6 +2874,9 @@ impl SeatPool {
     /// **Gives back what `seat` holds above `positions`**, answering the blocks returned.
     pub(crate) fn truncate(&mut self, seat: usize, positions: usize) -> AppleResult<usize> {
         self.admit(seat)?;
+        if self.laned() {
+            return self.rewind_lanes(seat, positions);
+        }
         let (row, returned) = self
             .map_mut()
             .truncate_and_row(seat, positions)
@@ -2231,8 +2891,55 @@ impl SeatPool {
         Ok(returned)
     }
 
+    /// **[`Self::truncate`] over a seat's lanes** (`SeatLanes::rewind`): every lane cut to `positions` where the seat can
+    /// stand there, otherwise the seat released whole, its promise kept, so it holds nothing and its next step begins at
+    /// position zero (decision 6). The rows the cut moved are sent; a cut to zero forgets the seat's chain count.
+    fn rewind_lanes(&mut self, seat: usize, positions: usize) -> AppleResult<usize> {
+        let (rewound, rows, returned) = {
+            let (table, lanes) = self.table_and_lanes();
+            lanes.rewind(table, seat, positions).map_err(refused)?
+        };
+        for row in rows {
+            if let Some(bytes) = row.to_send() {
+                self.send(row.at(), bytes)?;
+            }
+        }
+        let kept = match rewound {
+            tenta_pool_runtime::Rewound::Kept => self.held(seat).min(positions),
+            tenta_pool_runtime::Rewound::Released => 0,
+        };
+        if kept == 0 {
+            self.rings.forget(seat);
+        }
+        self.set_held(seat, kept);
+        self.sync_grants(seat);
+        let _ = self.hold_promises();
+        Ok(returned)
+    }
+
     /// **Gives `seat` back whole**: every block it holds and every block it was promised.
     pub(crate) fn release(&mut self, seat: usize) -> AppleResult<()> {
+        if self.laned() {
+            self.admit(seat)?;
+            let (rows, _) = {
+                let (table, lanes) = self.table_and_lanes();
+                lanes.release(table, seat).map_err(refused)?
+            };
+            let mut sent = Ok(());
+            for row in rows {
+                if let Some(bytes) = row.to_send() {
+                    sent = sent.and(self.send(row.at(), bytes));
+                }
+            }
+            self.rings.forget(seat);
+            self.set_held(seat, 0);
+            self.sync_grants(seat);
+            let _ = self.hold_promises();
+            if let Some(slot) = self.occupancy.get_mut(seat) {
+                *slot = u64::MAX;
+            }
+            return sent;
+        }
         let gave_back = self.truncate(seat, 0).map(|_| ());
         let released = self.reserve(seat, 0).map(|_| ());
         // A released seat has run no step for whoever takes it next.
@@ -2272,6 +2979,11 @@ impl SeatPool {
                 "a published prefix is a positive whole number of cache blocks",
             ));
         }
+        if self.laned() {
+            // a handle at its own end (ABI 73): every lane's blocks from the head a step at `positions` reads
+            let (table, lanes) = self.table_and_lanes();
+            return lanes.share_lanes(table, seat, positions).map_err(refused);
+        }
         // a prefix is never published over a block on the disk tier: its handle's reads would name a store id
         if self.map().store_slots() > 0 && positions / block <= self.held_blocks(seat) {
             self.mapped_blocks(seat, positions / block)?;
@@ -2290,8 +3002,35 @@ impl SeatPool {
         adopted
     }
 
+    /// **[`Self::adopt`] of a handle over `[0, end)`**: over ring lanes each lane's head becomes its origin and the lane
+    /// adopts its part of `blocks` (`SeatLanes::adopt_lanes`, the handle `SeatLanes::share_lanes` took), so the seat
+    /// stands at `end`; a pool of one lane adopts `blocks` as [`Self::adopt`] does.
+    pub(crate) fn adopt_at(&mut self, seat: usize, end: usize, blocks: &[u32]) -> AppleResult<()> {
+        if !self.laned() {
+            return self.adopt(seat, blocks);
+        }
+        self.admit(seat)?;
+        let rows = {
+            let (table, lanes) = self.table_and_lanes();
+            lanes
+                .adopt_lanes(table, seat, end, blocks)
+                .map_err(refused)?
+        };
+        self.mark_live(seat);
+        let mut sent = Ok(());
+        for row in rows {
+            if let Some(bytes) = row.to_send() {
+                sent = sent.and(self.send(row.at(), bytes));
+            }
+        }
+        self.set_held(seat, end);
+        let _ = self.hold_promises();
+        sent
+    }
+
     fn adopt_blocks(&mut self, seat: usize, blocks: &[u32]) -> AppleResult<()> {
         self.admit(seat)?;
+        self.refuse_lanes()?;
         let row = self.map_mut().adopt(seat, blocks).map_err(refused)?;
         if let Some(bytes) = row.to_send() {
             self.send(row.at(), bytes)?;
@@ -2315,16 +3054,25 @@ impl SeatPool {
     /// **The positions of `seat` no pass may write**: the frozen blocks a published or attached
     /// prefix holds.
     pub(crate) fn frozen_positions(&self, seat: usize) -> usize {
+        if self.laned() {
+            return self
+                .shared()
+                .lanes
+                .frozen_end(self.map(), seat)
+                .unwrap_or(0);
+        }
         self.map().frozen_positions(seat).unwrap_or(0)
     }
 
     /// **How many of `blocks` a handle is the last holder of**, and how many of `seat`'s blocks the
     /// seat is: what a drop and a cut to nothing would free (`get_prefix_holding`).
     pub(crate) fn prefix_holding(&self, blocks: &[u32], seat: usize) -> (usize, usize) {
-        (
-            self.map().last_held_of(blocks),
-            self.map().region_last_held(seat).unwrap_or(0),
-        )
+        let seat_holds = if self.laned() {
+            self.shared().lanes.last_held(self.map(), seat).unwrap_or(0)
+        } else {
+            self.map().region_last_held(seat).unwrap_or(0)
+        };
+        (self.map().last_held_of(blocks), seat_holds)
     }
 
     /// **The physical blocks behind `seat`'s first `count` blocks**, in order: where an import
@@ -2336,6 +3084,7 @@ impl SeatPool {
     /// reaches the cache buffers.
     pub(crate) fn mapped_blocks(&self, seat: usize, count: usize) -> AppleResult<Vec<u32>> {
         self.admit(seat)?;
+        self.refuse_lanes()?;
         let blocks = (0..count)
             .map(|block| {
                 self.map()
@@ -2405,6 +3154,7 @@ impl SeatPool {
     /// kernel; every other reader takes [`Self::row`] or [`Self::mapped_blocks`], which refuse a seat on disk.
     pub(crate) fn stream_blocks(&self, seat: usize, count: usize) -> AppleResult<Vec<u32>> {
         self.admit(seat)?;
+        self.refuse_lanes()?;
         (0..count)
             .map(|block| {
                 self.map()
@@ -2445,6 +3195,16 @@ impl SeatPool {
 
     /// Blocks `seat` holds now.
     pub(crate) fn held_blocks(&self, seat: usize) -> usize {
+        if self.laned() {
+            // every lane's blocks: a seat of ring lanes holds a region a lane
+            return self
+                .shared()
+                .lanes
+                .lane_regions(seat)
+                .into_iter()
+                .map(|(region, _)| tenta_schedule::seat::held_by(self.map(), region))
+                .sum();
+        }
         tenta_schedule::seat::held_by(self.map(), seat)
     }
 
@@ -2523,6 +3283,11 @@ impl SeatPool {
         if slots == 0 {
             return Err(AppleRefusal::PrecisionRefused(
                 "a key/value disk store of no slot".to_owned(),
+            ));
+        }
+        if self.laned() {
+            return Err(AppleRefusal::PrecisionRefused(
+                RING_NO_STORE_BELOW.to_owned(),
             ));
         }
         let card = self.tier_card_blocks();
@@ -2605,6 +3370,26 @@ impl SeatPool {
                 return Err(AppleRefusal::OutOfRange);
             }
         }
+        if self.laned() {
+            // a lane's row by absolute position (decision 2): the shared row shifted by the lane's origin, the head
+            // under it (`placement::ring_row_writes`)
+            let row_bytes = self.map().row_entries() * 4;
+            let region = at / row_bytes.max(1);
+            let offset = at % row_bytes.max(1);
+            let lanes = &self.shared().lanes;
+            let origin = lanes.origin(lanes.seat_of(region), region % lanes.lanes());
+            let base = at - offset;
+            for (place, data) in crate::placement::ring_row_writes(offset, bytes, row_bytes, origin)
+            {
+                self.write_table(base + place, &data)?;
+            }
+            return Ok(());
+        }
+        self.write_table(at, bytes)
+    }
+
+    /// Writes `bytes` into the kernels' table at `at`.
+    fn write_table(&mut self, at: usize, bytes: &[u8]) -> AppleResult<()> {
         let end = at
             .checked_add(bytes.len())
             .ok_or(AppleRefusal::OutOfRange)?;
@@ -2895,6 +3680,122 @@ mod tests {
             "a peak the device cannot hold is refused whatever the pool holds ahead"
         );
         assert_eq!(pool.past_device(20 * MIB, || 0), None);
+    }
+
+    /// **A ring pool's kernel rows stand by absolute position** (ADR-0069 amendment of 2026-12-05, decisions 2 and 3):
+    /// E2B's lanes, a seat written in passes of the prompt word through four windows with each pass's marks committed.
+    /// Every lane's device entry `origin + i` is the table's entry `i`, the three entries below a ring's origin name its
+    /// head, no entry a walk of the next step reads (from the 64-position chunk of its window's first position) is an
+    /// unmapped mark or a block the ring gave back, the rings dropped their heads while the full lane kept every block,
+    /// a store below the device is refused by name, and a release leaves no block named.
+    ///
+    /// **Mutation.** Write a lane's row where the table names it (no shift by the origin), drop the fill below the
+    /// origin, or commit no mark: this fails.
+    #[test]
+    #[ignore = "opens the Metal device"]
+    fn a_ring_pools_kernel_rows_stand_by_absolute_position() {
+        use tenta_cache::capacity::UNMAPPED;
+        let _turn = device_turn();
+        let device = MetalDevice::open_default().expect("the M4");
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .remove(0);
+        let rows = tenta_pool_runtime::KvRows::of(&shape).expect("E2B's rows");
+        let lanes = rows.lanes();
+        let window = lanes
+            .lanes()
+            .iter()
+            .find_map(|lane| lane.window)
+            .expect("a sliding lane");
+        let word = 256;
+        let mut pool = SeatPool::new_in_lanes(
+            &device,
+            u32::try_from(rows.row_elements()).expect("elements"),
+            256,
+            SeatPlan {
+                seats: 2,
+                window: 4096,
+                pool_blocks: 2 * 256 * lanes.lanes().len(),
+                cache: crate::placement::CacheKind::Half,
+                budget: None,
+                account_cap: 0,
+                owner: 0,
+            },
+            Some((&lanes, word)),
+        )
+        .expect("a ring pool");
+        assert!(pool.laned());
+        assert_eq!(pool.ring_word(), word);
+        let end = 4 * window;
+        assert_eq!(pool.reserve(0, end).expect("a promise"), None);
+        for first in (0..end).step_by(word) {
+            pool.admit_ring_runs([(0, first, word)].into_iter())
+                .expect("the seat stands at its end");
+            pool.map_through(0, first + word).expect("mapped");
+            pool.set_held(0, first + word);
+            let marks = pool.take_marks(
+                [(0, tenta_pool_runtime::next_pass_first(first, word, false))].into_iter(),
+            );
+            pool.commit_marks(marks);
+            pool.ring_fault().expect("no ring fault");
+        }
+        let block = super::CACHE_BLOCK_POSITIONS as usize;
+        let next_low = (end + 1).saturating_sub(window);
+        for (lane, laid) in lanes.lanes().iter().enumerate() {
+            let origin = pool.lane_origin(0, lane);
+            let row = pool.device_row(0, lane);
+            let held = end / block - origin;
+            for index in 0..held {
+                assert_eq!(
+                    Some(row[origin + index]),
+                    pool.lane_block(0, lane, index),
+                    "lane {lane}: entry {} is the table's {index}",
+                    origin + index
+                );
+            }
+            if laid.window.is_none() {
+                assert_eq!(origin, 0, "a full lane keeps every block");
+                continue;
+            }
+            assert!(origin > 0, "lane {lane}'s ring dropped its head");
+            let head = row[origin];
+            let fill = origin.saturating_sub(crate::placement::RING_FILL_ENTRIES);
+            assert!(
+                row[fill..origin].iter().all(|entry| *entry == head),
+                "lane {lane}: the entries below the origin name the head"
+            );
+            let walk_from = next_low / 64 * 64 / block;
+            assert!(
+                row[walk_from..end / block]
+                    .iter()
+                    .all(|entry| *entry != UNMAPPED),
+                "lane {lane}: the next step's walk reads only live blocks"
+            );
+        }
+        let refused = pool
+            .add_store(64, 1)
+            .expect_err("no store below a ring pool");
+        assert!(
+            format!("{refused:?}").contains(super::RING_NO_STORE_BELOW),
+            "{refused:?}"
+        );
+        pool.release(0).expect("released");
+        assert_eq!(pool.held_blocks(0), 0);
+        for (lane, laid) in lanes.lanes().iter().enumerate() {
+            assert_eq!(
+                pool.lane_origin(0, lane),
+                0,
+                "lane {lane} starts again at zero"
+            );
+            if laid.window.is_none() {
+                assert!(
+                    pool.device_row(0, lane)[..end / block]
+                        .iter()
+                        .all(|entry| *entry == UNMAPPED),
+                    "a released full lane names no block"
+                );
+            }
+        }
     }
 
     /// **A model's `@budget` caps its own account of the device's budget** (ABI 52): the plan's cap is on a pool's account

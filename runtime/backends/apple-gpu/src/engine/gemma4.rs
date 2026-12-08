@@ -69,7 +69,8 @@ pub(crate) struct Figures {
     pub(crate) key_values: usize,
     /// Elements a position holds in one pool row, one side.
     pub(crate) row_elements: u32,
-    /// The pool's rows (`KvRows::rows`).
+    /// **The pool's arena slots**: a lane's rows `g` (`KvLanes::width`, ADR-0069 amendment of 2026-12-05, decision 2), a
+    /// key and a value buffer a slot; a model of one lane's every row (`KvRows::rows`).
     pub(crate) pool_rows: usize,
     pub(crate) vocabulary: usize,
     pub(crate) layers: usize,
@@ -80,6 +81,10 @@ pub(crate) struct Figures {
 struct Layer {
     sliding: bool,
     place: RowPlace,
+    /// **The lane and the slot of the layer's row** (`KvLanes::of_row`): it binds arenas `2 · slot` and `2 · slot + 1` and
+    /// reads the table row of (the run's seat, `lane`).
+    lane: usize,
+    slot: usize,
     head: u32,
     /// The layer's own key/value heads.
     kv_heads: u32,
@@ -116,6 +121,8 @@ pub(crate) struct Gemma4Program {
     block: Gemma4Metadata,
     figures: Figures,
     layers: Vec<Layer>,
+    /// **The lanes the pool is laid out by** (`KvRows::lanes`, ADR-0069 amendment of 2026-12-05).
+    lanes: tenta_pool_runtime::KvLanes,
     /// The `Q6_K` word table: the gather and the tied head.
     embedding: Plane,
     /// The per-layer inputs' tables; none for a model with no per-layer input.
@@ -344,6 +351,8 @@ impl Gemma4Program {
         }
         let rows = KvRows::of(&metadata.shape)
             .ok_or_else(|| refused("the Gemma 4 shape states no key/value rows"))?;
+        // **the pool laid out by the rows' lanes** (ADR-0069 amendment of 2026-12-05): a seat's windowed lanes are rings
+        let lanes = rows.lanes();
         let sources = Sources {
             metadata,
             constants,
@@ -409,9 +418,14 @@ impl Gemma4Program {
             } else {
                 None
             };
+            let (lane, slot) = lanes
+                .of_row(place.row)
+                .ok_or_else(|| refused("a Gemma 4 layer's row is in no lane"))?;
             layers.push(Layer {
                 sliding,
                 place,
+                lane,
+                slot,
                 head: row.head_width,
                 kv_heads: row.kv_heads,
                 feed_forward,
@@ -485,7 +499,7 @@ impl Gemma4Program {
             widest_head,
             key_values,
             row_elements: narrow(rows.row_elements(), "key-value elements")?,
-            pool_rows: rows.rows(),
+            pool_rows: lanes.width(),
             vocabulary,
             layers: all,
             per_layer,
@@ -494,6 +508,7 @@ impl Gemma4Program {
             Self {
                 figures,
                 layers,
+                lanes,
                 embedding,
                 per_layer_tables,
                 ones,
@@ -519,6 +534,11 @@ impl Gemma4Program {
 
     pub(crate) const fn figures(&self) -> Figures {
         self.figures
+    }
+
+    /// **The lanes the pool is laid out by** (one a window, each `g` rows).
+    pub(crate) const fn lanes(&self) -> &tenta_pool_runtime::KvLanes {
+        &self.lanes
     }
 
     /// The planes the W8A8 prompt product reads ([`gemma4_i8_candidates`]).
@@ -710,7 +730,7 @@ impl DenseEngine {
             }
         }
         for &(seat, first, _) in runs {
-            self.pool.set_held(seat, first);
+            self.pool.step_at(seat, first)?;
         }
         let runs: Vec<(usize, &[u32])> = runs
             .iter()
@@ -1123,7 +1143,9 @@ impl DenseEngine {
             let program = this.gemma4()?;
             let kernels = &this.kernels;
             // a streamed run's card table (its append's, its resident prefix's and tail's), every other run's pool row
-            let tables: Vec<MetalView<'_>> = infos
+            // a seat of ring lanes reads a row a lane (by absolute position, the head under the origin)
+            let lane_count = program.lanes.lanes().len();
+            let run_tables: Vec<Vec<MetalView<'_>>> = infos
                 .iter()
                 .enumerate()
                 .map(|(run, info)| {
@@ -1132,8 +1154,10 @@ impl DenseEngine {
                             .card_table(run)
                             .filter(|_| stream.from(run).is_some())
                     }) {
-                        Some(table) => Ok(table),
-                        None => this.pool.row(info.seat),
+                        Some(table) => Ok(vec![table; lane_count]),
+                        None => (0..lane_count)
+                            .map(|lane| this.pool.lane_row(info.seat, lane))
+                            .collect(),
                     }
                 })
                 .collect::<AppleResult<_>>()?;
@@ -1244,6 +1268,8 @@ impl DenseEngine {
             // whether the layer before wrote this layer's attention norm into `normed` (its post norm's next norm)
             let mut attention_normed = false;
             for (index, (layer, plan)) in program.layers.iter().zip(&plans).enumerate() {
+                let tables: Vec<MetalView<'_>> =
+                    run_tables.iter().map(|lanes| lanes[layer.lane]).collect();
                 if skip_at == Some(index) {
                     if headless {
                         stopped = true;
@@ -1398,7 +1424,7 @@ impl DenseEngine {
                             angles_at + info.offset * head_bytes,
                             info.count * head_bytes,
                         );
-                        let (keys, values) = (2 * layer.place.row, 2 * layer.place.row + 1);
+                        let (keys, values) = (2 * layer.slot, 2 * layer.slot + 1);
                         grouped(&mut batch, &mut first_dispatch, move |set| {
                             let ([source, angle_table], [plane]) =
                                 set.slots([gate, angles], [keys])?;
@@ -1430,7 +1456,7 @@ impl DenseEngine {
                     }
                 }
                 // the attention over the producer's place: the walks and the partials, then the combines
-                let (keys, values) = (2 * layer.place.row, 2 * layer.place.row + 1);
+                let (keys, values) = (2 * layer.slot, 2 * layer.slot + 1);
                 // a pass of prompt walks alone writes the half copy the output product reads
                 let given = plan
                     .iter()
@@ -1952,6 +1978,23 @@ impl DenseEngine {
             }
         };
         self.commit_pass(&infos, gpu_seconds);
+        // **the rings' marks** (ADR-0069 amendment of 2026-12-05, decision 3): a pass that ran drops each ring's head to
+        // where the pass after it reads; a chained round's wait on the device until its chain drains
+        let marks = self.pool.take_marks(infos.iter().map(|info| {
+            (
+                info.seat,
+                tenta_pool_runtime::next_pass_first(info.first, info.count, verify),
+            )
+        }));
+        if chain.is_some_and(|round| round.prompt) || self.pool.defers_marks() {
+            // (a pipelined prompt's pass: committed as it completes, `prefill_pipelined`)
+            self.pool.prompt_submitted(marks);
+        } else if chain.is_some() {
+            self.pool
+                .chain_submitted(marks, infos.iter().map(|info| info.seat));
+        } else {
+            self.pool.commit_marks(marks);
+        }
         if forget_contexts {
             self.forget_drafter_context(infos.iter().map(|info| info.seat));
         }

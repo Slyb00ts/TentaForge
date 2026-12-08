@@ -64,6 +64,22 @@ use tenta_pool_runtime::{KvLanes, KvRows, RowPlace};
 
 /// Gemma 4 31B's DFlash drafter inside this program (ADR-0016 amendment of 2026-12-07).
 pub(crate) mod dflash;
+
+/// **The seats holding a promise past which Gemma 4's DFlash drafter proposes nothing on AMD**, by the encoding of the
+/// layers' matrices and the cards of its group: a measured row (2026-12-08,
+/// `evidence/TF-P02-104/gemma4-31b-amd-drafter-cells-20261208.md`, R9700s, HTTP, speculation on against off, tokens a
+/// second). On the pair both releases gain at 8 clients and lost at 32 while the round gate chose (`Q4_0` 325 against 337,
+/// MXFP4 341 against 357); held plain past eight seats they stand at 336 and 361. One card draws no line: there the 32
+/// clients are bound by the pool the drafter's holding leaves (its requests wait for room with the drafter on and off),
+/// and the verify rounds the gate chooses serve more than plain steps would (168 to 174 against 150 held plain, 176 to
+/// 182 off). Every other encoding draws none until measured.
+pub(crate) const fn gemma4_draft_seats_at_most(kind: Kind, ranks: usize) -> Option<usize> {
+    match (kind, ranks) {
+        (_, 0 | 1) => None,
+        (Kind::Q40 | Kind::Mxfp4, _) => Some(8),
+        _ => None,
+    }
+}
 use tenta_schedule::rotary::{
     PerLayerScales, divided_frequencies, half_frequencies, rotary_angles,
 };
@@ -2732,6 +2748,13 @@ impl Gemma4Engine {
     }
 
     /// Whether the wide wave's rows are mapped and the engine runs on them.
+    /// **The live seats past which the attached drafter proposes nothing** ([`gemma4_draft_seats_at_most`] of the
+    /// layers' encoding); `None` where no drafter is attached or the row draws no line.
+    pub(crate) fn draft_seats_at_most(&self) -> Option<usize> {
+        self.dflash.as_ref()?;
+        gemma4_draft_seats_at_most(self.layers.first()?.query.kind, self.ranks)
+    }
+
     pub(crate) fn wide_mapped(&self) -> bool {
         self.wide_rows == Some(self.wave_rows)
     }
@@ -3345,10 +3368,10 @@ impl Gemma4Engine {
             .collect();
         // **a lone prompt's wide waves** (two whole pieces a wave, [`GEMMA4_WIDE_WAVE_ROWS`]): one run of a prompt (no
         // row but its last read), on an engine whose scratch holds them, read from no tier
+        // (an attached drafter captures and appends the wide wave's rows at once, `dflash::CAPTURE_ROWS`)
         let wide = self.wave_rows >= GEMMA4_WIDE_WAVE_ROWS
             && self.prompt_word
             && staged.is_none()
-            && self.dflash.is_none()
             && matches!(runs, [run] if !matches!(run.logits, RowsRead::Every));
         let mut begin = 0;
         for end in wave_ends(runs, &rows, wide) {

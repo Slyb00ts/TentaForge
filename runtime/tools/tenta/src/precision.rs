@@ -2089,6 +2089,7 @@ fn cut_words(index: usize) -> Option<(usize, usize)> {
 
 /// **The widest prompt word the selected model offers a seat** ([`cut_the_prompt_word`]'s `offered`), where one was
 /// named: the engine's passes, so the host's mixed rounds, are cut to it.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 pub(crate) fn offered_word() -> Option<usize> {
     cut_words(selected())
         .map(|(_, offered)| offered)

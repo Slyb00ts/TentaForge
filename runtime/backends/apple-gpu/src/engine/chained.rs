@@ -229,6 +229,13 @@ impl DenseEngine {
         if self.pool.backing_for(reaches).is_some() {
             return Some("a chained step would back more of the pool");
         }
+        // a ring breaks its chain every `RING_CHAIN` chained steps, so its head drops (decision 4)
+        if self
+            .pool
+            .chain_refused(reaches.iter().map(|&(seat, _)| seat))
+        {
+            return Some("a ring's chain waits for its rounds to drain");
+        }
         self.drafter_chain_refusal(reaches)
     }
 
@@ -299,7 +306,7 @@ impl DenseEngine {
             .map(|&(seat, _, _, _)| (seat, self.pool.held(seat)))
             .collect();
         for &(seat, position, _, _) in steps {
-            self.pool.set_held(seat, position);
+            self.pool.step_at(seat, position)?;
         }
         let tokens: Vec<[u32; 1]> = steps.iter().map(|step| [step.2]).collect();
         let runs: Vec<(usize, &[u32])> = steps
@@ -322,7 +329,10 @@ impl DenseEngine {
             Err(refusal) => {
                 // a pass refused before it encoded leaves its seats where they stood
                 for (seat, held) in rewound {
-                    if self.pool.held(seat) < held {
+                    // (a ring seat started again at zero holds nothing to stand back at)
+                    if self.pool.held(seat) < held
+                        && !(self.pool.laned() && self.pool.held_blocks(seat) == 0)
+                    {
                         self.pool.set_held(seat, held);
                     }
                 }
@@ -346,7 +356,10 @@ impl DenseEngine {
             rows,
             started,
         } = pass;
-        let report = flight.finish()?;
+        let report = flight.finish();
+        // a round that did not complete commits none of its marks
+        self.pool.chain_completed(report.is_ok());
+        let report = report?;
         let records = self.chain_lanes.records(lane, rows)?;
         let elapsed = if report.gpu_seconds > 0.0 {
             Duration::from_secs_f64(report.gpu_seconds)
@@ -359,5 +372,7 @@ impl DenseEngine {
     /// Every chained round of this engine has completed: what the scratch held for them goes.
     pub(crate) fn chains_completed(&mut self) {
         self.scratch.hold_dropped(false);
+        // every round has completed: the rings drop to the marks of the rounds that ran
+        self.pool.chains_drained();
     }
 }

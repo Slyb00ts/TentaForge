@@ -378,20 +378,38 @@ fn gemma4_engine_buffers(
     chunk: u64,
 ) -> Option<Vec<u64>> {
     let rows = tenta_pool_runtime::KvRows::of(shape)?;
+    // **laid out by lanes** (ADR-0069 amendment of 2026-12-05): a keys and a values buffer a lane slot, each holding the
+    // seats' every lane's blocks (`gemma4_lane_blocks`), and a table row a lane of a seat
+    let lanes = rows.lanes();
+    let lane_count = lanes.lanes().len() as u64;
     let blocks = positions.div_ceil(METAL_BLOCK_POSITIONS).max(1);
+    let lane_blocks = gemma4_lane_blocks(blocks.checked_mul(seats)?, lane_count)?;
     let cache = (rows.row_elements() as u64)
         .checked_mul(METAL_BLOCK_POSITIONS)?
-        .checked_mul(blocks)?
-        .checked_mul(seats)?
+        .checked_mul(lane_blocks)?
         .checked_mul(2)?;
-    let mut buffers = vec![cache; 2 * rows.rows()];
+    let mut buffers = vec![cache; 2 * lanes.width()];
     for elements in gemma4_vectors(block)? {
         buffers.push(elements.checked_mul(4)?);
     }
-    buffers.push(block_table_bytes(seats, positions)?);
+    buffers.push(block_table_bytes(
+        seats.checked_mul(lane_count)?,
+        positions,
+    )?);
     buffers.extend(pick_buffers(seats)?);
     buffers.extend(gemma4_pass_scratch_buffers(block, chunk)?);
     Some(buffers)
+}
+
+/// **The lane blocks a Gemma 4 pool of `blocks` whole-position blocks is cut for** (ADR-0069 amendment of 2026-12-05): a
+/// block is one lane's rows, so the same bytes are `lanes` times the blocks, at most the table's ceiling
+/// (`BlockTable::MOST_ADDRESSABLE_BLOCKS`); `None` past sixty-four bits.
+pub(crate) fn gemma4_lane_blocks(blocks: u64, lanes: u64) -> Option<u64> {
+    Some(
+        blocks
+            .checked_mul(lanes.max(1))?
+            .min(tenta_cache::capacity::BlockTable::MOST_ADDRESSABLE_BLOCKS as u64),
+    )
 }
 
 /// **A Gemma 4 pool's block** (profile kind 16, ADR-0016 amendment of 2026-12-02, slice 7): the
@@ -429,7 +447,13 @@ fn gemma4_block_bytes(
         value_bytes_per_block: per_block,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
-        most_pool_bytes: 0,
+        // a pool of ring lanes (ADR-0069 amendment of 2026-12-05): the table's blocks at a table block's bytes, a lane's
+        // block over its slots' both halves; the programs place a block in 64 bits (`ulong(table[..]) * block`)
+        most_pool_bytes: tenta_pool_runtime::table_reach(
+            tenta_pool_runtime::BlockOffset::Bits64,
+            &[per_block],
+            2 * per_block * rows.lanes().width() as u64,
+        ),
     })
 }
 
@@ -1685,10 +1709,14 @@ fn working_set_and_parts(
         KvBlockBytesRepr::ENCODING_FP16,
     )?
     .cache_layers;
-    // a Gemma 4 text shape's list holds its caches first, a keys and a values buffer a pool row
-    let gemma = tenta_pool_runtime::gemma4_of(shape)
-        .map_err(AppleRefusal::PlacementUnanswered)?
-        .map(|(_, block)| block);
+    // a Gemma 4 text shape's list holds its caches first, a keys and a values buffer a lane slot (its pool laid out by
+    // lanes, `gemma4_engine_buffers`)
+    let gemma_of =
+        tenta_pool_runtime::gemma4_of(shape).map_err(AppleRefusal::PlacementUnanswered)?;
+    let gemma_slots = gemma_of.as_ref().map(|(honest, _)| {
+        tenta_pool_runtime::KvRows::of(honest).map_or(0, |rows| rows.lanes().width() as u64)
+    });
+    let gemma = gemma_of.map(|(_, block)| block);
     let encoder = crate::encoder_layout::EncoderFamily::of(shape);
     let hybrid = shape.recurrence_present != 0 && encoder.is_none();
     let dense = shape.recurrence_present == 0 && encoder.is_none() && gemma.is_none();
@@ -1708,6 +1736,8 @@ fn working_set_and_parts(
             let index = index as u64;
             let cache = if dense {
                 index < cache_layers * 4 && index % 4 < 2
+            } else if let Some(slots) = gemma_slots {
+                index < slots * 2
             } else {
                 index < cache_layers * 2
             };
@@ -2071,12 +2101,24 @@ mod gemma4_text_tests {
                 ),
                 Err(AppleRefusal::PlacementUnanswered(why)) if why.contains("half precision alone")
             ));
+            // the reach of a pool of ring lanes: the table's blocks at a lane's block over its slots' both halves
+            let lanes = rows.lanes();
+            assert_eq!(
+                block.most_pool_bytes,
+                (1 << 17) * 2 * side * lanes.width() as u64
+            );
+            // laid out by lanes: a keys and a values buffer a lane slot, each every lane's blocks of the seat
             let buffers = engine_buffers(&repr, 1, 4096, 256).expect("the program's buffers");
-            let cache = rows.row_elements() as u64 * 4096 * 2;
+            let cache = rows.row_elements() as u64 * 4096 * 2 * lanes.lanes().len() as u64;
             assert!(
-                buffers[..2 * rows.rows()]
+                buffers[..2 * lanes.width()]
                     .iter()
                     .all(|bytes| *bytes == cache)
+            );
+            assert_eq!(
+                2 * lanes.width() as u64 * cache,
+                2 * rows.rows() as u64 * rows.row_elements() as u64 * 4096 * 2,
+                "a pool of lanes holds the bytes of its rows"
             );
             let (_, block) = tenta_pool_runtime::gemma4_of(&repr)
                 .expect("a size")
@@ -2084,7 +2126,7 @@ mod gemma4_text_tests {
             let scratch = gemma4_pass_scratch_buffers(&block, 256).expect("the scratch");
             assert_eq!(scratch.len(), GEMMA4_PASS_SCRATCH_ROLES.len());
             assert_eq!(buffers[buffers.len() - scratch.len()..], scratch[..]);
-            let held: u64 = buffers[2 * rows.rows()..]
+            let held: u64 = buffers[2 * lanes.width()..]
                 .iter()
                 .map(|bytes| charged(*bytes, 16_384))
                 .sum();
@@ -2099,5 +2141,150 @@ mod gemma4_text_tests {
             KvBlockBytesRepr::ENCODING_FP16,
         )
         .expect("Bielik's block answers");
+    }
+}
+
+/// **The table entries a ring's walk reads below the ring's head** (ADR-0069 amendment of 2026-12-05, decision 3): every
+/// Apple attention kernel walks whole chunks of `ATTENTION_CHUNK_POSITIONS` (64) positions and begins at the chunk that
+/// holds its lowest position, and a ring's head is the block of that lowest position (`SeatLanes::first_read`), so a walk
+/// reads at most the chunk's three blocks below the head: their entries name the head block (a live block, its keys
+/// masked out by the window), never an unmapped mark or a block the ring gave back.
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) const RING_FILL_ENTRIES: usize = 64 / METAL_BLOCK_POSITIONS as usize - 1;
+
+/// **The writes of a shared row's bytes into the kernels' row of a lane, by absolute position** (ADR-0069 amendment of
+/// 2026-12-05, decision 2: device entry `origin + i` is the shared row's entry `i`): `offset` the bytes' place in the
+/// shared row, `row_bytes` a row's bytes, `origin` the lane's blocks dropped. Answers `(offset in the device row,
+/// bytes)`, clipped to the row: the bytes shifted by the origin and, where the write begins at the shared row's head
+/// and the lane dropped blocks, its head entry (a mapped one) written into the [`RING_FILL_ENTRIES`] entries below the
+/// origin. A lane of origin zero is written where the shared row names, byte for byte.
+#[cfg_attr(
+    not(all(
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn ring_row_writes(
+    offset: usize,
+    bytes: &[u8],
+    row_bytes: usize,
+    origin: usize,
+) -> Vec<(usize, Vec<u8>)> {
+    let mut writes = Vec::new();
+    let shift = origin.saturating_mul(4);
+    let start = offset.saturating_add(shift);
+    if start < row_bytes {
+        let end = start.saturating_add(bytes.len()).min(row_bytes);
+        writes.push((start, bytes[..end - start].to_vec()));
+    }
+    if origin > 0 && offset == 0 && bytes.len() >= 4 {
+        let head = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        if u32::from_le_bytes(head) != tenta_cache::capacity::UNMAPPED {
+            let from = origin.saturating_sub(RING_FILL_ENTRIES);
+            let fill: Vec<u8> = (from..origin).flat_map(|_| head).collect();
+            if !fill.is_empty() && origin * 4 <= row_bytes {
+                writes.push((from * 4, fill));
+            }
+        }
+    }
+    writes
+}
+
+#[cfg(test)]
+mod ring_row_tests {
+    //! The kernels' row of a ring lane, written by absolute position from the shared row (ADR-0069 amendment of
+    //! 2026-12-05, decisions 2 and 3).
+
+    use super::{RING_FILL_ENTRIES, ring_row_writes};
+    use tenta_cache::capacity::UNMAPPED;
+
+    fn bytes(entries: &[u32]) -> Vec<u8> {
+        entries
+            .iter()
+            .flat_map(|entry| entry.to_le_bytes())
+            .collect()
+    }
+
+    /// A device row of `entries` entries after `writes`, starting from `before`.
+    fn applied(before: &[u32], writes: &[(usize, Vec<u8>)]) -> Vec<u32> {
+        let mut row = bytes(before);
+        for (at, data) in writes {
+            row[*at..*at + data.len()].copy_from_slice(data);
+        }
+        row.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
+    }
+
+    /// **A walk reads at most three blocks below a ring's head**: a 64-position chunk is four blocks.
+    #[test]
+    fn a_walk_reads_three_entries_below_the_head() {
+        assert_eq!(RING_FILL_ENTRIES, 3);
+    }
+
+    /// **A lane of origin zero is the shared row, byte for byte** (every pool of one lane, a full lane).
+    #[test]
+    fn a_lane_at_origin_zero_is_written_as_the_shared_row() {
+        let shared = bytes(&[7, 8, 9, UNMAPPED]);
+        let writes = ring_row_writes(0, &shared, 32, 0);
+        assert_eq!(writes, vec![(0, shared.clone())]);
+        let tail = ring_row_writes(8, &shared[8..], 32, 0);
+        assert_eq!(tail, vec![(8, shared[8..].to_vec())]);
+    }
+
+    /// **Device entry `origin + i` is the shared row's entry `i`**, and the three entries below the origin name the head:
+    /// no entry a walk reads names an unmapped mark or a block the ring gave back.
+    #[test]
+    fn rows_are_written_by_absolute_position_with_the_head_below_the_origin() {
+        let freed = 40;
+        let before = [freed; 12];
+        // a ring that dropped five blocks holds 50, 51, 52, then the row's slack
+        let shared = bytes(&[50, 51, 52, UNMAPPED, UNMAPPED]);
+        let row = applied(&before, &ring_row_writes(0, &shared, 48, 5));
+        assert_eq!(&row[5..10], &[50, 51, 52, UNMAPPED, UNMAPPED]);
+        assert_eq!(
+            &row[2..5],
+            &[50, 50, 50],
+            "the entries below the origin name the head"
+        );
+        // a walk from the chunk of the head's block reads entries 4 to 7: every one a live block
+        let walk_from = 4;
+        assert!(
+            row[walk_from..8]
+                .iter()
+                .all(|entry| (50..=52).contains(entry))
+        );
+    }
+
+    /// **An origin below three fills from entry zero**, and a write past the row is clipped to it.
+    #[test]
+    fn a_low_origin_fills_from_zero_and_a_long_row_is_clipped() {
+        let shared = bytes(&[60, 61, 62, 63]);
+        let row = applied(&[0; 4], &ring_row_writes(0, &shared, 16, 1));
+        assert_eq!(row, vec![60, 60, 61, 62]);
+    }
+
+    /// **A write that does not begin at the head fills nothing**, and an emptied lane's unmapped head is never copied
+    /// below its origin.
+    #[test]
+    fn only_a_mapped_head_is_copied_below_the_origin() {
+        let shared = bytes(&[70, 71]);
+        assert_eq!(
+            ring_row_writes(4, &shared[4..], 40, 4),
+            vec![(20, shared[4..].to_vec())]
+        );
+        let empty = bytes(&[UNMAPPED, UNMAPPED]);
+        assert_eq!(ring_row_writes(0, &empty, 40, 4), vec![(16, empty.clone())]);
     }
 }

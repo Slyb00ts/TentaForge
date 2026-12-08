@@ -1717,7 +1717,8 @@ impl KernelSet {
         plane: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let paging = append.paging();
-        paging.admit_table(table.host_bytes(), append.positions())?;
+        // the write reaches the run's own rows alone
+        paging.admit_table_from(table.host_bytes(), append.history(), append.positions())?;
         at_least("plane", plane.byte_len(), paging.key_cache_bytes())?;
         if norm.rows() != append.tokens() * append.kv_heads() || norm.columns() != append.width() {
             return Err(MetalError::InvalidShape {
@@ -4132,7 +4133,7 @@ impl KernelSet {
         (keys, values): (usize, usize),
     ) -> Result<(), MetalError> {
         let paging = shape.paging();
-        paging.admit_table(table, shape.positions())?;
+        paging.admit_table_from(table, shape.first_read(), shape.positions())?;
         at_least("query", query, shape.query_bytes())?;
         at_least("keys", keys, paging.key_cache_bytes())?;
         at_least("values", values, paging.value_cache_bytes())

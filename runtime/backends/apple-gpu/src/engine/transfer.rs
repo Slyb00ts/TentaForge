@@ -33,6 +33,40 @@ impl DenseEngine {
         })
     }
 
+    /// **The lanes an image of `positions` names** (ADR-0013 amendment of 2026-12-05, ring images): each lane's window,
+    /// first row, rows and the block its part begins at; none on a pool of one lane, whose header is what it was.
+    pub(crate) fn image_lanes(
+        &self,
+        positions: usize,
+    ) -> AppleResult<Vec<tenta_pool_runtime::transfer::LaneLayout>> {
+        let super::EngineProgram::Gemma4(program) = &self.program else {
+            return Ok(Vec::new());
+        };
+        if !self.pool.laned() {
+            return Ok(Vec::new());
+        }
+        let heads = self.pool.shared().lanes.image_heads(positions);
+        let lanes = tenta_pool_runtime::image_lanes_of(program.lanes())
+            .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;
+        lanes
+            .into_iter()
+            .zip(heads)
+            .map(|((window, first_row, rows), head)| {
+                Ok(tenta_pool_runtime::transfer::LaneLayout {
+                    window,
+                    first_row,
+                    rows,
+                    head: u32::try_from(head).map_err(|_| AppleRefusal::OutOfRange)?,
+                })
+            })
+            .collect()
+    }
+
+    /// **The blocks an image of `positions` holds** (`SeatPool::image_block_count`).
+    pub(crate) fn image_block_count(&self, positions: usize) -> usize {
+        self.pool.image_block_count(positions)
+    }
+
     /// **Appends every layer's keys then values of `blocks`** to `image`, in order.
     pub(crate) fn export_kv(&self, blocks: &[u32], image: &mut ImageBytes) -> AppleResult<()> {
         let buffers: Vec<_> = self.layer_caches().collect();
@@ -63,13 +97,22 @@ impl DenseEngine {
     pub(crate) fn park_kv(&self, seat: usize, positions: usize) -> AppleResult<Option<ImageBytes>> {
         self.pool.admit(seat)?;
         let block = CACHE_BLOCK_POSITIONS as usize;
-        if positions == 0
-            || !positions.is_multiple_of(block)
-            || positions / block > self.pool.held_blocks(seat)
-        {
-            return Ok(None);
-        }
-        let blocks = self.pool.mapped_blocks(seat, positions / block)?;
+        let blocks = if self.pool.laned() {
+            // **a seat of ring lanes is parked at its own end** (ADR-0069 amendment of 2026-12-06): every lane's blocks
+            // from the head a step there reads, the end anywhere in its block
+            if positions == 0 || positions != self.pool.held(seat) {
+                return Ok(None);
+            }
+            self.pool.image_blocks(seat, positions)?
+        } else {
+            if positions == 0
+                || !positions.is_multiple_of(block)
+                || positions / block > self.pool.held_blocks(seat)
+            {
+                return Ok(None);
+            }
+            self.pool.mapped_blocks(seat, positions / block)?
+        };
         let shape = self.transfer_shape()?;
         let Some(total) = shape
             .block_pair_bytes()
@@ -104,9 +147,19 @@ impl DenseEngine {
         // the caches are cut for the image's blocks before the table hands them out (ADR-0069 A2-3)
         // the seat holds no block: the image is written from position 0
         crate::pool_view::back_for(self, device, &[(seat, 0, positions)])?;
-        self.pool.map_through(seat, positions)?;
+        // a seat of ring lanes takes its image lane by lane, each lane from the head a step at `positions` reads
+        // (`SeatPool::claim_image`); a seat of one lane is mapped through the image's blocks
+        let claimed = if self.pool.laned() {
+            Some(self.pool.claim_image(seat, positions)?)
+        } else {
+            self.pool.map_through(seat, positions)?;
+            None
+        };
         let written = (|| {
-            let blocks = self.pool.mapped_blocks(seat, count)?;
+            let blocks = match claimed {
+                Some(blocks) => blocks,
+                None => self.pool.mapped_blocks(seat, count)?,
+            };
             let mut buffers: Vec<_> = self.layer_caches_mut().collect();
             crate::seats::write_blocks(&mut buffers, &blocks, block_bytes, kv)
         })();

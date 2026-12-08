@@ -6788,6 +6788,10 @@ impl LoadedModel {
             }
             ResidentEngine::Dense(engine) => {
                 // **Gemma 4's drafter** (ADR-0016 amendment of 2026-12-07): the block after the positions the seat holds
+                // past the measured row's live seats the drafter proposes nothing: the empty answer, a plain step
+                if engine.gemma4_drafts_nothing() {
+                    return Ok(0);
+                }
                 let Some(program) = engine
                     .gemma4_program_mut()
                     .filter(|program| program.dflash().is_some())

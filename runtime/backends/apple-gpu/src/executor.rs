@@ -3426,6 +3426,9 @@ fn cut_engine(
         ));
     }
     let chunk = usize::try_from(pass).map_err(|_| AppleRefusal::OutOfRange)?;
+    // `W` of a ring pool: the policy's own prompt chunk, the rows of one seat's word the host cuts (decision 4)
+    let ring_word =
+        usize::try_from(policy.prefill_chunk_tokens).map_err(|_| AppleRefusal::OutOfRange)?;
     let policy = &WorkspacePolicyRepr {
         prefill_chunk_tokens: pass,
         ..*policy
@@ -3458,6 +3461,7 @@ fn cut_engine(
     )?;
     // the pass's kept scratch is cut with the engine, at the plan's pass (the memory contract's C1.3 and C6)
     engine.cut_pass_scratch(device, &placement::shape_repr(&model.metadata.shape), pass)?;
+    engine.set_ring_word(ring_word)?;
     let mut engine = with_prompt_int8(engine, model)?;
     // **The key/value disk tier at pool set-up** (role 21, ADR-0069 B3): where the plan names it, the pool's store and
     // the tier's file in the directory group 46 set, before any seat maps a block; a plan that names the tier on a load

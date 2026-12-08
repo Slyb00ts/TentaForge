@@ -88,12 +88,24 @@ impl DenseEngine {
     ) -> AppleResult<Result<Vec<u32>, u32>> {
         let block = CACHE_BLOCK_POSITIONS as usize;
         let dry = Ok(Err(SeatAcquireRepr::EXHAUSTED_BLOCKS));
+        if self.pool.laned() && start != 0 {
+            return Err(crate::refusal::AppleRefusal::NotComputed(
+                crate::seats::RING_SEAT_ONE_ROW.to_owned(),
+            ));
+        }
         self.pool.recover(|| crate::seats::device_can_give(device));
         // the caches are cut for the image's blocks before the table hands them out (ADR-0069 A2-3)
         if crate::pool_view::back_for(self, device, &[(seat, start, end)]).is_err()
             || self.pool.admit_batch(&[(seat, end)]).is_err()
         {
             return dry;
+        }
+        // an empty seat of ring lanes claims its image lane by lane, each from the head a step at `end` reads
+        if self.pool.laned() {
+            return Ok(self
+                .pool
+                .claim_image(seat, end)
+                .map_err(|_| SeatAcquireRepr::EXHAUSTED_BLOCKS));
         }
         if self.pool.map_through(seat, end).is_err() {
             self.pool.truncate(seat, start)?;
@@ -113,6 +125,11 @@ impl DenseEngine {
         blocks: &[u32],
     ) -> AppleResult<bool> {
         let block = CACHE_BLOCK_POSITIONS as usize;
+        if self.pool.laned() {
+            return Ok(self.pool.held(seat) == start
+                && self.pool.held_blocks(seat) == self.pool.image_block_count(end)
+                && self.pool.image_blocks(seat, end)? == *blocks);
+        }
         if self.pool.held(seat) != start || self.pool.held_blocks(seat) != end.div_ceil(block) {
             return Ok(false);
         }

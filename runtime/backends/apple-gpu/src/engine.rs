@@ -25,6 +25,11 @@ use crate::shape::{
     PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
 };
 mod chained;
+
+/// **The passes of a pipelined prompt that read a seat at once**: the passes left on the device and the one being
+/// mapped. `prefill_pipelined` keeps at most `CHAIN_LANES` on the device, and its deciding pass is mapped behind as many
+/// with the ring's head where the commit before them left it; a ring pool's wide word is this many prompt words.
+pub(crate) const PIPELINED_PROMPT_PASSES: usize = chained::CHAIN_LANES + 1;
 pub(crate) use chained::ChainPass;
 mod dflash;
 pub(crate) mod gemma4;
@@ -328,6 +333,9 @@ struct Cut<'a> {
     norms: (Vec<MetalBuffer>, Vec<MetalBuffer>, MetalBuffer),
     streaming: Option<&'a tenta_pool_runtime::weights::WeightPlan>,
     pass_roles: usize,
+    /// **The lanes the pool is laid out by** (Gemma 4's ring lanes, ADR-0069 amendment of 2026-12-05); `None` a pool of
+    /// one lane, a seat its row.
+    lanes: Option<tenta_pool_runtime::KvLanes>,
 }
 /// **The planes the dense engine's W8A8 product rewrites** (`hybrid::i8`): every product of the layers but the down
 /// projection ([`crate::hybrid::i8::DOWN_IN_HALF`]). One list for the engine that makes the copies and for the
@@ -417,6 +425,16 @@ impl DenseEngine {
             }
             let (program, output_norm) = gemma4::Gemma4Program::new(device, metadata, constants)?;
             let figures = program.figures();
+            let lanes = program.lanes().clone();
+            // **a block is one lane's rows**: the plan's whole-position blocks are `L` lane blocks each, at most the
+            // table's ceiling
+            let mut seats = seats;
+            seats.pool_blocks = crate::placement::gemma4_lane_blocks(
+                seats.pool_blocks as u64,
+                lanes.lanes().len() as u64,
+            )
+            .and_then(|blocks| usize::try_from(blocks).ok())
+            .ok_or(AppleRefusal::OutOfRange)?;
             return Self::assemble(
                 device,
                 EngineProgram::Gemma4(Box::new(program)),
@@ -429,6 +447,7 @@ impl DenseEngine {
                     norms: (Vec::new(), Vec::new(), output_norm),
                     streaming: None,
                     pass_roles: gemma4::GEMMA4_PASS_ROLES,
+                    lanes: Some(lanes),
                 },
             );
         }
@@ -481,6 +500,7 @@ impl DenseEngine {
                 norms: (attention_norms, feed_forward_norms, output_norm),
                 streaming,
                 pass_roles: PASS_ROLES,
+                lanes: None,
             },
         )
     }
@@ -502,8 +522,18 @@ impl DenseEngine {
             norms: (attention_norms, feed_forward_norms, output_norm),
             streaming,
             pass_roles,
+            lanes,
         } = cut;
-        let mut pool = crate::seats::SeatPool::new(device, row_elements, head_width, seats)?;
+        // a ring pool is cut for the widest prompt word until the seal names the policy's ([`Self::set_ring_word`])
+        let mut pool = crate::seats::SeatPool::new_in_lanes(
+            device,
+            row_elements,
+            head_width,
+            seats,
+            lanes
+                .as_ref()
+                .map(|lanes| (lanes, crate::placement::METAL_PROMPT_PASS as usize)),
+        )?;
         // **Under `OneBudget(P)`** the caches and the drafter's rings are charged to one budget,
         // and the caches start no larger than it holds.
         let cache_buffers = 2 * pool_rows as u64;
@@ -619,6 +649,16 @@ impl DenseEngine {
     /// [`crate::placement::dense_pass_scratch_buffers`] prices it for `shape` and the pool's window (the memory contract's
     /// C1.3 and C6: the device holds the working set the plan priced from the cut, and no pass allocates a kept role; a
     /// verify's partials side by side are kept up to their priced figure).
+    /// **Cuts a ring pool's rings for the policy's prompt word of `word` rows** (`SeatPool::set_ring_word`); nothing on
+    /// a pool of one lane.
+    pub(crate) fn set_ring_word(&mut self, word: usize) -> AppleResult<()> {
+        let EngineProgram::Gemma4(program) = &self.program else {
+            return Ok(());
+        };
+        let lanes = program.lanes().clone();
+        self.pool.set_ring_word(&lanes, word)
+    }
+
     pub(crate) fn cut_pass_scratch(
         &mut self,
         device: &MetalDevice,
@@ -1463,8 +1503,20 @@ impl DenseEngine {
                 "a prompt pass of zero tokens".to_owned(),
             ));
         }
+        // a seat of ring lanes runs passes no wider than the word its rings are bound for (decision 4; a pass's bits are
+        // the same wherever the passes are cut)
+        let chunk = if self.pool.laned() {
+            chunk.min(self.pool.ring_word())
+        } else {
+            chunk
+        };
         let passes = tokens.len().div_ceil(chunk);
-        if passes > 1 && self.prompt_pipelines(seat, tokens.len()) {
+        // a ring seat's pipelined passes are promised its rings for the wide word first; a pool short of it runs the
+        // passes one at a time
+        if passes > 1
+            && self.prompt_pipelines(seat, tokens.len())
+            && self.ring_pipeline_ready(seat, chunk)
+        {
             return self.prefill_pipelined(device, arena, seat, tokens, chunk, pick);
         }
         let mut answers = None;
@@ -1489,10 +1541,23 @@ impl DenseEngine {
             // a drafter follows each prompt pass from its capture once it ran
             && !(self.dflash.is_some() && self.dflash_follows())
             && !self.pool.jobs().has_store()
-            && self
+            // (a ring pool's passes may still grow it: each growth waits for the passes on the device,
+            // `Self::prefill_pipelined`)
+            && (self.pool.laned()
+                || self
+                    .pool
+                    .backing_for(&[(seat, self.pool.held(seat) + count)])
+                    .is_none())
+    }
+
+    /// **A ring seat's pipelined prompt is ready** (a pool of one lane always is): its rings promised for the wide word
+    /// before any pass is on the device. A pool short of it runs the passes one at a time.
+    fn ring_pipeline_ready(&mut self, seat: usize, chunk: usize) -> bool {
+        !self.pool.laned()
+            || self
                 .pool
-                .backing_for(&[(seat, self.pool.held(seat) + count)])
-                .is_none()
+                .ring_run(seat, PIPELINED_PROMPT_PASSES * chunk)
+                .is_ok()
     }
 
     /// **A prompt's passes, each encoded while the one before it runs**: every pass but the last is committed and left
@@ -1527,6 +1592,7 @@ impl DenseEngine {
         // the device time of the passes left on the device, summed
         let mut ahead_seconds = 0.0_f64;
         let mut failure: Option<AppleRefusal> = None;
+        let mut deciding_marked = false;
         let finish = |engine: &Self,
                       (index, flight, end): (usize, MetalInFlight, usize),
                       (completed, seconds): (&mut usize, &mut f64),
@@ -1545,10 +1611,12 @@ impl DenseEngine {
                 Ok(report) if failure.is_none() => {
                     *completed = end;
                     *seconds += report.gpu_seconds;
+                    true
                 }
-                Ok(_) => {}
+                Ok(_) => false,
                 Err(refusal) => {
                     failure.get_or_insert(refusal);
+                    false
                 }
             }
         };
@@ -1556,12 +1624,33 @@ impl DenseEngine {
             if flights.len() == chained::CHAIN_LANES
                 && let Some(oldest) = flights.pop_front()
             {
-                finish(
+                let ran = finish(
                     self,
                     oldest,
                     (&mut completed, &mut ahead_seconds),
                     &mut failure,
                 );
+                // its rings drop before the next pass maps
+                self.pool.prompt_completed(ran);
+            }
+            // **a pass that grows the pool waits for every pass on the device** (a growth re-cuts the buffers they
+            // read and write; a ring pool's passes reach past what the prompt's start could back without backing it
+            // whole): the passes complete and commit first, so its rings drop before the growth is read
+            if !flights.is_empty()
+                && self
+                    .pool
+                    .backing_for(&[(seat, self.pool.held(seat) + piece.len())])
+                    .is_some()
+            {
+                while let Some(oldest) = flights.pop_front() {
+                    let ran = finish(
+                        self,
+                        oldest,
+                        (&mut completed, &mut ahead_seconds),
+                        &mut failure,
+                    );
+                    self.pool.prompt_completed(ran);
+                }
             }
             if failure.is_some() {
                 break;
@@ -1594,21 +1683,52 @@ impl DenseEngine {
                 break;
             }
         }
-        // the deciding pass, behind every pass on the device, while none has failed yet
+        // the deciding pass, behind every pass on the device, while none has failed yet (a growth waits for them)
+        if failure.is_none()
+            && !flights.is_empty()
+            && self
+                .pool
+                .backing_for(&[(seat, self.pool.held(seat) + last.len())])
+                .is_some()
+        {
+            while let Some(oldest) = flights.pop_front() {
+                let ran = finish(
+                    self,
+                    oldest,
+                    (&mut completed, &mut ahead_seconds),
+                    &mut failure,
+                );
+                self.pool.prompt_completed(ran);
+            }
+        }
         let answer = if failure.is_none() {
-            Some(self.step(device, arena, seat, last, pick))
+            let queued = self.pool.prompt_marks_queued();
+            self.pool.defer_marks(true);
+            let answer = self.step(device, arena, seat, last, pick);
+            self.pool.defer_marks(false);
+            // (a deciding pass that ran left its marks behind the flights'; one refused before it ran left none)
+            deciding_marked = self.pool.prompt_marks_queued() > queued;
+            Some(answer)
         } else {
             None
         };
         // the queue ran every pass before the deciding one: each is complete, or failed
         while let Some(oldest) = flights.pop_front() {
-            finish(
+            let ran = finish(
                 self,
                 oldest,
                 (&mut completed, &mut ahead_seconds),
                 &mut failure,
             );
+            self.pool.prompt_completed(ran);
         }
+        // the deciding pass's marks, once every pass before it completed
+        if deciding_marked {
+            self.pool
+                .prompt_completed(failure.is_none() && matches!(answer, Some(Ok(_))));
+        }
+        // the seat's rings promised for its own word again (never refused: a lowering asks no block)
+        let _ = self.pool.ring_run(seat, chunk);
         if !held_before {
             self.scratch.hold_dropped(false);
         }
@@ -1676,7 +1796,7 @@ impl DenseEngine {
                 tokens.len(),
             )));
         }
-        self.pool.set_held(seat, first);
+        self.pool.step_at(seat, first)?;
         self.prefill(device, arena, seat, tokens, chunk, pick)
     }
 
@@ -1747,6 +1867,10 @@ impl DenseEngine {
             });
             count += run_tokens.len();
         }
+        // a seat of ring lanes steps only where its rings hold the window, in runs no wider than their word (ADR-0069
+        // amendment of 2026-12-05, decisions 4 and 6)
+        self.pool
+            .admit_ring_runs(infos.iter().map(|info| (info.seat, info.first, info.count)))?;
         let tokens: Vec<u32> = runs
             .iter()
             .flat_map(|&(_, run_tokens)| run_tokens.iter().copied())
@@ -2568,7 +2692,7 @@ impl DenseEngine {
             }
         }
         for &(seat, first, _) in steps {
-            self.pool.set_held(seat, first);
+            self.pool.step_at(seat, first)?;
         }
         let tokens: Vec<[u32; 1]> = steps.iter().map(|step| [step.2]).collect();
         let runs: Vec<(usize, &[u32])> = steps

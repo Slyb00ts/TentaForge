@@ -54,6 +54,12 @@ const LONG_PROMPT: usize = 544;
 /// **The cut test's prompts**: 2,560 tokens, and 8,450, past 8,192 positions.
 const CUT_PROMPTS: [usize; 2] = [2_560, 8_450];
 
+/// **The ring test's prompt**: past three of E2B's 512-position windows, so the rings drop through most of the prompt.
+const RING_PROMPT: usize = 2_000;
+
+/// **The ring test's decode steps** after its prompt, each its own pass and its own drop.
+const RING_DECODES: usize = 8;
+
 /// **The bound of a row against the oracle's, as a factor of the oracle's own drift on that row** (the coordinator's
 /// ruling of 2026-12-03, NVIDIA's `DRIFT_FACTOR`): a row's largest absolute difference over that row's largest oracle
 /// magnitude, within twice the same measure of the oracle (the exact `f32` product) against its twelve drift draws
@@ -1147,62 +1153,109 @@ fn rows_bits_do_not_depend_on_where_the_passes_are_cut(image: &Image) {
     }
 }
 
-/// **A prompt pass that fails while the passes behind it are on the device has the effect of a prompt stopped there**:
-/// a prompt of three passes and a deciding one in one call, a device fault injected at the completion of each pass in
-/// turn (`fault_at_prompt_pass`; the first with the second on the device, the second with the third, the third with the
-/// deciding pass behind it). The call fails, the seat holds the passes before the fault and no position past them, and
-/// the prompt resumed from there answers the last row of the whole prompt run unhurt, bit for bit.
+/// **A ring seat walked past several windows answers a seat that kept its heads, bit for bit** (ADR-0069 amendment of
+/// 2026-12-05, decision 10, the Apple GPU's twin of NVIDIA's `tests/gemma4_ring.rs`): E2B, three seats of one pool. The
+/// kept seat's rings never drop (the reference: every lane from origin zero); the ring seat's sliding lanes drop their
+/// heads after every pass to where the pass after it reads, their rows written by absolute position with the head under
+/// the origin; a reuser starts again after each of the ring seat's passes, so the blocks the ring gave back are written
+/// over before its next pass. A prompt of [`RING_PROMPT`] tokens (past three of E2B's 512-position windows) and
+/// [`RING_DECODES`] decode steps, alone in passes of 256, in one batch with the kept seat, and over chunks off the block
+/// grid (96, 200, ...): every answered row of the ring seat is the kept seat's, bit for bit.
 ///
-/// **Mutation.** Commit a pass's positions at its enqueue and keep them past a fault, or answer the deciding pass where a
-/// pass before it failed: the held positions or the call's answer are wrong, and this fails.
+/// **Mutation.** Shift no row by its origin, drop the fill below the origin, mark a prompt piece at its own first row, or
+/// commit a mark before its pass ran: a row differs or a step reads a block the reuser wrote, and this fails.
 #[test]
 #[ignore = "opens the Metal device"]
-fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
+fn a_gemma4_ring_seat_past_several_windows_answers_a_kept_seats_bits() {
+    const KEPT: usize = 0;
+    const RING: usize = 1;
+    const REUSER: usize = 2;
     let Some(image) = Image::get() else { return };
     let Opened { device, .. } = &open!();
-    let tokens = prompt(73, 3 * PASS + 37);
-    let window = tokens
-        .len()
+    let window = (RING_PROMPT + RING_DECODES)
         .next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
-    let (mut engine, weights) = load(device, image, 1, window);
+    let (mut engine, weights) = load(device, image, 3, window);
     let arena = arena(&weights);
-    let want = bits(
-        &engine
-            .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits)
-            .expect("the prompt")
-            .rows,
-    );
-    for fault in 0..3 {
-        engine.fault_at_prompt_pass = Some(fault);
-        let refused = engine.step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits);
-        engine.fault_at_prompt_pass = None;
+    engine
+        .set_ring_word(256)
+        .expect("rings cut for a word of 256");
+    engine.seats_mut().keep_heads(KEPT);
+    let tokens = prompt(71, RING_PROMPT);
+    let decodes = prompt(72, RING_DECODES + 1)[1..].to_vec();
+    let reuser = prompt(73, 64);
+    let modes: [(&str, &[usize], bool); 3] = [
+        ("alone", &[256], false),
+        ("in a batch", &[256], true),
+        ("over chunks off the grid", &[96, 200], false),
+    ];
+    for (name, widths, together) in modes {
+        let mut first = 0;
+        let mut pass = 0;
+        let mut compared = 0;
+        while first < tokens.len() {
+            let width = widths[pass % widths.len()].min(tokens.len() - first);
+            let piece = &tokens[first..first + width];
+            let (kept, ring) = if together {
+                let answers = engine
+                    .gemma4_runs(
+                        device,
+                        &arena,
+                        &[(KEPT, first, piece), (RING, first, piece)],
+                        &[Pick::Logits, Pick::Logits],
+                    )
+                    .expect("a batched pass");
+                let vocabulary = answers.rows.len() / 2;
+                (
+                    bits(&answers.rows[..vocabulary]),
+                    bits(&answers.rows[vocabulary..]),
+                )
+            } else {
+                let mut one = |seat: usize| {
+                    bits(
+                        &engine
+                            .step_from(device, &arena, seat, first, piece, width, Pick::Logits)
+                            .expect("a pass")
+                            .rows,
+                    )
+                };
+                (one(KEPT), one(RING))
+            };
+            assert!(kept == ring, "{name}: the pass from {first} differs");
+            compared += 1;
+            // the blocks the ring gave back are written over before its next pass
+            engine
+                .step_from(device, &arena, REUSER, 0, &reuser, 64, Pick::Nothing)
+                .expect("the reuser's pass");
+            first += width;
+            pass += 1;
+        }
+        for (step, &token) in decodes.iter().enumerate() {
+            let at = tokens.len() + step;
+            let mut one = |seat: usize| {
+                bits(
+                    &engine
+                        .step_from(device, &arena, seat, at, &[token], 1, Pick::Logits)
+                        .expect("a decode step")
+                        .rows,
+                )
+            };
+            let (kept, ring) = (one(KEPT), one(RING));
+            assert!(kept == ring, "{name}: the decode step at {at} differs");
+            compared += 1;
+        }
+        let dropped: Vec<usize> = (0..3)
+            .map(|lane| engine.seats().lane_origin(RING, lane))
+            .collect();
         assert!(
-            refused.is_err(),
-            "a fault at pass {fault}: the call answered"
+            dropped.iter().any(|origin| *origin > 0),
+            "{name}: the ring seat's rings dropped nothing"
         );
-        assert_eq!(
-            engine.seats().held(0),
-            fault * PASS,
-            "a fault at pass {fault}: the seat holds positions no completed pass wrote"
-        );
-        let resumed = engine
-            .step_from(
-                device,
-                &arena,
-                0,
-                fault * PASS,
-                &tokens[fault * PASS..],
-                PASS,
-                Pick::Logits,
-            )
-            .expect("the prompt resumed");
         assert!(
-            bits(&resumed.rows) == want,
-            "a fault at pass {fault}: the resumed prompt's last row differs from the prompt run unhurt"
+            (0..3).all(|lane| engine.seats().lane_origin(KEPT, lane) == 0),
+            "{name}: the kept seat dropped a head"
         );
         println!(
-            "a fault at prompt pass {fault}: refused, the seat held {} positions, the resumed prompt bit for bit",
-            fault * PASS
+            "{name}: {compared} rows of the ring seat (origins {dropped:?}) the kept seat's, bit for bit"
         );
     }
 }
@@ -2066,9 +2119,33 @@ fn a_chained_round_is_the_unchained_greedy_step_bit_for_bit() {
                     None => (seat, PROMPT + round, first[seat], None),
                 })
                 .collect();
-            let pass = engine
-                .enqueue_chained(device, &arena, &steps, round % 2)
-                .expect("a chained round");
+            // **a ring breaks its chain every `RING_CHAIN` rounds** (ADR-0069 amendment of 2026-12-05, decision 4): a
+            // round refused for it waits for the rounds on the device to drain, as the executor's settle does, and is
+            // enqueued again
+            let pass = match engine.enqueue_chained(device, &arena, &steps, round % 2) {
+                Ok(pass) => pass,
+                Err(AppleRefusal::ChainWaits(_)) => {
+                    while let Some((_, rows, pass)) = live.pop_front() {
+                        let (records, _) = engine.complete_chained(pass).expect("it completes");
+                        for (seat, record) in rows.iter().zip(records) {
+                            chained[seat - seats].push(record);
+                        }
+                    }
+                    engine.chains_completed();
+                    // every seat's token is its pick of the round before, read back
+                    let given: Vec<(usize, usize, u32, Option<usize>)> = seats_of
+                        .iter()
+                        .map(|&seat| {
+                            let token = chained[seat - seats].last().expect("a round before")[0];
+                            (seat, PROMPT + round, token, None)
+                        })
+                        .collect();
+                    engine
+                        .enqueue_chained(device, &arena, &given, round % 2)
+                        .expect("a chained round after the drain")
+                }
+                Err(refusal) => panic!("a chained round: {refusal:?}"),
+            };
             live.push_back((round, seats_of, pass));
             if live.len() == 2 {
                 let (_, rows, pass) = live.pop_front().expect("a round");
@@ -2137,11 +2214,23 @@ fn gemma4_chained_step_time() {
         for step in 0..DECODE_STEPS {
             let source = if live.is_empty() { None } else { Some(0) };
             let given = if live.is_empty() { token } else { 0 };
-            live.push_back(
-                engine
-                    .enqueue_chained(device, &arena, &[(0, at, given, source)], step % 2)
-                    .expect("a chained round"),
-            );
+            // a ring breaks its chain every 16 rounds: the rounds on the device drain and the round goes again with the
+            // token read back
+            let pass =
+                match engine.enqueue_chained(device, &arena, &[(0, at, given, source)], step % 2) {
+                    Ok(pass) => pass,
+                    Err(AppleRefusal::ChainWaits(_)) => {
+                        while let Some(pass) = live.pop_front() {
+                            token = engine.complete_chained(pass).expect("it completes").0[0][0];
+                        }
+                        engine.chains_completed();
+                        engine
+                            .enqueue_chained(device, &arena, &[(0, at, token, None)], step % 2)
+                            .expect("a chained round after the drain")
+                    }
+                    Err(refusal) => panic!("a chained round: {refusal:?}"),
+                };
+            live.push_back(pass);
             at += 1;
             if live.len() == 2 {
                 let pass = live.pop_front().expect("a round");
@@ -2649,4 +2738,64 @@ fn a_31b_4bit_release_long_prompt_by_family() {
         );
     }
     crate::device::ABLATED.with(|ablated| ablated.borrow_mut().clear());
+}
+
+/// **A prompt pass that fails while the passes behind it are on the device has the effect of a prompt stopped there**:
+/// a prompt of three passes and a deciding one in one call, a device fault injected at the completion of each pass in
+/// turn (`fault_at_prompt_pass`; the first with the second on the device, the second with the third, the third with the
+/// deciding pass behind it). The call fails, the seat holds the passes before the fault and no position past them, and
+/// the prompt resumed from there answers the last row of the whole prompt run unhurt, bit for bit.
+///
+/// **Mutation.** Commit a pass's positions at its enqueue and keep them past a fault, or answer the deciding pass where a
+/// pass before it failed: the held positions or the call's answer are wrong, and this fails.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_failed_prompt_pass_leaves_its_seat_at_the_passes_before_it() {
+    let Some(image) = Image::get() else { return };
+    let Opened { device, .. } = &open!();
+    let tokens = prompt(73, 3 * PASS + 37);
+    let window = tokens
+        .len()
+        .next_multiple_of(crate::placement::METAL_BLOCK_POSITIONS as usize);
+    let (mut engine, weights) = load(device, image, 1, window);
+    let arena = arena(&weights);
+    let want = bits(
+        &engine
+            .step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits)
+            .expect("the prompt")
+            .rows,
+    );
+    for fault in 0..3 {
+        engine.fault_at_prompt_pass = Some(fault);
+        let refused = engine.step_from(device, &arena, 0, 0, &tokens, PASS, Pick::Logits);
+        engine.fault_at_prompt_pass = None;
+        assert!(
+            refused.is_err(),
+            "a fault at pass {fault}: the call answered"
+        );
+        assert_eq!(
+            engine.seats().held(0),
+            fault * PASS,
+            "a fault at pass {fault}: the seat holds positions no completed pass wrote"
+        );
+        let resumed = engine
+            .step_from(
+                device,
+                &arena,
+                0,
+                fault * PASS,
+                &tokens[fault * PASS..],
+                PASS,
+                Pick::Logits,
+            )
+            .expect("the prompt resumed");
+        assert!(
+            bits(&resumed.rows) == want,
+            "a fault at pass {fault}: the resumed prompt's last row differs from the prompt run unhurt"
+        );
+        println!(
+            "a fault at prompt pass {fault}: refused, the seat held {} positions, the resumed prompt bit for bit",
+            fault * PASS
+        );
+    }
 }

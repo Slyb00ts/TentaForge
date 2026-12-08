@@ -1779,11 +1779,12 @@ mod imp {
             &mut self,
             device: &PlatformDevice,
             seat: usize,
+            positions: usize,
             blocks: &[u32],
         ) -> crate::refusal::AppleResult<()> {
             match self {
                 Self::Dense(engine) => {
-                    engine.seats_mut().adopt(seat, blocks)?;
+                    engine.seats_mut().adopt_at(seat, positions, blocks)?;
                     // The drafter never saw the adopted positions: its context starts after them.
                     let held = engine.seats().held(seat);
                     engine.dflash_make_rings_for(device.metal(), &[seat]);
@@ -2736,6 +2737,39 @@ mod imp {
             }
         }
 
+        /// **Cuts a ring pool's rings for the policy's prompt word of `word` rows** (ADR-0069 amendment of 2026-12-05,
+        /// decision 4: `W`); nothing on every other pool.
+        pub(crate) fn set_ring_word(&mut self, word: usize) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Dense(engine) => engine.set_ring_word(word),
+                _ => Ok(()),
+            }
+        }
+
+        /// **Whether the model's seats are laid out by ring lanes** (Gemma 4, ADR-0069 amendment of 2026-12-05): a handle
+        /// attaches only at its own end and a seat's image is read lane by lane.
+        pub(crate) fn rings_laid_out(&self) -> bool {
+            match self {
+                Self::Dense(engine) => engine.seats().laned(),
+                _ => false,
+            }
+        }
+
+        /// **An image of `positions`'s lanes and blocks** on a pool of ring lanes (ADR-0013 amendment of 2026-12-05);
+        /// `None` on every other pool, whose image is its whole blocks with no lane.
+        pub(crate) fn ring_image(
+            &self,
+            positions: usize,
+        ) -> Option<(Vec<tenta_pool_runtime::transfer::LaneLayout>, usize)> {
+            match self {
+                Self::Dense(engine) if engine.seats().laned() => Some((
+                    engine.image_lanes(positions).ok()?,
+                    engine.image_block_count(positions),
+                )),
+                _ => None,
+            }
+        }
+
         /// Tests: poison every kept pass working buffer before each pass takes it, on the dense or the hybrid engine.
         #[cfg(test)]
         pub(crate) fn poison_pass_scratch(
@@ -3555,6 +3589,21 @@ mod imp {
             match *device {}
         }
 
+        pub(crate) fn set_ring_word(&mut self, _word: usize) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn rings_laid_out(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn ring_image(
+            &self,
+            _positions: usize,
+        ) -> Option<(Vec<tenta_pool_runtime::transfer::LaneLayout>, usize)> {
+            match *self {}
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn step_from(
             &mut self,
@@ -3850,6 +3899,7 @@ mod imp {
             &mut self,
             _device: &PlatformDevice,
             _seat: usize,
+            _positions: usize,
             _blocks: &[u32],
         ) -> crate::refusal::AppleResult<()> {
             match *self {}

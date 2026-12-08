@@ -1141,6 +1141,24 @@ impl NativePrefillEngine {
         }
     }
 
+    /// **Whether Gemma 4's drafter proposes nothing in this round** (`gemma4::gemma4_draft_seats_at_most`, the measured
+    /// row of the layers' encoding): more seats hold a promise than the row's count. A seat the host keeps warm between
+    /// requests holds positions and no promise, and is not counted (NVIDIA's lesson of `DRAFT_SEAT_LIMIT`).
+    pub(crate) fn gemma4_drafts_nothing(&self) -> bool {
+        let ProgramPart::Gemma4(part) = &self.program else {
+            return false;
+        };
+        let Some(most) = part
+            .engine
+            .as_ref()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::draft_seats_at_most)
+        else {
+            return false;
+        };
+        self.table()
+            .is_ok_and(|table| self.pool.lanes.promised_seats(table) > most)
+    }
+
     /// **The prompt words a lone run of one seat may join into one pass** (the ADR-0013 amendment of 2026-12-08): the
     /// host's word `W` and the widest run the seat's rings may be promised for, where that is wider (a whole card's
     /// FP8 prompt, `SeatLanes::widen`); `None` for every other program and pool, and for a word that is not a whole

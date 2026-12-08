@@ -1164,6 +1164,19 @@ impl KvPaging {
     /// **Checks a table for `positions` positions**: long enough, and every entry it will read
     /// names a block of this cache. `table` is the table's bytes, little-endian `u32`s.
     pub fn admit_table(self, table: &[u8], positions: u32) -> Result<(), MetalError> {
+        self.admit_table_from(table, 0, positions)
+    }
+
+    /// **Checks a table for positions `first .. positions`**: long enough for `positions`, and every entry from the one
+    /// that holds `first` names a block of this cache. A dispatch that reads no position below `first` admits no entry
+    /// below it: a ring lane's entries below its window name blocks it gave back (ADR-0069 amendment of 2026-12-05,
+    /// decision 2), never read.
+    pub fn admit_table_from(
+        self,
+        table: &[u8],
+        first: u32,
+        positions: u32,
+    ) -> Result<(), MetalError> {
         let refuse = invalid("paged cache");
         let entries = self.table_entries(positions) as usize;
         let needed = entries * ELEMENT_BYTES;
@@ -1173,7 +1186,14 @@ impl KvPaging {
                 table.len()
             ))
         })?;
-        for (index, entry) in bytes.as_chunks::<ELEMENT_BYTES>().0.iter().enumerate() {
+        let skipped = (first / self.block_positions) as usize;
+        for (index, entry) in bytes
+            .as_chunks::<ELEMENT_BYTES>()
+            .0
+            .iter()
+            .enumerate()
+            .skip(skipped)
+        {
             let block = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
             if block >= self.blocks {
                 return Err(refuse(format!(
@@ -1320,6 +1340,15 @@ impl Gemma4AttentionShape {
     /// Positions of the seat the dispatch reads: its history and its rows.
     pub const fn positions(self) -> u32 {
         self.history + self.tokens
+    }
+
+    /// **The lowest position any row of the dispatch reads**, rounded down to its 64-position chunk: a walk starts at
+    /// the chunk of its first row's lowest visible position (zero without a window).
+    pub const fn first_read(self) -> u32 {
+        match self.window {
+            Some(window) => (self.history + 1).saturating_sub(window) / 64 * 64,
+            None => 0,
+        }
     }
 
     /// Chunks of 64 positions of the longest row, the partials' records a (row, head).
