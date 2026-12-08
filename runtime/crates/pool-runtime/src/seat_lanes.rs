@@ -48,7 +48,8 @@ pub struct SeatLanes {
     marked: Vec<usize>,
     /// **One a seat: the word its rings are promised for** (2026-12-07): `word_rows` while its runs write a prompt, the
     /// decode word ([`Self::decode_word`]) once they are decode runs and its rings have dropped to that word's bound
-    /// ([`Self::word_of_run`]); `word_rows` again whenever the seat is released (a cut that keeps it keeps its word).
+    /// ([`Self::word_of_run`]); `word_rows` again whenever the seat is released or cut to nothing (a cut that keeps
+    /// positions keeps its word).
     words: Vec<usize>,
 }
 
@@ -999,6 +1000,26 @@ impl SeatLanes {
         });
         if below {
             self.new_generation(seat);
+        }
+        // **a seat cut to nothing writes a prompt next**: its rings are promised for the prompt word again, as a release's
+        // (the 31B on one 3090, 2026-12-07: an idle seat cut to position zero kept the decode word, so the next request's
+        // promise was measured at the decode bound, held where its prompt never could, and its first prompt run waited
+        // two seconds for a raise no drain would free, a 429 where the request is one the pool never fits); the reach is
+        // asked again on top where the pool gives it now, never a refusal for room
+        if position == 0
+            && self
+                .words
+                .get(seat)
+                .is_some_and(|word| *word != self.word_rows)
+        {
+            let reach = self.promised_reach(table, seat)?;
+            let prompt = self.word_rows;
+            if let Some(word) = self.words.get_mut(seat) {
+                *word = prompt;
+            }
+            if reach > 0 {
+                let _short = self.reserve(table, seat, reach);
+            }
         }
         Ok((Rewound::Kept, rows, returned))
     }

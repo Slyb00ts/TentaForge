@@ -257,6 +257,9 @@ impl<E: StepEngine> ServedModel<E> {
         // a trim's unmap drains the card, which a chained step never waits for: with steps in flight the pool is asked as it
         // stands, and the host collects them and asks again unchained
         if self.chained.rounds.is_live() {
+            // (a chained row is a decode run: its seat's rings at the decode bound once their heads dropped there)
+            let runs = self.seats.decode_runs(&reaches);
+            self.seats.word_runs(&runs).map_err(pool)?;
             self.seats.admit_batch(&reaches).map_err(pool)?;
         } else {
             self.admit_blocks(&reaches).map_err(pool)?;

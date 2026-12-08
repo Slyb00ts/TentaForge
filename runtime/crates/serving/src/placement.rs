@@ -70,6 +70,15 @@ pub use tenta_placement_host::{
     admission_padding, admit_declared_window, card_shares, divided_budgets,
 };
 
+/// **The blocks of a position's every row one seat's smallest promise takes** (ADR-0067: a seat is a handle): one request
+/// at one prompt chunk and its padding of a chunk, the smallest pool's own reach
+/// ([`tenta_placement_host::smallest_serving_blocks`] of one seat), which a count laid out by lanes weighs as the device
+/// promises it ([`crate::slots::PoolBlocks::request_of_whole_blocks`]).
+#[must_use]
+pub const fn smallest_promise_blocks(shape: WindowShape) -> u64 {
+    tenta_placement_host::smallest_serving_blocks(1, shape, shape.prefill_chunk()) as u64
+}
+
 /// **The window rule, over the pool a backend reports through the ABI** (ADR-0034 Stage 3, S3).
 ///
 /// A model loaded through the plugin has no pool in the host's process; what crosses is the
@@ -2837,6 +2846,22 @@ mod tests {
         );
     }
 
+    /// **A counted seat's smallest promise is the smallest pool's one request** (ADR-0067; the Gemma 4 31B pair,
+    /// 2026-12-07): one prompt chunk and its padding of a chunk, in whole blocks, 128 at a chunk of 1,024 on 16-position
+    /// blocks and 32 at 256.
+    ///
+    /// **Mutation caught:** the padding left out (64) or the reference request's 4,096 output tokens counted.
+    #[test]
+    fn a_counted_seats_smallest_promise_is_one_chunk_and_its_padding() {
+        let shape = |chunk| {
+            WindowShape::new(
+                std::num::NonZeroUsize::new(16).expect("a block"),
+                std::num::NonZeroUsize::new(chunk).expect("a chunk"),
+            )
+        };
+        assert_eq!(super::smallest_promise_blocks(shape(1_024)), 128);
+        assert_eq!(super::smallest_promise_blocks(shape(256)), 32);
+    }
     /// **The host rules reach the binary through one door, and this module is the only road.**
     ///
     /// The binary has no edge to `tenta-placement-host` (`E139` refuses one, since this core reaches
@@ -2872,7 +2897,7 @@ mod tests {
         let production = this.split_once(&marker).expect("this module's tests").0;
         assert_eq!(
             production.matches("tenta_placement_host").count(),
-            20,
+            21,
             "the re-export, the window door's one call, the floor door's three — its answer's \
              type and the floor's two constructors — and the smallest serving cache the floor \
              and the weight prediction share, the probe door's two, its answer's type and its one \
@@ -2881,7 +2906,8 @@ mod tests {
              host tier's one call, and the disk tier's four — the door's split type, its answer's \
              type and the rule's one call, and the tiers' answer's type (ADR-0040), and the planned split's \
              three — the split it holds, its one wrap of a split the door answered and its one read (the review of \
-             ced0971da: the binary holds a split, never makes one) — and nothing else: {production}"
+             ced0971da: the binary holds a split, never makes one), and a counted seat's smallest promise's one call \
+             (ADR-0067) — and nothing else: {production}"
         );
         // **The probe's type is not re-exported either, and its door reads the reports whole**
         // (slice S6): both free figures are the reports' own, every tier, and the charge is the
@@ -2954,7 +2980,7 @@ mod tests {
         };
         assert_eq!(
             words(production, "pub"),
-            35,
+            36,
             "the spill directory held to the --nvme ceiling (`held_to`, the owner's three tiers of 2026-11-21), one re-export, five doors — the window, the floor, the device probe, the weight \
              prediction and the divided host tier — the host tier's door, and the system's \
              reading: its type, its one reading, the bytes a planned drafter will hold taken off \
@@ -2965,7 +2991,7 @@ mod tests {
              its free bytes leave on the filesystem; and the graph account's limit (S4d E1); and the \
              pool a slot count leaves (TF-P02-026); and the CPU qwen35-hybrid's own resident budget \
              (ADR-0016 amendment of 2026-11-01); and a hybrid seat's recurrent state and window, what one snapshot \
-             of it holds (the unified device's snapshot floor, 2026-11-13); and the one byte budget a device leaves for everything a sequence holds, off the same reports (ABI 50, `one_budget_of_reports`); and what a working set is charged on its card, the fit's and the ceiling's one rule (`charged_working_set`, AMD's H1 of 2026-11-16); and the planned split the binary holds (the review of ced0971da): its type, its one wrap, its one read of the split and of what it puts in host memory; and the reuse grid a model with a recurrence may write (`admit_prefix_grid`, Spark's FLA design review)"
+             of it holds (the unified device's snapshot floor, 2026-11-13); and the one byte budget a device leaves for everything a sequence holds, off the same reports (ABI 50, `one_budget_of_reports`); and what a working set is charged on its card, the fit's and the ceiling's one rule (`charged_working_set`, AMD's H1 of 2026-11-16); and the planned split the binary holds (the review of ced0971da): its type, its one wrap, its one read of the split and of what it puts in host memory; and the reuse grid a model with a recurrence may write (`admit_prefix_grid`, Spark's FLA design review); and a counted seat's smallest promise (`smallest_promise_blocks`, ADR-0067)"
         );
         assert!(
             production.contains(
@@ -3008,10 +3034,10 @@ mod tests {
         // the re-export and as the door's parameter, and nowhere else in the crate.
         assert_eq!(
             words(production, "WindowShape"),
-            6,
+            7,
             "the core names the window shape beyond the re-export and the parameters of the \
              window door, the floor door, the weight prediction's door, the smallest cache the \
-             last two share and the pool's-bytes door (ADR-0040)"
+             last two share, the pool's-bytes door (ADR-0040) and a counted seat's smallest promise"
         );
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut roads = Vec::new();

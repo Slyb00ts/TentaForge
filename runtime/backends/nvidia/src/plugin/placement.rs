@@ -32,6 +32,21 @@ const _: () = assert!(NVIDIA_PROMPT_PASS.is_multiple_of(CUDA_POOL_BLOCK_POSITION
 /// pass holds). A tensor group's wider pass reads every rank's weights once a pass: 2,048 prompt tokens on four 3090s
 /// 2,640 tok/s in passes of 256, 2,919 in 512, 3,042 in 1,024 (`prefill_profile`).
 pub const NVIDIA_LONGEST_PROMPT_PASS: u64 = 1024;
+
+/// **The blocks one extent of a pool under one byte budget holds**, for blocks of `block_bytes` a row half over a granule of
+/// `granule` bytes: the engine reserves and backs its pools in these whole extents (`pool_device::pool_extent`), so a
+/// pool's backed blocks are a whole number of them and the blocks past the last whole extent `P` holds are never mapped.
+/// The host rounds the smallest pool of a model laid out by lanes up to it, the same function on both sides (Gemma 4's
+/// 31B at 34,816 positions: 1,630 blocks in `P`, 1,536 backed). One for a block of no bytes.
+#[must_use]
+pub fn pool_extent_blocks(block_bytes: u64, granule: u64) -> u64 {
+    match (usize::try_from(block_bytes), usize::try_from(granule)) {
+        (Ok(block @ 1..), Ok(granule)) => crate::engine::pool_device::pool_extent(block, granule)
+            .1
+            .max(1) as u64,
+        _ => 1,
+    }
+}
 const _: () = assert!(NVIDIA_LONGEST_PROMPT_PASS.is_multiple_of(NVIDIA_PROMPT_PASS));
 
 /// Whether a prompt pass of `rows` is one the engine runs: a whole number of [`NVIDIA_PROMPT_PASS`] up to

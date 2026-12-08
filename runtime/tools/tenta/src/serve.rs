@@ -2951,6 +2951,14 @@ impl ResidentServing {
         self
     }
 
+    /// The same runner, promising a request on seats that stand only at their end its whole reach at its open, or not
+    /// ([`tenta_serving::execute::ExecutorFlowRuntime::promising_whole_reach`]).
+    #[must_use]
+    pub fn promising_whole_reach(mut self, whole: bool) -> Self {
+        self.ports = self.ports.promising_whole_reach(whole);
+        self
+    }
+
     /// Whether this composition asks for the prefix cache, for the line an operator reads.
     #[must_use]
     pub const fn caches_prefixes(&self) -> bool {
@@ -3258,6 +3266,9 @@ pub struct ServingPorts {
     caching: bool,
     /// Whether requests are swapped out when the pool runs dry (ADR-0055, `--swap-ram`).
     swapping: bool,
+    /// Whether a request on seats that stand only at their end is promised its whole reach at its open (a counted
+    /// exception's pool laid out by lanes, whose seats are counted at their smallest promise and swap nothing out).
+    whole_reach: bool,
     /// Whether this composition splices a stored span past the first mismatch. `ADR-0010`, and
     /// `false` unless an operator wrote `--blend on`.
     blending: bool,
@@ -3352,6 +3363,13 @@ impl ServingPorts {
     #[must_use]
     pub const fn swapping_seats(mut self, swapping: bool) -> Self {
         self.swapping = swapping;
+        self
+    }
+
+    /// The same ports, promising a request on seats that stand only at their end its whole reach at its open, or not.
+    #[must_use]
+    pub const fn promising_whole_reach(mut self, whole: bool) -> Self {
+        self.whole_reach = whole;
         self
     }
 
@@ -3612,6 +3630,7 @@ impl ServingPorts {
             reusing: true,
             caching: true,
             swapping: true,
+            whole_reach: false,
             blending: false,
             batching: false,
             speculation: false,
@@ -3751,6 +3770,7 @@ impl ServingPorts {
             reusing: true,
             caching: true,
             swapping: true,
+            whole_reach: false,
             blending: false,
             batching: false,
             speculation: false,
@@ -4325,6 +4345,8 @@ fn assemble_runtime(
     .waiting_for_prefix_leaders(!crate::diagnostics::host_on("no-prefix-leader-hold"))
     // **`--swap-ram 0`: no request is swapped out** (ADR-0055); on otherwise.
     .swapping_seats(ports_bag.swapping)
+    // **a counted exception's seats laid out by lanes take their whole reach at their open** (no swap road covers growth)
+    .promising_whole_reach(ports_bag.whole_reach)
     // **`ADR-0010`: blending is off unless an operator wrote it here.** There is no "auto".
     .blending_prefixes(ports_bag.blending)
     // **`--batched-decode`: one dispatch for several requests, and off unless said.** The runtime

@@ -17954,6 +17954,9 @@ pub struct ExecutorFlowRuntime {
     /// **Whether this composition swaps requests out at all** (`--swap-ram 0` says no): on unless
     /// a deployment says otherwise. Off, a request the pool cannot grow ends by the capacity stop.
     swapping: bool,
+    /// **Whether a request on seats that stand only at their end is promised its whole reach at its open**
+    /// ([`Self::promising_whole_reach`]).
+    whole_reach: bool,
     /// `(quantum, margin)` of the top-ups: [`TOP_UP_QUANTUM`] and [`PROMISE_MARGIN`] unless a test
     /// shrinks them to reach the case in a few tokens.
     top_up: (usize, usize),
@@ -18665,6 +18668,7 @@ impl ExecutorFlowRuntime {
             swapped: RefCell::new(Vec::new()),
             swap_counts: std::cell::Cell::new(SwapCounts::default()),
             swapping: true,
+            whole_reach: false,
             top_up: (TOP_UP_QUANTUM, PROMISE_MARGIN),
             sharing: PrefixSharing::Disabled,
             parked: RefCell::new(Vec::new()),
@@ -18733,6 +18737,18 @@ impl ExecutorFlowRuntime {
     #[must_use]
     pub const fn with_top_up(mut self, quantum: usize, margin: usize) -> Self {
         self.top_up = (quantum, margin);
+        self
+    }
+
+    /// **The same runtime, promising a request on seats that stand only at their end (a pool laid out by ring lanes) its
+    /// whole reach at its open, or not**: the composition root's word for a counted exception (an NVIDIA tensor group), whose
+    /// seats are handles counted at their smallest promise (ADR-0067) and which swaps nothing out, so a request whose growth
+    /// found no block would be held to the capacity stop and answered short; promised whole, it waits for its blocks at
+    /// the head of its queue instead, and its growth never comes up short. Off by default: every other road grows by
+    /// [`TOP_UP_QUANTUM`] and swaps (ADR-0055).
+    #[must_use]
+    pub const fn promising_whole_reach(mut self, whole: bool) -> Self {
+        self.whole_reach = whole;
         self
     }
 
@@ -25106,6 +25122,9 @@ impl ExecutorFlowRuntime {
         restoring: usize,
     ) -> (usize, usize) {
         let ceiling = promise_for(prompt, generate, padding, restoring);
+        if self.whole_reach && self.seats_stand_only_at_their_end() {
+            return (ceiling, ceiling);
+        }
         let promise = prompt
             .saturating_add(padding)
             .saturating_add(self.top_up.0)
@@ -28109,8 +28128,14 @@ impl FlowRuntime for ExecutorFlowRuntime {
             // spared until it is in the seat: the reserve below may give a live seat's swap room from the ring parks
             self.spared_park.set(Some(handle));
         }
-        let mut cut_early = self.cache_live();
         let keep = if restore.is_some() { 0 } else { reusable };
+        // **and a seat of rings that keeps nothing is cut before its promise too** (the 31B on one 3090, 2026-12-07,
+        // `--prefix-cache off`): a seat that decoded holds its rings at the decode word, so a promise asked before the cut
+        // was measured there and held a request whose prompt the pool never holds, refused late (`429`) at its first
+        // prompt run; cut to nothing, the seat is promised at the prompt word (`SeatLanes::rewind`) and such a request is
+        // refused at its promise. It keeps nothing of what it held, so the cut loses nothing a refusal would have kept
+        let mut cut_early =
+            self.cache_live() || (keep == 0 && self.seats_stand_only_at_their_end());
         let mut kept_residency: Option<SeatResidency> = None;
         if cut_early {
             kept_residency = match self.cut_before_the_promise(

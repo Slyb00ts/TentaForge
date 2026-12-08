@@ -4257,12 +4257,18 @@ impl<E: StepEngine> ServedModel<E> {
         if self.budget.is_some() && self.seats.batch_outgrows_free(&reaches)? {
             let _ = self.engine.trim_state_pages();
         }
-        let answer = match self.seats.admit_runs(runs) {
+        // a seat of ring lanes is promised its rings for its run's word first (`word_runs`: a decoding seat's rings at the
+        // decode bound), so the batch is counted against the promises its runs keep; asked again with the batch, unchanged
+        // where it was answered
+        let ask = |seats: &mut crate::plugin::seats::NvidiaSeatPool| {
+            seats.word_runs(runs).and_then(|()| seats.admit_runs(runs))
+        };
+        let answer = match ask(&mut self.seats) {
             // a growth the free blocks hold that other seats' promises refuse
             Err(NvidiaRefusal::PoolBlocksShort { .. })
                 if self.budget.is_some() && self.engine.trim_state_pages().unwrap_or(0) > 0 =>
             {
-                self.seats.admit_runs(runs)
+                ask(&mut self.seats)
             }
             answer => answer,
         };
@@ -4274,7 +4280,7 @@ impl<E: StepEngine> ServedModel<E> {
                 self.back_for_step(
                     usize::try_from(bytes_short.div_ceil(block)).unwrap_or(usize::MAX),
                 )?;
-                self.seats.admit_runs(runs)
+                ask(&mut self.seats)
             }
             answer => answer,
         }

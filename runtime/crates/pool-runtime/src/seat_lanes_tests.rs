@@ -1258,11 +1258,11 @@ fn the_hosts_request_figure_is_the_devices_promise_at_a_rings_bound() {
 /// not committed) keeps the promise, and once the piece committed a decode run lowers every ring's promise to 67, the
 /// full lanes' promise unchanged. Decode rows, verify blocks of sixteen and runs of a chain, each marked at its own first
 /// row as the engine marks them (`next_pass_first`), never hold a ring past its promise; a prompt run raises it back to
-/// 81, a cut that keeps the seat keeps its word with its promise, and a release forgets it.
+/// 81, a cut that keeps the seat keeps its word with its promise, and a release or a cut to nothing forgets it.
 ///
 /// **Mutation caught:** a lowering taken before the head dropped, a decode bound of one decode word (a verify after a
-/// verify asks a block past it), a full lane's promise lowered, a prompt run left at the decode word, or a word reset by a
-/// cut that keeps the promise.
+/// verify asks a block past it), a full lane's promise lowered, a prompt run left at the decode word, a word reset by a
+/// cut that keeps positions, or a word kept by a cut to nothing.
 #[test]
 fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
     let lanes = gemma(2, 1, 256);
@@ -1342,6 +1342,18 @@ fn a_decoding_seats_rings_are_promised_at_the_decode_bound() {
     lanes.release(&mut table, 0).expect("released");
     lanes.reserve(&mut table, 0, total).expect("promised");
     assert_eq!(promised(&lanes, &table, ring), prompt_ring);
+    // and so does a cut to nothing that keeps the seat (a short request's idle seat, whose rings never dropped a head, cut
+    // to position zero): the next request's promise is measured at the prompt word, so one whose prompt never fits is
+    // refused at its promise, not seated
+    for chunk in 0..2 {
+        step(&mut lanes, &mut table, chunk * 256, 256, false);
+    }
+    step(&mut lanes, &mut table, 512, 1, false);
+    assert_eq!(promised(&lanes, &table, ring), decode_ring);
+    let (rewound, ..) = lanes.rewind(&mut table, 0, 0).expect("cut");
+    assert_eq!(rewound, Rewound::Kept);
+    assert_eq!(promised(&lanes, &table, ring), prompt_ring);
+    assert_eq!(promised(&lanes, &table, full), full_promise);
 }
 
 /// **One pass's words are asked as one** (`SeatLanes::words_of_runs`): where two decoding seats both start a prompt run

@@ -2735,6 +2735,19 @@ pub(crate) fn nvidia_gemma4_pass(
     None
 }
 
+/// **The blocks one extent of a pool under one byte budget holds on `backend`'s card**, for blocks of `block_bytes` a row
+/// half over a granule of `granule` bytes: NVIDIA backs its pools in whole extents (its own function,
+/// `tenta_backend_nvidia::plugin::pool_extent_blocks`), so the host rounds the smallest pool of a model laid out by lanes
+/// up to them; one for a backend that backs no extents the host must round to.
+pub(crate) fn pool_extent_blocks(backend: Backend, block_bytes: u64, granule: u64) -> u64 {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia) {
+        return tenta_backend_nvidia::plugin::pool_extent_blocks(block_bytes, granule);
+    }
+    let _ = (backend, block_bytes, granule);
+    1
+}
+
 /// **The layouts whose default prompt on the Apple GPU is the W8A8 product**: a load of a layout this table lists computes
 /// its prompt's products from activations quantised to int8 a 32-column block at a time against the weights' own codes
 /// (`i8_block_gemm`, ADR-0050 amendment of 2026-12-07), where nothing was written; a written `--prompt-precision`

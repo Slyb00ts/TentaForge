@@ -283,6 +283,33 @@ impl<'lanes> PoolBlocks<'lanes> {
                 .map_or(1, |(lanes, _)| lanes.lanes().len() as u64),
         )
     }
+
+    /// **The blocks the smallest pool of one request reaching `positions` keeps past its whole-position blocks**, in this
+    /// count's blocks: the request as the device promises it ([`Self::request`]: a full lane its reach, each ring its
+    /// bound) rounded up to whole extents of `extent` blocks (a device that backs its pool in extents maps no block past
+    /// the last whole one), less the whole-position blocks a count of one lane charges for it
+    /// ([`Self::of_whole_positions`]). Gemma 4 31B at a word of 1,024 and one request at one chunk and its padding (2,048
+    /// positions): 1,418 lane blocks, 1,536 in NVIDIA's extents of 256, where 128 whole blocks counted 1,408. Zero for a
+    /// pool of one lane in extents of one block.
+    #[must_use]
+    pub fn floor_past_whole(&self, positions: usize, extent: u64) -> u64 {
+        let extent = extent.max(1);
+        let whole = self.of_whole_positions(positions.div_ceil(self.block_positions.max(1)) as u64);
+        self.request(positions)
+            .div_ceil(extent)
+            .saturating_mul(extent)
+            .saturating_sub(whole)
+    }
+
+    /// **The bytes one of this count's blocks costs**, of a whole-position block's `whole_block_bytes`: a lane's share,
+    /// `1 / L` of it (a model's lanes are cut to one width of rows, `KvRows::lanes`).
+    #[must_use]
+    pub fn block_bytes(&self, whole_block_bytes: u64) -> u64 {
+        whole_block_bytes
+            / self
+                .lanes
+                .map_or(1, |(lanes, _)| lanes.lanes().len().max(1) as u64)
+    }
 }
 
 /// **The lanes each rank of a group of `ranks` lays its pool out by** (ADR-0069 amendment of 2026-12-05): a layered
@@ -875,5 +902,39 @@ mod tests {
         let held = |slots: usize| by_rank.of_whole_positions(4_000 - slots as u64);
         assert!(counted.slots as u64 * reference <= held(counted.slots));
         assert!(by_model.slots as u64 * reference > held(by_model.slots));
+    }
+
+    /// **The smallest pool of a ring model is counted as the device promises and backs it** (NVIDIA's Gemma 4 31B on one
+    /// 3090, 2026-12-07: a window cut to the floor's 128 whole blocks left 1,280 backed lane blocks and answered nothing):
+    /// one request at one prompt chunk of 1,024 and its padding of a chunk (2,048 positions) is 128 full-lane blocks and
+    /// each of the ten rings at the smaller of its reach and its bound for that word (128 of 129), 1,408 lane blocks, the
+    /// 128 whole blocks' own count; one position past it reaches a ring's bound. NVIDIA backs whole extents of 256, so the
+    /// floor is 1,536. The seat a counted exception weighs is that same request, 1,408 lane blocks.
+    ///
+    /// **Mutation caught:** the rings counted past their bound or at their whole reach, the extent rounded down, or the
+    /// floor taken from the whole blocks alone (zero past them in extents of 256).
+    #[test]
+    fn a_ring_models_smallest_pool_is_counted_in_lane_blocks_and_whole_extents() {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .nth(3)
+            .expect("31B");
+        let lanes = tenta_pool_runtime::KvRows::of(&shape)
+            .expect("its rows")
+            .lanes();
+        let laned = PoolBlocks::new(16, Some((&lanes, 1_024)));
+        assert_eq!(laned.request(2_048), 1_408);
+        assert_eq!(laned.request(2_049), 129 + 10 * 129);
+        assert_eq!(laned.request(4_096), 256 + 10 * 129);
+        assert_eq!(laned.of_whole_positions(128), 1_408);
+        assert_eq!(laned.floor_past_whole(2_048, 1), 0);
+        // (past its rings' bound a request is promised fewer lane blocks than its whole blocks count)
+        assert_eq!(laned.floor_past_whole(4_096, 1), 0);
+        assert_eq!(laned.floor_past_whole(2_048, 256), 1_536 - 1_408);
+        assert_eq!(PoolBlocks::new(16, None).floor_past_whole(2_048, 1), 0);
+        assert_eq!(laned.block_bytes(11 * 1_310_720), 1_310_720);
+        // (a counted exception's seat, one chunk and its padding: `placement::smallest_promise_blocks`' 128 whole blocks)
+        assert_eq!(laned.request_of_whole_blocks(128), 1_408);
     }
 }

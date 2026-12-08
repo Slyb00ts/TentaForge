@@ -830,6 +830,37 @@ impl NvidiaSeatPool {
         self.trial_batch(reaches)
     }
 
+    /// **Promises each seat of `runs` (`(seat, first, reach)`) its rings for its run's word** (the shared
+    /// `SeatLanes::words_of_runs`, AMD's mechanism of 3c2d4c1a5): a run of at most the decode word lowers a seat's ring
+    /// promise to the decode bound once its rings' heads dropped there, a wider run (a prompt chunk) asks the prompt word's
+    /// promise back. Asked before a batch's blocks are counted, so a decoding seat leaves its dead ring room to the other
+    /// seats. A raise the table refuses is the batch's ordinary `BUSY` ([`NvidiaRefusal::PoolBlocksShort`]) with the word
+    /// as it was; a lowering is never refused. Nothing on a pool of one lane.
+    ///
+    /// # Errors
+    /// A seat outside the workspace; a raised promise the pool cannot give now.
+    pub(crate) fn word_runs(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+        if self.lanes() <= 1 {
+            return Ok(());
+        }
+        for &(seat, _, _) in runs {
+            self.admit(seat)?;
+        }
+        let words: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|&(seat, first, reach)| (seat, reach.saturating_sub(first)))
+            .collect();
+        let worded = {
+            let (table, lanes) = self.table_and_lanes();
+            lanes.words_of_runs(table, &words)
+        };
+        match worded {
+            Ok(()) => Ok(()),
+            Err(CapacityRefusal::PoolExhausted { wanted, .. }) => Err(self.blocks_short(wanted)),
+            Err(refusal) => Err(refused(refusal)),
+        }
+    }
+
     /// **[`Self::admit_batch`] for runs whose first positions are named** (`(seat, first, reach)`): one lane's is the batch
     /// of their reaches; a pool of ring lanes counts a run from zero on a seat that holds blocks as the restart its step
     /// makes ([`Self::admit_lane_batch`]).
