@@ -10320,7 +10320,7 @@ mod tests {
                 reason::forget_current();
             }
         }
-        let device = Recording(0x7105);
+        let device = Recording(0x7117);
         reason::set_current(device.0);
         reason::clear(device.0);
         let older = NvidiaRefusal::SeatInUse("an older word's refusal");
@@ -10429,7 +10429,7 @@ mod tests {
                 reason::forget_current();
             }
         }
-        let device = Recording(0x7106);
+        let device = Recording(0x7116);
         reason::set_current(device.0);
         reason::clear(device.0);
         let exhausted = |served: &mut ServedModel<FakeEngine>| {
@@ -11985,7 +11985,7 @@ mod tests {
     #[test]
     fn a_prefix_import_admits_by_shape_and_names_a_superseded_header() {
         use tenta_device::plugin::repr::RefusalReasonRepr as Reason;
-        let recording = Recording::on(0x7105);
+        let recording = Recording::on(0x7114);
         let mut served = served_with_prompt(256);
         let image = prefix_image(&mut served);
         let length = image.len() as u64;
@@ -13112,7 +13112,7 @@ mod tests {
                 reason::forget_current();
             }
         }
-        let device = Recording(0x7105);
+        let device = Recording(0x7115);
         reason::set_current(device.0);
         reason::clear(device.0);
         let ledger = tenta_cache::device_ledger::DeviceLedger::new();

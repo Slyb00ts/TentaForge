@@ -93,7 +93,7 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
     let mut draw = Draw(0x2545_f491);
     // `(n, k, m)`: E2B's query, key, output, gate, down, per-layer gate and projection at decode and prompt sizes, E4B's
     // key and down at six tokens, and ragged ones around the tiles
-    let shapes: [(usize, usize, usize); 21] = [
+    let shapes: [(usize, usize, usize); 23] = [
         (2048, 1536, 1),
         (256, 1536, 3),
         (1536, 2048, 8),
@@ -117,6 +117,9 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
         (1536, 256, 1),
         // Gemma 4 31B's columns (168 blocks: every width's last round ragged but eight's) and a row of 24 blocks
         (300, 5376, 1),
+        // its decode tiles past eight tokens: 42 stages, deeper than the GB10's ring, over 19 row tiles
+        (304, 5376, 16),
+        (304, 5376, 32),
         (64, 768, 5),
     ];
     for (n, k, m) in shapes {

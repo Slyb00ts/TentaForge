@@ -937,10 +937,13 @@ pub fn affine_gemm(
 /// each token's codes row-major), activation scales (Q4_K `[da0, da1, A0, A1]`, Q6_K `[da0, da1]`, `Q4_0` eight rows of
 /// [`q40_scale_row`] bytes), raw tiles;
 /// then the buffer's size and the ring's depth (a prompt tile is compute-bound and takes two stages, so that
-/// more blocks share a multiprocessor; a decode tile as many as fit, up to four, to keep loads in flight). A tile
-/// whose two stages do not fit 48 KiB (Q6_K at eight row tiles and eight token groups) takes two stages of
-/// dynamic shared memory (the kernel's `max_dynamic_shared_bytes`, which its launch passes).
-const fn stage_layout(format: Format, row_tiles: u32, groups: usize) -> [u32; 5] {
+/// more blocks share a multiprocessor; a decode tile as many as fit, up to four, to keep loads in flight; a `Q4_0` decode
+/// tile on the GB10 up to sixteen, since a stage reads each row's 64 code bytes 2,688 bytes and more apart, and its
+/// LPDDR5x needs many of them in flight: 13 % faster on Gemma 4 31B's gate and up planes at 32 tokens,
+/// `evidence/TF-P02-104/nvidia-gemma4-q4_0-decode-tiles-gb10-20261208.md`). A tile whose two stages do not fit 48 KiB
+/// (Q6_K at eight row tiles and eight token groups) takes two stages of dynamic shared memory (the kernel's
+/// `max_dynamic_shared_bytes`, which its launch passes).
+const fn stage_layout(target: Target, format: Format, row_tiles: u32, groups: usize) -> [u32; 5] {
     let tokens = 8 * groups as u32;
     // an affine format's activation code sums lie in eight more rows, past the scales
     let scales = if matches!(format, Format::Q40) {
@@ -955,7 +958,13 @@ const fn stage_layout(format: Format, row_tiles: u32, groups: usize) -> [u32; 5]
     let weights = codes + scales;
     let size = weights + row_tiles * tile;
     let room = (KQ_SHARED_LIMIT - row_tiles * format.factor_bytes()) / size;
-    let cap = if groups >= 4 { 2 } else { 4 };
+    let cap = if groups >= 4 {
+        2
+    } else if matches!(format, Format::Q40) && matches!(target, Target::Sm121a) {
+        16
+    } else {
+        4
+    };
     let depth = if room > cap {
         cap
     } else if room < 2 {
@@ -990,7 +999,7 @@ fn product(
     let g_count = groups as u32;
     let tokens = 8 * g_count;
     let threads = 32 * rt;
-    let [act_off, scale_off, w_off, buffer, depth] = stage_layout(fmt, rt, groups);
+    let [act_off, scale_off, w_off, buffer, depth] = stage_layout(target, fmt, rt, groups);
     assert!(depth >= 2, "two stages fit the shared memory");
     let (tile_bytes, half0) = fmt.tile();
     let half1 = tile_bytes - half0;
@@ -1723,7 +1732,7 @@ fn chain_product(target: Target, fmt: Format, warps: u32) -> Result<PtxKernel, E
     assert!(matches!(warps, 2 | 4), "2 or 4 warps");
     let q6 = fmt.q6();
     let tokens = 8u32;
-    let [act_off, scale_off, w_off, buffer, _] = stage_layout(fmt, 1, 1);
+    let [act_off, scale_off, w_off, buffer, _] = stage_layout(target, fmt, 1, 1);
     let (tile_bytes, half0) = fmt.tile();
     let room = KQ_SHARED_LIMIT / warps - 2 * KQ_FACTOR_BYTES;
     let depth = (room / buffer).min(4);
@@ -3163,8 +3172,12 @@ mod tests {
                     assert!(kernel.descriptor.bounds.static_shared_bytes <= KQ_SHARED_LIMIT);
                     assert_eq!(kernel.descriptor.bounds.max_local_bytes, 0);
                     assert!(
-                        stage_layout(if q6 { Format::Q6K } else { Format::Q4K }, rt, groups)[4]
-                            >= 2
+                        stage_layout(
+                            target,
+                            if q6 { Format::Q6K } else { Format::Q4K },
+                            rt,
+                            groups
+                        )[4] >= 2
                     );
                 }
             }
@@ -3341,7 +3354,7 @@ mod tests {
                 (8, 4),
                 (8, 8),
             ] {
-                assert!(stage_layout(Format::Q5K, rt, groups)[4] >= 2);
+                assert!(stage_layout(target, Format::Q5K, rt, groups)[4] >= 2);
                 for split in [false, true] {
                     let kernel = if split {
                         q5k_gemm_split(target, rt, groups)
