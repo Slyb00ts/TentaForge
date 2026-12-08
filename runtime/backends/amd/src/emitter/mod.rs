@@ -149,6 +149,7 @@ mod gemma4_gather;
 mod gemma4_gelu_gate;
 mod gemma4_head_norm;
 mod gemma4_interleave;
+mod gemma4_mxfp4_w4a8_rows;
 mod gemma4_norm;
 mod gemma4_norm_wide;
 pub(crate) mod gemma4_program;
@@ -711,6 +712,7 @@ pub enum Instruction {
     Gemma4NormProgram,
     Gemma4NormWideProgram,
     Gemma4HeadNormProgram,
+    Gemma4Mxfp4W4a8RowsProgram,
     Gemma4GeluGateProgram,
     Gemma4AttentionTiledSlidingProgram,
     Gemma4AttentionTiledFullProgram,
@@ -7703,6 +7705,10 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_head_norm::program());
                 return Ok(());
             }
+            Instruction::Gemma4Mxfp4W4a8RowsProgram => {
+                output.extend_from_slice(&gemma4_mxfp4_w4a8_rows::program());
+                return Ok(());
+            }
             Instruction::Gemma4GeluGateProgram => {
                 output.extend_from_slice(&gemma4_gelu_gate::program());
                 return Ok(());
@@ -9268,6 +9274,11 @@ impl Emitter {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::HeadNorm)
     }
 
+    /// **Gemma 4: the MXFP4 prompt product over a narrow plane**, 112 rows by 256 tokens a workgroup.
+    pub fn emit_gemma4_mxfp4_w4a8_rows(self) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(self, gemma4_program::Gemma4Kernel::Mxfp4W4a8Rows)
+    }
+
     /// **Gemma 4: the GELU-tanh gate in binary32.**
     pub fn emit_gemma4_gelu_gate(self) -> Result<NativeModule, EmitterError> {
         object::build_gemma4(self, gemma4_program::Gemma4Kernel::GeluGate)
@@ -10808,6 +10819,10 @@ fn gemma4_norm_wide_program() -> [Instruction; 1] {
 
 fn gemma4_head_norm_program() -> [Instruction; 1] {
     [Instruction::Gemma4HeadNormProgram]
+}
+
+fn gemma4_mxfp4_w4a8_rows_program() -> [Instruction; 1] {
+    [Instruction::Gemma4Mxfp4W4a8RowsProgram]
 }
 
 fn gemma4_gelu_gate_program() -> [Instruction; 1] {

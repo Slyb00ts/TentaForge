@@ -1072,6 +1072,379 @@ pub fn write() -> String {
     out.finish()
 }
 
+/// **Row tiles of the narrow-plane prompt product's workgroup** ([`write_rows`]): seven sixteen-row tiles, 112 rows.
+pub const ROWS_ROW_TILES: usize = 7;
+/// Rows one workgroup of the narrow-plane prompt product answers.
+pub const ROWS_GROUP_ROWS: usize = 16 * ROWS_ROW_TILES;
+/// The group segment the narrow-plane prompt product declares: two slab buffers of its row tiles and the table.
+pub const ROWS_SEGMENT_BYTES: usize = 2 * ROWS_ROW_TILES * 4 * 256 + 32 * 8;
+const _: () = assert!(ROWS_SEGMENT_BYTES == 14_592);
+
+/// **The prompt product over a plane too narrow to fill the card with 128-row workgroups** (Gemma 4 31B's 5,376-row
+/// planes, 2026-12-08): [`write`]'s arithmetic, mode 0, over a workgroup of [`ROWS_GROUP_ROWS`] rows by 256 tokens.
+/// 5,376 rows are 42 groups of 128 and 48 of 112: a 512-token wave's 96 workgroups fall three to each of the card's 32
+/// workgroup processors, where 84 left twelve of them a third short. Every value is the same accumulator over the
+/// contraction in ascending steps, slabs and sixteen-value groups, one `v_wmma_f32_16x16x16_fp8_fp8` a group with the
+/// weights as its first operand, from the same weight fragments (the same fold table and lookup, staged in the same
+/// fragment order) and the same activation fragments, scaled at the end by `2^(r - 127)` and then the token's scale:
+/// a row answers [`write`]'s bits.
+///
+/// **What differs is the wave's share.** Wave `w` of eight owns the 32 tokens `32 w` over all of the workgroup's row
+/// tiles, fourteen accumulators: it reads its activation fragments once (the 128-row product's two row waves read each
+/// twice) and every row tile's weight fragments, double-buffered by sixteen-value group. Thread `t` stages row `t / 2`
+/// of the workgroup, half `t % 2`, as [`write`] does; past the workgroup's rows (wave seven) it stages the row sixteen
+/// before its own again, the same bytes to the same place.
+///
+/// Arguments: [`write`]'s (`0x00` the output `f32 [token][row]`, `0x08` the weights, `0x10` the eight-bit activation
+/// tile, `0x18` steps, `0x1c` the output row stride, `0x20`/`0x24` the token tiles as a shift and a mask, `0x38` the
+/// token scales, `0x40` the references [`write`]'s mode 1 wrote, `0x78` the plane's row-group shift). No other mode, no
+/// accumulation, mirror or compressed exchange: the caller dispatches it only where those are off. Grid: `rows / 112`
+/// times the token tiles.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn write_rows() -> String {
+    const TN: usize = ROWS_ROW_TILES;
+    const TM: usize = 2;
+    const KS: usize = 4;
+    const WAVES: usize = 8;
+    const SLAB_BYTES: usize = TN * KS * 256;
+    const TABLE: usize = 2 * SLAB_BYTES;
+    let acc = |i: usize, jj: usize| 8 + 8 * (i * TN + jj);
+    let afrag = |i: usize, ks: usize| 120 + 2 * (i * KS + ks);
+    let wfrag = |b: usize, jj: usize| 136 + 2 * (b * TN + jj);
+    let codes = |q: usize| 164 + 4 * q;
+    let scales = 180;
+    let table = |u: usize| 182 + 2 * u;
+    let unpacked = |i: usize| 186 + 2 * i;
+    let (t0, t1, t2, t3) = (194, 195, 196, 197);
+    let (refp, store_at, read_at, a_off, wcode, wrec) = (198, 199, 200, 201, 202, 7);
+    const _: () = assert!(8 + 8 * TM * TN <= 120);
+
+    let mut out = Source::new(
+        "mxfp4_w4a8_r112_t256_gfx1201_v1.s",
+        "gfx1201 MXFP4 prompt product with eight-bit float activations on v_wmma_f32_16x16x16_fp8_fp8 over a plane too narrow to fill the card with 128-row workgroups (Gemma 4 31B's 5,376-row planes): eight waves multiply 112 rows by 256 tokens, each wave 32 tokens by the seven row tiles; the 128-row product's staging, fold table, fragments and contraction order, so a row answers its bits.",
+    );
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx2 s[12:13], s[0:1], 0x20");
+    out.line(&format!(
+        "s_load_dwordx2 s[30:31], s[0:1], {TOKEN_SCALES_ARGUMENT:#x}"
+    ));
+    out.line(&format!(
+        "s_load_dwordx2 s[36:37], s[0:1], {REFERENCES_ARGUMENT:#x}"
+    ));
+    out.line("s_load_dword s25, s[0:1], 0x78");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line("v_and_b32 v1, 31, v0");
+    out.line("v_lshrrev_b32 v2, 5, v0");
+    out.line("v_and_b32 v3, 15, v1");
+    out.line("v_lshrrev_b32 v4, 4, v1");
+    out.line("v_readfirstlane_b32 s28, v2");
+    out.comment(
+        "the workgroup: its row group s16 (first row s17) and its token tile s15 (first token s19)",
+    );
+    out.line("s_mov_b32 s14, ttmp9");
+    out.line("s_and_b32 s15, s14, s13");
+    out.line("s_lshr_b32 s16, s14, s12");
+    out.line(&format!("s_mul_i32 s17, s16, {ROWS_GROUP_ROWS}"));
+    out.line(&format!("s_lshl_b32 s19, s15, {}", GROUP_TOKENS.ilog2()));
+    out.comment("A shift of zero is row-major and anything else is a group stride with an offset");
+    out.comment("inside it, exactly as for the other resident products.");
+    out.line(&format!("s_mul_i32 s18, s10, {STEP_BYTES}"));
+    out.line("s_lshl_b32 s18, s18, s25");
+    out.line(&format!("s_lshl_b32 s26, {STEP_BYTES}, s25"));
+    out.line("s_lshl_b32 s27, 1, s25");
+    out.line("s_add_i32 s27, s27, -1");
+    out.comment("the staging row t / 2 (past the workgroup's rows, the row sixteen before it) and half t % 2");
+    out.line("v_lshrrev_b32 v5, 1, v0");
+    out.line("v_subrev_nc_u32 v11, 16, v5");
+    out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, {ROWS_GROUP_ROWS}, v5"));
+    out.line("v_cndmask_b32_e32 v5, v11, v5, vcc_lo");
+    out.line("v_and_b32 v6, 1, v0");
+    out.line("v_add_u32 v9, s17, v5");
+    out.line("v_lshrrev_b32 v10, s25, v9");
+    out.line(&format!("v_mul_lo_u32 v{wrec}, s18, v10"));
+    out.line("v_and_b32 v10, s27, v9");
+    out.line(&format!("v_mul_u32_u24 v10, {STEP_BYTES}, v10"));
+    out.line(&format!("v_add_u32 v{wrec}, v10, v{wrec}"));
+
+    out.comment("the row's reference exponent less 25: the table's index is e - r + 25");
+    let mut queue = LoadQueue::default();
+    out.line("global_load_ubyte v10, v9, s[36:37]");
+    queue.issue("ref", 1);
+    out.line("v_lshlrev_b32 v11, 6, v6");
+    out.line(&format!(
+        "v_add3_u32 v{wcode}, v{wrec}, v11, {CODES_OFFSET}"
+    ));
+    out.comment("step zero's scales and the codes of this thread's half for its four slabs");
+    out.line(&format!(
+        "global_load_dwordx2 v[{scales}:{}], v{wrec}, s[6:7]",
+        scales + 1
+    ));
+    for q in 0..4 {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v{wcode}, s[6:7] offset:{}",
+            codes(q),
+            codes(q) + 3,
+            16 * q
+        ));
+    }
+    queue.issue("codes", 5);
+
+    out.comment("**The table**: thread t < 32 writes the E4M3 codes of 0, 0.5, 1, 1.5, 2, 3, 4, 6");
+    out.comment("times 2^(t - 25), rounded to nearest even, at 8t of the segment's table");
+    out.line("v_cmp_gt_u32_e32 vcc_lo, 32, v0");
+    out.line("s_and_saveexec_b32 s39, vcc_lo");
+    out.line("v_subrev_nc_u32 v11, 25, v0");
+    for (index, magnitude) in [0.5f32, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0].iter().enumerate() {
+        out.line(&format!(
+            "v_ldexp_f32 v{}, {:#010x}, v11",
+            12 + index,
+            magnitude.to_bits()
+        ));
+    }
+    out.line("v_cvt_pk_fp8_f32 v19, 0, v12");
+    out.line("v_cvt_pk_fp8_f32 v19, v13, v14 op_sel:[0,0,1]");
+    out.line("v_cvt_pk_fp8_f32 v20, v15, v16");
+    out.line("v_cvt_pk_fp8_f32 v20, v17, v18 op_sel:[0,0,1]");
+    out.line("v_lshlrev_b32 v11, 3, v0");
+    out.line(&format!("ds_store_b64 v11, v[19:20] offset:{TABLE}"));
+    out.line("s_mov_b32 exec_lo, s39");
+
+    out.comment("the wave's activation tiles: sixteen-token tiles 16 * s15 + 2 w and the next, steps * 16 tiles of 256 B");
+    out.line(&format!(
+        "s_lshl_b32 s20, s10, {}",
+        (16 * TILE_BYTES).ilog2()
+    ));
+    out.line("s_lshl_b32 s39, s15, 4");
+    out.line("s_lshl_b32 s40, s28, 1");
+    out.line("s_add_u32 s39, s39, s40");
+    out.line("s_mul_i32 s39, s39, s20");
+    out.line("s_add_u32 s40, s8, s39");
+    out.line("s_addc_u32 s41, s9, 0");
+    for i in 1..TM {
+        out.line(&format!("s_add_u32 s{}, s{}, s20", 40 + 2 * i, 38 + 2 * i));
+        out.line(&format!("s_addc_u32 s{}, s{}, 0", 41 + 2 * i, 39 + 2 * i));
+    }
+    out.line(&format!("v_lshlrev_b32 v{a_off}, 3, v1"));
+    out.line(&format!("v_mov_b32 v{read_at}, v{a_off}"));
+    out.comment("the staging store: row tile r / 16, lane (t % 2) * 16 + r % 16");
+    out.line("v_lshrrev_b32 v11, 4, v5");
+    out.line("v_lshlrev_b32 v11, 10, v11");
+    out.line("v_and_b32 v12, 15, v5");
+    out.line("v_lshl_or_b32 v12, v6, 4, v12");
+    out.line(&format!("v_lshl_add_u32 v{store_at}, v12, 3, v11"));
+    out.line("s_mov_b32 s22, 0x07070707");
+    out.line("s_mov_b32 s23, 0x80808080");
+    out.line("s_add_i32 s24, s10, -1");
+    queue.wait(&mut out, "ref");
+    out.line(&format!("v_subrev_nc_u32 v{refp}, 25, v10"));
+    for index in 0..8 * TM * TN {
+        out.line(&format!("v_mov_b32 v{}, 0", 8 + index));
+    }
+    out.line("s_wait_dscnt 0x0");
+    out.line("s_barrier_signal -1");
+    out.line("s_barrier_wait -1");
+    out.line("s_mov_b32 s21, 0");
+    out.label(".Lstep");
+    for q in 0..4 {
+        out.comment(&format!("slab {q}: the wave's activation fragments"));
+        for i in 0..TM {
+            for ks in 0..KS {
+                out.line(&format!(
+                    "global_load_dwordx2 v[{}:{}], v{a_off}, s[{}:{}] offset:{}",
+                    afrag(i, ks),
+                    afrag(i, ks) + 1,
+                    40 + 2 * i,
+                    41 + 2 * i,
+                    256 * ks
+                ));
+            }
+        }
+        queue.issue("a", TM * KS);
+        out.line(&format!("v_add_u32 v{a_off}, {}, v{a_off}", 256 * KS));
+        if q == 0 {
+            queue.wait(&mut out, "codes");
+        }
+        out.comment("the two 32-blocks' tables at e - r");
+        for u in 0..2 {
+            let block = 2 * q + u;
+            let temp = [t0, t1][u];
+            out.line(&format!(
+                "v_bfe_u32 v{temp}, v{}, {}, 8",
+                scales + block / 4,
+                8 * (block % 4)
+            ));
+            out.line(&format!("v_sub_nc_u32 v{temp}, v{temp}, v{refp}"));
+            out.line(&format!("v_med3_i32 v{temp}, v{temp}, 0, 31"));
+            out.line(&format!("v_lshlrev_b32 v{temp}, 3, v{temp}"));
+            out.line(&format!(
+                "ds_load_b64 v[{}:{}], v{temp} offset:{TABLE}",
+                table(u),
+                table(u) + 1
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        out.comment("four groups: elements 0..3 the low nibbles, 4..7 the high ones");
+        for i in 0..4 {
+            let word = codes(q) + i;
+            let (low, high) = (table(i / 2), table(i / 2) + 1);
+            let (lo, hi) = (unpacked(i), unpacked(i) + 1);
+            out.line(&format!("v_and_b32 v{t0}, s22, v{word}"));
+            out.line(&format!("v_lshrrev_b32 v{t1}, 4, v{word}"));
+            out.line(&format!("v_and_b32 v{t1}, s22, v{t1}"));
+            out.line(&format!("v_perm_b32 v{lo}, v{high}, v{low}, v{t0}"));
+            out.line(&format!("v_perm_b32 v{hi}, v{high}, v{low}, v{t1}"));
+            out.line(&format!("v_lshlrev_b32 v{t2}, 4, v{word}"));
+            out.line(&format!("v_and_or_b32 v{lo}, v{t2}, s23, v{lo}"));
+            out.line(&format!("v_and_or_b32 v{hi}, v{word}, s23, v{hi}"));
+            out.line(&format!(
+                "ds_store_b64 v{store_at}, v[{lo}:{hi}] offset:{}",
+                (q % 2) * SLAB_BYTES + i * 256
+            ));
+        }
+        if q == 3 {
+            out.comment("the next step's scales and codes, the last step's again on the last");
+            out.line("s_cmp_lt_u32 s21, s24");
+            out.line("s_cselect_b32 s39, s26, 0");
+            out.line(&format!("v_add_u32 v{wrec}, s39, v{wrec}"));
+            out.line(&format!("v_add_u32 v{wcode}, s39, v{wcode}"));
+            out.line(&format!(
+                "global_load_dwordx2 v[{scales}:{}], v{wrec}, s[6:7]",
+                scales + 1
+            ));
+            for slab in 0..4 {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{wcode}, s[6:7] offset:{}",
+                    codes(slab),
+                    codes(slab) + 3,
+                    16 * slab
+                ));
+            }
+            queue.issue("next codes", 5);
+        }
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+        queue.wait(&mut out, "a");
+        let load = |out: &mut Source, buffer: usize, ks: usize| {
+            for jj in 0..TN {
+                out.line(&format!(
+                    "ds_load_b64 v[{}:{}], v{read_at} offset:{}",
+                    wfrag(buffer, jj),
+                    wfrag(buffer, jj) + 1,
+                    (q % 2) * SLAB_BYTES + jj * KS * 256 + ks * 256
+                ));
+            }
+        };
+        load(&mut out, 0, 0);
+        for ks in 0..KS {
+            if ks + 1 < KS {
+                load(&mut out, (ks + 1) % 2, ks + 1);
+                out.line(&format!("s_wait_dscnt {TN:#x}"));
+            } else {
+                out.line("s_wait_dscnt 0x0");
+            }
+            for i in 0..TM {
+                for jj in 0..TN {
+                    let target = acc(i, jj);
+                    out.line(&format!(
+                        "v_wmma_f32_16x16x16_fp8_fp8 v[{target}:{}], v[{}:{}], v[{}:{}], v[{target}:{}]",
+                        target + 7,
+                        wfrag(ks % 2, jj),
+                        wfrag(ks % 2, jj) + 1,
+                        afrag(i, ks),
+                        afrag(i, ks) + 1,
+                        target + 7
+                    ));
+                }
+            }
+        }
+    }
+    queue.next_step();
+    out.line("s_add_u32 s21, s21, 1");
+    out.line("s_cmp_lt_u32 s21, s10");
+    out.line("s_cbranch_scc1 .Lstep");
+
+    out.comment("each value times 2^(r - 127) of its row and the scale of its token");
+    let token_scale = |i: usize| 120 + i;
+    let reference = |jj: usize| 122 + 2 * jj;
+    let factor = |jj: usize, e: usize| 136 + 8 * jj + e;
+    const _: () = assert!(122 + 2 * TN <= 136 && 136 + 8 * TN <= 194);
+    out.line(&format!("s_lshl_b32 s39, s28, {}", (TM * 16).ilog2()));
+    out.line("s_add_u32 s39, s39, s19");
+    out.line(&format!("v_add_u32 v{t0}, s39, v3"));
+    out.line(&format!("v_lshlrev_b32 v{t1}, 2, v{t0}"));
+    for i in 0..TM {
+        out.line(&format!(
+            "global_load_dword v{}, v{t1}, s[30:31] offset:{}",
+            token_scale(i),
+            64 * i
+        ));
+    }
+    out.line(&format!("v_lshlrev_b32 v{t2}, 3, v4"));
+    out.line(&format!("v_add_u32 v{t2}, s17, v{t2}"));
+    for jj in 0..TN {
+        out.line(&format!(
+            "global_load_dwordx2 v[{}:{}], v{t2}, s[36:37] offset:{}",
+            reference(jj),
+            reference(jj) + 1,
+            16 * jj
+        ));
+    }
+    out.line("s_waitcnt vmcnt(0)");
+    for jj in 0..TN {
+        for e in 0..8 {
+            out.line(&format!(
+                "v_bfe_u32 v{}, v{}, {}, 8",
+                factor(jj, e),
+                reference(jj) + e / 4,
+                8 * (e % 4)
+            ));
+            out.line(&format!("v_lshlrev_b32 v{0}, 23, v{0}", factor(jj, e)));
+        }
+    }
+    for i in 0..TM {
+        for jj in 0..TN {
+            for e in 0..8 {
+                let target = acc(i, jj) + e;
+                out.line(&format!(
+                    "v_mul_f32 v{target}, v{}, v{target}",
+                    factor(jj, e)
+                ));
+                out.line(&format!(
+                    "v_mul_f32 v{target}, v{}, v{target}",
+                    token_scale(i)
+                ));
+            }
+        }
+    }
+    out.comment("the result, token major: a lane's rows 8 * (lane / 16) + 16 jj, its token 16 i + lane % 16");
+    for i in 0..TM {
+        out.line(&format!("v_add_u32 v{t3}, {}, v{t0}", 16 * i));
+        out.line(&format!("v_mul_lo_u32 v{t3}, s11, v{t3}"));
+        out.line(&format!("v_add_u32 v{t3}, v{t2}, v{t3}"));
+        out.line(&format!("v_lshlrev_b32 v{t3}, 2, v{t3}"));
+        for jj in 0..TN {
+            let source = acc(i, jj);
+            out.line(&format!(
+                "global_store_dwordx4 v{t3}, v[{source}:{}], s[4:5] offset:{}",
+                source + 3,
+                64 * jj
+            ));
+            out.line(&format!(
+                "global_store_dwordx4 v{t3}, v[{}:{}], s[4:5] offset:{}",
+                source + 4,
+                source + 7,
+                64 * jj + 16
+            ));
+        }
+    }
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("s_endpgm");
+    let _ = WAVES;
+    out.finish()
+}
+
 /// **The shape of a decode or verify W4A8 product** (TF-P02-104 S2-3): `row_waves` waves of
 /// sixteen rows each, every wave over all of the workgroup's `token_tiles` sixteen-token tiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -44,6 +44,10 @@ pub(crate) const GEMMA4_NORM_WIDE_WIDEST: u64 = 5376;
 /// **The head norm's segments a workgroup** (one a wave) and the widest head it takes: heads of 256 and of 512.
 pub(crate) const GEMMA4_HEAD_NORM_SEGMENTS: u64 = 8;
 pub(crate) const GEMMA4_HEAD_NORM_WIDEST: u64 = 512;
+/// **Rows a workgroup of the narrow planes' MXFP4 prompt product answers** ([`Gemma4Kernel::Mxfp4W4a8Rows`], kernel-forge's
+/// `mxfp4_w4a8::ROWS_GROUP_ROWS`) and the group segment it declares (`ROWS_SEGMENT_BYTES`).
+pub(crate) const GEMMA4_W4A8_ROWS: usize = 112;
+pub(crate) const GEMMA4_W4A8_ROWS_SEGMENT: u32 = 14_592;
 /// The GELU gate's argument block and workgroup.
 const GELU_KERNARG_BYTES: u16 = 56;
 pub(crate) const GEMMA4_GELU_THREADS: u64 = 256;
@@ -200,10 +204,14 @@ pub(crate) enum Gemma4Kernel {
     /// W4A8 product's gated mode wrote (Gemma's GELU-tanh form) become the down product's E4M3 operand, the codes and
     /// scales `ActivationFp8` writes from the GELU gate's tile, bit for bit.
     HalfFp8,
+    /// **The MXFP4 prompt product over a plane too narrow for 128-row workgroups** (2026-12-08): the W4A8 product's
+    /// mode 0 at [`GEMMA4_W4A8_ROWS`] rows by 256 tokens a workgroup, the 128-row product's bits (the 31B's 5,376-row
+    /// down and output planes fill the card's workgroup processors evenly at 48 workgroups a token tile).
+    Mxfp4W4a8Rows,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 59] = [
+    pub(crate) const ALL: [Self; 60] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -263,6 +271,7 @@ impl Gemma4Kernel {
         Self::AttentionTiledFullQ16Kv2Fp8,
         Self::AttentionHeadRowsFullQ16Kv2Fp8,
         Self::HalfFp8,
+        Self::Mxfp4W4a8Rows,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -321,6 +330,7 @@ impl Gemma4Kernel {
         }
         match self {
             Self::Norm | Self::NormWide | Self::HeadNorm => GEMMA4_NORM_THREADS as u16,
+            Self::Mxfp4W4a8Rows => 256,
             Self::GeluGate => GEMMA4_GELU_THREADS as u16,
             Self::Gather | Self::ScaleAdd | Self::SoftCap => GEMMA4_ELEMENT_THREADS as u16,
             Self::Interleave => GEMMA4_INTERLEAVE_THREADS as u16,
@@ -385,7 +395,8 @@ impl Gemma4Kernel {
             Self::EmbedGatherBf16 => super::EmbedGatherBf16KernelIr::V1.kernarg_bytes,
             Self::ActivationFp8Maximum => super::MxActivationFp8MaximumKernelIr::V1.kernarg_bytes,
             Self::ActivationFp8 => super::MxActivationFp8KernelIr::V1.kernarg_bytes,
-            Self::Mxfp4W4a8 => super::Mxfp4W4a8T256KernelIr::V1.kernarg_bytes,
+            // (the 128-row product's argument block)
+            Self::Mxfp4W4a8 | Self::Mxfp4W4a8Rows => super::Mxfp4W4a8T256KernelIr::V1.kernarg_bytes,
             Self::Q40W4a8 => super::Q40W4a8T256KernelIr::V1.kernarg_bytes,
             Self::HalfFp8 => super::HalfFp8KernelIr::V1.kernarg_bytes,
             Self::Norm | Self::NormWide | Self::HeadNorm => NORM_KERNARG_BYTES,
@@ -428,6 +439,8 @@ impl Gemma4Kernel {
             Self::NormWide => 64 + 4 * GEMMA4_NORM_WIDE_WIDEST as u32 + 32,
             // a workgroup's values on their way to the tile
             Self::GeluGate => 4 * GEMMA4_GELU_THREADS as u32,
+            // two slab buffers of the workgroup's seven row tiles, then the fold table
+            Self::Mxfp4W4a8Rows => GEMMA4_W4A8_ROWS_SEGMENT,
             // the walk's exchange of partial scores, then the fold, in the same bytes
             Self::AttentionTiledFull
             | Self::AttentionTiledFullKv2
@@ -461,6 +474,7 @@ impl Gemma4Kernel {
             Self::Norm => b"tf.gemma4.norm",
             Self::NormWide => b"tf.gemma4.norm_wide",
             Self::HeadNorm => b"tf.gemma4.head_norm",
+            Self::Mxfp4W4a8Rows => b"tf.gemma4.w4a8_r112",
             Self::GeluGate => b"tf.gemma4.gelu",
             Self::Gather => b"tf.gemma4.gather",
             Self::ScaleAdd => b"tf.gemma4.scale_add",
@@ -506,6 +520,7 @@ impl Gemma4Kernel {
             Self::Norm => emitter.emit_gemma4_norm(),
             Self::NormWide => emitter.emit_gemma4_norm_wide(),
             Self::HeadNorm => emitter.emit_gemma4_head_norm(),
+            Self::Mxfp4W4a8Rows => emitter.emit_gemma4_mxfp4_w4a8_rows(),
             Self::GeluGate => emitter.emit_gemma4_gelu_gate(),
             Self::Gather => emitter.emit_gemma4_gather(),
             Self::ScaleAdd => emitter.emit_gemma4_scale_add(),

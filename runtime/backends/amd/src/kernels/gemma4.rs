@@ -1042,6 +1042,64 @@ const fn q4_0_w4a8_split_word(parts: usize, steps: usize) -> u64 {
     word
 }
 
+/// **Workgroup processors of the card the narrow planes' MXFP4 product is ruled for** (two compute units each: gfx1201's
+/// 32). A processor runs the workgroups it holds side by side, so a grid's time is its fullest processor's share.
+const fn gemma4_workgroup_processors(
+    target: crate::emitter::gemma4_program::Gemma4Target,
+) -> usize {
+    gemma4_compute_units(target) / 2
+}
+
+/// **Whether the MXFP4 eight-bit prompt product of a plane of `rows` rows runs its 112-row workgroups**
+/// ([`Gemma4Kernel::Mxfp4W4a8Rows`], 2026-12-08): where the rows are whole 112-row groups and a lone prompt's wide wave
+/// (two 256-token tiles) of them leaves the fullest workgroup processor fewer rows than 128-row groups do (Gemma 4 31B's
+/// 5,376-row down and output planes: 96 workgroups three to a processor, where 84 left twelve of the 32 a group
+/// short). Both answer a row the same bits, so the choice moves none; a function of the plane's rows and the card.
+pub(crate) const fn mxfp4_w4a8_takes_rows(rows: usize) -> bool {
+    let processors = gemma4_workgroup_processors(crate::emitter::gemma4_program::GEMMA4_TARGET);
+    let narrow = crate::emitter::gemma4_program::GEMMA4_W4A8_ROWS;
+    if rows == 0
+        || !rows.is_multiple_of(narrow)
+        || !rows.is_multiple_of(super::qwen::GEMM_MXFP4_W4A8_ROWS_PER_GROUP)
+    {
+        return false;
+    }
+    let wide = super::qwen::GEMM_MXFP4_W4A8_ROWS_PER_GROUP;
+    // the rows the fullest processor holds of a two-tile wave
+    (rows / narrow * 2).div_ceil(processors) * narrow
+        < (rows / wide * 2).div_ceil(processors) * wide
+}
+
+/// **The narrow planes' MXFP4 product in place of the 128-row W4A8 product `wide`** (its mode 0 with no accumulation,
+/// mirror or compressed exchange, over a plane [`mxfp4_w4a8_takes_rows`] takes): the same argument block over
+/// `rows / 112` workgroups a token tile. `None` for every other dispatch.
+pub(crate) fn mxfp4_w4a8_rows(wide: &Dispatch) -> Option<u32> {
+    let word = |offset: usize| {
+        wide.arguments
+            .iter()
+            .rev()
+            .find(|(at, _)| *at == offset)
+            .map_or(0, |(_, value)| *value)
+    };
+    // mode, accumulation, the compressed exchange and the mirror (kernel-forge's `mxfp4_w4a8`)
+    if wide.program != Program::Mxfp4W4a8T256
+        || [0x48, 0x50, 0x58, 0x70].into_iter().any(|at| word(at) != 0)
+    {
+        return None;
+    }
+    let tiles = usize::try_from(word(36) & 0xffff_ffff).ok()? + 1;
+    let groups = wide.workgroups as usize;
+    if !tiles.is_power_of_two() || !groups.is_multiple_of(tiles) {
+        return None;
+    }
+    let rows = groups / tiles * super::qwen::GEMM_MXFP4_W4A8_ROWS_PER_GROUP;
+    mxfp4_w4a8_takes_rows(rows)
+        .then(|| {
+            u32::try_from(rows / crate::emitter::gemma4_program::GEMMA4_W4A8_ROWS * tiles).ok()
+        })
+        .flatten()
+}
+
 /// **The `Q4_0` eight-bit product's dispatch** of the plane `dense` (at `weights`) into `output` over the E4M3 tile of
 /// `tokens` tokens (whole 256-token tiles, a power of two of them) and its token scales (`codes`, `scales`), split by
 /// [`q4_0_w4a8_parts`] over `split` (the region the load cut for the widest split plane), each token tile split as one
@@ -3239,6 +3297,15 @@ impl Gemma4Engine {
         {
             self.fp8_codes_current = true;
             for dispatch in dispatches {
+                if let Some(workgroups) = mxfp4_w4a8_rows(&dispatch) {
+                    // the narrow planes' 112-row workgroups over the 128-row product's argument block
+                    self.runner.name_next(|| {
+                        format!("{:?}W4a8R112:{}x{}", plane.kind, plane.rows, plane.columns)
+                    });
+                    let (_, block) = dense_entry(&dispatch)?;
+                    self.push(Gemma4Kernel::Mxfp4W4a8Rows, workgroups, &block)?;
+                    continue;
+                }
                 if matches!(
                     dispatch.program,
                     Program::Mxfp4W4a8T256 | Program::Q40W4a8T256
@@ -5271,7 +5338,54 @@ mod wave_tests {
 
 #[cfg(test)]
 mod split_tests {
-    use super::{q4_0_w4a8_parts, q4_0_w4a8_split_bytes, q4_0_w4a8_split_word};
+    use super::{
+        mxfp4_w4a8_rows, mxfp4_w4a8_takes_rows, q4_0_w4a8_parts, q4_0_w4a8_split_bytes,
+        q4_0_w4a8_split_word,
+    };
+    use crate::kernels::product::{Product, matrix_product, w4a8_product};
+    use crate::kernels::resident::{Kind, row_major};
+
+    /// **The 112-row workgroups take the planes that 128-row groups leave a processor short**: the 31B's 5,376 rows (a
+    /// wide wave's 96 groups three to each of 32 processors, against 84) and a rank's half of them, and 21,504 (384
+    /// against 336, twelve 112-row groups to a processor against eleven of 128); not the 16,384- and 18,432-row query
+    /// planes nor the 8,192-row ones (no whole 112-row groups), nor 4,096 (64 groups of 128 fill the card evenly).
+    /// The grid is the 128-row product's mode 0 alone, its workgroups `rows / 112` a token tile.
+    ///
+    /// **Mutation caught.** The fullest processor's rows read by its groups alone (not their rows) takes every plane
+    /// with whole 112-row groups; accumulation not refused hands an adding product a program that stores.
+    #[test]
+    fn the_narrow_planes_take_112_row_workgroups() {
+        assert!(mxfp4_w4a8_takes_rows(5376));
+        assert!(mxfp4_w4a8_takes_rows(2688));
+        assert!(mxfp4_w4a8_takes_rows(21_504));
+        for rows in [16_384, 18_432, 8192, 4096, 0, 112] {
+            assert!(!mxfp4_w4a8_takes_rows(rows), "{rows}");
+        }
+        let product = |rows: usize, tokens: usize, accumulate: bool| {
+            let half = matrix_product(Product {
+                plane: row_major(0, rows, 21_504, Kind::Mxfp4),
+                weights: 1 << 20,
+                scales: 0,
+                output: 2 << 20,
+                activation: 3 << 20,
+                tokens,
+                residual: 0,
+                accumulate,
+                narrow_long: false,
+            })
+            .expect("a tile");
+            w4a8_product(&half, 4 << 20, 5 << 20, 6 << 20).expect("W4A8")
+        };
+        assert_eq!(mxfp4_w4a8_rows(&product(5376, 256, false)), Some(48));
+        assert_eq!(mxfp4_w4a8_rows(&product(5376, 512, false)), Some(96));
+        assert_eq!(mxfp4_w4a8_rows(&product(16_384, 512, false)), None);
+        let mut adding = product(5376, 512, false);
+        adding.arguments.push((0x50, 1));
+        assert_eq!(mxfp4_w4a8_rows(&adding), None);
+        let mut gated = product(5376, 512, false);
+        gated.arguments.push((0x48, 2));
+        assert_eq!(mxfp4_w4a8_rows(&gated), None);
+    }
 
     /// **Gemma 4 31B's planes split by their rows on gfx1201's 64 units**: the 5,376-row planes (down, a sliding and
     /// a full layer's O; 42 row groups) in three parts, the wide planes (gate and up, the queries, keys and values) whole;

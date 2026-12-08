@@ -209,8 +209,8 @@ use super::{
     gemma4_attention_tiled_sliding_q32_kv16_fp8_program,
     gemma4_attention_tiled_sliding_q32_kv16_program, gemma4_gather_program,
     gemma4_gelu_gate_program, gemma4_head_norm_program, gemma4_interleave_program,
-    gemma4_norm_program, gemma4_norm_wide_program, gemma4_scale_add_program,
-    gemma4_soft_cap_program,
+    gemma4_mxfp4_w4a8_rows_program, gemma4_norm_program, gemma4_norm_wide_program,
+    gemma4_scale_add_program, gemma4_soft_cap_program,
 };
 use super::{
     graph_add_program, graph_conv_depthwise3_program, graph_conv_direct_program,
@@ -1318,6 +1318,7 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::Norm => gemma4_norm_spec(),
         Gemma4Kernel::NormWide => gemma4_norm_wide_spec(),
         Gemma4Kernel::HeadNorm => gemma4_head_norm_spec(),
+        Gemma4Kernel::Mxfp4W4a8Rows => gemma4_mxfp4_w4a8_rows_spec(),
         Gemma4Kernel::GeluGate => gemma4_gelu_gate_spec(),
         Gemma4Kernel::Gather => gemma4_gather_spec(),
         Gemma4Kernel::ScaleAdd => gemma4_scale_add_spec(),
@@ -1381,6 +1382,18 @@ fn gemma4_norm_wide_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_000f,
         source_bytes: Gemma4Kernel::NormWide.source_ir(),
         program: gemma4_norm_wide_program().to_vec(),
+    }
+}
+
+/// The MXFP4 prompt product over a narrow plane: `v0` to `v202`, twenty-six granules; the 128-row product's modes.
+fn gemma4_mxfp4_w4a8_rows_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-mxfp4-w4a8-rows-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::Mxfp4W4a8Rows.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00c_0019,
+        source_bytes: Gemma4Kernel::Mxfp4W4a8Rows.source_ir(),
+        program: gemma4_mxfp4_w4a8_rows_program().to_vec(),
     }
 }
 
@@ -6791,6 +6804,7 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-norm-v1" => Ok(gemma4_norm_spec()),
         "gfx1201-gemma4-norm-wide-v1" => Ok(gemma4_norm_wide_spec()),
         "gfx1201-gemma4-head-norm-v1" => Ok(gemma4_head_norm_spec()),
+        "gfx1201-gemma4-mxfp4-w4a8-rows-v1" => Ok(gemma4_mxfp4_w4a8_rows_spec()),
         "gfx1201-gemma4-gelu-gate-v1" => Ok(gemma4_gelu_gate_spec()),
         "gfx1201-gemma4-attention-tiled-sliding-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionTiledSliding))

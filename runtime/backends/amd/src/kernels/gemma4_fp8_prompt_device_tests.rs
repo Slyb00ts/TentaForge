@@ -887,3 +887,143 @@ fn wide_waves_of_the_fp8_prompt_products_diagnostic() {
         }
     }
 }
+
+/// **The narrow planes' 112-row MXFP4 product answers the 128-row product's bits** (2026-12-08): over the 31B's
+/// 5,376-row planes (down, a sliding and a full layer's output: 21,504, 8,192 and 16,384 columns), waves of 256 and of
+/// 512 tokens, the plane row major and in groups of 32 rows, every output value of [`Gemma4Kernel::Mxfp4W4a8Rows`]
+/// over [`mxfp4_w4a8_rows`]'s grid equals [`w4a8_product`]'s bit for bit. The codes are random bytes, one token's all
+/// NaN and one token's scale NaN; the rows past the plane's (a guard of NaN) are untouched.
+///
+/// **Mutation caught.** The workgroup's first row taken at 128 rows a group in place of 112 moves every row past the
+/// first workgroup; a wave's tokens taken at 64 a wave in place of 32 moves every token past the first wave.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_narrow_planes_product_answers_the_wide_products_bits() {
+    use super::gemma4::{mxfp4_w4a8_rows, mxfp4_w4a8_takes_rows};
+    use super::product::{w4a8_product, w4a8_references};
+    const ROWS: usize = 5376;
+    const MXFP4_STEP: usize = 136;
+    const GUARD: usize = 4096;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    assert!(mxfp4_w4a8_takes_rows(ROWS));
+    let grouped = |row_major: &[u8], columns: usize| -> Vec<u8> {
+        let steps = columns / 256;
+        let mut out = vec![0; row_major.len()];
+        for row in 0..ROWS {
+            for step in 0..steps {
+                let from = (row * steps + step) * MXFP4_STEP;
+                let to = (row / 32) * steps * MXFP4_STEP * 32
+                    + step * MXFP4_STEP * 32
+                    + (row % 32) * MXFP4_STEP;
+                out[to..to + MXFP4_STEP].copy_from_slice(&row_major[from..from + MXFP4_STEP]);
+            }
+        }
+        out
+    };
+    let mut random = Xorshift(0x5eed_0112);
+    for columns in [21_504_usize, 8192, 16_384] {
+        let row_major_plane = mxfp4_plane(ROWS, columns, columns as u64);
+        for shift in [0_u32, 5] {
+            let bytes = if shift == 0 {
+                row_major_plane.clone()
+            } else {
+                grouped(&row_major_plane, columns)
+            };
+            let weights = buffer(&context, &bytes);
+            let mut dense = row_major(0, ROWS, columns, Kind::Mxfp4);
+            dense.group_shift = shift;
+            let references = buffer(&context, &vec![0; ROWS]);
+            for tokens in [256_usize, 512] {
+                let mut codes: Vec<u8> = (0..tokens * columns)
+                    .map(|_| {
+                        let byte = (random.next() >> 24) as u8;
+                        if byte & 0x7f == 0x7f { 0x30 } else { byte }
+                    })
+                    .collect();
+                // token 77's codes all NaN (its tile: steps * 16 tiles of 256 bytes a sixteen-token group, a lane's
+                // eight bytes a token's), and token 300's scale NaN
+                for (at, code) in codes.iter_mut().enumerate() {
+                    let tile = at / (columns / 256 * 16 * 256);
+                    let lane = at % 256 / 8;
+                    if tile * 16 + lane % 16 == 77 {
+                        *code = 0x7f;
+                    }
+                }
+                let mut scales: Vec<f32> = (0..tokens)
+                    .map(|_| 1.0 / (8.0 + (random.next() % 64) as f32))
+                    .collect();
+                scales[300 % tokens] = f32::NAN;
+                let codes = buffer(&context, &codes);
+                let scales = buffer(&context, &floats(&scales));
+                let guarded = (tokens * ROWS + GUARD) * 4;
+                let wide_out = buffer(&context, &floats(&vec![f32::NAN; guarded / 4]));
+                let narrow_out = buffer(&context, &floats(&vec![f32::NAN; guarded / 4]));
+                let half = |output: u64| {
+                    matrix_product(Product {
+                        plane: dense,
+                        weights: weights.va(),
+                        scales: 0,
+                        output,
+                        activation: 0,
+                        tokens,
+                        residual: 0,
+                        accumulate: false,
+                        narrow_long: false,
+                    })
+                    .expect("a tile")
+                };
+                push(
+                    &mut runner,
+                    &w4a8_references(&half(0), references.va()).expect("the references"),
+                );
+                let wide = w4a8_product(
+                    &half(wide_out.va()),
+                    codes.va(),
+                    scales.va(),
+                    references.va(),
+                )
+                .expect("W4A8");
+                push(&mut runner, &wide);
+                let narrow = w4a8_product(
+                    &half(narrow_out.va()),
+                    codes.va(),
+                    scales.va(),
+                    references.va(),
+                )
+                .expect("W4A8");
+                let workgroups = mxfp4_w4a8_rows(&narrow).expect("the narrow planes' grid");
+                assert_eq!(workgroups as usize, ROWS / 112 * tokens / 256);
+                let (_, block) = dense_entry(&narrow).expect("the block");
+                runner
+                    .push(Gemma4Kernel::Mxfp4W4a8Rows, workgroups, &block)
+                    .expect("pushed");
+                runner.flush().expect("ran");
+                let read = |out: &MemoryBuffer| -> Vec<u32> {
+                    out.read_f32(0, guarded / 4)
+                        .expect("read")
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect()
+                };
+                let (want, got) = (read(&wide_out), read(&narrow_out));
+                let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
+                let finite = want[..tokens * ROWS]
+                    .iter()
+                    .filter(|bits| f32::from_bits(**bits).is_finite())
+                    .count();
+                println!(
+                    "narrow_planes columns={columns} shift={shift} tokens={tokens} differing={differing} finite={finite}"
+                );
+                assert_eq!(differing, 0, "{columns} {shift} {tokens}");
+                assert!(finite >= (tokens - 2) * ROWS, "{finite}");
+                assert!(
+                    got[tokens * ROWS..]
+                        .iter()
+                        .all(|bits| f32::from_bits(*bits).is_nan()),
+                    "a row past the plane written"
+                );
+            }
+        }
+    }
+}

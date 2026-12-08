@@ -446,6 +446,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         "mxfp4-w4a8-t256" => (kernels::mxfp4_w4a8::write(), "mxfp4_w4a8_t256_gfx1201_v1.s"),
         // **The Q4_0 prompt product on the eight-bit matrix instruction** (Gemma 4 31B's FP8 prompt mode).
         "q4-0-w4a8-t256" => (kernels::q4_0_w4a8::write(), "q4_0_w4a8_t256_gfx1201_v1.s"),
+        // **The MXFP4 prompt product over a plane too narrow for 128-row workgroups** (Gemma 4 31B's 5,376 rows).
+        "mxfp4-w4a8-r112-t256" => (
+            kernels::mxfp4_w4a8::write_rows(),
+            "mxfp4_w4a8_r112_t256_gfx1201_v1.s",
+        ),
         // **The W4A8 decode and verify products** (TF-P02-104 S2-3, default off): the prompt
         // product's arithmetic at the narrow shapes.
         "mxfp4-w4a8-r32-t16" => (
@@ -1296,6 +1301,7 @@ const EVERY: &[(&str, &str)] = &[
     ),
     ("mxfp4-w4a8-t256", "mxfp4_w4a8_t256"),
     ("q4-0-w4a8-t256", "q4_0_w4a8_t256"),
+    ("mxfp4-w4a8-r112-t256", "gemma4_mxfp4_w4a8_rows"),
     ("mxfp4-w4a8-r32-t16", "mxfp4_w4a8_r32_t16"),
     ("mxfp4-w4a8-r64-t16", "mxfp4_w4a8_r64_t16"),
     ("mxfp4-w4a8-r64-t64", "mxfp4_w4a8_r64_t64"),
@@ -2781,6 +2787,27 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         constant: "GEMM_MXFP4_W4A8_ROWS_PER_GROUP",
     },
     HostGeometry {
+        source: "mxfp4_w4a8_r112_t256_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/emitter/gemma4_program.rs",
+        constant: "GEMMA4_W4A8_ROWS",
+    },
+    HostGeometry {
+        source: "mxfp4_w4a8_r112_t256_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_MXFP4_BLOCK_BYTES",
+    },
+    HostGeometry {
+        source: "mxfp4_w4a8_r112_t256_gfx1201_v1.s",
+        instruction: "s_lshl_b32 s19, s15,",
+        shift: true,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_MXFP4_SHARED_TOKENS_PER_TILE",
+    },
+    HostGeometry {
         source: "mxfp4_w4a8_t256_gfx1201_v1.s",
         instruction: "s_mul_i32 s18, s10,",
         shift: false,
@@ -3168,6 +3195,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: u64::from(kernels::gemma4::NORM_WIDE_WIDEST),
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_NORM_WIDE_WIDEST",
+        },
+        HostConstant {
+            generated: kernels::mxfp4_w4a8::ROWS_SEGMENT_BYTES as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_W4A8_ROWS_SEGMENT",
         },
         HostConstant {
             generated: u64::from(kernels::gemma4::HEAD_NORM_SEGMENTS),
