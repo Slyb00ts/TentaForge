@@ -6696,6 +6696,28 @@ impl NativePrefillEngine {
                 Ok(engine.pool.table.block_limit() > limit)
             },
         )?;
+        // **A seat promised past the card backs the card first** (ADR-0069 amendment of 2026-12-08): its full lanes'
+        // promise counts the store, so the promise backed nothing; as much of what its lanes still map as the card's
+        // budget backs is backed now, as a promise from the card alone backed it, so its blocks land on the card before
+        // any of them spills and its prompt never waits for a backing (a budget short of it answers what it backed)
+        if answer.is_none()
+            && self.pool.extents.is_some()
+            && let tenta_cache::kv_table::KvTable::Whole(table) = &self.pool.table
+        {
+            let lanes = &self.pool.lanes;
+            let regions = (0..lanes.lanes()).map(|lane| lanes.region(region, lane));
+            let past = regions.clone().any(|at| table.promised_past_the_card(at));
+            let unmapped: usize = regions
+                .map(|at| {
+                    let promised = table.promised(at).unwrap_or(0);
+                    promised.saturating_sub(table.held(at).unwrap_or(0))
+                })
+                .sum();
+            let short = unmapped.saturating_sub(table.free_blocks());
+            if past && short > 0 {
+                let _ = self.back_on_demand(short)?;
+            }
+        }
         // **A promise against the host store holds every live seat's keep tail on the card** (the
         // mixed engine's rule, `SeatPool::store_promise_shortfall`): a new live seat is promised
         // only while every promised seat's keep tail fits what the card can give; nothing on a

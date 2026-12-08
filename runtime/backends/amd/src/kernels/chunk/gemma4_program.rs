@@ -310,9 +310,10 @@ impl NativePrefillEngine {
         ));
         if let tenta_cache::kv_table::KvTable::Whole(table) = &mut seat_pool.table {
             seat_lanes.hold_rings(table).map_err(io::Error::other)?;
-            // (a ring pool spills nothing yet, `spill_seat_on_word`: its seats are promised from the card alone)
+            // (a seat the card could hold whole is promised from it alone, a seat past it the store for its full
+            // lanes: ADR-0069 amendment of 2026-12-08)
             if seat_lanes.lanes() > 1 {
-                table.promise_from_the_card();
+                table.promise_the_store_past_the_card();
             }
         }
         seat_pool.lay_lanes(seat_lanes).map_err(io::Error::other)?;

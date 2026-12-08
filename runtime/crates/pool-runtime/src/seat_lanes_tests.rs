@@ -1407,13 +1407,18 @@ fn a_passs_words_are_asked_as_one() {
         .expect("one raise beside a decode row");
 }
 
-/// **A pool that spills nothing promises every lane from the card** (`BlockTable::promise_from_the_card`, the
-/// coordinator's decision of 2026-12-07): beside a store, a second seat's full lanes were promised against the store's
-/// slots its pool can never move a block to; promised from the card alone, the seat waits until the card holds it.
+/// **A seat the card could hold whole is promised from the card, a seat past it the store**
+/// (`BlockTable::promise_the_store_past_the_card`, ADR-0069 amendment of 2026-12-08): beside a store, a second seat of
+/// 4,096 positions is refused where the card holds two seats but a block (the 32-client cell's rule of 2026-12-07), and
+/// a seat whose own need passes the card is promised its full lane from the card and the store, maps its rings beside
+/// that promise, and maps past the card's free blocks once its full lane's oldest blocks went to the store; released, a
+/// seat within the card is promised from the card alone again.
 ///
-/// **Mutation caught:** the switch that leaves the store's slots in the room of a full lane, or of a ring.
+/// **Mutation caught:** the rule that leaves the store in a full lane's room for a seat the card holds, a seat read
+/// past the card against the backed limit, a seat past the card refused the store, or its rings' room taking its full
+/// lane's whole promise off the card.
 #[test]
-fn a_pool_that_spills_nothing_promises_every_lane_from_the_card() {
+fn a_seat_past_the_card_is_promised_the_store_and_one_within_it_the_card() {
     let lanes = gemma(2, 2, 256);
     let total: usize = 4_096;
     let prompt_ring = ring_blocks(1_024, 256, LANE_BLOCK);
@@ -1421,19 +1426,78 @@ fn a_pool_that_spills_nothing_promises_every_lane_from_the_card() {
         .filter(|&lane| lanes.window(lane).is_some())
         .count();
     let full = lanes.lanes() - rings;
+    let full_lane = (0..lanes.lanes())
+        .find(|&lane| lanes.window(lane).is_none())
+        .expect("a full lane");
     let seat = rings * prompt_ring + full * total.div_ceil(LANE_BLOCK);
     let promised = |card_only: bool| {
         let mut table = table(&lanes, 8_192, 2 * seat - 1);
         table.add_store(4 * seat).expect("a store");
         lanes.hold_rings(&mut table).expect("rings");
         if card_only {
-            table.promise_from_the_card();
+            table.promise_the_store_past_the_card();
+            // (a pool backed on demand: its limit starts at nothing and grows as its seats are backed, so the limit is
+            // never the card's measure of a seat past it: backed for its rings alone, a seat within the card is
+            // refused, not promised the store)
+            table
+                .limit_blocks(rings * prompt_ring + 1)
+                .expect("the rings backed");
+            assert!(lanes.reserve(&mut table, 0, total).is_err(), "unbacked");
+            table.limit_blocks(2 * seat - 1).expect("backed");
         }
         lanes.reserve(&mut table, 0, total).expect("the first seat");
         lanes.reserve(&mut table, 1, total).is_ok()
     };
     assert!(promised(false), "counted against the store");
     assert!(!promised(true), "the card holds two seats but a block");
+    // **one seat past the card**: a card that holds its rings and half its full lane, a store that holds the rest
+    let long: usize = 8_192;
+    let full_blocks = long.div_ceil(LANE_BLOCK);
+    let card = rings * prompt_ring + full_blocks / 2;
+    let mut table = table(&lanes, long, card);
+    table.add_store(full_blocks).expect("a store");
+    let mut lanes = lanes;
+    lanes.hold_rings(&mut table).expect("rings");
+    table.promise_the_store_past_the_card();
+    lanes
+        .reserve(&mut table, 0, long)
+        .expect("a seat past the card");
+    let region = lanes.region(0, full_lane);
+    assert_eq!(table.promised(region).expect("promised"), full_blocks);
+    // its first word maps every lane: its rings find their blocks beside its full lane's promise, which the store holds
+    lanes
+        .map_and_rows(&mut table, 0, 256)
+        .expect("the rings beside the full lane's promise");
+    // its full lane maps the card's free blocks past its rings, its oldest blocks go to the store, and it maps on past
+    // the card's blocks
+    let half = (full_blocks / 2) * LANE_BLOCK;
+    table
+        .map_and_rows(&[(region, half)])
+        .expect("the card's half");
+    let moved: usize = table
+        .spill_in_order(&[(region, full_blocks / 2)], full_blocks / 2)
+        .expect("spilled")
+        .iter()
+        .map(|(_, blocks)| blocks.len())
+        .sum();
+    assert_eq!(moved, full_blocks / 2);
+    table
+        .map_and_rows(&[(region, long)])
+        .expect("past the card");
+    // released, a seat within the card is the card's alone again: beside another seat's blocks it waits, the store's
+    // free slots counting nothing
+    lanes.release(&mut table, 0).expect("released");
+    lanes
+        .reserve(&mut table, 0, long / 4)
+        .expect("a short seat");
+    table
+        .map_and_rows(&[(region, long / 4)])
+        .expect("its full lane");
+    let within = (card - 1 - rings * prompt_ring) * LANE_BLOCK;
+    assert!(
+        lanes.reserve(&mut table, 1, within).is_err(),
+        "a seat within the card promised against the store"
+    );
 }
 
 /// **A lone prompt's wide word promises its rings for that run alone** (`SeatLanes::widen`, the ADR-0013 amendment of

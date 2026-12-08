@@ -689,9 +689,14 @@ pub struct BlockTable {
     /// a disk under a one-memory device. Its slots are then promised to one region at a time,
     /// the one whose own need passes the card ([`Self::tiered`]).
     store_is_the_tier: bool,
-    /// **Whether every promise is the card's alone** ([`Self::promise_from_the_card`]): a pool that cannot move
-    /// its blocks to the store yet counts no store slot, deep slot or spill as room.
+    /// **Whether a promise is the card's alone unless its seat passes the card**
+    /// ([`Self::promise_the_store_past_the_card`]): such a pool counts no store slot, deep slot or spill as room for a
+    /// seat the card could hold whole, and the store for the regions of [`Self::past_card`] alone.
     card_only: bool,
+    /// **The regions promised past the card** on a table that promises from the card ([`Self::card_only`]), in
+    /// ascending order: a seat's lanes that are not rings, where the seat's whole need passes the card's range
+    /// ([`Self::reserve_together`]); for the life of their promise. Empty on every other table.
+    past_card: Vec<usize>,
     /// **The most blocks the pool's budget can ever back on the card**, said with
     /// [`Self::hold_the_store_for_one_region`]: what "the card" is to that rule. A table may
     /// address far more than its budget backs (the Apple GPU's is its whole addressable range,
@@ -1111,6 +1116,7 @@ impl BlockTable {
             staged: Vec::new(),
             store_is_the_tier: false,
             card_only: false,
+            past_card: Vec::new(),
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
             tiered: None,
@@ -1470,6 +1476,7 @@ impl BlockTable {
             staged: Vec::new(),
             store_is_the_tier: false,
             card_only: false,
+            past_card: Vec::new(),
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
             tiered: None,
@@ -2081,8 +2088,20 @@ impl BlockTable {
             .filter(|(other, _)| *other != index)
             .map(|(_, (reserved, filled))| reserved.saturating_sub(*filled))
             .sum();
-        if self.card_only {
-            return (self.free_blocks().saturating_sub(promised), 0);
+        if self.card_only && self.past_card.binary_search(&index).is_err() {
+            // (the regions promised past the card take of the card only what the store's free slots cannot hold of
+            // their unmapped promise: taken whole, a seat's own ring found no block beside its full lane's promise)
+            let past: usize = self
+                .past_card
+                .iter()
+                .filter(|&&other| other != index)
+                .map(|&other| {
+                    let reserved = self.reserved.get(other).copied().unwrap_or(0);
+                    reserved.saturating_sub(self.filled.get(other).copied().unwrap_or(0))
+                })
+                .sum();
+            let taken = promised - past + past.saturating_sub(self.store_free.len());
+            return (self.free_blocks().saturating_sub(taken), 0);
         }
         let free = self.free_blocks() + self.store_free.len();
         if self.deep_slots == 0 {
@@ -2151,19 +2170,19 @@ impl BlockTable {
                     .iter()
                     .filter(|&&entry| !self.is_store(entry) && holders(entry) > 1)
                     .count();
-            } else {
+            } else if !self.card_only || self.past_card.binary_search(&region).is_ok() {
+                // (a table that promises from the card spills for a ring only the blocks of the regions promised past
+                // it: a seat past the card makes its own rings' room so)
                 spillable += row
                     .iter()
                     .filter(|&&entry| !self.is_store(entry) && holders(entry) == 1)
                     .count();
             }
         }
-        let spills = if self.card_only {
-            0
-        } else {
-            spillable.min(self.store_free.len())
-        };
-        (taken, self.free_blocks() + spills)
+        (
+            taken,
+            self.free_blocks() + spillable.min(self.store_free.len()),
+        )
     }
 
     /// **The store slots a sink can free for a spill**: the slots the row of an unpromised region
@@ -2312,6 +2331,15 @@ impl BlockTable {
             .div_ceil(self.geometry.block_positions())
             .min(self.blocks_per_region());
         let held = self.filled.get(index).copied().unwrap_or(0);
+        // **on a table that promises from the card, a region past the card is promised the store** (ADR-0069 amendment
+        // of 2026-12-08): decided here for a region promised alone, by its seat where several are promised as one
+        // ([`Self::reserve_together`]), for the life of its promise
+        let past = self.card_only
+            && needed != 0
+            && (self.past_card.binary_search(&index).is_ok()
+                || (decides && needed > self.card_blocks()));
+        let was_past = self.past_card.binary_search(&index).is_ok();
+        self.set_past_card(index, past);
         // **one region whose own need passes the card and the store together is staged**
         // (decision 8; only on a table with a stage window, one at a time, for the life of its
         // promise): its oldest blocks are promised deep slots and stay there while it steps
@@ -2319,7 +2347,7 @@ impl BlockTable {
         // window is not staged: it is promised as every other region, its deep blocks rising
         // first)
         let stages = self.stage_window != 0
-            && !self.card_only
+            && (!self.card_only || past)
             && needed != 0
             && (self.staged.contains(&index)
                 || (decides
@@ -2357,12 +2385,14 @@ impl BlockTable {
         if wanted > room {
             // (nothing changes on a refusal: the tier is whose it was)
             self.tiered = was_tiered;
+            self.set_past_card(index, was_past);
             return Err(CapacityRefusal::PoolExhausted { wanted, free: room });
         }
         // **a live ring is promised from the card alone** ([`Self::ring_card_room`]): the room above counts the store's
         // free slots, which a ring never maps
         if let Some((ring_wanted, card)) = self.ring_card_short(index, needed) {
             self.tiered = was_tiered;
+            self.set_past_card(index, was_past);
             return Err(CapacityRefusal::PoolExhausted {
                 wanted: ring_wanted,
                 free: card,
@@ -2374,6 +2404,7 @@ impl BlockTable {
             let (lacks, card) = self.tier_floor_room(index, needed);
             if lacks > card {
                 self.tiered = was_tiered;
+                self.set_past_card(index, was_past);
                 return Err(CapacityRefusal::PoolExhausted {
                     wanted: lacks,
                     free: card,
@@ -2395,6 +2426,7 @@ impl BlockTable {
                     *promise = before;
                 }
                 self.tiered = was_tiered;
+                self.set_past_card(index, was_past);
                 return Err(CapacityRefusal::PoolExhausted {
                     wanted: wanted + (taken - room),
                     free: wanted,
@@ -2415,6 +2447,34 @@ impl BlockTable {
         Ok(())
     }
 
+    /// **Whether `region` is promised past the card** ([`Self::promise_the_store_past_the_card`]): its promise counts the
+    /// store, so a pool backed on demand backs the card's part of it itself (a promise from the card alone backed it).
+    #[must_use]
+    pub fn promised_past_the_card(&self, region: usize) -> bool {
+        self.geometry
+            .region(region)
+            .is_ok_and(|region| self.past_card.binary_search(&region.index()).is_ok())
+    }
+
+    /// Puts region `index` in or out of [`Self::past_card`].
+    fn set_past_card(&mut self, index: usize, past: bool) {
+        match (self.past_card.binary_search(&index), past) {
+            (Err(at), true) => self.past_card.insert(at, index),
+            (Ok(at), false) => {
+                self.past_card.remove(at);
+            }
+            _ => {}
+        }
+    }
+
+    /// **The card's blocks for a promise past it** ([`Self::promise_the_store_past_the_card`]): its whole range, never
+    /// the limit in force. A pool backed on demand starts at a limit of zero and moves it with every extent backed or
+    /// given back (the review of 2026-12-08), so a seat read against the limit was past the card at every start and after
+    /// every trim, and a 32-client ramp was promised against the store again.
+    fn card_blocks(&self) -> usize {
+        self.card_range()
+    }
+
     /// **Promises several regions as one** (a seat's lanes, ADR-0069 amendment of 2026-12-05, decision 5): each
     /// `(region, positions)` as [`Self::reserve`]. A refusal puts back every promise and the table's stage
     /// and tier (the staged regions, the tiered region and its bound of writes) exactly as they stood, so a refusal
@@ -2429,8 +2489,12 @@ impl BlockTable {
         if let [(region, positions)] = promises {
             return self.reserve(*region, *positions);
         }
-        let (staged, tiered, tiered_writes) =
-            (self.staged.clone(), self.tiered, self.tiered_writes);
+        let (staged, tiered, tiered_writes, past_card) = (
+            self.staged.clone(),
+            self.tiered,
+            self.tiered_writes,
+            self.past_card.clone(),
+        );
         let mut before = Vec::with_capacity(promises.len());
         let mut needs = Vec::with_capacity(promises.len());
         for &(region, positions) in promises {
@@ -2442,7 +2506,19 @@ impl BlockTable {
             let ring = self.rings.get(index).copied().unwrap_or(false);
             needs.push((index, needed, ring));
         }
-        if self.stage_window != 0 && self.staged.is_empty() && !self.card_only {
+        // **a seat whose whole need passes the card is promised the store** (ADR-0069 amendment of 2026-12-08) on a table
+        // that promises from the card: its lanes that are not rings, for the life of their promise; the rings stay the
+        // card's, and a seat the card could hold whole is promised from it alone, as before
+        let past = self.card_only && {
+            let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
+            need > self.card_blocks()
+        };
+        if self.card_only {
+            for &(index, needed, ring) in &needs {
+                self.set_past_card(index, past && needed != 0 && !ring);
+            }
+        }
+        if self.stage_window != 0 && self.staged.is_empty() && (!self.card_only || past) {
             let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
             let members: Vec<usize> = needs
                 .iter()
@@ -2477,7 +2553,8 @@ impl BlockTable {
                         *promise = blocks;
                     }
                 }
-                (self.staged, self.tiered, self.tiered_writes) = (staged, tiered, tiered_writes);
+                (self.staged, self.tiered, self.tiered_writes, self.past_card) =
+                    (staged, tiered, tiered_writes, past_card);
                 return Err(refusal);
             }
         }
@@ -4977,13 +5054,17 @@ impl BlockTable {
         Ok((MappedRow { at, row, region }, returned))
     }
 
-    /// **Promises every region from the card alone** (until the pool can spill): a pool whose seats' blocks cannot
-    /// move to the store (AMD's Gemma 4 ring lanes, 2026-12-07) counts no store slot, deep slot or spill as room, and
-    /// stages no region, so a seat is admitted only where the card can feed its steps. Counted against the store,
-    /// Gemma 4 31B's 32 clients on one R9700 seated more seats than the card held after a 1/8/16 ladder: their prompt
-    /// chunks then waited 171 times for room the store could never give, and the cell ran at 90 tokens a second where
-    /// a cold start ran at 105 to 114.
-    pub fn promise_from_the_card(&mut self) {
+    /// **Promises a seat the card could hold whole from the card alone, and a seat past the card the store** (AMD's
+    /// Gemma 4 ring lanes; ADR-0069 amendment of 2026-12-08). Such a seat's promise counts no store slot, deep slot or
+    /// spill as room, and it is staged nowhere, so a seat is admitted only where the card can feed its steps: counted
+    /// against the store, Gemma 4 31B's 32 clients on one R9700 (2026-12-07) seated more seats than the card held after a
+    /// 1/8/16 ladder, their prompt chunks then waited 171 times for room, and the cell ran at 90 tokens a second where a
+    /// cold start ran at 105 to 114. A seat whose whole need (rings and full lanes, [`Self::reserve_together`]) passes
+    /// the card's blocks ([`Self::card_blocks`]) is promised its full lanes from the card and the store together (and
+    /// the stage below it where a disk tier is), as every region of a table without this rule is, so a request whose own
+    /// window passes the card is served from the store where it was refused: its rings stay the card's, and the room road
+    /// spills its full lanes' oldest blocks. A ring's room counts the spills of those lanes alone.
+    pub fn promise_the_store_past_the_card(&mut self) {
         self.card_only = true;
     }
 
