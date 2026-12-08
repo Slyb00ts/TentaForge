@@ -1,13 +1,13 @@
 // =============================================================================
 // File: route.rs
-// Description: The router of Flash-Next's routed feed-forward on the host (ADR-0066 §1, ADR-0068 §2): the top ten of 512 logits by value with ties to the lower expert, the renormalised softmax weights, the sigmoid shared gate, and each rank's expert table, row list, routes and weights for the W4A8 programs, experts owned by rank `e mod N`.
+// Description: The router of Flash-Next's routed feed-forward on the host (ADR-0066 §1, ADR-0068 §2 and its amendment of 2026-12-08): the family's one router rule of tenta-schedule, the sigmoid shared gate, and each rank's expert table, row list, routes and weights for the W4A8 programs, experts owned by rank `e mod N`.
 // Example: let routed = route_rows(&logits, rows, &RouterShape { .. }); let tables = routed.rank(0, 2, ..);
 // =============================================================================
 
 //! **The router runs where its logits land** (TF-P02-138 F3b): the card writes each row's 512
-//! router logits and the shared gate's logit into host pages, the host chooses and weighs exactly
-//! as ADR-0066 §1 defines it (selection on the raw logits, `m` the largest chosen logit,
-//! `e_i = exp(f32(l_i − m))`, `p_i = e_i / Σ_chosen e` in ascending expert order), and writes each
+//! router logits and the shared gate's logit into host pages, the host chooses and weighs by the
+//! family's one router rule (`tenta_schedule::routed::route_row`: softmax over every expert, the top
+//! k probabilities, the chosen renormalised, ADR-0068 amendment of 2026-12-08), and writes each
 //! rank's tables for the next segment. A row's choice and weights are its own; the tables only
 //! group the rows by expert, which moves no bit (the products are a row's own, the combine adds a
 //! row's experts in ascending order).
@@ -31,50 +31,17 @@ pub struct RowRoute {
     pub shared_gate: f32,
 }
 
-/// `a` ranks above `b`: a number above every NaN, a larger value first, the lower index on ties.
-fn ranks_above(a: (usize, f32), b: (usize, f32)) -> bool {
-    match (a.1.is_nan(), b.1.is_nan()) {
-        (false, true) => true,
-        (true, false) => false,
-        (true, true) => a.0 < b.0,
-        (false, false) => a.1 > b.1 || (a.1 == b.1 && a.0 < b.0),
-    }
-}
-
-/// **The route of one row** from its `experts` logits and the shared gate's logit.
+/// **The route of one row** from its `experts` logits and the shared gate's logit: the family's one router rule,
+/// `tenta_schedule::routed::route_row` (softmax over every expert in `f32`, the top `top_k` probabilities with ties to
+/// the lower expert, the chosen renormalised, in ascending expert order), and the shared gate's sigmoid as the host
+/// computes it.
 #[must_use]
 pub fn route_row(logits: &[f32], shared_logit: f32, shape: RouterShape) -> RowRoute {
-    let mut chosen: Vec<(usize, f32)> = Vec::with_capacity(shape.top_k + 1);
-    for (index, value) in logits.iter().copied().enumerate().take(shape.experts) {
-        let candidate = (index, value);
-        let at = chosen
-            .iter()
-            .position(|held| ranks_above(candidate, *held))
-            .unwrap_or(chosen.len());
-        if at < shape.top_k {
-            chosen.insert(at, candidate);
-            chosen.truncate(shape.top_k);
-        }
-    }
-    let top = chosen
-        .iter()
-        .map(|(_, value)| *value)
-        .fold(f32::NEG_INFINITY, |held, value| {
-            if value.is_nan() || held.is_nan() {
-                f32::NAN
-            } else {
-                held.max(value)
-            }
-        });
-    chosen.sort_by_key(|(index, _)| *index);
-    let exponentials: Vec<f32> = chosen
-        .iter()
-        .map(|(_, value)| f64::from(*value - top).exp() as f32)
-        .collect();
-    let total = exponentials.iter().fold(0.0_f32, |sum, value| sum + value);
+    let logits = logits.get(..shape.experts).unwrap_or(logits);
+    let pick = tenta_schedule::routed::route_row(logits, shape.top_k);
     RowRoute {
-        experts: chosen.iter().map(|(index, _)| *index as u32).collect(),
-        weights: exponentials.iter().map(|value| value / total).collect(),
+        experts: pick.experts,
+        weights: pick.weights,
         shared_gate: (1.0 / (1.0 + (-f64::from(shared_logit)).exp())) as f32,
     }
 }
@@ -242,8 +209,8 @@ mod tests {
     };
 
     #[test]
-    fn the_largest_logits_are_chosen_ties_to_the_lower_expert() {
-        let route = route_row(&[0.5, 2.0, 2.0, -1.0, f32::NAN, 2.0, 0.1, 1.9], 0.0, SHAPE);
+    fn the_largest_probabilities_are_chosen_ties_to_the_lower_expert() {
+        let route = route_row(&[0.5, 2.0, 2.0, -1.0, 0.3, 2.0, 0.1, 1.9], 0.0, SHAPE);
         assert_eq!(route.experts, [1, 2, 5]);
         let third = 1.0_f32 / 3.0;
         assert!(
@@ -253,15 +220,21 @@ mod tests {
                 .all(|weight| (*weight - third).abs() < 1e-7)
         );
         assert_eq!(route.shared_gate, 0.5);
-        let route = route_row(
-            &[f32::NAN, f32::NAN, 1.0, f32::NAN, 0.0, 0.0, 0.0, 0.0],
-            0.0,
-            RouterShape {
-                experts: 8,
-                top_k: 6,
-            },
+        let shared =
+            tenta_schedule::routed::route_row(&[0.5, 2.0, 2.0, -1.0, 0.3, 2.0, 0.1, 1.9], 3);
+        assert_eq!(
+            (route.experts, route.weights),
+            (shared.experts, shared.weights)
         );
-        assert_eq!(route.experts, [0, 2, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn a_nan_logit_reaches_every_weight_of_its_row() {
+        // the softmax over every expert sums a NaN into every probability, so the row's weights carry it to the
+        // no-token pick (CLAUDE.md: a NaN propagates on every road)
+        let route = route_row(&[0.5, 2.0, 2.0, -1.0, f32::NAN, 2.0, 0.1, 1.9], 0.0, SHAPE);
+        assert_eq!(route.experts.len(), 3);
+        assert!(route.weights.iter().all(|weight| weight.is_nan()));
     }
 
     #[test]
