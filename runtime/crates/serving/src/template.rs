@@ -429,7 +429,11 @@ mod tests {
     /// a request that names no reasoning renders here), 48 and 17 (Bielik 7B). A change of the template engine that moves the
     /// whitespace of every prompt (the `trim_blocks` / `lstrip_blocks` rule OLMoE needs, ADR-0066
     /// slice S9) changes one of these strings.
-    const DECLARED: [(&str, &str, &str, &str, [&str; 2]); 3] = [
+    ///
+    /// **Qwen4-35B-A3B's** (2026-12-08, the subset's dictionary literal, `sort(attribute=…)`, a list's `+`, the
+    /// `generation` block and `in` answering as Python for a key not supplied) are llama.cpp `cb82de9b`'s `/apply-template`
+    /// answers on the file, asked with no template arguments: the template's own default, reasoning effort `high`.
+    const DECLARED: [(&str, &str, &str, &str, [&str; 2]); 4] = [
         (
             "olmoe",
             include_str!("testdata/olmoe-1b-7b-0924-instruct.chat_template.jinja"),
@@ -460,12 +464,46 @@ mod tests {
                 "<s><|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n",
             ],
         ),
+        (
+            "qwen4-35b-a3b",
+            include_str!("testdata/qwen4-35b-a3b.chat_template.jinja"),
+            "",
+            "<|im_end|>",
+            [
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think></think>Paris.<|im_end|>\n<|im_start|>user\nAnd of Poland?<|im_end|>\n<|im_start|>assistant\n<think>",
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n<think>",
+            ],
+        ),
     ];
+
+    /// **Qwen4-35B-A3B's template renders a long conversation under the content's budget**: it grows its message list
+    /// one `order.messages + [message]` at a time, so a join or a replaced namespace value left charged would make the
+    /// charge the square of the conversation (96 turns of 8 KB were refused before the join released its bytes and an
+    /// assignment the value it replaced).
+    #[test]
+    fn qwen4s_template_renders_a_long_conversation_under_its_budget() {
+        let bundle = ContentHash::new(
+            tenta_core_types::SchemaId::new("test-bundle", 1).expect("schema"),
+            [7; 32],
+        );
+        let (_, source, bos, eos, _) = DECLARED
+            .iter()
+            .find(|declared| declared.0 == "qwen4-35b-a3b")
+            .expect("the pinned template");
+        let template = ModelDeclaredTemplate::from_source(source, bos, eos, bundle)
+            .expect("the declared template renders");
+        let text = "x".repeat(8192);
+        let turns: Vec<PromptTurn> = (0..96)
+            .map(|turn| PromptTurn::of(if turn % 2 == 0 { "user" } else { "assistant" }, &text))
+            .collect();
+        let prompt = template.render(&turns).expect("96 turns of 8 KB render");
+        assert!(prompt.as_str().len() > 96 * 8192);
+    }
 
     /// **A following turn's prompt begins with this turn's conversation rendered without its generation prompt**:
     /// the premise the entry's stable prefix stands on (`crate::entry::stable_prefix_of`), held on every declared
-    /// template the suite carries as a file's own bytes (OLMoE-1B-7B Instruct, Qwen3.5 0.8B, Bielik 7B, Qwen 3.8
-    /// 27B; Gemma 4 E2B's from its file in [`gemma4s_own_template_renders_as_llama_cpp_and_holds_a_long_chat`]),
+    /// template the suite carries as a file's own bytes (OLMoE-1B-7B Instruct, Qwen3.5 0.8B, Bielik 7B, Qwen4-35B-A3B,
+    /// Qwen 3.8 27B; Gemma 4 E2B's from its file in [`gemma4s_own_template_renders_as_llama_cpp_and_holds_a_long_chat`]),
     /// thinking on and off, and for the templates that read `tools` with a function declared. The rows: one
     /// turn to the next; a conversation with an EARLIER assistant turn standing when a later one arrives; and, with
     /// tools, an assistant turn that CALLED a function followed by the tool's result turn (the Qwen templates'
@@ -507,7 +545,7 @@ mod tests {
         let (rows, diverging, think_block_seen) = stable_prefix_rows(all);
         assert_eq!(
             (rows, diverging),
-            (28, 2),
+            (38, 2),
             "a template or a row left the table"
         );
         assert!(

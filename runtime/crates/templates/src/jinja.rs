@@ -28,6 +28,7 @@
 //! | iteration | `{% for name in expr %}` … `{% endfor %}`, and `{% for k, v in expr %}` |
 //! | binding | `{% set name = expr %}`, `{% set namespace.attribute = expr %}` and `{% set name %}` … `{% endset %}` |
 //! | macro | `{% macro name(param, param=default) %}` … `{% endmacro %}` |
+//! | assistant mark | `{% generation %}` … `{% endgeneration %}`: its body as written (`transformers` marks the assistant's tokens with it; a prompt has no mask) |
 //! | comment | `{# … #}` |
 //! | whitespace control | `{{-`, `-}}`, `{%-`, `-%}`, `{#-`, `-#}` |
 //!
@@ -50,13 +51,14 @@
 //! 3. `and`
 //! 4. `not`
 //! 5. `==` `!=` `<` `>` `<=` `>=` `in` `not in` `is` `is not`
-//! 6. `+` `-` (text joins text, a number adds a number, and a mixed pair is a refusal)
+//! 6. `+` `-` (text joins text, a list joins a list, a number adds a number, and a mixed pair is a refusal)
 //! 7. `~` (joins the printed form of both sides)
 //! 8. unary `-`
 //! 9. `|` filters
 //! 10. `.name`, `['key']`, `[0]`, `[a:b:c]`, `name(args)`, `.method(args)`
 //!
-//! There is no `*`, `/`, `//`, `%` or `**`; no dictionary literal (a list literal `[a, b]` is here); and
+//! There is no `*`, `/`, `//`, `%` or `**`. A list literal `[a, b]` and a dictionary literal `{'a': b}` are here (a
+//! dictionary's keys are text; a key written twice keeps its first place and its last value, as Python's); and
 //! the only callable things are the named functions below and the macros the template itself defined.
 //! `and` and `or` answer the operand that decided them, as Python does; `==` compares by value, never
 //! by whose bytes a text is. A subscript of a key a map lacks is an unsupplied name (below), as
@@ -66,7 +68,7 @@
 //!
 //! | closed set | members | anything else |
 //! |---|---|---|
-//! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` `dictsort` `map` `list` | [`TemplateRefusal::UnknownFilter`] |
+//! | filters | `trim` `upper` `lower` `length` `default` `string` `tojson` `items` `safe` `dictsort` `map` `list` `sort` | [`TemplateRefusal::UnknownFilter`] |
 //! | tests | `defined` `undefined` `none` `string` `mapping` `iterable` `sequence` `true` `false` `boolean` | [`TemplateRefusal::UnknownTest`] |
 //! | functions | `namespace` `raise_exception` `range` | [`TemplateRefusal::UnknownCallable`] |
 //! | methods | `startswith` `endswith` `split` `strip` `lstrip` `rstrip` on text, `get` on a map | [`TemplateRefusal::UnknownCallable`] |
@@ -490,6 +492,11 @@ enum Filter {
     Map,
     /// A list as itself: what `map` answers is already a list, so `| list` keeps it.
     List,
+    /// `sort` and `sort(attribute='key')`: a list ordered by its items, or by each map item's key, stable, text compared
+    /// without case (Jinja's default, `case_sensitive=false`), a boolean as Python's number. Every key must be text or
+    /// every key a number; `reverse` and `case_sensitive` are not here. Qwen4-35B-A3B's template orders a turn's pending
+    /// items by their `position` this way.
+    Sort,
 }
 
 impl Filter {
@@ -506,6 +513,7 @@ impl Filter {
         ("dictsort", Self::DictSort),
         ("map", Self::Map),
         ("list", Self::List),
+        ("sort", Self::Sort),
     ];
 
     fn parse(name: &str) -> TemplateResult<Self> {
@@ -525,6 +533,13 @@ impl Filter {
             _ => 0,
         }
     }
+}
+
+/// **What `sort` compares an item by**: a number (a boolean as Python's 0 or 1), or text lowered.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Number(i64),
+    Text(String),
 }
 
 /// The closed test set: what may follow `is` or `is not`.
@@ -701,6 +716,8 @@ enum Node {
     Name(String),
     /// A parenthesised comma-separated list, or a list literal `[a, b]`: a list of its items.
     Tuple(Vec<Node>),
+    /// A dictionary literal `{k: v, ...}`: its keys (text) and values in the order written.
+    Map(Vec<(Node, Node)>),
     Attribute {
         base: Box<Node>,
         name: String,
@@ -927,7 +944,7 @@ fn tokenize(source: &str, session: &mut SandboxSession) -> TemplateResult<Vec<To
                 at: tag_at,
                 reason: "opens a tag with nothing after it",
             })?;
-        let end = inner.find(close).ok_or(TemplateRefusal::MalformedSource {
+        let end = tag_end(inner, close, kind).ok_or(TemplateRefusal::MalformedSource {
             at: tag_at,
             reason: "opens a tag the source never closes",
         })?;
@@ -994,6 +1011,36 @@ fn tokenize(source: &str, session: &mut SandboxSession) -> TemplateResult<Vec<To
     Ok(tokens)
 }
 
+/// **Where a tag's `close` stands in `inner`**: as Jinja's lexer reads it, the first `close` outside a quoted text and
+/// outside any open `{`, so `{{ {'a': {'b': 1}} }}` ends at its last `}}`. A comment's end is its first `close`.
+fn tag_end(inner: &str, close: &str, kind: TagKind) -> Option<usize> {
+    if kind == TagKind::Comment {
+        return inner.find(close);
+    }
+    let bytes = inner.as_bytes();
+    let (mut depth, mut quote, mut at) = (0_usize, None::<u8>, 0_usize);
+    while let Some(&byte) = bytes.get(at) {
+        if let Some(open) = quote {
+            if byte == b'\\' {
+                at = at.saturating_add(1);
+            } else if byte == open {
+                quote = None;
+            }
+        } else if depth == 0 && inner.get(at..).is_some_and(|rest| rest.starts_with(close)) {
+            return Some(at);
+        } else {
+            match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'{' => depth = depth.saturating_add(1),
+                b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        at = at.saturating_add(1);
+    }
+    None
+}
+
 /// Removes the `bytes` of spaces and tabs that end the text token before a block or comment tag
 /// standing alone on its line (`lstrip_blocks`).
 fn strip_previous_indent(tokens: &mut Vec<Token>, bytes: usize) {
@@ -1031,7 +1078,7 @@ fn trim_previous_text(tokens: &mut Vec<Token>) {
 /// The two-character symbols, tried before the one-character ones so `==` never lexes as two `=`.
 const LONG_SYMBOLS: &[&str] = &["==", "!=", "<=", ">="];
 const SHORT_SYMBOLS: &[&str] = &[
-    "(", ")", "[", "]", ",", ".", "|", "+", "-", "~", ":", "<", ">", "=",
+    "(", ")", "[", "]", "{", "}", ",", ".", "|", "+", "-", "~", ":", "<", ">", "=",
 ];
 
 /// The escapes a quoted literal may hold. Anything else is a refusal, never the character itself.
@@ -1127,8 +1174,6 @@ const fn why_this_character_is_not_in_the_subset(character: char) -> &'static st
         }
         '/' => "writes `/`, and this subset has no division",
         '%' => "writes `%`, and this subset has no modulo",
-        '{' => "writes a dictionary literal, which this subset has none of",
-        '}' => "closes a dictionary literal, which this subset has none of",
         '!' => "writes `!` outside `!=`, and this subset has no other use for it",
         '&' | '^' => "writes a bitwise operator, which this subset has none of",
         '@' | '$' | '?' | '#' | ';' | '\\' | '`' => {
@@ -1524,11 +1569,17 @@ fn parse_filtered(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
         let filter = Filter::parse(name)?;
         let mut arguments = Vec::new();
         if parser.take_symbol("(") {
-            arguments = parse_positional_arguments(parser, depth.saturating_add(1))?;
+            arguments = if filter == Filter::Sort {
+                parse_sort_attribute(parser, depth.saturating_add(1))?
+            } else {
+                parse_positional_arguments(parser, depth.saturating_add(1))?
+            };
         }
-        // `default(value, true)` also replaces a value that tests false (Jinja's `boolean` argument)
+        // `default(value, true)` also replaces a value that tests false (Jinja's `boolean` argument); `sort` takes its
+        // attribute or nothing
         let takes = arguments.len() == filter.arity()
-            || (filter == Filter::Default && arguments.len() == 2);
+            || (filter == Filter::Default && arguments.len() == 2)
+            || (filter == Filter::Sort && arguments.len() == 1);
         if !takes {
             return Err(TemplateRefusal::FilterArity {
                 name: name.clone(),
@@ -1544,6 +1595,30 @@ fn parse_filtered(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
         };
     }
     Ok(base)
+}
+
+/// **`sort`'s one argument, `attribute=key`**, the `(` already consumed: none for `sort()`, and any other argument a
+/// refusal naming it.
+fn parse_sort_attribute(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Vec<Node>> {
+    if parser.take_symbol(")") {
+        return Ok(Vec::new());
+    }
+    match (
+        parser.lexemes.get(parser.cursor),
+        parser.lexemes.get(parser.cursor.saturating_add(1)),
+    ) {
+        (Some(Lexeme::Name(name)), Some(Lexeme::Symbol("="))) if name == "attribute" => {
+            parser.cursor = parser.cursor.saturating_add(2);
+        }
+        _ => {
+            return Err(parser.malformed(
+                "passes `sort` an argument other than `attribute=`, which this subset has none of",
+            ));
+        }
+    }
+    let attribute = parse_conditional(parser, depth)?;
+    parser.expect_symbol(")", "opens `sort`'s arguments and never closes them")?;
+    Ok(vec![attribute])
 }
 
 /// The arguments of a filter or a method call, the `(` already consumed.
@@ -1717,6 +1792,26 @@ fn parse_primary(parser: &mut Parser<'_>, depth: u32) -> TemplateResult<Node> {
             }
             Ok(Node::Tuple(items))
         }
+        Lexeme::Symbol("{") => {
+            // A dictionary literal of at most `MAX_CALL_ARGUMENTS` entries, the empty one too.
+            let mut entries = Vec::new();
+            while !parser.take_symbol("}") {
+                if entries.len() >= MAX_CALL_ARGUMENTS {
+                    return Err(
+                        parser.malformed("writes a longer dictionary than this subset reads")
+                    );
+                }
+                let key = parse_conditional(parser, depth.saturating_add(1))?;
+                parser.expect_symbol(":", "writes a dictionary key with no `:` after it")?;
+                let value = parse_conditional(parser, depth.saturating_add(1))?;
+                entries.push((key, value));
+                if !parser.take_symbol(",") {
+                    parser.expect_symbol("}", "opens a dictionary it never closes")?;
+                    break;
+                }
+            }
+            Ok(Node::Map(entries))
+        }
         Lexeme::Symbol(other) => Err(TemplateRefusal::MalformedSource {
             at: parser.at,
             reason: why_a_symbol_cannot_start_a_term(other),
@@ -1729,7 +1824,8 @@ const fn why_a_symbol_cannot_start_a_term(symbol: &str) -> &'static str {
         b"." => "writes `.` where a term was expected",
         b"|" => "writes `|` where a term was expected",
         b"," => "writes a bare comma, and this subset has no tuple outside parentheses",
-        b":" => "writes `:` outside a slice, and this subset has no mapping literal",
+        b":" => "writes `:` outside a slice or a dictionary",
+        b"}" => "writes `}` where a term was expected",
         b"=" => "writes `=` outside a `set` or a keyword argument",
         _ => "writes an operator where a term was expected",
     }
@@ -1786,6 +1882,8 @@ enum BlockEnd {
     EndMacro,
     /// A `{% set name %}` block's body.
     EndSet,
+    /// A `{% generation %}` block's body.
+    EndGeneration,
     /// An `if` body, which may also end at `elif` or `else`.
     IfArm,
 }
@@ -1797,6 +1895,7 @@ impl BlockEnd {
             Self::EndIf | Self::IfArm => "`{% endif %}`",
             Self::EndMacro => "`{% endmacro %}`",
             Self::EndSet => "`{% endset %}`",
+            Self::EndGeneration => "`{% endgeneration %}`",
         }
     }
 
@@ -1806,6 +1905,7 @@ impl BlockEnd {
             Self::EndIf => keyword == "endif",
             Self::EndMacro => keyword == "endmacro",
             Self::EndSet => keyword == "endset",
+            Self::EndGeneration => keyword == "endgeneration",
             Self::IfArm => matches!(keyword, "endif" | "elif" | "else"),
         }
     }
@@ -1883,7 +1983,27 @@ fn parse_block(
                         statements
                             .push(parse_macro(body, token.at, tokens, cursor, depth, session)?);
                     }
-                    "endfor" | "endif" | "elif" | "else" | "endmacro" | "endset" => {
+                    "generation" => {
+                        if body.split_whitespace().nth(1).is_some() {
+                            return Err(TemplateRefusal::MalformedSource {
+                                at: token.at,
+                                reason: "writes something after `generation`, which takes nothing",
+                            });
+                        }
+                        *cursor = cursor.saturating_add(1);
+                        // the body as written: a prompt carries no assistant mask
+                        let inner = parse_block(
+                            tokens,
+                            cursor,
+                            depth.saturating_add(1),
+                            Some(BlockEnd::EndGeneration),
+                            session,
+                        )?;
+                        expect_keyword(tokens, cursor, "endgeneration", token.at)?;
+                        statements.extend(inner);
+                    }
+                    "endfor" | "endif" | "elif" | "else" | "endmacro" | "endset"
+                    | "endgeneration" => {
                         return Err(TemplateRefusal::UnbalancedBlock {
                             at: token.at,
                             expected: "a block opener before it",
@@ -2336,10 +2456,16 @@ impl Machine<'_> {
                             at: 0,
                             reason: "assigns to a namespace that no longer exists",
                         })?;
-                match entries.iter_mut().find(|(key, _)| key == attribute) {
-                    Some((_, held)) => *held = evaluated,
-                    None => entries.push((attribute.clone(), evaluated)),
-                }
+                // the value replaced is given back: a loop that grows one attribute (`ns.list = ns.list + [x]`) holds
+                // its latest value, not every value it has had
+                let replaced = match entries.iter_mut().find(|(key, _)| key == attribute) {
+                    Some((_, held)) => std::mem::replace(held, evaluated).byte_size(),
+                    None => {
+                        entries.push((attribute.clone(), evaluated));
+                        0
+                    }
+                };
+                self.session.release(replaced);
                 Ok(())
             }
         }
@@ -2479,6 +2605,26 @@ impl Machine<'_> {
                     values.push(self.eval(item, spelling)?);
                 }
                 Ok(Value::List(values))
+            }
+            Node::Map(written) => {
+                let mut entries: Vec<(String, Provenance, Value)> =
+                    Vec::with_capacity(written.len());
+                for (key, value) in written {
+                    let key = self.eval(key, spelling)?;
+                    let Value::Text(key, provenance) = key.used(spelling)?.clone() else {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: spelling.to_owned(),
+                            expected: "a dictionary key of text",
+                            found: key.kind(),
+                        });
+                    };
+                    let value = self.eval(value, spelling)?;
+                    match entries.iter_mut().find(|(held, _, _)| *held == key) {
+                        Some(entry) => entry.2 = value,
+                        None => entries.push((key, provenance, value)),
+                    }
+                }
+                Ok(Value::Map(entries))
             }
             Node::Attribute { base, name } => {
                 let value = self.eval(base, spelling)?;
@@ -2646,9 +2792,21 @@ impl Machine<'_> {
                     .checked_add(*second)
                     .map(Value::Number)
                     .ok_or(TemplateRefusal::ArithmeticOverflow { operator: "`+`" }),
+                (Value::List(first), Value::List(second)) => {
+                    // the first list's items, then the second's, as Python joins two lists
+                    // held while it is built and released, as the text join is: a `set` charges what it binds
+                    let bytes = first
+                        .iter()
+                        .chain(second)
+                        .fold(0_u64, |sum, item| sum.saturating_add(item.byte_size()));
+                    self.session.hold(bytes)?;
+                    let joined = Value::List(first.iter().chain(second).cloned().collect());
+                    self.session.release(bytes);
+                    Ok(joined)
+                }
                 (first, second) => Err(TemplateRefusal::TypeMismatch {
                     path: spelling.to_owned(),
-                    expected: "two texts or two numbers, which is what `+` joins and adds",
+                    expected: "two texts, two numbers or two lists, which is what `+` joins and adds",
                     found: if matches!(first, Value::Text(..) | Value::Number(_)) {
                         second.kind()
                     } else {
@@ -2781,6 +2939,70 @@ impl Machine<'_> {
         match (filter, value) {
             (Filter::Safe, held) => Ok(held),
             (Filter::List, Value::List(items)) => Ok(Value::List(items)),
+            (Filter::Sort, Value::List(items)) => {
+                let attribute = match arguments.first() {
+                    None => None,
+                    Some(Value::Text(name, _)) => Some(name.as_str()),
+                    Some(other) => {
+                        return Err(TemplateRefusal::TypeMismatch {
+                            path: spelling.to_owned(),
+                            expected: "the name of the key `sort` orders by",
+                            found: other.kind(),
+                        });
+                    }
+                };
+                let mut keyed = Vec::with_capacity(items.len());
+                for item in items {
+                    let key = match (attribute, &item) {
+                        (None, held) => held,
+                        (Some(name), Value::Map(entries)) => entries
+                            .iter()
+                            .find(|(key, _, _)| key == name)
+                            .map(|(_, _, held)| held)
+                            .ok_or_else(|| TemplateRefusal::TypeMismatch {
+                                path: spelling.to_owned(),
+                                expected: "a map holding the key `sort` orders by",
+                                found: "a map without it",
+                            })?,
+                        (Some(_), other) => {
+                            return Err(TemplateRefusal::TypeMismatch {
+                                path: spelling.to_owned(),
+                                expected: "a map, which `sort(attribute=…)` reads",
+                                found: other.kind(),
+                            });
+                        }
+                    };
+                    let key = match key {
+                        Value::Number(number) => SortKey::Number(*number),
+                        Value::Bool(flag) => SortKey::Number(i64::from(*flag)),
+                        Value::Text(text, _) => SortKey::Text(text.to_lowercase()),
+                        other => {
+                            return Err(TemplateRefusal::TypeMismatch {
+                                path: spelling.to_owned(),
+                                expected: "text or a number, which `sort` orders",
+                                found: other.kind(),
+                            });
+                        }
+                    };
+                    keyed.push((key, item));
+                }
+                let numbers = keyed
+                    .iter()
+                    .filter(|(key, _)| matches!(key, SortKey::Number(_)))
+                    .count();
+                if numbers != 0 && numbers != keyed.len() {
+                    return Err(TemplateRefusal::TypeMismatch {
+                        path: spelling.to_owned(),
+                        expected: "keys all text or all numbers, which `sort` compares",
+                        found: "text beside a number",
+                    });
+                }
+                // stable, as Python's sort
+                keyed.sort_by(|(first, _), (second, _)| first.cmp(second));
+                let sorted = Value::List(keyed.into_iter().map(|(_, item)| item).collect());
+                self.session.hold(sorted.byte_size())?;
+                Ok(sorted)
+            }
             (Filter::DictSort, Value::Map(mut entries)) => {
                 entries.sort_by_cached_key(|(key, _, _)| key.to_lowercase());
                 let pairs = Value::List(
@@ -2818,11 +3040,13 @@ impl Machine<'_> {
                 }
                 Ok(Value::List(mapped))
             }
-            (Filter::List | Filter::Map, other) => Err(TemplateRefusal::TypeMismatch {
-                path: spelling.to_owned(),
-                expected: "a list, which `map` and `list` walk",
-                found: other.kind(),
-            }),
+            (Filter::List | Filter::Map | Filter::Sort, other) => {
+                Err(TemplateRefusal::TypeMismatch {
+                    path: spelling.to_owned(),
+                    expected: "a list, which `map`, `list` and `sort` walk",
+                    found: other.kind(),
+                })
+            }
             (Filter::DictSort, other) => Err(TemplateRefusal::TypeMismatch {
                 path: spelling.to_owned(),
                 expected: "a map, which `dictsort` orders",
@@ -3127,12 +3351,13 @@ fn unreachable_binary(spelling: &str) -> TemplateResult<Value> {
     })
 }
 
-/// `needle in haystack`.
+/// `needle in haystack`. A key the map declares and does not supply ([`Value::Unset`]) is not in it, as a Python
+/// dictionary that lacks the key answers (Qwen4-35B-A3B's template asks `'reasoning_content' in message`).
 fn contains(haystack: &Value, needle: &Value, spelling: &str) -> TemplateResult<bool> {
     match (haystack, needle) {
-        (Value::Map(entries), Value::Text(key, _)) => {
-            Ok(entries.iter().any(|(held, _, _)| held == key))
-        }
+        (Value::Map(entries), Value::Text(key, _)) => Ok(entries
+            .iter()
+            .any(|(held, _, value)| held == key && !matches!(value, Value::Unset(_)))),
         (Value::Text(text, _), Value::Text(part, _)) => Ok(text.contains(part.as_str())),
         (Value::List(items), _) => Ok(items.iter().any(|item| item.same(needle))),
         (Value::Map(_) | Value::Text(..), other) => Err(TemplateRefusal::TypeMismatch {

@@ -951,6 +951,11 @@ pub struct NvidiaStreamEngine {
     pub(crate) weights_held: u64,
     pub(crate) steps_held: u64,
     pub(crate) _class_accounts: Vec<tenta_cache::device_ledger::Account>,
+    /// The reservations the packed weights and the small step buffers lie in: kept while the engine lives, and dropped
+    /// after every buffer above that is a range of them (a write into a dropped one lands in unmapped memory: on a
+    /// one-memory card the copy is the CPU's, and the process faults).
+    pub(crate) _packed_weights: Option<crate::driver::GrowableBuffer>,
+    pub(crate) _small_steps: Option<crate::driver::GrowableBuffer>,
 }
 
 impl NvidiaStreamEngine {
@@ -1173,8 +1178,8 @@ impl NvidiaStreamEngine {
         )?;
         let kernels = Self::kernels(card, t, &shape, &limits, state_format)?;
         let buffers = Self::buffers(card, &shape, &limits)?;
-        let (weights_held, _) = weights_held.close();
-        let (steps_held, _) = steps_held.close();
+        let (weights_held, packed_weights) = weights_held.close();
+        let (steps_held, small_steps) = steps_held.close();
         let class_accounts = held::class_accounts(card, weights_held, steps_held);
         let stream = card
             .create_stream(crate::driver::StreamKind::blocking())
@@ -1215,6 +1220,8 @@ impl NvidiaStreamEngine {
                 weights_held,
                 steps_held,
                 _class_accounts: class_accounts,
+                _packed_weights: packed_weights,
+                _small_steps: small_steps,
             })
         }))
     }

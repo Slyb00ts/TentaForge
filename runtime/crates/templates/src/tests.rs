@@ -1519,6 +1519,71 @@ fn every_construct_gemma4s_template_needs_is_evaluated() {
     }
 }
 
+/// **Every construct Qwen4-35B-A3B's declared template added to the subset** (2026-12-08; the whole file's render is
+/// held to llama.cpp's in `tenta-serving`): a dictionary literal (nested, a key written twice keeping its first place
+/// and its last value, a `}}` inside a quoted text and a dictionary's own `}}` inside an output tag, which end no tag),
+/// `sort` (stable, text without case, by an attribute), a list's `+`, the `generation` block, and `in` answering false
+/// for a key the message declares and does not supply.
+///
+/// **Mutation, `jinja.rs`: end a tag at its first `}}` again (`inner.find(close)`).** The nested row is refused.
+/// **Mutation: count an unsupplied key as `in` its map.** The `in` row prints `truetrue`.
+#[test]
+fn every_construct_qwen4s_template_added_is_evaluated() {
+    const WRITTEN: &[(&str, &str)] = &[
+        (
+            "{{- ({'type': 'function', 'function': messages[0]['role']}) | tojson -}}",
+            r#"{"type":"function","function":"system"}"#,
+        ),
+        ("{{- {'a': {'b': 1}} | tojson }}", r#"{"a":{"b":1}}"#),
+        (
+            "{{- {'a': 1, 'b': 2, 'a': 3} | tojson }}",
+            r#"{"a":3,"b":2}"#,
+        ),
+        ("{{- {'k': '}}'}['k'] }}|{{ {} | length }}", "}}|0"),
+        (
+            "{%- set d = {'x': 'y'} %}{{ d.get('x') }}{{ d['x'] }}",
+            "yy",
+        ),
+        (
+            "{{- [{'p': 2, 'n': 'b'}, {'p': 1, 'n': 'a'}, {'p': 2, 'n': 'c'}] | sort(attribute='p') | tojson }}",
+            r#"[{"p":1,"n":"a"},{"p":2,"n":"b"},{"p":2,"n":"c"}]"#,
+        ),
+        ("{{- ['b', 'A', 'c'] | sort | tojson }}", r#"["A","b","c"]"#),
+        ("{{- ([1] + ['x', 2]) | length }}", "3"),
+        ("{%- generation -%}x{{ 'y' }}{%- endgeneration %}", "xy"),
+        (
+            "{{- 'role' in messages[0] }}{{ 'reasoning_content' in messages[0] }}",
+            "truefalse",
+        ),
+    ];
+    for (fragment, expected) in WRITTEN {
+        let template = jinja_template(fragment, BosEosPolicy::none());
+        let coverage = coverage_for(&[&template]);
+        let rendered = render(
+            &template,
+            &coverage,
+            &two_turns(),
+            RenderOptions::plain(),
+            SandboxBudget::strict(),
+        )
+        .unwrap_or_else(|refusal| panic!("{fragment} was refused: {refusal}"));
+        assert_eq!(rendered.text, *expected, "for {fragment}");
+    }
+    let template = jinja_template("{{ {1: 'x'} | tojson }}", BosEosPolicy::none());
+    let coverage = coverage_for(&[&template]);
+    let refused = render(
+        &template,
+        &coverage,
+        &two_turns(),
+        RenderOptions::plain(),
+        SandboxBudget::strict(),
+    );
+    assert!(
+        matches!(refused, Err(TemplateRefusal::TypeMismatch { .. })),
+        "a number as a key: {refused:?}"
+    );
+}
+
 /// A Gemma-4-shaped template: every namespace pattern the file's template has, a namespace a message (a tool
 /// response flag, the next non-tool turn's scan), one a tool call's arguments, and one a macro call that strips a
 /// model turn's thinking.
