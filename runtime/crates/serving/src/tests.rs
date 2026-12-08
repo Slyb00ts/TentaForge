@@ -35167,3 +35167,37 @@ fn a_ring_seat_is_parked_at_its_own_end_and_any_other_seat_on_the_block_grid() {
         );
     }
 }
+
+/// **An import that waits for card room with nothing on its way is given up after its patience** (the deep-clients cell of
+/// 2026-12-08: an import's "room coming" wait stood 900 s with no export, spill or demotion moving, and its request and
+/// four behind it were refused `429`): the stall's clock starts at the first "room coming" note with nothing coming, keeps
+/// its start while that holds, stops at any other reason or once something is on its way, and the import is given up
+/// (its request opens cold) only once it has stood the patience.
+///
+/// **Mutation.** Run the clock while something is coming, restart it at each note, or give up before the patience: this
+/// fails.
+#[test]
+fn an_import_waiting_for_room_with_nothing_coming_is_given_up_after_its_patience() {
+    use crate::execute::{import_stall_clock, import_stalled_past_patience};
+    let now = std::time::Instant::now();
+    let at = |secs: u64| now + std::time::Duration::from_secs(secs);
+    let started = import_stall_clock("room-coming", 0, None, now);
+    assert_eq!(started, Some(now));
+    assert_eq!(
+        import_stall_clock("room-coming", 0, started, at(10)),
+        Some(now),
+        "the clock keeps its start"
+    );
+    assert_eq!(
+        import_stall_clock("room-coming", 128, started, at(10)),
+        None
+    );
+    assert_eq!(import_stall_clock("chunks", 0, started, at(10)), None);
+    assert_eq!(
+        import_stall_clock("exports-coming", 0, started, at(10)),
+        None
+    );
+    assert!(!import_stalled_past_patience(started, at(29)));
+    assert!(import_stalled_past_patience(started, at(30)));
+    assert!(!import_stalled_past_patience(None, at(900)));
+}

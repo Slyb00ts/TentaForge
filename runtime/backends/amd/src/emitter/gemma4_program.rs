@@ -1612,7 +1612,7 @@ pub(crate) const GEMMA4_SLIDING_WALK_GROUPS: u32 = 2;
 /// tile, head and half, the larger of a model's two programs' layouts. Every part is a multiple of the heads, so a
 /// model's region is [`gemma4_spread_region_bytes`]. The card's memory; the counters zero when a dispatch starts (the
 /// last arrival sets its counter back).
-pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 1058816;
+pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 2115584;
 
 /// Local memory of the shared full walk (kernel-forge's `GEMMA4_SHARED_GROUP_SEGMENT`): the exchange of partial scores
 /// (16 KiB), then one staged tile of keys and of values (16 KiB each).
@@ -1621,7 +1621,7 @@ pub(crate) const GEMMA4_SHARED_GROUP_SEGMENT: u32 = 49152;
 /// then every unit's maxima and totals and its sums at a wave's rows.
 pub(crate) const GEMMA4_SHARED_REGION_BYTES: u64 = 270_598_144;
 
-/// **Bytes of the spread region of a model of `heads` query heads**: E2B's and E4B's eight take 8,470,528, the 12B's
+/// **Bytes of the spread region of a model of `heads` query heads**: E2B's and E4B's eight take 16,924,672, the 12B's
 /// sixteen twice that; the 31B's thirty-two the shared full walk's region, the larger.
 pub(crate) const fn gemma4_spread_region_bytes(heads: u32) -> u64 {
     let spread = heads as u64 * GEMMA4_SPREAD_REGION_BYTES_A_HEAD;
@@ -1897,10 +1897,11 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     let rule = gemma4_walk_rule(GEMMA4_TARGET);
     // (the head-rows programs: a tile's key heads times the walk's workgroups, or its units where each is one)
     if head_rows(kernel) {
-        // (the 31B's: its deep walk's units; a pair's rank's: the walk's workgroups)
+        // (the 31B's and a pair's rank's: its deep walk's units, or their workgroups of the walk's pairs)
         let groups = match kernel {
             Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => rule.deep_units,
-            Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8 => rule.deep_units / rule.pairs,
+            Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8
+            | Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8 => rule.deep_units / rule.pairs,
             _ => rule.groups,
         };
         return match kernel.tiled_shape() {
@@ -1913,6 +1914,13 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     if matches!(kernel, Gemma4Kernel::AttentionSharedFullQ32Kv4) {
         return match Gemma4Kernel::AttentionSharedFullQ32Kv4.tiled_shape() {
             Some(shape) => shape.key_heads * rule.deep_units,
+            None => 0,
+        };
+    }
+    // (a pair's rank's full layers: the deep walk's workgroups of the walk's pairs)
+    if matches!(kernel, Gemma4Kernel::AttentionTiledFullQ16Kv2) {
+        return match kernel.tiled_shape() {
+            Some(shape) => shape.heads * (rule.deep_units / rule.pairs),
             None => 0,
         };
     }
@@ -2228,8 +2236,17 @@ mod tests {
         assert_eq!(rule.full_units_of_row(8192), 8);
         assert_eq!(rule.full_units_of_row(8193), 16);
         assert_eq!(rule.full_units_of_row(122_880), 16);
-        assert_eq!(gemma4_spread_region_bytes(8), 8_470_528);
-        assert_eq!(gemma4_spread_region_bytes(16), 2 * 8_470_528);
+        assert_eq!(gemma4_spread_region_bytes(8), 16_924_672);
+        assert_eq!(gemma4_spread_region_bytes(16), 2 * 16_924_672);
+        // a pair's rank's full layers: the deep walk's four workgroups a tile and head (key head for its head rows)
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFullQ16Kv2Fp8, 1, 1, 1),
+            16 * 4
+        );
+        assert_eq!(
+            tiled_attention_workgroups(Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8, 1, 1, 1),
+            2 * 4
+        );
         assert_eq!(GEMMA4_SEAT_RECORD_BYTES, 64);
         assert_eq!(
             tiled_attention_workgroups(Gemma4Kernel::AttentionTiledFull, 3, 16, 256),

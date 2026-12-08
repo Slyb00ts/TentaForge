@@ -587,6 +587,26 @@ impl KvTable {
         }
     }
 
+    /// [`BlockTable::blocks_past`]: what lies at or past card block `boundary` for a spill of `regions` aimed at the
+    /// extents past it; nothing on a grid card.
+    pub fn blocks_past(
+        &self,
+        boundary: usize,
+        regions: &[(usize, usize)],
+    ) -> CapacityResult<crate::BlocksPast> {
+        match self {
+            Self::Whole(table) => table.blocks_past(boundary, regions),
+            Self::Sliced { .. } => Ok(crate::BlocksPast::default()),
+        }
+    }
+
+    /// [`BlockTable::spill_from`]: the lowest card block a spill may pick (zero: every block); nothing on a grid card.
+    pub fn spill_from(&mut self, floor: usize) {
+        if let Self::Whole(table) = self {
+            table.spill_from(floor);
+        }
+    }
+
     /// [`BlockTable::take_renamed`]: the frozen blocks spills moved to the store since the last call, `(card, store)`;
     /// none on a grid card.
     pub fn take_renamed(&mut self) -> Vec<(u32, u32)> {

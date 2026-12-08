@@ -15679,16 +15679,48 @@ const IMPORT_WAIT_SAID_EVERY: std::time::Duration = std::time::Duration::from_se
 /// back): every pass of the serve loop notes a wait that goes on.
 const IMPORT_WAIT_FORGOTTEN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// **How long an import may wait for card room with nothing on its way before its request opens cold**
+/// ([`ExecutorFlowRuntime::import_given_up`]): the room road answered "room coming" while no export, spill or demotion
+/// was moving (the deep-clients cell of 2026-12-08 on one R9700: eight 54K prompts at once, an import of a 51K image
+/// held by the tier's chunks waited 900 s for exports that image's own chunks kept from starting, and its request and
+/// four behind it were refused `429`). A cold run answers what the import would have, bit for bit.
+const IMPORT_STALL_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// **When an import's wait began to stand on card room with nothing on its way** (its stall's clock): it runs only while
+/// the room road answers "room coming" (`reason`) and no export, spill or demotion is counted on its way (`coming`), from
+/// the note it began at (`was`), and stops at any other note.
+pub(crate) fn import_stall_clock(
+    reason: &str,
+    coming: usize,
+    was: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    (reason == "room-coming" && coming == 0).then(|| was.unwrap_or(now))
+}
+
+/// **Whether an import's stall has stood [`IMPORT_STALL_PATIENCE`] at `now`**: its request then opens cold.
+pub(crate) fn import_stalled_past_patience(
+    stalled: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    stalled.is_some_and(|since| now.saturating_duration_since(since) >= IMPORT_STALL_PATIENCE)
+}
+
 /// **One import's wait as said** ([`ExecutorFlowRuntime::note_import_wait`]): the entry it brings back, when it began,
-/// when it was last noted, and the reason last said and when.
+/// when it was last noted, the reason last noted, the reason last said and when, and whether it was given up.
 #[derive(Clone, Copy, Debug)]
 struct ImportWait {
     entry: u64,
     since: std::time::Instant,
     noted: std::time::Instant,
+    reason: &'static str,
+    /// When the wait last stood on card room with nothing on its way (`None`: something was coming, or another reason).
+    stalled: Option<std::time::Instant>,
     said: Option<(&'static str, std::time::Instant)>,
     /// How many times the wait was checked since it was last said.
     checks: u64,
+    /// The request opens cold from now on ([`ExecutorFlowRuntime::import_given_up`]).
+    given_up: bool,
 }
 
 /// **What an import's wait stands on, said with it** (AMD's 226K restore of 2026-11-19 on b0d4974ad: one run must tell
@@ -20469,15 +20501,21 @@ impl ExecutorFlowRuntime {
             entry,
             since: now,
             noted: now,
+            reason,
+            stalled: None,
             said: None,
             checks: 0,
+            given_up: false,
         };
+        let coming = self.demotions_coming();
         let wait = waits.entry(slot.get()).or_insert(fresh);
         if wait.entry != entry || now.saturating_duration_since(wait.noted) >= IMPORT_WAIT_FORGOTTEN
         {
             *wait = fresh;
         }
         wait.noted = now;
+        wait.reason = reason;
+        wait.stalled = import_stall_clock(reason, coming, wait.stalled, now);
         wait.checks = wait.checks.saturating_add(1);
         if import_wait_due(wait.said, reason, now) {
             // **what the wait stands on** (AMD's 226K restore of 2026-11-19: the reads filled four chunks, and the first
@@ -20519,6 +20557,36 @@ impl ExecutorFlowRuntime {
             wait.said = Some((reason, now));
             wait.checks = 0;
         }
+    }
+
+    /// **Whether the request in `slot` opens cold rather than import `entry`** ([`IMPORT_STALL_PATIENCE`]): its import's
+    /// wait for card room has stood that long with nothing on its way. Once given up, the wait stays given up while its
+    /// request keeps asking, so a request whose cold road waits too is not handed back to the import. Said once.
+    fn import_given_up(&self, slot: RequestSlotId, entry: u64) -> bool {
+        let now = std::time::Instant::now();
+        let Ok(mut waits) = self.import_waits.try_borrow_mut() else {
+            return false;
+        };
+        let Some(wait) = waits.get_mut(&slot.get()) else {
+            return false;
+        };
+        if wait.entry != entry || now.saturating_duration_since(wait.noted) >= IMPORT_WAIT_FORGOTTEN
+        {
+            return false;
+        }
+        wait.noted = now;
+        if !wait.given_up && import_stalled_past_patience(wait.stalled, now) {
+            wait.given_up = true;
+            println!(
+                "tenta serve import_given_up slot={} entry={entry} reason={} waited_ms={} stalled_ms={}",
+                slot.get(),
+                wait.reason,
+                now.saturating_duration_since(wait.since).as_millis(),
+                wait.stalled
+                    .map_or(0, |since| now.saturating_duration_since(since).as_millis()),
+            );
+        }
+        wait.given_up
     }
 
     /// **The import into `slot` waits no more** (it landed, missed, or opened its request on the loop).
@@ -28357,7 +28425,9 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 TierImage::Gone => self.forget_spilled(&record.key),
             }
         }
-        if let Some(hit) = tier_hit {
+        // **an import that waited for card room with nothing on its way is given up** ([`IMPORT_STALL_PATIENCE`]): the
+        // request opens cold, never refused while a cold run would serve it
+        if let Some(hit) = tier_hit.filter(|hit| !self.import_given_up(plan.slot, hit.entry)) {
             // **an image larger than the move pool's free chunks comes back in windows** (ABI 60) where the backend takes
             // them: read and imported window by window, the request waiting, never imported on the loop
             if let Some(image_bytes) = self.windowed_import(hit.entry) {

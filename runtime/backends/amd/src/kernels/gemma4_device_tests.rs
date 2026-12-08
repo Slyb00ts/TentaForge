@@ -3375,12 +3375,14 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
 }
 
 /// **A pair's rank of the 31B reads its FP8 cache as its half-precision programs read the numbers it holds**
-/// (ADR-0049 amendment of 2026-12-07, the group's FP8 cache): a pool of a rank's rows (2,048 elements, one arena of 960
-/// blocks, three seats reaching 8,100 positions) coded as the cache holds it and the same numbers in half precision.
-/// The rank's sliding program (sixteen heads over eight key heads) and its full layers' per-head walk (sixteen over two)
-/// over the codes answer every row's bits of the half-precision programs, in a batch and alone; and the full layers'
-/// head-rows program, which a decode or verify wave runs ([`crate::emitter::gemma4_program::attention_for_rows`]),
-/// answers the per-head walk's bits on waves of one-row seats, verify blocks and a seat starting on an odd position.
+/// (ADR-0049 amendment of 2026-12-07, the group's FP8 cache): a pool of a rank's rows (2,048 elements, one arena of
+/// 3,100 blocks, three seats reaching 41,600 positions) coded as the cache holds it and the same numbers in half
+/// precision. The rank's sliding program (sixteen heads over eight key heads) and its full layers' per-head walk (sixteen
+/// over two) over the codes answer every row's bits of the half-precision programs, in a batch and alone, the
+/// half-precision rows within 1/128 of the reference on both sides of the deep walk's depth (8,192 positions, ADR-0049
+/// amendment of 2026-12-08); and the full layers' head-rows program, which a decode or verify wave runs
+/// ([`crate::emitter::gemma4_program::attention_for_rows`]), answers the per-head walk's bits on waves of one-row seats,
+/// verify blocks and a seat starting on an odd position, across the depth and deep past it.
 ///
 /// **Mutation caught:** a rank's program reading the whole card's row (a key head's codes at twice their place), a
 /// head-rows tile's token or head taken from the 31B's eight-of-thirty-two grouping, or a rank's sliding program reading
@@ -3391,15 +3393,19 @@ fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
     // (a pair's second card, the rank this checks)
     let context = NativeContext::open(crate::discovery::Device::Second).expect("card 1");
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
-    let mut pool = Pool::of_arenas(1, 2048, 960, &[130, 316, 510], 512);
+    // (a third seat of 41,600 positions, deep in the full layers' walk past its depth)
+    let mut pool = Pool::of_arenas(1, 2048, 3100, &[130, 316, 2600], 2600);
     let codes = pool.coded();
     let halves = PoolCards::new(&context, &pool);
     let coded = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
     let mut rows: Vec<(usize, usize)> = [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 2047)]
         .into_iter()
         .chain([(1, 4095), (1, 5000)])
+        .chain([8191, 8192, 9216, 9728, 20_000, 41_599].map(|position| (2, position)))
         .collect();
+    let lone = rows.len();
     rows.extend((7980..8100).map(|position| (2, position)));
+    rows.extend((8150..8250).map(|position| (2, position)));
     let sliding = Reading {
         place: RowPlace {
             row: 0,
@@ -3455,8 +3461,30 @@ fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
             .zip(&fp8)
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
+        // (the half-precision rows against the reference: the lone rows, every tenth of the waves')
+        let sampled: Vec<usize> = (0..lone).chain((lone..rows.len()).step_by(10)).collect();
+        let sampled_rows: Vec<(usize, usize)> = sampled.iter().map(|&row| rows[row]).collect();
+        let sampled_queries: Vec<f32> = sampled
+            .iter()
+            .flat_map(|&row| queries[row * width..(row + 1) * width].iter().copied())
+            .collect();
+        let want = attention_reference(&pool, &sampled_queries, &sampled_rows, reading);
+        let (mut worst, mut worst_deep) = (0.0_f64, 0.0_f64);
+        for (at, &row) in sampled.iter().enumerate() {
+            let distance = half[row * width..(row + 1) * width]
+                .iter()
+                .zip(&want[at * width..(at + 1) * width])
+                .map(|(got, want)| (f64::from(*got) - want).abs())
+                .fold(0.0_f64, f64::max)
+                / 0.8;
+            if rows[row].1 >= 8192 {
+                worst_deep = worst_deep.max(distance);
+            } else {
+                worst = worst.max(distance);
+            }
+        }
         // (a lone row: the engine's choice, the head-rows program on the full layers)
-        let alone: usize = (0..7)
+        let alone: usize = (0..lone)
             .map(|row| {
                 attention_on_card(
                     &context,
@@ -3473,11 +3501,16 @@ fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
             })
             .sum();
         println!(
-            "gemma4_rank_fp8_cache {name} rows={} finite={finite}/{} against_half={differing} alone_against_batch={alone}",
+            "gemma4_rank_fp8_cache {name} rows={} finite={finite}/{} against_half={differing} alone_against_batch={alone} worst_relative={worst:.3e} worst_relative_deep={worst_deep:.3e}",
             rows.len(),
             fp8.len()
         );
         assert_eq!(finite, fp8.len(), "{name}");
+        assert!(worst <= 1.0 / 128.0, "{name}: worst {worst:e}");
+        assert!(
+            worst_deep <= 1.0 / 128.0,
+            "{name}: worst deep {worst_deep:e}"
+        );
         assert_eq!(differing, 0, "{name}");
         assert_eq!(alone, 0, "{name}");
     }
@@ -3489,6 +3522,12 @@ fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
             "decode",
             [(0, 0), (0, 127), (0, 128), (0, 2047), (1, 4096), (2, 8099)]
                 .into_iter()
+                .chain(
+                    [
+                        8191, 8192, 9215, 9216, 9727, 9728, 10_239, 10_240, 30_000, 41_599,
+                    ]
+                    .map(|position| (2, position)),
+                )
                 .collect(),
         ),
         (
@@ -3498,7 +3537,16 @@ fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
                 .chain(verify(2, 8000, 16))
                 .collect(),
         ),
+        (
+            "verify-deep",
+            verify(2, 8185, 16)
+                .chain(verify(1, 4090, 2))
+                .chain(verify(2, 9210, 7))
+                .chain(verify(2, 40_000, 16))
+                .collect(),
+        ),
         ("odd", verify(2, 7777, 15).collect()),
+        ("odd-deep", verify(2, 9213, 15).collect()),
     ];
     for (name, rows) in waves {
         let queries = attention_queries(rows.len(), width, 79);

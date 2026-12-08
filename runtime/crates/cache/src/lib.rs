@@ -113,9 +113,9 @@ mod tests;
 
 pub use block_radix::{BlockRadix, BlockRadixHit, BlockRadixRefusal};
 pub use capacity::{
-    BlockTable, CacheGeometry, CachePosition, CacheRegion, CapacityRefusal, CapacityResult,
-    GeometryField, PlannedFill, PlannedShift, PlannedSpill, Renumbered, Shifted, ShiftedBlock,
-    Spilled, SpilledBlock, WritesBelow,
+    BlockTable, BlocksPast, CacheGeometry, CachePosition, CacheRegion, CapacityRefusal,
+    CapacityResult, GeometryField, PlannedFill, PlannedShift, PlannedSpill, Renumbered, Shifted,
+    ShiftedBlock, Spilled, SpilledBlock, WritesBelow,
 };
 pub use sliced::{SlicedRows, SlicedTable};
 

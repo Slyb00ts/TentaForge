@@ -165,7 +165,7 @@ pub use relocate::{
     spill_compaction_bound,
 };
 pub use renumber::{CutMoves, RelocationRule};
-pub use room_road::{RoomHost, spill_answer, spill_room_bytes};
+pub use room_road::{ExtentAim, RoomHost, spill_answer, spill_room_bytes, spill_word_keep};
 pub use seat_lanes::{
     ImageRuns, LaneMark, RequestBlocks, Rewound, SeatLanes, lane_reach, promise_backed,
     ring_blocks, seat_at_the_widest_word,

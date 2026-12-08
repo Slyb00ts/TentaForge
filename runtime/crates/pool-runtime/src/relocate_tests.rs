@@ -1455,3 +1455,180 @@ fn relocate_a_wait_refused_before_the_relocation_moves_nothing_and_is_the_device
         assert_eq!(pool.extents.expect("extents").backed, 3);
     }
 }
+
+/// **A spill on the host's word is aimed at whole extents** (ADR-0069 amendment of 2026-12-08, the spill word in
+/// extents): the ask rounds up to the top extents, the seat's blocks there spill (frozen ones with their handles) and
+/// nothing older does, what one row alone maps unfrozen there relocates onto the free blocks below instead (a copy on
+/// the card), the seat's own relocatable blocks spill only where those free blocks fall short, and no aim stands where
+/// another holder's frozen block lies in those extents. An ask of every held extent empties them all.
+///
+/// **Mutation caught:** a spill that picks the seat's oldest blocks (the floor ignored), an ask not rounded up to whole
+/// extents, the last held extent kept, a relocatable block spilled where free blocks below hold it, or an aim over another seat's frozen block.
+#[test]
+fn a_spill_on_the_word_aims_at_whole_extents() {
+    let device = Dev::default();
+    // seat 0 holds blocks 0..12, three extents, all of them published (a handle beside the row)
+    let published = || {
+        let mut table = table();
+        table.add_store(16).expect("a store");
+        table.spill_frozen_blocks();
+        table.map_through(0, 192).expect("twelve blocks");
+        let handle = table.share(0, 12).expect("a handle");
+        (table, handle)
+    };
+    // (an ask of every held extent empties them all: an idle anchor's seat gives its last extent too)
+    for (ask, boundary) in [(1, 8), (4, 8), (5, 4), (12, 0)] {
+        let (table, _handle) = published();
+        let mut pool = pool(&device, 3, table);
+        let aim = pool
+            .aim_at_whole_extents(&[(0, 12)], ask)
+            .expect("read")
+            .expect("an aim");
+        assert_eq!(
+            aim,
+            ExtentAim {
+                boundary,
+                spill: 12 - boundary,
+                relocate: 0
+            },
+            "{ask}"
+        );
+        pool.table.spill_from(aim.boundary);
+        let spilled = pool
+            .table
+            .spill_in_order(&[(0, 12)], aim.spill)
+            .expect("a spill");
+        pool.table.spill_from(0);
+        let cards: Vec<u32> = spilled
+            .iter()
+            .flat_map(|(_, moved)| moved.iter().map(|moved| moved.card))
+            .collect();
+        assert_eq!(
+            cards,
+            (boundary as u32..12).collect::<Vec<_>>(),
+            "{ask}: the top extents' blocks, not the oldest"
+        );
+        assert_eq!(
+            pool.table.held_extent(),
+            boundary,
+            "{ask}: the extents emptied"
+        );
+    }
+    // seat 0 holds 0..4, seat 1's 4..8 went back, seat 2 holds 8..12 unfrozen: the compaction gives the top extent
+    let mut table = table();
+    table.add_store(16).expect("a store");
+    table.map_through(0, 64).expect("blocks 0 to 3");
+    table.map_through(1, 64).expect("blocks 4 to 7");
+    table.map_through(2, 64).expect("blocks 8 to 11");
+    table.release(1).expect("released");
+    let pool_of = |table: BlockTable| pool(&device, 3, table);
+    let roomy = pool_of(table.clone());
+    assert_eq!(
+        roomy.aim_at_whole_extents(&[(2, 4)], 1),
+        Ok(Some(ExtentAim {
+            boundary: 8,
+            spill: 0,
+            relocate: 4
+        })),
+        "four free blocks below hold the top extent's four"
+    );
+    // two of the free blocks taken: two of seat 2's spill, two relocate
+    let mut tight = table.clone();
+    tight.map_through(3, 32).expect("blocks 4 and 5");
+    assert_eq!(
+        pool_of(tight).aim_at_whole_extents(&[(2, 4)], 1),
+        Ok(Some(ExtentAim {
+            boundary: 8,
+            spill: 2,
+            relocate: 2
+        }))
+    );
+    // seat 0 asked while seat 2's blocks there are published: no aim, the oldest blocks' road
+    let mut held = table;
+    let _handle = held.share(2, 4).expect("a handle");
+    assert_eq!(pool_of(held).aim_at_whole_extents(&[(0, 4)], 1), Ok(None));
+}
+
+/// **A seat that cannot rewind keeps its keep tail on the card under the host's spill word** (the review of `3f8f6feb0`,
+/// its High): an idle seat beside another account gives its tail only where the pool's seats rewind, whose next step
+/// fills the block it begins inside back; a recurrent seat's state stands inside its tail and no fill brings it back.
+/// An aim at whole extents then relocates the tail on the card where the free blocks below hold it, spills the seat's
+/// blocks below the tail, and stands no aim where the free blocks below are too few for the tail.
+///
+/// **Mutation caught:** the tail dropped for a seat that cannot rewind, or for a live seat, or kept where seats rewind;
+/// the tail spilled by the aim.
+#[test]
+fn a_seat_that_cannot_rewind_keeps_its_tail_on_the_card_under_the_spill_word() {
+    assert_eq!(
+        spill_word_keep(2, true, false, true),
+        0,
+        "an idle rewinding seat"
+    );
+    assert_eq!(
+        spill_word_keep(2, true, false, false),
+        2,
+        "an idle seat that cannot rewind"
+    );
+    assert_eq!(spill_word_keep(2, true, true, true), 2, "a live seat");
+    assert_eq!(
+        spill_word_keep(2, false, false, true),
+        2,
+        "its own model's word"
+    );
+    let device = Dev::default();
+    // seat 0 holds 0..4, seat 1's 4..8 went back, seat 2 holds 8..12 unfrozen; its keep tail is its last two blocks
+    let mut table = table();
+    table.add_store(16).expect("a store");
+    table.map_through(0, 64).expect("blocks 0 to 3");
+    table.map_through(1, 64).expect("blocks 4 to 7");
+    table.map_through(2, 64).expect("blocks 8 to 11");
+    table.release(1).expect("released");
+    let below_the_tail = [(2, 4 - spill_word_keep(2, true, false, false))];
+    assert_eq!(
+        pool(&device, 3, table.clone()).aim_at_whole_extents(&below_the_tail, 1),
+        Ok(Some(ExtentAim {
+            boundary: 8,
+            spill: 0,
+            relocate: 4
+        })),
+        "the whole extent relocates below"
+    );
+    // two free blocks below: the two below the tail spill, the tail relocates
+    let mut tight = table.clone();
+    tight.map_through(3, 32).expect("blocks 4 and 5");
+    let mut pool_tight = pool(&device, 3, tight);
+    let aim = pool_tight
+        .aim_at_whole_extents(&below_the_tail, 1)
+        .expect("read")
+        .expect("an aim");
+    assert_eq!(
+        aim,
+        ExtentAim {
+            boundary: 8,
+            spill: 2,
+            relocate: 2
+        }
+    );
+    pool_tight.table.spill_from(aim.boundary);
+    let spilled = pool_tight
+        .table
+        .spill_in_order(&below_the_tail, aim.spill)
+        .expect("a spill");
+    pool_tight.table.spill_from(0);
+    let blocks: Vec<usize> = spilled
+        .iter()
+        .flat_map(|(_, moved)| moved.iter().map(|moved| moved.block))
+        .collect();
+    assert_eq!(
+        blocks,
+        [0, 1],
+        "the seat's blocks below its tail, never the tail"
+    );
+    // one free block below: the tail cannot leave the extent, so no aim stands
+    let mut tighter = table;
+    tighter.map_through(3, 48).expect("blocks 4 to 6");
+    assert_eq!(
+        pool(&device, 3, tighter).aim_at_whole_extents(&below_the_tail, 1),
+        Ok(None)
+    );
+}

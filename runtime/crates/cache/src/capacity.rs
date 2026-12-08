@@ -658,6 +658,9 @@ pub struct BlockTable {
     /// **Whether a spill may move a frozen block** ([`Self::spill_frozen_blocks`]): one this row alone maps and only
     /// prefix handles hold beside it, the handles' lists renamed through [`Self::take_renamed`]. Off by default.
     spill_frozen: bool,
+    /// **The lowest card block a spill may pick** ([`Self::spill_from`]): zero, every block, but inside a spill aimed at
+    /// whole extents on the host's word, where only the blocks in the extents it empties move.
+    spill_floor: usize,
     /// **The frozen blocks a spill moved since the last [`Self::take_renamed`]**, `(card, store)`: the prefix handles
     /// naming `card` name `store` now.
     renamed: Vec<(u32, u32)>,
@@ -902,6 +905,18 @@ pub struct SpilledBlock {
     pub store: u32,
 }
 
+/// **What lies at or past a card block** ([`BlockTable::blocks_past`]), for a spill aimed at emptying the extents past
+/// it: held blocks the seat's spill would pick, those a relocation could move instead among them, the other
+/// relocatable blocks, the blocks neither road moves, and the free card blocks below the boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlocksPast {
+    pub seat_spills: usize,
+    pub seat_relocatable: usize,
+    pub relocatable: usize,
+    pub stuck: usize,
+    pub free_below: usize,
+}
+
 /// What [`BlockTable::spill`] answers with: the row to send and every block it moved.
 pub type Spilled = (MappedRow, Vec<SpilledBlock>);
 
@@ -1104,6 +1119,7 @@ impl BlockTable {
             store_free: Vec::new(),
             store_refs: Vec::new(),
             spill_frozen: false,
+            spill_floor: 0,
             spills: None,
             fills: None,
             renamed: Vec::new(),
@@ -1464,6 +1480,7 @@ impl BlockTable {
             store_free: Vec::new(),
             store_refs: Vec::new(),
             spill_frozen: false,
+            spill_floor: 0,
             spills: None,
             fills: None,
             renamed: Vec::new(),
@@ -3600,7 +3617,11 @@ impl BlockTable {
     /// with one holder, or (where [`Self::spill_frozen_blocks`] is on, `rows` the row holders of every card block) a
     /// block no other row maps, whatever prefix handles hold it beside the row.
     fn spills(&self, physical: u32, unfrozen: bool, rows: Option<&[u32]>) -> bool {
-        if physical == UNMAPPED || self.is_store(physical) || self.is_planned(physical) {
+        if physical == UNMAPPED
+            || self.is_store(physical)
+            || self.is_planned(physical)
+            || (physical as usize) < self.spill_floor
+        {
             return false;
         }
         let holders = self.refs.get(physical as usize).copied().unwrap_or(0);
@@ -4581,6 +4602,86 @@ impl BlockTable {
         if !pending {
             self.renamed.push((old, new));
         }
+    }
+
+    /// **Lets a spill pick only card blocks at or past `floor`** (zero: every block, the default): a spill on the
+    /// host's word aimed at whole extents ([`Self::blocks_past`]) sets it, spills, and sets zero again. A planned
+    /// spill's commit reads no floor, so one landing after the floor is lifted commits as planned.
+    pub fn spill_from(&mut self, floor: usize) {
+        self.spill_floor = floor;
+    }
+
+    /// **What lies at or past card block `boundary`**, read for a spill aimed at emptying the extents past it: of the
+    /// held card blocks there, those the spills of `regions` (each `(region, before)`, as [`Self::spillable`] reads
+    /// them) would pick, split by whether a relocation could move them instead, the other relocatable blocks (one row
+    /// alone maps them unfrozen, no plan holds them: [`Self::relocate`]'s rule), the blocks neither road moves, and the
+    /// free card blocks below `boundary` a relocation can land on. A scan of the table, nothing moved.
+    pub fn blocks_past(
+        &self,
+        boundary: usize,
+        regions: &[(usize, usize)],
+    ) -> CapacityResult<BlocksPast> {
+        let mut past = BlocksPast::default();
+        if self.refs.is_empty() {
+            return Ok(past);
+        }
+        let rows = self.spill_frozen.then(|| self.row_holders());
+        let blocks = self.refs.len();
+        // the card blocks a row maps past its frozen prefix: the blocks `relocate` finds a holder for
+        let mut unfrozen = vec![false; blocks];
+        for (region, held) in self.filled.iter().enumerate() {
+            let frozen = self.frozen.get(region).copied().unwrap_or(0);
+            for block in frozen..*held {
+                if let Some(&physical) = self.entries.get(self.entry_index(region, block)?)
+                    && let Some(mark) = unfrozen.get_mut(physical as usize)
+                {
+                    *mark = true;
+                }
+            }
+        }
+        let mut seat = vec![false; blocks];
+        for &(region, before) in regions {
+            let index = self.geometry.region(region)?.index();
+            if self.live_ring(index) {
+                continue;
+            }
+            let held = self.filled.get(index).copied().unwrap_or(0);
+            let frozen = self.frozen.get(index).copied().unwrap_or(0);
+            let first = if self.spill_frozen { 0 } else { frozen };
+            for block in first..before.min(held) {
+                let physical = self
+                    .entries
+                    .get(self.entry_index(region, block)?)
+                    .copied()
+                    .unwrap_or(UNMAPPED);
+                if (physical as usize) >= boundary
+                    && self.spills(physical, block >= frozen, rows.as_deref())
+                    && let Some(mark) = seat.get_mut(physical as usize)
+                {
+                    *mark = true;
+                }
+            }
+        }
+        for physical in boundary..self.held_extent().min(blocks) {
+            if self.refs.get(physical).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            let relocatable = self.refs.get(physical).copied() == Some(1)
+                && unfrozen.get(physical).copied().unwrap_or(false)
+                && !self.is_planned(u32::try_from(physical).unwrap_or(UNMAPPED));
+            match (seat.get(physical).copied().unwrap_or(false), relocatable) {
+                (true, true) => past.seat_relocatable += 1,
+                (true, false) => past.seat_spills += 1,
+                (false, true) => past.relocatable += 1,
+                (false, false) => past.stuck += 1,
+            }
+        }
+        past.free_below = self
+            .free
+            .iter()
+            .filter(|&&block| (block as usize) < boundary.min(self.limit))
+            .count();
+        Ok(past)
     }
 
     /// **Lets a spill move a frozen block one row alone maps** (a published prefix of a seat still prefilling, or an

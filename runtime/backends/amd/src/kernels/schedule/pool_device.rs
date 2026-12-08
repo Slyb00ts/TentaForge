@@ -1866,6 +1866,10 @@ impl<E: AmdPoolEngine> RoomHost for AmdPoolHost<'_, E> {
         self.0.store_registered_bytes()
     }
 
+    fn seats_rewind(&self) -> bool {
+        self.0.rewinds()
+    }
+
     /// An `OutOfMemory` error of the sentence, as `place_import_lead` answered before the move.
     fn store_refused(detail: String) -> io::Error {
         io::Error::new(io::ErrorKind::OutOfMemory, detail)

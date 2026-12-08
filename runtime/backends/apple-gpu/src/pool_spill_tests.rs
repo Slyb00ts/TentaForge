@@ -701,7 +701,8 @@ fn a_give_back_after_a_spill_of_several_blocks_is_one_recut() {
     assert_eq!(spilled, 32);
     let (committed, recuts) = (host.pool.committed_blocks(), host.recuts);
     let (_, given) = over_backing(&mut host, &device, |backing| {
-        tenta_pool_runtime::SeatPool::give_back_after_a_spill(backing, 32).expect("the give-back")
+        tenta_pool_runtime::SeatPool::give_back_after_a_spill(backing, 32, 0)
+            .expect("the give-back")
     });
     assert!(given > 1, "several blocks given back, {given}");
     assert!(host.pool.committed_blocks() < committed, "the buffers cut");

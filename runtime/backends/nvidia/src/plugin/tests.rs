@@ -257,7 +257,7 @@ fn the_offered_groups_and_declared_predicates_are_pinned_by_name() {
     );
 }
 
-const PINNED_GROUPS: [&str; 36] = [
+const PINNED_GROUPS: [&str; 37] = [
     "core",
     "memory",
     "queues-events",
@@ -294,8 +294,9 @@ const PINNED_GROUPS: [&str; 36] = [
     "prefix-transfer-async",
     "disk-directory",
     "tensor-graph-async",
+    "step-side-rows",
 ];
-const PINNED_PREDICATE_BITS: &str = "0x15ef9bffeffbf403";
+const PINNED_PREDICATE_BITS: &str = "0x55ef9bffeffbf403";
 
 #[test]
 fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {

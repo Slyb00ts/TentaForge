@@ -67,7 +67,7 @@
 .Lseat_tile:
         // **a unit with no range of its tile ends at once**: its key tiles start past every row's last key, so
         // it would publish an empty sum that the fold leaves out of every row; the fold counts only the units
-        // that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile); a head-rows
+        // that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile); a per-head
         // workgroup of the first two always runs, one past them (the deep walk's) is its first unit's
         s_add_u32 s58, s14, s21
         s_add_u32 s58, s58, 15

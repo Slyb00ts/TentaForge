@@ -30,6 +30,10 @@ impl RoomHost for Host {
         7
     }
 
+    fn seats_rewind(&self) -> bool {
+        true
+    }
+
     fn store_refused(detail: String) -> String {
         format!("store: {detail}")
     }

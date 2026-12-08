@@ -750,6 +750,10 @@ impl<E: StepEngine> RoomHost for ServedModel<E> {
         self.engine.store_registered_bytes()
     }
 
+    fn seats_rewind(&self) -> bool {
+        self.seats.rewinds()
+    }
+
     fn store_refused(detail: String) -> NvidiaRefusal {
         NvidiaRefusal::pool_short(detail)
     }

@@ -678,6 +678,11 @@ impl<H: ArenaHost> tenta_pool_runtime::RoomHost for AppleBacking<'_, H> {
         self.host.pool().jobs().store_bytes()
     }
 
+    /// Not stated for this device's word yet: its tails stay on the device, as before the rule.
+    fn seats_rewind(&self) -> bool {
+        false
+    }
+
     fn store_refused(detail: String) -> AppleRefusal {
         AppleRefusal::NotComputed(detail)
     }

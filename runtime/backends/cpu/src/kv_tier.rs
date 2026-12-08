@@ -1052,6 +1052,11 @@ impl tenta_pool_runtime::RoomHost for CpuRoomHost<'_, '_> {
         0
     }
 
+    /// Not stated for the CPU's spill word: an idle seat's tail stays on the card, as before the rule.
+    fn seats_rewind(&self) -> bool {
+        false
+    }
+
     /// **A store or a card that cannot take the move is the shared road's shortage** (condition (1) of the growth
     /// ruling of 2026-11-23): `pool_room_short`, MEMORY, `BUSY`, retryable, never terminal.
     fn store_refused(detail: String) -> Self::Error {

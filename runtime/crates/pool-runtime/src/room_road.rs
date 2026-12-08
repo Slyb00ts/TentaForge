@@ -63,6 +63,11 @@ pub trait RoomHost: SpillHost {
     /// **The registered bytes of the host store over every arena** (AMD `host_tier_bytes`).
     fn store_registered_bytes(&self) -> u64;
 
+    /// **Whether the pool's seats rewind** (AMD `rewinds`, NVIDIA `NvidiaSeatPool::rewinds`): a step may begin below what
+    /// its seat holds, and the block it begins inside is filled back before it writes
+    /// ([`SeatPool::write_ready_before_step`]). A seat that cannot rewind steps on whole, with no such fill.
+    fn seats_rewind(&self) -> bool;
+
     /// **The device's error for a store or a card that cannot take an import's lead** (AMD: an
     /// `OutOfMemory` error of the sentence, as before the move).
     fn store_refused(detail: String) -> Self::Error
@@ -109,10 +114,43 @@ pub const fn spill_room_bytes(extents_bytes: u64, mapped_fall: u64, hold_rise: u
 
 /// **What `spill_seat` answers beside another workspace of the card**: the blocks moved, at most
 /// the blocks the room it left for another account is worth ([`spill_room_bytes`] over the block
-/// charge); zero where it left none.
+/// charge) and never past the `asked` blocks (the host fences an answer past its ask, and a spill aimed at whole
+/// extents may move more); zero where it left none.
 #[must_use]
-pub fn spill_answer(moved: usize, room_bytes: u64, block_charge: u64) -> usize {
-    moved.min(usize::try_from(room_bytes / block_charge.max(1)).unwrap_or(usize::MAX))
+pub fn spill_answer(moved: usize, room_bytes: u64, block_charge: u64, asked: usize) -> usize {
+    moved
+        .min(usize::try_from(room_bytes / block_charge.max(1)).unwrap_or(usize::MAX))
+        .min(asked)
+}
+
+/// **The keep tail the host's spill word leaves a seat on the card** ([`SeatPool::spill_seat_on_word`]): the device's
+/// `keep` blocks, but none for an idle seat (`live` false) beside another account (`beside_another`) of a pool whose
+/// seats rewind: such a seat's next step fills the block it begins inside back
+/// ([`SeatPool::write_ready_before_step`]). A seat that cannot rewind keeps its tail, which a fill never brings back: its
+/// state stands inside it, and its next whole-seat step writes there (the review of `3f8f6feb0`); an aim at whole extents
+/// relocates that tail on the card instead.
+#[must_use]
+pub const fn spill_word_keep(
+    keep: usize,
+    beside_another: bool,
+    live: bool,
+    seats_rewind: bool,
+) -> usize {
+    if beside_another && !live && seats_rewind {
+        0
+    } else {
+        keep
+    }
+}
+
+/// **A spill on the host's word aimed at whole extents** ([`SeatPool::aim_at_whole_extents`]): the card block from
+/// which the extents it empties start, the blocks the seat spills from there and the blocks the compaction after it
+/// relocates below there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtentAim {
+    pub boundary: usize,
+    pub spill: usize,
+    pub relocate: usize,
 }
 
 impl SeatPool {
@@ -228,6 +266,54 @@ impl SeatPool {
             (GiveRule::ReCut, Some(extents)) => asked.max(extents.extent_blocks),
             _ => asked,
         }
+    }
+
+    /// **The spill on the host's word aimed at whole extents** (a device that gives in place, beside another account):
+    /// the top extents the ask of `blocks` rounds up to (at least one, at most every one held, those already empty
+    /// counted), and of the held blocks in them the relocations onto free blocks below (a copy on the card) and the
+    /// blocks of the seat's `regions` (each `(region, before)`) the spill moves, the seat's relocatable blocks spilled
+    /// only where the free blocks below fall short. `None` where no aim stands: no extents, a block there neither road
+    /// moves (another seat's frozen block, a block a handle alone holds), or too few free blocks below.
+    ///
+    /// # Errors
+    /// The table's refusal of a seat's blocks.
+    pub fn aim_at_whole_extents(
+        &self,
+        regions: &[(usize, usize)],
+        blocks: usize,
+    ) -> Result<Option<ExtentAim>, tenta_cache::CapacityRefusal> {
+        let Some(extents) = self.extents else {
+            return Ok(None);
+        };
+        let held = extents.extents_for(self.table.held_extent());
+        let empty = extents.backed.saturating_sub(held);
+        let want = blocks
+            .div_ceil(extents.extent_blocks.max(1))
+            .max(1)
+            .saturating_sub(empty)
+            .min(held);
+        let boundary = extents.limit(held - want.min(held));
+        if want == 0 {
+            return Ok((empty > 0).then_some(ExtentAim {
+                boundary,
+                spill: 0,
+                relocate: 0,
+            }));
+        }
+        let past: tenta_cache::BlocksPast = self.table.blocks_past(boundary, regions)?;
+        if past.stuck > 0 {
+            return Ok(None);
+        }
+        let relocatable = past.relocatable + past.seat_relocatable;
+        let short = relocatable.saturating_sub(past.free_below);
+        if short > past.seat_relocatable {
+            return Ok(None);
+        }
+        Ok(Some(ExtentAim {
+            boundary,
+            spill: past.seat_spills + short,
+            relocate: relocatable - short,
+        }))
     }
 
     /// **Whether a give's transient peak fits the room now** (the give rule): always where the
@@ -924,9 +1010,18 @@ impl SeatPool {
             return Ok(0);
         }
         let whole = host.whole_on_one_card();
+        let rewinds = host.seats_rewind();
         let (shares, live, spillable) = {
             let (pool, device) = host.spill_parts();
-            // each region below its own keep tail
+            let shares = pool.shares_one_card(device.arena().account(), whole);
+            let live = regions
+                .iter()
+                .any(|&region| pool.granted.get(region).is_some_and(|granted| *granted > 0));
+            // **each region below its own keep tail, an idle seat's whole for another account where seats rewind**
+            // (ADR-0069 amendment of 2026-12-08, the spill word in extents, [`spill_word_keep`]): the anchor seat, never
+            // cut, gives its last extent so; a seat that cannot rewind keeps its tail on the card, relocated there by an
+            // aim at whole extents
+            let keep = spill_word_keep(keep, shares, live, rewinds);
             let mut below = Vec::with_capacity(regions.len());
             for &region in &regions {
                 let held = pool.table.held(region).map_err(table_error::<H>)?;
@@ -937,10 +1032,6 @@ impl SeatPool {
             if below.is_empty() {
                 return Ok(0);
             }
-            let shares = pool.shares_one_card(device.arena().account(), whole);
-            let live = regions
-                .iter()
-                .any(|&region| pool.granted.get(region).is_some_and(|granted| *granted > 0));
             // the blocks a spill below the keep tail could move: the seat's own card blocks, never
             // its store blocks or a block another row maps
             let spillable = if shares && live {
@@ -971,11 +1062,38 @@ impl SeatPool {
         };
         let (mapped_before, promised_before) = readings(host);
         let before = host.pool_mut().kv_use.spilled;
-        let count = host.pool_mut().room_spill_blocks(blocks, rule);
-        // (a refusal after the table moved is torn by [`Self::spill_seats`] itself)
-        Self::spill_seats(host, &spillable.0, count)?;
+        // **beside another account a device that gives in place is answered whole extents** (ADR-0069 amendment of
+        // 2026-12-08, the spill word in extents): the word empties the top extents the ask rounds up to, relocating on
+        // the card what one row alone maps unfrozen there where the free blocks below hold it (a copy on the card, the
+        // cheaper road) and spilling the seat's other blocks there, frozen ones with their handles; the seat's oldest
+        // blocks are asked only where no such aim stands (another holder's block in those extents)
+        let aim = if shares && rule == GiveRule::InPlace {
+            host.pool_mut()
+                .aim_at_whole_extents(&spillable.0, blocks)
+                .map_err(table_error::<H>)?
+        } else {
+            None
+        };
+        let relocate = aim.map_or(0, |aim| aim.relocate);
+        match aim {
+            Some(aim) => {
+                host.pool_mut().table.spill_from(aim.boundary);
+                // (a refusal after the table moved is torn by [`Self::spill_seats`] itself)
+                let spilled = if aim.spill > 0 {
+                    Self::spill_seats(host, &spillable.0, aim.spill)
+                } else {
+                    Ok(())
+                };
+                host.pool_mut().table.spill_from(0);
+                spilled?;
+            }
+            None => {
+                let count = host.pool_mut().room_spill_blocks(blocks, rule);
+                Self::spill_seats(host, &spillable.0, count)?;
+            }
+        }
         let moved = usize::try_from(host.pool_mut().kv_use.spilled - before).unwrap_or(usize::MAX);
-        if moved == 0 || !shares {
+        if (moved == 0 && aim.is_none()) || !shares {
             return Ok(moved);
         }
         let fits = {
@@ -992,7 +1110,7 @@ impl SeatPool {
         }
         // (the spill has landed whole here: a give-back's refusal is answered as it is, and a cut
         // that fails after its own block moves is torn by the relocation itself)
-        let (relocated, given) = Self::give_back_after_a_spill(host, moved)?;
+        let (relocated, given) = Self::give_back_after_a_spill(host, moved, relocate)?;
         let (mapped_after, promised_after) = readings(host);
         let (given_bytes, charge) = {
             let (pool, device) = host.spill_parts();
@@ -1008,7 +1126,9 @@ impl SeatPool {
                 charge,
             )
         };
-        let answered = spill_answer(moved, given_bytes, charge);
+        // (a relocation alone gives room too: its blocks count as the spill's; the word never answers past its ask, a bound
+        // the host fences on, though an aim at whole extents may move more)
+        let answered = spill_answer(moved + relocated, given_bytes, charge, blocks);
         eprintln!(
             "{prefix} spill_seat seat={seat} moved={moved} relocated={relocated} \
              extents_given={given} given_bytes={given_bytes} answered={answered}"
@@ -1019,13 +1139,15 @@ impl SeatPool {
     /// **The pool's shared tail given back after a spill on the host's word** (ABI 56, for another
     /// account): the spare records and rings, then the top extents no block is held in or promised
     /// from, after one bounded compaction (at most [`spill_compaction_bound`] block moves), the
-    /// hold stated again. `(blocks relocated, extents given back)`.
+    /// hold stated again, the compaction's bound raised to `relocate` (the relocations a spill aimed at whole extents
+    /// counted on, [`Self::aim_at_whole_extents`]). `(blocks relocated, extents given back)`.
     ///
     /// # Errors
     /// A device that refuses a wait, a copy or an unmap.
     pub fn give_back_after_a_spill<H: RoomHost>(
         host: &mut H,
         moved: usize,
+        relocate: usize,
     ) -> Result<(usize, usize), H::Error> {
         host.give_back_spare_records()?;
         let chain = host.chain_blocks();
@@ -1038,7 +1160,7 @@ impl SeatPool {
             pool.give_back_unneeded_extents(
                 &mut Paired::new(arena, compute),
                 queue,
-                Some(spill_compaction_bound(moved, extent_blocks)),
+                Some(spill_compaction_bound(moved, extent_blocks).max(relocate)),
                 &chain,
                 reach,
             )?

@@ -574,8 +574,11 @@ impl Gemma4Attention {
                     pairs: GEMMA4_FULL_WALK_PAIRS,
                     range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
                     groups: GEMMA4_FULL_WALK_GROUPS,
-                    // (the 31B's full layers, thirty-two heads over four key heads: the deep walk)
-                    deep: if self.heads == 32 && self.key_heads == 4 {
+                    // (the 31B's full layers, thirty-two heads over four key heads, and a pair's rank of them,
+                    // sixteen over two: the deep walk)
+                    deep: if (self.heads == 32 && self.key_heads == 4)
+                        || (self.heads == 16 && self.key_heads == 2)
+                    {
                         Some(DeepWalk {
                             from_ranges: GEMMA4_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS,
                             units: GEMMA4_DEEP_UNITS,
@@ -842,10 +845,11 @@ pub const fn gemma4_spread_counter_bytes(heads: usize) -> usize {
 }
 
 /// **Bytes of the spread region both of a model's Gemma 4 attention programs take at `heads` heads**: the larger of
-/// the two layouts' ends. Every part of both layouts is a multiple of the heads, so the region is
+/// the two layouts' ends, the full layout's at the deep walk's workgroups (a pair's rank of the 31B walks its full
+/// layers' deep rows on four, 2026-12-08). Every part of both layouts is a multiple of the heads, so the region is
 /// `heads · gemma4_spread_region_bytes(1)` (the AMD backend's `GEMMA4_SPREAD_REGION_BYTES_A_HEAD`).
 pub const fn gemma4_spread_region_bytes(heads: usize) -> usize {
-    let full = gemma4_spread_layout(heads, 512, GEMMA4_FULL_WALK_GROUPS)[2];
+    let full = gemma4_spread_layout(heads, 512, GEMMA4_DEEP_UNITS / GEMMA4_FULL_WALK_PAIRS)[2];
     let sliding = gemma4_spread_layout(heads, 256, GEMMA4_SLIDING_WALK_GROUPS)[2];
     if full > sliding { full } else { sliding }
 }
@@ -1763,11 +1767,11 @@ fn emit_body(
             out.label(".Lseat_tile");
         }
         if let Some(walk) = walk
-            && (shared || spread_units || (head_rows && walk.deep.is_some()))
+            && (shared || spread_units || walk.deep.is_some())
         {
             out.comment("**a unit with no range of its tile ends at once**: its key tiles start past every row's last key, so");
             out.comment("it would publish an empty sum that the fold leaves out of every row; the fold counts only the units");
-            out.comment("that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile); a head-rows");
+            out.comment("that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile); a per-head");
             out.comment("workgroup of the first two always runs, one past them (the deep walk's) is its first unit's");
             out.line("s_add_u32 s58, s14, s21");
             out.line(&format!(
@@ -4984,11 +4988,8 @@ mod tests {
             let text = super::write_gemma4_attention(shape);
             let lines = instructions(&text);
             let has = |line: &str| lines.iter().any(|held| held == line);
-            let groups = if shape.window.is_some() {
-                super::GEMMA4_SLIDING_WALK_GROUPS
-            } else {
-                super::GEMMA4_FULL_WALK_GROUPS
-            };
+            // (a full shape of the deep walk spreads over its units' workgroups)
+            let groups = shape.geometry().walk.map_or(1, super::Walk::all_groups);
             // a slot the dispatch's shift names (its third argument), each tile's heads its walk's workgroups
             let group = groups - 1;
             assert!(

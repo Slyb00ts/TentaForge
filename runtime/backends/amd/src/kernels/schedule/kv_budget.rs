@@ -2700,30 +2700,38 @@ mod tests {
     /// were read as room given; on the first rerun one gave back a spare 150 MiB record that its
     /// promised seat's hold took again at once, and was answered 150). **Mutation caught:** an
     /// answer of the blocks moved whatever was given, one past them, or a give the hold takes back
-    /// counted as room.
+    /// counted as room, or an answer past the ask.
     #[test]
     fn a_spill_answers_only_the_room_it_left_for_another_account() {
         use tenta_pool_runtime::{spill_answer, spill_room_bytes};
         let block = 1 << 20;
         let record = 150 << 20;
-        assert_eq!(spill_answer(179, spill_room_bytes(0, 0, 0), block), 0);
+        assert_eq!(spill_answer(179, spill_room_bytes(0, 0, 0), block, 179), 0);
         assert_eq!(
-            spill_answer(179, spill_room_bytes(1 << 30, 0, 0), block),
+            spill_answer(179, spill_room_bytes(1 << 30, 0, 0), block, 179),
             179
         );
         // an extent given back and not yet credited to the account still counts
         assert_eq!(spill_room_bytes(1 << 30, 0, 0), 1 << 30);
         // a spare record is worth 150 blocks of 1 MiB, unless the hold ahead takes it again
         assert_eq!(
-            spill_answer(179, spill_room_bytes(0, record, 0), block),
+            spill_answer(179, spill_room_bytes(0, record, 0), block, 179),
             150
         );
         assert_eq!(
-            spill_answer(179, spill_room_bytes(0, record, record), block),
+            spill_answer(179, spill_room_bytes(0, record, record), block, 179),
             0
         );
-        assert_eq!(spill_answer(28, spill_room_bytes(0, record, 0), block), 28);
-        assert_eq!(spill_answer(5, 1 << 30, 0), 5);
+        assert_eq!(
+            spill_answer(28, spill_room_bytes(0, record, 0), block, 28),
+            28
+        );
+        assert_eq!(spill_answer(5, 1 << 30, 0, 5), 5);
+        // never past the ask, however much room an aim at whole extents left (the host fences such an answer)
+        assert_eq!(
+            spill_answer(2033, spill_room_bytes(1 << 30, 0, 0), block, 400),
+            400
+        );
     }
 
     /// **The pin goes with the seat** (ABI 53: it lasts until lifted, or until the seat is released or
