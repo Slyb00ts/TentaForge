@@ -4463,6 +4463,7 @@ mod tests {
                 crate::plugin::PromptPassAnswer {
                     pass: 256,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
             .into_iter()

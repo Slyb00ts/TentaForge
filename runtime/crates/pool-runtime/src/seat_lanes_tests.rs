@@ -1,10 +1,12 @@
 // =============================================================================
 // File: seat_lanes_tests.rs
-// Description: Tests of a seat's lanes: one lane is the table's own calls byte for byte on every registered shape of one kind; a seat is promised, mapped and released over all its lanes at once and counted once, a refusal at any lane changing no lane; a commit hands back every moved row and a stale mark drops nothing; a ring drops its head only at a commit, never past what the seat committed, and a fence, a no-effect BUSY, a discarded chained pass and a release with a mark pending leak nothing; no seat stands at a position whose window its ring dropped; a ring of a long decode stays within its bound.
+// Description: Tests of a seat's lanes: a seat is seated at the widest offered prompt word its promise fits, else the floor, and keeps it; one lane is the table's own calls byte for byte on every registered shape of one kind; a seat is promised, mapped and released over all its lanes at once and counted once, a refusal at any lane changing no lane; a commit hands back every moved row and a stale mark drops nothing; a ring drops its head only at a commit, never past what the seat committed, and a fence, a no-effect BUSY, a discarded chained pass and a release with a mark pending leak nothing; no seat stands at a position whose window its ring dropped; a ring of a long decode stays within its bound.
 // Example: cargo test -p tenta-pool-runtime seat_lanes
 // =============================================================================
 
-use super::{RequestBlocks, Rewound, SeatLanes, promise_backed, ring_blocks};
+use super::{
+    RequestBlocks, Rewound, SeatLanes, promise_backed, ring_blocks, seat_at_the_widest_word,
+};
 use crate::KvRows;
 use tenta_cache::capacity::UNMAPPED;
 use tenta_cache::{BlockTable, CacheGeometry, CapacityRefusal};
@@ -1488,4 +1490,160 @@ fn a_wide_word_promises_its_rings_for_its_run_alone() {
         lanes.commit(&mut table, mark).expect("committed");
         first += rows;
     }
+}
+
+/// **A wide run and a seat's own word compose** (`SeatLanes::widen` beside `SeatLanes::offering`): on lanes offering 512
+/// down to a floor of 256 and widened to 1,024, a seat at the floor is promised the wide bound (129 blocks a ring) for a
+/// run of 1,024 and keeps its prompt word (256), and its next run of 256 lowers its rings back to the floor's bound (81)
+/// once their heads dropped there; a run between the floor and `W` raises the seat's own word as before.
+///
+/// **Mutation caught:** a wide run that raises the seat's prompt word, a wide run promised the seat's own word's bound, or
+/// a wide word kept past its run.
+#[test]
+fn a_wide_run_raises_a_seats_rings_past_its_own_word_for_that_run_alone() {
+    let mut lanes = gemma(2, 1, 512).offering(256).expect("a floor");
+    lanes.widen(1_024);
+    assert_eq!((lanes.widest_word(), lanes.prompt_word(0)), (1_024, 256));
+    let (floor_ring, wide_ring) = (
+        ring_blocks(1_024, 256, LANE_BLOCK),
+        ring_blocks(1_024, 1_024, LANE_BLOCK),
+    );
+    assert_eq!((floor_ring, wide_ring), (81, 129));
+    let total: usize = 4_096;
+    let mut table = table(&lanes, 8_192, 20 * wide_ring + total.div_ceil(LANE_BLOCK));
+    lanes.reserve(&mut table, 0, total).expect("promised");
+    let ring = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    let mut first = 0;
+    for (rows, bound, prompt) in [(1_024, wide_ring, 256), (256, floor_ring, 256)] {
+        lanes.word_of_run(&mut table, 0, rows).expect("the word");
+        assert_eq!(
+            (
+                table.promised(lanes.region(0, ring)).expect("promised"),
+                lanes.prompt_word(0)
+            ),
+            (bound, prompt),
+            "a run of {rows} at {first}"
+        );
+        lanes
+            .map_and_rows(&mut table, 0, first + rows)
+            .expect("mapped");
+        let mark = lanes.mark(0, first + rows, first + rows);
+        lanes.commit(&mut table, mark).expect("committed");
+        first += rows;
+    }
+    lanes.word_of_run(&mut table, 0, 512).expect("raised");
+    assert_eq!(
+        lanes.prompt_word(0),
+        512,
+        "a run within W raises the seat's own word"
+    );
+}
+
+/// **A seat is seated at the widest offered word its promise fits now, else the floor, and keeps it** (the coordinator's
+/// ruling of 2026-12-08): on the 31B's lanes offering 1,024 down to a floor of 256, a lone 2K request is seated at 1,024
+/// (its rings promised 129 blocks), a second request beside it whose wide promises the table cannot give takes the floor
+/// (81 blocks a ring) with nothing promised by the refused tries, and each keeps its word through its prompt runs; a
+/// warm seat (blocks held, no promise) is seated at the floor alone; a release puts the floor back; a run wider than its
+/// seat's word raises the word through the table (refused with nothing changed where the pool is short).
+///
+/// **Mutation caught:** a seat seated by the batch or the seat count instead of its own promise, a refused try that
+/// leaves a promise behind, a word that changes between a request's prompt runs, a warm seat offered a wide word, a
+/// release that keeps a wide word, a ring promised at the widest word whatever the seat's.
+#[test]
+fn a_seat_takes_the_widest_word_its_promise_fits_and_keeps_it() {
+    let lanes = gemma(3, 3, 1_024).offering(256).expect("a floor");
+    assert_eq!(lanes.offered_words(), vec![1_024, 512, 256]);
+    assert_eq!((lanes.word_rows(), lanes.floor_rows()), (1_024, 256));
+    assert_eq!(gemma(3, 1, 256).offered_words(), vec![256]);
+    assert!(
+        gemma(3, 1, 256).offering(512).is_none(),
+        "a floor past the widest"
+    );
+    let rings = (0..lanes.lanes())
+        .filter(|lane| lanes.window(*lane).is_some())
+        .count();
+    let prompt: usize = 2_048;
+    let reach = prompt + 256;
+    let full_blocks = (lanes.lanes() - rings) * reach.div_ceil(LANE_BLOCK);
+    let wide = full_blocks + rings * ring_blocks(1_024, 1_024, LANE_BLOCK);
+    let floor = full_blocks + rings * ring_blocks(1_024, 256, LANE_BLOCK);
+    // a pool that gives one wide request and, beside it, a request at the floor alone
+    let mut table = table(&lanes, 8_192, wide + floor);
+    let mut lanes = lanes;
+    let seat_one = |lanes: &mut SeatLanes, table: &mut BlockTable, seat: usize| {
+        let words = lanes.seating_words(table, seat).expect("words");
+        let wide = seat_at_the_widest_word(
+            &mut (&mut *lanes, &mut *table),
+            &words,
+            |(lanes, table), word| lanes.seat_word(table, seat, word).map(|_| ()),
+            |(lanes, table)| Ok::<_, CapacityRefusal>(lanes.reserve(table, seat, reach).is_ok()),
+        )
+        .expect("seated");
+        if wide.is_none() {
+            lanes
+                .reserve(table, seat, reach)
+                .expect("the floor's promise");
+        }
+        lanes.prompt_word(seat)
+    };
+    assert_eq!(seat_one(&mut lanes, &mut table, 0), 1_024);
+    let ring = (0..lanes.lanes())
+        .find(|lane| lanes.window(*lane).is_some())
+        .expect("a ring");
+    assert_eq!(
+        table.promised(lanes.region(0, ring)).expect("promised"),
+        129
+    );
+    let before = table.clone();
+    assert_eq!(seat_one(&mut lanes, &mut table, 1), 256);
+    assert_eq!(table.promised(lanes.region(1, ring)).expect("promised"), 81);
+    assert_eq!(
+        table.promised(lanes.region(0, ring)),
+        before.promised(lanes.region(0, ring)),
+        "the first seat's promise untouched by the second's tries"
+    );
+    // a run wider than its seat's word raises the word through the table: refused where the pool is short, nothing
+    // changed
+    let refused = (table.clone(), lanes.clone());
+    assert!(lanes.words_of_runs(&mut table, &[(1, 1_024)]).is_err());
+    assert_eq!((&table, &lanes), (&refused.0, &refused.1));
+    // the words hold through their prompt runs, each run within its seat's word
+    for (seat, word) in [(0, 1_024), (1, 256)] {
+        let mut first = 0;
+        while first < prompt {
+            lanes
+                .words_of_runs(&mut table, &[(seat, word)])
+                .expect("the word");
+            assert_eq!(lanes.prompt_word(seat), word);
+            lanes
+                .map_and_rows(&mut table, seat, first + word)
+                .expect("mapped");
+            let mark = lanes.mark(seat, first + word, first + word);
+            lanes.commit(&mut table, mark).expect("committed");
+            first += word;
+        }
+    }
+    // a seat promised keeps its word: no seating word is offered it
+    assert!(lanes.seating_words(&table, 0).expect("words").is_empty());
+    // a warm seat (its promise given back, its blocks kept) is seated at the floor alone
+    lanes.reserve(&mut table, 0, 0).expect("promise given back");
+    assert_eq!(lanes.seating_words(&table, 0).expect("words"), vec![256]);
+    assert!(
+        !lanes.seat_word(&table, 0, 1_024).expect("asked"),
+        "no wide word for a warm seat"
+    );
+    // a release puts the floor back, and an empty seat is offered every word
+    lanes.release(&mut table, 0).expect("released");
+    assert_eq!(lanes.prompt_word(0), 256);
+    assert_eq!(
+        lanes.seating_words(&table, 0).expect("words"),
+        vec![1_024, 512, 256]
+    );
+    // and with the first seat's room back, the raise is given
+    lanes
+        .words_of_runs(&mut table, &[(1, 1_024)])
+        .expect("raised");
+    assert_eq!(lanes.prompt_word(1), 1_024);
 }

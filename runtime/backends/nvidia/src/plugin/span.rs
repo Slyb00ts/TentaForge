@@ -539,8 +539,10 @@ pub(crate) fn stream_past_the_pool(
 pub(crate) fn served_for_seal(
     mut engine: NvidiaResidentEngine,
     shape: &crate::engine::EngineShape,
-    // the engine's limits and the host's prompt word of one seat, which a ring pool's rings are bound to
-    (limits, word_rows): (&EngineLimits, u64),
+    // the engine's limits, the host's prompt word of one seat, which a ring pool's rings are bound to, and the widest word
+    // the host offers a seat where it offers several (the plan's `prompt-pass` `parameters[2]`): the rings are then bound
+    // to the widest, every seat standing at the floor until it is seated wider
+    (limits, (word_rows, offered)): (&EngineLimits, (u64, Option<u64>)),
     pool_budget: Option<u64>,
     store: Option<(u64, bool)>,
     account_cap: Option<u64>,
@@ -567,7 +569,9 @@ pub(crate) fn served_for_seal(
     let taken = spill.map(|(_, _, bytes)| bytes);
     let mut served = crate::plugin::serving::ServedModel::new(engine, shape, limits)?;
     // the rings bound to the host's word before anything is promised, stored or backed
-    served.bind_word(usize::try_from(word_rows).map_err(|_| NvidiaRefusal::TooLarge)?)?;
+    let word = |rows: u64| usize::try_from(rows).map_err(|_| NvidiaRefusal::TooLarge);
+    served.bind_word(word(offered.unwrap_or(word_rows).max(word_rows))?)?;
+    served.offer_floor(word(word_rows)?)?;
     // the store first: a pool with a host store stays on the block limit's road, and one without is cut in extents of the
     // one byte budget (ABI 50) by `hold_under_budget`
     if let Some((slots, rule, _)) = spill {

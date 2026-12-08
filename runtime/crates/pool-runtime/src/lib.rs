@@ -136,8 +136,8 @@ pub use kv_rows::{
     gemma4_of,
 };
 pub use lane_rings::{
-    RING_CHAIN, RING_WORD_REFUSED, RingMarks, block_table_bytes, image_blocks_of, image_lanes_of,
-    lane_pool, next_pass_first, ring_word_rows,
+    RING_CHAIN, RING_PROMPT_WORDS, RING_WORD_REFUSED, RingMarks, block_table_bytes,
+    image_blocks_of, image_lanes_of, lane_pool, next_pass_first, ring_word_rows,
 };
 pub use paired::Paired;
 pub use park_store::{ParkRange, ParkRanges};
@@ -163,7 +163,8 @@ pub use relocate::{
 pub use renumber::{CutMoves, RelocationRule};
 pub use room_road::{RoomHost, spill_answer, spill_room_bytes};
 pub use seat_lanes::{
-    ImageRuns, LaneMark, RequestBlocks, Rewound, SeatLanes, lane_reach, promise_backed, ring_blocks,
+    ImageRuns, LaneMark, RequestBlocks, Rewound, SeatLanes, lane_reach, promise_backed,
+    ring_blocks, seat_at_the_widest_word,
 };
 pub use seat_pool::{
     Backing, ClaimRoom, PoolHost, SeatPool, back_kv, back_kv_past_records, budget_free, recut_wait,

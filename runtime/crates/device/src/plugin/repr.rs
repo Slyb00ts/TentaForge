@@ -1175,8 +1175,10 @@ pub struct SeatReservationRepr {
     pub struct_size: usize,
     /// `1` promised, `0` refused with a shortfall.
     pub granted: u32,
-    /// Must be zero.
-    pub reserved: u32,
+    /// **The rows of the seat's prompt word the granted promise was made for** (ABI 77, ADR-0013 amendment of
+    /// 2026-12-08): the host cuts the request's prompt into chunks of at most this many rows. Zero for no word of the
+    /// seat's own (the composition's chunk, every pool of one word) and on every refusal.
+    pub prompt_word: u32,
     pub blocks_wanted: u64,
     pub blocks_available: u64,
 }
@@ -1192,7 +1194,7 @@ impl SeatReservationRepr {
             self.struct_size,
         )
         .map_err(|_| malformed())?;
-        if self.reserved != 0 || self.granted > 1 {
+        if self.granted > 1 || (self.granted == 0 && self.prompt_word != 0) {
             return Err(malformed());
         }
         Ok(())
@@ -6853,9 +6855,10 @@ pub mod precision_role {
             // 2026-12-04) the Conv its binary16 storage starts at
             PROMPT_ACTIVATION | DECODE_ACTIVATION => 3,
             VOCABULARY_HEAD | ATTENTION_ACCUMULATE => 1,
-            // The pass, and in an answer the grid a reused prefix may end on (zero: the pass;
-            // ADR-0052 amendment). A request names the pass only.
-            PROMPT_PASS => 2,
+            // The pass, in an answer the grid a reused prefix may end on (zero: the pass;
+            // ADR-0052 amendment), and (ADR-0050 amendment of 2026-12-08) the widest word a seat is
+            // offered, zero none. A request names the pass and the offered word.
+            PROMPT_PASS => 3,
             TENSOR_PARALLEL_EXCHANGE => 3,
             VERIFY_LANES | DRAFTER_SPLIT | DRAFTER_YIELD | KV_HOST_STORE | MOVE_POOL
             | DRAFTER_LANE => 1,

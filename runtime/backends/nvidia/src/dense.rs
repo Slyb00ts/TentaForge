@@ -2152,7 +2152,8 @@ impl DenseEngine {
 
     /// Bytes of the key and value blocks [`Self::export_blocks`] reads for `blocks` blocks: every layer's keys of
     /// the blocks, then its values.
-    pub(crate) fn kv_image_bytes(&self, blocks: usize) -> u64 {
+    #[must_use]
+    pub fn kv_image_bytes(&self, blocks: usize) -> u64 {
         self.pools.len() as u64 * blocks as u64 * 2 * self.pool_block_bytes()
     }
 
@@ -2249,7 +2250,7 @@ impl DenseEngine {
     ///
     /// # Errors
     /// A window past the image, a block outside the pool or a driver refusal.
-    pub(crate) fn export_blocks(&self, blocks: &[u32], start: usize, window: &mut [u8]) -> R<()> {
+    pub fn export_blocks(&self, blocks: &[u32], start: usize, window: &mut [u8]) -> R<()> {
         self.visit_blocks(blocks, start, window, |pool, from, bytes| {
             pool.view(from, bytes.len())
                 .map_err(fail)?

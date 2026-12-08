@@ -285,7 +285,7 @@ pub(crate) fn reserve(
     Ok(SeatReservationRepr {
         struct_size: std::mem::size_of::<SeatReservationRepr>(),
         granted: u32::from(granted && refused.is_none()),
-        reserved: 0,
+        prompt_word: 0,
         blocks_wanted: wanted,
         // a promise the device's budget cannot hold answers the blocks it still holds for the load
         blocks_available: refused.unwrap_or(available),

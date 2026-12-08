@@ -93,7 +93,7 @@ fn reservation() -> SeatReservationRepr {
     SeatReservationRepr {
         struct_size: 0,
         granted: 0,
-        reserved: 0,
+        prompt_word: 0,
         blocks_wanted: 0,
         blocks_available: 0,
     }

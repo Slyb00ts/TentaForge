@@ -517,9 +517,14 @@ pub(crate) fn resolve(
             role::ATTENTION_ACCUMULATE => {
                 matches!(entry.encoding, Role::NATIVE | PLAN_F32 | FP16)
             }
+            // `parameters[2]`, the widest prompt word a seat is offered (ADR-0050 amendment of 2026-12-08), is a pass the
+            // engine runs and no narrower than the pass itself
             role::PROMPT_PASS => {
                 entry.encoding == Role::NATIVE
                     && (entry.parameters[0] == 0 || runs_prompt_pass(entry.parameters[0]))
+                    && (entry.parameters[2] == 0
+                        || (runs_prompt_pass(entry.parameters[2])
+                            && entry.parameters[2] >= entry.parameters[0]))
             }
             role::PROMPT_ACTIVATION | role::DECODE_ACTIVATION => {
                 // a decoder stores no graph arena: the storage word's binary16 (ADR-0050 amendment of 2026-12-02) is not computed
@@ -705,6 +710,18 @@ pub(crate) fn prompt_pass(plan: &[Role]) -> u64 {
         .unwrap_or(NVIDIA_PROMPT_PASS)
 }
 
+/// **The widest prompt word a plan offers a seat** (its `prompt-pass` entry's `parameters[2]`, ADR-0050 amendment of
+/// 2026-12-08, where it names a pass the engine runs), `None` where it names none: the pool then has one word, the
+/// workspace's chunk. Where named, the engine's passes are cut to it ([`crate::plugin::placement::offered_pass_rows`]) and
+/// a seat of a ring pool is seated at the widest word up to it that its promise fits.
+#[must_use]
+pub(crate) fn offered_prompt_word(plan: &[Role]) -> Option<u64> {
+    plan.iter()
+        .find(|entry| entry.role == role::PROMPT_PASS && entry.encoding == Role::NATIVE)
+        .map(|entry| entry.parameters[2])
+        .filter(|&rows| runs_prompt_pass(rows))
+}
+
 /// **The verify lanes a plan asks for** (the `verify-lanes` role's first parameter, at most the engine's 32), or `None`
 /// when the plan names none: the host then plans the default, a lane a seat.
 #[must_use]
@@ -759,13 +776,15 @@ pub(crate) fn exchange_wish(plan: &[Role], answers: &[Role]) -> Option<(Exchange
     })
 }
 
-/// **What a sealed model answers in its plan's `prompt-pass` entry**: the chunk its workspace was cut for (`parameters[0]`)
-/// and the grid a reused prefix may end on (`parameters[1]`, the engine's [`crate::plugin::placement::prompt_cut_grid`],
-/// ADR-0052 amendment), named so the two are never passed one for the other.
+/// **What a sealed model answers in its plan's `prompt-pass` entry**: the chunk its workspace was cut for (`parameters[0]`),
+/// the grid a reused prefix may end on (`parameters[1]`, the engine's [`crate::plugin::placement::prompt_cut_grid`],
+/// ADR-0052 amendment) and the widest prompt word a seat is offered (`parameters[2]`, zero for one word; ADR-0050
+/// amendment of 2026-12-08), named so they are never passed one for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PromptPassAnswer {
     pub(crate) pass: u64,
     pub(crate) reuse_grid: u64,
+    pub(crate) offered: u64,
 }
 
 /// **A sealed model's effective plan**: one entry a capability row, as the load decided them (`half_prompt`: the
@@ -810,10 +829,16 @@ pub(crate) fn effective(
                     exchange.map_or(Role::NATIVE, ExchangeWire::plan_encoding),
                     [0; 4],
                 ),
-                // the pass is the chunk the workspace was cut for, beside the grid a reused prefix may end on
+                // the pass is the chunk the workspace was cut for, beside the grid a reused prefix may end on and the
+                // widest word a seat is offered
                 role::PROMPT_PASS => (
                     Role::NATIVE,
-                    [prompt_pass.pass, prompt_pass.reuse_grid, 0, 0],
+                    [
+                        prompt_pass.pass,
+                        prompt_pass.reuse_grid,
+                        prompt_pass.offered,
+                        0,
+                    ],
                 ),
                 role::VERIFY_LANES => (Role::NATIVE, [verify_lanes as u64, 0, 0, 0]),
                 // the one-budget accounting is echoed `[1, 0, 0, 0]` where the plan named it
@@ -904,6 +929,7 @@ mod tests {
                 PromptPassAnswer {
                     pass,
                     reuse_grid: crate::plugin::placement::prompt_cut_grid(gemma4),
+                    offered: 0,
                 },
             )
             .into_iter()
@@ -951,6 +977,7 @@ mod tests {
                 PromptPassAnswer {
                     pass: NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
             .into_iter()
@@ -1011,6 +1038,7 @@ mod tests {
                 PromptPassAnswer {
                     pass: NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
             .into_iter()
@@ -1062,6 +1090,7 @@ mod tests {
                 PromptPassAnswer {
                     pass: NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
         };
@@ -1149,6 +1178,7 @@ mod tests {
             PromptPassAnswer {
                 pass: NVIDIA_PROMPT_PASS,
                 reuse_grid: 0,
+                offered: 0,
             },
         );
         let encoding = |which| {
@@ -1228,6 +1258,7 @@ mod tests {
                 PromptPassAnswer {
                     pass: NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
             .iter()
@@ -1357,6 +1388,7 @@ mod tests {
             PromptPassAnswer {
                 pass: NVIDIA_PROMPT_PASS,
                 reuse_grid: 0,
+                offered: 0,
             },
         );
         assert_eq!(effective.len(), listed_rows(true).len());
@@ -1517,6 +1549,7 @@ mod tests {
             PromptPassAnswer {
                 pass: NVIDIA_PROMPT_PASS,
                 reuse_grid: 0,
+                offered: 0,
             },
         )
         .iter()
@@ -1565,6 +1598,7 @@ mod tests {
                 PromptPassAnswer {
                     pass: NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             );
             for which in [role::PROMPT_ACTIVATION, role::DECODE_ACTIVATION] {
@@ -1873,6 +1907,7 @@ mod tests {
                 PromptPassAnswer {
                     pass: NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
             .iter()
@@ -1938,6 +1973,7 @@ mod tests {
                 PromptPassAnswer {
                     pass: NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
             .iter()

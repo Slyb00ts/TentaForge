@@ -2667,7 +2667,7 @@ wire_struct!(SeatContextRepr {
 wire_struct!(SeatReservationRepr {
     struct_size: usize,
     granted: u32,
-    reserved: u32,
+    prompt_word: u32,
     blocks_wanted: u64,
     blocks_available: u64,
 });

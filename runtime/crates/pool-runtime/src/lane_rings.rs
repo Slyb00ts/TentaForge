@@ -27,6 +27,14 @@ use crate::seat_lanes::{LaneMark, SeatLanes};
 /// drops, whatever the length of the response.
 pub const RING_CHAIN: usize = 16;
 
+/// **The prompt words a pool of ring lanes may be cut for**, widest first (ADR-0069 amendment of 2026-12-05, decision 4: a
+/// ring is bounded by its window and the word `W`, the rows of one seat's prompt pass): the widest pass of 1,024 rows and
+/// its halves down to the cut grid of 256 rows, each held to the widest's bits by a permanent card test (NVIDIA's
+/// `gemma4_step::a_rows_bits_and_the_pool_do_not_depend_on_the_prompt_word`). A narrower word costs the prompt its rate
+/// (each pass reads every weight) and gives the pool back each ring's word. Every word is a multiple of the narrowest,
+/// so a chunk end of a seat at any word lies on every seat's grid.
+pub const RING_PROMPT_WORDS: [usize; 3] = [1_024, 512, 256];
+
 /// **The refusal of a ring pool whose prompt word is not one piece of a pass** (decision 4): `W` is the policy's prompt
 /// chunk, the rows of one seat's word the host cuts (a mixed pass's riders are other seats); a ring is cut for it, so it
 /// lies between a chain's rows and the widest pass the engine's programs run.

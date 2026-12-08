@@ -145,7 +145,7 @@ fn every_refused_seat_and_prefix_word_sets_the_devices_record() {
     let mut reservation = tenta_device::plugin::repr::SeatReservationRepr {
         struct_size: 0,
         granted: 0,
-        reserved: 0,
+        prompt_word: 0,
         blocks_wanted: 0,
         blocks_available: 0,
     };

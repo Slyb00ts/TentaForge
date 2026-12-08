@@ -752,6 +752,24 @@ pub(crate) fn engine_limits_rows(
     })
 }
 
+/// **The rows an engine of `max_rows` rows steps at most where the plan offers a seat prompt words up to `offered`**
+/// (ADR-0050 amendment of 2026-12-08): the packed pass no wider than the widest word offered, so the pass scratch is that
+/// word's, never narrower than the workspace's chunk or the logit rows (`max(chunk, logits, min(packed, offered))`, as
+/// [`engine_limits_rows`] is `max(chunk, packed, logits)`). Where 1,024 is offered beside a packed pass of 1,024 nothing
+/// changes.
+///
+/// # Errors
+/// A figure past the host width.
+pub(crate) fn offered_pass_rows(
+    max_rows: usize,
+    chunk_tokens: u64,
+    offered: u64,
+) -> NvidiaResult<usize> {
+    let cap = usize::try_from(offered.max(chunk_tokens).max(PASS_LOGIT_ROWS as u64))
+        .map_err(|_| NvidiaRefusal::PlacementUnanswered("a size past the host width"))?;
+    Ok(max_rows.min(cap))
+}
+
 /// **The least card memory budget for a model's recurrent state pages**: 8 GiB, which is 54 seats of Qwen 3.8 27B
 /// (about 150 MiB each), more than any card of this fleet derives slots for; a larger card allows a quarter of its
 /// memory. It is a stand-in for the memory figure the host will hand over.
@@ -1719,13 +1737,21 @@ pub(crate) fn gemma4_working_parts(
         return Err(NvidiaRefusal::PlacementUnanswered(why));
     }
     let engine = gemma4_engine_of(honest, block)?;
-    let limits = working_limits(
+    let mut limits = working_limits(
         &engine,
         (query.seats, query.positions, query.chunk_tokens),
         query.verify_lanes,
         query.card_total,
         query.compute_capability,
     )?;
+    // the passes cut to the widest word the plan offers a seat, as the seal cuts them (`models::engine_limits`)
+    if let Some(offered) = query
+        .beside
+        .as_ref()
+        .and_then(|beside| crate::plugin::precision::offered_prompt_word(&beside.plan))
+    {
+        limits.max_rows = offered_pass_rows(limits.max_rows, query.chunk_tokens, offered)?;
+    }
     gemma4_parts_at((honest, block), &engine, &limits, query)
 }
 

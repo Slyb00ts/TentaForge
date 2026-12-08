@@ -1520,13 +1520,26 @@ pub(crate) fn cpu_system_memory() -> tenta_serving::placement::SystemMemory {
 /// rows; 512 rows take a chunk and up to 256 riders in one pass.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 fn nvidia_mixed_pass_rows(shape: &tenta_serving::plugin::ModelShapeRepr, cards: u32) -> usize {
-    usize::try_from(tenta_backend_nvidia::plugin::packed_pass_rows(
-        shape,
-        nvidia_card_total(),
-        nvidia_compute_capability(),
-        u64::from(cards),
-    ))
-    .unwrap_or(256)
+    cut_to_the_offered_word(
+        usize::try_from(tenta_backend_nvidia::plugin::packed_pass_rows(
+            shape,
+            nvidia_card_total(),
+            nvidia_compute_capability(),
+            u64::from(cards),
+        ))
+        .unwrap_or(256),
+    )
+}
+
+/// **`rows` of a pass no wider than the widest prompt word the selected model offers a seat** (`precision::offered_word`,
+/// the plan's `prompt-pass` `parameters[2]`, ADR-0050 amendment of 2026-12-08), never narrower than the served chunk: the
+/// plugin cuts its passes so (`plugin::offered_pass_rows`), and the host's rounds and a drafter's buffers follow it.
+/// `rows` itself where no word is offered.
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+fn cut_to_the_offered_word(rows: usize) -> usize {
+    crate::precision::offered_word().map_or(rows, |offered| {
+        rows.min(offered.max(prefill_chunk_tokens()))
+    })
 }
 
 /// **The rows of the prompt pass of the engine serving a model of `shape` on `backend`**, for the mixed-round declaration:
@@ -2730,6 +2743,28 @@ pub(crate) fn nvidia_gemma4_pass(
     None
 }
 
+/// **The prompt words a one-card Gemma 4 server weighs against its room**, widest first: where [`nvidia_gemma4_pass`]
+/// cut this model's pass and the start-up kept it (`pass`), every word of [`tenta_serving::slots::RING_PROMPT_WORDS`] up
+/// to it, each a pass whose rows and pool are the widest's bits (`gemma4_step`:
+/// `a_rows_bits_and_the_pool_do_not_depend_on_the_prompt_word`, E2B, E4B, the 12B and the 31B on sm_86); the main loop
+/// keeps the widest whose pool holds one request of the whole served window beside one seat's rings
+/// (`tenta_serving::slots::ring_prompt_word`). Empty wherever the pass is another rule's (AMD's Gemma 4 seats keep their
+/// own pass of 256, the Apple GPU its tested 512, a tensor group its wide exact pass), so nothing is weighed there.
+pub(crate) fn ring_prompt_words(
+    backend: Backend,
+    one_card: bool,
+    classes: &[tenta_serving::ModelClass],
+    pass: usize,
+) -> Vec<usize> {
+    match nvidia_gemma4_pass(backend, one_card, classes) {
+        Some(widest) if widest == pass => tenta_serving::slots::RING_PROMPT_WORDS
+            .into_iter()
+            .filter(|word| *word <= widest)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// **The blocks one extent of a pool under one byte budget holds on `backend`'s card**, for blocks of `block_bytes` a row
 /// half over a granule of `granule` bytes: NVIDIA backs its pools in whole extents (its own function,
 /// `tenta_backend_nvidia::plugin::pool_extent_blocks`), so the host rounds the smallest pool of a model laid out by lanes
@@ -2982,14 +3017,16 @@ fn nvidia_drafter_rows(target: DrafterTarget<'_>, ranks: u64) -> usize {
 /// start-up prompt pass), `ranks` its group.
 #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
 fn nvidia_engine_pass_rows(shape: &tenta_serving::plugin::ModelShapeRepr, ranks: u64) -> usize {
-    usize::try_from(tenta_backend_nvidia::plugin::engine_pass_rows(
-        shape,
-        prefill_chunk_tokens() as u64,
-        nvidia_card_total(),
-        nvidia_compute_capability(),
-        ranks,
-    ))
-    .unwrap_or(256)
+    cut_to_the_offered_word(
+        usize::try_from(tenta_backend_nvidia::plugin::engine_pass_rows(
+            shape,
+            prefill_chunk_tokens() as u64,
+            nvidia_card_total(),
+            nvidia_compute_capability(),
+            ranks,
+        ))
+        .unwrap_or(256),
+    )
 }
 
 /// **The device bytes the NVIDIA DFlash drafter takes beside a target with `seats` seats**, for passes of `rows` rows:
@@ -5681,6 +5718,31 @@ pub(crate) mod drafter_sizing_tests {
             );
             assert_eq!(nvidia_gemma4_pass(nvidia, true, &[C::BIELIK_11B]), None);
             assert_eq!(nvidia_gemma4_pass(nvidia, true, &[]), None);
+        }
+    }
+
+    /// **Only the pass of Gemma 4 on one NVIDIA card is weighed against its room** ([`ring_prompt_words`]): the words of
+    /// `RING_PROMPT_WORDS` up to the widest pass where the start-up kept it; none for another backend, across cards, for
+    /// another class or where the start-up's pass is another rule's (the FP8 prompt's).
+    ///
+    /// **Mutation caught:** the words offered on AMD or the Apple GPU, across cards, or past a pass another rule cut.
+    #[test]
+    fn only_gemma4_on_one_nvidia_card_weighs_its_prompt_word() {
+        use super::release_classes as C;
+        for backend in [Backend::Amd, Backend::Cpu] {
+            assert!(ring_prompt_words(backend, true, &[C::GEMMA4_E2B], 256).is_empty());
+            assert!(ring_prompt_words(backend, true, &[C::GEMMA4_E2B], 1_024).is_empty());
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            let nvidia = Backend::Nvidia;
+            assert_eq!(
+                ring_prompt_words(nvidia, true, &[C::GEMMA4_E2B], 1_024),
+                [1_024, 512, 256]
+            );
+            assert!(ring_prompt_words(nvidia, false, &[C::GEMMA4_E2B], 1_024).is_empty());
+            assert!(ring_prompt_words(nvidia, true, &[C::BIELIK_11B], 1_024).is_empty());
+            assert!(ring_prompt_words(nvidia, true, &[C::GEMMA4_E2B], 2_048).is_empty());
         }
     }
 

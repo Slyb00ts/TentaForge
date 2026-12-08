@@ -32,13 +32,17 @@ use crate::kv_rows::KvLanes;
 pub struct SeatLanes {
     /// One a lane: its window (`None`: full attention, never dropped).
     windows: Vec<Option<usize>>,
-    /// One a lane: the blocks its ring is promised ([`ring_blocks`]); zero for a full lane.
-    rings: Vec<usize>,
     /// Positions a block.
     block: usize,
-    /// **`W`, the rows of one seat written and not committed at once** (decision 4), the rings' bound is cut for; zero
-    /// for one lane.
+    /// **`W`, the most rows of one seat written and not committed at once** (decision 4): the widest prompt word a seat
+    /// is seated at, what the engine's passes and ring tables are cut for; zero for one lane.
     word_rows: usize,
+    /// **The floor word** (the coordinator's ruling of 2026-12-08): the narrowest prompt word a seat is seated at, the
+    /// one a seat holding blocks or a pool short of a wider promise takes; `word_rows` on a pool of one word.
+    floor_rows: usize,
+    /// **One a seat: the prompt word of its request** ([`Self::seat_word`]): fixed at its seating, raised only by a run of
+    /// its own wider than it ([`Self::word_of_run`]), the floor again once the seat is released.
+    prompt_words: Vec<usize>,
     /// One a region (`seat * L + lane`): the blocks its ring dropped.
     origins: Vec<usize>,
     /// One a seat: its request's generation, raised at every release (and at a cut below a pending mark's head), so a
@@ -46,9 +50,9 @@ pub struct SeatLanes {
     generations: Vec<u64>,
     /// One a region: the highest head a mark of the seat's generation names (zero for none).
     marked: Vec<usize>,
-    /// **One a seat: the word its rings are promised for** (2026-12-07): `word_rows` while its runs write a prompt, the
-    /// decode word ([`Self::decode_word`]) once they are decode runs and its rings have dropped to that word's bound
-    /// ([`Self::word_of_run`]); `word_rows` again whenever the seat is released or cut to nothing (a cut that keeps
+    /// **One a seat: the word its rings are promised for** (2026-12-07): its prompt word while its runs write a prompt,
+    /// the decode word ([`Self::decode_word`]) once they are decode runs and its rings have dropped to that word's bound
+    /// ([`Self::word_of_run`]); its prompt word again whenever the seat is released or cut to nothing (a cut that keeps
     /// positions keeps its word).
     words: Vec<usize>,
     /// **The wide word** (2026-12-08): the rows of a lone prompt's run of several words in one pass the device runs
@@ -189,9 +193,10 @@ impl SeatLanes {
     pub fn one(seats: usize, block: usize) -> Self {
         Self {
             windows: vec![None],
-            rings: vec![0],
             block,
             word_rows: 0,
+            floor_rows: 0,
+            prompt_words: vec![0; seats],
             origins: vec![0; seats],
             generations: vec![0; seats],
             marked: vec![0; seats],
@@ -201,8 +206,8 @@ impl SeatLanes {
     }
 
     /// **The lanes of `lanes` for `seats` seats**, each windowed lane's ring bound from `rows`, the most rows one seat
-    /// writes and has not committed at once (decision 4). `None` for no lane, a zero block or a seat count whose
-    /// regions pass `usize`.
+    /// writes and has not committed at once (decision 4): one word, every seat's. `None` for no lane, a zero block or a
+    /// seat count whose regions pass `usize`.
     #[must_use]
     pub fn of(lanes: &KvLanes, block: usize, seats: usize, rows: usize) -> Option<Self> {
         let windows: Vec<Option<usize>> = lanes.lanes().iter().map(|lane| lane.window).collect();
@@ -210,23 +215,45 @@ impl SeatLanes {
             return None;
         }
         let ringed = windows.iter().any(Option::is_some);
-        let rings = windows
-            .iter()
-            .map(|window| window.map_or(0, |window| ring_blocks(window, rows, block)))
-            .collect();
         let regions = seats.checked_mul(windows.len())?;
+        // (a pool with no ring is cut for no word: one lane of every row is `Self::one`)
+        let word = if ringed { rows } else { 0 };
         Some(Self {
             windows,
-            rings,
             block,
-            // (a pool with no ring is cut for no word: one lane of every row is `Self::one`)
-            word_rows: if ringed { rows } else { 0 },
+            word_rows: word,
+            floor_rows: word,
+            prompt_words: vec![word; seats],
             origins: vec![0; regions],
             generations: vec![0; seats],
             marked: vec![0; regions],
             wide_rows: 0,
-            words: vec![if ringed { rows } else { 0 }; seats],
+            words: vec![word; seats],
         })
+    }
+
+    /// **The same lanes offering every seat a prompt word from `floor` to [`Self::word_rows`]** (the coordinator's ruling
+    /// of 2026-12-08): every seat stands at the floor until it is seated wider ([`Self::seat_word`]). `None` for a floor
+    /// of zero or past the widest word on a pool of rings, or for a pool already in use (a seat at another word); a pool
+    /// with no ring is itself.
+    #[must_use]
+    pub fn offering(mut self, floor: usize) -> Option<Self> {
+        if self.word_rows == 0 {
+            return Some(self);
+        }
+        if floor == 0
+            || floor > self.word_rows
+            || self
+                .prompt_words
+                .iter()
+                .any(|word| *word != self.floor_rows)
+        {
+            return None;
+        }
+        self.floor_rows = floor;
+        self.prompt_words.fill(floor);
+        self.words.fill(floor);
+        Some(self)
     }
 
     /// **Lanes of `windows` for `seats` seats, each region's origin `origins[region]` blocks** (the roads' tests: a pool of
@@ -242,12 +269,10 @@ impl SeatLanes {
         let regions = seats * windows.len();
         let mut lanes = Self {
             windows: windows.to_vec(),
-            rings: windows
-                .iter()
-                .map(|window| window.map_or(0, |window| ring_blocks(window, rows, block)))
-                .collect(),
             block,
             word_rows: rows,
+            floor_rows: rows,
+            prompt_words: vec![rows; seats],
             origins: vec![0; regions],
             generations: vec![0; seats],
             marked: vec![0; regions],
@@ -404,66 +429,165 @@ impl SeatLanes {
     }
 
     /// **The blocks lane `lane` of `seat` is promised as a ring** for the seat's word ([`Self::word_of_run`]): its
-    /// bound over `word_rows` while the seat writes a prompt, the decode bound ([`Self::decode_ring`]) once it decodes;
-    /// zero for a full lane.
+    /// bound over the seat's prompt word ([`Self::prompt_word`]) while the seat writes a prompt, the wide word's for a
+    /// lone prompt's wide run ([`Self::widen`]), the decode bound ([`Self::decode_ring`]) once it decodes; zero for a
+    /// full lane.
     fn seat_ring(&self, seat: usize, lane: usize) -> usize {
-        match (self.window(lane), self.words.get(seat).copied()) {
-            (Some(window), Some(word @ 1..)) if word != self.word_rows => {
-                self.ring_of_word(window, word)
-            }
-            _ => self.rings.get(lane).copied().unwrap_or(0),
-        }
+        let Some(window) = self.window(lane) else {
+            return 0;
+        };
+        let prompt = self.prompt_word(seat);
+        self.words
+            .get(seat)
+            .map_or(ring_blocks(window, prompt, self.block), |&word| {
+                self.ring_of_word(window, word, prompt)
+            })
     }
 
-    /// **A ring's bound at `window` for a seat promised for `word`**: the decode bound below `W`, the wide word's bound
-    /// past it ([`Self::widen`]), the bound the rings were cut for at `W`.
-    fn ring_of_word(&self, window: usize, word: usize) -> usize {
-        if (1..self.word_rows).contains(&word) {
-            self.decode_ring(window)
+    /// **A ring's bound at `window` for a seat at prompt word `prompt` promised for `word`**: the decode bound below its
+    /// prompt word, the wide word's bound past it (a lone prompt's run of several words, [`Self::widen`]), its prompt
+    /// word's bound at it.
+    fn ring_of_word(&self, window: usize, word: usize, prompt: usize) -> usize {
+        if (1..prompt).contains(&word) {
+            self.decode_ring(window, prompt)
         } else {
-            ring_blocks(window, word.max(self.word_rows), self.block)
+            ring_blocks(window, word.max(prompt), self.block)
         }
     }
 
     /// **A decoding seat's ring bound at `window`**: the ring's blocks over two decode words. A decode, verify or chained
     /// run marks at its own first row (`next_pass_first`), so once it commits its ring still holds every row it wrote,
     /// and the next run (another verify block, or a chain) writes up to a decode word past them before its own drop;
-    /// never past the prompt word's bound.
-    fn decode_ring(&self, window: usize) -> usize {
+    /// never past the bound of the seat's prompt word `prompt`.
+    fn decode_ring(&self, window: usize, prompt: usize) -> usize {
         let rows = 2 * self.decode_word();
         ring_blocks(
             window,
-            if rows < self.word_rows {
-                rows
-            } else {
-                self.word_rows
-            },
+            if rows < prompt { rows } else { prompt },
             self.block,
         )
     }
 
     /// **The decode word**: the rows a seat's ring grows by between drops once its runs are decode runs, a chain's
     /// ([`crate::RING_CHAIN`]: a decode row, a verify run and a chained round each write at most that many before a
-    /// drop), never past the prompt word.
+    /// drop), never past the floor word, so it lies under every seat's prompt word.
     #[must_use]
     pub const fn decode_word(&self) -> usize {
-        if crate::RING_CHAIN < self.word_rows {
+        if crate::RING_CHAIN < self.floor_rows {
             crate::RING_CHAIN
         } else {
-            self.word_rows
+            self.floor_rows
         }
     }
 
+    /// **The floor word** (the coordinator's ruling of 2026-12-08): the narrowest prompt word a seat is seated at, the
+    /// word of a seat that holds blocks when it is seated, of a seat released, and of a request the pool cannot promise a
+    /// wider one; [`Self::word_rows`] on a pool of one word. Zero for one lane.
+    #[must_use]
+    pub const fn floor_rows(&self) -> usize {
+        self.floor_rows
+    }
+
+    /// **Seat `seat`'s prompt word**: the rows of its request's prompt chunks, its rings' bound while it writes a prompt
+    /// ([`Self::seat_word`]); the floor for a seat outside the pool.
+    #[must_use]
+    pub fn prompt_word(&self, seat: usize) -> usize {
+        self.prompt_words
+            .get(seat)
+            .copied()
+            .unwrap_or(self.floor_rows)
+    }
+
+    /// **The prompt words the pool offers a seat, widest first**: [`Self::word_rows`], the words of
+    /// [`crate::RING_PROMPT_WORDS`] between it and the floor, and the floor. One word on a pool of one word; none on a
+    /// pool with no ring.
+    #[must_use]
+    pub fn offered_words(&self) -> Vec<usize> {
+        if self.word_rows == 0 {
+            return Vec::new();
+        }
+        let mut words = vec![self.word_rows];
+        words.extend(
+            crate::RING_PROMPT_WORDS
+                .into_iter()
+                .filter(|word| (self.floor_rows + 1..self.word_rows).contains(word)),
+        );
+        if self.floor_rows < self.word_rows {
+            words.push(self.floor_rows);
+        }
+        words
+    }
+
+    /// **The prompt words seat `seat` may be seated at now, widest first** ([`seat_at_the_widest_word`]'s list): every
+    /// offered word for a seat that holds no promise and no block (a request starting from position zero); the floor
+    /// alone for one that holds blocks and no promise (a warm context a request continues: its chunks begin off the wider
+    /// words' grid, and its idle rings hold no more than their window, under the floor's bound); none for a seat whose
+    /// request holds a promise, which keeps its word.
+    pub fn seating_words(&self, table: &BlockTable, seat: usize) -> CapacityResult<Vec<usize>> {
+        self.check(seat)?;
+        if self.word_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let mut promised = false;
+        let mut held = false;
+        for lane in 0..self.lanes() {
+            let region = self.region(seat, lane);
+            promised |= table.promised(region)? > 0;
+            held |= table.held(region)? > 0;
+        }
+        Ok(match (promised, held) {
+            (true, _) => Vec::new(),
+            (false, true) => vec![self.floor_rows],
+            (false, false) => self.offered_words(),
+        })
+    }
+
+    /// **Seats seat `seat`'s request at prompt word `word`** (the coordinator's ruling of 2026-12-08): its rings are
+    /// promised for that word from its next promise ([`Self::reserve`]), and its prompt runs are cut to it. Answers whether
+    /// it did: a word not among the seat's seating words ([`Self::seating_words`]) changes nothing.
+    pub fn seat_word(
+        &mut self,
+        table: &BlockTable,
+        seat: usize,
+        word: usize,
+    ) -> CapacityResult<bool> {
+        if !self.seating_words(table, seat)?.contains(&word) {
+            return Ok(false);
+        }
+        if let Some(slot) = self.prompt_words.get_mut(seat) {
+            *slot = word;
+        }
+        if let Some(slot) = self.words.get_mut(seat) {
+            *slot = word;
+        }
+        Ok(true)
+    }
+
+    /// **The prompt word a prompt run of `rows` rows of a seat at prompt word `prompt` is promised for**: its own word
+    /// where the run fits it, else the narrowest offered word that holds the run (a request seated again with a chunk
+    /// already cut wider, as a swap's return), at most [`Self::word_rows`].
+    fn run_word(&self, prompt: usize, rows: usize) -> usize {
+        if rows <= prompt {
+            return prompt;
+        }
+        self.offered_words()
+            .into_iter()
+            .rev()
+            .find(|word| *word >= rows)
+            .unwrap_or(self.word_rows)
+    }
+
     /// **A run of `rows` rows of `seat` is about to be mapped: its rings are promised for its word** (2026-12-07, the
-    /// 32-client note's lever). A seat's rings are cut for the prompt word `W` (decision 4: 81 blocks of a window of 1,024
-    /// at `W` 256), but a decoding seat's ring holds at most the decode bound ([`Self::decode_ring`], 67: a run marks at its
-    /// own first row, so the ring holds two decode words past the window) once its head dropped, so the rest of the
+    /// 32-client note's lever). A seat's rings are cut for its prompt word (decision 4: 81 blocks of a window of 1,024 at
+    /// a word of 256), but a decoding seat's ring holds at most the decode bound ([`Self::decode_ring`], 67: a run marks at
+    /// its own first row, so the ring holds two decode words past the window) once its head dropped, so the rest of the
     /// promise was dead room no other seat could be promised: about 14 % of a Gemma 4 31B seat. A decode run (at most
     /// [`Self::decode_word`] rows) lowers the promise once every ring of the seat holds no more than the decode bound (its
     /// head dropped there: a ring above it would ask a new block past its promise before its next drop); a prompt run of
-    /// a seat promised for the decode word asks the prompt word's promise back first, the table's refusal (`BUSY`, the
-    /// pool short) leaving the seat's word as it was. A lowering refused (it asks no new block) leaves the promise.
-    /// Nothing on a pool with no ring.
+    /// a seat promised for the decode word asks its prompt word's promise back first, and a prompt run wider than its
+    /// prompt word raises that word to the run's ([`Self::run_word`]), the table's refusal (`BUSY`, the pool short)
+    /// leaving the seat's words as they were. A lowering refused (it asks no new block) leaves the promise. Nothing on a
+    /// pool with no ring.
     ///
     /// # Errors
     ///
@@ -479,52 +603,77 @@ impl SeatLanes {
         let Some(word) = self.words.get(seat).copied() else {
             return Ok(());
         };
-        if self.word_rows == 0 || decode >= self.word_rows {
+        if self.word_rows == 0 {
             return Ok(());
         }
+        let prompt = self.prompt_word(seat);
         let target = if rows <= decode {
             decode
         } else if rows > self.word_rows && rows <= self.wide_rows {
             // (a lone prompt's run of several words in one pass: its rings promised for the wide word)
             self.wide_rows
         } else {
-            self.word_rows
+            self.run_word(prompt, rows)
         };
         if target == word {
             return Ok(());
         }
-        let reach = self.promised_reach(table, seat)?;
         if target < word {
             // (only once every ring dropped to the lower word's bound)
             for lane in 0..self.lanes() {
                 if let Some(window) = self.window(lane)
-                    && table.held(self.region(seat, lane))? > self.ring_of_word(window, target)
+                    && table.held(self.region(seat, lane))?
+                        > self.ring_of_word(window, target, prompt)
                 {
                     return Ok(());
                 }
             }
         }
-        if let Some(slot) = self.words.get_mut(seat) {
-            *slot = target;
-        }
+        // (a wide run raises the rings' word past the seat's prompt word for that run alone: the seat keeps its prompt
+        // word, and its next run lowers the rings back once their heads allow)
+        let prompt = if target > self.word_rows {
+            prompt
+        } else {
+            target.max(prompt).min(self.word_rows)
+        };
+        self.word_again(table, seat, target, prompt)
+            .or_else(|refusal| if target < word { Ok(()) } else { Err(refusal) })
+    }
+
+    /// **Seat `seat`'s words set to `word` and its prompt word to `prompt`, its promise asked again for them**: a refusal
+    /// (the pool short of a raised promise) puts both words back, the promise untouched.
+    fn word_again(
+        &mut self,
+        table: &mut BlockTable,
+        seat: usize,
+        word: usize,
+        prompt: usize,
+    ) -> CapacityResult<()> {
+        let before = (
+            self.words.get(seat).copied().unwrap_or(0),
+            self.prompt_word(seat),
+        );
+        let reach = self.promised_reach(table, seat)?;
+        let set = |lanes: &mut Self, (word, prompt): (usize, usize)| {
+            if let Some(slot) = lanes.words.get_mut(seat) {
+                *slot = word;
+            }
+            if let Some(slot) = lanes.prompt_words.get_mut(seat) {
+                *slot = prompt;
+            }
+        };
+        set(self, (word, prompt));
         if reach == 0 {
             return Ok(());
         }
-        match self.reserve(table, seat, reach) {
-            Ok(()) => Ok(()),
-            Err(refusal) => {
-                if let Some(slot) = self.words.get_mut(seat) {
-                    *slot = word;
-                }
-                if target < word { Ok(()) } else { Err(refusal) }
-            }
-        }
+        self.reserve(table, seat, reach)
+            .inspect_err(|_| set(self, before))
     }
 
     /// **One pass's runs `(seat, rows)` are about to be mapped: each seat's rings are promised for its word**
-    /// ([`Self::word_of_run`]), as one: the raises are asked first and a refused one lowers the seats this pass raised
-    /// back (each held no more than the decode bound when it was raised, and nothing was mapped since), so a refusal
-    /// leaves every seat's word and promise as they were; the lowerings, never refused, follow.
+    /// ([`Self::word_of_run`]), as one: the raises are asked first and a refused one puts the seats this pass raised back
+    /// to their words (each held no more than its earlier promise when it was raised, and nothing was mapped since), so a
+    /// refusal leaves every seat's words and promise as they were; the lowerings, never refused, follow.
     ///
     /// # Errors
     ///
@@ -539,15 +688,18 @@ impl SeatLanes {
         let raises = runs.iter().filter(|&&(_, rows)| rows > decode);
         let rest = runs.iter().filter(|&&(_, rows)| rows <= decode);
         for &(seat, rows) in raises.chain(rest) {
-            let before = self.words.get(seat).copied();
+            let before = (self.words.get(seat).copied(), self.prompt_word(seat));
             if let Err(refusal) = self.word_of_run(table, seat, rows) {
-                for &seat in raised.iter().rev() {
-                    self.word_of_run(table, seat, 1)?;
+                for &(seat, (word, prompt)) in raised.iter().rev() {
+                    self.word_again(table, seat, word, prompt)?;
                 }
                 return Err(refusal);
             }
-            if rows > decode && self.words.get(seat).copied() != before {
-                raised.push(seat);
+            if rows > decode
+                && let (Some(word), prompt) = before
+                && (self.words.get(seat).copied(), self.prompt_word(seat)) != (Some(word), prompt)
+            {
+                raised.push((seat, (word, prompt)));
             }
         }
         Ok(())
@@ -1053,10 +1205,10 @@ impl SeatLanes {
             && self
                 .words
                 .get(seat)
-                .is_some_and(|word| *word != self.word_rows)
+                .is_some_and(|word| *word != self.prompt_word(seat))
         {
             let reach = self.promised_reach(table, seat)?;
-            let prompt = self.word_rows;
+            let prompt = self.prompt_word(seat);
             if let Some(word) = self.words.get_mut(seat) {
                 *word = prompt;
             }
@@ -1088,9 +1240,13 @@ impl SeatLanes {
     ) -> CapacityResult<(Vec<MappedRow>, usize)> {
         self.check(seat)?;
         self.new_generation(seat);
-        // (a seat released writes a prompt next: its rings are promised for the prompt word again, whether its promise
-        // is cleared here or asked again by a rewind; a cut that keeps the seat keeps its word with its promise)
-        let prompt = self.word_rows;
+        // (a seat released writes a prompt next: its rings are promised for its prompt word again where a rewind asks its
+        // promise again, the request going on at its word, and for the floor where the release clears it, the next
+        // request seated anew; a cut that keeps the seat keeps its word with its promise)
+        if clear && let Some(word) = self.prompt_words.get_mut(seat) {
+            *word = self.floor_rows;
+        }
+        let prompt = self.prompt_word(seat);
         if let Some(word) = self.words.get_mut(seat) {
             *word = prompt;
         }
@@ -1152,6 +1308,36 @@ pub fn promise_backed<E, X>(
         }
     }
     Ok(answer)
+}
+
+/// **A request seated at the widest prompt word whose promise the pool gives now** (the coordinator's ruling of
+/// 2026-12-08): `words` are the seat's seating words, widest first ([`SeatLanes::seating_words`]); each but the last is
+/// tried by `seat` (seats the request at the word, [`SeatLanes::seat_word`]) and `fits` (asks its promise with no give:
+/// `true` granted, `false` refused with nothing promised), and the first granted is the seat's word. Otherwise the request
+/// is seated at the last, the floor, whose promise the caller asks by its whole road (gives, waits and refusals are the
+/// floor's alone), and `None` is answered. A function of the request's own reach and the pool's room at its seating,
+/// never of a batch or a caller. Nothing for no words.
+///
+/// # Errors
+///
+/// `seat`'s or `fits`'.
+pub fn seat_at_the_widest_word<E, X>(
+    engine: &mut E,
+    words: &[usize],
+    mut seat: impl FnMut(&mut E, usize) -> Result<(), X>,
+    mut fits: impl FnMut(&mut E) -> Result<bool, X>,
+) -> Result<Option<usize>, X> {
+    let Some((&floor, wider)) = words.split_last() else {
+        return Ok(None);
+    };
+    for &word in wider {
+        seat(engine, word)?;
+        if fits(engine)? {
+            return Ok(Some(word));
+        }
+    }
+    seat(engine, floor)?;
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -5266,7 +5266,7 @@ extern "C" fn reserve_seat(
         let answer = SeatReservationRepr {
             struct_size: std::mem::size_of::<SeatReservationRepr>(),
             granted: u32::from(granted),
-            reserved: 0,
+            prompt_word: 0,
             blocks_wanted: wanted,
             blocks_available: available,
         };

@@ -6,7 +6,8 @@
 //              under the architecture's default and the single-precision attention accumulators; a row's bits alone and
 //              in a batch of three, a prompt whole and in chunks of 16, the prefill skip on and off; each model's golden
 //              digests on the architecture, a file a model. E2B alone: every row of prompts of 2,560 and 8,450 tokens the
-//              same however its passes of up to 1,536 rows are cut; the word gather's share of a decode step; and a
+//              same however its passes of up to 1,536 rows are cut; every model's rows of a 2,560-token prompt and its
+//              pool's bytes the same under each prompt word of 1,024, 512 and 256; the word gather's share of a decode step; and a
 //              sampled pick on the card (the soft-cap of ABI 71 included) the definition's draw of the step's row. A
 //              tensor group over two cards (E2B, the 12B and the 31B where present), under the BF16 and the f32 wire: rows alone
 //              and in batches of 2 to 32, a prompt whole and in chunks, its own golden digests, greedy tokens beside
@@ -385,12 +386,18 @@ fn row_hash(row: &[f32]) -> u64 {
     })
 }
 
-/// **Seat 0's ring lanes held as the seat pool holds them for a pass of `width` rows from `first`**: each windowed lane's
+/// **`seat`'s ring lanes held as the seat pool holds them for a pass of `width` rows from `first`**: each windowed lane's
 /// row from the block of the lowest position the pass's window reaches to the block of its last row, its origin that
 /// block, so a row is never wider than the ring's bound the engine sizes a ring lane's step table by
 /// (`dense_gemma4::lane_table_blocks`); a position keeps its block of [`Image::engine_with`]'s run of `max_blocks`, and a
 /// full lane keeps its whole row.
-fn hold_rings(engine: &mut DenseEngine, first: usize, width: usize, max_blocks: usize) {
+fn hold_rings(
+    engine: &mut DenseEngine,
+    seat: usize,
+    first: usize,
+    width: usize,
+    max_blocks: usize,
+) {
     let block = tenta_backend_nvidia::engine::CUDA_POOL_BLOCK_POSITIONS as usize;
     let windows: Vec<Option<usize>> = engine
         .kv_lanes()
@@ -399,17 +406,21 @@ fn hold_rings(engine: &mut DenseEngine, first: usize, width: usize, max_blocks: 
         .iter()
         .map(|lane| lane.window)
         .collect();
+    let lanes = windows.len();
     for (lane, window) in windows.into_iter().enumerate() {
         let Some(window) = window else {
             continue;
         };
+        let region = seat * lanes + lane;
         let origin = (first + 1).saturating_sub(window) / block;
         let row: Vec<u32> = (origin..(first + width).div_ceil(block))
-            .map(|at| (lane * max_blocks + at) as u32)
+            .map(|at| (region * max_blocks + at) as u32)
             .collect();
-        engine.set_table_row(lane, &row).expect("a ring lane's row");
         engine
-            .write_lane_origin(lane, origin as u32)
+            .set_table_row(region, &row)
+            .expect("a ring lane's row");
+        engine
+            .write_lane_origin(region, origin as u32)
             .expect("a ring lane's origin");
     }
 }
@@ -436,7 +447,7 @@ fn cut_run(
             (false, true) => RowsRead::Last,
             (false, false) => RowsRead::None,
         };
-        hold_rings(engine, first, width, max_blocks);
+        hold_rings(engine, 0, first, width, max_blocks);
         engine
             .step_reading(
                 &rows_of(0, &prompt[first..first + width], first),
@@ -456,7 +467,7 @@ fn cut_run(
     }
     let mut rows = Vec::with_capacity(decodes.len());
     for (step, &token) in decodes.iter().enumerate() {
-        hold_rings(engine, prompt.len() + step, 1, max_blocks);
+        hold_rings(engine, 0, prompt.len() + step, 1, max_blocks);
         engine
             .step(&rows_of(0, &[token], prompt.len() + step), 1)
             .expect("a decode step");
@@ -965,6 +976,259 @@ fn a_rows_bits_do_not_depend_on_where_the_passes_are_cut() {
                 .join(", ")
         );
     }
+}
+
+/// **The prompt words a one-card Gemma 4 server may cut** (`tenta_serving::slots::RING_PROMPT_WORDS`, widest first): the
+/// word test runs a prompt in passes of each.
+const PROMPT_WORDS: [usize; 3] = [1_024, 512, 256];
+
+/// **The word test's prompt**: 2,560 tokens, past every model's sliding window and a whole widest word beyond it, so each
+/// ring lane drops its head under every word and the full lanes reach past two widest passes.
+const WORD_PROMPT: usize = 2_560;
+
+/// **The hash of every key and value byte of the pool's blocks `0..blocks`** (`DenseEngine::export_blocks`, every row's
+/// keys of the blocks and then its values), read in windows of 64 MiB, a word at a time.
+fn pool_hash(engine: &DenseEngine, blocks: usize) -> u64 {
+    let ids: Vec<u32> = (0..blocks as u32).collect();
+    let total =
+        usize::try_from(engine.kv_image_bytes(blocks)).expect("an image under the host width");
+    let mut window = vec![0_u8; (64 << 20).min(total)];
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut start = 0;
+    while start < total {
+        let length = window.len().min(total - start);
+        engine
+            .export_blocks(&ids, start, &mut window[..length])
+            .expect("the pool's bytes");
+        for word in window[..length].chunks(8) {
+            let mut bytes = [0_u8; 8];
+            bytes[..word.len()].copy_from_slice(word);
+            hash = (hash ^ u64::from_le_bytes(bytes)).wrapping_mul(0x0100_0000_01b3);
+        }
+        start += length;
+    }
+    hash
+}
+
+/// **A row's bits and the pool's bytes do not depend on the prompt word** (ignored: a card and the E2B file; E4B, the
+/// 12B and the 31B where present): a one-card Gemma 4 server cuts its prompt word, the pass its rings are bound to, from
+/// [`PROMPT_WORDS`] by the room its pool leaves (`tenta_serving::slots::ring_prompt_word`), so a prompt served under 256
+/// must answer what it answers under 1,024. [`WORD_PROMPT`] tokens on one seat in passes of each word from position 0
+/// (the grid a served prompt is cut on), each windowed lane held to its ring for the pass ([`hold_rings`]): every prompt
+/// row read and compared by its bits' hash, four decode steps after it bit for bit, the server's reading (no row before
+/// the last pass, the last row of the last pass) the same last row and decode steps, and every byte of the pool after
+/// the prompt and its decode steps the same.
+#[test]
+#[ignore = "a card and the E2B file; every other model where present"]
+fn a_rows_bits_and_the_pool_do_not_depend_on_the_prompt_word() {
+    let card = card();
+    for model in present(&MODELS) {
+        println!("== {model}");
+        rows_and_pool_under_every_word(&card, model);
+    }
+}
+
+/// [`a_rows_bits_and_the_pool_do_not_depend_on_the_prompt_word`] on `model`.
+fn rows_and_pool_under_every_word(card: &Arc<Card>, model: &'static str) {
+    let image = Image::of(model);
+    let max_blocks = (WORD_PROMPT + 8).div_ceil(16);
+    let pool_blocks = image.lanes() * max_blocks;
+    let mut engine = image.engine_with(
+        card,
+        EngineLimits {
+            seats: 1,
+            pool_blocks,
+            max_blocks,
+            max_rows: PROMPT_WORDS[0],
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        },
+    );
+    let tokens = prompt(71, WORD_PROMPT);
+    let decodes = prompt(72, 5)[1..].to_vec();
+    let mut want: Option<(Vec<u64>, Vec<Vec<u32>>, u64)> = None;
+    for word in PROMPT_WORDS {
+        let (rows, decoded) = cut_run(&mut engine, (&tokens, max_blocks), &[word], true, &decodes);
+        assert_eq!(rows.len(), WORD_PROMPT);
+        let pool = pool_hash(&engine, pool_blocks);
+        let (last, served) = cut_run(&mut engine, (&tokens, max_blocks), &[word], false, &decodes);
+        assert_eq!(
+            last,
+            vec![rows[WORD_PROMPT - 1]],
+            "passes of {word}, the server's reading: the last row"
+        );
+        assert!(
+            served == decoded,
+            "passes of {word}, the server's reading: the decode steps"
+        );
+        assert_eq!(
+            pool_hash(&engine, pool_blocks),
+            pool,
+            "passes of {word}, the server's reading: the pool"
+        );
+        match &want {
+            None => want = Some((rows, decoded, pool)),
+            Some((want_rows, want_decodes, want_pool)) => {
+                if let Some(row) = (0..WORD_PROMPT).find(|&row| rows[row] != want_rows[row]) {
+                    panic!(
+                        "{model}: row {row} in passes of {word} differs from passes of {} ({} rows differ)",
+                        PROMPT_WORDS[0],
+                        (0..WORD_PROMPT)
+                            .filter(|&row| rows[row] != want_rows[row])
+                            .count()
+                    );
+                }
+                assert!(
+                    decoded == *want_decodes,
+                    "{model}: the decode steps after passes of {word} differ"
+                );
+                assert_eq!(
+                    pool, *want_pool,
+                    "{model}: the pool after passes of {word} differs"
+                );
+            }
+        }
+        println!(
+            "{WORD_PROMPT} tokens in passes of {word}: every row, {} decode steps and the pool ({} blocks of {} lanes, \
+             hash {pool:016x}) the same",
+            decodes.len(),
+            pool_blocks,
+            image.lanes()
+        );
+    }
+}
+
+/// **Two seats at different prompt words in one pass answer each its own rows alone** (ignored: a card and the E2B file;
+/// E4B, the 12B and the 31B where present): a one-card Gemma 4 server seats each request at the widest offered word its
+/// own promise fits (the coordinator's ruling of 2026-12-08), so one pass may hold a seat of 1,024 beside a seat of 256.
+/// Seat 0 writes [`WORD_PROMPT`] tokens in passes of 1,024 and seat 1 another prompt in passes of 256, alone, each its
+/// windowed lanes held to its own pass ([`hold_rings`]); then both again from zero, seat 0's passes of 1,024 and seat 1's
+/// of 256 up to their last 256 rows, which the two step in one pass, and four decode steps of both seats together. Each
+/// seat's last prompt row and decode rows are its rows alone, bit for bit.
+#[test]
+#[ignore = "a card and the E2B file; every other model where present"]
+fn two_seats_at_different_prompt_words_in_one_pass_answer_their_rows_alone() {
+    let card = card();
+    for model in present(&MODELS) {
+        println!("== {model}");
+        two_words_in_one_pass(&card, model);
+    }
+}
+
+/// [`two_seats_at_different_prompt_words_in_one_pass_answer_their_rows_alone`] on `model`.
+fn two_words_in_one_pass(card: &Arc<Card>, model: &'static str) {
+    const TOGETHER: usize = 256;
+    let image = Image::of(model);
+    let max_blocks = (WORD_PROMPT + 8).div_ceil(16);
+    let mut engine = image.engine_with(
+        card,
+        EngineLimits {
+            seats: 2,
+            pool_blocks: 2 * image.lanes() * max_blocks,
+            max_blocks,
+            max_rows: PROMPT_WORDS[0],
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        },
+    );
+    let prompts = [prompt(81, WORD_PROMPT), prompt(82, WORD_PROMPT)];
+    let words = [PROMPT_WORDS[0], PROMPT_WORDS[2]];
+    let decodes: Vec<Vec<u32>> = (0..2)
+        .map(|seat| prompt(83 + seat, 5)[1..].to_vec())
+        .collect();
+    // `seat`'s prompt in passes of its word up to `end`, the server's reading (the last row of a pass ending at the
+    // prompt's end)
+    let write = |engine: &mut DenseEngine, seat: usize, end: usize| -> Option<Vec<u32>> {
+        let mut first = 0;
+        let mut last = None;
+        while first < end {
+            let width = words[seat].min(end - first);
+            let read = if first + width == WORD_PROMPT {
+                RowsRead::Last
+            } else {
+                RowsRead::None
+            };
+            hold_rings(engine, seat, first, width, max_blocks);
+            engine
+                .step_reading(
+                    &rows_of(seat as u32, &prompts[seat][first..first + width], first),
+                    width,
+                    read,
+                )
+                .expect("a pass");
+            if read == RowsRead::Last {
+                last = Some(bits(&engine.logits(width - 1).expect("the last row")));
+            }
+            first += width;
+        }
+        last
+    };
+    let mut alone = Vec::new();
+    for (seat, tokens) in decodes.iter().enumerate() {
+        let last = write(&mut engine, seat, WORD_PROMPT).expect("the prompt's last row");
+        let mut rows = vec![last];
+        for (step, &token) in tokens.iter().enumerate() {
+            hold_rings(&mut engine, seat, WORD_PROMPT + step, 1, max_blocks);
+            engine
+                .step(&rows_of(seat as u32, &[token], WORD_PROMPT + step), 1)
+                .expect("a decode step alone");
+            rows.push(bits(&engine.logits(0).expect("the decode's row")));
+        }
+        alone.push(rows);
+    }
+    let before = WORD_PROMPT - TOGETHER;
+    for seat in 0..2 {
+        assert!(write(&mut engine, seat, before).is_none());
+        hold_rings(&mut engine, seat, before, TOGETHER, max_blocks);
+    }
+    let rows: Vec<StepRow> = (0..2)
+        .flat_map(|seat| rows_of(seat as u32, &prompts[seat][before..], before))
+        .collect();
+    engine
+        .step_prompt(&rows, TOGETHER)
+        .expect("the two seats' pass");
+    for seat in 0..2 {
+        assert_eq!(
+            bits(
+                &engine
+                    .logits((seat + 1) * TOGETHER - 1)
+                    .expect("a seat's last row")
+            ),
+            alone[seat][0],
+            "{model}: seat {seat} (word {}) its last prompt row beside a seat of word {}",
+            words[seat],
+            words[1 - seat]
+        );
+    }
+    for step in 0..decodes[0].len() {
+        for seat in 0..2 {
+            hold_rings(&mut engine, seat, WORD_PROMPT + step, 1, max_blocks);
+        }
+        let rows: Vec<StepRow> = (0..2)
+            .map(|seat| StepRow {
+                slot: seat as u32,
+                token: decodes[seat][step],
+                position: (WORD_PROMPT + step) as u32,
+            })
+            .collect();
+        engine.step(&rows, 1).expect("the decode of both seats");
+        for (seat, rows) in alone.iter().enumerate() {
+            assert_eq!(
+                bits(&engine.logits(seat).expect("a seat's decode row")),
+                rows[step + 1],
+                "{model}: seat {seat}'s decode step {step} beside the other word"
+            );
+        }
+    }
+    println!(
+        "two seats at words {} and {} ({WORD_PROMPT} tokens each, their last {TOGETHER} rows and {} decode steps in \
+         one pass): every row the seat's own alone",
+        words[0],
+        words[1],
+        decodes[0].len()
+    );
 }
 
 /// **The golden digests of each model on the card's architecture** (ignored: a card and the E2B file; every other model

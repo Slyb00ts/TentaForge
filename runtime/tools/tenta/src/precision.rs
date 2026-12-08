@@ -2064,10 +2064,72 @@ pub(crate) fn pass_of(resolved: &Resolved, wide: Option<usize>) -> usize {
     }
 }
 
-/// **The prompt pass this process's serving composition cuts**: the start-up plan's, or the exact
-/// path's before one was kept (a test).
+/// **The prompt pass this process's serving composition cuts**: the selected model's word the room cut
+/// ([`cut_the_prompt_word`]), else the start-up plan's, or the exact path's before one was kept (a test).
 pub(crate) fn serving_pass() -> usize {
-    startup().map_or(EXACT_PASS, |startup| startup.pass)
+    cut_word(selected()).unwrap_or_else(|| startup().map_or(EXACT_PASS, |startup| startup.pass))
+}
+
+/// **Each model's prompt words as the room cut them** ([`cut_the_prompt_word`]), in [`STARTUPS`]' order: the floor and
+/// the widest word a seat is offered (zero for none named); none where the start-up's pass stands.
+static CUT_WORDS: std::sync::Mutex<Vec<Option<(usize, usize)>>> = std::sync::Mutex::new(Vec::new());
+
+/// Model `index`'s floor word the room cut, where one was.
+fn cut_word(index: usize) -> Option<usize> {
+    cut_words(index).map(|(floor, _)| floor)
+}
+
+/// Model `index`'s floor and offered words the room cut, where they were.
+fn cut_words(index: usize) -> Option<(usize, usize)> {
+    CUT_WORDS
+        .lock()
+        .ok()
+        .and_then(|words| words.get(index).copied().flatten())
+}
+
+/// **The widest prompt word the selected model offers a seat** ([`cut_the_prompt_word`]'s `offered`), where one was
+/// named: the engine's passes, so the host's mixed rounds, are cut to it.
+pub(crate) fn offered_word() -> Option<usize> {
+    cut_words(selected())
+        .map(|(_, offered)| offered)
+        .filter(|offered| *offered > 0)
+}
+
+/// **Cuts the selected model's prompt word to `rows` and offers its seats words up to `offered`** (zero: none named, the
+/// engine's own passes) (`tenta_serving::slots::ring_prompt_word`: a pool of ring lanes whose room is short is served at
+/// a narrower floor, decided once at the start; the coordinator's ruling of 2026-12-08: a request is seated at the widest
+/// offered word its own promise fits): every later reader of the pass ([`serving_pass`], the reports' working set, the
+/// window shape, the workspace policy the seal binds the rings to) answers `rows`, and the plan's `prompt-pass` entry
+/// names both (`parameters[0]` and `parameters[2]`, ADR-0050 amendment of 2026-12-08). A process that kept no start-up
+/// plan (a test) keeps no plan entry.
+pub(crate) fn cut_the_prompt_word(rows: usize, offered: usize) {
+    let index = if STARTUPS
+        .get()
+        .is_some_and(|startups| selected() < startups.len())
+    {
+        selected()
+    } else {
+        0
+    };
+    if let Ok(mut words) = CUT_WORDS.lock() {
+        if words.len() <= index {
+            words.resize(index + 1, None);
+        }
+        words[index] = Some((rows, offered));
+    }
+    replan(false, |current| {
+        current
+            .iter()
+            .map(|entry| {
+                let mut entry = *entry;
+                if entry.role == role::PROMPT_PASS {
+                    entry.parameters[0] = rows as u64;
+                    entry.parameters[2] = offered as u64;
+                }
+                entry
+            })
+            .collect()
+    });
 }
 
 /// **The plan of every model this process loads**, or `None` before one was kept (a test), which

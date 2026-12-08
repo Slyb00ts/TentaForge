@@ -284,18 +284,20 @@ impl<'lanes> PoolBlocks<'lanes> {
         )
     }
 
-    /// **The blocks the smallest pool of one request reaching `positions` keeps past its whole-position blocks**, in this
-    /// count's blocks: the request as the device promises it ([`Self::request`]: a full lane its reach, each ring its
-    /// bound) rounded up to whole extents of `extent` blocks (a device that backs its pool in extents maps no block past
-    /// the last whole one), less the whole-position blocks a count of one lane charges for it
-    /// ([`Self::of_whole_positions`]). Gemma 4 31B at a word of 1,024 and one request at one chunk and its padding (2,048
-    /// positions): 1,418 lane blocks, 1,536 in NVIDIA's extents of 256, where 128 whole blocks counted 1,408. Zero for a
-    /// pool of one lane in extents of one block.
+    /// **The blocks the smallest pool of one request reaching `reach` keeps past the whole-position blocks of `counted`
+    /// positions**, in this count's blocks: the request as the device promises it ([`Self::request`]: a full lane its
+    /// reach, each ring its bound) rounded up to whole extents of `extent` blocks (a device that backs its pool in extents
+    /// maps no block past the last whole one), less the whole-position blocks a count of one lane charges for `counted`
+    /// positions ([`Self::of_whole_positions`]), the floor's own count. Gemma 4 31B at a word of 1,024 and one request at
+    /// one chunk and its padding (2,048 positions, `reach` and `counted` alike): 1,418 lane blocks, 1,536 in NVIDIA's
+    /// extents of 256, where 128 whole blocks counted 1,408; one request of a whole window of 34,816 positions at a word of
+    /// 256 beside those 128 whole blocks: 2,176 full-lane blocks and ten rings of 81, 3,072 in extents, 1,664 past them.
+    /// Zero for a pool of one lane in extents of one block where `reach` is `counted`.
     #[must_use]
-    pub fn floor_past_whole(&self, positions: usize, extent: u64) -> u64 {
+    pub fn floor_past_whole(&self, reach: usize, counted: usize, extent: u64) -> u64 {
         let extent = extent.max(1);
-        let whole = self.of_whole_positions(positions.div_ceil(self.block_positions.max(1)) as u64);
-        self.request(positions)
+        let whole = self.of_whole_positions(counted.div_ceil(self.block_positions.max(1)) as u64);
+        self.request(reach)
             .div_ceil(extent)
             .saturating_mul(extent)
             .saturating_sub(whole)
@@ -310,6 +312,47 @@ impl<'lanes> PoolBlocks<'lanes> {
                 .lanes
                 .map_or(1, |(lanes, _)| lanes.lanes().len().max(1) as u64)
     }
+}
+
+/// **The prompt words a pool of ring lanes may be cut for** (`tenta_pool_runtime::RING_PROMPT_WORDS`), widest first.
+pub use tenta_pool_runtime::RING_PROMPT_WORDS;
+
+/// **The word [`ring_prompt_word`] chose, and whether its pool holds the whole window.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingWord {
+    /// The rows of one seat's prompt pass the rings are bound to.
+    pub word: usize,
+    /// Whether the plan at `word` holds one request of the whole served window beside one seat's rings; `false` where no
+    /// word of the table does, and `word` is the narrowest, whose rings leave a request the most of the pool.
+    pub holds_the_window: bool,
+}
+
+/// **The prompt word of a pool of ring lanes, chosen once at the start by its room** (the coordinator's order of
+/// 2026-12-08: a request too big for the card waits or is served slower, never refused): the widest of `words` (widest
+/// first, [`RING_PROMPT_WORDS`] up to the composition's pass) whose plan holds one request of the whole served window
+/// beside one seat's rings (`holds(word)`: the plan at that word, its smallest pool that request counted as the device
+/// promises it, [`PoolBlocks::floor_past_whole`]), else the narrowest. A function of the pool's room alone, never of a
+/// request or a batch: the seal binds the rings to it for the server's life. `None` for no word.
+///
+/// # Errors
+///
+/// What `holds` refuses other than an answer.
+pub fn ring_prompt_word<E>(
+    words: &[usize],
+    mut holds: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<Option<RingWord>, E> {
+    for &word in words {
+        if holds(word)? {
+            return Ok(Some(RingWord {
+                word,
+                holds_the_window: true,
+            }));
+        }
+    }
+    Ok(words.last().map(|&word| RingWord {
+        word,
+        holds_the_window: false,
+    }))
 }
 
 /// **The lanes each rank of a group of `ranks` lays its pool out by** (ADR-0069 amendment of 2026-12-05): a layered
@@ -441,8 +484,8 @@ pub fn fit_slots(
 #[cfg(test)]
 mod tests {
     use super::{
-        PoolBlocks, REFERENCE_CHUNK, SLOT_CEILING, SlotStop, fit_slots, rank_lanes,
-        reference_blocks, reserve_positions,
+        PoolBlocks, REFERENCE_CHUNK, RING_PROMPT_WORDS, RingWord, SLOT_CEILING, SlotStop,
+        fit_slots, rank_lanes, reference_blocks, reserve_positions, ring_prompt_word,
     };
 
     /// A card of `room` blocks where each slot costs `per_slot` blocks of working set.
@@ -928,13 +971,79 @@ mod tests {
         assert_eq!(laned.request(2_049), 129 + 10 * 129);
         assert_eq!(laned.request(4_096), 256 + 10 * 129);
         assert_eq!(laned.of_whole_positions(128), 1_408);
-        assert_eq!(laned.floor_past_whole(2_048, 1), 0);
+        assert_eq!(laned.floor_past_whole(2_048, 2_048, 1), 0);
         // (past its rings' bound a request is promised fewer lane blocks than its whole blocks count)
-        assert_eq!(laned.floor_past_whole(4_096, 1), 0);
-        assert_eq!(laned.floor_past_whole(2_048, 256), 1_536 - 1_408);
-        assert_eq!(PoolBlocks::new(16, None).floor_past_whole(2_048, 1), 0);
+        assert_eq!(laned.floor_past_whole(4_096, 4_096, 1), 0);
+        assert_eq!(laned.floor_past_whole(2_048, 2_048, 256), 1_536 - 1_408);
+        assert_eq!(
+            PoolBlocks::new(16, None).floor_past_whole(2_048, 2_048, 1),
+            0
+        );
+        // (a whole window of 34,816 positions at a word of 256, beside the floor's 128 whole blocks)
+        let narrow = PoolBlocks::new(16, Some((&lanes, 256)));
+        assert_eq!(narrow.request(34_816), 2_176 + 10 * 81);
+        assert_eq!(narrow.floor_past_whole(34_816, 2_048, 256), 3_072 - 1_408);
         assert_eq!(laned.block_bytes(11 * 1_310_720), 1_310_720);
         // (a counted exception's seat, one chunk and its padding: `placement::smallest_promise_blocks`' 128 whole blocks)
         assert_eq!(laned.request_of_whole_blocks(128), 1_408);
+    }
+
+    /// **A ring pool's prompt word is the widest whose plan holds the whole window, else the narrowest** (the 31B on one
+    /// 3090 at 34,816 positions, 2026-12-08: no word's pool holds a whole window's 2,176 full-lane blocks beside one seat's
+    /// rings, so the rings are cut for 256, where they leave a request the most of the pool), each word asked once, widest
+    /// first, and nothing asked past the first that holds; a refusal of the plan is the answer.
+    ///
+    /// **Mutation caught:** the narrowest taken where a wider word holds, the widest kept where none holds, or a word asked
+    /// past the one chosen.
+    #[test]
+    fn a_ring_pools_prompt_word_is_the_widest_that_holds_the_window_else_the_narrowest() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |holding: &'static [usize]| {
+            asked.borrow_mut().clear();
+            ring_prompt_word(&RING_PROMPT_WORDS, |word| {
+                asked.borrow_mut().push(word);
+                Ok::<_, ()>(holding.contains(&word))
+            })
+            .expect("an answer")
+        };
+        assert_eq!(
+            ask(&[1_024, 512, 256]),
+            Some(RingWord {
+                word: 1_024,
+                holds_the_window: true
+            })
+        );
+        assert_eq!(*asked.borrow(), [1_024]);
+        assert_eq!(
+            ask(&[512, 256]),
+            Some(RingWord {
+                word: 512,
+                holds_the_window: true
+            })
+        );
+        assert_eq!(*asked.borrow(), [1_024, 512]);
+        assert_eq!(
+            ask(&[]),
+            Some(RingWord {
+                word: 256,
+                holds_the_window: false
+            })
+        );
+        assert_eq!(*asked.borrow(), RING_PROMPT_WORDS);
+        assert_eq!(
+            ring_prompt_word(&[256], |_| Ok::<_, ()>(false)).expect("an answer"),
+            Some(RingWord {
+                word: 256,
+                holds_the_window: false
+            })
+        );
+        assert_eq!(
+            ring_prompt_word(&[], |_| Ok::<_, ()>(true)).expect("an answer"),
+            None
+        );
+        assert_eq!(
+            ring_prompt_word(&RING_PROMPT_WORDS, |_| Err("unread")),
+            Err("unread")
+        );
     }
 }

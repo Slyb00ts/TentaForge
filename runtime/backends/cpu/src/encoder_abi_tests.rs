@@ -183,7 +183,7 @@ fn a_reservation_shortfall_reports_requested_blocks_and_preserves_the_previous_p
     let mut answer = SeatReservationRepr {
         struct_size: std::mem::size_of::<SeatReservationRepr>(),
         granted: u32::MAX,
-        reserved: u32::MAX,
+        prompt_word: u32::MAX,
         blocks_wanted: u64::MAX,
         blocks_available: u64::MAX,
     };

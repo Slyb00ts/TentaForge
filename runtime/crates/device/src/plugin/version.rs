@@ -647,7 +647,16 @@ use std::fmt;
 /// group is present and registers its own pages elsewhere. No bridge opcode: a worker-hosted plugin declares the group
 /// absent. `PluginTables` grows 2392 -> 2416; conformance check 63 `region-lending-follows-declaration` (63 checks), 136
 /// opcodes; ABI 75 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 76;
+///
+/// Version 77 (ADR-0013 amendment of 2026-12-08 on a seat's prompt word) gives `SeatReservationRepr`'s reserved word a
+/// meaning, `prompt_word`: the rows of the seat's prompt word a granted promise was made for, zero for no word of the
+/// seat's own (the composition's chunk) and on every refusal (a refusal with a word is refused as malformed). A device
+/// whose pool offers its seats several prompt words (NVIDIA's Gemma 4 rings on one card, the plan's `prompt-pass` naming
+/// its widest in `parameters[2]`, ADR-0050 amendment of 2026-12-08) seats a request at the widest whose promise its pool
+/// gives at that moment and answers it; the host cuts that request's prompt into chunks of it. Every other device answers
+/// zero, its behaviour unchanged. The worker bridge carries the word as it carried the reserved one. No table size, group,
+/// opcode or check changes (`PluginTables` 2416 bytes, 63 checks, 136 opcodes); ABI 76 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 77;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

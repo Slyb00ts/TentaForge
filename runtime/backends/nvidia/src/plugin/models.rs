@@ -142,6 +142,8 @@ struct LoadRecord {
     account_cap: Option<u64>,
     /// The verify lanes the plan named (`verify-lanes`), `None` when it named none.
     verify_lanes: Option<u64>,
+    /// The widest prompt word the plan offers a seat (`prompt-pass` `parameters[2]`), `None` when it named none.
+    offered_word: Option<u64>,
     /// The width the plan asked the attention's products to accumulate in and whether it required it, `None` when it named
     /// none.
     attention_accumulate: Option<(
@@ -945,6 +947,7 @@ struct SealPlan {
     one_budget: bool,
     kv_e4m3: bool,
     lanes: Option<u64>,
+    offered: Option<u64>,
     accumulate: Option<(
         crate::emitter::kernels::paged_flash::AttentionAccumulate,
         bool,
@@ -957,6 +960,7 @@ impl SealPlan {
             one_budget: record.one_budget,
             kv_e4m3: record.kv_e4m3,
             lanes: record.verify_lanes,
+            offered: record.offered_word,
             accumulate: record.attention_accumulate,
         }
     }
@@ -1031,6 +1035,12 @@ fn engine_limits(
             ));
     }
     limits.attention_accumulate = plan.accumulate.map(|(width, _)| width);
+    // **the passes are cut to the widest word the plan offers a seat** (ADR-0050 amendment of 2026-12-08): the packed
+    // pass no wider, so the pass scratch is the offered word's
+    if let Some(offered) = plan.offered {
+        limits.max_rows =
+            placement::offered_pass_rows(limits.max_rows, policy.prefill_chunk_tokens, offered)?;
+    }
     // the workspace was planned before the group was declared: a tensor group's pass is the one its ranks' own bytes admit
     if let Some(cards) = tensor {
         limits.max_rows = limits.max_rows.max(
@@ -1421,6 +1431,7 @@ impl Models {
                 move_pool: None,
                 account_cap: None,
                 verify_lanes: None,
+                offered_word: None,
                 attention_accumulate: None,
                 exchange_wire: None,
                 activations,
@@ -1592,6 +1603,7 @@ impl Models {
         let kv_e4m3 = record.kv_e4m3;
         let planned_exchange = record.exchange_wire;
         let planned_lanes = record.verify_lanes;
+        let planned_offered = record.offered_word;
         let planned_one_budget = record.one_budget;
         let planned_store = record.kv_host_store;
         // the disk tier below the store (ABI 66 role 21), its file in the directory group 46 named
@@ -1694,6 +1706,7 @@ impl Models {
             one_budget: planned_one_budget,
             kv_e4m3,
             lanes: planned_lanes,
+            offered: planned_offered,
             accumulate: planned_accumulate,
         };
         let rank_lanes = match (&tensor, &dense_model, &sealed.metadata.gemma4) {
@@ -1871,7 +1884,7 @@ impl Models {
         let (served, taken_store) = crate::plugin::span::served_for_seal(
             engine,
             &shape,
-            (&limits, word_rows),
+            (&limits, (word_rows, planned_offered)),
             pool_budget,
             planned_store.map(|granted| (granted, kv_e4m3)),
             planned_cap,
@@ -1923,6 +1936,7 @@ impl Models {
                 prompt_pass: crate::plugin::precision::PromptPassAnswer {
                     pass: prompt_pass,
                     reuse_grid,
+                    offered: planned_offered.unwrap_or(0),
                 },
             },
         );
@@ -2086,6 +2100,7 @@ impl Models {
         record.move_pool = crate::plugin::precision::move_pool(plan);
         record.account_cap = crate::plugin::precision::account_cap(plan);
         record.verify_lanes = crate::plugin::precision::verify_lanes(plan);
+        record.offered_word = crate::plugin::precision::offered_prompt_word(plan);
         record.attention_accumulate =
             crate::plugin::precision::attention_accumulate(plan, &answers);
         // only an entry the answers honoured is a request the engine will run

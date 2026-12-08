@@ -1256,7 +1256,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-schedule` — 6
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
-- `tenta-serving` — 151
+- `tenta-serving` — 152 (151 until TF-P02-104, 2026-12-08: `slots::RingWord`, the prompt word a ring pool's start chose and whether it holds the window, is read by the host through its fields)
 - `tenta-speculative` — 42
 - `tenta-state` — 106
 - `tenta-structured-output` — 18

@@ -1753,7 +1753,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<SeatReservationRepr>(), 32);
         assert_eq!(std::mem::align_of::<SeatReservationRepr>(), 8);
         assert_eq!(std::mem::offset_of!(SeatReservationRepr, granted), 8);
-        assert_eq!(std::mem::offset_of!(SeatReservationRepr, reserved), 12);
+        assert_eq!(std::mem::offset_of!(SeatReservationRepr, prompt_word), 12);
         assert_eq!(std::mem::offset_of!(SeatReservationRepr, blocks_wanted), 16);
         assert_eq!(
             std::mem::offset_of!(SeatReservationRepr, blocks_available),

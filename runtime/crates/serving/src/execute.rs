@@ -2541,6 +2541,13 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// Nothing by default.
     fn set_prompt_word_rows(&mut self, _rows: usize) {}
 
+    /// **The prompt word the device seated `slot`'s request at** (ABI 77, the coordinator's ruling of 2026-12-08): the
+    /// rows its last granted promise was made for, which a request opened from position zero cuts its prompt chunks to;
+    /// `None` where the device answered none (a pool of one word) and by default.
+    fn seat_prompt_word(&self, _slot: RequestSlotId) -> Option<usize> {
+        None
+    }
+
     /// **The blocks of the model's host key/value store nothing occupies now** (ABI 61, the placement report's
     /// `store_free`, as the backend answers it): what a cached prefix spilled into the store, and an import's lead the card
     /// cannot hold, can still take there. Zero where there is no store or no report.
@@ -3383,6 +3390,9 @@ pub struct AdapterModelStepExecutor {
     ring_lanes: Option<tenta_pool_runtime::KvLanes>,
     /// **`W`, the rows of one seat's prompt word** ([`ModelStepExecutor::set_prompt_word_rows`]); zero before it is set.
     prompt_word_rows: usize,
+    /// **One a slot: the prompt word the device answered the seat's last granted promise for** (ABI 77,
+    /// `SeatReservationRepr::prompt_word`), zero for none ([`ModelStepExecutor::seat_prompt_word`]).
+    seat_prompt_words: Vec<usize>,
     /// **Whether the backend declares ABI 41 group 38 `SeatLifecycle`** (ADR-0067), read once at
     /// construction: seats are then taken with `acquire_seat` and given back with `retire_seat`.
     lifecycle_offered: bool,
@@ -4002,6 +4012,7 @@ impl AdapterModelStepExecutor {
             own_end_offered: false,
             ring_lanes: None,
             prompt_word_rows: 0,
+            seat_prompt_words: Vec::new(),
             lifecycle_offered: false,
             pin_offered: false,
             spill_offered: false,
@@ -9542,6 +9553,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             Ok(answer) => {
                 self.forget_slot(slot);
                 if answer.granted == 1 {
+                    let index = slot.get() as usize;
+                    if self.seat_prompt_words.len() <= index {
+                        self.seat_prompt_words.resize(index + 1, 0);
+                    }
+                    if let Some(word) = self.seat_prompt_words.get_mut(index) {
+                        *word = usize::try_from(answer.prompt_word).unwrap_or(0);
+                    }
                     Ok(None)
                 } else {
                     let wanted = usize::try_from(answer.blocks_wanted).unwrap_or(usize::MAX);
@@ -9922,6 +9940,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn set_prompt_word_rows(&mut self, rows: usize) {
         self.prompt_word_rows = rows;
+    }
+
+    fn seat_prompt_word(&self, slot: RequestSlotId) -> Option<usize> {
+        self.seat_prompt_words
+            .get(slot.get() as usize)
+            .copied()
+            .filter(|word| *word > 0)
     }
 
     fn store_free_blocks(&self) -> usize {
@@ -24744,10 +24769,23 @@ impl ExecutorFlowRuntime {
     /// Opens the flow with `reusable` prompt tokens already in the seat.
     fn open_with_prefix(
         &mut self,
-        plan: FlowPlan,
+        mut plan: FlowPlan,
         reusable: usize,
         frontier: crate::prefix_cache::GridFrontier,
     ) -> ServingResult<RequestFlow<InMemoryStepCommitStore, ExecutorBackend>> {
+        // **a request written from position zero cuts its prompt to the word its seat was seated at** (ABI 77, the
+        // coordinator's ruling of 2026-12-08): every chunk end of a word lies on the floor's grid, so what it publishes as
+        // its chunks land is on every seat's lookup grid; a request continuing a prefix keeps the configured chunk, its
+        // chunks beginning on that grid (its device word, the floor for a seat seated holding blocks, is no narrower)
+        if reusable == 0
+            && let Some(word) = self
+                .executor
+                .try_borrow()
+                .ok()
+                .and_then(|executor| executor.seat_prompt_word(plan.slot))
+        {
+            plan.prefill_chunk_tokens = word;
+        }
         // **The residency is forgotten the moment a flow opens on the seat.** From here until that
         // flow closes cleanly the region is being written, and a run that stops part-way leaves it
         // in a state nothing can describe. `ADR-0009` point 2.

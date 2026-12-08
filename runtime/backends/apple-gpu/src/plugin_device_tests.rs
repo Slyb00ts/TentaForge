@@ -812,7 +812,7 @@ fn every_offered_new_work_function_is_refused_while_draining() {
                 let mut out = tenta_device::plugin::repr::SeatReservationRepr {
                     struct_size: 0,
                     granted: 0,
-                    reserved: 0,
+                    prompt_word: 0,
                     blocks_wanted: 0,
                     blocks_available: 0,
                 };

@@ -434,7 +434,7 @@ pub(crate) fn reserve(
     Ok(SeatReservationRepr {
         struct_size: std::mem::size_of::<SeatReservationRepr>(),
         granted,
-        reserved: 0,
+        prompt_word: 0,
         blocks_wanted: wanted,
         blocks_available: available,
     })

@@ -8272,7 +8272,7 @@ impl TrustedModelTransport for InProcessAdapter {
         let witness = SeatReservationRepr {
             struct_size: 0,
             granted: u32::MAX,
-            reserved: u32::MAX,
+            prompt_word: u32::MAX,
             blocks_wanted: 0,
             blocks_available: 0,
         };

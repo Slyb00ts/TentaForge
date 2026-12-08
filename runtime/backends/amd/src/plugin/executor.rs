@@ -4194,14 +4194,14 @@ impl AmdBackend {
             None => SeatReservationRepr {
                 struct_size: std::mem::size_of::<SeatReservationRepr>(),
                 granted: 1,
-                reserved: 0,
+                prompt_word: 0,
                 blocks_wanted: 0,
                 blocks_available: 0,
             },
             Some((wanted, available)) => SeatReservationRepr {
                 struct_size: std::mem::size_of::<SeatReservationRepr>(),
                 granted: 0,
-                reserved: 0,
+                prompt_word: 0,
                 blocks_wanted: wanted as u64,
                 blocks_available: available as u64,
             },

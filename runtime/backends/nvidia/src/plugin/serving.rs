@@ -2271,6 +2271,19 @@ impl<E: StepEngine> ServedModel<E> {
         self.seats.bind_word(lanes, word_rows, self.max_rows)
     }
 
+    /// **Offers a seat pool of ring lanes every prompt word from `floor` to the bound word** (the coordinator's ruling of
+    /// 2026-12-08, [`NvidiaSeatPool::offer_floor`]): a request is seated at the widest its promise fits when it is seated
+    /// (`reserve_seat`). Nothing for an engine of one lane. Asked at the seal right after [`Self::bind_word`].
+    ///
+    /// # Errors
+    /// As [`NvidiaSeatPool::offer_floor`].
+    pub(crate) fn offer_floor(&mut self, floor: usize) -> NvidiaResult<()> {
+        let Some(lanes) = self.engine.kv_lanes() else {
+            return Ok(());
+        };
+        self.seats.offer_floor(lanes, floor)
+    }
+
     /// **Gives the seat pool the engine's host store** of `slots` slots (plan role `kv-host-store`): a seat that needs a block
     /// while the card's are spent spills blocks into it by `rule` in the one spill order. **An engine whose device copies
     /// its blocks** ([`StepEngine::spills_on_its_device`]: one card's engine that streams a store) spills through the shared room road
@@ -2992,7 +3005,24 @@ impl<E: StepEngine> ServedModel<E> {
         {
             self.engine.dflash_release(seat);
         }
-        let (mut shortfall, mut rings_short) = self.promise_room(seat, positions, before)?;
+        // **a request is seated at the widest prompt word its promise fits now** (the coordinator's ruling of 2026-12-08,
+        // the shared `seat_at_the_widest_word`): a seat with no promise tries the words its pool offers widest first, each
+        // asked with no give (`promise_fits`), and takes the floor where none fits, whose promise asks every road below
+        let seating = if before == 0 && positions > 0 {
+            self.seats.seating_words(seat)?
+        } else {
+            Vec::new()
+        };
+        let wide = tenta_pool_runtime::seat_at_the_widest_word(
+            self,
+            &seating,
+            |served, word| served.seats.seat_word(seat, word),
+            |served| served.promise_fits(seat, positions),
+        )?;
+        let (mut shortfall, mut rings_short) = match wide {
+            Some(_) => (None, None),
+            None => self.promise_room(seat, positions, before)?,
+        };
         // **a ring never costs a request its promise**: a seat's own ring held from before (a warm context) gives way last,
         // after every idle seat's, and the promise is asked again without it
         if shortfall.is_some()
@@ -3132,10 +3162,16 @@ impl<E: StepEngine> ServedModel<E> {
         // a promise stages or unstages its seat (the table's staged region lives as long as its promise): the engine's
         // deep-row guard exempts the seat staged now, and no other
         self.engine.stage_seat(self.seats.staged_seat());
+        // the seat's prompt word where its pool offers several (ABI 77): the host cuts its prompt to it
+        let prompt_word = if granted == 1 && self.seats.offers_words() {
+            u32::try_from(self.seats.prompt_word(seat)).map_err(|_| NvidiaRefusal::TooLarge)?
+        } else {
+            0
+        };
         Ok(SeatReservationRepr {
             struct_size: std::mem::size_of::<SeatReservationRepr>(),
             granted,
-            reserved: 0,
+            prompt_word,
             blocks_wanted: wanted,
             blocks_available: available,
         })
@@ -3151,6 +3187,20 @@ impl<E: StepEngine> ServedModel<E> {
                     .held_anywhere()
                     .saturating_add(self.seats.promised_unheld())
                     > self.seats.block_limit())
+    }
+
+    /// **Whether `seat`'s promise of `positions` at the word it is seated at fits the pool now, with no give**
+    /// ([`Self::reserve_seat`]'s wider words): the promise backed where the budget backs it, on a pool whose promises do not
+    /// stream past the card (a streaming promise asks rings every road of [`Self::promise_room`] may give for), and held in
+    /// the device's ledger; otherwise it is taken back and nothing stays promised.
+    fn promise_fits(&mut self, seat: usize, positions: u64) -> NvidiaResult<bool> {
+        let fits = self.reserve_backed(seat, position(positions)?)?.is_none()
+            && !self.promises_stream()
+            && self.hold_promises().is_ok();
+        if !fits {
+            self.seats.reserve(seat, 0)?;
+        }
+        Ok(fits)
     }
 
     /// The promise of `positions` for `seat` (which had `before` blocks promised) under every road that makes it room: the
@@ -9660,6 +9710,64 @@ mod tests {
         );
     }
 
+    /// **A ring pool seats each request at the widest offered word its own promise fits, and answers it** (ABI 77, the
+    /// coordinator's ruling of 2026-12-08): over E2B's lanes bound for 64 rows and offered a floor of 32, a pool that holds
+    /// one request's promise at 64 beside one at 32 seats the first at 64 and the second at 32, each answered its word,
+    /// the second's refused try leaving the first's promise as it was; each prefills in pieces of its own word. A request
+    /// given back and asked again on an empty pool is seated wide again. **Mutation.** Seat every request at the bound
+    /// word, at the floor, or by the seat count; answer no word: this fails.
+    #[test]
+    fn a_ring_pool_seats_a_request_at_the_widest_word_its_promise_fits() {
+        let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
+        let max_blocks = 3 * window / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let block = CUDA_POOL_BLOCK_POSITIONS as usize;
+        let reach = 2 * window;
+        let promise = |word: usize| lanes.request_blocks(reach, word, block).total();
+        assert!(promise(64) > promise(32), "a wider word promises more");
+        let limits = EngineLimits {
+            seats: 2,
+            pool_blocks: promise(64) + promise(32),
+            max_blocks,
+            max_rows: 64,
+            verify_lanes: 1,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut served = ServedModel::new(
+            FakeEngine::in_lanes(2, lanes.clone()),
+            &small_shape(),
+            &limits,
+        )
+        .expect("served");
+        served.bind_word(64).expect("bound");
+        served.offer_floor(32).expect("offered");
+        let first = served.reserve_seat(0, reach as u64).expect("asked");
+        assert_eq!((first.granted, first.prompt_word), (1, 64));
+        let promised = served.seats().promised_blocks(0);
+        let second = served.reserve_seat(1, reach as u64).expect("asked");
+        assert_eq!((second.granted, second.prompt_word), (1, 32));
+        assert_eq!(served.seats().promised_blocks(0), promised);
+        let row = served.row_bytes();
+        for (seat, word) in [(0, 64), (1, 32)] {
+            let mut end = 0;
+            while end < window {
+                served
+                    .prefill(seat, end as u64, &vec![1; word], row)
+                    .expect("a piece of its own word");
+                end += word;
+            }
+        }
+        // a top-up keeps the seat's word
+        let again = served.reserve_seat(1, reach as u64).expect("asked");
+        assert_eq!((again.granted, again.prompt_word), (1, 32));
+        for seat in 0..2 {
+            served.reserve_seat(seat, 0).expect("given back");
+            served.truncate_seat(seat, 0).expect("emptied");
+        }
+        let wide = served.reserve_seat(1, reach as u64).expect("asked");
+        assert_eq!((wide.granted, wide.prompt_word), (1, 64));
+    }
+
     /// **A served pool of E2B's ring lanes**, `seats` seats of four windows each over every lane, bound for a word of 32
     /// rows; answers the model, the lanes and the ring's window.
     fn ring_served(seats: usize) -> (ServedModel<FakeEngine>, tenta_pool_runtime::KvLanes, usize) {
@@ -14124,7 +14232,10 @@ mod tests {
         let (served, taken) = served_for_seal(
             engine,
             &shape,
-            (&limits, crate::plugin::placement::NVIDIA_PROMPT_PASS),
+            (
+                &limits,
+                (crate::plugin::placement::NVIDIA_PROMPT_PASS, None),
+            ),
             budget,
             store.map(|bytes| (bytes, false)),
             cap,
@@ -16399,7 +16510,10 @@ mod tests {
         let (served, taken) = crate::plugin::span::served_for_seal(
             crate::plugin::span::NvidiaResidentEngine::Dense(Box::new(engine)),
             &shape,
-            (&limits, crate::plugin::placement::NVIDIA_PROMPT_PASS),
+            (
+                &limits,
+                (crate::plugin::placement::NVIDIA_PROMPT_PASS, None),
+            ),
             Some(4 << 30),
             store.map(|bytes| (bytes, false)),
             None,
@@ -16936,7 +17050,10 @@ mod tests {
             let (mut served, _) = crate::plugin::span::served_for_seal(
                 NvidiaResidentEngine::Card(Box::new(engine)),
                 &shape,
-                (&limits, crate::plugin::placement::NVIDIA_PROMPT_PASS),
+                (
+                    &limits,
+                    (crate::plugin::placement::NVIDIA_PROMPT_PASS, None),
+                ),
                 Some(4_u64 << 30),
                 None,
                 None,
@@ -17272,6 +17389,7 @@ mod tests {
                 crate::plugin::precision::PromptPassAnswer {
                     pass: crate::plugin::placement::NVIDIA_PROMPT_PASS,
                     reuse_grid: 0,
+                    offered: 0,
                 },
             )
         };

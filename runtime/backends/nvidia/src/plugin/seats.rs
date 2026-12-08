@@ -255,6 +255,79 @@ impl NvidiaSeatPool {
             .map_err(|_| NvidiaRefusal::TooLarge)
     }
 
+    /// **Offers every seat of a pool of ring lanes a prompt word from `floor` to the bound word** (the coordinator's ruling
+    /// of 2026-12-08, `SeatLanes::offering`): a seat stands at the floor until its request is seated wider
+    /// ([`Self::seat_word`]). Nothing on a pool of one lane or where the floor is the bound word. Asked of a fresh pool
+    /// only, as [`Self::bind_word`].
+    ///
+    /// # Errors
+    /// As [`Self::bind_word`]; [`NvidiaRefusal::NotComputed`] for a floor the rings cannot be cut for or past the bound word.
+    pub(crate) fn offer_floor(&mut self, lanes: &KvLanes, floor: usize) -> NvidiaResult<()> {
+        let word = self.pool.lanes.word_rows();
+        if self.lanes() <= 1 || floor == word {
+            return Ok(());
+        }
+        if self.store.is_some()
+            || self.in_extents()
+            || self.map().promised_regions() > 0
+            || self.held_anywhere() > 0
+        {
+            return Err(NvidiaRefusal::InvalidCall(
+                "a pool's rings are offered their words before anything is promised, mapped, stored or backed",
+            ));
+        }
+        let floor = ring_word(lanes, floor, word)?;
+        let offered = self
+            .pool
+            .lanes
+            .clone()
+            .offering(floor)
+            .ok_or(NvidiaRefusal::TooLarge)?;
+        self.pool
+            .lay_lanes(offered)
+            .map_err(|_| NvidiaRefusal::TooLarge)
+    }
+
+    /// **Whether the pool offers its seats more than one prompt word** ([`Self::offer_floor`]): the reservation then
+    /// answers each seat's word (ABI 77).
+    pub(crate) fn offers_words(&self) -> bool {
+        self.pool.lanes.offered_words().len() > 1
+    }
+
+    /// **The prompt words `seat` may be seated at now, widest first** (`SeatLanes::seating_words`): every offered word for
+    /// a seat with no promise and no block, the floor for a warm seat, none for a seat whose request holds a promise.
+    ///
+    /// # Errors
+    /// A seat outside the workspace.
+    pub(crate) fn seating_words(&self, seat: usize) -> NvidiaResult<Vec<usize>> {
+        self.admit(seat)?;
+        if self.lanes() <= 1 {
+            return Ok(Vec::new());
+        }
+        self.pool
+            .lanes
+            .seating_words(self.map(), seat)
+            .map_err(refused)
+    }
+
+    /// **Seats `seat`'s request at prompt word `word`** (`SeatLanes::seat_word`): its next promise is made for it.
+    ///
+    /// # Errors
+    /// A seat outside the workspace.
+    pub(crate) fn seat_word(&mut self, seat: usize, word: usize) -> NvidiaResult<()> {
+        self.admit(seat)?;
+        let (table, lanes) = self.table_and_lanes();
+        lanes
+            .seat_word(table, seat, word)
+            .map(|_| ())
+            .map_err(refused)
+    }
+
+    /// **`seat`'s prompt word** (`SeatLanes::prompt_word`), the rows its request's prompt chunks are cut to.
+    pub(crate) fn prompt_word(&self, seat: usize) -> usize {
+        self.pool.lanes.prompt_word(seat)
+    }
+
     /// **The lanes a seat holds a region of each** (one for every pool but a ring pool's).
     pub(crate) fn lanes(&self) -> usize {
         self.pool.lanes.lanes()
@@ -326,6 +399,7 @@ impl NvidiaSeatPool {
                 "a step of a seat at a position whose window its rings dropped",
             ));
         }
+        // (a run wider than its seat's own word raises that word at its pass's promise, `Self::word_runs`)
         if rows > self.pool.lanes.word_rows() {
             return Err(NvidiaRefusal::InvalidCall(
                 "a run of one seat wider than the word its rings are bound for",
