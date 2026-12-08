@@ -566,10 +566,7 @@ impl Gemma4Part {
                 kquant_gemm::product_launch_config(matrix.k, matrix.n, m, tiling.0, tiling.1).ok(),
             )
         } else {
-            let (width, rows) = (
-                q4_0_gemm::gemv_width(matrix.k),
-                q4_0_gemm::gemv_rows(matrix.k, m),
-            );
+            let (width, rows) = q4_0_gemm::gemv_shape(target, matrix.k, m);
             (
                 self.kernels
                     .gemv
@@ -2444,12 +2441,8 @@ impl Gemma4Kernels {
                 if super::q40_decode_tiling(t, matrix.k, matrix.n, tokens).is_some() {
                     continue;
                 }
-                let build = (
-                    bits,
-                    tokens,
-                    q4_0_gemm::gemv_width(matrix.k),
-                    q4_0_gemm::gemv_rows(matrix.k, tokens),
-                );
+                let (width, rows) = q4_0_gemm::gemv_shape(t, matrix.k, tokens);
+                let build = (bits, tokens, width, rows);
                 if let std::collections::btree_map::Entry::Vacant(slot) = gemv.entry(build) {
                     let kernel = if bits == 0 {
                         q4_0_gemm::q4_0_gemv(t, build.1, build.2, build.3)

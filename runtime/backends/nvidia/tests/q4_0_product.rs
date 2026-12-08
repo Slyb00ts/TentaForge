@@ -12,8 +12,8 @@ use tenta_backend_cpu::gemma4_oracle;
 use tenta_backend_nvidia::driver::{Arg, Driver};
 use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{product_launch_config, q40_gemm};
 use tenta_backend_nvidia::emitter::kernels::q4_0_gemm::{
-    GEMV_MOST_ROWS, GEMV_MOST_TOKENS, gemv_launch_config, gemv_width, q4_0_gemv, q4_0_quantize_f32,
-    q4_0_split, quantize_launch_config,
+    GEMV_MOST_ROWS, GEMV_MOST_TOKENS, gemv_launch_config, q4_0_gemv, q4_0_quantize_f32, q4_0_split,
+    quantize_launch_config,
 };
 use tenta_backend_nvidia::kernel::Target;
 use tenta_core_types::encoding_code::Q4_0_BLOCK_BYTES;
@@ -93,7 +93,7 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
     let mut draw = Draw(0x2545_f491);
     // `(n, k, m)`: E2B's query, key, output, gate, down, per-layer gate and projection at decode and prompt sizes, E4B's
     // key and down at six tokens, and ragged ones around the tiles
-    let shapes: [(usize, usize, usize); 19] = [
+    let shapes: [(usize, usize, usize); 21] = [
         (2048, 1536, 1),
         (256, 1536, 3),
         (1536, 2048, 8),
@@ -115,6 +115,9 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
         (256, 1536, 1024),
         (512, 1536, 257),
         (1536, 256, 1),
+        // Gemma 4 31B's columns (168 blocks: every width's last round ragged but eight's) and a row of 24 blocks
+        (300, 5376, 1),
+        (64, 768, 5),
     ];
     for (n, k, m) in shapes {
         let plane = draw.plane(n, k);
@@ -188,15 +191,18 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
                 .sum();
             assert_eq!(sum, own, "{n}x{k}x{m}: block {block}'s code sum");
         }
-        let width = gemv_width(k32);
-        for tokens in m32..=GEMV_MOST_TOKENS {
+        // every width, a ragged last round where it does not divide a row's blocks
+        let walks: Vec<(u32, u32)> = (m32..=GEMV_MOST_TOKENS)
+            .flat_map(|tokens| [8, 16, 32].map(|width| (tokens, width)))
+            .collect();
+        for &(tokens, width) in &walks {
             for rows in (32 / width..=GEMV_MOST_ROWS).step_by((32 / width) as usize) {
                 gemv.entry((tokens, width, rows))
                     .or_insert_with(|| load(q4_0_gemv(target, tokens, width, rows).expect("gemv")));
             }
         }
         let mut runs = Vec::new();
-        for tokens in m32..=GEMV_MOST_TOKENS {
+        for &(tokens, width) in &walks {
             for rows in (32 / width..=GEMV_MOST_ROWS).step_by((32 / width) as usize) {
                 let config =
                     gemv_launch_config(k32, n32, m32, tokens, width, rows).expect("gemv launch");

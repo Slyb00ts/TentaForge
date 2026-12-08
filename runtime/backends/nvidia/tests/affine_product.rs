@@ -15,8 +15,7 @@ use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{
 };
 use tenta_backend_nvidia::emitter::kernels::q4_0_gemm::{
     GEMV_MOST_ROWS, GEMV_MOST_TOKENS, affine_gather_f32, affine_gather_reference, affine_gemv,
-    affine_gemv_reference, gemv_launch_config, gemv_width, q4_0_quantize_f32,
-    quantize_launch_config,
+    affine_gemv_reference, gemv_launch_config, q4_0_quantize_f32, quantize_launch_config,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -203,9 +202,11 @@ fn the_affine_products_answer_their_definition_bit_for_bit() {
                     )
                 })
                 .collect();
-            let width = gemv_width(k32);
+            // every width, a ragged last round where it does not divide a row's blocks
             let mut runs = Vec::new();
-            for tokens in m32..=GEMV_MOST_TOKENS {
+            for (tokens, width) in
+                (m32..=GEMV_MOST_TOKENS).flat_map(|t| [8, 16, 32].map(|w| (t, w)))
+            {
                 for rows in (32 / width..=GEMV_MOST_ROWS).step_by((32 / width) as usize) {
                     gemv.entry((bits, tokens, width, rows)).or_insert_with(|| {
                         load(affine_gemv(target, tokens, width, rows, bits).expect("gemv"))

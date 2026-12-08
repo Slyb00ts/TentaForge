@@ -3,7 +3,7 @@
 // Description: Times the Q4_0 products on Gemma 4 E2B's weight shapes (or the shapes the arguments name): the dense engine's
 //              tile product (`kquant_gemm::q40_gemm`) at each tiling asked for (the engine's choice, `dense::q40_tiling` and
 //              at eight tokens or fewer `dense::q40_decode_tiling`, marked), as integer operations a second and against the card's dense int8 peak, the matrix-vector product at
-//              up to eight tokens (the engine's rows), and the activation quantiser (`q4_0_quantize_f32`) of each width.
+//              up to eight tokens (every width and row count, the engine's marked), and the activation quantiser (`q4_0_quantize_f32`) of each width.
 //              The activations are random values the card's quantiser turns into codes and records, so every product reads
 //              records the definition holds; each product's outputs get an FNV digest, so two builds are compared bit for
 //              bit and every tiling of one shape must print the same digest. Diagnostic: one launch at a time, the weights
@@ -45,8 +45,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tenta_backend_nvidia::driver::{Arg, Driver, Function};
     use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{product_launch_config, q40_gemm};
     use tenta_backend_nvidia::emitter::kernels::q4_0_gemm::{
-        GEMV_MOST_TOKENS, gemv_launch_config, gemv_rows, gemv_width, q4_0_gemv, q4_0_quantize_f32,
-        quantize_launch_config,
+        GEMV_MOST_ROWS, GEMV_MOST_TOKENS, gemv_launch_config, gemv_shape, q4_0_gemv,
+        q4_0_quantize_f32, quantize_launch_config,
     };
     use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -278,21 +278,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(tenta_backend_nvidia::dense::q40_tiling(target, n, m))
             };
             if m <= GEMV_MOST_TOKENS {
-                let (width, rows) = (gemv_width(k), gemv_rows(k, m));
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    gemv.entry((m, width, rows))
-                {
-                    slot.insert(load(q4_0_gemv(target, m, width, rows).map_err(e)?)?);
+                // every width and row count, the engine's choice marked
+                let shapes: Vec<(u32, u32)> = [8, 16, 32]
+                    .into_iter()
+                    .flat_map(|width| {
+                        (32 / width..=GEMV_MOST_ROWS)
+                            .step_by((32 / width) as usize)
+                            .map(move |rows| (width, rows))
+                    })
+                    .collect();
+                for &(width, rows) in &shapes {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        gemv.entry((m, width, rows))
+                    {
+                        slot.insert(load(q4_0_gemv(target, m, width, rows).map_err(e)?)?);
+                    }
                 }
-                let config = gemv_launch_config(k, n, m, m, width, rows).ok_or("gemv launch")?;
-                runs.push((
-                    format!(
-                        "gemv_t{m}_w{width}_r{rows}{}",
-                        if chosen.is_none() { "*" } else { "" }
-                    ),
-                    &gemv[&(m, width, rows)].1,
-                    config,
-                ));
+                for (width, rows) in shapes {
+                    let config =
+                        gemv_launch_config(k, n, m, m, width, rows).ok_or("gemv launch")?;
+                    let engine = chosen.is_none() && (width, rows) == gemv_shape(target, k, m);
+                    runs.push((
+                        format!(
+                            "gemv_t{m}_w{width}_r{rows}{}",
+                            if engine { "*" } else { "" }
+                        ),
+                        &gemv[&(m, width, rows)].1,
+                        config,
+                    ));
+                }
             }
             for (&(row_tiles, groups), (_, function)) in tilings.iter().zip(&tiles) {
                 let config = product_launch_config(k, n, m, row_tiles, groups)

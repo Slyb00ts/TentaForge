@@ -177,44 +177,50 @@ pub fn quantize_launch_config(k: u32, m: u32) -> Option<LaunchConfig> {
     })
 }
 
-/// Column blocks a round of [`q4_0_gemv`] walks for `k` columns: 32, 16 or 8, the most that divide a row's blocks.
+/// **The `(width, rows)` [`q4_0_gemv`] runs on `target` for `k` columns and `m` tokens**, a row of a measured table;
+/// every choice answers the same bits (the permanent card tests hold each width and row count).
+///
+/// - sm_86 and sm_89 (`evidence/TF-P02-104/nvidia-gemma4-q4_0-product-20261202.md`, sm_86): the widest round that divides
+///   a row's blocks (32, 16 or 8), and rows by tokens, since a token's activation block a lane loads serves every row, up to
+///   where the warps' shared terms cut the blocks a multiprocessor holds.
+/// - sm_121a (`evidence/TF-P02-104/nvidia-gemma4-q4_0-decode-width-gb10-20261208.md`): rounds of 32 blocks, the last one
+///   ragged where 32 does not divide a row's blocks, a row a warp up to four tokens and two past them: 5 to 8 % faster
+///   than the 3090's choice on Gemma 4 31B's planes at one token and 19 % at three, slower on one plane measured
+///   (E2B's `6144x1536` at eight tokens, 28.4 against 26.1 us), where `256x1536` of the same columns gains 25 %.
 #[must_use]
-pub const fn gemv_width(k: u32) -> u32 {
+pub const fn gemv_shape(target: Target, k: u32, m: u32) -> (u32, u32) {
+    if matches!(target, Target::Sm121a) {
+        return (32, if m <= 4 { 1 } else { 2 });
+    }
     let blocks = k / 32;
-    if blocks.is_multiple_of(32) {
+    let width = if blocks.is_multiple_of(32) {
         32
     } else if blocks.is_multiple_of(16) {
         16
     } else {
         8
-    }
-}
-
-/// The weight rows a warp of [`q4_0_gemv`] answers for `k` columns and `m` tokens, a row of the measured table
-/// (`evidence/TF-P02-104/nvidia-gemma4-q4_0-product-20261202.md`, sm_86): a token's activation block a lane loads serves
-/// every row, so more tokens take more rows, up to where the warps' shared terms cut the blocks a multiprocessor holds.
-/// Every count answers the same bits; the permanent card test holds each.
-#[must_use]
-pub const fn gemv_rows(k: u32, m: u32) -> u32 {
-    match (gemv_width(k), m) {
+    };
+    let rows = match (width, m) {
         (32, 1) => 1,
         (32, 2 | 3) => 6,
         (32, _) => 5,
         (16, 1..=3) => 2,
         _ => 4,
-    }
+    };
+    (width, rows)
 }
 
 /// The most weight rows a warp of [`q4_0_gemv`] answers.
 pub const GEMV_MOST_ROWS: u32 = 8;
 
 /// Builds `q4_0_gemv_t{tokens}_w{width}_r{rows}(w_nibbles, w_scales, x_codes, x_blocks, out, k, n, m)`: the product of
-/// `n` weight rows by `m <= tokens` tokens (`k` a multiple of 256 whose blocks `width` divides), `out[token][row]`, the
-/// definition at the top of this file.
+/// `n` weight rows by `m <= tokens` tokens (`k` a multiple of 256), `out[token][row]`, the definition at the top of this
+/// file.
 ///
-/// A warp answers `rows` consecutive rows and walks their columns `width` blocks a round. Lane `l` holds column block
-/// `l % width` of the round for the rows `l / width + j * 32 / width`, and loads each token's activation block once for
-/// all of them. A lane's term of a block is `(d * x_scale) * f32(s)`, written to the warp's shared terms. Then each
+/// A warp answers `rows` consecutive rows and walks their columns `width` blocks a round, the last round ragged where
+/// `width` does not divide a row's blocks (its lanes past the row load nothing and its steps past the row are not
+/// added). Lane `l` holds column block `l % width` of the round for the rows `l / width + j * 32 / width`, and loads
+/// each token's activation block once for all of them. A lane's term of a block is `(d * x_scale) * f32(s)`, written to the warp's shared terms. Then each
 /// (row, token, step) is added in block order by one lane, and each (row, token) total takes the round's steps in order
 /// in one lane's register, stored after the last round. Block `(128, 1, 1)`, grid [`gemv_launch_config`];
 /// `w_nibbles` and `x_codes` 16-byte aligned, `x_blocks` 8-byte and `w_scales` 2-byte.
@@ -383,7 +389,16 @@ fn gemv(
     k.line(format!("setp.ge.u32 {done}, {r0}, {n};"));
     k.line(format!("@{done} ret;"));
     k.line(format!("shr.u32 {s}, {kk}, 5;"));
-    k.line(format!("div.u32 {rounds}, {s}, {width};"));
+    // the last round may be ragged: its lanes past the row load nothing and its steps past the row are not added
+    k.line(format!("add.u32 {rounds}, {s}, {};", width - 1));
+    k.line(format!("div.u32 {rounds}, {rounds}, {width};"));
+    let (whole_steps, at_block, lane_live, step_live) = (
+        k.reg(RegClass::B32),
+        k.reg(RegClass::B32),
+        k.reg(RegClass::Pred),
+        k.reg(RegClass::Pred),
+    );
+    k.line(format!("shr.u32 {whole_steps}, {s}, 3;"));
     k.line(format!("and.b32 {column}, {lane}, {};", width - 1));
     k.line(format!(
         "shr.u32 {slot}, {lane}, {};",
@@ -509,6 +524,8 @@ fn gemv(
     let half = k.reg(RegClass::B16);
     k.line(format!("mov.u32 {c}, 0;"));
     k.label("ROUND")?;
+    k.line(format!("mad.lo.u32 {at_block}, {c}, {width}, {column};"));
+    k.line(format!("setp.lt.u32 {lane_live}, {at_block}, {s};"));
     // this round's column block of each of the lane's rows, its codes laid in the activation codes' order: word `i`
     // the codes of columns `4i..4i + 3`
     for (j, (wq, ws)) in weight_rows.iter().enumerate() {
@@ -516,11 +533,11 @@ fn gemv(
             GemvWeights::Q4_0 | GemvWeights::Affine { bits: 4 } => {
                 // the low nibbles are codes 4i.., the high 16 + 4i.. (an affine block packed in `Q4_0`'s order)
                 k.line(format!(
-                    "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
+                    "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
                     wv[0], wv[1], wv[2], wv[3]
                 ));
                 if scheme == GemvWeights::Q4_0 {
-                    k.line(format!("ld.global.nc.u16 {half}, [{ws}];"));
+                    k.line(format!("@{lane_live} ld.global.nc.u16 {half}, [{ws}];"));
                     k.line(format!("cvt.f32.f16 {}, {half};", scales[j]));
                 }
                 for i in 0..4 {
@@ -532,11 +549,11 @@ fn gemv(
             GemvWeights::Affine { .. } => {
                 // a byte a code, the release's order
                 k.line(format!(
-                    "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
+                    "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
                     wv8[0], wv8[1], wv8[2], wv8[3]
                 ));
                 k.line(format!(
-                    "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}+16];",
+                    "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}+16];",
                     wv8[4], wv8[5], wv8[6], wv8[7]
                 ));
                 for i in 0..8 {
@@ -545,7 +562,7 @@ fn gemv(
             }
         }
         if scheme != GemvWeights::Q4_0 {
-            k.line(format!("ld.global.nc.u32 {pair}, [{ws}];"));
+            k.line(format!("@{lane_live} ld.global.nc.u32 {pair}, [{ws}];"));
             k.line(format!("shl.b32 {low}, {pair}, 16;"));
             k.line(format!("mov.b32 {}, {low};", scales[j]));
             k.line(format!("and.b32 {low}, {pair}, 0xffff0000;"));
@@ -557,15 +574,15 @@ fn gemv(
     }
     for (t, (xc, xb)) in token_rows.iter().enumerate() {
         k.line(format!(
-            "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}];",
+            "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}];",
             xv[0], xv[1], xv[2], xv[3]
         ));
         k.line(format!(
-            "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}+16];",
+            "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}+16];",
             xv[4], xv[5], xv[6], xv[7]
         ));
         k.line(format!(
-            "ld.global.nc.v2.u32 {{{xs_bits}, {xsum}}}, [{xb}];"
+            "@{lane_live} ld.global.nc.v2.u32 {{{xs_bits}, {xsum}}}, [{xb}];"
         ));
         k.line(format!("mov.b32 {xs}, {xs_bits};"));
         k.line(format!("add.u64 {xc}, {xc}, {};", width * 32));
@@ -623,8 +640,12 @@ fn gemv(
     }
     k.line("bar.warp.sync 0xffffffff;");
     // each (row, token) total takes the round's steps in order
-    for i in 0..pair_count as usize {
-        for e in 0..steps_a_round {
+    for e in 0..steps_a_round {
+        k.line(format!("mad.lo.u32 {at_block}, {c}, {steps_a_round}, {e};"));
+        k.line(format!(
+            "setp.lt.u32 {step_live}, {at_block}, {whole_steps};"
+        ));
+        for i in 0..pair_count as usize {
             k.line(format!(
                 "@{} ld.shared.f32 {peer}, [{}+{}];",
                 pair_live[i],
@@ -632,8 +653,8 @@ fn gemv(
                 4 * e
             ));
             k.line(format!(
-                "@{} add.rn.f32 {1}, {1}, {peer};",
-                pair_live[i], totals[i]
+                "@{step_live} add.rn.f32 {0}, {0}, {peer};",
+                totals[i]
             ));
         }
     }
@@ -789,7 +810,7 @@ pub fn affine_gather_reference((codes, pairs): (&[u8], &[u32]), j: usize, bits: 
 }
 
 /// The launch of [`q4_0_gemv`] built for `tokens`, `width` and `rows` for `n` rows of `k` columns and `m <= tokens`
-/// tokens; `None` unless `width` is `k`'s [`gemv_width`].
+/// tokens (any width of 8, 16 or 32, a row count of whole row slots); `None` outside them.
 #[must_use]
 pub fn gemv_launch_config(
     k: u32,
@@ -801,13 +822,13 @@ pub fn gemv_launch_config(
 ) -> Option<LaunchConfig> {
     (k > 0
         && k.is_multiple_of(256)
-        && width == gemv_width(k)
+        && [8, 16, 32].contains(&width)
         && n > 0
         && (1..=tokens).contains(&m)
         && tokens <= GEMV_MOST_TOKENS
         && rows > 0
         && rows <= GEMV_MOST_ROWS
-        && rows.is_multiple_of(32 / gemv_width(k))
+        && rows.is_multiple_of(32 / width)
         && u64::from(n) * u64::from(k / 32) <= u64::from(u32::MAX) / 16
         && u64::from(m) * u64::from(k) <= u64::from(u32::MAX))
     .then(|| LaunchConfig {
@@ -840,39 +861,46 @@ mod tests {
     }
 
     #[test]
-    fn a_round_walks_whole_steps_and_a_warp_whole_row_slots() {
-        for k in (256..=16384).step_by(256) {
-            let width = gemv_width(k);
-            assert!(
-                (k / 32).is_multiple_of(width) && width.is_multiple_of(8),
-                "k {k}"
-            );
-            assert!(
-                width == 32 || !(k / 32).is_multiple_of(2 * width),
-                "k {k}: a wider round divides"
-            );
-            for m in 1..=GEMV_MOST_TOKENS {
-                let rows = gemv_rows(k, m);
-                assert!(
-                    rows.is_multiple_of(32 / width) && rows <= GEMV_MOST_ROWS,
-                    "k {k} m {m}"
-                );
-                assert!(
-                    gemv_launch_config(k, 256, m, m, width, rows).is_some(),
-                    "k {k} m {m}"
-                );
+    fn every_targets_choice_is_a_launch_of_whole_row_slots() {
+        for target in Target::ALL {
+            for k in (256..=16384).step_by(256) {
+                for m in 1..=GEMV_MOST_TOKENS {
+                    let (width, rows) = gemv_shape(target, k, m);
+                    assert!(
+                        rows.is_multiple_of(32 / width) && rows <= GEMV_MOST_ROWS,
+                        "{target:?} k {k} m {m}"
+                    );
+                    assert!(
+                        gemv_launch_config(k, 256, m, m, width, rows).is_some(),
+                        "{target:?} k {k} m {m}"
+                    );
+                    if target != Target::Sm121a {
+                        assert!(
+                            (k / 32).is_multiple_of(width)
+                                && (width == 32 || !(k / 32).is_multiple_of(2 * width)),
+                            "k {k}: the widest round that divides"
+                        );
+                    }
+                }
             }
         }
+        let rows = |k, ms: &[u32]| -> Vec<u32> {
+            ms.iter()
+                .map(|&m| gemv_shape(Target::Sm86, k, m).1)
+                .collect()
+        };
         assert_eq!(
-            (gemv_width(1536), gemv_width(2048), gemv_width(256)),
-            (16, 32, 8)
+            [1536, 2048, 256].map(|k| gemv_shape(Target::Sm86, k, 1).0),
+            [16, 32, 8]
         );
+        assert_eq!(rows(12288, &[1, 2, 3, 4, 8]), [1, 6, 6, 5, 5]);
+        assert_eq!(rows(1536, &[1, 3, 4, 8]), [2, 2, 4, 4]);
+        assert_eq!(rows(256, &[1, 8]), [4, 4]);
         assert_eq!(
-            [1, 2, 3, 4, 8].map(|m| gemv_rows(12288, m)),
-            [1, 6, 6, 5, 5]
+            [1, 4, 5, 8].map(|m| gemv_shape(Target::Sm121a, 5376, m)),
+            [(32, 1), (32, 1), (32, 2), (32, 2)]
         );
-        assert_eq!([1, 3, 4, 8].map(|m| gemv_rows(1536, m)), [2, 2, 4, 4]);
-        assert_eq!([1, 8].map(|m| gemv_rows(256, m)), [4, 4]);
+        assert_eq!(gemv_launch_config(5376, 256, 1, 1, 24, 4), None);
     }
 
     #[test]
@@ -919,7 +947,9 @@ mod tests {
             [256, 1, 1]
         );
         assert!(gemv_launch_config(1536, 2048, 4, 3, 16, 2).is_none());
-        assert!(gemv_launch_config(1536, 2048, 1, 1, 32, 2).is_none());
+        // a ragged last round: 48 blocks walked 32 a round
+        assert!(gemv_launch_config(1536, 2048, 1, 1, 32, 2).is_some());
+        assert!(gemv_launch_config(1536, 2048, 1, 1, 24, 4).is_none());
         assert!(gemv_launch_config(1536, 2048, 1, 1, 16, 1).is_none());
         assert!(gemv_launch_config(1000, 2048, 1, 1, 8, 4).is_none());
         assert_eq!(
