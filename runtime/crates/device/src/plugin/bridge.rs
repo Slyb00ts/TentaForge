@@ -329,10 +329,19 @@ pub enum Opcode {
     SpillPrefix = 135,
     // ABI 66's disk directory: a load, its context and a 1 040-byte representation; its reply nothing.
     SetDiskDirectory = 136,
+    // ABI 78's step side rows: a workspace context, the rows (each a `BatchedStepRepr`), the heads, the row bytes and the
+    // payload's bytes (length-prefixed, bounded against the frame on both sides first); its reply nothing.
+    StageSideRows = 137,
 }
 
 /// Maximum encoded payload, excluding the four-byte frame prefix.
 pub const MAX_FRAME_PAYLOAD: usize = 64 * 1024 * 1024 + 4096;
+
+/// Bytes one `BatchedStepRepr` takes on the wire (its size word, slot, token and position).
+const STEP_ENCODED_BYTES: usize = 24;
+
+/// The most side-row bytes a `StageSideRows` frame carries (ABI 78): the word's own bound.
+const SIDE_ROWS_MAX_BYTES: usize = crate::plugin::repr::STEP_SIDE_ROWS_MAX_BYTES as usize;
 const MAX_CLEANUP_REPLY: usize = 12;
 
 const COPY_TO_HOST_REPLY_OVERHEAD: usize = 4 + 16 + 8;
@@ -766,7 +775,7 @@ pub(crate) fn checked_frame_length(current: usize, additional: usize) -> PluginR
 }
 
 impl Opcode {
-    const ALL: [Opcode; 136] = [
+    const ALL: [Opcode; 137] = [
         Opcode::Create,
         Opcode::Destroy,
         Opcode::OpenDevice,
@@ -903,6 +912,7 @@ impl Opcode {
         Opcode::PlanStageWorkingSet,
         Opcode::SpillPrefix,
         Opcode::SetDiskDirectory,
+        Opcode::StageSideRows,
     ];
 
     fn from_raw(raw: u32) -> PluginResult<Self> {
@@ -1063,6 +1073,7 @@ impl Opcode {
             Self::PlanStageWorkingSet => Some(GroupFunction::PlanStageWorkingSet),
             Self::SpillPrefix => Some(GroupFunction::SpillPrefix),
             Self::SetDiskDirectory => Some(GroupFunction::SetDiskDirectory),
+            Self::StageSideRows => Some(GroupFunction::StageSideRows),
         }
     }
 }
@@ -5219,6 +5230,7 @@ fn function_bearing_refusal(opcode: Opcode) -> bool {
             | Opcode::PlanStageWorkingSet
             | Opcode::SpillPrefix
             | Opcode::SetDiskDirectory
+            | Opcode::StageSideRows
     )
 }
 
@@ -11207,6 +11219,51 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         Ok(answer)
     }
 
+    fn stage_side_rows(
+        &mut self,
+        workspace: &SeatContextRepr,
+        rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()> {
+        let function = GroupFunction::StageSideRows;
+        self.admit_local(function)?;
+        workspace.admit(function)?;
+        if workspace.slot != 0 {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        let steps = rows.steps();
+        rows.repr(&steps).admit()?;
+        // **Bounded before anything is encoded** (ADR-0012): a payload whose frame could not fit is the word's own
+        // refusal here, never a frame the worker is sent
+        let mut context = Encoder::new();
+        workspace.encode(&mut context);
+        let frame = [
+            4,
+            context.bytes.len(),
+            8,
+            steps.len().saturating_mul(STEP_ENCODED_BYTES),
+            8,
+            8,
+            rows.bytes().len(),
+        ]
+        .iter()
+        .try_fold(0_usize, |sum, part| sum.checked_add(*part));
+        if frame.is_none_or(|frame| frame > MAX_FRAME_PAYLOAD) {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        self.admit_seat(workspace, function)?;
+        let mut encoder = Encoder::with_opcode(Opcode::StageSideRows);
+        workspace.encode(&mut encoder);
+        encoder.usize(steps.len());
+        for step in &steps {
+            step.encode(&mut encoder);
+        }
+        encoder.u32(rows.heads());
+        encoder.u32(rows.row_bytes());
+        encoder.slice_u8(rows.bytes());
+        let _: Unit = self.call(Opcode::StageSideRows, encoder)?;
+        Ok(())
+    }
+
     fn pin_seat(&mut self, seat: &SeatContextRepr, pinned: u32) -> PluginResult<()> {
         let function = GroupFunction::PinSeat;
         self.admit_local(function)?;
@@ -12826,6 +12883,17 @@ fn validate_request(opcode: Opcode, decoder: &mut Decoder<'_>) -> PluginResult<(
             SeatContextRepr::decode(decoder)?;
             decoder.u32()?;
         }
+        Opcode::StageSideRows => {
+            SeatContextRepr::decode(decoder)?;
+            let count = decoder.usize()?;
+            ensure_count_fits(decoder, count, STEP_ENCODED_BYTES)?;
+            for _ in 0..count {
+                BatchedStepRepr::decode(decoder)?;
+            }
+            decoder.u32()?;
+            decoder.u32()?;
+            decoder.borrowed_slice_u8(SIDE_ROWS_MAX_BYTES)?;
+        }
         Opcode::SpillSeat => {
             SeatContextRepr::decode(decoder)?;
             decoder.u64()?;
@@ -14057,6 +14125,31 @@ fn dispatch(
             adapter
                 .get_seat_supply(&workspace)
                 .and_then(|value| encode_reply_into(reply, &value))
+        }
+        Opcode::StageSideRows => {
+            let function = GroupFunction::StageSideRows;
+            let seat = SeatContextRepr::decode(decoder)?;
+            let count = decoder.usize()?;
+            ensure_count_fits(decoder, count, STEP_ENCODED_BYTES)?;
+            if count as u64 > crate::plugin::repr::STEP_SIDE_ROWS_MAX_ROWS {
+                return Err(PluginRefusal::MalformedBuffer { function });
+            }
+            let mut steps = Vec::new();
+            try_reserve_exact(&mut steps, count).map_err(|_| PluginRefusal::BridgeProtocol {
+                defect: BridgeDefect::LengthPastFrame,
+            })?;
+            for _ in 0..count {
+                steps.push(BatchedStepRepr::decode(decoder)?);
+            }
+            let heads = decoder.u32()?;
+            let row_bytes = decoder.u32()?;
+            let bytes = decoder.slice_u8()?;
+            decoder.expect_end()?;
+            let rows =
+                crate::plugin::repr::StepSideRows::from_parts(&steps, heads, row_bytes, bytes)?;
+            adapter
+                .stage_side_rows(&seat, &rows)
+                .and_then(|()| encode_reply_into(reply, &Unit))
         }
         Opcode::PinSeat => {
             let seat = SeatContextRepr::decode(decoder)?;

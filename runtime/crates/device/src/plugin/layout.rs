@@ -29,13 +29,14 @@ use crate::plugin::api::{
     PromptChunkRunApi, QueuesEventsApi, RecurrentSnapshotsApi, RefusalReasonApi, RegionLendingApi,
     SampledRowsApi, SeatImageApi, SeatLifecycleApi, ServingSupportApi, SharedGraphWeightsApi,
     SpeculativeVerifyApi, SpeechBatchApi, SpeechSynthesisApi, SpeechWindowApi, StateApi,
-    StateEncodingApi, StateTieringApi, StateTransitionRepr, TelemetryHealthApi,
+    StateEncodingApi, StateTieringApi, StateTransitionRepr, StepSideRowsApi, TelemetryHealthApi,
     TensorCompositionApi, TensorExchangeApi, TensorGraphApi, TensorGraphAsyncApi, TensorSpanApi,
     TowerAttachmentApi, WeightStreamingApi, WrongAnswerDeclarationRepr,
 };
 use crate::plugin::negotiation::NegotiationOfferRepr;
 use crate::plugin::repr::DiskDirectoryRepr;
 use crate::plugin::repr::PrefillChunkRepr;
+use crate::plugin::repr::StepSideRowsRepr;
 use crate::plugin::repr::{
     ArtifactRepr, AttemptRecoveryOperationCapabilityRepr, BackendAttemptStatusRepr,
     BackendSubmitIdentity, BatchedStepRepr, CacheEncodingRowRepr, ContentHashRepr,
@@ -313,6 +314,9 @@ abi_types!(
     OptionalApiTable<RegionLendingApi>,
     RegionLendingApi,
     LentRegionRepr,
+    OptionalApiTable<StepSideRowsApi>,
+    StepSideRowsApi,
+    StepSideRowsRepr,
 );
 
 const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout {
@@ -324,7 +328,7 @@ const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout 
 /// A row here is the contract. Changing one is changing the ABI, which is why it takes an edit in
 /// this file and a version bump, and why the artifact reads this list rather than measuring
 /// independently.
-pub const PINNED_LAYOUT: [AbiTypeLayout; 209] = [
+pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("Status", 4, 4),
     pinned("OpaqueHandle", 16, 8),
     pinned("SliceRepr<u64>", 16, 8),
@@ -383,7 +387,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 209] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2416, 8),
+    pinned("PluginTables", 2440, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -534,6 +538,9 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 209] = [
     pinned("OptionalApiTable<RegionLendingApi>", 24, 8),
     pinned("RegionLendingApi", 16, 8),
     pinned("LentRegionRepr", 32, 8),
+    pinned("OptionalApiTable<StepSideRowsApi>", 24, 8),
+    pinned("StepSideRowsApi", 16, 8),
+    pinned("StepSideRowsRepr", 48, 8),
 ];
 
 #[cfg(test)]
@@ -846,7 +853,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2416);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2440);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -981,6 +988,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PluginTables, prompt_chunk_run), 2368);
         // ABI 76 appends group 49's wrapper at the old end, 2392; the structure grows by its 24 bytes to 2416.
         assert_eq!(std::mem::offset_of!(PluginTables, region_lending), 2392);
+        // ABI 78 appends group 50's wrapper at the old end, 2416; the structure grows by its 24 bytes to 2440.
+        assert_eq!(std::mem::offset_of!(PluginTables, step_side_rows), 2416);
     }
 
     /// Group 33's representation and table, by size, alignment and every field offset (ABI 32).
@@ -1348,6 +1357,23 @@ mod tests {
         assert_eq!(offset_of!(LentRegionRepr, region), 8);
         assert_eq!(offset_of!(LentRegionRepr, address), 16);
         assert_eq!(offset_of!(LentRegionRepr, bytes), 24);
+    }
+
+    /// Group 50's table and payload, by size, alignment and every field offset (ABI 78).
+    #[test]
+    fn step_side_rows_representations_are_laid_out_as_the_contract_states() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<StepSideRowsApi>(), 16);
+        assert_eq!(align_of::<StepSideRowsApi>(), 8);
+        assert_eq!(offset_of!(StepSideRowsApi, stage_side_rows), 8);
+        assert_eq!(size_of::<OptionalApiTable<StepSideRowsApi>>(), 24);
+        assert_eq!(offset_of!(OptionalApiTable<StepSideRowsApi>, table), 8);
+        assert_eq!(size_of::<StepSideRowsRepr>(), 48);
+        assert_eq!(align_of::<StepSideRowsRepr>(), 8);
+        assert_eq!(offset_of!(StepSideRowsRepr, rows), 8);
+        assert_eq!(offset_of!(StepSideRowsRepr, bytes), 24);
+        assert_eq!(offset_of!(StepSideRowsRepr, heads), 40);
+        assert_eq!(offset_of!(StepSideRowsRepr, row_bytes), 44);
     }
 
     /// Group 47's table, by size, alignment and every field offset (ABI 67).

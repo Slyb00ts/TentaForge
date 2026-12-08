@@ -718,6 +718,17 @@ pub(crate) trait StepEngine {
     fn acquire_state(&self, _slot: usize) -> Result<(), EngineError> {
         Ok(())
     }
+    /// **Keeps the host's side rows for the next step word** (ABI 78, group 50): an engine whose step reads none refuses
+    /// them (the stream engine alone reads them, its n-gram table's rows).
+    ///
+    /// # Errors
+    /// An engine that reads no side rows, or rows of another shape than its table's.
+    fn stage_side_rows(
+        &mut self,
+        _rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> Result<(), EngineError> {
+        Err(EngineError("this model's step reads no side rows".into()))
+    }
     /// How many of `seats` would take a state page they do not hold yet.
     fn state_pages_missing(&self, _seats: &[usize]) -> usize {
         0
@@ -4165,11 +4176,13 @@ impl<E: StepEngine> ServedModel<E> {
             },
         )?;
         // **a greedy decode row names its seat's next draft** (the position past it after its pick): a round that drafts
-        // after a plain one then drafts every such seat in the first ask's one pass, where each asked a pass of its own
+        // after a plain one then drafts every such seat in the first ask's one pass, where each asked a pass of its own; a
+        // pick that is no token (a row with no number) names none
         let mut picked = answers.iter();
         for (step, flag) in steps.iter().zip(flags) {
             if *flag == 1
                 && let Some(pick) = picked.next()
+                && (pick.token as usize) < vocabulary
             {
                 // (the row stands one below where its seat stands now)
                 let seat = step.slot as usize;
@@ -4786,6 +4799,22 @@ impl<E: StepEngine> ServedModel<E> {
     /// (`hold_park_store`: page-locked host memory, at the start and never while serving; pages the system refuses cut the
     /// store, or leave it out, and never fail the word). `BUSY` while a seat is parked (nothing changed) or the card's copy
     /// queue went without a certain retirement; a workspace word, the seat is admitted only.
+    /// **`stage_side_rows`** (ABI 78, group 50): a workspace word, its rows kept by the engine for the next step word; a
+    /// model whose step reads none, or rows of another shape, is refused `INVALID` with nothing kept.
+    pub(crate) fn stage_side_rows(
+        &mut self,
+        slot: u32,
+        rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> NvidiaResult<()> {
+        if slot != 0 {
+            return Err(malformed("stage_side_rows names the workspace, slot zero"));
+        }
+        self.engine.stage_side_rows(rows).map_err(|error| {
+            eprintln!("tenta-backend-nvidia stage_side_rows refused: {}", error.0);
+            malformed("side rows this model's step does not read")
+        })
+    }
+
     pub(crate) fn set_prefix_store_budget(&mut self, slot: u32, bytes: u64) -> NvidiaResult<()> {
         self.seats.admit(index(slot)?)?;
         self.hold_park_store(bytes)?;
@@ -14016,8 +14045,6 @@ mod tests {
         }
     }
 
-    /// **`verify_greedy` answers, for a flagged run, `GreedyPickRepr::of_row` of the row `verify_rows` answers, and
-    /// the other runs' rows as `verify_rows` does; the seats are pending either way.**
     /// **A greedy decode row tells the drafter its seat's next draft**: on `step_greedy`, a picked row names its seat, the
     /// position it wrote and its pick (the drafter drafts past it); a row read back names nothing. Mutation: drop the
     /// notice, or tell the read row too, or the seat's reach instead of the row's position: this fails.
@@ -14050,6 +14077,8 @@ mod tests {
         );
     }
 
+    /// **`verify_greedy` answers, for a flagged run, `GreedyPickRepr::of_row` of the row `verify_rows` answers, and
+    /// the other runs' rows as `verify_rows` does; the seats are pending either way.**
     #[test]
     fn a_greedy_verify_picks_the_rows_a_plain_verify_answers() {
         use tenta_device::plugin::repr::GreedyPickRepr;

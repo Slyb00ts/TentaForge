@@ -22,6 +22,9 @@ tenta-spill = { path = "../spill" }
 # group 44's representations and their rules (`TransferSegmentRepr`, `TransferStateRepr`, `TransferAsyncLimitsRepr`,
 # `TRANSFER_MAX_SEGMENTS`), the same ones the in-process adapter holds the host to, so the two sides cannot drift.
 tenta-device = { path = "../device" }
+# The host's side rows of a step (ABI 78, `side_rows`): a routed-stream model's n-gram hash, each seat's token history
+# and the table's positional reads, std alone.
+tenta-ngram = { path = "../ngram" }
 
 # The drafter ring's reclaim bound (`RING_RECLAIM_PASSES`, ADR-0069 step 4a's records): one constant, defined where
 # the drafters' artifact is (sha2 and core-types only).

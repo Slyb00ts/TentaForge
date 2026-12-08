@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 62] = [
+    let expectations: [PredicateCase; 63] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -503,6 +503,11 @@ fn probe_reports_no_false_support() {
             false,
             "the CPU declares no group 44, so it has no region of its own memory to lend (ABI 76, ADR-0013 amendment \
              of 2026-12-08 on lent regions)",
+        ),
+        (
+            CapabilityPredicate::StepSideRows,
+            false,
+            "the CPU serves no routed-stream model (schedule class 5), whose step alone reads side rows (ABI 78,              ADR-0013 amendment of 2026-12-08 on step side rows)",
         ),
     ];
     for (predicate, expected, why) in expectations {

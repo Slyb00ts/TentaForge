@@ -656,7 +656,15 @@ use std::fmt;
 /// gives at that moment and answers it; the host cuts that request's prompt into chunks of it. Every other device answers
 /// zero, its behaviour unchanged. The worker bridge carries the word as it carried the reserved one. No table size, group,
 /// opcode or check changes (`PluginTables` 2416 bytes, 63 checks, 136 opcodes); ABI 76 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 77;
+///
+/// Version 78 (ADR-0013 amendment of 2026-12-08 on step side rows) appends the optional group 50 `StepSideRows`
+/// (predicate `step-side-rows`, bit 62, declared only beside `model-step-rows`, by a backend that serves schedule class 5)
+/// with one word, `stage_side_rows` (id 660): for every row of the next row-carrying step word on the workspace, keyed by
+/// its slot, token and position, the bytes the host gathered for it (a `StepSideRowsRepr`, 48 bytes: a routed-stream
+/// model's n-gram table rows, `heads · row_bytes` a row, at most 64 MiB). The worker bridge carries it (opcode 137).
+/// `PluginTables` grows 2416 -> 2440; conformance check 64 `step-side-rows-follow-declaration` (64 checks), 137 opcodes;
+/// ABI 77 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 78;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -200,10 +200,11 @@ struct ModelRecord {
     /// The key/value disk tier the pool opened below its store, `(bytes, sealed)` (ABI 66 role 21), `None` for none:
     /// the effective plan names `kv-disk-store` only then.
     kv_disk_store: Option<(u64, bool)>,
-    /// **Whether the engine holds verify lanes** (`ServedModel::holds_verify_lanes`: an engine with recurrent state): the
-    /// effective plan names `verify-lanes` only then. A model whose seats rewind verifies any number of runs at once, as
-    /// AMD's dense engine does, so the host limits none of its rounds to the lanes.
-    lanes_held: bool,
+    /// **Whether the effective plan names `verify-lanes`**: where the engine holds verify lanes
+    /// (`ServedModel::holds_verify_lanes`: an engine with recurrent state), or where the plan wrote none (`verify-lanes 0`,
+    /// the operator's word, answered as written). A model whose seats rewind verifies any number of runs at once, as AMD's
+    /// dense engine does, so the host limits none of its rounds to the lanes.
+    names_verify_lanes: bool,
     /// The move pool's bytes the plan named, echoed in the effective plan's `move-pool`.
     move_pool: Option<u64>,
     /// The cap on the model's own account of the device's budget (ABI 52), echoed in the effective plan's
@@ -1916,7 +1917,7 @@ impl Models {
             planned_disk.as_ref(),
         )?;
         let opened_disk = served.disk_tier();
-        let lanes_held = served.holds_verify_lanes();
+        let names_verify_lanes = served.holds_verify_lanes() || planned_lanes == Some(0);
         let model_raw = self.raw();
         let security = self
             .loads
@@ -1945,7 +1946,7 @@ impl Models {
                 one_budget: planned_one_budget,
                 kv_host_store: taken_store,
                 kv_disk_store: opened_disk,
-                lanes_held,
+                names_verify_lanes,
                 move_pool: planned_move_pool,
                 account_cap: planned_cap,
                 exchange_wire,
@@ -2165,8 +2166,9 @@ impl Models {
             record.accumulate,
             record.prompt_pass,
         );
-        // an engine that holds no verify lanes names none: its runs need none, and the host limits no round to them
-        if !record.lanes_held {
+        // an engine that holds no verify lanes names none (its runs need none, and the host limits no round to them),
+        // unless the plan wrote none itself
+        if !record.names_verify_lanes {
             plan.retain(|entry| {
                 entry.role != tenta_device::plugin::repr::precision_role::VERIFY_LANES
             });

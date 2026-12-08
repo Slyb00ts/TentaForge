@@ -209,6 +209,11 @@ pub enum FunctionGroup {
     /// `GTT`, mapped into every card of the model), its id and the host address of its first byte; group 44's
     /// `unregister_region` gives it back. A backend that does not declare it is lent the host's own memory, as before.
     RegionLending = 49,
+    /// **The host's side rows of a step (ABI 78, ADR-0013 amendment of 2026-12-08 on step side rows).** `stage_side_rows`
+    /// hands the device, for every row of the next step word on the workspace, the bytes the host gathered for it (a
+    /// routed-stream model's n-gram table rows, read from the model's file through the system's file cache). Declared
+    /// only by a backend that serves schedule class 5; a model whose step reads no side rows refuses the word.
+    StepSideRows = 50,
 }
 
 /// What makes a group present.
@@ -541,6 +546,11 @@ capability_predicates! {
     /// group 49, mandatory under it and declared only beside `prefix-transfer-async`. A plugin that declares it absent
     /// is handed regions of the host's own memory through `register_region`; a worker-hosted plugin declares it absent.
     RegionLending = 61 => "region-lending",
+    /// The host's side rows of a step (ABI 78, ADR-0013 amendment of 2026-12-08 on step side rows): `stage_side_rows` in
+    /// group 50, mandatory under it and declared only beside `model-step-rows`, by a backend that serves schedule class 5
+    /// (profile kind 14). The host stages a payload before every row-carrying step word of a model whose step reads side
+    /// rows, and only there; the worker bridge carries the word.
+    StepSideRows = 62 => "step-side-rows",
 }
 
 impl fmt::Display for CapabilityPredicate {
@@ -904,6 +914,8 @@ pub enum GroupFunction {
     PrefillChunkRun = 640,
     // The region lending decade (ABI 76).
     LendRegion = 650,
+    // The step side rows decade (ABI 78).
+    StageSideRows = 660,
 }
 
 impl GroupFunction {
@@ -1131,6 +1143,7 @@ impl GroupFunction {
             Self::CollectGraph => "collect_graph",
             Self::PrefillChunkRun => "prefill_chunk_run",
             Self::LendRegion => "lend_region",
+            Self::StageSideRows => "stage_side_rows",
         }
     }
 
@@ -1486,6 +1499,8 @@ impl GroupFunction {
             Self::PrefillChunkRun => DrainingAdmission::NewWork,
             // A lent region is new memory, as a registered one is.
             Self::LendRegion => DrainingAdmission::NewWork,
+            // Side rows are the input of the step they precede: new work, as the step is.
+            Self::StageSideRows => DrainingAdmission::NewWork,
         }
     }
 
@@ -1615,7 +1630,7 @@ const CORE_ENTRY: GroupEntry = PLUGIN_FUNCTION_GROUPS[0];
 /// this to decide what a declaration must contain, the bridge reads it to decide what may be
 /// called, the conformance suite reads it to decide what to exercise, and the ABI contract artifact
 /// is printed from it. There is no second copy to drift.
-pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 49] = [
+pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
     GroupEntry {
         group: FunctionGroup::Core,
         name: "core",
@@ -2499,5 +2514,21 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 49] = [
             label: "model-artifact-load, model-execution-state, prefix-transfer, prefix-transfer-async and region-lending",
         },
         functions: &[GroupFunction::LendRegion],
+    },
+    GroupEntry {
+        group: FunctionGroup::StepSideRows,
+        name: "step-side-rows",
+        scope: "stage_side_rows: for every row of the next row-carrying step word on the workspace, keyed by its slot, token and position, the bytes the host gathered for it (a routed-stream model's n-gram table rows); the step consumes them (ADR-0013 amendment of 2026-12-08 on step side rows)",
+        // **Group 17's predicates and its own**: side rows are a step's input.
+        presence: GroupPresence::WhenAllDeclared {
+            predicates: &[
+                CapabilityPredicate::ModelArtifactLoad,
+                CapabilityPredicate::ModelExecutionState,
+                CapabilityPredicate::ModelStepRows,
+                CapabilityPredicate::StepSideRows,
+            ],
+            label: "model-artifact-load, model-execution-state, model-step-rows and step-side-rows",
+        },
+        functions: &[GroupFunction::StageSideRows],
     },
 ];

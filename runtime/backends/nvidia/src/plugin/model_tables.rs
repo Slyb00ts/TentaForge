@@ -1266,6 +1266,38 @@ pub(crate) fn model_execution_state_table() -> ModelExecutionStateApi {
     }
 }
 
+// ---- group 50 -------------------------------------------------------------------------------------
+
+/// **`stage_side_rows`** (ABI 78): the host's n-gram table rows of the next step word, read through the device crate's
+/// one reader and kept by the stream engine; every other model refuses them.
+extern "C" fn stage_side_rows(
+    seat: *const SeatContextRepr,
+    rows: *const tenta_device::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    crate::plugin::reason::word(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        let Some(rows) = ffi::read_step_side_rows(rows) else {
+            return Status::INVALID;
+        };
+        finish_unit(with_seat(
+            &seat,
+            GroupFunction::StageSideRows,
+            |served, _| served.stage_side_rows(seat.slot, rows),
+        ))
+    })
+}
+
+/// The step side rows group (ABI 78): one word.
+#[must_use]
+pub(crate) fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsApi {
+    tenta_device::plugin::api::StepSideRowsApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
+        stage_side_rows: Some(stage_side_rows),
+    }
+}
+
 /// The step rows group: one word.
 #[must_use]
 pub(crate) fn model_step_rows_table() -> ModelStepRowsApi {

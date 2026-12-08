@@ -23,9 +23,9 @@ use super::{Bf16, NvidiaStreamEngine, Q8, R, ROUTED_TILINGS, Residual, StreamMat
 /// The refusal of a row past the dense attention's reach.
 pub(crate) const INDEXER_NOT_WRITTEN: &str = "the indexer is not written yet";
 
-/// The refusal of a step before an n-gram table is attached.
-pub(crate) const NO_TABLE: &str = "the n-gram table's file is not attached to the stream engine (no ABI word hands \
-                                   the plugin the model's file yet)";
+/// The refusal of a step row the host staged no side rows for (ABI 78).
+pub(crate) const NO_SIDE_ROWS: &str =
+    "side-rows: a step row of the stream engine the host staged no n-gram rows for";
 
 /// The rows a chunk needs before the convolution runs its chunk form (the hybrid engine's threshold).
 const CONV_CHUNK_ROWS: u32 = 16;
@@ -66,12 +66,17 @@ impl Q8 {
 impl NvidiaStreamEngine {
     /// **One pass over `rows`**, `per_seat` consecutive rows of one seat each: everything admitted before any effect
     /// (seats, positions, the dense attention's reach, the prompt rule's group origin, the table), then the rows
-    /// written and the launches queued and waited for. The seats' n-gram histories advance with the pass.
+    /// written and the launches queued and waited for. The n-gram rows are the host's staged side rows (ABI 78).
     ///
     /// # Errors
     /// A refused pass (by name, with no effect), or a driver refusal.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn pass(&mut self, rows: &[StepRow], per_seat: usize, how: RoutedStreamPass) -> R<()> {
+    pub(crate) fn pass(
+        &mut self,
+        rows: &[StepRow],
+        per_seat: usize,
+        how: RoutedStreamPass,
+    ) -> R<()> {
         let m = rows.len();
         if m == 0 {
             return Err(EngineError("a pass of no row".into()));
@@ -158,9 +163,8 @@ impl NvidiaStreamEngine {
                 )));
             }
         }
-        if self.table.rows.is_none() {
-            return Err(EngineError(NO_TABLE.into()));
-        }
+        // the host's n-gram rows of every row, in the pass's order (ABI 78): looked up now, nothing taken on a miss
+        let table_bytes = self.side_rows_of(rows)?;
         let missing = self.pages_missing(
             &rows
                 .iter()
@@ -185,12 +189,6 @@ impl NvidiaStreamEngine {
                 branch.copy_from_slice(&row_values);
             }
         }
-        let mut histories = self
-            .histories
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let table_bytes = self.gather_table_rows(rows, &mut histories)?;
         // the seats' pages, taken now (admitted above)
         let mut pages = Vec::with_capacity(seats);
         for row in rows.iter().step_by(per_seat) {
@@ -213,8 +211,8 @@ impl NvidiaStreamEngine {
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<u8>>(),
         )?;
-        // the table's rows after the embedding's, before layer 0's kernels (the seam the overlap is measured at)
-        self.upload_table_rows(&table_bytes)?;
+        // the table's rows after the embedding's, before layer 0's kernels (the seam an asynchronous copy would take)
+        put(&b.table_rows, &table_bytes)?;
         put(&b.ids, &words(&mut rows.iter().map(|r| r.token)))?;
         put(&b.pos, &words(&mut rows.iter().map(|r| r.position)))?;
         put(&b.lens, &words(&mut rows.iter().map(|r| r.position + 1)))?;
@@ -257,62 +255,38 @@ impl NvidiaStreamEngine {
             self.head(shape)?;
         }
         self.stream.synchronize().map_err(fail)?;
-        *self
-            .histories
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = histories;
         self.last_per_seat = if how.head { per_seat } else { 0 };
         self.last_seats = if how.head { seats } else { 0 };
         Ok(())
     }
 
-    /// **The n-gram table's rows of a pass, gathered on the host** (`tenta_ngram`): each row's `heads` table rows by the
-    /// hash of its seat's history (`histories`, advanced by the row's token), read from the table's file through the
-    /// system's file cache (the table is never placed on the card), `heads x 72` bytes a row in row order. The one
-    /// function that gathers: what overlaps the pass's work before the n-gram layer is measured around it.
+    /// **The staged side rows of a pass's rows** (ABI 78), `heads x row_bytes` bytes a row in the pass's order: a
+    /// row the host staged none for is refused by name.
     ///
     /// # Errors
-    /// No table attached, a row past the table, or a failed read.
-    pub(crate) fn gather_table_rows(
-        &mut self,
-        rows: &[StepRow],
-        histories: &mut [super::SeatHistory],
-    ) -> R<Vec<u8>> {
-        let mut indices = Vec::with_capacity(rows.len() * self.shape.table_heads as usize);
-        for row in rows {
-            self.table.gather.rows_of(
-                row.token,
-                &mut histories[row.slot as usize].ngram,
-                &mut indices,
-            );
-        }
-        let table_rows = self.table.gather.hash().table_rows();
-        if let Some(past) = indices.iter().find(|index| **index >= table_rows) {
-            return Err(EngineError(format!("n-gram row {past} is past the table")));
-        }
-        let row_bytes = self.table.gather.row_bytes();
-        let mut bytes = vec![0_u8; indices.len() * row_bytes];
-        self.table
-            .rows
-            .as_mut()
-            .ok_or(NO_TABLE)?
-            .read_rows(&indices, row_bytes, &mut bytes)
-            .map_err(|error| EngineError(format!("the n-gram table's read: {error}")))?;
-        Ok(bytes)
-    }
-
-    /// **The gathered rows written into the step's staging** (`table_rows`, the few kilobytes a pass's rows take), which
-    /// the n-gram layer's decode reads. The one function that uploads: today a plain write ordered before the pass's
-    /// launches; an asynchronous copy on the step's stream (after the embedding's, before layer 0) is the overlap's seam.
-    ///
-    /// # Errors
-    /// Rows past the staging, or a driver refusal.
-    pub(crate) fn upload_table_rows(&self, bytes: &[u8]) -> R<()> {
-        self.buffers
-            .table_rows
-            .view(0, bytes.len())
-            .and_then(|view| view.write(bytes))
-            .map_err(fail)
+    /// [`NO_SIDE_ROWS`], naming the row.
+    pub(crate) fn side_rows_of(&self, rows: &[StepRow]) -> R<Vec<u8>> {
+        let staged = self
+            .side_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys = rows
+            .iter()
+            .map(|row| tenta_device::plugin::repr::SideRowKey {
+                slot: row.slot,
+                token: row.token,
+                position: u64::from(row.position),
+            });
+        staged
+            .as_ref()
+            .ok_or_else(|| EngineError(NO_SIDE_ROWS.into()))?
+            .rows_in_order(keys)
+            .map_err(|key| {
+                EngineError(format!(
+                    "{NO_SIDE_ROWS} (seat {}, token {}, position {})",
+                    key.slot, key.token, key.position
+                ))
+            })
     }
 
     /// `out = w x` over `m` rows of `Q8_0` activations.

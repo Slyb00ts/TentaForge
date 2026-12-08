@@ -57,6 +57,8 @@ use tenta_schedule::shared_kv::RowsRead;
 mod gemma4;
 use gemma4::Gemma4Part;
 pub use gemma4::Gemma4Source;
+#[cfg(test)]
+pub(crate) use gemma4::test_drafter;
 pub(crate) use gemma4::{
     GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, gemma4_step_buffer_sizes, gemma4_weight_sizes,
 };
@@ -2879,6 +2881,8 @@ impl DenseEngine {
         // tier below its store, so no row names a deep slot
         let (kv_heads, target) = (self.program.kv_heads(), target_of(&self.card)?);
         let one_row_attention = self.one_row_attention().is_some();
+        // Gemma 4's drafter: where the pass captures, and its waiting appends queued ahead of a pass that is not a prompt's
+        self.gemma4_drafter_before_pass(rows.len(), prompt)?;
         self.kv.begin_pass(
             rows,
             (&self.tables, self.limits.max_blocks),
@@ -2906,7 +2910,8 @@ impl DenseEngine {
             self.decode_grid.set(0);
             launched?;
         }
-        // Gemma 4's drafter appends the pass's rows behind it, on the same stream
+        // Gemma 4's drafter appends the pass's rows behind it, on the same stream (a prompt pass's launches at the drafter's
+        // next use)
         let chained = self.chained_pass;
         self.gemma4_drafter_follow(rows, chained)
     }

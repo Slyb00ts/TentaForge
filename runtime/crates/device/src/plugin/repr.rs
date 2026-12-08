@@ -2496,6 +2496,254 @@ impl LentRegionRepr {
     }
 }
 
+/// **The most bytes one `stage_side_rows` carries** (ABI 78, group 50): 64 MiB, the worker bridge's frame less its 4 KiB
+/// of prefix. A routed-stream model's widest pass takes 128 rows of 16 `IQ4_NL` rows of 72 B, about 147 KB.
+pub const STEP_SIDE_ROWS_MAX_BYTES: u64 = 64 << 20;
+
+/// **The most rows one `stage_side_rows` names** (ABI 78): the rows of the widest step word a host issues, a prompt
+/// chunk run's included.
+pub const STEP_SIDE_ROWS_MAX_ROWS: u64 = 1 << 16;
+
+/// **The most side rows a step row carries** (ABI 78): an n-gram table's heads, `tenta_ngram::MAX_HEADS`.
+pub const STEP_SIDE_ROWS_MAX_HEADS: u32 = 64;
+
+/// **The most bytes one side row takes** (ABI 78).
+pub const STEP_SIDE_ROWS_MAX_ROW_BYTES: u32 = 1 << 16;
+
+/// **The host's side rows of the next step word (ABI 78, group 50)**: for every row of that word, keyed by its slot,
+/// token and position, `heads` rows of `row_bytes` bytes each, back to back in row order (a routed-stream model's
+/// n-gram table rows, head after head). The device answers a step with the rows staged for its keys and refuses one
+/// whose rows were not staged.
+///
+/// ```text
+/// offset  width  field
+/// 0       8      struct_size
+/// 8       16     rows: SliceRepr<BatchedStepRepr>
+/// 24      16     bytes: SliceRepr<u8>
+/// 40      4      heads
+/// 44      4      row_bytes
+/// ```
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct StepSideRowsRepr {
+    pub struct_size: usize,
+    pub rows: SliceRepr<BatchedStepRepr>,
+    pub bytes: SliceRepr<u8>,
+    pub heads: u32,
+    pub row_bytes: u32,
+}
+
+impl StepSideRowsRepr {
+    /// **The word's own admission, on both sides of the boundary, before any pointer is read**: its size, one to
+    /// [`STEP_SIDE_ROWS_MAX_ROWS`] rows, one to [`STEP_SIDE_ROWS_MAX_HEADS`] heads of one to
+    /// [`STEP_SIDE_ROWS_MAX_ROW_BYTES`] bytes, and exactly `rows · heads · row_bytes` bytes, at most
+    /// [`STEP_SIDE_ROWS_MAX_BYTES`].
+    pub fn admit(&self) -> PluginResult<()> {
+        let malformed = || PluginRefusal::MalformedBuffer {
+            function: GroupFunction::StageSideRows,
+        };
+        crate::plugin::version::admit_struct_size(
+            "StepSideRowsRepr",
+            std::mem::size_of::<Self>(),
+            self.struct_size,
+        )
+        .map_err(|_| malformed())?;
+        admit_side_shape(self.rows.len, self.heads, self.row_bytes, self.bytes.len)
+            .ok_or_else(malformed)
+    }
+}
+
+/// The shape rules of a stage, shared by the representation and the owned payload: the expected byte count, `None` for
+/// a shape past a bound.
+fn admit_side_shape(rows: usize, heads: u32, row_bytes: u32, bytes: usize) -> Option<()> {
+    let expected = u64::try_from(rows)
+        .ok()?
+        .checked_mul(u64::from(heads))?
+        .checked_mul(u64::from(row_bytes))?;
+    (rows > 0
+        && rows as u64 <= STEP_SIDE_ROWS_MAX_ROWS
+        && (1..=STEP_SIDE_ROWS_MAX_HEADS).contains(&heads)
+        && (1..=STEP_SIDE_ROWS_MAX_ROW_BYTES).contains(&row_bytes)
+        && expected <= STEP_SIDE_ROWS_MAX_BYTES
+        && expected == bytes as u64)
+        .then_some(())
+}
+
+/// **One step row a side payload is keyed by** (ABI 78): the slot, the token fed and its position, as the step word
+/// names the row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SideRowKey {
+    pub slot: u32,
+    pub token: u32,
+    pub position: u64,
+}
+
+impl SideRowKey {
+    /// The key as a step's row crosses (`BatchedStepRepr`).
+    #[must_use]
+    pub const fn step(&self) -> BatchedStepRepr {
+        BatchedStepRepr {
+            struct_size: std::mem::size_of::<BatchedStepRepr>(),
+            slot: self.slot,
+            token: self.token,
+            position: self.position,
+        }
+    }
+}
+
+/// **A step's side rows, owned (ABI 78)**: the one payload type the host writes and every backend reads
+/// ([`crate::plugin::ffi::read_step_side_rows`] on the device's side of the word, [`Self::repr`] on the host's). Each
+/// key's `heads · row_bytes` bytes are [`Self::row`]; a key names a seat's position once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepSideRows {
+    keys: Vec<SideRowKey>,
+    heads: u32,
+    row_bytes: u32,
+    bytes: Vec<u8>,
+}
+
+impl StepSideRows {
+    /// **The payload of `keys`**, each with `heads` rows of `row_bytes` bytes in `bytes`, key after key.
+    ///
+    /// # Errors
+    ///
+    /// A shape past [`StepSideRowsRepr::admit`]'s bounds, or a seat's position named twice (`MalformedBuffer` of
+    /// `stage_side_rows`).
+    pub fn new(
+        keys: Vec<SideRowKey>,
+        heads: u32,
+        row_bytes: u32,
+        bytes: Vec<u8>,
+    ) -> PluginResult<Self> {
+        let malformed = || PluginRefusal::MalformedBuffer {
+            function: GroupFunction::StageSideRows,
+        };
+        admit_side_shape(keys.len(), heads, row_bytes, bytes.len()).ok_or_else(malformed)?;
+        let mut seen: Vec<(u32, u64)> = keys.iter().map(|key| (key.slot, key.position)).collect();
+        seen.sort_unstable();
+        if seen.array_windows::<2>().any(|[a, b]| a == b) {
+            return Err(malformed());
+        }
+        Ok(Self {
+            keys,
+            heads,
+            row_bytes,
+            bytes,
+        })
+    }
+
+    /// The rows' keys, in the payload's order.
+    #[must_use]
+    pub fn keys(&self) -> &[SideRowKey] {
+        &self.keys
+    }
+
+    /// Side rows a step row carries.
+    #[must_use]
+    pub const fn heads(&self) -> u32 {
+        self.heads
+    }
+
+    /// Bytes of one side row.
+    #[must_use]
+    pub const fn row_bytes(&self) -> u32 {
+        self.row_bytes
+    }
+
+    /// Bytes one step row takes: `heads · row_bytes`.
+    #[must_use]
+    pub const fn step_bytes(&self) -> usize {
+        self.heads as usize * self.row_bytes as usize
+    }
+
+    /// Every byte, key after key.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// **The bytes of the `index`-th key**, its heads in order.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<&[u8]> {
+        let width = self.step_bytes();
+        self.bytes.get(index * width..(index + 1) * width)
+    }
+
+    /// **The bytes staged for `key`**, `None` where no row of the payload is that key.
+    #[must_use]
+    pub fn row_of(&self, key: SideRowKey) -> Option<&[u8]> {
+        let index = self.keys.iter().position(|staged| *staged == key)?;
+        self.row(index)
+    }
+
+    /// **The bytes of `keys`, in that order** (a pass of the device's own cut of the step word), or the first key no
+    /// row of the payload is.
+    ///
+    /// # Errors
+    ///
+    /// The first key that was not staged.
+    pub fn rows_in_order(
+        &self,
+        keys: impl IntoIterator<Item = SideRowKey>,
+    ) -> Result<Vec<u8>, SideRowKey> {
+        let mut out = Vec::new();
+        for key in keys {
+            out.extend_from_slice(self.row_of(key).ok_or(key)?);
+        }
+        Ok(out)
+    }
+
+    /// The keys as the word's rows cross (`BatchedStepRepr`, each sized).
+    #[must_use]
+    pub fn steps(&self) -> Vec<BatchedStepRepr> {
+        self.keys.iter().map(SideRowKey::step).collect()
+    }
+
+    /// **The word's representation over `steps`** ([`Self::steps`], which the caller keeps alive across the call) and
+    /// this payload's bytes.
+    #[must_use]
+    pub fn repr(&self, steps: &[BatchedStepRepr]) -> StepSideRowsRepr {
+        StepSideRowsRepr {
+            struct_size: std::mem::size_of::<StepSideRowsRepr>(),
+            rows: SliceRepr::of(steps),
+            bytes: SliceRepr::of(&self.bytes),
+            heads: self.heads,
+            row_bytes: self.row_bytes,
+        }
+    }
+
+    /// **The payload read from a word's rows and bytes** (each step admitted by its size), as both ends of the bridge
+    /// and [`crate::plugin::ffi::read_step_side_rows`] read it.
+    ///
+    /// # Errors
+    ///
+    /// A step of another size, or what [`Self::new`] refuses.
+    pub fn from_parts(
+        steps: &[BatchedStepRepr],
+        heads: u32,
+        row_bytes: u32,
+        bytes: Vec<u8>,
+    ) -> PluginResult<Self> {
+        let mut keys = Vec::with_capacity(steps.len());
+        for step in steps {
+            crate::plugin::version::admit_struct_size(
+                "BatchedStepRepr",
+                std::mem::size_of::<BatchedStepRepr>(),
+                step.struct_size,
+            )
+            .map_err(|_| PluginRefusal::MalformedBuffer {
+                function: GroupFunction::StageSideRows,
+            })?;
+            keys.push(SideRowKey {
+                slot: step.slot,
+                token: step.token,
+                position: step.position,
+            });
+        }
+        Self::new(keys, heads, row_bytes, bytes)
+    }
+}
+
 /// **What a model's asynchronous moves may be (ABI 54, group 44)**: the transfers in flight at once (at least two: one each
 /// way), the alignment of a region's address and length (a power of two, at least 4 KiB), the segments a move names (at most
 /// [`TRANSFER_MAX_SEGMENTS`]), the largest segment, the most bytes registered at once and (ABI 60) the windows of one import

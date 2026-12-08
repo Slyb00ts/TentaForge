@@ -566,12 +566,12 @@ fn qwen4_takes_a_whole_word_token_before_it_merges() {
             .encode(text, EncodeOptions::without_framing())
             .expect("an encode")
     };
-    assert_eq!(ids(&qwen35, b"abc"), vec![256, u32::from(b'c')]);
-    assert_eq!(ids(&qwen4, b"abc"), vec![257]);
-    assert_eq!(ids(&qwen4, b"abd"), vec![256, u32::from(b'd')]);
+    assert_eq!(ids(qwen35, b"abc"), vec![256, u32::from(b'c')]);
+    assert_eq!(ids(qwen4, b"abc"), vec![257]);
+    assert_eq!(ids(qwen4, b"abd"), vec![256, u32::from(b'd')]);
     // the space joins the word as Qwen 3.5's pattern joins it; " abc" is no token, so it is merged
     assert_eq!(
-        ids(&qwen4, b"abc abc"),
+        ids(qwen4, b"abc abc"),
         vec![257, u32::from(b' '), 256, u32::from(b'c')]
     );
 }

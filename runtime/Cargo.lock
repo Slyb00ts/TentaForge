@@ -943,6 +943,7 @@ dependencies = [
  "tenta-core-types",
  "tenta-device",
  "tenta-execution-artifact",
+ "tenta-ngram",
  "tenta-placement-host",
  "tenta-spill",
  "zeroize",

@@ -4,24 +4,24 @@
 //              version 2, schedule class 5, Qwen4-35B-A3B from a llama.cpp `qwen4exp` GGUF) on one card: the shape it
 //              runs, the cut of its weights by their GGUF names (the routed experts repacked per expert, each expert's
 //              gate rows beside its up rows), its step buffers, its kernels, the seats' recurrent pages (the GDN
-//              states, the convolution windows and the n-gram layer's history) and the host's own parts (the word
-//              table's `Q8_0` rows and each seat's n-gram token history). The pass is `step.rs`'s, the serving words
-//              `serve.rs`'s.
+//              states, the convolution windows and the n-gram layer's history) and the host's own part (the word
+//              table's `Q8_0` rows); the n-gram table's rows of a step are the host's, staged by the step's side rows
+//              (ABI 78). The pass is `step.rs`'s, the serving words `serve.rs`'s.
 // Example: let cut = NvidiaStreamEngine::cut(&card, &metadata, &shape, limits, StateFormat::F32)?;
 // =============================================================================
 
 //! **What this engine is.** Every definition is the oracle's (`tenta-reference` `qwen4_exp`) with llama.cpp's encoding
 //! of the family (ADR-0068 amendment of 2026-12-08, decision 8), as `evidence/TF-P02-140/nvidia-stream-engine-design-20261208.md`
-//! lays the pass out. The shared mechanisms are the shared crates' (`tenta-ngram`'s hash, seat history and row reads,
-//! `tenta-schedule`'s routed order the `stream_group` kernel follows); this module holds the device side alone.
+//! lays the pass out. The shared mechanisms are the shared crates' (`tenta-ngram`'s hash, seat history and row reads, all
+//! three on the host since ABI 78: `tenta_pool_runtime::side_rows` gathers a step's table rows and `stage_side_rows`
+//! hands them over; `tenta-schedule`'s routed order the `stream_group` kernel follows); this module holds the device
+//! side alone.
 //!
 //! **What it does not do yet** (TF-P02-140 F2a): the QSA layers' indexer (a step past
 //! [`StreamEngineShape::dense_attention_positions`] positions is refused by name), the MTP drafter and verification (F4), the
 //! recurrent pages as records of `P` (they are a fixed count of pages, [`STREAM_STATE_PAGES`], priced in the working
-//! set), the key/value pool's one-budget backing (it is allocated whole at the cut, the host holding it by
-//! `hold_fixed_under_budget`), and the n-gram table's file on the serving road (no ABI word hands the plugin the
-//! model's file: [`NvidiaStreamEngine::attach_table`] takes the table's reader, and a step that needs it refuses by name
-//! until one is attached).
+//! set), and the key/value pool's one-budget backing (it is allocated whole at the cut, the host holding it by
+//! `hold_fixed_under_budget`).
 
 mod serve;
 pub(crate) mod step;
@@ -43,8 +43,9 @@ use crate::engine::{
 };
 use crate::kernel::Target;
 use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
+use tenta_device::plugin::repr::StepSideRows;
 use tenta_execution_artifact::{ResidentMetadata, ResidentMetadataSource, StreamEncoding};
-use tenta_ngram::{NgramGather, NgramHash, NgramSeat, RowEncoding, TableRows};
+use tenta_ngram::{NgramHash, RowEncoding};
 
 type R<T> = Result<T, EngineError>;
 
@@ -914,19 +915,6 @@ impl Namer<'_> {
     }
 }
 
-/// **A seat's host state**: its n-gram token history, and the two ids before its next token (the history's first
-/// two, kept in its snapshot page).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SeatHistory {
-    pub(crate) ngram: NgramSeat,
-}
-
-/// The n-gram table's hash, its gather and its reader, once attached.
-pub(crate) struct Table {
-    pub(crate) gather: NgramGather,
-    pub(crate) rows: Option<Box<dyn TableRows>>,
-}
-
 /// **NVIDIA's `Stream` engine** (see the module's doc).
 pub struct NvidiaStreamEngine {
     pub(crate) _card: Arc<Card>,
@@ -945,11 +933,13 @@ pub struct NvidiaStreamEngine {
     pub(crate) buffers: Buffers,
     /// `[seat][max_blocks]` pool block ids.
     pub(crate) tables: Vec<u32>,
-    pub(crate) table: Table,
+    /// **The side rows the host staged for the next step word** (ABI 78, group 50): each row's n-gram table rows, read
+    /// by a pass in its own rows' order; a stage replaces the one before.
+    pub(crate) side_rows: Mutex<Option<StepSideRows>>,
+    /// Bytes of one table row in its encoding (`IQ4_NL`), what a staged side row must be.
+    pub(crate) side_row_bytes: usize,
     /// Each seat's page, `None` for a seat that holds none.
     pub(crate) seat_pages: Mutex<Vec<Option<u32>>>,
-    /// Each seat's host history.
-    pub(crate) histories: Mutex<Vec<SeatHistory>>,
     /// The rows a seat of the last step carried, and how many seats.
     pub(crate) last_per_seat: usize,
     pub(crate) last_seats: usize,
@@ -1029,7 +1019,9 @@ impl NvidiaStreamEngine {
                 shape.table_heads
             )));
         }
-        let gather = NgramGather::new(hash, RowEncoding::Iq4Nl, shape.table_width as usize)
+        // a step's side rows are the table's rows in their encoding, `table_heads` a row (ABI 78)
+        let side_row_bytes = RowEncoding::Iq4Nl
+            .row_bytes(shape.table_width as usize)
             .map_err(|error| EngineError(error.to_string()))?;
         let weights_held = held::Held::open(card, HeldKind::Weights);
         let steps_held = held::Held::open(card, HeldKind::Steps);
@@ -1212,9 +1204,9 @@ impl NvidiaStreamEngine {
                 embedding,
                 buffers,
                 tables: vec![0; limits.seats * limits.max_blocks],
-                table: Table { gather, rows: None },
+                side_rows: Mutex::new(None),
+                side_row_bytes,
                 seat_pages: Mutex::new(vec![None; limits.seats]),
-                histories: Mutex::new(vec![SeatHistory::default(); limits.seats]),
                 last_per_seat: 0,
                 last_seats: 0,
                 decode_grid: std::cell::Cell::new(0),
@@ -1529,14 +1521,28 @@ impl NvidiaStreamEngine {
         (self.weights_held, self.steps_held)
     }
 
-    /// **Attaches the n-gram table's reader** (the GGUF's `per_layer_token_embd` read in place, `tenta_ngram::TableFile`
-    /// at [`tenta_execution_artifact::StreamTableTensor`]'s offset): until one is attached a step refuses by name.
-    #[allow(
-        dead_code,
-        reason = "called once an ABI word hands the plugin the model's file (the report's open item)"
-    )]
-    pub(crate) fn attach_table(&mut self, rows: Box<dyn TableRows>) {
-        self.table.rows = Some(rows);
+    /// **The side rows the host stages for the next step word** (ABI 78): `table_heads` rows of the table's encoding a
+    /// step row, whatever else they name admitted here and nothing kept on a refusal.
+    ///
+    /// # Errors
+    /// Rows of another count or size than the table's.
+    pub(crate) fn stage_side_rows(&self, rows: StepSideRows) -> R<()> {
+        if rows.heads() != self.shape.table_heads
+            || rows.row_bytes() as usize != self.side_row_bytes
+        {
+            return Err(EngineError(format!(
+                "side rows of {} heads of {} bytes; the n-gram table's are {} of {}",
+                rows.heads(),
+                rows.row_bytes(),
+                self.shape.table_heads,
+                self.side_row_bytes
+            )));
+        }
+        *self
+            .side_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rows);
+        Ok(())
     }
 
     /// The page seat `slot` holds, taken now where it holds none.
@@ -1584,8 +1590,8 @@ impl NvidiaStreamEngine {
             .count()
     }
 
-    /// **Zeroes seat `slot`'s page** (its states, windows and n-gram history) and empties its host history; a seat
-    /// with no page has nothing on the card.
+    /// **Zeroes seat `slot`'s page** (its states, windows and n-gram convolution history); a seat with no page has
+    /// nothing on the card.
     ///
     /// # Errors
     /// A seat outside the engine's, or a driver refusal.
@@ -1593,9 +1599,6 @@ impl NvidiaStreamEngine {
         if slot >= self.limits.seats {
             return Err(EngineError(format!("seat {slot} is outside the engine's")));
         }
-        self.histories
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = SeatHistory::default();
         let page = self
             .seat_pages
             .lock()
@@ -1611,7 +1614,7 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
-    /// **Gives seat `slot`'s page back** (zeroed) and empties its history.
+    /// **Gives seat `slot`'s page back** (zeroed).
     ///
     /// # Errors
     /// As [`Self::reset`].
@@ -1644,9 +1647,9 @@ impl NvidiaStreamEngine {
         parts
     }
 
-    /// Bytes of a snapshot page: the card's page, then the seat's host history (its previous ids).
+    /// Bytes of a snapshot page: the card's page (the seat's n-gram token history is the host's, ABI 78).
     pub(crate) fn snapshot_bytes(&self) -> u64 {
-        self.shape.page_bytes(self.state_format) + HISTORY_BYTES as u64
+        self.shape.page_bytes(self.state_format)
     }
 
     /// **Seat `slot`'s word-table row decoded** (`Q8_0`: each block's `f16` scale times its codes, ggml's
@@ -1677,9 +1680,6 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 }
-
-/// Bytes of a seat's host history in its snapshot page: `MAX_ORDER - 1` words, each an id or `u32::MAX` for none.
-pub(crate) const HISTORY_BYTES: usize = 4 * (tenta_ngram::MAX_ORDER - 1);
 
 /// The emitter's result as the engine's.
 fn e_<T>(result: Result<T, crate::emitter::EmitError>) -> R<T> {

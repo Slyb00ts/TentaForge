@@ -2,14 +2,14 @@
 // File: stream/serve.rs
 // Description: The serving step logic's engine calls (`plugin::StepEngine`) on the `Stream` engine: the step and prompt
 //              words over its pass, the logits and the picks of each seat's last row, the seats' recurrent pages as
-//              snapshot pages (every GDN layer's state and window, the n-gram history, the seat's previous ids), the
-//              seats' pages taken and given back. There is no key/value image or spill (the pool is fixed on the
+//              snapshot pages (every GDN layer's state and window, the n-gram layer's convolution history), the
+//              seats' pages taken and given back, the host's staged side rows (ABI 78). There is no key/value image or spill (the pool is fixed on the
 //              card), no verification (the MTP drafter is F4) and no DFlash drafter.
 // Example: let served = ServedModel::new(NvidiaResidentEngine::Stream(Box::new(engine)), &shape, &limits)?;
 // =============================================================================
 
+use super::NvidiaStreamEngine;
 use super::step::RoutedStreamPass;
-use super::{HISTORY_BYTES, NvidiaStreamEngine, SeatHistory};
 use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
 use crate::plugin::StepEngine;
 use tenta_execution_artifact::DFlashShape;
@@ -19,31 +19,9 @@ fn stream_refuses(what: &str) -> EngineError {
     EngineError(format!("{what} is not built for the stream engine"))
 }
 
-/// **A seat's host history as its snapshot page ends**: its previous ids, the latest first, `u32::MAX` for none.
-pub(crate) fn history_bytes(history: &SeatHistory) -> Vec<u8> {
-    history
-        .ngram
-        .previous()
-        .iter()
-        .flat_map(|previous| previous.unwrap_or(u32::MAX).to_le_bytes())
-        .collect()
-}
-
-/// **The history [`history_bytes`] wrote**: the ids fed oldest first, so each stands where it stood.
-pub(crate) fn history_of(bytes: &[u8]) -> SeatHistory {
-    let mut history = SeatHistory::default();
-    for word in bytes.as_chunks::<4>().0.iter().rev() {
-        let id = u32::from_le_bytes(*word);
-        if id != u32::MAX {
-            history.ngram.advance(id);
-        }
-    }
-    history
-}
-
 impl NvidiaStreamEngine {
-    /// **Seat `slot`'s snapshot page**: its card page's parts in [`Self::page_parts`]' order, then its previous ids
-    /// (`u32::MAX` for none). A seat that holds no page answers zeros for the card's part.
+    /// **Seat `slot`'s snapshot page**: its card page's parts in [`Self::page_parts`]' order. A seat that holds no page
+    /// answers zeros.
     fn snapshot(&self, slot: usize) -> Result<Vec<u8>, EngineError> {
         if slot >= self.limits.seats {
             return Err(EngineError(format!("seat {slot} is outside the engine's")));
@@ -64,11 +42,6 @@ impl NvidiaStreamEngine {
                     .map_err(fail)?;
             }
         }
-        let history = self
-            .histories
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot];
-        out.extend_from_slice(&history_bytes(&history));
         debug_assert_eq!(out.len() as u64, self.snapshot_bytes());
         Ok(out)
     }
@@ -82,8 +55,7 @@ impl NvidiaStreamEngine {
                 self.snapshot_bytes()
             )));
         }
-        let (card, ids) = page.split_at(page.len() - HISTORY_BYTES);
-        let history = history_of(ids);
+        let card = page;
         let held = self.page_for(slot)?;
         self.stream.synchronize().map_err(fail)?;
         let mut at = 0;
@@ -94,9 +66,6 @@ impl NvidiaStreamEngine {
                 .map_err(fail)?;
             at += bytes;
         }
-        self.histories
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = history;
         Ok(())
     }
 }
@@ -118,7 +87,7 @@ impl StepEngine for NvidiaStreamEngine {
         Ok(())
     }
 
-    /// The seat's page zeroed and its history emptied: a step from position zero starts a new sequence.
+    /// The seat's page zeroed: a step from position zero starts a new sequence.
     fn reset_slot(&self, slot: usize) -> Result<(), EngineError> {
         self.stream.synchronize().map_err(fail)?;
         self.reset(slot)
@@ -132,6 +101,13 @@ impl StepEngine for NvidiaStreamEngine {
 
     fn acquire_state(&self, slot: usize) -> Result<(), EngineError> {
         self.page_for(slot).map(|_| ())
+    }
+
+    fn stage_side_rows(
+        &mut self,
+        rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> Result<(), EngineError> {
+        NvidiaStreamEngine::stage_side_rows(self, rows)
     }
 
     fn state_pages_missing(&self, seats: &[usize]) -> usize {

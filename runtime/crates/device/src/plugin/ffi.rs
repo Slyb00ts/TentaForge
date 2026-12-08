@@ -842,6 +842,31 @@ pub unsafe fn read_in<T: Copy>(function: GroupFunction, pointer: *const T) -> Pl
     Ok(unsafe { *pointer })
 }
 
+/// **A step's side rows read from the word a backend was handed** (ABI 78, group 50 `stage_side_rows`): the
+/// representation admitted before any of its pointers is read, then its rows and bytes copied out and admitted as one
+/// [`crate::plugin::repr::StepSideRows`]. The one reader every backend calls.
+///
+/// # Safety
+///
+/// As [`read_in`]: `pointer` points to one initialised `StepSideRowsRepr` valid for the call, and its two slices to
+/// initialised memory of their lengths valid for the call (their null and alignment are checked here).
+///
+/// # Errors
+///
+/// A null or misaligned pointer, a representation [`crate::plugin::repr::StepSideRowsRepr::admit`] refuses, or rows
+/// [`crate::plugin::repr::StepSideRows::from_parts`] refuses (`MalformedBuffer` of `stage_side_rows`).
+pub unsafe fn read_step_side_rows(
+    pointer: *const crate::plugin::repr::StepSideRowsRepr,
+) -> PluginResult<crate::plugin::repr::StepSideRows> {
+    let function = GroupFunction::StageSideRows;
+    // SAFETY: the caller's obligation, written on this function.
+    let repr = unsafe { read_in(function, pointer) }?;
+    repr.admit()?;
+    let steps = read_slice(function, repr.rows)?;
+    let bytes = read_slice(function, repr.bytes)?;
+    crate::plugin::repr::StepSideRows::from_parts(&steps, repr.heads, repr.row_bytes, bytes)
+}
+
 /// Writes one value into an out-parameter a caller passed in.
 ///
 /// The core is the callee here too, and this is exported for the same reason as [`read_in`].
@@ -933,6 +958,16 @@ pub(crate) fn read_in_within_call<T: Copy>(
     // SAFETY: as above — the caller is an `extern "C"` entry point of this ABI and `pointer` is an
     // argument of the call currently executing, so it is initialised and valid for its duration.
     unsafe { read_in(function, pointer) }
+}
+
+/// [`read_step_side_rows`], called from inside the `stage_side_rows` call the pointer arrived in (the fixture's word).
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) fn read_step_side_rows_within_call(
+    pointer: *const crate::plugin::repr::StepSideRowsRepr,
+) -> PluginResult<crate::plugin::repr::StepSideRows> {
+    // SAFETY: as [`read_in_within_call`]: the caller is an `extern "C"` entry point of this ABI and `pointer` is an
+    // argument of the call currently executing.
+    unsafe { read_step_side_rows(pointer) }
 }
 
 /// [`write_out`], called from inside the call the out-parameter arrived in. See

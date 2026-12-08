@@ -12,9 +12,17 @@
 //! copies the residual after each layer the drafter names into its capture ([`Gemma4Drafter::capture`], queued inside the
 //! pass, so a recorded decode graph carries it), and behind the pass, on the same stream, the drafter appends the pass's rows
 //! to their seats' contexts (`fc` over the six taps, `hidden_norm`, then each layer's context key and value products, the key
-//! norm and the rotary, the halves written at the seats' positions of the paged pool). Every append is queued on the engine's
-//! stream at the step's queueing, so a chained step's rows are appended in stream order behind it and no chained lane needs a
-//! capture of its own (AMD's lanes are its queue's; NVIDIA's chain is one stream).
+//! norm and the rotary, the halves written at the seats' positions of the paged pool). A decode, verify or chained step's
+//! append is queued on the engine's stream at the step's queueing, so a chained step's rows are appended in stream order
+//! behind it and no chained lane needs a capture of its own (AMD's lanes are its queue's; NVIDIA's chain is one stream).
+//!
+//! **A prompt pass's append waits for the drafter's next use** ([`DEFERRED_PROMPT_PASSES`]): the pass captures its taps in
+//! half precision into a prompt slot of its own, the append is planned and its uploads queued behind the pass, and its
+//! launches are queued, in the order the appends were planned, before the next draft, the next pass that is not a prompt's,
+//! or a prompt pass that finds every slot taken. So a prompt's first token is picked before its appends run: each prompt
+//! chunk settles the card before the next is queued, and the appends cost 1.5 to 3.8 % of the first token on Gemma 4 31B
+//! where they ran behind each chunk. The launches are the ones an append behind its pass would queue over the same bytes
+//! (the card test `a_deferred_prompt_append_writes_the_contexts_bits_of_one_in_line`), and the target never reads them.
 //!
 //! **A draft** gathers the raw word rows of `[anchor, mask × 15]` through Gemma's own gather of its word table, in
 //! whatever encoding the release holds it (`Gemma4Part::word_rows`: the GGUF's `Q6_K`, an MLX release's affine table, a
@@ -45,6 +53,10 @@ use crate::engine::{EngineError, StepRow, e, f, fail, held, load_kernel, target_
 
 /// Rows a product runs through the small kernel at most (the contraction split over a block's warps).
 const SMALL_PRODUCT_ROWS: u32 = 64;
+/// **The prompt passes whose appends wait for the drafter's next use at most** (module doc): a slot each, its six taps in half
+/// precision, its positions and its append items (66 MB a slot at Gemma 4 31B's 1,024-row prompt pass). Eight hold a prompt
+/// of 8,192 positions whole; a longer prompt appends its oldest waiting pass before each pass past the eighth.
+const DEFERRED_PROMPT_PASSES: usize = 8;
 /// **The matrices whose products run on the matrix unit past [`SMALL_PRODUCT_ROWS`] rows** (a prompt chunk's append, a
 /// wide verify round's, a draft pass of more than four seats): the context projection of each tap, each layer's context key
 /// and value, and every matrix of the draft's five layers, held a second time tile-major (`s8` codes and `f32` block
@@ -66,7 +78,8 @@ const WIDE_PLANES: [DFlashMatrix; 10] = [
     DFlashMatrix::Down,
 ];
 
-/// **The tile-major planes of [`WIDE_PLANES`]** in `layout` for `shape`: `(kind, index, rows, columns)` each.
+/// **The tile-major planes of [`WIDE_PLANES`]** in `layout` for `shape`: `(kind, index, rows, columns)` each, the layout's
+/// own placement of the matrix.
 ///
 /// # Errors
 /// A matrix the layout does not hold.
@@ -146,13 +159,21 @@ fn refused(message: impl Into<String>) -> EngineError {
 /// ([`WIDE_PLANES`]). The pool's two arenas a layer are in it.
 #[must_use]
 pub fn gemma4_drafter_buffer_sizes(shape: &DFlashShape, rows: usize, window: usize) -> Vec<u64> {
-    let b = DrafterBuffers::of(shape, rows, rows);
+    let b = DrafterBuffers::of(shape, rows, narrow_rows(rows));
     let draft_rows = DRAFT_REQUESTS * DRAFT_BLOCK;
     let appended = rows.max(draft_rows);
     let positions = window + 2 * DRAFT_BLOCK;
     let rotary = (positions * shape.head_dim / 2 * 4) as u64;
     let seats_table = draft_contexts::geometry_blocks(window, 1) * 4;
     let mut sizes = vec![b.arena as u64; 2 * shape.layers];
+    // the prompt slots: the six taps in half, the positions, the items
+    for _ in 0..DEFERRED_PROMPT_PASSES {
+        sizes.extend([
+            slot_capture_bytes(shape, rows) as u64,
+            (rows * 4) as u64,
+            ITEMS_BYTES as u64,
+        ]);
+    }
     sizes.extend(
         [
             b.capture,
@@ -223,6 +244,17 @@ pub fn gemma4_drafter_device_bytes(
     Ok(held::held_bytes(sizes, integrated))
 }
 
+/// **The rows the `f32` capture holds**: a pass of at most [`SMALL_PRODUCT_ROWS`] rows that is not a prompt's captures there
+/// (its products run the `f32` kernels); every other pass captures in half into a prompt slot.
+fn narrow_rows(rows: usize) -> usize {
+    rows.min(SMALL_PRODUCT_ROWS as usize)
+}
+
+/// Bytes of one prompt slot's capture: the six taps of `rows` rows in half precision.
+fn slot_capture_bytes(shape: &DFlashShape, rows: usize) -> usize {
+    shape.target_layers.len() * rows * shape.model_dim * 2
+}
+
 /// The drafter's kernels, loaded for its card's target.
 struct DrafterKernels {
     _modules: Vec<Arc<LoadedModule>>,
@@ -261,8 +293,35 @@ impl DrafterKernels {
     }
 }
 
+/// **A prompt slot** ([`DEFERRED_PROMPT_PASSES`]): what one waiting append reads.
+struct PromptSlot {
+    /// The six taps of the pass, `[tap][capture rows][model_dim]` half precision.
+    capture: DeviceBuffer,
+    positions: DeviceBuffer,
+    items: DeviceBuffer,
+}
+
+/// **Where the pass being queued captures its taps** ([`Gemma4Drafter::before_pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureTo {
+    /// The `f32` capture ([`Work::capture`]): a pass of at most [`SMALL_PRODUCT_ROWS`] rows that is not a prompt's.
+    Narrow,
+    /// Prompt slot `slot` in half precision; `waits` an append that waits for the drafter's next use (a prompt pass's).
+    Slot { slot: usize, waits: bool },
+}
+
+/// **An append that waits for the drafter's next use**: its slot (whose positions and items are on the card), its rows, its
+/// segments and the seats it writes.
+struct WaitingAppend {
+    slot: usize,
+    rows: usize,
+    segments: usize,
+    seats: Vec<usize>,
+}
+
 /// The drafter's pass buffers.
 struct Work {
+    /// The six taps of a narrow pass ([`CaptureTo::Narrow`]), `[tap][narrow rows][model_dim]` `f32`.
     capture: DeviceBuffer,
     /// The half rows of an append's products on the matrix unit.
     half: DeviceBuffer,
@@ -312,6 +371,11 @@ pub(crate) struct Gemma4Drafter {
     /// The rows one capture holds (the target's widest pass).
     capture_rows: usize,
     work: Work,
+    /// The prompt slots, and where the pass being queued captures.
+    slots: Vec<PromptSlot>,
+    capture_to: CaptureTo,
+    /// **The appends that wait for the drafter's next use**, in the order they were planned.
+    waiting: std::collections::VecDeque<WaitingAppend>,
     /// **Each seat's verify run on the card**: the position its run began at, for its commit.
     verifying: HashMap<usize, usize>,
     _small: Option<crate::driver::GrowableBuffer>,
@@ -368,11 +432,6 @@ impl Gemma4Drafter {
         let mut planes = Vec::new();
         for (kind, index, rows_of, columns) in wide_planes(shape, &layout)? {
             let placed = layout.placed_matrix(kind, index).map_err(fail)?;
-            if (placed.rows, placed.columns) != (rows_of, columns) {
-                return Err(refused(
-                    "a drafter context matrix of another shape than its layout's",
-                ));
-            }
             let bytes = card_part
                 .get(placed.offset..placed.offset + placed.bytes())
                 .ok_or_else(|| refused("a drafter matrix past its image"))?;
@@ -401,7 +460,7 @@ impl Gemma4Drafter {
             values.push(alloc(shared.arena)?);
         }
         let work = Work {
-            capture: alloc(shared.capture)?,
+            capture: alloc(DrafterBuffers::of(shape, rows, narrow_rows(rows)).capture)?,
             half: alloc(shared.tile)?,
             accumulated: alloc(shared.accumulated)?,
             part: alloc(shared.part)?,
@@ -425,6 +484,14 @@ impl Gemma4Drafter {
             items: alloc(ITEMS_BYTES)?,
             picks: alloc(DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * PICK_RECORD_BYTES)?,
         };
+        let mut slots = Vec::with_capacity(DEFERRED_PROMPT_PASSES);
+        for _ in 0..DEFERRED_PROMPT_PASSES {
+            slots.push(PromptSlot {
+                capture: alloc(slot_capture_bytes(shape, rows))?,
+                positions: alloc(rows * 4)?,
+                items: alloc(ITEMS_BYTES)?,
+            });
+        }
         let cos = held::drafter_upload(card, &words(&cos))?;
         let sin = held::drafter_upload(card, &words(&sin))?;
         let contexts = DraftContexts::new(seats, window, kv).map_err(fail)?;
@@ -447,6 +514,9 @@ impl Gemma4Drafter {
             contexts,
             capture_rows: rows,
             work,
+            slots,
+            capture_to: CaptureTo::Narrow,
+            waiting: std::collections::VecDeque::new(),
             verifying: HashMap::new(),
             _small: small,
             _accounts: held::class_accounts(card, weights, bytes.saturating_sub(weights)),
@@ -487,10 +557,22 @@ impl Gemma4Drafter {
         }
     }
 
-    /// **A seat let go**: its context and its pending run gone.
+    /// **A seat let go**: its context and its pending run gone, and its waiting appends with it ([`Self::drop_waiting`]).
     pub(crate) fn release(&mut self, seat: usize) {
         self.verifying.remove(&seat);
         self.contexts.release(seat);
+        self.drop_waiting(seat);
+    }
+
+    /// **`seat`'s waiting appends are of a context it no longer holds** (let go, or started again from position zero): a
+    /// waiting append that writes no other seat is dropped, its launches never queued (its blocks went back with the seat's
+    /// context; an append queued later is queued behind every one still waiting). A warm seat's next prompt so never runs
+    /// the last prompt's appends, nor waits for them when the slots are full.
+    fn drop_waiting(&mut self, seat: usize) {
+        for append in &mut self.waiting {
+            append.seats.retain(|held| *held != seat);
+        }
+        self.waiting.retain(|append| !append.seats.is_empty());
     }
 
     fn matrix(&self, kind: DFlashMatrix, index: usize) -> R<(DeviceView<'_>, u32, u32)> {
@@ -521,40 +603,9 @@ impl Gemma4Drafter {
         let (matrix, n, k) = self.matrix(kind, index)?;
         // past the small kernel's rows a product runs on the matrix unit over the rows rounded to half (AMD's drafter),
         // the plane's tile-major copy
-        if rows > SMALL_PRODUCT_ROWS
-            && let Some(plane) = self
-                .planes
-                .iter()
-                .find(|plane| plane.kind == kind && plane.index == index)
-        {
-            let count = rows * k;
-            let c = encoder_flash::convert_launch_config(count)
-                .ok_or("the drafter's half rows launch")?;
-            self.kernels.to_half.launch(
-                c.grid,
-                c.block,
-                0,
-                &[input, Arg::Ptr(&self.work.half), Arg::U32(count)],
-                Some(stream),
-            )?;
-            let g = q8_gemm_f16::f16_launch_config(k, n, rows)
-                .ok_or("the drafter's half product launch")?;
-            self.kernels.q8_half.launch(
-                g.grid,
-                g.block,
-                0,
-                &[
-                    Arg::Ptr(&plane.codes),
-                    Arg::Ptr(&plane.scales),
-                    Arg::Ptr(&self.work.half),
-                    out,
-                    Arg::U32(k),
-                    Arg::U32(n),
-                    Arg::U32(rows),
-                ],
-                Some(stream),
-            )?;
-            return Ok(());
+        if rows > SMALL_PRODUCT_ROWS && self.plane(kind, index).is_some() {
+            self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
+            return self.half_product(stream, (kind, index), Arg::Ptr(&self.work.half), out, rows);
         }
         let (kernel, c) = if rows <= SMALL_PRODUCT_ROWS {
             (
@@ -573,6 +624,62 @@ impl Gemma4Drafter {
             0,
             &[
                 Arg::View(&matrix),
+                input,
+                out,
+                Arg::U32(k),
+                Arg::U32(n),
+                Arg::U32(rows),
+            ],
+            Some(stream),
+        )?;
+        Ok(())
+    }
+
+    /// The tile-major plane of matrix `kind`/`index`, where it has one ([`WIDE_PLANES`]).
+    fn plane(&self, kind: DFlashMatrix, index: usize) -> Option<&PromptPlane> {
+        self.planes
+            .iter()
+            .find(|plane| plane.kind == kind && plane.index == index)
+    }
+
+    /// `count` values of `input`, `f32`, into `out` in half precision (round to nearest even).
+    fn to_half(&self, stream: &Stream, input: Arg<'_>, out: Arg<'_>, count: u32) -> R<()> {
+        let c =
+            encoder_flash::convert_launch_config(count).ok_or("the drafter's half rows launch")?;
+        self.kernels.to_half.launch(
+            c.grid,
+            c.block,
+            0,
+            &[input, out, Arg::U32(count)],
+            Some(stream),
+        )?;
+        Ok(())
+    }
+
+    /// The product of matrix `kind`/`index` on the matrix unit over `rows` half rows of `input`, into `out` (`f32`): its
+    /// tile-major plane.
+    fn half_product(
+        &self,
+        stream: &Stream,
+        (kind, index): (DFlashMatrix, usize),
+        input: Arg<'_>,
+        out: Arg<'_>,
+        rows: u32,
+    ) -> R<()> {
+        let plane = self
+            .plane(kind, index)
+            .ok_or_else(|| refused("a drafter matrix with no tile-major plane"))?;
+        let placed = self.layout.placed_matrix(kind, index).map_err(fail)?;
+        let (n, k) = (placed.rows as u32, placed.columns as u32);
+        let g = q8_gemm_f16::f16_launch_config(k, n, rows)
+            .ok_or("the drafter's half product launch")?;
+        self.kernels.q8_half.launch(
+            g.grid,
+            g.block,
+            0,
+            &[
+                Arg::Ptr(&plane.codes),
+                Arg::Ptr(&plane.scales),
                 input,
                 out,
                 Arg::U32(k),
@@ -621,8 +728,14 @@ impl Gemma4Drafter {
         Ok(())
     }
 
-    /// The rotary of `heads` heads of `rows` rows of `buffer` at the positions of [`Work::positions`].
-    fn rotate(&self, stream: &Stream, buffer: &DeviceBuffer, heads: u32, rows: u32) -> R<()> {
+    /// The rotary of `heads` heads of `rows` rows of `buffer` at the positions of `positions`.
+    fn rotate(
+        &self,
+        stream: &Stream,
+        (buffer, positions): (&DeviceBuffer, &DeviceBuffer),
+        heads: u32,
+        rows: u32,
+    ) -> R<()> {
         let half = self.shape.head_dim as u32 / 2;
         let r = rotary::launch_config(rows, heads, half).ok_or("the drafter's rotary launch")?;
         self.kernels.rotary.launch(
@@ -633,7 +746,7 @@ impl Gemma4Drafter {
                 Arg::Ptr(buffer),
                 Arg::Ptr(&self.cos),
                 Arg::Ptr(&self.sin),
-                Arg::Ptr(&self.work.positions),
+                Arg::Ptr(positions),
                 Arg::U32(heads),
                 Arg::U32(self.shape.head_dim as u32),
                 Arg::U32(half),
@@ -645,8 +758,9 @@ impl Gemma4Drafter {
     }
 
     /// **The capture of target layer `ordinal`'s output**, queued in the pass behind it: the pass's `rows` rows of the
-    /// residual `x`, copied to the drafter's slot of the layer. Nothing where no drafter reads the layer or the pass is wider
-    /// than a capture.
+    /// residual `x`, copied to the layer's tap where [`Self::before_pass`] put the pass ([`CaptureTo`]): `f32` into the
+    /// narrow capture, or in half precision into a prompt slot (the bits the half product of the append reads either way).
+    /// Nothing where no drafter reads the layer or the pass is wider than a capture.
     pub(super) fn capture(
         &self,
         ordinal: usize,
@@ -662,16 +776,37 @@ impl Gemma4Drafter {
         }
         let d = self.shape.model_dim;
         let words = rows * d as u32;
-        let to = self
-            .work
+        let narrow = narrow_rows(self.capture_rows);
+        let slot = match self.capture_to {
+            CaptureTo::Slot { slot, .. } => slot,
+            CaptureTo::Narrow if rows as usize <= narrow => {
+                let to = self
+                    .work
+                    .capture
+                    .view(index * narrow * d * 4, words as usize * 4)
+                    .map_err(fail)?;
+                return self.copy(stream, x, &to, words);
+            }
+            CaptureTo::Narrow => {
+                return Err(refused(
+                    "a drafter capture wider than the narrow capture outside a slot",
+                ));
+            }
+        };
+        let to = self.slots[slot]
             .capture
-            .view(index * self.capture_rows * d * 4, words as usize * 4)
+            .view(index * self.capture_rows * d * 2, words as usize * 2)
             .map_err(fail)?;
+        self.to_half(stream, Arg::Ptr(x), Arg::View(&to), words)
+    }
+
+    /// `words` values of `x` into `to`.
+    fn copy(&self, stream: &Stream, x: &DeviceBuffer, to: &DeviceView<'_>, words: u32) -> R<()> {
         self.kernels.copy.launch(
             [words.div_ceil(256), 1, 1],
             [256, 1, 1],
             0,
-            &[Arg::Ptr(x), Arg::View(&to), Arg::U32(words)],
+            &[Arg::Ptr(x), Arg::View(to), Arg::U32(words)],
             Some(stream),
         )?;
         Ok(())
@@ -733,9 +868,78 @@ impl Gemma4Drafter {
         segments
     }
 
-    /// **Appends a pass's rows to their seats' contexts**, queued on `stream` behind the pass: `rows` are the pass's rows in
-    /// its order (each seat's consecutive positions together), `staging` the engine's uploads. A run that does not continue
-    /// its seat's context leaves that seat drafting nothing (the shared plan); nothing is queued where no run continues.
+    /// **Where the pass of `rows` rows about to be queued captures** (before its launches): a prompt pass into a free prompt
+    /// slot, its append to wait (the oldest waiting append queued first where every slot is taken); any other pass behind
+    /// every waiting append, into the narrow capture, or into slot 0 past [`SMALL_PRODUCT_ROWS`] rows. A pass wider than a
+    /// capture captures nothing.
+    pub(super) fn before_pass(&mut self, stream: &Stream, rows: usize, prompt: bool) -> R<()> {
+        if prompt {
+            if self.waiting.len() >= self.slots.len() {
+                self.queue_oldest(stream)?;
+            }
+            let slot = (0..self.slots.len())
+                .find(|slot| self.waiting.iter().all(|append| append.slot != *slot))
+                .ok_or_else(|| refused("no drafter prompt slot is free"))?;
+            self.capture_to = CaptureTo::Slot { slot, waits: true };
+            return Ok(());
+        }
+        self.queue_waiting(stream)?;
+        self.capture_to = if rows > narrow_rows(self.capture_rows) {
+            CaptureTo::Slot {
+                slot: 0,
+                waits: false,
+            }
+        } else {
+            CaptureTo::Narrow
+        };
+        Ok(())
+    }
+
+    /// **Queues every waiting append** on `stream`, oldest first (before a draft, and before a pass that is not a prompt's).
+    ///
+    /// # Errors
+    /// A driver refusal: the seats of the append refused draft nothing until they start again, and those of every append
+    /// still waiting.
+    pub(super) fn queue_waiting(&mut self, stream: &Stream) -> R<()> {
+        while !self.waiting.is_empty() {
+            self.queue_oldest(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Queues the oldest waiting append on `stream`; a refusal forgets the seats of every waiting append.
+    fn queue_oldest(&mut self, stream: &Stream) -> R<()> {
+        let Some(append) = self.waiting.pop_front() else {
+            return Ok(());
+        };
+        let slot = &self.slots[append.slot];
+        let queued = self.queue_append(
+            stream,
+            (
+                CaptureTo::Slot {
+                    slot: append.slot,
+                    waits: true,
+                },
+                append.rows as u32,
+            ),
+            (&slot.positions, &slot.items),
+            append.segments,
+        );
+        if queued.is_err() {
+            for append in std::iter::once(append).chain(std::mem::take(&mut self.waiting)) {
+                for seat in append.seats {
+                    self.contexts.forget(seat);
+                }
+            }
+        }
+        queued
+    }
+
+    /// **Appends a pass's rows to their seats' contexts** behind the pass: `rows` are the pass's rows in its order (each
+    /// seat's consecutive positions together), `staging` the engine's uploads. A run that does not continue its seat's
+    /// context leaves that seat drafting nothing (the shared plan); nothing is queued where no run continues. The plan, the
+    /// table rows and the uploads are queued on `stream` now; the launches too, or, for a pass whose capture waits
+    /// ([`Self::before_pass`]), at the drafter's next use.
     pub(super) fn append(
         &mut self,
         rows: &[StepRow],
@@ -760,6 +964,12 @@ impl Gemma4Drafter {
                 _ => runs.push((seat, position, 1, index)),
             }
         }
+        // a run from position zero starts its seat's context again
+        for &(seat, first, _, _) in &runs {
+            if first == 0 {
+                self.drop_waiting(seat);
+            }
+        }
         staging.begin(stream).map_err(fail)?;
         let planned: Vec<ContextAppend> = {
             let Self {
@@ -776,13 +986,20 @@ impl Gemma4Drafter {
             staging.seal(stream).map_err(fail)?;
             return Ok(());
         }
+        let capture = self.capture_to;
+        let (positions_buffer, items_buffer) = match capture {
+            CaptureTo::Slot { slot, waits: true } => {
+                (&self.slots[slot].positions, &self.slots[slot].items)
+            }
+            _ => (&self.work.positions, &self.work.items),
+        };
         let positions: Vec<u8> = rows
             .iter()
             .flat_map(|row| row.position.to_le_bytes())
             .collect();
         staging
             .put(
-                &view(&self.work.positions, 0, positions.len())?,
+                &view(positions_buffer, 0, positions.len())?,
                 &positions,
                 stream,
             )
@@ -794,28 +1011,68 @@ impl Gemma4Drafter {
         );
         let items = self.items(&segments)?;
         staging
-            .put(&view(&self.work.items, 0, items.len())?, &items, stream)
+            .put(&view(items_buffer, 0, items.len())?, &items, stream)
             .map_err(fail)?;
         staging.seal(stream).map_err(fail)?;
+        if let CaptureTo::Slot { slot, waits: true } = capture {
+            let mut seats: Vec<usize> = planned.iter().map(|run| run.seat).collect();
+            seats.dedup();
+            self.waiting.push_back(WaitingAppend {
+                slot,
+                rows: m,
+                segments: segments.len(),
+                seats,
+            });
+        } else {
+            self.queue_append(
+                stream,
+                (capture, m as u32),
+                (&self.work.positions, &self.work.items),
+                segments.len(),
+            )?;
+        }
+        self.contexts.appended(&planned);
+        Ok(())
+    }
+
+    /// **The launches of an append** of `m` rows captured at `capture`, its positions and its `segments` items in
+    /// `positions` and `items`: `fc` over the six taps (on the matrix unit over a slot's half taps, as over the narrow
+    /// capture's `f32` rows by their count), `hidden_norm`, and each layer's context key and value products, key norm,
+    /// rotary and writes.
+    fn queue_append(
+        &self,
+        stream: &Stream,
+        (capture, m): (CaptureTo, u32),
+        (positions, items): (&DeviceBuffer, &DeviceBuffer),
+        segments: usize,
+    ) -> R<()> {
         let d = self.shape.model_dim;
         let w = &self.work;
-        let m32 = m as u32;
+        let rows = m as usize;
         for index in 0..self.shape.target_layers.len() {
-            let input = view(&w.capture, index * self.capture_rows * d * 4, m * d * 4)?;
             let target = if index == 0 { &w.accumulated } else { &w.part };
-            self.product(
-                stream,
-                (DFlashMatrix::Context, index),
-                Arg::View(&input),
-                Arg::Ptr(target),
-                m32,
-            )?;
+            let matrix = (DFlashMatrix::Context, index);
+            match capture {
+                CaptureTo::Narrow => {
+                    let narrow = narrow_rows(self.capture_rows);
+                    let input = view(&w.capture, index * narrow * d * 4, rows * d * 4)?;
+                    self.product(stream, matrix, Arg::View(&input), Arg::Ptr(target), m)?;
+                }
+                CaptureTo::Slot { slot, .. } => {
+                    let input = view(
+                        &self.slots[slot].capture,
+                        index * self.capture_rows * d * 2,
+                        rows * d * 2,
+                    )?;
+                    self.half_product(stream, matrix, Arg::View(&input), Arg::Ptr(target), m)?;
+                }
+            }
             if index > 0 {
-                self.add(stream, &w.accumulated, &w.part, m32 * d as u32)?;
+                self.add(stream, &w.accumulated, &w.part, m * d as u32)?;
             }
         }
         let context_norm = self.vector(DFlashVector::ContextNorm, 0)?;
-        self.rms(stream, (&w.accumulated, &w.normed), &context_norm, d, m32)?;
+        self.rms(stream, (&w.accumulated, &w.normed), &context_norm, d, m)?;
         let kv_heads = self.shape.kv_heads as u32;
         for layer in 0..self.shape.layers {
             self.product(
@@ -823,14 +1080,14 @@ impl Gemma4Drafter {
                 (DFlashMatrix::ContextKey, layer),
                 Arg::Ptr(&w.normed),
                 Arg::Ptr(&w.key),
-                m32,
+                m,
             )?;
             self.product(
                 stream,
                 (DFlashMatrix::ContextValue, layer),
                 Arg::Ptr(&w.normed),
                 Arg::Ptr(&w.value),
-                m32,
+                m,
             )?;
             let key_norm = self.vector(DFlashVector::KeyNorm, layer)?;
             self.rms(
@@ -838,23 +1095,63 @@ impl Gemma4Drafter {
                 (&w.key, &w.key_normed),
                 &key_norm,
                 self.shape.head_dim,
-                m32 * kv_heads,
+                m * kv_heads,
             )?;
-            self.rotate(stream, &w.key_normed, kv_heads, m32)?;
-            self.append_layer(stream, layer, (&w.key_normed, &w.value), segments.len())?;
+            self.rotate(stream, (&w.key_normed, positions), kv_heads, m)?;
+            self.append_layer(stream, layer, (&w.key_normed, &w.value), (items, segments))?;
         }
-        self.contexts.appended(&planned);
         Ok(())
     }
 
-    /// Layer `layer`'s appends of `segments` items (in [`Work::items`], every layer's keys then values): its keys from `keys`
-    /// and its values from `values`.
+    /// **Seat `seat`'s context over its first `positions`** as the card holds it (a test's read, after the card was waited):
+    /// every layer's half keys then values, position by position through the seat's table row.
+    #[cfg(test)]
+    pub(crate) fn context_rows(&mut self, seat: usize, positions: usize) -> R<Vec<u8>> {
+        let mapped = {
+            let Self {
+                contexts,
+                table,
+                mirror,
+                ..
+            } = self;
+            contexts
+                .row(seat, positions, &mut |at, bytes| {
+                    write_row((table, mirror), None, at, bytes)
+                })
+                .map_err(fail)?
+        };
+        let entry_at = mapped.at() / 4;
+        let row = self.shape.kv_width() * 2;
+        let mut out = Vec::with_capacity(self.shape.layers * 2 * positions * row);
+        for layer in 0..self.shape.layers {
+            for arena in [&self.keys[layer], &self.values[layer]] {
+                for position in 0..positions {
+                    let at = 4 * (entry_at + position / DRAFT_BLOCK);
+                    let entry = u32::from_le_bytes(
+                        self.mirror[at..at + 4]
+                            .try_into()
+                            .map_err(|_| refused("a table entry"))?,
+                    ) as usize;
+                    let physical = entry * DRAFT_BLOCK + position % DRAFT_BLOCK;
+                    let mut bytes = vec![0_u8; row];
+                    view(arena, physical * row, row)?
+                        .read(&mut bytes)
+                        .map_err(fail)?;
+                    out.extend_from_slice(&bytes);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Layer `layer`'s appends of `segments` items (in `items`, every layer's keys then values): its keys from `keys` and its
+    /// values from `values`.
     fn append_layer(
         &self,
         stream: &Stream,
         layer: usize,
         (keys, values): (&DeviceBuffer, &DeviceBuffer),
-        segments: usize,
+        (items, segments): (&DeviceBuffer, usize),
     ) -> R<()> {
         let kv = self.shape.kv_width() as u32;
         let c = dk::dflash_append_launch_config(DRAFT_BLOCK as u32, kv)
@@ -866,7 +1163,7 @@ impl Gemma4Drafter {
                 0,
                 &[
                     Arg::Ptr(source),
-                    Arg::Ptr(&self.work.items),
+                    Arg::Ptr(items),
                     Arg::U32(kv),
                     Arg::U32(((layer * 2 + kind) * segments) as u32),
                 ],
@@ -949,8 +1246,46 @@ impl super::super::DenseEngine {
         }
     }
 
-    /// **The drafter's append of the pass just queued** (`rows`, in its order), queued behind it on the engine's stream, and
-    /// the seats' steps noted (`chained` a chained pass). Nothing without a drafter.
+    /// **Before a pass of `rows` rows is queued** (`prompt` a prompt chunk's): where its taps are captured, and every
+    /// waiting append queued ahead of a pass that is not a prompt's ([`Gemma4Drafter::before_pass`]). Nothing without a
+    /// drafter.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn gemma4_drafter_before_pass(&mut self, rows: usize, prompt: bool) -> R<()> {
+        let Self {
+            program, stream, ..
+        } = self;
+        let super::super::DenseProgram::Gemma4(gemma) = program else {
+            return Ok(());
+        };
+        match gemma.drafter.as_deref_mut() {
+            Some(drafter) => drafter.before_pass(stream, rows, prompt),
+            None => Ok(()),
+        }
+    }
+
+    /// **Queues every append that waits** (a prompt pass's) on the engine's stream: before a draft, and in a test before the
+    /// drafter's context is read.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn gemma4_drafter_queue_waiting(&mut self) -> R<()> {
+        let Self {
+            program, stream, ..
+        } = self;
+        let super::super::DenseProgram::Gemma4(gemma) = program else {
+            return Ok(());
+        };
+        match gemma.drafter.as_deref_mut() {
+            Some(drafter) => drafter.queue_waiting(stream),
+            None => Ok(()),
+        }
+    }
+
+    /// **The drafter's append of the pass just queued** (`rows`, in its order), queued behind it on the engine's stream (a
+    /// prompt pass's launches at the drafter's next use), and the seats' steps noted (`chained` a chained pass). Nothing
+    /// without a drafter.
     pub(crate) fn gemma4_drafter_follow(&mut self, rows: &[StepRow], chained: bool) -> R<()> {
         let Self {
             program,
@@ -999,6 +1334,8 @@ impl super::super::DenseEngine {
         want: usize,
     ) -> R<Vec<u32>> {
         let want = want.clamp(1, DRAFT_BLOCK - 1);
+        // the prompt passes' appends are queued before the draft reads their contexts
+        self.gemma4_drafter_queue_waiting()?;
         let requests = [(seat, position, anchor)];
         let mut plan = {
             let drafter = self
@@ -1153,9 +1490,24 @@ impl super::super::DenseEngine {
                 shape.head_dim,
                 rows32 * shape.kv_heads as u32,
             )?;
-            drafter.rotate(stream, &w.query_normed, shape.heads as u32, rows32)?;
-            drafter.rotate(stream, &w.key_normed, shape.kv_heads as u32, rows32)?;
-            drafter.append_layer(stream, layer, (&w.key_normed, &w.value), segments.len())?;
+            drafter.rotate(
+                stream,
+                (&w.query_normed, &w.positions),
+                shape.heads as u32,
+                rows32,
+            )?;
+            drafter.rotate(
+                stream,
+                (&w.key_normed, &w.positions),
+                shape.kv_heads as u32,
+                rows32,
+            )?;
+            drafter.append_layer(
+                stream,
+                layer,
+                (&w.key_normed, &w.value),
+                (&w.items, segments.len()),
+            )?;
             let c = dk::dflash_paged_attention_launch_config(
                 shape.heads as u32,
                 DRAFT_BLOCK as u32,
@@ -1290,6 +1642,62 @@ impl super::super::DenseEngine {
             })
             .collect())
     }
+}
+
+/// **A drafter image of Gemma 4 31B's DFlash geometry over a target of `model_dim` and `vocabulary`** (a test's): every
+/// matrix's `Q8_0` steps with block scales of 1/128 and pseudo-random codes, every vector's elements one.
+#[cfg(test)]
+pub(crate) fn test_drafter(model_dim: usize, vocabulary: u32) -> (DFlashShape, Vec<u8>) {
+    use tenta_execution_artifact::DFLASH_Q8_STEP_BYTES;
+    let shape = DFlashShape {
+        model_dim,
+        hidden_dim: 4_096,
+        block_size: DRAFT_BLOCK,
+        mask_token: 4,
+        target_layers: vec![1, 12, 23, 35, 46, 57],
+        layers: 5,
+        heads: 64,
+        kv_heads: 8,
+        head_dim: 128,
+        rope_base: 1_000_000.0,
+        epsilon: 1e-6,
+        conv_group: 0,
+        radius: 0,
+        vocabulary,
+        selector: None,
+        windows: vec![Some(2_047), Some(2_047), Some(2_047), Some(2_047), None],
+    };
+    let layout = DFlashLayout::of(&shape).expect("the geometry's layout");
+    let mut image = vec![0_u8; layout.device_bytes()];
+    let scale = tenta_quant::f32_to_fp16(1.0 / 128.0).to_le_bytes();
+    for (n, (_, _, placed)) in layout.matrices().iter().enumerate() {
+        let bytes = &mut image[placed.offset..placed.offset + placed.bytes()];
+        for (s, step) in bytes
+            .as_chunks_mut::<DFLASH_Q8_STEP_BYTES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            for half in step[..16].as_chunks_mut::<2>().0 {
+                half.copy_from_slice(&scale);
+            }
+            for (c, code) in step[16..].iter_mut().enumerate() {
+                let x = (n as u64 + 1)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add(((s * 256 + c) as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                *code = ((x ^ (x >> 29)) >> 7) as u8;
+            }
+        }
+    }
+    for (_, _, placed) in layout.vectors() {
+        for element in image[placed.offset..placed.offset + placed.elements * 4]
+            .as_chunks_mut::<4>()
+            .0
+        {
+            element.copy_from_slice(&1.0_f32.to_le_bytes());
+        }
+    }
+    (shape, image)
 }
 
 #[cfg(test)]

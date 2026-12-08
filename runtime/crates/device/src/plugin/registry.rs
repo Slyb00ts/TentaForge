@@ -222,6 +222,10 @@ fn declares(
         CapabilityPredicate::RegionLending => {
             capabilities.region_lending && capabilities.prefix_transfer_async
         }
+        // A step's side rows are the step's input: declared only beside the step word (ABI 78).
+        CapabilityPredicate::StepSideRows => {
+            capabilities.step_side_rows && capabilities.model_step_rows
+        }
         // The greedy verify word answers what the verify word checks, in the group that answers
         // picks: declared only with both (ABI 33).
         CapabilityPredicate::GreedyVerify => {

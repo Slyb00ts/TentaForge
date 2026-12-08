@@ -229,8 +229,8 @@ fn the_declaration_and_the_offered_groups_are_one_statement() {
         offered += usize::from(admitted);
     }
     assert_eq!(
-        offered, 36,
-        "core, telemetry/health, memory, queues/events, identity, placement, executable, model load, seats, serving support, step rows, speculative verify, cache sharing, recurrent snapshots, device span, tensor span, tensor composition, prefix transfer, batched prefill, compute precision, model encode, tensor graph, speech window, greedy rows, speech synthesis, async step, tower attachment, shared graph weights, seat lifecycle, refusal reason, chained greedy, sampled rows, seat image, prefix transfer async, disk directory and tensor graph async"
+        offered, 37,
+        "core, telemetry/health, memory, queues/events, identity, placement, executable, model load, seats, serving support, step rows, step side rows, speculative verify, cache sharing, recurrent snapshots, device span, tensor span, tensor composition, prefix transfer, batched prefill, compute precision, model encode, tensor graph, speech window, greedy rows, speech synthesis, async step, tower attachment, shared graph weights, seat lifecycle, refusal reason, chained greedy, sampled rows, seat image, prefix transfer async, disk directory and tensor graph async"
     );
 }
 
@@ -309,6 +309,7 @@ fn the_declaration_is_memory_and_copy_with_memory_caps_and_identity_only() {
         .with(CapabilityPredicate::ModelExecutionState)
         .with(CapabilityPredicate::ServingSupport)
         .with(CapabilityPredicate::ModelStepRows)
+        .with(CapabilityPredicate::StepSideRows)
         .with(CapabilityPredicate::SpeculativeVerify)
         .with(CapabilityPredicate::SpeculativeDraft)
         .with(CapabilityPredicate::CacheSharing)

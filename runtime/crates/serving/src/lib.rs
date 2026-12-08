@@ -191,6 +191,7 @@ pub mod replicas;
 pub mod request;
 pub mod sampling;
 pub mod server;
+pub mod side_rows;
 pub mod slots;
 pub mod speech_model;
 pub mod speech_route;

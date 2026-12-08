@@ -875,6 +875,8 @@ struct FixtureState {
     transfer_regions: BTreeMap<(u64, u64, u64), (usize, u64)>,
     /// The regions of `transfer_regions` the fixture lent (ABI 76), with the layout their pages were allocated with.
     lent_regions: BTreeMap<(u64, u64, u64), std::alloc::Layout>,
+    /// The side rows each model's workspace staged last (ABI 78), by (model raw, generation).
+    staged_side_rows: BTreeMap<(u64, u64), crate::plugin::repr::StepSideRows>,
     /// The last region id handed out.
     next_transfer_region: u64,
     /// The moves not yet collected, by (model raw, generation, ticket).
@@ -1309,6 +1311,7 @@ impl FixtureState {
             pending_seat_imports: BTreeMap::new(),
             transfer_regions: BTreeMap::new(),
             lent_regions: BTreeMap::new(),
+            staged_side_rows: BTreeMap::new(),
             next_transfer_region: 0,
             transfers: BTreeMap::new(),
             import_chains: BTreeMap::new(),
@@ -8892,6 +8895,52 @@ pub fn lent_regions_of(model: (u64, u64)) -> usize {
         .count()
 }
 
+/// **ABI 78 `stage_side_rows`**: the fixture's models read no side rows of their own; it keeps the last payload a
+/// workspace staged, whole, so a test reads what crossed ([`staged_side_rows`]).
+extern "C" fn stage_side_rows(
+    workspace: *const SeatContextRepr,
+    rows: *const crate::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::StageSideRows;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let workspace = match transfer_workspace_preamble(workspace, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if workspace.slot != 0 {
+            return Status::INVALID;
+        }
+        let Ok(rows) = ffi::read_step_side_rows_within_call(rows) else {
+            return Status::INVALID;
+        };
+        state()
+            .staged_side_rows
+            .insert((workspace.model.0.raw, workspace.model.0.generation), rows);
+        Status::OK
+    })
+}
+
+/// **The side rows model `model` staged last on the fixture** (ABI 78), `None` before any.
+#[must_use]
+pub fn staged_side_rows(model: ModelHandle) -> Option<crate::plugin::repr::StepSideRows> {
+    state()
+        .staged_side_rows
+        .get(&(model.0.raw, model.0.generation))
+        .cloned()
+}
+
+/// The fixture's step side rows group (ABI 78 group 50).
+#[must_use]
+pub fn step_side_rows_table() -> crate::plugin::api::StepSideRowsApi {
+    crate::plugin::api::StepSideRowsApi {
+        struct_size: std::mem::size_of::<crate::plugin::api::StepSideRowsApi>(),
+        stage_side_rows: Some(stage_side_rows),
+    }
+}
+
 /// The fixture's region lending group (ABI 76 group 49).
 #[must_use]
 pub fn region_lending_table() -> crate::plugin::api::RegionLendingApi {
@@ -13934,6 +13983,7 @@ pub fn conforming_tables() -> PluginTables {
         batched_prefill: OptionalApiTable::present(batched_prefill_table()),
         prompt_chunk_run: OptionalApiTable::present(prompt_chunk_run_table()),
         region_lending: OptionalApiTable::present(region_lending_table()),
+        step_side_rows: OptionalApiTable::present(step_side_rows_table()),
         speech_window: OptionalApiTable::present(speech_window_table()),
         greedy_rows: OptionalApiTable::present(greedy_rows_table()),
         speech_synthesis: OptionalApiTable::present(speech_synthesis_table()),

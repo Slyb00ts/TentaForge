@@ -3792,6 +3792,18 @@ impl ExecutionFront {
         })
     }
 
+    /// **Stages the host's side rows of the next row-carrying step word on the workspace** (ABI 78, group 50): see
+    /// [`crate::plugin::hosting::TrustedModelTransport::stage_side_rows`].
+    pub fn stage_side_rows(
+        &self,
+        workspace: &crate::plugin::repr::SeatContextRepr,
+        rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()> {
+        self.session.call(GroupFunction::StageSideRows, |adapter| {
+            adapter.stage_side_rows(workspace, rows)
+        })
+    }
+
     /// **Runs `use_bytes` over a region's bytes** (ABI 54): `BUSY` while a move in flight names the region.
     pub fn with_transfer_region<T>(
         &self,

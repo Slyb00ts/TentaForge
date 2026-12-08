@@ -606,6 +606,20 @@ pub mod test_support {
 }
 
 impl FrozenGguf {
+    /// **A descriptor of its own on the admitted GGUF file** (the one admission retained, cloned), for a reader that
+    /// reads a region of it in place on threads of its own (a routed-stream model's n-gram table, ABI 78); `None` for a
+    /// release directory, whose bytes are its shards'.
+    ///
+    /// # Errors
+    ///
+    /// The system's refusal to duplicate the descriptor.
+    pub fn admitted_file(&self) -> Option<io::Result<File>> {
+        match &self.original.read {
+            FrozenRead::Path(read) => Some(read.file().try_clone()),
+            FrozenRead::Release { .. } => None,
+        }
+    }
+
     /// One metadata value of the admitted file, by key (read-only).
     pub fn metadata(&self, key: &str) -> Option<&crate::MetadataValue> {
         self.payload_source().document().metadata(key)

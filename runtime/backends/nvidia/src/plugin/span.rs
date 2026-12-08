@@ -2708,6 +2708,16 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn stage_side_rows(
+        &mut self,
+        rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Stream(engine) => StepEngine::stage_side_rows(&mut **engine, rows),
+            _ => Err(EngineError("this model's step reads no side rows".into())),
+        }
+    }
+
     fn acquire_state(&self, slot: usize) -> Result<(), EngineError> {
         match self {
             Self::Card(engine) => StepEngine::acquire_state(&**engine, slot),

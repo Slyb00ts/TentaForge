@@ -11,6 +11,7 @@ use crate::plugin::repr::DiskDirectoryRepr;
 use crate::plugin::repr::GreedyPickRepr;
 use crate::plugin::repr::LentRegionRepr;
 use crate::plugin::repr::PrefillChunkRepr;
+use crate::plugin::repr::StepSideRowsRepr;
 use crate::plugin::repr::{
     ArtifactRepr, AttemptRecoveryOperationCapabilityRepr, BackendAttemptStatusRepr, BackendHandle,
     BackendSubmitIdentity, BatchedStepRepr, ContentHashRepr, DeviceHandle, DurabilityProofRepr,
@@ -1903,6 +1904,24 @@ api_table! {
 }
 
 api_table! {
+    /// **The host's side rows of a step (ABI 78, ADR-0013 amendment of 2026-12-08 on step side rows).**
+    ///
+    /// Present with `model-artifact-load, model-execution-state, model-step-rows and step-side-rows`; the word is
+    /// mandatory under it. The context names the workspace, `slot` zero.
+    ///
+    /// `stage_side_rows` hands the device, for every row of the **next row-carrying step word on the workspace**
+    /// (`step_rows`, `step_greedy`, `step_sampled`, `prefill_rows`, `prefill_greedy`, `enqueue_step_rows`,
+    /// `enqueue_step_greedy`, `prefill_chunk_run`, `verify_rows`), keyed by its slot, token and position, `heads` rows of
+    /// `row_bytes` bytes ([`StepSideRowsRepr`]): a routed-stream model's n-gram table rows, gathered by the host from the
+    /// model's file. A stage replaces the one before it. A step row whose key was not staged is refused (`INVALID`, no
+    /// effect), and a staged row is consumed by the pass that reads it. A model whose step reads no side rows, or rows of
+    /// another shape than its own, refuses the word with no effect.
+    StepSideRowsApi, "StepSideRowsApi", FunctionGroup::StepSideRows, {
+        stage_side_rows: extern "C" fn(*const SeatContextRepr, *const StepSideRowsRepr) -> Status => GroupFunction::StageSideRows,
+    }
+}
+
+api_table! {
     /// **The load's own disk directory (ABI 66, ADR-0013 amendment of 2026-11-22 on the disk directory).**
     ///
     /// Present with `model-artifact-load` and `disk-directory` together: the word names a loading handle, which group 13
@@ -1984,6 +2003,8 @@ pub struct PluginTables {
     pub prompt_chunk_run: OptionalApiTable<PromptChunkRunApi>,
     /// ABI 76 group 49: regions the backend lends the host.
     pub region_lending: OptionalApiTable<RegionLendingApi>,
+    /// ABI 78 group 50: the host's side rows of a step.
+    pub step_side_rows: OptionalApiTable<StepSideRowsApi>,
 }
 
 impl PluginTables {
@@ -2044,6 +2065,7 @@ impl PluginTables {
             tensor_graph_async: OptionalApiTable::absent(TensorGraphAsyncApi::empty()),
             prompt_chunk_run: OptionalApiTable::absent(PromptChunkRunApi::empty()),
             region_lending: OptionalApiTable::absent(RegionLendingApi::empty()),
+            step_side_rows: OptionalApiTable::absent(StepSideRowsApi::empty()),
         }
     }
 
@@ -2099,6 +2121,7 @@ impl PluginTables {
             FunctionGroup::TensorGraphAsync => self.tensor_graph_async.is_some()?,
             FunctionGroup::PromptChunkRun => self.prompt_chunk_run.is_some()?,
             FunctionGroup::RegionLending => self.region_lending.is_some()?,
+            FunctionGroup::StepSideRows => self.step_side_rows.is_some()?,
         })
     }
 
@@ -2451,6 +2474,13 @@ impl PluginTables {
                     None
                 }
             }
+            FunctionGroup::StepSideRows => {
+                if self.step_side_rows.present != 0 {
+                    self.step_side_rows.table.present(function)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -2511,6 +2541,7 @@ impl PluginTables {
         self.tensor_graph_async.admit()?;
         self.prompt_chunk_run.admit()?;
         self.region_lending.admit()?;
+        self.step_side_rows.admit()?;
         Ok(())
     }
 

@@ -1,7 +1,5 @@
-//! Host tests of the stream engine: its shape's admission and figures, the working set's parts and a seat's history in
-//! its snapshot page. No card is touched.
+//! Host tests of the stream engine: its shape's admission and figures and the working set's parts. No card is touched.
 
-use super::serve::{history_bytes, history_of};
 use super::*;
 
 /// Qwen4-35B-A3B's engine shape (`qwen4exp` GGUF's figures).
@@ -134,21 +132,6 @@ fn the_pool_holds_a_key_and_a_value_pool_of_every_qsa_layer() {
     assert_eq!(pools.len(), 20);
     // 2 key heads x 16 positions x 256 values in f16
     assert!(pools.iter().all(|bytes| *bytes == 256 * 2 * 16 * 256 * 2));
-}
-
-#[test]
-fn a_seats_history_survives_its_snapshot_page() {
-    let mut history = SeatHistory::default();
-    assert_eq!(history_bytes(&history).len(), HISTORY_BYTES);
-    assert_eq!(history_of(&history_bytes(&history)), history);
-    for token in [5, 17, 248_000] {
-        history.ngram.advance(token);
-        assert_eq!(history_of(&history_bytes(&history)), history);
-    }
-    for token in 0..20 {
-        history.ngram.advance(token);
-    }
-    assert_eq!(history_of(&history_bytes(&history)), history);
 }
 
 #[test]

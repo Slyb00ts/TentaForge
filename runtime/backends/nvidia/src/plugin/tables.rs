@@ -509,6 +509,8 @@ pub fn tables() -> PluginTables {
         ),
         serving_support: OptionalApiTable::present(model_tables::serving_support_table()),
         model_step_rows: OptionalApiTable::present(model_tables::model_step_rows_table()),
+        // ABI 78 group 50: the host's n-gram rows of a step, read by the stream engine (schedule class 5) alone
+        step_side_rows: OptionalApiTable::present(model_tables::step_side_rows_table()),
         speculative_verify: OptionalApiTable::present(model_tables::speculative_verify_table()),
         cache_sharing: OptionalApiTable::present(model_tables::cache_sharing_table()),
         recurrent_snapshots: OptionalApiTable::present(model_tables::recurrent_snapshots_table()),

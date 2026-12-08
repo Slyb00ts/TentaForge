@@ -1510,6 +1510,18 @@ pub trait TrustedModelTransport {
     /// that is not whole aligned pages (`MalformedBuffer`). An answer that breaks the word's bound fences.
     fn lend_region(&mut self, workspace: &SeatContextRepr, bytes: u64) -> PluginResult<u64>;
 
+    /// **Stages the host's side rows of the next row-carrying step word on the workspace** (ABI 78, group 50
+    /// `stage_side_rows`): for every row of that word, keyed by its slot, token and position, the bytes the host gathered
+    /// for it (a routed-stream model's n-gram table rows). The context names the workspace, `slot` zero. Refused before
+    /// any effect: a payload past [`crate::plugin::repr::StepSideRowsRepr::admit`]'s bounds (`MalformedBuffer`), a
+    /// plugin without the group, and (the backend's `INVALID`) a model whose step reads no side rows or rows of another
+    /// shape.
+    fn stage_side_rows(
+        &mut self,
+        workspace: &SeatContextRepr,
+        rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()>;
+
     /// **A region's bytes, to write**, refused `BUSY` while a transfer in flight names it (the host writes no export
     /// segment, and rewrites no import segment, between enqueue and collect) or a reader holds it.
     fn transfer_region(
@@ -3148,6 +3160,16 @@ impl InProcessAdapter {
                 group: crate::plugin::groups::FunctionGroup::RegionLending,
                 capability: "model-artifact-load, model-execution-state, prefix-transfer, prefix-transfer-async and \
                              region-lending",
+            },
+        )
+    }
+
+    /// The group-50 table, or the refusal that says the group is not offered (ABI 78).
+    fn step_side_rows_table(&self) -> PluginResult<&crate::plugin::api::StepSideRowsApi> {
+        self.tables.step_side_rows.as_ref()?.ok_or(
+            PluginRefusal::CapabilityWithoutGroup {
+                group: crate::plugin::groups::FunctionGroup::StepSideRows,
+                capability: "model-artifact-load, model-execution-state, model-step-rows and step-side-rows",
             },
         )
     }
@@ -9797,6 +9819,27 @@ impl TrustedModelTransport for InProcessAdapter {
                 Ok(())
             }
             // an uncertain answer keeps the memory: the device may still hold it
+            Err(error) => Err(self.fenced_if_uncertain(error)),
+        }
+    }
+
+    fn stage_side_rows(
+        &mut self,
+        workspace: &SeatContextRepr,
+        rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()> {
+        let function = GroupFunction::StageSideRows;
+        self.admit_workspace_call(workspace, function)?;
+        let steps = rows.steps();
+        // every pointer borrows `steps` and `rows`, which outlive the call
+        let repr = rows.repr(&steps);
+        repr.admit()?;
+        let stage = self
+            .step_side_rows_table()?
+            .stage_side_rows
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        match ffi::call(function, || stage(workspace, &repr)) {
+            Ok(()) => Ok(()),
             Err(error) => Err(self.fenced_if_uncertain(error)),
         }
     }

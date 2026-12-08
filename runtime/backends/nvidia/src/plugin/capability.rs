@@ -73,6 +73,9 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     capabilities.model_execution_state = true;
     capabilities.serving_support = true;
     capabilities.model_step_rows = true;
+    // ABI 78 group 50: the host's side rows of a step (the n-gram table's rows of a qwen4-exp model, schedule class 5);
+    // every other model's engine refuses them, and the host stages them only for a model that reads them.
+    capabilities.step_side_rows = true;
     // Prefix handles over the shared pool and the recurrent snapshots that make them a hit for a hybrid seat.
     capabilities.speculative_verify = true;
     capabilities.speculative_draft = true;

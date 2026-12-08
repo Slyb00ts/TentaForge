@@ -271,6 +271,8 @@ enum PerLayerProjection {
 #[path = "dense_gemma4_dflash.rs"]
 mod dflash;
 pub(crate) use dflash::Gemma4Drafter;
+#[cfg(test)]
+pub(crate) use dflash::test_drafter;
 pub use dflash::{gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes};
 
 /// The step buffers of the program, `max_rows` rows each.

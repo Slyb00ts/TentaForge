@@ -1271,6 +1271,48 @@ pub(crate) const fn own_end_offered(sharing: bool, predicates: u64, windowed: bo
 
 /// **Whether a capability blob's predicate bits declare `predicate`**: its mask, `1 << bit()`.
 #[must_use]
+/// **A model's side rows where the device reads them** (ABI 78): `None` unless the device declares `step-side-rows`
+/// beside a bound model whose step reads side rows ([`crate::side_rows::side_rows_of`]); `Some(Err)` names why such a
+/// model's rows cannot be read.
+pub(crate) fn side_rows_offered(
+    predicates: u64,
+    bound: bool,
+    model: Option<&crate::model::AdmittedModel>,
+) -> Option<Result<tenta_pool_runtime::side_rows::NgramSideRows, String>> {
+    if !bound
+        || !declares_predicate(
+            predicates,
+            tenta_device::plugin::groups::CapabilityPredicate::StepSideRows,
+        )
+    {
+        return None;
+    }
+    crate::side_rows::side_rows_of(model?)
+        .map_err(|refusal| refusal.to_string())
+        .transpose()
+}
+
+/// The keys of a prompt word's rows: each chunk's tokens at their positions, in the word's order.
+fn side_steps_of(
+    inputs: &[tenta_device::plugin::repr::PrefillChunkInput<'_>],
+) -> Vec<BatchedStepRepr> {
+    inputs
+        .iter()
+        .flat_map(|input| {
+            input
+                .tokens
+                .iter()
+                .zip(input.first_position..)
+                .map(|(token, position)| BatchedStepRepr {
+                    struct_size: std::mem::size_of::<BatchedStepRepr>(),
+                    slot: input.slot,
+                    token: *token,
+                    position,
+                })
+        })
+        .collect()
+}
+
 pub(crate) const fn declares_predicate(
     predicates: u64,
     predicate: tenta_device::plugin::groups::CapabilityPredicate,
@@ -3317,6 +3359,11 @@ pub struct AdapterModelStepExecutor {
     landed: Option<(Vec<ChainEntry>, Vec<ChainPick>)>,
     /// Whether the backend offers group 41, discovered as [`Self::greedy_offered`] is.
     chained_offered: Option<bool>,
+    /// **The host's side rows of a step** (ABI 78, group 50; `None` where the device declares no `step-side-rows` or
+    /// the model reads none): each seat's n-gram record and the table's reader, staged before every row-carrying step
+    /// word and committed once it answered. `Err` names why a model that reads them could not be read (every step of
+    /// it refused by that name).
+    side_rows: Option<Result<tenta_pool_runtime::side_rows::NgramSideRows, String>>,
     /// Whether the backend offers group 41's chained sampled picks (ABI 70, `chained-sampled`) for this model, discovered
     /// as [`Self::chained_offered`] is at the first round with a sampled seat, or `false` from a `BUSY` that carries
     /// the record `CHAINED_PICKS_ABSENT` (a model whose engine draws no chained sampled pick).
@@ -3688,7 +3735,12 @@ impl AdapterModelStepExecutor {
             // the round is enqueued and this returns; the first word that reaches the backend or
             // reads a row collects it and holds its rows by the tail the synchronous road uses
             // below. Members of a group across processes keep the synchronous word.
-            if self.async_steps && self.async_offered != Some(false) && !self.timing_free_policy {
+            // (a step that reads side rows is collected in its own word: its seats' records advance once it answered)
+            if self.async_steps
+                && self.async_offered != Some(false)
+                && !self.timing_free_policy
+                && self.side_rows.is_none()
+            {
                 let ticket = self.next_ticket;
                 self.next_ticket = self.next_ticket.wrapping_add(1);
                 match self.resources.execution().enqueue_step_rows(
@@ -3775,10 +3827,12 @@ impl AdapterModelStepExecutor {
             return Ok(0);
         }
         let dispatched = std::time::Instant::now();
+        let side = self.stage_side_rows(&encoded)?;
         let rows = self
             .resources
             .execution()
             .decode_batched(self.resources.executable(), &seat, &encoded, &mut presence)
+            .inspect(|_| self.commit_side_rows(side))
             .map_err(|refusal| {
                 // Nothing is dropped here: [`Self::pool_ran_dry`], which every arm's
                 // [`Self::step_refusal`] goes through, drops the kept figures before it reads the
@@ -3991,6 +4045,7 @@ impl AdapterModelStepExecutor {
             chained: None,
             landed: None,
             chained_offered: None,
+            side_rows: None,
             chained_sampled_offered: None,
             soft_cap_offered: false,
             chained_greedy: true,
@@ -4257,6 +4312,34 @@ impl AdapterModelStepExecutor {
                 predicates,
                 tenta_device::plugin::groups::CapabilityPredicate::PromptChunkRun,
             );
+        // **Group 50 the same way** (ABI 78): asked only of a device that declares it, for a model whose step reads side
+        // rows; every other model's steps carry none.
+        built.side_rows = side_rows_offered(
+            predicates,
+            built.model_binding.is_some(),
+            built.model.as_deref(),
+        )
+        .map(|side| {
+            side.and_then(|side| {
+                if built.prefill_rows_offered {
+                    Ok(side)
+                } else {
+                    Err(
+                        "a device that reads side rows takes a prompt through group 31's rows"
+                            .to_owned(),
+                    )
+                }
+            })
+        });
+        if built.side_rows.is_some() {
+            // **The host knows every token it stages**: no chained round (the device picks a step's token the host has
+            // not seen), no speculation and no chunk run (whose partial answer would leave a seat's record between
+            // chunks) for such a model
+            built.chained_offered = Some(false);
+            built.chained_sampled_offered = Some(false);
+            built.verify_offered = false;
+            built.chunk_run_offered = false;
+        }
         built.tell(&ExecutorEvent::RecyclesBlocks {
             recycles: built.pool_blocks().is_some(),
         });
@@ -4790,6 +4873,7 @@ impl AdapterModelStepExecutor {
                     | tenta_device::plugin::error::RefusalCode::MISSING_OUTPUT
             )
         };
+        let side = self.stage_side_rows(steps)?;
         // **Through a ticket** when asked for and offered: the same step accepted and collected, the
         // rows and the refusals the synchronous word's (ADR-0064). A backend without the group is
         // latched and the word below runs.
@@ -4841,6 +4925,7 @@ impl AdapterModelStepExecutor {
         match answer {
             Ok(written) => {
                 self.step_rows_offered = Some(true);
+                self.commit_side_rows(side);
                 Ok(Some(written))
             }
             Err(refusal) if self.step_rows_offered.is_none() && absent(&refusal) => {
@@ -4912,6 +4997,7 @@ impl AdapterModelStepExecutor {
         if self.greedy_offered == Some(false) {
             return Ok(None);
         }
+        let side = self.stage_side_rows(steps)?;
         let answer = self.resources.execution().step_greedy(
             self.resources.executable(),
             seat,
@@ -4932,6 +5018,7 @@ impl AdapterModelStepExecutor {
         match answer {
             Ok(written) => {
                 self.greedy_offered = Some(true);
+                self.commit_side_rows(side);
                 let flagged = picks.iter().filter(|flag| **flag == 1).count();
                 crate::no_number_rows::picks(
                     "step_greedy",
@@ -5911,6 +5998,7 @@ impl AdapterModelStepExecutor {
         if self.sampled_offered == Some(false) {
             return Ok(None);
         }
+        let side = self.stage_side_rows(steps)?;
         let answer = self.resources.execution().step_sampled(
             self.resources.executable(),
             seat,
@@ -5933,6 +6021,7 @@ impl AdapterModelStepExecutor {
         match answer {
             Ok(written) => {
                 self.sampled_offered = Some(true);
+                self.commit_side_rows(side);
                 Ok(Some(written))
             }
             Err(refusal) if self.sampled_offered.is_none() && absent(&refusal) => {
@@ -7576,6 +7665,59 @@ impl AdapterModelStepExecutor {
     /// The context of [`Self::workspace_seat`].
     fn workspace_seat_context(&self) -> ServingResult<SeatContextRepr> {
         self.seat_context(self.workspace_seat()?)
+    }
+
+    /// **The side rows of a step word's rows, staged on the workspace before the word** (ABI 78, group 50): `None`
+    /// where the model reads none; otherwise the records the stage advances, committed by [`Self::commit_side_rows`]
+    /// once the word answered (a refused word commits nothing, and the next stage replaces this one on the device).
+    ///
+    /// The seam of the overlap is [`tenta_pool_runtime::side_rows::NgramSideRows::plan`] and `read`: a road whose next
+    /// step's tokens are known while the current step runs reads them there; this one reads before each word.
+    fn stage_side_rows(
+        &mut self,
+        steps: &[BatchedStepRepr],
+    ) -> ServingResult<Option<tenta_pool_runtime::side_rows::PendingHistories>> {
+        const SUBJECT: &str = "staging a step's side rows";
+        let staged = match self.side_rows.as_mut() {
+            None => return Ok(None),
+            Some(Err(why)) => {
+                return Err(ServingRefusal::ExecutorRefused {
+                    subject: SUBJECT,
+                    reason: why.clone(),
+                });
+            }
+            Some(Ok(side)) => {
+                let keys: Vec<tenta_device::plugin::repr::SideRowKey> = steps
+                    .iter()
+                    .map(|step| tenta_device::plugin::repr::SideRowKey {
+                        slot: step.slot,
+                        token: step.token,
+                        position: step.position,
+                    })
+                    .collect();
+                side.stage(&keys)
+                    .map_err(|refusal| ServingRefusal::ExecutorRefused {
+                        subject: SUBJECT,
+                        reason: refusal.to_string(),
+                    })?
+            }
+        };
+        let workspace = self.workspace_seat_context()?;
+        self.resources
+            .execution()
+            .stage_side_rows(&workspace, &staged.rows)
+            .map_err(|refusal| plugin_refused(SUBJECT, &refusal))?;
+        Ok(Some(staged.histories))
+    }
+
+    /// **The word that read a stage answered**: its seats' n-gram records advance.
+    fn commit_side_rows(
+        &mut self,
+        staged: Option<tenta_pool_runtime::side_rows::PendingHistories>,
+    ) {
+        if let (Some(histories), Some(Ok(side))) = (staged, self.side_rows.as_mut()) {
+            side.commit(histories);
+        }
     }
 
     /// One `acquire_seat` word, named at the workspace (slot zero is the workspace's address).
@@ -9630,6 +9772,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let retired = self.resources.execution().retire_seat(&seat);
         if retired.is_ok() {
             self.acquired.borrow_mut().remove(&slot.get());
+            if let Some(Ok(side)) = self.side_rows.as_mut() {
+                side.release(slot.get());
+            }
         }
         self.forget_slot(slot);
         retired.map_err(|refusal| plugin_refused("retiring a seat", &refusal))
@@ -9804,6 +9949,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         match self.resources.execution().release_seat(&seat) {
             Ok(()) => {
                 self.forget_slot(slot);
+                if let Some(Ok(side)) = self.side_rows.as_mut() {
+                    side.release(slot.get());
+                }
                 Ok(())
             }
             Err(refusal) => {
@@ -10007,6 +10155,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             scope,
         )?;
         let answer = self.resources.execution().publish_prefix(&share);
+        if let (Ok(1), Some(Ok(side))) = (&answer, self.side_rows.as_mut()) {
+            side.publish(slot.get(), positions as u64, handle);
+        }
         answer.map(|published| published == 1).map_err(|refusal| {
             self.forget_capacity();
             plugin_refused("publishing a prefix", &refusal)
@@ -10035,6 +10186,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         )?;
         let answer = self.resources.execution().attach_prefix(&share);
         self.forget_slot(slot);
+        if let (Ok(attached), Some(Ok(side))) = (&answer, self.side_rows.as_mut())
+            && *attached != 0
+        {
+            side.attach(slot.get(), handle, *attached);
+        }
         answer
             .map(|attached| usize::try_from(attached).unwrap_or(0))
             .map_err(|refusal| {
@@ -10904,6 +11060,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             tenta_device::plugin::repr::PrefixShareRepr::SCOPE_CONTEXT,
         )?;
         let answer = self.resources.execution().drop_prefix(&share);
+        if let Some(Ok(side)) = self.side_rows.as_mut() {
+            side.drop_handle(handle);
+        }
         self.capacity.replace(None);
         if answer.is_err() {
             self.forget_capacity();
@@ -10949,6 +11108,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         };
         let prefix = self.prefix_context(slot, handle, parked, 0, 0)?;
         let answer = self.resources.execution().park_prefix(&prefix);
+        // (a parked seat's n-gram record leaves with it, kept under its handle where the seat stands)
+        if let (Ok(1), Some(Ok(side))) = (&answer, self.side_rows.as_mut()) {
+            side.publish(slot.get(), parked as u64, handle);
+        }
         // The store's room moved, or a refusal may have moved it: the next reader asks.
         self.capacity.replace(None);
         let landed = answer.map(|landed| landed == 1).map_err(|refusal| {
@@ -10974,6 +11137,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let prefix = self.prefix_context(slot, handle, 0, 0, 0)?;
         let answer = self.resources.execution().unpark_prefix(&prefix);
         self.forget_slot(slot);
+        if let (Ok(positions), Some(Ok(side))) = (&answer, self.side_rows.as_mut())
+            && *positions != 0
+        {
+            side.attach(slot.get(), handle, *positions);
+            side.drop_handle(handle);
+        }
         let positions = answer.map_err(|refusal| {
             self.forget_capacity();
             plugin_refused("unparking a prefix", &refusal)
@@ -11000,6 +11169,9 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.parked_ahead.retain(|(held, _, _)| *held != handle);
         let prefix = self.prefix_context(RequestSlotId::new(0), handle, 0, 0, 0)?;
         let answer = self.resources.execution().drop_parked_prefix(&prefix);
+        if let Some(Ok(side)) = self.side_rows.as_mut() {
+            side.drop_handle(handle);
+        }
         self.capacity.replace(None);
         answer.map(|held| held == 1).map_err(|refusal| {
             self.forget_capacity();
@@ -12141,6 +12313,7 @@ impl AdapterModelStepExecutor {
             .collect();
         guard_row_tails(&mut buffers);
         let mut answers = vec![GreedyPickRepr::default(); flagged];
+        let side = self.stage_side_rows(&side_steps_of(&inputs))?;
         let started = std::time::Instant::now();
         let span = hot_trace::Span::start();
         let answer = {
@@ -12185,6 +12358,9 @@ impl AdapterModelStepExecutor {
         }
         if flagged > 0 && answer.is_ok() {
             self.greedy_offered = Some(true);
+        }
+        if answer.is_ok() {
+            self.commit_side_rows(side);
         }
         if matches!(answer, Ok(written) if written as usize == deciding) {
             if flagged > 0 {

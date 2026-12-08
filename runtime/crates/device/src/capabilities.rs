@@ -287,6 +287,9 @@ pub struct DeviceCapabilities {
     /// **ABI 76: regions the backend lends the host** (`lend_region`, group 49, ADR-0013 amendment of 2026-12-08 on lent
     /// regions). Declared only beside `prefix_transfer_async`; a worker-hosted plugin declares it absent.
     pub region_lending: bool,
+    /// **ABI 78: the host's side rows of a step** (`stage_side_rows`, group 50, ADR-0013 amendment of 2026-12-08 on step
+    /// side rows). Declared only beside `model_step_rows`, by a backend that serves schedule class 5.
+    pub step_side_rows: bool,
     /// **ABI 73: a prefix handle attaches only at its own end** (ADR-0013 amendment of 2026-12-05 on handles at their
     /// own end): the device holds a windowed lane as a ring, and a handle keeps of it the blocks its end reads. Declared
     /// only beside `cache_sharing`.
@@ -406,6 +409,7 @@ impl DeviceCapabilities {
             sampled_soft_cap: false,
             prompt_chunk_run: false,
             region_lending: false,
+            step_side_rows: false,
             prefix_at_own_end: false,
             sampled_rows: false,
             speculative_sampling: false,
