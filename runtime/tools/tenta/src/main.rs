@@ -12336,8 +12336,11 @@ fn one_budget_applies(
         && host.declares_seat_lifecycle()?
         && host.declares_one_budget_pool()?;
     // **under one byte budget the host key/value store streams the overflow** (AMD's decision (d) of 2026-11-16): a pool
-    // stretched into host memory by `--kv-in-host` is gone, refused by name rather than kept beside the store
-    if applies && declared_kv_in_host(arguments)?.is_some() {
+    // stretched into host memory by `--kv-in-host` is gone, refused by name rather than kept beside the store, a model's
+    // own `--kv-in-host NAME=SIZE` too (the several-model road declares no allowance there, `several_models_kv_in_host`)
+    if applies
+        && (declared_kv_in_host(arguments)?.is_some() || !arguments.kv_in_host_named.is_empty())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "--kv-in-host: the host key/value store streams the overflow under one byte budget; --kv-in-host is gone",
@@ -14422,7 +14425,10 @@ fn execute_serve(
             .map(|((declared, mixed, artifact), split)| {
                 Ok(HostDemand::new(
                     declared.name.clone(),
-                    declared_kv_in_host_of(arguments, &declared.name)?,
+                    several_models_kv_in_host(
+                        one_budget,
+                        declared_kv_in_host_of(arguments, &declared.name)?,
+                    ),
                     declared_host_budget(arguments, declared)?,
                     *split,
                     prefix_store_host_bound(
@@ -15046,23 +15052,26 @@ fn several_models_kv_host_stores(
     let Some(ceiling) = memory_ceiling::ram().and_then(|ram| ram.bytes()) else {
         return Ok(none);
     };
-    let swap = swap_host_bytes(arguments)?;
-    let cache = cache_tier_host_bytes(arguments)?;
-    let snapshots = snapshot_store_host_bytes(arguments)?;
-    // (the process's own memory is not a tier and comes off no ceiling, the owner's three tiers of 2026-11-21)
-    let mut held = host.planned_drafter_host();
-    for (((_, _, artifact), weights), allowance) in
-        admitted.iter().zip(weights_in_host).zip(allowances)
-    {
-        held = held
-            .saturating_add(*weights)
-            .saturating_add(*allowance)
-            .saturating_add(swap)
-            .saturating_add(cache);
-        if artifact.shape().recurrence_present != 0 {
-            held = held.saturating_add(snapshots);
-        }
-    }
+    let held = host_parts_beside_the_kv_store(
+        host.planned_drafter_host(),
+        &admitted
+            .iter()
+            .zip(weights_in_host)
+            .zip(allowances)
+            .map(|(((_, _, artifact), weights), allowance)| {
+                (
+                    *weights,
+                    *allowance,
+                    artifact.shape().recurrence_present != 0,
+                )
+            })
+            .collect::<Vec<_>>(),
+        (
+            swap_host_bytes(arguments)?,
+            cache_tier_host_bytes(arguments)?,
+            snapshot_store_host_bytes(arguments)?,
+        ),
+    );
     let left = ceiling.saturating_sub(held);
     // **by need, not equally** (the coordinator's decision of 2026-11-19 after AMD's 27B beside the 0.8B: the 0.8B held
     // the same 10 GB as the 27B, host memory the 27B could stream into): each holder's need is what one whole window of
@@ -15111,6 +15120,39 @@ fn several_models_kv_host_stores(
     );
     memory_ceiling::note_kv_host_store(total, given.len() as u64);
     Ok(store_shares)
+}
+
+/// **A model's host allowance under several models of one card** (`--kv-in-host`, the slice after D2): the operator's
+/// figure, or `None` for an equal part of the host tier, as it always was; **none under one byte budget**, the one-model
+/// road's rule (AMD's decision (d) of 2026-11-16): the host key/value store (role 19) streams what the card's blocks do
+/// not hold, so no pool is stretched into host memory, and no backend draws on an allowance there (AMD's engines cut
+/// their pool from `P`, NVIDIA reads none). An allowance divided there anyway was the whole host tier less the stores'
+/// defaults, counted as held beside the store ([`host_parts_beside_the_kv_store`]), so the store was cut to the ceiling
+/// less the tier, the 2 GiB reserve and the driver's headroom: 2.68 GB for Gemma 4 31B beside Qwen3.5 0.8B on one AMD
+/// card from 33.7 to 38.8 GB available (`evidence/TF-P02-104/several-models-host-store-floor-20261208.md`).
+const fn several_models_kv_in_host(one_budget: bool, written: Option<u64>) -> Option<u64> {
+    if one_budget { Some(0) } else { written }
+}
+
+/// **The host parts `--ram` holds beside several models' host key/value store** ([`several_models_kv_host_stores`]):
+/// the drafters' host part, and for each model (`weights` in host memory, its host `allowance`, whether its shape
+/// recurs) those two, its swap store and its prefix cache's memory tier, and its snapshot store where it recurs
+/// (`stores`: `[swap, cache, snapshots]`, each a model's). The process's own memory is not a tier and comes off no
+/// ceiling (the owner's three tiers of 2026-11-21).
+fn host_parts_beside_the_kv_store(
+    drafter: u64,
+    models: &[(u64, u64, bool)],
+    (swap, cache, snapshots): (u64, u64, u64),
+) -> u64 {
+    models
+        .iter()
+        .fold(drafter, |held, (weights, allowance, recurs)| {
+            held.saturating_add(*weights)
+                .saturating_add(*allowance)
+                .saturating_add(swap)
+                .saturating_add(cache)
+                .saturating_add(if *recurs { snapshots } else { 0 })
+        })
 }
 
 /// **Which of several models on one card are offered a share of the host key/value store** (role 19): each model
@@ -25100,7 +25142,7 @@ mod tests {
              KvPoolSize::FitBudget(*share), 0, ) }) .collect::<io::Result<Vec<_>>>()?;",
             "let host_demands = admitted .iter() .zip(&splits) .map(|((declared, mixed, \
              artifact), split)| { Ok(HostDemand::new( declared.name.clone(), \
-             declared_kv_in_host_of(arguments, &declared.name)?, \
+             several_models_kv_in_host( one_budget, declared_kv_in_host_of(arguments, &declared.name)?, ), \
              declared_host_budget(arguments, declared)?, *split, prefix_store_host_bound( \
              arguments, host_store_of(true, *mixed, artifact.shape().recurrence_present != 0), )?, )) }) \
              .collect::<io::Result<Vec<_>>>()?; let allowances = \
@@ -27822,6 +27864,81 @@ mod ",
             .expect("the store's cut")
             .1;
         assert!(stores.contains("|| arguments.devices.len() > 1"));
+    }
+
+    /// **Several models under one byte budget hand no host allowance beside their host key/value store** (Gemma 4 31B
+    /// beside Qwen3.5 0.8B on one AMD card, 2026-12-08, the `series-card0` start's figures: a 34.93 GB default `--ram`
+    /// over 38.81 GB available, each model's swap store and prefix cache's memory tier at their cut defaults). The equal
+    /// part of the host tier an allowance was handed is the tier less the stores and the headroom, 4,751,120,147 B a
+    /// model, and counted beside the store it left the store the 2 GiB reserve and the 512 MiB headroom whatever was
+    /// available; under one byte budget no allowance is divided (no pool is stretched into host memory), so the store
+    /// keeps what the ceiling leaves past the stores.
+    ///
+    /// **Mutation (run).** Answer the written figure under one budget in `several_models_kv_in_host`: each model is
+    /// handed 4,751,120,147 B, the store's room is 2.5 GiB, and this fails.
+    #[test]
+    fn several_models_under_one_budget_hand_no_allowance_beside_the_host_store() {
+        let ceiling = 34_926_022_656_u64;
+        let (swap, cache) = (8_121_224_215_u64, 3_248_489_686_u64);
+        let mut reports = qwen_reports();
+        reports.capabilities.host_free = 33_241_960_448;
+        let (blocks, working) = &reports.models[0];
+        let split = weights_split_of_reports(
+            &reports.capabilities,
+            blocks,
+            working,
+            reports.floor_seats(1),
+            reports.window().expect("a window"),
+            1 << 30,
+            WeightsOnCard::Fit,
+            KvPoolSize::FitDevice,
+            0,
+        )
+        .expect("a split");
+        assert_eq!(split.in_host(), 0, "both models' weights are on the card");
+        let room = |one_budget: bool| {
+            let demands = ["default", "small"].map(|name| {
+                HostDemand::new(
+                    name.to_owned(),
+                    several_models_kv_in_host(one_budget, None),
+                    None,
+                    split,
+                    swap + cache,
+                )
+            });
+            let allowances = divided_host_allowances_of_report(
+                &reports.capabilities,
+                &SystemMemory::from_os_available(ceiling),
+                &demands,
+            )
+            .expect("the host tier divided");
+            let held = host_parts_beside_the_kv_store(
+                0,
+                &allowances
+                    .iter()
+                    .map(|allowance| (0, *allowance, false))
+                    .collect::<Vec<_>>(),
+                (swap, cache, 0),
+            );
+            (allowances, ceiling.saturating_sub(held))
+        };
+        // a server of a budget a model keeps the equal part, and that part is what left the store its floor
+        assert_eq!(
+            room(false),
+            (vec![4_751_120_147; 2], (2 << 30) + (512 << 20)),
+            "the per-model-budget division as the start line printed it"
+        );
+        assert_eq!(
+            room(true),
+            (vec![0; 2], ceiling - 2 * (swap + cache)),
+            "under one byte budget the store keeps what the stores leave of the ceiling, 12.19 GB"
+        );
+        // the operator's written figure stands where each model has its own budget
+        assert_eq!(
+            several_models_kv_in_host(false, Some(1 << 30)),
+            Some(1 << 30)
+        );
+        assert_eq!(several_models_kv_in_host(true, Some(1 << 30)), Some(0));
     }
 
     /// **The idle demotion timers are thirty minutes each unless written, `off` disables either** (the owner's order of
