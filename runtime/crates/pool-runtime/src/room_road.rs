@@ -841,7 +841,9 @@ impl SeatPool {
     /// budget): each strictly below the seat's keep tail, every row the same logical sequence read
     /// in place. Answers the blocks moved: nothing for a pool without a store, a pinned seat (ABI
     /// 53), a seat a transfer holds (ABI 54/55), a seat holding no more than its tail or a chained
-    /// pass in flight; fewer where the store is full.
+    /// pass in flight; fewer where the store is full. **On a pool of ring lanes** (Gemma 4) only the
+    /// seat's full lanes are visited, its rings stay on the card, and a seat whose full lanes hold a
+    /// promise of the card alone gives nothing (ADR-0069 amendment of 2026-12-08).
     ///
     /// **Beside another workspace of the card** the word's purpose is room on the card's ledger, so
     /// the pool then trims its shared tail ([`Self::give_back_after_a_spill`]) and the answer counts
@@ -860,9 +862,8 @@ impl SeatPool {
         seat: usize,
         blocks: usize,
     ) -> Result<usize, H::Error> {
-        // **every lane of the seat** (`SeatLanes::lane_regions`; one lane: the seat's region), a live ring skipped by
-        // the table where several regions are visited
-        let regions: Vec<usize> = host
+        // **every lane of the seat** (`SeatLanes::lane_regions`; one lane: the seat's region) is asked for a pin
+        let lanes: Vec<usize> = host
             .pool_mut()
             .lanes
             .lane_regions(seat)
@@ -874,7 +875,7 @@ impl SeatPool {
             if pool.extents.is_none()
                 || !pool.table.has_store()
                 || blocks == 0
-                || regions.iter().any(|&region| pool.kv_use.is_pinned(region))
+                || lanes.iter().any(|&region| pool.kv_use.is_pinned(region))
             {
                 return Ok(0);
             }
@@ -883,6 +884,27 @@ impl SeatPool {
             return Ok(0);
         }
         let (prefix, rule) = device_facts(host);
+        // **the word spills a seat's full lanes, its rings stay on the card** (ADR-0069 amendment of 2026-12-08, the
+        // spill word on ring lanes): a ring is bounded (81 blocks a 31B ring at the prompt word) and its whole window is
+        // read at every step, so an idle seat's rings move only with the seat whole (the ladder's R1, a seat image);
+        // its full lanes, the bulk of a long context, give the room. A seat whose full lanes hold a promise of the card
+        // alone gives nothing: no store slot was counted as its room, so its blocks could not fill back for its next
+        // step (`BlockTable::promised_from_the_card_alone`); an idle seat and a seat promised past the card give
+        let regions: Vec<usize> = {
+            let pool = host.pool_mut();
+            let rings = pool.lanes.lanes() > 1;
+            (0..pool.lanes.lanes())
+                .filter(|&lane| !rings || pool.lanes.window(lane).is_none())
+                .map(|lane| pool.lanes.region(seat, lane))
+                .collect()
+        };
+        if regions
+            .iter()
+            .any(|&region| host.pool_mut().table.promised_from_the_card_alone(region))
+        {
+            eprintln!("{prefix} spill_seat seat={seat} moved=0 reason=promised-from-the-card");
+            return Ok(0);
+        }
         // **beside a chained pass nothing moves** (as for every relocation): the chained step reads
         // rows and blocks the spill would rewrite, and its pick is the host's to collect. The host
         // asks again at its next round boundary; under `--speculation off` a seat chains every

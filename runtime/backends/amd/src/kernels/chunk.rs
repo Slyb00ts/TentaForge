@@ -3234,19 +3234,13 @@ impl NativePrefillEngine {
     }
 
     /// **Spills up to `blocks` of `seat`'s oldest unshared card blocks to the host store** (the
-    /// host's `spill_seat` word, `SeatPool::spill_seat_on_word`); the blocks planned.
+    /// host's `spill_seat` word, `SeatPool::spill_seat_on_word`); the blocks planned. On a pool of
+    /// ring lanes (Gemma 4) the shared word spills the seat's full lanes and keeps its rings on the
+    /// card (ADR-0069 amendment of 2026-12-08).
     ///
     /// # Errors
     /// A card that refuses a wait, a copy or a row.
     pub(crate) fn spill_seat_on_word(&mut self, seat: usize, blocks: usize) -> io::Result<usize> {
-        // **a pool of ring lanes spills nothing on the word yet** (ADR-0069 amendment of 2026-12-05: its roads are not
-        // carried): the word is advisory, so it answers no block moved, never a refusal the host reads as a lost device
-        if self.pool.lanes.lanes() > 1 {
-            eprintln!(
-                "tenta-backend-amd spill_seat seat={seat} moved=0 reason=ring-lanes-spill-nothing-yet"
-            );
-            return Ok(0);
-        }
         tenta_pool_runtime::SeatPool::spill_seat_on_word(
             &mut crate::kernels::schedule::AmdPoolHost(self),
             seat,

@@ -240,6 +240,55 @@ fn lane_roads_the_spill_word_and_the_pin_take_every_lane() {
     assert_eq!(SeatPool::spill_seat_on_word(&mut host, 1, 4), Ok(0));
 }
 
+/// **The host's spill word on ring lanes spills a seat's full lane and keeps its ring on the card** (ADR-0069 amendment of
+/// 2026-12-08, the spill word on ring lanes): seat 0 is a ring (region 0) and a full lane (region 1), each holding four
+/// blocks past its keep tail, on a table that promises from the card. Promised within the card the seat gives nothing
+/// (its promise counted no store slot); promised past the card its full lane gives two of the two asked; idle, its full
+/// lane gives its last two and its ring none, whatever is asked.
+///
+/// **Mutation caught:** the word visiting the ring (an idle seat's ring spilled), or a seat promised from the card alone
+/// spilled (its blocks then fill back from room its promise never counted).
+#[test]
+fn lane_roads_the_spill_word_keeps_the_rings_and_a_card_promise() {
+    let keep = fresh([0, 0, 0, 0], None).constants.keep_tail_blocks();
+    let mut host = two_lanes(
+        fresh([keep + 4, keep + 4, 0, 0], Some(SpillRoad::Compute)),
+        [Some(64), None],
+        &[],
+    );
+    host.pool.extents = Some(KvExtents {
+        extent_blocks: 4,
+        slack_blocks: 0,
+        extents: 4,
+        pool_blocks: 16,
+        backed: 4,
+        host_extents: 4,
+    });
+    table(&mut host).hold_ring_on_card(0).expect("a ring");
+    table(&mut host).hold_ring_on_card(2).expect("a ring");
+    table(&mut host).promise_the_store_past_the_card();
+    // within the card: nothing
+    table(&mut host)
+        .reserve_together(&[(0, 64), (1, 64)])
+        .expect("within the card");
+    assert!(table(&mut host).promised_from_the_card_alone(1));
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 0, 8), Ok(0));
+    assert_eq!((stored(&host, 0), stored(&host, 1)), (0, 0));
+    // past the card: its full lane gives
+    table(&mut host)
+        .reserve_together(&[(0, 64), (1, 256)])
+        .expect("past the card");
+    assert!(table(&mut host).promised_past_the_card(1));
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 0, 2), Ok(2));
+    assert_eq!((stored(&host, 0), stored(&host, 1)), (0, 2));
+    // idle: the rest of its full lane, never its ring
+    table(&mut host)
+        .reserve_together(&[(0, 0), (1, 0)])
+        .expect("released");
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 0, 8), Ok(2));
+    assert_eq!((stored(&host, 0), stored(&host, 1)), (0, 4));
+}
+
 /// **A move holds a seat, every lane of it, on every road that reads a table region** (the review of 99fcb9fe8): with
 /// seat 1 (regions 2 and 3) held by a move, the watermark spills only seat 0's lanes, a spill of seat 1's lane planned
 /// before the move commits nothing, and a write into that lane waits for the move.

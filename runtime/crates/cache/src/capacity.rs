@@ -1605,6 +1605,20 @@ impl BlockTable {
                 free,
             });
         }
+        // **on a table that promises from the card, the card alone holds the promises within it** (the review of
+        // 2026-12-08): the store's free slots are room for the regions promised past the card only
+        // ([`Self::card_taken`]), so a limit that left a seat the card was promised whole short of its card blocks is
+        // refused, as [`Self::promise_room`] would have refused that promise under it
+        if self.card_only && limit < self.limit {
+            let card = self.free.len().saturating_sub(pool - limit);
+            let taken = self.card_taken(usize::MAX);
+            if taken > card {
+                return Err(CapacityRefusal::PoolExhausted {
+                    wanted: taken,
+                    free: card,
+                });
+            }
+        }
         self.limit = limit;
         Ok(())
     }
@@ -2089,19 +2103,7 @@ impl BlockTable {
             .map(|(_, (reserved, filled))| reserved.saturating_sub(*filled))
             .sum();
         if self.card_only && self.past_card.binary_search(&index).is_err() {
-            // (the regions promised past the card take of the card only what the store's free slots cannot hold of
-            // their unmapped promise: taken whole, a seat's own ring found no block beside its full lane's promise)
-            let past: usize = self
-                .past_card
-                .iter()
-                .filter(|&&other| other != index)
-                .map(|&other| {
-                    let reserved = self.reserved.get(other).copied().unwrap_or(0);
-                    reserved.saturating_sub(self.filled.get(other).copied().unwrap_or(0))
-                })
-                .sum();
-            let taken = promised - past + past.saturating_sub(self.store_free.len());
-            return (self.free_blocks().saturating_sub(taken), 0);
+            return (self.free_blocks().saturating_sub(self.card_taken(index)), 0);
         }
         let free = self.free_blocks() + self.store_free.len();
         if self.deep_slots == 0 {
@@ -2456,6 +2458,40 @@ impl BlockTable {
             .is_ok_and(|region| self.past_card.binary_search(&region.index()).is_ok())
     }
 
+    /// **Whether `region` holds a promise of the card alone** ([`Self::promise_the_store_past_the_card`]): a promise on
+    /// a table that promises from the card that is not past it. No store slot was counted as its room, so the host's
+    /// spill word (ABI 56) moves none of its blocks: they would have to fill back to the card before its next step from
+    /// room its promise never counted. False on every other table and for a region with no promise.
+    #[must_use]
+    pub fn promised_from_the_card_alone(&self, region: usize) -> bool {
+        self.card_only
+            && self.geometry.region(region).is_ok_and(|region| {
+                let index = region.index();
+                self.reserved.get(index).copied().unwrap_or(0) != 0
+                    && self.past_card.binary_search(&index).is_err()
+            })
+    }
+
+    /// **What the promises of every region but `index` take of the card** on a table that promises from it
+    /// ([`Self::promise_the_store_past_the_card`]): every unmapped promise, but of the regions promised past the card
+    /// only what the store's free slots cannot hold (taken whole, a seat's own ring found no block beside its full lane's
+    /// promise). `usize::MAX` leaves no region out.
+    fn card_taken(&self, index: usize) -> usize {
+        let (mut within, mut past) = (0_usize, 0_usize);
+        for (other, (reserved, filled)) in self.reserved.iter().zip(&self.filled).enumerate() {
+            if other == index {
+                continue;
+            }
+            let unmapped = reserved.saturating_sub(*filled);
+            if self.past_card.binary_search(&other).is_ok() {
+                past += unmapped;
+            } else {
+                within += unmapped;
+            }
+        }
+        within + past.saturating_sub(self.store_free.len())
+    }
+
     /// Puts region `index` in or out of [`Self::past_card`].
     fn set_past_card(&mut self, index: usize, past: bool) {
         match (self.past_card.binary_search(&index), past) {
@@ -2509,9 +2545,15 @@ impl BlockTable {
         // **a seat whose whole need passes the card is promised the store** (ADR-0069 amendment of 2026-12-08) on a table
         // that promises from the card: its lanes that are not rings, for the life of their promise; the rings stay the
         // card's, and a seat the card could hold whole is promised from it alone, as before
+        // **decided once a seat** (the review of 2026-12-08): a seat promised past the card stays so until its release,
+        // whatever its later promises ask, so a lowered ring word never puts its full lanes, their store blocks and their
+        // stage back under the card's rule, and a seat near the boundary is not read again at every promise
         let past = self.card_only && {
             let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
-            need > self.card_blocks()
+            let promised_past = needs.iter().any(|&(index, needed, ring)| {
+                needed != 0 && !ring && self.past_card.binary_search(&index).is_ok()
+            });
+            promised_past || need > self.card_blocks()
         };
         if self.card_only {
             for &(index, needed, ring) in &needs {
@@ -7379,6 +7421,122 @@ mod spill_tests {
         // and a refusal from nothing staged leaves nothing staged
         assert!(table.reserve_together(&seat(96, 32)).is_err());
         assert!(table.staged_regions().is_empty());
+    }
+
+    /// **A staged seat past the card stays staged when a lowered ring word brings its need under the card** (the review
+    /// of 2026-12-08): one seat of two full lanes and two rings on 8 card blocks, 1 store slot and a stage window of 4,
+    /// on a table that promises from the card. Ten blocks pass the card and the store: the full lanes are promised past
+    /// the card and staged. The same seat's rings lowered to a block each ask eight, which the card holds, and the seat is
+    /// still past the card and still staged; a release ends both.
+    ///
+    /// **Mutation caught:** the past-card choice read again at the lowered promise (the full lanes go back under the
+    /// card's rule and are unstaged with their blocks below the store).
+    #[test]
+    fn a_staged_seat_past_the_card_stays_staged_at_a_lowered_ring_word() {
+        let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(1).expect("a store");
+        table.add_deep_store(6).expect("deep slots");
+        table.set_stage_window(4).expect("a window");
+        table.hold_ring_on_card(2).expect("a ring");
+        table.hold_ring_on_card(3).expect("a ring");
+        table.promise_the_store_past_the_card();
+        let seat = |full: usize, ring: usize| [(0, full), (1, full), (2, ring), (3, ring)];
+        table
+            .reserve_together(&seat(48, 32))
+            .expect("ten blocks past the card");
+        assert_eq!(table.staged_regions(), [0, 1]);
+        assert!(table.promised_past_the_card(0) && table.promised_past_the_card(1));
+        // the rings lowered: eight blocks, which the card alone holds
+        table
+            .reserve_together(&seat(48, 16))
+            .expect("a lowered ring word");
+        assert_eq!(
+            table.staged_regions(),
+            [0, 1],
+            "unstaged at a lowered ring word"
+        );
+        assert!(table.promised_past_the_card(0) && table.promised_past_the_card(1));
+        assert!(!table.promised_past_the_card(2), "a ring is the card's");
+        table.reserve_together(&seat(0, 0)).expect("released");
+        assert!(table.staged_regions().is_empty());
+        assert!(!table.promised_past_the_card(0) && !table.promised_past_the_card(1));
+    }
+
+    /// **The past-card choice is made once a seat** (the review of 2026-12-08): a seat near the boundary, on 8 card
+    /// blocks and 16 store slots, is promised past the card at nine blocks; a promise of eight, then nine, then eight again
+    /// keeps it past the card each time, its full lanes' store room with it, so another seat within the card is promised
+    /// the card the past seat's store promise leaves it. Released, the seat is read anew: within the card it is the
+    /// card's alone.
+    ///
+    /// **Mutation caught:** the choice read again at each promise (the seat within the card at eight blocks, its full
+    /// lanes' unmapped promise then taken whole off the card and the second seat refused).
+    #[test]
+    fn the_past_card_choice_is_made_once_a_seat() {
+        let geometry = CacheGeometry::new(256, 6, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(16).expect("a store");
+        table.hold_ring_on_card(2).expect("a ring");
+        table.hold_ring_on_card(5).expect("a ring");
+        table.promise_the_store_past_the_card();
+        let first = |full: usize| [(0, full), (1, full), (2, 16)];
+        table.reserve_together(&first(64)).expect("nine blocks");
+        assert!(table.promised_past_the_card(0) && table.promised_past_the_card(1));
+        for full in [48, 64, 48] {
+            table.reserve_together(&first(full)).expect("re-promised");
+            assert!(
+                table.promised_past_the_card(0) && table.promised_past_the_card(1),
+                "read again at a promise of {full}"
+            );
+        }
+        // a seat within the card: its four blocks and the past seat's ring fit the card beside the past seat's full
+        // lanes, which the store holds
+        table
+            .reserve_together(&[(3, 32), (4, 16), (5, 16)])
+            .expect("a seat within the card beside the past seat's store promise");
+        table
+            .reserve_together(&[(3, 0), (4, 0), (5, 0)])
+            .expect("released");
+        table.reserve_together(&first(0)).expect("released");
+        assert!(!table.promised_past_the_card(0));
+        table.reserve_together(&first(48)).expect("seven blocks");
+        assert!(!table.promised_past_the_card(0), "within the card");
+    }
+
+    /// **A lower limit holds the promises within the card to the card** (the review of 2026-12-08): on a table that
+    /// promises from the card, a seat within it promised 6 of 8 card blocks beside 16 free store slots; a limit of 4 is
+    /// refused by the card's figure, though the store's free slots would hold the promise, and one of 6 is taken. A seat
+    /// past the card is held to the card only for what the store cannot take.
+    ///
+    /// **Mutation caught:** the store's free slots counted for a promise within the card (the limit of 4 taken), or the
+    /// past seat's whole promise counted against the card (the last limit refused).
+    #[test]
+    fn a_lower_limit_holds_the_promises_within_the_card_to_the_card() {
+        let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(16).expect("a store");
+        table.hold_ring_on_card(1).expect("a ring");
+        table.hold_ring_on_card(3).expect("a ring");
+        table.promise_the_store_past_the_card();
+        table
+            .reserve_together(&[(0, 64), (1, 32)])
+            .expect("six blocks within the card");
+        assert!(!table.promised_past_the_card(0));
+        assert_eq!(
+            table.limit_blocks(4),
+            Err(CapacityRefusal::PoolExhausted { wanted: 6, free: 4 })
+        );
+        table.limit_blocks(6).expect("the card holds the promise");
+        table.limit_blocks(8).expect("raised");
+        table.reserve_together(&[(0, 0), (1, 0)]).expect("released");
+        // past the card: ten full-lane blocks and a ring of one, the store holding all but the ring
+        table
+            .reserve_together(&[(2, 160), (3, 16)])
+            .expect("eleven blocks past the card");
+        assert!(table.promised_past_the_card(2));
+        table
+            .limit_blocks(1)
+            .expect("the store holds the full lane's promise");
     }
 
     /// **A live ring is promised from the card alone** (Gemma 4 31B's 32 clients on one R9700, 2026-12-07: thirteen seats

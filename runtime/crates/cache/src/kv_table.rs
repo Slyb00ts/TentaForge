@@ -420,6 +420,15 @@ impl KvTable {
         }
     }
 
+    /// [`BlockTable::promised_from_the_card_alone`]; never on a grid card, which has no store.
+    #[must_use]
+    pub fn promised_from_the_card_alone(&self, region: usize) -> bool {
+        match self {
+            Self::Whole(table) => table.promised_from_the_card_alone(region),
+            Self::Sliced { .. } => false,
+        }
+    }
+
     /// [`BlockTable::stage_window`]; none on a grid card.
     #[must_use]
     pub fn stage_window(&self) -> usize {
