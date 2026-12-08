@@ -4434,8 +4434,14 @@ impl Gemma4Engine {
                 .map(|segment| segment.rows)
                 .max()
                 .unwrap_or(0);
-            // (the 31B's full layers: a decode or verify wave runs the head-rows program, the shared walk's bits)
-            let attention = attention_for_rows(attention, widest);
+            // (the 31B's full layers: a decode or verify wave runs a head-rows program, the shared walk's bits, the
+            // spread one where few seats reach deep)
+            let deepest = segments
+                .iter()
+                .map(|segment| segment.first + segment.rows)
+                .max()
+                .unwrap_or(0);
+            let attention = attention_for_rows(attention, widest, (segments.len(), deepest));
             let slot_tiles = tiled_slot_tiles(attention, widest as u32);
             let records = self.records.va() + records_at as u64;
             // (it reads its records, the normed queries (and the normed keys and values beside them), the row tables and

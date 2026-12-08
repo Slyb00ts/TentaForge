@@ -895,7 +895,49 @@ pub const GEMMA4_HEAD_ROWS_ATTENTION_FP8: (&str, &str) = (
     "gemma4_attention_head_rows_full_q32_kv4_fp8_gfx1201_v1.s",
 );
 
+/// **Gemma 4 31B's full layers' decode attention over its FP8 cache, every unit of the walk a workgroup of its own**
+/// (2026-12-08): [`write_gemma4_head_rows_attention_fp8`]'s program whose eight units of the walk (four pairs over two
+/// workgroups there) are eight workgroups of one pair each, so a lone deep decode row walks its key history on four
+/// times the compute units. A unit walks the ranges it walks there (range `k` is unit `k mod 8`'s), publishes its raw
+/// sums, and the last of a tile's units folds them in that program's order ([`shared_fold`]): its four pairs a
+/// workgroup as [`walk_fold`] folds them, then its two workgroups as [`spread_fold`] does. Every row answers its bits;
+/// the AMD backend's permanent test holds the three programs to them.
+pub fn write_gemma4_head_rows_spread_attention_fp8(shape: Gemma4Attention) -> String {
+    emit_body(
+        head_rows_spread(shape.geometry()),
+        false,
+        true,
+        false,
+        true,
+        true,
+    )
+}
+
+/// A full layers' geometry with its walk's units one a workgroup: [`write_gemma4_head_rows_spread_attention_fp8`]'s.
+const fn head_rows_spread(geometry: Geometry) -> Geometry {
+    let Some(walk) = geometry.walk else {
+        return geometry;
+    };
+    Geometry {
+        walk: Some(Walk {
+            pairs: 1,
+            groups: walk.pairs * walk.groups,
+            range_tiles: walk.range_tiles,
+        }),
+        ..geometry
+    }
+}
+
+/// The kernel-forge name and source file of [`write_gemma4_head_rows_spread_attention_fp8`].
+pub const GEMMA4_HEAD_ROWS_SPREAD_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-head-rows-spread-full-q32-kv4-fp8",
+    "gemma4_attention_head_rows_spread_full_q32_kv4_fp8_gfx1201_v1.s",
+);
+
 fn gemma4_head_rows_file(geometry: Geometry) -> &'static str {
+    if geometry == head_rows_spread(GEMMA4_SHARED_SHAPE.geometry()) {
+        return GEMMA4_HEAD_ROWS_SPREAD_ATTENTION_FP8.1;
+    }
     if geometry == GEMMA4_RANK_FULL_FP8_SHAPE.geometry() {
         return GEMMA4_RANK_HEAD_ROWS_ATTENTION_FP8.1;
     }
@@ -1205,7 +1247,7 @@ fn emit_body(
             && !grid
             && geometry.key_splits == 1
             && walk.pairs.is_power_of_two()
-            && walk.pairs > 1
+            && (walk.pairs > 1 || head_rows)
             && walk.range_tiles.is_power_of_two()
             // a pair is left out of a row it saw no key of only because a hidden score is `-inf`
             // (an all-seats program's mask), so its maximum stays the walk's start
@@ -1226,7 +1268,9 @@ fn emit_body(
                 && !shared
                 && split_head
                 && radius.is_none()
-                && walk.is_some_and(|walk| walk.groups == 2)
+                && walk.is_some_and(|walk| walk.units()
+                    == GEMMA4_FULL_WALK_PAIRS * GEMMA4_FULL_WALK_GROUPS
+                    && (walk.groups == 2 || walk.pairs == 1))
                 && GROUP.is_power_of_two()
                 && GROUP < TILE),
         "a tile of a key head's query heads is the full layers' split-head spread walk over the FP8 cache"
@@ -1237,6 +1281,9 @@ fn emit_body(
     } else {
         TILE.ilog2()
     };
+    // **every unit of the walk a workgroup of its own** (the head-rows spread program): the units' sums meet in the
+    // shared walk's fold, and a unit with no range of its tile ends at once as the shared walk's does
+    let spread_units = head_rows && walk.is_some_and(|walk| walk.pairs == 1);
     // **A unit of the walk** is the split head's pair of waves, or one wave of a sliding head: its
     // ranges are walked without the pair's exchange, so a unit past its last range just stops
     let units_of_one = walk.is_some() && !split_head;
@@ -1370,6 +1417,8 @@ fn emit_body(
                 ),
                 if shared {
                     ", each key and value tile staged once through local memory for a key head's query heads"
+                } else if head_rows && walk.is_some_and(|walk| walk.pairs == 1) {
+                    ", a tile's sixteen rows a key head's query heads over two tokens, every unit of the walk a workgroup of one pair whose raw sums the last of a tile's units folds in the per-head program's order"
                 } else if head_rows {
                     ", a tile's sixteen rows a key head's query heads over two tokens (the per-head program's rows, read once a key head)"
                 } else {
@@ -1661,19 +1710,27 @@ fn emit_body(
             out.label(".Lseat_tile");
         }
         if let Some(walk) = walk
-            && shared
+            && (shared || spread_units)
         {
             out.comment("**a unit with no range of its tile ends at once**: its key tiles start past every row's last key, so");
             out.comment("it would publish an empty sum that the fold leaves out of every row; the fold counts only the units");
             out.comment("that hold a range (s58 the tile's walk end in tiles, as below; s59 the unit's first tile)");
             out.line("s_add_u32 s58, s14, s21");
-            out.line(&format!("s_add_u32 s58, s58, {}", TILE - 1));
+            out.line(&format!(
+                "s_add_u32 s58, s58, {}",
+                (1usize << row_shift) - 1
+            ));
             out.line("s_add_u32 s59, s14, s16");
             out.line("s_sub_u32 s59, s59, 1");
             out.line("s_min_u32 s58, s58, s59");
             out.line(&format!("s_lshr_b32 s58, s58, {tile_shift}"));
             out.line("s_add_u32 s58, s58, 1");
-            out.line(&format!("s_mul_i32 s59, s69, {}", walk.range_tiles));
+            // (a spread program's unit is its workgroup of the walk, s69 not yet made of it)
+            out.line(&format!(
+                "s_mul_i32 s59, {}, {}",
+                if shared { "s69" } else { "s68" },
+                walk.range_tiles
+            ));
             out.line("s_cmp_lt_u32 s59, s58");
             out.line("s_cbranch_scc1 .Lunit_holds");
             out.line("s_endpgm");
@@ -2892,6 +2949,44 @@ fn emit_body(
             },
             negbig,
             DIM_TILES,
+            None,
+        );
+    } else if let Some(walk) = walk
+        && spread_units
+    {
+        out.line("s_branch .Lwalk_done");
+        out.label(".Lpad");
+        out.comment("the two barriers of a tile's exchange of partial scores");
+        for _ in 0..2 {
+            out.line("s_barrier_signal -1");
+            out.line("s_barrier_wait -1");
+        }
+        out.line("s_branch .Lnext");
+        out.label(".Lwalk_done");
+        out.comment("**every unit a workgroup of its own**: the unit's sums are published raw, and the last of the tile's");
+        out.comment("units folds them in the per-head program's order, its four pairs a workgroup and its two workgroups");
+        shared_fold(
+            &mut out,
+            geometry,
+            Walk {
+                pairs: GEMMA4_FULL_WALK_PAIRS,
+                groups: GEMMA4_FULL_WALK_GROUPS,
+                range_tiles: walk.range_tiles,
+            },
+            SpreadRegisters {
+                o,
+                maxv,
+                den,
+                partial: qf,
+                address: kaddr,
+                pairs: vaddr,
+                row: tmp,
+                free: s,
+                bank: (kv, maxv - kv),
+            },
+            negbig,
+            DIM_TILES,
+            Some(GROUP),
         );
     } else if let Some(walk) = walk {
         if !units_of_one {
@@ -3408,7 +3503,11 @@ fn shared_put_values(
 /// workgroups as [`walk_fold`] folds its pairs (the first's maximum taken first, every later unit's sums added in one
 /// rounding, a unit that saw no key of a row left out), workgroup 0's fold set aside where its first unit lay, then
 /// workgroup 1's, and the two as [`spread_fold`] folds them. Every row answers the per-head program's bits.
-#[allow(clippy::too_many_lines)]
+///
+/// `walk` is the per-head program's walk whose order the fold keeps (its pairs a workgroup, two workgroups), whatever
+/// workgroups the units ran in; `rows_of` names a head-rows tile ([`row_token`], [`row_head`]): the head-rows spread
+/// program's units, one a workgroup ([`write_gemma4_head_rows_spread_attention_fp8`]), fold here as the shared walk's.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn shared_fold(
     out: &mut Source,
     geometry: Geometry,
@@ -3416,6 +3515,7 @@ fn shared_fold(
     registers: SpreadRegisters,
     negbig: usize,
     dim_tiles: usize,
+    rows_of: Option<usize>,
 ) {
     let SpreadRegisters {
         o,
@@ -3451,13 +3551,14 @@ fn shared_fold(
     out.comment("the lane's row is past the seat's tokens)");
     out.line("s_load_dword s66, s[0:1], 0x3c");
     out.line("s_waitcnt lgkmcnt(0)");
-    out.line(&format!("v_add_u32 v{row}, s21, v2"));
+    row_token(out, row, rows_of);
     out.line("s_sub_u32 s73, s16, 1");
     out.line(&format!("v_min_u32 v{}, s73, v{row}", row + 1));
     out.line(&format!("v_add_u32 v{0}, s66, v{0}", row + 1));
     out.comment("the lane's sums at its wave row: the output's place in the row-major slot");
     out.line(&format!("v_mul_u32_u24 v{address}, {stride}, v{}", row + 1));
     out.line(&format!("v_add_u32 v{address}, s23, v{address}"));
+    row_head(out, address, lane, rows_of, geometry.head_dim);
     out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v3"));
     out.line(&format!("v_add_u32 v{address}, v{pairs}, v{address}"));
     out.line(&format!("v_lshlrev_b32 v{address}, 2, v{address}"));
@@ -3470,6 +3571,7 @@ fn shared_fold(
     out.line("s_lshl_b32 s77, s20, 1");
     out.line("s_add_u32 s77, s77, s45");
     out.line(&format!("v_add_u32 v{pairs}, s77, v{pairs}"));
+    row_head(out, pairs, lane, rows_of, 2);
     out.line(&format!("v_lshlrev_b32 v{pairs}, 3, v{pairs}"));
     out.line(&format!("v_add_u32 v{pairs}, {pairs_at}, v{pairs}"));
     out.comment("the tile's counter: ((tile's first wave row · heads + head) · 2 + half) · 4");
@@ -3481,7 +3583,7 @@ fn shared_fold(
     // the stores of the lanes of the seat's rows (and of a row's maximum and total, once a row)
     let rows_only = |out: &mut Source| {
         out.line("s_mov_b32 s78, exec_lo");
-        out.line(&format!("v_add_u32 v{lane}, s21, v2"));
+        row_token(out, lane, rows_of);
         out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s16, v{lane}"));
         out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
     };

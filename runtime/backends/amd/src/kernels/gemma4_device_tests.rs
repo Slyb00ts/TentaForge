@@ -1941,8 +1941,18 @@ fn attention_on_card_by(
         .map(|segment| segment.rows)
         .max()
         .unwrap_or(0);
-    let kernel = program
-        .unwrap_or_else(|| crate::emitter::gemma4_program::attention_for_rows(kernel, widest));
+    let deepest = segments
+        .iter()
+        .map(|segment| segment.first + segment.rows)
+        .max()
+        .unwrap_or(0);
+    let kernel = program.unwrap_or_else(|| {
+        crate::emitter::gemma4_program::attention_for_rows(
+            kernel,
+            widest,
+            (segments.len(), deepest),
+        )
+    });
     let slot = crate::emitter::gemma4_program::tiled_slot_tiles(kernel, widest as u32);
     // the spread walks' region, its counters zero
     let spread = buffer(
@@ -3235,17 +3245,19 @@ fn the_fp8_caches_programs_answer_the_half_programs_bits_over_the_numbers_it_hol
     }
 }
 
-/// **The 31B's full layers' head-rows program answers the shared walk's bits** (2026-12-07): the program a decode or
-/// verify wave runs (a tile's sixteen rows a key head's eight query heads over two tokens) against the shared walk over
+/// **The 31B's full layers' head-rows programs answer the shared walk's bits** (2026-12-07; the spread program
+/// 2026-12-08): the programs a decode or verify wave runs (a tile's sixteen rows a key head's eight query heads over two
+/// tokens; the spread one's eight units of the walk eight workgroups whose raw sums the last folds) against the shared walk over
 /// the same FP8 cache, on waves of one-row seats at a range's and a walk cycle's edges (positions 0 to 8,099), of
 /// verify blocks of 2, 7 and 16 rows, of a seat whose rows start on an odd position, and of the widest seat first with the
 /// last seat narrower than the slot (its tiles past its rows answer nothing), every row's bits equal; the
-/// engine runs either by the wave's widest seat ([`crate::emitter::gemma4_program::attention_for_rows`]), so this is
-/// what lets that choice be made by rows.
+/// engine runs any of the three by the wave's widest seat, its seats and their depth
+/// ([`crate::emitter::gemma4_program::attention_for_rows`]), so this is what lets that choice follow the wave.
 ///
 /// **Mutation caught:** a row's token taken as the lane's row (every head but the first reading another token's
-/// query), a head's column left out of the store or of the spread fold's records, or the walk ending at the sixteenth
-/// row's position.
+/// query), a head's column left out of the store or of the spread fold's records, the walk ending at the sixteenth
+/// row's position, or the spread program's units folded in another order (one workgroup of eight, or the second
+/// workgroup's units first).
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
@@ -3304,20 +3316,25 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
             )
         };
         let shared = by(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8, &mut runner);
-        let head_rows = by(Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8, &mut runner);
-        let finite = head_rows.iter().filter(|value| value.is_finite()).count();
-        let differing = shared
-            .iter()
-            .zip(&head_rows)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
-        println!(
-            "gemma4_head_rows {name} rows={} finite={finite}/{} against_shared={differing}",
-            rows.len(),
-            head_rows.len()
-        );
-        assert_eq!(finite, head_rows.len(), "{name}");
-        assert_eq!(differing, 0, "{name}");
+        for program in [
+            Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8,
+        ] {
+            let head_rows = by(program, &mut runner);
+            let finite = head_rows.iter().filter(|value| value.is_finite()).count();
+            let differing = shared
+                .iter()
+                .zip(&head_rows)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!(
+                "gemma4_head_rows {name} program={program:?} rows={} finite={finite}/{} against_shared={differing}",
+                rows.len(),
+                head_rows.len()
+            );
+            assert_eq!(finite, head_rows.len(), "{name} {program:?}");
+            assert_eq!(differing, 0, "{name} {program:?}");
+        }
     }
 }
 
@@ -3691,11 +3708,72 @@ fn the_31b_prompt_attention_timed_on_card_one() {
                 &queries,
                 &rows,
                 reading,
-                40,
+                (40, None),
             );
             println!(
                 "gemma4_attention_timing {name} depth={depth} rows=256 ms_a_call={ms:.4} tflops={:.1}",
                 flops / ms / 1e9
+            );
+        }
+    }
+}
+
+/// **The 31B's full layers' decode attention of one lone row timed on card 0 at depth** (diagnostic, never a gate
+/// result: host wall time over back-to-back dispatches, launch included): the head-rows program a decode wave runs and
+/// the shared walk, which answers its bits, over the FP8 cache, one seat's one row at position `d`. The rate is the
+/// cache bytes the row reads (its key and value codes) over the call's time.
+#[test]
+#[ignore = "opens /dev/kfd on card 0; a GPU process, diagnostic timing"]
+fn the_31b_lone_decode_attention_timed_on_card_zero() {
+    let context = NativeContext::open(crate::discovery::Device::First).expect("card 0");
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    // 8,111 blocks of sixteen positions: 129,776 positions, one seat holding them all
+    let blocks = 8111;
+    let mut pool = Pool::of_arenas(1, 4096, blocks, &[blocks], blocks);
+    let codes = pool.coded();
+    let cards = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
+    let full = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 2048,
+            width: 2048,
+        },
+        heads: 32,
+        key_heads: 4,
+        head: 512,
+        window: None,
+    };
+    for (depth, seats) in [2047_usize, 4095, 8191, 32767, 65535, 122879, 129775]
+        .into_iter()
+        .map(|depth| (depth, 1_usize))
+        .chain(
+            [2_usize, 4, 8, 16]
+                .into_iter()
+                .flat_map(|seats| [(4095, seats), (32767, seats), (122879, seats)]),
+        )
+    {
+        // (several seats each one row at the depth, reading the same blocks)
+        let rows = vec![(0_usize, depth); seats];
+        let queries = attention_queries(seats, full.heads * full.head, 83);
+        for program in [
+            Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8,
+            Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8,
+        ] {
+            let ms = attention_timed(
+                &context,
+                &mut runner,
+                (&pool, &cards),
+                &queries,
+                &rows,
+                full,
+                (40, Some(program)),
+            );
+            let bytes =
+                seats as f64 * 2.0 * (depth + 1) as f64 * (full.key_heads * full.head) as f64;
+            println!(
+                "gemma4_lone_decode_timing program={program:?} seats={seats} depth={depth} ms_a_call={ms:.4} gbps={:.1}",
+                bytes / ms / 1e6
             );
         }
     }
@@ -3710,7 +3788,7 @@ fn attention_timed(
     queries: &[f32],
     rows: &[(usize, usize)],
     reading: Reading,
-    repeats: usize,
+    (repeats, program): (usize, Option<Gemma4Kernel>),
 ) -> f64 {
     let q = buffer(context, &floats(queries));
     let out = buffer(context, &floats(&vec![0.5_f32; queries.len()]));
@@ -3776,7 +3854,18 @@ fn attention_timed(
         .map(|segment| segment.rows)
         .max()
         .unwrap_or(0);
-    let kernel = crate::emitter::gemma4_program::attention_for_rows(kernel, widest);
+    let deepest = segments
+        .iter()
+        .map(|segment| segment.first + segment.rows)
+        .max()
+        .unwrap_or(0);
+    let kernel = program.unwrap_or_else(|| {
+        crate::emitter::gemma4_program::attention_for_rows(
+            kernel,
+            widest,
+            (segments.len(), deepest),
+        )
+    });
     let slot = crate::emitter::gemma4_program::tiled_slot_tiles(kernel, widest as u32);
     let spread = buffer(
         context,

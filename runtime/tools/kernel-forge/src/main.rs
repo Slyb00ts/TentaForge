@@ -139,6 +139,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::GEMMA4_SLIDING_ATTENTION_FP8.1,
         ));
     }
+    if kernel == kernels::attention_flash_wide::GEMMA4_HEAD_ROWS_SPREAD_ATTENTION_FP8.0 {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_head_rows_spread_attention_fp8(
+                kernels::attention_flash_wide::GEMMA4_SHARED_SHAPE,
+            ),
+            kernels::attention_flash_wide::GEMMA4_HEAD_ROWS_SPREAD_ATTENTION_FP8.1,
+        ));
+    }
     if kernel == kernels::attention_flash_wide::GEMMA4_HEAD_ROWS_ATTENTION_FP8.0 {
         return Some((
             kernels::attention_flash_wide::write_gemma4_head_rows_attention_fp8(
@@ -1530,6 +1538,10 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-head-rows-full-q32-kv4-fp8",
         "gemma4_attention_head_rows_full_q32_kv4_fp8",
+    ),
+    (
+        "gemma4-attention-head-rows-spread-full-q32-kv4-fp8",
+        "gemma4_attention_head_rows_spread_full_q32_kv4_fp8",
     ),
     (
         "gemma4-attention-tiled-sliding-q16-kv8-fp8",
