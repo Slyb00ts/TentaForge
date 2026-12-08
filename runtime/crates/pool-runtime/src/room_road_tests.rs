@@ -31,7 +31,7 @@ impl RoomHost for Host {
     }
 
     fn seats_rewind(&self) -> bool {
-        true
+        self.rewinds
     }
 
     fn store_refused(detail: String) -> String {
@@ -921,5 +921,50 @@ fn room_road_a_card_seat_under_the_tier_gives_exactly_the_shortfall() {
             stored(&host, 0)
         );
         map_whole(&mut host, 176).expect("the tiered step maps its block");
+    }
+}
+
+/// **The host's spill word beside another account keeps a seat that cannot rewind's tail on the card and still empties
+/// the extent it lies in** (the coordinator's next step after the review of `3f8f6feb0`): an idle seat holds blocks 0 to
+/// 12 of a card of four extents of four blocks, all of them backed, its tail (blocks 11 and 12) reaching into the top
+/// extent, no free block below it. Where its seats cannot rewind, the word spills its oldest block (position 0) to make
+/// room below, relocates the tail's block 12 into it, and gives the top extent back: one block in the store, the tail
+/// on the card. Where its seats rewind, the tail's block 12 itself spills. Both give the top extent.
+///
+/// **Mutation caught:** the tail dropped whatever the seats' rewind (the call site passing no host flag), no spill below
+/// the boundary (the word falls back to the oldest blocks, four of them stored), or the tail spilled by the aim.
+#[test]
+fn room_road_the_spill_word_moves_a_tail_that_cannot_rewind_into_a_lower_extent() {
+    let ledger = DeviceLedger::with_room(RoomRule::BeforeMap, Arc::new(|| 1 << 40));
+    let account: &'static tenta_cache::device_ledger::Account = Box::leak(Box::new(
+        ledger.account(1 << 30, 1 << 20).expect("an account"),
+    ));
+    let other = ledger.account(1 << 30, 1 << 20).expect("another account");
+    assert!(account.shared() && other.shared());
+    for (rewinds, stored_at) in [(false, 0), (true, 12)] {
+        let mut host = with_extents(host([13, 0, 0, 0], Some(SpillRoad::Compute)));
+        host.arenas.account = Some(account);
+        host.rewinds = rewinds;
+        let answer = SeatPool::spill_seat_on_word(&mut host, 0, 4).expect("the word");
+        let base = host.pool.table.store_base();
+        let row = host.pool.table.region_blocks(0, 13).expect("the row");
+        let in_store: Vec<usize> = (0..13)
+            .filter(|&block| row[block] as usize >= base)
+            .collect();
+        assert_eq!(
+            in_store,
+            [stored_at],
+            "rewinds={rewinds}: the one block stored"
+        );
+        assert!(
+            row[11..].iter().all(|&block| (block as usize) < 12) || rewinds,
+            "rewinds={rewinds}: the tail on the card below the top extent ({row:?})"
+        );
+        assert_eq!(
+            host.pool.extents.map(|extents| extents.backed),
+            Some(3),
+            "rewinds={rewinds}: the top extent given"
+        );
+        assert!(answer > 0, "rewinds={rewinds}: room answered");
     }
 }

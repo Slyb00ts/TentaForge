@@ -1489,6 +1489,7 @@ fn a_spill_on_the_word_aims_at_whole_extents() {
             ExtentAim {
                 boundary,
                 spill: 12 - boundary,
+                spill_below: 0,
                 relocate: 0
             },
             "{ask}"
@@ -1528,6 +1529,7 @@ fn a_spill_on_the_word_aims_at_whole_extents() {
         Ok(Some(ExtentAim {
             boundary: 8,
             spill: 0,
+            spill_below: 0,
             relocate: 4
         })),
         "four free blocks below hold the top extent's four"
@@ -1540,6 +1542,7 @@ fn a_spill_on_the_word_aims_at_whole_extents() {
         Ok(Some(ExtentAim {
             boundary: 8,
             spill: 2,
+            spill_below: 0,
             relocate: 2
         }))
     );
@@ -1589,6 +1592,7 @@ fn a_seat_that_cannot_rewind_keeps_its_tail_on_the_card_under_the_spill_word() {
         Ok(Some(ExtentAim {
             boundary: 8,
             spill: 0,
+            spill_below: 0,
             relocate: 4
         })),
         "the whole extent relocates below"
@@ -1606,6 +1610,7 @@ fn a_seat_that_cannot_rewind_keeps_its_tail_on_the_card_under_the_spill_word() {
         ExtentAim {
             boundary: 8,
             spill: 2,
+            spill_below: 0,
             relocate: 2
         }
     );

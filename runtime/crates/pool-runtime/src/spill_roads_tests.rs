@@ -57,6 +57,8 @@ pub(crate) struct Arenas {
     pub(crate) road: Option<SpillRoad>,
     /// A device that gives memory back only by re-cutting (the room road's give rule).
     pub(crate) arenas_move: bool,
+    /// The device's account (a leaked one, so the views stay `Copy`): with one, extents unmap.
+    pub(crate) account: Option<&'static tenta_cache::device_ledger::Account>,
 }
 
 impl PoolArena for Arenas {
@@ -95,7 +97,7 @@ impl PoolArena for Arenas {
     }
 
     fn account(&self) -> Option<&tenta_cache::device_ledger::Account> {
-        None
+        self.account
     }
 
     fn map_extent(&mut self, _index: u32) -> Result<MapOutcome, String> {
@@ -103,6 +105,9 @@ impl PoolArena for Arenas {
     }
 
     fn unmap_extent(&mut self, _index: u32) -> Result<bool, String> {
+        if self.account.is_some() {
+            return Ok(true);
+        }
         Err("no extents".to_owned())
     }
 
@@ -528,6 +533,8 @@ pub(crate) struct Host {
     /// How many times the records' want was asked past the optional rings (`optional` false): a
     /// backing that may take a ring's bytes.
     pub(crate) asked_past_rings: std::cell::Cell<usize>,
+    /// Whether the pool's seats rewind (`RoomHost::seats_rewind`).
+    pub(crate) rewinds: bool,
 }
 
 impl RecordDemand for Host {
@@ -637,6 +644,7 @@ pub(crate) fn host_over(
     let arenas = Arenas {
         road,
         arenas_move: false,
+        account: None,
     };
     let pool = SeatPool::cut(KvTable::Whole(table), None, 4, None, &arenas.geometry());
     Host {
@@ -687,6 +695,7 @@ pub(crate) fn host_over(
         shadow: 0,
         records: 0,
         asked_past_rings: std::cell::Cell::new(0),
+        rewinds: true,
     }
 }
 

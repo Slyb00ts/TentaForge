@@ -144,12 +144,13 @@ pub const fn spill_word_keep(
 }
 
 /// **A spill on the host's word aimed at whole extents** ([`SeatPool::aim_at_whole_extents`]): the card block from
-/// which the extents it empties start, the blocks the seat spills from there and the blocks the compaction after it
-/// relocates below there.
+/// which the extents it empties start, the blocks the seat spills from there, the seat's oldest blocks it spills below
+/// there to make room for the relocations, and the blocks the compaction after it relocates below there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtentAim {
     pub boundary: usize,
     pub spill: usize,
+    pub spill_below: usize,
     pub relocate: usize,
 }
 
@@ -272,8 +273,11 @@ impl SeatPool {
     /// the top extents the ask of `blocks` rounds up to (at least one, at most every one held, those already empty
     /// counted), and of the held blocks in them the relocations onto free blocks below (a copy on the card) and the
     /// blocks of the seat's `regions` (each `(region, before)`) the spill moves, the seat's relocatable blocks spilled
-    /// only where the free blocks below fall short. `None` where no aim stands: no extents, a block there neither road
-    /// moves (another seat's frozen block, a block a handle alone holds), or too few free blocks below.
+    /// only where the free blocks below fall short, and past them the seat's oldest blocks below the boundary spilled to
+    /// free the blocks the rest lands on (a seat that cannot rewind keeps its tail on the card so: the tail moves into a
+    /// lower extent, the extent empties). Where even that leaves too few blocks below, fewer extents are aimed at, down
+    /// to one. `None` where no aim stands: no extents, a block there neither road moves (another seat's frozen block, a
+    /// block a handle alone holds), or too few blocks below for one extent.
     ///
     /// # Errors
     /// The table's refusal of a seat's blocks.
@@ -292,28 +296,43 @@ impl SeatPool {
             .max(1)
             .saturating_sub(empty)
             .min(held);
-        let boundary = extents.limit(held - want.min(held));
         if want == 0 {
             return Ok((empty > 0).then_some(ExtentAim {
-                boundary,
+                boundary: extents.limit(held),
                 spill: 0,
+                spill_below: 0,
                 relocate: 0,
             }));
         }
-        let past: tenta_cache::BlocksPast = self.table.blocks_past(boundary, regions)?;
-        if past.stuck > 0 {
-            return Ok(None);
+        // (the top extent is in every aim: a block there neither road moves stands no aim at all)
+        for want in (1..=want).rev() {
+            let boundary = extents.limit(held - want);
+            let past: tenta_cache::BlocksPast = self.table.blocks_past(boundary, regions)?;
+            if past.stuck > 0 {
+                return Ok(None);
+            }
+            let relocatable = past.relocatable + past.seat_relocatable;
+            let short = relocatable.saturating_sub(past.free_below);
+            if short <= past.seat_relocatable {
+                return Ok(Some(ExtentAim {
+                    boundary,
+                    spill: past.seat_spills + short,
+                    spill_below: 0,
+                    relocate: relocatable - short,
+                }));
+            }
+            // every block of the seat there spills, and its oldest below free the rest's landing
+            let below = short - past.seat_relocatable;
+            if below <= past.seat_below {
+                return Ok(Some(ExtentAim {
+                    boundary,
+                    spill: past.seat_spills + past.seat_relocatable,
+                    spill_below: below,
+                    relocate: past.relocatable,
+                }));
+            }
         }
-        let relocatable = past.relocatable + past.seat_relocatable;
-        let short = relocatable.saturating_sub(past.free_below);
-        if short > past.seat_relocatable {
-            return Ok(None);
-        }
-        Ok(Some(ExtentAim {
-            boundary,
-            spill: past.seat_spills + short,
-            relocate: relocatable - short,
-        }))
+        Ok(None)
     }
 
     /// **Whether a give's transient peak fits the room now** (the give rule): always where the
@@ -1086,6 +1105,11 @@ impl SeatPool {
                 };
                 host.pool_mut().table.spill_from(0);
                 spilled?;
+                // the seat's oldest blocks below, whose card blocks the relocations past the boundary land on (every
+                // block of the seat past it has spilled, so its oldest left lie below)
+                if aim.spill_below > 0 {
+                    Self::spill_seats(host, &spillable.0, aim.spill_below)?;
+                }
             }
             None => {
                 let count = host.pool_mut().room_spill_blocks(blocks, rule);

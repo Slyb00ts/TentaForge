@@ -907,7 +907,8 @@ pub struct SpilledBlock {
 
 /// **What lies at or past a card block** ([`BlockTable::blocks_past`]), for a spill aimed at emptying the extents past
 /// it: held blocks the seat's spill would pick, those a relocation could move instead among them, the other
-/// relocatable blocks, the blocks neither road moves, and the free card blocks below the boundary.
+/// relocatable blocks, the blocks neither road moves, the free card blocks below the boundary, and the seat's blocks
+/// below it its spill would pick (each one spilled frees a block a relocation can land on).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlocksPast {
     pub seat_spills: usize,
@@ -915,6 +916,7 @@ pub struct BlocksPast {
     pub relocatable: usize,
     pub stuck: usize,
     pub free_below: usize,
+    pub seat_below: usize,
 }
 
 /// What [`BlockTable::spill`] answers with: the row to send and every block it moved.
@@ -4614,8 +4616,9 @@ impl BlockTable {
     /// **What lies at or past card block `boundary`**, read for a spill aimed at emptying the extents past it: of the
     /// held card blocks there, those the spills of `regions` (each `(region, before)`, as [`Self::spillable`] reads
     /// them) would pick, split by whether a relocation could move them instead, the other relocatable blocks (one row
-    /// alone maps them unfrozen, no plan holds them: [`Self::relocate`]'s rule), the blocks neither road moves, and the
-    /// free card blocks below `boundary` a relocation can land on. A scan of the table, nothing moved.
+    /// alone maps them unfrozen, no plan holds them: [`Self::relocate`]'s rule), the blocks neither road moves, the free
+    /// card blocks below `boundary` a relocation can land on, and the seat's blocks below `boundary` its spills would
+    /// pick. A scan of the table, nothing moved.
     pub fn blocks_past(
         &self,
         boundary: usize,
@@ -4654,10 +4657,12 @@ impl BlockTable {
                     .get(self.entry_index(region, block)?)
                     .copied()
                     .unwrap_or(UNMAPPED);
-                if (physical as usize) >= boundary
-                    && self.spills(physical, block >= frozen, rows.as_deref())
-                    && let Some(mark) = seat.get_mut(physical as usize)
-                {
+                if !self.spills(physical, block >= frozen, rows.as_deref()) {
+                    continue;
+                }
+                if (physical as usize) < boundary {
+                    past.seat_below += 1;
+                } else if let Some(mark) = seat.get_mut(physical as usize) {
                     *mark = true;
                 }
             }
