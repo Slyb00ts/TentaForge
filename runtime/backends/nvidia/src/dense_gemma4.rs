@@ -572,7 +572,7 @@ impl Gemma4Part {
                     .gemv
                     .get(&(bits, m, width, rows))
                     .ok_or("a matrix-vector product the program did not load")?,
-                q4_0_gemm::gemv_launch_config(matrix.k, matrix.n, m, m, width, rows),
+                q4_0_gemm::gemv_launch_config(target, matrix.k, matrix.n, m, m, width, rows),
             )
         };
         let config = config.ok_or("a product's launch")?;

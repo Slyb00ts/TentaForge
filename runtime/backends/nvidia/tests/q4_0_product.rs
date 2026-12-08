@@ -194,7 +194,8 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
                 .sum();
             assert_eq!(sum, own, "{n}x{k}x{m}: block {block}'s code sum");
         }
-        // every width, a ragged last round where it does not divide a row's blocks
+        // every width the card walks a row by: a ragged last round where it does not divide a row's blocks, on a target
+        // that walks one
         let walks: Vec<(u32, u32)> = (m32..=GEMV_MOST_TOKENS)
             .flat_map(|tokens| [8, 16, 32].map(|width| (tokens, width)))
             .collect();
@@ -207,8 +208,10 @@ fn the_q4_0_product_answers_the_cpu_oracle_bit_for_bit() {
         let mut runs = Vec::new();
         for &(tokens, width) in &walks {
             for rows in (32 / width..=GEMV_MOST_ROWS).step_by((32 / width) as usize) {
-                let config =
-                    gemv_launch_config(k32, n32, m32, tokens, width, rows).expect("gemv launch");
+                let Some(config) = gemv_launch_config(target, k32, n32, m32, tokens, width, rows)
+                else {
+                    continue;
+                };
                 runs.push((
                     format!("gemv_t{tokens}_w{width}_r{rows}"),
                     &gemv[&(tokens, width, rows)].1,

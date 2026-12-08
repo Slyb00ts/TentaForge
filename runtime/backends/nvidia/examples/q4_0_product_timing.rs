@@ -295,8 +295,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 for (width, rows) in shapes {
-                    let config =
-                        gemv_launch_config(k, n, m, m, width, rows).ok_or("gemv launch")?;
+                    // a width that does not divide the row's blocks, on a card that walks no ragged round
+                    let Some(config) = gemv_launch_config(target, k, n, m, m, width, rows) else {
+                        continue;
+                    };
                     let engine = chosen.is_none() && (width, rows) == gemv_shape(target, k, m);
                     runs.push((
                         format!(

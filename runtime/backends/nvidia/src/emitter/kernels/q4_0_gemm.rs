@@ -210,6 +210,14 @@ pub const fn gemv_shape(target: Target, k: u32, m: u32) -> (u32, u32) {
     (width, rows)
 }
 
+/// **Whether [`q4_0_gemv`] on `target` walks a last round its width does not divide** ([`gemv_shape`]'s rows): sm_121a's
+/// rounds of 32 blocks are ragged on a row of 168. sm_86 and sm_89 choose a width that divides a row's blocks and build
+/// none of a ragged round's guards, which cost Gemma 4 31B's batched decode on the 3090 6 % at 32 clients.
+#[must_use]
+pub const fn gemv_walks_ragged(target: Target) -> bool {
+    matches!(target, Target::Sm121a)
+}
+
 /// The most weight rows a warp of [`q4_0_gemv`] answers.
 pub const GEMV_MOST_ROWS: u32 = 8;
 
@@ -217,9 +225,9 @@ pub const GEMV_MOST_ROWS: u32 = 8;
 /// `n` weight rows by `m <= tokens` tokens (`k` a multiple of 256), `out[token][row]`, the definition at the top of this
 /// file.
 ///
-/// A warp answers `rows` consecutive rows and walks their columns `width` blocks a round, the last round ragged where
-/// `width` does not divide a row's blocks (its lanes past the row load nothing and its steps past the row are not
-/// added). Lane `l` holds column block `l % width` of the round for the rows `l / width + j * 32 / width`, and loads
+/// A warp answers `rows` consecutive rows and walks their columns `width` blocks a round, on a target that walks a ragged
+/// round ([`gemv_walks_ragged`]) the last round ragged where `width` does not divide a row's blocks (its lanes past the
+/// row load nothing and its steps past the row are not added). Lane `l` holds column block `l % width` of the round for the rows `l / width + j * 32 / width`, and loads
 /// each token's activation block once for all of them. A lane's term of a block is `(d * x_scale) * f32(s)`, written to the warp's shared terms. Then each
 /// (row, token, step) is added in block order by one lane, and each (row, token) total takes the round's steps in order
 /// in one lane's register, stored after the last round. Block `(128, 1, 1)`, grid [`gemv_launch_config`];
@@ -389,16 +397,27 @@ fn gemv(
     k.line(format!("setp.ge.u32 {done}, {r0}, {n};"));
     k.line(format!("@{done} ret;"));
     k.line(format!("shr.u32 {s}, {kk}, 5;"));
-    // the last round may be ragged: its lanes past the row load nothing and its steps past the row are not added
-    k.line(format!("add.u32 {rounds}, {s}, {};", width - 1));
-    k.line(format!("div.u32 {rounds}, {rounds}, {width};"));
-    let (whole_steps, at_block, lane_live, step_live) = (
-        k.reg(RegClass::B32),
-        k.reg(RegClass::B32),
-        k.reg(RegClass::Pred),
-        k.reg(RegClass::Pred),
-    );
-    k.line(format!("shr.u32 {whole_steps}, {s}, 3;"));
+    // where `target` walks a ragged last round ([`gemv_walks_ragged`]), its lanes past the row load nothing and its steps
+    // past the row are not added; elsewhere the width divides a row's blocks and no round asks
+    let ragged = if gemv_walks_ragged(target) {
+        k.line(format!("add.u32 {rounds}, {s}, {};", width - 1));
+        k.line(format!("div.u32 {rounds}, {rounds}, {width};"));
+        let (whole_steps, at_block, lane_live, step_live) = (
+            k.reg(RegClass::B32),
+            k.reg(RegClass::B32),
+            k.reg(RegClass::Pred),
+            k.reg(RegClass::Pred),
+        );
+        k.line(format!("shr.u32 {whole_steps}, {s}, 3;"));
+        Some((whole_steps, at_block, lane_live, step_live))
+    } else {
+        k.line(format!("div.u32 {rounds}, {s}, {width};"));
+        None
+    };
+    // a round's loads, guarded where the round may be ragged
+    let live = ragged.map_or(String::new(), |(_, _, lane_live, _)| {
+        format!("@{lane_live} ")
+    });
     k.line(format!("and.b32 {column}, {lane}, {};", width - 1));
     k.line(format!(
         "shr.u32 {slot}, {lane}, {};",
@@ -524,8 +543,10 @@ fn gemv(
     let half = k.reg(RegClass::B16);
     k.line(format!("mov.u32 {c}, 0;"));
     k.label("ROUND")?;
-    k.line(format!("mad.lo.u32 {at_block}, {c}, {width}, {column};"));
-    k.line(format!("setp.lt.u32 {lane_live}, {at_block}, {s};"));
+    if let Some((_, at_block, lane_live, _)) = ragged {
+        k.line(format!("mad.lo.u32 {at_block}, {c}, {width}, {column};"));
+        k.line(format!("setp.lt.u32 {lane_live}, {at_block}, {s};"));
+    }
     // this round's column block of each of the lane's rows, its codes laid in the activation codes' order: word `i`
     // the codes of columns `4i..4i + 3`
     for (j, (wq, ws)) in weight_rows.iter().enumerate() {
@@ -533,11 +554,11 @@ fn gemv(
             GemvWeights::Q4_0 | GemvWeights::Affine { bits: 4 } => {
                 // the low nibbles are codes 4i.., the high 16 + 4i.. (an affine block packed in `Q4_0`'s order)
                 k.line(format!(
-                    "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
+                    "{live}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
                     wv[0], wv[1], wv[2], wv[3]
                 ));
                 if scheme == GemvWeights::Q4_0 {
-                    k.line(format!("@{lane_live} ld.global.nc.u16 {half}, [{ws}];"));
+                    k.line(format!("{live}ld.global.nc.u16 {half}, [{ws}];"));
                     k.line(format!("cvt.f32.f16 {}, {half};", scales[j]));
                 }
                 for i in 0..4 {
@@ -549,11 +570,11 @@ fn gemv(
             GemvWeights::Affine { .. } => {
                 // a byte a code, the release's order
                 k.line(format!(
-                    "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
+                    "{live}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}];",
                     wv8[0], wv8[1], wv8[2], wv8[3]
                 ));
                 k.line(format!(
-                    "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}+16];",
+                    "{live}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wq}+16];",
                     wv8[4], wv8[5], wv8[6], wv8[7]
                 ));
                 for i in 0..8 {
@@ -562,7 +583,7 @@ fn gemv(
             }
         }
         if scheme != GemvWeights::Q4_0 {
-            k.line(format!("@{lane_live} ld.global.nc.u32 {pair}, [{ws}];"));
+            k.line(format!("{live}ld.global.nc.u32 {pair}, [{ws}];"));
             k.line(format!("shl.b32 {low}, {pair}, 16;"));
             k.line(format!("mov.b32 {}, {low};", scales[j]));
             k.line(format!("and.b32 {low}, {pair}, 0xffff0000;"));
@@ -574,15 +595,15 @@ fn gemv(
     }
     for (t, (xc, xb)) in token_rows.iter().enumerate() {
         k.line(format!(
-            "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}];",
+            "{live}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}];",
             xv[0], xv[1], xv[2], xv[3]
         ));
         k.line(format!(
-            "@{lane_live} ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}+16];",
+            "{live}ld.global.nc.v4.u32 {{{},{},{},{}}}, [{xc}+16];",
             xv[4], xv[5], xv[6], xv[7]
         ));
         k.line(format!(
-            "@{lane_live} ld.global.nc.v2.u32 {{{xs_bits}, {xsum}}}, [{xb}];"
+            "{live}ld.global.nc.v2.u32 {{{xs_bits}, {xsum}}}, [{xb}];"
         ));
         k.line(format!("mov.b32 {xs}, {xs_bits};"));
         k.line(format!("add.u64 {xc}, {xc}, {};", width * 32));
@@ -640,22 +661,39 @@ fn gemv(
     }
     k.line("bar.warp.sync 0xffffffff;");
     // each (row, token) total takes the round's steps in order
-    for e in 0..steps_a_round {
-        k.line(format!("mad.lo.u32 {at_block}, {c}, {steps_a_round}, {e};"));
-        k.line(format!(
-            "setp.lt.u32 {step_live}, {at_block}, {whole_steps};"
-        ));
+    if let Some((whole_steps, at_block, _, step_live)) = ragged {
+        for e in 0..steps_a_round {
+            k.line(format!("mad.lo.u32 {at_block}, {c}, {steps_a_round}, {e};"));
+            k.line(format!(
+                "setp.lt.u32 {step_live}, {at_block}, {whole_steps};"
+            ));
+            for i in 0..pair_count as usize {
+                k.line(format!(
+                    "@{} ld.shared.f32 {peer}, [{}+{}];",
+                    pair_live[i],
+                    pair_from[i],
+                    4 * e
+                ));
+                k.line(format!(
+                    "@{step_live} add.rn.f32 {0}, {0}, {peer};",
+                    totals[i]
+                ));
+            }
+        }
+    } else {
         for i in 0..pair_count as usize {
-            k.line(format!(
-                "@{} ld.shared.f32 {peer}, [{}+{}];",
-                pair_live[i],
-                pair_from[i],
-                4 * e
-            ));
-            k.line(format!(
-                "@{step_live} add.rn.f32 {0}, {0}, {peer};",
-                totals[i]
-            ));
+            for e in 0..steps_a_round {
+                k.line(format!(
+                    "@{} ld.shared.f32 {peer}, [{}+{}];",
+                    pair_live[i],
+                    pair_from[i],
+                    4 * e
+                ));
+                k.line(format!(
+                    "@{} add.rn.f32 {1}, {1}, {peer};",
+                    pair_live[i], totals[i]
+                ));
+            }
         }
     }
     k.line(format!("add.u32 {c}, {c}, 1;"));
@@ -810,9 +848,11 @@ pub fn affine_gather_reference((codes, pairs): (&[u8], &[u32]), j: usize, bits: 
 }
 
 /// The launch of [`q4_0_gemv`] built for `tokens`, `width` and `rows` for `n` rows of `k` columns and `m <= tokens`
-/// tokens (any width of 8, 16 or 32, a row count of whole row slots); `None` outside them.
+/// tokens on `target` (a width of 8, 16 or 32, one that divides a row's blocks unless `target` walks a ragged round,
+/// [`gemv_walks_ragged`]; a row count of whole row slots); `None` outside them.
 #[must_use]
 pub fn gemv_launch_config(
+    target: Target,
     k: u32,
     n: u32,
     m: u32,
@@ -823,6 +863,7 @@ pub fn gemv_launch_config(
     (k > 0
         && k.is_multiple_of(256)
         && [8, 16, 32].contains(&width)
+        && (gemv_walks_ragged(target) || (k / 32).is_multiple_of(width))
         && n > 0
         && (1..=tokens).contains(&m)
         && tokens <= GEMV_MOST_TOKENS
@@ -871,7 +912,7 @@ mod tests {
                         "{target:?} k {k} m {m}"
                     );
                     assert!(
-                        gemv_launch_config(k, 256, m, m, width, rows).is_some(),
+                        gemv_launch_config(target, k, 256, m, m, width, rows).is_some(),
                         "{target:?} k {k} m {m}"
                     );
                     if target != Target::Sm121a {
@@ -900,7 +941,10 @@ mod tests {
             [1, 4, 5, 8].map(|m| gemv_shape(Target::Sm121a, 5376, m)),
             [(32, 1), (32, 1), (32, 2), (32, 2)]
         );
-        assert_eq!(gemv_launch_config(5376, 256, 1, 1, 24, 4), None);
+        assert_eq!(
+            gemv_launch_config(Target::Sm121a, 5376, 256, 1, 1, 24, 4),
+            None
+        );
     }
 
     #[test]
@@ -941,17 +985,18 @@ mod tests {
         let gemv = q4_0_gemv(Target::Sm86, 3, 16, 4).expect("gemv");
         assert!(!gemv.image.text().contains("fma.rn.f32"), "no fused step");
         assert_eq!(
-            gemv_launch_config(1536, 2048, 1, 1, 16, 2)
+            gemv_launch_config(Target::Sm86, 1536, 2048, 1, 1, 16, 2)
                 .expect("decode")
                 .grid,
             [256, 1, 1]
         );
-        assert!(gemv_launch_config(1536, 2048, 4, 3, 16, 2).is_none());
-        // a ragged last round: 48 blocks walked 32 a round
-        assert!(gemv_launch_config(1536, 2048, 1, 1, 32, 2).is_some());
-        assert!(gemv_launch_config(1536, 2048, 1, 1, 24, 4).is_none());
-        assert!(gemv_launch_config(1536, 2048, 1, 1, 16, 1).is_none());
-        assert!(gemv_launch_config(1000, 2048, 1, 1, 8, 4).is_none());
+        assert!(gemv_launch_config(Target::Sm86, 1536, 2048, 4, 3, 16, 2).is_none());
+        // a ragged last round: 48 blocks walked 32 a round where the target walks one, refused where it does not
+        assert!(gemv_launch_config(Target::Sm121a, 1536, 2048, 1, 1, 32, 2).is_some());
+        assert!(gemv_launch_config(Target::Sm86, 1536, 2048, 1, 1, 32, 2).is_none());
+        assert!(gemv_launch_config(Target::Sm86, 1536, 2048, 1, 1, 24, 4).is_none());
+        assert!(gemv_launch_config(Target::Sm86, 1536, 2048, 1, 1, 16, 1).is_none());
+        assert!(gemv_launch_config(Target::Sm86, 1000, 2048, 1, 1, 8, 4).is_none());
         assert_eq!(
             quantize_launch_config(1536, 3).expect("quantise").grid,
             [36, 1, 1]

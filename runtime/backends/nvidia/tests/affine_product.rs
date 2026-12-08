@@ -202,17 +202,21 @@ fn the_affine_products_answer_their_definition_bit_for_bit() {
                     )
                 })
                 .collect();
-            // every width, a ragged last round where it does not divide a row's blocks
+            // every width the card walks a row by: a ragged last round where it does not divide a row's blocks, on a
+            // target that walks one
             let mut runs = Vec::new();
             for (tokens, width) in
                 (m32..=GEMV_MOST_TOKENS).flat_map(|t| [8, 16, 32].map(|w| (t, w)))
             {
                 for rows in (32 / width..=GEMV_MOST_ROWS).step_by((32 / width) as usize) {
+                    let Some(config) =
+                        gemv_launch_config(target, k32, n32, m32, tokens, width, rows)
+                    else {
+                        continue;
+                    };
                     gemv.entry((bits, tokens, width, rows)).or_insert_with(|| {
                         load(affine_gemv(target, tokens, width, rows, bits).expect("gemv"))
                     });
-                    let config = gemv_launch_config(k32, n32, m32, tokens, width, rows)
-                        .expect("gemv launch");
                     runs.push((
                         format!("gemv_t{tokens}_w{width}_r{rows}"),
                         (bits, tokens, width, rows),
