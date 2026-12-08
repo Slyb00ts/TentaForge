@@ -3663,6 +3663,11 @@ constant uint NAX_BKP = MPP_KC + 8;
 constant uint NAX_TILE_BAND = 8;
 constant uint NAX_TILE_BAND_TOKENS = 4096;
 
+// Every loop of the tile over registers is unrolled whole (`clang loop unroll(full)`): under a bare `#pragma unroll` some
+// stayed loops over arrays in memory. The same sums in the same order; served rested, Bielik 11B and Qwen3.8 27B 0 to
+// 1.8 % sooner to the first token, the same texts (`evidence/TF-P02-104/apple-gguf-tile-unroll-20261208.md`). The
+// step-order twin (`nax_gemm_steps_run`, the M4 class) keeps the bare pragma, unmeasured; Gemma 4's prompt attention ran
+// slower under it.
 template <uint Format, bool Quads, uint BM>
 inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                          device const half *input,
@@ -3720,11 +3725,11 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
     // `matrix_k(u)`, the same function for both operands, so the order the matrix unit sums in is
     // the same on every device.
     float total[TM][TN][16];
-    #pragma unroll
+    _Pragma("clang loop unroll(full)")
     for (uint i = 0; i < TM; ++i) {
-        #pragma unroll
+        _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < TN; ++j) {
-            #pragma unroll
+            _Pragma("clang loop unroll(full)")
             for (uint e = 0; e < 16; ++e) {
                 total[i][j][e] = 0.0f;
             }
@@ -3738,17 +3743,17 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
     uint a_offset[Quads ? 1 : TM][Quads ? 1 : 16];
     uint b_offset[Quads ? 1 : TN][Quads ? 1 : 32];
     if (!Quads) {
-        #pragma unroll
+        _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < (Quads ? 1 : TM); ++i) {
-            #pragma unroll
+            _Pragma("clang loop unroll(full)")
             for (uint e = 0; e < (Quads ? 1 : 16); ++e) {
                 const uint at = min(first_token + tm + i * 16 + map_a.minor[e], params.tokens - 1);
                 a_offset[i][e] = at * columns + matrix_k(map_a.major[e]);
             }
         }
-        #pragma unroll
+        _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < (Quads ? 1 : TN); ++j) {
-            #pragma unroll
+            _Pragma("clang loop unroll(full)")
             for (uint e = 0; e < (Quads ? 1 : 32); ++e) {
                 b_offset[j][e] = (tn + j * 32 + map_b.minor[e]) * NAX_BKP + matrix_k(map_b.major[e]);
             }
@@ -3756,11 +3761,11 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
     }
     for (uint group = 0; group < split; ++group) {
         float acc[TM][TN][16];
-        #pragma unroll
+        _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < TM; ++i) {
-            #pragma unroll
+            _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < TN; ++j) {
-                #pragma unroll
+                _Pragma("clang loop unroll(full)")
                 for (uint e = 0; e < 16; ++e) {
                     acc[i][j][e] = 0.0f;
                 }
@@ -3782,9 +3787,9 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 for (uint kk = 0; kk < NAX_BK; kk += 32) {
                     half a[TM][16];
-                    #pragma unroll
+                    _Pragma("clang loop unroll(full)")
                     for (uint i = 0; i < TM; ++i) {
-                        #pragma unroll
+                        _Pragma("clang loop unroll(full)")
                         for (uint q = 0; q < 4; ++q) {
                             const uint token = min(
                                 first_token + tm + i * 16 + map_a.minor[4 * q], params.tokens - 1);
@@ -3810,7 +3815,7 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                                 a[i][4 * q + 2] = run.z;
                                 a[i][4 * q + 3] = run.w;
                             } else {
-                                #pragma unroll
+                                _Pragma("clang loop unroll(full)")
                                 for (uint t = 0; t < 4; ++t) {
                                     const uint e = 4 * q + t;
                                     a[i][e] = map_a.valid[e]
@@ -3820,10 +3825,10 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                             }
                         }
                     }
-                    #pragma unroll
+                    _Pragma("clang loop unroll(full)")
                     for (uint j = 0; j < TN; ++j) {
                         half b[32];
-                        #pragma unroll
+                        _Pragma("clang loop unroll(full)")
                         for (uint q = 0; q < 8; ++q) {
                             threadgroup const half *row =
                                 staged + (tn + j * 32 + map_b.minor[4 * q]) * NAX_BKP + kk;
@@ -3835,26 +3840,26 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                                 b[4 * q + 2] = run.z;
                                 b[4 * q + 3] = run.w;
                             } else {
-                                #pragma unroll
+                                _Pragma("clang loop unroll(full)")
                                 for (uint t = 0; t < 4; ++t) {
                                     const uint e = 4 * q + t;
                                     b[e] = map_b.valid[e] ? staged[b_offset[j][e] + kk] : half(0);
                                 }
                             }
                         }
-                        #pragma unroll
+                        _Pragma("clang loop unroll(full)")
                         for (uint i = 0; i < TM; ++i) {
-                            #pragma unroll
+                            _Pragma("clang loop unroll(full)")
                             for (uint e = 0; e < 16; ++e) {
                                 ct_c[e] = acc[i][j][e];
                                 ct_a[e] = a[i][e];
                             }
-                            #pragma unroll
+                            _Pragma("clang loop unroll(full)")
                             for (uint e = 0; e < 32; ++e) {
                                 ct_b[e] = b[e];
                             }
                             op.run(ct_a, ct_b, ct_c);
-                            #pragma unroll
+                            _Pragma("clang loop unroll(full)")
                             for (uint e = 0; e < 16; ++e) {
                                 acc[i][j][e] = ct_c[e];
                             }
@@ -3863,22 +3868,22 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                 }
             }
         }
-        #pragma unroll
+        _Pragma("clang loop unroll(full)")
         for (uint i = 0; i < TM; ++i) {
-            #pragma unroll
+            _Pragma("clang loop unroll(full)")
             for (uint j = 0; j < TN; ++j) {
-                #pragma unroll
+                _Pragma("clang loop unroll(full)")
                 for (uint e = 0; e < 16; ++e) {
                     total[i][j][e] += acc[i][j][e];
                 }
             }
         }
     }
-    #pragma unroll
+    _Pragma("clang loop unroll(full)")
     for (uint i = 0; i < TM; ++i) {
-        #pragma unroll
+        _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < TN; ++j) {
-            #pragma unroll
+            _Pragma("clang loop unroll(full)")
             for (uint q = 0; q < 4; ++q) {
                 const uint token = first_token + tm + i * 16 + map_c.minor[4 * q];
                 const uint column = first_row + tn + j * 32 + map_c.major[4 * q];
@@ -3890,7 +3895,7 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                                 total[i][j][4 * q + 0], total[i][j][4 * q + 1],
                                 total[i][j][4 * q + 2], total[i][j][4 * q + 3]);
                         } else {
-                            #pragma unroll
+                            _Pragma("clang loop unroll(full)")
                             for (uint t = 0; t < 4; ++t) {
                                 if (column + t < params.rows) {
                                     destination[t] = total[i][j][4 * q + t];
@@ -3899,7 +3904,7 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
                         }
                     }
                 } else {
-                    #pragma unroll
+                    _Pragma("clang loop unroll(full)")
                     for (uint t = 0; t < 4; ++t) {
                         const uint e = 4 * q + t;
                         const uint at = first_token + tm + i * 16 + map_c.minor[e];
