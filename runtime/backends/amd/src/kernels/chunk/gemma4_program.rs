@@ -1105,18 +1105,21 @@ impl NativePrefillEngine {
             .then_some((word, widest))
     }
 
-    /// **Whether `seat` holds blocks below the card** (its own oldest blocks spilled to the host store: a lone prompt
-    /// past the card's pool). Its room for a joined word is what its own spills leave past one word's keep tail, so a
-    /// joined pass is refused there pass after pass (a 120K prompt's 420 refused pairs,
-    /// `evidence/TF-P02-104/gemma4-31b-amd-wide-wave-served-20261208.md`); such a seat is offered no joined pass.
-    pub(crate) fn seat_below_the_card(&self, seat: usize) -> bool {
-        seat < self.sequences
-            && (0..self.pool.lanes.lanes()).any(|lane| {
-                self.pool
-                    .table
-                    .holds_store_blocks(self.pool.lanes.region(seat, lane))
-                    .unwrap_or(false)
-            })
+    /// **Whether `seat`'s rings are promised for a joined run of `rows` rows now** (`SeatLanes::word_of_run`, the very
+    /// promise the joined pass asks before it maps a block, `words_of_runs` in [`Self::gemma4_prepare`]): asked before a
+    /// pair is offered, so a pool short of the wide word's ring blocks runs the words one a pass with no refused word a
+    /// pair. A 120K prompt's promise holds nearly the whole card, and its rings' wider word was refused at every pair
+    /// (420 refused joins, `evidence/TF-P02-104/gemma4-31b-amd-120k-pairs-20261208.md`). A granted promise stays: the
+    /// joined pass then asks nothing more, and the next one-word run lowers it once the rings dropped there.
+    pub(crate) fn promises_joined_run(&mut self, seat: usize, rows: usize) -> bool {
+        if seat >= self.sequences {
+            return false;
+        }
+        let tenta_pool_runtime::SeatPool { table, lanes, .. } = &mut self.pool;
+        let tenta_cache::kv_table::KvTable::Whole(table) = table else {
+            return false;
+        };
+        lanes.word_of_run(table, seat, rows).is_ok()
     }
 
     /// **[`Self::prefill_span`] for Gemma 4**: the prompt `tokens` at `base` of the selected seat as one step of the

@@ -6808,10 +6808,10 @@ impl LoadedModel {
     /// [`Self::prefill_rows`] call of that one chunk. Where the engine runs a lone prompt's joined words in one pass
     /// (Gemma 4's FP8 prompt on a whole card, `joined_prompt_words`), a whole word that decides nothing and the chunk
     /// after it run as one chunk: every wave of that pass is cut on the word grid and every row reads what its own
-    /// word's pass reads (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`). A seat holding blocks below the card is
-    /// offered no joined pass (`seat_below_the_card`), and a joined pass the room cannot promise (an ordinary `BUSY`,
-    /// nothing moved) runs its two chunks one after the other. `completed` counts the chunks written whole, whatever the
-    /// answer.
+    /// word's pass reads (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`). A pair is offered only where its seat's
+    /// rings are promised for the joined word (`promises_joined_run`), and a joined pass still refused (an ordinary
+    /// `BUSY`, nothing moved) runs its two chunks one after the other. `completed` counts the chunks written whole,
+    /// whatever the answer.
     pub(crate) fn prefill_chunk_run(
         &mut self,
         chunks: &[SeatPrefillChunk],
@@ -6828,16 +6828,18 @@ impl LoadedModel {
         let mut at = 0_usize;
         while let Some(chunk) = chunks.get(at) {
             let next = chunks.get(at + 1);
-            // (a seat past the card is offered no pair: its room is its own spills', one word's keep tail)
-            let below = |engine: &ResidentEngine| match engine {
-                ResidentEngine::Dense(engine) => engine.seat_below_the_card(chunk.slot as usize),
-                _ => true,
+            // (a pair is offered only where its seat's rings are promised for it: the joined pass's own first ask)
+            let mut promised = |rows: usize| match &mut self.engine {
+                ResidentEngine::Dense(engine) => {
+                    engine.promises_joined_run(chunk.slot as usize, rows)
+                }
+                _ => false,
             };
             if let (Some((word, widest)), Some(next)) = (joined, next)
                 && !chunk.decides
                 && chunk.tokens.len() == word
                 && word + next.tokens.len() <= widest
-                && !below(&self.engine)
+                && promised(word + next.tokens.len())
             {
                 let pair = SeatPrefillChunk {
                     tokens: [chunk.tokens.as_slice(), next.tokens.as_slice()].concat(),
