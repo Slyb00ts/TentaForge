@@ -372,6 +372,93 @@ fn a_busy_chained_enqueue_falls_back_to_the_unchained_road_on_a_seat_that_cannot
     assert_eq!(runs[0], runs[1], "the fallback answers the unchained picks");
 }
 
+/// **A declined chain's adopted steps answer only their own seats; the round's other seats run as one pass** (the Gemma 4
+/// 31B pair at 32 clients, 2026-12-08): two seats ride the chain, a prompt chunk settles it (both adopt their step in
+/// flight), the backend declines the chained enqueue of a round that names the two adopted seats beside two seats the
+/// chain never carried (as a Gemma 4 seat that drafts refuses a round it is in) and would take one seat's alone. The two
+/// adopted steps are answered from their picks and the two others by one batched call; every pick equals the unchained
+/// road's.
+///
+/// **Mutation caught.** Answering the round with the adopted count alone (`PreparedRows::still_held`'s figure, the
+/// adapter before 2026-12-08): the two seats outside the chain each run a pass of one row. Letting a step adopted from
+/// the round of two ride a chain of its own (`HeldPick::together` ignored): each adopted seat runs a chained pass of one
+/// row. Either way the round's calls are more than its one batch.
+#[test]
+fn a_declined_chains_adopted_steps_leave_the_rounds_other_seats_one_pass() {
+    let slots: Vec<RequestSlotId> = (0..5).map(RequestSlotId::new).collect();
+    let mut runs: Vec<Vec<SeatPick>> = Vec::new();
+    for chained in [false, true] {
+        let (mut fixture, mut executor) = non_rewinding(6, Behaviour::conforming(), chained);
+        for slot in &slots[..4] {
+            open_plain(&mut executor, *slot);
+        }
+        executor.open_request(slots[4], false);
+        assert_eq!(
+            executor.reserve_seat(slots[4], 64).expect("an answer"),
+            None
+        );
+        // seats 0 and 1 decode from the start, seats 2 and 3 join once the chain was declined
+        let mut state: Vec<Option<(u32, u64)>> = vec![Some((1, 4)), Some((2, 5)), None, None];
+        let mut run = Vec::new();
+        for round in 0..8_u32 {
+            if round == 4 {
+                executor
+                    .prefill(slots[4], &[1, 2], 0, false)
+                    .expect("a prompt chunk beside the chain");
+                fixture::chained_enqueue_is_busy(true);
+                state[2] = Some((3, 6));
+                state[3] = Some((4, 7));
+            }
+            let steps: Vec<BatchedStep> = slots
+                .iter()
+                .zip(&state)
+                .filter_map(|(slot, next)| {
+                    next.map(|(token, position)| BatchedStep {
+                        slot: *slot,
+                        token,
+                        position,
+                    })
+                })
+                .collect();
+            let calls = fixture::batched_steps().len();
+            assert_eq!(
+                executor.decode_batched(&steps).expect("the batch"),
+                steps.len(),
+                "round {round}: every step of the round is answered"
+            );
+            fixture::chained_enqueue_is_busy(false);
+            for step in &steps {
+                let pick = greedy(&mut executor, step.slot, step.token, step.position);
+                run.push((step.slot.get(), bits(&pick)));
+                state[step.slot.get() as usize] = Some((pick.token, step.position + 1));
+            }
+            if round == 4 {
+                let widths: Vec<usize> = fixture::batched_steps()[calls..]
+                    .iter()
+                    .map(Vec::len)
+                    .collect();
+                let expected = if chained { vec![2] } else { vec![4] };
+                assert_eq!(
+                    widths, expected,
+                    "chained={chained}: the round's device calls"
+                );
+            }
+        }
+        for seat in 0..4 {
+            assert_each_position_once(seat);
+        }
+        for slot in &slots[..4] {
+            executor.release_seat(*slot).expect("released");
+        }
+        runs.push(run);
+        fixture.shutdown();
+    }
+    assert_eq!(
+        runs[0], runs[1],
+        "the round answers the unchained road's picks"
+    );
+}
+
 /// **A chained seat that cannot rewind is swapped out with its adopted step and comes back to
 /// take it** (hazard 1, ADR-0055): the park settles the chain, the seat is parked where it stands
 /// (one position past its request, the fixture refusing any other count) with the step's pick,

@@ -619,6 +619,10 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     round_cost: Option<std::time::Duration>,
     /// The time the open round's own turns have taken so far ([`Self::round_cost`]); `None` outside a round.
     round_spent: Option<std::time::Duration>,
+    /// **The runtime's device passes when the open round began** ([`crate::ports::FlowRuntime::device_passes`]): a
+    /// round whose turns ran more than two was walked seat by seat ([`round_was_walked`]), and its time is not taken
+    /// into [`Self::round_cost`].
+    round_passes: u64,
     /// The slices opened and the pauses taken so far ([`Self::decode_gap_counts`]).
     gap_counts: (u64, u64),
     /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
@@ -736,6 +740,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             last_offer: None,
             round_cost: None,
             round_spent: None,
+            round_passes: 0,
             gap_counts: (0, 0),
             finished: Vec::new(),
             failures: Vec::new(),
@@ -1713,6 +1718,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             self.last_offer = Some(slice_now(runtime));
             // a round opens here: of the seats offered, or of this turn's one step where none was
             self.round_spent = Some(std::time::Duration::ZERO);
+            self.round_passes = runtime.device_passes();
             // **The rows a mixed call computed form this round** (TF-P02-128): every riding seat
             // takes the row held for its step, so nothing is gathered or dispatched again.
             let riding = std::mem::take(&mut self.mixed_riding);
@@ -1806,7 +1812,10 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             step.stop(tenta_device::hot_trace::Point::DriverStep);
             (seat.flight.request(), seat.flight.slot(), progress)
         };
-        self.note_round_turn(slice_now(runtime).saturating_duration_since(turn_began));
+        self.note_round_turn(
+            slice_now(runtime).saturating_duration_since(turn_began),
+            runtime.device_passes(),
+        );
         // **A step that refused belongs to the seat that took it.** The refusal is recorded against
         // this request, the seat is abandoned rather than finished, and the turn names it — so a
         // caller holding this client's socket and three others writes the status on the right one.
@@ -2683,9 +2692,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             })
     }
 
-    /// **A turn of the open round took `took`** (its offer, its claim's step): once the round's last seat has claimed, the
-    /// round's own time is taken into [`Self::round_cost`], decayed by a quarter a round.
-    fn note_round_turn(&mut self, took: std::time::Duration) {
+    /// **A turn of the open round took `took`** (its offer, its claim's step), the runtime's device passes standing at
+    /// `passes` after it: once the round's last seat has claimed, the round's own time is taken into
+    /// [`Self::round_cost`], decayed by a quarter a round, **unless the round was walked seat by seat**
+    /// ([`round_was_walked`]): such a round costs what its seats' passes cost one after another, the price of no round
+    /// a prompt slice should wait for (the Gemma 4 31B pair at 32 clients, 2026-12-08: walked rounds of 300 to 550 ms
+    /// let every slice run its whole hold, and a token waited 1.2 s).
+    fn note_round_turn(&mut self, took: std::time::Duration, passes: u64) {
         let Some(spent) = self.round_spent.as_mut() else {
             return;
         };
@@ -2693,6 +2706,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         if self.round_waiting.is_empty() {
             let round = *spent;
             self.round_spent = None;
+            if round_was_walked(passes.wrapping_sub(self.round_passes)) {
+                return;
+            }
             self.round_cost = Some(
                 self.round_cost
                     .map_or(round, |cost| (cost.saturating_mul(3) + round) / 4),
@@ -4579,4 +4595,11 @@ impl OutputTransport for TimedTransport<'_> {
         span.stop(tenta_device::hot_trace::Point::DriverTransport);
         outcome
     }
+}
+
+/// **Whether a decode round that ran `passes` device passes was walked seat by seat** (ADR-0062 amendment of
+/// 2026-12-08): a round is one pass (its batch, its chained or verify round, one seat's own step) and at most one more
+/// for a seat its batch did not carry; a round of more ran its seats' passes one after another.
+const fn round_was_walked(passes: u64) -> bool {
+    passes > 2
 }

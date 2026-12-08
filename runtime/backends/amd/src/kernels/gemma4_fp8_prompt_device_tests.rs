@@ -594,3 +594,141 @@ fn the_fused_feed_forward_answers_the_products_gate_and_quantization_apart() {
         assert!(scales_differing.is_empty());
     }
 }
+
+/// **Diagnostic, never a gate figure: the FP8 prompt products of Gemma 4 31B's planes over a 2,048-token prompt, as
+/// waves of 256 tokens against waves of 512, 1,024 and 2,048** (the wave-width question of 2026-12-08): wall time of
+/// whole submissions on one queue, the best of five, each holding the 2,048 tokens' products of one plane (eight
+/// 256-token dispatches, or 2,048 / w dispatches of `w` tokens). The `Q4_0` product's wide waves keep one part (its
+/// split slots are a row group's, so a split plane takes one 256-token tile a dispatch today); its 256-token waves run
+/// the engine's split.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn wide_waves_of_the_fp8_prompt_products_diagnostic() {
+    use super::gemma4::Q4_0_W4A8_ROWS;
+    use super::product::{w4a8_product, w4a8_references};
+    use std::time::Instant;
+    const PROMPT: usize = 2048;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    // the 31B's planes: gate/up, down, the sliding layers' query-key-value, the full layers' output
+    let shapes = [
+        (21_504_usize, 5376_usize),
+        (5376, 21_504),
+        (16_384, 5376),
+        (5376, 8192),
+    ];
+    let widest = shapes.iter().map(|(_, k)| *k).max().unwrap_or(0);
+    let codes = buffer(&context, &vec![0x38; PROMPT * widest]);
+    let scales = buffer(&context, &floats(&vec![1.0 / 64.0; PROMPT]));
+    let out = buffer(&context, &vec![0; PROMPT * 21_504 * 4]);
+    let mut region = MemoryBuffer::allocate(&context, 64 << 20, MemoryKind::DeviceData)
+        .expect("the split region");
+    region.zero().expect("zeroed");
+    let time = |runner: &mut WhisperRunner<Gemma4Kernel>, plan: &[Dispatch]| -> f64 {
+        let mut best = f64::MAX;
+        for round in 0..6 {
+            let start = Instant::now();
+            for dispatch in plan {
+                push(runner, dispatch);
+            }
+            runner.flush().expect("ran");
+            if round > 0 {
+                best = best.min(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        best
+    };
+    for (rows, k) in shapes {
+        for kind in [Kind::Mxfp4, Kind::Q40] {
+            let bytes = match kind {
+                Kind::Mxfp4 => mxfp4_plane(rows, k, 71),
+                _ => plane(rows, k, 71),
+            };
+            let weights = buffer(&context, &bytes);
+            let dense = row_major(0, rows, k, kind);
+            let references = buffer(&context, &vec![0; rows]);
+            if kind == Kind::Mxfp4 {
+                let half = matrix_product(Product {
+                    plane: dense,
+                    weights: weights.va(),
+                    scales: 0,
+                    output: 0,
+                    activation: 0,
+                    tokens: 256,
+                    residual: 0,
+                    accumulate: false,
+                    narrow_long: false,
+                })
+                .expect("a tile");
+                push(
+                    &mut runner,
+                    &w4a8_references(&half, references.va()).expect("the references"),
+                );
+                runner.flush().expect("ran");
+            }
+            let mut line = format!("wide_waves {kind:?} {rows}x{k}");
+            for width in [256_usize, 512, 1024, 2048] {
+                let tiles = width / 256;
+                let wave = |first: usize, split: bool| -> Dispatch {
+                    let output = out.va() + (first * rows * 4) as u64;
+                    let codes = codes.va() + (first * k) as u64;
+                    let scales = scales.va() + (first * 4) as u64;
+                    match kind {
+                        Kind::Mxfp4 => {
+                            let half = matrix_product(Product {
+                                plane: dense,
+                                weights: weights.va(),
+                                scales: 0,
+                                output,
+                                activation: 0,
+                                tokens: width,
+                                residual: 0,
+                                accumulate: false,
+                                narrow_long: false,
+                            })
+                            .expect("a tile");
+                            w4a8_product(&half, codes, scales, references.va()).expect("W4A8")
+                        }
+                        _ => {
+                            let mut dispatch = q4_0_w4a8_dispatch(
+                                dense,
+                                weights.va(),
+                                output,
+                                (codes, scales),
+                                Some(&region),
+                            )
+                            .expect("a whole plane");
+                            if !split || tiles > 1 {
+                                for (at, word) in &mut dispatch.arguments {
+                                    match *at {
+                                        32 => {
+                                            *word = u64::from(tiles.trailing_zeros())
+                                                | (((tiles - 1) as u64) << 32);
+                                        }
+                                        64 => *word = 1 << 24,
+                                        _ => {}
+                                    }
+                                }
+                                dispatch.workgroups = (rows / Q4_0_W4A8_ROWS * tiles) as u32;
+                            }
+                            dispatch
+                        }
+                    }
+                };
+                let plan: Vec<Dispatch> = (0..PROMPT / width)
+                    .map(|wave_at| wave(wave_at * width, true))
+                    .collect();
+                let ms = time(&mut runner, &plan);
+                line.push_str(&format!(" w{width}={ms:.3}ms"));
+                if kind == Kind::Q40 && width == 256 {
+                    let plan: Vec<Dispatch> = (0..PROMPT / width)
+                        .map(|wave_at| wave(wave_at * width, false))
+                        .collect();
+                    let ms = time(&mut runner, &plan);
+                    line.push_str(&format!(" w256_unsplit={ms:.3}ms"));
+                }
+            }
+            println!("{line}");
+        }
+    }
+}

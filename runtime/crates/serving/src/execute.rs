@@ -785,6 +785,10 @@ struct HeldPick {
     /// ([`PreparedRows::adopt_pick`]): the step already ran, so its seat stands one position past
     /// what its request knows until the request takes exactly this step.
     ahead: bool,
+    /// **Whether the adopted pick is of a chained round of several seats** ([`PreparedRows::adopt_round_pick`]): its
+    /// step is answered from the pick and rides no chain of its own, since the round's other seats are stepped together
+    /// by the next round.
+    together: bool,
 }
 
 impl PreparedRows {
@@ -909,11 +913,32 @@ impl PreparedRows {
     }
 
     /// **The adopted pick held for exactly `step`**, without taking it.
+    /// **The steps of `steps` nothing held answers**: no row, pick or sampled pick of exactly that step.
+    fn unanswered(&self, steps: &[BatchedStep]) -> Vec<BatchedStep> {
+        steps
+            .iter()
+            .copied()
+            .filter(|step| {
+                !self.rows.iter().any(|(held, _)| held == step)
+                    && !self.picks.iter().any(|held| held.step == *step)
+                    && !self.sampled.iter().any(|(held, _)| held == step)
+            })
+            .collect()
+    }
+
     fn adopted_for(&self, step: &BatchedStep) -> Option<RowPick> {
         self.picks
             .iter()
             .find(|held| held.ahead && held.step == *step)
             .map(|held| held.pick)
+    }
+
+    /// **Whether the adopted pick held for exactly `step` was adopted from a chain of that seat alone**: only such a
+    /// step rides a chain of its own; one of a round of several seats is answered from its pick.
+    fn adopted_alone(&self, step: &BatchedStep) -> bool {
+        self.picks
+            .iter()
+            .any(|held| held.ahead && !held.together && held.step == *step)
     }
 
     /// **Whether everything held is an adopted pick some step of `steps` asks for exactly**: the
@@ -1113,27 +1138,38 @@ impl PreparedRows {
 
     /// Holds the device's `pick` for `step`, replacing whatever the slot held.
     pub fn hold_pick(&mut self, step: BatchedStep, pick: RowPick) {
-        self.hold_pick_as(step, pick, false);
+        self.hold_pick_as(step, pick, false, false);
     }
 
     /// **Holds the pick of a chained step the seat already ran** (ABI 44 group 41, a seat that
     /// cannot rewind): `step` is the step the request takes next, the pick is that step's answer,
     /// and the seat stands one position past it until the request takes exactly `step`.
     pub fn adopt_pick(&mut self, step: BatchedStep, pick: RowPick) {
-        self.hold_pick_as(step, pick, true);
+        self.hold_pick_as(step, pick, true, false);
+    }
+
+    /// **[`Self::adopt_pick`] for a seat of a chained round of several seats**: its step takes the pick and rides no
+    /// chain of its own ([`Self::adopted_alone`]).
+    pub fn adopt_round_pick(&mut self, step: BatchedStep, pick: RowPick) {
+        self.hold_pick_as(step, pick, true, true);
     }
 
     /// An ordinary pick replaces whatever the slot held (an adopted pick it replaces is reported:
     /// its seat stands ahead); an adopted pick replaces only the slot's adopted pick and keeps the
     /// ordinary pick of the step before it, which the request has still to take.
-    fn hold_pick_as(&mut self, step: BatchedStep, pick: RowPick, ahead: bool) {
+    fn hold_pick_as(&mut self, step: BatchedStep, pick: RowPick, ahead: bool, together: bool) {
         if ahead {
             self.picks
                 .retain(|held| !(held.ahead && held.step.slot == step.slot));
         } else {
             self.replace_slot(step.slot);
         }
-        self.picks.push(HeldPick { step, pick, ahead });
+        self.picks.push(HeldPick {
+            step,
+            pick,
+            ahead,
+            together,
+        });
         self.widest_held = self.widest_held.max(self.rows.len() + self.picks.len());
     }
 
@@ -3543,6 +3579,282 @@ impl fmt::Debug for AdapterModelStepExecutor {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 impl AdapterModelStepExecutor {
+    /// **[`ModelStepExecutor::decode_batched`]'s pass over `steps`**, none of which anything held answers: the
+    /// device's picks or rows for every step, by the roads the backend offers.
+    fn dispatch_batched(&mut self, steps: &[BatchedStep]) -> ServingResult<usize> {
+        // The diagnostic critical-path trace; see `tenta_device::hot_trace`. It opens here and not
+        // at the entry because the two early returns above dispatch nothing and would otherwise be
+        // counted as batched steps that cost no rows.
+        let _open = hot_trace::open(hot_trace::Leg::Batched);
+        let whole = hot_trace::Span::start();
+        let mut leg = hot_trace::Span::start();
+        let seat = self.seat_context(steps.first().map_or(RequestSlotId::new(0), |s| s.slot))?;
+        let encoded: Vec<BatchedStepRepr> = steps
+            .iter()
+            .map(|step| BatchedStepRepr {
+                struct_size: std::mem::size_of::<BatchedStepRepr>(),
+                slot: step.slot.get(),
+                token: step.token,
+                position: step.position,
+            })
+            .collect();
+        let mut presence = vec![0_u8; steps.len()];
+        let _ = leg.lap(hot_trace::Point::AbiBatchedEncode);
+        // **The ADR-0038 road**: every row of the batch into the buffer it will be handed out in,
+        // in one call. The road below it runs the batch into the bound output allocation and then
+        // copies each row back out behind a call and a wait of its own — two more host calls and
+        // one more copy a row, which at eight Qwen rows is 360 µs a step.
+        if self.step_rows_offered != Some(false) {
+            // **Steps of seats that draw on the device are answered with the device's sampled
+            // picks** (ABI 45 group 42), in one call beside the greedy picks and the rows of the
+            // others, where the backend offers group 42.
+            if self.sampled_offered != Some(false)
+                && steps
+                    .iter()
+                    .any(|step| self.sampled_seat(step.slot).is_some())
+            {
+                let kinds: Vec<u8> = steps
+                    .iter()
+                    .map(|step| {
+                        if self.sampled_seat(step.slot).is_some() {
+                            2
+                        } else {
+                            u8::from(self.argmax_marked(step.slot))
+                        }
+                    })
+                    .collect();
+                if let Some(rows) =
+                    self.decode_batched_sampled(steps, &seat, &encoded, &kinds, &mut presence)?
+                {
+                    whole.stop(hot_trace::Point::AbiBatchedTotal);
+                    return Ok(rows);
+                }
+            }
+            // **A step of a seat marked for the argmax is answered with the device's pick** when
+            // the backend offers group 33; otherwise the batch below answers its row (ADR-0063).
+            if self.greedy_offered != Some(false) && !self.argmax_seats.is_empty() {
+                let flags: Vec<u8> = steps
+                    .iter()
+                    .map(|step| u8::from(self.argmax_marked(step.slot)))
+                    .collect();
+                if flags.contains(&1)
+                    && let Some(rows) =
+                        self.decode_batched_greedy(steps, &seat, &encoded, &flags, &mut presence)?
+                {
+                    whole.stop(hot_trace::Point::AbiBatchedTotal);
+                    return Ok(rows);
+                }
+            }
+            let mut buffers: Vec<Vec<f32>> = Vec::with_capacity(steps.len());
+            for _ in steps {
+                buffers.push(self.row_buffer());
+            }
+            // One store a row, so a destination the backend stopped short of is recognisable. See
+            // [`ROW_TAIL_GUARD_BITS`], which carries the whole argument.
+            guard_row_tails(&mut buffers);
+            let _ = leg.lap(hot_trace::Point::AbiBatchedRowBuffer);
+            let dispatched = std::time::Instant::now();
+            // **Through a ticket, collected lazily** (ADR-0064 §6, step 1; on where a test asked for it):
+            // the round is enqueued and this returns; the first word that reaches the backend or
+            // reads a row collects it and holds its rows by the tail the synchronous road uses
+            // below. Members of a group across processes keep the synchronous word.
+            if self.async_steps && self.async_offered != Some(false) && !self.timing_free_policy {
+                let ticket = self.next_ticket;
+                self.next_ticket = self.next_ticket.wrapping_add(1);
+                match self.resources.execution().enqueue_step_rows(
+                    self.resources.executable(),
+                    &seat,
+                    &encoded,
+                    ticket,
+                ) {
+                    Ok(()) => {
+                        self.async_offered = Some(true);
+                        // The pool blocks the steps need were taken at the enqueue: no kept
+                        // figure of these seats stands.
+                        for step in steps {
+                            self.forget_slot(step.slot);
+                        }
+                        *self.in_flight.get_mut() = Some(InFlight {
+                            ticket,
+                            steps: steps.to_vec(),
+                            encoded,
+                            presence,
+                            buffers,
+                            dispatched,
+                            enqueued: std::time::Instant::now(),
+                            answer: None,
+                        });
+                        whole.stop(hot_trace::Point::AbiBatchedTotal);
+                        return Ok(steps.len());
+                    }
+                    Err(refusal)
+                        if self.async_offered.is_none()
+                            && matches!(
+                                refusal.code(),
+                                tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_GROUP
+                                    | tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_FUNCTION
+                                    | tenta_device::plugin::error::RefusalCode::MISSING_OUTPUT
+                            ) =>
+                    {
+                        self.async_offered = Some(false);
+                    }
+                    Err(refusal) => {
+                        for row in buffers {
+                            self.prepared.give_back(row);
+                        }
+                        self.tell(&ExecutorEvent::BatchedOfferRefused {
+                            width: steps.len(),
+                            error: refusal.to_string(),
+                        });
+                        let refused =
+                            self.plugin_step_refusal("dispatching a batched decode", &refusal);
+                        self.give_up_a_cut_words_seats(
+                            steps.iter().map(|step| step.slot),
+                            &refused,
+                        );
+                        return Err(refused);
+                    }
+                }
+            }
+            let written = {
+                let mut rows: Vec<&mut [f32]> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
+                self.step_rows(
+                    "dispatching a batched decode",
+                    &seat,
+                    &encoded,
+                    &mut rows,
+                    &mut presence,
+                )?
+            };
+            if let Some(written) = written {
+                let _ = leg.lap(hot_trace::Point::FrontStepRows);
+                let rows =
+                    self.hold_step_rows(steps, &encoded, &presence, buffers, written, dispatched)?;
+                whole.stop(hot_trace::Point::AbiBatchedTotal);
+                return Ok(rows);
+            }
+            for row in buffers {
+                self.prepared.give_back(row);
+            }
+        }
+        // **The ABI word writes its rows into the bound output allocation, which holds the rows the backend's single-allocation bound allows** (ADR-0067,
+        // `plugin_session::logits_rows_in_flight`: the CPU's 4 MiB holds four rows of a 262,144-entry vocabulary): a batch wider than that is not dispatched by this road (nothing
+        // prepared; the row-buffer road above has no such bound), never truncated into the allocation.
+        let row_bytes = u64::from(self.vocabulary).saturating_mul(4).max(1);
+        if steps.len() as u64 > self.output_allocation().bytes() / row_bytes {
+            return Ok(0);
+        }
+        let dispatched = std::time::Instant::now();
+        let rows = self
+            .resources
+            .execution()
+            .decode_batched(self.resources.executable(), &seat, &encoded, &mut presence)
+            .map_err(|refusal| {
+                // Nothing is dropped here: [`Self::pool_ran_dry`], which every arm's
+                // [`Self::step_refusal`] goes through, drops the kept figures before it reads the
+                // pool. A second drop on this arm alone is how the three arms came to read
+                // differently in the first place.
+                // Said here, because the serving core takes a refused offer as "nothing prepared"
+                // and says nothing: without this a batch refused on every turn — a pool that cannot
+                // hold one stream's next block, or a fault that repeats — is invisible.
+                self.tell(&ExecutorEvent::BatchedOfferRefused {
+                    width: steps.len(),
+                    error: refusal.to_string(),
+                });
+                let refused = self.plugin_step_refusal("dispatching a batched decode", &refusal);
+                self.give_up_a_cut_words_seats(steps.iter().map(|step| step.slot), &refused);
+                refused
+            })?;
+        let _ = leg.lap(hot_trace::Point::FrontDecodeBatched);
+        // **The round is priced on this road too**: a backend that offers no row-buffer step
+        // (ADR-0038's road above) would otherwise never record a plain round, and with no plain
+        // price a request beside others never learns what a drafted row costs.
+        self.record_cost(false, steps.len(), steps.len(), dispatched);
+        // Every seat of the batch moved; the next reader of a figure asks.
+        for step in steps {
+            self.forget_slot(step.slot);
+        }
+        let rows = usize::try_from(rows).unwrap_or(0);
+        let row_words = self.vocabulary as usize;
+        let row_bytes = (row_words as u64).saturating_mul(4);
+        // **The rows are paired to the steps in submitted order among the present ones**, which is
+        // what the presence bytes are for: pairing by position alone would hand one request
+        // another's logits the moment a backend prepared rows for a subset. Nothing is held at
+        // this point — `still_held` answered `None` — so a step with no row keeps none.
+        //
+        // **Each row is copied straight into the buffer it is handed out in** — one copy per row,
+        // into `f32` words, with no batch buffer between and no conversion pass (ADR-0034 Stage 3
+        // S2a). A batch buffer made every row two host copies, which at eight Qwen rows was 1.6 %
+        // of the step. The buffer is one a dropped row left behind when there is one.
+        let mut taken = 0_usize;
+        for (step, mark) in steps.iter().zip(presence.iter()) {
+            if *mark != 1 {
+                continue;
+            }
+            if taken >= rows {
+                return Err(ServingRefusal::ExecutorRefused {
+                    subject: "reading a batched logits row",
+                    reason: "the backend reported more rows than it wrote".to_owned(),
+                });
+            }
+            let mut row = self.prepared.buffer();
+            row.resize(row_words, 0.0);
+            let _ = leg.lap(hot_trace::Point::AbiBatchedRowBuffer);
+            // **Read at the offset this executor bound the output buffer at**, not at a second,
+            // independently assumed zero: see `output_offset`.
+            let offset = self
+                .output_offset
+                .saturating_add((taken as u64).saturating_mul(row_bytes));
+            let event = self
+                .resources
+                .execution()
+                .copy_to_host_f32(self.output_allocation(), offset, &mut row)
+                .map_err(|refusal| {
+                    plugin_refused(
+                        "copying batched logits from the device output allocation",
+                        &refusal,
+                    )
+                })?;
+            let _ = leg.lap(hot_trace::Point::AbiBatchedRowCopy);
+            self.resources
+                .execution()
+                .wait_event(&event, u64::MAX)
+                .map_err(|refusal| {
+                    plugin_refused("waiting for the batched logits copy", &refusal)
+                })?;
+            let _ = leg.lap(hot_trace::Point::AbiBatchedRowWait);
+            words_from_le(&mut row);
+            let _ = leg.lap(hot_trace::Point::AbiBatchedRowWords);
+            self.prepared.hold(*step, row);
+            taken = taken.saturating_add(1);
+        }
+        // **Say that the batched dispatch ran, and how wide it was**, the direct path's line: the
+        // startup line's `batched_decode=on` is a *setting*, and nothing else in a transcript shows
+        // the path executed. Slots and regions both, because a dispatch that collapsed every stream
+        // onto one region still has distinct slots — the seat a step is addressed to is
+        // `SeatContextRepr::slot`, in submitted order.
+        //
+        // **The two lists are built from the same steps, in one pass.** They are read pairwise by
+        // index, and `slots` carried only the rows that came back while `regions` carried every
+        // step submitted: a backend that prepared rows for a subset — which the presence bytes
+        // exist to allow — made the two lists different lengths and paired each row with the region
+        // of an earlier step. Filtered here by the same presence byte that decided the rows.
+        let (slots, regions): (Vec<u32>, Vec<u32>) = steps
+            .iter()
+            .zip(encoded.iter())
+            .zip(presence.iter())
+            .filter(|(_, mark)| **mark == 1)
+            .map(|((step, encoded), _)| (step.slot.get(), encoded.slot))
+            .unzip();
+        self.tell(&ExecutorEvent::BatchedDecodeDispatched {
+            width: self.prepared.len(),
+            slots,
+            regions,
+        });
+        whole.stop(hot_trace::Point::AbiBatchedTotal);
+        Ok(rows)
+    }
+
     /// Whether the verify entry `key` was recorded recently enough to price the round gate: within
     /// [`GATE_ENTRY_STALE_ROUNDS`] dispatches or the plain rounds a coordinated probe waits, the
     /// longer, since only a probe measures a gate that stands on plain.
@@ -5049,14 +5361,16 @@ impl AdapterModelStepExecutor {
                 );
                 continue;
             }
-            self.prepared.adopt_pick(
-                BatchedStep {
-                    slot: entry.slot,
-                    token: entry.token,
-                    position: entry.position,
-                },
-                *pick,
-            );
+            let step = BatchedStep {
+                slot: entry.slot,
+                token: entry.token,
+                position: entry.position,
+            };
+            if entries.len() > 1 {
+                self.prepared.adopt_round_pick(step, *pick);
+            } else {
+                self.prepared.adopt_pick(step, *pick);
+            }
             self.forget_slot(entry.slot);
         }
     }
@@ -7968,8 +8282,11 @@ impl AdapterModelStepExecutor {
         // wrong hint costs one wasted dispatch and cannot produce a wrong answer.
         // **A step a settled chain adopted rides the chain again** (ABI 44): answered by its pick below, with the
         // step after it enqueued behind.
-        let rechain = self.prepared.adopted_for(&step).is_some()
-            && self.chain_ready(std::slice::from_ref(&step));
+        // (**a lone seat's chain only**: a step adopted from a round of several seats takes its pick, and the next round
+        // runs the seats as one pass; each riding a chain of its own was a pass a seat, the 31B pair's walked rounds of
+        // 2026-12-08)
+        let rechain =
+            self.prepared.adopted_alone(&step) && self.chain_ready(std::slice::from_ref(&step));
         if !rechain && let Some(pick) = self.prepared.take_pick(slot, token, position) {
             return Ok(self.deliver_pick(slot, pick));
         }
@@ -10975,279 +11292,17 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let held = self.prepared.still_held(steps);
         self.settle_dropped_ahead();
         if let Some(held) = held {
-            return Ok(held);
+            // **What is held answers only its own steps; the round's other steps run as one batched pass** (the Gemma 4
+            // 31B pair at 32 clients, 2026-12-08): after a declined chain the settle adopts the steps its pass in flight
+            // ran, and the seats it did not carry (a seat seated since, one the device's chain refused) were each left to
+            // step alone, a pass a seat, which set the decode gap's round cost and the prompt slices beside it.
+            let rest = self.prepared.unanswered(steps);
+            if rest.len() < BATCHED_DECODE_FLOOR {
+                return Ok(held);
+            }
+            return Ok(held + self.dispatch_batched(&rest)?);
         }
-        // The diagnostic critical-path trace; see `tenta_device::hot_trace`. It opens here and not
-        // at the entry because the two early returns above dispatch nothing and would otherwise be
-        // counted as batched steps that cost no rows.
-        let _open = hot_trace::open(hot_trace::Leg::Batched);
-        let whole = hot_trace::Span::start();
-        let mut leg = hot_trace::Span::start();
-        let seat = self.seat_context(steps.first().map_or(RequestSlotId::new(0), |s| s.slot))?;
-        let encoded: Vec<BatchedStepRepr> = steps
-            .iter()
-            .map(|step| BatchedStepRepr {
-                struct_size: std::mem::size_of::<BatchedStepRepr>(),
-                slot: step.slot.get(),
-                token: step.token,
-                position: step.position,
-            })
-            .collect();
-        let mut presence = vec![0_u8; steps.len()];
-        let _ = leg.lap(hot_trace::Point::AbiBatchedEncode);
-        // **The ADR-0038 road**: every row of the batch into the buffer it will be handed out in,
-        // in one call. The road below it runs the batch into the bound output allocation and then
-        // copies each row back out behind a call and a wait of its own — two more host calls and
-        // one more copy a row, which at eight Qwen rows is 360 µs a step.
-        if self.step_rows_offered != Some(false) {
-            // **Steps of seats that draw on the device are answered with the device's sampled
-            // picks** (ABI 45 group 42), in one call beside the greedy picks and the rows of the
-            // others, where the backend offers group 42.
-            if self.sampled_offered != Some(false)
-                && steps
-                    .iter()
-                    .any(|step| self.sampled_seat(step.slot).is_some())
-            {
-                let kinds: Vec<u8> = steps
-                    .iter()
-                    .map(|step| {
-                        if self.sampled_seat(step.slot).is_some() {
-                            2
-                        } else {
-                            u8::from(self.argmax_marked(step.slot))
-                        }
-                    })
-                    .collect();
-                if let Some(rows) =
-                    self.decode_batched_sampled(steps, &seat, &encoded, &kinds, &mut presence)?
-                {
-                    whole.stop(hot_trace::Point::AbiBatchedTotal);
-                    return Ok(rows);
-                }
-            }
-            // **A step of a seat marked for the argmax is answered with the device's pick** when
-            // the backend offers group 33; otherwise the batch below answers its row (ADR-0063).
-            if self.greedy_offered != Some(false) && !self.argmax_seats.is_empty() {
-                let flags: Vec<u8> = steps
-                    .iter()
-                    .map(|step| u8::from(self.argmax_marked(step.slot)))
-                    .collect();
-                if flags.contains(&1)
-                    && let Some(rows) =
-                        self.decode_batched_greedy(steps, &seat, &encoded, &flags, &mut presence)?
-                {
-                    whole.stop(hot_trace::Point::AbiBatchedTotal);
-                    return Ok(rows);
-                }
-            }
-            let mut buffers: Vec<Vec<f32>> = Vec::with_capacity(steps.len());
-            for _ in steps {
-                buffers.push(self.row_buffer());
-            }
-            // One store a row, so a destination the backend stopped short of is recognisable. See
-            // [`ROW_TAIL_GUARD_BITS`], which carries the whole argument.
-            guard_row_tails(&mut buffers);
-            let _ = leg.lap(hot_trace::Point::AbiBatchedRowBuffer);
-            let dispatched = std::time::Instant::now();
-            // **Through a ticket, collected lazily** (ADR-0064 §6, step 1; on where a test asked for it):
-            // the round is enqueued and this returns; the first word that reaches the backend or
-            // reads a row collects it and holds its rows by the tail the synchronous road uses
-            // below. Members of a group across processes keep the synchronous word.
-            if self.async_steps && self.async_offered != Some(false) && !self.timing_free_policy {
-                let ticket = self.next_ticket;
-                self.next_ticket = self.next_ticket.wrapping_add(1);
-                match self.resources.execution().enqueue_step_rows(
-                    self.resources.executable(),
-                    &seat,
-                    &encoded,
-                    ticket,
-                ) {
-                    Ok(()) => {
-                        self.async_offered = Some(true);
-                        // The pool blocks the steps need were taken at the enqueue: no kept
-                        // figure of these seats stands.
-                        for step in steps {
-                            self.forget_slot(step.slot);
-                        }
-                        *self.in_flight.get_mut() = Some(InFlight {
-                            ticket,
-                            steps: steps.to_vec(),
-                            encoded,
-                            presence,
-                            buffers,
-                            dispatched,
-                            enqueued: std::time::Instant::now(),
-                            answer: None,
-                        });
-                        whole.stop(hot_trace::Point::AbiBatchedTotal);
-                        return Ok(steps.len());
-                    }
-                    Err(refusal)
-                        if self.async_offered.is_none()
-                            && matches!(
-                                refusal.code(),
-                                tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_GROUP
-                                    | tenta_device::plugin::error::RefusalCode::CAPABILITY_WITHOUT_FUNCTION
-                                    | tenta_device::plugin::error::RefusalCode::MISSING_OUTPUT
-                            ) =>
-                    {
-                        self.async_offered = Some(false);
-                    }
-                    Err(refusal) => {
-                        for row in buffers {
-                            self.prepared.give_back(row);
-                        }
-                        self.tell(&ExecutorEvent::BatchedOfferRefused {
-                            width: steps.len(),
-                            error: refusal.to_string(),
-                        });
-                        let refused =
-                            self.plugin_step_refusal("dispatching a batched decode", &refusal);
-                        self.give_up_a_cut_words_seats(
-                            steps.iter().map(|step| step.slot),
-                            &refused,
-                        );
-                        return Err(refused);
-                    }
-                }
-            }
-            let written = {
-                let mut rows: Vec<&mut [f32]> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
-                self.step_rows(
-                    "dispatching a batched decode",
-                    &seat,
-                    &encoded,
-                    &mut rows,
-                    &mut presence,
-                )?
-            };
-            if let Some(written) = written {
-                let _ = leg.lap(hot_trace::Point::FrontStepRows);
-                let rows =
-                    self.hold_step_rows(steps, &encoded, &presence, buffers, written, dispatched)?;
-                whole.stop(hot_trace::Point::AbiBatchedTotal);
-                return Ok(rows);
-            }
-            for row in buffers {
-                self.prepared.give_back(row);
-            }
-        }
-        // **The ABI word writes its rows into the bound output allocation, which holds the rows the backend's single-allocation bound allows** (ADR-0067,
-        // `plugin_session::logits_rows_in_flight`: the CPU's 4 MiB holds four rows of a 262,144-entry vocabulary): a batch wider than that is not dispatched by this road (nothing
-        // prepared; the row-buffer road above has no such bound), never truncated into the allocation.
-        let row_bytes = u64::from(self.vocabulary).saturating_mul(4).max(1);
-        if steps.len() as u64 > self.output_allocation().bytes() / row_bytes {
-            return Ok(0);
-        }
-        let dispatched = std::time::Instant::now();
-        let rows = self
-            .resources
-            .execution()
-            .decode_batched(self.resources.executable(), &seat, &encoded, &mut presence)
-            .map_err(|refusal| {
-                // Nothing is dropped here: [`Self::pool_ran_dry`], which every arm's
-                // [`Self::step_refusal`] goes through, drops the kept figures before it reads the
-                // pool. A second drop on this arm alone is how the three arms came to read
-                // differently in the first place.
-                // Said here, because the serving core takes a refused offer as "nothing prepared"
-                // and says nothing: without this a batch refused on every turn — a pool that cannot
-                // hold one stream's next block, or a fault that repeats — is invisible.
-                self.tell(&ExecutorEvent::BatchedOfferRefused {
-                    width: steps.len(),
-                    error: refusal.to_string(),
-                });
-                let refused = self.plugin_step_refusal("dispatching a batched decode", &refusal);
-                self.give_up_a_cut_words_seats(steps.iter().map(|step| step.slot), &refused);
-                refused
-            })?;
-        let _ = leg.lap(hot_trace::Point::FrontDecodeBatched);
-        // **The round is priced on this road too**: a backend that offers no row-buffer step
-        // (ADR-0038's road above) would otherwise never record a plain round, and with no plain
-        // price a request beside others never learns what a drafted row costs.
-        self.record_cost(false, steps.len(), steps.len(), dispatched);
-        // Every seat of the batch moved; the next reader of a figure asks.
-        for step in steps {
-            self.forget_slot(step.slot);
-        }
-        let rows = usize::try_from(rows).unwrap_or(0);
-        let row_words = self.vocabulary as usize;
-        let row_bytes = (row_words as u64).saturating_mul(4);
-        // **The rows are paired to the steps in submitted order among the present ones**, which is
-        // what the presence bytes are for: pairing by position alone would hand one request
-        // another's logits the moment a backend prepared rows for a subset. Nothing is held at
-        // this point — `still_held` answered `None` — so a step with no row keeps none.
-        //
-        // **Each row is copied straight into the buffer it is handed out in** — one copy per row,
-        // into `f32` words, with no batch buffer between and no conversion pass (ADR-0034 Stage 3
-        // S2a). A batch buffer made every row two host copies, which at eight Qwen rows was 1.6 %
-        // of the step. The buffer is one a dropped row left behind when there is one.
-        let mut taken = 0_usize;
-        for (step, mark) in steps.iter().zip(presence.iter()) {
-            if *mark != 1 {
-                continue;
-            }
-            if taken >= rows {
-                return Err(ServingRefusal::ExecutorRefused {
-                    subject: "reading a batched logits row",
-                    reason: "the backend reported more rows than it wrote".to_owned(),
-                });
-            }
-            let mut row = self.prepared.buffer();
-            row.resize(row_words, 0.0);
-            let _ = leg.lap(hot_trace::Point::AbiBatchedRowBuffer);
-            // **Read at the offset this executor bound the output buffer at**, not at a second,
-            // independently assumed zero: see `output_offset`.
-            let offset = self
-                .output_offset
-                .saturating_add((taken as u64).saturating_mul(row_bytes));
-            let event = self
-                .resources
-                .execution()
-                .copy_to_host_f32(self.output_allocation(), offset, &mut row)
-                .map_err(|refusal| {
-                    plugin_refused(
-                        "copying batched logits from the device output allocation",
-                        &refusal,
-                    )
-                })?;
-            let _ = leg.lap(hot_trace::Point::AbiBatchedRowCopy);
-            self.resources
-                .execution()
-                .wait_event(&event, u64::MAX)
-                .map_err(|refusal| {
-                    plugin_refused("waiting for the batched logits copy", &refusal)
-                })?;
-            let _ = leg.lap(hot_trace::Point::AbiBatchedRowWait);
-            words_from_le(&mut row);
-            let _ = leg.lap(hot_trace::Point::AbiBatchedRowWords);
-            self.prepared.hold(*step, row);
-            taken = taken.saturating_add(1);
-        }
-        // **Say that the batched dispatch ran, and how wide it was**, the direct path's line: the
-        // startup line's `batched_decode=on` is a *setting*, and nothing else in a transcript shows
-        // the path executed. Slots and regions both, because a dispatch that collapsed every stream
-        // onto one region still has distinct slots — the seat a step is addressed to is
-        // `SeatContextRepr::slot`, in submitted order.
-        //
-        // **The two lists are built from the same steps, in one pass.** They are read pairwise by
-        // index, and `slots` carried only the rows that came back while `regions` carried every
-        // step submitted: a backend that prepared rows for a subset — which the presence bytes
-        // exist to allow — made the two lists different lengths and paired each row with the region
-        // of an earlier step. Filtered here by the same presence byte that decided the rows.
-        let (slots, regions): (Vec<u32>, Vec<u32>) = steps
-            .iter()
-            .zip(encoded.iter())
-            .zip(presence.iter())
-            .filter(|(_, mark)| **mark == 1)
-            .map(|((step, encoded), _)| (step.slot.get(), encoded.slot))
-            .unzip();
-        self.tell(&ExecutorEvent::BatchedDecodeDispatched {
-            width: self.prepared.len(),
-            slots,
-            regions,
-        });
-        whole.stop(hot_trace::Point::AbiBatchedTotal);
-        Ok(rows)
+        self.dispatch_batched(steps)
     }
 
     fn vocabulary(&self) -> u32 {
@@ -29241,6 +29296,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 reason: "was running a step when a mixed prefill was prepared".to_owned(),
             })?
             .prepare_mixed_prefill_batch(chunks, steps)
+    }
+
+    fn device_passes(&self) -> u64 {
+        self.executor
+            .try_borrow()
+            .map_or(0, |executor| executor.dispatches())
     }
 
     fn prepare_batched_decode(&self, steps: &[BatchedStep]) -> ServingResult<usize> {

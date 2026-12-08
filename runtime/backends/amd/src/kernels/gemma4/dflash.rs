@@ -402,7 +402,7 @@ impl Gemma4Drafter {
             expected: vec![None; seats],
             kept: vec![None; seats],
             asking: vec![false; seats],
-            since_ask: vec![0; seats],
+            since_ask: vec![NEVER_ASKED; seats],
             chained: vec![0; seats],
             prefixes: std::collections::HashMap::new(),
             published: 0,
@@ -470,7 +470,7 @@ impl Gemma4Drafter {
             self.expected[seat] = None;
             self.kept[seat] = None;
             self.asking[seat] = false;
-            self.since_ask[seat] = 0;
+            self.since_ask[seat] = NEVER_ASKED;
             self.chained[seat] = 0;
             let _ = self.table.release(seat);
         }
@@ -489,19 +489,12 @@ impl Gemma4Drafter {
         position: usize,
         in_flight: usize,
     ) -> Option<&'static str> {
-        if self
-            .held(seat)
-            .is_none_or(|held| held > position || held + in_flight < position)
-        {
-            return None;
-        }
-        if self.since_ask.get(seat).copied().unwrap_or(usize::MAX) < BLOCK {
-            return Some("a seat that drafts takes no chained step");
-        }
-        if self.chained.get(seat).copied().unwrap_or(0) >= BLOCK {
-            return Some("a seat that can draft breaks its chain once a block");
-        }
-        None
+        chain_refusal_of(
+            self.held(seat),
+            self.since_ask.get(seat).copied().unwrap_or(NEVER_ASKED),
+            self.chained.get(seat).copied().unwrap_or(0),
+            (position, in_flight),
+        )
     }
 
     /// **`seats` took a step**, chained or not: whether each asked a draft before it is kept, and its chained steps
@@ -1344,9 +1337,62 @@ impl Gemma4Engine {
     }
 }
 
+/// **The steps since a seat's last draft ask, for a seat that never asked one** (a new seat, or one let go): a block,
+/// so it chains from its first step. It stood at zero, which read every new seat as one that had just drafted: on the
+/// 31B's pair at 32 clients a seat seated with nearly every prompt refused the whole round's chain for its first block
+/// of steps, every round then ran unchained beside the prompts, and the gap between tokens reached 1.2 s at p99 (the
+/// drafter's cell 137 to 181 tok/s against about 198 with no drafter,
+/// `evidence/TF-P02-104/gemma4-31b-amd-group-drafter-under-load-20261208.md`).
+pub(crate) const NEVER_ASKED: usize = BLOCK;
+
+/// **[`Gemma4Drafter::chain_refusal`] over one seat's figures**: its context's end (`held`), the steps since its last
+/// draft ask (`since_ask`) and its chained steps since its last ordinary one (`chained`), at `position` with `in_flight`
+/// chained passes on the card.
+pub(crate) const fn chain_refusal_of(
+    held: Option<usize>,
+    since_ask: usize,
+    chained: usize,
+    (position, in_flight): (usize, usize),
+) -> Option<&'static str> {
+    match held {
+        Some(held) if held <= position && held + in_flight >= position => {}
+        _ => return None,
+    }
+    if since_ask < BLOCK {
+        return Some("a seat that drafts takes no chained step");
+    }
+    if chained >= BLOCK {
+        return Some("a seat that can draft breaks its chain once a block");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::next_draft;
+    use super::{BLOCK, NEVER_ASKED, chain_refusal_of, next_draft};
+
+    /// **A seat chains unless it asked a draft within the last block or has chained a block**, and a seat that never
+    /// asked chains from its first step.
+    ///
+    /// **Mutation caught:** a new seat started as one that had just asked (every round's chain refused while seats
+    /// arrive), the ask's block or the chain's block not read, or a seat whose context does not stand at the step
+    /// refused.
+    #[test]
+    fn a_seat_that_never_asked_a_draft_chains() {
+        // a new seat whose context stands at its step
+        assert_eq!(chain_refusal_of(Some(100), NEVER_ASKED, 0, (100, 0)), None);
+        // it asked a draft within the block: no chained step
+        assert!(chain_refusal_of(Some(100), 0, 0, (100, 0)).is_some());
+        assert!(chain_refusal_of(Some(100), BLOCK - 1, 0, (100, 0)).is_some());
+        assert_eq!(chain_refusal_of(Some(100), BLOCK, 0, (100, 0)), None);
+        // a block of chained steps breaks once
+        assert!(chain_refusal_of(Some(100), NEVER_ASKED, BLOCK, (100, 0)).is_some());
+        // no context, or one that does not stand at the step (behind it past the passes in flight, or ahead of it)
+        assert_eq!(chain_refusal_of(None, 0, BLOCK, (100, 0)), None);
+        assert_eq!(chain_refusal_of(Some(97), 0, BLOCK, (100, 2)), None);
+        assert!(chain_refusal_of(Some(98), 0, 0, (100, 2)).is_some());
+        assert_eq!(chain_refusal_of(Some(101), 0, BLOCK, (100, 0)), None);
+    }
 
     /// **A verify run's next draft is where the host's greedy acceptance leaves the seat**: every proposal kept, none,
     /// and a run of the anchor alone.
