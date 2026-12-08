@@ -3379,10 +3379,9 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
 /// 3,100 blocks, three seats reaching 41,600 positions) coded as the cache holds it and the same numbers in half
 /// precision. The rank's sliding program (sixteen heads over eight key heads) and its full layers' per-head walk (sixteen
 /// over two) over the codes answer every row's bits of the half-precision programs, in a batch and alone, the
-/// half-precision rows within 1/128 of the reference on both sides of the deep walk's depth (8,192 positions, ADR-0049
-/// amendment of 2026-12-08); and the full layers' head-rows program, which a decode or verify wave runs
-/// ([`crate::emitter::gemma4_program::attention_for_rows`]), answers the per-head walk's bits on waves of one-row seats,
-/// verify blocks and a seat starting on an odd position, across the depth and deep past it.
+/// half-precision rows within 1/128 of the reference to 41,599 positions; and the full layers' head-rows program, which
+/// a decode or verify wave runs ([`crate::emitter::gemma4_program::attention_for_rows`]), answers the per-head walk's
+/// bits on waves of one-row seats, verify blocks and a seat starting on an odd position, from 0 to 41,599 positions.
 ///
 /// **Mutation caught:** a rank's program reading the whole card's row (a key head's codes at twice their place), a
 /// head-rows tile's token or head taken from the 31B's eight-of-thirty-two grouping, or a rank's sliding program reading

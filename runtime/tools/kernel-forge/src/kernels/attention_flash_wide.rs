@@ -574,11 +574,10 @@ impl Gemma4Attention {
                     pairs: GEMMA4_FULL_WALK_PAIRS,
                     range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
                     groups: GEMMA4_FULL_WALK_GROUPS,
-                    // (the 31B's full layers, thirty-two heads over four key heads, and a pair's rank of them,
-                    // sixteen over two: the deep walk)
-                    deep: if (self.heads == 32 && self.key_heads == 4)
-                        || (self.heads == 16 && self.key_heads == 2)
-                    {
+                    // (the 31B's full layers, thirty-two heads over four key heads: the deep walk; a pair's rank of
+                    // them, sixteen over two, keeps the walk of eight units until its prompt rows run a shared walk:
+                    // its per-head walk over sixteen units made the pair's prompt 18 % slower at 259K, 2026-12-08)
+                    deep: if self.heads == 32 && self.key_heads == 4 {
                         Some(DeepWalk {
                             from_ranges: GEMMA4_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS,
                             units: GEMMA4_DEEP_UNITS,
@@ -845,11 +844,10 @@ pub const fn gemma4_spread_counter_bytes(heads: usize) -> usize {
 }
 
 /// **Bytes of the spread region both of a model's Gemma 4 attention programs take at `heads` heads**: the larger of
-/// the two layouts' ends, the full layout's at the deep walk's workgroups (a pair's rank of the 31B walks its full
-/// layers' deep rows on four, 2026-12-08). Every part of both layouts is a multiple of the heads, so the region is
+/// the two layouts' ends. Every part of both layouts is a multiple of the heads, so the region is
 /// `heads · gemma4_spread_region_bytes(1)` (the AMD backend's `GEMMA4_SPREAD_REGION_BYTES_A_HEAD`).
 pub const fn gemma4_spread_region_bytes(heads: usize) -> usize {
-    let full = gemma4_spread_layout(heads, 512, GEMMA4_DEEP_UNITS / GEMMA4_FULL_WALK_PAIRS)[2];
+    let full = gemma4_spread_layout(heads, 512, GEMMA4_FULL_WALK_GROUPS)[2];
     let sliding = gemma4_spread_layout(heads, 256, GEMMA4_SLIDING_WALK_GROUPS)[2];
     if full > sliding { full } else { sliding }
 }
