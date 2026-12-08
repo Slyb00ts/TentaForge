@@ -596,7 +596,9 @@ pub(super) fn paged_flash_decode_split(
     } else {
         None
     };
-    // Q fragments: the f32 rows rounded to half
+    // Q fragments: the f32 rows rounded to half, or (a windowed build, Gemma 4's) the half rows the head preparation
+    // rounded by the same `cvt.rn`, element by element, read as they are
+    let q_bytes: u32 = if windowed { 2 } else { 4 };
     let afr: Vec<[Reg; 4]> = (0..qsteps)
         .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
         .collect();
@@ -607,22 +609,34 @@ pub(super) fn paged_flash_decode_split(
             k.line(format!("mad.lo.u32 {tmp}, {row}, {q_heads}, {hd};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
-            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {q};"));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, {q_bytes}, {q};"));
             if let Some(h) = half_of {
-                k.line(format!("mad.wide.u32 {a}, {h}, {}, {a};", qsteps * 64));
+                k.line(format!(
+                    "mad.wide.u32 {a}, {h}, {}, {a};",
+                    qsteps * 16 * q_bytes
+                ));
             }
         }
         for (ks, f) in afr.iter().enumerate() {
-            let off = ks as u32 * 64;
-            for (slot, (a, extra)) in [(a0, 0u32), (a1, 0), (a0, 32), (a1, 32)]
+            let off = ks as u32 * 16 * q_bytes;
+            for (slot, (a, extra)) in [(a0, 0u32), (a1, 0), (a0, 8), (a1, 8)]
                 .into_iter()
                 .enumerate()
             {
-                k.line(format!(
-                    "ld.global.v2.f32 {{{lo},{hi}}}, [{a}+{}];",
-                    off + extra
-                ));
-                k.line(format!("cvt.rn.f16x2.f32 {}, {hi}, {lo};", f[slot]));
+                if windowed {
+                    // the pair's two halves, the lower element in the low half: `cvt.rn.f16x2.f32`'s packing
+                    k.line(format!(
+                        "ld.global.b32 {}, [{a}+{}];",
+                        f[slot],
+                        off + extra * q_bytes
+                    ));
+                } else {
+                    k.line(format!(
+                        "ld.global.v2.f32 {{{lo},{hi}}}, [{a}+{}];",
+                        off + extra * q_bytes
+                    ));
+                    k.line(format!("cvt.rn.f16x2.f32 {}, {hi}, {lo};", f[slot]));
+                }
             }
         }
     }

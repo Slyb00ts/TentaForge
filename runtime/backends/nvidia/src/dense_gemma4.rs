@@ -285,6 +285,8 @@ struct Gemma4Buffers {
     query: DeviceBuffer,
     key: DeviceBuffer,
     value: DeviceBuffer,
+    /// The head preparation's queries in `f16`, the windowed attention's read.
+    query_half: DeviceBuffer,
     attention: DeviceBuffer,
     update: DeviceBuffer,
     gate: DeviceBuffer,
@@ -2187,7 +2189,7 @@ impl DenseEngine {
                 Arg::Ptr(&layer.query_norm),
                 Arg::Ptr(key_norm),
                 Arg::Ptr(angles),
-                Arg::Ptr(&b.query),
+                Arg::Ptr(&b.query_half),
                 Arg::View(&keys),
                 Arg::View(&values_pool),
                 Arg::Ptr(table),
@@ -2207,7 +2209,7 @@ impl DenseEngine {
             stream,
             fd: if layer.sliding { &k.sliding } else { &k.full },
             target: target_of(&self.card)?,
-            q: &b.query,
+            q: &b.query_half,
             table,
             table_blocks,
             lens: rows.lens,
@@ -2756,7 +2758,7 @@ impl Gemma4Widths {
 }
 
 /// The step buffers of [`Gemma4Buffers`], one a field in its order.
-const GEMMA4_BUFFERS: usize = 27;
+const GEMMA4_BUFFERS: usize = 28;
 
 /// **The bytes of [`Gemma4Buffers`]' buffers for `limits`' rows**, in its fields' order: the one definition the build
 /// allocates them by and the working set prices them by. The attention's workspace is `target`'s, or the widest target's
@@ -2819,6 +2821,7 @@ fn buffer_sizes(
         floats(attention),
         floats(keys),
         floats(keys),
+        u64::from(attention) * 2 * rows,
         floats(attention),
         floats(widths.hidden),
         floats(feed_forward),
@@ -2996,6 +2999,7 @@ impl Gemma4Buffers {
             query: next()?,
             key: next()?,
             value: next()?,
+            query_half: next()?,
             attention: next()?,
             update: next()?,
             gate: next()?,

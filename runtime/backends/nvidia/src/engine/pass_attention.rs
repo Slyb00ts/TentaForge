@@ -32,7 +32,8 @@ const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
 /// positions, the ring's spans and the engine's own constants: the card's `target` (its split rule), the decode plan in
 /// `fd`, the workspace `work` and the decode grid. A caller fills those from the engine and the card, never from the
 /// batch. `scale` multiplies the scores (`1 / sqrt(head_dim)`, or 1 for Gemma 4's unscaled scores); `place`, where
-/// given, is a layer of a position-major pool whose `fd` holds the windowed builds ([`WindowedPlace`]).
+/// given, is a layer of a position-major pool whose `fd` holds the windowed builds ([`WindowedPlace`]), which read `q`
+/// in `f16` (`f32` otherwise).
 #[derive(Clone, Copy)]
 pub(crate) struct PassAttention<'a> {
     pub(crate) stream: &'a Stream,
@@ -142,6 +143,12 @@ impl PassAttention<'_> {
                 .map_err(super::fail)
         };
         Ok(Some([view(k_pool)?, view(v_pool)?]))
+    }
+
+    /// Bytes of a query value: a windowed place's builds read the queries in `f16` (Gemma 4's head preparation rounds
+    /// them as the plain builds round an `f32` query), the plain builds in `f32`.
+    fn query_bytes(&self) -> usize {
+        if self.place.is_some() { 2 } else { 4 }
     }
 
     /// The arguments a windowed place adds after an attention kernel's own (`window`, `pitch`, and the origins from
@@ -269,7 +276,7 @@ impl PassAttention<'_> {
                 let mut grid = fc.grid;
                 grid[2] = splits;
                 let (rows_q, rows_table, rows_len, rows_work) = (
-                    rows_of(&qrow, width, from, count)?,
+                    byte_rows(&qrow, width * self.query_bytes(), from, count)?,
                     rows_of(table, table_blocks as usize, from, count)?,
                     rows_of(&len_d, 1, from, count)?,
                     work_of(from, count)?,

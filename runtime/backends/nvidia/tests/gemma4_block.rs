@@ -460,7 +460,7 @@ fn the_head_preparation_answers_its_reference_bit_for_bit() {
             bench.floats(&k_gain),
             bench.floats(&angles),
         );
-        let q_out = bench.zeros(q.len() * 4);
+        let q_out = bench.zeros(q.len() * 2);
         // the pools: a block a row, row `r` at slot `r` of block `(r + 1) % m`, its heads side by side
         let pitch = kv_heads * head;
         let pool_bytes = m * 16 * pitch * 2;
@@ -511,19 +511,24 @@ fn the_head_preparation_answers_its_reference_bit_for_bit() {
             ],
         );
         let row_angles = |row: usize| &angles[row * head..(row + 1) * head];
-        let want_q: Vec<f32> = q
+        // the queries rounded to `f16` as the attention rounded an `f32` query
+        let want_q: Vec<u16> = q
             .chunks_exact(head)
             .enumerate()
             .flat_map(|(index, one)| {
                 head_reference(one, Some(&q_gain), Some(row_angles(index / q_heads)), EPS)
             })
+            .map(tenta_quant::f32_to_fp16)
             .collect();
         let what = format!("head {head} owning {owning} heads {q_heads}/{kv_heads}");
-        assert_floats(
-            &format!("{what} queries"),
-            &read_floats(&q_out, q.len()),
-            &want_q,
-        );
+        let got_q: Vec<u16> = read_bytes(&q_out, q.len() * 2)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| u16::from_le_bytes(*half))
+            .collect();
+        let differing = got_q.iter().zip(&want_q).filter(|(a, b)| a != b).count();
+        assert_eq!(differing, 0, "{what} queries: {differing} halves differ");
         for (name, values, gain, turned, pool) in [
             ("keys", &k, Some(&k_gain[..]), true, &k_pool),
             ("values", &v, None, false, &v_pool),
@@ -776,6 +781,7 @@ fn the_head_preparation_writes_keys_and_values_at_their_place_of_the_pool() {
                 bench.floats(&k_gain),
                 bench.floats(&angles),
             );
+            let q_out = bench.zeros(q.len() * 2);
             bench.run(
                 &function,
                 head_prep_launch_config(m as u32, 1, heads as u32, true, head as u32)
@@ -787,7 +793,7 @@ fn the_head_preparation_writes_keys_and_values_at_their_place_of_the_pool() {
                     Arg::Ptr(&qg),
                     Arg::Ptr(&kg),
                     Arg::Ptr(&ab),
-                    Arg::Ptr(&qb),
+                    Arg::Ptr(&q_out),
                     Arg::View(&k_view),
                     Arg::View(&v_view),
                     Arg::Ptr(&tb),

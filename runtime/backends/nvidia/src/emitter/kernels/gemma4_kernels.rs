@@ -684,7 +684,8 @@ pub fn gemma4_geglu_f32(target: Target, form: ActivationBlocks) -> Result<PtxKer
 /// Builds `gemma4_head_prep_h{head}_f32` (an owning layer's) or `gemma4_head_prep_h{head}_shared_f32` (a shared
 /// layer's), parameters `q, k, v, q_gain, k_gain, angles, q_out, k_pool, v_pool, table, positions, origins, q_heads,
 /// kv_heads, pitch, head_stride, slot_stride, max_blocks, eps`, for heads of `head` (256 or 512) values: every query head
-/// normed with `q_gain` and turned, written `f32` to `q_out` (which may be `q`); where `owning`, every key head normed
+/// normed with `q_gain` and turned, rounded to `f16` (`cvt.rn`, the rounding the attention gave an `f32` query) into
+/// `q_out` (`[m][q_heads][head]` halves, never `q`), the windowed attention's query; where `owning`, every key head normed
 /// with `k_gain` and turned, and every value head normed without a gain, both rounded to `f16` and **written at the
 /// row's place of the pools** as the key/value write places them: element `e` of head `h` of row `r` at
 /// `block * 16 * pitch + (position % 16) * slot_stride + h * head_stride + e`, `block` the row's table entry
@@ -915,16 +916,16 @@ pub fn gemma4_head_prep_f32(
         k.line(format!("@{turn_high} add.rn.f32 {lo}, {lo}, {hi};"));
         k.line(format!("@{turns} mov.b32 {}, {lo};", values[0]));
     }
-    // the outputs: a query head `f32`, a key or value head rounded to `f16` at its place of the pool
+    // the outputs rounded to `f16`: a query head into the query rows, a key or value head at its place of the pool
     let half = k.reg(RegClass::B16);
     for (j, value) in values.iter().enumerate() {
         k.line(format!("add.u32 {element}, {tid}, {};", 256 * j));
         k.line(format!("add.u32 {count}, {index}, {element};"));
-        k.line(format!("mad.wide.u32 {at}, {count}, 4, {q_out};"));
-        k.line(format!("@{is_query} st.global.f32 [{at}], {value};"));
+        k.line(format!("mad.wide.u32 {at}, {count}, 2, {q_out};"));
+        k.line(format!("cvt.rn.f16.f32 {half}, {value};"));
+        k.line(format!("@{is_query} st.global.b16 [{at}], {half};"));
         if let Some(place) = placed {
             k.line(format!("mad.wide.u32 {out}, {element}, 2, {place};"));
-            k.line(format!("cvt.rn.f16.f32 {half}, {value};"));
             k.line(format!("@!{is_query} st.global.b16 [{out}], {half};"));
         }
     }

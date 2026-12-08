@@ -1011,7 +1011,9 @@ fn paged_flash_split(
         None
     };
 
-    // Q fragments: the f32 rows rounded to half
+    // Q fragments: the f32 rows rounded to half, or (a windowed build, Gemma 4's) the half rows the head preparation
+    // rounded by the same `cvt.rn`, element by element, read as they are
+    let q_bytes: u32 = if windowed { 2 } else { 4 };
     let afr: Vec<[Reg; 4]> = (0..qsteps)
         .map(|_| [r(&mut k), r(&mut k), r(&mut k), r(&mut k)])
         .collect();
@@ -1022,22 +1024,34 @@ fn paged_flash_split(
             k.line(format!("mad.lo.u32 {tmp}, {gr}, {q_heads}, {head};"));
             k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
             k.line(format!("mad.lo.u32 {tmp}, {t}, 2, {tmp};"));
-            k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {q};"));
+            k.line(format!("mad.wide.u32 {a}, {tmp}, {q_bytes}, {q};"));
             if let Some(h) = half_of {
-                k.line(format!("mad.wide.u32 {a}, {h}, {}, {a};", qsteps * 64));
+                k.line(format!(
+                    "mad.wide.u32 {a}, {h}, {}, {a};",
+                    qsteps * 16 * q_bytes
+                ));
             }
         }
         for (ks, f) in afr.iter().enumerate() {
-            let off = ks as u32 * 64;
-            for (slot, (a, extra)) in [(a0, 0u32), (a1, 0), (a0, 32), (a1, 32)]
+            let off = ks as u32 * 16 * q_bytes;
+            for (slot, (a, extra)) in [(a0, 0u32), (a1, 0), (a0, 8), (a1, 8)]
                 .into_iter()
                 .enumerate()
             {
-                k.line(format!(
-                    "ld.global.v2.f32 {{{lo},{hi}}}, [{a}+{}];",
-                    off + extra
-                ));
-                k.line(format!("cvt.rn.f16x2.f32 {}, {hi}, {lo};", f[slot]));
+                if windowed {
+                    // the pair's two halves, the lower element in the low half: `cvt.rn.f16x2.f32`'s packing
+                    k.line(format!(
+                        "ld.global.b32 {}, [{a}+{}];",
+                        f[slot],
+                        off + extra * q_bytes
+                    ));
+                } else {
+                    k.line(format!(
+                        "ld.global.v2.f32 {{{lo},{hi}}}, [{a}+{}];",
+                        off + extra * q_bytes
+                    ));
+                    k.line(format!("cvt.rn.f16x2.f32 {}, {hi}, {lo};", f[slot]));
+                }
             }
         }
     }
@@ -4876,8 +4890,18 @@ mod flash_order {
             layer_view(&v_pool, &v_rows, at),
         );
         let width = (q_heads * head_dim) as usize;
-        let q: Vec<f32> = (0..m as usize * width).map(|_| rng.unit() * 3.0).collect();
-        let q_buffer = up(&q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        // queries a half holds exactly (the plain builds round an `f32` query to half, the windowed builds read the
+        // half query Gemma 4's head preparation rounds): both read the same values
+        let q: Vec<f32> = (0..m as usize * width)
+            .map(|_| widen(half(rng.unit() * 3.0)) as f32)
+            .collect();
+        let q_buffer = up(&if windowed_pool {
+            q.iter()
+                .flat_map(|v| half(*v).to_le_bytes())
+                .collect::<Vec<u8>>()
+        } else {
+            q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()
+        });
         // a windowed seat's table row begins at its lane's origin (ADR-0069 amendment of 2026-12-05, NVIDIA's form): a
         // block below its window, less one block, is dropped, and the row reads entry `(p >> 4) - origin`; the blocks
         // stay where they are, so the answers are the uncut table's
@@ -4957,7 +4981,10 @@ mod flash_order {
             while first < to {
                 let count = (to - first).min(chunk);
                 let (r, n) = (first as usize, count as usize);
-                let v_q = q_buffer.view(r * width * 4, n * width * 4).unwrap();
+                let q_bytes = if windowed_pool { 2 } else { 4 };
+                let v_q = q_buffer
+                    .view(r * width * q_bytes, n * width * q_bytes)
+                    .unwrap();
                 let v_table = table.view(r * max_blocks * 4, n * max_blocks * 4).unwrap();
                 let v_len = lens_buffer.view(r * 4, n * 4).unwrap();
                 let v_out = out.view(r * width * 4, n * width * 4).unwrap();
