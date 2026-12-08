@@ -3104,9 +3104,8 @@ mod tests {
             .find("fn keep_tails_against_the_card<")
             .expect("the tails")..];
         let body = &body[..body.find("\n    }\n").expect("its end")];
-        assert!(body.contains(
-            "spillable.min(self.store_room() + self.table.sinkable_store_slots(region))"
-        ));
+        assert!(body.contains("spillable.min(self.store_room() + sinkable)"));
+        assert!(body.contains(".map(|&region| self.table.sinkable_store_slots(Some(region)))"));
         assert!(!body.contains("room +="));
     }
 

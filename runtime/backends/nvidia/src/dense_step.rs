@@ -246,6 +246,10 @@ impl StepEngine for DenseEngine {
             .rings_carry(self.stream_attention(), longest)
     }
 
+    fn reads_its_store_in_place(&self) -> bool {
+        self.kv_stream().reads_in_place()
+    }
+
     fn stage_seat(&mut self, seat: Option<usize>) {
         Self::stage_seat(self, seat);
     }

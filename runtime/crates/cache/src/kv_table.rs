@@ -113,6 +113,14 @@ impl KvTable {
         }
     }
 
+    /// How many blocks a region is promised ([`BlockTable::promised`]); none on a grid card, which has no store.
+    pub fn promised(&self, region: usize) -> CapacityResult<usize> {
+        match self {
+            Self::Whole(table) => table.promised(region),
+            Self::Sliced { .. } => Ok(0),
+        }
+    }
+
     /// Promise a region room for `positions` ([`BlockTable::reserve`], [`SlicedTable::reserve`]).
     pub fn reserve(&mut self, region: usize, positions: usize) -> CapacityResult<()> {
         match self {

@@ -944,12 +944,29 @@ pub(crate) const fn rewinding_seats_take_stores(
 ///   NVIDIA's does. The tier it served before the rings (2026-12-04,
 ///   `evidence/TF-P02-104/apple-gemma4-disk-tier-served-20261204.md`) waits for the tier's lane roads.
 /// - The CPU: no. Its Gemma 4 program is the oracle (the dense decoder's, not served to users) and reads no tier.
-/// - NVIDIA: no. Its program of its dense engine
-///   (`4a41a2c80`) attends only over the card's pool by its block tables (`DenseEngine::gemma4_launches`): the
-///   streamed history the dense engine stages from its host store into rings is read by the Llama program's attention
-///   alone, so a request past the card's pool has no road and the backend refuses both roles by name
-///   (`placement::GEMMA4_NO_STORE_BELOW`; `evidence/TF-P02-104/nvidia-gemma4-served-roads-20261203.md`).
+/// - NVIDIA: the host store, yes (2026-12-08), on one whole card under the one byte budget. A seat whose whole need
+///   passes the card is promised the store for its full lanes (`BlockTable::promise_the_store_past_the_card`, ADR-0069
+///   amendment of 2026-12-08), the room road spills their oldest blocks into it, and its program's attention reads a
+///   stored block where it lies, over the store's one chunk mapped into the card's address space
+///   (`paged_flash_split::flash_order::a_block_read_from_the_store_answers_the_pools_bits`;
+///   `evidence/TF-P02-104/nvidia-gemma4-host-store-20261208.md`). The disk tier, no ([`gemma4_text_takes_the_disk_store`]).
 pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
+    match backend {
+        Backend::Amd => true,
+        Backend::Cpu => false,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => false,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => true,
+    }
+}
+
+/// **Whether `backend`'s dense engine takes the key/value disk store below its device for Gemma 4's text block** (role
+/// 21), of the backends [`gemma4_text_takes_stores`] lists: AMD's, which steps a staged seat through its stream window.
+/// Not NVIDIA's: its program runs no pass staged from the disk and reads no tier
+/// block, so the backend refuses the role by name (`placement::GEMMA4_NO_DISK_TIER`), on a discrete card and on the
+/// GB10, whose dense store would be the tier itself.
+pub(crate) const fn gemma4_text_takes_the_disk_store(backend: Backend) -> bool {
     match backend {
         Backend::Amd => true,
         Backend::Cpu => false,
@@ -960,15 +977,6 @@ pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
     }
 }
 
-/// **Whether `backend`'s engine for a model whose seats rewind takes the key/value disk store** (role 21) on a card
-/// that is `one_memory` or not: every engine [`rewinding_seats_take_stores`] lists, NVIDIA's dense engine only on a
-/// card whose memory is the host's. There its store IS the tier, one depth (`NvidiaResidentEngine::Dense` answers
-/// `StepEngine::one_depth` exactly where the card is one-memory and the engine streams no host store, and
-/// `open_store_as_the_tier` opens it: `d438c8fb4`, card check on the GB10
-/// `a_dense_seat_reused_inside_a_tier_block_answers_the_resident_rows`); the host plans no role 19 on such a card,
-/// so the two never meet. On a discrete card its pool opens no disk tier below its host store
-/// (`NvidiaResidentEngine::open_disk_tier` answers none for it) and the host plans no role 21, so a written `--nvme`
-/// beside such a model is what it was before the engine took the host store.
 pub(crate) const fn rewinding_seats_take_the_disk_store(
     backend: Backend,
     mixed: bool,

@@ -664,53 +664,73 @@ impl SeatPool {
     }
 
     /// **The keep-tail blocks the promised seats do not hold on the card yet, and what the card
-    /// gives them without backing more** (`region` counted as promised too, `keep` a seat's keep
-    /// tail, `seats` the id bound): `(wanted, room)`, the room the free blocks and every seat's
-    /// spillable card blocks below its keep tail (no seat a transfer holds), the latter no more than
-    /// the store can still take: its free slots, and with deep slots behind it the slots a sink
-    /// frees (`BlockTable::sinkable_store_slots`: the unpromised seats' own, within the free deep
-    /// slots).
+    /// gives them without backing more**: `seat` the seat whose promise is being asked (counted as
+    /// promised too), `keep` a region's keep tail (no more than the blocks it is promised), `seats`
+    /// the seat id bound. A seat is read as its lane regions ([`SeatLanes::lane_regions`]; one lane's
+    /// region is its seat), every lane region of every seat `0..seats` counted. `(wanted, room)`, the
+    /// room the free blocks and every region's spillable card blocks below its keep tail (no seat a
+    /// transfer holds), the latter no more than the store can still take: its free slots, and with
+    /// deep slots behind it the slots a sink frees (`BlockTable::sinkable_store_slots`: the
+    /// unpromised regions' own, within the free deep slots).
     #[must_use]
     pub fn keep_tails_against_the_card<M: MoveHolds + ?Sized>(
         &self,
-        region: Option<usize>,
+        seat: Option<usize>,
         keep: usize,
         seats: usize,
         holds: &M,
     ) -> (usize, usize) {
-        let mut wanted = 0;
-        // every seat's blocks below its keep tail, counted in one pass over the table
+        let regions = |seat: usize| {
+            self.lanes
+                .lane_regions(seat)
+                .into_iter()
+                .map(|(region, _)| region)
+        };
+        let asking: Vec<usize> = seat.map(|seat| regions(seat).collect()).unwrap_or_default();
+        // every region's blocks below its keep tail, counted in one pass over the table (a move holds a seat, every
+        // lane of it)
         let below: Vec<(usize, usize)> = (0..seats)
-            // (a move holds a seat, every lane of it)
-            .filter(|&seat| !holds.holds_seat(self.lanes.seat_of(seat)))
-            .filter_map(|seat| {
-                let held = self.table.held(seat).unwrap_or(0);
-                (held > keep).then(|| (seat, held - keep))
+            .filter(|&seat| !holds.holds_seat(seat))
+            .flat_map(regions)
+            .filter_map(|region| {
+                let held = self.table.held(region).unwrap_or(0);
+                (held > keep).then(|| (region, held - keep))
             })
             .collect();
         let spillable = self.table.spillable(&below).unwrap_or(0);
-        for seat in 0..seats {
-            if Some(seat) == region || self.granted.get(seat).is_some_and(|granted| *granted > 0) {
-                let on_card = self.table.card_blocks_in_tail(seat, keep).unwrap_or(0);
-                wanted += keep.saturating_sub(on_card);
+        let mut wanted = 0;
+        for region in (0..seats).flat_map(regions) {
+            if asking.contains(&region)
+                || self.granted.get(region).is_some_and(|granted| *granted > 0)
+            {
+                // a region's keep tail is no longer than its promise: a short request holds no tail it will never map
+                let tail = keep.min(self.table.promised(region).unwrap_or(keep));
+                let on_card = self.table.card_blocks_in_tail(region, keep).unwrap_or(0);
+                wanted += tail.saturating_sub(on_card);
             }
         }
+        // a sink frees the slots of unpromised regions other than the asker's, and the asker's own where it is staged
+        let sinkable = asking
+            .iter()
+            .map(|&region| self.table.sinkable_store_slots(Some(region)))
+            .max()
+            .unwrap_or_else(|| self.table.sinkable_store_slots(None));
         (
             wanted,
-            self.table.free_blocks()
-                + spillable.min(self.store_room() + self.table.sinkable_store_slots(region)),
+            self.table.free_blocks() + spillable.min(self.store_room() + sinkable),
         )
     }
 
     /// **The shortfall of the live seats' keep tails against what the card can give** under a host
-    /// store, `region` the seat whose promise is being granted: `(blocks wanted, room)` where the
+    /// store, `seat` the seat whose promise is being granted (every lane region of it,
+    /// [`Self::keep_tails_against_the_card`]): `(blocks wanted, room)` where the
     /// room (the free blocks, what the budget can still back past the records the promised seats
     /// still want, the seats' spillable blocks below their tails) is short, `None` where it holds
     /// them or the pool has no store.
     #[must_use]
     pub fn store_promise_shortfall<R: RecordDemand + ?Sized, M: MoveHolds + ?Sized>(
         &self,
-        region: usize,
+        seat: usize,
         account: Option<&Account>,
         (keep, seats): (usize, usize),
         records: &R,
@@ -722,12 +742,12 @@ impl SeatPool {
         }
         // the budget's free bytes past the states and shadows the promised seats still want
         let spare =
-            budget_free(account).saturating_sub(records.records_still_wanted(Some(region), false));
+            budget_free(account).saturating_sub(records.records_still_wanted(Some(seat), false));
         let backable = extents.backed + self.extents_a_spare_backs(account, spare);
         let more = extents
             .limit(backable)
             .saturating_sub(extents.limit(extents.backed));
-        let (wanted, room) = self.keep_tails_against_the_card(Some(region), keep, seats, holds);
+        let (wanted, room) = self.keep_tails_against_the_card(Some(seat), keep, seats, holds);
         let room = room + more;
         (wanted > room).then_some((wanted, room))
     }

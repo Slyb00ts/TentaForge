@@ -2028,6 +2028,13 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn reads_its_store_in_place(&self) -> bool {
+        match self {
+            Self::Dense(engine) => StepEngine::reads_its_store_in_place(&**engine),
+            _ => false,
+        }
+    }
+
     fn streaming_part_rows_most(&self) -> u32 {
         match self {
             Self::Card(engine) => engine.streaming_part_rows_most(),

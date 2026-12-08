@@ -1265,3 +1265,37 @@ fn deep_roads_a_released_seat_is_owed_no_rise() {
         );
     }
 }
+
+/// **A region's keep tail is no longer than its promise** (`SeatPool::keep_tails_against_the_card`;
+/// NVIDIA's Gemma 4 31B on one 3090, 2026-12-08: a 133-token decode request was promised
+/// 2,145 blocks of keep tails beside a 1,792-block card, eleven lanes of 65 each, and eight clients
+/// decoded two at a time): a seat promised two blocks wants two of an eight-block keep tail, a seat
+/// promised a whole row wants its keep tail whole, and a seat holding its promise on the card wants
+/// nothing.
+///
+/// **Mutation caught:** the keep tail counted whole for a short promise.
+#[test]
+fn deep_roads_a_keep_tail_is_no_longer_than_the_promise() {
+    let mut host = host([0, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    table(&mut host)
+        .reserve(0, 2 * 16)
+        .expect("a short promise");
+    assert_eq!(
+        host.pool.keep_tails_against_the_card(Some(0), 8, 4, &host),
+        (2, 16),
+        "two blocks promised, two wanted"
+    );
+    table(&mut host).reserve(1, 16 * 16).expect("a whole row");
+    host.pool.granted[1] = 16 * 16;
+    assert_eq!(
+        host.pool.keep_tails_against_the_card(Some(0), 8, 4, &host),
+        (2 + 8, 16),
+        "a whole row's promise wants its keep tail whole"
+    );
+    map(&mut host, 0, 2);
+    assert_eq!(
+        host.pool.keep_tails_against_the_card(Some(0), 8, 4, &host),
+        (8, 14),
+        "a seat holding its promise on the card wants nothing more"
+    );
+}

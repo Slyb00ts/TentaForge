@@ -20,7 +20,7 @@ use std::cell::Cell;
 
 /// **No tier below the pools** (`paged_flash_decode`'s `tier_k`, `tier_v`, `tier_from`): every table entry is read over
 /// the launch's own pools.
-const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
+pub(crate) const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
 
 /// **What a layer's pass attention reads and writes**: the queries, the pool table and its width, the rows' lengths, the
 /// split records' workspace and the output rows, the heads and widths, the pass's rows (`m`, `tokens_per` a seat, the
@@ -106,13 +106,16 @@ fn byte_rows(
 /// splits from there (`PromptAttentionRun::Tiles::first_split`), so a chunk far past the window launches its window's
 /// splits alone; the one-row kernel keeps its fixed grid from split 0. No streamed pass reads one. `origins` is the card
 /// address of one `u32` a pass row: the entry its lane's table row begins at (ADR-0069 amendment of 2026-12-05,
-/// NVIDIA's form), a row reading position `p` at entry `(p >> 4) - origins[row]`.
+/// NVIDIA's form), a row reading position `p` at entry `(p >> 4) - origins[row]`. `store` is the host store the layer's
+/// blocks past the card are read from in place (its keys' and values' bases at the layer's pool, and its first id;
+/// [`NO_TIER`] for none): a table entry at or past the first id names a store slot, read at the same offset arithmetic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowedPlace {
     pub(crate) offset: u32,
     pub(crate) pitch: u32,
     pub(crate) window: u32,
     pub(crate) origins: u64,
+    pub(crate) store: (u64, u64, u32),
 }
 
 impl PassAttention<'_> {
@@ -161,6 +164,29 @@ impl PassAttention<'_> {
                 Arg::U64(place.origins + 4 * from as u64),
             ]
         })
+    }
+
+    /// **The store a windowed place reads in place**, its bases at the layer's offset (as [`Self::bases`] places the
+    /// pools'); [`NO_TIER`] without a place or a store.
+    fn place_store(&self) -> (u64, u64, u32) {
+        match self.place {
+            Some(place) if place.store.2 != u32::MAX => {
+                let at = u64::from(place.offset) * 2;
+                (place.store.0 + at, place.store.1 + at, place.store.2)
+            }
+            _ => NO_TIER,
+        }
+    }
+
+    /// The arguments a windowed place adds after the prompt tiles' own: [`Self::attention_tail`] from the launch's first
+    /// row, then the store's bases and first id ([`Self::place_store`]); none without a place.
+    fn prompt_tail(&self) -> Vec<Arg<'static>> {
+        let mut tail = self.attention_tail(0);
+        if self.place.is_some() {
+            let (keys, values, from) = self.place_store();
+            tail.extend([Arg::U64(keys), Arg::U64(values), Arg::U32(from)]);
+        }
+        tail
     }
 
     /// The arguments a windowed place adds after a combine's own: `window` and `first_split`, the first split its
@@ -410,7 +436,9 @@ impl PassAttention<'_> {
                 }
                 None => {
                     let pools = match &bases {
-                        Some([keys, values]) => (Arg::View(keys), Arg::View(values), NO_TIER),
+                        Some([keys, values]) => {
+                            (Arg::View(keys), Arg::View(values), self.place_store())
+                        }
                         None => (Arg::Ptr(k_pool), Arg::Ptr(v_pool), NO_TIER),
                     };
                     span(pools, (&table_d, max_blocks), (first_row, rows), 0, grid)?;
@@ -867,7 +895,7 @@ impl PassAttention<'_> {
                                 Arg::U32(fc.walk),
                                 Arg::U32(fc.walkers),
                             ];
-                            args.extend(self.attention_tail(0));
+                            args.extend(self.prompt_tail());
                             tiles.launch(
                                 fc.config.grid,
                                 fc.config.block,

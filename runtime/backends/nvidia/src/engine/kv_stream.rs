@@ -605,6 +605,9 @@ struct HostStore {
     /// (`deep_store::StorePlaces`): a copy thread given up on a hung disk keeps its chunks alive.
     chunks: Vec<Arc<PinnedBuffer>>,
     spare: PinnedBuffer,
+    /// **The card address of a store read in place** ([`HostStore::new`]'s `mapped`): its one chunk, mapped into the
+    /// card's address space; `None` for a store the card only copies out of and into.
+    mapped: Option<u64>,
 }
 
 /// **The slots one chunk of a store of `slots` slots of `slot_bytes` holds**: as many as [`STORE_CHUNK_BYTES`] holds, one
@@ -617,11 +620,24 @@ fn store_chunk_slots(slot_bytes: usize, slots: usize) -> usize {
 const RESERVE_THREADS: usize = 8;
 
 impl HostStore {
+    /// A store read in place (`mapped`) is one chunk of every slot, mapped into the card's address space, so a layer
+    /// side's slots lie at one stride from one base ([`Streaming::read_in_place`]).
+    ///
     /// # Errors
     /// The spare slot refused, or not one chunk of a store of `slots > 0` registered (named, as [`STORE_REFUSED`]).
-    fn new(card: &Arc<Card>, layers: usize, block_bytes: usize, slots: usize) -> R<Self> {
+    fn new(
+        card: &Arc<Card>,
+        layers: usize,
+        block_bytes: usize,
+        slots: usize,
+        mapped: bool,
+    ) -> R<Self> {
         let slot_bytes = (2 * layers * block_bytes).max(1);
-        let chunk_slots = store_chunk_slots(slot_bytes, slots);
+        let chunk_slots = if mapped {
+            slots.max(1)
+        } else {
+            store_chunk_slots(slot_bytes, slots)
+        };
         let chunk_bytes = |index: usize| {
             2 * layers * block_bytes * chunk_slots.min(slots.saturating_sub(index * chunk_slots))
         };
@@ -631,15 +647,24 @@ impl HostStore {
             .clamp(1, RESERVE_THREADS)
             .min(count.max(1));
         let started = std::time::Instant::now();
-        let mut placed: Vec<Option<Result<PinnedBuffer, crate::driver::DriverError>>> =
-            (0..count).map(|_| None).collect();
+        type Placed = Result<(PinnedBuffer, Option<u64>), crate::driver::DriverError>;
+        let mut placed: Vec<Option<Placed>> = (0..count).map(|_| None).collect();
         std::thread::scope(|scope| {
             let shares: Vec<_> = (0..threads)
                 .map(|share| {
                     scope.spawn(move || {
                         (share..count)
                             .step_by(threads)
-                            .map(|index| (index, card.alloc_pinned(chunk_bytes(index))))
+                            .map(|index| {
+                                let bytes = chunk_bytes(index);
+                                let chunk = if mapped {
+                                    card.alloc_pinned_mapped(bytes)
+                                        .map(|(chunk, address)| (chunk, Some(address)))
+                                } else {
+                                    card.alloc_pinned(bytes).map(|chunk| (chunk, None))
+                                };
+                                (index, chunk)
+                            })
                             .collect::<Vec<_>>()
                     })
                 })
@@ -653,9 +678,13 @@ impl HostStore {
         });
         let mut chunks = Vec::with_capacity(count);
         let mut cause = None;
+        let mut address = None;
         for (index, chunk) in placed.into_iter().enumerate() {
             match chunk {
-                Some(Ok(chunk)) if cause.is_none() => chunks.push(Arc::new(chunk)),
+                Some(Ok((chunk, mapped_at))) if cause.is_none() => {
+                    address = address.or(mapped_at);
+                    chunks.push(Arc::new(chunk));
+                }
                 Some(Ok(_)) => {}
                 Some(Err(error)) if cause.is_none() => {
                     cause = Some(format!("chunk {index}: {error}"));
@@ -691,6 +720,7 @@ impl HostStore {
             chunk_slots,
             chunks,
             spare: card.alloc_pinned(slot_bytes).map_err(fail)?,
+            mapped: address,
         })
     }
 
@@ -833,14 +863,20 @@ pub(super) const fn host_store_bytes(
 }
 
 /// **The registrations of a store of [`host_store_bytes`], one entry a piece**: the chunks [`HostStore`] registers its
-/// `streamed_blocks` slots in (whole chunks of [`store_chunk_slots`] slots and the rest) and its spare slot.
+/// `streamed_blocks` slots in (whole chunks of [`store_chunk_slots`] slots and the rest; one chunk of every slot for a
+/// store read in place, `mapped`) and its spare slot.
 pub(super) fn host_store_pieces(
     attention_layers: usize,
     streamed_blocks: usize,
     arena_block_bytes: usize,
+    mapped: bool,
 ) -> Vec<u64> {
     let slot_bytes = 2 * attention_layers as u64 * arena_block_bytes as u64;
-    let chunk_slots = store_chunk_slots((slot_bytes as usize).max(1), streamed_blocks);
+    let chunk_slots = if mapped {
+        streamed_blocks.max(1)
+    } else {
+        store_chunk_slots((slot_bytes as usize).max(1), streamed_blocks)
+    };
     let whole = streamed_blocks / chunk_slots;
     let rest = streamed_blocks % chunk_slots;
     std::iter::repeat_n(chunk_slots as u64 * slot_bytes, whole)
@@ -1088,7 +1124,7 @@ impl Streaming {
         shape: DeviceShape,
         pool_blocks: usize,
         attention_layers: usize,
-        rings_now: bool,
+        (rings_now, in_place): (bool, bool),
     ) -> R<Self> {
         let DeviceShape {
             arena_block_bytes,
@@ -1102,7 +1138,13 @@ impl Streaming {
         let streamed_blocks = pool_blocks
             .checked_sub(resident_blocks as usize)
             .ok_or_else(|| EngineError("the resident prefix is longer than the pool".into()))?;
-        let store = HostStore::new(card, attention_layers, arena_block_bytes, streamed_blocks)?;
+        let store = HostStore::new(
+            card,
+            attention_layers,
+            arena_block_bytes,
+            streamed_blocks,
+            in_place,
+        )?;
         let event = || card.create_event().map_err(fail);
         Ok(Self {
             card: Arc::clone(card),
@@ -1221,6 +1263,25 @@ impl Streaming {
     /// The first block id the host store holds: the pool's block range (every id below it is a block of the card).
     pub(super) const fn resident_blocks(&self) -> u32 {
         self.resident_blocks
+    }
+
+    /// **Where the attention reads layer `layer`'s blocks of a store read in place**: its keys' and values' bases (slot
+    /// 0 of the layer's sides in the store's one mapped chunk, laid out `[layer][side][slot]`) and the first store id;
+    /// `None` for a store the card only copies (or a layer past the store's).
+    pub(super) fn read_in_place(&self, layer: usize) -> Option<(u64, u64, u32)> {
+        let base = self.store.mapped?;
+        if layer >= self.attention_layers {
+            return None;
+        }
+        let side = |side: usize| {
+            base + ((layer * 2 + side) * self.store.chunk_slots * self.arena_block_bytes) as u64
+        };
+        Some((side(0), side(1), self.resident_blocks))
+    }
+
+    /// Whether the store is read in place ([`Self::read_in_place`]): its passes plan no ring.
+    pub(super) const fn reads_in_place(&self) -> bool {
+        self.store.mapped.is_some()
     }
 
     /// The bytes of one block of one pool side.
@@ -2280,6 +2341,8 @@ impl KvStreamSide {
     /// live in registered host memory (registered once, here) for its `attention_layers`, staged through two rings of
     /// `ring_slots` blocks of `arena_block_bytes` a side, with the records of `part_rows` rows of a seat past the ring.
     /// A seat's blocks are in id order, the first ids resident. The engine then counts its pool to `total_blocks`.
+    /// **A store read in place** (`in_place`: Gemma 4's program, whose attention reads a store slot over the store's base,
+    /// [`Self::read_in_place`]) is one chunk mapped into the card's address space and makes no ring: its passes plan none.
     ///
     /// # Errors
     /// An engine without a one-row flash decode (`one_row_attention`), a pool of no block, fewer total blocks than the
@@ -2291,7 +2354,7 @@ impl KvStreamSide {
         (total_blocks, attention_layers): (usize, usize),
         arena_block_bytes: usize,
         (ring_slots, part_rows): (u32, u32),
-        rings_now: bool,
+        (rings_now, in_place): (bool, bool),
     ) -> R<()> {
         let resident_blocks = attention.limits.pool_blocks;
         if !one_row_attention || resident_blocks == 0 || total_blocks < resident_blocks {
@@ -2320,7 +2383,7 @@ impl KvStreamSide {
             ),
             total_blocks,
             attention_layers,
-            rings_now,
+            (rings_now && !in_place, in_place),
         )?;
         self.streaming = Some(streaming);
         Ok(())
@@ -2359,6 +2422,11 @@ impl KvStreamSide {
         let Some(streaming) = self.streaming.as_mut() else {
             return Ok(());
         };
+        // a store read in place plans no ring: the attention reads a store slot where it lies
+        if streaming.reads_in_place() {
+            streaming.clear_plan();
+            return Ok(());
+        }
         let Some(seats) = super::tables_of_a_streamed_pass(
             rows,
             tables,
@@ -2406,6 +2474,19 @@ impl KvStreamSide {
     /// **Whether this engine streams a host store**: its spills are its pool device's copies.
     pub(crate) const fn streams(&self) -> bool {
         self.streaming.is_some()
+    }
+
+    /// **Where the attention reads layer `layer`'s blocks of a store read in place** ([`Streaming::read_in_place`]): its
+    /// keys' and values' bases and the first store id; `None` without such a store.
+    pub(crate) fn read_in_place(&self, layer: usize) -> Option<(u64, u64, u32)> {
+        self.streaming.as_ref()?.read_in_place(layer)
+    }
+
+    /// Whether the engine's store is read in place ([`Self::read_in_place`]): it makes no streaming ring.
+    pub(crate) fn reads_in_place(&self) -> bool {
+        self.streaming
+            .as_ref()
+            .is_some_and(Streaming::reads_in_place)
     }
 
     /// **What points pass row `row`'s pool table (its `max_blocks` entries) over its ring span at block zero** where the
@@ -2459,17 +2540,20 @@ impl KvStreamSide {
         longest: usize,
     ) -> u64 {
         let floor = attention.ring_floor(longest);
-        self.streaming.as_ref().map_or(0, |streaming| {
-            streaming.ring_bytes(
-                ring_slots_for(streaming.ring_most(), floor, streamed_blocks),
-                part_rows.clamp(1, streaming.part_rows_most()),
-                self.carries_for(
-                    attention,
-                    longest,
+        self.streaming
+            .as_ref()
+            .filter(|streaming| !streaming.reads_in_place())
+            .map_or(0, |streaming| {
+                streaming.ring_bytes(
+                    ring_slots_for(streaming.ring_most(), floor, streamed_blocks),
                     part_rows.clamp(1, streaming.part_rows_most()),
-                ),
-            )
-        })
+                    self.carries_for(
+                        attention,
+                        longest,
+                        part_rows.clamp(1, streaming.part_rows_most()),
+                    ),
+                )
+            })
     }
 
     /// **Whether the rings made carry rows of `longest` positions**: a slot a block of one split of such a row, table
@@ -2477,6 +2561,10 @@ impl KvStreamSide {
     /// rows than the widest step's attends a span past it in more parts, the same bits; an engine that is not streamed, or
     /// one with no ring made, carries none).
     pub(crate) fn rings_carry(&self, attention: StreamAttention<'_>, longest: usize) -> bool {
+        // a store read in place needs no ring to carry a row
+        if self.reads_in_place() {
+            return true;
+        }
         self.streaming.as_ref().is_some_and(|streaming| {
             streaming.ring_slots() as usize
                 >= attention
@@ -2494,7 +2582,10 @@ impl KvStreamSide {
     /// The rows of a seat past the ring a row group holds at most (the widest step's); zero for an engine that is not
     /// streamed.
     pub(crate) fn part_rows_most(&self) -> u32 {
-        self.streaming.as_ref().map_or(0, Streaming::part_rows_most)
+        self.streaming
+            .as_ref()
+            .filter(|streaming| !streaming.reads_in_place())
+            .map_or(0, Streaming::part_rows_most)
     }
 
     /// **Makes the streaming rings for `streamed_blocks` blocks of the store** (see [`Self::ring_bytes_for`]), or keeps

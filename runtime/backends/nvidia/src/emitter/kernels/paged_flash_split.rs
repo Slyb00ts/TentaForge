@@ -636,7 +636,9 @@ pub fn paged_flash_prompt_split_f16(
 
 /// Builds `paged_flash_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_prompt_split_f16`] over a sliding window. Its
 /// parameters are that kernel's, then `window` and `pitch` (`u32`) and `origins` (one `u32` a row: a seat's rows read
-/// position `p` at table entry `(p >> 4) - origins[row]`): a row of length `len` sees the positions
+/// position `p` at table entry `(p >> 4) - origins[row]`), then `tier_k`, `tier_v` and `tier_from`: an entry at or past
+/// `tier_from` names slot `entry - tier_from` of a host store read in place over those bases (`u32::MAX` for none), the
+/// offset arithmetic after the base the same, so a block's bits do not depend on where it lies: a row of length `len` sees the positions
 /// `max(0, len - window) .. len` (`tenta_schedule::shared_kv::first_visible` of its position), every position at
 /// `window` 0. Its pools are position-major, as the windowed decode kernel's
 /// ([`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`], whose bases, alignment and 64-bit placement it
@@ -811,6 +813,12 @@ fn paged_flash_split(
         // **a row's table begins at its lane's origin** (ADR-0069 amendment of 2026-12-05, NVIDIA's form): a seat's rows
         // read position `p` at entry `(p >> 4) - origins[seat_row]`
         k.param("origins", ArgKind::Ptr)?;
+        // **the store's bases** (a host store read in place): an entry at or past `tier_from` names slot `entry -
+        // tier_from` over `tier_k`/`tier_v`; `tier_from` `u32::MAX` reads every entry over the pools
+        for name in ["tier_k", "tier_v"] {
+            k.param(name, ArgKind::Ptr)?;
+        }
+        k.param("tier_from", ArgKind::U32)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -1067,6 +1075,39 @@ fn paged_flash_split(
     } else {
         None
     };
+    // a windowed build's store read in place: its bases, its first id, and the predicate and base a copy selects by
+    let tier = if windowed {
+        Some((
+            k.ld_param("tier_k")?,
+            k.ld_param("tier_v")?,
+            k.ld_param("tier_from")?,
+            p(&mut k),
+            rd(&mut k),
+        ))
+    } else {
+        None
+    };
+    // the base a copy of block id `block` reads over: the store's where the id names a store slot (the id made the
+    // slot's), else the pool's
+    let tier_base = |k: &mut KernelBuilder, block: Reg, values: bool| -> Reg {
+        let pool = if values { vp } else { kp };
+        match tier {
+            Some((tier_k, tier_v, tier_from, deep, base)) => {
+                super::paged_flash_decode::emit_tier_select(
+                    k,
+                    (block, deep, base),
+                    tier_from,
+                    if values {
+                        (tier_v, pool)
+                    } else {
+                        (tier_k, pool)
+                    },
+                );
+                base
+            }
+            None => pool,
+        }
+    };
 
     // state (a walking block sets it again at each split's start)
     let half = accumulate == AttentionAccumulate::F16;
@@ -1313,24 +1354,24 @@ fn paged_flash_split(
                     FLASH_BLOCK_POSITIONS - 1
                 ));
             }
-            if let (Some(block_bytes), Some(row_pitch)) = (block_bytes, row_pitch) {
+            let base = if let (Some(block_bytes), Some(row_pitch)) = (block_bytes, row_pitch) {
+                let base = tier_base(k, tmp, values);
                 // the block's bytes in 64 bits, then the piece's elements inside it
                 k.line(format!("mul.wide.u32 {wide}, {tmp}, {block_bytes};"));
                 k.line(format!("mul.lo.u32 {tmp}, {tmp2}, {row_pitch};"));
                 k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
                 k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
                 k.line(format!("mad.wide.u32 {wide}, {tmp}, 2, {wide};"));
+                base
             } else {
                 k.line(format!("shl.b32 {tmp}, {tmp}, 4;"));
                 k.line(format!("add.u32 {tmp}, {tmp}, {tmp2};"));
                 k.line(format!("mul.lo.u32 {tmp}, {tmp}, {d};"));
                 k.line(format!("mad.lo.u32 {tmp}, {part}, 8, {tmp};"));
                 k.line(format!("mul.wide.u32 {wide}, {tmp}, 2;"));
-            }
-            k.line(format!(
-                "add.u64 {src_k}, {wide}, {};",
                 if values { vp } else { kp }
-            ));
+            };
+            k.line(format!("add.u64 {src_k}, {wide}, {base};"));
             k.line(format!("mad.lo.u32 {dst}, {key}, {pitch}, {stage};"));
             if swizzled {
                 k.line(format!("and.b32 {tmp2}, {key}, 7;"));
@@ -1387,21 +1428,23 @@ fn paged_flash_split(
         let Some((key0, even, odd, src)) = ring_thread else {
             return;
         };
-        if let Some(block_bytes) = block_bytes {
+        let base = if let Some(block_bytes) = block_bytes {
             // position-major: the block's first row, `16 * pitch` elements a block, placed in 64 bits as in [`copy_f16`]
-            k.line(format!("mul.wide.u32 {src_k}, {block}, {block_bytes};"));
+            // (a store slot's over the store's base)
+            k.line(format!("mov.b32 {tmp}, {block};"));
+            let base = tier_base(k, tmp, values);
+            k.line(format!("mul.wide.u32 {src_k}, {tmp}, {block_bytes};"));
             k.line(format!("add.u64 {src_k}, {src_k}, {src};"));
+            base
         } else {
             let block_bytes = FLASH_BLOCK_POSITIONS * d * 2;
             k.line(format!("mad.lo.u32 {tmp}, {block}, {kv_heads}, {kvh};"));
             k.line(format!(
                 "mad.wide.u32 {src_k}, {tmp}, {block_bytes}, {src};"
             ));
-        }
-        k.line(format!(
-            "add.u64 {src_k}, {src_k}, {};",
             if values { vp } else { kp }
-        ));
+        };
+        k.line(format!("add.u64 {src_k}, {src_k}, {base};"));
         k.line(format!("add.u32 {dst}, {stage}, {even};"));
         k.line(format!("add.u32 {piece}, {stage}, {odd};"));
         k.line(format!("add.u32 {pos}, {tile}, {key0};"));
@@ -2981,12 +3024,13 @@ mod tests {
                 let combine = paged_flash_combine_f32(t, d, a).expect("builds");
                 assert_eq!(combine.descriptor.bounds.exact_block, Some([d, 1, 1]));
                 // the windowed builds: the same block, ring, exchange and rule; the attention three words more (`window`,
-                // `pitch`, `origins`), the combine two (`window`, `first_split`)
+                // `pitch`, `origins`; the prompt's six, with the store's `tier_k`, `tier_v` and `tier_from`, which the
+                // plain decode build already takes), the combine two (`window`, `first_split`)
                 let win_prompt = paged_flash_prompt_split_windowed_f16(t, d, a).expect("builds");
                 let win_decode = paged_flash_decode_split_windowed_f16(t, d, a).expect("builds");
                 let win_combine = paged_flash_combine_windowed_f32(t, d, a).expect("builds");
                 for (plain, windowed, more) in [
-                    (&prompt, &win_prompt, 3),
+                    (&prompt, &win_prompt, 6),
                     (&decode, &win_decode, 3),
                     (&combine, &win_combine, 2),
                 ] {
@@ -4533,6 +4577,10 @@ mod flash_order {
         splits_a_block: Option<u32>,
         walkers: Option<u32>,
         place: Option<Place>,
+        /// **A host store read in place** (windowed kernels only): every other block of the table, from its second, is
+        /// copied into a mapped host store at a slot of its own and the table names the store's id, the block left in the
+        /// pool NaN, so a read of the pool's copy reaches an output.
+        store: bool,
     }
 
     /// A layer's place in the windowed kernels' position-major pool: `pitch` elements a position, the layer's key heads
@@ -4554,6 +4602,7 @@ mod flash_order {
         splits_a_block: None,
         walkers: None,
         place: None,
+        store: false,
     };
 
     /// The outputs of the windowed fixture and what the reference needs of it.
@@ -4865,13 +4914,48 @@ mod flash_order {
             }
             rows
         };
+        // **a host store read in place** (`layout.store`): every odd pool block lies in a mapped host store at slot
+        // `id / 2`, named `tier_from + id / 2` by the table, its pool copy NaN
+        assert!(
+            !layout.store || window.is_some(),
+            "a store is read by the windowed kernels"
+        );
+        let pool_blocks = seats * max_blocks as u32;
+        let stored = |id: u32| layout.store && id % 2 == 1;
+        let block_halves = bp as usize * pitch;
+        let mut store_buffers = Vec::new();
+        let mut rows_of_side = |head_major: &[u16]| -> crate::driver::DeviceBuffer {
+            let mut rows = position_major(head_major);
+            if layout.store {
+                let slots = pool_blocks as usize / 2;
+                let (mut store, address) = card
+                    .alloc_pinned_mapped((slots * block_halves * 2).max(16))
+                    .expect("a mapped store");
+                for id in (0..pool_blocks).filter(|&id| stored(id)) {
+                    let block =
+                        &mut rows[id as usize * block_halves..(id as usize + 1) * block_halves];
+                    store
+                        .copy_in((id as usize / 2) * block_halves * 2, &bytes(block))
+                        .expect("the store's slot");
+                    block.fill(0x7e00);
+                }
+                store_buffers.push((store, address));
+            }
+            up(&bytes(&rows))
+        };
         let (k_rows, v_rows) = if window.is_some() {
-            (
-                up(&bytes(&position_major(&keys))),
-                up(&bytes(&position_major(&values))),
-            )
+            (rows_of_side(&keys), rows_of_side(&values))
         } else {
             (up(&[0u8; 16]), up(&[0u8; 16]))
+        };
+        // the store's bases at the layer's place, and its first id (none: every entry over the pools)
+        let tier: (u64, u64, u32) = match store_buffers.as_slice() {
+            [(_, k_store), (_, v_store)] => (
+                k_store + layer_offset as u64 * 2,
+                v_store + layer_offset as u64 * 2,
+                pool_blocks,
+            ),
+            _ => (0, 0, u32::MAX),
         };
         // the head-major pool, or (`at`, the windowed kernels) the rows from the layer's place, `at` bytes in
         fn layer_view<'a>(
@@ -4914,7 +4998,9 @@ mod flash_order {
                 let seat = r / per_seat;
                 let origin = origin_of(seat);
                 (0..max_blocks as u32).flat_map(move |b| {
-                    (seat * max_blocks as u32 + (b + origin) % max_blocks as u32).to_le_bytes()
+                    let id = seat * max_blocks as u32 + (b + origin) % max_blocks as u32;
+                    let id = if stored(id) { pool_blocks + id / 2 } else { id };
+                    id.to_le_bytes()
                 })
             })
             .collect::<Vec<u8>>());
@@ -5004,9 +5090,9 @@ mod flash_order {
                     Arg::U32(plan.split),
                     Arg::U32(0),
                     Arg::U32(scale.to_bits()),
-                    Arg::U64(0),
-                    Arg::U64(0),
-                    Arg::U32(u32::MAX),
+                    Arg::U64(tier.0),
+                    Arg::U64(tier.1),
+                    Arg::U32(tier.2),
                 ];
                 args.extend(pool_tail(r));
                 decode.launch(fc.grid, fc.block, 0, &args, None).unwrap();
@@ -5157,6 +5243,9 @@ mod flash_order {
                                 Arg::U32(launch.walkers),
                             ];
                             args.extend(pool_tail(0));
+                            if window.is_some() {
+                                args.extend([Arg::U64(tier.0), Arg::U64(tier.1), Arg::U32(tier.2)]);
+                            }
                             if layout.splits_a_block.is_some() {
                                 work.fill(0xff).unwrap();
                             }
@@ -5702,6 +5791,82 @@ mod flash_order {
         }
     }
 
+    /// **A block read in place from a host store answers the pool's bits** (ignored: a card): the windowed builds over a
+    /// table whose every odd block lies in a mapped host store (`Layout::store`: the pool's copy NaN, so a read of it
+    /// reaches an output), against the same fixture with every block in the pool: the decode attention in a batch and
+    /// every row alone and the prompt pass's tiles, bit for bit. Gemma 4's full layers (heads of 512 at `window` 0, the
+    /// 31B's 32/4 at a place in rows of 4,096 and the 12B's 8/1 in rows of 2,048, the architecture's walk and walks of
+    /// three) and its sliding layers (heads of 256 at a window of 512), under single precision and half accumulators.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_block_read_from_the_store_answers_the_pools_bits() {
+        const LONG_SEATS: Layout = Layout {
+            firsts: &[250, 1_013, 7_941],
+            ..THREE_SEATS
+        };
+        let place = |pitch, offset| Some(Place { pitch, offset });
+        let cases: [(u32, u32, u32, u32, Option<Place>, Layout); 4] = [
+            (PAGED_FLASH_WIDE_HEAD, 32, 4, 0, place(4096, 0), LONG_SEATS),
+            (
+                PAGED_FLASH_WIDE_HEAD,
+                8,
+                1,
+                0,
+                place(2048, 1536),
+                THREE_SEATS,
+            ),
+            (
+                PAGED_FLASH_WIDE_HEAD,
+                32,
+                4,
+                0,
+                place(4096, 2048),
+                Layout {
+                    splits_a_block: Some(3),
+                    ..LONG_SEATS
+                },
+            ),
+            (256, 16, 2, 512, place(4096, 0), LONG_SEATS),
+        ];
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+        for (head_dim, q_heads, kv_heads, window, at, layout) in cases {
+            for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                let run = |store: bool| {
+                    windowed(
+                        head_dim,
+                        q_heads,
+                        kv_heads,
+                        Some(window),
+                        Some(accumulate),
+                        false,
+                        Poison::Clean,
+                        Layout {
+                            place: at,
+                            store,
+                            ..layout
+                        },
+                    )
+                };
+                let (pool, stored) = (run(false), run(true));
+                let what =
+                    format!("d{head_dim} q{q_heads} kv{kv_heads} window {window} {accumulate:?}");
+                assert!(pool.tiled > 0, "{what}: no row ran through the tile kernel");
+                assert_eq!(stored.tiled, pool.tiled, "{what}: the rows tiled");
+                assert!(
+                    pool.batch.iter().chain(&pool.tile).all(|v| v.is_finite()),
+                    "{what}: the pool answers a value that is not finite"
+                );
+                for (road, a, b) in [
+                    ("decode", &stored.batch, &pool.batch),
+                    ("alone", &stored.solo, &pool.solo),
+                    ("prompt", &stored.tile, &pool.tile),
+                ] {
+                    identical(&bits(a), &bits(b), &format!("{what}: {road}"));
+                }
+            }
+        }
+    }
+
     /// **A prompt chunk far past its window launches and walks its window alone, bit for bit** (ignored: a card): seats
     /// whose chunks of 256 rows (Gemma 4's served chunk) start at 0, 2,048 and 20,000, so that most of a seat's blocks lie
     /// below its window (and hold NaN keys and values there), at Gemma 4's sliding width and one other, windows of 100 and
@@ -5719,6 +5884,7 @@ mod flash_order {
             splits_a_block: None,
             walkers: None,
             place: None,
+            store: false,
         };
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
             for window in [100, 512] {
@@ -6068,6 +6234,7 @@ mod flash_order {
             splits_a_block: None,
             walkers: None,
             place: None,
+            store: false,
         };
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
@@ -6166,6 +6333,7 @@ mod flash_order {
             splits_a_block: Some(1),
             walkers: None,
             place: None,
+            store: false,
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for accumulate in [None, Some(AttentionAccumulate::F32)] {

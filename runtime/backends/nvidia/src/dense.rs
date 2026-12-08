@@ -60,7 +60,8 @@ pub use gemma4::Gemma4Source;
 #[cfg(test)]
 pub(crate) use gemma4::test_drafter;
 pub(crate) use gemma4::{
-    GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, gemma4_step_buffer_sizes, gemma4_weight_sizes,
+    GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, gemma4_angle_table_pieces,
+    gemma4_step_buffer_sizes, gemma4_weight_sizes,
 };
 pub use gemma4::{gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes};
 
@@ -366,7 +367,7 @@ impl DenseShape {
             widest * rows,
             widest / 32 * 4 * rows,
             widest / 32 * 4 * rows,
-            floats(self.vocabulary),
+            u64::from(self.vocabulary) * 4 * limits.logit_rows() as u64,
             16 * rows,
             16 * rows,
             4 * rows,
@@ -709,14 +710,15 @@ struct DenseBuffers {
 }
 
 impl DenseBuffers {
-    /// **The bytes of the buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits**, in the fields'
+    /// **The bytes of the buffers of a step of `limits`' rows over a vocabulary of `vocabulary` logits** (the logits of
+    /// [`EngineLimits::logit_rows`] rows: a pass reads no more), in the fields'
     /// order (the two pick records apart, the sampled picker's parameters and records last), the table rows
     /// `table_blocks` entries each (`max_blocks`, or the stride of Gemma 4's lane 0): what [`Self::new`] allocates and a
     /// program's working set prices.
     fn sizes(limits: &EngineLimits, vocabulary: u32, table_blocks: usize) -> [u64; 10] {
         let rows = limits.max_rows as u64;
         [
-            u64::from(vocabulary) * 4 * rows,
+            u64::from(vocabulary) * 4 * limits.logit_rows() as u64,
             16 * rows,
             16 * rows,
             4 * rows,
@@ -1064,6 +1066,9 @@ pub struct DenseEngine {
     /// **The rows of each seat of the last step whose logits it answered**: each seat's last (every row of a decode step),
     /// every row, or none (Gemma 4's program, [`Self::step_reading`]; the Llama-family program answers the last).
     read: RowsRead,
+    /// **The rows of logits the engine keeps** ([`EngineLimits::logit_rows`], or the rows a reading of every row of a wider
+    /// pass asked for, [`Self::keep_logits_for`]): a pass answering more is refused.
+    logits_kept: usize,
     buffers: DenseBuffers,
     /// **The pass scratch's growable step-buffer tails** ([`held::StepTails`]): a pass carries at most their mapped rows;
     /// every buffer is a plain step buffer where no floor was named.
@@ -1775,6 +1780,7 @@ impl DenseEngine {
             kv_e4m3: kv_kernels,
             last_per_seat: 1,
             read: RowsRead::Last,
+            logits_kept: limits.logit_rows(),
             buffers,
             tails,
             stream: card
@@ -1799,7 +1805,7 @@ impl DenseEngine {
             launched_grid: std::cell::Cell::new(0),
             // at the build, so no request pays its page-locking and the working set's host part prices it held
             logits_pinned: Some(
-                card.alloc_pinned(limits.max_rows * vocabulary * 4)
+                card.alloc_pinned(limits.logit_rows() * vocabulary * 4)
                     .map_err(fail)?,
             ),
             pool_maps,
@@ -2109,11 +2115,13 @@ impl DenseEngine {
 
     /// **Streams the blocks past this engine's pool** (see [`KvStreamSide::enable`]): the pool the engine was cut for
     /// stays the resident part, the block ids from its end up to `total_blocks` live in registered host memory, staged
-    /// through two rings of `ring_slots` blocks, with the records of `part_rows` rows of a seat past the ring. **Call
-    /// before the first step.**
+    /// through two rings of `ring_slots` blocks, with the records of `part_rows` rows of a seat past the ring. **Gemma 4's
+    /// program reads its store in place** (every slot pair's blocks in one chunk mapped into the card's address space, its
+    /// attention reading a store id over the store's base, [`KvStreamSide::read_in_place`]): no ring, so `ring_slots` and
+    /// `part_rows` are not read. **Call before the first step**: a decode graph recorded before it reads no store.
     ///
     /// # Errors
-    /// As [`KvStreamSide::enable`].
+    /// As [`KvStreamSide::enable`]; a decode graph recorded already.
     pub(crate) fn enable_streaming(
         &mut self,
         total_blocks: usize,
@@ -2121,16 +2129,24 @@ impl DenseEngine {
         part_rows: u32,
         rings_now: bool,
     ) -> R<()> {
-        self.program
-            .refuse_for_gemma4("streamed key/value history")?;
+        let in_place = self.runs_gemma4();
+        if in_place && self.graph_set.recorded() > 0 {
+            return Err(EngineError(
+                "a store read in place is made before the first decode graph is recorded".into(),
+            ));
+        }
         let arena_block_bytes = usize::try_from(self.pool_block_bytes()).map_err(fail)?;
         self.kv.enable(
             dense_attention(&self.card, &self.program, &self.limits),
-            self.one_row_attention().is_some(),
+            in_place || self.one_row_attention().is_some(),
             (total_blocks, self.pools.len()),
             arena_block_bytes,
-            (ring_slots, part_rows),
-            rings_now,
+            if in_place {
+                (0, 0)
+            } else {
+                (ring_slots, part_rows)
+            },
+            (rings_now, in_place),
         )?;
         // the block ids run on past the pool into the host store
         self.limits.pool_blocks = total_blocks;
@@ -2414,6 +2430,12 @@ impl DenseEngine {
         } else {
             row
         };
+        if row >= self.logits_kept {
+            return Err(EngineError(format!(
+                "row {row} has no logits: the engine keeps {}",
+                self.logits_kept
+            )));
+        }
         let bytes = self.program.vocabulary() as usize * 4;
         let mut out = vec![0u8; bytes];
         self.buffers
@@ -2447,7 +2469,7 @@ impl DenseEngine {
     /// # Errors
     /// More rows than the limits, a last step that read no row ([`RowsRead::None`]) or a driver refusal.
     pub fn greedy_picks(&self, rows: usize) -> R<Vec<[u32; 4]>> {
-        if rows > self.limits.max_rows {
+        if rows > self.logits_kept {
             return Err(EngineError(format!("{rows} rows are outside the limits")));
         }
         if self.read == RowsRead::None {
@@ -2498,7 +2520,8 @@ impl DenseEngine {
         let mut held = Vec::with_capacity(picks.len());
         for (row, params) in picks {
             let row = *row as usize;
-            if row >= self.limits.max_rows || row % per != per - 1 {
+            if row >= self.limits.max_rows || row % per != per - 1 || row / per >= self.logits_kept
+            {
                 return Err(EngineError(format!(
                     "row {row} has no logits to draw from (the last step carried {per} rows a seat)"
                 )));
@@ -2824,6 +2847,31 @@ impl DenseEngine {
         self.settle()
     }
 
+    /// **Keeps the logits of `rows` rows** (at most the limits' rows), for a reading of every row of a pass wider than
+    /// [`EngineLimits::logit_rows`]: a card test comparing every prompt row's bits. A served engine keeps the logit rows
+    /// alone (a pass reads each seat's last row, a decode step's or a verify segment's rows), as its working set prices.
+    ///
+    /// # Errors
+    /// More rows than the limits, or a driver refusal.
+    pub fn keep_logits_for(&mut self, rows: usize) -> R<()> {
+        if rows > self.limits.max_rows {
+            return Err(EngineError(format!(
+                "{rows} rows of logits past the limits' {}",
+                self.limits.max_rows
+            )));
+        }
+        if rows <= self.logits_kept {
+            return Ok(());
+        }
+        let bytes = rows * self.program.vocabulary() as usize * 4;
+        self.buffers.logits = held::step_zeros(&self.card, bytes)?;
+        if self.logits_pinned.is_some() {
+            self.logits_pinned = Some(self.card.alloc_pinned(bytes).map_err(fail)?);
+        }
+        self.logits_kept = rows;
+        Ok(())
+    }
+
     /// [`Self::step_with`] without the wait: the rows written and the launches queued on the engine's stream.
     fn queue_with(&mut self, rows: &[StepRow], per_seat: usize, prompt: bool) -> R<()> {
         self.queue_reading(rows, per_seat, prompt, RowsRead::Last)
@@ -2846,6 +2894,19 @@ impl DenseEngine {
                 "{} rows of {per_seat} per seat do not fit a step of at most {} (the pass scratch's rows mapped)",
                 rows.len(),
                 self.tails.mapped_rows()
+            )));
+        }
+        // **a pass answers at most the logit rows the engine keeps** (`EngineLimits::logit_rows`): each seat's last row of
+        // a prompt pass, every row of a decode step or a verify segment
+        let logit_rows = match read {
+            RowsRead::None => 0,
+            RowsRead::Last => rows.len() / per_seat,
+            RowsRead::Every => rows.len(),
+        };
+        if logit_rows > self.logits_kept {
+            return Err(EngineError(format!(
+                "a pass reading {logit_rows} rows of logits past the {} the engine keeps",
+                self.logits_kept
             )));
         }
         let positions = self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
@@ -3888,9 +3949,10 @@ mod tests {
     }
 
     /// **The step buffers are priced as the build allocates them on the card's target**: Bielik 7B at a served GB10
-    /// start's limits (1,024 rows, 2,049 blocks a seat, 128 seats) holds **407,568,384 bytes of step buffers on sm_121a,
-    /// its build's count** (`evidence/TF-P02-104/gb10-dense-vram-parts-20261126.md`); the widest target's attention
-    /// workspace, the figure `working_bytes` names for any card, is larger.
+    /// start's limits (1,024 rows, 2,049 blocks a seat, 128 seats) holds **292,421,632 bytes of step buffers on sm_121a**:
+    /// its build's count of 2026-11-26 (407,568,384, `evidence/TF-P02-104/gb10-dense-vram-parts-20261126.md`) less the
+    /// logits of the 896 rows past [`crate::engine::PASS_LOGIT_ROWS`] (115,146,752, since 2026-12-08); the widest target's
+    /// attention workspace, the figure `working_bytes` names for any card, is larger.
     /// **Mutations caught:** the widest target's workspace on every card (the figure before, 88.7 MB over the count); the
     /// seats' host-side block tables priced on the card.
     #[test]
@@ -3908,7 +3970,7 @@ mod tests {
         let on = |target| {
             crate::engine::held::held_bytes(shape.step_buffer_sizes(&limits, target), true)
         };
-        assert_eq!(on(Some(Target::Sm121a)), 407_568_384);
+        assert_eq!(on(Some(Target::Sm121a)), 292_421_632);
         assert!(on(None) > on(Some(Target::Sm121a)));
         assert_eq!(
             shape.working_bytes(&limits),

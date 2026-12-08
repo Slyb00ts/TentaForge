@@ -2791,6 +2791,8 @@ impl Stream {
 
 /// `CU_MEMHOSTREGISTER_PORTABLE`: registered host pages are pinned for every context.
 const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
+/// `CU_MEMHOSTREGISTER_DEVICEMAP`: registered host pages are mapped into the card's address space.
+const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
 /// `CU_MEMHOSTALLOC_PORTABLE`: the pages are pinned for every context.
 const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
 /// `CU_MEMHOSTALLOC_DEVICEMAP`: the pages are mapped into the card's address space.
@@ -3287,15 +3289,42 @@ impl Card {
     /// `evidence/TF-P02-104/raw/nvidia-park-store-20261207/pin-exp/`) 8 GiB written on one thread over 4 KiB pages took
     /// 5.58 s and registered in 1.13 s; over huge pages on eight threads 0.48 s and 0.23 s.
     pub fn alloc_pinned(self: &Arc<Self>, bytes: usize) -> Result<PinnedBuffer, DriverError> {
+        self.alloc_pinned_registered(bytes, CU_MEMHOSTREGISTER_PORTABLE)
+    }
+
+    /// **[`Self::alloc_pinned`] mapped into the card's address space** (`CU_MEMHOSTREGISTER_DEVICEMAP`): answers the buffer
+    /// and the device address its first byte is read at, so a kernel reads the pages over the link where they lie (a host
+    /// key/value store read in place).
+    ///
+    /// # Errors
+    /// The allocation's or the registration's refusal, or a card that maps no registered memory.
+    pub fn alloc_pinned_mapped(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Result<(PinnedBuffer, u64), DriverError> {
+        let buffer = self.alloc_pinned_registered(
+            bytes,
+            CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP,
+        )?;
+        let mut device: CuDevicePtr = 0;
+        // SAFETY: an out-pointer and the buffer's first byte, registered mapped above.
+        self.driver.check("cuMemHostGetDevicePointer", unsafe {
+            (self.driver.entries.mem_host_get_device_pointer)(&mut device, buffer.pointer, 0)
+        })?;
+        Ok((buffer, device))
+    }
+
+    /// The body of [`Self::alloc_pinned`] and [`Self::alloc_pinned_mapped`]: the pages registered under `flags`.
+    fn alloc_pinned_registered(
+        self: &Arc<Self>,
+        bytes: usize,
+        flags: c_uint,
+    ) -> Result<PinnedBuffer, DriverError> {
         self.bind()?;
         let (pointer, pages) = PinnedPages::zeroed(bytes)?;
         // SAFETY: the pages are live, owned and stay allocated while registered.
         let registered = self.driver.check("cuMemHostRegister", unsafe {
-            (self.driver.entries.mem_host_register)(
-                pointer.cast(),
-                pages.len(),
-                CU_MEMHOSTREGISTER_PORTABLE,
-            )
+            (self.driver.entries.mem_host_register)(pointer.cast(), pages.len(), flags)
         });
         if let Err(error) = registered {
             // SAFETY: made above at `pointer` and never registered.

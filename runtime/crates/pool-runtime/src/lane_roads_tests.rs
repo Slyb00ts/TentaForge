@@ -469,3 +469,53 @@ fn lane_roads_an_imports_room_reads_its_seat_as_every_lane() {
     );
     assert_eq!(room, ImportRoom::Card(4));
 }
+
+/// **Every lane region of every seat counts its keep tail** (`SeatPool::keep_tails_against_the_card` read by seat; the
+/// review of `e23185347`, High: NVIDIA's and AMD's Gemma 4 ring pools pass a seat and the seat count, and the regions
+/// `0..S` were counted, so seat 1's lanes and the asker's second lane went uncounted and promises were granted whose keep
+/// tails passed the card). Two seats of two lanes over a 16-block card, nothing mapped: seat 1 live with both lanes
+/// promised eight blocks (the card's and the store's 32 between the four lanes) and seat 0 asking the same, four tails
+/// of five blocks, 20 wanted against 16. Seat 1 then holds its eight blocks in each lane: its tails are on the card and the three blocks below each are the room, unless a move holds
+/// seat 1, which holds both of its lanes.
+///
+/// **Mutation caught:** the asker or the bound read as regions (five wanted: seat 0's first lane alone).
+#[test]
+fn lane_roads_every_lane_of_every_seat_counts_its_keep_tail() {
+    let mut host = two_lanes(
+        fresh([0, 0, 0, 0], Some(SpillRoad::CopyQueueJobs)),
+        [None, None],
+        &[],
+    );
+    for region in 0..4 {
+        table(&mut host).reserve(region, 128).expect("half a row");
+    }
+    host.pool.granted[2] = 128;
+    host.pool.granted[3] = 128;
+    assert_eq!(
+        host.pool.keep_tails_against_the_card(Some(0), 5, 2, &host),
+        (20, 16),
+        "both lanes of both seats"
+    );
+    assert_eq!(
+        host.pool.keep_tails_against_the_card(None, 5, 2, &host),
+        (10, 16),
+        "no asker: the live seat's two lanes"
+    );
+    for region in [2, 3] {
+        table(&mut host)
+            .map_through(region, 8 * 16)
+            .expect("the lane's blocks");
+    }
+    assert_eq!(host.pool.table.free_blocks(), 0);
+    assert_eq!(
+        host.pool.keep_tails_against_the_card(Some(0), 5, 2, &host),
+        (10, 6),
+        "seat 1's tails on the card, three blocks below each spillable"
+    );
+    host.holds.insert(1);
+    assert_eq!(
+        host.pool.keep_tails_against_the_card(Some(0), 5, 2, &host),
+        (10, 0),
+        "a move holding seat 1 holds both of its lanes"
+    );
+}

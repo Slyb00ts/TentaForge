@@ -986,9 +986,10 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
 }
 
 /// **The prompt walk's speed on a full layer of E2B** (diagnostic, prints `PROMPTWALK`; never a gate): one seat of 32,768
-/// positions, one key head of 512, eight query heads; a pass of 512 rows at the window's start, middle and end, a sliding
-/// layer's pass at the end, a full layer's at 120K, and the end's pass of one query head alone (32 threadgroups, fewer
-/// than the device's cores: the walk's own latency). Best of the second half of 12 runs, with the FLOPs of the scores
+/// positions, one key head of 512, eight query heads; a pass of 512 rows at the window's start, at the end of 2K, 8K,
+/// the middle and the end, a sliding layer's pass at the end of 2K, 8K and the window, a full layer's at 120K, and the
+/// end's pass of one query head alone (32 threadgroups, fewer than the device's cores: the walk's own latency). Best of
+/// the second half of 12 runs, with the FLOPs of the scores
 /// and the values the causal rows read (`4 · heads · head · seen`), and a digest of the output bits, so a walk's rewrite
 /// is held to its bits as it is timed.
 ///
@@ -1060,8 +1061,12 @@ fn gemma4_prompt_walk_speed() {
         };
         for (label, layer, first, heads) in [
             ("full, start", full, 0, HEADS),
+            ("full, 2K end", full, 2048 - PASS, HEADS),
+            ("full, 8K end", full, 8192 - PASS, HEADS),
             ("full, middle", full, WINDOW_32K / 2 - PASS, HEADS),
             ("full, end", full, WINDOW_32K - PASS, HEADS),
+            ("sliding, 2K end", sliding, 2048 - PASS, HEADS),
+            ("sliding, 8K end", sliding, 8192 - PASS, HEADS),
             ("sliding, end", sliding, WINDOW_32K - PASS, HEADS),
             ("full, 120K", full, 122_880 - PASS, HEADS),
             ("full, end, one head", full, WINDOW_32K - PASS, 1),

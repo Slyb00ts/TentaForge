@@ -334,9 +334,9 @@ pub(super) struct Gemma4Part {
     per_layer_weights: Option<PerLayerWeights>,
     output_norm: DeviceBuffer,
     /// The angle rows of every position the table reaches, the sliding layers' and the full layers' (the cosines then
-    /// the sines, `tenta_schedule::rotary`).
-    sliding_table: DeviceBuffer,
-    full_table: DeviceBuffer,
+    /// the sines, `tenta_schedule::rotary`), in host memory the card reads in place ([`AngleTable`]).
+    sliding_table: AngleTable,
+    full_table: AngleTable,
     sliding_width: u32,
     full_width: u32,
     query_heads: u32,
@@ -912,7 +912,7 @@ impl Gemma4Part {
                 &self.kernels.gather_rows,
                 elementwise_config(n),
                 &[
-                    Arg::Ptr(table),
+                    Arg::U64(table.address),
                     Arg::Ptr(rows.positions),
                     Arg::Ptr(out),
                     Arg::U32(width),
@@ -1353,6 +1353,28 @@ fn widened_bf16(bytes: &[u8]) -> Vec<u8> {
 /// The little-endian bytes of `values`.
 fn words(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// **An angle table in host memory the card reads in place**: page-locked and mapped into the card's address space at the
+/// load (written once, never while serving), so the window's angle rows hold no card memory; a pass gathers its rows'
+/// angles over the link at `address`, the same words the card's copy held.
+struct AngleTable {
+    /// The pages, registered for the engine's life.
+    _pages: crate::driver::PinnedBuffer,
+    /// Their address in the card's address space.
+    address: u64,
+}
+
+impl AngleTable {
+    /// The table of `words` in mapped host memory.
+    fn mapped(card: &Arc<Card>, words: &[u8]) -> R<Self> {
+        let (mut pages, address) = card.alloc_pinned_mapped(words.len()).map_err(fail)?;
+        pages.copy_in(0, words).map_err(fail)?;
+        Ok(Self {
+            _pages: pages,
+            address,
+        })
+    }
 }
 
 /// The angle rows of `positions` positions for `frequencies`: a row of a cosine and a sine of each, a position a row.
@@ -1831,11 +1853,11 @@ impl DenseEngine {
             word_table,
             per_layer_weights,
             output_norm,
-            sliding_table: held::step_upload(
+            sliding_table: AngleTable::mapped(
                 card,
                 &words(&angle_table(&sliding_frequencies, positions)),
             )?,
-            full_table: held::step_upload(
+            full_table: AngleTable::mapped(
                 card,
                 &words(&angle_table(&full_frequencies, positions)),
             )?,
@@ -2315,6 +2337,12 @@ impl DenseEngine {
                 pitch: gemma.pitch,
                 window: if layer.sliding { gemma.window } else { 0 },
                 origins: origins.address(),
+                // a full lane's blocks past the card are read where they lie in the host store (a ring never leaves
+                // the card, so a sliding layer's table names no store id)
+                store: self
+                    .kv
+                    .read_in_place(layer.slot)
+                    .unwrap_or(crate::engine::pass_attention::NO_TIER),
             }),
         }
         .pass(k_pool, v_pool, None)?;
@@ -2970,7 +2998,6 @@ pub(crate) fn gemma4_step_buffer_sizes(
     let widths = Gemma4Widths::of(block)?;
     let lanes = KvRows::of(shape)?.lanes();
     let stride = |lane: usize| lane_table_blocks(&lanes, lane, limits);
-    let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
     let at = EngineLimits {
         max_rows: rows,
         ..*limits
@@ -2980,11 +3007,22 @@ pub(crate) fn gemma4_step_buffer_sizes(
         sizes.extend(lane_buffer_sizes(&at, stride(lane)?));
     }
     sizes.extend(DenseBuffers::sizes(&at, widths.vocabulary, stride(0)?));
-    sizes.extend([
+    Some(sizes)
+}
+
+/// **The two angle tables Gemma 4's program holds in mapped host memory** ([`AngleTable`]), the sliding layers' and the
+/// full layers', at every position `limits`' block table reaches: host bytes the working set's host part prices, each a
+/// registration whose page tables the card pays; `None` for a block that names no sliding and full layers.
+pub(crate) fn gemma4_angle_table_pieces(
+    block: &Gemma4Metadata,
+    limits: &EngineLimits,
+) -> Option<[u64; 2]> {
+    let widths = Gemma4Widths::of(block)?;
+    let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+    Some([
         angle_table_bytes(widths.sliding, positions),
         angle_table_bytes(widths.full, positions),
-    ]);
-    Some(sizes)
+    ])
 }
 
 /// **The weights Gemma 4's program uploads, a buffer each**, from the manifest's records as the build reads their sources:
@@ -3200,15 +3238,15 @@ mod tests {
         );
     }
 
-    /// **An angle table is priced at the bytes the build uploads**: for E2B's sliding and full heads (256 and 512), the
+    /// **An angle table is priced at the bytes the build writes**: for E2B's sliding and full heads (256 and 512), the
     /// table `from_gemma4` builds from the head's frequencies (`half_frequencies` of the sliding head, `divided_frequencies`
-    /// of the full head over its factors) and uploads as words is [`angle_table_bytes`] long at every reach, the figure
-    /// [`gemma4_step_buffer_sizes`] gives the working set.
+    /// of the full head over its factors) and writes to mapped host memory as words is [`angle_table_bytes`] long at every
+    /// reach, the figure [`gemma4_angle_table_pieces`] gives the working set's host part.
     ///
     /// **Mutation.** Price a table at a half-width row (a cosine or a sine alone) or at `f16`: every check fails; build
     /// the table one position short: the reach's bytes differ.
     #[test]
-    fn an_angle_table_is_priced_at_the_bytes_the_build_uploads() {
+    fn an_angle_table_is_priced_at_the_bytes_the_build_writes() {
         let (_, block) = tenta_execution_artifact::gemma4_text_shapes()
             .expect("the closed shapes")
             .remove(0);
@@ -3333,18 +3371,21 @@ mod tests {
                 expected.extend([table, table, 4 * 256, 4 * 256]);
             }
             expected.extend(DenseBuffers::sizes(&limits, widths.vocabulary, stride(0)));
-            let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
-            expected.extend([
-                angle_table_bytes(widths.sliding, positions),
-                angle_table_bytes(widths.full, positions),
-            ]);
             assert_eq!(sizes, expected);
+            let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+            assert_eq!(
+                gemma4_angle_table_pieces(&block, &limits),
+                Some([
+                    angle_table_bytes(widths.sliding, positions),
+                    angle_table_bytes(widths.full, positions),
+                ]),
+                "the angle tables are host memory, outside the step buffers"
+            );
             assert_eq!(
                 sizes.len(),
                 GEMMA4_BUFFERS
                     + GEMMA4_LANE_BUFFERS * (lanes.lanes().len() - 1)
                     + DenseBuffers::sizes(&limits, widths.vocabulary, 513).len()
-                    + 2
             );
             assert_eq!(
                 lane_buffer_sizes(&limits, 513),
@@ -3423,14 +3464,11 @@ mod tests {
                 .sum();
         // the same buffers with every lane's tables at `max_blocks`, as the build allocated them before the strides
         let widths = Gemma4Widths::of(&block).expect("the widths");
-        let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let at_max_blocks: u64 = buffer_sizes(&widths, &limits, Some(Target::Sm86), 16_401, 1_024)
             .iter()
             .chain(&lane_buffer_sizes(&limits, 16_401).repeat(20))
             .chain(&DenseBuffers::sizes(&limits, widths.vocabulary, 16_401))
-            .sum::<u64>()
-            + angle_table_bytes(widths.sliding, positions)
-            + angle_table_bytes(widths.full, positions);
+            .sum::<u64>();
         // two tables a ring lane: a further lane's table and cut table, lane 0's cut table and the engine's own
         let saved = 2 * rings as u64 * 4 * 1_024 * (16_401 - 129);
         eprintln!(

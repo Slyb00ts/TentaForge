@@ -254,6 +254,10 @@ impl Image {
             (false, scratch_floor),
         )
         .expect("the engine");
+        // every prompt row of a pass is read and compared
+        engine
+            .keep_logits_for(limits.max_rows)
+            .expect("the logits of every row");
         let lanes = engine.kv_lanes().expect("Gemma 4's lanes").lanes().len();
         assert_eq!(lanes, self.lanes(), "the engine's lanes are its shape's");
         for region in 0..seats * lanes {

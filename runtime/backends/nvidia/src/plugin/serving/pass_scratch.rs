@@ -4,7 +4,7 @@
 //              note of 2026-12-08): a record of P in the shared PoolRecords (RecordKind::PassScratch), taken with a
 //              seat's promise where it is seated past the floor, given back as the one spare when no seat leans on it,
 //              and unmapped by a room road between passes; the engine's growable step-buffer tails are its memory.
-// Example: if served.promise_fits(seat, positions)? && served.scratch_fits(seat)? { /* seated wide */ }
+// Example: if served.promise_fits(seat, positions)?.is_none() && served.scratch_fits(seat)? { /* seated wide */ }
 // =============================================================================
 
 use tenta_pool_runtime::{

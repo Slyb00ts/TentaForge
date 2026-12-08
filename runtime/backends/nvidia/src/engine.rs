@@ -2119,17 +2119,19 @@ pub(crate) const fn streamed_store_bytes(
 }
 
 /// **The registrations of [`streamed_store_bytes`], one entry a piece**: the store's chunks and its spare block, as
-/// the engine registers them ([`kv_stream::host_store_pieces`]).
+/// the engine registers them ([`kv_stream::host_store_pieces`]; `mapped` a store read in place, Gemma 4's).
 #[must_use]
 pub(crate) fn streamed_store_pieces(
     attention_layers: usize,
     block_bytes_per_layer: u64,
     streamed_blocks: u64,
+    mapped: bool,
 ) -> Vec<u64> {
     kv_stream::host_store_pieces(
         attention_layers,
         streamed_blocks as usize,
         (block_bytes_per_layer / 2) as usize,
+        mapped,
     )
 }
 
@@ -6739,7 +6741,7 @@ impl Engine {
             (total_blocks, attention_layers),
             (pool_block_bytes_of(&self.shape, self.kv_e4m3) / 2) as usize,
             (ring_slots, part_rows),
-            rings_now,
+            (rings_now, false),
         )?;
         // the block ids run on past the pool into the host store
         self.limits.pool_blocks = total_blocks;
@@ -10817,12 +10819,7 @@ impl EngineShape {
     /// staging buffers, the two row staging regions (a table row a lane of `lanes`) and each staging bank.
     #[must_use]
     pub fn host_pinned_pieces(&self, limits: &EngineLimits, lanes: usize) -> Vec<u64> {
-        let logit_rows = if self.is_dense() {
-            limits.max_rows
-        } else {
-            limits.logit_rows()
-        } as u64;
-        let logits = logit_rows * u64::from(self.vocabulary) * 4;
+        let logits = limits.logit_rows() as u64 * u64::from(self.vocabulary) * 4;
         let pick = 16 * limits.max_rows as u64;
         let staging =
             crate::row_staging::region_bytes(limits.max_rows, limits.max_blocks, lanes) as u64;

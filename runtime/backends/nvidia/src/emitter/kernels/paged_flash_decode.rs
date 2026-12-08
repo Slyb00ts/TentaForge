@@ -360,7 +360,7 @@ pub fn paged_flash_decode_split_windowed_f16(
 /// **The base a block id is read over** (`paged_flash_decode_split`): an id at or past `tier_from` is a one-depth tier's
 /// slot, `id - tier_from`, over the tier's mapped file (`tier`), any other the card pool's block (`pool`). The offset
 /// arithmetic after it is the same for both, so a block's bits do not depend on where it lies.
-fn emit_tier_select(
+pub(super) fn emit_tier_select(
     k: &mut KernelBuilder,
     (blk, deep, base): (Reg, Reg, Reg),
     tier_from: Reg,

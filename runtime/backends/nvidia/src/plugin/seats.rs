@@ -201,6 +201,11 @@ impl NvidiaSeatPool {
         let mut map = BlockTable::pooled(geometry, pool_blocks).map_err(refused)?;
         if let Some(lanes) = &lanes {
             lanes.hold_rings(&mut map).map_err(refused)?;
+            // a seat the card could hold whole is promised from it alone, a seat past it the store for its full lanes
+            // (ADR-0069 amendment of 2026-12-08)
+            if lanes.lanes() > 1 {
+                map.promise_the_store_past_the_card();
+            }
         }
         let mut pool = SeatPool::cut(KvTable::Whole(map), None, regions, None, &[]);
         if let Some(lanes) = lanes {
@@ -505,17 +510,16 @@ impl NvidiaSeatPool {
     /// **Gives the pool a host store of `slots` slots** (plan role `kv-host-store`): a seat that needs a block while the
     /// card's free blocks are spent spills blocks into it in the one spill order (the shared room road on one card, the
     /// ranks' [`Self::map_spilling`] on a tensor group), and a promise counts its slots. Set once, before the pool is backed
-    /// in extents (a seal adds the store first, then puts the pool under its budget).
+    /// in extents (a seal adds the store first, then puts the pool under its budget). On a pool of ring lanes the store
+    /// holds full lanes' blocks alone: a ring never leaves the card while its request lives, and only a seat whose whole
+    /// need passes the card counts the store as its room (`BlockTable::promise_the_store_past_the_card`).
     ///
     /// # Errors
-    /// [`NvidiaRefusal::TooLarge`] for a second store, no slot, a rule of no block, ids past the table's, a pool already
-    /// backed in extents ([`Self::back_in_extents`]) or one laid out by ring lanes ([`Self::in_lanes`]).
+    /// [`NvidiaRefusal::TooLarge`] for a second store, no slot, a rule of no block, ids past the table's or a pool already
+    /// backed in extents ([`Self::back_in_extents`]).
     pub(crate) fn add_store(&mut self, slots: usize, rule: SpillRule) -> NvidiaResult<()> {
-        // a seat of ring lanes keeps its rings on the card and has no store below it on NVIDIA (Gemma 4's
-        // `GEMMA4_NO_STORE_BELOW`)
         if self.store.is_some()
             || self.in_extents()
-            || self.lanes() > 1
             || slots == 0
             || rule.keep == 0
             || rule.quantum == 0
@@ -819,6 +823,38 @@ impl NvidiaSeatPool {
         }
     }
 
+    /// **Whether `seat` is promised past the card** (any of its lanes, `BlockTable::promised_past_the_card`): its full
+    /// lanes' promise counts the store.
+    pub(crate) fn promised_past_the_card(&self, seat: usize) -> bool {
+        self.pool
+            .lanes
+            .lane_regions(seat)
+            .into_iter()
+            .any(|(region, _)| self.map().promised_past_the_card(region))
+    }
+
+    /// **The blocks `seat`'s promise still maps past the card's free blocks** (AMD's back-first, ADR-0069 amendment of
+    /// 2026-12-08, decision 6): every lane's promise less what it holds, less the free blocks; zero for a seat that is not
+    /// promised past the card.
+    pub(crate) fn past_card_unbacked(&self, seat: usize) -> usize {
+        if !self.promised_past_the_card(seat) {
+            return 0;
+        }
+        let unmapped: usize = self
+            .pool
+            .lanes
+            .lane_regions(seat)
+            .into_iter()
+            .map(|(region, _)| {
+                self.map()
+                    .promised(region)
+                    .unwrap_or(0)
+                    .saturating_sub(self.map().held(region).unwrap_or(0))
+            })
+            .sum();
+        unmapped.saturating_sub(self.map().free_blocks())
+    }
+
     /// **The card blocks no spill can move**: every seat's frozen blocks (counted for each seat that holds them) and the
     /// blocks only prefix handles hold.
     fn unspillable(&self) -> usize {
@@ -1002,11 +1038,13 @@ impl NvidiaSeatPool {
         if !grows {
             return Ok(());
         }
-        if self.store_slots() == 0
-            && !runs
-                .iter()
-                .any(|&(seat, first, _)| self.restarts(seat, first))
+        // a batch the card's free blocks hold is admitted by its count; a shortfall is the trial's to answer where a store
+        // could take the spill that makes the room (the trial copies the table, a cost per step of a wide window's rows)
+        if !runs
+            .iter()
+            .any(|&(seat, first, _)| self.restarts(seat, first))
             && let Some(answer) = lane_batch_counted(self.map(), &self.pool.lanes, runs)
+            && (answer.is_ok() || self.store_slots() == 0)
         {
             return answer.map_err(|lacking| self.blocks_short(lacking));
         }
@@ -1775,9 +1813,10 @@ fn one_growth(
 }
 
 /// **What [`NvidiaSeatPool::admit_lane_batch`]'s trial answers for `runs` `(seat, first, reach)` none of which restarts
-/// its seat, counted on `map` itself** (a table with no store, so no deep slot, stage or tier): `Some(Ok)` where the trial
-/// maps every seat, `Some(Err(lacking))` where it lacks that many blocks; `None` where only a trial answers (a seat named
-/// twice, or a lane's reach past a row, which the mapping refuses by its own name).
+/// its seat, counted on `map` itself**: `Some(Ok)` where the trial maps every seat, `Some(Err(lacking))` where it lacks
+/// that many blocks; `None` where only a trial answers (a seat named twice, or a lane's reach past a row, which the
+/// mapping refuses by its own name). On a table with a store only `Some(Ok)` is read: the card's free blocks map the
+/// batch with no spill, while a count short of them is no answer there (a spill into the store may make the room).
 ///
 /// A region's room ([`BlockTable::room_for`]) is the free blocks less every other region's unmapped promise, so a region
 /// mapped in the trial takes its blocks off the free list and those of them past its own unmapped promise off every other
@@ -2928,6 +2967,61 @@ pub(crate) mod tests {
         assert!(
             mapped > 300 && short > 300,
             "counted {mapped} mapped, {short} refused"
+        );
+    }
+
+    /// **A ring seat whose whole need passes the card is promised the host store for its full lanes, one within the card
+    /// the card alone** (ADR-0069 amendment of 2026-12-08, NVIDIA's Gemma 4 pool): E2B's lanes over a card that holds
+    /// both seats' rings and a few full-lane blocks; without a store a seat's whole window is refused, with one it is
+    /// promised past the card, and what its lanes still map past the card's free blocks is what the seal's budget backs
+    /// first; a short promise of the other seat stays the card's, and a promise taken back ends the choice.
+    ///
+    /// **Mutation.** Cut the ring pool without `promise_the_store_past_the_card`, keep `add_store`'s refusal of ring lanes,
+    /// or answer no unbacked blocks: this fails.
+    #[test]
+    fn a_ring_seat_past_the_card_is_promised_the_store_for_its_full_lanes() {
+        let (lanes, _, window) = e2b_lanes();
+        let count = lanes.lanes().len();
+        let seat_window = 64 * window;
+        let card = 2 * count * 2 * window / BLOCK + 64;
+        let pool = || {
+            let mut pool = NvidiaSeatPool::in_lanes(2, seat_window, card, 1, (Some(&lanes), 256))
+                .expect("a ring pool");
+            pool.set_rewinds(true);
+            pool.bind_word(&lanes, 256, 256).expect("bound");
+            pool
+        };
+        let mut alone = pool();
+        assert!(
+            alone.reserve(0, seat_window).expect("asked").is_some(),
+            "no store: a whole window past the card is short"
+        );
+        let mut stored = pool();
+        stored
+            .add_store(
+                4 * seat_window / BLOCK,
+                SpillRule {
+                    keep: 17,
+                    quantum: 1,
+                },
+            )
+            .expect("a ring pool takes a store");
+        assert_eq!(stored.reserve(0, seat_window).expect("asked"), None);
+        assert!(stored.promised_past_the_card(0));
+        assert!(
+            stored.past_card_unbacked(0) > 0,
+            "its full lanes map past the card's free blocks"
+        );
+        assert_eq!(stored.reserve(1, 4 * BLOCK).expect("asked"), None);
+        assert!(
+            !stored.promised_past_the_card(1),
+            "a short promise is the card's"
+        );
+        assert_eq!(stored.past_card_unbacked(1), 0);
+        stored.reserve(0, 0).expect("taken back");
+        assert!(
+            !stored.promised_past_the_card(0),
+            "a promise taken back ends the choice"
         );
     }
 

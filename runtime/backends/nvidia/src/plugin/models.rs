@@ -2076,8 +2076,9 @@ impl Models {
         if record.chunked || !matches!(record.state, LoadState::Loading) {
             return Err(NvidiaRefusal::LifecycleOutOfOrder);
         }
-        // **Gemma 4's program takes no store below the card, no E4M3 cache** (ADR-0016 amendment of 2026-12-02; the
-        // coordinator's ruling of 2026-12-03 on roles 19 and 21): a plan naming one is refused by name, nothing changed
+        // **Gemma 4's program takes no disk tier below the card, no E4M3 cache** (ADR-0016 amendment of 2026-12-02; the
+        // coordinator's ruling of 2026-12-03 on role 21; the host store, role 19, taken since 2026-12-08): a plan naming
+        // one is refused by name, nothing changed
         if record
             .session
             .as_ref()

@@ -2296,7 +2296,8 @@ fn seats_that_rewind_take_stores(
 /// **Whether one served model is offered the key/value disk store** (role 21): a shape that declares a recurrence, and
 /// a shape whose seats rewind where its backend's engine takes the disk store
 /// ([`backend::rewinding_seats_take_the_disk_store`]: every engine that takes the host store, NVIDIA's dense one
-/// only on a card whose memory is the host's, `one_memory`, where the tier is its one-depth store).
+/// only on a card whose memory is the host's, `one_memory`, where the tier is its one-depth store; Gemma 4's text block
+/// by its own row, [`backend::gemma4_text_takes_the_disk_store`]).
 fn offered_a_disk_store_below(
     backend: backend::Backend,
     mixed: bool,
@@ -2306,7 +2307,11 @@ fn offered_a_disk_store_below(
 ) -> bool {
     shape.recurrence_present != 0
         || (seats_that_rewind_take_stores(backend, mixed, gemma4_text, shape)
-            && backend::rewinding_seats_take_the_disk_store(backend, mixed, shape, one_memory))
+            && if gemma4_text {
+                backend::gemma4_text_takes_the_disk_store(backend)
+            } else {
+                backend::rewinding_seats_take_the_disk_store(backend, mixed, shape, one_memory)
+            })
 }
 
 /// **Whether a tensor group in one process is offered the host key/value store** (role 19; ADR-0069 amendment of
@@ -17516,13 +17521,23 @@ fn one_model_plan(
         // replicas share --ram: each is given its share after every replica is planned (load_and_serve_replicas)
         && !arguments.replicas
     {
+        // **the room is read beside no store an earlier plan of this start asked** (a ring pool's window and prompt word
+        // plan its start several times: the 31B on one 3090, 2026-12-08, whose next plan read its first plan's 34 GB
+        // store among the host parts the backend prices and left its store 1,262,592 B, no block)
+        let unstored = if memory_ceiling::kv_host_store_noted().is_some() {
+            precision::set_kv_host_store(0);
+            memory_ceiling::note_kv_host_store(0, 1);
+            Some(read_reports()?)
+        } else {
+            None
+        };
         let room = match (
             host.ram_ceiling().and_then(|ram| ram.bytes()),
             host_split_of(
                 arguments,
                 host,
                 store,
-                (&reports, need.positions),
+                (unstored.as_ref().unwrap_or(&reports), need.positions),
                 (weights_in_host, 0),
                 (kv_in_host, host_held),
             )?,
@@ -22163,8 +22178,9 @@ mod tests {
     /// 2026-12-02: kind 16 is a dense model like the others): the dense engine is Llama's causal block and Gemma 4's,
     /// every other family the mixed schedule's, as the releases' table this replaced answered (ADR-0070: the file's
     /// family decides, so every fine-tune of a base takes its base's engine). And AMD's dense engine (2026-12-03) and
-    /// the Apple GPU's (2026-12-04) alone take the stores below their device for Gemma 4
-    /// (`backend::gemma4_text_takes_stores`).
+    /// NVIDIA's (2026-12-08) take the stores below their device for Gemma 4 (`backend::gemma4_text_takes_stores`; the
+    /// Apple GPU's pool of ring lanes refuses them since 2026-12-08), NVIDIA's the host store alone
+    /// (`backend::gemma4_text_takes_the_disk_store`).
     #[test]
     fn every_family_keeps_its_engine_and_gemma4_text_is_dense() {
         use tenta_serving::ModelFamily;
@@ -22189,10 +22205,18 @@ mod tests {
             crate::backend::Backend::Nvidia,
         ] {
             // (the Apple GPU's pool of ring lanes refuses a store below it since 2026-12-08)
-            let takes = backend == crate::backend::Backend::Amd;
+            let disk = backend == crate::backend::Backend::Amd;
+            let takes = disk;
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            let takes = takes || backend == crate::backend::Backend::Nvidia;
             assert_eq!(
                 crate::backend::gemma4_text_takes_stores(backend),
                 takes,
+                "{backend:?}"
+            );
+            assert_eq!(
+                crate::backend::gemma4_text_takes_the_disk_store(backend),
+                disk,
                 "{backend:?}"
             );
         }
@@ -22200,7 +22224,8 @@ mod tests {
 
     /// **Gemma 4's store offers are keyed on its profile, never on its shape** (the review of d97a44251, its Medium):
     /// a shape that drifted from the closed one, or a shape the closed list cannot be read for, is still answered Gemma
-    /// 4's row (`backend::gemma4_text_takes_stores`: AMD's and the Apple GPU's alone), and the same shape under another profile is answered
+    /// 4's row (`backend::gemma4_text_takes_stores`: AMD's and NVIDIA's;
+    /// `backend::gemma4_text_takes_the_disk_store`: not NVIDIA's), and the same shape under another profile is answered
     /// the dense engines' row. A tensor group of Gemma 4 is offered none.
     ///
     /// **Mutation caught:** `seats_that_rewind_take_stores` reading the shape again (`is_gemma4_text_shape`) answers
@@ -22243,6 +22268,33 @@ mod tests {
             ));
         }
         assert!(!offered_a_store_below(Backend::Cpu, false, true, &drifted));
+        // NVIDIA's dense engine takes the host store for Gemma 4 and no disk tier, even where a dense model's store is
+        // the tier (a one-memory card)
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            assert!(offered_a_store_below(
+                Backend::Nvidia,
+                false,
+                true,
+                &drifted
+            ));
+            assert!(offered_a_disk_store_below(
+                Backend::Nvidia,
+                false,
+                false,
+                &drifted,
+                true
+            ));
+            for one_memory in [false, true] {
+                assert!(!offered_a_disk_store_below(
+                    Backend::Nvidia,
+                    false,
+                    true,
+                    &drifted,
+                    one_memory
+                ));
+            }
+        }
     }
 
     /// **A reusing bench's cut holds two padded opens** (the Mac's `bench --prompt 512 --predict 64` of 2026-12-04: the
@@ -22407,10 +22459,11 @@ mod tests {
     /// **Gemma 4 E2B's own load snapshot's shape through the store offers** (the review of d97a44251): the shape the
     /// session plans with (`gemma4_artifact::gemma4_load_snapshot`) under the profile's word is offered the host and
     /// the disk store on AMD alone (`backend::gemma4_text_takes_stores`; the Apple GPU's pool of ring lanes refuses the
-    /// disk store since 2026-12-08), never as a tensor group, and the CPU's dense row would have offered it one.
+    /// stores since 2026-12-08) and the host store alone on NVIDIA, never as a tensor group, and the CPU's dense row
+    /// would have offered it one.
     #[test]
     #[ignore = "admits Gemma 4 E2B's 3.3 GB QAT file without a device"]
-    fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_on_amd_alone() {
+    fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_by_its_rows() {
         use crate::backend::Backend;
         let path = std::path::Path::new(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
         assert!(path.is_file(), "Gemma 4 E2B's GGUF at {}", path.display());
@@ -22442,9 +22495,12 @@ mod tests {
             Backend::Nvidia,
         ] {
             let amd = backend == Backend::Amd;
+            let host = amd;
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            let host = host || backend == Backend::Nvidia;
             assert_eq!(
                 offered_a_store_below(backend, false, true, &shape),
-                amd,
+                host,
                 "{backend:?}"
             );
             assert!(
@@ -25273,11 +25329,12 @@ mod tests {
                 .count(),
                 flat.matches("read_reports()?").count()
             ),
-            (4, 1, 2),
+            (4, 1, 3),
             "one reading per road, the several-model road's reading for its drafters' room and that reading again \
              after an embedding went back to the device, and its reading `P` is cut beside once each model's store and the \
              move pool are named (`several_models_priced_reports`, which reads it again where the others' registrations \
              are told), and the one-model road's \
+             room read beside no store where an earlier plan of the start named one, its \
              second once the host key/value store is named (role 19: the backend answers the store as its \
              host_held_bytes, which the RAM line names) and its third once the move pool is named (role 20), the working \
              set `P` is cut beside (the backend prices the page tables of what both register on the card); the store's \

@@ -1043,6 +1043,12 @@ pub(crate) trait StepEngine {
         let _ = longest;
         true
     }
+    /// **Whether the engine's attention reads its host store's blocks where they lie** (Gemma 4's program on the dense
+    /// engine, [`crate::dense::DenseEngine::enable_streaming`]): it makes no streaming ring, so the rings' room road
+    /// asks nothing of it.
+    fn reads_its_store_in_place(&self) -> bool {
+        false
+    }
     /// The rows of a seat past the ring a row group holds at most (see [`Engine::streaming_part_rows_most`]); zero for an
     /// engine that makes no rings on demand.
     fn streaming_part_rows_most(&self) -> u32 {
@@ -2764,6 +2770,12 @@ impl<E: StepEngine> ServedModel<E> {
     fn reserve_backed(&mut self, seat: usize, positions: usize) -> NvidiaResult<BlocksShort> {
         let live = self.seats.admitted();
         let short = self.reserve_in_extents(seat, positions)?;
+        // **a seat promised past the card backs the card first** (AMD's `reserve_sequence`, ADR-0069 amendment of
+        // 2026-12-08, decision 6): its full lanes' promise counts the store, so the promise backed nothing; as much of
+        // what its lanes still map as the budget backs is backed now, so its blocks land on the card before any spills
+        if short.is_none() && self.seats.in_extents() {
+            self.back_for_step(self.seats.past_card_unbacked(seat))?;
+        }
         // **a promise against the host store holds every live seat's keep tail on the card** (AMD's `reserve_sequence`, the
         // shared `SeatPool::store_promise_shortfall`): a new live seat is promised only while every promised seat's keep
         // tail fits what the card can give (its free blocks, what the budget still backs past the promised seats'
@@ -3099,12 +3111,30 @@ impl<E: StepEngine> ServedModel<E> {
         self.settle_pass_scratch();
         // (a wide word's promise is taken with the pass scratch its passes need: where the scratch finds no room the
         // promise is taken back and the next word tried)
+        // **the cached prefixes' blocks are a wide word's room** (the coordinator's ruling of 2026-12-08: the 31B's 2K
+        // after an 8K was seated at 512 beside the 8K's cached prefix, 1.65 s against 1.42): a word whose promise the
+        // blocks only the cache holds would close is answered short with that word's gap, so the host's road gives those
+        // prefixes and asks again, and no narrower word is tried
+        let mut cache_closes: BlocksShort = None;
         let wide = tenta_pool_runtime::seat_at_the_widest_word(
             self,
             &seating,
             |served, word| served.seats.seat_word(seat, word),
             |served| {
-                if !served.promise_fits(seat, positions)? {
+                if cache_closes.is_some() {
+                    return Ok(false);
+                }
+                if let Some(short) = served.promise_fits(seat, positions)? {
+                    cache_closes = short.filter(|&(wanted, room)| {
+                        wanted > room && wanted - room <= served.seats.cached_only()
+                    });
+                    return Ok(false);
+                }
+                // **a seat promised past the card takes the floor word** (its rings and its pass scratch the least, so the
+                // card's blocks go to its full lanes): a wider word's promise is taken back
+                if served.seats.promised_past_the_card(seat) {
+                    served.seats.reserve(seat, 0)?;
+                    let _ = served.hold_promises();
                     return Ok(false);
                 }
                 if served.scratch_fits()? {
@@ -3115,9 +3145,10 @@ impl<E: StepEngine> ServedModel<E> {
                 Ok(false)
             },
         )?;
-        let (mut shortfall, mut rings_short) = match wide {
-            Some(_) => (None, None),
-            None => self.promise_room(seat, positions, before)?,
+        let (mut shortfall, mut rings_short) = match (wide, cache_closes) {
+            (Some(_), _) => (None, None),
+            (None, Some(short)) => (Some(short), None),
+            (None, None) => self.promise_room(seat, positions, before)?,
         };
         // **a ring never costs a request its promise**: a seat's own ring held from before (a warm context) gives way last,
         // after every idle seat's, and the promise is asked again without it
@@ -3288,15 +3319,24 @@ impl<E: StepEngine> ServedModel<E> {
     /// **Whether `seat`'s promise of `positions` at the word it is seated at fits the pool now, with no give**
     /// ([`Self::reserve_seat`]'s wider words): the promise backed where the budget backs it, on a pool whose promises do not
     /// stream past the card (a streaming promise asks rings every road of [`Self::promise_room`] may give for), and held in
-    /// the device's ledger; otherwise it is taken back and nothing stays promised.
-    fn promise_fits(&mut self, seat: usize, positions: u64) -> NvidiaResult<bool> {
-        let fits = self.reserve_backed(seat, position(positions)?)?.is_none()
-            && !self.promises_stream()
-            && self.hold_promises().is_ok();
-        if !fits {
-            self.seats.reserve(seat, 0)?;
+    /// the device's ledger. `None` where it fits; otherwise it is taken back, nothing stays promised, and the answer is the
+    /// blocks it wanted against the room it found, where the pool lacked blocks (a promise refused, or one that would
+    /// stream past the card's blocks: those held and promised against the card's limit), else `None` within.
+    fn promise_fits(&mut self, seat: usize, positions: u64) -> NvidiaResult<Option<BlocksShort>> {
+        let short = match self.reserve_backed(seat, position(positions)?)? {
+            None if self.promises_stream() => Some((
+                self.seats
+                    .held_anywhere()
+                    .saturating_add(self.seats.promised_unheld()),
+                self.seats.block_limit(),
+            )),
+            short => short,
+        };
+        if short.is_none() && self.hold_promises().is_ok() {
+            return Ok(None);
         }
-        Ok(fits)
+        self.seats.reserve(seat, 0)?;
+        Ok(Some(short))
     }
 
     /// The promise of `positions` for `seat` (which had `before` blocks promised) under every road that makes it room: the
@@ -3583,7 +3623,10 @@ impl<E: StepEngine> ServedModel<E> {
         make: bool,
         writes: &[(usize, usize)],
     ) -> NvidiaResult<Result<bool, RingsShort>> {
-        if self.budget.is_none() || self.seats.store_base().is_none() {
+        if self.budget.is_none()
+            || self.seats.store_base().is_none()
+            || self.engine.reads_its_store_in_place()
+        {
             return Ok(Ok(false));
         }
         let wanted = self
@@ -4510,6 +4553,8 @@ impl<E: StepEngine> ServedModel<E> {
         if self.budget.is_some() && self.seats.batch_outgrows_free(&reaches)? {
             let _ = self.engine.trim_state_pages();
         }
+        // a seat of ring lanes is promised its rings for its run's word first (`word_runs`), as on the road without a store
+        self.seats.word_runs(runs)?;
         // **each seat's room is made in its turn, as AMD's batched pass makes it** (`card_room_for` a row, the asker's
         // quantum on its own growth, ADR-0069 §3's one rule), every member of the batch named with the position its step
         // writes from, so no seat's room spills a block another member is about to write (the shared keep tail of every
@@ -4521,23 +4566,30 @@ impl<E: StepEngine> ServedModel<E> {
             runs.iter().map(|&(seat, first, _)| (seat, first)).collect();
         for &(seat, first, reach) in runs {
             self.card_room(seat, first, reach, &writes)?;
-            let short = self
-                .seats
-                .shared()
-                .reach_short(seat, reach, &extents)
-                .map_err(|refusal| pool_refusal(tenta_pool_runtime::PoolRefusal::Table(refusal)))?;
-            if let Some(refusal) = short {
-                let refused = self
+            // each of the seat's regions through its own reach (a seat of ring lanes: every lane from its own first
+            // position, `SeatLanes::lane_regions`; one lane: the seat itself)
+            for (region, first_of_region) in self.seats.shared().lanes.lane_regions(seat) {
+                let region_reach = reach.saturating_sub(first_of_region);
+                let short = self
                     .seats
                     .shared()
-                    .mapping_refusal(seat, reach, refusal, 0, self.account(), None)
-                    .unwrap_or_else(tenta_pool_runtime::PoolRefusal::Table);
-                return Err(pool_refusal(refused));
+                    .reach_short(region, region_reach, &extents)
+                    .map_err(|refusal| {
+                        pool_refusal(tenta_pool_runtime::PoolRefusal::Table(refusal))
+                    })?;
+                if let Some(refusal) = short {
+                    let refused = self
+                        .seats
+                        .shared()
+                        .mapping_refusal(region, region_reach, refusal, 0, self.account(), None)
+                        .unwrap_or_else(tenta_pool_runtime::PoolRefusal::Table);
+                    return Err(pool_refusal(refused));
+                }
             }
             // every seat of a batch of several is mapped in its turn, so no later road of the admission takes its room and
             // no seat's step spills for it; a seat alone is left to its step (an image's room maps nothing)
             if runs.len() > 1 {
-                self.seats.map_and_row(seat, reach)?;
+                self.seats.map_and_rows(seat, reach)?;
             }
         }
         Ok(())
@@ -5293,7 +5345,9 @@ impl<E: StepEngine> ServedModel<E> {
             .max()
             .unwrap_or(0)
             .max(self.seats.longest_reach());
+        // (a store the attention reads in place needs no ring)
         if self.budget.is_none()
+            || self.engine.reads_its_store_in_place()
             || (self.engine.streamed_device_bytes() > 0 && self.engine.rings_carry(longest))
             || !self.seats.batch_streams(&reaches)?
         {
@@ -5436,6 +5490,14 @@ impl<E: StepEngine> ServedModel<E> {
             // the step's exact base: the write word keeps the positions before it inside its block
             let base = if from_zero { 0 } else { self.seats.held(seat) };
             self.card_room(seat, base, reach, &[])?;
+            // a seat of ring lanes maps every lane and writes every lane's row and origin, its full lanes' blocks past the
+            // card named by their store ids (read in place)
+            if self.seats.lanes() > 1 {
+                let rows = self.seats.map_and_rows(seat, reach)?;
+                self.seats.stamp(seat);
+                self.send_rows(&rows)?;
+                return self.prepared(seat, from_zero);
+            }
             let row = self.seats.map_and_row(seat, reach)?;
             self.seats.stamp(seat);
             self.engine
@@ -10209,6 +10271,63 @@ mod tests {
             .expect("asked again");
         assert_eq!((seated.granted, seated.prompt_word), (1, 64));
         assert_eq!(served.prompt_pass_rows(), 64);
+    }
+
+    /// **A fresh seat's wide word counts the blocks only the cached prefixes hold as room** (the coordinator's ruling of
+    /// 2026-12-08: the 31B's 2K after an 8K was seated at 512 beside the 8K's cached prefix, 1.65 s against 1.42 where the
+    /// prefix was given and the 2K seated at 1,024). E2B's lanes, a word of 64 over a floor of 32: seat 0 seated wide, four
+    /// passes of 64 rows published and released, so 48 blocks are the cache's alone. The pool holds those and seat 1's
+    /// floor promise, not its wide one: seat 1 is answered short by fewer blocks than the cache frees, and seated at 64 once
+    /// the host's road drops the prefix. **Mutation caught:** the wide word's promise asked against the free blocks alone
+    /// (seat 1 seated at once at 32).
+    #[test]
+    fn a_wide_word_waits_for_the_cached_prefixes() {
+        let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
+        let block = CUDA_POOL_BLOCK_POSITIONS as usize;
+        let reach = 2 * window;
+        let promise = |word: usize| lanes.request_blocks(reach, word, block).total();
+        let cached = 48;
+        let wider = promise(64) - promise(32);
+        assert!(
+            wider > 0 && wider <= cached,
+            "the cache closes the wide word's gap"
+        );
+        let limits = EngineLimits {
+            seats: 2,
+            pool_blocks: cached + promise(32),
+            max_blocks: 3 * window / block,
+            max_rows: 64,
+            verify_lanes: 1,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut served = ServedModel::new(
+            FakeEngine::in_lanes(2, lanes.clone()),
+            &small_shape(),
+            &limits,
+        )
+        .expect("served");
+        served.bind_word(64).expect("bound");
+        served.offer_floor(32).expect("offered");
+        let seated = served.reserve_seat(0, reach as u64).expect("asked");
+        assert_eq!((seated.granted, seated.prompt_word), (1, 64));
+        let row = served.row_bytes();
+        for first in (0..256).step_by(64) {
+            served
+                .prefill(0, first, &[1; 64], row)
+                .expect("a wide pass");
+        }
+        let share = share_of(0, 7, 256, 5);
+        assert_eq!(served.publish_prefix(&share), Ok(1));
+        served.release_seat(0).expect("released");
+        assert_eq!(served.seats().cached_only(), cached);
+        let short = served.reserve_seat(1, reach as u64).expect("asked");
+        assert_eq!(short.granted, 0, "the wide word waits for the cache");
+        assert!(short.blocks_wanted > short.blocks_available);
+        assert!(short.blocks_wanted - short.blocks_available <= cached as u64);
+        served.drop_prefix(&share).expect("the host's road");
+        let seated = served.reserve_seat(1, reach as u64).expect("asked again");
+        assert_eq!((seated.granted, seated.prompt_word), (1, 64));
     }
 
     /// **A served pool of E2B's ring lanes**, `seats` seats of four windows each over every lane, bound for a word of 32

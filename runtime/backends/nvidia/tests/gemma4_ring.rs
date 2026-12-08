@@ -364,6 +364,10 @@ fn a_ring_that_dropped_its_head_answers_the_bits_of_one_that_kept_it() {
         (false, None),
     )
     .expect("the engine");
+    // every prompt row of a pass of both seats is read and compared
+    engine
+        .keep_logits_for(2 * SERVED_CHUNK)
+        .expect("the logits of every row");
     let layout = Layout::of(&engine, max_blocks);
     assert_eq!(layout.lanes, lanes, "the engine's lanes are its shape's");
     assert_eq!(

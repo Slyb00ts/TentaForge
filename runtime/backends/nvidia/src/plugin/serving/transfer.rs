@@ -375,11 +375,11 @@ impl<E: StepEngine> ServedModel<E> {
         positions: usize,
         wait: bool,
     ) -> NvidiaResult<()> {
-        if self.seats.card_spills() && self.seats.held_blocks(seat) == 0 && positions > 0 {
-            return self.image_room_over_store(seat, positions, wait);
-        }
         if self.seats.lanes() > 1 {
             return self.ring_image_room(seat, positions);
+        }
+        if self.seats.card_spills() && self.seats.held_blocks(seat) == 0 && positions > 0 {
+            return self.image_room_over_store(seat, positions, wait);
         }
         match self.admit_blocks(&[(seat, positions)]) {
             Ok(()) => {}
