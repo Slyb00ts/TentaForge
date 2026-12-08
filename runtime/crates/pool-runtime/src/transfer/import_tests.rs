@@ -532,3 +532,73 @@ fn a_refused_first_window_ends_the_chain() {
         model.log
     );
 }
+
+/// One scripted rank of [`map_on_every_rank`]: what its map answers, and the words it was asked.
+struct ScriptedRank {
+    answer: Result<Vec<(u32, usize)>, &'static str>,
+    give_back: Result<(), &'static str>,
+    words: Vec<&'static str>,
+}
+
+fn rank(answer: Result<Vec<(u32, usize)>, &'static str>) -> ScriptedRank {
+    ScriptedRank {
+        answer,
+        give_back: Ok(()),
+        words: Vec::new(),
+    }
+}
+
+fn map_ranks(ranks: &mut [ScriptedRank]) -> RanksMapped<&'static str> {
+    map_on_every_rank(
+        ranks,
+        |_, rank| {
+            rank.words.push("map");
+            rank.answer.clone()
+        },
+        |_, rank| {
+            rank.words.push("give-back");
+            rank.give_back
+        },
+    )
+}
+
+/// **A tensor group's whole image maps on every rank or on none** (ADR-0069 amendment of 2026-12-08): ranks that claim
+/// one map are done and give nothing back; a later rank's refusal gives back every claim through its own, last first, and
+/// is the ordinary refusal; a rank that claims other runs, or a claim that cannot be given back, fences.
+///
+/// **Mutation.** Give back only the ranks before the refusing one (its partial claim kept), or let a rank of other runs
+/// stand: this fails.
+#[test]
+fn a_groups_whole_image_maps_on_every_rank_or_none() {
+    let runs = vec![(4_u32, 3_usize), (9, 1)];
+    let mut ranks = [rank(Ok(runs.clone())), rank(Ok(runs.clone()))];
+    assert_eq!(map_ranks(&mut ranks), RanksMapped::Done);
+    assert!(ranks.iter().all(|rank| rank.words == ["map"]));
+
+    let mut ranks = [rank(Ok(runs.clone())), rank(Err("room"))];
+    assert_eq!(
+        map_ranks(&mut ranks),
+        RanksMapped::Refused {
+            rank: 1,
+            error: "room"
+        }
+    );
+    assert_eq!(ranks[0].words, ["map", "give-back"]);
+    assert_eq!(ranks[1].words, ["map", "give-back"]);
+
+    // a first rank's refusal holds nothing on any rank, and the rank after it is never asked
+    let mut ranks = [rank(Err("room")), rank(Ok(runs.clone()))];
+    assert!(matches!(
+        map_ranks(&mut ranks),
+        RanksMapped::Refused { rank: 0, .. }
+    ));
+    assert!(ranks[1].words.is_empty());
+
+    let mut ranks = [rank(Ok(runs.clone())), rank(Ok(vec![(5, 4)]))];
+    assert!(matches!(map_ranks(&mut ranks), RanksMapped::Fenced(_)));
+    assert_eq!(ranks[0].words, ["map", "give-back"]);
+
+    let mut ranks = [rank(Ok(runs.clone())), rank(Err("room"))];
+    ranks[0].give_back = Err("lost");
+    assert!(matches!(map_ranks(&mut ranks), RanksMapped::Fenced(_)));
+}

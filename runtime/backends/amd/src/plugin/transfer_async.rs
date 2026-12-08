@@ -748,13 +748,27 @@ impl tenta_pool_runtime::transfer::TransferWords for LoadedModel {
         let mut failed = None;
         let mut begun = 0;
         if sharing == tenta_pool_runtime::transfer::Sharing::Blocks {
-            let engine = self
-                .sharing_engine()
+            // one card's part, or each rank's of a tensor group's handle (ADR-0069 amendment of 2026-12-08)
+            let ranks = self
+                .dense_ranks()
                 .ok_or(refused("an export of a model that moves no image"))?;
-            if let Some((part, within)) = &parts[0] {
-                match engine.enqueue_export(ticket, &held.blocks, part, *within) {
-                    Ok(_) => begun = 1,
-                    Err(error) => failed = Some(super::error::device_refusal(&error)),
+            for ((rank, (start, end)), part) in ranks.into_iter().zip(ranges).zip(parts) {
+                // a rank the window does not reach holds no job of it
+                let Some((part, within)) = part else {
+                    begun += 1;
+                    continue;
+                };
+                match rank.enqueue_export(ticket, &held.blocks, part, *within) {
+                    Ok(bytes) if bytes == end - start => begun += 1,
+                    Ok(_) => {
+                        failed = Some(refused("a rank's part is not its share of the image"));
+                        begun += 1;
+                        break;
+                    }
+                    Err(error) => {
+                        failed = Some(super::error::device_refusal(&error));
+                        break;
+                    }
                 }
             }
         } else if let Some(engines) = self.snapshot_engines() {
@@ -870,37 +884,63 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
         ticket: u64,
     ) -> AmdPluginResult<Began<AmdPluginRefusal>> {
         use super::import_miss;
+        use tenta_pool_runtime::transfer::{RanksMapped, map_on_every_rank};
         let seat = self.seat_of(slot)?;
-        self.select(slot)?;
-        let Some(engine) = self.sharing_engine() else {
+        // **one card, or every rank of a tensor group** (ADR-0069 amendment of 2026-12-08): the image's part of each rank
+        // is that rank's own key/value bytes of one map, so every rank selects the seat, admits its fit and makes its
+        // queue before any rank claims a block, and the ranks then claim all or none
+        let Some(mut ranks) = self.dense_ranks() else {
             return Ok(Began::Missed(import_miss::no_sharing()));
         };
-        // **an image the pool can never hold is a miss before anything moves**: a move that
-        // answers `FAILED` (landed 0, code `OTHER`: no room the host could make cures it), as a
-        // header that is not this model's
-        if let Some(never) = import_miss::never_fits_on(
-            "group-44",
-            [engine.import_fit(positions / crate::kernels::chunk::KV_BLOCK_POSITIONS)],
-        ) {
+        if parts.len() != ranks.len() {
+            return Ok(Began::Missed(import_miss::no_sharing()));
+        }
+        for rank in &mut ranks {
+            rank.set_sequence(seat)
+                .map_err(|error| super::error::device_refusal(&error))?;
+        }
+        // **an image a rank's pool can never hold is a miss before anything moves**: a move that answers `FAILED`
+        // (landed 0, code `OTHER`: no room the host could make cures it), as a header that is not this model's
+        let blocks = positions / crate::kernels::chunk::KV_BLOCK_POSITIONS;
+        if let Some(never) =
+            import_miss::never_fits_on("group-44", ranks.iter().map(|rank| rank.import_fit(blocks)))
+        {
             return Ok(Began::Missed(never));
         }
-        if let Err(error) = engine.prepare_transfer_queue() {
-            return Ok(Began::Missed(import_miss::card_refused(
-                "the import's queue",
-                &error,
-            )));
-        }
-        let part = parts.first().map_or(&[][..], Vec::as_slice);
-        let pool = engine.kv_pool();
-        let block_bytes = pool.bytes() / (pool.blocks().max(1) as u64);
-        if let Err(error) = engine.enqueue_import(ticket, positions, part) {
-            engine.abandon_card_job(ticket);
-            if let Err(released) = engine.truncate_sequence(seat, 0) {
-                let cause = format!("an import's seat {slot} could not be given back: {released}");
-                self.fenced = Some(cause.clone());
-                return Err(AmdPluginRefusal::SpannedModelFenced(cause));
+        for rank in &mut ranks {
+            if let Err(error) = rank.prepare_transfer_queue() {
+                return Ok(Began::Missed(import_miss::card_refused(
+                    "the import's queue",
+                    &error,
+                )));
             }
-            return match error.kind() {
+        }
+        let block_bytes = ranks
+            .iter()
+            .map(|rank| {
+                let pool = rank.kv_pool();
+                pool.bytes() / (pool.blocks().max(1) as u64)
+            })
+            .sum::<u64>();
+        let mapped = map_on_every_rank(
+            &mut ranks,
+            |index, rank| rank.enqueue_import(ticket, positions, &parts[index]),
+            |_, rank| {
+                rank.abandon_card_job(ticket);
+                rank.truncate_sequence(seat, 0).map(|_| ())
+            },
+        );
+        drop(ranks);
+        match mapped {
+            RanksMapped::Done => Ok(Began::Copying(self.transfer_cards().len())),
+            RanksMapped::Fenced(cause) => {
+                let cause = format!("an import's seat {slot}: {cause}");
+                self.fenced = Some(cause.clone());
+                Err(AmdPluginRefusal::SpannedModelFenced(cause))
+            }
+            // nothing is held on any rank: a pool short of the image's blocks waits (the group's bytes named, a block's
+            // bytes summed over its ranks), any other refusal of the claim is a miss
+            RanksMapped::Refused { error, .. } => match error.kind() {
                 std::io::ErrorKind::OutOfMemory => Ok(Began::NoRoom {
                     bytes_short: super::resident::dense_bytes_short(block_bytes, &error),
                 }),
@@ -917,9 +957,8 @@ impl tenta_pool_runtime::transfer::PrefixImport for LoadedModel {
                     })
                 }
                 _ => Err(super::error::device_refusal(&error)),
-            };
+            },
         }
-        Ok(Began::Copying(self.transfer_cards().len()))
     }
 
     fn map_import_cards(

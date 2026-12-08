@@ -85,11 +85,13 @@ pub(crate) const GEMMA4_WAVE_ROWS: usize = 256;
 pub(crate) const GEMMA4_WIDE_WAVE_ROWS: usize = 512;
 
 /// **The rows a Gemma 4 engine's widest wave holds**, which its scratch is cut and priced for: a lone prompt's wide wave
-/// ([`GEMMA4_WIDE_WAVE_ROWS`]) on a whole card whose prompt runs the FP8 prompt products, [`GEMMA4_WAVE_ROWS`] otherwise
-/// (a rank of a group, whose exchange slots hold a piece, and the exact prompt).
+/// ([`GEMMA4_WIDE_WAVE_ROWS`]) on a whole card or a rank of a pair whose prompt runs the FP8 prompt products (a pair's
+/// exchange slots hold the wide wave, [`gemma4_exchange_slot_bytes`]; 2026-12-08,
+/// `evidence/TF-P02-104/gemma4-31b-amd-pair-wide-waves-20261208.md`), [`GEMMA4_WAVE_ROWS`] otherwise (a rank of a group
+/// past a pair, and the exact prompt).
 #[must_use]
 pub(crate) const fn gemma4_wave_rows(fp8_prompt: bool, ranks: usize) -> usize {
-    if fp8_prompt && ranks == 1 {
+    if fp8_prompt && ranks <= 2 {
         GEMMA4_WIDE_WAVE_ROWS
     } else {
         GEMMA4_WAVE_ROWS
@@ -1714,11 +1716,12 @@ pub(crate) struct Gemma4Share {
     pub(crate) bf16: bool,
 }
 
-/// **The bytes one exchange slot of a Gemma 4 rank holds**: a wave's rows of the hidden width in `f32` (the partial,
-/// each receive slot and each intermediate sum of the rank tree are one).
+/// **The bytes one exchange slot of a Gemma 4 rank of a group of `ranks` holds**: its widest wave's rows of the hidden
+/// width in `f32` (the partial, each receive slot and each intermediate sum of the rank tree are one), the wide wave's
+/// on a pair whatever its prompt's precision ([`gemma4_wave_rows`] under the FP8 prompt), so a slot is one size a group.
 #[must_use]
-pub(crate) const fn gemma4_exchange_slot_bytes(hidden: usize) -> u64 {
-    (GEMMA4_WAVE_ROWS * hidden * 4) as u64
+pub(crate) const fn gemma4_exchange_slot_bytes(hidden: usize, ranks: usize) -> u64 {
+    (gemma4_wave_rows(true, ranks) * hidden * 4) as u64
 }
 
 /// **What a Gemma 4 rank's group state holds on its card** (`NativePrefillEngine::tensor_prepare_gemma4`): its partial,
@@ -1726,7 +1729,7 @@ pub(crate) const fn gemma4_exchange_slot_bytes(hidden: usize) -> u64 {
 /// ([`gemma4_exchange_slot_bytes`]) in whole pages; its signal bank lies in host memory.
 #[must_use]
 pub(crate) const fn gemma4_group_state_bytes(hidden: usize, ranks: usize) -> u64 {
-    let one = gemma4_exchange_slot_bytes(hidden).next_multiple_of(4096);
+    let one = gemma4_exchange_slot_bytes(hidden, ranks).next_multiple_of(4096);
     let slots = if ranks < 2 {
         0
     } else {
@@ -5342,8 +5345,9 @@ pub(crate) mod rank_tests {
     }
 
     /// **A rank's FP8 prompt buffers are priced over its own planes** (ADR-0016 amendment of 2026-12-07, the group's
-    /// note): over every closed shape a pair cuts, each rank's tile, scales and maxima are the whole card's (the wave's
-    /// figures) and its MXFP4 reference bytes fewer than the whole card's (a rank's `Q4_0` split region is its own
+    /// note): over every closed shape a pair cuts, each rank's tile, scales and maxima are the whole card's (the wide
+    /// wave's figures, which a pair's rank runs too since 2026-12-08) and its MXFP4 reference bytes fewer than the whole
+    /// card's (a rank's `Q4_0` split region is its own
     /// planes' widest, which may pass the whole card's: a share of fewer rows is cut into more parts).
     ///
     /// **Mutation caught:** a rank priced over the whole model's planes, or its share's rows dropped from the count.
@@ -5368,13 +5372,11 @@ pub(crate) mod rank_tests {
                 ) else {
                     continue;
                 };
-                // (a whole card's tiles hold its wide wave, two of a rank's words; a rank's hold one)
-                let doubled =
-                    |tiles: &[usize]| tiles[..3].iter().map(|bytes| 2 * bytes).collect::<Vec<_>>();
+                // (a pair's rank's tiles hold the wide wave, as a whole card's)
                 assert_eq!(mine.len(), whole.len(), "{} layers", shape.layers);
-                assert_eq!(doubled(&mine), whole[..3], "{} layers", shape.layers);
+                assert_eq!(mine[..3], whole[..3], "{} layers", shape.layers);
                 assert!(mine[3] < whole[3], "{} layers rank {rank}", shape.layers);
-                assert_eq!(doubled(&mine_q4), whole_q4[..3], "{} layers", shape.layers);
+                assert_eq!(mine_q4[..3], whole_q4[..3], "{} layers", shape.layers);
                 // **a mixed release prices both**: the feed-forwards' references and the attention's split region
                 assert_eq!(mixed.len(), 5, "{} layers rank {rank}", shape.layers);
                 assert!(

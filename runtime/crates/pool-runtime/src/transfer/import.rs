@@ -136,6 +136,62 @@ pub fn import_across<C: ImportCards + ?Sized>(
     ImportStage::Done
 }
 
+/// **What [`map_on_every_rank`] did.**
+#[derive(Debug, PartialEq, Eq)]
+pub enum RanksMapped<E> {
+    /// Every rank mapped the seat, all to one map.
+    Done,
+    /// Rank `rank` refused its map: every rank that mapped before it, and its own partial claim, were given back, so no
+    /// rank holds anything of the image and the word has no effect (ADR-0069 section 3's all or none).
+    Refused { rank: usize, error: E },
+    /// The ranks no longer hold one state: a rank mapped other blocks than rank 0 (their tables left lockstep), or a map
+    /// could not be given back. The model is fenced by its caller.
+    Fenced(String),
+}
+
+/// **Maps an empty seat for a whole image on every rank of a tensor group, all or none** (ADR-0069 amendment of
+/// 2026-12-08, a group's prefix image): `map` claims rank `index`'s blocks for the image and enqueues its part's copy,
+/// answering the block runs it claimed (`(first block, blocks)`); `give_back` returns a rank's claim and abandons its copy.
+/// The ranks map in rank order and hold one block table each in lockstep, so every rank must claim rank 0's runs. A rank
+/// that refuses has every claim up to and including its own given back, last first, and the word is the ordinary refusal
+/// with nothing held; a rank that claims other runs, or a claim that cannot be given back, fences. A group of one rank is
+/// one card's import, unchanged.
+pub fn map_on_every_rank<R, E: std::fmt::Display>(
+    ranks: &mut [R],
+    mut map: impl FnMut(usize, &mut R) -> Result<Vec<(u32, usize)>, E>,
+    mut give_back: impl FnMut(usize, &mut R) -> Result<(), E>,
+) -> RanksMapped<E> {
+    let mut first: Option<Vec<(u32, usize)>> = None;
+    // the first rank that refused or claimed other runs, and what it answered
+    let mut stopped = None;
+    for (index, rank) in ranks.iter_mut().enumerate() {
+        match map(index, rank) {
+            Ok(runs) if first.as_ref().is_none_or(|first| *first == runs) => {
+                first.get_or_insert(runs);
+            }
+            mapped => {
+                stopped = Some((index, mapped));
+                break;
+            }
+        }
+    }
+    let Some((index, mapped)) = stopped else {
+        return RanksMapped::Done;
+    };
+    // every claim through this rank's goes back, last first
+    for (back, rank) in ranks.iter_mut().enumerate().take(index + 1).rev() {
+        if let Err(error) = give_back(back, rank) {
+            return RanksMapped::Fenced(format!(
+                "rank {back}'s claim of an image could not be given back: {error}"
+            ));
+        }
+    }
+    match mapped {
+        Err(error) => RanksMapped::Refused { rank: index, error },
+        Ok(_) => RanksMapped::Fenced(format!("rank {index} mapped other blocks than rank 0")),
+    }
+}
+
 /// **How an asynchronous prefix import began.**
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Began<M> {

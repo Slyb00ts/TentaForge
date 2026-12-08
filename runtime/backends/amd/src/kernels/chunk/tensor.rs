@@ -109,7 +109,8 @@ struct LayerShard {
 ///
 /// **Gemma 4's rank holds no shard here** (ADR-0049 amendment of 2026-12-06): its engine cut its planes at the load
 /// (`Gemma4Engine::new` over its share), so its `layers` are empty and its exchanges are counted by `exchange_layers`;
-/// its partials are a wave's rows (`GEMMA4_WAVE_ROWS`) of the model's hidden width. The program is lent this state for
+/// its partials are its widest wave's rows (`gemma4_wave_rows` under the FP8 prompt: a pair's wide wave) of the
+/// model's hidden width. The program is lent this state for
 /// a step ([`Self::frame`] a wave).
 pub(crate) struct TensorState {
     group: TensorRank,
@@ -764,7 +765,7 @@ impl NativePrefillEngine {
             }
             ProgramPart::Bielik(_) => return Err(refused("no Gemma 4 program is resident")),
         };
-        let slot_bytes = crate::kernels::gemma4::gemma4_exchange_slot_bytes(hidden);
+        let slot_bytes = crate::kernels::gemma4::gemma4_exchange_slot_bytes(hidden, group.ranks());
         let mut state =
             self.open_group_state(group, cards, Vec::new(), (layers, hidden, slot_bytes))?;
         state.bf16 = bf16;

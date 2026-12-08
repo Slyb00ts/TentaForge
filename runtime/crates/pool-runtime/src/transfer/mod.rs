@@ -52,9 +52,9 @@ pub use image::{
     superseded_header,
 };
 pub use import::{
-    Began, ImportCards, ImportRoad, ImportStage, PrefixImport, begin_async_import,
+    Began, ImportCards, ImportRoad, ImportStage, PrefixImport, RanksMapped, begin_async_import,
     continue_import_chain, enqueue_chain_window, enqueue_import_prefix, import_across,
-    open_import_chain,
+    map_on_every_rank, open_import_chain,
 };
 pub use progress::{
     TransferCards, TransferModel, abandon_and_hold, abandon_import_chain, advance, cancel,

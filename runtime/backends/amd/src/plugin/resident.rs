@@ -3944,9 +3944,25 @@ impl LoadedModel {
             .collect()
     }
 
-    /// **The dense engine of a model whose seats share prefix blocks alone**, or `None`: the one
-    /// whose prefixes transfer as images (ABI 28; a rewinding mixed model's do not, and neither do a
-    /// tensor group's, whose image would be every rank's).
+    /// **Every rank's dense engine of a model whose seats share prefix blocks alone**, in rank order, or `None`: one card's,
+    /// or an in-process tensor group's ranks, whose prefixes transfer as one image of every rank's part (ABI 28 and 54,
+    /// ADR-0069 amendment of 2026-12-08); a rewinding mixed model's do not.
+    pub(super) fn dense_ranks(&mut self) -> Option<Vec<&mut NativePrefillEngine>> {
+        if self.sharing() != Some(Sharing::Blocks) {
+            return None;
+        }
+        std::iter::once(&mut self.engine)
+            .chain(self.stages.iter_mut())
+            .map(|engine| match engine {
+                ResidentEngine::Dense(engine) => Some(engine.as_mut()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// **The dense engine of a model whose seats share prefix blocks alone on one card**, or `None`: the one whose
+    /// prefixes group 30's windowed import writes through its banks (a tensor group's image is imported by group 44
+    /// alone, [`Self::dense_ranks`]).
     pub(super) fn sharing_engine(&mut self) -> Option<&mut NativePrefillEngine> {
         if self.sharing() != Some(Sharing::Blocks) || self.tensor {
             return None;
@@ -4341,27 +4357,37 @@ impl LoadedModel {
         };
         let layout = match self.sharing() {
             None => None,
-            // a tensor group's handle is every rank's blocks: it moves no image
-            Some(Sharing::Blocks) if self.tensor => None,
             Some(Sharing::Blocks) => match &self.engine {
                 ResidentEngine::Whisper(_) => return Err(whisper_refused("prefix transfer image")),
                 ResidentEngine::Vision(_) => return Err(vision_refused("prefix transfer image")),
                 ResidentEngine::PostNorm(_) => {
                     return Err(post_norm_refused("prefix transfer image"));
                 }
+                // **one card's part, or every rank's of a tensor group** (ADR-0069 amendment of 2026-12-08, a group's
+                // prefix image): a group's handle is every rank's blocks under one map, so its image is each rank's own
+                // key/value bytes of those blocks, rank by rank, the lanes the map's (a pool of ring lanes: every lane's
+                // blocks from its head, and the lanes named; ADR-0013 amendment of 2026-12-05)
                 ResidentEngine::Dense(engine) => {
-                    let (key, value, layers) = engine
-                        .transfer_block_bytes()
-                        .map_err(|error| device_refusal(&error))?;
-                    // (a pool of ring lanes: every lane's blocks from its head, and the lanes named; ADR-0013
-                    // amendment of 2026-12-05)
-                    card(engine.image_block_count(positions), (key, value, layers, 0)).map(|card| {
-                        ImageLayout {
-                            engine: ENGINE_DENSE,
-                            positions: positions as u64,
-                            lanes: engine.image_lanes(positions),
-                            cards: vec![card],
-                        }
+                    let mut cards = Vec::new();
+                    for rank in self.cards() {
+                        let ResidentEngine::Dense(rank) = rank else {
+                            return Ok(None);
+                        };
+                        let (key, value, layers) = rank
+                            .transfer_block_bytes()
+                            .map_err(|error| device_refusal(&error))?;
+                        let Some(card) =
+                            card(rank.image_block_count(positions), (key, value, layers, 0))
+                        else {
+                            return Ok(None);
+                        };
+                        cards.push(card);
+                    }
+                    Some(ImageLayout {
+                        engine: ENGINE_DENSE,
+                        positions: positions as u64,
+                        lanes: engine.image_lanes(positions),
+                        cards,
                     })
                 }
                 ResidentEngine::Mixed(_) => None,
@@ -4512,12 +4538,18 @@ impl LoadedModel {
         let mut failed = None;
         match self.sharing() {
             Some(Sharing::Blocks) => {
-                let Some(engine) = self.sharing_engine() else {
+                let Some(ranks) = self.dense_ranks() else {
                     return Ok(0);
                 };
-                match engine.export_blocks(&held.blocks) {
-                    Ok(bytes) => cards.push(bytes),
-                    Err(error) => failed = Some(error),
+                // every rank begins its part of the handle's blocks through its own banks
+                for rank in ranks {
+                    match rank.export_blocks(&held.blocks) {
+                        Ok(bytes) => cards.push(bytes),
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
                 }
             }
             Some(Sharing::Snapshots) if held.snapshot => {
@@ -6806,7 +6838,8 @@ impl LoadedModel {
     /// **ABI 72 group 48's `prefill_chunk_run`** (the ADR-0013 amendments of 2026-12-04 and 2026-12-08): one seat's
     /// consecutive chunks, admitted whole at the boundary (`repr::admit_prefill_chunk_run`), each bit for bit the
     /// [`Self::prefill_rows`] call of that one chunk. Where the engine runs a lone prompt's joined words in one pass
-    /// (Gemma 4's FP8 prompt on a whole card, `joined_prompt_words`), a whole word that decides nothing and the chunk
+    /// (Gemma 4's FP8 prompt on a whole card or every rank of an in-process pair, `joined_prompt_words`), a whole word
+    /// that decides nothing and the chunk
     /// after it run as one chunk: every wave of that pass is cut on the word grid and every row reads what its own
     /// word's pass reads (`a_wide_waves_rows_are_its_pieces_rows_bit_for_bit`). A pair is offered only where its seat's
     /// rings are promised for the joined word (`promises_joined_run`), and a joined pass still refused (an ordinary
@@ -6818,22 +6851,39 @@ impl LoadedModel {
         rows: &mut [&mut [f32]],
         completed: &std::cell::Cell<usize>,
     ) -> AmdPluginResult<()> {
-        let joined = match &self.engine {
-            ResidentEngine::Dense(engine) if !self.tensor && !self.spanned() => {
-                engine.joined_prompt_words()
-            }
-            _ => None,
+        // (one card, or every rank of an in-process tensor pair, each its own words alike: a pair's ranks run the wide
+        // wave too, 2026-12-08)
+        let in_process_group = self.tensor && self.member.is_none() && self.member_link.is_none();
+        let joined = if in_process_group || !self.spanned() {
+            let mut words = std::iter::once(&self.engine)
+                .chain(self.stages.iter())
+                .map(|card| match card {
+                    ResidentEngine::Dense(engine) => engine.joined_prompt_words(),
+                    _ => None,
+                });
+            let first = words.next().flatten();
+            words.all(|other| other == first).then_some(first).flatten()
+        } else {
+            None
         };
         let mut rows = rows.iter_mut();
         let mut at = 0_usize;
         while let Some(chunk) = chunks.get(at) {
             let next = chunks.get(at + 1);
-            // (a pair is offered only where its seat's rings are promised for it: the joined pass's own first ask)
-            let mut promised = |rows: usize| match &mut self.engine {
-                ResidentEngine::Dense(engine) => {
-                    engine.promises_joined_run(chunk.slot as usize, rows)
-                }
-                _ => false,
+            // (a pair is offered only where its seat's rings are promised for it on every card that runs it, before
+            // they meet: the joined pass's own first ask, a granted promise kept where another card refused)
+            let mut promised = |rows: usize| {
+                std::iter::once(&mut self.engine)
+                    .chain(self.stages.iter_mut())
+                    .fold(true, |all, card| {
+                        let granted = match card {
+                            ResidentEngine::Dense(engine) => {
+                                engine.promises_joined_run(chunk.slot as usize, rows)
+                            }
+                            _ => false,
+                        };
+                        all && granted
+                    })
             };
             if let (Some((word, widest)), Some(next)) = (joined, next)
                 && !chunk.decides

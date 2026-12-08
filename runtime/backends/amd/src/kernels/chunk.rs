@@ -3073,6 +3073,13 @@ impl Drop for NativePrefillEngine {
     }
 }
 
+/// **An import's pieces, their bytes and the block runs it claimed** (`NativePrefillEngine::import_pieces`).
+type ImportPieces = (
+    Vec<crate::kernels::transfer::ImagePiece>,
+    usize,
+    Vec<(u32, usize)>,
+);
+
 impl NativePrefillEngine {
     /// **The blocks of a live seat's keep tail**: the engine's widest pass and one more, so every
     /// block a seat's next step can write in stays on the card (the mixed engine's rule).
@@ -6968,11 +6975,9 @@ impl NativePrefillEngine {
 
     /// **Claims the selected, empty seat's first `positions` positions for an image** and answers
     /// the pieces its key/value bytes land in: every layer's keys then values (the layout
-    /// [`Self::export_blocks`] writes). Every plan before the copies (the row) has finished.
-    fn import_pieces(
-        &mut self,
-        positions: usize,
-    ) -> io::Result<(Vec<crate::kernels::transfer::ImagePiece>, usize)> {
+    /// [`Self::export_blocks`] writes), their bytes and the block runs claimed. Every plan before the copies (the row) has
+    /// finished.
+    fn import_pieces(&mut self, positions: usize) -> io::Result<ImportPieces> {
         use crate::kernels::transfer::image_pieces;
         let (key, value, layers) = self.transfer_block_bytes()?;
         let needed = self.prefix_bytes(positions)?;
@@ -6985,7 +6990,7 @@ impl NativePrefillEngine {
         }
         self.runner.finish_pending()?;
         self.runner.wait_behind()?;
-        Ok((pieces, bytes))
+        Ok((pieces, bytes, claimed.runs().to_vec()))
     }
 
     /// **Claims the selected, empty seat's first `positions` positions and begins an import of an
@@ -6996,7 +7001,7 @@ impl NativePrefillEngine {
         use crate::kernels::transfer::CopyDirection;
         self.transfer.end(&self.transfer_resolve());
         self.importing = None;
-        let (pieces, bytes) = self.import_pieces(positions)?;
+        let (pieces, bytes, _) = self.import_pieces(positions)?;
         let resolve = self.transfer_resolve();
         self.transfer.begin(
             self.runner.context(),
@@ -7014,7 +7019,8 @@ impl NativePrefillEngine {
     }
 
     /// **Claims the selected, empty seat's first `positions` positions and enqueues an import of an
-    /// image's key/value bytes straight from `spans`** (ABI 54 group 44) under `ticket`. The seat is
+    /// image's key/value bytes straight from `spans`** (ABI 54 group 44) under `ticket`, answering the block runs claimed
+    /// (a tensor group's ranks must claim one map, `tenta_pool_runtime::transfer::map_on_every_rank`). The seat is
     /// the caller's import-pending seat, which no word reads until the job is retired. A failure
     /// leaves the caller to give the seat back.
     pub(crate) fn enqueue_import(
@@ -7022,9 +7028,9 @@ impl NativePrefillEngine {
         ticket: u64,
         positions: usize,
         spans: &[crate::kernels::transfer::HostSpan],
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<(u32, usize)>> {
         use crate::kernels::transfer::{CopyDirection, span_copies};
-        let (pieces, _) = self.import_pieces(positions)?;
+        let (pieces, _, runs) = self.import_pieces(positions)?;
         let resolve = self.transfer_resolve();
         let copies = span_copies(
             &pieces,
@@ -7045,7 +7051,7 @@ impl NativePrefillEngine {
         )?;
         self.moving_seats
             .push((ticket, self.active_sequence.index()));
-        Ok(())
+        Ok(runs)
     }
 
     /// Writes `bytes` of the import in progress at `at`, in order.

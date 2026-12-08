@@ -302,11 +302,11 @@ impl NativePrefillEngine {
         let mut seat_lanes =
             tenta_pool_runtime::SeatLanes::of(&lanes, KV_BLOCK_POSITIONS, sequences, word_rows)
                 .ok_or_else(|| io::Error::other("a Gemma 4 pool's lanes"))?;
-        // **a lone prompt's wide waves** (2026-12-08): a whole card's FP8 prompt runs two of the host's words in one
-        // pass, its seat's rings promised for them only for that run (`SeatLanes::word_of_run`)
+        // **a lone prompt's wide waves** (2026-12-08): a whole card's or a pair's rank's FP8 prompt runs two of the
+        // host's words in one pass, its seat's rings promised for them only for that run (`SeatLanes::word_of_run`)
         seat_lanes.widen(crate::kernels::gemma4::gemma4_wave_rows(
             fp8_prompt,
-            if share.is_some() { 2 } else { 1 },
+            share.as_ref().map_or(1, |share| share.ranks),
         ));
         if let tenta_cache::kv_table::KvTable::Whole(table) = &mut seat_pool.table {
             seat_lanes.hold_rings(table).map_err(io::Error::other)?;
