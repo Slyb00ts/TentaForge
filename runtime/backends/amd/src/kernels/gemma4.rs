@@ -407,13 +407,11 @@ struct Scratch {
     projected: MemoryBuffer,
     gate: MemoryBuffer,
     up: MemoryBuffer,
-    gated: MemoryBuffer,
     inputs: MemoryBuffer,
     kept_inputs: MemoryBuffer,
     first: MemoryBuffer,
     second: MemoryBuffer,
     small: MemoryBuffer,
-    small_gated: MemoryBuffer,
     /// The head's rows read ([`GEMMA4_HEAD_ROWS`] at most), on the card.
     head: MemoryBuffer,
     logits: MemoryBuffer,
@@ -561,12 +559,12 @@ impl Figures {
 /// 20 ms of a 43 ms decode step on one seat, 81 ms of 108 on eight), as the dense engine's `batch_logits` measured for
 /// Bielik. The head writes its tile's rows on the card ([`Scratch::head`]) and only the rows read are copied across:
 /// a tile of sixteen rows written across the bus took 12.3 ms a decode step (2026-12-03, the dense engine's products).
-const LOGITS_AT: usize = 22;
+const LOGITS_AT: usize = 20;
 
 /// **The bytes of each scratch buffer** (the fields of `Scratch`, in order) for `figures`, a per-layer input of
 /// `width` and a pool of `lanes` lanes (the row table holds a table a lane): `rows` rows of each, the engine's widest
 /// wave ([`gemma4_wave_rows`]).
-fn scratch_bytes(figures: &Figures, width: usize, lanes: usize, rows: usize) -> [usize; 24] {
+fn scratch_bytes(figures: &Figures, width: usize, lanes: usize, rows: usize) -> [usize; 22] {
     let f32s = |count: usize| rows * count * 4;
     [
         rows * 4,
@@ -584,12 +582,10 @@ fn scratch_bytes(figures: &Figures, width: usize, lanes: usize, rows: usize) -> 
         f32s(figures.hidden),
         f32s(figures.feed_forward),
         f32s(figures.feed_forward),
-        f32s(figures.feed_forward),
         f32s(width),
         f32s(width),
         f32s(width),
         f32s(width),
-        f32s(figures.per_layer),
         f32s(figures.per_layer),
         GEMMA4_HEAD_ROWS * figures.vocabulary * 4,
         GEMMA4_HEAD_ROWS * figures.vocabulary * 4,
@@ -2615,13 +2611,11 @@ impl Gemma4Engine {
             projected,
             gate,
             up,
-            gated,
             inputs,
             kept_inputs,
             first,
             second,
             small,
-            small_gated,
             head,
             logits,
             chain_ids,
@@ -2655,13 +2649,11 @@ impl Gemma4Engine {
             projected: projected?,
             gate: gate?,
             up: up?,
-            gated: gated?,
             inputs: inputs?,
             kept_inputs: kept_inputs?,
             first: first?,
             second: second?,
             small: small?,
-            small_gated: small_gated?,
             head: head?,
             logits: logits?,
             chain_ids: chain_ids?,
@@ -4133,14 +4125,12 @@ impl Gemma4Engine {
             s(&scratch.key_normed),
             s(&scratch.value_normed),
         );
-        let (attended, projected, gate_out, up_out, gated, small, small_gated) = (
+        let (attended, projected, gate_out, up_out, small) = (
             s(&scratch.attended),
             s(&scratch.projected),
             s(&scratch.gate),
             s(&scratch.up),
-            s(&scratch.gated),
             s(&scratch.small),
-            s(&scratch.small_gated),
         );
         let row_table = s(&scratch.row_table) + self.row_table_at(half, lane) as u64;
         let angles = self.angles(sliding);
@@ -4318,7 +4308,8 @@ impl Gemma4Engine {
             self.beside();
             self.product(up, up_out, rows)?;
             // (the down product's tile written by the same dispatch)
-            let args = GeluArguments::new(gated, gate_out, up_out, (rows * feed_forward) as u64)
+            // (the products read the tile alone: the gate stores no binary32 row)
+            let args = GeluArguments::new(0, gate_out, up_out, (rows * feed_forward) as u64)
                 .and_then(|args| args.tiling(tile, feed_forward as u64))
                 .and_then(|args| gate_quantizing(args, self.quantizes_tile(down, rows)))
                 .map_err(argument)?;
@@ -4341,7 +4332,7 @@ impl Gemma4Engine {
         // h = (h + rms(Pr · (gelu(Gi · h) ⊙ P[l])) · w_post) · layer_output_scale
         self.product(input_gate, small, rows)?;
         let args = GeluArguments::new(
-            small_gated,
+            0,
             small,
             inputs + (ordinal * per_layer * 4) as u64,
             (rows * per_layer) as u64,

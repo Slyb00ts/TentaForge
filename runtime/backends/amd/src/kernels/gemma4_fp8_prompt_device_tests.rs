@@ -1027,3 +1027,71 @@ fn the_narrow_planes_product_answers_the_wide_products_bits() {
         }
     }
 }
+
+/// **A GELU gate that names no binary32 output writes the tile it writes with one** (2026-12-08): the engine's prompt
+/// and decode products read the tile alone, so its gates store no binary32 row. Over the 31B's feed-forward (21,504
+/// features) at 16 and 512 rows, the plain tile and the MXFP4-quantized one, values with a NaN, an infinity and a zero,
+/// the tile written with the output at 0 is bit for bit the tile written beside a binary32 output, and that output
+/// holds the gate's values (nothing reads them, but the named road is unchanged).
+///
+/// **Mutation caught.** The store's branch taken on a nonzero output (the wrong condition) leaves the named output
+/// unwritten, which the finite count catches.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn a_gate_with_no_output_writes_the_tile_bit_for_bit() {
+    use crate::emitter::gemma4_program::GeluArguments;
+    const FEATURES: usize = 21_504;
+    let context = card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let mut random = Xorshift(0x9e11);
+    for rows in [16_usize, 512] {
+        let mut draw = |scale: f32| -> Vec<f32> {
+            (0..rows * FEATURES)
+                .map(|_| ((random.next() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * scale)
+                .collect()
+        };
+        let mut gate = draw(8.0);
+        let up = draw(4.0);
+        gate[3 * FEATURES + 5] = f32::NAN;
+        gate[4 * FEATURES + 7] = f32::INFINITY;
+        gate[5 * FEATURES + 9] = 0.0;
+        let (g, u) = (
+            buffer(&context, &floats(&gate)),
+            buffer(&context, &floats(&up)),
+        );
+        for mx in [false, true] {
+            let tile_bytes = rows.next_multiple_of(16) * FEATURES * 2;
+            let (named_tile, bare_tile) = (
+                buffer(&context, &vec![0; tile_bytes]),
+                buffer(&context, &vec![0; tile_bytes]),
+            );
+            let out = buffer(&context, &floats(&vec![f32::NAN; rows * FEATURES]));
+            for (output, tile) in [(out.va(), named_tile.va()), (0, bare_tile.va())] {
+                let args = GeluArguments::new(output, g.va(), u.va(), (rows * FEATURES) as u64)
+                    .and_then(|args| args.tiling(tile, FEATURES as u64))
+                    .and_then(|args| if mx { args.quantizing_tile() } else { Ok(args) })
+                    .expect("the gate");
+                runner
+                    .push(Gemma4Kernel::GeluGate, args.workgroups(), &args.kernarg())
+                    .expect("pushed");
+            }
+            runner.flush().expect("ran");
+            let read = |buffer: &MemoryBuffer| {
+                let mut bytes = vec![0_u8; tile_bytes];
+                buffer.read(0, &mut bytes).expect("read");
+                bytes
+            };
+            let (named, bare) = (read(&named_tile), read(&bare_tile));
+            let differing = named.iter().zip(&bare).filter(|(a, b)| a != b).count();
+            let finite = out
+                .read_f32(0, rows * FEATURES)
+                .expect("read")
+                .iter()
+                .filter(|value| value.is_finite())
+                .count();
+            println!("gate_no_output rows={rows} mx={mx} differing={differing} finite={finite}");
+            assert_eq!(differing, 0, "{rows} {mx}");
+            assert!(finite >= rows * FEATURES - 2, "{finite}");
+        }
+    }
+}

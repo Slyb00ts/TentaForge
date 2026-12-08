@@ -1168,7 +1168,8 @@ fn mx_tile_eight(out: &mut Source, first: u32, temps: u32, packed: u32) {
 /// its equal `x / (1 + e)`, `y = √(2/π) · (x + 0.044715 · x³)` in binary32 and `e = 2^(−2·log2(e)·y)` by
 /// `v_exp_f32`, the quotient IEEE's: no cancellation on either side of zero. Value `i`'s other operand is element
 /// `(i >> s) · stride + (i & (2^s − 1))`: the per-layer input of one layer, a row's 256 values `stride` apart (a shift
-/// of 31 and a stride of 0 read the operand whole). Kernel arguments: the output (`0x00`), the gate (`0x08`), the
+/// of 31 and a stride of 0 read the operand whole). Kernel arguments: the output (`0x00`, 0 where only the tile is
+/// read: no binary32 value is stored), the gate (`0x08`), the
 /// other operand (`0x10`), the count (`0x18`), the shift `s` (`0x1c`), the stride (`0x20`), the half-precision
 /// tile's address or 0 (`0x28`), the workgroups a row `n` (`0x30`) and `⌈2³² / n⌉` or 0 where `n` is one (`0x34`).
 ///
@@ -1223,7 +1224,11 @@ pub fn gelu_gate() -> String {
     out.line("v_add_f32 v9, 1.0, v7");
     divide_f32(&mut out, 10, 3, 9, [11, 12, 13, 14, 15]);
     out.line("v_mul_f32 v3, v10, v4");
+    out.comment("the binary32 output, where one is named");
+    out.line("s_cmp_eq_u64 s[4:5], 0");
+    out.line("s_cbranch_scc1 .Lg_stored");
     out.line("global_store_dword v2, v3, s[4:5]");
+    out.label(".Lg_stored");
     out.comment("the tile: lane q of the first 32 converts values 8q .. 8q + 7 of the workgroup's");
     out.line("s_cmp_eq_u64 s[22:23], 0");
     out.line("s_cbranch_scc1 .Lg_end");

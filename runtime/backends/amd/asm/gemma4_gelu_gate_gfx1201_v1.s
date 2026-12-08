@@ -55,7 +55,11 @@
         v_div_fmas_f32 v11, v13, v12, v14
         v_div_fixup_f32 v10, v11, v9, v3
         v_mul_f32 v3, v10, v4
+        // the binary32 output, where one is named
+        s_cmp_eq_u64 s[4:5], 0
+        s_cbranch_scc1 .Lg_stored
         global_store_dword v2, v3, s[4:5]
+.Lg_stored:
         // the tile: lane q of the first 32 converts values 8q .. 8q + 7 of the workgroup's
         s_cmp_eq_u64 s[22:23], 0
         s_cbranch_scc1 .Lg_end
