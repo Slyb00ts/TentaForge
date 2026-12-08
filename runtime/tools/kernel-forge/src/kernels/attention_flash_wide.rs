@@ -574,10 +574,11 @@ impl Gemma4Attention {
                     pairs: GEMMA4_FULL_WALK_PAIRS,
                     range_tiles: GEMMA4_FULL_RANGE_POSITIONS / TILE,
                     groups: GEMMA4_FULL_WALK_GROUPS,
-                    // (the 31B's full layers, thirty-two heads over four key heads: the deep walk; a pair's rank of
-                    // them, sixteen over two, keeps the walk of eight units until its prompt rows run a shared walk:
-                    // its per-head walk over sixteen units made the pair's prompt 18 % slower at 259K, 2026-12-08)
-                    deep: if self.heads == 32 && self.key_heads == 4 {
+                    // (the 31B's full layers, thirty-two heads over four key heads, and a pair's rank of them,
+                    // sixteen over two, whose prompt rows run its own shared walk: the deep walk)
+                    deep: if (self.heads == 32 && self.key_heads == 4)
+                        || (self.heads == 16 && self.key_heads == 2)
+                    {
                         Some(DeepWalk {
                             from_ranges: GEMMA4_DEEP_FROM_POSITIONS / GEMMA4_FULL_RANGE_POSITIONS,
                             units: GEMMA4_DEEP_UNITS,
@@ -620,10 +621,11 @@ pub(crate) struct Gemma4AttentionProgram {
 /// over one key head, a window of 512, a pool row of 512), E4B's (two key heads, a row of 1,024), the 12B's (sixteen
 /// heads over eight sliding key heads and one full, a window of 1,024, a row of 2,048) and the 31B's (thirty-two heads
 /// over sixteen sliding key heads and four full, a window of 1,024, a row of 4,096), and the shares a rank of a pair
-/// attends (ADR-0049 amendment of 2026-12-06), its pool row its widest owning layer's: the 31B's full layers' sixteen
-/// heads over two key heads (a row of 2,048), the 12B's eight heads over four sliding key heads and its one full (a row
-/// of 1,024), and E2B's and E4B's four heads over one key head of either kind (a row of 512).
-pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 12] = {
+/// attends (ADR-0049 amendment of 2026-12-06), its pool row its widest owning layer's: the 12B's eight heads over four
+/// sliding key heads and its one full (a row of 1,024), and E2B's and E4B's four heads over one key head of either kind
+/// (a row of 512). The 31B's rank's full layers (sixteen heads over two key heads, a row of 2,048) run their shared walk
+/// ([`GEMMA4_RANK_SHARED_ATTENTION`]).
+pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 11] = {
     const fn program(
         heads: usize,
         key_heads: usize,
@@ -711,16 +713,6 @@ pub const GEMMA4_ATTENTION_PROGRAMS: [Gemma4AttentionProgram; 12] = {
             (
                 "gemma4-attention-tiled-sliding-q32-kv16",
                 "gemma4_attention_tiled_sliding_q32_kv16_gfx1201_v1.s",
-            ),
-        ),
-        program(
-            16,
-            2,
-            None,
-            2048,
-            (
-                "gemma4-attention-tiled-full-q16-kv2",
-                "gemma4_attention_tiled_full_q16_kv2_gfx1201_v1.s",
             ),
         ),
         program(
@@ -1029,10 +1021,20 @@ pub const GEMMA4_RANK_SLIDING_ATTENTION_FP8: (&str, &str) = (
     "gemma4_attention_tiled_sliding_q16_kv8_fp8_gfx1201_v1.s",
 );
 
-/// The kernel-forge name and source file of the rank's full layers' per-head FP8 program.
-pub const GEMMA4_RANK_FULL_ATTENTION_FP8: (&str, &str) = (
-    "gemma4-attention-tiled-full-q16-kv2-fp8",
-    "gemma4_attention_tiled_full_q16_kv2_fp8_gfx1201_v1.s",
+/// The kernel-forge name and source file of the rank's full layers' shared walk (2026-12-08): the program of
+/// [`write_gemma4_shared_attention`] at [`GEMMA4_RANK_FULL_FP8_SHAPE`], so a rank's prompt rows stage each key and
+/// value tile once for a key head's eight query heads, as the whole card's do, and walk the deep walk on its sixteen
+/// units without the per-head walk's four workgroups a head.
+pub const GEMMA4_RANK_SHARED_ATTENTION: (&str, &str) = (
+    "gemma4-attention-shared-full-q16-kv2",
+    "gemma4_attention_shared_full_q16_kv2_gfx1201_v1.s",
+);
+
+/// The kernel-forge name and source file of the rank's full layers' shared walk over the FP8 cache
+/// ([`write_gemma4_shared_attention_fp8`] at [`GEMMA4_RANK_FULL_FP8_SHAPE`]).
+pub const GEMMA4_RANK_SHARED_ATTENTION_FP8: (&str, &str) = (
+    "gemma4-attention-shared-full-q16-kv2-fp8",
+    "gemma4_attention_shared_full_q16_kv2_fp8_gfx1201_v1.s",
 );
 
 /// The kernel-forge name and source file of the rank's full layers' head-rows FP8 program.
@@ -1061,18 +1063,15 @@ pub const GEMMA4_SHARED_ATTENTION_FP8: (&str, &str) = (
     "gemma4_attention_shared_full_q32_kv4_fp8_gfx1201_v1.s",
 );
 
-/// The source file of a per-head program over the FP8 cache: the 31B's sliding layers, or a pair's rank's sliding or
-/// full layers.
+/// The source file of a per-head program over the FP8 cache: the 31B's sliding layers, or a pair's rank's sliding
+/// layers.
 fn gemma4_sliding_fp8_file(geometry: Geometry) -> &'static str {
     if geometry == GEMMA4_RANK_SLIDING_FP8_SHAPE.geometry() {
         return GEMMA4_RANK_SLIDING_ATTENTION_FP8.1;
     }
-    if geometry == GEMMA4_RANK_FULL_FP8_SHAPE.geometry() {
-        return GEMMA4_RANK_FULL_ATTENTION_FP8.1;
-    }
     assert!(
         geometry == GEMMA4_SLIDING_FP8_SHAPE.geometry(),
-        "the FP8 per-head program is written for the 31B's sliding layers and a pair's rank's layers"
+        "the FP8 per-head program is written for the 31B's sliding layers and a pair's rank's sliding layers"
     );
     GEMMA4_SLIDING_ATTENTION_FP8.1
 }
@@ -1091,12 +1090,23 @@ pub const GEMMA4_SHARED_SHAPE: Gemma4Attention = Gemma4Attention {
     kv_row: 4096,
 };
 
-fn gemma4_shared_attention_file(geometry: Geometry) -> &'static str {
+fn gemma4_shared_attention_file(geometry: Geometry, codes: bool) -> &'static str {
+    if geometry == GEMMA4_RANK_FULL_FP8_SHAPE.geometry() {
+        return if codes {
+            GEMMA4_RANK_SHARED_ATTENTION_FP8.1
+        } else {
+            GEMMA4_RANK_SHARED_ATTENTION.1
+        };
+    }
     assert!(
         geometry == GEMMA4_SHARED_SHAPE.geometry(),
-        "the shared walk is written for the 31B's full layers"
+        "the shared walk is written for the 31B's full layers and a pair's rank of them"
     );
-    GEMMA4_SHARED_ATTENTION.1
+    if codes {
+        GEMMA4_SHARED_ATTENTION_FP8.1
+    } else {
+        GEMMA4_SHARED_ATTENTION.1
+    }
 }
 
 /// The DFlash drafter's block attention: [`DFLASH`].
@@ -1457,7 +1467,7 @@ fn emit_body(
     let mut out = if codes {
         Source::new(
             if shared {
-                GEMMA4_SHARED_ATTENTION_FP8.1
+                gemma4_shared_attention_file(geometry, true)
             } else if head_rows {
                 gemma4_head_rows_file(geometry)
             } else {
@@ -1483,7 +1493,7 @@ fn emit_body(
         )
     } else if shared {
         Source::new(
-            gemma4_shared_attention_file(geometry),
+            gemma4_shared_attention_file(geometry, false),
             &format!(
                 "Project-owned gfx1201 causal prompt and decode attention of Gemma 4's full layers over every seat of a wave in one dispatch, the key and value tiles shared by a key head's query heads: {HEADS} heads of {HEAD_DIM} over {} key heads, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A workgroup is one tile of sixteen rows, one key head and one unit of the walk over fixed ranges of the absolute key grid: its sixteen waves (each query head's two halves) stage each key and value tile once through local memory, two operands a wave, and read it there. Every unit publishes its sums, and the last of a row tile's units to arrive folds them in the order the per-head program folds its pairs and its workgroups, so every row answers that program's bits.",
                 HEADS / GROUP

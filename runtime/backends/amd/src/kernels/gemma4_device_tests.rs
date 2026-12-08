@@ -1800,6 +1800,18 @@ struct Reading {
     window: Option<usize>,
 }
 
+/// **The spread region a reading's program walks through**: its heads' region, or for a pair's rank's full layers the
+/// whole 31B's, as the engine allocates it (a rank's region is the whole model's), which its shared walk's deep units
+/// need.
+fn spread_region_bytes(reading: Reading) -> u64 {
+    let heads = if reading.heads == 16 && reading.key_heads == 2 && reading.window.is_none() {
+        32
+    } else {
+        reading.heads as u32
+    };
+    crate::emitter::gemma4_program::gemma4_spread_region_bytes(heads)
+}
+
 /// The attention's reference: the scores binary32 fused products in ascending order (the card's), the weights and the
 /// sums in `f64`; every head of each `(seat, position)` row over its visible positions, query head `h` reading key
 /// head `h / (heads / key_heads)` at the place's offset, scale 1.
@@ -1955,14 +1967,7 @@ fn attention_on_card_by(
     });
     let slot = crate::emitter::gemma4_program::tiled_slot_tiles(kernel, widest as u32);
     // the spread walks' region, its counters zero
-    let spread = buffer(
-        context,
-        &vec![
-            0_u8;
-            crate::emitter::gemma4_program::gemma4_spread_region_bytes(reading.heads as u32)
-                as usize
-        ],
-    );
+    let spread = buffer(context, &vec![0_u8; spread_region_bytes(reading) as usize]);
     run(
         runner,
         kernel,
@@ -2338,7 +2343,7 @@ fn a_pair_ranks_attention_answers_the_reference_alone_and_in_a_batch() {
             ),
             &[0, 1, 5, 6, 11, 17, 23, 58, 59][..],
             2048,
-            [K::AttentionTiledSlidingQ16Kv8, K::AttentionTiledFullQ16Kv2],
+            [K::AttentionTiledSlidingQ16Kv8, K::AttentionSharedFullQ16Kv2],
         ),
     ] {
         let (rank, rows) = pair_rank(&whole);
@@ -3432,7 +3437,7 @@ fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
         (
             "full",
             full,
-            Some(Gemma4Kernel::AttentionTiledFullQ16Kv2Fp8),
+            Some(Gemma4Kernel::AttentionSharedFullQ16Kv2Fp8),
         ),
     ] {
         let width = reading.heads * reading.head;
@@ -3560,7 +3565,7 @@ fn a_ranks_fp8_cache_programs_answer_its_half_programs_bits() {
                 Some(program),
             )
         };
-        let walk = by(Gemma4Kernel::AttentionTiledFullQ16Kv2Fp8, &mut runner);
+        let walk = by(Gemma4Kernel::AttentionSharedFullQ16Kv2Fp8, &mut runner);
         let head_rows = by(Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8, &mut runner);
         let finite = head_rows.iter().filter(|value| value.is_finite()).count();
         let differing = walk
@@ -3950,14 +3955,7 @@ fn attention_timed(
         )
     });
     let slot = crate::emitter::gemma4_program::tiled_slot_tiles(kernel, widest as u32);
-    let spread = buffer(
-        context,
-        &vec![
-            0_u8;
-            crate::emitter::gemma4_program::gemma4_spread_region_bytes(reading.heads as u32)
-                as usize
-        ],
-    );
+    let spread = buffer(context, &vec![0_u8; spread_region_bytes(reading) as usize]);
     let workgroups = tiled_attention_workgroups(
         kernel,
         segments.len() as u32,

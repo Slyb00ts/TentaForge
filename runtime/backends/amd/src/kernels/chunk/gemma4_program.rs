@@ -1642,7 +1642,6 @@ mod tests {
             "sliding_q16_kv8",
             "full_q16_kv1",
             "sliding_q32_kv16",
-            "full_q16_kv2",
             "sliding_q8_kv4",
             "full_q8_kv1_row1024",
             "sliding_q4_kv1",
@@ -1650,8 +1649,13 @@ mod tests {
         ]
         .map(|shape| format!("gemma4_attention_tiled_{shape}"))
         .into_iter()
-        .chain(["gemma4_attention_shared_full_q32_kv4".to_owned()])
-        {
+        .chain(
+            [
+                "gemma4_attention_shared_full_q32_kv4",
+                "gemma4_attention_shared_full_q16_kv2",
+            ]
+            .map(str::to_owned),
+        ) {
             let source = read(&shape);
             let tile = source.contains("s_addc_u32 s37, s9, s39")
                 && source.contains("s_addc_u32 s39, s11, s39");
