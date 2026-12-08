@@ -935,11 +935,12 @@ pub fn affine_gemm(
 
 /// Byte offsets within one stage buffer (a stage is half a super-block, 128 elements): activation fragments (`Q4_0`:
 /// each token's codes row-major), activation scales (Q4_K `[da0, da1, A0, A1]`, Q6_K `[da0, da1]`, `Q4_0` eight rows of
-/// [`q40_scale_row`] bytes), raw tiles;
-/// then the buffer's size and the ring's depth (a prompt tile is compute-bound and takes two stages, so that
-/// more blocks share a multiprocessor; a decode tile as many as fit, up to four, to keep loads in flight; a `Q4_0` decode
-/// tile on the GB10 up to sixteen, since a stage reads each row's 64 code bytes 2,688 bytes and more apart, and its
-/// LPDDR5x needs many of them in flight: 13 % faster on Gemma 4 31B's gate and up planes at 32 tokens,
+/// [`q40_scale_row`] bytes, an affine format sixteen, its code sums past the scales), raw tiles; then the buffer's size
+/// and the ring's depth (a prompt tile is compute-bound and takes two stages, so that more blocks share a
+/// multiprocessor; a decode tile as many as fit, up to four, to keep loads in flight; a decode tile of the `Q4_0` road on
+/// the GB10 up to sixteen, since a stage reads each row's 64 code bytes (an 8-bit affine row's 128) from row-major planes,
+/// a row's length apart (2,688 bytes and more on Gemma 4 31B), and its LPDDR5x needs many of them in flight: 13 % faster
+/// on the 31B's gate and up planes at 32 tokens, the affine tiles 18 % at 16 clients served,
 /// `evidence/TF-P02-104/nvidia-gemma4-q4_0-decode-tiles-gb10-20261208.md`). A tile whose two stages do not fit 48 KiB
 /// (Q6_K at eight row tiles and eight token groups) takes two stages of dynamic shared memory (the kernel's
 /// `max_dynamic_shared_bytes`, which its launch passes).
@@ -960,7 +961,7 @@ const fn stage_layout(target: Target, format: Format, row_tiles: u32, groups: us
     let room = (KQ_SHARED_LIMIT - row_tiles * format.factor_bytes()) / size;
     let cap = if groups >= 4 {
         2
-    } else if matches!(format, Format::Q40) && matches!(target, Target::Sm121a) {
+    } else if format.q40_road() && matches!(target, Target::Sm121a) {
         16
     } else {
         4
@@ -3428,6 +3429,25 @@ mod tests {
                         (hb >> (4 + jl)) & 1
                     };
                     assert_eq!(nib | (top << 4), code, "row {row} block {b} element {e}");
+                }
+            }
+        }
+    }
+
+    /// **Every tile of the `Q4_0` road keeps a ring of at least two stages on every target**, and a decode tile on the
+    /// GB10 at least as deep as elsewhere. **Mutation.** A cap of one stage, or the GB10's cap below four: this fails.
+    #[test]
+    fn every_tile_of_the_q40_road_keeps_a_ring_of_two_stages_or_more() {
+        for format in [Format::Q40, Format::Affine4, Format::Affine8] {
+            for rt in [1, 2, 4, 8] {
+                for groups in [1, 2, 4, 8] {
+                    let depths =
+                        Target::ALL.map(|target| stage_layout(target, format, rt, groups)[4]);
+                    assert!(
+                        depths.iter().all(|&depth| depth >= 2),
+                        "{rt}x{groups}: {depths:?}"
+                    );
+                    assert!(depths[2] >= depths[0], "{rt}x{groups}: {depths:?}");
                 }
             }
         }
