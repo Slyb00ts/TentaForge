@@ -130,6 +130,10 @@ pub fn weights_on_card_bytes(
     if crate::plugin::dense_card_profile(profile) {
         return dense_weights(tensors, integrated);
     }
+    // the `qwen4-exp` stream engine (`stream::NvidiaStreamEngine::cut`)
+    if profile == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME {
+        return crate::stream::weight_sizes(tensors).map(|sizes| held_bytes(sizes, integrated));
+    }
     // Gemma 4's program of the dense engine (`dense::DenseEngine::from_gemma4`)
     if profile == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
         return crate::dense::gemma4_weight_sizes(tensors)

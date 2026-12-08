@@ -691,7 +691,8 @@ fn seat_records_of(
     state_value_bytes: u32,
     lanes_are_records: bool,
 ) -> Option<tenta_pool_runtime::SeatRecords> {
-    if shape.recurrence_present == 0 {
+    // the stream engine's pages are a fixed count its working set prices, no record of `P`
+    if shape.recurrence_present == 0 || shape.stream.stream_present != 0 {
         return None;
     }
     let engine = engine_shape(shape).ok()?;
@@ -1464,6 +1465,10 @@ fn card_working_parts(
     {
         return gemma4_working_parts((&honest, &block), query);
     }
+    // the `qwen4-exp` stream engine prices its own parts (`stream::working_parts`)
+    if shape.stream.stream_present != 0 {
+        return stream_working_parts(shape, query);
+    }
     let engine = engine_shape(shape)?;
     let mut limits = working_limits(
         &engine,
@@ -1662,6 +1667,34 @@ pub(crate) fn gemma4_working_bytes(
     )
 }
 
+/// **The card bytes the `qwen4-exp` stream engine allocates at its build for `limits`** (its step buffers and its seats'
+/// recurrent pages, [`crate::stream::working_parts`]'s pass scratch in the card's granule); `None` for every other
+/// shape, a shape the engine does not run refused by name.
+pub(crate) fn stream_working_bytes(
+    shape: &ModelShapeRepr,
+    limits: &EngineLimits,
+    integrated: bool,
+) -> Option<NvidiaResult<u64>> {
+    if shape.stream.stream_present == 0 {
+        return None;
+    }
+    let found = engine_shape(shape).and_then(|engine| {
+        crate::stream::StreamEngineShape::of_repr(&engine, shape).map_err(|_| {
+            NvidiaRefusal::PlacementUnanswered("a qwen4-exp shape the stream engine does not run")
+        })
+    });
+    Some(found.map(|stream| {
+        let limits = EngineLimits {
+            max_rows: limits.max_rows.min(crate::stream::STREAM_MAX_ROWS),
+            ..*limits
+        };
+        crate::stream::working_parts(&stream, &limits, 4, integrated)
+            .pass_scratch
+            .iter()
+            .sum()
+    }))
+}
+
 /// **The lanes a Gemma 4 pool of `shape` is laid out by** (`KvRows::lanes`, a seat's table regions); `None` for every
 /// other shape and for a shape that states no key/value rows.
 pub(crate) fn gemma4_kv_lanes(shape: &ModelShapeRepr) -> Option<tenta_pool_runtime::KvLanes> {
@@ -1759,6 +1792,47 @@ pub(crate) fn gemma4_working_parts(
         query.chunk_tokens,
     )?;
     gemma4_parts_at((honest, block), &engine, &limits, floor, query)
+}
+
+/// **The working set of the `qwen4-exp` stream engine** on one card: its step buffers and its seats' recurrent pages
+/// ([`crate::stream::working_parts`]), the runtime's code, and the weights the manifest's tensors place on the card.
+///
+/// # Errors
+/// A shape the stream engine does not run, or a card without its compute capability.
+fn stream_working_parts(
+    shape: &ModelShapeRepr,
+    query: &NvidiaCardQuery,
+) -> NvidiaResult<tenta_pool_runtime::WorkingParts> {
+    let engine = engine_shape(shape)?;
+    let mut limits = working_limits(
+        &engine,
+        (query.seats, query.positions, query.chunk_tokens),
+        query.verify_lanes,
+        query.card_total,
+        query.compute_capability,
+    )?;
+    limits.max_rows = limits.max_rows.min(crate::stream::STREAM_MAX_ROWS);
+    let stream = crate::stream::StreamEngineShape::of_repr(&engine, shape).map_err(|_| {
+        NvidiaRefusal::PlacementUnanswered("a qwen4-exp shape the stream engine does not run")
+    })?;
+    let mut parts =
+        crate::stream::working_parts(&stream, &limits, query.state_value_bytes, query.integrated);
+    parts.code.extend(
+        Some(super::runtime_overhead::runtime_overhead_bytes(
+            query.compute_capability,
+        ))
+        .filter(|bytes| *bytes > 0),
+    );
+    if let Some(beside) = &query.beside {
+        parts.device_weights = crate::engine::weights_on_card_bytes(
+            &beside.manifest.profile.name,
+            &beside.manifest.tensors,
+            None,
+            query.integrated,
+        )
+        .unwrap_or(0);
+    }
+    Ok(parts)
 }
 
 /// **The floor word of the pass scratch** (the coordinator's design of 2026-12-08): under the one byte budget on a

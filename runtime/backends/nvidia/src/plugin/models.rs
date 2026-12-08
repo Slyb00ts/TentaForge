@@ -821,6 +821,11 @@ fn plan_workspace(
         if vision {
             return Ok(placement::vision_working_bytes(&snapshot.shape));
         }
+        if let Some(bytes) =
+            placement::stream_working_bytes(&snapshot.shape, limits, device.card.info().integrated)
+        {
+            return bytes;
+        }
         if let Some(bytes) = placement::gemma4_working_bytes(
             &snapshot.shape,
             limits,
@@ -1058,6 +1063,10 @@ fn engine_limits(
             .unwrap_or(0),
         );
     }
+    // the stream engine's pass is at most its routed group kernel's rows
+    if profile == crate::plugin::model_load::NVIDIA_STREAM_PROFILE {
+        limits.max_rows = limits.max_rows.min(crate::stream::STREAM_MAX_ROWS);
+    }
     let floor = placement::pass_scratch_floor(
         (plan.one_budget && tensor.is_none(), card.info().integrated),
         plan.offered,
@@ -1122,7 +1131,9 @@ fn cut_streamed(record: &LoadRecord, workspace: &WorkspaceRecord) -> NvidiaResul
         }
         // Gemma 4's program reads its records row-major as they lie, whatever their encoding, but an affine matrix's
         // interleaved steps (a release's)
-        let layout = if view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
+        // (and the qwen4-exp stream engine reads a GGUF member's records as the file stores them, every one row-major)
+        let layout = if (view.profile.name == crate::plugin::model_load::NVIDIA_GEMMA4_PROFILE
+            || view.profile.name == crate::plugin::model_load::NVIDIA_STREAM_PROFILE)
             && source.destination_group_shift == 0
         {
             crate::weight_fill::RowLayout::Rows
@@ -1776,6 +1787,9 @@ impl Models {
                 engine.held_on_card_bytes().0
             }
             crate::plugin::span::NvidiaResidentEngine::Dense(engine) if engine.runs_gemma4() => {
+                engine.held_on_card_bytes().0
+            }
+            crate::plugin::span::NvidiaResidentEngine::Stream(engine) => {
                 engine.held_on_card_bytes().0
             }
             _ => weights,

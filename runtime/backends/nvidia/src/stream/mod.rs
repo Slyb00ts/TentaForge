@@ -1,0 +1,1735 @@
+// =============================================================================
+// File: stream/mod.rs
+// Description: NVIDIA's `Stream` resident engine for the gated-residual routed family (profile kind 14 `qwen4-exp`
+//              version 2, schedule class 5, Qwen4-35B-A3B from a llama.cpp `qwen4exp` GGUF) on one card: the shape it
+//              runs, the cut of its weights by their GGUF names (the routed experts repacked per expert, each expert's
+//              gate rows beside its up rows), its step buffers, its kernels, the seats' recurrent pages (the GDN
+//              states, the convolution windows and the n-gram layer's history) and the host's own parts (the word
+//              table's `Q8_0` rows and each seat's n-gram token history). The pass is `step.rs`'s, the serving words
+//              `serve.rs`'s.
+// Example: let cut = NvidiaStreamEngine::cut(&card, &metadata, &shape, limits, StateFormat::F32)?;
+// =============================================================================
+
+//! **What this engine is.** Every definition is the oracle's (`tenta-reference` `qwen4_exp`) with llama.cpp's encoding
+//! of the family (ADR-0068 amendment of 2026-12-08, decision 8), as `evidence/TF-P02-140/nvidia-stream-engine-design-20261208.md`
+//! lays the pass out. The shared mechanisms are the shared crates' (`tenta-ngram`'s hash, seat history and row reads,
+//! `tenta-schedule`'s routed order the `stream_group` kernel follows); this module holds the device side alone.
+//!
+//! **What it does not do yet** (TF-P02-140 F2a): the QSA layers' indexer (a step past
+//! [`StreamEngineShape::dense_attention_positions`] positions is refused by name), the MTP drafter and verification (F4), the
+//! recurrent pages as records of `P` (they are a fixed count of pages, [`STREAM_STATE_PAGES`], priced in the working
+//! set), the key/value pool's one-budget backing (it is allocated whole at the cut, the host holding it by
+//! `hold_fixed_under_budget`), and the n-gram table's file on the serving road (no ABI word hands the plugin the
+//! model's file: [`NvidiaStreamEngine::attach_table`] takes the table's reader, and a step that needs it refuses by name
+//! until one is attached).
+
+mod serve;
+pub(crate) mod step;
+#[cfg(test)]
+mod tests;
+
+use std::sync::{Arc, Mutex};
+
+use crate::driver::{Card, DeviceBuffer, Function, LoadedModule, Stream};
+use crate::emitter::kernels::{
+    attention_prep, bf16_gemm, delta_group, elementwise, greedy_pick, kquant_gemm,
+    paged_flash_decode, paged_flash_split, q8_gemm, recurrence, rotary, stream_ngram,
+    stream_residual, stream_routed,
+};
+use crate::engine::held::{self, HeldKind};
+use crate::engine::{
+    CUDA_POOL_BLOCK_POSITIONS, DeltaGroup, DeltaSplit, EngineError, EngineLimits, EngineShape,
+    FlashDecode, e, fail, load_kernel,
+};
+use crate::kernel::Target;
+use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
+use tenta_execution_artifact::{ResidentMetadata, ResidentMetadataSource, StreamEncoding};
+use tenta_ngram::{NgramGather, NgramHash, NgramSeat, RowEncoding, TableRows};
+
+type R<T> = Result<T, EngineError>;
+
+/// **The recurrent pages the engine holds** (one a seat at the most): each page is a seat's GDN states, convolution
+/// windows and n-gram history, about 67 MB for Qwen4-35B-A3B in `f32`. A fixed count until the pages are records of `P`
+/// (the hybrid engine's road): a seat past them waits for one ([`crate::engine::NO_STATE_PAGE`]).
+pub(crate) const STREAM_STATE_PAGES: usize = 4;
+
+/// The recurrent pages an engine of `limits` holds: [`STREAM_STATE_PAGES`], at most one a seat.
+#[must_use]
+pub(crate) const fn stream_state_pages(limits: &EngineLimits) -> usize {
+    if limits.seats < STREAM_STATE_PAGES {
+        limits.seats
+    } else {
+        STREAM_STATE_PAGES
+    }
+}
+
+/// The most rows one pass of this engine carries (the routed group kernel's bound).
+pub(crate) const STREAM_MAX_ROWS: usize = stream_routed::GROUP_MAX_ROWS as usize;
+
+/// Bytes of one `Q8_0` block of 32 values.
+const Q8_BLOCK_BYTES: usize = 34;
+
+/// **The shape the stream engine runs**: the hybrid shape's figures and the stream block's, the routed block's and the
+/// n-gram table's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StreamEngineShape {
+    pub(crate) engine: EngineShape,
+    pub(crate) branches: u32,
+    pub(crate) rank: u32,
+    pub(crate) experts: u32,
+    pub(crate) top_k: u32,
+    pub(crate) expert_width: u32,
+    pub(crate) shared_width: u32,
+    pub(crate) table_layer: usize,
+    pub(crate) table_heads: u32,
+    pub(crate) table_width: u32,
+    pub(crate) table_conv_kernel: u32,
+    pub(crate) table_conv_dilation: u32,
+    pub(crate) index_budget: u32,
+    pub(crate) index_block: u32,
+}
+
+impl StreamEngineShape {
+    /// **The shape of a `qwen4-exp` model** from its engine shape and its metadata's model shape, or the refusal of one
+    /// this engine's kernels do not run (by name).
+    ///
+    /// # Errors
+    /// A shape without the stream or the routed block, or one outside the kernels' contracts.
+    pub(crate) fn of(engine: &EngineShape, model: &tenta_core_types::ModelShape) -> R<Self> {
+        let stream = model
+            .stream
+            .as_ref()
+            .ok_or("a qwen4-exp shape without its stream block")?;
+        let moe = model
+            .moe
+            .as_ref()
+            .ok_or("a qwen4-exp shape without its routed block")?;
+        let widths = [
+            stream.branches,
+            stream.branch_rank,
+            moe.expert_count,
+            moe.top_k,
+            moe.expert_width,
+            moe.shared_width,
+            stream.table_heads,
+            stream.table_width,
+            stream.table_conv_kernel,
+            stream.table_conv_dilation,
+            stream.index_budget,
+            stream.index_block,
+        ]
+        .map(|value| value as u64);
+        Self::of_widths(engine, stream.table_layer as u64, widths)
+    }
+
+    /// **The shape of a `qwen4-exp` model from the host's word** (`ModelShapeRepr`'s routed and stream blocks), as
+    /// [`Self::of`] reads the metadata's.
+    ///
+    /// # Errors
+    /// As [`Self::of`].
+    pub(crate) fn of_repr(
+        engine: &EngineShape,
+        shape: &tenta_device::plugin::repr::ModelShapeRepr,
+    ) -> R<Self> {
+        let (stream, moe) = (&shape.stream, &shape.moe);
+        if stream.stream_present == 0 || moe.moe_present == 0 {
+            return Err(EngineError(
+                "a qwen4-exp shape without its stream or routed block".into(),
+            ));
+        }
+        Self::of_widths(
+            engine,
+            stream.table_layer,
+            [
+                stream.branches,
+                stream.branch_rank,
+                moe.expert_count,
+                moe.top_k,
+                moe.expert_width,
+                moe.shared_width,
+                stream.table_heads,
+                stream.table_width,
+                stream.table_conv_kernel,
+                stream.table_conv_dilation,
+                stream.index_budget,
+                stream.index_block,
+            ],
+        )
+    }
+
+    /// The shape of its widths (in [`Self::of_repr`]'s order), admitted.
+    fn of_widths(engine: &EngineShape, table_layer: u64, widths: [u64; 12]) -> R<Self> {
+        let narrow = |value: u64| {
+            u32::try_from(value).map_err(|_| EngineError("a stream width past 32 bits".into()))
+        };
+        let [
+            branches,
+            rank,
+            experts,
+            top_k,
+            expert_width,
+            shared_width,
+            table_heads,
+            table_width,
+            table_conv_kernel,
+            table_conv_dilation,
+            index_budget,
+            index_block,
+        ] = widths;
+        let shape = Self {
+            engine: *engine,
+            branches: narrow(branches)?,
+            rank: narrow(rank)?,
+            experts: narrow(experts)?,
+            top_k: narrow(top_k)?,
+            expert_width: narrow(expert_width)?,
+            shared_width: narrow(shared_width)?,
+            table_layer: usize::try_from(table_layer)
+                .map_err(|_| EngineError("the table layer past the host".into()))?,
+            table_heads: narrow(table_heads)?,
+            table_width: narrow(table_width)?,
+            table_conv_kernel: narrow(table_conv_kernel)?,
+            table_conv_dilation: narrow(table_conv_dilation)?,
+            index_budget: narrow(index_budget)?,
+            index_block: narrow(index_block)?,
+        };
+        shape.admit()?;
+        Ok(shape)
+    }
+
+    /// The kernels' contracts, each refused by name.
+    fn admit(&self) -> R<()> {
+        let e = &self.engine;
+        let refuse = |what: &str| Err(EngineError(format!("the stream engine runs no {what}")));
+        if e.head_dim != attention_prep::HEAD_WIDTH {
+            return refuse("attention head of other than 256");
+        }
+        if e.hidden == 0 || !e.hidden.is_multiple_of(256) {
+            return refuse("hidden width that is not whole 256-element steps");
+        }
+        if self.branches == 0
+            || self.branches > 8
+            || self.rank == 0
+            || !self.rank.is_multiple_of(256)
+        {
+            return refuse("gated residual of that branch count or rank");
+        }
+        if self.experts == 0
+            || !self.experts.is_multiple_of(32)
+            || self.experts > stream_routed::ROUTE_MAX_EXPERTS
+            || self.top_k == 0
+            || self.top_k > stream_routed::MAX_TOP_K
+        {
+            return refuse("routed block of that expert count or top k");
+        }
+        if self.expert_width == 0
+            || !self.expert_width.is_multiple_of(256)
+            || self.shared_width == 0
+            || !self.shared_width.is_multiple_of(32)
+        {
+            return refuse("expert of that width");
+        }
+        if self.table_heads == 0
+            || !(self.table_heads * self.table_width).is_multiple_of(256)
+            || !self.table_width.is_multiple_of(32)
+            || self.table_layer >= e.layers
+            || !(2..=8).contains(&self.table_conv_kernel)
+            || !(1..=8).contains(&self.table_conv_dilation)
+        {
+            return refuse("n-gram layer of that shape");
+        }
+        if e.width == 0 || e.value_heads == 0 || e.key_heads == 0 || e.taps == 0 || e.interval == 0
+        {
+            return refuse("shape without its recurrence");
+        }
+        if e.rotary_dim == 0
+            || e.rotary_dim > e.head_dim as usize
+            || !e.rotary_dim.is_multiple_of(2)
+        {
+            return refuse("rotary of that width");
+        }
+        Ok(())
+    }
+
+    /// Whether layer `layer` is a QSA layer (one in every `interval`, the last of each run).
+    pub(crate) const fn is_attention(&self, layer: usize) -> bool {
+        (layer + 1).is_multiple_of(self.engine.interval)
+    }
+
+    /// The stream's values a row: `branches` copies of the hidden width.
+    pub(crate) const fn stream_width(&self) -> u32 {
+        self.branches * self.engine.hidden
+    }
+
+    /// The rows of a residual read's `down` and `inject` product: the rank and one scalar a branch, padded to whole
+    /// 16-row tiles.
+    pub(crate) const fn down_inject_rows(&self) -> u32 {
+        (self.rank + self.branches).next_multiple_of(16)
+    }
+
+    /// The n-gram layer's input values a row: its heads' table rows concatenated.
+    pub(crate) const fn table_values(&self) -> u32 {
+        self.table_heads * self.table_width
+    }
+
+    /// The stream rows of a seat's n-gram convolution history.
+    pub(crate) const fn history_rows(&self) -> u32 {
+        (self.table_conv_kernel - 1) * self.table_conv_dilation
+    }
+
+    /// **The longest row the dense QSA attention answers** (`index_budget + index_block - 1` positions: below it the
+    /// indexer selects every position); a row past it needs the indexer, which is not written yet.
+    pub(crate) const fn dense_attention_positions(&self) -> u32 {
+        self.index_budget + self.index_block - 1
+    }
+
+    /// Bytes of one seat's recurrent page: every GDN layer's state and convolution window, and the n-gram history.
+    pub(crate) fn page_bytes(&self, format: recurrence::StateFormat) -> u64 {
+        let e = &self.engine;
+        let recurrent = (e.layers - e.attention_layers()) as u64;
+        recurrent * (crate::engine::state_page_bytes(e, format) as u64 + window_bytes(e))
+            + u64::from(self.history_rows()) * u64::from(self.stream_width()) * 4
+    }
+}
+
+/// Bytes of one seat's convolution window in one GDN layer.
+fn window_bytes(e: &EngineShape) -> u64 {
+    u64::from(e.taps) * u64::from(crate::engine::channels(e)) * 4
+}
+
+/// **A `Q8_0` matrix on the card**: its codes tile-major and its `f32` scales, `n` rows (padded to whole tiles with
+/// zero rows) of `k`.
+pub(crate) struct Q8 {
+    pub(crate) codes: DeviceBuffer,
+    pub(crate) scales: DeviceBuffer,
+    pub(crate) k: u32,
+    pub(crate) n: u32,
+}
+
+/// **A `BF16` matrix on the card**, row-major as stored, `n` rows (padded with zero rows to whole tiles) of `k`.
+pub(crate) struct Bf16 {
+    pub(crate) w: DeviceBuffer,
+    pub(crate) k: u32,
+    pub(crate) n: u32,
+}
+
+/// A product of the gated residual, of whichever encoding the file stores it in.
+pub(crate) enum StreamMatrix {
+    Q8(Q8),
+    Bf16(Bf16),
+}
+
+impl StreamMatrix {
+    pub(crate) const fn n(&self) -> u32 {
+        match self {
+            Self::Q8(w) => w.n,
+            Self::Bf16(w) => w.n,
+        }
+    }
+
+    /// Whether its activations are `Q8_0` codes (the kernels before it write them).
+    pub(crate) const fn q8(&self) -> bool {
+        matches!(self, Self::Q8(_))
+    }
+}
+
+/// **A gated residual read**: the grouped norm's gains, `[down | inject]` and `up`.
+pub(crate) struct Residual {
+    pub(crate) norm: DeviceBuffer,
+    pub(crate) down_inject: StreamMatrix,
+    pub(crate) up: StreamMatrix,
+}
+
+/// A GDN mixer: its products, its constants, and its arenas of the seats' pages.
+pub(crate) struct Gdn {
+    pub(crate) qkv_gate: Q8,
+    pub(crate) beta_alpha: Bf16,
+    pub(crate) conv: DeviceBuffer,
+    pub(crate) a: DeviceBuffer,
+    pub(crate) dt_bias: DeviceBuffer,
+    pub(crate) norm: DeviceBuffer,
+    pub(crate) out: Q8,
+    /// `[page][taps][channels]` `f32`.
+    pub(crate) window: DeviceBuffer,
+    /// `[page][value heads][width][width]` in the state format.
+    pub(crate) state: DeviceBuffer,
+}
+
+/// A QSA mixer: its products, its head norms and its layer of the key/value pool.
+pub(crate) struct Qsa {
+    pub(crate) q: Q8,
+    pub(crate) k: Q8,
+    pub(crate) v: Q8,
+    pub(crate) q_norm: DeviceBuffer,
+    pub(crate) k_norm: DeviceBuffer,
+    pub(crate) out: Q8,
+    pub(crate) k_pool: DeviceBuffer,
+    pub(crate) v_pool: DeviceBuffer,
+}
+
+pub(crate) enum StreamMixer {
+    Gdn(Box<Gdn>),
+    Qsa(Box<Qsa>),
+}
+
+/// **The routed feed-forward**: the router and the shared gate's row (`f32`), every expert's `[gate | up]` rows and its
+/// `down` rows repacked by `repack_q4k` per expert, and the shared expert.
+pub(crate) struct Routed {
+    pub(crate) router: DeviceBuffer,
+    pub(crate) shared_gate: DeviceBuffer,
+    pub(crate) gate_up: DeviceBuffer,
+    pub(crate) down: DeviceBuffer,
+    pub(crate) shared: [Q8; 3],
+}
+
+/// **The n-gram layer**: its two products, its depthwise convolution's `BF16` taps, its three norms and the seats'
+/// histories (`[page][history rows][stream width]` `f32`).
+pub(crate) struct Ngram {
+    pub(crate) key: Q8,
+    pub(crate) value: Q8,
+    pub(crate) conv: DeviceBuffer,
+    pub(crate) norm_key: DeviceBuffer,
+    pub(crate) norm_query: DeviceBuffer,
+    pub(crate) norm_conv: DeviceBuffer,
+    pub(crate) history: DeviceBuffer,
+}
+
+pub(crate) struct StreamLayer {
+    pub(crate) attn: Residual,
+    pub(crate) mixer: StreamMixer,
+    pub(crate) ffn: Residual,
+    pub(crate) routed: Routed,
+}
+
+/// The kernels of the pass.
+pub(crate) struct Kernels {
+    pub(crate) _modules: Vec<Arc<LoadedModule>>,
+    pub(crate) q8_quant: Function,
+    /// `q8_gemm_s8` for one to eight token groups (index `groups - 1`).
+    pub(crate) q8_gemm: Vec<Function>,
+    pub(crate) bf16_gemm: Function,
+    /// The grouped norm, plain and with `Q8_0` codes.
+    pub(crate) norm: [Function; 2],
+    /// The mix's scalars, plain and with `Q8_0` codes.
+    pub(crate) mix_scalars: [Function; 2],
+    pub(crate) mix_read: Function,
+    pub(crate) write: Function,
+    pub(crate) ngram_decode: Function,
+    pub(crate) ngram_gate: Function,
+    pub(crate) ngram_conv: Function,
+    pub(crate) conv: Function,
+    pub(crate) conv_chunk: Function,
+    pub(crate) conv_commit: Function,
+    pub(crate) delta: Function,
+    pub(crate) delta_group: DeltaGroup,
+    pub(crate) prep: Function,
+    pub(crate) flash: FlashDecode,
+    pub(crate) route: Function,
+    pub(crate) group: Function,
+    /// `stream_gate_up` and `stream_down` for each tiling of [`ROUTED_TILINGS`].
+    pub(crate) gate_up: Vec<Function>,
+    pub(crate) down: Vec<Function>,
+    pub(crate) combine: Function,
+    pub(crate) kq_quant: Function,
+    pub(crate) kq_silu_quant: Function,
+    pub(crate) silu: Function,
+    pub(crate) gather_last: Function,
+    pub(crate) greedy: Function,
+}
+
+/// The tilings `stream_routed::grouped_tiling` answers, each loaded once.
+pub(crate) const ROUTED_TILINGS: [(u32, usize); 3] = [(2, 1), (4, 2), (4, 4)];
+
+/// **The step buffers**, each sized for the engine's widest pass ([`StepSizes`]).
+pub(crate) struct Buffers {
+    pub(crate) ids: DeviceBuffer,
+    pub(crate) pos: DeviceBuffer,
+    pub(crate) lens: DeviceBuffer,
+    pub(crate) pages: DeviceBuffer,
+    pub(crate) starts: DeviceBuffer,
+    pub(crate) counts: DeviceBuffer,
+    pub(crate) table: DeviceBuffer,
+    pub(crate) table_rows: DeviceBuffer,
+    pub(crate) stream: DeviceBuffer,
+    pub(crate) n: DeviceBuffer,
+    pub(crate) n_codes: DeviceBuffer,
+    pub(crate) n_scale: DeviceBuffer,
+    pub(crate) di: DeviceBuffer,
+    pub(crate) low: DeviceBuffer,
+    pub(crate) low_codes: DeviceBuffer,
+    pub(crate) low_scale: DeviceBuffer,
+    pub(crate) scalars: DeviceBuffer,
+    pub(crate) up: DeviceBuffer,
+    pub(crate) x: DeviceBuffer,
+    pub(crate) x_codes: DeviceBuffer,
+    pub(crate) x_scale: DeviceBuffer,
+    pub(crate) y: DeviceBuffer,
+    pub(crate) mixed: DeviceBuffer,
+    pub(crate) z: DeviceBuffer,
+    pub(crate) beta: DeviceBuffer,
+    pub(crate) alpha: DeviceBuffer,
+    pub(crate) conv_out: DeviceBuffer,
+    pub(crate) attended: DeviceBuffer,
+    /// The codes and scales of the widest `Q8_0` input past the block input (the mixers' outputs, the shared
+    /// expert's `down`).
+    pub(crate) a_codes: DeviceBuffer,
+    pub(crate) a_scale: DeviceBuffer,
+    pub(crate) qfull: DeviceBuffer,
+    pub(crate) kproj: DeviceBuffer,
+    pub(crate) vproj: DeviceBuffer,
+    pub(crate) qrow: DeviceBuffer,
+    pub(crate) qgate: DeviceBuffer,
+    pub(crate) attn_out: DeviceBuffer,
+    pub(crate) attn_gated: DeviceBuffer,
+    pub(crate) flash_work: DeviceBuffer,
+    pub(crate) cos: DeviceBuffer,
+    pub(crate) sin: DeviceBuffer,
+    pub(crate) route_ids: DeviceBuffer,
+    pub(crate) route_weights: DeviceBuffer,
+    pub(crate) gate_logits: DeviceBuffer,
+    pub(crate) order: DeviceBuffer,
+    pub(crate) slot_of: DeviceBuffer,
+    pub(crate) offsets: DeviceBuffer,
+    pub(crate) work: DeviceBuffer,
+    pub(crate) kq_codes: DeviceBuffer,
+    pub(crate) kq_scale: DeviceBuffer,
+    pub(crate) kq_sum: DeviceBuffer,
+    pub(crate) gate: DeviceBuffer,
+    pub(crate) gate_up_unused: DeviceBuffer,
+    pub(crate) up_slots: DeviceBuffer,
+    pub(crate) down_codes: DeviceBuffer,
+    pub(crate) down_scale: DeviceBuffer,
+    pub(crate) down_sum: DeviceBuffer,
+    pub(crate) expert_out: DeviceBuffer,
+    pub(crate) shared_gate_out: DeviceBuffer,
+    pub(crate) shared_up_out: DeviceBuffer,
+    pub(crate) shared_act: DeviceBuffer,
+    pub(crate) shared_out: DeviceBuffer,
+    pub(crate) e: DeviceBuffer,
+    pub(crate) e_codes: DeviceBuffer,
+    pub(crate) e_scale: DeviceBuffer,
+    pub(crate) keys: DeviceBuffer,
+    pub(crate) value: DeviceBuffer,
+    pub(crate) gated: DeviceBuffer,
+    pub(crate) normed: DeviceBuffer,
+    pub(crate) x_last: DeviceBuffer,
+    pub(crate) last_codes: DeviceBuffer,
+    pub(crate) last_scale: DeviceBuffer,
+    pub(crate) logits: DeviceBuffer,
+    pub(crate) picked: DeviceBuffer,
+}
+
+/// **The bytes of every step buffer of an engine of `shape` over `limits`**, in [`Buffers`]' order: the one list the
+/// build allocates and the working set prices, so the two agree by construction.
+#[must_use]
+pub(crate) fn step_sizes(
+    shape: &StreamEngineShape,
+    limits: &EngineLimits,
+) -> Vec<(&'static str, u64)> {
+    let e = &shape.engine;
+    let rows = limits.max_rows.min(STREAM_MAX_ROWS) as u64;
+    let seats = limits.seats.max(1) as u64;
+    let hidden = u64::from(e.hidden);
+    let stream = u64::from(shape.stream_width());
+    let di = u64::from(shape.down_inject_rows());
+    let rank = u64::from(shape.rank);
+    let channels = u64::from(crate::engine::channels(e));
+    let inner = u64::from(e.value_heads * e.width);
+    let coefficients = u64::from(crate::engine::coefficient_rows(e));
+    let qd = u64::from(e.q_heads * e.head_dim);
+    let kv = u64::from(e.kv_heads * e.head_dim);
+    let top_k = u64::from(shape.top_k);
+    let slots = rows * top_k;
+    let width = u64::from(shape.expert_width);
+    let shared = u64::from(shape.shared_width);
+    let table = u64::from(shape.table_values());
+    // the widest input a `Q8_0` product reads past the block input: the mixers' outputs and the shared `down`
+    let widest = inner.max(qd).max(shared).max(stream).max(table);
+    let logit_rows = limits.logit_rows().min(STREAM_MAX_ROWS) as u64;
+    let positions = limits.max_blocks as u64 * u64::from(CUDA_POOL_BLOCK_POSITIONS);
+    let half = e.rotary_dim as u64 / 2;
+    let flash = crate::engine::flash_decode_bytes(e.head_dim, e.q_heads, e.kv_heads, limits);
+    let (_, groups) = stream_routed::grouped_tiling(slots as u32, shape.experts);
+    let work = u64::from(stream_routed::work_list_bytes(
+        slots as u32,
+        shape.experts,
+        ROUTED_TILINGS
+            .iter()
+            .map(|(_, groups)| *groups)
+            .max()
+            .unwrap_or(groups),
+    ));
+    let table_bytes = u64::from(shape.table_heads)
+        * RowEncoding::Iq4Nl
+            .row_bytes(shape.table_width as usize)
+            .unwrap_or(0) as u64;
+    vec![
+        ("ids", rows * 4),
+        ("pos", rows * 4),
+        ("lens", rows * 4),
+        ("pages", rows * 4),
+        ("starts", rows * 4),
+        ("counts", rows * 4),
+        ("table", rows * limits.max_blocks as u64 * 4),
+        ("table_rows", rows * table_bytes),
+        ("stream", rows * stream * 4),
+        ("n", rows * stream * 4),
+        ("n_codes", rows * stream),
+        ("n_scale", rows * stream / 32 * 4),
+        ("di", rows * di * 4),
+        ("low", rows * rank * 4),
+        ("low_codes", rows * rank),
+        ("low_scale", rows * rank / 32 * 4),
+        ("scalars", rows * u64::from(shape.branches) * 4),
+        ("up", rows * stream * 4),
+        ("x", rows * hidden * 4),
+        ("x_codes", rows * hidden),
+        ("x_scale", rows * hidden / 32 * 4),
+        ("y", rows * hidden * 4),
+        ("mixed", rows * channels * 4),
+        ("z", rows * inner * 4),
+        ("beta", rows * coefficients * 4),
+        ("alpha", rows * coefficients * 4),
+        ("conv_out", rows * channels * 4),
+        ("attended", rows * inner * 4),
+        ("a_codes", rows * widest),
+        ("a_scale", rows * widest / 32 * 4),
+        ("qfull", rows * 2 * qd * 4),
+        ("kproj", rows * kv * 4),
+        ("vproj", rows * kv * 4),
+        ("qrow", rows * qd * 4),
+        ("qgate", rows * qd * 4),
+        ("attn_out", rows * qd * 4),
+        ("attn_gated", rows * qd * 4),
+        ("flash_work", flash),
+        ("cos", positions * half * 4),
+        ("sin", positions * half * 4),
+        ("route_ids", slots * 4),
+        ("route_weights", slots * 4),
+        ("gate_logits", rows * 4),
+        ("order", slots * 4),
+        ("slot_of", slots * 4),
+        ("offsets", (u64::from(shape.experts) + 1) * 4),
+        ("work", work),
+        ("kq_codes", rows * hidden),
+        ("kq_scale", rows * hidden / 32 * 4),
+        ("kq_sum", rows * hidden / 32 * 4),
+        ("gate", slots * width * 4),
+        ("gate_up_unused", 16),
+        ("up_slots", slots * width * 4),
+        ("down_codes", slots * width),
+        ("down_scale", slots * width / 32 * 4),
+        ("down_sum", slots * width / 32 * 4),
+        ("expert_out", slots * hidden * 4),
+        ("shared_gate_out", rows * shared * 4),
+        ("shared_up_out", rows * shared * 4),
+        ("shared_act", rows * shared * 4),
+        ("shared_out", rows * hidden * 4),
+        ("e", rows * table * 4),
+        ("e_codes", rows * table),
+        ("e_scale", rows * table / 32 * 4),
+        ("keys", rows * stream * 4),
+        ("value", rows * hidden * 4),
+        ("gated", rows * stream * 4),
+        ("normed", rows * stream * 4),
+        ("x_last", seats.min(rows) * hidden * 4),
+        ("last_codes", seats.min(rows) * hidden),
+        ("last_scale", seats.min(rows) * hidden / 32 * 4),
+        ("logits", logit_rows * u64::from(e.vocabulary) * 4),
+        ("picked", logit_rows * 16),
+    ]
+}
+
+/// **The bytes the seats' recurrent pages take on the card**: [`stream_state_pages`] pages of
+/// [`StreamEngineShape::page_bytes`], one allocation a GDN layer's states, one its windows, one the n-gram histories.
+#[must_use]
+pub(crate) fn page_allocations(
+    shape: &StreamEngineShape,
+    limits: &EngineLimits,
+    format: recurrence::StateFormat,
+) -> Vec<u64> {
+    let e = &shape.engine;
+    let pages = stream_state_pages(limits) as u64;
+    let mut sizes = Vec::new();
+    for layer in 0..e.layers {
+        if !shape.is_attention(layer) {
+            sizes.push(pages * crate::engine::state_page_bytes(e, format) as u64);
+            sizes.push(pages * window_bytes(e));
+        }
+    }
+    sizes.push(pages * u64::from(shape.history_rows()) * u64::from(shape.stream_width()) * 4);
+    sizes
+}
+
+/// **The working set of an engine of `shape` over `limits`**: every step buffer ([`step_sizes`]), the sampled picker's
+/// parameters and records, and the seats' recurrent pages ([`page_allocations`], a fixed count priced here, never
+/// records of `P`), each an allocation in the card's granule; the word table's `Q8_0` rows are host-resident weights.
+/// The key/value pool is the host's `P` (the engine allocates it whole at the cut, held by `hold_fixed_under_budget`).
+#[must_use]
+pub(crate) fn working_parts(
+    shape: &StreamEngineShape,
+    limits: &EngineLimits,
+    state_value_bytes: u32,
+    integrated: bool,
+) -> tenta_pool_runtime::WorkingParts {
+    let format = if state_value_bytes == 2 {
+        recurrence::StateFormat::F16
+    } else {
+        recurrence::StateFormat::F32
+    };
+    let capacity = limits.logit_rows().min(STREAM_MAX_ROWS) as u64;
+    let mut sizes: Vec<u64> = step_sizes(shape, limits)
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .collect();
+    sizes.extend([
+        crate::emitter::kernels::sampled_pick::PARAMS_BYTES as u64 * capacity,
+        crate::emitter::kernels::sampled_pick::SAMPLED_RECORD_BYTES as u64 * capacity,
+    ]);
+    sizes.extend(page_allocations(shape, limits, format));
+    let e = &shape.engine;
+    tenta_pool_runtime::WorkingParts {
+        pass_scratch: held::held_allocations(sizes, integrated),
+        host_resident_weights: u64::from(e.vocabulary) * u64::from(e.hidden) / 32
+            * Q8_BLOCK_BYTES as u64,
+        ..tenta_pool_runtime::WorkingParts::default()
+    }
+}
+
+/// **The key/value pool's allocations**: a key and a value pool of `pool_blocks` blocks for every QSA layer.
+#[must_use]
+pub(crate) fn pool_allocations(shape: &StreamEngineShape, limits: &EngineLimits) -> Vec<u64> {
+    let e = &shape.engine;
+    let half = e.kv_block_bytes_per_layer() / 2;
+    vec![half * limits.pool_blocks.max(1) as u64; 2 * e.attention_layers()]
+}
+
+/// **One tensor's record**, by its GGUF name, from the metadata's sources (sorted by name).
+fn source<'a>(sources: &'a [ResidentMetadataSource], name: &str) -> R<&'a ResidentMetadataSource> {
+    sources
+        .binary_search_by(|source| source.name.as_str().cmp(name))
+        .ok()
+        .map(|at| &sources[at])
+        .ok_or_else(|| EngineError(format!("the qwen4-exp file holds no {name}")))
+}
+
+/// A record's two inner dimensions `(k, n)` (GGUF order: the columns first), and the outer one (`1` for a matrix).
+fn dims(source: &ResidentMetadataSource) -> R<(u32, u32, u32)> {
+    let d = &source.source_dimensions;
+    let narrow = |value: u64| {
+        u32::try_from(value)
+            .map_err(|_| EngineError(format!("{}: a dimension past 32 bits", source.name)))
+    };
+    match d.as_slice() {
+        [k] => Ok((narrow(*k)?, 1, 1)),
+        [k, n] => Ok((narrow(*k)?, narrow(*n)?, 1)),
+        [k, n, outer] => Ok((narrow(*k)?, narrow(*n)?, narrow(*outer)?)),
+        _ => Err(EngineError(format!(
+            "{}: {} dimensions",
+            source.name,
+            d.len()
+        ))),
+    }
+}
+
+/// The encodings the stream profile keeps (`tenta_execution_artifact::STREAM_GGUF_*`).
+const F32: u32 = tenta_execution_artifact::STREAM_GGUF_F32;
+const BF16: u32 = tenta_execution_artifact::STREAM_GGUF_BF16;
+const Q4_K: u32 = tenta_execution_artifact::STREAM_GGUF_Q4_K;
+const Q8_0: u32 = tenta_execution_artifact::STREAM_GGUF_Q8_0;
+
+/// **The cut's naming of tensors**: the card, the sources and the fill.
+struct Namer<'a> {
+    card: &'a Arc<Card>,
+    sources: &'a [ResidentMetadataSource],
+    fill: &'a mut WeightFill,
+}
+
+impl Namer<'_> {
+    fn record(&self, name: &str, encodings: &[u32]) -> R<(u32, u32, u32)> {
+        let record = source(self.sources, name)?;
+        if !encodings.contains(&record.source_encoding) {
+            return Err(EngineError(format!(
+                "{name} is stored in encoding {}; the stream engine reads it in {encodings:?} only",
+                record.source_encoding
+            )));
+        }
+        dims(record)
+    }
+
+    fn encoding(&self, name: &str) -> R<u32> {
+        Ok(source(self.sources, name)?.source_encoding)
+    }
+
+    /// A `Q8_0` matrix of `k` columns, its rows padded to whole tiles.
+    fn q8(&mut self, name: &str, k: u32, n: u32) -> R<Q8> {
+        let (kk, nn, outer) = self.record(name, &[Q8_0])?;
+        if (kk, nn, outer) != (k, n, 1) || !k.is_multiple_of(256) {
+            return Err(EngineError(format!(
+                "{name} is {nn} rows of {kk} ({outer} planes), not {n} rows of {k}"
+            )));
+        }
+        let padded = n.next_multiple_of(16);
+        let (data, scale) = (
+            padded as usize * k as usize,
+            padded as usize * k as usize / 32 * 4,
+        );
+        let codes = held::weight_of(self.card, data)?;
+        let scales = held::weight_of(self.card, scale)?;
+        self.fill.name_split(
+            name,
+            (&codes, &scales),
+            (data, scale),
+            (WeightForm::Q8Tiles { k }, Pull::Q8),
+        )?;
+        Ok(Q8 {
+            codes,
+            scales,
+            k,
+            n: padded,
+        })
+    }
+
+    /// A `BF16` matrix of `k` columns, row-major, its rows padded with zero rows to whole tiles.
+    fn bf16(&mut self, name: &str, k: u32, n: u32) -> R<Bf16> {
+        let (kk, nn, outer) = self.record(name, &[BF16])?;
+        if (kk, nn, outer) != (k, n, 1) || !k.is_multiple_of(256) {
+            return Err(EngineError(format!(
+                "{name} is {nn} rows of {kk} ({outer} planes), not {n} rows of {k}"
+            )));
+        }
+        let padded = n.next_multiple_of(16);
+        let w = held::weight_of(self.card, padded as usize * k as usize * 2)?;
+        w.fill(0).map_err(fail)?;
+        self.fill.name(
+            name,
+            &w,
+            (0, n as usize * k as usize * 2),
+            (WeightForm::Plain { step: 512, k }, Pull::Bf16),
+        )?;
+        Ok(Bf16 { w, k, n: padded })
+    }
+
+    /// A residual product in the file's encoding (`Q8_0` or `BF16`).
+    fn product(&mut self, name: &str, k: u32, n: u32) -> R<StreamMatrix> {
+        match self.encoding(name)? {
+            Q8_0 => self.q8(name, k, n).map(StreamMatrix::Q8),
+            BF16 => self.bf16(name, k, n).map(StreamMatrix::Bf16),
+            other => Err(EngineError(format!(
+                "{name} is stored in encoding {other}; the gated residual reads Q8_0 or BF16"
+            ))),
+        }
+    }
+
+    /// An `f32` vector of `values` values.
+    fn vector(&mut self, name: &str, values: u64) -> R<DeviceBuffer> {
+        let (k, n, outer) = self.record(name, &[F32])?;
+        if u64::from(k) * u64::from(n) * u64::from(outer) != values {
+            return Err(EngineError(format!(
+                "{name} holds {} values, not {values}",
+                u64::from(k) * u64::from(n) * u64::from(outer)
+            )));
+        }
+        let bytes = values as usize * 4;
+        let buffer = held::weight_of(self.card, bytes)?;
+        self.fill
+            .name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::F32s))?;
+        Ok(buffer)
+    }
+
+    /// A `BF16` record of `values` values as its bytes (the n-gram convolution's taps).
+    fn bf16_bytes(&mut self, name: &str, values: u64) -> R<DeviceBuffer> {
+        let (k, n, outer) = self.record(name, &[BF16])?;
+        if u64::from(k) * u64::from(n) * u64::from(outer) != values {
+            return Err(EngineError(format!(
+                "{name} holds another count of values than {values}"
+            )));
+        }
+        let bytes = values as usize * 2;
+        let buffer = held::weight_of(self.card, bytes)?;
+        self.fill
+            .name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::Bf16))?;
+        Ok(buffer)
+    }
+
+    /// **The routed experts' `[gate | up]` stack**: every expert's gate rows then its up rows, `2 * width` rows of
+    /// `hidden` an expert, repacked by `repack_q4k` (the merged record as it lies, or the two records each landing an
+    /// expert's rows at its place in the stack).
+    fn gate_up(&mut self, prefix: &str, shape: &StreamEngineShape) -> R<DeviceBuffer> {
+        let (hidden, width, experts) = (shape.engine.hidden, shape.expert_width, shape.experts);
+        let row = hidden as usize / 256 * 144;
+        let chunk = width as usize * row;
+        let buffer = held::weight_of(self.card, 2 * chunk * experts as usize)?;
+        let merged = format!("{prefix}.ffn_gate_up_exps.weight");
+        if source(self.sources, &merged).is_ok() {
+            let dims = self.record(&merged, &[Q4_K])?;
+            if dims != (hidden, 2 * width, experts) {
+                return Err(EngineError(format!("{merged} is {dims:?}")));
+            }
+            self.fill.name(
+                &merged,
+                &buffer,
+                (0, 2 * chunk * experts as usize),
+                (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
+            )?;
+            return Ok(buffer);
+        }
+        for (part, offset) in [("gate", 0), ("up", chunk)] {
+            let name = format!("{prefix}.ffn_{part}_exps.weight");
+            let dims = self.record(&name, &[Q4_K])?;
+            if dims != (hidden, width, experts) {
+                return Err(EngineError(format!(
+                    "{name} is {dims:?}, not {experts} experts of {width} rows of {hidden}"
+                )));
+            }
+            self.fill.name_strided(
+                &name,
+                &buffer,
+                (offset, chunk, 2 * chunk, experts as usize),
+                (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
+            )?;
+        }
+        Ok(buffer)
+    }
+
+    /// The routed experts' `down` stack: `hidden` rows of `width` an expert, repacked by `repack_q4k`.
+    fn down(&mut self, prefix: &str, shape: &StreamEngineShape) -> R<DeviceBuffer> {
+        let (hidden, width, experts) = (shape.engine.hidden, shape.expert_width, shape.experts);
+        let name = format!("{prefix}.ffn_down_exps.weight");
+        let dims = self.record(&name, &[Q4_K])?;
+        if dims != (width, hidden, experts) {
+            return Err(EngineError(format!(
+                "{name} is {dims:?}, not {experts} experts of {hidden} rows of {width}"
+            )));
+        }
+        let bytes = hidden as usize * (width as usize / 256 * 144) * experts as usize;
+        let buffer = held::weight_of(self.card, bytes)?;
+        self.fill.name(
+            &name,
+            &buffer,
+            (0, bytes),
+            (WeightForm::Q4kTiles { k: width }, Pull::KQuantRows),
+        )?;
+        Ok(buffer)
+    }
+}
+
+/// **A seat's host state**: its n-gram token history, and the two ids before its next token (the history's first
+/// two, kept in its snapshot page).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeatHistory {
+    pub(crate) ngram: NgramSeat,
+}
+
+/// The n-gram table's hash, its gather and its reader, once attached.
+pub(crate) struct Table {
+    pub(crate) gather: NgramGather,
+    pub(crate) rows: Option<Box<dyn TableRows>>,
+}
+
+/// **NVIDIA's `Stream` engine** (see the module's doc).
+pub struct NvidiaStreamEngine {
+    pub(crate) _card: Arc<Card>,
+    pub(crate) stream: Stream,
+    pub(crate) target: Target,
+    pub(crate) shape: StreamEngineShape,
+    pub(crate) limits: EngineLimits,
+    pub(crate) state_format: recurrence::StateFormat,
+    pub(crate) kernels: Kernels,
+    pub(crate) layers: Vec<StreamLayer>,
+    pub(crate) ngram: Ngram,
+    pub(crate) final_mix: Residual,
+    pub(crate) head: Q8,
+    /// The word table's `Q8_0` rows, decoded on the host into the step's stream.
+    pub(crate) embedding: Vec<u8>,
+    pub(crate) buffers: Buffers,
+    /// `[seat][max_blocks]` pool block ids.
+    pub(crate) tables: Vec<u32>,
+    pub(crate) table: Table,
+    /// Each seat's page, `None` for a seat that holds none.
+    pub(crate) seat_pages: Mutex<Vec<Option<u32>>>,
+    /// Each seat's host history.
+    pub(crate) histories: Mutex<Vec<SeatHistory>>,
+    /// The rows a seat of the last step carried, and how many seats.
+    pub(crate) last_per_seat: usize,
+    pub(crate) last_seats: usize,
+    /// The decode grid cells `PassAttention` reads (0: the plan's).
+    pub(crate) decode_grid: std::cell::Cell<u32>,
+    pub(crate) launched_grid: std::cell::Cell<u32>,
+    /// The sampled pick kernel over the logits.
+    pub(crate) sampler: crate::sampled_picker::SampledPicker,
+    pub(crate) weights_held: u64,
+    pub(crate) steps_held: u64,
+    pub(crate) _class_accounts: Vec<tenta_cache::device_ledger::Account>,
+}
+
+impl NvidiaStreamEngine {
+    /// **The engine of a `qwen4-exp` model, cut before its weights are read**: its shape checked, every weight's
+    /// destination named by its GGUF name, its step buffers, its pages and its pool allocated, its kernels loaded.
+    ///
+    /// # Errors
+    /// A shape, a tensor or a state format this engine does not run (by name), or a driver refusal.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn cut(
+        card: &Arc<Card>,
+        metadata: &ResidentMetadata,
+        engine: &EngineShape,
+        limits: EngineLimits,
+        state_format: recurrence::StateFormat,
+    ) -> R<EngineCut<Self>> {
+        let shape = StreamEngineShape::of(engine, &metadata.shape)?;
+        if state_format == recurrence::StateFormat::Bf16 {
+            return Err(EngineError(
+                "the stream engine's prompt delta rule takes no BF16 state".into(),
+            ));
+        }
+        if limits.seats == 0 || limits.max_rows == 0 || limits.max_blocks == 0 {
+            return Err(EngineError(
+                "a stream engine of no seat, row or block".into(),
+            ));
+        }
+        let limits = EngineLimits {
+            max_rows: limits.max_rows.min(STREAM_MAX_ROWS),
+            ..limits
+        };
+        let Some(stream_block) = metadata.routed_stream.as_ref() else {
+            return Err(EngineError(
+                "a qwen4-exp model without its stream block".into(),
+            ));
+        };
+        let StreamEncoding::Gguf {
+            table: table_tensor,
+        } = &stream_block.encoding
+        else {
+            return Err(EngineError(
+                "the stream engine runs a llama.cpp qwen4exp GGUF (profile version 2) only".into(),
+            ));
+        };
+        if table_tensor.encoding != RowEncoding::Iq4Nl {
+            return Err(EngineError(format!(
+                "the n-gram table is {}; the stream engine decodes IQ4_NL rows",
+                table_tensor.encoding.name()
+            )));
+        }
+        let t = crate::engine::target_of(card)?;
+        let hash = NgramHash::from_buffers(
+            stream_block.table.order as usize,
+            stream_block.table.heads_per_order as usize,
+            &stream_block.table.multipliers,
+            &stream_block.table.sizes,
+            &stream_block.table.offsets,
+            table_tensor.rows,
+            stream_block.table.eos,
+        )
+        .map_err(|error| EngineError(error.to_string()))?;
+        if hash.heads() != shape.table_heads as usize {
+            return Err(EngineError(format!(
+                "the n-gram hash has {} heads and the shape {}",
+                hash.heads(),
+                shape.table_heads
+            )));
+        }
+        let gather = NgramGather::new(hash, RowEncoding::Iq4Nl, shape.table_width as usize)
+            .map_err(|error| EngineError(error.to_string()))?;
+        let weights_held = held::Held::open(card, HeldKind::Weights);
+        let steps_held = held::Held::open(card, HeldKind::Steps);
+        let e = shape.engine;
+        let (hidden, stream_width, rank, branches) =
+            (e.hidden, shape.stream_width(), shape.rank, shape.branches);
+        let mut fill = WeightFill::default();
+        let mut namer = Namer {
+            card,
+            sources: &metadata.sources,
+            fill: &mut fill,
+        };
+        let pages = stream_state_pages(&limits);
+        let channels = crate::engine::channels(&e);
+        let inner = e.value_heads * e.width;
+        let coefficients = crate::engine::coefficient_rows(&e);
+        let qd = e.q_heads * e.head_dim;
+        let kv = e.kv_heads * e.head_dim;
+        let pool = pool_allocations(&shape, &limits);
+        let mut layers = Vec::with_capacity(e.layers);
+        for l in 0..e.layers {
+            let p = format!("blk.{l}");
+            let n = |part: &str| format!("{p}.{part}");
+            let residual = |namer: &mut Namer<'_>, kind: &str| -> R<Residual> {
+                Ok(Residual {
+                    norm: namer.vector(
+                        &n(&format!("hc_{kind}_norm.weight")),
+                        u64::from(stream_width),
+                    )?,
+                    down_inject: namer.product(
+                        &n(&format!("hc_{kind}_down_inject.weight")),
+                        stream_width,
+                        rank + branches,
+                    )?,
+                    up: namer.product(&n(&format!("hc_{kind}_up.weight")), rank, stream_width)?,
+                })
+            };
+            let attn = residual(&mut namer, "attn")?;
+            let mixer = if shape.is_attention(l) {
+                StreamMixer::Qsa(Box::new(Qsa {
+                    q: namer.q8(&n("attn_q.weight"), hidden, 2 * qd)?,
+                    k: namer.q8(&n("attn_k.weight"), hidden, kv)?,
+                    v: namer.q8(&n("attn_v.weight"), hidden, kv)?,
+                    q_norm: namer.vector(&n("attn_q_norm.weight"), u64::from(e.head_dim))?,
+                    k_norm: namer.vector(&n("attn_k_norm.weight"), u64::from(e.head_dim))?,
+                    out: namer.q8(&n("attn_output.weight"), qd, hidden)?,
+                    k_pool: crate::engine::zeros(card, pool[0] as usize)?,
+                    v_pool: crate::engine::zeros(card, pool[1] as usize)?,
+                }))
+            } else {
+                StreamMixer::Gdn(Box::new(Gdn {
+                    qkv_gate: namer.q8(&n("attn_qkv_gate.weight"), hidden, channels + inner)?,
+                    beta_alpha: namer.bf16(
+                        &n("ssm_beta_alpha.weight"),
+                        hidden,
+                        2 * e.value_heads,
+                    )?,
+                    conv: namer.vector(&n("ssm_conv1d.weight"), u64::from(e.taps * channels))?,
+                    a: namer.vector(&n("ssm_a"), u64::from(e.value_heads))?,
+                    dt_bias: namer.vector(&n("ssm_dt.bias"), u64::from(e.value_heads))?,
+                    norm: namer.vector(&n("ssm_norm.weight"), u64::from(e.width))?,
+                    out: namer.q8(&n("ssm_out.weight"), inner, hidden)?,
+                    window: held::step_zeros(card, pages * window_bytes(&e) as usize)?,
+                    state: held::step_zeros(
+                        card,
+                        pages * crate::engine::state_page_bytes(&e, state_format),
+                    )?,
+                }))
+            };
+            let ffn = residual(&mut namer, "ffn")?;
+            let routed = Routed {
+                router: namer.vector(
+                    &n("ffn_gate_inp.weight"),
+                    u64::from(shape.experts) * u64::from(hidden),
+                )?,
+                shared_gate: namer.vector(&n("ffn_gate_inp_shexp.weight"), u64::from(hidden))?,
+                gate_up: namer.gate_up(&p, &shape)?,
+                down: namer.down(&p, &shape)?,
+                shared: [
+                    namer.q8(&n("ffn_gate_shexp.weight"), hidden, shape.shared_width)?,
+                    namer.q8(&n("ffn_up_shexp.weight"), hidden, shape.shared_width)?,
+                    namer.q8(&n("ffn_down_shexp.weight"), shape.shared_width, hidden)?,
+                ],
+            };
+            layers.push(StreamLayer {
+                attn,
+                mixer,
+                ffn,
+                routed,
+            });
+        }
+        // the gated coefficient rows are the value heads, one tile here (the products' rows are read in two halves)
+        if coefficients != e.value_heads {
+            return Err(EngineError(
+                "the stream engine reads beta and alpha as two whole tiles of value heads".into(),
+            ));
+        }
+        let tp = format!("blk.{}", shape.table_layer);
+        let table_values = shape.table_values();
+        let ngram = Ngram {
+            key: namer.q8(&format!("{tp}.ple_key.weight"), table_values, stream_width)?,
+            value: namer.q8(&format!("{tp}.ple_value.weight"), table_values, hidden)?,
+            conv: namer.bf16_bytes(
+                &format!("{tp}.ple_conv1d.weight"),
+                u64::from(shape.table_conv_kernel) * u64::from(stream_width),
+            )?,
+            norm_key: namer.vector(
+                &format!("{tp}.ple_norm_key.weight"),
+                u64::from(stream_width),
+            )?,
+            norm_query: namer.vector(
+                &format!("{tp}.ple_norm_query.weight"),
+                u64::from(stream_width),
+            )?,
+            norm_conv: namer.vector(
+                &format!("{tp}.ple_norm_conv.weight"),
+                u64::from(stream_width),
+            )?,
+            history: held::step_zeros(
+                card,
+                pages * shape.history_rows() as usize * stream_width as usize * 4,
+            )?,
+        };
+        let final_mix = Residual {
+            norm: namer.vector("output_hc_norm.weight", u64::from(stream_width))?,
+            down_inject: namer.product("output_hc_down.weight", stream_width, rank)?,
+            up: namer.product("output_hc_up.weight", rank, stream_width)?,
+        };
+        let head = namer.q8("output.weight", hidden, e.vocabulary)?;
+        // the word table stays on the host: its `Q8_0` rows, decoded a row a step
+        let (k, vocabulary, _) = namer.record("token_embd.weight", &[Q8_0])?;
+        if k != hidden || vocabulary != e.vocabulary {
+            return Err(EngineError(format!(
+                "token_embd.weight is {vocabulary} rows of {k}, not {} of {hidden}",
+                e.vocabulary
+            )));
+        }
+        let embedding_row = hidden as usize / 32 * Q8_BLOCK_BYTES;
+        namer.fill.name_host(
+            "token_embd.weight",
+            embedding_row * vocabulary as usize,
+            (
+                WeightForm::Plain {
+                    step: 272,
+                    k: hidden,
+                },
+                Pull::Record,
+            ),
+        )?;
+        let kernels = Self::kernels(card, t, &shape, &limits, state_format)?;
+        let buffers = Self::buffers(card, &shape, &limits)?;
+        let (weights_held, _) = weights_held.close();
+        let (steps_held, _) = steps_held.close();
+        let class_accounts = held::class_accounts(card, weights_held, steps_held);
+        let stream = card
+            .create_stream(crate::driver::StreamKind::blocking())
+            .map_err(fail)?;
+        let sampler = crate::sampled_picker::SampledPicker::new(
+            card,
+            t,
+            limits.logit_rows().min(STREAM_MAX_ROWS),
+        )?;
+        let card = Arc::clone(card);
+        Ok(EngineCut::new(fill, move |fill: &mut WeightFill| {
+            let embedding = fill
+                .take_host("token_embd.weight")
+                .ok_or("the word table was not placed")?;
+            Ok(Self {
+                _card: card,
+                stream,
+                target: t,
+                shape,
+                limits,
+                state_format,
+                kernels,
+                layers,
+                ngram,
+                final_mix,
+                head,
+                embedding,
+                buffers,
+                tables: vec![0; limits.seats * limits.max_blocks],
+                table: Table { gather, rows: None },
+                seat_pages: Mutex::new(vec![None; limits.seats]),
+                histories: Mutex::new(vec![SeatHistory::default(); limits.seats]),
+                last_per_seat: 0,
+                last_seats: 0,
+                decode_grid: std::cell::Cell::new(0),
+                launched_grid: std::cell::Cell::new(0),
+                sampler,
+                weights_held,
+                steps_held,
+                _class_accounts: class_accounts,
+            })
+        }))
+    }
+
+    /// The kernels of the pass on target `t`.
+    #[allow(clippy::too_many_lines)]
+    fn kernels(
+        card: &Arc<Card>,
+        t: Target,
+        shape: &StreamEngineShape,
+        limits: &EngineLimits,
+        state_format: recurrence::StateFormat,
+    ) -> R<Kernels> {
+        let mut keep = Vec::new();
+        let e = &shape.engine;
+        let gate = recurrence::OutputGate::Sigmoid;
+        let parts = delta_group::delta_group_column_parts(t, state_format, e.value_heads);
+        let output = if parts == 1 {
+            delta_group::DeltaGroupOutput::Final
+        } else {
+            delta_group::DeltaGroupOutput::Raw
+        };
+        let plan = crate::engine::flash_decode_plan(t, e.head_dim, e.q_heads, e.kv_heads, limits)
+            .ok_or_else(|| {
+            crate::engine::unserved_attention(e.head_dim, e.q_heads, e.kv_heads)
+        })?;
+        let mut q8_gemm_kernels = Vec::with_capacity(8);
+        for groups in 1..=8 {
+            q8_gemm_kernels.push(load_kernel(
+                card,
+                e_(q8_gemm::q8_gemm_s8(t, groups))?,
+                &mut keep,
+            )?);
+        }
+        let mut gate_up = Vec::new();
+        let mut down = Vec::new();
+        for (row_tiles, groups) in ROUTED_TILINGS {
+            gate_up.push(load_kernel(
+                card,
+                e_(stream_routed::stream_gate_up(t, row_tiles, groups))?,
+                &mut keep,
+            )?);
+            down.push(load_kernel(
+                card,
+                e_(stream_routed::stream_down(t, row_tiles, groups))?,
+                &mut keep,
+            )?);
+        }
+        Ok(Kernels {
+            q8_quant: load_kernel(card, e_(q8_gemm::q8_quantize_f32(t))?, &mut keep)?,
+            q8_gemm: q8_gemm_kernels,
+            bf16_gemm: load_kernel(card, e_(bf16_gemm::bf16_gemm(t))?, &mut keep)?,
+            norm: [
+                load_kernel(
+                    card,
+                    e_(stream_residual::stream_norm_f32(t, false))?,
+                    &mut keep,
+                )?,
+                load_kernel(
+                    card,
+                    e_(stream_residual::stream_norm_f32(t, true))?,
+                    &mut keep,
+                )?,
+            ],
+            mix_scalars: [
+                load_kernel(
+                    card,
+                    e_(stream_residual::stream_mix_scalars_f32(t, false))?,
+                    &mut keep,
+                )?,
+                load_kernel(
+                    card,
+                    e_(stream_residual::stream_mix_scalars_f32(t, true))?,
+                    &mut keep,
+                )?,
+            ],
+            mix_read: load_kernel(
+                card,
+                e_(stream_residual::stream_mix_read_f32(t, true))?,
+                &mut keep,
+            )?,
+            write: load_kernel(card, e_(stream_residual::stream_write_f32(t))?, &mut keep)?,
+            ngram_decode: load_kernel(
+                card,
+                e_(stream_ngram::ngram_iq4nl_decode_f32(t, true))?,
+                &mut keep,
+            )?,
+            ngram_gate: load_kernel(card, e_(stream_ngram::ngram_gate_f32(t))?, &mut keep)?,
+            ngram_conv: load_kernel(
+                card,
+                e_(stream_ngram::ngram_conv_f32(
+                    t,
+                    shape.table_conv_kernel,
+                    shape.table_conv_dilation,
+                ))?,
+                &mut keep,
+            )?,
+            conv: load_kernel(card, e_(recurrence::conv_silu_f32(t))?, &mut keep)?,
+            conv_chunk: load_kernel(card, e_(recurrence::conv_silu_chunk_f32(t))?, &mut keep)?,
+            conv_commit: load_kernel(card, e_(recurrence::conv_window_commit_f32(t))?, &mut keep)?,
+            delta: load_kernel(
+                card,
+                e_(recurrence::delta_rule_f32_in(
+                    t,
+                    e.width,
+                    state_format,
+                    gate,
+                ))?,
+                &mut keep,
+            )?,
+            delta_group: DeltaGroup {
+                kernel: load_kernel(
+                    card,
+                    e_(delta_group::delta_group_f32(
+                        t,
+                        e.width,
+                        state_format,
+                        output,
+                        gate,
+                    ))?,
+                    &mut keep,
+                )?,
+                format: state_format,
+                parts,
+                output,
+                finish: if parts == 1 {
+                    None
+                } else {
+                    Some(load_kernel(
+                        card,
+                        e_(recurrence::delta_finish_f32(t, e.width, gate))?,
+                        &mut keep,
+                    )?)
+                },
+                // the split launch reads records the engine does not hold: the one kernel, the same bits
+                split: None::<DeltaSplit>,
+            },
+            prep: load_kernel(card, e_(attention_prep::attention_prep_f16(t))?, &mut keep)?,
+            flash: FlashDecode {
+                decode: load_kernel(
+                    card,
+                    e_(paged_flash_decode::paged_flash_decode_split_f16(
+                        t,
+                        e.head_dim,
+                        plan.accumulate,
+                    ))?,
+                    &mut keep,
+                )?,
+                combine: load_kernel(
+                    card,
+                    e_(paged_flash_split::paged_flash_combine_f32(
+                        t,
+                        e.head_dim,
+                        plan.accumulate,
+                    ))?,
+                    &mut keep,
+                )?,
+                combine_quantized: None,
+                combine_gated: Some(load_kernel(
+                    card,
+                    e_(paged_flash_split::paged_flash_combine_gated_f32(
+                        t,
+                        e.head_dim,
+                        plan.accumulate,
+                    ))?,
+                    &mut keep,
+                )?),
+                prompt_tiles: Some(load_kernel(
+                    card,
+                    e_(paged_flash_split::paged_flash_prompt_split_f16(
+                        t,
+                        e.head_dim,
+                        plan.accumulate,
+                    ))?,
+                    &mut keep,
+                )?),
+                multiprocessors: card.info().multiprocessors,
+                plan,
+            },
+            route: load_kernel(
+                card,
+                e_(stream_routed::stream_route(t, shape.experts))?,
+                &mut keep,
+            )?,
+            group: load_kernel(card, e_(stream_routed::stream_group(t))?, &mut keep)?,
+            gate_up,
+            down,
+            combine: load_kernel(card, e_(stream_routed::stream_combine(t))?, &mut keep)?,
+            kq_quant: load_kernel(
+                card,
+                e_(kquant_gemm::kquant_quantize_activations(t))?,
+                &mut keep,
+            )?,
+            kq_silu_quant: load_kernel(
+                card,
+                e_(kquant_gemm::kquant_silu_quantize_activations(t))?,
+                &mut keep,
+            )?,
+            silu: load_kernel(card, e_(elementwise::silu_gate_f32(t))?, &mut keep)?,
+            gather_last: load_kernel(card, e_(elementwise::gather_last_rows_f32(t))?, &mut keep)?,
+            greedy: load_kernel(card, e_(greedy_pick::greedy_pick_f32(t))?, &mut keep)?,
+            _modules: keep,
+        })
+    }
+
+    /// The step buffers of [`step_sizes`], zeroed, the rotary table written.
+    fn buffers(card: &Arc<Card>, shape: &StreamEngineShape, limits: &EngineLimits) -> R<Buffers> {
+        let sizes = step_sizes(shape, limits);
+        let mut made = std::collections::HashMap::with_capacity(sizes.len());
+        for (name, bytes) in &sizes {
+            made.insert(*name, held::step_zeros(card, *bytes as usize)?);
+        }
+        let mut take = |name: &str| {
+            made.remove(name)
+                .ok_or_else(|| EngineError(format!("no step buffer {name}")))
+        };
+        let e = &shape.engine;
+        let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+        let (cos, sin) = rotary::rotary_table(e.rope_base, e.rotary_dim, positions);
+        let words = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let buffers = Buffers {
+            ids: take("ids")?,
+            pos: take("pos")?,
+            lens: take("lens")?,
+            pages: take("pages")?,
+            starts: take("starts")?,
+            counts: take("counts")?,
+            table: take("table")?,
+            table_rows: take("table_rows")?,
+            stream: take("stream")?,
+            n: take("n")?,
+            n_codes: take("n_codes")?,
+            n_scale: take("n_scale")?,
+            di: take("di")?,
+            low: take("low")?,
+            low_codes: take("low_codes")?,
+            low_scale: take("low_scale")?,
+            scalars: take("scalars")?,
+            up: take("up")?,
+            x: take("x")?,
+            x_codes: take("x_codes")?,
+            x_scale: take("x_scale")?,
+            y: take("y")?,
+            mixed: take("mixed")?,
+            z: take("z")?,
+            beta: take("beta")?,
+            alpha: take("alpha")?,
+            conv_out: take("conv_out")?,
+            attended: take("attended")?,
+            a_codes: take("a_codes")?,
+            a_scale: take("a_scale")?,
+            qfull: take("qfull")?,
+            kproj: take("kproj")?,
+            vproj: take("vproj")?,
+            qrow: take("qrow")?,
+            qgate: take("qgate")?,
+            attn_out: take("attn_out")?,
+            attn_gated: take("attn_gated")?,
+            flash_work: take("flash_work")?,
+            cos: take("cos")?,
+            sin: take("sin")?,
+            route_ids: take("route_ids")?,
+            route_weights: take("route_weights")?,
+            gate_logits: take("gate_logits")?,
+            order: take("order")?,
+            slot_of: take("slot_of")?,
+            offsets: take("offsets")?,
+            work: take("work")?,
+            kq_codes: take("kq_codes")?,
+            kq_scale: take("kq_scale")?,
+            kq_sum: take("kq_sum")?,
+            gate: take("gate")?,
+            gate_up_unused: take("gate_up_unused")?,
+            up_slots: take("up_slots")?,
+            down_codes: take("down_codes")?,
+            down_scale: take("down_scale")?,
+            down_sum: take("down_sum")?,
+            expert_out: take("expert_out")?,
+            shared_gate_out: take("shared_gate_out")?,
+            shared_up_out: take("shared_up_out")?,
+            shared_act: take("shared_act")?,
+            shared_out: take("shared_out")?,
+            e: take("e")?,
+            e_codes: take("e_codes")?,
+            e_scale: take("e_scale")?,
+            keys: take("keys")?,
+            value: take("value")?,
+            gated: take("gated")?,
+            normed: take("normed")?,
+            x_last: take("x_last")?,
+            last_codes: take("last_codes")?,
+            last_scale: take("last_scale")?,
+            logits: take("logits")?,
+            picked: take("picked")?,
+        };
+        buffers.cos.write(&words(&cos)).map_err(fail)?;
+        buffers.sin.write(&words(&sin)).map_err(fail)?;
+        Ok(buffers)
+    }
+
+    /// The bytes the weights and the step buffers hold on the card, as the build counted them.
+    #[must_use]
+    pub(crate) const fn held_on_card_bytes(&self) -> (u64, u64) {
+        (self.weights_held, self.steps_held)
+    }
+
+    /// **Attaches the n-gram table's reader** (the GGUF's `per_layer_token_embd` read in place, `tenta_ngram::TableFile`
+    /// at [`tenta_execution_artifact::StreamTableTensor`]'s offset): until one is attached a step refuses by name.
+    #[allow(
+        dead_code,
+        reason = "called once an ABI word hands the plugin the model's file (the report's open item)"
+    )]
+    pub(crate) fn attach_table(&mut self, rows: Box<dyn TableRows>) {
+        self.table.rows = Some(rows);
+    }
+
+    /// The page seat `slot` holds, taken now where it holds none.
+    ///
+    /// # Errors
+    /// [`crate::engine::NO_STATE_PAGE`] where every page is held, or a seat outside the engine's.
+    pub(crate) fn page_for(&self, slot: usize) -> R<u32> {
+        let mut pages = self
+            .seat_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = pages
+            .get(slot)
+            .copied()
+            .ok_or_else(|| EngineError(format!("seat {slot} is outside the engine's")))?;
+        if let Some(page) = held {
+            return Ok(page);
+        }
+        let count = stream_state_pages(&self.limits) as u32;
+        let page = (0..count)
+            .find(|page| !pages.contains(&Some(*page)))
+            .ok_or_else(|| EngineError(crate::engine::NO_STATE_PAGE.into()))?;
+        pages[slot] = Some(page);
+        Ok(page)
+    }
+
+    /// The pages no seat holds.
+    pub(crate) fn free_pages(&self) -> usize {
+        let pages = self
+            .seat_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stream_state_pages(&self.limits) - pages.iter().flatten().count()
+    }
+
+    /// The pages of `seats` that hold none yet.
+    pub(crate) fn pages_missing(&self, seats: &[usize]) -> usize {
+        let pages = self
+            .seat_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        seats
+            .iter()
+            .filter(|seat| pages.get(**seat).is_some_and(Option::is_none))
+            .count()
+    }
+
+    /// **Zeroes seat `slot`'s page** (its states, windows and n-gram history) and empties its host history; a seat
+    /// with no page has nothing on the card.
+    ///
+    /// # Errors
+    /// A seat outside the engine's, or a driver refusal.
+    pub(crate) fn reset(&self, slot: usize) -> R<()> {
+        if slot >= self.limits.seats {
+            return Err(EngineError(format!("seat {slot} is outside the engine's")));
+        }
+        self.histories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = SeatHistory::default();
+        let page = self
+            .seat_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot];
+        if let Some(page) = page {
+            for (buffer, bytes) in self.page_parts() {
+                buffer
+                    .view(page as usize * bytes, bytes)
+                    .and_then(|view| view.fill(0))
+                    .map_err(fail)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// **Gives seat `slot`'s page back** (zeroed) and empties its history.
+    ///
+    /// # Errors
+    /// As [`Self::reset`].
+    pub(crate) fn release(&self, slot: usize) -> R<()> {
+        self.reset(slot)?;
+        self.seat_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = None;
+        Ok(())
+    }
+
+    /// **The parts of a page in the snapshot's order**, each `(arena, bytes a page)`: every GDN layer's state then its
+    /// window, in layer order, then the n-gram history.
+    pub(crate) fn page_parts(&self) -> Vec<(&DeviceBuffer, usize)> {
+        let e = &self.shape.engine;
+        let mut parts = Vec::with_capacity(2 * e.layers + 1);
+        for layer in &self.layers {
+            if let StreamMixer::Gdn(gdn) = &layer.mixer {
+                parts.push((
+                    &gdn.state,
+                    crate::engine::state_page_bytes(e, self.state_format),
+                ));
+                parts.push((&gdn.window, window_bytes(e) as usize));
+            }
+        }
+        parts.push((
+            &self.ngram.history,
+            self.shape.history_rows() as usize * self.shape.stream_width() as usize * 4,
+        ));
+        parts
+    }
+
+    /// Bytes of a snapshot page: the card's page, then the seat's host history (its previous ids).
+    pub(crate) fn snapshot_bytes(&self) -> u64 {
+        self.shape.page_bytes(self.state_format) + HISTORY_BYTES as u64
+    }
+
+    /// **Seat `slot`'s word-table row decoded** (`Q8_0`: each block's `f16` scale times its codes, ggml's
+    /// `dequantize_row_q8_0`) into `out`.
+    ///
+    /// # Errors
+    /// A token past the table.
+    pub(crate) fn embedding_row(&self, token: u32, out: &mut [f32]) -> R<()> {
+        let hidden = self.shape.engine.hidden as usize;
+        let row = hidden / 32 * Q8_BLOCK_BYTES;
+        let bytes = self
+            .embedding
+            .get(token as usize * row..(token as usize + 1) * row)
+            .ok_or_else(|| EngineError(format!("token {token} is past the word table")))?;
+        for (block, values) in bytes
+            .as_chunks::<Q8_BLOCK_BYTES>()
+            .0
+            .iter()
+            .zip(out.chunks_mut(32))
+        {
+            let scale = crate::emitter::kernels::attention::f16_bits_to_f32(u16::from_le_bytes([
+                block[0], block[1],
+            ]));
+            for (value, code) in values.iter_mut().zip(&block[2..]) {
+                *value = scale * f32::from(*code as i8);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bytes of a seat's host history in its snapshot page: `MAX_ORDER - 1` words, each an id or `u32::MAX` for none.
+pub(crate) const HISTORY_BYTES: usize = 4 * (tenta_ngram::MAX_ORDER - 1);
+
+/// The emitter's result as the engine's.
+fn e_<T>(result: Result<T, crate::emitter::EmitError>) -> R<T> {
+    e(result)
+}
+
+/// **The bytes the stream engine's weights take on its card** (`NvidiaStreamEngine::cut`), priced from the manifest's tensors
+/// as the cut allocates them ([`held::held_bytes`]): a `Q8_0` matrix its codes and `f32` scales of its rows padded to
+/// whole tiles, a `BF16` matrix its rows padded to whole tiles, a `Q4_K` expert stack its blocks, an `f32` vector its
+/// values; the word table stays on the host, and the indexer's and the drafter's records are not read. `None` for a
+/// record of another encoding.
+#[must_use]
+pub(crate) fn weight_sizes(
+    tensors: &[tenta_execution_artifact::ManifestTensorDescriptor],
+) -> Option<Vec<u64>> {
+    let mut sizes = Vec::with_capacity(tensors.len() * 2);
+    for tensor in tensors {
+        if !read_by_the_cut(&tensor.name) {
+            continue;
+        }
+        let d = &tensor.dimensions;
+        let k = *d.first()?;
+        let n = d.get(1).copied().unwrap_or(1);
+        let outer = d.get(2).copied().unwrap_or(1);
+        match tensor.encoding {
+            F32 => sizes.push(k * n * outer * 4),
+            BF16 if tensor.name.ends_with("ple_conv1d.weight") => sizes.push(k * n * 2),
+            BF16 => sizes.push(n.next_multiple_of(16) * k * 2),
+            Q8_0 => {
+                let padded = n.next_multiple_of(16);
+                sizes.push(padded * k);
+                sizes.push(padded * k / 32 * 4);
+            }
+            // the gate and up stacks share one buffer of both, priced at the gate's record
+            Q4_K if tensor.name.ends_with("ffn_up_exps.weight") => {}
+            Q4_K if tensor.name.ends_with("ffn_gate_exps.weight") => {
+                sizes.push(2 * n * outer * (k / 256 * 144));
+            }
+            Q4_K => sizes.push(n * outer * (k / 256 * 144)),
+            _ => return None,
+        }
+    }
+    Some(sizes)
+}
+
+/// Whether the cut names tensor `name` on the card: every record but the word table (host), the indexer's (not written
+/// yet) and the drafter's (F4).
+fn read_by_the_cut(name: &str) -> bool {
+    name != "token_embd.weight"
+        && !name.contains(".indexer.")
+        && !name.contains(".nextn.")
+        && !name.starts_with("per_layer_token_embd")
+}

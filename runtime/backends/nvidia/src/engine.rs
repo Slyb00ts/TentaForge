@@ -717,25 +717,25 @@ enum DeltaChunk {
 /// column parts [`delta_group::delta_group_column_parts`] names for the target, the format and the rank's value heads:
 /// one part writes the final rows (the norm and gate fused), several write the raw rows and `delta_finish_f32` runs
 /// after them. The parts move no bit.
-struct DeltaGroup {
-    kernel: Function,
-    format: recurrence::StateFormat,
-    parts: u32,
-    output: delta_group::DeltaGroupOutput,
+pub(crate) struct DeltaGroup {
+    pub(crate) kernel: Function,
+    pub(crate) format: recurrence::StateFormat,
+    pub(crate) parts: u32,
+    pub(crate) output: delta_group::DeltaGroupOutput,
     /// `delta_finish_f32`, where the launch writes the raw rows.
-    finish: Option<Function>,
+    pub(crate) finish: Option<Function>,
     /// The split launch, where [`delta_group::delta_group_split`] names it for the target, the format and the rank's
     /// heads.
-    split: Option<DeltaSplit>,
+    pub(crate) split: Option<DeltaSplit>,
 }
 
 /// **The split prompt launch**: [`delta_group::delta_group_products_f32`] writes every group's record into the step
 /// buffer `delta_records` ([`EngineShape::delta_records_bytes`]), then [`delta_group::delta_group_chain_f32`] runs the
 /// chain over them; a pass whose records pass the buffer takes [`DeltaGroup::kernel`]. Both give the same bits.
-struct DeltaSplit {
-    products: Function,
-    chain: Function,
-    multiprocessors: u32,
+pub(crate) struct DeltaSplit {
+    pub(crate) products: Function,
+    pub(crate) chain: Function,
+    pub(crate) multiprocessors: u32,
 }
 
 struct Kernels {
@@ -9985,7 +9985,7 @@ const fn mixed_run_chunk_min() -> u32 {
 }
 
 /// The rows `first..first + count` of a buffer of `floats` 4-byte values a row, as a launch argument.
-fn rows_of(
+pub(crate) fn rows_of(
     buffer: &DeviceBuffer,
     floats: usize,
     first: usize,
@@ -9997,24 +9997,24 @@ fn rows_of(
 }
 
 /// Channels of the recurrence's convolution (query, key and value streams).
-const fn channels(shape: &EngineShape) -> u32 {
+pub(crate) const fn channels(shape: &EngineShape) -> u32 {
     2 * shape.key_heads * shape.width + shape.value_heads * shape.width
 }
 
 /// The buffers of a prompt chunk's recurrence ([`launch_delta_chunk`]).
-struct DeltaChunkInputs<'a> {
-    conv_out: Arg<'a>,
-    z: Arg<'a>,
-    alpha: Arg<'a>,
-    beta: Arg<'a>,
-    dt_bias: Arg<'a>,
-    a: Arg<'a>,
-    norm: Arg<'a>,
-    state: Arg<'a>,
-    slots: Arg<'a>,
-    attended: Arg<'a>,
+pub(crate) struct DeltaChunkInputs<'a> {
+    pub(crate) conv_out: Arg<'a>,
+    pub(crate) z: Arg<'a>,
+    pub(crate) alpha: Arg<'a>,
+    pub(crate) beta: Arg<'a>,
+    pub(crate) dt_bias: Arg<'a>,
+    pub(crate) a: Arg<'a>,
+    pub(crate) norm: Arg<'a>,
+    pub(crate) state: Arg<'a>,
+    pub(crate) slots: Arg<'a>,
+    pub(crate) attended: Arg<'a>,
     /// The split launch's records, where the engine holds them ([`DeltaSplit`]).
-    records: Option<&'a DeviceBuffer>,
+    pub(crate) records: Option<&'a DeviceBuffer>,
 }
 
 /// **The prompt delta rule over one launch**: the group kernel ([`DeltaGroup`]) over `seats` seats of `tokens` rows each,
@@ -10062,7 +10062,7 @@ fn prompt_chain_kernels(
     })
 }
 
-fn launch_delta_group(
+pub(crate) fn launch_delta_group(
     group: &DeltaGroup,
     shape: &EngineShape,
     io: &DeltaChunkInputs<'_>,
@@ -10484,7 +10484,7 @@ fn launch_delta_segments(
 
 /// Rows of the recurrence's `ssm_alpha` and `ssm_beta` products: the value heads in whole 16-row tiles (the value
 /// heads themselves on one card; a rank's share padded with zero rows).
-const fn coefficient_rows(shape: &EngineShape) -> u32 {
+pub(crate) const fn coefficient_rows(shape: &EngineShape) -> u32 {
     shape.value_heads.next_multiple_of(16)
 }
 

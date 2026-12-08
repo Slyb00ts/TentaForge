@@ -52,7 +52,7 @@ use tenta_execution_artifact::{
 
 /// The resident profiles the engine runs: the Qwen 3.8 MXFP4 model and the Qwen 3.6 NVFP4 model, both the mixed
 /// recurrence-and-attention schedule.
-pub(crate) const PROFILE_NAMES: [&str; 13] = [
+pub(crate) const PROFILE_NAMES: [&str; 14] = [
     "amd-qwen38-mxfp4",
     "amd-qwen36-nvfp4",
     "amd-qwen38-mixed",
@@ -66,6 +66,7 @@ pub(crate) const PROFILE_NAMES: [&str; 13] = [
     NVIDIA_VOICE_PROFILE,
     NVIDIA_POST_NORM_PROFILE,
     NVIDIA_GEMMA4_PROFILE,
+    NVIDIA_STREAM_PROFILE,
 ];
 
 /// The resident profiles of the whole-input encoders (`crate::encoder`): they have no recurrence, like the dense
@@ -108,6 +109,14 @@ pub(crate) const NVIDIA_VOICE_PROFILE: &str = "piper-vits";
 /// word and per-layer tables and the `F16` per-layer projection as stored, `F32` constants, run as a program of the dense
 /// engine (`dense::DenseEngine::from_gemma4`) under the mixed schedule's class 1.
 pub(crate) const NVIDIA_GEMMA4_PROFILE: &str = tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME;
+/// The resident profile of the gated-residual routed family (ADR-0068, kind 14 `qwen4-exp`): version 2 alone, a llama.cpp
+/// `qwen4exp` GGUF kept in its file's encodings (`F32`, `BF16`, `F16`, `Q4_K`, `Q8_0`), run by `crate::stream`'s engine
+/// under the routed stream's schedule class 5. Version 1 (the converted Flash-Next artifact) is refused by name.
+pub(crate) const NVIDIA_STREAM_PROFILE: &str = tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME;
+
+/// The one version of [`NVIDIA_STREAM_PROFILE`] the stream engine runs.
+pub(crate) const NVIDIA_STREAM_PROFILE_VERSION: u32 = 2;
+
 /// The resident profile of the small hybrid Qwen 3.5 models (ADR-0016 amendment of 2026-10-06): the mixed profile's rows and Q5_K (121).
 pub(crate) const HYBRID_PROFILE_NAME: &str = "qwen35-hybrid";
 
@@ -189,6 +198,8 @@ pub(crate) fn schedule_class_of(profile: &ResidentProfile) -> u32 {
         tenta_execution_artifact::VOICE_SCHEDULE_CLASS
     } else if profile.name == NVIDIA_WHISPER_PROFILE || profile.name == NVIDIA_VISION_PROFILE {
         WHISPER_SCHEDULE_CLASS
+    } else if profile.name == NVIDIA_STREAM_PROFILE {
+        tenta_execution_artifact::STREAM_SCHEDULE_CLASS
     } else {
         MIXED_SCHEDULE_CLASS
     }
@@ -219,6 +230,7 @@ pub(crate) fn computes_in(name: &str, code: u32) -> bool {
     computes(code)
         || (code == tenta_core_types::encoding_code::Q5_K_RESIDENT
             && (ENCODER_PROFILE_NAMES.contains(&name) || name == HYBRID_PROFILE_NAME))
+        || (name == NVIDIA_STREAM_PROFILE && code == tenta_execution_artifact::STREAM_GGUF_Q8_0)
         || (name == NVIDIA_GEMMA4_PROFILE
             && (code == tenta_core_types::encoding_code::Q4_0_SOURCE
                 || code == tenta_execution_artifact::GEMMA4_BF16
@@ -309,6 +321,12 @@ pub(crate) fn computed_profile(
             "profile {} is not run by the NVIDIA engine, which runs {} only",
             profile.name,
             PROFILE_NAMES.join(" and ")
+        )));
+    }
+    if profile.name == NVIDIA_STREAM_PROFILE && profile.version != NVIDIA_STREAM_PROFILE_VERSION {
+        return Err(NvidiaRefusal::NotComputed(format!(
+            "profile {} version {} (the converted Flash-Next artifact) is not run by the NVIDIA engine, which runs              version {NVIDIA_STREAM_PROFILE_VERSION} (a llama.cpp qwen4exp GGUF) only",
+            profile.name, profile.version
         )));
     }
     let body = profile
@@ -460,7 +478,8 @@ pub(crate) fn admit_manifest(
             // code 1 is the vision plane, and under Gemma 4's profile a release's `BF16` vector
             || (tensor.encoding == tenta_execution_artifact::VISION_PLANE_ENCODING
                 && profile.name != NVIDIA_VISION_PROFILE
-                && profile.name != NVIDIA_GEMMA4_PROFILE)
+                && profile.name != NVIDIA_GEMMA4_PROFILE
+                && profile.name != NVIDIA_STREAM_PROFILE)
     }) {
         return Err(NvidiaRefusal::NotComputed(format!(
             "tensor {} names destination encoding {}, which no kernel of this backend reads",

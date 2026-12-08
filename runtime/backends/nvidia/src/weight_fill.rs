@@ -559,12 +559,24 @@ impl UnitTransform {
         let unit = if self.product.tiled() { 16 * row } else { row };
         let (first, rows) = match self.layout {
             RowLayout::Rows => {
-                if !at.is_multiple_of(unit) || !length.is_multiple_of(unit) {
+                // a run begins on a tile and is whole tiles, but a `Q8_0` tile form's run that ends short of a tile,
+                // which is padded with zero rows to the tile (a matrix whose rows are not whole tiles, the gated
+                // residual's 260-row `down_inject`: its last run, since the padded rows' place is where a next run
+                // would begin, which the destination then refuses as out of order)
+                let pads = matches!(self.product, WeightForm::Q8Tiles { .. });
+                if !at.is_multiple_of(unit) || !length.is_multiple_of(if pads { row } else { unit })
+                {
                     return Err(EngineError(format!(
                         "a run of {length} bytes at {at} is not whole units of {unit} bytes"
                     )));
                 }
-                (at / row, Cow::Borrowed(units))
+                if length.is_multiple_of(unit) {
+                    (at / row, Cow::Borrowed(units))
+                } else {
+                    let mut padded = units.to_vec();
+                    padded.resize(length.next_multiple_of(unit) as usize, 0);
+                    (at / row, Cow::Owned(padded))
+                }
             }
             RowLayout::Interleaved {
                 real_rows, unrelay, ..
@@ -945,6 +957,40 @@ enum Landing {
     Card(DeviceBuffer),
     /// Host memory the engine takes after the fill (an embedding the host keeps).
     Host(Vec<u8>),
+    /// **Chunks of a card buffer at a stride** ([`Strided`]): the destination's bytes, `chunk` at a time, each chunk
+    /// `stride` bytes past the one before it (an expert's gate rows beside its up rows).
+    Strided(Strided),
+}
+
+/// **A destination laid in chunks at a stride**: its logical byte `at` lies at `at / chunk * stride + at % chunk` of
+/// `buffer` (an alias from the first chunk's place), `count` chunks.
+struct Strided {
+    buffer: DeviceBuffer,
+    chunk: usize,
+    stride: usize,
+    count: usize,
+}
+
+/// **The pieces of a write of `length` bytes at logical byte `at` of `count` chunks of `chunk` bytes at `stride`**:
+/// `(physical offset, offset in the bytes, length)`, each inside one chunk, in order; `None` past the last chunk.
+fn strided_pieces(
+    (chunk, stride, count): (usize, usize, usize),
+    at: usize,
+    length: usize,
+) -> Option<Vec<(usize, usize, usize)>> {
+    if chunk == 0 || at.checked_add(length)? > chunk.checked_mul(count)? {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(length / chunk + 2);
+    let mut done = 0;
+    while done < length {
+        let logical = at + done;
+        let within = logical % chunk;
+        let take = (chunk - within).min(length - done);
+        pieces.push((logical / chunk * stride + within, done, take));
+        done += take;
+    }
+    Some(pieces)
 }
 
 impl Landing {
@@ -952,12 +998,36 @@ impl Landing {
         match self {
             Self::Card(buffer) => buffer.len(),
             Self::Host(bytes) => bytes.len(),
+            Self::Strided(strided) => strided.chunk * strided.count,
         }
     }
 
     fn write(&mut self, at: u64, bytes: &[u8], name: &str) -> R<()> {
         let at = usize::try_from(at).map_err(|_| EngineError(format!("{name}: past usize")))?;
         match self {
+            Self::Strided(strided) => {
+                let pieces = strided_pieces(
+                    (strided.chunk, strided.stride, strided.count),
+                    at,
+                    bytes.len(),
+                )
+                .ok_or_else(|| {
+                    EngineError(format!(
+                        "{name} at {at}: {} bytes past its {} chunks of {}",
+                        bytes.len(),
+                        strided.count,
+                        strided.chunk
+                    ))
+                })?;
+                for (physical, from, length) in pieces {
+                    strided
+                        .buffer
+                        .alias(physical, length)
+                        .and_then(|window| window.write(&bytes[from..from + length]))
+                        .map_err(|error| EngineError(format!("{name} at {at}: {error}")))?;
+                }
+                Ok(())
+            }
             Self::Card(buffer) => buffer
                 .alias(at, bytes.len())
                 .and_then(|window| window.write(bytes))
@@ -1423,6 +1493,48 @@ impl WeightFill {
         self.add(name, destination)
     }
 
+    /// **Names `count` chunks of `chunk` bytes of `buffer`, the first at `offset` and each `stride` bytes past the one
+    /// before, as a destination of `name`**, one output: the tensor's bytes in its form, cut into chunks in order (the
+    /// rows of one expert's gate, each beside that expert's up rows, which another destination names at the chunk's
+    /// end).
+    ///
+    /// # Errors
+    /// A range outside the buffer, a chunk past its stride, a form that splits, a name pulled two ways.
+    pub(crate) fn name_strided(
+        &mut self,
+        name: &str,
+        buffer: &DeviceBuffer,
+        (offset, chunk, stride, count): (usize, usize, usize, usize),
+        (product, pull): (WeightForm, Pull),
+    ) -> R<()> {
+        if product.split_row_bytes().is_some() {
+            return Err(EngineError(format!("{name}: {product:?} has scales apart")));
+        }
+        if chunk == 0 || chunk > stride || count == 0 {
+            return Err(EngineError(format!(
+                "the destination of {name}: {count} chunks of {chunk} bytes at a stride of {stride}"
+            )));
+        }
+        let span = (count - 1) * stride + chunk;
+        let into = buffer
+            .alias(offset, span)
+            .map_err(|error| EngineError(format!("the destination of {name}: {error}")))?;
+        self.add(
+            name,
+            Destination::new(
+                Landing::Strided(Strided {
+                    buffer: into,
+                    chunk,
+                    stride,
+                    count,
+                }),
+                None,
+                product,
+                pull,
+            ),
+        )
+    }
+
     /// **Names `length` bytes of host memory as a destination of `name`**, taken by [`Self::take_host`] once filled.
     ///
     /// # Errors
@@ -1449,7 +1561,7 @@ impl WeightFill {
             .iter_mut()
             .find_map(|destination| match &mut destination.into {
                 Landing::Host(bytes) => Some(std::mem::take(bytes)),
-                Landing::Card(_) => None,
+                Landing::Card(_) | Landing::Strided(_) => None,
             })
     }
 
@@ -1844,6 +1956,67 @@ mod tests {
             ),
             (5, vec![1_u8, 2, 3])
         );
+    }
+
+    /// **A `Q8_0` matrix whose rows are not whole tiles is padded to the tile with zero rows at its last run**: a
+    /// 20-row matrix cut as its first 16 rows and its last 4 places the 32 rows' repack of the 20 rows and 12 zero
+    /// rows, and its scales the 20 rows' then zeros; a K-quant form's short run is still refused.
+    ///
+    /// **Mutation.** Refuse the short run as before: the last run is not placed.
+    #[test]
+    fn a_q8_matrix_short_of_a_tile_is_padded_at_its_last_run() {
+        let k = 256;
+        let product = WeightForm::Q8Tiles { k };
+        let transform = UnitTransform {
+            layout: RowLayout::Rows,
+            product,
+        };
+        let row = transform.row_bytes().expect("a row") as usize;
+        // Q8_0 blocks with a finite scale: the scale's two bytes, then 32 codes
+        let mut tensor = rows(row, 20);
+        for block in tensor.chunks_mut(34) {
+            block[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        }
+        let mut padded = tensor.clone();
+        padded.resize(32 * row, 0);
+        let (codes, scales) = split_q8_0(&padded);
+        let whole = q8_gemm::q8_tile_major_repack(&codes, 32, k as usize);
+        let first = transform
+            .of_units(0, &tensor[..16 * row], None)
+            .expect("a tile");
+        assert_eq!(data(first).1, whole[..16 * k as usize]);
+        let last = transform
+            .of_units((16 * row) as u64, &tensor[16 * row..], None)
+            .expect("the last rows, padded");
+        let (at, bytes) = last.scale.clone().expect("scales");
+        assert_eq!(at, 16 * u64::from(k) / 32 * 4);
+        let scale_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(*bytes, scale_bytes[16 * k as usize / 32 * 4..]);
+        assert_eq!(data(last).1, whole[16 * k as usize..]);
+        let kquant = UnitTransform {
+            layout: RowLayout::Rows,
+            product: WeightForm::Q4kTiles { k },
+        };
+        let krow = kquant.row_bytes().expect("a row") as usize;
+        assert!(kquant.of_units(0, &rows(krow, 4), None).is_err());
+    }
+
+    /// **A strided destination lays its chunks at the stride**: a write across a chunk's end lands its two pieces at
+    /// their chunks' places, and a write past the last chunk is refused.
+    ///
+    /// **Mutation.** Lay the chunks end to end: the second piece lands at the first chunk's end.
+    #[test]
+    fn a_strided_destination_cuts_a_write_at_its_chunks() {
+        let strided = |count| (4, 10, count);
+        assert_eq!(
+            strided_pieces(strided(3), 2, 7),
+            Some(vec![(2, 0, 2), (10, 2, 4), (20, 6, 1)])
+        );
+        assert_eq!(
+            strided_pieces(strided(3), 0, 12),
+            Some(vec![(0, 0, 4), (10, 4, 4), (20, 8, 4)])
+        );
+        assert_eq!(strided_pieces(strided(2), 6, 3), None);
     }
 
     /// The whole tensor's codes and scales in `form`, as the engines' whole road writes them from a source read whole.
@@ -2246,7 +2419,7 @@ mod tests {
             .iter()
             .map(|d| match &d.into {
                 Landing::Host(bytes) => bytes.clone(),
-                Landing::Card(_) => Vec::new(),
+                Landing::Card(_) | Landing::Strided(_) => Vec::new(),
             })
             .collect();
         assert!(
@@ -2261,7 +2434,7 @@ mod tests {
             .iter()
             .map(|d| match &d.into {
                 Landing::Host(bytes) => bytes.clone(),
-                Landing::Card(_) => Vec::new(),
+                Landing::Card(_) | Landing::Strided(_) => Vec::new(),
             })
             .collect()
     }

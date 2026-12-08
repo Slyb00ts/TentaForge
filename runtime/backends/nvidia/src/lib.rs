@@ -93,6 +93,10 @@ mod post_norm_step;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod whisper_step;
 
+// the `qwen4-exp` stream engine (TF-P02-140 F2a)
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod stream;
+
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod engine;
 
