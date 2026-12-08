@@ -1105,6 +1105,20 @@ impl NativePrefillEngine {
             .then_some((word, widest))
     }
 
+    /// **Whether `seat` holds blocks below the card** (its own oldest blocks spilled to the host store: a lone prompt
+    /// past the card's pool). Its room for a joined word is what its own spills leave past one word's keep tail, so a
+    /// joined pass is refused there pass after pass (a 120K prompt's 420 refused pairs,
+    /// `evidence/TF-P02-104/gemma4-31b-amd-wide-wave-served-20261208.md`); such a seat is offered no joined pass.
+    pub(crate) fn seat_below_the_card(&self, seat: usize) -> bool {
+        seat < self.sequences
+            && (0..self.pool.lanes.lanes()).any(|lane| {
+                self.pool
+                    .table
+                    .holds_store_blocks(self.pool.lanes.region(seat, lane))
+                    .unwrap_or(false)
+            })
+    }
+
     /// **[`Self::prefill_span`] for Gemma 4**: the prompt `tokens` at `base` of the selected seat as one step of the
     /// program (it runs a prompt of any length in its own waves), no written block of a published prefix overwritten,
     /// the last row answered where `decide` asks for it.
