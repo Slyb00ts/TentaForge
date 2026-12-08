@@ -3187,6 +3187,9 @@ struct ScriptedSteps {
     pub(crate) one_move_at_a_time: bool,
     /// **A move pool that takes no export at all** (its chunks short): the image's length is read, then nothing moves.
     pub(crate) refuses_exports: bool,
+    /// **Handles that move no image** (an AMD tensor group's before its group image): an export's query answers no length,
+    /// so nothing is read and nothing moves ([`crate::execute::ModelStepExecutor::export_found_no_image`]).
+    pub(crate) exports_no_image: bool,
     /// **The next decode steps the pool has no room for** (a backend's records short), each refused before it runs.
     pub(crate) short_steps: usize,
     /// **The next decode steps cut short for room after they began** (a backend's `PARTIAL` with a record of a
@@ -3567,6 +3570,7 @@ impl ScriptedSteps {
             virtual_time: None,
             one_move_at_a_time: false,
             refuses_exports: false,
+            exports_no_image: false,
             short_steps: 0,
             cut_steps: 0,
             short_prefills: 0,
@@ -5527,6 +5531,10 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             .any(|(moving, ..)| *moving == handle)
     }
 
+    fn export_found_no_image(&self) -> bool {
+        self.exports_no_image
+    }
+
     fn moves_in_flight(&self) -> bool {
         !self.async_moves.is_empty()
             || !self.async_seat_exports.is_empty()
@@ -5577,6 +5585,9 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
             || self.moving_prefix(handle)
             || (self.one_move_at_a_time && !self.async_moves.is_empty())
         {
+            return Ok(false);
+        }
+        if self.exports_no_image {
             return Ok(false);
         }
         let held = self
@@ -25462,6 +25473,56 @@ fn a_request_reasked_while_its_import_is_in_flight_waits_for_it() {
     }
     let answered = run_one(&mut world, &long_generation()).expect("answered from the warm seat");
     assert_eq!(answered.reused_prefix_tokens(), positions);
+}
+
+/// **A busy step's room road gives back a cached prefix whose handle moves no image** (AMD's Gemma 4 tensor group of
+/// 2026-12-08, `evidence/TF-P02-104/amd-group-room-road-20261208.md`: its export query answered zero, the host read "no
+/// move now" and neither demoted nor evicted, and a decode short of three blocks ended beside 352 cached ones): where the
+/// executor moves asynchronously but its handles move no image, the cached prefixes are dropped and the road answers room
+/// on its way; where an image would move but the move pool takes none now, they stay cached as before.
+///
+/// **Mutation.** Read a query that found no image as "no move now" (`Leaving::Synchronous`): nothing is dropped and the
+/// road answers no room.
+#[test]
+fn a_busy_steps_room_road_gives_back_a_prefix_that_moves_no_image() {
+    let mut steps = ScriptedSteps::new(vec![0; 64])
+        .sharing_blocks()
+        .budgeted(100_000);
+    steps.moves_async = true;
+    // a move pool that takes no export now: the image is read and would be kept, so it is "later"
+    steps.refuses_exports = true;
+    let mut world = tiered_world(
+        steps,
+        crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+    );
+    run_one(&mut world, &long_generation()).expect("the first prompt is answered");
+    run_one(&mut world, &unrelated_generation()).expect("the second prompt is answered");
+    let cached = world.runtime.cached_room_for_test(1_000);
+    let gap = cached.iter().map(|(_, freed)| *freed).sum();
+    assert!(gap > 0, "no cached room to give");
+    world.runtime.give_cached_room_for_a_busy_step_for_test(gap);
+    assert!(
+        share_words(&world, "drop").is_empty(),
+        "a prefix whose image would move was dropped"
+    );
+    // the same prefixes on handles that move no image: given back, their room on its way
+    {
+        let mut steps = world.steps.borrow_mut();
+        steps.refuses_exports = false;
+        steps.exports_no_image = true;
+    }
+    assert!(
+        world.runtime.give_cached_room_for_a_busy_step_for_test(gap),
+        "the road answered no room"
+    );
+    let dropped = share_words(&world, "drop");
+    assert!(
+        cached
+            .iter()
+            .all(|(handle, _)| dropped.iter().any(|(gone, ..)| gone == handle)),
+        "a prefix that moves no image was kept: {dropped:?} of {cached:?}"
+    );
+    assert!(share_words(&world, "enqueue-export").is_empty());
 }
 
 /// **An export in flight counts as room on its way only for `ROOM_MOVE_PATIENCE`** (AMD's RAM cell of 2026-11-18: one export

@@ -4236,10 +4236,38 @@ pub(crate) fn cache_catalogue() -> &'static [tenta_backend_amd::kernels::catalog
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, MixedRoundsDeclaration, MixedScope, decide_mixed_rounds, mixed_rounds_declared,
-        nvidia_mixed_proven, weights_the_backend_answered,
+        Backend, MixedRoundsDeclaration, MixedScope, busy_has_no_effect, decide_mixed_rounds,
+        mixed_rounds_declared, nvidia_mixed_proven, weights_the_backend_answered,
     };
     use tenta_serving::concurrent::MixedRounds;
+
+    /// **AMD's ordinary `BUSY` has no effect on one card, on an in-process group of seats that do not rewind and on an
+    /// in-process Gemma 4 group** (its ranks rehearse every pass that maps a new block before any rank meets, so a room
+    /// shortfall moves nothing on any rank), and stays uncertain on a span by layers, another dense group whose seats
+    /// rewind, and a member across processes.
+    ///
+    /// **Mutation.** Drop the Gemma 4 arm (a group of rewinding seats answers uncertain again, the 400 and fence of
+    /// `evidence/TF-P02-104/amd-group-room-road-20261208.md`), or let it reach a span by layers: this fails.
+    #[test]
+    fn amds_busy_has_no_effect_on_a_gemma4_group_and_nowhere_new() {
+        let none = tenta_serving::BusyWithoutEffect::NONE;
+        let both = tenta_serving::BusyWithoutEffect {
+            steps: true,
+            prefill: true,
+        };
+        // one card, whatever the model
+        assert_eq!(busy_has_no_effect(Backend::Amd, (1, 1), (true, false), false), both);
+        assert_eq!(busy_has_no_effect(Backend::Amd, (1, 1), (true, true), false), both);
+        // an in-process group: a recurrent (mixed) model's, and a Gemma 4 group whose seats rewind
+        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (false, false), false), both);
+        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (true, true), false), both);
+        // another dense group whose seats rewind, and a span by layers (one rank over two cards), Gemma 4's too
+        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (true, false), false), none);
+        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 1), (true, true), false), none);
+        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 1), (true, false), false), none);
+        // a member across processes, Gemma 4's too
+        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (true, true), true), none);
+    }
 
     /// **A backend's answer of the weights it uploads replaces the host's figure** (ABI 57): zero is the manifest's arena
     /// (no answer, the host's own figure stands), a figure above zero is taken with the host-resident part added back.

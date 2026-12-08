@@ -21493,6 +21493,12 @@ impl ExecutorFlowRuntime {
             .expect("the spill was asked")
     }
 
+    /// [`Self::give_cached_room_for_a_busy_step`], for a test.
+    #[cfg(test)]
+    pub(crate) fn give_cached_room_for_a_busy_step_for_test(&self, gap: usize) -> bool {
+        self.give_cached_room_for_a_busy_step(gap)
+    }
+
     /// The cached prefixes the request's room road would choose for `gap` blocks, for a test ([`Self::cached_room`]).
     #[cfg(test)]
     pub(crate) fn cached_room_for_test(&self, gap: usize) -> Vec<(u64, usize)> {
