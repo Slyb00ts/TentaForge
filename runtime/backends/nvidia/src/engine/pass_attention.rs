@@ -12,7 +12,8 @@
 use super::{EngineError, FlashDecode, R, f, kv_stream, rows_of, write_target};
 use crate::driver::{Arg, DeviceBuffer, Function, Stream};
 use crate::emitter::kernels::{
-    attention, kv_e4m3, paged_flash, paged_flash_decode, paged_flash_split,
+    attention, gemma4_kernels::ActivationBlocks, kv_e4m3, paged_flash, paged_flash_decode,
+    paged_flash_split,
 };
 use crate::kernel::Target;
 use std::cell::Cell;
@@ -25,9 +26,9 @@ const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
 /// split records' workspace and the output rows, the heads and widths, the pass's rows (`m`, `tokens_per` a seat, the
 /// pass's first positions) and the decode grid. `gate` is the hybrid's gated combine (its gated output and its gate
 /// rows), `prompt_tiles` whether a prompt pass's rows take the tile kernel (a pass of more than one row a seat that no
-/// verify or runs plan writes), `quantized` the output product's quantised rows (codes, block scales, block sums) that
-/// the combine of an ungated pass with no tiles and no ring writes in place of the output, where the kernels hold that
-/// combine. The cuts and the summation order follow the rows' own lengths, the pass's first
+/// verify or runs plan writes), `quantized` the output product's quantised rows ([`QuantisedRows`]) that the combine of
+/// an ungated pass with no ring writes in place of the output, where `fd` holds that combine (the K-quant rows only
+/// where the pass takes no tiles). The cuts and the summation order follow the rows' own lengths, the pass's first
 /// positions, the ring's spans and the engine's own constants: the card's `target` (its split rule), the decode plan in
 /// `fd`, the workspace `work` and the decode grid. A caller fills those from the engine and the card, never from the
 /// batch. `scale` multiplies the scores (`1 / sqrt(head_dim)`, or 1 for Gemma 4's unscaled scores); `place`, where
@@ -53,9 +54,47 @@ pub(crate) struct PassAttention<'a> {
     pub(crate) decode_grid: &'a Cell<u32>,
     pub(crate) launched_grid: &'a Cell<u32>,
     pub(crate) prompt_tiles: bool,
-    pub(crate) quantized: Option<(&'a DeviceBuffer, &'a DeviceBuffer, &'a DeviceBuffer)>,
+    pub(crate) quantized: Option<QuantisedRows<'a>>,
     pub(crate) scale: f32,
     pub(crate) place: Option<WindowedPlace>,
+}
+
+/// **The output product's quantised rows a combine writes** in place of the attention's `f32` rows, the kind
+/// `FlashDecode::combine_quantized` was built for.
+#[derive(Clone, Copy)]
+pub(crate) enum QuantisedRows<'a> {
+    /// The K-quant quantiser's codes, block scales and block sums (`paged_flash_combine_quantize_f32`, no window).
+    Kquant([&'a DeviceBuffer; 3]),
+    /// The output product's activations in `paged_flash_combine_blocks_windowed_f32`'s form: `x_codes` and `x_blocks`,
+    /// a windowed place's only.
+    Blocks(ActivationBlocks, [&'a DeviceBuffer; 2]),
+}
+
+/// The rows `[first, first + count)` of a combine's activations `buffers` in `kind`'s form, rows `width` values.
+fn block_views<'b>(
+    kind: ActivationBlocks,
+    [codes, scales]: [&'b DeviceBuffer; 2],
+    width: usize,
+    first: usize,
+    count: usize,
+) -> R<[crate::driver::DeviceView<'b>; 2]> {
+    let (code_bytes, scale_bytes) = kind.row_bytes(width);
+    Ok([
+        byte_rows(codes, code_bytes, first, count)?,
+        byte_rows(scales, scale_bytes, first, count)?,
+    ])
+}
+
+/// The rows `[first, first + count)` of `buffer`, `bytes` a row.
+fn byte_rows(
+    buffer: &DeviceBuffer,
+    bytes: usize,
+    first: usize,
+    count: usize,
+) -> R<crate::driver::DeviceView<'_>> {
+    buffer
+        .view(first * bytes, count * bytes)
+        .map_err(super::fail)
 }
 
 /// **A layer's place in a position-major pool and the window its rows see** (`tenta_pool_runtime::KvRows`, Gemma 4's
@@ -91,9 +130,9 @@ impl PassAttention<'_> {
         if streamed {
             return Err("a streamed pass reads no windowed layer of a position-major pool".into());
         }
-        if self.gate.is_some() || self.quantized.is_some() {
+        if self.gate.is_some() || matches!(self.quantized, Some(QuantisedRows::Kquant(_))) {
             return Err(
-                "a windowed layer of a position-major pool takes no gated or quantised combine"
+                "a windowed layer of a position-major pool takes no gated or K-quant combine"
                     .into(),
             );
         }
@@ -373,7 +412,27 @@ impl PassAttention<'_> {
             let cc = paged_flash_split::paged_flash_combine_launch_config(count, q_heads, head_dim)
                 .ok_or("flash decode combine launch")?;
             let records = work_of(first_row, rows)?;
-            if let (true, Some(combine), Some((xq, xd, xa))) =
+            if let (true, Some(combine), Some(QuantisedRows::Blocks(kind, buffers))) =
+                (fused, &fd.combine_quantized, self.quantized)
+            {
+                let [codes, scales] = block_views(kind, buffers, width, first_row, rows)?;
+                let mut args = vec![
+                    Arg::View(&records),
+                    Arg::View(&v_len),
+                    Arg::View(&codes),
+                    Arg::View(&scales),
+                ];
+                args.extend([
+                    Arg::U32(q_heads),
+                    Arg::U32(plan.splits),
+                    Arg::U32(plan.split),
+                    Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(q_heads),
+                ]);
+                args.extend(self.combine_tail(0));
+                combine.launch(cc.grid, cc.block, 0, &args, Some(stream))?;
+            } else if let (true, Some(combine), Some(QuantisedRows::Kquant([xq, xd, xa]))) =
                 (fused, &fd.combine_quantized, self.quantized)
             {
                 // the rows' blocks of the quantised arrays: `width / 32` blocks and `width` bytes a row
@@ -440,7 +499,8 @@ impl PassAttention<'_> {
     /// **The attention of a pass in which every row has the bits of the one-row decode attention of its own length**: a
     /// prompt pass's rows in tiles of 64 that share their keys and values where the decode attention keeps its base
     /// split, the others row by row, over the rows `[lo, hi)` of the pass (a round of a streamed step, or every row).
-    /// Answers whether the combine wrote the quantised rows (`quantized`) in place of the output.
+    /// Answers whether the combines wrote the quantised rows (`quantized`) in place of the output: every combine of the
+    /// pass or none.
     ///
     /// # Errors
     /// As [`Self::decode_rows`].
@@ -474,13 +534,26 @@ impl PassAttention<'_> {
         // an ungated pass reads no gate rows and writes no gated output
         let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
         let (lo, hi) = ring.map_or((0, m), |ring| ring.rows);
+        // the activation blocks' combine is the windowed build, so a windowed place's alone
+        let quantized = match self.quantized {
+            Some(QuantisedRows::Kquant(_)) => true,
+            Some(QuantisedRows::Blocks(..)) => self.place.is_some(),
+            None => false,
+        };
+        let fused_by = |quantized: bool| {
+            ring.is_none() && gate.is_none() && quantized && fd.combine_quantized.is_some()
+        };
         let Some(tiles) = fd.prompt_tiles.as_ref().filter(|_| prompt_tiles) else {
-            let fused = ring.is_none()
-                && gate.is_none()
-                && self.quantized.is_some()
-                && fd.combine_quantized.is_some();
+            let fused = fused_by(quantized);
             self.decode_rows(k_pool, v_pool, (lo, hi), ring, fused)?;
             return Ok(fused);
+        };
+        // a pass of tiles writes the activation blocks alone (the K-quant combine has no tile road)
+        let blocks = match self.quantized {
+            Some(QuantisedRows::Blocks(kind, buffers)) if fused_by(quantized) => {
+                Some((kind, buffers))
+            }
+            _ => None,
         };
         let width = (q_heads * head_dim) as usize;
         let bases = self.bases(k_pool, v_pool, ring.is_some())?;
@@ -501,7 +574,7 @@ impl PassAttention<'_> {
                 paged_flash_split::PromptAttentionRun::Rows { first_row, rows } => {
                     let (from, to) = (first_row.max(lo), (first_row + rows).min(hi));
                     if from < to {
-                        self.decode_rows(k_pool, v_pool, (from, to), ring, false)?;
+                        self.decode_rows(k_pool, v_pool, (from, to), ring, blocks.is_some())?;
                     }
                 }
                 paged_flash_split::PromptAttentionRun::Tiles {
@@ -849,7 +922,26 @@ impl PassAttention<'_> {
                             head_dim,
                         )
                         .ok_or("flash decode combine launch")?;
-                        if let (true, Some(combine_gated)) = (gated, &fd.combine_gated) {
+                        if let (Some((kind, buffers)), Some(combine)) =
+                            (blocks, &fd.combine_quantized)
+                        {
+                            let [codes, scales] =
+                                block_views(kind, buffers, width, first, count_rows)?;
+                            let mut args = vec![
+                                Arg::View(&records),
+                                Arg::View(&v_len),
+                                Arg::View(&codes),
+                                Arg::View(&scales),
+                                Arg::U32(q_heads),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0),
+                                Arg::U32(head_first),
+                                Arg::U32(heads),
+                            ];
+                            args.extend(self.combine_tail(first_split));
+                            combine.launch(cc.grid, cc.block, 0, &args, Some(stream))?;
+                        } else if let (true, Some(combine_gated)) = (gated, &fd.combine_gated) {
                             combine_gated.launch(
                                 cc.grid,
                                 cc.block,
@@ -888,7 +980,7 @@ impl PassAttention<'_> {
                 }
             }
         }
-        Ok(false)
+        Ok(blocks.is_some())
     }
 }
 

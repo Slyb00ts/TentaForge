@@ -22,6 +22,7 @@
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
+use super::gemma4_kernels::ActivationBlocks;
 use super::paged_flash::{
     AttentionAccumulate, E4m3Stage, E4m3TileStage, PAGED_FLASH_ROWS, PAGED_FLASH_WIDE_HEAD,
     RecordColumns, emit_half_rescale, emit_half_saturate, emit_half_to_f32, emit_half_widen,
@@ -2123,6 +2124,31 @@ pub fn paged_flash_combine_quantize_f32(
     )
 }
 
+/// Builds `paged_flash_combine_{q8,mx,out}_f32_d{head_dim}_win`: [`paged_flash_combine_windowed_f32`] whose output
+/// row is written in `blocks`' form for the output product, by the row kernels' own instructions
+/// ([`super::gemma4_kernels::emit_activation`]): a warp of the combine holds one 32-value block of a head, and the
+/// combined values are exactly the `f32`s the plain kernel stores, so the chain combine -> quantise is one launch with
+/// the same bytes. Parameters `partial`, `lens`, `x_codes`, `x_blocks`, then the windowed combine's; the arrays are
+/// offset by the caller to the launch's first row, a row `q_heads * head_dim` values ([`ActivationBlocks::row_bytes`]).
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the windowed combine does not serve or one that is not a multiple of 32,
+/// or a builder error.
+pub fn paged_flash_combine_blocks_windowed_f32(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+    blocks: ActivationBlocks,
+) -> Result<PtxKernel, EmitError> {
+    combine_kernel(
+        target,
+        head_dim,
+        CombineOutput::Blocks(blocks),
+        true,
+        RecordColumns::of(accumulate),
+    )
+}
+
 /// Builds `paged_flash_combine_gated_f32_d{head_dim}`: [`paged_flash_combine_f32`] followed by `sigmoid_mul_f32` of its
 /// output with the attention gate, the combined row never stored. Parameters `partial`, `lens`, `out` (the gated row),
 /// `gate`, `q_heads`, `splits`, `split`, `row_base`; the gate is `[row][q_heads * head_dim]` as the output.
@@ -2149,6 +2175,7 @@ enum CombineOutput {
     Plain,
     Gated,
     Quantised,
+    Blocks(ActivationBlocks),
 }
 
 /// The combine of records of `record` columns (the builders pass the accumulation's own, [`RecordColumns::of`]).
@@ -2161,13 +2188,18 @@ fn combine_kernel(
 ) -> Result<PtxKernel, EmitError> {
     let gated = output == CombineOutput::Gated;
     let quantised = output == CombineOutput::Quantised;
-    if quantised && !head_dim.is_multiple_of(32) {
+    let blocks = match output {
+        CombineOutput::Blocks(blocks) => Some(blocks),
+        _ => None,
+    };
+    if (quantised || blocks.is_some()) && !head_dim.is_multiple_of(32) {
         return Err(EmitError::BadOperand(
             "a quantised combine needs a head width that is a multiple of 32 (a quantiser block lies in one head)",
         ));
     }
     // heads of 512 take the plain combine, with a window or without
-    let wide_plain = head_dim == PAGED_FLASH_WIDE_HEAD && output == CombineOutput::Plain;
+    let wide_plain = head_dim == PAGED_FLASH_WIDE_HEAD
+        && matches!(output, CombineOutput::Plain | CombineOutput::Blocks(_));
     if !paged_flash_supports(head_dim) && !wide_plain {
         return Err(EmitError::BadOperand(
             "head_dim must be a multiple of 16 from 64 to 256, a multiple of 32 past 144, or 512 for the plain combine",
@@ -2178,6 +2210,11 @@ fn combine_kernel(
     let name = match output {
         CombineOutput::Gated => format!("paged_flash_combine_gated_f32_d{d}{rec}"),
         CombineOutput::Quantised => format!("paged_flash_combine_quantize_f32_d{d}{rec}"),
+        CombineOutput::Blocks(blocks) => format!(
+            "paged_flash_combine_{}_f32_d{d}{rec}{}",
+            blocks.mark(),
+            if windowed { "_win" } else { "" }
+        ),
         CombineOutput::Plain => format!(
             "paged_flash_combine_f32_d{d}{rec}{}",
             if windowed { "_win" } else { "" }
@@ -2193,6 +2230,8 @@ fn combine_kernel(
     }
     let pointers: &[&str] = if quantised {
         &["partial", "lens", "xq", "xd", "xa"]
+    } else if blocks.is_some() {
+        &["partial", "lens", "x_codes", "x_blocks"]
     } else {
         &["partial", "lens", "out"]
     };
@@ -2217,10 +2256,14 @@ fn combine_kernel(
         k.param("first_split", ArgKind::U32)?;
     }
     let (partial, lens) = (k.ld_param("partial")?, k.ld_param("lens")?);
-    let out = if quantised {
+    let out = if quantised || blocks.is_some() {
         None
     } else {
         Some(k.ld_param("out")?)
+    };
+    let block_out = match blocks {
+        Some(blocks) => Some((blocks, k.ld_param("x_codes")?, k.ld_param("x_blocks")?)),
+        None => None,
     };
     let quant_out = if quantised {
         Some([k.ld_param("xq")?, k.ld_param("xd")?, k.ld_param("xa")?])
@@ -2440,6 +2483,21 @@ fn combine_kernel(
             d,
             quant_out,
         );
+    } else if let Some((blocks, codes, records)) = block_out {
+        // a warp is one block: 32 columns of one head (the width a multiple of 32); the row kernels' row is a head
+        // here, `head_dim` values
+        let (lane, unit, width) = (r(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("and.b32 {lane}, {j}, 31;"));
+        k.line(format!("mad.lo.u32 {unit}, {row}, {q_heads}, {head};"));
+        k.line(format!("mov.u32 {width}, {d};"));
+        super::gemma4_kernels::emit_activation(
+            &mut k,
+            blocks,
+            num,
+            lane,
+            [codes, records],
+            [unit, width, j],
+        )?;
     } else if let Some(out) = out {
         k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {out};"));
         k.line(format!("st.global.f32 [{a}], {num};"));
@@ -6354,6 +6412,203 @@ mod flash_order {
             at.map(|i| &a[i]),
             at.map(|i| &b[i])
         );
+    }
+
+    /// **The combine that writes the output product's activations** (`paged_flash_combine_blocks_windowed_f32`, Gemma
+    /// 4's road) holds, byte for byte, the plain windowed combine followed by the product's own quantiser
+    /// (`mxfp4_quantize_f32`, `q4_0_quantize_f32`): over random records of both column kinds, heads of 256 and 512,
+    /// rows under and past a window, the records held from a first split above zero, the heads in two launches of a
+    /// head group each as the tile road launches them, a NaN column and a huge one.
+    #[test]
+    #[ignore = "opens card 0"]
+    #[allow(clippy::too_many_lines)]
+    fn the_combine_writing_activation_blocks_equals_the_combine_and_its_quantiser() {
+        use crate::emitter::kernels::{mxfp4_quantize, q4_0_gemm};
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let t = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let mut load = |k: Result<PtxKernel, EmitError>| {
+            load_kernel(&card, k.expect("builds"), &mut keep).expect("loads")
+        };
+        let quantisers = [
+            (
+                ActivationBlocks::Mxfp4,
+                load(mxfp4_quantize::mxfp4_quantize_f32(t)),
+            ),
+            (ActivationBlocks::Q8, load(q4_0_gemm::q4_0_quantize_f32(t))),
+        ];
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let read = |b: &crate::driver::DeviceBuffer, len: usize| {
+            let mut bytes = vec![0u8; len];
+            b.read(&mut bytes).expect("read");
+            bytes
+        };
+        let (m, q_heads, splits, split) = (37u32, 8u32, 6u32, 64u32);
+        let group = 4u32;
+        let mut checked = 0usize;
+        for d in [256u32, PAGED_FLASH_WIDE_HEAD] {
+            for columns in [RecordColumns::F32, RecordColumns::Half] {
+                for (window, first_split) in [(0u32, 0u32), (150, 0), (150, 2)] {
+                    let mut rng =
+                        Rng(0x00c0_ffee ^ u64::from(d) << 4 ^ u64::from(window + first_split));
+                    let words = record_floats(d, columns) as usize;
+                    let held = (splits - first_split) as usize;
+                    let lens: Vec<u32> = (0..m)
+                        .map(|r| {
+                            1 + (((rng.unit() + 1.0) * 0.5 * (splits * split) as f32) as u32 + r)
+                                % (splits * split)
+                        })
+                        .collect();
+                    let lens_d = up(&lens
+                        .iter()
+                        .flat_map(|l| l.to_le_bytes())
+                        .collect::<Vec<u8>>());
+                    // one workspace a head group: (row, head of the group, held split) records
+                    let records: Vec<_> = (0..q_heads / group)
+                        .map(|g| {
+                            let mut bytes =
+                                Vec::with_capacity(m as usize * group as usize * held * words * 4);
+                            for record in 0..m as usize * group as usize * held {
+                                let mut words_of = vec![0u8; words * 4];
+                                let (mx, l) = (rng.unit() * 6.0, 0.5 + (rng.unit() + 1.0));
+                                words_of[..4].copy_from_slice(&mx.to_le_bytes());
+                                words_of[4..8].copy_from_slice(&l.to_le_bytes());
+                                for c in 0..d as usize {
+                                    let mut v = rng.unit() * 3.0;
+                                    // a huge column, and a NaN, in a few records
+                                    if record % 97 == 5 && c == 40 {
+                                        v = 6.0e4;
+                                    }
+                                    if record % 131 == 7 && c == 70 && g == 1 {
+                                        v = f32::NAN;
+                                    }
+                                    match columns {
+                                        RecordColumns::F32 => words_of[16 + 4 * c..20 + 4 * c]
+                                            .copy_from_slice(&v.to_le_bytes()),
+                                        RecordColumns::Half => {
+                                            let h = if v.is_nan() { 0x7e00 } else { half(v) };
+                                            words_of[16 + 2 * c..18 + 2 * c]
+                                                .copy_from_slice(&h.to_le_bytes());
+                                        }
+                                    }
+                                }
+                                bytes.extend_from_slice(&words_of);
+                            }
+                            up(&bytes)
+                        })
+                        .collect();
+                    let width = (q_heads * d) as usize;
+                    let launch =
+                        |combine: &crate::driver::Function,
+                         outs: &[&crate::driver::DeviceBuffer]| {
+                            for (g, records) in records.iter().enumerate() {
+                                let cc = paged_flash_combine_launch_config(m, group, d)
+                                    .expect("combine launch");
+                                let mut args = vec![Arg::Ptr(records), Arg::Ptr(&lens_d)];
+                                args.extend(outs.iter().map(|b| Arg::Ptr(b)));
+                                args.extend([
+                                    Arg::U32(q_heads),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0),
+                                    Arg::U32(g as u32 * group),
+                                    Arg::U32(group),
+                                    Arg::U32(window),
+                                    Arg::U32(first_split),
+                                ]);
+                                combine
+                                    .launch(cc.grid, cc.block, 0, &args, None)
+                                    .expect("combine");
+                            }
+                            card.synchronize().expect("sync");
+                        };
+                    let plain = load(paged_flash_combine_windowed_f32(
+                        t,
+                        d,
+                        match columns {
+                            RecordColumns::F32 => AttentionAccumulate::F32,
+                            RecordColumns::Half => AttentionAccumulate::F16,
+                        },
+                    ));
+                    let out = up(&vec![0u8; m as usize * width * 4]);
+                    launch(&plain, &[&out]);
+                    for (blocks, quantiser) in &quantisers {
+                        let (code_bytes, block_bytes) = blocks.row_bytes(width);
+                        let (code_len, block_len) =
+                            (m as usize * code_bytes, m as usize * block_bytes);
+                        let (codes_a, blocks_a) =
+                            (up(&vec![0x5a; code_len]), up(&vec![0x5a; block_len]));
+                        let config = match blocks {
+                            ActivationBlocks::Mxfp4 => {
+                                mxfp4_quantize::launch_config(width as u32, m).expect("launch")
+                            }
+                            _ => {
+                                q4_0_gemm::quantize_launch_config(width as u32, m).expect("launch")
+                            }
+                        };
+                        quantiser
+                            .launch(
+                                config.grid,
+                                config.block,
+                                0,
+                                &[
+                                    Arg::Ptr(&out),
+                                    Arg::Ptr(&codes_a),
+                                    Arg::Ptr(&blocks_a),
+                                    Arg::U32(width as u32),
+                                    Arg::U32(m),
+                                ],
+                                None,
+                            )
+                            .expect("quantiser");
+                        card.synchronize().expect("sync");
+                        let fused = load(paged_flash_combine_blocks_windowed_f32(
+                            t,
+                            d,
+                            match columns {
+                                RecordColumns::F32 => AttentionAccumulate::F32,
+                                RecordColumns::Half => AttentionAccumulate::F16,
+                            },
+                            *blocks,
+                        ));
+                        let (codes_b, blocks_b) =
+                            (up(&vec![0xa5; code_len]), up(&vec![0xa5; block_len]));
+                        launch(&fused, &[&codes_b, &blocks_b]);
+                        let what = format!(
+                            "d{d} {columns:?} window {window} first split {first_split} {blocks:?}"
+                        );
+                        identical(
+                            &read(&codes_a, code_len),
+                            &read(&codes_b, code_len),
+                            &format!("{what}: codes"),
+                        );
+                        identical(
+                            &read(&blocks_a, block_len),
+                            &read(&blocks_b, block_len),
+                            &format!("{what}: blocks"),
+                        );
+                        checked += code_len + block_len;
+                    }
+                    let mut outputs = vec![0u8; m as usize * width * 4];
+                    out.read(&mut outputs).expect("read");
+                    let nan = outputs
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|c| f32::from_le_bytes(**c).is_nan())
+                        .count();
+                    assert!(
+                        nan > 0,
+                        "d{d} {columns:?}: the NaN column reached no output"
+                    );
+                }
+            }
+        }
+        eprintln!("ACTIVATION COMBINE: {checked} bytes equal");
     }
 
     /// **Records of half columns answer the bits of `f32` columns** (half accumulators, sm_86's default): the decode

@@ -38,7 +38,9 @@ use crate::emitter::kernels::{
     paged_flash_split, rms_norm, rotary, sampled_pick,
 };
 use crate::engine::kv_stream::{KvStreamSide, StreamAttention};
-use crate::engine::pass_attention::{KeyAppend, KeyRows, PassAttention, layer_rounds, write_runs};
+use crate::engine::pass_attention::{
+    KeyAppend, KeyRows, PassAttention, QuantisedRows, layer_rounds, write_runs,
+};
 use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode, GgufSource, StepRow,
     WeightKind, WeightSource, e, f, fail, flash_decode_allocation, flash_decode_bytes,
@@ -3459,7 +3461,7 @@ impl DenseEngine {
                             decode_grid: &self.decode_grid,
                             launched_grid: &self.launched_grid,
                             prompt_tiles: per_seat > 1,
-                            quantized: Some((&b.xq, &b.xd, &b.xa)),
+                            quantized: Some(QuantisedRows::Kquant([&b.xq, &b.xd, &b.xa])),
                             scale: 1.0 / (head_dim as f32).sqrt(),
                             place: None,
                         }

@@ -32,8 +32,9 @@
 //! **Launches a pass**: the word gather, the entry norm, the per-layer projection (the matrix-vector product in
 //! launches of at most eight tokens below 17 tokens, one launch of the tiled product from 17, the same bits), the
 //! per-layer table's gather, the per-layer inputs and the two angle gathers. **A layer**: the query product (and the
-//! key and value products), the head preparation, the key/value write (an owning layer), the attention (the split
-//! kernels and their combine), the quantiser and the output product, the sandwich, the gate and up products, the
+//! key and value products), the head preparation (an owning layer's keys and values written at its place of the pools),
+//! the attention (the split kernels and their combine, which writes the output product's activations where the pass
+//! has no ring; else the quantiser after it) and the output product, the sandwich, the gate and up products, the
 //! `GeGLU`, the down product, the plain sandwich, the per-layer gate product, its `GeGLU`, the projection product and
 //! the scaled sandwich. **The cut** (a prompt pass reading each seat's last row): five row gathers, two angle gathers,
 //! the cut rows' norm, and the second per-layer projection and inputs over the layers past the skip (more than one row
@@ -61,7 +62,7 @@ use crate::emitter::kernels::{
     bf16_gemm, elementwise, embedding_gather, gemma4_head, gemma4_projection, greedy_pick,
     kquant_gemm, mxfp4_gemm, mxfp4_quantize, paged_flash_decode, paged_flash_split, q4_0_gemm,
 };
-use crate::engine::pass_attention::{PassAttention, WindowedPlace};
+use crate::engine::pass_attention::{PassAttention, QuantisedRows, WindowedPlace};
 use crate::engine::{
     BlockScaledKernel, CUDA_POOL_BLOCK_POSITIONS, EngineError, EngineLimits, FlashDecode,
     block_scaled_kernel, block_scaled_launch, e, f, fail, flash_decode_allocation,
@@ -189,7 +190,6 @@ struct Gemma4Kernels {
     geglu: Function,
     /// The head preparation by `(head width, owning)`.
     head_prep: BTreeMap<(u32, bool), Function>,
-    kv_write: Function,
     /// The per-layer inputs' kernels, none on a block without them.
     per_layer: Option<PerLayerKernels>,
     word_gather: Function,
@@ -285,8 +285,6 @@ struct Gemma4Buffers {
     query: DeviceBuffer,
     key: DeviceBuffer,
     value: DeviceBuffer,
-    key_half: DeviceBuffer,
-    value_half: DeviceBuffer,
     attention: DeviceBuffer,
     update: DeviceBuffer,
     gate: DeviceBuffer,
@@ -774,7 +772,7 @@ fn layer_lanes(rows: &KvRows, lanes: &KvLanes, layers: usize) -> R<Vec<(usize, u
 }
 
 /// **How Gemma 4's programs place a pool block** (ADR-0069 amendment of 2026-12-05): its attention (the windowed decode
-/// and prompt tile builds) and its key/value write take a table entry's bytes as one 64-bit product, so a pool reaches the
+/// and prompt tile builds) and its owning head preparation take a table entry's bytes as one 64-bit product, so a pool reaches the
 /// table's every block whatever its rows' pitch; `the_gemma4_programs_place_a_block_in_64_bits` reads their PTX for it.
 pub(crate) const GEMMA4_BLOCK_OFFSET: tenta_pool_runtime::BlockOffset =
     tenta_pool_runtime::BlockOffset::Bits64;
@@ -2162,6 +2160,20 @@ impl DenseEngine {
         } else {
             &b.full_angles
         };
+        let (table, origins) = (
+            rows.lanes.table(layer.lane)?,
+            rows.lanes.origins(layer.lane)?,
+        );
+        let [k_pool, v_pool] = &self.pools[layer.slot];
+        // an owning layer's keys and values written at its place of the pools (a shared layer reads none of it): the
+        // pools from the layer's offset, every layer's heads side by side at its place of a position-major row
+        // (`KvRows`), the placed attention's read
+        let at = if owns { layer.offset as usize * 2 } else { 0 };
+        let (keys, values_pool) = (
+            view(k_pool, at, k_pool.len() - at)?,
+            view(v_pool, at, v_pool.len() - at)?,
+        );
+        let (head_stride, slot_stride) = (head, gemma.pitch);
         launch(
             k.head_prep
                 .get(&(head, owns))
@@ -2176,51 +2188,22 @@ impl DenseEngine {
                 Arg::Ptr(key_norm),
                 Arg::Ptr(angles),
                 Arg::Ptr(&b.query),
-                Arg::Ptr(&b.key_half),
-                Arg::Ptr(&b.value_half),
+                Arg::View(&keys),
+                Arg::View(&values_pool),
+                Arg::Ptr(table),
+                Arg::Ptr(rows.positions),
+                Arg::Ptr(origins),
                 Arg::U32(q_heads),
                 Arg::U32(kv_heads),
+                Arg::U32(gemma.pitch),
+                Arg::U32(head_stride),
+                Arg::U32(slot_stride),
+                Arg::U32(table_blocks),
                 f(eps),
             ],
             stream,
         )?;
-        let (table, origins) = (
-            rows.lanes.table(layer.lane)?,
-            rows.lanes.origins(layer.lane)?,
-        );
-        let [k_pool, v_pool] = &self.pools[layer.slot];
-        if owns {
-            let at = layer.offset as usize * 2;
-            let (keys, values) = (
-                view(k_pool, at, k_pool.len() - at)?,
-                view(v_pool, at, v_pool.len() - at)?,
-            );
-            // every layer's heads side by side at its place of a position-major row (`KvRows`), the placed attention's
-            // read
-            let (head_stride, slot_stride) = (head, gemma.pitch);
-            launch(
-                &k.kv_write,
-                gemma4_kernels::kv_write_launch_config(m, kv_heads, head)
-                    .ok_or("the key/value write")?,
-                &[
-                    Arg::Ptr(&b.key_half),
-                    Arg::Ptr(&b.value_half),
-                    Arg::View(&keys),
-                    Arg::View(&values),
-                    Arg::Ptr(table),
-                    Arg::Ptr(rows.positions),
-                    Arg::U32(head),
-                    Arg::U32(kv_heads),
-                    Arg::U32(gemma.pitch),
-                    Arg::U32(head_stride),
-                    Arg::U32(slot_stride),
-                    Arg::U32(table_blocks),
-                    Arg::Ptr(origins),
-                ],
-                stream,
-            )?;
-        }
-        PassAttention {
+        let quantised = PassAttention {
             stream,
             fd: if layer.sliding { &k.sliding } else { &k.full },
             target: target_of(&self.card)?,
@@ -2240,7 +2223,11 @@ impl DenseEngine {
             decode_grid: &self.decode_grid,
             launched_grid: &self.launched_grid,
             prompt_tiles: rows.per_seat > 1,
-            quantized: None,
+            // the combine writes the output product's activations where it can (every combine of the pass or none)
+            quantized: Some(QuantisedRows::Blocks(
+                gemma.kernels.blocks,
+                [&b.codes, &b.records],
+            )),
             scale: 1.0,
             // every layer is read at its place; a full layer's window is 0, every position
             place: Some(WindowedPlace {
@@ -2251,7 +2238,9 @@ impl DenseEngine {
             }),
         }
         .pass(k_pool, v_pool, None)?;
-        gemma.quantize(&b.attention, q_heads * head, m, stream)?;
+        if !quantised {
+            gemma.quantize(&b.attention, q_heads * head, m, stream)?;
+        }
         gemma.product(&layer.output, &b.update, m, stream)?;
         // a sandwich's arguments handed to `run`
         let with_args = |gain: &DeviceBuffer,
@@ -2565,7 +2554,21 @@ impl Gemma4Kernels {
                 decode: load_kernel(card, e(decode)?, &mut keep)?,
                 combine: load_kernel(card, e(combine)?, &mut keep)?,
                 combine_gated: None,
-                combine_quantized: None,
+                // the output product's activations written by the combine (`QuantisedRows::Blocks`), a windowed place's
+                combine_quantized: if windowed && blocks != ActivationBlocks::F32 {
+                    Some(load_kernel(
+                        card,
+                        e(paged_flash_split::paged_flash_combine_blocks_windowed_f32(
+                            t,
+                            width,
+                            plan.accumulate,
+                            blocks,
+                        ))?,
+                        &mut keep,
+                    )?)
+                } else {
+                    None
+                },
                 prompt_tiles: Some(load_kernel(card, e(tiles)?, &mut keep)?),
                 multiprocessors: card.info().multiprocessors,
                 plan,
@@ -2646,7 +2649,6 @@ impl Gemma4Kernels {
                 None,
             ))?,
             geglu: load(gemma4_kernels::gemma4_geglu_f32(t, blocks))?,
-            kv_write: load(gemma4_kernels::gemma4_kv_write_f16(t))?,
             word_gather: load(match word_bits {
                 Some(bits) => q4_0_gemm::affine_gather_f32(t, bits),
                 None if bf16_table => embedding_gather::embedding_gather_bf16_f32(t),
@@ -2754,7 +2756,7 @@ impl Gemma4Widths {
 }
 
 /// The step buffers of [`Gemma4Buffers`], one a field in its order.
-const GEMMA4_BUFFERS: usize = 29;
+const GEMMA4_BUFFERS: usize = 27;
 
 /// **The bytes of [`Gemma4Buffers`]' buffers for `limits`' rows**, in its fields' order: the one definition the build
 /// allocates them by and the working set prices them by. The attention's workspace is `target`'s, or the widest target's
@@ -2817,8 +2819,6 @@ fn buffer_sizes(
         floats(attention),
         floats(keys),
         floats(keys),
-        u64::from(keys) * 2 * rows,
-        u64::from(keys) * 2 * rows,
         floats(attention),
         floats(widths.hidden),
         floats(feed_forward),
@@ -2996,8 +2996,6 @@ impl Gemma4Buffers {
             query: next()?,
             key: next()?,
             value: next()?,
-            key_half: next()?,
-            value_half: next()?,
             attention: next()?,
             update: next()?,
             gate: next()?,
@@ -3413,7 +3411,7 @@ mod tests {
 
     /// **Every Gemma 4 program that reads or writes the pool places a block in 64 bits** ([`GEMMA4_BLOCK_OFFSET`]): the
     /// windowed decode and prompt tile builds at the sliding and full heads' widths (256 and 512), at both accumulations
-    /// on every target, and the key/value write, take each table entry's bytes as a `mul.wide` and never put an entry
+    /// on every target, and the owning head preparation at both widths, take each table entry's bytes as a `mul.wide` and never put an entry
     /// through a 32-bit product, so a pool of the table's every block is reached whatever its pitch.
     ///
     /// **Mutation caught:** an entry multiplied in 32 bits before its widening (the write's `shl.b32` of the block, the
@@ -3433,7 +3431,9 @@ mod tests {
                     ));
                 }
             }
-            kernels.push(gemma4_kernels::gemma4_kv_write_f16(target));
+            for head in [256, 512] {
+                kernels.push(gemma4_kernels::gemma4_head_prep_f32(target, head, true));
+            }
         }
         for kernel in kernels {
             let kernel = kernel.expect("a Gemma 4 program builds");

@@ -2499,8 +2499,9 @@ pub(crate) struct FlashDecode {
     pub(crate) combine: Function,
     /// The combine that also applies the attention output gate (`sigmoid_mul_f32`), writing the gated row.
     pub(crate) combine_gated: Option<Function>,
-    /// The combine that hands its row to the K-quant quantiser instead of storing it (an engine whose attention output
-    /// feeds a product directly).
+    /// The combine that hands its row to a quantiser instead of storing it (an engine whose attention output feeds a
+    /// product directly): the K-quant quantiser's (`pass_attention::QuantisedRows::Kquant`) or the activation blocks'
+    /// (`QuantisedRows::Blocks`, the windowed build), as the engine's `PassAttention::quantized` names.
     pub(crate) combine_quantized: Option<Function>,
     /// The key-split tile kernel of a prompt pass (the half-precision cache), whose rows take the decode attention's bits.
     pub(crate) prompt_tiles: Option<Function>,
