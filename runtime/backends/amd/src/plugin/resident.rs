@@ -6851,6 +6851,24 @@ impl LoadedModel {
         rows: &mut [&mut [f32]],
         completed: &std::cell::Cell<usize>,
     ) -> AmdPluginResult<()> {
+        let answer = self.prefill_chunk_run_joined(chunks, rows, completed);
+        // (the run's pass scratch goes back as the one spare, a room road's to give: ADR-0067 amendment of 2026-12-08)
+        for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            if let ResidentEngine::Dense(engine) = card {
+                engine.settle_pass_scratch();
+            }
+        }
+        answer
+    }
+
+    /// [`Self::prefill_chunk_run`]'s chunks, a whole word and the chunk after it joined where every card runs them as
+    /// one wave.
+    fn prefill_chunk_run_joined(
+        &mut self,
+        chunks: &[SeatPrefillChunk],
+        rows: &mut [&mut [f32]],
+        completed: &std::cell::Cell<usize>,
+    ) -> AmdPluginResult<()> {
         // (one card, or every rank of an in-process tensor pair, each its own words alike: a pair's ranks run the wide
         // wave too, 2026-12-08)
         let in_process_group = self.tensor && self.member.is_none() && self.member_link.is_none();
@@ -6876,9 +6894,12 @@ impl LoadedModel {
                 std::iter::once(&mut self.engine)
                     .chain(self.stages.iter_mut())
                     .fold(true, |all, card| {
+                        // (and its wide wave's rows: a whole card maps them as the pass scratch record of `P`, ADR-0067
+                        // amendment of 2026-12-08; a card short of them runs the words one a pass)
                         let granted = match card {
                             ResidentEngine::Dense(engine) => {
                                 engine.promises_joined_run(chunk.slot as usize, rows)
+                                    && engine.takes_pass_scratch().unwrap_or(false)
                             }
                             _ => false,
                         };

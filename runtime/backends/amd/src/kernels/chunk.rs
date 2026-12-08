@@ -390,6 +390,7 @@ mod rotary {
 use rotary::RotaryTable;
 
 mod bielik_chain;
+pub(crate) mod gemma4_pass_scratch;
 pub(crate) mod gemma4_program;
 mod pipeline;
 mod tensor;
@@ -2944,7 +2945,7 @@ impl crate::kernels::schedule::AmdPoolEngine for NativePrefillEngine {
     }
 
     fn spare_record_bytes(&self) -> u64 {
-        0
+        self.pass_scratch_spare_bytes()
     }
 
     fn records_still_wanted(&self, _region: Option<usize>, _optional: bool) -> u64 {
@@ -2956,7 +2957,8 @@ impl crate::kernels::schedule::AmdPoolEngine for NativePrefillEngine {
     }
 
     fn give_back_spare_records(&mut self) -> io::Result<()> {
-        Ok(())
+        // (Gemma 4's pass scratch spare, ADR-0067 amendment of 2026-12-08: a room road's first give)
+        self.give_back_pass_scratch().map(|_| ())
     }
 
     fn transfer_holds_seat(&self, seat: usize) -> bool {

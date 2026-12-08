@@ -39,6 +39,9 @@ pub(crate) struct Gemma4Part {
     /// **Whether the model's precision names the FP8 prompt products** (ADR-0016 amendment of 2026-12-07): the program
     /// cuts them as it is made ([`Gemma4Engine::new`]).
     pub(super) fp8_prompt: bool,
+    /// **The pass scratch record of a whole card's wide wave** (ADR-0067 amendment of 2026-12-08), opened once the
+    /// program is made; `None` where its scratch holds its widest wave whole.
+    pub(super) scratch: Option<super::gemma4_pass_scratch::Gemma4PassScratch>,
 }
 
 /// **How Gemma 4's programs address a pool block** (2026-12-06): its tiled attention (`attention_flash_wide`'s `far`
@@ -329,6 +332,7 @@ impl NativePrefillEngine {
                 image_lanes,
                 share,
                 fp8_prompt,
+                scratch: None,
             })),
             stage: None,
             tensor: None,
@@ -447,6 +451,15 @@ impl NativePrefillEngine {
                     "{GEMMA4_FP8_KEY_BOUND_REFUSED} (its keys reach {bound} at the cache's scale)"
                 ),
             ));
+        }
+        // **a lone prompt's wide wave maps its rows as a record of `P`** (ADR-0067 amendment of 2026-12-08): the
+        // working set holds the floor word's, and the start line says what a wide wave takes
+        part.scratch = super::gemma4_pass_scratch::Gemma4PassScratch::of(&engine);
+        if let Some(scratch) = &part.scratch {
+            eprintln!(
+                "tenta-backend-amd pass_scratch {} rows_mapped={GEMMA4_WAVE_ROWS} record=P",
+                scratch.line()
+            );
         }
         part.engine = Some(engine);
         Ok(())

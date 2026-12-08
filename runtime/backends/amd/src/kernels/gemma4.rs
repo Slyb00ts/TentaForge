@@ -98,6 +98,19 @@ pub(crate) const fn gemma4_wave_rows(fp8_prompt: bool, ranks: usize) -> usize {
     }
 }
 
+/// **The rows the permanent scratch holds** (ADR-0050 amendment of 2026-12-08, the floor and the reservation): a whole
+/// card holds its buffers at the floor word ([`GEMMA4_WAVE_ROWS`]), and a lone prompt's wide wave takes its rows as the
+/// pass scratch record of `P` while it runs ([`Gemma4Engine::map_wide`]); a rank of a pair holds its widest wave
+/// ([`gemma4_wave_rows`]) whole, its pool backed whole at the cut.
+#[must_use]
+pub(crate) const fn gemma4_scratch_rows(fp8_prompt: bool, ranks: usize) -> usize {
+    if ranks == 1 {
+        GEMMA4_WAVE_ROWS
+    } else {
+        gemma4_wave_rows(fp8_prompt, ranks)
+    }
+}
+
 /// Rows of logits one wave reads at most: the head's rows on the card and across the bus. A wave is cut where its
 /// rows read would pass them ([`wave_ends`]), so the head is priced at what a step reads, never at a wave's rows.
 pub(crate) const GEMMA4_HEAD_ROWS: usize = 128;
@@ -428,6 +441,68 @@ struct Scratch {
     second_tile: MemoryBuffer,
 }
 
+/// **The buffers of [`scratch_bytes`] that grow with a wave's rows**, by index: every one but the head's rows, the
+/// logits and the chained ids, which a wave of any width reads the same.
+const WAVE_ROW_BUFFERS: [usize; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 22,
+];
+
+impl Scratch {
+    /// The buffers that grow with a wave's rows, in [`WAVE_ROW_BUFFERS`]' order.
+    fn wave_rows_mut(&mut self) -> [&mut MemoryBuffer; 20] {
+        [
+            &mut self.tokens,
+            &mut self.row_table,
+            &mut self.state,
+            &mut self.kept,
+            &mut self.normed,
+            &mut self.tile,
+            &mut self.query,
+            &mut self.query_normed,
+            &mut self.key_normed,
+            &mut self.value_normed,
+            &mut self.attended,
+            &mut self.projected,
+            &mut self.gate,
+            &mut self.up,
+            &mut self.inputs,
+            &mut self.kept_inputs,
+            &mut self.first,
+            &mut self.second,
+            &mut self.small,
+            &mut self.second_tile,
+        ]
+    }
+}
+
+/// **One set of a wave's rows the engine is not running on** (the pass scratch record, ADR-0067 amendment of
+/// 2026-12-08): the buffers of [`WAVE_ROW_BUFFERS`] and the FP8 prompt products' tile, scales, maxima and split region
+/// for `rows` rows. A whole card runs on its floor set; while a lone prompt's wide wave holds the record, the wide set
+/// is swapped in and the floor set waits here, and the wide set goes back by the same swap.
+pub(crate) struct WaveSet {
+    rows: usize,
+    buffers: Vec<MemoryBuffer>,
+    /// `codes`, `scales`, `maxima` and the split region, where the engine runs the FP8 prompt products.
+    fp8: Option<(
+        MemoryBuffer,
+        MemoryBuffer,
+        MemoryBuffer,
+        Option<MemoryBuffer>,
+    )>,
+}
+
+impl WaveSet {
+    /// Every buffer of the set, for its give-back.
+    pub(crate) fn into_buffers(self) -> Vec<MemoryBuffer> {
+        let mut buffers = self.buffers;
+        if let Some((codes, scales, maxima, split)) = self.fp8 {
+            buffers.extend([codes, scales, maxima]);
+            buffers.extend(split);
+        }
+        buffers
+    }
+}
+
 /// Bytes of one lane's area of [`Scratch::chain_ids`]: its ids, then its sources.
 const CHAIN_IDS_LANE_BYTES: usize = 2 * CHAIN_ROWS * 4;
 
@@ -702,15 +777,20 @@ pub(crate) fn gemma4_working_set(
                 q4_0_w4a8_split_bytes(
                     source.destination_rows as usize,
                     source.destination_columns as usize / 256,
-                    gemma4_wave_rows(true, 1),
+                    gemma4_scratch_rows(true, 1),
                 )
             })
             .max()
             .unwrap_or(0);
-        fp8_prompt_bytes(&Figures::of(block), rows, split, gemma4_wave_rows(true, 1))
-            .into_iter()
-            .filter(|bytes| *bytes > 0)
-            .collect()
+        fp8_prompt_bytes(
+            &Figures::of(block),
+            rows,
+            split,
+            gemma4_scratch_rows(true, 1),
+        )
+        .into_iter()
+        .filter(|bytes| *bytes > 0)
+        .collect()
     } else {
         Vec::new()
     };
@@ -719,7 +799,7 @@ pub(crate) fn gemma4_working_set(
         &metadata.shape,
         constants,
         (seats, window),
-        (cwsr_size, gemma4_wave_rows(fp8_prompt, 1)),
+        (cwsr_size, gemma4_scratch_rows(fp8_prompt, 1)),
         &fp8,
     )
 }
@@ -782,7 +862,7 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
                 split = split.max(q4_0_w4a8_split_bytes(
                     plane_rows,
                     columns / 256,
-                    gemma4_wave_rows(true, ranks),
+                    gemma4_scratch_rows(true, ranks),
                 ));
             }
         }
@@ -791,7 +871,7 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
         &Figures::of(block),
         rows,
         split,
-        gemma4_wave_rows(true, ranks),
+        gemma4_scratch_rows(true, ranks),
     )
     .into_iter()
     .filter(|bytes| *bytes > 0)
@@ -806,7 +886,7 @@ pub(crate) fn gemma4_rank_fp8_prompt_bytes(
 ///
 /// What [`gemma4_working_set`] refuses.
 ///
-/// `wave_rows` is the engine's widest wave ([`gemma4_wave_rows`]), which its scratch holds.
+/// `wave_rows` is the rows the engine's permanent scratch holds ([`gemma4_scratch_rows`]).
 pub(crate) fn gemma4_working_set_of(
     block: &Gemma4Metadata,
     shape: &ModelShape,
@@ -962,9 +1042,17 @@ pub(crate) struct Gemma4Engine {
     /// **The FP8 prompt products' buffers** (ADR-0016 amendment of 2026-12-07), `None` where the model's precision
     /// names the exact prompt.
     fp8_prompt: Option<Fp8Prompt>,
-    /// **The rows of the widest wave the scratch holds** ([`gemma4_wave_rows`]): a lone prompt's wide waves run only
-    /// where it is [`GEMMA4_WIDE_WAVE_ROWS`].
+    /// **The rows of the wave the scratch holds now** ([`gemma4_scratch_rows`], a wide wave's while its rows are mapped):
+    /// a lone prompt's wide waves run only where it is [`GEMMA4_WIDE_WAVE_ROWS`].
     wave_rows: usize,
+    /// **The rows of a lone prompt's wide wave where they are the pass scratch record of `P`** (a whole card's FP8
+    /// prompt, ADR-0067 amendment of 2026-12-08), `None` where the scratch holds its widest wave whole.
+    wide_rows: Option<usize>,
+    /// **The set of a wave's rows the engine is not running on** ([`WaveSet`]): the floor set while the wide set is
+    /// swapped in, `None` otherwise.
+    idle_rows: Option<WaveSet>,
+    /// The per-layer input's width a wave's rows hold ([`scratch_bytes`]' `width`).
+    scratch_width: usize,
     /// **The largest magnitude a head-normed key can take** (`sqrt(head) · max |w|` over every owning layer's
     /// `attn_k_norm`): what the FP8 cache's fixed key scale is checked against at the cut ([`Self::key_bound`]).
     key_bound: f32,
@@ -1181,7 +1269,10 @@ struct Fp8Prompt {
     /// **The `Q4_0` product's split region** ([`q4_0_w4a8_split_bytes`] of its widest split plane over the widest
     /// wave), its counters zero (each dispatch's last arrival sets its counter back); `None` where no plane splits.
     split: Option<MemoryBuffer>,
-    /// **The rows of the widest wave the buffers hold** ([`gemma4_wave_rows`]).
+    /// **The `Q4_0` planes the product splits** (their rows and 256-column steps), which a wide wave's split region is
+    /// sized over ([`Gemma4Engine::map_wide`]).
+    split_planes: Vec<(usize, usize)>,
+    /// **The rows of the wave the buffers hold now** ([`gemma4_scratch_rows`], a wide wave's while its rows are mapped).
     tokens: usize,
 }
 
@@ -1337,15 +1428,15 @@ impl Fp8Prompt {
             }
         }
         let rows: usize = mxfp4.iter().map(|plane| plane.rows).sum();
-        let split = planes
+        let split_planes: Vec<(usize, usize)> = planes
             .iter()
             .filter(|plane| plane.kind == Kind::Q40)
             .map(|plane| {
                 let dense = plane.dense();
-                q4_0_w4a8_split_bytes(dense.rows, dense.columns / 256, tokens)
+                (dense.rows, dense.columns / 256)
             })
-            .max()
-            .unwrap_or(0);
+            .collect();
+        let split = Self::split_bytes(&split_planes, tokens);
         let [codes, scales, maxima, references, split] =
             fp8_prompt_bytes(figures, rows, split, tokens);
         let split = (split > 0)
@@ -1389,8 +1480,18 @@ impl Fp8Prompt {
             references,
             planes: held,
             split,
+            split_planes,
             tokens,
         })
+    }
+
+    /// The split region's bytes over `planes` for a wave of `tokens` rows: its widest plane's.
+    fn split_bytes(planes: &[(usize, usize)], tokens: usize) -> usize {
+        planes
+            .iter()
+            .map(|&(rows, steps)| q4_0_w4a8_split_bytes(rows, steps, tokens))
+            .max()
+            .unwrap_or(0)
     }
 
     /// The `tokens`-token MXFP4 product of `plane` (at `weights`) into `output` over `activation`, which the W4A8
@@ -2490,8 +2591,10 @@ impl Gemma4Engine {
         }
         let mut on_card = device(context, constants.len())?;
         on_card.write(0, constants)?;
-        // (a whole card's FP8 prompt runs a lone prompt's wide waves: its scratch holds one)
-        let wave_rows = gemma4_wave_rows(fp8_prompt, ranks);
+        // (a whole card's FP8 prompt runs a lone prompt's wide waves on rows it maps as a record of `P`, its scratch
+        // holding the floor's; a pair's rank holds its wide wave whole)
+        let wave_rows = gemma4_scratch_rows(fp8_prompt, ranks);
+        let wide_rows = Some(gemma4_wave_rows(fp8_prompt, ranks)).filter(|rows| *rows > wave_rows);
         let scratch = Self::scratch(
             context,
             &figures,
@@ -2582,6 +2685,9 @@ impl Gemma4Engine {
             frame: None,
             fp8_prompt,
             wave_rows,
+            wide_rows,
+            idle_rows: None,
+            scratch_width: all * per_layer,
             key_bound,
             prompt_word: false,
             #[cfg(test)]
@@ -2593,6 +2699,152 @@ impl Gemma4Engine {
     /// `GEMMA4_FP8_KEY_SCALE · k`, which holds inside E4M3's 448 only where this times the scale does.
     pub(crate) const fn key_bound(&self) -> f32 {
         self.key_bound
+    }
+
+    /// **The bytes a lone prompt's wide wave maps as the pass scratch record** (its [`WaveSet`], each buffer in the
+    /// pages its allocation takes), `None` where the scratch holds the widest wave whole.
+    pub(crate) fn wide_bytes(&self) -> Option<(usize, u64)> {
+        let rows = self.wide_rows?;
+        let allocated = |bytes: usize| (bytes as u64).max(4).next_multiple_of(4096);
+        let bytes = scratch_bytes(
+            &self.figures,
+            self.scratch_width,
+            self.lanes.lanes().len(),
+            rows,
+        );
+        let mut total: u64 = WAVE_ROW_BUFFERS
+            .iter()
+            .map(|at| allocated(bytes[*at]))
+            .sum();
+        if let Some(fp8) = &self.fp8_prompt {
+            let [codes, scales, maxima, _, split] = fp8_prompt_bytes(
+                &self.figures,
+                0,
+                Fp8Prompt::split_bytes(&fp8.split_planes, rows),
+                rows,
+            );
+            total += allocated(codes) + allocated(scales) + allocated(maxima);
+            if split > 0 {
+                total += allocated(split);
+            }
+        }
+        Some((rows, total))
+    }
+
+    /// Whether the wide wave's rows are mapped and the engine runs on them.
+    pub(crate) fn wide_mapped(&self) -> bool {
+        self.wide_rows == Some(self.wave_rows)
+    }
+
+    /// Whether the engine may swap its wave's rows now: no chained pass is in flight.
+    pub(crate) fn rows_at_rest(&self) -> bool {
+        self.chained.is_empty()
+    }
+
+    /// **Maps the wide wave's rows and runs on them** (the pass scratch record taken): a new [`WaveSet`] of the wide
+    /// wave's rows, each buffer held as `holding` on the card's ledger where the record is a grant of `P`, swapped in for
+    /// the floor's, which waits as the idle set. Nothing where they are mapped already.
+    ///
+    /// # Errors
+    ///
+    /// An engine with no wide rows or with a chained pass in flight, or the driver's refusal (nothing swapped).
+    pub(crate) fn map_wide(
+        &mut self,
+        context: &NativeContext,
+        holding: Option<crate::memory::ChargedAs>,
+    ) -> io::Result<()> {
+        let Some(rows) = self.wide_rows else {
+            return Err(refused("a Gemma 4 engine that holds its widest wave whole"));
+        };
+        if self.wave_rows == rows {
+            return Ok(());
+        }
+        if !self.rows_at_rest() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a chained pass reads the wave's rows",
+            ));
+        }
+        let held = |mut buffer: MemoryBuffer| {
+            if let Some(holding) = holding {
+                buffer.hold_as(holding);
+            }
+            buffer
+        };
+        let bytes = scratch_bytes(
+            &self.figures,
+            self.scratch_width,
+            self.lanes.lanes().len(),
+            rows,
+        );
+        let mut buffers = Vec::with_capacity(WAVE_ROW_BUFFERS.len());
+        for at in WAVE_ROW_BUFFERS {
+            buffers.push(held(device(context, bytes[at])?));
+        }
+        let fp8 = match &self.fp8_prompt {
+            Some(fp8) => {
+                let [codes, scales, maxima, _, split] = fp8_prompt_bytes(
+                    &self.figures,
+                    0,
+                    Fp8Prompt::split_bytes(&fp8.split_planes, rows),
+                    rows,
+                );
+                // (the gated maxima, their row of zeros and the split's counters start zero, as the floor's did)
+                let zeroed = |bytes: usize| -> io::Result<MemoryBuffer> {
+                    let mut buffer = device(context, bytes)?;
+                    buffer.zero()?;
+                    Ok(held(buffer))
+                };
+                Some((
+                    held(device(context, codes)?),
+                    held(device(context, scales)?),
+                    zeroed(maxima)?,
+                    (split > 0).then(|| zeroed(split)).transpose()?,
+                ))
+            }
+            None => None,
+        };
+        let floor = self.swap_rows(WaveSet { rows, buffers, fp8 });
+        self.idle_rows = Some(floor);
+        Ok(())
+    }
+
+    /// **The wide wave's rows go back** (the record unmapped): the floor's set swapped back in, the wide set answered
+    /// for the caller to give back. `None` where they are not mapped, or a chained pass is in flight.
+    pub(crate) fn unmap_wide(&mut self) -> Option<WaveSet> {
+        if !self.wide_mapped() || !self.rows_at_rest() {
+            return None;
+        }
+        let floor = self.idle_rows.take()?;
+        Some(self.swap_rows(floor))
+    }
+
+    /// Swaps `set` in for the wave's rows the engine runs on, and answers those. The tile and its codes are written
+    /// again by the next wave (nothing is read from the set swapped out).
+    fn swap_rows(&mut self, mut set: WaveSet) -> WaveSet {
+        for (held, other) in self
+            .scratch
+            .wave_rows_mut()
+            .into_iter()
+            .zip(set.buffers.iter_mut())
+        {
+            std::mem::swap(held, other);
+        }
+        if let (Some(fp8), Some((codes, scales, maxima, split))) =
+            (self.fp8_prompt.as_mut(), set.fp8.as_mut())
+        {
+            std::mem::swap(&mut fp8.codes, codes);
+            std::mem::swap(&mut fp8.scales, scales);
+            std::mem::swap(&mut fp8.maxima, maxima);
+            std::mem::swap(&mut fp8.split, split);
+            fp8.tokens = set.rows;
+        }
+        std::mem::swap(&mut self.wave_rows, &mut set.rows);
+        self.tile_at = self.scratch.tile.va();
+        self.tile_quantized = false;
+        self.fp8_codes_written = false;
+        self.fp8_codes_current = false;
+        set
     }
 
     /// The cards of the group this engine is a rank of, one for a whole card.
@@ -5351,9 +5603,9 @@ pub(crate) mod rank_tests {
     }
 
     /// **A rank's FP8 prompt buffers are priced over its own planes** (ADR-0016 amendment of 2026-12-07, the group's
-    /// note): over every closed shape a pair cuts, each rank's tile, scales and maxima are the whole card's (the wide
-    /// wave's figures, which a pair's rank runs too since 2026-12-08) and its MXFP4 reference bytes fewer than the whole
-    /// card's (a rank's `Q4_0` split region is its own
+    /// note): over every closed shape a pair cuts, each rank's tile, scales and maxima are twice the whole card's (a
+    /// rank holds its wide wave whole; a whole card holds the floor word's and maps the wide wave's as the pass scratch
+    /// record, ADR-0067 amendment of 2026-12-08) and its MXFP4 reference bytes fewer than the whole card's (a rank's `Q4_0` split region is its own
     /// planes' widest, which may pass the whole card's: a share of fewer rows is cut into more parts).
     ///
     /// **Mutation caught:** a rank priced over the whole model's planes, or its share's rows dropped from the count.
@@ -5378,11 +5630,17 @@ pub(crate) mod rank_tests {
                 ) else {
                     continue;
                 };
-                // (a pair's rank's tiles hold the wide wave, as a whole card's)
+                // (a pair's rank's tiles hold the wide wave, a whole card's the floor word)
+                let doubled = |bytes: &[usize]| bytes.iter().map(|b| 2 * b).collect::<Vec<_>>();
                 assert_eq!(mine.len(), whole.len(), "{} layers", shape.layers);
-                assert_eq!(mine[..3], whole[..3], "{} layers", shape.layers);
+                assert_eq!(mine[..3], doubled(&whole[..3]), "{} layers", shape.layers);
                 assert!(mine[3] < whole[3], "{} layers rank {rank}", shape.layers);
-                assert_eq!(mine_q4[..3], whole_q4[..3], "{} layers", shape.layers);
+                assert_eq!(
+                    mine_q4[..3],
+                    doubled(&whole_q4[..3]),
+                    "{} layers",
+                    shape.layers
+                );
                 // **a mixed release prices both**: the feed-forwards' references and the attention's split region
                 assert_eq!(mixed.len(), 5, "{} layers rank {rank}", shape.layers);
                 assert!(
