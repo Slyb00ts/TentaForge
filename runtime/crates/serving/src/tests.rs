@@ -29684,6 +29684,99 @@ fn a_seat_no_move_took_is_dropped_though_the_backend_images_seats() {
     );
 }
 
+/// **Another model's want takes an idle seat that stands only at its end by the ladder, never by a cut that loses its
+/// context** (the coordinator's decision of 2026-12-08, ADR-0069 amendment of that day): a Gemma 4 seat cut behind its
+/// end is given back whole, so where nothing below keeps its context it goes down the ladder within one ask. Its R1 is
+/// refused for good (a seat that rewinds has no seat image, and the ring park is synchronous, which a request's road
+/// never asks), so it is spilled (R2) and cut where its spill gave nothing, at that same ask (R4; left to the ladder's
+/// drop, the anchor seat, AMD's warm-up seat 0, is never dropped, and the other model's request waited 120 s and was
+/// refused `429` in the two-model cell of 2026-12-08 with the prefix cache on; a cut to nothing retires no seat; this
+/// fixture's executor moves nothing asynchronously, so its ladder cuts on R3 and the anchor's case is held by that served
+/// cell, not here). Where its context is parked below, the cut is kept: the context stands in the
+/// tier.
+///
+/// **Mutation caught:** the ring seat cut as a seat that rewinds is (a truncate to nothing where the spill should have
+/// given), or the cut refused to a seat whose context is kept below (no truncate there).
+#[test]
+fn another_models_want_takes_an_idle_ring_seat_by_the_ladder() {
+    let prompt = prompt_tokens_of(&long_generation());
+    let context = &prompt[..2 * PREFILL_CHUNK];
+    // (seats cut to nothing; seat spills asked; seat exports enqueued)
+    let given_asked = |tier: u64,
+                       spill_answers: Option<u64>,
+                       parked: bool,
+                       asks: usize|
+     -> (usize, usize, usize) {
+        let room = crate::device_room::DeviceRoom::new();
+        let mut steps = ScriptedSteps::new(Vec::new())
+            .holding(vec![vec![0; 256]; 2])
+            .standing_only_at_their_end()
+            .imaging_seats(4, true);
+        if parked {
+            steps = steps.parking();
+        }
+        steps.spills = true;
+        steps.spill_answers = spill_answers;
+        steps.moves_async = true;
+        let mut world = imaging_world(steps, crate::prefix_tiers::TierBudgets::memory(tier));
+        world.runtime.join_device_room(&room);
+        hold_context(&world, 0, context);
+        if parked {
+            assert!(
+                world
+                    .runtime
+                    .park_ring_seat_for_test(tenta_executor::slot::RequestSlotId::new(0), None)
+                    .expect("asked"),
+                "the ring seat was not parked"
+            );
+        }
+        let before = world.steps.borrow().seat_log.len();
+        let short = room.join();
+        for _ in 0..asks {
+            short.want_bytes(Some(300 << 20));
+            let _ = world.runtime.give_room_to_the_device().expect("asked");
+        }
+        let cut = world.steps.borrow().seat_log[before..]
+            .iter()
+            .filter(|(word, slot, positions)| *word == "truncate" && *slot == 0 && *positions == 0)
+            .count();
+        (
+            cut,
+            share_words(&world, "spill").len(),
+            share_words(&world, "enqueue-export-seat").len(),
+        )
+    };
+    let given = |tier: u64, spill_answers: Option<u64>, parked: bool| {
+        given_asked(tier, spill_answers, parked, 4)
+    };
+    let roomy = crate::tier_moves::MOVE_CHUNK_BYTES;
+    // R1 is refused for good (a seat that rewinds has no seat image, `no-image`): R2, its spill gives, and it is not cut
+    let (cut, spills, exports) = given(roomy, None, false);
+    assert_eq!(
+        exports, 0,
+        "a seat that rewinds was exported as a seat image"
+    );
+    assert!(spills > 0, "the idle ring seat was not spilled");
+    assert_eq!(cut, 0, "a ring seat whose spill gave was cut");
+    // R4: a spill of nothing: cut at that same ask, once
+    let (cut, spills, _) = given(roomy, Some(0), false);
+    assert!(spills > 0, "the seat was not asked to spill before its cut");
+    assert_eq!(cut, 1, "the seat refused for good was not cut once");
+    let (cut, spills, _) = given_asked(roomy, Some(0), false, 1);
+    assert_eq!(
+        (cut, spills),
+        (1, 1),
+        "one ask whose spill gave nothing did not cut the seat"
+    );
+    // kept below: its context parked, the cut stands and nothing is spilled
+    let (cut, spills, exports) = given(roomy, None, true);
+    assert_eq!(
+        (cut, spills, exports),
+        (1, 0, 0),
+        "a ring seat kept below was not cut"
+    );
+}
+
 /// **Another model's idle seat gives before a live seat is touched** (AMD's tight cell of 2026-11-20: a room want
 /// spilled the giving model's LIVE seats, and live requests were swapped out, while an idle seat stood with a
 /// zero-answer spill and was dropped only afterwards): for a want in bytes the idle seat is asked to move, then to

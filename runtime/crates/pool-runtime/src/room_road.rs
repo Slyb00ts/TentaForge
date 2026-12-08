@@ -841,9 +841,10 @@ impl SeatPool {
     /// budget): each strictly below the seat's keep tail, every row the same logical sequence read
     /// in place. Answers the blocks moved: nothing for a pool without a store, a pinned seat (ABI
     /// 53), a seat a transfer holds (ABI 54/55), a seat holding no more than its tail or a chained
-    /// pass in flight; fewer where the store is full. **On a pool of ring lanes** (Gemma 4) only the
-    /// seat's full lanes are visited, its rings stay on the card, and a seat whose full lanes hold a
-    /// promise of the card alone gives nothing (ADR-0069 amendment of 2026-12-08).
+    /// pass in flight; fewer where the store is full. **On a table that promises from the card**
+    /// (AMD's Gemma 4 ring pool) only the seat's full lanes are visited, its rings stay on the card,
+    /// and a seat whose full lanes hold a promise of the card alone gives nothing; every other pool's
+    /// word visits every lane, a live ring skipped (ADR-0069 amendment of 2026-12-08).
     ///
     /// **Beside another workspace of the card** the word's purpose is room on the card's ledger, so
     /// the pool then trims its shared tail ([`Self::give_back_after_a_spill`]) and the answer counts
@@ -884,15 +885,16 @@ impl SeatPool {
             return Ok(0);
         }
         let (prefix, rule) = device_facts(host);
-        // **the word spills a seat's full lanes, its rings stay on the card** (ADR-0069 amendment of 2026-12-08, the
-        // spill word on ring lanes): a ring is bounded (81 blocks a 31B ring at the prompt word) and its whole window is
-        // read at every step, so an idle seat's rings move only with the seat whole (the ladder's R1, a seat image);
-        // its full lanes, the bulk of a long context, give the room. A seat whose full lanes hold a promise of the card
-        // alone gives nothing: no store slot was counted as its room, so its blocks could not fill back for its next
-        // step (`BlockTable::promised_from_the_card_alone`); an idle seat and a seat promised past the card give
+        // **on a table that promises from the card the word spills a seat's full lanes, its rings stay on the card**
+        // (ADR-0069 amendment of 2026-12-08, the spill word on ring lanes; AMD's Gemma 4 pool): a ring is bounded (81
+        // blocks a 31B ring at the prompt word) and its whole window is read at every step; its full lanes, the bulk of
+        // a long context, give the room. A seat whose full lanes hold a promise of the card alone gives nothing: no
+        // store slot was counted as its room (`BlockTable::promised_from_the_card_alone`); an idle seat and a seat
+        // promised past the card give. **Every other pool's word visits every lane** (NVIDIA's ring pools), the table
+        // skipping a live ring as before, so an idle seat's rings spill with it
         let regions: Vec<usize> = {
             let pool = host.pool_mut();
-            let rings = pool.lanes.lanes() > 1;
+            let rings = pool.lanes.lanes() > 1 && pool.table.promises_from_the_card();
             (0..pool.lanes.lanes())
                 .filter(|&lane| !rings || pool.lanes.window(lane).is_none())
                 .map(|lane| pool.lanes.region(seat, lane))

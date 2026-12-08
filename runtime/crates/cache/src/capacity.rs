@@ -2458,6 +2458,13 @@ impl BlockTable {
             .is_ok_and(|region| self.past_card.binary_search(&region.index()).is_ok())
     }
 
+    /// **Whether this table promises from the card** ([`Self::promise_the_store_past_the_card`]): AMD's Gemma 4 ring
+    /// pool, whose rings stay on the card whatever the host's spill word asks.
+    #[must_use]
+    pub const fn promises_from_the_card(&self) -> bool {
+        self.card_only
+    }
+
     /// **Whether `region` holds a promise of the card alone** ([`Self::promise_the_store_past_the_card`]): a promise on
     /// a table that promises from the card that is not past it. No store slot was counted as its room, so the host's
     /// spill word (ABI 56) moves none of its blocks: they would have to fill back to the card before its next step from

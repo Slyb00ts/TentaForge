@@ -420,6 +420,12 @@ impl KvTable {
         }
     }
 
+    /// [`BlockTable::promises_from_the_card`]; never on a grid card.
+    #[must_use]
+    pub fn promises_from_the_card(&self) -> bool {
+        matches!(self, Self::Whole(table) if table.promises_from_the_card())
+    }
+
     /// [`BlockTable::promised_from_the_card_alone`]; never on a grid card, which has no store.
     #[must_use]
     pub fn promised_from_the_card_alone(&self, region: usize) -> bool {

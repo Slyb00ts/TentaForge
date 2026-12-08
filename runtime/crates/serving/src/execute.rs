@@ -25523,10 +25523,21 @@ impl ExecutorFlowRuntime {
             true
         } else if self.seats_rewind()
             && let Some(&victim) = self.idle_warm_seats(RequestSlotId::new(u32::MAX)).first()
-            && self.cut_rewinding_seat_for_a_give(victim)?
+            && if !self.seats_stand_only_at_their_end() || self.kept_below(victim) {
+                self.cut_rewinding_seat_for_a_give(victim)?
+            } else {
+                self.spill_for_the_device(known_gap, false)?
+                    || self.cut_rewinding_seat_for_a_give(victim)?
+            }
         {
-            // an idle seat that can rewind is cut back (a cut, nothing moved); one that stands only at its end is parked at
-            // its end first where the device's store takes it
+            // an idle seat that can rewind is cut back (a cut, nothing moved). **A seat that stands only at its end is
+            // cut at once only where something below keeps its context** ([`Self::kept_below`]: a cached prefix it
+            // begins with, a parked prefix or its spilled image; the coordinator's decision of 2026-12-08, ADR-0069
+            // amendment of that day): a cut behind its end gives the whole seat back. A seat nothing keeps goes by the
+            // ladder within this one ask: its whole move is refused for good (a seat that rewinds has no seat image, and
+            // the ring park stays off a request's road), so it is spilled, and cut where its spill gave nothing. Left to
+            // the ladder's drop below, a seat whose zero spill was remembered was asked nothing more and never dropped
+            // (the two-model cell of 2026-12-08 with the prefix cache on: the other model's request waited 120 s, `429`)
             true
         } else {
             // **an idle seat that cannot rewind, as a giver: the ladder** ([`Self::move_idle_seat_whole`] for its

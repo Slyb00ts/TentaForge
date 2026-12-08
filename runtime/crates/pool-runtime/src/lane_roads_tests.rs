@@ -289,6 +289,44 @@ fn lane_roads_the_spill_word_keeps_the_rings_and_a_card_promise() {
     assert_eq!((stored(&host, 0), stored(&host, 1)), (0, 4));
 }
 
+/// **On a pool without the card's rule the spill word spills an idle seat's ring with it** (the review of 5720d14ef:
+/// NVIDIA's ring pools spilled an idle seat's rings on the word before, and a shared change takes no behaviour away from
+/// them): the seat of the test above on a table that does not promise from the card gives its ring's blocks and its
+/// full lane's while idle; promised, its live ring is skipped and its full lane gives.
+///
+/// **Mutation caught:** the ring left out of the word on every pool of several lanes (the idle ring keeps its blocks).
+#[test]
+fn lane_roads_the_spill_word_spills_an_idle_ring_off_the_cards_rule() {
+    let keep = fresh([0, 0, 0, 0], None).constants.keep_tail_blocks();
+    let mut host = two_lanes(
+        fresh([keep + 4, keep + 4, 0, 0], Some(SpillRoad::Compute)),
+        [Some(64), None],
+        &[],
+    );
+    host.pool.extents = Some(KvExtents {
+        extent_blocks: 4,
+        slack_blocks: 0,
+        extents: 4,
+        pool_blocks: 16,
+        backed: 4,
+        host_extents: 4,
+    });
+    table(&mut host).hold_ring_on_card(0).expect("a ring");
+    table(&mut host).hold_ring_on_card(2).expect("a ring");
+    // promised: the live ring is skipped, the full lane gives
+    table(&mut host)
+        .reserve_together(&[(0, 64), (1, 256)])
+        .expect("promised");
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 0, 2), Ok(2));
+    assert_eq!((stored(&host, 0), stored(&host, 1)), (0, 2));
+    // idle: the ring gives too
+    table(&mut host)
+        .reserve_together(&[(0, 0), (1, 0)])
+        .expect("released");
+    assert_eq!(SeatPool::spill_seat_on_word(&mut host, 0, 8), Ok(6));
+    assert_eq!((stored(&host, 0), stored(&host, 1)), (4, 4));
+}
+
 /// **A move holds a seat, every lane of it, on every road that reads a table region** (the review of 99fcb9fe8): with
 /// seat 1 (regions 2 and 3) held by a move, the watermark spills only seat 0's lanes, a spill of seat 1's lane planned
 /// before the move commits nothing, and a write into that lane waits for the move.
