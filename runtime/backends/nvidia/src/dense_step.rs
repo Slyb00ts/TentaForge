@@ -2,8 +2,9 @@
 // File: dense_step.rs
 // Description: The serving step logic's engine calls (`plugin::serving::StepEngine`) on the dense llama engine
 //              (`dense::DenseEngine`): table rows, steps, logits and the key/value block images go to the engine;
-//              it holds no recurrent state and no drafter, so a seat's reset is a bounds check, its snapshot page
-//              is empty, a verify pass is a decode step over the proposed rows, and drafting is refused by name.
+//              it holds no recurrent state, so a seat's reset is a bounds check, its snapshot page is empty, a verify
+//              pass is a decode step over the proposed rows, and only Gemma 4's program hosts a drafter (its DFlash
+//              drafter, `dense_gemma4_dflash.rs`).
 // Example: let served = ServedModel::new(dense_engine, &shape, &limits)?;
 // =============================================================================
 
@@ -332,7 +333,8 @@ impl StepEngine for DenseEngine {
 
     /// **A run's rows are decode rows**: row `i` of a run is a step of its seat at `first + i`, in the one pass with
     /// every other row, so each row's logits are the ordinary single step's, bit for bit, and the attention of a row
-    /// reads the keys and values the rows before it wrote earlier in the same layer. The logits stay in run order.
+    /// reads the keys and values the rows before it wrote earlier in the same layer. The logits stay in run order. Gemma
+    /// 4's drafter notes where each run began, for its commit.
     fn verify_step(&mut self, runs: &[SpeculativeRun]) -> Result<(), EngineError> {
         let rows: Vec<StepRow> = runs
             .iter()
@@ -344,44 +346,116 @@ impl StepEngine for DenseEngine {
                 })
             })
             .collect();
-        Self::step(self, &rows, 1)
-    }
-
-    /// Nothing to replay: the dense seat keeps no state but its key/value rows, and the rows past the kept prefix
-    /// are overwritten by the seat's next step (the pool cut is the host's).
-    fn commit_verified(&mut self, commits: &[(u32, usize)]) -> Result<(), EngineError> {
-        for &(slot, _) in commits {
-            self.check_seat(slot as usize)?;
+        Self::step(self, &rows, 1)?;
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            for run in runs {
+                // a run of one row is committed by the host with no word to the engine
+                if run.tokens.len() > 1 {
+                    drafter.note_verify(run.slot as usize, run.first as usize);
+                } else {
+                    drafter.commit(run.slot as usize, 1);
+                }
+            }
         }
         Ok(())
     }
 
-    fn cancel_verify(&mut self, _slot: u32) {}
-
-    fn attach_dflash(&mut self, _shape: &DFlashShape, _image: &[u8]) -> Result<(), EngineError> {
-        Err(dense_refuses("the DFlash drafter"))
+    /// Nothing to replay: the dense seat keeps no state but its key/value rows, and the rows past the kept prefix
+    /// are overwritten by the seat's next step (the pool cut is the host's). Gemma 4's drafter keeps its context to what
+    /// each commit kept.
+    fn commit_verified(&mut self, commits: &[(u32, usize)]) -> Result<(), EngineError> {
+        for &(slot, _) in commits {
+            self.check_seat(slot as usize)?;
+        }
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            for &(slot, kept) in commits {
+                drafter.commit(slot as usize, kept);
+            }
+        }
+        Ok(())
     }
 
-    fn detach_dflash(&mut self) {}
+    fn cancel_verify(&mut self, slot: u32) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.cancel(slot as usize);
+        }
+    }
 
-    fn dflash_can_draft(&self, _slot: usize, _positions: usize) -> bool {
+    /// **Gemma 4's DFlash drafter** (ADR-0016 amendment of 2026-12-07) attaches to Gemma 4's program; any other drafter,
+    /// and any drafter of the Llama program, is refused by name.
+    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError> {
+        if !shape.has_layer_windows() {
+            return Err(dense_refuses("the DFlash drafter"));
+        }
+        self.attach_gemma4_drafter(shape, image)
+    }
+
+    fn detach_dflash(&mut self) {
+        self.detach_gemma4_drafter();
+    }
+
+    fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
+        self.gemma4_drafter()
+            .is_some_and(|drafter| drafter.contexts().held(slot) == Some(positions))
+    }
+
+    /// A block less its anchor.
+    fn dflash_block(&self) -> usize {
+        self.gemma4_drafter()
+            .map_or(0, |drafter| drafter.shape().block_size - 1)
+    }
+
+    /// A seat attached to a prefix the drafter never saw: its context starts where the seat stands.
+    fn dflash_start_at(&mut self, slot: usize, position: usize) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.contexts_mut().start_at(slot, position);
+        }
+    }
+
+    fn dflash_release(&mut self, slot: usize) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.release(slot);
+        }
+    }
+
+    fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
+        self.gemma4_drafter()
+            .and_then(|drafter| drafter.contexts().chain_refusal(slot, position, 0))
+    }
+
+    fn dflash_expect(&mut self, slot: usize, first: usize, tokens: &[u32], greedy: Option<&[u32]>) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter
+                .contexts_mut()
+                .expect_run(slot, first, tokens, greedy);
+        }
+    }
+
+    fn dflash_expect_after(&mut self, slot: usize, position: usize, pick: u32) {
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter
+                .contexts_mut()
+                .expect_after_row(slot, position, pick);
+        }
+    }
+
+    /// Gemma 4's first ask of a round drafts every seat its last verify named, in passes of eight.
+    fn dflash_drafts_one_seat_a_pass(&self) -> bool {
         false
     }
 
-    fn dflash_block(&self) -> usize {
-        0
-    }
-
-    fn dflash_start_at(&mut self, _slot: usize, _position: usize) {}
-
     fn dflash_draft(
         &mut self,
-        _seat: u32,
-        _anchor: u32,
-        _want: usize,
-        _held: &[usize],
+        seat: u32,
+        anchor: u32,
+        want: usize,
+        held: &[usize],
     ) -> Result<Vec<u32>, EngineError> {
-        Err(dense_refuses("the DFlash drafter"))
+        let position = held
+            .get(seat as usize)
+            .copied()
+            .ok_or_else(|| EngineError(format!("seat {seat} is outside the drafter's seats")))?;
+        self.gemma4_draft(seat as usize, position, anchor, want)
     }
 }
 
@@ -1573,19 +1647,16 @@ mod tests {
         }
     }
 
-    /// **Gemma 4 E2B's prompt chunks before the last step headless with the headed run's bits** (the pass that reads no
-    /// row goes through no layer past the last that writes keys and values); see
-    /// [`headless_chunks_answer_the_headed_bits`]. The prompt passes the sliding window of 512.
-    #[test]
-    #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 E2B file"]
-    fn gemma4_chunks_before_the_last_step_headless_with_the_headed_bits() {
+    /// **The resident metadata and the weights and constants spans of the Gemma 4 GGUF at `path`**, read as the file
+    /// stores them; `None` where the file is not here.
+    fn gemma4_file(
+        path: &str,
+    ) -> Option<(tenta_execution_artifact::ResidentMetadata, Vec<u8>, Vec<u8>)> {
         use tenta_model_formats::{
             GgufDocument, GgufLimits, GgufReadConstruction, GgufReadInput, GgufReadOutcome,
         };
-        let path = tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf");
         if !std::path::Path::new(path).exists() {
-            skipped!("{path} is not here");
-            return;
+            return None;
         }
         let mut read = GgufReadConstruction::<std::io::Empty>::holding(
             GgufReadInput::Path {
@@ -1631,13 +1702,19 @@ mod tests {
             file.read_exact(&mut into[at..at + source.destination_length as usize])
                 .unwrap();
         }
+        Some((metadata, weights, constants))
+    }
+
+    /// **A Gemma 4 engine on card 0** of the file at `path` over `seats` seats of `blocks` blocks a lane and passes of
+    /// `max_rows` rows, every seat's lane its own blocks ([`own_blocks`]); `None` where the file is not here.
+    fn gemma4_card_engine(
+        path: &str,
+        seats: usize,
+        blocks: usize,
+        max_rows: usize,
+    ) -> Option<DenseEngine> {
+        let (metadata, weights, constants) = gemma4_file(path)?;
         let card = Driver::load().unwrap().open(0).unwrap();
-        let (seats, chunk, decodes) = (2, 128, 8);
-        let prompt: Vec<u32> = std::iter::once(2)
-            .chain((1..600).map(|i| 1_000 + token_of(23, i, 30_000)))
-            .collect();
-        let blocks = (prompt.len() + decodes + 1).div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize);
-        // every seat's lane its own blocks ([`own_blocks`])
         let lanes = tenta_pool_runtime::KvRows::of(&metadata.shape)
             .unwrap()
             .lanes()
@@ -1647,7 +1724,7 @@ mod tests {
             seats,
             pool_blocks: seats * lanes * blocks,
             max_blocks: blocks,
-            max_rows: chunk,
+            max_rows,
             verify_lanes: 0,
             state_pages: 0,
             attention_accumulate: None,
@@ -1661,8 +1738,132 @@ mod tests {
         )
         .unwrap();
         own_blocks(&mut engine, seats, blocks);
+        Some(engine)
+    }
+
+    /// **Gemma 4 E2B's prompt chunks before the last step headless with the headed run's bits** (the pass that reads no
+    /// row goes through no layer past the last that writes keys and values); see
+    /// [`headless_chunks_answer_the_headed_bits`]. The prompt passes the sliding window of 512.
+    #[test]
+    #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 E2B file"]
+    fn gemma4_chunks_before_the_last_step_headless_with_the_headed_bits() {
+        let path = tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf");
+        let (seats, chunk, decodes) = (2, 128, 8);
+        let prompt: Vec<u32> = std::iter::once(2)
+            .chain((1..600).map(|i| 1_000 + token_of(23, i, 30_000)))
+            .collect();
+        let blocks = (prompt.len() + decodes + 1).div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize);
+        let Some(mut engine) = gemma4_card_engine(path, seats, blocks, chunk) else {
+            skipped!("{path} is not here");
+            return;
+        };
         let tokens =
             headless_chunks_answer_the_headed_bits(&mut engine, blocks, &prompt, chunk, decodes);
         println!("gemma4 e2b: tokens {tokens:?}");
+    }
+
+    /// **Gemma 4's verify pass answers the sequential steps' bits** (the DFlash drafter's verify: up to sixteen rows of a
+    /// seat): for a seat standing at several positions (block edges, and past the sliding window, where the sliding
+    /// layers read only the window behind each row), a verify pass of K = 1..=16 proposed rows answers, row for row, the
+    /// bits of K single-row steps; two and three seats' runs in one pass answer each seat's sequential bits. On the
+    /// file at `path`, whose sliding window is `window`.
+    fn gemma4_verify_answers_the_sequential_steps(path: &str, window: usize) {
+        let seats = 3;
+        let max_rows = 64;
+        // every lane's row from entry 0 (origin 0): the sliding lanes' stride is their ring's bound, so the blocks stay
+        // under it ([`super::super::dense_gemma4`]'s `lane_table_blocks`)
+        let blocks = (window - 1 + max_rows).div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize);
+        let Some(mut engine) = gemma4_card_engine(path, seats, blocks, max_rows) else {
+            skipped!("{path} is not here");
+            return;
+        };
+        let vocabulary = engine.shape().vocabulary.min(200_000);
+        let token = |seed: u64, i: usize| 1_000 + token_of(seed, i, vocabulary - 1_000);
+        let reach = blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
+        // a run from 13 crosses a block edge, one from 16 starts a block, one from 47 crosses the third edge, one past
+        // the window
+        let lengths = [1usize, 13, 16, 47, window + 9];
+        let mut checked = 0;
+        for (s, &length) in lengths.iter().enumerate() {
+            let slot = (s % seats) as u32;
+            let prompt: Vec<u32> = std::iter::once(2)
+                .chain((1..length).map(|i| token(s as u64 + 1, i)))
+                .collect();
+            prefill(&mut engine, slot, &prompt, max_rows);
+            let first = length as u32;
+            for k in [1usize, 2, 3, 5, 8, 15, 16] {
+                assert!(length + k <= reach, "a run past the seat's blocks");
+                let proposed: Vec<u32> = (0..k)
+                    .map(|i| token(100 + s as u64 * 10 + k as u64, i))
+                    .collect();
+                let reference = sequential(&mut engine, slot, first, &proposed);
+                let stepper: &mut dyn StepEngine = &mut engine;
+                stepper
+                    .verify_step(&[SpeculativeRun {
+                        slot,
+                        first,
+                        tokens: proposed.clone(),
+                    }])
+                    .unwrap();
+                let verified: Vec<Vec<f32>> = (0..k).map(|r| stepper.logits(r).unwrap()).collect();
+                assert_eq!(
+                    first_difference(&reference, &verified),
+                    None,
+                    "seat at {first}, K = {k}: (row, element, sequential, verify)"
+                );
+                checked += k;
+            }
+        }
+        // several seats' runs in one pass: seat 0 at 13 with 16 rows, seat 1 past the window with 7, seat 2 at 100 with 3
+        let states = [(0u32, 13usize, 16usize), (1, window + 3, 7), (2, 100, 3)];
+        for runs_in_pass in [2usize, 3] {
+            let mut runs = Vec::new();
+            let mut references = Vec::new();
+            for (n, &(slot, length, k)) in states.iter().take(runs_in_pass).enumerate() {
+                let prompt: Vec<u32> = std::iter::once(2)
+                    .chain((1..length).map(|i| token(50 + n as u64, i)))
+                    .collect();
+                prefill(&mut engine, slot, &prompt, max_rows);
+                let proposed: Vec<u32> = (0..k).map(|i| token(500 + n as u64, i)).collect();
+                references.extend(sequential(&mut engine, slot, length as u32, &proposed));
+                runs.push(SpeculativeRun {
+                    slot,
+                    first: length as u32,
+                    tokens: proposed,
+                });
+            }
+            let stepper: &mut dyn StepEngine = &mut engine;
+            stepper.verify_step(&runs).unwrap();
+            let verified: Vec<Vec<f32>> = (0..references.len())
+                .map(|r| stepper.logits(r).unwrap())
+                .collect();
+            assert_eq!(
+                first_difference(&references, &verified),
+                None,
+                "{runs_in_pass} seats' runs in one pass: (row, element, sequential, verify)"
+            );
+            checked += references.len();
+        }
+        println!("{path}: {checked} verify rows equal their sequential steps bit for bit");
+    }
+
+    /// [`gemma4_verify_answers_the_sequential_steps`] on Gemma 4 E2B (sliding window 512, shared-key layers).
+    #[test]
+    #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 E2B file"]
+    fn gemma4_e2b_verify_answers_the_sequential_steps_bits() {
+        gemma4_verify_answers_the_sequential_steps(
+            tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"),
+            512,
+        );
+    }
+
+    /// [`gemma4_verify_answers_the_sequential_steps`] on Gemma 4 31B (sliding window 1,024, the DFlash drafter's target).
+    #[test]
+    #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 31B file"]
+    fn gemma4_31b_verify_answers_the_sequential_steps_bits() {
+        gemma4_verify_answers_the_sequential_steps(
+            tenta_test_models::path("bench/gemma-4-31B_q4_0-it.gguf"),
+            1_024,
+        );
     }
 }

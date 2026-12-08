@@ -60,6 +60,7 @@ pub use gemma4::Gemma4Source;
 pub(crate) use gemma4::{
     GEMMA4_BLOCK_OFFSET, GEMMA4_STAGED_PASS_REFUSED, gemma4_step_buffer_sizes, gemma4_weight_sizes,
 };
+pub use gemma4::{gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes};
 
 type R<T> = Result<T, EngineError>;
 
@@ -1073,6 +1074,9 @@ pub struct DenseEngine {
     pick_slot: usize,
     /// The token sources of the chained step being queued (set only for the length of [`Self::submit_greedy`]).
     chain: Option<crate::engine::ChainPlan>,
+    /// **Whether the pass being queued is a chained one** ([`Self::submit_greedy`]): Gemma 4's drafter counts a seat's
+    /// chained steps.
+    chained_pass: bool,
     /// The page-locked host buffers the pick records are copied into, one for each pick slot.
     pick_staging: [crate::driver::PinnedBuffer; 2],
     /// Whether a prompt pass takes the half-probability tensor-core attention (the `attention-qk`/`attention-pv` plan roles
@@ -1783,6 +1787,7 @@ impl DenseEngine {
             ),
             pick_slot: 0,
             chain: None,
+            chained_pass: false,
             pick_staging: [
                 card.alloc_pinned(16 * rows).map_err(fail)?,
                 card.alloc_pinned(16 * rows).map_err(fail)?,
@@ -2893,14 +2898,17 @@ impl DenseEngine {
         let m = rows.len() as u32;
         if per_seat != 1 || prompt {
             self.launches(m, per_seat, prompt)?;
-            return Ok(());
+        } else {
+            let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
+            let grid = self.program.decode_grid(longest);
+            self.decode_grid.set(grid);
+            let launched = self.launch_decode(m, grid);
+            self.decode_grid.set(0);
+            launched?;
         }
-        let longest = rows.iter().map(|row| row.position + 1).max().unwrap_or(1);
-        let grid = self.program.decode_grid(longest);
-        self.decode_grid.set(grid);
-        let launched = self.launch_decode(m, grid);
-        self.decode_grid.set(0);
-        launched
+        // Gemma 4's drafter appends the pass's rows behind it, on the same stream
+        let chained = self.chained_pass;
+        self.gemma4_drafter_follow(rows, chained)
     }
 
     /// Queues a decode step of `m` rows whose attention launches `grid` splits a key head: the recorded graph of `m`
@@ -3016,8 +3024,10 @@ impl DenseEngine {
         start.record(Some(&self.stream)).map_err(fail)?;
         self.select_pick_slot(slot);
         self.chain = chain;
+        self.chained_pass = true;
         let queued = self.queue_with(rows, 1, false);
         self.chain = None;
+        self.chained_pass = false;
         queued?;
         self.queue_picks(rows.len())?;
         self.queue_record(slot)?;

@@ -1,0 +1,820 @@
+// =============================================================================
+// File: draft_contexts.rs
+// Description: The host half of Gemma 4 31B's DFlash drafter (ADR-0016 amendment of 2026-12-07) that every backend shares:
+//              the context pool's block table over every seat and its bookkeeping (each seat's context end, the drafts a
+//              verify named ahead and kept for their asks, the published prefixes' blocks), the chain rule of a seat that
+//              drafts, the tap plan, and the table of the bytes the drafter's buffers take. A backend supplies the device
+//              side: its buffers, the captures inside its pass, the append and draft dispatches and their kernels.
+// Example: let mut contexts = DraftContexts::new(seats, window, shape.kv_width())?; let runs = contexts.plan_append(&runs, &mut write)?;
+// =============================================================================
+
+//! **One pool of positions over every seat.** The drafter's context keys and values are half precision, a block of
+//! [`DRAFT_BLOCK`] positions at a time from one pool of [`GEMMA4_DRAFT_POSITIONS`] positions shared by every seat, a block of
+//! every drafter layer under one entry of the seat's row of the [`BlockTable`]. The device reads a position `p` of a seat at
+//! block `row[p / 16]`, offset `p % 16`, in each layer's arena. A seat's context covers its positions `base .. held`: the
+//! rows the target folded there were appended. A seat whose context the pool cannot hold (once the published prefixes'
+//! blocks were given back, oldest first), or whose target started past what it holds, drafts nothing until it starts again:
+//! its proposals are the empty answer, and the target's text is the target's.
+//!
+//! **What moved here** (from AMD's `kernels::gemma4::dflash`, so AMD, NVIDIA and later backends run one definition): the
+//! block table and every seat's figures, the published prefixes' references, the plan of an append and of a draft call (the
+//! asks answered from a draft kept for them, the others drafted with every seat whose last verify named its next anchor), the
+//! greedy acceptance a verify's picks say a seat drafts at next, the chain rule and the buffers' bytes.
+
+use std::collections::HashMap;
+use std::io;
+
+use tenta_cache::capacity::{BlockTable, CacheGeometry, MappedRow};
+use tenta_execution_artifact::DFlashShape;
+
+/// Positions of a block of the context pool, of a draft block and of a tile of the attention.
+pub const DRAFT_BLOCK: usize = 16;
+/// **Positions the drafter's context pool holds over every seat**: 65,536 positions of five layers' keys and values (a
+/// constant of the first cut; the host plans the drafter's bytes from it).
+pub const GEMMA4_DRAFT_POSITIONS: usize = 65_536;
+/// Requests one draft pass carries at most.
+pub const DRAFT_REQUESTS: usize = 8;
+
+/// **The steps since a seat's last draft ask, for a seat that never asked one** (a new seat, or one let go): a block, so it
+/// chains from its first step. It stood at zero, which read every new seat as one that had just drafted: on the 31B's pair
+/// at 32 clients a seat seated with nearly every prompt refused the whole round's chain for its first block of steps, every
+/// round then ran unchained beside the prompts, and the gap between tokens reached 1.2 s at p99 (the drafter's cell 137 to
+/// 181 tok/s against about 198 with no drafter,
+/// `evidence/TF-P02-104/gemma4-31b-amd-group-drafter-under-load-20261208.md`).
+pub const NEVER_ASKED: usize = DRAFT_BLOCK;
+
+/// **Writes a row of the table to the device**: the byte offset of the row in the table, and its bytes.
+pub type RowWrite<'a> = dyn FnMut(usize, &[u8]) -> io::Result<()> + 'a;
+
+/// **Whether a drafter shape is z-lab's Gemma 4 31B geometry the shared plan is cut for**: sixty-four heads of 128 over
+/// eight, a block of sixteen, sliding layers of radius 2,047 and full layers with no mask, no convolution and no selector.
+#[must_use]
+pub fn gemma4_drafter_shape(shape: &DFlashShape) -> bool {
+    shape.has_layer_windows()
+        && shape.heads == 64
+        && shape.kv_heads == 8
+        && shape.head_dim == 128
+        && shape.block_size == DRAFT_BLOCK
+        && shape.conv_group == 0
+        && shape.selector.is_none()
+        && shape.model_dim.is_multiple_of(256)
+        && shape.windows.len() == shape.layers
+        && shape
+            .windows
+            .iter()
+            .all(|window| matches!(window, None | Some(2047)))
+}
+
+/// **The tap plan**: where target layer `ordinal`'s output stands among the drafter's captured layers, `None` a layer it does
+/// not read.
+#[must_use]
+pub fn tap_index(shape: &DFlashShape, ordinal: usize) -> Option<usize> {
+    shape
+        .target_layers
+        .iter()
+        .position(|layer| *layer as usize == ordinal)
+}
+
+/// **[`DraftContexts::chain_refusal`] over one seat's figures**: its context's end (`held`), the steps since its last draft
+/// ask (`since_ask`) and its chained steps since its last ordinary one (`chained`), at `position` with `in_flight` chained
+/// passes on the card that have not appended their rows yet.
+#[must_use]
+pub const fn chain_refusal_of(
+    held: Option<usize>,
+    since_ask: usize,
+    chained: usize,
+    (position, in_flight): (usize, usize),
+) -> Option<&'static str> {
+    match held {
+        Some(held) if held <= position && held + in_flight >= position => {}
+        _ => return None,
+    }
+    if since_ask < DRAFT_BLOCK {
+        return Some("a seat that drafts takes no chained step");
+    }
+    if chained >= DRAFT_BLOCK {
+        return Some("a seat that can draft breaks its chain once a block");
+    }
+    None
+}
+
+/// **Where a verify run's seat drafts next under greedy acceptance**: the run `[anchor, proposals…]` written at `first`,
+/// `picks` its rows' greedy picks; the proposals its picks name are kept, and the next draft is at the position past them
+/// after the pick that ends them (the host's own acceptance at T=0). `None` for picks that are not one a row.
+#[must_use]
+pub fn next_draft(first: usize, tokens: &[u32], picks: &[u32]) -> Option<(usize, u32)> {
+    if tokens.is_empty() || picks.len() != tokens.len() {
+        return None;
+    }
+    let accepted = tokens
+        .iter()
+        .skip(1)
+        .zip(picks)
+        .take_while(|(proposal, pick)| proposal == pick)
+        .count();
+    Some((first + accepted + 1, *picks.get(accepted)?))
+}
+
+/// The blocks a pool over `seats` whole windows of `window` positions could address: the pool is never cut past it.
+#[must_use]
+pub fn geometry_blocks(window: usize, seats: usize) -> usize {
+    let blocks_a_seat = row_positions(window).div_ceil(DRAFT_BLOCK);
+    seats.saturating_mul(blocks_a_seat)
+}
+
+/// A seat's row reaches its whole window and a block past it (the draft block, and a tile past its rows).
+const fn row_positions(window: usize) -> usize {
+    let window = if window > DRAFT_BLOCK {
+        window
+    } else {
+        DRAFT_BLOCK
+    };
+    window + 2 * DRAFT_BLOCK
+}
+
+/// **The bytes of one drafter layer's keys (or values) over the whole pool** and the block past it, half precision at a
+/// key row of `kv_width`.
+#[must_use]
+pub const fn context_arena_bytes(kv_width: usize) -> usize {
+    (GEMMA4_DRAFT_POSITIONS / DRAFT_BLOCK + 1) * DRAFT_BLOCK * kv_width * 2
+}
+
+/// **The bytes of every buffer Gemma 4's drafter cuts on its card**, one field a buffer: what a backend allocates and prices,
+/// from one table. `append_rows` are the rows one append carries (a target pass), `capture_rows` the rows every capture of
+/// the six taps holds together (a backend with several chained lanes holds one capture a lane).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrafterBuffers {
+    /// One layer's keys (or values) over every block of the pool and the block past them ([`context_arena_bytes`]).
+    pub arena: usize,
+    pub capture: usize,
+    pub accumulated: usize,
+    pub part: usize,
+    /// The half-precision staging of a product's activations (a backend whose products read `f32` takes none).
+    pub tile: usize,
+    pub key: usize,
+    pub value: usize,
+    pub hidden: usize,
+    pub normed: usize,
+    pub query: usize,
+    pub attended: usize,
+    pub projected: usize,
+    pub gate: usize,
+    pub up: usize,
+    pub logits: usize,
+}
+
+impl DrafterBuffers {
+    /// The table for `shape`.
+    #[must_use]
+    pub fn of(shape: &DFlashShape, append_rows: usize, capture_rows: usize) -> Self {
+        let d = shape.model_dim;
+        let rows = DRAFT_REQUESTS * DRAFT_BLOCK;
+        let widest = d.max(shape.hidden_dim).max(shape.query_width());
+        let kv = shape.kv_width();
+        Self {
+            arena: context_arena_bytes(kv),
+            capture: shape.target_layers.len() * capture_rows * d * 4,
+            accumulated: append_rows * d * 4,
+            part: append_rows * d * 4,
+            tile: append_rows.max(rows) * widest * 2,
+            key: append_rows.max(rows) * kv * 4,
+            value: append_rows.max(rows) * kv * 4,
+            hidden: rows * d * 4,
+            normed: rows * d * 4,
+            query: rows * shape.query_width() * 4,
+            attended: rows * shape.query_width() * 4,
+            projected: rows * d * 4,
+            gate: rows * shape.hidden_dim * 4,
+            up: rows * shape.hidden_dim * 4,
+            logits: DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * shape.vocabulary as usize * 4,
+        }
+    }
+}
+
+/// **A draft kept for a seat's ask**: drafted at `position` after `anchor`.
+#[derive(Clone, Debug)]
+struct Kept {
+    position: usize,
+    anchor: u32,
+    proposals: Vec<u32>,
+}
+
+/// **A published prefix's drafter blocks**: the blocks of its first `positions`, one holder's reference on each, and the
+/// order it was published in (the oldest is given back first).
+struct HeldPrefix {
+    blocks: Vec<u32>,
+    positions: usize,
+    order: u64,
+}
+
+/// **An append's run that continues its seat's context**: `rows` rows of the pass from row `row` at the seat's `first`
+/// position, its table row mapped through their end.
+#[derive(Debug)]
+pub struct ContextAppend {
+    pub seat: usize,
+    pub first: usize,
+    pub rows: usize,
+    pub row: usize,
+    pub mapped: MappedRow,
+}
+
+/// **A draft call's plan** ([`DraftContexts::plan_draft`]): the answers already known (a kept draft, or the empty answer of
+/// a seat that cannot draft) and the seats to draft, `(seat, position, anchor)`, the asks first.
+#[derive(Debug)]
+pub struct DraftPlan {
+    pub answers: Vec<Vec<u32>>,
+    pub drafting: Vec<(usize, usize, u32)>,
+}
+
+/// **The drafter's context bookkeeping on one card**: the pool's table and every seat's figures.
+pub struct DraftContexts {
+    table: BlockTable,
+    /// **The positions each seat's context holds**: `None` a seat that drafts nothing until it starts again.
+    held: Vec<Option<usize>>,
+    /// **The first position each seat's context holds** (a seat started past zero, [`Self::start_at`]); zero otherwise.
+    base: Vec<usize>,
+    /// **Each seat's next draft as its last verify named it** (the position and the anchor its greedy picks keep), for the
+    /// draft pass the first ask of a round runs over every such seat.
+    expected: Vec<Option<(usize, u32)>>,
+    /// **Each seat's draft run before it asked**, answered to its ask at that position after that anchor.
+    kept: Vec<Option<Kept>>,
+    /// **Whether each seat asked a draft since its last step**, and **the steps it took since it last asked**: a seat that
+    /// drafted within a block of steps takes no chained step.
+    asking: Vec<bool>,
+    since_ask: Vec<usize>,
+    /// **The chained steps each seat took since its last ordinary step**: a seat whose context could draft breaks its chain
+    /// once a block of them, so the host's gate may try its drafts again.
+    chained: Vec<usize>,
+    /// **The published prefixes whose drafter blocks are held**, by handle.
+    prefixes: HashMap<u64, HeldPrefix>,
+    published: u64,
+}
+
+fn other(error: impl std::fmt::Debug) -> io::Error {
+    io::Error::other(format!("{error:?}"))
+}
+
+impl DraftContexts {
+    /// **The bookkeeping of `seats` seats of a served window of `window` positions**, a key row of `kv_width`, its table cut
+    /// for the pool (never past what the seats' whole windows could address).
+    ///
+    /// # Errors
+    /// A geometry the table refuses.
+    pub fn new(seats: usize, window: usize, kv_width: usize) -> io::Result<Self> {
+        let seats = seats.max(1);
+        let geometry = CacheGeometry::new(row_positions(window), seats, kv_width, DRAFT_BLOCK)
+            .map_err(other)?;
+        let table = BlockTable::pooled(
+            geometry,
+            (GEMMA4_DRAFT_POSITIONS / DRAFT_BLOCK).min(geometry_blocks(window, seats)),
+        )
+        .map_err(other)?;
+        Ok(Self {
+            table,
+            held: vec![None; seats],
+            base: vec![0; seats],
+            expected: vec![None; seats],
+            kept: vec![None; seats],
+            asking: vec![false; seats],
+            since_ask: vec![NEVER_ASKED; seats],
+            chained: vec![0; seats],
+            prefixes: HashMap::new(),
+            published: 0,
+        })
+    }
+
+    /// The table's bytes, for the device's first copy.
+    #[must_use]
+    pub fn table_bytes(&self) -> Vec<u8> {
+        self.table.to_le_bytes()
+    }
+
+    /// The seats.
+    #[must_use]
+    pub fn seats(&self) -> usize {
+        self.held.len()
+    }
+
+    /// The positions `seat`'s context holds, `None` where it drafts nothing.
+    #[must_use]
+    pub fn held(&self, seat: usize) -> Option<usize> {
+        self.held.get(seat).copied().flatten()
+    }
+
+    /// The first position `seat`'s context holds.
+    #[must_use]
+    pub fn base(&self, seat: usize) -> usize {
+        self.base.get(seat).copied().unwrap_or(0)
+    }
+
+    /// **A verify's commit**: `seat` keeps `positions` of its context; what a verify appended past them is written over by
+    /// the rows that come next.
+    pub fn keep(&mut self, seat: usize, positions: usize) {
+        if let Some(held) = self.held.get_mut(seat)
+            && let Some(at) = *held
+        {
+            *held = Some(at.min(positions));
+        }
+    }
+
+    /// **A seat let go** (its release, or an image imported into it): its blocks back to the pool, its context, its expected
+    /// and kept drafts gone.
+    pub fn release(&mut self, seat: usize) {
+        if seat < self.held.len() {
+            put(&mut self.held, seat, None);
+            put(&mut self.base, seat, 0);
+            put(&mut self.expected, seat, None);
+            put(&mut self.kept, seat, None);
+            put(&mut self.asking, seat, false);
+            put(&mut self.since_ask, seat, NEVER_ASKED);
+            put(&mut self.chained, seat, 0);
+            let _ = self.table.release(seat);
+        }
+    }
+
+    /// **A seat whose target stands at `position` with nothing of the drafter's behind it** (a prefix attached from a
+    /// cache that kept no drafter blocks): its context starts there, empty, and its draft attends only from it.
+    pub fn start_at(&mut self, seat: usize, position: usize) {
+        self.release(seat);
+        put(&mut self.held, seat, Some(position));
+        put(&mut self.base, seat, position);
+    }
+
+    /// **Why a chained step of `seat` at `position` is refused** (an ordinary `BUSY`, the host runs the round unchained):
+    /// its context could draft there and it asked a draft within the last block of steps (a chained step would hold its next
+    /// step prepared, and the host's gate drafts nothing over a prepared step), or it took a block of chained steps since its
+    /// last ordinary one (so the gate may try its drafts again). `None` where it may chain: its context could not draft
+    /// there (none, or a gap), or the host's gate has held it plain for a block of steps. `in_flight` chained passes on the
+    /// card have not appended their rows yet, so a seat chaining stands that many behind its position.
+    #[must_use]
+    pub fn chain_refusal(
+        &self,
+        seat: usize,
+        position: usize,
+        in_flight: usize,
+    ) -> Option<&'static str> {
+        chain_refusal_of(
+            self.held(seat),
+            self.since_ask.get(seat).copied().unwrap_or(NEVER_ASKED),
+            self.chained.get(seat).copied().unwrap_or(0),
+            (position, in_flight),
+        )
+    }
+
+    /// **`seats` took a step**, chained or not: whether each asked a draft before it is kept, and its chained steps counted
+    /// (a chained step) or started again (an ordinary one).
+    pub fn note_steps(&mut self, seats: &[usize], chained: bool) {
+        for &seat in seats {
+            let asked = self.asking.get_mut(seat).is_some_and(std::mem::take);
+            if let Some(since) = self.since_ask.get_mut(seat) {
+                *since = if asked { 0 } else { since.saturating_add(1) };
+            }
+            if let Some(steps) = self.chained.get_mut(seat) {
+                *steps = if chained { *steps + 1 } else { 0 };
+            }
+        }
+    }
+
+    /// **A prefix published from `seat`'s first `positions`**: the drafter keeps its blocks of them under `handle`, where its
+    /// context holds them all from zero. A seat whose context does not reach them publishes nothing of the drafter's, and the
+    /// seats that attach the handle draft nothing until they start from zero.
+    pub fn publish(&mut self, seat: usize, handle: u64, positions: usize) {
+        if positions == 0
+            || !positions.is_multiple_of(DRAFT_BLOCK)
+            || self.prefixes.contains_key(&handle)
+            || self.base(seat) != 0
+            || self.held(seat).is_none_or(|held| held < positions)
+        {
+            return;
+        }
+        if let Ok(blocks) = self.table.share(seat, positions / DRAFT_BLOCK) {
+            self.published += 1;
+            self.prefixes.insert(
+                handle,
+                HeldPrefix {
+                    blocks,
+                    positions,
+                    order: self.published,
+                },
+            );
+        }
+    }
+
+    /// **A prefix attached to the empty `seat`**: the handle's first `positions` of the drafter's context adopted where the
+    /// drafter holds them, the seat drafting nothing otherwise.
+    pub fn attach(&mut self, seat: usize, handle: u64, positions: usize, write: &mut RowWrite<'_>) {
+        self.release(seat);
+        let Some(held) = self.prefixes.get(&handle) else {
+            return;
+        };
+        if positions == 0 || !positions.is_multiple_of(DRAFT_BLOCK) || positions > held.positions {
+            return;
+        }
+        let Some(blocks) = held.blocks.get(..positions / DRAFT_BLOCK) else {
+            return;
+        };
+        let Ok(mapped) = self.table.adopt(seat, blocks) else {
+            return;
+        };
+        if let Some(row) = mapped.to_send()
+            && write(mapped.at(), row).is_err()
+        {
+            let _ = self.table.release(seat);
+            return;
+        }
+        if let Some(entry) = self.held.get_mut(seat) {
+            *entry = Some(positions);
+        }
+    }
+
+    /// **A prefix handle dropped**: the drafter's references on its blocks given back.
+    pub fn drop_prefix(&mut self, handle: u64) {
+        if let Some(held) = self.prefixes.remove(&handle) {
+            let _ = self.table.unshare(&held.blocks);
+        }
+    }
+
+    /// **Gives the oldest published prefix's blocks back**, for a seat the pool could not map; `false` with none held.
+    fn give_back_oldest(&mut self) -> bool {
+        let Some(handle) = self
+            .prefixes
+            .iter()
+            .min_by_key(|(_, held)| held.order)
+            .map(|(handle, _)| *handle)
+        else {
+            return false;
+        };
+        self.drop_prefix(handle);
+        true
+    }
+
+    /// **The row of `seat`'s table mapped through `positions`**, sent to the device where it moved. A pool too dry to map it
+    /// gives the published prefixes' blocks back, oldest first, before it refuses.
+    ///
+    /// # Errors
+    /// A pool dry with no prefix left to give back, or a write that fails.
+    pub fn row(
+        &mut self,
+        seat: usize,
+        positions: usize,
+        write: &mut RowWrite<'_>,
+    ) -> io::Result<MappedRow> {
+        let mapped = loop {
+            match self.table.map_and_row(seat, positions) {
+                Ok(mapped) => break mapped,
+                Err(error) => {
+                    if !self.give_back_oldest() {
+                        return Err(other(error));
+                    }
+                }
+            }
+        };
+        if let Some(row) = mapped.to_send() {
+            write(mapped.at(), row)?;
+        }
+        Ok(mapped)
+    }
+
+    /// **A seat that drafts nothing until it starts again**: the pool could not map it, or its rows left a gap.
+    pub fn forget(&mut self, seat: usize) {
+        self.release(seat);
+    }
+
+    /// **Whether `seat` can draft its block at `position`**: its context stands there and the pool maps the block (a seat
+    /// the pool cannot map drafts nothing until it starts again, and no other seat loses its draft).
+    pub fn can_draft(&mut self, seat: usize, position: usize, write: &mut RowWrite<'_>) -> bool {
+        if self.held(seat) != Some(position) {
+            return false;
+        }
+        if self.row(seat, position + 2 * DRAFT_BLOCK, write).is_err() {
+            self.forget(seat);
+            return false;
+        }
+        true
+    }
+
+    /// **Whether a seat that did not ask can draft ahead of its ask**: as [`Self::can_draft`], but its block only where the
+    /// pool has it without giving a published prefix back, and a seat it cannot map is left as it stands (its own ask
+    /// decides).
+    pub fn can_draft_ahead(
+        &mut self,
+        seat: usize,
+        position: usize,
+        write: &mut RowWrite<'_>,
+    ) -> bool {
+        if self.held(seat) != Some(position) {
+            return false;
+        }
+        match self.table.map_and_row(seat, position + 2 * DRAFT_BLOCK) {
+            Ok(mapped) => match mapped.to_send() {
+                Some(row) => write(mapped.at(), row).is_ok(),
+                None => true,
+            },
+            Err(_) => false,
+        }
+    }
+
+    /// **The runs of a pass whose rows continue their seats' contexts**, each mapped through its end and a block past it:
+    /// `runs` are `(seat, first position, rows, row of the pass)`. A run that does not continue its seat's context (a gap past
+    /// what it holds, a write below a published prefix or below its base) leaves that seat drafting nothing; a run from
+    /// position zero starts it. Whatever was drafted for a seat named is behind its rows now. [`Self::appended`] states the
+    /// runs the device appended.
+    pub fn plan_append(
+        &mut self,
+        runs: &[(usize, usize, usize, usize)],
+        write: &mut RowWrite<'_>,
+    ) -> Vec<ContextAppend> {
+        let mut kept = Vec::with_capacity(runs.len());
+        for &(seat, first, rows, row) in runs {
+            if seat >= self.held.len() {
+                continue;
+            }
+            put(&mut self.kept, seat, None);
+            if first == 0 {
+                self.release(seat);
+                put(&mut self.held, seat, Some(0));
+            }
+            let frozen = self.table.frozen_positions(seat).unwrap_or(usize::MAX);
+            let base = self.base.get(seat).copied().unwrap_or(0);
+            match self.held.get(seat).copied().flatten() {
+                Some(held) if first <= held && first >= frozen && first >= base => {}
+                _ => {
+                    self.forget(seat);
+                    continue;
+                }
+            }
+            match self.row(seat, first + rows + DRAFT_BLOCK, write) {
+                Ok(mapped) => kept.push(ContextAppend {
+                    seat,
+                    first,
+                    rows,
+                    row,
+                    mapped,
+                }),
+                // the pool is dry: this seat drafts nothing until it starts again
+                Err(_) => self.forget(seat),
+            }
+        }
+        kept
+    }
+
+    /// **The device appended `runs`**: each seat's context ends past its rows.
+    pub fn appended(&mut self, runs: &[ContextAppend]) {
+        for run in runs {
+            if let Some(held) = self.held.get_mut(run.seat) {
+                *held = Some(run.first + run.rows);
+            }
+        }
+    }
+
+    /// **What a step's picks say `seat` drafts next**: `Some((position, anchor))` from a verify run all of whose rows were
+    /// picked greedily ([`next_draft`]), `None` for any other run (its next ask drafts on its own).
+    pub fn expect(&mut self, seat: usize, next: Option<(usize, u32)>) {
+        if let Some(expected) = self.expected.get_mut(seat) {
+            *expected = next;
+        }
+    }
+
+    /// **A decode row of `seat` at `position` picked greedily as `pick`**: the seat's next draft is past it, after its pick (a
+    /// round that drafts after a plain one then drafts every such seat in its first ask's one pass).
+    pub fn expect_after_row(&mut self, seat: usize, position: usize, pick: u32) {
+        self.expect(seat, Some((position + 1, pick)));
+    }
+
+    /// **A step's run of `seat` read back**: `tokens` written at `first`, `greedy` the greedy picks of its rows where every
+    /// row was read and picked greedily (a verify run), `None` otherwise (a decode or prompt row, a run whose rows were read
+    /// or drawn). The seat expects the draft its picks name ([`next_draft`]), or none; every backend's step answers it so.
+    pub fn expect_run(
+        &mut self,
+        seat: usize,
+        first: usize,
+        tokens: &[u32],
+        greedy: Option<&[u32]>,
+    ) {
+        self.expect(
+            seat,
+            greedy.and_then(|picks| next_draft(first, tokens, picks)),
+        );
+    }
+
+    /// **One draft call's plan** over `requests` (`(seat, position, anchor)`): every ask notes that its seat asked; a request
+    /// a draft run before it asked already answers is answered from it; the others are drafted where their context stands
+    /// at their position, then every other seat whose next draft its last verify named and whose block the pool maps.
+    pub fn plan_draft(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+        write: &mut RowWrite<'_>,
+    ) -> DraftPlan {
+        let mut answers = vec![Vec::new(); requests.len()];
+        let mut asked: Vec<(usize, usize, u32)> = Vec::new();
+        for (answer, &(seat, position, anchor)) in answers.iter_mut().zip(requests) {
+            if let Some(asking) = self.asking.get_mut(seat) {
+                *asking = true;
+            }
+            match self.kept.get_mut(seat).and_then(Option::take) {
+                Some(kept)
+                    if kept.position == position
+                        && kept.anchor == anchor
+                        && kept.proposals.len() >= want =>
+                {
+                    *answer = kept.proposals.into_iter().take(want).collect();
+                }
+                _ => asked.push((seat, position, anchor)),
+            }
+        }
+        let mut drafting: Vec<(usize, usize, u32)> = Vec::new();
+        for (seat, position, anchor) in asked {
+            if !drafting.iter().any(|(held, ..)| *held == seat)
+                && self.can_draft(seat, position, write)
+            {
+                drafting.push((seat, position, anchor));
+            }
+        }
+        if !drafting.is_empty() {
+            for seat in 0..self.expected.len() {
+                if let Some(Some((position, anchor))) = self.expected.get(seat).copied()
+                    && self.kept.get(seat).is_some_and(Option::is_none)
+                    && !drafting.iter().any(|(held, ..)| *held == seat)
+                    && self.can_draft_ahead(seat, position, write)
+                {
+                    drafting.push((seat, position, anchor));
+                }
+            }
+        }
+        DraftPlan { answers, drafting }
+    }
+
+    /// **A draft pass's proposals placed**: each drafted seat's answers its ask in `requests` where it asked, and is kept for
+    /// its own ask otherwise.
+    pub fn drafted(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        pass: &[(usize, usize, u32)],
+        picked: Vec<Vec<u32>>,
+        answers: &mut [Vec<u32>],
+    ) {
+        for (&(seat, position, anchor), proposals) in pass.iter().zip(picked) {
+            match requests
+                .iter()
+                .position(|(asking, at, _)| *asking == seat && *at == position)
+            {
+                Some(index) => {
+                    if let Some(answer) = answers.get_mut(index) {
+                        *answer = proposals;
+                    }
+                }
+                None => {
+                    if let Some(kept) = self.kept.get_mut(seat) {
+                        *kept = Some(Kept {
+                            position,
+                            anchor,
+                            proposals,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `value` into `slots[seat]` where the seat is one of them; a seat past them is not a seat of the pool.
+fn put<T>(slots: &mut [T], seat: usize, value: T) {
+    if let Some(slot) = slots.get_mut(seat) {
+        *slot = value;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A seat chains unless it asked a draft within the last block or has chained a block**, and a seat that never asked
+    /// chains from its first step.
+    ///
+    /// **Mutation caught:** a new seat started as one that had just asked (every round's chain refused while seats arrive),
+    /// the ask's block or the chain's block not read, or a seat whose context does not stand at the step refused.
+    #[test]
+    fn a_seat_that_never_asked_a_draft_chains() {
+        assert_eq!(chain_refusal_of(Some(100), NEVER_ASKED, 0, (100, 0)), None);
+        assert!(chain_refusal_of(Some(100), 0, 0, (100, 0)).is_some());
+        assert!(chain_refusal_of(Some(100), DRAFT_BLOCK - 1, 0, (100, 0)).is_some());
+        assert_eq!(chain_refusal_of(Some(100), DRAFT_BLOCK, 0, (100, 0)), None);
+        assert!(chain_refusal_of(Some(100), NEVER_ASKED, DRAFT_BLOCK, (100, 0)).is_some());
+        assert_eq!(chain_refusal_of(None, 0, DRAFT_BLOCK, (100, 0)), None);
+        assert_eq!(chain_refusal_of(Some(97), 0, DRAFT_BLOCK, (100, 2)), None);
+        assert!(chain_refusal_of(Some(98), 0, 0, (100, 2)).is_some());
+        assert_eq!(chain_refusal_of(Some(101), 0, DRAFT_BLOCK, (100, 0)), None);
+    }
+
+    /// **A verify run's next draft is where the host's greedy acceptance leaves the seat**: every proposal kept, none, and a
+    /// run of the anchor alone.
+    ///
+    /// **Mutation caught:** the position not past the kept proposals, the anchor read from the proposals instead of the
+    /// picks, or acceptance that goes on past the first rejected proposal.
+    #[test]
+    fn a_verify_runs_next_draft_follows_greedy_acceptance() {
+        assert_eq!(
+            next_draft(100, &[7, 1, 2, 3], &[1, 2, 9, 4]),
+            Some((103, 9))
+        );
+        assert_eq!(next_draft(100, &[7, 1, 2], &[1, 2, 5]), Some((103, 5)));
+        assert_eq!(next_draft(10, &[7, 1, 2], &[8, 2, 5]), Some((11, 8)));
+        assert_eq!(next_draft(0, &[7], &[4]), Some((1, 4)));
+        assert_eq!(next_draft(0, &[7, 1], &[4]), None);
+    }
+
+    /// **A run read back names the seat's next draft only with its greedy picks**: a verify run picked greedily is drafted
+    /// ahead by another seat's ask, at the position and anchor its picks leave; a run with no greedy picks (a decode row, a
+    /// run read or drawn) takes back what an earlier verify named.
+    ///
+    /// **Mutation caught:** a run without picks that names a draft or leaves the earlier one standing, or picks not read.
+    #[test]
+    fn a_run_read_back_names_its_seats_next_draft_only_with_greedy_picks() {
+        let mut contexts = DraftContexts::new(2, 4096, 1024).unwrap();
+        let mut write = no_write();
+        for seat in 0..2 {
+            let runs = contexts.plan_append(&[(seat, 0, 23, 0)], &mut write);
+            contexts.appended(&runs);
+        }
+        // seat 1 verified [7, 1, 2, 3] at 20, its picks keeping two proposals: it stands at 23 after the pick 9
+        contexts.expect_run(1, 20, &[7, 1, 2, 3], Some(&[1, 2, 9, 4]));
+        let plan = contexts.plan_draft(&[(0, 23, 5)], 3, &mut write);
+        assert_eq!(plan.drafting, vec![(0, 23, 5), (1, 23, 9)]);
+        contexts.expect_run(1, 20, &[7, 1, 2, 3], Some(&[1, 2, 9, 4]));
+        contexts.expect_run(1, 23, &[9], None);
+        let plan = contexts.plan_draft(&[(0, 23, 5)], 3, &mut write);
+        assert_eq!(plan.drafting, vec![(0, 23, 5)]);
+    }
+
+    fn no_write() -> impl FnMut(usize, &[u8]) -> io::Result<()> {
+        |_, _| Ok(())
+    }
+
+    /// **A seat's context follows its appends, a verify's commit and its release**: a run from zero starts it, a run that
+    /// continues it moves its end, a gap forgets it, a commit keeps only what it kept, and a seat started past zero drafts
+    /// from its own base.
+    ///
+    /// **Mutation caught:** a gap appended, a commit that moves the end forward, a release that leaves the context, or a seat
+    /// started past zero that cannot draft there.
+    #[test]
+    fn a_seats_context_follows_its_appends_commits_and_release() {
+        let mut contexts = DraftContexts::new(4, 4096, 1024).unwrap();
+        let mut write = no_write();
+        let runs = contexts.plan_append(&[(1, 0, 40, 0)], &mut write);
+        assert_eq!(runs.len(), 1);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(1), Some(40));
+        // a verify of sixteen rows, then a commit of three
+        let runs = contexts.plan_append(&[(1, 40, 16, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(1), Some(56));
+        contexts.keep(1, 43);
+        assert_eq!(contexts.held(1), Some(43));
+        assert!(contexts.can_draft(1, 43, &mut write));
+        assert!(!contexts.can_draft(1, 44, &mut write));
+        // a gap past what it holds
+        let runs = contexts.plan_append(&[(1, 50, 1, 0)], &mut write);
+        assert!(runs.is_empty());
+        assert_eq!(contexts.held(1), None);
+        // a seat whose target starts past zero
+        contexts.start_at(2, 300);
+        assert_eq!((contexts.held(2), contexts.base(2)), (Some(300), 300));
+        let runs = contexts.plan_append(&[(2, 300, 5, 0)], &mut write);
+        contexts.appended(&runs);
+        assert!(contexts.can_draft(2, 305, &mut write));
+        contexts.release(2);
+        assert_eq!((contexts.held(2), contexts.base(2)), (None, 0));
+    }
+
+    /// **A draft call answers an ask from a draft kept for it, drafts the others with every seat a verify named, and keeps
+    /// what nobody asked**.
+    ///
+    /// **Mutation caught:** a kept draft answered at another position or anchor, a named seat left out of the pass, or a
+    /// seat's proposals answered to another seat's ask.
+    #[test]
+    fn a_draft_call_answers_kept_drafts_and_drafts_named_seats_ahead() {
+        let mut contexts = DraftContexts::new(3, 4096, 1024).unwrap();
+        let mut write = no_write();
+        for seat in 0..3 {
+            let runs = contexts.plan_append(&[(seat, 0, 20, 0)], &mut write);
+            contexts.appended(&runs);
+        }
+        contexts.expect(2, Some((20, 9)));
+        let requests = [(0, 20, 5)];
+        let mut plan = contexts.plan_draft(&requests, 4, &mut write);
+        assert_eq!(plan.drafting, vec![(0, 20, 5), (2, 20, 9)]);
+        let pass = plan.drafting.clone();
+        contexts.drafted(
+            &requests,
+            &pass,
+            vec![vec![1, 2, 3, 4], vec![6, 7, 8, 9]],
+            &mut plan.answers,
+        );
+        assert_eq!(plan.answers, vec![vec![1, 2, 3, 4]]);
+        // seat 2 asks at the named position and anchor: answered from what was kept, nothing drafted
+        let plan = contexts.plan_draft(&[(2, 20, 9)], 3, &mut write);
+        assert_eq!(plan.answers, vec![vec![6, 7, 8]]);
+        assert!(plan.drafting.is_empty());
+    }
+}

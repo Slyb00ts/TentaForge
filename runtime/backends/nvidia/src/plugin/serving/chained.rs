@@ -241,6 +241,14 @@ impl<E: StepEngine> ServedModel<E> {
                 position: u32::try_from(at).map_err(|_| NvidiaRefusal::TooLarge)?,
             });
         }
+        // **a seat that drafts takes no chained step** (the shared chain rule of Gemma 4's drafter, ADR-0016 amendment of
+        // 2026-12-07): the host's gate would find its step prepared and draft nothing after it
+        if let Some(reason) = rows.iter().find_map(|row| {
+            self.engine
+                .dflash_chain_refusal(row.slot as usize, row.position as usize)
+        }) {
+            return Err(NvidiaRefusal::StepInFlight(reason));
+        }
         // a seat with a ring runs at most `RING_CHAIN` chained passes before its chain drains and its rings drop
         // (ADR-0069 amendment of 2026-12-05, decision 4): a wait on the chain, refused before any effect
         if self
@@ -386,10 +394,18 @@ impl<E: StepEngine> ServedModel<E> {
             Ok(collected) => {
                 let steps = collected.steps.len();
                 let share = collected.elapsed.as_nanos() / steps as u128;
-                for step in &collected.steps {
-                    self.seats
-                        .set_held(step.seat, usize::try_from(step.reach).unwrap_or(usize::MAX));
+                for (step, pick) in collected.steps.iter().zip(answers.iter()) {
+                    let reach = usize::try_from(step.reach).unwrap_or(usize::MAX);
+                    self.seats.set_held(step.seat, reach);
                     self.seats.set_occupancy(step.seat, share);
+                    // a row's greedy pick names its seat's next draft, past it (a pick that is no token names none)
+                    if (pick.token as usize) < self.vocabulary {
+                        self.engine.dflash_expect_after(
+                            step.seat,
+                            reach.saturating_sub(1),
+                            pick.token,
+                        );
+                    }
                 }
                 // the rings drop once no chained pass is left to read a row a drop moves
                 let marks = self

@@ -1100,6 +1100,298 @@ pub fn dflash_attention_f16(target: Target) -> Result<PtxKernel, EmitError> {
     k.finish()
 }
 
+/// Words of a seat's record of [`dflash_paged_attention_f16`]: its row's first entry in the table, its block's position, the
+/// first position its context holds, and a word unused.
+pub const DFLASH_PAGED_RECORD_WORDS: u32 = 4;
+
+/// Positions of a block of the paged context pool [`dflash_paged_attention_f16`] reads.
+pub const DFLASH_PAGED_BLOCK: u32 = 16;
+
+/// Builds `dflash_paged_attention_f16`: Gemma 4's DFlash drafter attention (ADR-0016 amendment of 2026-12-07) over **every
+/// seat of a draft pass in one launch**, its keys and values in a paged pool of half-precision rows (`kv_heads * 128` halves
+/// a physical position) shared by every seat. Seat `s` (the grid's `z`) reads its record at `records + 16 s`
+/// ([`DFLASH_PAGED_RECORD_WORDS`] words: the entry its table row begins at, the position `P` of its block, the first
+/// position `B` its context holds); a logical position `p` of the seat lies at physical `16 * table[row + p / 16] + p % 16`.
+/// Row `i` of the seat's block (logical `q = P + i`, rows `s * block + i` of `query` and `output`) sees:
+///
+/// - `causal == 0` (a full layer): every key `B <= k < P + block`, the block's own keys included, non-causal;
+/// - `causal == 1` (a sliding layer): every key `B <= k <= q` with `q - k <= radius` (z-lab's `sliding_window` of 2,048 is a
+///   radius of 2,047).
+///
+/// Scale `1 / sqrt(128)` is the caller's (`scale`). Grouped-query: head `h` reads key-value head `h / (heads / kv_heads)`. The
+/// softmax is online per warp and the four warps merge in a fixed order, as in `dflash_attention_f16`, so a row's answer is a
+/// function of its own keys alone, whatever the seats beside it.
+///
+/// Launch ([`dflash_paged_attention_launch_config`]): block `(128, 1, 1)`, grid `(heads, block, seats)`; `query` and
+/// `output` are `[seat][row][head][128]` `f32`.
+///
+/// # Errors
+/// Only a builder error.
+pub fn dflash_paged_attention_f16(target: Target) -> Result<PtxKernel, EmitError> {
+    let mut k = KernelBuilder::new(target, "dflash_paged_attention_f16")?;
+    k.exact_block([128, 1, 1])?;
+    k.shared(4 * 128 * 4 + 4 * 4 + 4 * 4, 0);
+    for name in ["query", "keys", "values", "output", "table", "records"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["heads", "kv_heads", "block", "causal", "radius", "scale"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (query, keys, values, output) = (
+        k.ld_param("query")?,
+        k.ld_param("keys")?,
+        k.ld_param("values")?,
+        k.ld_param("output")?,
+    );
+    let (table, records) = (k.ld_param("table")?, k.ld_param("records")?);
+    let (heads, kv_heads, block, causal, radius) = (
+        k.ld_param("heads")?,
+        k.ld_param("kv_heads")?,
+        k.ld_param("block")?,
+        k.ld_param("causal")?,
+        k.ld_param("radius")?,
+    );
+    let scale = k.ld_param("scale")?;
+    let r = |b: &mut KernelBuilder| b.reg(RegClass::B32);
+    let rd = |b: &mut KernelBuilder| b.reg(RegClass::B64);
+    let f = |b: &mut KernelBuilder| b.reg(RegClass::F32);
+    let p = |b: &mut KernelBuilder| b.reg(RegClass::Pred);
+    let (tid, lane, warp, head, row_index, kv_head, per_group) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (logical, low_l, _high_l, low, high, position, tmp, tmp2) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (stride, sbase) = (r(&mut k), r(&mut k));
+    let (seat, row_entry, first, base, entry, query_row) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (ta, is_causal) = (rd(&mut k), p(&mut k));
+    let (qa, ka, va, oa, sa) = (rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
+    let more = p(&mut k);
+    let q: Vec<_> = (0..4).map(|_| f(&mut k)).collect();
+    let acc: Vec<_> = (0..4).map(|_| f(&mut k)).collect();
+    let (maximum, denominator, dot, kv, score, next_max, rescale, weight, shifted, t) = (
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+    );
+    let (is_first, h16) = (p(&mut k), k.reg(RegClass::B16));
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
+    k.line(format!("mov.u32 {head}, %ctaid.x;"));
+    k.line(format!("mov.u32 {row_index}, %ctaid.y;"));
+    k.line(format!("div.u32 {per_group}, {heads}, {kv_heads};"));
+    k.line(format!("div.u32 {kv_head}, {head}, {per_group};"));
+    k.line(format!(
+        "mul.lo.u32 {stride}, {kv_heads}, {DFLASH_HEAD_WIDTH};"
+    ));
+    // the seat's record: its table row, its block's position, its context's first position
+    k.line(format!("mov.u32 {seat}, %ctaid.z;"));
+    k.line(format!(
+        "mad.wide.u32 {ta}, {seat}, {}, {records};",
+        4 * DFLASH_PAGED_RECORD_WORDS
+    ));
+    k.line(format!(
+        "ld.global.v4.u32 {{{row_entry}, {first}, {base}, {tmp}}}, [{ta}];"
+    ));
+    k.line(format!(
+        "mad.lo.u32 {query_row}, {seat}, {block}, {row_index};"
+    ));
+    // the window of positions: low from the context's base (and the radius behind the row where causal), high the row
+    // itself where causal, the block's last otherwise
+    k.line(format!("add.u32 {logical}, {first}, {row_index};"));
+    k.line(format!("setp.ne.u32 {is_causal}, {causal}, 0;"));
+    k.line(format!("mov.u32 {low}, {base};"));
+    k.line(format!("setp.gt.u32 {more}, {logical}, {radius};"));
+    k.line(format!("sub.u32 {low_l}, {logical}, {radius};"));
+    k.line(format!("@!{more} mov.u32 {low_l}, 0;"));
+    k.line(format!("@{is_causal} max.u32 {low}, {low}, {low_l};"));
+    k.line(format!("add.u32 {high}, {first}, {block};"));
+    k.line(format!("sub.u32 {high}, {high}, 1;"));
+    k.line(format!("@{is_causal} mov.u32 {high}, {logical};"));
+    // this lane's four query values: columns lane + 32 e
+    k.line(format!("mad.lo.u32 {tmp}, {query_row}, {heads}, {head};"));
+    k.line(format!("mul.lo.u32 {tmp}, {tmp}, {DFLASH_HEAD_WIDTH};"));
+    k.line(format!("mad.wide.u32 {qa}, {tmp}, 4, {query};"));
+    k.line(format!("mad.wide.u32 {oa}, {tmp}, 4, {output};"));
+    for e in 0..4u32 {
+        k.line(format!("mul.wide.u32 {sa}, {lane}, 4;"));
+        k.line(format!("add.u64 {sa}, {sa}, {qa};"));
+        k.line(format!(
+            "ld.global.f32 {}, [{sa}+{}];",
+            q[e as usize],
+            128 * e
+        ));
+        k.line(format!("mov.b32 {}, 0f00000000;", acc[e as usize]));
+    }
+    k.line(format!("mov.b32 {maximum}, 0fFF800000;"));
+    k.line(format!("mov.b32 {denominator}, 0f00000000;"));
+    k.line(format!("add.u32 {position}, {low}, {warp};"));
+    k.label("POSITIONS")?;
+    k.line(format!("setp.gt.u32 {more}, {position}, {high};"));
+    k.line(format!("@{more} bra POSITIONS_DONE;"));
+    // the physical position through the seat's table row, then the key and value base of it and the kv head
+    k.line(format!("shr.u32 {tmp}, {position}, 4;"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {row_entry};"));
+    k.line(format!("mad.wide.u32 {ta}, {tmp}, 4, {table};"));
+    k.line(format!("ld.global.u32 {entry}, [{ta}];"));
+    k.line(format!("and.b32 {tmp}, {position}, 15;"));
+    k.line(format!(
+        "mad.lo.u32 {entry}, {entry}, {DFLASH_PAGED_BLOCK}, {tmp};"
+    ));
+    k.line(format!("mul.lo.u32 {tmp}, {entry}, {stride};"));
+    k.line(format!(
+        "mad.lo.u32 {tmp2}, {kv_head}, {DFLASH_HEAD_WIDTH}, {tmp};"
+    ));
+    k.line(format!("mad.wide.u32 {ka}, {tmp2}, 2, {keys};"));
+    k.line(format!("mad.wide.u32 {va}, {tmp2}, 2, {values};"));
+    k.line(format!("mul.wide.u32 {sa}, {lane}, 2;"));
+    k.line(format!("add.u64 {ka}, {ka}, {sa};"));
+    k.line(format!("add.u64 {va}, {va}, {sa};"));
+    k.line(format!("mov.b32 {dot}, 0f00000000;"));
+    for e in 0..4u32 {
+        k.line(format!("ld.global.b16 {h16}, [{ka}+{}];", 64 * e));
+        k.line(format!("cvt.f32.f16 {kv}, {h16};"));
+        k.line(format!("mul.rn.f32 {t}, {}, {kv};", q[e as usize]));
+        k.line(format!("add.rn.f32 {dot}, {dot}, {t};"));
+    }
+    for offset in [16, 8, 4, 2, 1] {
+        let bits = r(&mut k);
+        let other = r(&mut k);
+        k.line(format!("mov.b32 {bits}, {dot};"));
+        k.line(format!(
+            "shfl.sync.bfly.b32 {other}, {bits}, {offset}, 0x1f, 0xffffffff;"
+        ));
+        k.line(format!("mov.b32 {t}, {other};"));
+        k.line(format!("add.rn.f32 {dot}, {dot}, {t};"));
+    }
+    k.line(format!("mov.b32 {t}, {scale};"));
+    k.line(format!("mul.rn.f32 {score}, {dot}, {t};"));
+    k.line(format!("max.f32 {next_max}, {maximum}, {score};"));
+    // rescale of the earlier terms: exp(maximum - next_max), zero while nothing was seen
+    k.line(format!("setp.eq.f32 {is_first}, {maximum}, 0fFF800000;"));
+    k.line(format!("sub.rn.f32 {shifted}, {maximum}, {next_max};"));
+    let e1 = emit_exp(&mut k, shifted);
+    k.line(format!("mov.b32 {rescale}, {e1};"));
+    k.line(format!("@{is_first} mov.b32 {rescale}, 0f00000000;"));
+    k.line(format!("sub.rn.f32 {shifted}, {score}, {next_max};"));
+    let e2 = emit_exp(&mut k, shifted);
+    k.line(format!("mov.b32 {weight}, {e2};"));
+    k.line(format!(
+        "mul.rn.f32 {denominator}, {denominator}, {rescale};"
+    ));
+    k.line(format!(
+        "add.rn.f32 {denominator}, {denominator}, {weight};"
+    ));
+    for e in 0..4u32 {
+        k.line(format!("ld.global.b16 {h16}, [{va}+{}];", 64 * e));
+        k.line(format!("cvt.f32.f16 {kv}, {h16};"));
+        k.line(format!("mul.rn.f32 {t}, {}, {rescale};", acc[e as usize]));
+        k.line(format!("mul.rn.f32 {kv}, {weight}, {kv};"));
+        k.line(format!("add.rn.f32 {}, {t}, {kv};", acc[e as usize]));
+    }
+    k.line(format!("mov.b32 {maximum}, {next_max};"));
+    k.line(format!("add.u32 {position}, {position}, 4;"));
+    k.line("bra POSITIONS;");
+    k.label("POSITIONS_DONE")?;
+    // merge the four warps: each writes its sums, maximum and denominator; every thread then owns one column
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    for e in 0..4u32 {
+        k.line(format!("mad.lo.u32 {tmp}, {warp}, 128, {lane};"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {};", 32 * e));
+        k.line(format!("shl.b32 {tmp}, {tmp}, 2;"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
+        k.line(format!("st.shared.f32 [{tmp}], {};", acc[e as usize]));
+    }
+    k.line(format!("setp.eq.u32 {more}, {lane}, 0;"));
+    k.line(format!("shl.b32 {tmp}, {warp}, 2;"));
+    k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
+    k.line(format!("@{more} st.shared.f32 [{tmp}+2048], {maximum};"));
+    k.line(format!(
+        "@{more} st.shared.f32 [{tmp}+2064], {denominator};"
+    ));
+    k.line("bar.sync 0;");
+    // thread tid is column tid
+    let (overall, total, sum, factor, m_s, d_s) = (
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+        f(&mut k),
+    );
+    k.line(format!("mov.b32 {overall}, 0fFF800000;"));
+    for s in 0..4u32 {
+        k.line(format!("ld.shared.f32 {m_s}, [{sbase}+{}];", 2048 + 4 * s));
+        k.line(format!("max.f32 {overall}, {overall}, {m_s};"));
+    }
+    k.line(format!("mov.b32 {total}, 0f00000000;"));
+    k.line(format!("mov.b32 {sum}, 0f00000000;"));
+    for s in 0..4u32 {
+        k.line(format!("ld.shared.f32 {m_s}, [{sbase}+{}];", 2048 + 4 * s));
+        k.line(format!("ld.shared.f32 {d_s}, [{sbase}+{}];", 2064 + 4 * s));
+        k.line(format!("setp.eq.f32 {is_first}, {m_s}, 0fFF800000;"));
+        k.line(format!("sub.rn.f32 {shifted}, {m_s}, {overall};"));
+        let ef = emit_exp(&mut k, shifted);
+        k.line(format!("mov.b32 {factor}, {ef};"));
+        k.line(format!("@{is_first} mov.b32 {factor}, 0f00000000;"));
+        k.line(format!("mul.rn.f32 {t}, {d_s}, {factor};"));
+        k.line(format!("add.rn.f32 {total}, {total}, {t};"));
+        k.line(format!("shl.b32 {tmp}, {tid}, 2;"));
+        k.line(format!("add.u32 {tmp}, {tmp}, {sbase};"));
+        k.line(format!("ld.shared.f32 {t}, [{tmp}+{}];", s * 512));
+        k.line(format!("mul.rn.f32 {t}, {t}, {factor};"));
+        k.line(format!("add.rn.f32 {sum}, {sum}, {t};"));
+    }
+    k.line(format!("div.rn.f32 {sum}, {sum}, {total};"));
+    k.line(format!("mul.wide.u32 {sa}, {tid}, 4;"));
+    k.line(format!("add.u64 {sa}, {sa}, {oa};"));
+    k.line(format!("st.global.f32 [{sa}], {sum};"));
+    k.line("ret;");
+    k.finish()
+}
+
+/// The launch of `dflash_paged_attention_f16` for `heads` heads, a block of `block` rows and `seats` seats.
+#[must_use]
+pub const fn dflash_paged_attention_launch_config(
+    heads: u32,
+    block: u32,
+    seats: u32,
+) -> LaunchConfig {
+    LaunchConfig {
+        grid: [heads, block, seats],
+        block: [128, 1, 1],
+        dynamic_shared_bytes: 0,
+    }
+}
+
 /// The launch of `dflash_attention_f16` for `heads` heads and a block of `block` rows.
 #[must_use]
 pub const fn dflash_attention_launch_config(heads: u32, block: u32) -> LaunchConfig {
@@ -1123,6 +1415,8 @@ mod tests {
             dflash_append_f16(Target::Sm121a),
             dflash_append_many_f16(Target::Sm121a),
             dflash_attention_f16(Target::Sm121a),
+            dflash_paged_attention_f16(Target::Sm121a),
+            dflash_paged_attention_f16(Target::Sm86),
         ] {
             assert!(kernel.is_ok());
         }

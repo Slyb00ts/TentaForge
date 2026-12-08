@@ -268,6 +268,11 @@ enum PerLayerProjection {
     Affine(Gemma4Matrix),
 }
 
+#[path = "dense_gemma4_dflash.rs"]
+mod dflash;
+pub(crate) use dflash::Gemma4Drafter;
+pub use dflash::{gemma4_drafter_buffer_sizes, gemma4_drafter_device_bytes};
+
 /// The step buffers of the program, `max_rows` rows each.
 struct Gemma4Buffers {
     x: DeviceBuffer,
@@ -347,6 +352,9 @@ pub(super) struct Gemma4Part {
     lane_buffers: Vec<Gemma4LaneBuffers>,
     /// **The lanes the pool is laid out by** ([`KvRows::lanes`]): what the seat pool cuts a seat's regions by.
     kv_lanes: KvLanes,
+    /// **Gemma 4's DFlash drafter** where one is attached ([`DenseEngine::attach_gemma4_drafter`]): the pass captures the
+    /// layers it reads and the engine appends each pass's rows behind it.
+    drafter: Option<Box<Gemma4Drafter>>,
 }
 
 impl Gemma4Part {
@@ -526,6 +534,173 @@ impl Gemma4Part {
             stream,
         )?;
         Ok(true)
+    }
+
+    /// **The raw word rows of `m` ids** (`ids`, `u32` each) into `out`, through the gather of the word table in the encoding
+    /// the release holds (`Q6_K`, affine or `BF16`), no embedding scale: the pass's entry and Gemma 4's drafter's block.
+    pub(super) fn word_rows(
+        &self,
+        ids: &DeviceBuffer,
+        out: &DeviceBuffer,
+        m: u32,
+        stream: &Stream,
+    ) -> R<()> {
+        let (k, shape) = (&self.kernels, &self.shape);
+        let (hidden, vocabulary) = (shape.hidden, shape.vocabulary);
+        let gather = |rows: u32, k: u32| {
+            kquant_gemm::gather_launch_config(rows, k)
+                .map_err(|refusal| EngineError(format!("a table gather: {refusal:?}")))
+        };
+        match &self.word_table {
+            WordTable::Q6K(table) => launch(
+                &k.word_gather,
+                gather(m, hidden)?,
+                &[
+                    Arg::Ptr(table),
+                    Arg::Ptr(ids),
+                    Arg::Ptr(out),
+                    Arg::U32(hidden),
+                    Arg::U32(vocabulary),
+                ],
+                stream,
+            )?,
+            WordTable::Affine(Gemma4Matrix {
+                weights: MatrixWeights::Affine { codes, pairs, .. },
+                ..
+            }) => launch(
+                &k.word_gather,
+                gather(m, hidden)?,
+                &[
+                    Arg::Ptr(codes),
+                    Arg::Ptr(pairs),
+                    Arg::Ptr(ids),
+                    Arg::Ptr(out),
+                    Arg::U32(hidden),
+                    Arg::U32(vocabulary),
+                ],
+                stream,
+            )?,
+            WordTable::Bf16(table) => launch(
+                &k.word_gather,
+                embedding_gather::launch_config(m, hidden).ok_or("the word gather's launch")?,
+                &[
+                    Arg::Ptr(table),
+                    Arg::Ptr(ids),
+                    Arg::Ptr(out),
+                    Arg::U32(hidden),
+                    Arg::U32(vocabulary),
+                ],
+                stream,
+            )?,
+            WordTable::Affine(_) => return Err("an affine word table of other weights".into()),
+        }
+        Ok(())
+    }
+
+    /// **The tied head's logits of `m` rows** (`x`) into `logits`: the rows normed by `norm` under `eps`, then the word
+    /// table's product in the encoding the release holds (`Q6_K`, affine or `BF16`): the pass's head and Gemma 4's drafter's.
+    pub(super) fn head_rows(
+        &self,
+        (x, norm, eps): (Arg<'_>, Arg<'_>, f32),
+        logits: &DeviceBuffer,
+        m: u32,
+        stream: &Stream,
+    ) -> R<()> {
+        let (k, b) = (&self.kernels, &self.buffers);
+        let (hidden, vocabulary) = (self.shape.hidden, self.shape.vocabulary);
+        let table = match &self.word_table {
+            WordTable::Q6K(table) => table,
+            WordTable::Affine(matrix) => {
+                // the output norm's rows quantised as every product's input, then the table's affine product
+                launch(
+                    &k.norm,
+                    gemma4_kernels::row_launch_config(hidden, m)
+                        .ok_or("the output norm's launch")?,
+                    &[
+                        x,
+                        norm,
+                        Arg::Ptr(&b.codes),
+                        Arg::Ptr(&b.records),
+                        Arg::U32(hidden),
+                        f(eps),
+                    ],
+                    stream,
+                )?;
+                return self.product(matrix, logits, m, stream);
+            }
+            WordTable::Bf16(table) => {
+                // the output norm's `f32` rows (into the update's rows, free past the last layer), then the table's
+                // `BF16` product: the rows rounded to `BF16` as it loads them
+                launch(
+                    &k.head_norm,
+                    gemma4_kernels::row_launch_config(hidden, m)
+                        .ok_or("the output norm's launch")?,
+                    &[
+                        x,
+                        norm,
+                        Arg::Ptr(&b.update),
+                        Arg::Ptr(&b.records),
+                        Arg::U32(hidden),
+                        f(eps),
+                    ],
+                    stream,
+                )?;
+                return launch(
+                    k.head.first().ok_or("the BF16 head not loaded")?,
+                    bf16_gemm::launch_config(hidden, vocabulary, m)
+                        .map_err(|refusal| EngineError(format!("the head: {refusal:?}")))?,
+                    &[
+                        Arg::Ptr(table),
+                        Arg::Ptr(&b.update),
+                        Arg::Ptr(logits),
+                        Arg::U32(hidden),
+                        Arg::U32(vocabulary),
+                        Arg::U32(m),
+                    ],
+                    stream,
+                );
+            }
+        };
+        launch(
+            &k.head_norm,
+            gemma4_kernels::row_launch_config(hidden, m).ok_or("the output norm's launch")?,
+            &[
+                x,
+                norm,
+                Arg::Ptr(&b.head_codes),
+                Arg::Ptr(&b.head_scales),
+                Arg::Ptr(&b.head_sums),
+                Arg::U32(hidden),
+                f(eps),
+            ],
+            stream,
+        )?;
+        for from in (0..m).step_by(ROWS_A_LAUNCH as usize) {
+            let count = (m - from).min(ROWS_A_LAUNCH);
+            let (codes, scales, sums, logits) = (
+                rows_view(&b.head_codes, hidden, from, count)?,
+                rows_view(&b.head_scales, hidden / 256 * 4, from, count)?,
+                rows_view(&b.head_sums, hidden / 16 * 4, from, count)?,
+                rows_view(logits, vocabulary * 4, from, count)?,
+            );
+            launch(
+                &k.head[count as usize - 1],
+                gemma4_head::head_launch_config(hidden, vocabulary, count, count)
+                    .ok_or("the head's launch")?,
+                &[
+                    Arg::Ptr(table),
+                    Arg::View(&codes),
+                    Arg::View(&scales),
+                    Arg::View(&sums),
+                    Arg::View(&logits),
+                    Arg::U32(hidden),
+                    Arg::U32(vocabulary),
+                    Arg::U32(count),
+                ],
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     /// The product of `matrix` by the quantised rows of the step's codes into `out`, `m` tokens. An MXFP4 matrix's is
@@ -1676,6 +1851,7 @@ impl DenseEngine {
             buffers,
             lane_buffers,
             kv_lanes: lanes.clone(),
+            drafter: None,
             shape,
         };
         let block_bytes = size(pitch) * CUDA_POOL_BLOCK_POSITIONS as usize * 2;
@@ -1758,49 +1934,7 @@ impl DenseEngine {
             kquant_gemm::gather_launch_config(rows, k)
                 .map_err(|refusal| EngineError(format!("a table gather: {refusal:?}")))
         };
-        match &gemma.word_table {
-            WordTable::Q6K(table) => launch(
-                &k.word_gather,
-                gather(m, hidden)?,
-                &[
-                    Arg::Ptr(table),
-                    Arg::Ptr(&io.ids),
-                    Arg::Ptr(&b.x),
-                    Arg::U32(hidden),
-                    Arg::U32(vocabulary),
-                ],
-                stream,
-            )?,
-            WordTable::Affine(Gemma4Matrix {
-                weights: MatrixWeights::Affine { codes, pairs, .. },
-                ..
-            }) => launch(
-                &k.word_gather,
-                gather(m, hidden)?,
-                &[
-                    Arg::Ptr(codes),
-                    Arg::Ptr(pairs),
-                    Arg::Ptr(&io.ids),
-                    Arg::Ptr(&b.x),
-                    Arg::U32(hidden),
-                    Arg::U32(vocabulary),
-                ],
-                stream,
-            )?,
-            WordTable::Bf16(table) => launch(
-                &k.word_gather,
-                embedding_gather::launch_config(m, hidden).ok_or("the word gather's launch")?,
-                &[
-                    Arg::Ptr(table),
-                    Arg::Ptr(&io.ids),
-                    Arg::Ptr(&b.x),
-                    Arg::U32(hidden),
-                    Arg::U32(vocabulary),
-                ],
-                stream,
-            )?,
-            WordTable::Affine(_) => return Err("an affine word table of other weights".into()),
-        }
+        gemma.word_rows(&io.ids, &b.x, m, stream)?;
         let first = gemma.layers.first().ok_or("a program of no layer")?;
         launch(
             &k.entry_norm,
@@ -1951,6 +2085,9 @@ impl DenseEngine {
                 rows = kept;
             }
             self.gemma4_layer(gemma, index, &rows)?;
+            if let Some(drafter) = gemma.drafter.as_deref() {
+                drafter.capture(index, rows.x, rows.m, stream)?;
+            }
         }
         if gemma.skip_from >= gemma.layers.len() {
             let Some(kept) = self.gemma4_cut(gemma, rows, None)? else {
@@ -1958,98 +2095,12 @@ impl DenseEngine {
             };
             rows = kept;
         }
-        let table = match &gemma.word_table {
-            WordTable::Q6K(table) => table,
-            WordTable::Affine(matrix) => {
-                // the output norm's rows quantised as every product's input, then the table's affine product
-                launch(
-                    &k.norm,
-                    gemma4_kernels::row_launch_config(hidden, rows.m)
-                        .ok_or("the output norm's launch")?,
-                    &[
-                        Arg::Ptr(rows.x),
-                        Arg::Ptr(&gemma.output_norm),
-                        Arg::Ptr(&b.codes),
-                        Arg::Ptr(&b.records),
-                        Arg::U32(hidden),
-                        f(eps),
-                    ],
-                    stream,
-                )?;
-                return gemma.product(matrix, &io.logits, rows.m, stream);
-            }
-            WordTable::Bf16(table) => {
-                // the output norm's `f32` rows (into the update's rows, free past the last layer), then the table's
-                // `BF16` product: the rows rounded to `BF16` as it loads them
-                launch(
-                    &k.head_norm,
-                    gemma4_kernels::row_launch_config(hidden, rows.m)
-                        .ok_or("the output norm's launch")?,
-                    &[
-                        Arg::Ptr(rows.x),
-                        Arg::Ptr(&gemma.output_norm),
-                        Arg::Ptr(&b.update),
-                        Arg::Ptr(&b.records),
-                        Arg::U32(hidden),
-                        f(eps),
-                    ],
-                    stream,
-                )?;
-                return launch(
-                    k.head.first().ok_or("the BF16 head not loaded")?,
-                    bf16_gemm::launch_config(hidden, vocabulary, rows.m)
-                        .map_err(|refusal| EngineError(format!("the head: {refusal:?}")))?,
-                    &[
-                        Arg::Ptr(table),
-                        Arg::Ptr(&b.update),
-                        Arg::Ptr(&io.logits),
-                        Arg::U32(hidden),
-                        Arg::U32(vocabulary),
-                        Arg::U32(rows.m),
-                    ],
-                    stream,
-                );
-            }
-        };
-        launch(
-            &k.head_norm,
-            gemma4_kernels::row_launch_config(hidden, rows.m).ok_or("the output norm's launch")?,
-            &[
-                Arg::Ptr(rows.x),
-                Arg::Ptr(&gemma.output_norm),
-                Arg::Ptr(&b.head_codes),
-                Arg::Ptr(&b.head_scales),
-                Arg::Ptr(&b.head_sums),
-                Arg::U32(hidden),
-                f(eps),
-            ],
+        gemma.head_rows(
+            (Arg::Ptr(rows.x), Arg::Ptr(&gemma.output_norm), eps),
+            &io.logits,
+            rows.m,
             stream,
         )?;
-        for from in (0..rows.m).step_by(ROWS_A_LAUNCH as usize) {
-            let count = (rows.m - from).min(ROWS_A_LAUNCH);
-            let (codes, scales, sums, logits) = (
-                rows_view(&b.head_codes, hidden, from, count)?,
-                rows_view(&b.head_scales, hidden / 256 * 4, from, count)?,
-                rows_view(&b.head_sums, hidden / 16 * 4, from, count)?,
-                rows_view(&io.logits, vocabulary * 4, from, count)?,
-            );
-            launch(
-                &k.head[count as usize - 1],
-                gemma4_head::head_launch_config(hidden, vocabulary, count, count)
-                    .ok_or("the head's launch")?,
-                &[
-                    Arg::Ptr(table),
-                    Arg::View(&codes),
-                    Arg::View(&scales),
-                    Arg::View(&sums),
-                    Arg::View(&logits),
-                    Arg::U32(hidden),
-                    Arg::U32(vocabulary),
-                    Arg::U32(count),
-                ],
-                stream,
-            )?;
-        }
         Ok(())
     }
 

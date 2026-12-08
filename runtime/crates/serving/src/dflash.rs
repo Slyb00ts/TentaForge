@@ -52,6 +52,14 @@ pub use tenta_speculative::drafter::{
     SERVING_DSPINE_STOCK, SERVING_GEMMA4_DFLASH, Transport, drafter_by_id, drafters_for, fetch,
 };
 
+/// **The verify rows a plain DFlash request's run carries beside `n` live requests on Gemma 4** (entry `n - 1`), on every
+/// backend whose Gemma 4 program hosts the drafter (AMD's and NVIDIA's dense engines; `tenta`'s backend table names the
+/// rows): one seat's only, so the table road's price gate holds a lone seat whose drafts do not pay (ADR-0006 amendment of
+/// 2026-12-07); every other count stays on the adaptive length and the round gate. Measured on AMD; NVIDIA reads the same
+/// row until its own sweep.
+pub const GEMMA4_DFLASH_BLOCK_VERIFY_ROWS: [usize; tenta_execution_artifact::DSPINE_VERIFY_SEATS] =
+    [16, 0, 0, 0, 0, 0, 0, 0];
+
 /// The name and version of the conversion this module performs on Mirai's lalamo export, recorded
 /// beside every image.
 pub const DFLASH_TRANSFORMATION: &str = "lalamo-int4-rht32-fold-q8_0/1";

@@ -133,12 +133,6 @@ pub const DFLASH_POOL_MEASURED: [(usize, f64, f64); 3] =
 pub const DFLASH_VERIFY_ROWS: [usize; tenta_execution_artifact::DSPINE_VERIFY_SEATS] =
     [0, 0, 0, 0, 0, 0, 0, 8];
 
-/// **The verify rows a plain DFlash request's run carries beside `n` live requests on Gemma 4** (entry `n - 1`): one
-/// seat's only, so the table road's price gate holds a lone seat whose drafts do not pay (ADR-0006 amendment of
-/// 2026-12-07); every other count stays on the adaptive length and the round gate.
-pub const GEMMA4_DFLASH_BLOCK_VERIFY_ROWS: [usize; tenta_execution_artifact::DSPINE_VERIFY_SEATS] =
-    [16, 0, 0, 0, 0, 0, 0, 0];
-
 /// [`DFLASH_VERIFY_ROWS`] for a group of `ranks` cards: the pair's row serves one card too until one
 /// card is measured.
 #[must_use]

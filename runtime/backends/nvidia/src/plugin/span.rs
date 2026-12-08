@@ -2392,6 +2392,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn detach_dflash(&mut self) {
         match self {
             Self::Card(engine) => StepEngine::detach_dflash(&mut **engine),
+            Self::Dense(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::Group(group) => group.engine.detach_dflash(),
             _ => {}
         }
@@ -2426,6 +2427,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn dflash_start_at(&mut self, slot: usize, position: usize) {
         match self {
             Self::Card(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
+            Self::Dense(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::Group(group) => group.engine.dflash_start_at(slot, position),
             _ => {}
         }
@@ -2440,8 +2442,35 @@ impl StepEngine for NvidiaResidentEngine {
     fn dflash_release(&mut self, slot: usize) {
         match self {
             Self::Card(engine) => StepEngine::dflash_release(&mut **engine, slot),
+            Self::Dense(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::Group(group) => group.engine.dflash_release(slot),
             _ => {}
+        }
+    }
+
+    fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
+        match self {
+            Self::Dense(engine) => StepEngine::dflash_chain_refusal(&**engine, slot, position),
+            _ => None,
+        }
+    }
+
+    fn dflash_expect(&mut self, slot: usize, first: usize, tokens: &[u32], greedy: Option<&[u32]>) {
+        if let Self::Dense(engine) = self {
+            StepEngine::dflash_expect(&mut **engine, slot, first, tokens, greedy);
+        }
+    }
+
+    fn dflash_expect_after(&mut self, slot: usize, position: usize, pick: u32) {
+        if let Self::Dense(engine) = self {
+            StepEngine::dflash_expect_after(&mut **engine, slot, position, pick);
+        }
+    }
+
+    fn dflash_drafts_one_seat_a_pass(&self) -> bool {
+        match self {
+            Self::Dense(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
+            _ => true,
         }
     }
 

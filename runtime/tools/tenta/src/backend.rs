@@ -2339,6 +2339,15 @@ pub(crate) fn dflash_verify_rows(
     }
 }
 
+/// Whether `backend` is NVIDIA, whose dense engine hosts Gemma 4's DFlash drafter (ADR-0016 amendment of 2026-12-07).
+const fn nvidia_hosts_gemma4_drafter(backend: Backend) -> bool {
+    match backend {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => true,
+        _ => false,
+    }
+}
+
 /// **The verify rows a plain DFlash drafter's request carries beside `n` live requests** (entry `n - 1`), where the
 /// backend measured a table for the target's shape: the Apple GPU's for a target of layer kinds (Gemma 4 31B,
 /// `tenta_backend_apple_gpu::dspine::dflash_block_verify_rows`), so the table road's price gate
@@ -2354,7 +2363,11 @@ pub(crate) fn dflash_block_verify_rows(
             Some(apple_dspine::dflash_block_verify_rows())
         }
         Backend::Amd if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
-            Some(tenta_backend_amd::kernels::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+        }
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
+            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
         }
         _ => {
             let _ = shape;
@@ -3041,6 +3054,16 @@ fn nvidia_dflash_device_bytes(
     rings_charged: bool,
     unified: bool,
 ) -> u64 {
+    // **Gemma 4's drafter** (a shape whose layers attend under their own windows) holds its own fixed context pool over
+    // every seat, whatever the budget: its image and every buffer its attach cuts
+    if shape.has_layer_windows() {
+        return tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+            shape,
+            (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
+            unified,
+        )
+        .unwrap_or(u64::MAX);
+    }
     if rings_charged {
         tenta_backend_nvidia::engine::dflash_device_bytes(
             shape,
@@ -3287,10 +3310,10 @@ pub(crate) fn serving_drafters(
             .all(|target| drafts_for_target(backend, DrafterKind::DSpine, target.class.kind))
     {
         &[SERVING_DSPINE, SERVING_DEFAULT]
-    } else if backend == Backend::Amd {
-        // **Gemma 4 31B drafts by default on AMD** (ADR-0016 amendment of 2026-12-07): its DFlash drafter inside
-        // Gemma's program; the catalogue matches it to the 31B's classes alone, and the serving default stays last, where
-        // its stock twin is found
+    } else if backend == Backend::Amd || nvidia_hosts_gemma4_drafter(backend) {
+        // **Gemma 4 31B drafts by default on AMD and NVIDIA** (ADR-0016 amendment of 2026-12-07): its DFlash drafter inside
+        // Gemma's program of the dense engine; the catalogue matches it to the 31B's classes alone, and the serving default
+        // stays last, where its stock twin is found
         &[
             tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
             SERVING_DEFAULT,
@@ -7525,11 +7548,40 @@ mod pass_rules_tests {
         );
         assert_eq!(
             gemma.drafter_verify_rows,
-            Some(tenta_backend_amd::kernels::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
         );
         assert_eq!(
-            tenta_backend_amd::kernels::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS[0],
+            tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS[0],
             16
+        );
+    }
+
+    /// **NVIDIA states the same plain DFlash table beside Gemma 4 alone** (its dense engine hosts Gemma 4's drafter) and
+    /// lists the 31B's drafter first among its serving drafters.
+    ///
+    /// **Mutation caught:** NVIDIA's arm dropped, the table stated beside a target of one width, or the drafter left out of
+    /// NVIDIA's list.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn nvidia_states_a_plain_dflash_table_beside_gemma4_only() {
+        let shape = qwen38_27b();
+        assert_eq!(dflash_block_verify_rows(Backend::Nvidia, &shape), None);
+        let kinds = tenta_serving::plugin::ModelShapeRepr {
+            kv_layout: tenta_serving::plugin::KvLayoutRepr {
+                layout_present: 1,
+                owning_layers: 1,
+                ..tenta_serving::plugin::KvLayoutRepr::NONE
+            },
+            ..shape
+        };
+        assert_eq!(
+            dflash_block_verify_rows(Backend::Nvidia, &kinds),
+            Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+        );
+        assert!(
+            serving_drafters(Backend::Nvidia, &[])
+                .first()
+                .is_some_and(|id| *id == tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
         );
     }
 

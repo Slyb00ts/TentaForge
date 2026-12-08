@@ -1143,6 +1143,32 @@ pub(crate) trait StepEngine {
     }
     /// Tells the engine how many requests the host has admitted (seats holding a promise).
     fn dflash_admitted(&mut self, _admitted: usize) {}
+    /// **Why a chained step of seat `slot` at `position` is refused** by the drafter (an ordinary `BUSY`): the shared chain
+    /// rule of a seat that drafts (`tenta_pool_runtime::draft_contexts::DraftContexts::chain_refusal`); `None` where it may
+    /// chain, and for an engine whose drafter keeps no such rule.
+    fn dflash_chain_refusal(&self, _slot: usize, _position: usize) -> Option<&'static str> {
+        None
+    }
+    /// **A verify run of seat `slot` read back** (`tokens` at `first`, `greedy` its rows' greedy picks where every row was
+    /// picked so): the drafter's next draft of the seat, run ahead by the round's first ask
+    /// (`tenta_pool_runtime::draft_contexts::DraftContexts::expect_run`). Nothing for an engine whose drafter runs none.
+    fn dflash_expect(
+        &mut self,
+        _slot: usize,
+        _first: usize,
+        _tokens: &[u32],
+        _greedy: Option<&[u32]>,
+    ) {
+    }
+    /// **A decode row of seat `slot` at `position` picked greedily as `pick` on the card**: the drafter's next draft of the
+    /// seat (`DraftContexts::expect_after_row`). Nothing for an engine whose drafter runs none.
+    fn dflash_expect_after(&mut self, _slot: usize, _position: usize, _pick: u32) {}
+    /// **Whether a draft is refused past [`DRAFT_SEAT_LIMIT`] live seats**: an engine whose draft is a pass of its own a
+    /// seat (the hybrid engine's DFlash 2 drafter). An engine whose first ask of a round drafts every seat its last verify
+    /// named in one pass (Gemma 4's drafter, as AMD's) leaves the round to the host's gate.
+    fn dflash_drafts_one_seat_a_pass(&self) -> bool {
+        true
+    }
     /// One draft for `seat` after `anchor`: up to `want` proposals.
     ///
     /// # Errors
@@ -2540,6 +2566,12 @@ impl<E: StepEngine> ServedModel<E> {
     /// The key/value disk tier the pool opened, `(bytes, sealed)`, `None` for none (the effective plan's role 21).
     pub(crate) const fn disk_tier(&self) -> Option<(u64, bool)> {
         self.disk_tier
+    }
+
+    /// Whether the engine holds verify lanes its runs share (an engine with recurrent state; the effective plan's
+    /// `verify-lanes`).
+    pub(crate) const fn holds_verify_lanes(&self) -> bool {
+        self.verify_lanes.is_some()
     }
 
     /// **Puts the model's pool under one byte budget `p`** (the one-budget pool kind, ABI 50): the engine hands the shared
@@ -4131,7 +4163,24 @@ impl<E: StepEngine> ServedModel<E> {
                     }
                 }
             },
-        )
+        )?;
+        // **a greedy decode row names its seat's next draft** (the position past it after its pick): a round that drafts
+        // after a plain one then drafts every such seat in the first ask's one pass, where each asked a pass of its own
+        let mut picked = answers.iter();
+        for (step, flag) in steps.iter().zip(flags) {
+            if *flag == 1
+                && let Some(pick) = picked.next()
+            {
+                // (the row stands one below where its seat stands now)
+                let seat = step.slot as usize;
+                self.engine.dflash_expect_after(
+                    seat,
+                    self.seats.held(seat).saturating_sub(1),
+                    pick.token,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// **`step_sampled`** (ABI 45 group 42): [`Self::decode_greedy_rows`] with a kind a step. A step of kind `2` answers
@@ -4833,15 +4882,23 @@ impl<E: StepEngine> ServedModel<E> {
         if !self.engine.dflash_can_draft(seat, held) {
             return Ok(0);
         }
+        // a chained pass on the card: a draft would wait for it, so no seat drafts beside it
+        if self.chained.is_live() {
+            return Ok(0);
+        }
         // One draft is a pass of its own over the drafter's weights and the target's head (about 35 ms against a step
         // of 77), so with several seats live the steps already share the weights and a draft per seat costs more than
         // it saves: past DRAFT_SEAT_LIMIT live seats the drafter proposes nothing. A live seat is one in a request (it
         // holds positions and a promise): a seat the host keeps warm between requests holds positions and no promise,
         // and counting it left a lone request after a 12-client burst with no draft (44 tok/s against 90)
-        if (0..self.seats.seats())
-            .filter(|other| self.seats.held(*other) > 0 && self.seats.promised_blocks(*other) > 0)
-            .count()
-            > DRAFT_SEAT_LIMIT
+        // (an engine whose first ask drafts every seat in one pass is not limited: the host's round gate decides)
+        if self.engine.dflash_drafts_one_seat_a_pass()
+            && (0..self.seats.seats())
+                .filter(|other| {
+                    self.seats.held(*other) > 0 && self.seats.promised_blocks(*other) > 0
+                })
+                .count()
+                > DRAFT_SEAT_LIMIT
         {
             return Ok(0);
         }
@@ -5552,6 +5609,9 @@ mod tests {
 
     const VOCABULARY: usize = 8;
 
+    /// A verify run the fake drafter was told of: `(seat, first, tokens, greedy picks)`.
+    type ToldRun = (usize, usize, Vec<u32>, Option<Vec<u32>>);
+
     #[derive(Default)]
     struct FakeEngine {
         /// The card's record of the models with a step in flight, shared by the fake engines of one "card".
@@ -5572,6 +5632,12 @@ mod tests {
         /// The multi-token runs verified and not yet committed, by seat.
         runs: std::collections::BTreeMap<u32, Vec<u32>>,
         drafter: bool,
+        /// The fake drafter drafts every asking seat in one pass (Gemma 4's), so no seat limit refuses it.
+        drafts_many: bool,
+        /// The verify runs the drafter was told of: `(seat, first, tokens, greedy picks)`.
+        expected: Vec<ToldRun>,
+        /// The greedy decode rows the drafter was told of: `(seat, position, pick)`.
+        expected_after: Vec<(usize, usize, u32)>,
         /// Seats the fake drafter lost the context of.
         forgotten: Vec<usize>,
         /// A speech model: the seats that hold a cross region, which a step needs (ABI 31 group 32).
@@ -6502,6 +6568,25 @@ mod tests {
 
         fn dflash_start_at(&mut self, _slot: usize, _position: usize) {}
 
+        fn dflash_expect(
+            &mut self,
+            slot: usize,
+            first: usize,
+            tokens: &[u32],
+            greedy: Option<&[u32]>,
+        ) {
+            self.expected
+                .push((slot, first, tokens.to_vec(), greedy.map(<[u32]>::to_vec)));
+        }
+
+        fn dflash_drafts_one_seat_a_pass(&self) -> bool {
+            !self.drafts_many
+        }
+
+        fn dflash_expect_after(&mut self, slot: usize, position: usize, pick: u32) {
+            self.expected_after.push((slot, position, pick));
+        }
+
         fn dflash_note_idle(&mut self, idle: &[usize]) {
             self.drafter_idle = idle.to_vec();
         }
@@ -7156,6 +7241,14 @@ mod tests {
             served.draft(0, 1, &mut out).expect("a draft"),
             0,
             "nine requests in flight: past the limit"
+        );
+        // **a drafter whose first ask drafts every seat in one pass is not limited** (Gemma 4's, as AMD's): the round
+        // gate decides. Mutation: apply the limit to every engine, and this fails
+        served.engine.drafts_many = true;
+        assert_eq!(
+            served.draft(0, 1, &mut out).expect("a draft"),
+            7,
+            "nine requests in flight: Gemma 4's drafter drafts"
         );
     }
 
@@ -13925,6 +14018,38 @@ mod tests {
 
     /// **`verify_greedy` answers, for a flagged run, `GreedyPickRepr::of_row` of the row `verify_rows` answers, and
     /// the other runs' rows as `verify_rows` does; the seats are pending either way.**
+    /// **A greedy decode row tells the drafter its seat's next draft**: on `step_greedy`, a picked row names its seat, the
+    /// position it wrote and its pick (the drafter drafts past it); a row read back names nothing. Mutation: drop the
+    /// notice, or tell the read row too, or the seat's reach instead of the row's position: this fails.
+    #[test]
+    fn a_greedy_decode_row_tells_the_drafter_its_next_draft() {
+        use tenta_device::plugin::repr::GreedyPickRepr;
+        let mut served = served(3, 12, 16);
+        let row = served.row_bytes();
+        for slot in [0, 1] {
+            served
+                .execute_payload(true, &payload(slot, 0, &[1, 2, 3]), row)
+                .expect("a prompt");
+        }
+        let steps = [step(0, 2, 3), step(1, 3, 3)];
+        let mut read = vec![0.0_f32; VOCABULARY];
+        let mut answers = [GreedyPickRepr::default()];
+        served
+            .decode_greedy_rows(
+                &steps,
+                &[1, 0],
+                &mut [read.as_mut_slice()],
+                &mut answers,
+                &mut [0; 2],
+            )
+            .expect("a greedy decode");
+        assert_eq!(
+            served.engine.expected_after,
+            vec![(0, 3, answers[0].token)],
+            "the picked row alone, at the position it wrote"
+        );
+    }
+
     #[test]
     fn a_greedy_verify_picks_the_rows_a_plain_verify_answers() {
         use tenta_device::plugin::repr::GreedyPickRepr;
@@ -13975,6 +14100,26 @@ mod tests {
             }
             assert_eq!(kept, expected_rows, "flags {flags:?}: the carried rows");
             assert_eq!(picks, expected_picks, "flags {flags:?}: the picks");
+            // **the drafter is told each run and, for a greedy one, its picks** (its next draft, run ahead by the
+            // round's first ask). Mutation: pass every run's picks, or none, or another run's: this fails
+            let mut told = Vec::new();
+            let mut at = 0;
+            for (run, flag) in runs().iter().zip(flags) {
+                let picks: Vec<u32> = (at..at + run.tokens.len())
+                    .map(|row| GreedyPickRepr::of_row(rows[row]).token)
+                    .collect();
+                at += run.tokens.len();
+                told.push((
+                    run.slot as usize,
+                    run.first as usize,
+                    run.tokens.clone(),
+                    (flag == 1).then_some(picks),
+                ));
+            }
+            assert_eq!(
+                served.engine.expected, told,
+                "flags {flags:?}: the drafter told"
+            );
             assert_eq!(served.seats().held(0), 9, "the seats are pending");
             assert!(
                 served.verify_greedy(&runs(), &[0, 1], row).is_err(),

@@ -386,6 +386,28 @@ impl<E: StepEngine> ServedModel<E> {
                 return Err(error);
             }
         };
+        // **each run's next draft, as its greedy picks name it** (the shared plan's `expect_run`): the round's first ask
+        // drafts every such seat in one pass; a run of rows read or drawn names none
+        let mut greedy_at = 0;
+        for (run, kind) in engine_runs.iter().zip(kinds) {
+            let picks = (*kind == 1).then(|| {
+                let picks: Vec<u32> = answer
+                    .1
+                    .iter()
+                    .skip(greedy_at)
+                    .take(run.tokens.len())
+                    .map(|record| record.token)
+                    .collect();
+                greedy_at += run.tokens.len();
+                picks
+            });
+            self.engine.dflash_expect(
+                run.slot as usize,
+                run.first as usize,
+                &run.tokens,
+                picks.as_deref(),
+            );
+        }
         let share = started.elapsed().as_nanos() / total as u128;
         let pass = self.verify_passes;
         self.verify_passes += 1;

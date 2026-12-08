@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 61] = [
+    let expectations: [PredicateCase; 62] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -497,6 +497,12 @@ fn probe_reports_no_false_support() {
             "the CPU rings no lane: its Gemma 4 seats keep every position and share no prefix, and its only shared \
              prefix, a qwen35-hybrid seat's, already attaches at its own end through group 29 (ABI 73, ADR-0013 \
              amendment of 2026-12-05 on a prefix at its own end)",
+        ),
+        (
+            CapabilityPredicate::RegionLending,
+            false,
+            "the CPU declares no group 44, so it has no region of its own memory to lend (ABI 76, ADR-0013 amendment \
+             of 2026-12-08 on lent regions)",
         ),
     ];
     for (predicate, expected, why) in expectations {

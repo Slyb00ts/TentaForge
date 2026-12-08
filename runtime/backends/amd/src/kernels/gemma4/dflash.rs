@@ -35,8 +35,10 @@
 
 use std::io;
 
-use tenta_cache::{BlockTable, CacheGeometry};
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
+use tenta_pool_runtime::draft_contexts::{
+    self, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContexts, DrafterBuffers,
+};
 
 use super::Gemma4Engine;
 use crate::kernels::chunk::RowVa;
@@ -54,15 +56,9 @@ pub(crate) const CAPTURE_ROWS: usize = 256;
 /// **The rows a chained lane's capture holds** (lanes past zero; lane zero is the ordinary step's capture): a chained
 /// pass's rows (`CHAIN_ROWS`).
 const CHAINED_CAPTURE_ROWS: usize = crate::kernels::schedule::CHAIN_ROWS;
-/// **Positions the drafter's context pool holds over every seat** (a constant of the first cut; the host plans the
-/// drafter's bytes from it, [`Gemma4Drafter::device_bytes`]): 65,536 positions of five layers' keys and values.
-pub(crate) const GEMMA4_DRAFT_POSITIONS: usize = 65_536;
-/// Requests one draft pass carries at most.
-pub(crate) const DRAFT_REQUESTS: usize = 8;
-/// Positions of a block of the context pool and of a tile of the attention.
-const BLOCK: usize = 16;
-/// Bytes of one block of one layer's keys (or values): sixteen positions of the cache row in half precision.
-const BLOCK_BYTES: usize = BLOCK * CACHE_ROW * 2;
+/// **Positions the drafter's context pool holds over every seat** (the shared plan's,
+/// `tenta_pool_runtime::draft_contexts`).
+pub(crate) const GEMMA4_DRAFT_POSITIONS: usize = draft_contexts::GEMMA4_DRAFT_POSITIONS;
 /// Workgroups one seat of the all-seats attention takes, as a shift (kernel-forge's `GEMMA4_DFLASH_SEAT_SHIFT`).
 const SEAT_SHIFT: u32 = 9;
 /// Key splits a head's walk is cut into (kernel-forge's `GEMMA4_DFLASH_KEY_SPLITS`).
@@ -113,19 +109,7 @@ fn host(context: &NativeContext, bytes: usize) -> io::Result<MemoryBuffer> {
 /// full layers with no mask, no convolution and no selector.
 #[must_use]
 pub(crate) fn computes(shape: &DFlashShape) -> bool {
-    shape.has_layer_windows()
-        && shape.heads == 64
-        && shape.kv_heads == 8
-        && shape.head_dim == 128
-        && shape.kv_width() == CACHE_ROW
-        && shape.block_size == BLOCK
-        && shape.conv_group == 0
-        && shape.selector.is_none()
-        && shape.model_dim.is_multiple_of(256)
-        && shape
-            .windows
-            .iter()
-            .all(|window| matches!(window, None | Some(2047)))
+    draft_contexts::gemma4_drafter_shape(shape) && shape.kv_width() == CACHE_ROW
 }
 
 struct DraftLayer {
@@ -146,98 +130,48 @@ struct DraftLayer {
     attention: Program,
 }
 
-/// **The bytes of every buffer the drafter allocates on its card**, one field a buffer: what [`Gemma4Drafter::new`]
-/// cuts and [`Gemma4Drafter::device_bytes`] prices, from one table.
+/// **The bytes of every buffer the drafter allocates on its card**: the shared table
+/// (`tenta_pool_runtime::draft_contexts::DrafterBuffers`) for a wave's appends and every lane's capture (lane zero's a
+/// wave, every later chained lane's a chained pass), and this backend's split scratch.
 struct DeviceBuffers {
-    /// One layer's keys (or values) over every block of the pool and the block past them.
-    arena: usize,
-    capture: usize,
-    accumulated: usize,
-    part: usize,
-    tile: usize,
-    key: usize,
-    value: usize,
-    hidden: usize,
-    normed: usize,
-    query: usize,
-    attended: usize,
-    projected: usize,
-    gate: usize,
-    up: usize,
+    shared: DrafterBuffers,
     split: usize,
-    logits: usize,
 }
 
 impl DeviceBuffers {
     fn of(shape: &DFlashShape) -> Self {
-        let d = shape.model_dim;
-        let rows = DRAFT_REQUESTS * BLOCK;
-        let widest = d.max(shape.hidden_dim).max(shape.query_width());
-        let taps = shape.target_layers.len();
+        let capture_rows =
+            CAPTURE_ROWS + (crate::kernels::whisper_runner::CHAIN_LANES - 1) * CHAINED_CAPTURE_ROWS;
         Self {
-            arena: (GEMMA4_DRAFT_POSITIONS / BLOCK + 1) * BLOCK_BYTES,
-            // lane zero's capture holds a wave, every later chained lane's a chained pass
-            capture: taps
-                * (CAPTURE_ROWS
-                    + (crate::kernels::whisper_runner::CHAIN_LANES - 1) * CHAINED_CAPTURE_ROWS)
-                * d
-                * 4,
-            accumulated: CAPTURE_ROWS * d * 4,
-            part: CAPTURE_ROWS * d * 4,
-            tile: CAPTURE_ROWS * widest * 2,
-            key: CAPTURE_ROWS * CACHE_ROW * 4,
-            value: CAPTURE_ROWS * CACHE_ROW * 4,
-            hidden: rows * d * 4,
-            normed: rows * d * 4,
-            query: rows * shape.query_width() * 4,
-            attended: rows * shape.query_width() * 4,
-            projected: rows * d * 4,
-            gate: rows * shape.hidden_dim * 4,
-            up: rows * shape.hidden_dim * 4,
+            shared: DrafterBuffers::of(shape, CAPTURE_ROWS, capture_rows),
             split: DRAFT_REQUESTS * SPLIT_REGION,
-            logits: DRAFT_REQUESTS * (BLOCK - 1) * shape.vocabulary as usize * 4,
         }
     }
 
     /// Every buffer but the pool's, in whole granules.
     fn pass_bytes(&self) -> u64 {
+        let b = &self.shared;
         [
-            self.capture,
-            self.accumulated,
-            self.part,
-            self.tile,
-            self.key,
-            self.value,
-            self.hidden,
-            self.normed,
-            self.query,
-            self.attended,
-            self.projected,
-            self.gate,
-            self.up,
+            b.capture,
+            b.accumulated,
+            b.part,
+            b.tile,
+            b.key,
+            b.value,
+            b.hidden,
+            b.normed,
+            b.query,
+            b.attended,
+            b.projected,
+            b.gate,
+            b.up,
             self.split,
-            self.logits,
+            b.logits,
         ]
         .into_iter()
         .map(|bytes| granule_bytes(bytes as u64))
         .sum()
     }
-}
-
-/// **A draft kept for a seat's ask** ([`Gemma4Engine::draft`]): drafted at `position` after `anchor`.
-#[derive(Clone)]
-struct Kept {
-    position: usize,
-    anchor: u32,
-    proposals: Vec<u32>,
-}
-
-/// **A published prefix's drafter blocks** ([`Gemma4Drafter::publish`]): the blocks of its first `positions`, one
-/// holder's reference on each, and the order it was published in (the oldest is given back first).
-struct HeldPrefix {
-    blocks: Vec<u32>,
-    positions: usize,
-    order: u64,
 }
 
 /// **The drafter on one card**: its image, its queue, its context pool and its pass buffers.
@@ -252,25 +186,9 @@ pub(crate) struct Gemma4Drafter {
     /// Each layer's key and value blocks, `[blocks + 1][16][1024]` half precision.
     keys: Vec<MemoryBuffer>,
     values: Vec<MemoryBuffer>,
-    table: BlockTable,
     table_buffer: MemoryBuffer,
-    /// **The positions each seat's context holds**: `None` a seat that drafts nothing until it starts from zero.
-    held: Vec<Option<usize>>,
-    /// **Each seat's next draft as its last verify named it on the card** (the position and the anchor its greedy picks
-    /// keep), for the draft pass the first ask of a round runs over every such seat.
-    expected: Vec<Option<(usize, u32)>>,
-    /// **Each seat's draft run before it asked**, answered to its ask at that position after that anchor.
-    kept: Vec<Option<Kept>>,
-    /// **Whether each seat asked a draft since its last step** ([`Gemma4Engine::draft`]), and **the steps it took since
-    /// it last asked**: a seat that drafted within a block of steps takes no chained step.
-    asking: Vec<bool>,
-    since_ask: Vec<usize>,
-    /// **The chained steps each seat took since its last ordinary step**: a seat whose context could draft breaks its
-    /// chain once a block of them, so the host's gate may try its drafts again.
-    chained: Vec<usize>,
-    /// **The published prefixes whose drafter blocks are held**, by handle.
-    prefixes: std::collections::HashMap<u64, HeldPrefix>,
-    published: u64,
+    /// **The context pool's table and every seat's figures** (the shared bookkeeping).
+    pub(super) contexts: DraftContexts,
     /// The target's residual after each captured layer: lane zero's `[taps][CAPTURE_ROWS][model_dim]` f32, then each
     /// later chained lane's `[taps][CHAINED_CAPTURE_ROWS][model_dim]`.
     pub(super) capture: MemoryBuffer,
@@ -304,7 +222,7 @@ impl Gemma4Drafter {
     #[must_use]
     pub(crate) fn device_bytes(shape: &DFlashShape, cwsr_size: u32) -> u64 {
         let buffers = DeviceBuffers::of(shape);
-        let pool = 2 * shape.layers as u64 * granule_bytes(buffers.arena as u64);
+        let pool = 2 * shape.layers as u64 * granule_bytes(buffers.shared.arena as u64);
         let runner: u64 =
             DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind())
                 .into_iter()
@@ -361,17 +279,12 @@ impl Gemma4Drafter {
             .collect::<io::Result<Vec<_>>>()?;
         let context_norm = vector_va(base, &layout, DFlashVector::ContextNorm, 0)?;
         let output_norm = vector_va(base, &layout, DFlashVector::OutputNorm, 0)?;
-        let seats = seats.max(1);
-        let blocks = GEMMA4_DRAFT_POSITIONS / BLOCK;
-        // a seat's row reaches its whole window and a block past it (the attention reads one tile past its rows)
-        let geometry = CacheGeometry::new(window.max(BLOCK) + 2 * BLOCK, seats, CACHE_ROW, BLOCK)
-            .map_err(io::Error::other)?;
-        let table = BlockTable::pooled(geometry, blocks.min(geometry_blocks(window, seats)))
-            .map_err(io::Error::other)?;
-        let table_bytes = table.to_le_bytes();
+        let contexts = DraftContexts::new(seats, window, CACHE_ROW)?;
+        let table_bytes = contexts.table_bytes();
         let mut table_buffer = device(context, table_bytes.len())?;
         table_buffer.write(0, &table_bytes)?;
-        let sizes = DeviceBuffers::of(&shape);
+        let sizes = DeviceBuffers::of(&shape).shared;
+        let split = DeviceBuffers::of(&shape).split;
         let mut keys = Vec::with_capacity(shape.layers);
         let mut values = Vec::with_capacity(shape.layers);
         for _ in 0..shape.layers {
@@ -394,18 +307,11 @@ impl Gemma4Drafter {
             gate: device(context, sizes.gate)?,
             up: device(context, sizes.up)?,
             records: host(context, shape.layers * DRAFT_REQUESTS * SEAT_RECORD_BYTES)?,
-            split: device(context, sizes.split)?,
+            split: device(context, split)?,
             logits: device(context, sizes.logits)?,
             words: host(context, DRAFT_REQUESTS * BLOCK * 4)?,
             picks: host(context, DRAFT_REQUESTS * BLOCK * SELECTION_RECORD_BYTES)?,
-            held: vec![None; seats],
-            expected: vec![None; seats],
-            kept: vec![None; seats],
-            asking: vec![false; seats],
-            since_ask: vec![NEVER_ASKED; seats],
-            chained: vec![0; seats],
-            prefixes: std::collections::HashMap::new(),
-            published: 0,
+            contexts,
             run_seats: Vec::new(),
             layers,
             context: context_planes,
@@ -413,16 +319,10 @@ impl Gemma4Drafter {
             output_norm,
             keys,
             values,
-            table,
             table_buffer,
             shape,
             _image: image,
         })
-    }
-
-    /// The positions `seat`'s context holds, `None` where it drafts nothing.
-    pub(crate) fn held(&self, seat: usize) -> Option<usize> {
-        self.held.get(seat).copied().flatten()
     }
 
     /// **Where lane `lane`'s capture of tap `index` begins**, and the rows it holds.
@@ -444,193 +344,67 @@ impl Gemma4Drafter {
     /// lane otherwise), where the drafter reads that layer's output, and the rows it holds: `None` a layer it does not
     /// read.
     pub(super) fn tap(&self, ordinal: usize, lane: usize) -> Option<(u64, usize)> {
-        let index = self
-            .shape
-            .target_layers
-            .iter()
-            .position(|layer| *layer as usize == ordinal)?;
+        let index = draft_contexts::tap_index(&self.shape, ordinal)?;
         Some(self.capture_slot(index, lane))
     }
 
-    /// **A verify's commit**: `seat` keeps `positions` of its context; what a verify appended past them is written
-    /// over by the rows that come next.
+    /// **A verify's commit**: `seat` keeps `positions` of its context (the shared bookkeeping's).
     pub(crate) fn keep(&mut self, seat: usize, positions: usize) {
-        if let Some(held) = self.held.get_mut(seat)
-            && let Some(at) = *held
-        {
-            *held = Some(at.min(positions));
-        }
+        self.contexts.keep(seat, positions);
     }
 
-    /// **A seat let go** (its release, or an image imported into it): its blocks back to the pool, its context, its
-    /// expected and kept drafts gone.
+    /// **A seat let go** (its release, or an image imported into it): the shared bookkeeping's.
     pub(crate) fn release(&mut self, seat: usize) {
-        if seat < self.held.len() {
-            self.held[seat] = None;
-            self.expected[seat] = None;
-            self.kept[seat] = None;
-            self.asking[seat] = false;
-            self.since_ask[seat] = NEVER_ASKED;
-            self.chained[seat] = 0;
-            let _ = self.table.release(seat);
-        }
+        self.contexts.release(seat);
     }
 
-    /// **Why a chained step of `seat` at `position` is refused** (an ordinary `BUSY`, the host runs the round
-    /// unchained): its context could draft there and it asked a draft within the last block of steps (a chained step
-    /// would hold its next step prepared, and the host's gate drafts nothing over a prepared step), or it took a block
-    /// of chained steps since its last ordinary one (so the gate may try its drafts again). `None` where it may chain:
-    /// its context could not draft there (none, or a gap), or the host's gate has held it plain for a block of steps.
-    /// `in_flight` chained passes on the card have not appended their rows yet, so a seat chaining stands that many
-    /// behind its position.
+    /// **Why a chained step of `seat` at `position` is refused** (the shared rule,
+    /// `tenta_pool_runtime::draft_contexts::DraftContexts::chain_refusal`).
     pub(crate) fn chain_refusal(
         &self,
         seat: usize,
         position: usize,
         in_flight: usize,
     ) -> Option<&'static str> {
-        chain_refusal_of(
-            self.held(seat),
-            self.since_ask.get(seat).copied().unwrap_or(NEVER_ASKED),
-            self.chained.get(seat).copied().unwrap_or(0),
-            (position, in_flight),
-        )
+        self.contexts.chain_refusal(seat, position, in_flight)
     }
 
-    /// **`seats` took a step**, chained or not: whether each asked a draft before it is kept, and its chained steps
-    /// counted (a chained step) or started again (an ordinary one).
+    /// **`seats` took a step**, chained or not (the shared bookkeeping's).
     pub(super) fn note_steps(&mut self, seats: &[usize], chained: bool) {
-        for seat in seats {
-            if *seat < self.held.len() {
-                self.since_ask[*seat] = if std::mem::take(&mut self.asking[*seat]) {
-                    0
-                } else {
-                    self.since_ask[*seat].saturating_add(1)
-                };
-                self.chained[*seat] = if chained { self.chained[*seat] + 1 } else { 0 };
-            }
-        }
+        self.contexts.note_steps(seats, chained);
     }
 
-    /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`): the drafter keeps its blocks of
-    /// them under `handle`, where its context holds them all. A seat whose context does not reach them publishes
-    /// nothing of the drafter's, and the seats that attach the handle draft nothing until they start from zero.
+    /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`; the shared bookkeeping's).
     pub(crate) fn publish(&mut self, seat: usize, handle: u64, positions: usize) {
-        if positions == 0
-            || !positions.is_multiple_of(BLOCK)
-            || self.prefixes.contains_key(&handle)
-            || self.held(seat).is_none_or(|held| held < positions)
-        {
-            return;
-        }
-        if let Ok(blocks) = self.table.share(seat, positions / BLOCK) {
-            self.published += 1;
-            self.prefixes.insert(
-                handle,
-                HeldPrefix {
-                    blocks,
-                    positions,
-                    order: self.published,
-                },
-            );
-        }
+        self.contexts.publish(seat, handle, positions);
     }
 
-    /// **A prefix attached to the empty `seat`** (`attach_prefix`): the handle's first `positions` of the drafter's
-    /// context adopted where the drafter holds them, the seat drafting nothing otherwise.
+    /// **A prefix attached to the empty `seat`** (`attach_prefix`; the shared bookkeeping's, its row written here).
     pub(crate) fn attach(&mut self, seat: usize, handle: u64, positions: usize) {
-        self.release(seat);
-        let Some(held) = self.prefixes.get(&handle) else {
-            return;
-        };
-        if positions == 0 || !positions.is_multiple_of(BLOCK) || positions > held.positions {
-            return;
-        }
-        let blocks: Vec<u32> = held.blocks[..positions / BLOCK].to_vec();
-        let Ok(mapped) = self.table.adopt(seat, &blocks) else {
-            return;
-        };
-        if let Some(row) = mapped.to_send()
-            && self.table_buffer.write(mapped.at(), row).is_err()
-        {
-            let _ = self.table.release(seat);
-            return;
-        }
-        self.held[seat] = Some(positions);
+        let Self {
+            contexts,
+            table_buffer,
+            ..
+        } = self;
+        contexts.attach(seat, handle, positions, &mut |at, row| {
+            table_buffer.write(at, row)
+        });
     }
 
-    /// **A prefix handle dropped** (`drop_prefix`): the drafter's references on its blocks given back.
+    /// **A prefix handle dropped** (`drop_prefix`).
     pub(crate) fn drop_prefix(&mut self, handle: u64) {
-        if let Some(held) = self.prefixes.remove(&handle) {
-            let _ = self.table.unshare(&held.blocks);
-        }
+        self.contexts.drop_prefix(handle);
     }
 
-    /// **Gives the oldest published prefix's blocks back**, for a seat the pool could not map; `false` with none held.
-    fn give_back_oldest(&mut self) -> bool {
-        let Some(handle) = self
-            .prefixes
-            .iter()
-            .min_by_key(|(_, held)| held.order)
-            .map(|(handle, _)| *handle)
-        else {
-            return false;
-        };
-        self.drop_prefix(handle);
-        true
-    }
-
-    /// **The row of `seat`'s table mapped through `positions`**, sent to the card where it moved. A pool too dry to
-    /// map it gives the published prefixes' blocks back, oldest first, before it refuses.
+    /// **The row of `seat`'s table mapped through `positions`**, sent to the card where it moved.
     fn row(&mut self, seat: usize, positions: usize) -> io::Result<RowVa> {
-        let mapped = loop {
-            match self.table.map_and_row(seat, positions) {
-                Ok(mapped) => break mapped,
-                Err(error) => {
-                    if !self.give_back_oldest() {
-                        return Err(io::Error::other(error));
-                    }
-                }
-            }
-        };
-        if let Some(row) = mapped.to_send() {
-            self.table_buffer.write(mapped.at(), row)?;
-        }
-        Ok(RowVa::mapped(self.table_buffer.va(), &mapped))
-    }
-
-    /// **A seat that drafts nothing until it starts again**: the pool could not map it, or its rows left a gap.
-    fn forget(&mut self, seat: usize) {
-        self.release(seat);
-    }
-
-    /// **Whether `seat` can draft its block at `position`**: its context stands there and the pool maps the block (a
-    /// seat the pool cannot map drafts nothing until it starts again, and no other seat loses its draft).
-    fn can_draft(&mut self, seat: usize, position: usize) -> bool {
-        if self.held(seat) != Some(position) {
-            return false;
-        }
-        if self.row(seat, position + 2 * BLOCK).is_err() {
-            self.forget(seat);
-            return false;
-        }
-        true
-    }
-
-    /// **Whether a seat that did not ask can draft ahead of its ask**: as [`Self::can_draft`], but its block only where
-    /// the pool has it without giving a published prefix back, and a seat it cannot map is left as it stands (its own
-    /// ask decides).
-    fn can_draft_ahead(&mut self, seat: usize, position: usize) -> bool {
-        if self.held(seat) != Some(position) {
-            return false;
-        }
-        match self.table.map_and_row(seat, position + 2 * BLOCK) {
-            Ok(mapped) => match mapped.to_send() {
-                Some(row) => self.table_buffer.write(mapped.at(), row).is_ok(),
-                None => true,
-            },
-            Err(_) => false,
-        }
+        let Self {
+            contexts,
+            table_buffer,
+            ..
+        } = self;
+        let mapped = contexts.row(seat, positions, &mut |at, row| table_buffer.write(at, row))?;
+        Ok(RowVa::mapped(table_buffer.va(), &mapped))
     }
 
     /// **Appends the rows lane `lane` captured** to their seats' contexts (zero an ordinary step's wave, a chained
@@ -646,35 +420,31 @@ impl Gemma4Drafter {
         if count == 0 || count > self.capture_slot(0, lane).1 {
             return Ok(());
         }
-        // the runs whose rows continue their seats, each mapped through its end
-        let mut kept = Vec::with_capacity(runs.len());
-        for &(seat, first, length, row) in runs {
-            if seat >= self.held.len() {
-                continue;
-            }
-            // whatever was drafted for the seat is behind its rows now
-            self.kept[seat] = None;
-            if first == 0 {
-                self.release(seat);
-                self.held[seat] = Some(0);
-            }
-            let frozen = self.table.frozen_positions(seat).unwrap_or(usize::MAX);
-            match self.held[seat] {
-                Some(held) if first <= held && first >= frozen => {}
-                _ => {
-                    self.forget(seat);
-                    continue;
-                }
-            }
-            match self.row(seat, first + length + BLOCK) {
-                Ok(table_row) => kept.push((seat, first, length, row, table_row)),
-                // the pool is dry: this seat drafts nothing until it starts again
-                Err(_) => self.forget(seat),
-            }
-        }
-        if kept.is_empty() {
+        // the runs whose rows continue their seats, each mapped through its end (the shared plan)
+        let planned = {
+            let Self {
+                contexts,
+                table_buffer,
+                ..
+            } = self;
+            contexts.plan_append(runs, &mut |at, row| table_buffer.write(at, row))
+        };
+        if planned.is_empty() {
             return Ok(());
         }
+        let table = self.table_buffer.va();
+        let kept: Vec<(usize, usize, usize, usize, RowVa)> = planned
+            .iter()
+            .map(|run| {
+                (
+                    run.seat,
+                    run.first,
+                    run.rows,
+                    run.row,
+                    RowVa::mapped(table, &run.mapped),
+                )
+            })
+            .collect();
         let d = self.shape.model_dim;
         let image = self._image.va();
         // the products run a power of two of whole tiles: the rows past the wave's are rows no one appends
@@ -749,9 +519,7 @@ impl Gemma4Drafter {
             }
         }
         self.runner.submit(&plan)?;
-        for (seat, first, length, ..) in kept {
-            self.held[seat] = Some(first + length);
-        }
+        self.contexts.appended(&planned);
         Ok(())
     }
 
@@ -940,27 +708,6 @@ impl Gemma4Drafter {
     }
 }
 
-/// **Where a verify run's seat drafts next under greedy acceptance**: the run `[anchor, proposals…]` written at
-/// `first`, `picks` its rows' greedy picks; the proposals its picks name are kept, and the next draft is at the
-/// position past them after the pick that ends them (the host's own acceptance at T=0). `None` for picks that are not
-/// one a row.
-fn next_draft(first: usize, tokens: &[u32], picks: &[u32]) -> Option<(usize, u32)> {
-    if tokens.is_empty() || picks.len() != tokens.len() {
-        return None;
-    }
-    let accepted = tokens[1..]
-        .iter()
-        .zip(picks)
-        .take_while(|(proposal, pick)| proposal == pick)
-        .count();
-    Some((first + accepted + 1, picks[accepted]))
-}
-
-/// The blocks a pool over `seats` whole windows of `window` positions could address: the pool is never cut past it.
-fn geometry_blocks(window: usize, seats: usize) -> usize {
-    seats.saturating_mul((window.max(BLOCK) + 2 * BLOCK).div_ceil(BLOCK) + 1)
-}
-
 impl Gemma4Engine {
     /// **Attaches the drafter** to this program: every later wave captures its layers and appends its rows. On a rank of
     /// a tensor group (the group's last, the drafter's card) the residual a captured layer leaves is whole (its sums
@@ -1015,9 +762,7 @@ impl Gemma4Engine {
             return Ok(());
         };
         for (seat, _) in rows {
-            if let Some(expected) = drafter.expected.get_mut(*seat) {
-                *expected = None;
-            }
+            drafter.contexts.expect(*seat, None);
         }
         let runs: Vec<(usize, usize, usize, usize)> = rows
             .iter()
@@ -1129,16 +874,15 @@ impl Gemma4Engine {
             let Some(seat) = seats.get(index).copied() else {
                 continue;
             };
-            let Some(expected) = drafter.expected.get_mut(seat) else {
-                continue;
-            };
-            *expected = None;
             let greedy = read > 0
                 && picks.len() == read
                 && run_draws.iter().all(|draw| *draw == super::RowDraw::Greedy);
-            if run.logits == super::RowsRead::Every && greedy {
-                *expected = next_draft(run.first, run.tokens, &picks);
-            }
+            drafter.contexts.expect_run(
+                seat,
+                run.first,
+                run.tokens,
+                (run.logits == super::RowsRead::Every && greedy).then_some(picks.as_slice()),
+            );
         }
     }
 
@@ -1155,69 +899,28 @@ impl Gemma4Engine {
         let Some(drafter) = self.dflash.as_mut() else {
             return Err(refused("no drafter is attached to this Gemma 4 program"));
         };
-        let mut answers = vec![Vec::new(); requests.len()];
         // a chained pass on the card has not appended its rows yet: no seat drafts beside it
         if !self.chained.is_empty() {
-            return Ok(answers);
+            return Ok(vec![Vec::new(); requests.len()]);
         }
-        let mut asked: Vec<(usize, usize, u32)> = Vec::new();
-        for (index, &(seat, position, anchor)) in requests.iter().enumerate() {
-            if let Some(asking) = drafter.asking.get_mut(seat) {
-                *asking = true;
-            }
-            match drafter.kept.get_mut(seat).and_then(Option::take) {
-                Some(kept)
-                    if kept.position == position
-                        && kept.anchor == anchor
-                        && kept.proposals.len() >= want =>
-                {
-                    answers[index] = kept.proposals[..want].to_vec();
-                }
-                _ => asked.push((seat, position, anchor)),
-            }
-        }
-        // the asks first, then every seat whose next draft is named and not yet run
-        let mut drafting: Vec<(usize, usize, u32)> = Vec::new();
-        for (seat, position, anchor) in asked.iter().copied() {
-            if !drafting.iter().any(|(held, ..)| *held == seat) && drafter.can_draft(seat, position)
-            {
-                drafting.push((seat, position, anchor));
-            }
-        }
-        if !drafting.is_empty() {
-            for seat in 0..drafter.expected.len() {
-                if let Some((position, anchor)) = drafter.expected[seat]
-                    && drafter.kept[seat].is_none()
-                    && !drafting.iter().any(|(held, ..)| *held == seat)
-                    && drafter.can_draft_ahead(seat, position)
-                {
-                    drafting.push((seat, position, anchor));
-                }
-            }
-        }
+        let mut plan = {
+            let Gemma4Drafter {
+                contexts,
+                table_buffer,
+                ..
+            } = &mut **drafter;
+            contexts.plan_draft(requests, want, &mut |at, row| table_buffer.write(at, row))
+        };
+        let drafting = std::mem::take(&mut plan.drafting);
         for pass in drafting.chunks(DRAFT_REQUESTS) {
             let picked = self.draft_pass(pass, want)?;
-            let drafter = self
-                .dflash
+            self.dflash
                 .as_mut()
-                .ok_or_else(|| refused("the drafter left its program"))?;
-            for (&(seat, position, anchor), proposals) in pass.iter().zip(picked) {
-                match requests
-                    .iter()
-                    .position(|(asking, at, _)| *asking == seat && *at == position)
-                {
-                    Some(index) => answers[index] = proposals,
-                    None => {
-                        drafter.kept[seat] = Some(Kept {
-                            position,
-                            anchor,
-                            proposals,
-                        });
-                    }
-                }
-            }
+                .ok_or_else(|| refused("the drafter left its program"))?
+                .contexts
+                .drafted(requests, pass, picked, &mut plan.answers);
         }
-        Ok(answers)
+        Ok(plan.answers)
     }
 
     /// **One draft pass** over `drafting` (`(seat, position, anchor)`, at most [`DRAFT_REQUESTS`], each seat's context
@@ -1334,84 +1037,5 @@ impl Gemma4Engine {
         Ok((0..drafting.len())
             .map(|slot| picked[slot * want..(slot + 1) * want].to_vec())
             .collect())
-    }
-}
-
-/// **The steps since a seat's last draft ask, for a seat that never asked one** (a new seat, or one let go): a block,
-/// so it chains from its first step. It stood at zero, which read every new seat as one that had just drafted: on the
-/// 31B's pair at 32 clients a seat seated with nearly every prompt refused the whole round's chain for its first block
-/// of steps, every round then ran unchained beside the prompts, and the gap between tokens reached 1.2 s at p99 (the
-/// drafter's cell 137 to 181 tok/s against about 198 with no drafter,
-/// `evidence/TF-P02-104/gemma4-31b-amd-group-drafter-under-load-20261208.md`).
-pub(crate) const NEVER_ASKED: usize = BLOCK;
-
-/// **[`Gemma4Drafter::chain_refusal`] over one seat's figures**: its context's end (`held`), the steps since its last
-/// draft ask (`since_ask`) and its chained steps since its last ordinary one (`chained`), at `position` with `in_flight`
-/// chained passes on the card.
-pub(crate) const fn chain_refusal_of(
-    held: Option<usize>,
-    since_ask: usize,
-    chained: usize,
-    (position, in_flight): (usize, usize),
-) -> Option<&'static str> {
-    match held {
-        Some(held) if held <= position && held + in_flight >= position => {}
-        _ => return None,
-    }
-    if since_ask < BLOCK {
-        return Some("a seat that drafts takes no chained step");
-    }
-    if chained >= BLOCK {
-        return Some("a seat that can draft breaks its chain once a block");
-    }
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{BLOCK, NEVER_ASKED, chain_refusal_of, next_draft};
-
-    /// **A seat chains unless it asked a draft within the last block or has chained a block**, and a seat that never
-    /// asked chains from its first step.
-    ///
-    /// **Mutation caught:** a new seat started as one that had just asked (every round's chain refused while seats
-    /// arrive), the ask's block or the chain's block not read, or a seat whose context does not stand at the step
-    /// refused.
-    #[test]
-    fn a_seat_that_never_asked_a_draft_chains() {
-        // a new seat whose context stands at its step
-        assert_eq!(chain_refusal_of(Some(100), NEVER_ASKED, 0, (100, 0)), None);
-        // it asked a draft within the block: no chained step
-        assert!(chain_refusal_of(Some(100), 0, 0, (100, 0)).is_some());
-        assert!(chain_refusal_of(Some(100), BLOCK - 1, 0, (100, 0)).is_some());
-        assert_eq!(chain_refusal_of(Some(100), BLOCK, 0, (100, 0)), None);
-        // a block of chained steps breaks once
-        assert!(chain_refusal_of(Some(100), NEVER_ASKED, BLOCK, (100, 0)).is_some());
-        // no context, or one that does not stand at the step (behind it past the passes in flight, or ahead of it)
-        assert_eq!(chain_refusal_of(None, 0, BLOCK, (100, 0)), None);
-        assert_eq!(chain_refusal_of(Some(97), 0, BLOCK, (100, 2)), None);
-        assert!(chain_refusal_of(Some(98), 0, 0, (100, 2)).is_some());
-        assert_eq!(chain_refusal_of(Some(101), 0, BLOCK, (100, 0)), None);
-    }
-
-    /// **A verify run's next draft is where the host's greedy acceptance leaves the seat**: every proposal kept, none,
-    /// and a run of the anchor alone.
-    ///
-    /// **Mutation caught:** the position not past the kept proposals, the anchor read from the proposals instead of
-    /// the picks, or acceptance that goes on past the first rejected proposal.
-    #[test]
-    fn a_verify_runs_next_draft_follows_greedy_acceptance() {
-        // anchor 7 at 100, proposals 1 2 3; the picks keep 1 and 2, reject 3 (the target picks 9 there)
-        assert_eq!(
-            next_draft(100, &[7, 1, 2, 3], &[1, 2, 9, 4]),
-            Some((103, 9))
-        );
-        // every proposal kept: the next anchor is the bonus pick
-        assert_eq!(next_draft(100, &[7, 1, 2], &[1, 2, 5]), Some((103, 5)));
-        // the first proposal rejected, a later one that happens to match kept by none
-        assert_eq!(next_draft(10, &[7, 1, 2], &[8, 2, 5]), Some((11, 8)));
-        // the anchor alone (a seat whose draft was empty)
-        assert_eq!(next_draft(0, &[7], &[4]), Some((1, 4)));
-        assert_eq!(next_draft(0, &[7, 1], &[4]), None);
     }
 }
