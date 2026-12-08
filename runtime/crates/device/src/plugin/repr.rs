@@ -6698,6 +6698,18 @@ pub mod precision_role {
     /// absent otherwise, and a backend asked none runs every decode row in the batch's order. A backend that does not list
     /// the role answers it unknown.
     pub const LONE_DECODE_ROW: u32 = 23;
+    /// `drafter-lane` (ADR-0050 amendment of 2026-12-08): **the drafter keeps its context in this model's pool**, as
+    /// records of `P`. The encoding is `NATIVE`; `parameters[0]` is the drafter's layers whose keys and values a seat
+    /// keeps, **never zero** (the role is absent where no drafter keeps its context there). Each layer keeps one row of
+    /// the pool at offset zero, the rows appended after the model's as whole full lanes of the model's lane width
+    /// (`tenta_pool_runtime::KvRows::with_attached`): a seat is promised, mapped, imaged, spilled, shared as a prefix and
+    /// released over those lanes as over its own, so no road below the card and no prefix handle misses a drafter's
+    /// block. The host writes it PREFERRED in the target's load plan (`plan_working_set_bytes` and `set_precision_plan`),
+    /// only to a backend that lists the role and only beside a drafter it will attach, and counts the lanes in its
+    /// seats where the answer honours it; a backend whose drafter cannot read such a lane (another row width, another
+    /// cache encoding) answers it not honoured, cuts no lane, and its drafter refuses the attach by name, so the host
+    /// serves without it. A backend that does not list the role answers it unknown.
+    pub const DRAFTER_LANE: u32 = 24;
     /// `kv-disk-store`'s `parameters[1]`: the tier's blocks are in the file as the device holds them.
     pub const KV_DISK_SEAL_NONE: u64 = 0;
     /// `kv-disk-store`'s `parameters[1]`: every block of the tier is sealed with AES-256-GCM under a key held only in the
@@ -6719,7 +6731,7 @@ pub mod precision_role {
     pub const E4M3_BLOCK16_FEATURES: u64 = 16;
 
     /// Every role version 1 names, in increasing order.
-    pub const KNOWN: [u32; 23] = [
+    pub const KNOWN: [u32; 24] = [
         WEIGHT_STORAGE,
         PROMPT_ACTIVATION,
         DECODE_ACTIVATION,
@@ -6743,6 +6755,7 @@ pub mod precision_role {
         KV_DISK_STORE,
         HOST_REGISTRATIONS,
         LONE_DECODE_ROW,
+        DRAFTER_LANE,
     ];
 
     /// The role's name in the ADR's table, or `None` for an id version 1 does not name.
@@ -6772,6 +6785,7 @@ pub mod precision_role {
             KV_DISK_STORE => "kv-disk-store",
             HOST_REGISTRATIONS => "host-registrations",
             LONE_DECODE_ROW => "lone-decode-row",
+            DRAFTER_LANE => "drafter-lane",
             _ => return None,
         })
     }
@@ -6789,7 +6803,8 @@ pub mod precision_role {
             // ADR-0052 amendment). A request names the pass only.
             PROMPT_PASS => 2,
             TENSOR_PARALLEL_EXCHANGE => 3,
-            VERIFY_LANES | DRAFTER_SPLIT | DRAFTER_YIELD | KV_HOST_STORE | MOVE_POOL => 1,
+            VERIFY_LANES | DRAFTER_SPLIT | DRAFTER_YIELD | KV_HOST_STORE | MOVE_POOL
+            | DRAFTER_LANE => 1,
             // the disk bytes and (ADR-0050 amendment of 2026-11-23) the tier's seal
             KV_DISK_STORE => 2,
             // the bytes beside and the part of them the workspaces before on the device register (2026-12-03)
@@ -7043,8 +7058,11 @@ pub fn admit_precision_plan(
         ) || entry.reason != 0
             || (matches!(
                 entry.role,
-                precision_role::WEIGHT_STORAGE | precision_role::LONE_DECODE_ROW
+                precision_role::WEIGHT_STORAGE
+                    | precision_role::LONE_DECODE_ROW
+                    | precision_role::DRAFTER_LANE
             ) && entry.encoding != PrecisionRoleRepr::NATIVE)
+            || (entry.role == precision_role::DRAFTER_LANE && entry.parameters[0] == 0)
         {
             return Err(malformed());
         }

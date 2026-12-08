@@ -26,6 +26,12 @@
 //! widest layer's width and two kinds, room alone already kept them apart (a row one kind opened has less room left
 //! than a layer of the other needs); the kind in the rule makes that a promise the lanes ([`KvRows::lanes`]) rest on.
 //!
+//! **The attached lanes** (ADR-0050 amendment of 2026-12-08, plan role 24 `drafter-lane`): a drafter that keeps its
+//! context in its target's pool asks [`KvRows::with_attached`] for rows of its own, one a drafter layer, appended after
+//! the target's rows as whole full lanes of the target's lane width. No target layer has a place in them; a seat holds
+//! them as it holds every other lane (its promise, its map, its images, its spill, its prefix handles, its release), so a
+//! drafter's context is records of `P` and every road below the card moves it with the seat.
+//!
 //! **One layout every device reads.** A backend writes and reads a layer's keys and values at [`KvRows::place`] and
 //! prices its pool by [`KvRows::rows`] and [`KvRows::block_bytes`]; it decides neither.
 
@@ -49,6 +55,9 @@ pub struct KvRows {
     windows: Vec<Option<usize>>,
     /// One a model layer: its producer's place; `None` for a layer that reads no cache (a recurrent layer).
     places: Vec<Option<RowPlace>>,
+    /// **The attached layers** ([`Self::with_attached`]): a drafter's layers whose context the pool holds, one a row
+    /// after the model's; zero for none.
+    attached: usize,
 }
 
 impl KvRows {
@@ -109,7 +118,48 @@ impl KvRows {
             rows,
             windows,
             places,
+            attached: 0,
         })
+    }
+
+    /// **The rows with `layers` attached layers** (ADR-0050 amendment of 2026-12-08, plan role 24 `drafter-lane`): a
+    /// drafter whose `layers` layers each keep one row of the pool, at offset zero and at most [`Self::row_elements`]
+    /// wide, beside the model's. They take [`Self::attached_lanes`] whole full lanes of the model's lane width, after the
+    /// model's rows, and no model layer has a place in them. Zero layers is the model's own rows.
+    #[must_use]
+    pub fn with_attached(self, layers: usize) -> Self {
+        Self {
+            attached: layers,
+            ..self
+        }
+    }
+
+    /// **The model's own lane width** (`g` of [`Self::lanes`]): the greatest common divisor of its kinds' row counts.
+    fn model_lane_width(&self) -> usize {
+        let mut counts: Vec<(Option<usize>, usize)> = Vec::new();
+        for window in &self.windows {
+            match counts.iter_mut().find(|(kind, _)| kind == window) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((*window, 1)),
+            }
+        }
+        counts
+            .iter()
+            .map(|(_, count)| *count)
+            .fold(0, greatest_common_divisor)
+    }
+
+    /// **The full lanes the attached layers take**: `ceil(layers / g)`, zero for none.
+    #[must_use]
+    pub fn attached_lanes(&self) -> usize {
+        self.attached.div_ceil(self.model_lane_width().max(1))
+    }
+
+    /// **The row attached layer `layer` keeps** (at offset zero): the `layer`-th row after the model's; `None` past the
+    /// attached layers. A backend reads the row's lane and slot from [`KvLanes::of_row`].
+    #[must_use]
+    pub fn attached_row(&self, layer: usize) -> Option<usize> {
+        (layer < self.attached).then_some(self.rows + layer)
     }
 
     /// **The pool's lanes** (ADR-0069 amendment of 2026-12-05, decision 2): the rows grouped by kind into lanes of
@@ -124,12 +174,14 @@ impl KvRows {
                 None => kinds.push((*window, vec![row])),
             }
         }
-        let width = kinds
-            .iter()
-            .map(|(_, rows)| rows.len())
-            .fold(0, greatest_common_divisor);
+        let width = self.model_lane_width();
+        // (the attached lanes are their own full lanes after the model's: never merged into the model's full rows, which
+        // would change `g`)
+        let attached = self.attached_lanes() * width;
+        kinds.push((None, (self.rows..self.rows + attached).collect()));
+        kinds.retain(|(_, rows)| !rows.is_empty());
         let mut lanes = Vec::new();
-        let mut of_row = vec![(0, 0); self.rows];
+        let mut of_row = vec![(0, 0); self.rows + attached];
         for (window, rows) in &kinds {
             for chunk in rows.chunks(width.max(1)) {
                 for (slot, row) in chunk.iter().enumerate() {
@@ -155,13 +207,14 @@ impl KvRows {
     /// arenas, table and pricing are what they were before the lanes.
     #[must_use]
     pub fn one_lane(&self) -> KvLanes {
+        let rows = self.rows();
         KvLanes {
-            width: self.rows,
+            width: rows,
             lanes: vec![KvLane {
                 window: None,
-                rows: (0..self.rows).collect(),
+                rows: (0..rows).collect(),
             }],
-            of_row: (0..self.rows).map(|row| (0, row)).collect(),
+            of_row: (0..rows).map(|row| (0, row)).collect(),
         }
     }
 
@@ -171,10 +224,11 @@ impl KvRows {
         self.windows.get(row).copied().flatten()
     }
 
-    /// **The pool's rows**: the arenas a pool holds a side of (its `cache_layers`).
+    /// **The pool's rows**: the arenas a pool holds a side of (its `cache_layers`), the attached lanes' rows
+    /// ([`Self::with_attached`]) among them.
     #[must_use]
-    pub const fn rows(&self) -> usize {
-        self.rows
+    pub fn rows(&self) -> usize {
+        self.rows + self.attached_lanes() * self.model_lane_width()
     }
 
     /// The elements of one row: the widest owning layer's key/value elements.
@@ -209,8 +263,8 @@ impl KvRows {
 
     /// The key/value elements one position holds in the pool, one side: every row at its width.
     #[must_use]
-    pub const fn elements_per_position(&self) -> usize {
-        self.rows * self.row_elements
+    pub fn elements_per_position(&self) -> usize {
+        self.rows() * self.row_elements
     }
 
     /// **One row's block of `block_positions` positions at `element_bytes` an element, one side**: what a pool block

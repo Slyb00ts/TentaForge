@@ -34430,8 +34430,7 @@ fn the_lone_decode_row_role_is_one_spelling() {
     };
     assert_eq!(precision_role::LONE_DECODE_ROW, 23);
     assert_eq!(precision_role::name(23), Some("lone-decode-row"));
-    assert_eq!(precision_role::KNOWN.last(), Some(&23));
-    assert_eq!(precision_role::KNOWN.len(), 23);
+    assert!(precision_role::KNOWN.contains(&23));
     assert_eq!(precision_role::meaningful_parameters(23), Some(0));
     for function in [
         GroupFunction::SetPrecisionPlan,
@@ -34449,6 +34448,51 @@ fn the_lone_decode_row_role_is_one_spelling() {
                 entry(requirement, 0, [0; 4]),
                 entry(requirement, PrecisionRoleRepr::NATIVE, [1, 0, 0, 0]),
                 entry(requirement, PrecisionRoleRepr::NATIVE, [0, 0, 0, 1]),
+            ] {
+                assert!(admit_precision_plan(&[refused], function).is_err());
+            }
+        }
+    }
+}
+
+/// **`drafter-lane` is role 24, spelled one way** (ADR-0050 amendment of 2026-12-08): `NATIVE` with the drafter's
+/// layers in `parameters[0]`, never zero, asked preferred or required; another encoding, a zero count or a stray second
+/// parameter is refused on both sides (`admit_precision_plan`), and the role is named and listed last.
+///
+/// **Mutation.** Admit a zero count, another encoding or a second parameter, or drop the role from the known list or its
+/// name: this fails.
+#[test]
+fn the_drafter_lane_role_is_one_spelling() {
+    use crate::plugin::repr::{PrecisionRoleRepr, admit_precision_plan, precision_role};
+    let entry = |requirement, encoding, parameters: [u64; 4]| PrecisionRoleRepr {
+        struct_size: std::mem::size_of::<PrecisionRoleRepr>(),
+        role: precision_role::DRAFTER_LANE,
+        requirement,
+        encoding,
+        reason: 0,
+        parameters,
+    };
+    assert_eq!(precision_role::DRAFTER_LANE, 24);
+    assert_eq!(precision_role::name(24), Some("drafter-lane"));
+    assert_eq!(precision_role::KNOWN.last(), Some(&24));
+    assert_eq!(precision_role::KNOWN.len(), 24);
+    assert_eq!(precision_role::meaningful_parameters(24), Some(1));
+    for function in [
+        GroupFunction::SetPrecisionPlan,
+        GroupFunction::PlanWorkingSetBytes,
+    ] {
+        for requirement in [PrecisionRoleRepr::PREFERRED, PrecisionRoleRepr::REQUIRED] {
+            assert!(
+                admit_precision_plan(
+                    &[entry(requirement, PrecisionRoleRepr::NATIVE, [5, 0, 0, 0])],
+                    function
+                )
+                .is_ok()
+            );
+            for refused in [
+                entry(requirement, PrecisionRoleRepr::NATIVE, [0; 4]),
+                entry(requirement, 0, [5, 0, 0, 0]),
+                entry(requirement, PrecisionRoleRepr::NATIVE, [5, 1, 0, 0]),
             ] {
                 assert!(admit_precision_plan(&[refused], function).is_err());
             }

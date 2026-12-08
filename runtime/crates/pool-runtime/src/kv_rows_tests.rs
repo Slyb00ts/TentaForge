@@ -490,3 +490,59 @@ fn one_lane_of_every_row_is_the_pool_before_the_lanes() {
         );
     }
 }
+
+/// **A drafter's attached layers take whole full lanes after the model's** (ADR-0050 amendment of 2026-12-08, plan role
+/// 24 `drafter-lane`): the 31B's five drafter layers fill one lane of its width five, the 12B's take three lanes of two
+/// (one row left over), and E2B's one lane of three; the attached rows follow the model's, no model layer is placed in
+/// them, `g` and the model's own lanes are unchanged, and a pool of one lane holds them in its one lane. A request is
+/// promised the attached lanes as full lanes (every position, may go below the card).
+///
+/// **Mutation caught:** the attached rows merged into the model's full kind (the 31B's `g` becomes ten), counted in
+/// layers rather than whole lanes, left out of `rows()`, or promised as a ring.
+#[test]
+fn attached_layers_take_whole_full_lanes_after_the_models() {
+    let shapes = tenta_execution_artifact::gemma4_text_shapes().expect("the closed shapes");
+    // (index, lane width, the model's lanes, the attached lanes of five drafter layers)
+    for (index, width, model_lanes, attached_lanes) in [(0, 3, 3, 2), (2, 2, 21, 3), (3, 5, 11, 1)]
+    {
+        let (shape, _) = shapes[index];
+        let model = KvRows::of(&shape).expect("the rows");
+        let rows = model.clone().with_attached(5);
+        assert_eq!(rows.attached_lanes(), attached_lanes, "shape {index}");
+        assert_eq!(rows.rows(), model.rows() + attached_lanes * width);
+        assert_eq!(model.lanes().lanes(), &rows.lanes().lanes()[..model_lanes]);
+        let lanes = rows.lanes();
+        assert_eq!(lanes.width(), width, "shape {index}");
+        assert_eq!(lanes.lanes().len(), model_lanes + attached_lanes);
+        for layer in 0..5 {
+            let row = rows.attached_row(layer).expect("an attached row");
+            assert_eq!(row, model.rows() + layer);
+            assert_eq!(
+                lanes.of_row(row),
+                Some((model_lanes + layer / width, layer % width))
+            );
+            assert_eq!(rows.row_window(row), None);
+        }
+        assert_eq!(rows.attached_row(5), None);
+        assert!((0..shape.layers).all(|layer| rows.place(layer) == model.place(layer)));
+        for lane in &lanes.lanes()[model_lanes..] {
+            assert_eq!(lane.window, None);
+        }
+        let one = rows.one_lane();
+        assert_eq!((one.width(), one.lanes().len()), (rows.rows(), 1));
+        // a request of 4,096 positions: each attached lane is promised whole, every block of it may go below the card
+        let (with, without) = (
+            lanes.request_blocks(4_096, 1_024, 16),
+            model.lanes().request_blocks(4_096, 1_024, 16),
+        );
+        assert_eq!(with.card_only, without.card_only);
+        assert_eq!(
+            with.may_go_below,
+            without.may_go_below + attached_lanes * 256
+        );
+    }
+    let (shape, _) = shapes[3];
+    let none = KvRows::of(&shape).expect("the rows").with_attached(0);
+    assert_eq!((none.attached_lanes(), none.attached_row(0)), (0, None));
+    assert_eq!(none, KvRows::of(&shape).expect("the rows"));
+}

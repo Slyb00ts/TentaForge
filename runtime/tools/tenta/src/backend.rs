@@ -2339,6 +2339,9 @@ pub(crate) fn dflash_block_verify_rows(
         Backend::AppleGpu if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
             Some(apple_dspine::dflash_block_verify_rows())
         }
+        Backend::Amd if shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE => {
+            Some(tenta_backend_amd::kernels::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+        }
         _ => {
             let _ = shape;
             None
@@ -7376,6 +7379,42 @@ mod pass_rules_tests {
             line,
             "mixed_rounds=off reason=\"pass_rows 256 is under the prompt chunk 256 plus 32 decode \
              rows; a chunk never fits beside the riders\" pass_rule=a-rule"
+        );
+    }
+
+    /// **AMD states a plain DFlash drafter's table beside a target of layer kinds only** (Gemma 4): one seat's sixteen
+    /// rows, so the table road's price gate holds a lone seat whose drafts do not pay; a target of one kind reads none.
+    ///
+    /// **Mutation caught:** AMD's arm dropped (no table beside Gemma 4), or the table stated beside any target.
+    #[test]
+    fn amd_states_a_plain_dflash_table_beside_gemma4_only() {
+        let shape = qwen38_27b();
+        let (plain, _) = compose_pass_rules(
+            Backend::Amd,
+            hybrid(&shape, DrafterTable::DFlashBlock),
+            fixed(),
+        );
+        assert_eq!(plain.drafter_verify_rows, None);
+        let kinds = tenta_serving::plugin::ModelShapeRepr {
+            kv_layout: tenta_serving::plugin::KvLayoutRepr {
+                layout_present: 1,
+                owning_layers: 1,
+                ..tenta_serving::plugin::KvLayoutRepr::NONE
+            },
+            ..shape
+        };
+        let (gemma, _) = compose_pass_rules(
+            Backend::Amd,
+            hybrid(&kinds, DrafterTable::DFlashBlock),
+            fixed(),
+        );
+        assert_eq!(
+            gemma.drafter_verify_rows,
+            Some(tenta_backend_amd::kernels::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
+        );
+        assert_eq!(
+            tenta_backend_amd::kernels::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS[0],
+            16
         );
     }
 
