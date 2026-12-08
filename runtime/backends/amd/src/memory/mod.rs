@@ -107,6 +107,15 @@ pub enum MemoryKind {
     /// mailbox (requests and activations from the card, results and the completion from the host),
     /// mapped uncached on the card (`COHERENT | UNCACHED`) so neither side reads a stale line.
     UserPagesCoherent,
+    /// **The host key/value store's memory** (ADR-0069 amendment of 2026-12-08, the store in driver-owned memory): system
+    /// pages the driver allocates (`GTT`), mapped into the process at the slot's own address through the render node and
+    /// into the card's VM at the same address, cached on both sides (the card the only reader and writer while a pass
+    /// runs, the host's copy queue between passes). The kernel's reclaim never takes them: a store of registered user
+    /// pages ([`Self::UserPages`]) that the kernel swapped out under memory pressure had KFD evict every queue of the
+    /// process until it faulted them back in (0.1 to 2.7 s stalls in a served decode,
+    /// `evidence/TF-P02-104/amd-registered-store-evictions-20261208.md`), and a stock account's 8 MiB `RLIMIT_MEMLOCK`
+    /// keeps `mlock` from holding them.
+    HostStore,
 }
 
 impl MemoryKind {
@@ -127,7 +136,7 @@ impl MemoryKind {
     /// is no free way to catch it in a language without variant reflection. Recorded as a gap
     /// rather than claimed a third time.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::HostData,
         Self::QueueRing,
         Self::QueueControl,
@@ -137,6 +146,7 @@ impl MemoryKind {
         Self::ContextSave,
         Self::UserPages,
         Self::UserPagesCoherent,
+        Self::HostStore,
     ];
 
     /// **Whether this kind lives in the card's own memory**, which is the split the placement plan
@@ -175,6 +185,7 @@ impl MemoryKind {
             Self::ContextSave => FLAG_VRAM | FLAG_WRITABLE | FLAG_NO_SUBSTITUTE,
             Self::UserPages => FLAG_USERPTR | FLAG_WRITABLE,
             Self::UserPagesCoherent => FLAG_USERPTR | FLAG_WRITABLE | FLAG_COHERENT | FLAG_UNCACHED,
+            Self::HostStore => FLAG_GTT | FLAG_WRITABLE,
         }
     }
 
@@ -214,6 +225,7 @@ impl MemoryKind {
                 | Self::DeviceData
                 | Self::UserPages
                 | Self::UserPagesCoherent
+                | Self::HostStore
         )
     }
 }
@@ -2058,7 +2070,7 @@ pub(crate) struct SlotArena {
     /// it first sets; `None` for a slot the arena credits alone.
     credits: Vec<Option<Arc<std::sync::atomic::AtomicBool>>>,
     /// **The slots placed in host memory** ([`Self::map_host`], the pool's host tier, the memory
-    /// plan's section 3.6b): registered user pages the card reads, charged to no ledger of the
+    /// plan's section 3.6b): driver-owned host memory the card reads, charged to no ledger of the
     /// card; set from the map until the slot's piece is retired.
     host: Vec<bool>,
     /// **The slots that name pages another owner holds** ([`Self::map_alias`]): host slots (no
@@ -2067,11 +2079,10 @@ pub(crate) struct SlotArena {
     alias: Vec<bool>,
 }
 
-/// **One store slot's pages, to be placed and faulted in at the store's reservation at load**
-/// ([`SlotArena::host_page_run`], on one of several threads): whole pages inside the arena's range, which
-/// this span keeps alive (the range is released only once its last holder goes), so faulting them in
-/// can never place memory where the process no longer reserves it. The slot is registered
-/// ([`SlotArena::map_host`]) only once its pages are in. Opaque and `Send`.
+/// **One slot's pages, to be placed and faulted in at its arena's reservation** ([`SlotArena::host_page_run`]: a stage
+/// window's set, whose pages every arena names through [`SlotArena::map_alias`]): whole pages inside the arena's range,
+/// which this span keeps alive (the range is released only once its last holder goes), so faulting them in can never
+/// place memory where the process no longer reserves it. Opaque and `Send`.
 pub(crate) struct HostPageRun {
     range: Arc<SharedRange>,
     offset: usize,
@@ -2090,7 +2101,7 @@ impl std::fmt::Debug for HostPageRun {
 
 impl HostPageRun {
     /// **Places ordinary pages over the span and faults them in** (4 KiB pages, out of a forked
-    /// child, locked where the limit allows), as a host slot's map does before its registration.
+    /// child, locked where the limit allows), before the pages are registered.
     ///
     /// # Errors
     ///
@@ -2102,23 +2113,6 @@ impl HostPageRun {
             .ok_or_else(|| io::Error::other("a store span with no reservation"))?
             .host_pages_within(self.offset, self.size)
             .map(|_| ())
-    }
-
-    /// **Gives the span's pages back** (a slot faulted in and then never registered: the store was
-    /// cut at load): one inaccessible mapping over it again, the pages returned to the system.
-    ///
-    /// # Errors
-    ///
-    /// A span outside the range, or the mapping's refusal.
-    pub(crate) fn release(&self) -> io::Result<()> {
-        match self
-            .range
-            .hole(self.offset as u64, self.size as u64)?
-            .restore()
-        {
-            reservation::HoleRestore::Restored => Ok(()),
-            reservation::HoleRestore::Failed { errno } => Err(io::Error::from_raw_os_error(errno)),
-        }
     }
 }
 
@@ -2812,12 +2806,12 @@ impl SlotArena {
             .count()
     }
 
-    /// **Registers the pages placed behind slot `slot`** (the pool's host tier, the memory plan's
-    /// section 3.6b, reserved whole at load): the slot's own span of the reservation, placed and
-    /// faulted in already ([`HostPageRun::fault_in`]), `USERPTR` at the same address
-    /// ([`MemoryKind::UserPages`], cached, the card the only reader and writer), so a block of the host
-    /// tier is addressed as every other, `va() + slot x slot_bytes`, and read by the kernels over the
-    /// link. Charged to no ledger of the card: its bytes are host memory, which the host's own ceiling
+    /// **Places driver-owned host memory behind slot `slot`** (the pool's host tier, the memory plan's
+    /// section 3.6b, reserved whole at load): `GTT` pages at the slot's own span of the reservation, mapped
+    /// into the process and the card's VM at the same address ([`MemoryKind::HostStore`], cached, the card the
+    /// only reader and writer while a pass runs), so a block of the host tier is addressed as every other,
+    /// `va() + slot x slot_bytes`, and read by the kernels over the link. The kernel's reclaim never takes
+    /// them, so a machine short of memory never stops the card's queues for them. Charged to no ledger of the card: its bytes are host memory, which the host's own ceiling
     /// (`--ram`, plan role `kv-host-store`) holds, and KFD's system bound ([`system_bound`]).
     /// `Ok(false)` for a slot that has a piece.
     ///
@@ -2853,7 +2847,7 @@ impl SlotArena {
         Arc::clone(&self.range)
     }
 
-    /// **Slot `slot`'s pages, for placing and faulting in before [`Self::map_host`]**: `None` for a
+    /// **Slot `slot`'s pages, for placing and faulting in before [`Self::map_alias`] names them**: `None` for a
     /// slot past the range, placed or parked.
     pub(crate) fn host_page_run(&self, slot: usize) -> Option<HostPageRun> {
         if !matches!(self.pieces.get(slot), Some(None)) || self.parked[slot].is_some() {
@@ -3003,7 +2997,7 @@ impl SlotArena {
             &mut KfdPlacement { context },
             at,
             self.slot_bytes,
-            MemoryKind::UserPages,
+            MemoryKind::HostStore,
         ) {
             Ok(piece) => {
                 self.pieces[slot] = Some(piece);
@@ -3951,7 +3945,8 @@ mod tests {
                 | MemoryKind::DeviceCode
                 | MemoryKind::DeviceData
                 | MemoryKind::QueueEop
-                | MemoryKind::ContextSave => 0,
+                | MemoryKind::ContextSave
+                | MemoryKind::HostStore => 0,
             };
             assert_eq!(arguments.mmap_offset, expected, "{kind:?}");
             assert_eq!(kind.registered_user_pages(), expected != 0, "{kind:?}");
@@ -4341,7 +4336,8 @@ mod tests {
                 | MemoryKind::QueueRing
                 | MemoryKind::QueueControl
                 | MemoryKind::UserPages
-                | MemoryKind::UserPagesCoherent => false,
+                | MemoryKind::UserPagesCoherent
+                | MemoryKind::HostStore => false,
                 MemoryKind::DeviceCode
                 | MemoryKind::DeviceData
                 | MemoryKind::QueueEop
@@ -5056,6 +5052,7 @@ mod tests {
             (MemoryKind::QueueEop, false),
             (MemoryKind::UserPages, false),
             (MemoryKind::UserPagesCoherent, false),
+            (MemoryKind::HostStore, true),
         ] {
             let (owner, scripted) = (owner(), ScriptedNativeCalls::default());
             let built = allocate(&owner, &scripted, PAGE + 1, kind).expect("an allocation");

@@ -660,8 +660,8 @@ pub(crate) fn budget_cache(
             });
         eprintln!(
             "tenta-backend-amd kv_host_store asked={asked_store} reserved={} chunks={host_extents} \
-             chunk_bytes={chunk_bytes} kept_back={kept_back} move_pool={} touch_ms={:.1} \
-             register_ms={:.1} register_retries={} register_retry_ms={:.1} threads={} \
+             chunk_bytes={chunk_bytes} kept_back={kept_back} move_pool={} \
+             register_ms={:.1} register_retries={} register_retry_ms={:.1} \
              kfd_held_before={held_before} kfd_held_after={} \
              kfd_bound={}{}",
             host_extents as u64 * chunk_bytes,
@@ -673,11 +673,9 @@ pub(crate) fn budget_cache(
                 RegionsKept::Fallback => format!("none (fallback {STORE_KEPT_FOR_REGIONS})"),
                 RegionsKept::Nothing => "none (a member: no region registers here)".to_owned(),
             },
-            reserved.touch_ms,
             reserved.register_ms,
             crate::memory::system_bound::register_retries(),
             crate::memory::system_bound::register_retry_ms(),
-            reserved.threads,
             crate::memory::system_bound::held(),
             crate::memory::system_bound::bound().unwrap_or(0),
             cause.map_or_else(String::new, |cause| format!(" cut=\"{cause}\"")),
@@ -851,260 +849,52 @@ pub(crate) const fn group_store_share(
     room.saturating_sub(kept) / ranks
 }
 
-/// **What [`reserve_store`] made of the host store at load**: the chunks placed and registered on
-/// every arena, the time the touch and the registration took, the threads that touched, and why the
-/// store holds fewer chunks than its layout (`None`: every one).
+/// **What [`reserve_store`] made of the host store at load**: the chunks placed on every arena, the time their
+/// placement took, and why the store holds fewer chunks than its layout (`None`: every one).
 #[derive(Debug, Default)]
 struct StoreReserve {
     chunks: usize,
-    touch_ms: f64,
     register_ms: f64,
-    threads: usize,
     cause: Option<String>,
 }
 
-/// **What the store's touch threads and its registrar share** ([`reserve_store`]): the spans of each
-/// chunk still to touch, the first refusal of each chunk's touch, whether the registrar stopped, and
-/// the touch threads that ended.
-struct StoreTouch {
-    left: Vec<usize>,
-    refused: Vec<Option<String>>,
-    stop: bool,
-    exited: usize,
-}
-
-/// **The threads a store's pages are touched on at load**: the machine's parallelism, at most 8.
-fn touch_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, 8)
-}
-
-/// **Reserves the host store whole at load** (the owner's decision of 2026-11-18): the `chunks`
-/// extents of every arena past the card's `first` placed as 4 KiB anonymous pages and faulted in on
-/// [`touch_threads`] threads ([`crate::memory::HostPageRun::fault_in`]: `MADV_NOHUGEPAGE`, populated,
-/// `mlock` a hint), every chunk's pieces registered on the card as soon as all its spans are touched,
-/// in chunk order, by a registrar on the calling thread that follows the touch threads
-/// ([`SlotArena::map_host`], under KFD's system bound; the EAGAIN fix's part 3: a chunk's
-/// registration no longer waits for the whole store's touch). `touch_ms` is the touch threads' wall
-/// time and `register_ms` the time the registrar spent registering, which now overlap. A chunk whose touch or registration is
-/// refused ends the store there: the registered pieces of that chunk are given back, every touched
-/// span past it released, and the refusal named as the cause.
+/// **Reserves the host store whole at load** (the owner's decision of 2026-11-18), in driver-owned memory (ADR-0069
+/// amendment of 2026-12-08): the `chunks` extents of every arena past the card's `first`, chunk by chunk, each placed
+/// as `GTT` pages at its own address ([`SlotArena::map_host`], `MemoryKind::HostStore`, under KFD's system bound). The
+/// driver allocates the pages, so there is nothing to touch first, and the kernel's reclaim never takes them from under
+/// the card's queues. A chunk whose placement is refused ends the store there: the pieces of that chunk already placed
+/// are given back, and the refusal is named as the cause.
 fn reserve_store(
     context: &crate::submit::NativeContext,
     (keys, values): (&mut [CacheArena], &mut [CacheArena]),
     first: usize,
     chunks: usize,
 ) -> StoreReserve {
-    let mut reserve = StoreReserve {
-        threads: touch_threads(),
-        ..StoreReserve::default()
-    };
-    if chunks == 0 {
-        return reserve;
-    }
-    // every arena's span of every chunk, chunk by chunk: `(chunk, arena, span)`
-    let mut spans: Vec<(usize, usize, crate::memory::HostPageRun)> = Vec::new();
-    let mut whole = chunks;
+    let mut reserve = StoreReserve::default();
+    let registering = std::time::Instant::now();
     'chunks: for chunk in 0..chunks {
-        for (index, arena) in keys.iter().chain(values.iter()).enumerate() {
-            match arena
-                .extents()
-                .and_then(|slots| slots.host_page_run(first + chunk))
-            {
-                Some(span) => spans.push((chunk, index, span)),
-                None => {
-                    whole = chunk;
-                    reserve.cause =
-                        Some(format!("the store's chunk {chunk} has no pages to place"));
-                    break 'chunks;
-                }
-            }
-        }
-    }
-    spans.retain(|(chunk, _, _)| *chunk < whole);
-    // **the pages touched on several threads and every chunk registered as soon as all its spans
-    // are touched** (the EAGAIN fix's part 3): the registrar on this thread follows the touch
-    // threads in chunk order, so a chunk's walk reaches the card within a chunk's touch of its
-    // population; the first chunk any span of which was refused (or whose touch panicked) ends the
-    // store there, as does a registration the card refuses
-    let threads = reserve.threads;
-    type Span = (usize, usize, crate::memory::HostPageRun);
-    let mut left = vec![0_usize; whole];
-    let mut shares: Vec<Vec<Span>> = (0..threads).map(|_| Vec::new()).collect();
-    for (index, span) in spans.into_iter().enumerate() {
-        if let Some(count) = left.get_mut(span.0) {
-            *count += 1;
-        }
-        if let Some(share) = shares.get_mut(index % threads) {
-            share.push(span);
-        }
-    }
-    let progress = std::sync::Mutex::new(StoreTouch {
-        refused: vec![None; whole],
-        left,
-        stop: false,
-        exited: 0,
-    });
-    let touched_all = std::sync::Condvar::new();
-    let touching = std::time::Instant::now();
-    let mut register_ms = 0.0_f64;
-    let mut registered = 0;
-    let mut partly = 0;
-    // a share touched in order, each span's touch noted (a refusal, or a panic, by its chunk);
-    // past a stop the spans are left untouched; the share comes back to be released
-    let touch = |share: Vec<Span>| -> Vec<Span> {
-        for span in &share {
-            let stopped = progress.lock().map_or(true, |state| state.stop);
-            let refused = if stopped {
-                None
-            } else {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| span.2.fault_in())) {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(format!(
-                        "the store's chunk {} could not be placed: {error}",
-                        span.0
-                    )),
-                    Err(_) => Some(format!("the store's chunk {}'s touch panicked", span.0)),
-                }
+        let slot = first + chunk;
+        let mut done = 0;
+        for arena in keys.iter_mut().chain(values.iter_mut()) {
+            let Some(slots) = arena.extents_mut() else {
+                continue;
             };
-            if let Ok(mut state) = progress.lock() {
-                if let Some(count) = state.left.get_mut(span.0) {
-                    *count = count.saturating_sub(1);
+            if let Err(error) = slots.map_host(context, slot) {
+                reserve.cause = Some(format!(
+                    "the store's chunk {chunk} could not be placed: {error}"
+                ));
+                for arena in keys.iter_mut().chain(values.iter_mut()).take(done) {
+                    if let Some(slots) = arena.extents_mut() {
+                        let _ = slots.unmap(context, slot);
+                    }
                 }
-                if let Some(why) = refused
-                    && let Some(slot) = state.refused.get_mut(span.0)
-                    && slot.is_none()
-                {
-                    *slot = Some(why);
-                }
+                break 'chunks;
             }
-            touched_all.notify_all();
+            done += 1;
         }
-        share
-    };
-    // a thread that ends however it ends is counted, so the registrar never waits on a share no
-    // thread will touch
-    struct Exited<'p>(&'p std::sync::Mutex<StoreTouch>, &'p std::sync::Condvar);
-    impl Drop for Exited<'_> {
-        fn drop(&mut self) {
-            if let Ok(mut state) = self.0.lock() {
-                state.exited += 1;
-            }
-            self.1.notify_all();
-        }
+        reserve.chunks += 1;
     }
-    let shares_len = shares.len();
-    let mut released: Vec<Span> = Vec::new();
-    std::thread::scope(|scope| {
-        let mut workers = Vec::new();
-        for share in shares {
-            let (touch, progress, touched_all) = (&touch, &progress, &touched_all);
-            // each share is lent to its thread through a slot it takes it from, so a share whose
-            // thread could not be started is still here to touch inline
-            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(share)));
-            let lent = std::sync::Arc::clone(&slot);
-            match std::thread::Builder::new()
-                .name("tenta-amd-store-touch".to_owned())
-                .spawn_scoped(scope, move || {
-                    let _exited = Exited(progress, touched_all);
-                    let share = lent
-                        .lock()
-                        .ok()
-                        .and_then(|mut held| held.take())
-                        .unwrap_or_default();
-                    touch(share)
-                }) {
-                Ok(worker) => workers.push(worker),
-                Err(_) => {
-                    let share = slot
-                        .lock()
-                        .ok()
-                        .and_then(|mut held| held.take())
-                        .unwrap_or_default();
-                    released.extend(touch(share));
-                    if let Ok(mut state) = progress.lock() {
-                        state.exited += 1;
-                    }
-                }
-            }
-        }
-        // the registrar, chunk by chunk as each is touched whole
-        'register: while registered < whole {
-            let chunk = registered;
-            let ready = {
-                let Ok(mut state) = progress.lock() else {
-                    reserve.cause = Some(format!("the store's chunk {chunk}'s touch panicked"));
-                    break 'register;
-                };
-                loop {
-                    if let Some(why) = state.refused.get(chunk).cloned().flatten() {
-                        break Err(why);
-                    }
-                    if state.left.get(chunk).copied().unwrap_or(0) == 0 {
-                        break Ok(());
-                    }
-                    if state.exited >= shares_len {
-                        break Err(format!("the store's chunk {chunk}'s touch panicked"));
-                    }
-                    match touched_all.wait(state) {
-                        Ok(next) => state = next,
-                        Err(_) => {
-                            break Err(format!("the store's chunk {chunk}'s touch panicked"));
-                        }
-                    }
-                }
-            };
-            if let Err(why) = ready {
-                reserve.cause = Some(why);
-                break 'register;
-            }
-            let registering = std::time::Instant::now();
-            let slot = first + chunk;
-            let mut done = 0;
-            for arena in keys.iter_mut().chain(values.iter_mut()) {
-                let Some(slots) = arena.extents_mut() else {
-                    continue;
-                };
-                if let Err(error) = slots.map_host(context, slot) {
-                    reserve.cause = Some(format!(
-                        "the store's chunk {chunk} could not be registered: {error}"
-                    ));
-                    for arena in keys.iter_mut().chain(values.iter_mut()).take(done) {
-                        if let Some(slots) = arena.extents_mut() {
-                            let _ = slots.unmap(context, slot);
-                        }
-                    }
-                    partly = done;
-                    register_ms += registering.elapsed().as_secs_f64() * 1e3;
-                    break 'register;
-                }
-                done += 1;
-            }
-            register_ms += registering.elapsed().as_secs_f64() * 1e3;
-            registered += 1;
-        }
-        // the touch threads past the store's end leave their spans untouched
-        if let Ok(mut state) = progress.lock() {
-            state.stop = true;
-        }
-        for worker in workers {
-            if let Ok(share) = worker.join() {
-                released.extend(share);
-            }
-        }
-    });
-    reserve.touch_ms = touching.elapsed().as_secs_f64() * 1e3;
-    reserve.register_ms = register_ms;
-    // the pages touched and never registered go back to the system; a piece that was registered is
-    // its retirement's to restore (its pages stay under the registration until it is retired)
-    for (chunk, arena, span) in &released {
-        let registered_piece = *chunk == registered && *arena < partly;
-        if *chunk >= registered && !registered_piece {
-            let _ = span.release();
-        }
-    }
-    reserve.chunks = registered;
+    reserve.register_ms = registering.elapsed().as_secs_f64() * 1e3;
     reserve
 }
 
