@@ -22,7 +22,7 @@ mod rows;
 mod table;
 
 pub use hash::{MAX_HEADS, MAX_ORDER, NgramConfig, NgramHash, NgramSeat, PleConvolution};
-pub use rows::RowEncoding;
+pub use rows::{IQ4_NL_VALUES, RowEncoding};
 pub use table::{NgramGather, TableFile, TableRows};
 
 /// **Why a table, a row or a read was refused**, each naming what it found.

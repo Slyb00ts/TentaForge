@@ -6372,7 +6372,12 @@ const EXP_F32_COEFFICIENTS: [(&str, &str); 13] = [
 /// The argument has 32 bits: `tests/graph_exp_f32.rs` runs every one of them through the kernel on the card against the host's
 /// `tenta_numerics::tenta_exp`, so the road's certainty is a tested fact and not this comment's arithmetic. A target takes the road only
 /// where that test has passed on its card ([`binary32_exp_road`]); elsewhere every element runs the definition.
-fn emit_exp_f32(k: &mut KernelBuilder, d: Reg, e: Reg, tag: &str) -> Result<(), EmitError> {
+pub(crate) fn emit_exp_f32(
+    k: &mut KernelBuilder,
+    d: Reg,
+    e: Reg,
+    tag: &str,
+) -> Result<(), EmitError> {
     let road = binary32_exp_road(k.target());
     emit_exp_f32_probed(k, d, e, tag, road, None)
 }

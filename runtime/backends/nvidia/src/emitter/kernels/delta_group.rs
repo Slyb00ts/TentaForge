@@ -12,7 +12,7 @@
 //              `m16n8k16`) and f32 (operands TF32, `m16n8k8`). Not wired into the engine. `delta_group_reference` is
 //              the host form of the same algorithm, operand roundings included; `delta_group_column_parts` the
 //              per-target table of the grid's column parts.
-// Example: delta_group_f32(Target::Sm121a, 128, StateFormat::F16, DeltaGroupOutput::Final)?
+// Example: delta_group_f32(Target::Sm121a, 128, StateFormat::F16, DeltaGroupOutput::Final, OutputGate::Silu)?
 // =============================================================================
 
 //! **The algorithm** (the design note's section "The algorithm"). Tokens are grouped by their index in the launch:
@@ -70,7 +70,7 @@
 
 use super::attention::{f16_bits_to_f32, f32_to_f16_bits};
 use super::elementwise::{emit_exp, emit_ln, exp_reference, ln_reference};
-use super::recurrence::{StateFormat, delta_finish_reference};
+use super::recurrence::{OutputGate, StateFormat, delta_finish_reference, emit_gate_value};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 
@@ -91,7 +91,7 @@ pub enum DeltaGroupOutput {
     /// The raw outputs `o`, before the head's RMS norm and the gate (`delta_finish_f32` runs after it); a launch of
     /// any column parts.
     Raw,
-    /// The final outputs, the RMS norm with the `norm` gain times the SiLU gate `z`, in `delta_finish_f32`'s
+    /// The final outputs, the RMS norm with the `norm` gain times the output gate of `z`, in `delta_finish_f32`'s
     /// operations; one column part only (the norm spans the row).
     Final,
 }
@@ -512,7 +512,8 @@ fn emit_finish_sum(k: &mut KernelBuilder, squares: &[Reg; 4]) -> Reg {
 /// [`DeltaGroupOutput::Raw`]), then `value_heads`, `key_heads` (value head `h` reads key head `h % key_heads`), `m`
 /// (seats, unread: the grid carries them), `tokens` (a seat's), `coef_stride`, `eps` and `scale`. Row
 /// `seat * tokens + t` is the seat's token `t`. Launch: [`delta_group_launch_config`]; a launch whose column parts are
-/// not 1, 2 or 4, or not 1 under [`DeltaGroupOutput::Final`], traps.
+/// not 1, 2 or 4, or not 1 under [`DeltaGroupOutput::Final`], traps. `gate` is the output gate's activation
+/// ([`OutputGate`]), read under [`DeltaGroupOutput::Final`] only (a raw kernel is the same whatever it names).
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for another width or a BF16 state, or a builder error.
@@ -521,8 +522,9 @@ pub fn delta_group_f32(
     width: u32,
     format: StateFormat,
     output: DeltaGroupOutput,
+    gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
-    build(target, width, format, output, 1, Road::Whole)
+    build(target, width, format, output, gate, 1, Road::Whole)
 }
 
 /// **The state-free part of [`delta_group_f32`], one group a block**: steps A0 to A3 of the same kernel, in the same
@@ -543,6 +545,7 @@ pub fn delta_group_products_f32(
         width,
         format,
         DeltaGroupOutput::Raw,
+        OutputGate::Silu,
         1,
         Road::Products,
     )
@@ -561,8 +564,9 @@ pub fn delta_group_chain_f32(
     width: u32,
     format: StateFormat,
     output: DeltaGroupOutput,
+    gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
-    build(target, width, format, output, 1, Road::Chain)
+    build(target, width, format, output, gate, 1, Road::Chain)
 }
 
 /// **Diagnostic:** [`delta_group_f32`] with its forward substitution run `solve_passes` times a group (0: `X = R`, the
@@ -577,6 +581,7 @@ pub fn delta_group_f32_diagnostic(
     width: u32,
     format: StateFormat,
     output: DeltaGroupOutput,
+    gate: OutputGate,
     solve_passes: u32,
 ) -> Result<PtxKernel, EmitError> {
     if solve_passes > 2 {
@@ -584,7 +589,15 @@ pub fn delta_group_f32_diagnostic(
             "delta_group_f32_diagnostic: at most two solve passes",
         ));
     }
-    build(target, width, format, output, solve_passes, Road::Whole)
+    build(
+        target,
+        width,
+        format,
+        output,
+        gate,
+        solve_passes,
+        Road::Whole,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -593,6 +606,7 @@ fn build(
     width: u32,
     format: StateFormat,
     output: DeltaGroupOutput,
+    gate: OutputGate,
     solve_passes: u32,
     road: Road,
 ) -> Result<PtxKernel, EmitError> {
@@ -619,8 +633,10 @@ fn build(
     let finish = output == DeltaGroupOutput::Final;
     // `mma.m16n8k16` with f16 operands, `mma.m16n8k8` with TF32 operands, `cp.async` and the dynamic shared memory
     // they take are sm_80 and later: every target the backend builds for has them
+    // a raw kernel reads no gate, so only a final one names it
+    let gate_name = if finish { gate.suffix() } else { "" };
     let whole_name = format!(
-        "delta_group_f32_w128{}{}{}",
+        "delta_group_f32_w128{}{}{gate_name}{}",
         format.suffix(),
         if finish { "_final" } else { "_raw" },
         if solve_passes == 1 {
@@ -633,7 +649,7 @@ fn build(
         Road::Whole => whole_name,
         Road::Products => format!("delta_group_products_f32_w128{}", format.suffix()),
         Road::Chain => format!(
-            "delta_group_chain_f32_w128{}{}",
+            "delta_group_chain_f32_w128{}{}{gate_name}",
             format.suffix(),
             if finish { "_final" } else { "_raw" }
         ),
@@ -1733,7 +1749,7 @@ fn build(
                     let e = emit_exp(&mut k, x);
                     k.line(format!("add.rn.f32 {ez}, {e}, 0f3F800000;"));
                     k.line(format!("div.rn.f32 {ez}, 0f3F800000, {ez};"));
-                    k.line(format!("mul.rn.f32 {x}, {zr}, {ez};"));
+                    emit_gate_value(&mut k, gate, x, *zr, ez);
                     k.line(format!("mul.rn.f32 {ov}, {ov}, {x};"));
                     k.line(format!(
                         "@{live_j} st.global.f32 [{wide}+{}], {ov};",
@@ -2458,13 +2474,20 @@ pub fn delta_group_reference(head: &GroupHead, state: &mut [f32], format: StateF
 
 /// The kernel's last step on the host: raw rows `o` (`[token][128]`) to the final outputs with the gates `z`
 /// (`[token][128]`) and the gains `norm`, row by row in `delta_finish_f32`'s operations
-/// (`super::recurrence::delta_finish_reference`), so it answers the card's bits over the same raw rows.
+/// (`super::recurrence::delta_finish_reference`), so it answers the card's bits over the same raw rows; `gate` the
+/// output gate's activation.
 #[must_use]
-pub fn delta_group_finish(o: &[f32], z: &[f32], norm: &[f32], eps: f32) -> Vec<f32> {
+pub fn delta_group_finish(
+    o: &[f32],
+    z: &[f32],
+    norm: &[f32],
+    eps: f32,
+    gate: OutputGate,
+) -> Vec<f32> {
     let w = GROUP_STATE_WIDTH as usize;
     o.chunks(w)
         .zip(z.chunks(w))
-        .flat_map(|(row, gate)| delta_finish_reference(row, gate, norm, eps))
+        .flat_map(|(row, z)| delta_finish_reference(row, z, norm, eps, gate))
         .collect()
 }
 
@@ -2480,7 +2503,8 @@ mod tests {
             (StateFormat::F32, DeltaGroupOutput::Final),
             (StateFormat::F32, DeltaGroupOutput::Raw),
         ] {
-            let kernel = delta_group_f32(Target::Sm121a, 128, format, output).unwrap();
+            let kernel =
+                delta_group_f32(Target::Sm121a, 128, format, output, OutputGate::Silu).unwrap();
             let text = kernel.image.text();
             if format == StateFormat::F16 {
                 assert!(text.contains("mma.sync.aligned.m16n8k16"));
@@ -2490,7 +2514,7 @@ mod tests {
                 assert!(!text.contains(".f16.f16"));
             }
             for target in [Target::Sm86, Target::Sm89] {
-                delta_group_f32(target, 128, format, output).unwrap();
+                delta_group_f32(target, 128, format, output, OutputGate::Silu).unwrap();
             }
         }
         // one block an SM: the SM's 99 KB of shared memory a block (sm_86 and sm_121a alike)
@@ -2505,7 +2529,8 @@ mod tests {
                     Target::Sm121a,
                     width,
                     StateFormat::F16,
-                    DeltaGroupOutput::Raw
+                    DeltaGroupOutput::Raw,
+                    OutputGate::Silu
                 )
                 .is_err(),
                 "width {width}"
@@ -2516,7 +2541,8 @@ mod tests {
                 Target::Sm121a,
                 128,
                 StateFormat::Bf16,
-                DeltaGroupOutput::Raw
+                DeltaGroupOutput::Raw,
+                OutputGate::Silu
             )
             .is_err()
         );
@@ -2608,7 +2634,9 @@ mod tests {
                 let products = delta_group_products_f32(target, 128, format).unwrap();
                 assert!(products.image.text().contains("st.global.v4"));
                 for output in [DeltaGroupOutput::Final, DeltaGroupOutput::Raw] {
-                    let chain = delta_group_chain_f32(target, 128, format, output).unwrap();
+                    let chain =
+                        delta_group_chain_f32(target, 128, format, output, OutputGate::Silu)
+                            .unwrap();
                     assert!(chain.image.text().contains("cp.async.cg.shared.global"));
                     assert_eq!(
                         chain.image.text().contains("bar.arrive 1, 128;"),

@@ -18,9 +18,10 @@ use std::sync::Arc;
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function};
 use tenta_backend_nvidia::emitter::PtxKernel;
 use tenta_backend_nvidia::emitter::kernels::recurrence::{
-    StateFormat, delta_chain_launch_config, delta_finish_f32, delta_finish_launch_config,
-    delta_launch_config, delta_prepare_f32, delta_prepare_launch_config, delta_rule_chain_f32_in,
-    delta_rule_chunk_f32_in, delta_rule_f32_in,
+    OutputGate, StateFormat, delta_chain_launch_config, delta_finish_f32,
+    delta_finish_launch_config, delta_launch_config, delta_prepare_f32,
+    delta_prepare_launch_config, delta_rule_chain_f32_in, delta_rule_chunk_f32_in,
+    delta_rule_f32_in,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -432,15 +433,17 @@ fn kernels_in(card: &Arc<Card>, format: StateFormat) -> (Kernel, Vec<Kernel>) {
     let width = STATE_WIDTH as u32;
     let target = target_of(card);
     (
-        Kernel::Decode(load(delta_rule_f32_in(target, width, format).unwrap())),
+        Kernel::Decode(load(
+            delta_rule_f32_in(target, width, format, OutputGate::Silu).unwrap(),
+        )),
         vec![
             Kernel::Chunk {
                 prepare: load(delta_prepare_f32(target, width).unwrap()),
                 chain: load(delta_rule_chain_f32_in(target, width, format).unwrap()),
-                finish: load(delta_finish_f32(target, width).unwrap()),
+                finish: load(delta_finish_f32(target, width, OutputGate::Silu).unwrap()),
             },
             Kernel::Fused(load(
-                delta_rule_chunk_f32_in(target, width, format).unwrap(),
+                delta_rule_chunk_f32_in(target, width, format, OutputGate::Silu).unwrap(),
             )),
         ],
     )

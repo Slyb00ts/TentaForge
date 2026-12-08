@@ -641,6 +641,7 @@ dependencies = [
  "tenta-execution-artifact",
  "tenta-model-formats",
  "tenta-model-runtime",
+ "tenta-ngram",
  "tenta-numerics",
  "tenta-placement-host",
  "tenta-pool-runtime",

@@ -13,7 +13,7 @@
 
 use super::elementwise::emit_exp;
 use super::elementwise::emit_ln;
-use super::recurrence::{StateFormat, block_sum};
+use super::recurrence::{OutputGate, StateFormat, block_sum, emit_gate_value};
 use crate::emitter::{EmitError, KernelBuilder, PtxKernel, RegClass};
 use crate::kernel::{ArgKind, Target};
 
@@ -170,10 +170,10 @@ pub fn conv_silu_runs_f32(target: Target) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// [`EmitError::BadOperand`] for an unsupported width, or a builder error.
 pub fn delta_rule_runs_f32(target: Target, width: u32) -> Result<PtxKernel, EmitError> {
-    delta_rule_runs_f32_in(target, width, StateFormat::F32)
+    delta_rule_runs_f32_in(target, width, StateFormat::F32, OutputGate::Silu)
 }
 
-/// [`delta_rule_runs_f32`] over a state stored in `format`.
+/// [`delta_rule_runs_f32`] over a state stored in `format`, its output gate `gate`.
 ///
 /// # Errors
 /// As [`delta_rule_runs_f32`].
@@ -181,6 +181,7 @@ pub fn delta_rule_runs_f32_in(
     target: Target,
     width: u32,
     format: StateFormat,
+    gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
     if width == 0 || !width.is_multiple_of(32) || width > 256 {
         return Err(EmitError::BadOperand(
@@ -190,7 +191,11 @@ pub fn delta_rule_runs_f32_in(
     let warps = width / 32;
     let mut k = KernelBuilder::new(
         target,
-        &format!("delta_rule_runs_f32_w{width}{}", format.suffix()),
+        &format!(
+            "delta_rule_runs_f32_w{width}{}{}",
+            format.suffix(),
+            gate.suffix()
+        ),
     )?;
     k.exact_block([width, 1, 1])?;
     k.shared(128 + 2 * width * 4, 0);
@@ -412,7 +417,7 @@ pub fn delta_rule_runs_f32_in(
     let o = super::recurrence::emit_state_passes(
         &mut k, width, sp_src, sp, sbase, decay, vv, bs, format,
     );
-    // RMS norm of the head output, gain, SiLU output gate
+    // RMS norm of the head output, gain, output gate
     k.line(format!("mul.rn.f32 {term}, {o}, {o};"));
     let total_o = block_sum(&mut k, term, 2, warps, ids);
     let (wf, inv, gain, zv) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k));
@@ -434,7 +439,7 @@ pub fn delta_rule_runs_f32_in(
     let ez = emit_exp(&mut k, x);
     k.line(format!("add.rn.f32 {ez}, {ez}, 0f3F800000;"));
     k.line(format!("div.rn.f32 {ez}, 0f3F800000, {ez};"));
-    k.line(format!("mul.rn.f32 {zv}, {zv}, {ez};"));
+    emit_gate_value(&mut k, gate, zv, zv, ez);
     k.line(format!("mul.rn.f32 {o}, {o}, {zv};"));
     k.line(format!("mad.wide.u32 {ad}, {idx}, 4, {out};"));
     k.line(format!("st.global.f32 [{ad}], {o};"));

@@ -9,7 +9,7 @@ use crate::NgramError;
 /// Elements one quantized block holds.
 const GGML_BLOCK: usize = 32;
 /// ggml's `kvalues_iq4nl`: the sixteen values an `IQ4_NL` code names, before its block's scale.
-const IQ4_NL_VALUES: [i8; 16] = [
+pub const IQ4_NL_VALUES: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 

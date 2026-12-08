@@ -30,9 +30,9 @@ use tenta_backend_nvidia::emitter::kernels::delta_group::{
     round_tf32,
 };
 use tenta_backend_nvidia::emitter::kernels::recurrence::{
-    StateFormat, delta_chain_launch_config, delta_finish_f32, delta_finish_launch_config,
-    delta_launch_config, delta_prepare_f32, delta_prepare_launch_config, delta_rule_chain_f32_in,
-    delta_rule_chunk_f32_in,
+    OutputGate, StateFormat, delta_chain_launch_config, delta_finish_f32,
+    delta_finish_launch_config, delta_launch_config, delta_prepare_f32,
+    delta_prepare_launch_config, delta_rule_chain_f32_in, delta_rule_chunk_f32_in,
 };
 use tenta_backend_nvidia::kernel::Target;
 
@@ -532,7 +532,7 @@ fn group_kernel(
     Kernel::Group(
         load(
             card,
-            &delta_group_f32(target_of(card), W as u32, format, output).unwrap(),
+            &delta_group_f32(target_of(card), W as u32, format, output, OutputGate::Silu).unwrap(),
         ),
         parts,
         output,
@@ -540,7 +540,10 @@ fn group_kernel(
 }
 
 fn finish_kernel(card: &Arc<Card>) -> Function {
-    load(card, &delta_finish_f32(target_of(card), W as u32).unwrap())
+    load(
+        card,
+        &delta_finish_f32(target_of(card), W as u32, OutputGate::Silu).unwrap(),
+    )
 }
 
 /// The serial chain in `f32` (the decode kernel's order, the state never rounded): the reference of the design
@@ -644,7 +647,7 @@ fn delta_group_matches_its_host_form_and_the_serial_chain() {
                 bits(&finished),
                 "{format:?}: the fused norm and gate are not delta_finish_f32's bits"
             );
-            let host_finished = delta_group_finish(&out, &inp.z, &inp.norm, EPS);
+            let host_finished = delta_group_finish(&out, &inp.z, &inp.norm, EPS, OutputGate::Silu);
             assert_eq!(
                 bits(&final_rows),
                 bits(&host_finished),
@@ -1041,7 +1044,7 @@ fn delta_group_timing() {
         let group = group_kernel(&card, format, 1, DeltaGroupOutput::Final);
         let fused = Kernel::Fused(load(
             &card,
-            &delta_rule_chunk_f32_in(target_of(&card), W as u32, format).unwrap(),
+            &delta_rule_chunk_f32_in(target_of(&card), W as u32, format, OutputGate::Silu).unwrap(),
         ));
         for tokens in [256usize, 1024, 2510, 8192] {
             let inp = inputs(ONE_CARD, format, 1, tokens, 31);
@@ -1118,6 +1121,7 @@ fn delta_group_solve_share() {
                             W as u32,
                             format,
                             DeltaGroupOutput::Final,
+                            OutputGate::Silu,
                             passes,
                         )
                         .unwrap(),
@@ -1284,7 +1288,7 @@ fn split_kernel(
         ),
         load(
             card,
-            &delta_group_chain_f32(target, W as u32, format, output).unwrap(),
+            &delta_group_chain_f32(target, W as u32, format, output, OutputGate::Silu).unwrap(),
         ),
         parts,
         output,

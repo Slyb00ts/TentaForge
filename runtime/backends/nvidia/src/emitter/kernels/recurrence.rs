@@ -13,7 +13,8 @@
 //! **Semantics** (the card of TF-P02-105 and `tenta_reference::qwen35`'s recurrence): per value head
 //! `g = softplus(alpha + dt_bias) * a`, `beta = sigmoid(beta_raw)`, `S <- S * exp(g)`, `u = S^T k`,
 //! `S <- S + k * (beta * (v - u))^T`, `o = S^T q`, `S` indexed `[key][value]`; key heads are tiled across the value
-//! heads (`head % key_heads`); the output is `rms_norm(o) * gain * silu(z)`.
+//! heads (`head % key_heads`); the output is `rms_norm(o) * gain * silu(z)`, or `rms_norm(o) * gain * sigmoid(z)` for a
+//! model whose output gate is a sigmoid ([`OutputGate`], Qwen4's `output_gate_type = sigmoid`).
 //!
 //! **Numerics** (the CPU references repeat the order operation for operation; cross-engine bit identity with
 //! the f64 reference engines is not claimed): all `f32`, every product a `mul.rn` and every sum an `add.rn` or
@@ -430,6 +431,47 @@ pub fn conv_silu_reference(window: &mut [f32], new: f32, weights: &[f32]) -> f32
     silu_reference(acc)
 }
 
+/// **The activation of the output gate `z`** the head's normed output is multiplied by, chosen when the kernel is
+/// built: `silu(z) = z * sigmoid(z)` (Qwen 3.5 and 3.8, the default) or `sigmoid(z)` (Qwen4's
+/// `output_gate_type = sigmoid`, `tenta_reference::qwen4_exp`'s `DeltaNet::step`). Both take the same
+/// `s = 1 / (1 + exp(-z))` ([`super::elementwise::exp_reference`]'s sequence); the SiLU gate is then `z * s` by one
+/// `mul.rn`. A SiLU kernel's text is the text it had before the gate was a choice, and its name has no suffix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputGate {
+    #[default]
+    Silu,
+    Sigmoid,
+}
+
+impl OutputGate {
+    /// The kernel name suffix.
+    #[must_use]
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Silu => "",
+            Self::Sigmoid => "_sigmoid",
+        }
+    }
+
+    /// The gate of `z` as the kernels compute it.
+    #[must_use]
+    pub fn reference(self, z: f32) -> f32 {
+        let s = 1.0 / (1.0 + exp_reference(-z));
+        match self {
+            Self::Silu => z * s,
+            Self::Sigmoid => s,
+        }
+    }
+}
+
+/// Emits the gate's value into `dst` from `s = 1 / (1 + exp(-z))` already in `s`: `z * s` (SiLU) or `s` (sigmoid).
+pub(super) fn emit_gate_value(k: &mut KernelBuilder, gate: OutputGate, dst: Reg, z: Reg, s: Reg) {
+    match gate {
+        OutputGate::Silu => k.line(format!("mul.rn.f32 {dst}, {z}, {s};")),
+        OutputGate::Sigmoid => k.line(format!("mov.b32 {dst}, {s};")),
+    };
+}
+
 /// **How the recurrent state is stored in the card's memory.** The kernels compute in `f32` whatever the storage:
 /// a column is converted when it is read and rounded to the storage format when it is written (and, in the kernels
 /// that keep it in registers across tokens, after every token, so a run of tokens is bit for bit the same tokens
@@ -701,10 +743,10 @@ pub(super) fn block_sum(
 /// # Errors
 /// [`EmitError::BadOperand`] for an unsupported width, or a builder error.
 pub fn delta_rule_f32(target: Target, width: u32) -> Result<PtxKernel, EmitError> {
-    delta_rule_f32_in(target, width, StateFormat::F32)
+    delta_rule_f32_in(target, width, StateFormat::F32, OutputGate::Silu)
 }
 
-/// [`delta_rule_f32`] over a state stored in `format`.
+/// [`delta_rule_f32`] over a state stored in `format`, its output gate `gate`.
 ///
 /// # Errors
 /// As [`delta_rule_f32`].
@@ -712,6 +754,7 @@ pub fn delta_rule_f32_in(
     target: Target,
     width: u32,
     format: StateFormat,
+    gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
     if width == 0 || !width.is_multiple_of(32) || width > 256 {
         return Err(EmitError::BadOperand(
@@ -721,7 +764,11 @@ pub fn delta_rule_f32_in(
     let warps = width / 32;
     let mut k = KernelBuilder::new(
         target,
-        &format!("delta_rule_f32_w{width}{}", format.suffix()),
+        &format!(
+            "delta_rule_f32_w{width}{}{}",
+            format.suffix(),
+            gate.suffix()
+        ),
     )?;
     k.exact_block([width, 1, 1])?;
     k.shared(128 + 2 * width * 4, 0);
@@ -884,12 +931,12 @@ pub fn delta_rule_f32_in(
     let eb = emit_exp(&mut k, x);
     k.line(format!("add.rn.f32 {eb}, {eb}, 0f3F800000;"));
     k.line(format!("div.rn.f32 {bs}, 0f3F800000, {eb};"));
-    // the SiLU output gate
+    // the output gate
     k.line(format!("neg.f32 {x}, {zv};"));
     let ez = emit_exp(&mut k, x);
     k.line(format!("add.rn.f32 {ez}, {ez}, 0f3F800000;"));
     k.line(format!("div.rn.f32 {ez}, 0f3F800000, {ez};"));
-    k.line(format!("mul.rn.f32 {zv}, {zv}, {ez};"));
+    emit_gate_value(&mut k, gate, zv, zv, ez);
     let more = k.reg(RegClass::Pred);
     // The state column, updated in registers and written once.
     let o = state_passes(
@@ -903,7 +950,7 @@ pub fn delta_rule_f32_in(
         bs,
         format,
     );
-    // RMS norm of the head output, gain, SiLU output gate
+    // RMS norm of the head output, gain, output gate
     k.line(format!("mul.rn.f32 {term}, {o}, {o};"));
     let total_o = block_sum(&mut k, term, 2, warps, ids);
     let (wf, inv) = (f(&mut k), f(&mut k));
@@ -989,7 +1036,7 @@ const DELTA_GROUP: u32 = 4;
 /// # Errors
 /// [`EmitError::BadOperand`] for an unsupported width, or a builder error.
 pub fn delta_rule_chunk_f32(target: Target, width: u32) -> Result<PtxKernel, EmitError> {
-    delta_rule_chunk_f32_in(target, width, StateFormat::F32)
+    delta_rule_chunk_f32_in(target, width, StateFormat::F32, OutputGate::Silu)
 }
 
 /// [`delta_rule_chunk_f32`] over a state stored in `format`: the column is rounded to the format after every token,
@@ -1001,6 +1048,7 @@ pub fn delta_rule_chunk_f32_in(
     target: Target,
     width: u32,
     format: StateFormat,
+    gate: OutputGate,
 ) -> Result<PtxKernel, EmitError> {
     if width == 0 || !width.is_multiple_of(32) || width > 128 {
         return Err(EmitError::BadOperand(
@@ -1024,7 +1072,11 @@ pub fn delta_rule_chunk_f32_in(
     let inv_at = sk_at + chunk * 4;
     let mut k = KernelBuilder::new(
         target,
-        &format!("delta_rule_chunk_f32_w{width}{}", format.suffix()),
+        &format!(
+            "delta_rule_chunk_f32_w{width}{}{}",
+            format.suffix(),
+            gate.suffix()
+        ),
     )?;
     k.exact_block([width, 1, 1])?;
     k.shared(inv_at + chunk * 4, 0);
@@ -1439,7 +1491,7 @@ pub fn delta_rule_chunk_f32_in(
             let ez = emit_exp(&mut k, x);
             k.line(format!("add.rn.f32 {ez}, {ez}, 0f3F800000;"));
             k.line(format!("div.rn.f32 {ez}, 0f3F800000, {ez};"));
-            k.line(format!("mul.rn.f32 {x}, {zv}, {ez};"));
+            emit_gate_value(&mut k, gate, x, zv, ez);
             k.line(format!("mul.rn.f32 {ov}, {ov}, {x};"));
             k.line(format!("add.u32 {idx}, {row0}, {t};"));
             k.line(format!("mad.lo.u32 {idx}, {idx}, {vh}, {head};"));
@@ -2081,14 +2133,21 @@ pub fn delta_rule_chain_f32_in(
 
 /// Builds `delta_finish_f32`, the last of the three kernels that run [`delta_rule_f32`] over the rows of a prompt
 /// chunk: for each (row, value head) block of `width` threads, the RMS norm of the head's raw outputs in `out` with
-/// the gain `norm`, times the SiLU output gate `z`, written back in place. Grid [`delta_finish_launch_config`].
+/// the gain `norm`, times the output gate `gate` of `z`, written back in place. Grid [`delta_finish_launch_config`].
 ///
 /// # Errors
 /// [`EmitError::BadOperand`] for an unsupported width, or a builder error.
-pub fn delta_finish_f32(target: Target, width: u32) -> Result<PtxKernel, EmitError> {
+pub fn delta_finish_f32(
+    target: Target,
+    width: u32,
+    gate: OutputGate,
+) -> Result<PtxKernel, EmitError> {
     check_chunk_width(width)?;
     let warps = width / 32;
-    let mut k = KernelBuilder::new(target, &format!("delta_finish_f32_w{width}"))?;
+    let mut k = KernelBuilder::new(
+        target,
+        &format!("delta_finish_f32_w{width}{}", gate.suffix()),
+    )?;
     k.exact_block([width, 1, 1])?;
     k.shared(warps * 4, 0);
     for name in ["z", "norm", "out"] {
@@ -2147,7 +2206,7 @@ pub fn delta_finish_f32(target: Target, width: u32) -> Result<PtxKernel, EmitErr
     let e = emit_exp(&mut k, x);
     k.line(format!("add.rn.f32 {ez}, {e}, 0f3F800000;"));
     k.line(format!("div.rn.f32 {ez}, 0f3F800000, {ez};"));
-    k.line(format!("mul.rn.f32 {x}, {zv}, {ez};"));
+    emit_gate_value(&mut k, gate, x, zv, ez);
     k.line(format!("mul.rn.f32 {ov}, {ov}, {x};"));
     k.line(format!("st.global.f32 [{op}], {ov};"));
     k.line("ret;");
@@ -2228,6 +2287,7 @@ pub fn delta_rule_reference(
     state: &mut [f32],
     eps: f32,
     scale: f32,
+    gate: OutputGate,
 ) -> Vec<f32> {
     let width = q.len();
     let l2 = |x: &[f32]| {
@@ -2254,19 +2314,25 @@ pub fn delta_rule_reference(
             o[j] += state[i * width + j] * qn[i];
         }
     }
-    delta_finish_reference(&o, z, norm, eps)
+    delta_finish_reference(&o, z, norm, eps, gate)
 }
 
 /// The output of one (row, value head) from its raw outputs `o`: the RMS norm (`1 / sqrt(Σ o² / width + eps)`, the
 /// squares summed as [`delta_finish_f32`] sums them: each 32 consecutive values a warp butterfly, the warp sums
-/// ascending) times the gain `norm`, times the SiLU gate `z`, in [`delta_finish_f32`]'s operations.
+/// ascending) times the gain `norm`, times the gate `gate` of `z`, in [`delta_finish_f32`]'s operations.
 #[must_use]
-pub fn delta_finish_reference(o: &[f32], z: &[f32], norm: &[f32], eps: f32) -> Vec<f32> {
+pub fn delta_finish_reference(
+    o: &[f32],
+    z: &[f32],
+    norm: &[f32],
+    eps: f32,
+    gate: OutputGate,
+) -> Vec<f32> {
     let width = o.len();
     let squares: Vec<f32> = o.iter().map(|v| v * v).collect();
     let inverse = 1.0 / (block_sum_reference(&squares) / width as f32 + eps).sqrt();
     (0..width)
-        .map(|j| ((o[j] * inverse) * norm[j]) * silu_reference(z[j]))
+        .map(|j| ((o[j] * inverse) * norm[j]) * gate.reference(z[j]))
         .collect()
 }
 
@@ -2285,8 +2351,8 @@ mod tests {
         delta_prepare_f32(Target::Sm121a, 64).unwrap();
         assert!(delta_prepare_f32(Target::Sm121a, 100).is_err());
         assert!(delta_prepare_f32(Target::Sm121a, 256).is_err());
-        delta_finish_f32(Target::Sm121a, 128).unwrap();
-        assert!(delta_finish_f32(Target::Sm121a, 100).is_err());
+        delta_finish_f32(Target::Sm121a, 128, OutputGate::Silu).unwrap();
+        assert!(delta_finish_f32(Target::Sm121a, 100, OutputGate::Silu).is_err());
         delta_rule_chain_f32(Target::Sm121a, 128).unwrap();
         delta_rule_chunk_f32(Target::Sm121a, 128).unwrap();
         delta_rule_chunk_f32(Target::Sm121a, 64).unwrap();
@@ -2382,6 +2448,7 @@ mod tests {
             &mut state32,
             eps as f32,
             scale as f32,
+            OutputGate::Silu,
         );
         for (g, w) in got.iter().zip(&want) {
             assert!(
@@ -2389,5 +2456,67 @@ mod tests {
                 "{g} vs {w}"
             );
         }
+    }
+
+    /// **A sigmoid gate changes only the gate**: every kernel that applies the output gate, built with
+    /// [`OutputGate::Sigmoid`], is its SiLU text with the entry's name suffixed and each gate's `mul.rn` by `z`
+    /// replaced by a `mov` of the sigmoid (the SiLU texts are the ones pinned by `product_ptx_hash`).
+    #[test]
+    fn a_sigmoid_gate_differs_from_the_silu_kernel_only_in_its_gate() {
+        use super::super::delta_group::{DeltaGroupOutput, delta_group_chain_f32, delta_group_f32};
+        use super::super::recurrence_runs::delta_rule_runs_f32_in;
+        type Build = Box<dyn Fn(OutputGate) -> Result<PtxKernel, EmitError>>;
+        let t = Target::Sm89;
+        let builds: Vec<Build> = vec![
+            Box::new(move |g| delta_rule_f32_in(t, 128, StateFormat::F32, g)),
+            Box::new(move |g| delta_rule_f32_in(t, 128, StateFormat::F16, g)),
+            Box::new(move |g| delta_rule_runs_f32_in(t, 128, StateFormat::F32, g)),
+            Box::new(move |g| delta_rule_chunk_f32_in(t, 128, StateFormat::F32, g)),
+            Box::new(move |g| delta_finish_f32(t, 128, g)),
+            Box::new(move |g| {
+                delta_group_f32(t, 128, StateFormat::F16, DeltaGroupOutput::Final, g)
+            }),
+            Box::new(move |g| {
+                delta_group_f32(t, 128, StateFormat::F32, DeltaGroupOutput::Final, g)
+            }),
+            Box::new(move |g| {
+                delta_group_chain_f32(t, 128, StateFormat::F32, DeltaGroupOutput::Final, g)
+            }),
+        ];
+        for build in &builds {
+            let (silu, sigmoid) = (
+                build(OutputGate::Silu).unwrap(),
+                build(OutputGate::Sigmoid).unwrap(),
+            );
+            assert_eq!(
+                sigmoid.descriptor.name,
+                format!("{}_sigmoid", silu.descriptor.name)
+            );
+            let (a, b): (Vec<&str>, Vec<&str>) = (
+                silu.image.text().lines().collect(),
+                sigmoid.image.text().lines().collect(),
+            );
+            assert_eq!(a.len(), b.len(), "{}", silu.descriptor.name);
+            let mut gates = 0;
+            for (x, y) in a.iter().zip(&b).filter(|(x, y)| x != y) {
+                if x.contains(".entry") {
+                    continue;
+                }
+                assert!(
+                    x.trim_start().starts_with("mul.rn.f32")
+                        && y.trim_start().starts_with("mov.b32"),
+                    "{}: {x} / {y}",
+                    silu.descriptor.name
+                );
+                gates += 1;
+            }
+            assert!(gates > 0, "{}", silu.descriptor.name);
+        }
+        // a raw group kernel reads no gate: the same text under either
+        let raw = |g| delta_group_f32(t, 128, StateFormat::F32, DeltaGroupOutput::Raw, g).unwrap();
+        assert_eq!(raw(OutputGate::Silu), raw(OutputGate::Sigmoid));
+        assert_eq!(OutputGate::Sigmoid.reference(0.0), 0.5);
+        assert_eq!(OutputGate::Silu.reference(0.0), 0.0);
+        assert_eq!(OutputGate::Silu.reference(3.0), silu_reference(3.0));
     }
 }

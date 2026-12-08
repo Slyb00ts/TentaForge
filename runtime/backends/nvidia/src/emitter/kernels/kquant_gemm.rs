@@ -890,6 +890,61 @@ enum ProductKind {
     Split,
     /// A window of a wider matrix's columns ([`kquant_gemm_window`]).
     Window,
+    /// **A grouped product over a stack of experts** ([`q4k_gemm_grouped`]): a block takes one item of a work list, its
+    /// weights that item's expert's (`split`: up to three matrices repacked one after another an expert, as
+    /// [`ProductKind::Split`]), its tokens the item's sorted positions, each one's activations its own row's (`gather`:
+    /// the row `order[position] / top_k` of the activations; otherwise the position's own).
+    Grouped { split: bool, gather: bool },
+}
+
+impl ProductKind {
+    const fn splits(self) -> bool {
+        matches!(
+            self,
+            ProductKind::Split | ProductKind::Grouped { split: true, .. }
+        )
+    }
+}
+
+/// **The bytes a work list of a grouped product starts with** ([`q4k_gemm_grouped`]): word 0 the items' count, three
+/// words of padding, then an item a 16 bytes, `[expert, first position, count, 0]`.
+pub const GROUPED_WORK_HEADER_BYTES: u32 = 16;
+
+/// Builds `kquant_q4k_gemm_grouped{_gather}{_split}_r{row_tiles}_g{groups}` for `target`: [`q4k_gemm`] (`split`:
+/// [`q4k_gemm_split`]) over a stack of experts' matrices, each expert's `n` rows repacked by [`repack_q4k`] one after
+/// another (an expert's `n / 16 * k / 256` tile records, so expert `e`'s first tile lies `e` times that many records
+/// into `w`; repacking the whole stack as one matrix of `experts * n` rows gives the same bytes).
+///
+/// A block takes the item `%ctaid.x` of `work` (the layout of [`GROUPED_WORK_HEADER_BYTES`]; a block past the items'
+/// count leaves at once): its expert's weights, and as its tokens the sorted positions `first .. first + count`
+/// (`count` at most `8 * groups`). A position's activations are the row `order[position] / top_k` of `xq`, `xd` and
+/// `xa` where `gather`, the position's own otherwise; its output is `out[position][row]` (`split`: in the part's own
+/// buffer). Each output is computed by [`q4k_gemm`]'s chain of its own row and token, so it is the bits of the
+/// ungrouped product of that expert's matrix and that row's activations.
+///
+/// Parameters `w, xq, xd, xa, out` (`split`: `out1, out2`), `work`, (`gather`: `order`), `k, n, m` (`m` the
+/// positions), (`split`: `n0, n1`), (`gather`: `top_k`). The launch of [`product_launch_config`] for the `n` rows
+/// with the grid's `x` the most items the list can hold.
+///
+/// # Panics
+/// As [`q4k_gemm`].
+///
+/// # Errors
+/// A builder error.
+pub(crate) fn q4k_gemm_grouped(
+    target: Target,
+    row_tiles: u32,
+    groups: usize,
+    split: bool,
+    gather: bool,
+) -> Result<PtxKernel, EmitError> {
+    product(
+        target,
+        Format::Q4K,
+        row_tiles,
+        groups,
+        ProductKind::Grouped { split, gather },
+    )
 }
 
 /// Builds `kquant_q40_gemm_r{row_tiles}_g{groups}` for `target`: the file's `Q4_0` weights against Gemma 4's activation
@@ -984,8 +1039,12 @@ fn product(
     groups: usize,
     kind: ProductKind,
 ) -> Result<PtxKernel, EmitError> {
-    let split = kind == ProductKind::Split;
+    let split = kind.splits();
     let window = kind == ProductKind::Window;
+    let grouped = match kind {
+        ProductKind::Grouped { gather, .. } => Some(gather),
+        _ => None,
+    };
     let q6 = fmt.q6();
     let q40 = fmt.q40_road();
     let affine = q40 && fmt != Format::Q40;
@@ -1010,6 +1069,22 @@ fn product(
         ProductKind::Whole => "",
         ProductKind::Split => "_split",
         ProductKind::Window => "_window",
+        ProductKind::Grouped {
+            split: false,
+            gather: false,
+        } => "_grouped",
+        ProductKind::Grouped {
+            split: false,
+            gather: true,
+        } => "_grouped_gather",
+        ProductKind::Grouped {
+            split: true,
+            gather: false,
+        } => "_grouped_split",
+        ProductKind::Grouped {
+            split: true,
+            gather: true,
+        } => "_grouped_gather_split",
     };
     let mut k = KernelBuilder::new(
         target,
@@ -1038,13 +1113,24 @@ fn product(
     for name in inputs.iter().chain(outputs) {
         k.param(name, ArgKind::Ptr)?;
     }
+    if let Some(gather) = grouped {
+        k.param("work", ArgKind::Ptr)?;
+        if gather {
+            k.param("order", ArgKind::Ptr)?;
+        }
+    }
     let sizes: &[&str] = match kind {
-        ProductKind::Whole => &["k", "n", "m"],
-        ProductKind::Split => &["k", "n", "m", "n0", "n1"],
+        ProductKind::Whole | ProductKind::Grouped { split: false, .. } => &["k", "n", "m"],
+        ProductKind::Split | ProductKind::Grouped { split: true, .. } => {
+            &["k", "n", "m", "n0", "n1"]
+        }
         ProductKind::Window => &["k", "n", "m", "w_blocks"],
     };
     for name in sizes {
         k.param(name, ArgKind::U32)?;
+    }
+    if grouped == Some(true) {
+        k.param("top_k", ArgKind::U32)?;
     }
     let (w, xq) = (k.ld_param("w")?, k.ld_param("xq")?);
     let (xd, xa, out) = (
@@ -1091,8 +1177,48 @@ fn product(
     k.line(format!("shr.u32 {nst}, {kk}, 7;"));
     k.line(format!("shr.u32 {kb}, {kk}, 5;"));
     k.line(format!("shr.u32 {ntiles}, {n}, 4;"));
-    k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
-    k.line(format!("mul.lo.u32 {tok_base}, {tmp}, {tokens};"));
+    // the rows of the activations a token's position reads (`gather`: through `order`)
+    let mut gathered: Option<(Reg, Reg)> = None;
+    if let Some(gather) = grouped {
+        // the block's work item: its expert's weights, its positions as the tokens, `m` the end of its positions
+        let work = k.ld_param("work")?;
+        let (items, expert, first, count, pad) =
+            (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+        let (past, item, expert_off, wide) = (pr(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
+        k.line(format!("ld.global.u32 {items}, [{work}];"));
+        k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
+        k.line(format!("setp.ge.u32 {past}, {tmp}, {items};"));
+        k.line(format!("@{past} ret;"));
+        k.line(format!("mad.wide.u32 {item}, {tmp}, 16, {work};"));
+        k.line(format!(
+            "ld.global.v4.u32 {{{expert}, {first}, {count}, {pad}}}, [{item}+{GROUPED_WORK_HEADER_BYTES}];"
+        ));
+        k.line(format!("mov.u32 {tok_base}, {first};"));
+        k.line(format!("add.u32 {m}, {first}, {count};"));
+        // expert e's tiles: e * (n / 16) * (k / 256) records of a tile's super-block
+        k.line(format!("mul.lo.u32 {tmp}, {ntiles}, {nb};"));
+        k.line(format!("mul.wide.u32 {expert_off}, {tmp}, {tile_bytes};"));
+        k.line(format!("cvt.u64.u32 {wide}, {expert};"));
+        k.line(format!("mul.lo.u64 {expert_off}, {expert_off}, {wide};"));
+        k.line(format!("add.u64 {w}, {w}, {expert_off};"));
+        if gather {
+            gathered = Some((k.ld_param("order")?, k.ld_param("top_k")?));
+        }
+    } else {
+        k.line(format!("mov.u32 {tmp}, %ctaid.x;"));
+        k.line(format!("mul.lo.u32 {tok_base}, {tmp}, {tokens};"));
+    }
+    // `row = order[position] / top_k` of a clamped position `tokc`, where the product gathers (else `tokc` itself)
+    let row_of = |k: &mut KernelBuilder, tokc: Reg| -> Reg {
+        let Some((order, top_k)) = gathered else {
+            return tokc;
+        };
+        let (at, row) = (k.reg(RegClass::B64), k.reg(RegClass::B32));
+        k.line(format!("mad.wide.u32 {at}, {tokc}, 4, {order};"));
+        k.line(format!("ld.global.nc.u32 {row}, [{at}];"));
+        k.line(format!("div.u32 {row}, {row}, {top_k};"));
+        row
+    };
     k.line(format!("mov.u32 {tmp}, %ctaid.y;"));
     k.line(format!("mad.lo.u32 {tile}, {tmp}, {rt}, {warp};"));
     k.line(format!("sub.u32 {one_less}, {m}, 1;"));
@@ -1175,7 +1301,8 @@ fn product(
         k.line(format!("setp.lt.u32 {ok}, {tokc}, {m};"));
         k.line(format!("setp.lt.and.u32 {ok}, {ch}, {}, {ok};", tokens * 8));
         k.line(format!("min.u32 {tokc}, {tokc}, {one_less};"));
-        k.line(format!("mul.wide.u32 {src}, {tokc}, {kk};"));
+        let row = row_of(&mut k, tokc);
+        k.line(format!("mul.wide.u32 {src}, {row}, {kk};"));
         k.line(format!("add.u64 {src}, {src}, {xq};"));
         k.line(format!("mul.wide.u32 {off64}, {piece}, 16;"));
         k.line(format!("add.u64 {src}, {src}, {off64};"));
@@ -1210,7 +1337,8 @@ fn product(
         k.line(format!("and.b32 {j}, {v}, 3;"));
         k.line(format!("add.u32 {tokc}, {tok_base}, {tok};"));
         k.line(format!("min.u32 {tokc}, {tokc}, {one_less};"));
-        k.line(format!("mad.lo.u32 {tmp}, {tokc}, {kb}, {j};"));
+        let row = row_of(&mut k, tokc);
+        k.line(format!("mad.lo.u32 {tmp}, {row}, {kb}, {j};"));
         k.line(format!("mul.wide.u32 {src}, {tmp}, {record};"));
         if q40 {
             // shared: row (j / 2) * 4 + (tok % 8) / 2 of [`q40_scale_row`] bytes, then 16 (tok / 8) + 8 (j % 2) + 4 (tok % 2)

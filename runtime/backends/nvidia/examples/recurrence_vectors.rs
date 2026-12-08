@@ -13,7 +13,7 @@ mod cases;
 use cases::{Cases, u32s, words};
 use tenta_backend_nvidia::{
     emitter::kernels::recurrence::{
-        conv_launch_config, conv_silu_f32, conv_silu_reference, delta_launch_config,
+        OutputGate, conv_launch_config, conv_silu_f32, conv_silu_reference, delta_launch_config,
         delta_rule_f32, delta_rule_reference,
     },
     kernel::Target,
@@ -226,6 +226,7 @@ fn main() {
                 &mut after[s0..s0 + width * width],
                 eps,
                 scale,
+                OutputGate::Silu,
             );
             expected[(r * VH + h) * width..(r * VH + h + 1) * width].copy_from_slice(&out);
         }
@@ -303,6 +304,7 @@ fn main() {
                         &mut st[s0..s0 + width * width],
                         eps,
                         scale,
+                        OutputGate::Silu,
                     ));
                 }
             }

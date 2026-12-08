@@ -44,6 +44,8 @@ tenta-tts = { path = "../../crates/tts" }
 # The block sizes of the file's encodings, and the registered GGUF block decode the K-quant gather is compared with
 # bit for bit.
 tenta-quant = { path = "../../crates/quant" }
+# The n-gram layer's host half: the `IQ4_NL` values the card's decode reads, and the bits it is held to (TF-P02-140).
+tenta-ngram = { path = "../../crates/ngram" }
 
 [dev-dependencies]
 # Where a test finds a model file: no test carries a machine's own path.

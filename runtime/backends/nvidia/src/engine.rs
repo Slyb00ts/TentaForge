@@ -3522,6 +3522,7 @@ impl Engine {
                     t,
                     shape.width,
                     state_format,
+                    recurrence::OutputGate::Silu,
                 ))?,
                 &mut keep,
             )?,
@@ -3530,7 +3531,12 @@ impl Engine {
             conv_commit: load_kernel(card, e(recurrence::conv_window_commit_f32(t))?, &mut keep)?,
             delta: load_kernel(
                 card,
-                e(recurrence::delta_rule_f32_in(t, shape.width, state_format))?,
+                e(recurrence::delta_rule_f32_in(
+                    t,
+                    shape.width,
+                    state_format,
+                    recurrence::OutputGate::Silu,
+                ))?,
                 &mut keep,
             )?,
             delta_group: if state_format == recurrence::StateFormat::Bf16 {
@@ -3552,6 +3558,7 @@ impl Engine {
                                 shape.width,
                                 state_format,
                                 output,
+                                recurrence::OutputGate::Silu,
                             ))?,
                             &mut keep,
                         )?,
@@ -3563,7 +3570,11 @@ impl Engine {
                         } else {
                             Some(load_kernel(
                                 card,
-                                e(recurrence::delta_finish_f32(t, shape.width))?,
+                                e(recurrence::delta_finish_f32(
+                                    t,
+                                    shape.width,
+                                    recurrence::OutputGate::Silu,
+                                ))?,
                                 &mut keep,
                             )?)
                         },
@@ -3586,6 +3597,7 @@ impl Engine {
                                         shape.width,
                                         state_format,
                                         output,
+                                        recurrence::OutputGate::Silu,
                                     ))?,
                                     &mut keep,
                                 )?,
@@ -10021,7 +10033,12 @@ fn prompt_chain_kernels(
     Ok(if t == Target::Sm121a {
         DeltaChunk::Fused(load_kernel(
             card,
-            e(recurrence::delta_rule_chunk_f32_in(t, width, format))?,
+            e(recurrence::delta_rule_chunk_f32_in(
+                t,
+                width,
+                format,
+                recurrence::OutputGate::Silu,
+            ))?,
             keep,
         )?)
     } else {
@@ -10032,7 +10049,15 @@ fn prompt_chain_kernels(
                 e(recurrence::delta_rule_chain_f32_in(t, width, format))?,
                 keep,
             )?,
-            finish: load_kernel(card, e(recurrence::delta_finish_f32(t, width))?, keep)?,
+            finish: load_kernel(
+                card,
+                e(recurrence::delta_finish_f32(
+                    t,
+                    width,
+                    recurrence::OutputGate::Silu,
+                ))?,
+                keep,
+            )?,
         }
     })
 }

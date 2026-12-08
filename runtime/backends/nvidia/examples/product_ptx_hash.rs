@@ -3,7 +3,7 @@
 // Description: Prints a hash of the PTX text of each family of product kernels for one target, so two trees are compared byte
 //              for byte family by family: the K-quant products, splits, chains, quantisers and gathers; the `Q4_0` tile
 //              products at every tiling; the `Q4_0` matrix-vector products and quantiser; Gemma 4's quantising norms and
-//              GeGLU; its Q6_K head and its F16 per-layer projection; its per-layer inputs. A second argument names a
+//              GeGLU; its Q6_K head and its F16 per-layer projection; its per-layer inputs; the gated delta rule's kernels. A second argument names a
 //              directory the `Q4_0` tile products', the per-layer projection's and the per-layer inputs' PTX is written
 //              to (outside the hashes), for `ptxas -v` to assemble them and count their registers.
 // Example: product_ptx_hash sm86 | product_ptx_hash sm121a | product_ptx_hash sm86 <dir>
@@ -12,6 +12,10 @@ use tenta_backend_nvidia::{
     emitter::{
         EmitError, PtxKernel,
         kernels::{
+            delta_group::{
+                DeltaGroupOutput, delta_group_chain_f32, delta_group_f32,
+                delta_group_f32_diagnostic, delta_group_products_f32,
+            },
             gemma4_head::{gemma4_norm_q6_f32, gemma4_q6_k_gather_f32, gemma4_q6_k_gemv},
             gemma4_kernels::{
                 ActivationBlocks, SandwichThen, gemma4_geglu_f32, gemma4_norm_f32,
@@ -25,6 +29,11 @@ use tenta_backend_nvidia::{
                 q6k_embedding_gather, q6k_gemm, q6k_gemm_chain, q6k_gemm_split, q40_gemm,
             },
             q4_0_gemm::{q4_0_gemv, q4_0_quantize_f32},
+            recurrence::{
+                OutputGate, StateFormat, delta_finish_f32, delta_rule_chain_f32_in,
+                delta_rule_chunk_f32_in, delta_rule_f32_in,
+            },
+            recurrence_runs::delta_rule_runs_f32_in,
         },
     },
     kernel::Target,
@@ -163,6 +172,62 @@ fn main() {
     inputs.add(&per_layer);
     written.push(per_layer);
     families.push(("gemma 4 per-layer inputs", inputs));
+
+    let mut delta = Family::new();
+    for format in [StateFormat::F32, StateFormat::F16, StateFormat::Bf16] {
+        for width in [64, 128, 256] {
+            delta.add(&delta_rule_f32_in(target, width, format, OutputGate::Silu));
+            delta.add(&delta_rule_runs_f32_in(
+                target,
+                width,
+                format,
+                OutputGate::Silu,
+            ));
+            delta.add(&delta_rule_chunk_f32_in(
+                target,
+                width,
+                format,
+                OutputGate::Silu,
+            ));
+            delta.add(&delta_rule_chain_f32_in(target, width, format));
+        }
+    }
+    for width in [64, 128, 256] {
+        delta.add(&delta_finish_f32(target, width, OutputGate::Silu));
+    }
+    for format in [StateFormat::F32, StateFormat::F16] {
+        delta.add(&delta_group_products_f32(target, 128, format));
+        for output in [DeltaGroupOutput::Raw, DeltaGroupOutput::Final] {
+            delta.add(&delta_group_f32(
+                target,
+                128,
+                format,
+                output,
+                OutputGate::Silu,
+            ));
+            delta.add(&delta_group_chain_f32(
+                target,
+                128,
+                format,
+                output,
+                OutputGate::Silu,
+            ));
+            for passes in [0, 2] {
+                delta.add(&delta_group_f32_diagnostic(
+                    target,
+                    128,
+                    format,
+                    output,
+                    OutputGate::Silu,
+                    passes,
+                ));
+            }
+        }
+    }
+    families.push((
+        "gated delta rule (decode, runs, chunk, chain, finish, group)",
+        delta,
+    ));
 
     for (name, family) in &families {
         println!("{:016x} {:3} kernels  {name}", family.hash, family.kernels);

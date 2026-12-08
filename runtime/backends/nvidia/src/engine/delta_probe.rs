@@ -285,6 +285,7 @@ fn capture(card: &Arc<Card>, path: &std::path::Path, ids: &[u32], layer: usize) 
                 target,
                 engine.shape.width,
                 engine.state_format,
+                recurrence::OutputGate::Silu,
             ))
             .expect("the fused kernel"),
             &mut engine.kernels._modules,
@@ -561,6 +562,7 @@ fn delta_group_on_real_rows() {
             w as u32,
             format,
             DeltaGroupOutput::Raw,
+            recurrence::OutputGate::Silu,
         )
         .expect("built");
         let module = card.load_ptx(kernel.image.text()).expect("loaded");
