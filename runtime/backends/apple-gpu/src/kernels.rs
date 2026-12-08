@@ -550,7 +550,8 @@ struct MppKernels {
     /// four ways and (`_s8`) eight.
     nax_decode_affine: Vec<MetalPipeline>,
     nax_decode_affine_s8: Vec<MetalPipeline>,
-    /// The affine prompt product (`nax_affine_gemm_t`), one pipeline a width in the same order.
+    /// The affine prompt product (`nax_affine_gemm_t`), one pipeline a width and group: `AFFINE_BITS` by
+    /// `AFFINE_GROUPS`, the groups of a width side by side.
     nax_affine_gemm: Vec<MetalPipeline>,
     nax_decode_bf16: MetalPipeline,
     nax_decode_bf16_s16: MetalPipeline,
@@ -1082,7 +1083,12 @@ impl KernelSet {
                         .collect::<Result<_, _>>()?,
                     nax_affine_gemm: tenta_execution_artifact::AFFINE_BITS
                         .iter()
-                        .map(|bits| pipeline(&format!("nax_affine_gemm_b{bits}")))
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| (bits, group))
+                        })
+                        .map(|(bits, group)| pipeline(&format!("nax_affine_gemm_b{bits}_g{group}")))
                         .collect::<Result<_, _>>()?,
                     nax_decode_bf16: pipeline("nax_decode_bf16")?,
                     nax_decode_bf16_s16: pipeline("nax_decode_bf16_s16")?,
@@ -4939,7 +4945,15 @@ impl KernelSet {
                 kernel: "nax_affine_gemm",
                 reason: format!("an affine width of {bits} bits has no prompt product"),
             })?;
-        let pipeline = &mpp.nax_affine_gemm[width];
+        let grouping = tenta_execution_artifact::AFFINE_GROUPS
+            .iter()
+            .position(|known| *known == group as usize)
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel: "nax_affine_gemm",
+                reason: format!("an affine group of {group} columns has no prompt product"),
+            })?;
+        let pipeline =
+            &mpp.nax_affine_gemm[width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping];
         at_least("weights", weights.byte_len(), matrix.weight_bytes())?;
         at_least(
             "input",
