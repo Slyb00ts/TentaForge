@@ -14,7 +14,8 @@ using namespace mpp::tensor_ops;
 // attention) are written for**, element by element: the product's columns in runs of four
 // consecutive values at `fn`, the rows at `fm + 8 * ri`, the second sixteen of the reduction
 // after the first. One word a lane: 1 when all of the lane's elements are where the formulas put
-// them. Where it is 0 the host serves those products by the kernels that read the maps.
+// them, for the 16 x 32 x 32 op and the 16 x 32 x 16 one alike. Where it is 0 the host serves those products by the
+// kernels that read the maps.
 kernel void matrix_layout_probe(device uint *answer [[buffer(0)]],
                                 uint lane [[thread_index_in_simdgroup]]) {
     constexpr auto descriptor = matmul2d_descriptor(
@@ -50,6 +51,32 @@ kernel void matrix_layout_probe(device uint *answer [[buffer(0)]],
                     const uint ec = nn * 8 + ri * 4 + j;
                     const auto ic = ct_c.get_multidimensional_index(ec);
                     ok = ok && ct_c.is_valid_element(ec) && uint(ic[0]) == 16 * nn + fn + j
+                        && uint(ic[1]) == fm + 8 * ri;
+                }
+            }
+        }
+    }
+    // the 16 x 32 x 16 op the affine products run (MLX's fragment): the same places, one sixteen of the reduction
+    constexpr auto descriptor16 = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor16, execution_simdgroup> op16;
+    auto ct_a16 = op16.get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b16 = op16.get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_c16 = op16.get_destination_cooperative_tensor<decltype(ct_a16), decltype(ct_b16), float>();
+    ok = ok && ct_a16.get_capacity() == 8 && ct_b16.get_capacity() == 16 && ct_c16.get_capacity() == 16;
+    if (ok) {
+        for (uint ri = 0; ri < 2; ++ri) {
+            for (uint j = 0; j < 4; ++j) {
+                const uint ea = ri * 4 + j;
+                const auto ia = ct_a16.get_multidimensional_index(ea);
+                ok = ok && ct_a16.is_valid_element(ea) && uint(ia[0]) == fn + j && uint(ia[1]) == fm + 8 * ri;
+                for (uint nn = 0; nn < 2; ++nn) {
+                    const uint e = nn * 8 + ri * 4 + j;
+                    const auto ib = ct_b16.get_multidimensional_index(e);
+                    ok = ok && ct_b16.is_valid_element(e) && uint(ib[0]) == fn + j
+                        && uint(ib[1]) == 16 * nn + fm + 8 * ri;
+                    const auto ic = ct_c16.get_multidimensional_index(e);
+                    ok = ok && ct_c16.is_valid_element(e) && uint(ic[0]) == 16 * nn + fn + j
                         && uint(ic[1]) == fm + 8 * ri;
                 }
             }

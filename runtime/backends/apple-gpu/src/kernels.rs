@@ -456,14 +456,6 @@ fn token_tile_for(
     columns: usize,
     tokens: usize,
 ) -> usize {
-    // **An affine product takes the wide tile** on many cores: measured on the M5 Max under sustained load (each tile
-    // 12 s back to back, alternated, 2026-12-07, `evidence/TF-P02-104/apple-gemma4-mlx-prompt-levers-20261207.md`),
-    // Gemma 4 31B's 4-bit down product (5,376 x 21,504, 512 token rows) ran 32.4-32.6 TFLOPS in the wide tile against 31.7
-    // in the narrow one the wave model chose, and the gate and up 34.3-35.1 against 33.6; the narrow tile's best-of-N wins
-    // (0.878 against 0.921 ms at 8,192 x 5,376) were a cool device's, and a long prompt runs wholly in the sustained state.
-    if cores > MPP_TIE_NARROW_MAX_CORES && matches!(format, BlockFormat::Affine(_)) {
-        return MPP_TOKENS_TILE;
-    }
     if cores > MPP_TIE_NARROW_MAX_CORES
         && (long_pass(format, columns, tokens) || tall_q4_0_pass(format, rows, tokens))
     {
@@ -504,7 +496,6 @@ struct MppKernels {
     q8_step_gemm_h: GemmTiles,
     q4_0_gemm_h: GemmTiles,
     f16_gemm_h: GemmTiles,
-    affine_gemm_h: GemmTiles,
     bf16_gemm_h: GemmTiles,
     mxfp4_gemm_h: GemmTiles,
     nvfp4_gemm_h: GemmTiles,
@@ -559,6 +550,8 @@ struct MppKernels {
     /// four ways and (`_s8`) eight.
     nax_decode_affine: Vec<MetalPipeline>,
     nax_decode_affine_s8: Vec<MetalPipeline>,
+    /// The affine prompt product (`nax_affine_gemm_t`), one pipeline a width in the same order.
+    nax_affine_gemm: Vec<MetalPipeline>,
     nax_decode_bf16: MetalPipeline,
     nax_decode_bf16_s16: MetalPipeline,
     nax_decode_mxfp4: MetalPipeline,
@@ -999,10 +992,6 @@ impl KernelSet {
                         wide: pipeline("nax_f16_gemm_h")?,
                         narrow: pipeline("nax_f16_gemm_h_64")?,
                     },
-                    affine_gemm_h: GemmTiles {
-                        wide: pipeline("nax_affine_gemm_h")?,
-                        narrow: pipeline("nax_affine_gemm_h_64")?,
-                    },
                     bf16_gemm_h: GemmTiles {
                         wide: pipeline("nax_bf16_gemm_h")?,
                         narrow: pipeline("nax_bf16_gemm_h_64")?,
@@ -1090,6 +1079,10 @@ impl KernelSet {
                     nax_decode_affine_s8: tenta_execution_artifact::AFFINE_BITS
                         .iter()
                         .map(|bits| pipeline(&format!("nax_decode_affine_s8_b{bits}")))
+                        .collect::<Result<_, _>>()?,
+                    nax_affine_gemm: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .map(|bits| pipeline(&format!("nax_affine_gemm_b{bits}")))
                         .collect::<Result<_, _>>()?,
                     nax_decode_bf16: pipeline("nax_decode_bf16")?,
                     nax_decode_bf16_s16: pipeline("nax_decode_bf16_s16")?,
@@ -2689,8 +2682,9 @@ impl KernelSet {
     }
 
     /// **The decode tile of an affine step** (MLX 2-8 bit): the K groups of the prompt product's order for the same
-    /// split (`product_split`: one for a matrix of at most [`NAXD_SMALL_BYTES`], four above), a SIMD group a K
-    /// group, so a row's bits are the prompt product's (`the_prompt_product_and_the_decode_tile_sum_in_one_order_for_affine`).
+    /// split (`product_split`: eight for a matrix of at most [`NAXD_SMALL_BYTES`], four above), a SIMD group a K
+    /// group, each run of 32 k two 16 x 32 x 16 operations, so a row's bits are the prompt product's
+    /// (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`).
     /// A width that is not whole 128-wide steps has no tile and takes the prompt product.
     #[allow(clippy::too_many_arguments)]
     fn gemv_nax_decode_affine<'a>(
@@ -2703,10 +2697,6 @@ impl KernelSet {
         input: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
-            kernel: "gemv_nax_decode",
-            reason: "the matrix-unit kernels did not compile".to_owned(),
-        })?;
         if tokens == 0 {
             return Err(MetalError::InvalidShape {
                 kernel: "gemv_nax_decode",
@@ -2714,6 +2704,10 @@ impl KernelSet {
             });
         }
         let split = product_split(shape.format(), shape.weight_bytes());
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "gemv_nax_decode",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
         let width = tenta_execution_artifact::AFFINE_BITS
             .iter()
             .position(|known| *known == bits)
@@ -4857,6 +4851,9 @@ impl KernelSet {
             kernel: "mpp_gemm_h",
             reason: "the matrix-unit kernels did not compile".to_owned(),
         })?;
+        if matches!(matrix.format(), BlockFormat::Affine(_)) {
+            return self.gemm_affine(shape, weights, input, output);
+        }
         let steps = self.step_order(matrix.format());
         let tiles = match matrix.format() {
             BlockFormat::Q4K if steps => &mpp.q4_k_gemm_steps,
@@ -4867,7 +4864,6 @@ impl KernelSet {
             BlockFormat::Q8Step => &mpp.q8_step_gemm_h,
             BlockFormat::Q40 => &mpp.q4_0_gemm_h,
             BlockFormat::F16 => &mpp.f16_gemm_h,
-            BlockFormat::Affine(_) => &mpp.affine_gemm_h,
             BlockFormat::Bf16 => &mpp.bf16_gemm_h,
             BlockFormat::Mxfp4 => &mpp.mxfp4_gemm_h,
             BlockFormat::Nvfp4 => &mpp.nvfp4_gemm_h,
@@ -4917,6 +4913,62 @@ impl KernelSet {
                 1,
             ],
             [fixed_threads(pipeline, tile / 32 * 2 * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// **The affine prompt product** (MLX 2-8 bit, `nax_affine_gemm_t`): 64 tokens by 64 weight rows a threadgroup of
+    /// four SIMD groups whatever the token tile, so either tile answers its bits; the decode tile's order
+    /// (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`).
+    fn gemm_affine<'a>(
+        &'a self,
+        shape: GemmShape,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let matrix = shape.matrix();
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "nax_affine_gemm",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        let [bits, group] = affine_setting(matrix.format());
+        let width = tenta_execution_artifact::AFFINE_BITS
+            .iter()
+            .position(|known| *known == bits)
+            .ok_or_else(|| MetalError::InvalidShape {
+                kernel: "nax_affine_gemm",
+                reason: format!("an affine width of {bits} bits has no prompt product"),
+            })?;
+        let pipeline = &mpp.nax_affine_gemm[width];
+        at_least("weights", weights.byte_len(), matrix.weight_bytes())?;
+        at_least(
+            "input",
+            input.byte_len(),
+            shape.tokens() as usize * matrix.columns() as usize * 2,
+        )?;
+        at_least("output", output.byte_len(), shape.output_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.tokens(),
+                    matrix.rows(),
+                    matrix.columns(),
+                    matrix.group_shift(),
+                    bits,
+                    group,
+                    self.product_split_of(matrix.format(), matrix.weight_bytes()) as u32,
+                ])),
+            ],
+            [
+                (matrix.rows() as usize).div_ceil(MPP_ROWS_TILE),
+                (shape.tokens() as usize).div_ceil(64),
+                1,
+            ],
+            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
         ))
     }
 
@@ -5276,33 +5328,6 @@ mod token_tile_tests {
     /// **A tall `Q4_0` pass takes the narrow tile above 16 cores** ([`tall_q4_0_pass`]): from 1,536 weight rows over 256
     /// to 1,024 token rows, where the wave model ties to the wide one; 512 rows, a pass past 1,024 token rows, another
     /// format and few cores keep the model.
-    /// **An affine product takes the wide tile on many cores** (the sustained scan of 2026-12-07): Gemma 4 31B's down,
-    /// output, query and key shapes, where the wave model gave the narrow one; few cores keep the model.
-    #[test]
-    fn an_affine_product_takes_the_wide_tile_on_many_cores() {
-        let affine = BlockFormat::Affine(
-            tenta_execution_artifact::AffineResident::new(4, 64).expect("a setting"),
-        );
-        for (rows, columns) in [
-            (5_376, 21_504),
-            (5_376, 8_192),
-            (4_096, 5_376),
-            (2_048, 5_376),
-        ] {
-            for tokens in [64, 512, 4_096] {
-                assert_eq!(
-                    token_tile_for(40, affine, rows, columns, tokens),
-                    MPP_TOKENS_TILE,
-                    "{tokens}x{rows}x{columns}"
-                );
-            }
-        }
-        assert_eq!(
-            token_tile_for(10, affine, 5_376, 21_504, 512),
-            token_tile_for(10, BlockFormat::Q6K, 5_376, 21_504, 512)
-        );
-    }
-
     #[test]
     fn a_tall_q4_0_pass_takes_the_narrow_tile_on_many_cores() {
         let wave = |cores: usize, format: BlockFormat, rows: usize, tokens: usize| {

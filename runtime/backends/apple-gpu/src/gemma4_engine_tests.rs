@@ -2612,10 +2612,7 @@ fn a_31b_4bit_release_long_prompt_by_family() {
                 "gemma4_attention_prompt_256",
             ],
         ),
-        (
-            "no affine products",
-            &["nax_affine_gemm_h", "nax_affine_gemm_h_64"],
-        ),
+        ("no affine products", &["nax_affine_gemm_b4"]),
     ];
     let Some(image) = Image::g31b_4bit() else {
         return;

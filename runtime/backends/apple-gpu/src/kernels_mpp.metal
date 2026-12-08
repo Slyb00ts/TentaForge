@@ -76,24 +76,6 @@ inline uint affine_code(ulong packed, uint j) {
     return uint((packed >> (j * BITS)) & ((1ul << BITS) - 1ul));
 }
 
-// The prompt product's stage of four affine chunks (32 elements from `within` of a step) at one width.
-template <uint BITS>
-inline void affine_stage_chunks(threadgroup half *destination, device const uchar *source, uint header_bytes,
-                                uint within, uint group) {
-    device const float *header = (device const float *)source;
-    _Pragma("unroll") for (uint c = 0; c < 4; ++c) {
-        const uint chunk = within / 8 + c;
-        const uint stored = (chunk % 2) * 8 + chunk / 2;
-        const ulong packed = affine_chunk<BITS>(source + header_bytes + stored * BITS);
-        const uint pair = 2 * ((within + c * 8) / group);
-        const float scale = header[pair];
-        const float bias = header[pair + 1];
-        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
-            destination[c * 8 + j] = half(fma(scale, float(affine_code<BITS>(packed, j)), bias));
-        }
-    }
-}
-
 // One item dequantises 64 elements (Q4_K: a group of one row, the low nibbles of its 32 bytes
 // being sub-block 2g and the high nibbles 2g + 1, so each byte is read once) or 32 (Q6_K: a
 // quarter of a half of one row). MPP_KC / 64 or MPP_KC / 32 items a row.
@@ -188,23 +170,6 @@ inline void mpp_stage(threadgroup half *staged, device const uchar *weights, uin
             half4 high = half4(bytes >> 4) + half4((fifth >> (2 * group + 1)) & uchar4(1)) * 16.0h;
             *(threadgroup half4 *)(destination + 4 * i) = low * low_scale - low_min;
             *(threadgroup half4 *)(destination + 32 + 4 * i) = high * high_scale - high_min;
-        }
-    } else if (Format == MPP_FORMAT_AFFINE) {
-        // A 128-wide step: float scale/bias pairs a group, then the codes in chunks of eight
-        // (even chunks stored before odd ones), `bits` bytes a chunk; four chunks are this item's.
-        const uint header_bytes = 8 * (128 / group);
-        const uint step_bytes = header_bytes + 16 * bits;
-        device const uchar *source =
-            weights + block_offset(absolute_row, k / 128, blocks_per_row, step_bytes, shift);
-        const uint within = k % 128;
-        // the width is the plane's, one for the whole dispatch: a branch every thread takes alike
-        switch (bits) {
-        case 2: affine_stage_chunks<2>(destination, source, header_bytes, within, group); break;
-        case 3: affine_stage_chunks<3>(destination, source, header_bytes, within, group); break;
-        case 4: affine_stage_chunks<4>(destination, source, header_bytes, within, group); break;
-        case 5: affine_stage_chunks<5>(destination, source, header_bytes, within, group); break;
-        case 6: affine_stage_chunks<6>(destination, source, header_bytes, within, group); break;
-        default: affine_stage_chunks<8>(destination, source, header_bytes, within, group); break;
         }
     } else if (Format >= MPP_FORMAT_BF16 && Format <= MPP_FORMAT_NVFP4) {
         // 32 elements of a resident BF16, MXFP4 or NVFP4 step, each the value the one decode the
@@ -3732,11 +3697,11 @@ inline void nax_gemm_run(threadgroup half *staged, device const uchar *weights,
     const uint first_token = tile.y * BM;
     const uint columns = params.columns;
     // The product's order is the decode tile's (`nax_decode_*`), one order for every row of every
-    // pass: K is cut into blocks of `block_k` (a 256-wide super-block, a 128-wide affine step); the
+    // pass: K is cut into blocks of `block_k` (a 256-wide super-block); the
     // block b belongs to virtual group b % split; a group accumulates its blocks in order, in runs
     // of 32 k (one matmul2d each, the k of a run placed 4 * half + 2 * fn + j on the tensor), from
     // zero; the groups' sums are added in group order.
-    constexpr uint block_k = Format == MPP_FORMAT_AFFINE ? 128 : 256;
+    constexpr uint block_k = 256;
     const uint blocks_per_row = columns / block_k;
     const uint split = params.split;
     const uint tm = SM * (simd_gid / NAX_WN);
@@ -4005,7 +3970,6 @@ NAX_GEMM_INSTANCE("nax_q4_k_gemm_h", MPP_FORMAT_Q4K, 128)
 NAX_GEMM_INSTANCE("nax_q5_k_gemm_h", MPP_FORMAT_Q5K, 128)
 NAX_GEMM_INSTANCE("nax_q6_k_gemm_h", MPP_FORMAT_Q6K, 128)
 NAX_GEMM_INSTANCE("nax_q8_step_gemm_h", MPP_FORMAT_Q8STEP, 128)
-NAX_GEMM_INSTANCE("nax_affine_gemm_h", MPP_FORMAT_AFFINE, 128)
 NAX_GEMM_INSTANCE("nax_bf16_gemm_h", MPP_FORMAT_BF16, 128)
 NAX_GEMM_INSTANCE("nax_mxfp4_gemm_h", MPP_FORMAT_MXFP4, 128)
 NAX_GEMM_INSTANCE("nax_nvfp4_gemm_h", MPP_FORMAT_NVFP4, 128)
@@ -4017,12 +3981,394 @@ NAX_GEMM_INSTANCE("nax_q4_k_gemm_h_64", MPP_FORMAT_Q4K, 64)
 NAX_GEMM_INSTANCE("nax_q5_k_gemm_h_64", MPP_FORMAT_Q5K, 64)
 NAX_GEMM_INSTANCE("nax_q6_k_gemm_h_64", MPP_FORMAT_Q6K, 64)
 NAX_GEMM_INSTANCE("nax_q8_step_gemm_h_64", MPP_FORMAT_Q8STEP, 64)
-NAX_GEMM_INSTANCE("nax_affine_gemm_h_64", MPP_FORMAT_AFFINE, 64)
 NAX_GEMM_INSTANCE("nax_bf16_gemm_h_64", MPP_FORMAT_BF16, 64)
 NAX_GEMM_INSTANCE("nax_mxfp4_gemm_h_64", MPP_FORMAT_MXFP4, 64)
 NAX_GEMM_INSTANCE("nax_q4_0_gemm_h_64", MPP_FORMAT_Q40, 64)
 NAX_GEMM_INSTANCE("nax_f16_gemm_h_64", MPP_FORMAT_F16, 64)
 NAX_GEMM_INSTANCE("nax_nvfp4_gemm_h_64", MPP_FORMAT_NVFP4, 64)
+
+// **The affine prompt product** (MLX 2-8 bit) in MLX's order: K is cut in 128-wide steps, step b belongs to K group
+// b % split (`params.split`, `product_split`); a K group walks its steps in order, each step four runs of 32 k, a run two
+// `matmul2d` operations of 16 x 32 x 16 (k 0-15, then 16-31, each sixteen in its own place), into one accumulator
+// from +0.0; the groups' sums are added in group order to a total from +0.0 (a group with no step adds nothing, which
+// adding its +0.0 would not change). The decode tile (`nax_decode_affine_t`) sums in the same order, so a row's bits
+// are the same whichever ran it. The weight is `half(fma(scale, code, bias))` with float scale and bias.
+//
+// The loop follows MLX's staged quantized product (`qmm_t_nax_staged_impl` and `QuantizedBlockLoaderStaged` of
+// mlx/backend/metal/kernels/quantized_nax.h, and `BaseNAXFrag` of steel/gemm/nax.h; Copyright (c) 2023-2025 Apple Inc.,
+// MIT License: "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+// associated documentation files (the "Software"), to deal in the Software without restriction, including without
+// limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+// Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions: The
+// above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+// Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+// TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+// TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE."): a threadgroup of four SIMD groups owns 64 tokens and 64 weight rows, a SIMD group 16 tokens and all 64
+// rows; the weights are staged 64 k at a time in two buffers, the next stage's codes read into registers before this
+// stage's operations and written after them, one barrier a stage; the activations of the next stage are read while this
+// one runs. Every loop over registers is unrolled in full (`clang loop unroll(full)`): under a bare `#pragma unroll` the
+// compiler kept some of them as loops over arrays in memory, and the kernel ran 47.5 TFLOPS where it runs 58.3 (Gemma 4
+// 31B's 43008 x 5376 at 4 bits, 2,048 tokens, M5 Max, diagnostic; the 32-deep order's tile held 54.3).
+constant uint NAXA_BM = 64;
+constant uint NAXA_BK = 64;
+constant uint NAXA_LD = NAXA_BK + 8;
+constant uint NAXA_TILE = NAX_BN * NAXA_LD;
+
+// A thread's part of a stage: one weight row's even or odd 8-code chunks of the stage's 64 k. A step stores its even
+// chunks before its odd ones, so the stage half `h` of a step keeps its even chunks as stored chunks 4h .. 4h + 3 and its
+// odd ones as 8 + 4h .. 8 + 4h + 3: one run of 4 BITS bytes, read as BITS words. Chunk j of the run holds k
+// `16 j + 8 odd` on of the stage; its scale group is the one of its first k (a group is at least 32 wide, so chunks
+// 2i and 2i + 1 of the stage share theirs: `scale[j / 2]`). A row past the matrix stages zeros.
+template <uint BITS>
+struct NaxaLoader {
+    device const uchar *weights;
+    const uint row;
+    const uint odd;
+    const uint steps;
+    const uint shift;
+    const uint header_bytes;
+    const uint step_bytes;
+    const bool live;
+    uint run[BITS];
+    float scale[2];
+    float bias[2];
+
+    NaxaLoader(device const uchar *weights_, uint row_, uint rows, uint odd_, uint steps_, uint group) thread
+        : weights(weights_), row(row_), odd(odd_), steps(steps_), shift(ctz(group)),
+          header_bytes(8 * (128u >> ctz(group))), step_bytes(8 * (128u >> ctz(group)) + 16 * BITS),
+          live(row_ < rows) {}
+
+    void fetch(uint k, uint group_shift) thread {
+        if (!live) {
+            return;
+        }
+        device const uchar *step = weights + block_offset(row, k / 128, steps, step_bytes, group_shift);
+        const uint within = k % 128;
+        _Pragma("clang loop unroll(full)")
+        for (uint h = 0; h < 2; ++h) {
+            const float2 pair = *(device const float2 *)(step + 8 * ((within + 32 * h + 8 * odd) >> shift));
+            scale[h] = pair.x;
+            bias[h] = pair.y;
+        }
+        device const uint *at = (device const uint *)(step + header_bytes + (8 * odd + within / 16) * BITS);
+        _Pragma("clang loop unroll(full)")
+        for (uint w = 0; w < BITS; ++w) {
+            run[w] = at[w];
+        }
+    }
+
+    // Chunk j's eight weights at `16 j` of `destination` (the row's place, `8 odd` in).
+    void store(threadgroup half *destination) const thread {
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0; j < 4; ++j) {
+            const uint from = j * BITS;
+            const ulong low = run[from / 4];
+            const ulong high = from / 4 + 1 < BITS ? ulong(run[from / 4 + 1]) : 0ul;
+            const ulong packed = ((high << 32) | low) >> (8 * (from % 4));
+            const float s = scale[j / 2];
+            const float b = bias[j / 2];
+            half4 lo = half4(0.0h);
+            half4 hi = half4(0.0h);
+            if (live) {
+                lo = half4(half(fma(s, float(affine_code<BITS>(packed, 0)), b)),
+                           half(fma(s, float(affine_code<BITS>(packed, 1)), b)),
+                           half(fma(s, float(affine_code<BITS>(packed, 2)), b)),
+                           half(fma(s, float(affine_code<BITS>(packed, 3)), b)));
+                hi = half4(half(fma(s, float(affine_code<BITS>(packed, 4)), b)),
+                           half(fma(s, float(affine_code<BITS>(packed, 5)), b)),
+                           half(fma(s, float(affine_code<BITS>(packed, 6)), b)),
+                           half(fma(s, float(affine_code<BITS>(packed, 7)), b)));
+            }
+            *(threadgroup uint4 *)(destination + 16 * j) = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+        }
+    }
+};
+
+// One 16 x 32 x 16 operation, `c0` and `c1` the two 16-row halves of the destination (`BaseNAXFrag::mma`). On the hand
+// layout (`matrix_layout_probe`) a lane's elements are, with `fm` and `fn` of the lane: `a[4 ri + j]` token row
+// `fm + 8 ri` at k `fn + j`; `b0[4 ri + j]` and `b1` weight rows `fm + 8 ri` and `16 + fm + 8 ri` at k `fn + j`;
+// `c0[4 ri + j]` and `c1` token row `fm + 8 ri` at weight rows `fn + j` and `16 + fn + j`. Elsewhere the caller fills
+// them by the device's own maps (`naxa_mapped`), in the device's element order.
+inline void naxa_mma(thread float (&c0)[8], thread float (&c1)[8], thread const half (&a)[8],
+                     thread const half (&b0)[8], thread const half (&b1)[8]) {
+    constexpr auto descriptor = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto ct_a = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b = op.get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        ct_a[i] = a[i];
+        ct_b[i] = b0[i];
+        ct_b[8 + i] = b1[i];
+        ct_c[i] = c0[i];
+        ct_c[8 + i] = c1[i];
+    }
+    op.run(ct_a, ct_b, ct_c);
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        c0[i] = ct_c[i];
+        c1[i] = ct_c[8 + i];
+    }
+}
+
+#if !MATRIX_HAND_LAYOUT
+// Off the hand layout: where element e of the 16 x 32 x 16 operands and destination sit, read from the device.
+struct NaxaMap {
+    uchar a_k[8], a_row[8];
+    uchar b_k[16], b_row[16];
+    uchar c_col[16], c_row[16];
+    bool a_valid[8], b_valid[16], c_valid[16];
+};
+inline NaxaMap naxa_map() {
+    constexpr auto descriptor = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto ct_a = op.get_left_input_cooperative_tensor<half, half, float>();
+    auto ct_b = op.get_right_input_cooperative_tensor<half, half, float>();
+    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    NaxaMap map;
+    for (uint e = 0; e < 8; ++e) {
+        map.a_valid[e] = ct_a.is_valid_element(e);
+        const auto i = ct_a.get_multidimensional_index(e);
+        map.a_k[e] = uchar(i[0]);
+        map.a_row[e] = uchar(i[1]);
+    }
+    for (uint e = 0; e < 16; ++e) {
+        map.b_valid[e] = ct_b.is_valid_element(e);
+        const auto i = ct_b.get_multidimensional_index(e);
+        map.b_k[e] = uchar(i[0]);
+        map.b_row[e] = uchar(i[1]);
+        map.c_valid[e] = ct_c.is_valid_element(e);
+        const auto c = ct_c.get_multidimensional_index(e);
+        map.c_col[e] = uchar(c[0]);
+        map.c_row[e] = uchar(c[1]);
+    }
+    return map;
+}
+#endif
+
+template <uint BITS>
+kernel void nax_affine_gemm_t(device const uchar *weights [[buffer(0)]],
+                              device const half *input [[buffer(1)]],
+                              device float *output [[buffer(2)]],
+                              constant GemmParams &params [[buffer(3)]],
+                              uint2 tile [[threadgroup_position_in_grid]],
+                              uint thread_index [[thread_index_in_threadgroup]],
+                              uint simd_gid [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half staged[2 * NAXA_TILE];
+    const uint first_row = tile.x * NAX_BN;
+    const uint first_token = tile.y * NAXA_BM;
+    const uint columns = params.columns;
+    const uint steps = columns / 128;
+    const uint split = params.split;
+    const uint tile_tokens = min(NAXA_BM, params.tokens - first_token);
+    const uint sm = 16 * simd_gid;
+    const bool busy = sm < tile_tokens;
+    NaxaLoader<BITS> loader(weights, first_row + thread_index / 2, params.rows, thread_index % 2, steps,
+                            params.group);
+    threadgroup half *own = staged + (thread_index / 2) * NAXA_LD + 8 * (thread_index % 2);
+#if MATRIX_HAND_LAYOUT
+    const uint fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    device const half *x0 = input + ulong(first_token + min(sm + fm, tile_tokens - 1)) * columns + fn;
+    device const half *x1 = input + ulong(first_token + min(sm + fm + 8, tile_tokens - 1)) * columns + fn;
+    half4 a_now[4][2];
+    half4 a_next[4][2];
+#else
+    const NaxaMap map = naxa_map();
+#endif
+    float total[4][8];
+    float acc[4][8];
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < 4; ++j) {
+        _Pragma("clang loop unroll(full)")
+        for (uint e = 0; e < 8; ++e) {
+            total[j][e] = 0.0f;
+            acc[j][e] = 0.0f;
+        }
+    }
+    loader.fetch(0, params.group_shift);
+    loader.store(own);
+#if MATRIX_HAND_LAYOUT
+    if (busy) {
+        _Pragma("clang loop unroll(full)")
+        for (uint s = 0; s < 4; ++s) {
+            a_now[s][0] = *(device const half4 *)(x0 + 16 * s);
+            a_now[s][1] = *(device const half4 *)(x1 + 16 * s);
+        }
+    }
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the walk: group g's steps g, g + split, ... each as two stages of 64 k
+    uint g = 0;
+    uint b = 0;
+    uint h = 0;
+    uint k = 0;
+    const uint stages = 2 * steps;
+    for (uint stage = 0; stage < stages; ++stage) {
+        uint ng = g;
+        uint nb = b;
+        uint nh = h + 1;
+        if (nh == 2) {
+            nh = 0;
+            nb = b + split;
+            if (nb >= steps) {
+                ng = g + 1;
+                nb = ng;
+            }
+        }
+        const bool more = stage + 1 < stages;
+        const uint k_next = nb * 128 + nh * 64;
+        if (more) {
+            loader.fetch(k_next, params.group_shift);
+        }
+        if (busy) {
+            threadgroup const half *tile_now = staged + (stage & 1) * NAXA_TILE;
+#if MATRIX_HAND_LAYOUT
+            const uint kn = more ? k_next : k;
+            _Pragma("clang loop unroll(full)")
+            for (uint s = 0; s < 4; ++s) {
+                a_next[s][0] = *(device const half4 *)(x0 + kn + 16 * s);
+                a_next[s][1] = *(device const half4 *)(x1 + kn + 16 * s);
+            }
+            threadgroup const half *ws = tile_now + fm * NAXA_LD + fn;
+            _Pragma("clang loop unroll(full)")
+            for (uint s = 0; s < 4; ++s) {
+                half a[8];
+                _Pragma("clang loop unroll(full)")
+                for (uint c = 0; c < 4; ++c) {
+                    a[c] = a_now[s][0][c];
+                    a[4 + c] = a_now[s][1][c];
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0; j < 4; j += 2) {
+                    threadgroup const half *p0 = ws + (j * 16) * NAXA_LD + 16 * s;
+                    threadgroup const half *p1 = p0 + 16 * NAXA_LD;
+                    half b0[8];
+                    half b1[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (uint r = 0; r < 2; ++r) {
+                        const half4 u0 = *(threadgroup const half4 *)(p0 + r * 8 * NAXA_LD);
+                        const half4 u1 = *(threadgroup const half4 *)(p1 + r * 8 * NAXA_LD);
+                        _Pragma("clang loop unroll(full)")
+                        for (uint c = 0; c < 4; ++c) {
+                            b0[4 * r + c] = u0[c];
+                            b1[4 * r + c] = u1[c];
+                        }
+                    }
+                    naxa_mma(acc[j], acc[j + 1], a, b0, b1);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (uint s = 0; s < 4; ++s) {
+                a_now[s][0] = a_next[s][0];
+                a_now[s][1] = a_next[s][1];
+            }
+#else
+            _Pragma("clang loop unroll(full)")
+            for (uint s = 0; s < 4; ++s) {
+                half a[8];
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0; e < 8; ++e) {
+                    const uint token = first_token + min(sm + map.a_row[e], tile_tokens - 1);
+                    a[e] = map.a_valid[e] ? input[ulong(token) * columns + k + 16 * s + map.a_k[e]] : 0.0h;
+                }
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0; j < 4; j += 2) {
+                    half b0[8];
+                    half b1[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (uint e = 0; e < 8; ++e) {
+                        b0[e] = map.b_valid[e] ? tile_now[(j * 16 + map.b_row[e]) * NAXA_LD + 16 * s + map.b_k[e]]
+                                               : 0.0h;
+                        b1[e] = map.b_valid[8 + e]
+                            ? tile_now[(j * 16 + map.b_row[8 + e]) * NAXA_LD + 16 * s + map.b_k[8 + e]]
+                            : 0.0h;
+                    }
+                    naxa_mma(acc[j], acc[j + 1], a, b0, b1);
+                }
+            }
+#endif
+        }
+        // a group's last stage: its sum joins the total
+        if (!more || ng != g) {
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0; j < 4; ++j) {
+                _Pragma("clang loop unroll(full)")
+                for (uint e = 0; e < 8; ++e) {
+                    total[j][e] += acc[j][e];
+                    acc[j][e] = 0.0f;
+                }
+            }
+        }
+        if (more) {
+            loader.store(own + ((stage + 1) & 1) * NAXA_TILE);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        k = k_next;
+        g = ng;
+        b = nb;
+        h = nh;
+    }
+    if (!busy) {
+        return;
+    }
+#if MATRIX_HAND_LAYOUT
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < 4; ++j) {
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0; r < 2; ++r) {
+            const uint token = sm + fm + 8 * r;
+            const uint column = first_row + 16 * j + fn;
+            if (token < tile_tokens) {
+                device float *destination = output + ulong(first_token + token) * params.rows + column;
+                if (column + 4 <= params.rows) {
+                    *(device float4 *)destination = float4(total[j][4 * r + 0], total[j][4 * r + 1],
+                                                           total[j][4 * r + 2], total[j][4 * r + 3]);
+                } else {
+                    _Pragma("clang loop unroll(full)")
+                    for (uint c = 0; c < 4; ++c) {
+                        if (column + c < params.rows) {
+                            destination[c] = total[j][4 * r + c];
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < 4; j += 2) {
+        _Pragma("clang loop unroll(full)")
+        for (uint e = 0; e < 16; ++e) {
+            const uint token = sm + map.c_row[e];
+            const uint column = first_row + 16 * j + map.c_col[e];
+            if (map.c_valid[e] && token < tile_tokens && column < params.rows) {
+                output[ulong(first_token + token) * params.rows + column] = e < 8 ? total[j][e] : total[j + 1][e - 8];
+            }
+        }
+    }
+#endif
+}
+
+#define NAXA_INSTANCE(bits)                                                                         \
+    template [[host_name("nax_affine_gemm_b" #bits)]] kernel void nax_affine_gemm_t<bits>(          \
+        device const uchar *weights [[buffer(0)]], device const half *input [[buffer(1)]],        \
+        device float *output [[buffer(2)]], constant GemmParams &params [[buffer(3)]],            \
+        uint2 tile [[threadgroup_position_in_grid]],                                              \
+        uint thread_index [[thread_index_in_threadgroup]],                                        \
+        uint simd_gid [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]);
+NAXA_INSTANCE(2)
+NAXA_INSTANCE(3)
+NAXA_INSTANCE(4)
+NAXA_INSTANCE(5)
+NAXA_INSTANCE(6)
+NAXA_INSTANCE(8)
 
 // The step order's group count (TF-P02-077, owner decisions of 2026-11-14 and 2026-11-15): on a device whose matrix
 // unit adds a step's products one after another (the M4 class), a Q4_K or Q6_K row's K is four groups, group g two
@@ -4467,8 +4813,7 @@ struct NaxdShared<SPLIT, 8> {
     half left[SPLIT][8 * 32];
 };
 
-// The SIMD groups of a tile: `params.bits` names them (0 for SPLIT) except in the affine kernel, whose `bits` is the
-// codes' width.
+// The SIMD groups of a tile: `params.bits` names them (0 for SPLIT).
 #define NAXD_SIMD_GROUPS (params.bits == 0 ? SPLIT : params.bits)
 
 // `partial` keeps 16 token rows at either token count: off the hand layout a K group's 2 KB of it are the scratch its
@@ -5374,16 +5719,13 @@ template [[host_name("nax_decode_f16_s16")]] kernel void nax_decode_f16_t<16>(de
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]]);
-// The resident affine step (MLX 2-8 bit): the decode tile of `nax_gemm_h<MPP_FORMAT_AFFINE>`'s order. K is cut in
-// 128-wide steps, step b belongs to K group b % SPLIT, a group walks its steps in order in runs of 32 k from a zero
-// accumulator and the groups' sums meet in group order, which is exactly the prompt product's order for the same
-// SPLIT (`product_split`), so a row's bits do not depend on which of them ran. A lane's four codes of a run are
-// four of one 8-code chunk (`4 * kh` into it); the weight is the one `mpp_stage` forms, `half(fma(scale, code, bias))`.
-// BITS is the codes' width (one instance a width, so a chunk is read as words) and `params.group` the scale group;
-// SPLIT SIMD groups run it. A lane's chunk, and so its scale and bias, are the same for both halves `kh` of a run:
-// they are read once a run.
-#undef NAXD_SIMD_GROUPS
-#define NAXD_SIMD_GROUPS SPLIT
+// The resident affine step (MLX 2-8 bit): the decode tile of the prompt product's order (`nax_affine_gemm_t`). K is
+// cut in 128-wide steps, step b belongs to K group b % SPLIT (`product_split`, the prompt product's `params.split`), a
+// group walks its steps in order, each step four runs of 32 k, a run two 16 x 32 x 16 operations (`naxa_mma`; k 0-15,
+// then 16-31) into one accumulator from +0.0, and the groups' sums meet in group order from +0.0, so a row's bits do
+// not depend on which of the two ran it. A tile is 16 tokens by 32 weight rows; SPLIT SIMD groups, one a K group. On
+// the hand layout a lane's four codes of an operation are four of one 8-code chunk (`fn % 8` into chunk
+// `(k + fn) / 8`); the weight is the one the prompt product stages, `half(fma(scale, code, bias))`.
 template <uint SPLIT, uint BITS>
 kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                               device const half *input [[buffer(1)]],
@@ -5393,62 +5735,150 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                               uint thread_index [[thread_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]],
                               uint simd_gid [[simdgroup_index_in_threadgroup]]) {
-    NAXD_PROLOGUE
-    const uint group = params.group;
-    const uint header_bytes = 8 * (128 / group);
+    const uint simd_groups = SPLIT;
+    threadgroup NaxdShared<SPLIT, 16> naxd_shared;
+    threadgroup float(&partial)[SPLIT][16][32] = naxd_shared.partial;
+    const uint n0 = tile.x * 32;
+    const uint token0 = tile.y * 16;
+    const uint tokens_here = min(16u, params.tokens - token0);
+    const uint columns = params.columns;
+    const uint shift = ctz(params.group);
+    const uint header_bytes = 8 * (128u >> shift);
     const uint step_bytes = header_bytes + 16 * BITS;
     const uint steps_per_row = columns / 128;
+#if MATRIX_HAND_LAYOUT
+    const uint fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
+    const uint fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    uint a_row[2];
+    uint w_row[4];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        a_row[ri] = token0 + min(fm + 8 * ri, tokens_here - 1);
+        #pragma unroll
+        for (uint nn = 0; nn < 2; ++nn) {
+            w_row[nn * 2 + ri] = min(n0 + nn * 16 + fm + 8 * ri, params.rows - 1);
+        }
+    }
+#else
+    const NaxaMap map = naxa_map();
+#endif
     for (uint kgroup = simd_gid; kgroup < SPLIT; kgroup += simd_groups) {
-        NAXD_GROUP_START
+        float c0[8];
+        float c1[8];
+        #pragma unroll
+        for (uint e = 0; e < 8; ++e) {
+            c0[e] = 0.0f;
+            c1[e] = 0.0f;
+        }
         for (uint b = kgroup; b < steps_per_row; b += SPLIT) {
+#if MATRIX_HAND_LAYOUT
             device const uchar *step[4];
             #pragma unroll
             for (uint t = 0; t < 4; ++t) {
-                step[t] = weights + block_offset(w_row[t], b, steps_per_row, step_bytes,
-                                                 params.group_shift);
+                step[t] = weights + block_offset(w_row[t], b, steps_per_row, step_bytes, params.group_shift);
             }
+#endif
             #pragma unroll
             for (uint s = 0; s < 4; ++s) {
-                // the lane's chunk of this run (columns `s * 32 + 2 * fn` on), its scale and bias, for each row
-                const uint chunk = s * 4 + fn / 4;
-                const uint stored = (chunk % 2) * 8 + chunk / 2;
-                const uint pair = 2 * ((chunk * 8) / group);
-                ulong packed[4];
+#if MATRIX_HAND_LAYOUT
+                // the lane's two chunks of this run (one an operation), and their scale and bias, for each of its four
+                // weight rows: a scale group is at least 32 wide, so one run lies in one
+                ulong packed[2][4];
                 float scale[4];
                 float bias[4];
+                const uint pair = 2 * ((s * 32) >> shift);
                 #pragma unroll
                 for (uint t = 0; t < 4; ++t) {
-                    packed[t] = affine_chunk<BITS>(step[t] + header_bytes + stored * BITS);
                     device const float *header = (device const float *)step[t];
                     scale[t] = header[pair];
                     bias[t] = header[pair + 1];
-                }
-                #pragma unroll
-                for (uint kh = 0; kh < 2; ++kh) {
-                    NAXD_LOAD_A(b * 128 + s * 32 + kh * 4 + fn, kh)
                     #pragma unroll
-                    for (uint nn = 0; nn < 2; ++nn) {
+                    for (uint u = 0; u < 2; ++u) {
+                        const uint chunk = s * 4 + 2 * u + fn / 8;
+                        packed[u][t] = affine_chunk<BITS>(step[t] + header_bytes + ((chunk % 2) * 8 + chunk / 2) * BITS);
+                    }
+                }
+#endif
+                #pragma unroll
+                for (uint u = 0; u < 2; ++u) {
+                    const uint k0 = s * 32 + 16 * u;
+                    half a[8];
+                    half b0[8];
+                    half b1[8];
+#if MATRIX_HAND_LAYOUT
+                    #pragma unroll
+                    for (uint ri = 0; ri < 2; ++ri) {
+                        const half4 x = *(device const half4 *)(input + ulong(a_row[ri]) * columns + b * 128 + k0 + fn);
                         #pragma unroll
-                        for (uint ri = 0; ri < 2; ++ri) {
-                            const uint t = nn * 2 + ri;
-                            const uint at = (2 * kh + nn) * 8 + ri * 4;
-                            #pragma unroll
-                            for (uint j = 0; j < 4; ++j) {
-                                NAXD_B[at + j] = half(fma(
-                                    scale[t], float(affine_code<BITS>(packed[t], 4 * kh + j)), bias[t]));
+                        for (uint j = 0; j < 4; ++j) {
+                            a[4 * ri + j] = x[j];
+                        }
+                    }
+                    #pragma unroll
+                    for (uint t = 0; t < 4; ++t) {
+                        #pragma unroll
+                        for (uint j = 0; j < 4; ++j) {
+                            const half w =
+                                half(fma(scale[t], float(affine_code<BITS>(packed[u][t], fn % 8 + j)), bias[t]));
+                            if (t < 2) {
+                                b0[4 * t + j] = w;
+                            } else {
+                                b1[4 * (t - 2) + j] = w;
                             }
                         }
                     }
+#else
+                    #pragma unroll
+                    for (uint e = 0; e < 8; ++e) {
+                        const uint token = token0 + min(uint(map.a_row[e]), tokens_here - 1);
+                        a[e] = map.a_valid[e] ? input[ulong(token) * columns + b * 128 + k0 + map.a_k[e]] : 0.0h;
+                    }
+                    #pragma unroll
+                    for (uint e = 0; e < 16; ++e) {
+                        half w = 0.0h;
+                        if (map.b_valid[e]) {
+                            const uint row = min(n0 + map.b_row[e], params.rows - 1);
+                            device const uchar *step =
+                                weights + block_offset(row, b, steps_per_row, step_bytes, params.group_shift);
+                            const uint k = k0 + map.b_k[e];
+                            const uint chunk = k / 8;
+                            const ulong packed =
+                                affine_chunk<BITS>(step + header_bytes + ((chunk % 2) * 8 + chunk / 2) * BITS);
+                            device const float *header = (device const float *)step;
+                            const uint pair = 2 * (k >> shift);
+                            w = half(fma(header[pair], float(affine_code<BITS>(packed, k % 8)), header[pair + 1]));
+                        }
+                        if (e < 8) {
+                            b0[e] = w;
+                        } else {
+                            b1[e - 8] = w;
+                        }
+                    }
+#endif
+                    naxa_mma(c0, c1, a, b0, b1);
                 }
-                NAXD_RUN
             }
         }
-        NAXD_RESULT
+#if MATRIX_HAND_LAYOUT
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                partial[kgroup][fm + 8 * ri][fn + j] = c0[4 * ri + j];
+                partial[kgroup][fm + 8 * ri][16 + fn + j] = c1[4 * ri + j];
+            }
+        }
+#else
+        #pragma unroll
+        for (uint e = 0; e < 16; ++e) {
+            if (map.c_valid[e]) {
+                partial[kgroup][map.c_row[e]][map.c_col[e]] = e < 8 ? c0[e] : c1[e - 8];
+            }
+        }
+#endif
     }
     NAXD_EPILOGUE
 }
-#undef NAXD_SIMD_GROUPS
-#define NAXD_SIMD_GROUPS (params.bits == 0 ? SPLIT : params.bits)
 
 #define NAXD_AFFINE_INSTANCE(name, split, bits)                                                    \
     template [[host_name(name)]] kernel void nax_decode_affine_t<split, bits>(                     \
