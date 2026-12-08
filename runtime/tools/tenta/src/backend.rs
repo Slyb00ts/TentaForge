@@ -4256,17 +4256,41 @@ mod tests {
             prefill: true,
         };
         // one card, whatever the model
-        assert_eq!(busy_has_no_effect(Backend::Amd, (1, 1), (true, false), false), both);
-        assert_eq!(busy_has_no_effect(Backend::Amd, (1, 1), (true, true), false), both);
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (1, 1), (true, false), false),
+            both
+        );
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (1, 1), (true, true), false),
+            both
+        );
         // an in-process group: a recurrent (mixed) model's, and a Gemma 4 group whose seats rewind
-        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (false, false), false), both);
-        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (true, true), false), both);
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (2, 2), (false, false), false),
+            both
+        );
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (2, 2), (true, true), false),
+            both
+        );
         // another dense group whose seats rewind, and a span by layers (one rank over two cards), Gemma 4's too
-        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (true, false), false), none);
-        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 1), (true, true), false), none);
-        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 1), (true, false), false), none);
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (2, 2), (true, false), false),
+            none
+        );
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (2, 1), (true, true), false),
+            none
+        );
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (2, 1), (true, false), false),
+            none
+        );
         // a member across processes, Gemma 4's too
-        assert_eq!(busy_has_no_effect(Backend::Amd, (2, 2), (true, true), true), none);
+        assert_eq!(
+            busy_has_no_effect(Backend::Amd, (2, 2), (true, true), true),
+            none
+        );
     }
 
     /// **A backend's answer of the weights it uploads replaces the host's figure** (ABI 57): zero is the manifest's arena
