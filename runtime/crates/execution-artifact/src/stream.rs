@@ -2063,7 +2063,11 @@ pub fn stream_gguf_resident_metadata(
     ordered.sort_unstable_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
     let mut sources = Vec::with_capacity(ordered.len());
     for (at, span) in ordered.iter().enumerate() {
-        if at > 0 && ordered[at - 1].name == span.name {
+        if at
+            .checked_sub(1)
+            .and_then(|before| ordered.get(before))
+            .is_some_and(|before| before.name == span.name)
+        {
             return Err(refusal(&format!("{} is named twice", span.name)));
         }
         if block
