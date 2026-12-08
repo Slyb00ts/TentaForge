@@ -9238,7 +9238,7 @@ impl PendingLoad {
         // of another pool kind is refused, with no effect
         // **A move pool the bound cannot leave room for** (ADR-0050 role 20 `move-pool`) is refused
         // here by name, with no effect
-        if let Some(why) = super::precision::move_pool_refusal(plan, self.local_ranks()) {
+        if let Some(why) = super::precision::move_pool_refusal(plan) {
             return Ok(Err(why));
         }
         // **A key/value disk tier lies below the one byte budget's host store** (ABI 66 role
@@ -9562,19 +9562,17 @@ impl PendingLoad {
 
     /// **Caps a cut's one byte budget at the `P` the workspace names** (`POOL_ONE_BUDGET`), every
     /// other pool kind leaving it the card's free bytes.
-    /// **Promises the plan's move pool to KFD's bound, once** (ADR-0050 role 20): its bytes times the
-    /// cards this process registers its regions on (`register_region` registers a region on every
-    /// card), from the first cut until the regions register or the model goes. Nothing for a member
-    /// of a group across processes (its host registers no region with it) or a plan without a pool.
+    /// **Promises the plan's move pool to KFD's bound, once** (ADR-0050 role 20): its bytes, from the
+    /// first cut until the regions are lent or the model goes. The host lends the pool wherever this
+    /// backend offers group 44 (ABI 76, group 49 is declared beside it): one `GTT` allocation a chunk,
+    /// charged once however many cards it is mapped into. Nothing for a member of a group across
+    /// processes (its host lends no region from it) or a plan without a pool.
     fn promise_move_pool(&mut self) {
         if self.move_pool_promise.is_some() || self.member.is_some() {
             return;
         }
         if let Some(bytes) = super::precision::move_pool_of(self.plan.as_deref().unwrap_or(&[])) {
-            let cards = u64::try_from(self.local_ranks().max(1)).unwrap_or(1);
-            self.move_pool_promise = Some(crate::memory::system_bound::MovePoolPromise::new(
-                bytes.saturating_mul(cards),
-            ));
+            self.move_pool_promise = Some(crate::memory::system_bound::MovePoolPromise::new(bytes));
         }
     }
 

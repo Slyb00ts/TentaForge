@@ -116,6 +116,13 @@ pub enum MemoryKind {
     /// `evidence/TF-P02-104/amd-registered-store-evictions-20261208.md`), and a stock account's 8 MiB `RLIMIT_MEMLOCK`
     /// keeps `mlock` from holding them.
     HostStore,
+    /// **A region the backend lends the host** (ABI 76 group 49, ADR-0013 amendment of 2026-12-08 on lent regions): the
+    /// host's move pool chunks as system pages the driver allocates (`GTT`), mapped into the process through the render
+    /// node and into every card of the model at the same address, cached on both sides as [`Self::HostStore`] is (each
+    /// card's copy engine moves an image between its memory and them, the host reads and writes them between moves).
+    /// The kernel's reclaim never takes them, where the registered user pages of a host region it swapped out had KFD
+    /// evict every queue of the process.
+    HostRegion,
 }
 
 impl MemoryKind {
@@ -136,7 +143,7 @@ impl MemoryKind {
     /// is no free way to catch it in a language without variant reflection. Recorded as a gap
     /// rather than claimed a third time.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::HostData,
         Self::QueueRing,
         Self::QueueControl,
@@ -147,6 +154,7 @@ impl MemoryKind {
         Self::UserPages,
         Self::UserPagesCoherent,
         Self::HostStore,
+        Self::HostRegion,
     ];
 
     /// **Whether this kind lives in the card's own memory**, which is the split the placement plan
@@ -185,7 +193,7 @@ impl MemoryKind {
             Self::ContextSave => FLAG_VRAM | FLAG_WRITABLE | FLAG_NO_SUBSTITUTE,
             Self::UserPages => FLAG_USERPTR | FLAG_WRITABLE,
             Self::UserPagesCoherent => FLAG_USERPTR | FLAG_WRITABLE | FLAG_COHERENT | FLAG_UNCACHED,
-            Self::HostStore => FLAG_GTT | FLAG_WRITABLE,
+            Self::HostStore | Self::HostRegion => FLAG_GTT | FLAG_WRITABLE,
         }
     }
 
@@ -226,6 +234,7 @@ impl MemoryKind {
                 | Self::UserPages
                 | Self::UserPagesCoherent
                 | Self::HostStore
+                | Self::HostRegion
         )
     }
 }
@@ -946,6 +955,32 @@ impl MemoryBuffer {
                     map.n_success
                 ),
             )),
+        }
+    }
+
+    /// **Unmaps this allocation from a card [`Self::map_into_peer`] mapped it into** (ABI 76's lent regions): one
+    /// `UNMAP_MEMORY_FROM_GPU` naming `peer`'s `gpu_id`, after which the retention owner's own unmap and `FREE` can give
+    /// the allocation back. The caller asks it only once nothing the peer runs can still touch the memory (its copy
+    /// queue settled with no job naming the memory); an answer that is not one device unmapped leaves the mapping in a
+    /// state nothing here can name, so the caller then keeps the buffer for the life of the process.
+    pub(crate) fn unmap_from_peer(&self, peer: &NativeContext) -> io::Result<()> {
+        let device = [peer.gpu_id()];
+        let mut unmap = KfdIoctlMapMemoryArgs {
+            handle: self.placed.handle,
+            device_ids_array_ptr: device.as_ptr() as u64,
+            n_devices: 1,
+            n_success: 0,
+        };
+        match uapi::ioctl_entered(peer.kfd(), uapi::UNMAP_MEMORY_FROM_GPU, &mut unmap) {
+            Entered::Returned if unmap.n_success == 1 => Ok(()),
+            Entered::Returned => Err(io::Error::other(format!(
+                "UNMAP_MEMORY_FROM_GPU from a peer card unmapped {} devices",
+                unmap.n_success
+            ))),
+            Entered::Failed { errno } => Err(io::Error::other(format!(
+                "UNMAP_MEMORY_FROM_GPU from a peer card refused: errno={errno} n_success={}",
+                unmap.n_success
+            ))),
         }
     }
 
@@ -3946,7 +3981,8 @@ mod tests {
                 | MemoryKind::DeviceData
                 | MemoryKind::QueueEop
                 | MemoryKind::ContextSave
-                | MemoryKind::HostStore => 0,
+                | MemoryKind::HostStore
+                | MemoryKind::HostRegion => 0,
             };
             assert_eq!(arguments.mmap_offset, expected, "{kind:?}");
             assert_eq!(kind.registered_user_pages(), expected != 0, "{kind:?}");
@@ -4337,7 +4373,8 @@ mod tests {
                 | MemoryKind::QueueControl
                 | MemoryKind::UserPages
                 | MemoryKind::UserPagesCoherent
-                | MemoryKind::HostStore => false,
+                | MemoryKind::HostStore
+                | MemoryKind::HostRegion => false,
                 MemoryKind::DeviceCode
                 | MemoryKind::DeviceData
                 | MemoryKind::QueueEop
@@ -5053,6 +5090,7 @@ mod tests {
             (MemoryKind::UserPages, false),
             (MemoryKind::UserPagesCoherent, false),
             (MemoryKind::HostStore, true),
+            (MemoryKind::HostRegion, true),
         ] {
             let (owner, scripted) = (owner(), ScriptedNativeCalls::default());
             let built = allocate(&owner, &scripted, PAGE + 1, kind).expect("an allocation");

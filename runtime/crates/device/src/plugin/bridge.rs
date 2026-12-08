@@ -7353,6 +7353,9 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         // and prompt chunk runs: a run's count crosses on a refusal, which a reply frame does not carry (ABI 72)
         blob.predicates &=
             !(1_u64 << crate::plugin::groups::CapabilityPredicate::PromptChunkRun.bit());
+        // and lent regions: a lent region is a group 44 region, absent over the bridge (ABI 76)
+        blob.predicates &=
+            !(1_u64 << crate::plugin::groups::CapabilityPredicate::RegionLending.bit());
         if let Some(context) = self
             .device_contexts
             .get_mut(&(device.0.raw, device.0.generation))
@@ -9587,6 +9590,16 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         Err(transfer_async_absent(GroupFunction::UnregisterRegion))
     }
 
+    fn lend_region(&mut self, _workspace: &SeatContextRepr, _bytes: u64) -> PluginResult<u64> {
+        // a lost worker answers as itself, an alive one that the group is absent (ABI 76)
+        self.admit_local(GroupFunction::LendRegion)?;
+        Err(PluginRefusal::CapabilityWithoutFunction {
+            group: crate::plugin::groups::FunctionGroup::RegionLending,
+            function: GroupFunction::LendRegion,
+            capability: "region-lending (never over the worker bridge)",
+        })
+    }
+
     fn transfer_region(
         &mut self,
         _workspace: &SeatContextRepr,
@@ -9597,7 +9610,7 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
         Err(transfer_async_absent(GroupFunction::PollTransfer))
     }
 
-    fn lend_region(
+    fn region_writer(
         &mut self,
         _workspace: &SeatContextRepr,
         _region: u64,

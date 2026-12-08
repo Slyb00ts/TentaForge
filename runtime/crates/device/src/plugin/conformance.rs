@@ -351,11 +351,16 @@ pub enum ConformanceCheck {
     /// worker bridge's two ends admit every shape before a backend is called, so a backend cannot fail this half; it
     /// holds that no hosting mode lets a hostile block through.
     ShapeLayerKindsAreAdmitted,
+    /// **Check 63 (ABI 76): region lending follows its declaration.** With `model-artifact-load`, `model-execution-state`,
+    /// `prefix-transfer`, `prefix-transfer-async` and `region-lending` declared (in process; the bridge declares the group
+    /// absent), `lend_region` of a well-formed size refuses a seat context naming no workspace, never fencing; with any
+    /// undeclared the host refuses it as an undeclared capability.
+    RegionLendingFollowsDeclaration,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 62] = [
+    pub const ALL: [Self; 63] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -461,6 +466,8 @@ impl ConformanceCheck {
         Self::PromptChunkRunAnswersTheChunks,
         // Check 62, appended in its turn (ABI 75).
         Self::ShapeLayerKindsAreAdmitted,
+        // Check 63, appended in its turn (ABI 76).
+        Self::RegionLendingFollowsDeclaration,
     ];
 
     #[must_use]
@@ -544,6 +551,7 @@ impl ConformanceCheck {
             Self::PromptChunkRunFollowsDeclaration => "prompt-chunk-run-follows-declaration",
             Self::PromptChunkRunAnswersTheChunks => "prompt-chunk-run-answers-the-chunks",
             Self::ShapeLayerKindsAreAdmitted => "shape-layer-kinds-are-admitted",
+            Self::RegionLendingFollowsDeclaration => "region-lending-follows-declaration",
         }
     }
 
@@ -893,6 +901,13 @@ impl ConformanceCheck {
                 "that a run's chunks are written. The suite loads no model, so the word is refused for its seat before the \
                  backend is reached. What IS checked: that it follows the declaration and that nothing fences (ADR-0013 \
                  amendment of 2026-12-04 on the prompt chunk run).",
+            ),
+            Self::RegionLendingFollowsDeclaration => Some(
+                "that a lent region's memory is out of the system's reclaim, mapped into every card, and given back at its \
+                 unregister. The suite loads no model, so the word is refused for its seat before the backend is reached. \
+                 What IS checked: that it follows the declaration and that nothing fences. The device crate's own tests \
+                 lend, move through and give back a region of the fixture, and each backend that declares the predicate \
+                 keeps a card test of a lent region's round trip (ADR-0013 amendment of 2026-12-08 on lent regions).",
             ),
             Self::ShapeLayerKindsAreAdmitted => Some(
                 "that a backend cuts or prices a layer by its own kind. The suite loads no model; what IS checked is the \
@@ -1269,7 +1284,7 @@ impl ConformanceWorld {
             // bits twelve and fourteen because group 31's presence is `WhenAllDeclared` over the
             // three: the fixture runs the chunks of several seats in one call.
             expected_predicates:
-                0b1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
+                0b10_1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
             // Bit thirty-three is ABI 31's speech window, declared beside bits twelve and fourteen
             // because group 32's presence is `WhenAllDeclared` over the three: the fixture runs a
             // deterministic encoder and cross-attends to its product.
@@ -1311,6 +1326,8 @@ impl ConformanceWorld {
             // `SampledPickRepr::of_row`, which reads a capped row.
             // Bit fifty-nine is ABI 72's prompt chunk run, declared beside bit thirty-two: the fixture writes a seat's
             // consecutive chunks as its `prefill_rows` would, one after another, stopping at the first that fails.
+            // Bit sixty-one is ABI 76's lent regions, declared beside bit fifty: the fixture lends zeroed heap pages of
+            // its own and frees them at their unregister.
             // Discovery, memory-and-copy and some core-inference profile: bits zero, one and three
             // of `ComplianceScopeFlags`.
             expected_scopes: 0b0000_1011,
@@ -7830,6 +7847,7 @@ fn run_held<B>(
                 & !(1 << CapabilityPredicate::TensorGraphAsync.bit())
                 & !(1 << CapabilityPredicate::ChainedSampled.bit())
                 & !(1 << CapabilityPredicate::PromptChunkRun.bit())
+                & !(1 << CapabilityPredicate::RegionLending.bit())
         }
     };
     record(
@@ -9718,6 +9736,35 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::ShapeLayerKindsAreAdmitted,
         outcome: layer_kinds_outcome,
+        not_applicable: None,
+    });
+    // **Check 63 (ABI 76)**: a well-formed lend on a seat context naming no workspace, absent over the bridge whatever
+    // the plugin declares.
+    let lending_outcome = {
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let answer = adapter.lend_region(&seat, 4096);
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::ModelExecutionState.bit())
+            | (1 << CapabilityPredicate::PrefixTransfer.bit())
+            | (1 << CapabilityPredicate::PrefixTransferAsync.bit())
+            | (1 << CapabilityPredicate::RegionLending.bit());
+        serving_support_follows_declaration(
+            expected_predicates & mask == mask,
+            &answer,
+            adapter.terminally_fenced(),
+        )
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::RegionLendingFollowsDeclaration,
+        outcome: lending_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

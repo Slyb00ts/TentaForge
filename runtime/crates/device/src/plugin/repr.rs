@@ -2440,6 +2440,60 @@ impl TransferAnswerRepr {
 /// **The most segments one move names**, whatever a backend answers (ABI 54).
 pub const TRANSFER_MAX_SEGMENTS: u64 = 64;
 
+/// **A region the backend lent the host (ABI 76, group 49)**: `lend_region`'s answer, the region's id (a group 44 id from
+/// then on), the host address of its first byte and its bytes.
+///
+/// ```text
+/// offset  width  field
+/// 0       8      struct_size
+/// 8       8      region
+/// 16      8      address
+/// 24      8      bytes
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct LentRegionRepr {
+    pub struct_size: usize,
+    pub region: u64,
+    pub address: u64,
+    pub bytes: u64,
+}
+
+impl LentRegionRepr {
+    /// What the host writes before the call, so an answer the backend never wrote is refused.
+    pub const UNWRITTEN: Self = Self {
+        struct_size: 0,
+        region: u64::MAX,
+        address: 0,
+        bytes: 0,
+    };
+
+    /// **The answer's own admission, on both sides of the boundary**: its size, a nonzero address that is a multiple of
+    /// `alignment` (group 44's, a power of two) and of a transfer page, and exactly the `asked` bytes.
+    pub fn admit(&self, asked: u64, alignment: u64) -> PluginResult<()> {
+        let malformed = || PluginRefusal::MalformedBuffer {
+            function: GroupFunction::LendRegion,
+        };
+        crate::plugin::version::admit_struct_size(
+            "LentRegionRepr",
+            std::mem::size_of::<Self>(),
+            self.struct_size,
+        )
+        .map_err(|_| malformed())?;
+        let page = crate::plugin::ffi::TRANSFER_PAGE_BYTES as u64;
+        if self.address == 0
+            || alignment == 0
+            || !self.address.is_multiple_of(alignment)
+            || !self.address.is_multiple_of(page)
+            || self.bytes != asked
+            || self.address.checked_add(self.bytes).is_none()
+        {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+}
+
 /// **What a model's asynchronous moves may be (ABI 54, group 44)**: the transfers in flight at once (at least two: one each
 /// way), the alignment of a region's address and length (a power of two, at least 4 KiB), the segments a move names (at most
 /// [`TRANSFER_MAX_SEGMENTS`]), the largest segment, the most bytes registered at once and (ABI 60) the windows of one import

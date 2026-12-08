@@ -3932,6 +3932,18 @@ impl AmdBackend {
         unsafe { model.register_region(address, bytes) }
     }
 
+    /// **ABI 76 `lend_region`**: a region of driver-owned memory, mapped into every card of the model,
+    /// answered as its id and host address.
+    pub fn lend_region(
+        &mut self,
+        workspace: &SeatContextRepr,
+        bytes: u64,
+    ) -> AmdPluginResult<(u64, u64)> {
+        let model = self.transfer_model(workspace, GroupFunction::LendRegion)?;
+        model.advance_transfers();
+        model.lend_region(bytes)
+    }
+
     /// **ABI 54 `unregister_region`**.
     pub fn unregister_region(
         &mut self,

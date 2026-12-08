@@ -3779,6 +3779,19 @@ impl ExecutionFront {
             })
     }
 
+    /// **A region of the backend's own memory** (ABI 76, group 49): `bytes` the backend allocates where the system's
+    /// reclaim never takes them, answered as a group 44 region's id; [`Self::unregister_region`] gives it back once
+    /// nothing else holds it.
+    pub fn lend_region(
+        &self,
+        workspace: &crate::plugin::repr::SeatContextRepr,
+        bytes: u64,
+    ) -> PluginResult<u64> {
+        self.session.call(GroupFunction::LendRegion, |adapter| {
+            adapter.lend_region(workspace, bytes)
+        })
+    }
+
     /// **Runs `use_bytes` over a region's bytes** (ABI 54): `BUSY` while a move in flight names the region.
     pub fn with_transfer_region<T>(
         &self,
@@ -3792,13 +3805,13 @@ impl ExecutionFront {
     }
 
     /// **Lends a registered region to one writer** (ABI 54): `BUSY` while a move names it or a reader holds it.
-    pub fn lend_region(
+    pub fn region_writer(
         &self,
         workspace: &crate::plugin::repr::SeatContextRepr,
         region: u64,
     ) -> PluginResult<crate::plugin::ffi::RegionWriter> {
         self.session.call(GroupFunction::PollTransfer, |adapter| {
-            adapter.lend_region(workspace, region)
+            adapter.region_writer(workspace, region)
         })
     }
 

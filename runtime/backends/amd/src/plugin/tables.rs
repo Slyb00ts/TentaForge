@@ -1982,6 +1982,37 @@ extern "C" fn unregister_region(workspace: *const SeatContextRepr, region: u64) 
     })
 }
 
+/// **ABI 76 `lend_region`**: driver-owned memory lent to the host as a group 44 region.
+extern "C" fn lend_region(
+    workspace: *const SeatContextRepr,
+    bytes: u64,
+    out: *mut tenta_device::plugin::repr::LentRegionRepr,
+) -> Status {
+    core_ffi::guard(|| {
+        let workspace = match transfer_workspace(workspace) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if bytes == 0 || !ffi::can_write(out) {
+            return Status::INVALID;
+        }
+        match on_model(workspace.model.0.raw, |backend| {
+            backend.lend_region(&workspace, bytes)
+        }) {
+            Ok((region, address)) => answer(
+                out,
+                tenta_device::plugin::repr::LentRegionRepr {
+                    struct_size: std::mem::size_of::<tenta_device::plugin::repr::LentRegionRepr>(),
+                    region,
+                    address,
+                    bytes,
+                },
+            ),
+            Err(refusal) => refusal.status(),
+        }
+    })
+}
+
 /// A move's segments, bounded before a descriptor is copied.
 fn transfer_segments(
     function: GroupFunction,
@@ -2335,6 +2366,15 @@ extern "C" fn prefill_chunk_run(
         };
         status
     })
+}
+
+/// The region lending group (ABI 76 group 49): the move pool's chunks in driver-owned memory.
+#[must_use]
+pub fn region_lending_table() -> tenta_device::plugin::api::RegionLendingApi {
+    tenta_device::plugin::api::RegionLendingApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::RegionLendingApi>(),
+        lend_region: Some(lend_region),
+    }
 }
 
 /// The prompt chunk run group (ABI 72 group 48): one seat's chunks in one word, a lone prompt's pairs of whole chunks
@@ -4883,6 +4923,9 @@ pub fn tables() -> PluginTables {
         // ABI 54 group 44: prefix and seat images moved by each card's copy engine straight
         // between the cards and registered host regions, enqueued and collected.
         prefix_transfer_async: OptionalApiTable::present(prefix_transfer_async_table()),
+        // ABI 76 group 49: the host's move pool lent from driver-owned memory, out of the kernel's
+        // reclaim (a registered region swapped out had KFD evict every queue of the process).
+        region_lending: OptionalApiTable::present(region_lending_table()),
         // ABI 66 group 46: the directory a load makes its own unnamed disk files in (the
         // key/value disk tier's, plan role 21).
         disk_directory: OptionalApiTable::present(disk_directory_table()),

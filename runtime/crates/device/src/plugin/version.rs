@@ -638,7 +638,16 @@ use std::fmt;
 /// on both sides; `ModelShapeRepr::is_exactly` compares it. The worker bridge carries the block. Conformance check 62
 /// `shape-layer-kinds-are-admitted` (62 checks); no table size, group or opcode changes (`PluginTables` 2392 bytes, 136
 /// opcodes); ABI 74 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 75;
+///
+/// Version 76 (ADR-0013 amendment of 2026-12-08 on lent regions) appends the optional group 49 `RegionLending`
+/// (predicate `region-lending`, bit 61, declared only beside `prefix-transfer-async`) with one word, `lend_region`
+/// (id 650): the backend allocates a group 44 region of memory the system's reclaim never takes, mapped into every card
+/// of the model, and answers a `LentRegionRepr` (its id, the host address of its first byte, its bytes); group 44's
+/// `unregister_region` gives it back, and a backend never frees one on its own. The host lends its move pool so where the
+/// group is present and registers its own pages elsewhere. No bridge opcode: a worker-hosted plugin declares the group
+/// absent. `PluginTables` grows 2392 -> 2416; conformance check 63 `region-lending-follows-declaration` (63 checks), 136
+/// opcodes; ABI 75 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 76;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

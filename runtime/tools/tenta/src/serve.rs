@@ -4092,13 +4092,15 @@ fn move_pool_line(
     };
     format!(
         "tenta serve move_pool model={model} share={} planned={} reserved={} chunks={} staging={} \
-         touched_ms={:.1} registered_ms={:.1} cut_by={} memory_budget={}{refused}",
+         memory={} touched_ms={:.1} registered_ms={:.1} cut_by={} memory_budget={}{refused}",
         pool.share,
         planned.map_or_else(|| "none".to_owned(), |bytes| bytes.to_string()),
         pool.reserved,
         pool.chunks,
         // the pool past the memory tier's budget: a disk's staging (DISK_STAGING_CHUNKS), the reads' and streams' chunks
         pool.reserved.saturating_sub(pool.memory_budget),
+        // the backend's own memory (ABI 76's lent regions) or the host's pages registered with it
+        if pool.lent { "lent" } else { "host" },
         pool.touched.as_secs_f64() * 1e3,
         pool.registered.as_secs_f64() * 1e3,
         pool.cut_by

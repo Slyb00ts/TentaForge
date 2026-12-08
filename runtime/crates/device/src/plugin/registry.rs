@@ -218,6 +218,10 @@ fn declares(
         CapabilityPredicate::PromptChunkRun => {
             capabilities.prompt_chunk_run && capabilities.batched_prefill
         }
+        // A lent region is a group 44 region: declared only beside it (ABI 76).
+        CapabilityPredicate::RegionLending => {
+            capabilities.region_lending && capabilities.prefix_transfer_async
+        }
         // The greedy verify word answers what the verify word checks, in the group that answers
         // picks: declared only with both (ABI 33).
         CapabilityPredicate::GreedyVerify => {

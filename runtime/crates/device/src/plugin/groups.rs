@@ -204,6 +204,11 @@ pub enum FunctionGroup {
     /// that one chunk after the ones before it, so a backend may keep its prompt passes on the device behind one another.
     /// Group 45 stays reserved for the layer-cut prompt pass the owner approved on 2026-11-21.
     PromptChunkRun = 48,
+    /// **Regions the backend lends the host (ABI 76, ADR-0013 amendment of 2026-12-08 on lent regions).** `lend_region`
+    /// answers a group 44 region whose memory the backend allocated where the system's reclaim never takes it (AMD: KFD
+    /// `GTT`, mapped into every card of the model), its id and the host address of its first byte; group 44's
+    /// `unregister_region` gives it back. A backend that does not declare it is lent the host's own memory, as before.
+    RegionLending = 49,
 }
 
 /// What makes a group present.
@@ -532,6 +537,10 @@ capability_predicates! {
     /// lands, a lookup at a handle's end) for every model of that device whose layers name a window. A worker-hosted
     /// plugin carries it in its capability word as any other bit.
     PrefixAtOwnEnd = 60 => "prefix-at-own-end",
+    /// Regions the backend lends the host (ABI 76, ADR-0013 amendment of 2026-12-08 on lent regions): `lend_region` in
+    /// group 49, mandatory under it and declared only beside `prefix-transfer-async`. A plugin that declares it absent
+    /// is handed regions of the host's own memory through `register_region`; a worker-hosted plugin declares it absent.
+    RegionLending = 61 => "region-lending",
 }
 
 impl fmt::Display for CapabilityPredicate {
@@ -893,6 +902,8 @@ pub enum GroupFunction {
     CollectGraph = 632,
     // The prompt chunk run's decade (ABI 72; the 610s stay group 45's).
     PrefillChunkRun = 640,
+    // The region lending decade (ABI 76).
+    LendRegion = 650,
 }
 
 impl GroupFunction {
@@ -1119,6 +1130,7 @@ impl GroupFunction {
             Self::PollGraph => "poll_graph",
             Self::CollectGraph => "collect_graph",
             Self::PrefillChunkRun => "prefill_chunk_run",
+            Self::LendRegion => "lend_region",
         }
     }
 
@@ -1472,6 +1484,8 @@ impl GroupFunction {
             Self::CollectGraph => DrainingAdmission::Drain,
             // A run of prompt chunks is new work, as `prefill_rows` is.
             Self::PrefillChunkRun => DrainingAdmission::NewWork,
+            // A lent region is new memory, as a registered one is.
+            Self::LendRegion => DrainingAdmission::NewWork,
         }
     }
 
@@ -1601,7 +1615,7 @@ const CORE_ENTRY: GroupEntry = PLUGIN_FUNCTION_GROUPS[0];
 /// this to decide what a declaration must contain, the bridge reads it to decide what may be
 /// called, the conformance suite reads it to decide what to exercise, and the ABI contract artifact
 /// is printed from it. There is no second copy to drift.
-pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 48] = [
+pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 49] = [
     GroupEntry {
         group: FunctionGroup::Core,
         name: "core",
@@ -2468,5 +2482,22 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 48] = [
             label: "model-artifact-load and model-execution-state and batched-prefill and prompt-chunk-run",
         },
         functions: &[GroupFunction::PrefillChunkRun],
+    },
+    GroupEntry {
+        group: FunctionGroup::RegionLending,
+        name: "region-lending",
+        scope: "lend_region: a group 44 region whose memory the backend allocated where the system's reclaim never takes it, mapped into every card of the model, answered as its id and the host address of its first byte; group 44's unregister_region gives it back (ADR-0013 amendment of 2026-12-08 on lent regions)",
+        // **Group 44's four predicates and its own**: a lent region is a group 44 region.
+        presence: GroupPresence::WhenAllDeclared {
+            predicates: &[
+                CapabilityPredicate::ModelArtifactLoad,
+                CapabilityPredicate::ModelExecutionState,
+                CapabilityPredicate::PrefixTransfer,
+                CapabilityPredicate::PrefixTransferAsync,
+                CapabilityPredicate::RegionLending,
+            ],
+            label: "model-artifact-load, model-execution-state, prefix-transfer, prefix-transfer-async and region-lending",
+        },
+        functions: &[GroupFunction::LendRegion],
     },
 ];

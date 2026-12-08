@@ -114,10 +114,21 @@ fn header_refusal(error: HeaderIo<AmdPluginRefusal>) -> AmdPluginRefusal {
 }
 
 /// **A registered region's registration on each card**: one `MemoryBuffer` a card that transfers,
-/// in rank order (the book holds the region's id, host address and bytes).
+/// in rank order (the book holds the region's id, host address and bytes). **A region the backend
+/// lent** (ABI 76): its one `GTT` allocation, on the first card, mapped into every other card of the
+/// model at the same address (`peers`).
 #[derive(Debug)]
 struct RegionCards {
     cards: Vec<MemoryBuffer>,
+    /// The address each card that transfers reads the region at, in rank order.
+    card_vas: Vec<u64>,
+    /// **The cards a lent region's allocation is mapped into past its own** (ABI 76), unmapped at its
+    /// give-back before the allocation retires.
+    peers: Vec<crate::submit::NativeContext>,
+    /// **Whether the region is the backend's memory lent to the host** (ABI 76): never given back but
+    /// by its unregister, so a released model keeps it mapped for the process (the host may still
+    /// hold it as a reader).
+    lent: bool,
     /// **A registration given back and not retired yet** (A1 review M4): each card's retention owner
     /// and the card address its unit sits at. The region answers `BUSY` to its unregister until every
     /// one has retired, so the host never unmaps pages a card still maps.
@@ -132,6 +143,22 @@ struct RegionCards {
 // the thread that made them; the host pages are the host's, reached only by the model's words, which
 // the executor's one lock serialises.
 unsafe impl Send for RegionCards {}
+
+impl Drop for RegionCards {
+    fn drop(&mut self) {
+        // **a lent region outlives its model** (ABI 76): the host frees no lent memory and gives it
+        // back only through its unregister, which a released model can no longer answer. The adapter
+        // gives every lent region back before the model's last workspace goes and refuses that
+        // release while anything still holds one, so a region reaches this drop only where its
+        // give-back was held for good (a peer's unmap that was not certain) or the host broke the
+        // contract: the allocation is kept for the process, never unmapped, never retired.
+        if self.lent {
+            for card in self.cards.drain(..) {
+                std::mem::forget(card);
+            }
+        }
+    }
+}
 
 /// **A model's regions and moves** (ABI 54 group 44): the shared book, and each region's
 /// registration on the cards.
@@ -191,8 +218,8 @@ impl AsyncTransfers {
             bytes,
             self.cards
                 .get(&region)
-                .and_then(|cards| cards.cards.get(card))
-                .map(MemoryBuffer::va),
+                .and_then(|cards| cards.card_vas.get(card))
+                .copied(),
             offset,
         )
     }
@@ -1207,6 +1234,35 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
             .get(&id)
             .map_or(0, |region| region.bytes);
         let addresses: Vec<u64> = cards.iter().map(MemoryBuffer::va).collect();
+        self.hold_region_on_cards(id, &addresses, bytes);
+        self.transfers.cards.insert(
+            id,
+            RegionCards {
+                cards,
+                card_vas: addresses,
+                peers: Vec::new(),
+                lent: false,
+                retiring: Vec::new(),
+            },
+        );
+    }
+
+    fn give_back_cards(&mut self, id: u64) -> AmdPluginResult<()> {
+        self.give_back_region_cards(id)
+    }
+
+    fn registrable(&self) -> Option<u64> {
+        crate::memory::system_bound::registrable()
+    }
+
+    fn region_cards(&self) -> u64 {
+        self.region_card_count()
+    }
+}
+
+impl LoadedModel {
+    /// **Every card's copy queue resolves region `id` at its own address** (`addresses`, rank order).
+    fn hold_region_on_cards(&mut self, id: u64, addresses: &[u64], bytes: u64) {
         let engines = self
             .transfer_cards()
             .into_iter()
@@ -1217,19 +1273,107 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
                 | ResidentEngine::Vision(_)
                 | ResidentEngine::PostNorm(_) => None,
             });
-        for (transfer, address) in engines.zip(addresses) {
+        for (transfer, address) in engines.zip(addresses.iter().copied()) {
             transfer.hold_region(id, address, bytes);
         }
+    }
+
+    /// **`lend_region`** (ABI 76, group 49; ADR-0013 amendment of 2026-12-08 on lent regions): `bytes`
+    /// (whole pages) of driver-owned system memory (`GTT`, [`MemoryKind::HostRegion`]) allocated on
+    /// the model's first card that transfers, mapped into the process and that card at one address and
+    /// into every other card of the model at the same address, kept as a group 44 region; answers its
+    /// id and that address. The kernel's reclaim never takes the pages, so memory pressure never has
+    /// KFD evict the process's queues over them (a registered host region's could:
+    /// `evidence/TF-P02-104/amd-registered-store-evictions-20261208.md`). The memory stays mapped until
+    /// [`Self::unregister_region`] answered `OK`, or for the process where the model goes first. A
+    /// refusal allocates nothing.
+    pub fn lend_region(&mut self, bytes: u64) -> AmdPluginResult<(u64, u64)> {
+        let malformed = AmdPluginRefusal::MalformedStepPayload;
+        if bytes == 0 || !bytes.is_multiple_of(TRANSFER_ALIGNMENT) {
+            return Err(malformed("a lent region that is not whole pages"));
+        }
+        let contexts: Vec<crate::submit::NativeContext> = self
+            .cards()
+            .filter_map(|engine| match engine {
+                ResidentEngine::Mixed(engine) => Some(engine.transfer_context()),
+                ResidentEngine::Dense(engine) => Some(engine.transfer_context()),
+                ResidentEngine::Whisper(_)
+                | ResidentEngine::Vision(_)
+                | ResidentEngine::PostNorm(_) => None,
+            })
+            .collect();
+        let Some((first, peers)) = contexts.split_first() else {
+            return Err(malformed("a region for a model that moves no image"));
+        };
+        if self.member.is_some() {
+            return Err(malformed("a region for a model that moves no image"));
+        }
+        // KFD's bound of system memory: one allocation, charged once whatever cards it is mapped into
+        // (a peer's map takes no system memory of its own)
+        if let Err(error) = crate::memory::system_bound::admit(bytes, 1) {
+            eprintln!("tenta-backend-amd lend_region refused bytes={bytes} cause=\"{error}\"");
+            return Err(AmdPluginRefusal::TransferPending(format!(
+                "the region could not be lent: {error}"
+            )));
+        }
+        let buffer = MemoryBuffer::allocate(first, bytes, crate::memory::MemoryKind::HostRegion)
+            .map_err(|error| {
+                if crate::memory::system_bound::refused_by_kfd(&error) {
+                    crate::memory::system_bound::learn_from_refusal();
+                }
+                eprintln!("tenta-backend-amd lend_region refused bytes={bytes} cause=\"{error}\"");
+                AmdPluginRefusal::TransferPending(format!("the region could not be lent: {error}"))
+            })?;
+        let mut mapped: Vec<crate::submit::NativeContext> = Vec::with_capacity(peers.len());
+        for peer in peers {
+            if let Err(error) = buffer.map_into_peer(peer) {
+                eprintln!(
+                    "tenta-backend-amd lend_region refused bytes={bytes} peer={} cause=\"{error}\"",
+                    peer.gpu_id()
+                );
+                // the peers mapped already, and the peer whose map failed (its state is not certain),
+                // are unmapped and the allocation given back; an unmap that is not certain keeps it
+                // for the process, since KFD refuses to free an object still mapped anywhere
+                let unmapped = mapped
+                    .iter()
+                    .chain(std::iter::once(peer))
+                    .filter(|card| buffer.unmap_from_peer(card).is_err())
+                    .count()
+                    == 0;
+                if !unmapped {
+                    std::mem::forget(buffer);
+                }
+                return Err(AmdPluginRefusal::TransferPending(format!(
+                    "the region could not be mapped into every card: {error}"
+                )));
+            }
+            mapped.push(peer.clone());
+        }
+        // the model's move pool promised to KFD's bound is taken off by the one allocation's bytes
+        if let Some(promise) = self.move_pool_promise.as_mut() {
+            promise.redeem(bytes);
+        }
+        let address = buffer.va();
+        let id = self.transfers.book.add_region(address, bytes);
+        let addresses = vec![address; contexts.len()];
+        self.hold_region_on_cards(id, &addresses, bytes);
         self.transfers.cards.insert(
             id,
             RegionCards {
-                cards,
+                cards: vec![buffer],
+                card_vas: addresses,
+                peers: mapped,
+                lent: true,
                 retiring: Vec::new(),
             },
         );
+        Ok((id, address))
     }
 
-    fn give_back_cards(&mut self, id: u64) -> AmdPluginResult<()> {
+    /// **Region `id`'s registration given back on every card** (`RegionWords::give_back_cards`): a
+    /// registered region's card registrations, a lent region's peer maps and then its allocation,
+    /// answering once every card retired them.
+    fn give_back_region_cards(&mut self, id: u64) -> AmdPluginResult<()> {
         let busy = |why: String| Err(AmdPluginRefusal::TransferPending(why));
         let registered = self
             .transfers
@@ -1268,6 +1412,23 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
             if !quiescent {
                 return busy(format!("a card is not quiescent to give region {id} back"));
             }
+            // a lent region's peers first (no job of any card names it: settled above), so its own
+            // card's unmap and FREE can retire it; a peer whose unmap is uncertain holds it for good
+            while let Some(peer) = region.peers.last() {
+                let unmapped = region.cards.first().map(|card| card.unmap_from_peer(peer));
+                if let Some(Err(error)) = unmapped {
+                    eprintln!(
+                        "tenta-backend-amd unregister_region held region={id} peer={} cause=\"{error}\"",
+                        peer.gpu_id()
+                    );
+                    self.transfers.book.hold(&[id]);
+                    return busy(format!(
+                        "region {id} could not be unmapped from a card: {error}"
+                    ));
+                }
+                region.peers.pop();
+            }
+            let lent = std::mem::replace(&mut region.lent, false);
             for card in region.cards.drain(..) {
                 region
                     .retiring
@@ -1284,6 +1445,14 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
                     | ResidentEngine::PostNorm(_) => {}
                 }
             }
+            if lent {
+                // a lent region is the backend's own memory: no card's queue names it any more and
+                // the retention owner frees it once the card is quiescent, so it is given back now;
+                // answering `BUSY` here would leave the host a live region whose pages a later drain
+                // frees (the host frees nothing of a lent region, so nothing waits on the retire)
+                self.transfers.cards.remove(&id);
+                return Ok(());
+            }
         }
         let Some(region) = self.transfers.cards.get_mut(&id) else {
             return busy(format!("region {id} went while it was given back"));
@@ -1299,16 +1468,6 @@ impl tenta_pool_runtime::transfer::RegionWords for LoadedModel {
         Ok(())
     }
 
-    fn registrable(&self) -> Option<u64> {
-        crate::memory::system_bound::registrable()
-    }
-
-    fn region_cards(&self) -> u64 {
-        self.region_card_count()
-    }
-}
-
-impl LoadedModel {
     /// The cards a region registers on: every card a mixed or dense engine runs on, at least one.
     fn region_card_count(&self) -> u64 {
         self.cards()

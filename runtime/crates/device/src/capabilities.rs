@@ -284,6 +284,9 @@ pub struct DeviceCapabilities {
     /// 2026-12-04 on the prompt chunk run). Declared only beside `batched_prefill`; a worker-hosted plugin declares it
     /// absent.
     pub prompt_chunk_run: bool,
+    /// **ABI 76: regions the backend lends the host** (`lend_region`, group 49, ADR-0013 amendment of 2026-12-08 on lent
+    /// regions). Declared only beside `prefix_transfer_async`; a worker-hosted plugin declares it absent.
+    pub region_lending: bool,
     /// **ABI 73: a prefix handle attaches only at its own end** (ADR-0013 amendment of 2026-12-05 on handles at their
     /// own end): the device holds a windowed lane as a ring, and a handle keeps of it the blocks its end reads. Declared
     /// only beside `cache_sharing`.
@@ -402,6 +405,7 @@ impl DeviceCapabilities {
             chained_sampled: false,
             sampled_soft_cap: false,
             prompt_chunk_run: false,
+            region_lending: false,
             prefix_at_own_end: false,
             sampled_rows: false,
             speculative_sampling: false,

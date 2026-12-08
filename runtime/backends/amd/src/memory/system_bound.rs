@@ -25,7 +25,9 @@
 //! has not freed ([`crate::submit::kfd_host_memory_over_every_card`]: an object enters at the ALLOC
 //! that returned a handle and leaves at the FREE that returned, as the kernel's account does; a
 //! refused ALLOC never enters, so a refused retry is no phantom charge). A region a model registers
-//! on each of its cards is one object a card, so it costs its bytes once a card.
+//! on each of its cards is one object a card, so it costs its bytes once a card; a region the backend
+//! lends (ABI 76) is one `GTT` object on its first card, mapped into the others, so it costs its bytes
+//! once.
 //!
 //! # What a refusal teaches
 //!
@@ -116,8 +118,8 @@ pub(crate) fn learn_from_refusal() {
 }
 
 /// **The host move pools promised and not yet registered**, over every model of the process (ADR-0050
-/// role 20 `move-pool`): each load's pool times the cards it registers on, from the load's cut until
-/// `register_region` registers it or the model goes ([`MovePoolPromise`]). A store reserved at load keeps
+/// role 20 `move-pool`): each load's pool, one lent allocation a chunk (ABI 76), from the load's cut
+/// until `lend_region` lends it or the model goes ([`MovePoolPromise`]). A store reserved at load keeps
 /// all of it back, whichever order the host reserves its pools in (each right after its own model's
 /// load, or every one after every load).
 static PROMISED: AtomicU64 = AtomicU64::new(0);
@@ -129,8 +131,9 @@ pub(crate) fn promised() -> u64 {
 }
 
 /// **One model's move pool, promised to KFD's bound until it registers** (ADR-0050 role 20): made at
-/// the load's cut with the pool's bytes times its cards, taken off as `register_region` registers its
-/// regions (never past what is left), and what is left given back when the model goes.
+/// the load's cut with the pool's bytes, taken off as `lend_region` lends its regions (or
+/// `register_region` registers them; never past what is left), and what is left given back when the
+/// model goes.
 #[derive(Debug)]
 pub(crate) struct MovePoolPromise {
     left: u64,

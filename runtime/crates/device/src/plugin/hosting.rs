@@ -1497,9 +1497,18 @@ pub trait TrustedModelTransport {
         region: crate::plugin::ffi::TransferRegion,
     ) -> PluginResult<u64>;
 
-    /// **Gives a region up** (ABI 54): refused `BUSY` while a transfer names it; the memory is freed once the backend
-    /// answers `OK`.
+    /// **Gives a region up** (ABI 54): refused `BUSY` while a transfer names it, and (ABI 76) for a region the backend
+    /// lent while any handle but the adapter's holds it (a reader, a writer); the memory is freed once the backend
+    /// answers `OK` (the host's by the host, a lent region's by the backend).
     fn unregister_region(&mut self, workspace: &SeatContextRepr, region: u64) -> PluginResult<()>;
+
+    /// **A region of the backend's own memory** (ABI 76, group 49): `bytes` (a nonzero multiple of the model's
+    /// `alignment`) the backend allocates where the system's reclaim never takes them, mapped into every card of the
+    /// model, answered as a group 44 region's id. From then on it is a region as [`Self::register_region`]'s are, but its
+    /// memory is the backend's: the adapter never frees it and gives it back through [`Self::unregister_region`] only
+    /// once nothing else holds it. Refused before any effect: a model past its `max_registered_bytes` (`BUSY`), a size
+    /// that is not whole aligned pages (`MalformedBuffer`). An answer that breaks the word's bound fences.
+    fn lend_region(&mut self, workspace: &SeatContextRepr, bytes: u64) -> PluginResult<u64>;
 
     /// **A region's bytes, to write**, refused `BUSY` while a transfer in flight names it (the host writes no export
     /// segment, and rewrites no import segment, between enqueue and collect) or a reader holds it.
@@ -1521,7 +1530,7 @@ pub trait TrustedModelTransport {
     /// **Lends a registered region to one writer** (ABI 54; the disk read-back into a move pool's chunks), refused `BUSY`
     /// while a move names it or a reader holds it; while the writer lives the region is shared with no reader, named in no
     /// move and not given up ([`crate::plugin::ffi::RegionWriter`]'s exclusivity argument).
-    fn lend_region(
+    fn region_writer(
         &mut self,
         workspace: &SeatContextRepr,
         region: u64,
@@ -3074,6 +3083,75 @@ impl InProcessAdapter {
         }
     }
 
+    /// **Gives back every region the backend lent the model `seat` names, before its last workspace is released**
+    /// (ABI 76; the review's Mediums of 5d2f17f65). A model another workspace still serves keeps its regions. Otherwise
+    /// the release is refused `BUSY`, with no effect, while a move of the model is in flight (the backend's release
+    /// refuses then, so nothing may be given back before it) or a reader or a writer still holds a lent region (once the
+    /// workspace is gone nothing could give that region back, and its memory would stay mapped for the process). Then
+    /// every lent region is given back; a give-back the backend refuses refuses the release with its status.
+    fn give_back_lent_regions(
+        &mut self,
+        workspace: WorkspaceHandle,
+        seat: SeatContextRepr,
+    ) -> PluginResult<()> {
+        let function = GroupFunction::ReleaseWorkspace;
+        let model = (seat.model.0.raw, seat.model.0.generation);
+        let others = self.workspaces.iter().any(|(key, owner)| {
+            owner.model == model
+                && !owner.released
+                && *key != (workspace.0.raw, workspace.0.generation)
+        });
+        let lent: Vec<u64> = self
+            .transfers
+            .regions
+            .iter()
+            .filter(|(key, held)| (key.0, key.1) == model && held.backend_memory())
+            .map(|(key, _)| key.2)
+            .collect();
+        if others || lent.is_empty() {
+            return Ok(());
+        }
+        let busy = PluginRefusal::PluginRefused {
+            function,
+            status: crate::plugin::status::Status::BUSY,
+        };
+        let moving = self
+            .transfers
+            .tickets
+            .keys()
+            .any(|ticket| (ticket.0, ticket.1) == model);
+        let held = lent.iter().any(|region| {
+            self.transfers
+                .regions
+                .get(&(model.0, model.1, *region))
+                .is_some_and(|held| held.has_writer() || std::sync::Arc::strong_count(held) > 1)
+        });
+        if moving || held {
+            return Err(busy);
+        }
+        for region in lent {
+            self.unregister_region(&seat, region)
+                .map_err(|error| match error {
+                    PluginRefusal::PluginRefused { status, .. } => {
+                        PluginRefusal::PluginRefused { function, status }
+                    }
+                    other => other,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// The group-49 table, or the refusal that says the group is not offered (ABI 76).
+    fn region_lending_table(&self) -> PluginResult<&crate::plugin::api::RegionLendingApi> {
+        self.tables.region_lending.as_ref()?.ok_or(
+            PluginRefusal::CapabilityWithoutGroup {
+                group: crate::plugin::groups::FunctionGroup::RegionLending,
+                capability: "model-artifact-load, model-execution-state, prefix-transfer, prefix-transfer-async and \
+                             region-lending",
+            },
+        )
+    }
+
     /// The group-44 table, or the refusal that says the group is not offered (ABI 54).
     fn prefix_transfer_async_table(
         &self,
@@ -3211,7 +3289,7 @@ impl InProcessAdapter {
                 .get(&(model.0, model.1, segment.region));
             let read = held.is_some_and(|region| std::sync::Arc::strong_count(region) > 1);
             // a region lent to a writer is named in no move, export or import
-            let lent = held.is_some_and(|region| region.is_lent());
+            let lent = held.is_some_and(|region| region.has_writer());
             if overlaps || lent || (exports && read) {
                 return Err(PluginRefusal::PluginRefused {
                     function,
@@ -8114,6 +8192,20 @@ impl TrustedModelTransport for InProcessAdapter {
                 status: crate::plugin::status::Status::BUSY,
             });
         }
+        // **the backend's memory lent as regions goes back while the workspace can still name it** (ABI 76): at the
+        // model's last workspace, once no move of the model is in flight and nothing else holds a lent region
+        self.give_back_lent_regions(
+            workspace,
+            SeatContextRepr {
+                struct_size: std::mem::size_of::<SeatContextRepr>(),
+                security: owner.security,
+                device_incarnation: owner.device.1,
+                model: crate::plugin::repr::ModelHandle::new(owner.model.0, owner.model.1),
+                workspace,
+                slot: 0,
+                reserved: 0,
+            },
+        )?;
         let table = self.tables.model_artifact_load.as_ref()?.ok_or(
             PluginRefusal::CapabilityWithoutGroup {
                 group: crate::plugin::groups::FunctionGroup::ModelArtifactLoad,
@@ -9685,12 +9777,11 @@ impl TrustedModelTransport for InProcessAdapter {
                 status: crate::plugin::status::Status::INVALID,
             });
         }
-        let lent = self
-            .transfers
-            .regions
-            .get(&key)
-            .is_some_and(|held| held.is_lent());
-        if lent || self.transfers.region_in_use(key) {
+        // a region lent to a writer, or (ABI 76) one of the backend's memory any other handle still reads, stays
+        let held_elsewhere = self.transfers.regions.get(&key).is_some_and(|held| {
+            held.has_writer() || (held.backend_memory() && std::sync::Arc::strong_count(held) > 1)
+        });
+        if held_elsewhere || self.transfers.region_in_use(key) {
             return Err(PluginRefusal::PluginRefused {
                 function,
                 status: crate::plugin::status::Status::BUSY,
@@ -9708,6 +9799,75 @@ impl TrustedModelTransport for InProcessAdapter {
             // an uncertain answer keeps the memory: the device may still hold it
             Err(error) => Err(self.fenced_if_uncertain(error)),
         }
+    }
+
+    fn lend_region(&mut self, workspace: &SeatContextRepr, bytes: u64) -> PluginResult<u64> {
+        let function = GroupFunction::LendRegion;
+        self.admit_workspace_call(workspace, function)?;
+        let limits = self.get_transfer_async_limits(workspace)?;
+        let page = crate::plugin::ffi::TRANSFER_PAGE_BYTES as u64;
+        if bytes == 0
+            || limits.alignment == 0
+            || !bytes.is_multiple_of(limits.alignment)
+            || !bytes.is_multiple_of(page)
+            || usize::try_from(bytes).is_err()
+        {
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        let model = (workspace.model.0.raw, workspace.model.0.generation);
+        let registered: u64 = self
+            .transfers
+            .regions
+            .iter()
+            .filter(|(key, _)| (key.0, key.1) == model)
+            .map(|(_, region)| region.len())
+            .sum();
+        if registered.saturating_add(bytes) > limits.max_registered_bytes {
+            return Err(PluginRefusal::PluginRefused {
+                function,
+                status: crate::plugin::status::Status::BUSY,
+            });
+        }
+        let lend = self
+            .region_lending_table()?
+            .lend_region
+            .ok_or(PluginRefusal::MissingOutput { function })?;
+        let answer = self.model_state_out(
+            function,
+            crate::plugin::repr::LentRegionRepr::UNWRITTEN,
+            |out| lend(workspace, bytes, out),
+        )?;
+        // an answer past the word's bound, an id already naming a region, or memory over another region's: the host
+        // could no longer say which memory is which, and the backend's memory is never freed by the host
+        let overlaps = self.transfers.regions.values().any(|held| {
+            let start = held.address();
+            start < answer.address.saturating_add(answer.bytes)
+                && answer.address < start.saturating_add(held.len())
+        });
+        let region = answer
+            .admit(bytes, limits.alignment)
+            .ok()
+            .and_then(|()| crate::plugin::ffi::TransferRegion::backend_lent(&answer));
+        let Some(region) = region else {
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        };
+        if overlaps
+            || self
+                .transfers
+                .regions
+                .contains_key(&(model.0, model.1, answer.region))
+        {
+            // the backend's memory is never the host's to free: the region is forgotten with the fence
+            std::mem::forget(region);
+            self.fence_post_callback();
+            return Err(PluginRefusal::MalformedBuffer { function });
+        }
+        self.transfers.regions.insert(
+            (model.0, model.1, answer.region),
+            std::sync::Arc::new(region),
+        );
+        Ok(answer.region)
     }
 
     fn transfer_region(
@@ -9766,7 +9926,7 @@ impl TrustedModelTransport for InProcessAdapter {
             .transfers
             .regions
             .get(&key)
-            .is_some_and(|held| held.is_lent());
+            .is_some_and(|held| held.has_writer());
         if lent || self.transfers.export_into(key) {
             return Err(PluginRefusal::PluginRefused {
                 function,
@@ -9783,7 +9943,7 @@ impl TrustedModelTransport for InProcessAdapter {
             })
     }
 
-    fn lend_region(
+    fn region_writer(
         &mut self,
         workspace: &SeatContextRepr,
         region: u64,

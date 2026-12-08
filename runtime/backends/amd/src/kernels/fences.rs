@@ -44,6 +44,67 @@ impl Access {
     }
 }
 
+/// **What one argument of a dispatch reaches**: the whole buffer of the engine's that holds an address, or a span of
+/// bytes inside one buffer. A zero address (or a span of no byte) names an argument the dispatch does not have, and
+/// reaches nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// The buffer holding the address, whole.
+    Buffer(u64),
+    /// `bytes` bytes from the address, all inside one buffer.
+    Bytes(u64, u64),
+}
+
+/// **An engine's own memory, one range a buffer**: how a dispatch's arguments become its stated [`Access`]. An
+/// argument reaching outside every buffer, or a span past the end of its buffer, leaves the dispatch unstated, so it
+/// acquires.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Extents {
+    held: Vec<Range<u64>>,
+}
+
+impl Extents {
+    /// The engine's buffers, each `start..end` in the card's address space.
+    pub(crate) fn new(held: impl IntoIterator<Item = Range<u64>>) -> Self {
+        Self {
+            held: held.into_iter().collect(),
+        }
+    }
+
+    /// The range `reach` covers: `Some(None)` for an argument the dispatch does not have, `None` where it lies outside
+    /// the engine's buffers.
+    fn range_of(&self, reach: Reach) -> Option<Option<Range<u64>>> {
+        let (at, bytes) = match reach {
+            Reach::Buffer(0) | Reach::Bytes(0, _) | Reach::Bytes(_, 0) => return Some(None),
+            Reach::Buffer(at) => (at, None),
+            Reach::Bytes(at, bytes) => (at, Some(bytes)),
+        };
+        let buffer = self.held.iter().find(|range| range.contains(&at))?;
+        match bytes {
+            None => Some(Some(buffer.clone())),
+            Some(bytes) => {
+                let end = at.checked_add(bytes)?;
+                (end <= buffer.end).then_some(Some(at..end))
+            }
+        }
+    }
+
+    /// **The access of a dispatch reading `reads` and writing `writes`**, `None` where any of them lies outside the
+    /// engine's buffers.
+    pub(crate) fn access(&self, reads: &[Reach], writes: &[Reach]) -> Option<Access> {
+        let ranges = |reaches: &[Reach]| -> Option<Vec<Range<u64>>> {
+            let mut ranges = Vec::with_capacity(reaches.len());
+            for reach in reaches {
+                if let Some(range) = self.range_of(*reach)? {
+                    ranges.push(range);
+                }
+            }
+            Some(ranges)
+        };
+        Some(Access::new(ranges(reads)?, ranges(writes)?))
+    }
+}
+
 fn overlaps(ranges: &[Range<u64>], range: &Range<u64>) -> bool {
     ranges
         .iter()
@@ -173,6 +234,59 @@ mod tests {
         let reader = access(&[S], &[(0x5000, 0x6000)]);
         assert_eq!(fences.decide(false, true, Some(&reader)), FenceScope::None);
         assert_eq!(fences.skipped(), 3);
+    }
+
+    /// **Arguments become ranges by the engine's buffers**: an address the whole buffer holding it, a span itself, an
+    /// absent argument nothing; an address outside every buffer, or a span past its buffer's end, states nothing.
+    #[test]
+    fn an_argument_reaches_its_buffer_or_its_span_and_nothing_outside() {
+        use super::{Extents, Reach};
+        let extents = Extents::new([0x1000..0x2000, 0x4000..0x8000]);
+        let access = extents
+            .access(
+                &[Reach::Buffer(0x1800), Reach::Buffer(0)],
+                &[Reach::Bytes(0x4100, 0x100), Reach::Bytes(0x5000, 0)],
+            )
+            .expect("every argument inside");
+        assert_eq!(access.reads, vec![0x1000..0x2000]);
+        assert_eq!(access.writes, vec![0x4100..0x4200]);
+        assert!(extents.access(&[Reach::Buffer(0x3000)], &[]).is_none());
+        assert!(
+            extents
+                .access(&[], &[Reach::Bytes(0x7f00, 0x200)])
+                .is_none()
+        );
+        assert!(extents.access(&[Reach::Bytes(0x3000, 16)], &[]).is_none());
+    }
+
+    /// **Two spans of one buffer are apart**: a reader of one span is fresh after a write of the other in place, as
+    /// the post-norm encoder's attention reads its rows and writes its context in one work buffer.
+    #[test]
+    fn a_write_of_one_span_leaves_another_span_of_the_buffer_fresh() {
+        use super::{Extents, Reach};
+        let extents = Extents::new([0x1000..0x2000, 0x10_0000..0x20_0000]);
+        let state = |reads: &[Reach], writes: &[Reach]| extents.access(reads, writes);
+        let (rows, context, weights) = (
+            Reach::Bytes(0x1000, 0x800),
+            Reach::Bytes(0x1800, 0x800),
+            Reach::Buffer(0x10_0000),
+        );
+        let mut fences = Fences::default();
+        let product = state(&[weights], &[rows]).expect("stated");
+        assert_eq!(
+            fences.decide(true, true, Some(&product)),
+            FenceScope::System
+        );
+        let attention = state(&[rows], &[context]).expect("stated");
+        assert_eq!(
+            fences.decide(false, true, Some(&attention)),
+            FenceScope::None
+        );
+        let output = state(&[context, weights], &[rows]).expect("stated");
+        assert_eq!(fences.decide(false, true, Some(&output)), FenceScope::None);
+        // the rows were read by the attention and written since: a reader of them acquires
+        let reader = state(&[rows], &[context]).expect("stated");
+        assert_eq!(fences.decide(false, true, Some(&reader)), FenceScope::Agent);
     }
 
     /// **A dispatch that states nothing acquires, and so does the next one**: its writes are unknown.

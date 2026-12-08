@@ -137,21 +137,20 @@ pub(crate) fn move_pool_of(plan: &[tenta_device::plugin::repr::PrecisionRoleRepr
 }
 
 /// **The refusal of a `move-pool` role no reservation could keep room for** (ADR-0050 role 20): a pool
-/// that, registered on each of the load's `cards` (one object a card), is past KFD's bound of every
-/// object's system memory, named; `None` for a plan without the role or a pool under the bound (where
-/// the bound cannot be read, KFD's own refusal is the only one).
+/// past KFD's bound of every object's system memory, named; `None` for a plan without the role or a pool
+/// under the bound (where the bound cannot be read, KFD's own refusal is the only one). The host lends
+/// the pool from this backend (ABI 76): one `GTT` allocation a chunk, charged once however many cards
+/// it is mapped into.
 #[must_use]
 pub(crate) fn move_pool_refusal(
     plan: &[tenta_device::plugin::repr::PrecisionRoleRepr],
-    cards: usize,
 ) -> Option<String> {
     let bytes = move_pool_of(plan)?;
     let bound = crate::memory::system_bound::bound()?;
-    let all = bytes.saturating_mul(cards.max(1) as u64);
-    (all > bound).then(|| {
+    (bytes > bound).then(|| {
         format!(
-            "the plan's move pool (move-pool) of {bytes} bytes on each of {cards} cards is past KFD's \
-             bound of {bound} bytes of system memory every object of this process may hold"
+            "the plan's move pool (move-pool) of {bytes} bytes is past KFD's bound of {bound} bytes \
+             of system memory every object of this process may hold"
         )
     })
 }
@@ -1395,15 +1394,15 @@ mod tests {
         assert!(answered.honoured());
         // a pool past the bound (where the machine's bound can be read) is refused by name
         if crate::memory::system_bound::bound().is_some() {
-            let refusal = move_pool_refusal(&[pool(u64::MAX / 2)], 1).expect("refused");
+            let refusal = move_pool_refusal(&[pool(u64::MAX / 2)]).expect("refused");
             assert!(refusal.contains("move-pool"), "{refusal}");
-            // a pool under the bound once is past it on as many cards as the bound has pools
+            // the pool is one allocation, charged once whatever cards it is mapped into
             let bound = crate::memory::system_bound::bound().unwrap_or(0);
-            assert!(move_pool_refusal(&[pool(bound / 2 + 1)], 1).is_none());
-            assert!(move_pool_refusal(&[pool(bound / 2 + 1)], 2).is_some());
+            assert!(move_pool_refusal(&[pool(bound / 2 + 1)]).is_none());
+            assert!(move_pool_refusal(&[pool(bound + 1)]).is_some());
         }
-        assert!(move_pool_refusal(&[pool(1 << 20)], 2).is_none());
-        assert!(move_pool_refusal(&[], 2).is_none());
+        assert!(move_pool_refusal(&[pool(1 << 20)]).is_none());
+        assert!(move_pool_refusal(&[]).is_none());
     }
 
     /// **A model's `@budget` caps its own account and is echoed** (ABI 52 `pool-accounting`'s

@@ -26,7 +26,7 @@
 use std::io;
 use std::time::Duration;
 
-use super::fences::{Access, Fences};
+use super::fences::{Access, Extents, Fences, Reach};
 use crate::aql::{BarrierAndPacket, FenceScope, KernelDispatchPacket};
 use crate::emitter::gemma4_program::Gemma4Kernel;
 use crate::emitter::graph_program::{GRAPH_CODE_BYTES, GRAPH_MODULE_BYTES, GraphKernel};
@@ -514,6 +514,12 @@ impl<K: RunnerProgram> WhisperRunner<K> {
     /// the next. Kept for the next dispatch only, whatever its push answers.
     pub(crate) fn access_next(&mut self, access: Access) {
         self.next_access = Some(access);
+    }
+
+    /// **States what the next dispatch queued reads and writes, by the engine's buffers** ([`Extents::access`]):
+    /// nothing is stated where an argument lies outside them, so that dispatch acquires.
+    pub(crate) fn state_next(&mut self, extents: &Extents, reads: &[Reach], writes: &[Reach]) {
+        self.next_access = extents.access(reads, writes);
     }
 
     /// The packets published so far that acquired nothing.
@@ -1104,6 +1110,20 @@ pub(crate) struct GemmArgs {
 }
 
 impl GemmArgs {
+    /// **What the product reads and writes** ([`WhisperRunner::state_next`]): its weights, activations, bias and
+    /// residual whole; its output whole.
+    pub(crate) const fn reaches(&self) -> ([Reach; 4], [Reach; 1]) {
+        (
+            [
+                Reach::Buffer(self.w),
+                Reach::Buffer(self.x),
+                Reach::Buffer(self.bias),
+                Reach::Buffer(self.residual),
+            ],
+            [Reach::Buffer(self.c)],
+        )
+    }
+
     /// A single product of `n` weight rows by `m` activation rows over `k`, packed rows.
     pub(crate) const fn plain(w: u64, x: u64, c: u64, n: u32, m: u32, k: u32) -> Self {
         Self {

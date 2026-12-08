@@ -9,6 +9,7 @@ use crate::plugin::error::{PluginRefusal, PluginResult};
 use crate::plugin::groups::{FunctionGroup, GroupFunction};
 use crate::plugin::repr::DiskDirectoryRepr;
 use crate::plugin::repr::GreedyPickRepr;
+use crate::plugin::repr::LentRegionRepr;
 use crate::plugin::repr::PrefillChunkRepr;
 use crate::plugin::repr::{
     ArtifactRepr, AttemptRecoveryOperationCapabilityRepr, BackendAttemptStatusRepr, BackendHandle,
@@ -1883,6 +1884,25 @@ api_table! {
 }
 
 api_table! {
+    /// **Regions the backend lends the host (ABI 76, ADR-0013 amendment of 2026-12-08 on lent regions).**
+    ///
+    /// Present with `model-artifact-load, model-execution-state, prefix-transfer, prefix-transfer-async and
+    /// region-lending`; the word is mandatory under it. The context names the workspace, `slot` zero, as group 44's words.
+    ///
+    /// `lend_region` allocates `bytes` (a nonzero multiple of group 44's `alignment`) of memory the backend owns and the
+    /// system's reclaim never takes, mapped into every card of the model and into the process, and answers a
+    /// [`LentRegionRepr`]: the region's id, the host address of its first byte (a multiple of the `alignment`) and its
+    /// bytes, exactly those asked. The region is a group 44 region from then on, counted against
+    /// `max_registered_bytes`: moves name it in their segments, and group 44's `unregister_region` gives it back, after
+    /// which the backend frees the memory. **The memory stays mapped, readable and writable by the host at that address
+    /// until its unregister answered `OK`**: a backend never frees a lent region on its own, a released model's
+    /// included. A refusal allocates nothing.
+    RegionLendingApi, "RegionLendingApi", FunctionGroup::RegionLending, {
+        lend_region: extern "C" fn(*const SeatContextRepr, u64, *mut LentRegionRepr) -> Status => GroupFunction::LendRegion,
+    }
+}
+
+api_table! {
     /// **The load's own disk directory (ABI 66, ADR-0013 amendment of 2026-11-22 on the disk directory).**
     ///
     /// Present with `model-artifact-load` and `disk-directory` together: the word names a loading handle, which group 13
@@ -1962,6 +1982,8 @@ pub struct PluginTables {
     pub tensor_graph_async: OptionalApiTable<TensorGraphAsyncApi>,
     /// ABI 72 group 48: one seat's consecutive prompt chunks in one word.
     pub prompt_chunk_run: OptionalApiTable<PromptChunkRunApi>,
+    /// ABI 76 group 49: regions the backend lends the host.
+    pub region_lending: OptionalApiTable<RegionLendingApi>,
 }
 
 impl PluginTables {
@@ -2021,6 +2043,7 @@ impl PluginTables {
             disk_directory: OptionalApiTable::absent(DiskDirectoryApi::empty()),
             tensor_graph_async: OptionalApiTable::absent(TensorGraphAsyncApi::empty()),
             prompt_chunk_run: OptionalApiTable::absent(PromptChunkRunApi::empty()),
+            region_lending: OptionalApiTable::absent(RegionLendingApi::empty()),
         }
     }
 
@@ -2075,6 +2098,7 @@ impl PluginTables {
             FunctionGroup::DiskDirectory => self.disk_directory.is_some()?,
             FunctionGroup::TensorGraphAsync => self.tensor_graph_async.is_some()?,
             FunctionGroup::PromptChunkRun => self.prompt_chunk_run.is_some()?,
+            FunctionGroup::RegionLending => self.region_lending.is_some()?,
         })
     }
 
@@ -2420,6 +2444,13 @@ impl PluginTables {
                     None
                 }
             }
+            FunctionGroup::RegionLending => {
+                if self.region_lending.present != 0 {
+                    self.region_lending.table.present(function)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -2479,6 +2510,7 @@ impl PluginTables {
         self.disk_directory.admit()?;
         self.tensor_graph_async.admit()?;
         self.prompt_chunk_run.admit()?;
+        self.region_lending.admit()?;
         Ok(())
     }
 

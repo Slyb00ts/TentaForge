@@ -26,6 +26,7 @@
 
 use std::io;
 
+use super::fences::{Extents, Reach};
 use super::whisper_runner::{
     AttentionArgs, GemmArgs, GemmStore, WhisperRunner, embed_args, flash_args, half_bits,
     kv_store_args, layer_norm_args,
@@ -467,6 +468,8 @@ pub struct AmdWhisperEngine {
     /// The segments of the last step, whose logits rows `logits` holds.
     last_segments: usize,
     bytes: WhisperBytes,
+    /// **Every buffer of the engine's**, which its dispatches' stated ranges are cut by ([`super::fences`]).
+    extents: Extents,
 }
 
 // SAFETY: as for `ResidentEngine`: the buffers are mapped KFD allocations owned by the process, and
@@ -896,6 +899,35 @@ impl AmdWhisperEngine {
         .iter()
         .map(|buffer| buffer.size() as u64)
         .sum::<u64>();
+        let extents = Extents::new(
+            [
+                &arena,
+                &constants_buffer,
+                &convs,
+                &self_cache,
+                &cross,
+                &encoder.mel,
+                &encoder.x1,
+                &encoder.x,
+                &encoder.h,
+                &encoder.q,
+                &encoder.k,
+                &encoder.vt,
+                &encoder.attended,
+                &encoder.ff,
+                &encoder.out,
+                &decoder.inputs,
+                &decoder.x,
+                &decoder.h,
+                &decoder.q,
+                &decoder.k,
+                &decoder.v,
+                &decoder.attended,
+                &decoder.ff,
+                &decoder.logits,
+            ]
+            .map(|buffer| buffer.va()..buffer.va() + buffer.size() as u64),
+        );
         let [code, arguments] = WhisperRunner::<WhisperKernel>::card_bytes();
         let bytes = WhisperBytes {
             weights: arena.size() as u64 + constants_buffer.size() as u64 + convs.size() as u64,
@@ -928,6 +960,7 @@ impl AmdWhisperEngine {
             decoder,
             last_segments: 0,
             bytes,
+            extents,
         })
     }
 
@@ -1019,6 +1052,8 @@ impl AmdWhisperEngine {
             WhisperKernel::Gemm4x1
         };
         let (bytes, groups) = args.encode(kernel)?;
+        let (reads, writes) = args.reaches();
+        self.runner.state_next(&self.extents, &reads, &writes);
         if barrier {
             self.runner.push(kernel, groups, &bytes)
         } else {
@@ -1064,6 +1099,15 @@ impl AmdWhisperEngine {
 
     fn layer_norm(&mut self, x: u64, norm: Norm, y: u64, rows: u32, width: u32) -> io::Result<()> {
         let args = layer_norm_args(x, norm.gain, norm.bias, y, width, EPSILON)?;
+        self.runner.state_next(
+            &self.extents,
+            &[
+                Reach::Buffer(x),
+                Reach::Buffer(norm.gain),
+                Reach::Buffer(norm.bias),
+            ],
+            &[Reach::Buffer(y)],
+        );
         self.runner.push(WhisperKernel::LayerNorm, rows, &args)
     }
 
@@ -1178,6 +1222,11 @@ impl AmdWhisperEngine {
             // every head's attention over every position, flash style on the matrix unit
             let (flash, groups) =
                 flash_args(q, k, vt, attended, p32, da32, pp32, u32_of(heads)?, SCALE)?;
+            self.runner.state_next(
+                &self.extents,
+                &[Reach::Buffer(q), Reach::Buffer(k), Reach::Buffer(vt)],
+                &[Reach::Buffer(attended)],
+            );
             self.runner.push(WhisperKernel::Flash, groups, &flash)?;
             self.linear(attn.out, attended, x, p32, GemmStore::Single, false, x)?;
             self.layer_norm(x, mlp_ln, h, p32, da32)?;
@@ -1307,6 +1356,16 @@ impl AmdWhisperEngine {
             x,
             dt32,
         )?;
+        self.runner.state_next(
+            &self.extents,
+            &[
+                Reach::Buffer(self.embedding),
+                Reach::Buffer(self.decoder_positions),
+                Reach::Buffer(tokens),
+                Reach::Buffer(positions),
+            ],
+            &[Reach::Buffer(x)],
+        );
         self.runner.push(WhisperKernel::Embed, m, &args)?;
         let layer_cache = (self.seats as u64) * shape.self_cache_bytes() / shape.text_layers as u64;
         let seat_cache = u32_of(shape.text_context * dt)?;
@@ -1340,6 +1399,16 @@ impl AmdWhisperEngine {
                 dt32,
                 seat_cache,
             )?;
+            self.runner.state_next(
+                &self.extents,
+                &[
+                    Reach::Buffer(k),
+                    Reach::Buffer(v),
+                    Reach::Buffer(seats),
+                    Reach::Buffer(positions),
+                ],
+                &[Reach::Buffer(cache_keys), Reach::Buffer(cache_values)],
+            );
             self.runner.push(WhisperKernel::KvStore, m, &store)?;
             let attend = AttentionArgs {
                 q,
@@ -1354,6 +1423,17 @@ impl AmdWhisperEngine {
                 scale: SCALE,
             }
             .encode()?;
+            self.runner.state_next(
+                &self.extents,
+                &[
+                    Reach::Buffer(q),
+                    Reach::Buffer(cache_keys),
+                    Reach::Buffer(cache_values),
+                    Reach::Buffer(seats),
+                    Reach::Buffer(lengths),
+                ],
+                &[Reach::Buffer(attended)],
+            );
             self.runner
                 .push(WhisperKernel::Attention, m * u32_of(heads)?, &attend)?;
             self.linear(attn.out, attended, x, m, GemmStore::Single, false, x)?;
@@ -1374,6 +1454,17 @@ impl AmdWhisperEngine {
                 scale: SCALE,
             }
             .encode()?;
+            self.runner.state_next(
+                &self.extents,
+                &[
+                    Reach::Buffer(q),
+                    Reach::Buffer(keys),
+                    Reach::Buffer(keys + plane),
+                    Reach::Buffer(seats),
+                    Reach::Buffer(cross_lengths),
+                ],
+                &[Reach::Buffer(attended)],
+            );
             self.runner
                 .push(WhisperKernel::Attention, m * u32_of(heads)?, &attend)?;
             self.linear(cross.out, attended, x, m, GemmStore::Single, false, x)?;

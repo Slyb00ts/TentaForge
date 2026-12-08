@@ -1903,7 +1903,8 @@ enum Mover {
 /// The bytes of one registered region of the async moves: the host's chunk (its H1 pool).
 const REGION_BYTES: u64 = 256 << 20;
 
-/// **Regions for an image of `size` bytes and the segments the move names**: each segment one page into a region of its
+/// **Regions for an image of `size` bytes and the segments the move names**, lent by the backend as the serving host's
+/// move pool is (ABI 76): each segment one page into a region of its
 /// own and two pages and 1,000 bytes short of the region's end, so no segment edge falls on a block's, a layer's or a
 /// card's edge; the last segment is the image's remainder.
 pub(super) fn regions_for(
@@ -1915,13 +1916,11 @@ pub(super) fn regions_for(
     let length = REGION_BYTES - 3 * 4096 - 1000;
     let (mut ids, mut segments, mut left) = (Vec::new(), Vec::new(), size);
     while left > 0 {
+        // the production road (ABI 76): the backend lends the chunk from driver-owned memory mapped into every card
         let id = host
             .adapter
-            .register_region(
-                &workspace,
-                tenta_device::plugin::ffi::TransferRegion::zeroed(REGION_BYTES).expect("pages"),
-            )
-            .expect("a region");
+            .lend_region(&workspace, REGION_BYTES)
+            .expect("a lent region");
         let piece = left.min(length);
         segments.push(TransferSegmentRepr {
             region: id,
@@ -3229,7 +3228,7 @@ fn seat_image_landed_in_regions(
     for segment in &segments {
         let mut writer = host
             .adapter
-            .lend_region(&workspace, segment.region)
+            .region_writer(&workspace, segment.region)
             .expect("a region lent to the export");
         let (mut at, end) = (segment.offset, segment.offset + segment.length);
         while at < end {

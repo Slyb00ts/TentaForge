@@ -177,11 +177,16 @@ pub const TRANSFER_REGION_ALIGN: usize = 16 << 10;
 /// later moves them under the registration, which invalidates it and makes the driver evict and restore every queue of the
 /// process (A1 review M4); so the region is advised away from huge pages (`MADV_NOHUGEPAGE`, a hint too), which keeps a
 /// system whose transparent huge pages are `always` from collapsing it. Elsewhere the pages are a heap allocation of aligned pages.
+///
+/// **A region the backend lent** (ABI 76, group 49, [`Self::backend_memory`]) is the backend's memory at the address its
+/// `lend_region` answered: the region never frees or unmaps it, and the adapter gives it back to the backend through
+/// `unregister_region` only once nothing but the adapter holds the region, so no reader is left reading memory the
+/// backend freed.
 pub struct TransferRegion {
     storage: RegionStorage,
     /// **Lent to one writer** ([`RegionWriter`]): set only while the adapter's reference was the region's only one, and
     /// cleared when the writer ends; while it is set the adapter hands the region to no reader and no move.
-    lent: std::sync::atomic::AtomicBool,
+    writing: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(target_os = "linux")]
@@ -190,14 +195,17 @@ struct RegionStorage {
     length: usize,
     /// How many of the mapping's hints (no fork, no huge pages, the lock) the kernel refused.
     hints_refused: u32,
+    /// **The backend's memory** (ABI 76): never unmapped here.
+    backend: bool,
 }
 
 #[cfg(not(target_os = "linux"))]
 struct RegionStorage {
     /// One zeroed heap allocation of `length` bytes aligned to [`TRANSFER_REGION_ALIGN`], owned here and given back at
-    /// drop.
+    /// drop, or the backend's memory (`backend`), never given back here.
     address: std::ptr::NonNull<u8>,
     length: usize,
+    backend: bool,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -211,6 +219,9 @@ impl RegionStorage {
 #[cfg(not(target_os = "linux"))]
 impl Drop for RegionStorage {
     fn drop(&mut self) {
+        if self.backend {
+            return;
+        }
         if let Some(layout) = Self::layout(self.length) {
             // SAFETY: the pointer is the allocation `TransferRegion::zeroed` made with this same layout, given back
             // once, with every borrow of its bytes ended with the borrow of the region.
@@ -334,6 +345,10 @@ mod region_pages {
 #[cfg(target_os = "linux")]
 impl Drop for RegionStorage {
     fn drop(&mut self) {
+        // the backend's memory is the backend's to free, at its unregister
+        if self.backend {
+            return;
+        }
         // SAFETY: the mapping is this storage's own, made by `region_pages::map` with this length, and every borrow of
         // its bytes ended with the borrow of the region.
         unsafe { region_pages::unmap(self.address, self.length) };
@@ -378,8 +393,9 @@ impl TransferRegion {
                     address,
                     length: bytes,
                     hints_refused,
+                    backend: false,
                 },
-                lent: std::sync::atomic::AtomicBool::new(false),
+                writing: std::sync::atomic::AtomicBool::new(false),
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -392,10 +408,46 @@ impl TransferRegion {
                 storage: RegionStorage {
                     address,
                     length: bytes,
+                    backend: false,
                 },
-                lent: std::sync::atomic::AtomicBool::new(false),
+                writing: std::sync::atomic::AtomicBool::new(false),
             })
         }
+    }
+
+    /// **A region over the memory a backend's `lend_region` answered** (ABI 76): `answer.bytes` at `answer.address`,
+    /// never freed or unmapped by the region; `None` for a null address or a length past this host's word. The caller
+    /// admitted the answer ([`crate::plugin::repr::LentRegionRepr::admit`]).
+    ///
+    /// **The word's contract is the safety argument**, as every pointer a plugin hands over is: the range is readable,
+    /// writable memory of this process, initialised, mapped at that address until the backend's `unregister_region` of
+    /// the region answered `OK`, and the adapter asks that unregister only once its own handle is the region's last, so
+    /// the region's handles are the only host references to it while it is mapped.
+    pub(crate) fn backend_lent(answer: &crate::plugin::repr::LentRegionRepr) -> Option<Self> {
+        let address = std::ptr::NonNull::new(usize::try_from(answer.address).ok()? as *mut u8)?;
+        let bytes = usize::try_from(answer.bytes).ok()?;
+        Some(Self {
+            storage: RegionStorage {
+                address,
+                length: bytes,
+                #[cfg(target_os = "linux")]
+                hints_refused: 0,
+                backend: true,
+            },
+            writing: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The host address of the region's first byte.
+    pub(crate) fn address(&self) -> u64 {
+        self.base() as u64
+    }
+
+    /// **Whether the region is the backend's memory** (ABI 76, lent by `lend_region`), given back through
+    /// `unregister_region` rather than freed by the host.
+    #[must_use]
+    pub fn backend_memory(&self) -> bool {
+        self.storage.backend
     }
 
     /// The region's length in bytes.
@@ -448,7 +500,7 @@ impl TransferRegion {
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         // a region lent to a writer is read by no one until the writer gives it back
-        if self.is_lent() {
+        if self.has_writer() {
             return &[];
         }
         // SAFETY: the pointer and length cover exactly the region's storage (its mapping, or its pages), initialised
@@ -467,8 +519,8 @@ impl TransferRegion {
 
     /// Whether the region is lent to a writer now.
     #[must_use]
-    pub fn is_lent(&self) -> bool {
-        self.lent.load(std::sync::atomic::Ordering::Acquire)
+    pub fn has_writer(&self) -> bool {
+        self.writing.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The region as the plugin sees it: its address and length, valid while the region lives (the storage does not
@@ -484,9 +536,9 @@ impl TransferRegion {
 ///
 /// **Exclusivity.** A writer is made only by [`Self::lend`], which takes the region only through an exclusive borrow of
 /// a handle that is the region's only one, strong or weak (`Arc::get_mut`), so no borrow of its bytes exists then, and sets
-/// `lent`; while `lent` is set [`TransferRegion::bytes`] answers no byte through any handle made since, and the adapter
+/// `writing`; while `writing` is set [`TransferRegion::bytes`] answers no byte through any handle made since, and the adapter
 /// names the region in no move. So while a writer lives no other borrow of the bytes exists or can appear, and its
-/// `bytes_mut` is the one exclusive borrow of them. `lent` is cleared with a release when the writer ends, so the bytes it
+/// `bytes_mut` is the one exclusive borrow of them. `writing` is cleared with a release when the writer ends, so the bytes it
 /// wrote are seen by whoever the adapter hands the region to next.
 pub struct RegionWriter {
     region: Option<std::sync::Arc<TransferRegion>>,
@@ -500,7 +552,7 @@ impl RegionWriter {
     pub fn lend(region: &mut std::sync::Arc<TransferRegion>) -> Option<Self> {
         std::sync::Arc::get_mut(region)?;
         region
-            .lent
+            .writing
             .compare_exchange(
                 false,
                 true,
@@ -538,14 +590,14 @@ impl RegionWriter {
         unsafe { std::slice::from_raw_parts_mut(base, length) }
     }
 
-    /// **Gives the region back as a reader's handle**: the bytes written are the region's, the lease is ended (`lent`
+    /// **Gives the region back as a reader's handle**: the bytes written are the region's, the lease is ended (`writing`
     /// cleared with a release) and the handle reads them.
     #[must_use]
     pub fn into_shared(mut self) -> std::sync::Arc<TransferRegion> {
         let region = self.region.take();
         if let Some(region) = region.as_ref() {
             region
-                .lent
+                .writing
                 .store(false, std::sync::atomic::Ordering::Release);
         }
         region.unwrap_or_else(|| unreachable!("a writer always holds its region until it ends"))
@@ -562,7 +614,7 @@ impl Drop for RegionWriter {
     fn drop(&mut self) {
         if let Some(region) = self.region.take() {
             region
-                .lent
+                .writing
                 .store(false, std::sync::atomic::Ordering::Release);
         }
     }
@@ -2274,3 +2326,26 @@ pub fn restore_default_stop_signals() {
 /// Windows delivers Ctrl+C to the process with its default action; nothing to restore.
 #[cfg(not(unix))]
 pub fn restore_default_stop_signals() {}
+
+/// **Zeroed pages the fixture plugin lends as a region** (ABI 76, the fixture's `lend_region`): one allocation of
+/// `layout`, its address, or zero where the allocator gives none. Given back by [`fixture_free_lent_pages`] alone.
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) fn fixture_lent_pages(layout: std::alloc::Layout) -> usize {
+    if layout.size() == 0 {
+        return 0;
+    }
+    // SAFETY: a layout of nonzero size (checked above) with a valid alignment; a null answer is the allocator's refusal.
+    unsafe { std::alloc::alloc_zeroed(layout) as usize }
+}
+
+/// **Gives back pages [`fixture_lent_pages`] allocated with `layout` at `address`**, at the fixture's unregister of the
+/// region: the adapter asks it only once its own handle is the region's last, so no reference to the bytes is left.
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) fn fixture_free_lent_pages(address: usize, layout: std::alloc::Layout) {
+    if address == 0 {
+        return;
+    }
+    // SAFETY: `address` is an allocation `fixture_lent_pages` made with this same layout, given back once (the fixture
+    // drops its record with it), with no reference to its bytes left (the lent region's unregister rule).
+    unsafe { std::alloc::dealloc(address as *mut u8, layout) };
+}

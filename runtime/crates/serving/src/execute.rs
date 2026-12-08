@@ -3414,6 +3414,9 @@ pub struct AdapterModelStepExecutor {
     /// **Whether the backend declares ABI 54 group 44 `PrefixTransferAsync`** beside group 30: demotions are enqueued
     /// and collected at round boundaries instead of the serve loop waiting for them.
     moves_offered: bool,
+    /// **Whether the backend lends the move pool's memory** (ABI 76, group 49 `RegionLending`): its chunks are then the
+    /// backend's memory, out of the system's reclaim, never the host's pages registered with it.
+    regions_lent: bool,
     /// **The move pool and the moves in flight** (ABI 54).
     tier_moves: crate::tier_moves::TierMoves,
     /// How many calls in a row a ticket's poll or collect was refused (not `BUSY`, not a lost device), a ticket
@@ -4003,6 +4006,7 @@ impl AdapterModelStepExecutor {
             acquired: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             transfer_offered: false,
             moves_offered: false,
+            regions_lent: false,
             tier_moves: crate::tier_moves::TierMoves::default(),
             move_refusals: std::collections::BTreeMap::new(),
             moves_lost: Vec::new(),
@@ -4207,6 +4211,12 @@ impl AdapterModelStepExecutor {
             && declares_predicate(
                 predicates,
                 tenta_device::plugin::groups::CapabilityPredicate::PrefixTransferAsync,
+            );
+        // **Group 49 the same way** (ABI 76), only beside group 44, whose regions it lends.
+        built.regions_lent = built.moves_offered
+            && declares_predicate(
+                predicates,
+                tenta_device::plugin::groups::CapabilityPredicate::RegionLending,
             );
         // **Group 43 the same way**, and only for seats that cannot rewind.
         built.read_seat_image_limits(predicates);
@@ -10186,16 +10196,23 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let execution = self.resources.execution();
         let device = self.resources.device();
         // a refusal's own text and, where the backend wrote one, its group 39 reason, for the `move_pool` line
+        let why = |refusal: tenta_device::plugin::PluginRefusal| {
+            refusal_with_reason(&refusal, execution.refusal_reason(device).ok())
+        };
+        // **the backend's own memory where it lends it** (ABI 76): out of the system's reclaim, so memory pressure never
+        // has the driver stop the card's queues over the pool's pages (AMD's KFD evictions of 2026-12-08); else the host's
+        // pages, touched and registered
+        if self.regions_lent {
+            return Ok(Some(self.tier_moves.reserve_lent(
+                share,
+                limits.max_registered_bytes,
+                |bytes| execution.lend_region(&workspace, bytes).map_err(why),
+            )));
+        }
         Ok(Some(self.tier_moves.reserve(
             share,
             limits.max_registered_bytes,
-            |region| {
-                execution
-                    .register_region(&workspace, region)
-                    .map_err(|refusal| {
-                        refusal_with_reason(&refusal, execution.refusal_reason(device).ok())
-                    })
-            },
+            |region| execution.register_region(&workspace, region).map_err(why),
         )))
     }
 
@@ -10241,7 +10258,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.tier_moves.untake(&chunks);
         let mut writers = Vec::with_capacity(chunks.len());
         for id in &chunks {
-            match self.resources.execution().lend_region(&workspace, *id) {
+            match self.resources.execution().region_writer(&workspace, *id) {
                 Ok(writer) => {
                     if let Some(region) = writer.region() {
                         self.tier_moves.note_reader(*id, region);

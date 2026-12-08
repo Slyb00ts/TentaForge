@@ -38,6 +38,7 @@
 
 use std::io;
 
+use super::fences::{Extents, Reach};
 use super::whisper_runner::{
     GeluForm, GemmArgs, GemmStore, WhisperRunner, flash_d80_args, half_bits, half_value,
     layer_norm_args, rotary_table_args,
@@ -691,6 +692,9 @@ struct Dispatch {
     args: Vec<u8>,
     /// Queued without the barrier bit: it reads nothing the dispatch before it writes.
     beside: bool,
+    /// What it reads and writes ([`WhisperRunner::state_next`]).
+    reads: Vec<Reach>,
+    writes: Vec<Reach>,
 }
 
 /// The product program a product of `m` rows over `k` runs on (the Whisper engine's choice).
@@ -707,11 +711,14 @@ fn product_kernel(m: u32, k: u32) -> WhisperKernel {
 fn product(args: &GemmArgs, beside: bool) -> io::Result<Dispatch> {
     let kernel = product_kernel(args.m, args.k);
     let (bytes, groups) = args.encode(kernel)?;
+    let (reads, writes) = args.reaches();
     Ok(Dispatch {
         kernel,
         groups,
         args: bytes,
         beside,
+        reads: reads.to_vec(),
+        writes: writes.to_vec(),
     })
 }
 
@@ -742,6 +749,12 @@ fn layer_norm(x: u64, gain: Gain, y: u64, rows: u32, width: u32, eps: f32) -> io
         groups: rows,
         args: layer_norm_args(x, gain.gain, gain.bias, y, width, eps)?,
         beside: false,
+        reads: vec![
+            Reach::Buffer(x),
+            Reach::Buffer(gain.gain),
+            Reach::Buffer(gain.bias),
+        ],
+        writes: vec![Reach::Buffer(y)],
     })
 }
 
@@ -815,6 +828,8 @@ fn chain(
             groups: groups_q,
             args,
             beside: false,
+            reads: vec![Reach::Buffer(s.q), Reach::Buffer(s.table)],
+            writes: vec![Reach::Buffer(s.q)],
         });
         let (args, groups_k) = rotary_table_args(s.k, s.table, t, heads, padded)?;
         out.push(Dispatch {
@@ -822,6 +837,8 @@ fn chain(
             groups: groups_k,
             args,
             beside: true,
+            reads: vec![Reach::Buffer(s.k), Reach::Buffer(s.table)],
+            writes: vec![Reach::Buffer(s.k)],
         });
         let (args, flash_groups) =
             flash_d80_args(s.q, s.k, s.vt, s.attended, t, padded, keys, heads, scale)?;
@@ -830,6 +847,8 @@ fn chain(
             groups: flash_groups,
             args,
             beside: false,
+            reads: vec![Reach::Buffer(s.q), Reach::Buffer(s.k), Reach::Buffer(s.vt)],
+            writes: vec![Reach::Buffer(s.attended)],
         });
         out.push(product(
             &linear(
@@ -1101,6 +1120,8 @@ pub(crate) struct AmdVisionTowerEngine {
     grid: Option<(usize, usize)>,
     conversion: HalfConversion,
     bytes: VisionTowerBytes,
+    /// **Every buffer of the engine's**, which its dispatches' stated ranges are cut by ([`super::fences`]).
+    extents: Extents,
 }
 
 // SAFETY: as for `AmdWhisperEngine`: the buffers are mapped KFD allocations owned by the process,
@@ -1272,6 +1293,24 @@ impl AmdVisionTowerEngine {
                 + arguments,
             host: size(&sc.patches) + size(&sc.out),
         };
+        let extents = Extents::new(
+            [
+                &weights.buffer,
+                &constants.buffer,
+                &sc.patches,
+                &sc.positions,
+                &sc.table,
+                &sc.x,
+                &sc.h,
+                &sc.q,
+                &sc.k,
+                &sc.vt,
+                &sc.attended,
+                &sc.ff,
+                &sc.out,
+            ]
+            .map(|buffer| buffer.va()..buffer.va() + buffer.size() as u64),
+        );
         Ok(Self {
             runner,
             shape,
@@ -1284,6 +1323,7 @@ impl AmdVisionTowerEngine {
             grid: None,
             conversion,
             bytes,
+            extents,
         })
     }
 
@@ -1429,6 +1469,8 @@ impl AmdVisionTowerEngine {
             }
         }
         for dispatch in chain(&shape, &self.planes, &self.scratch.addresses(), tokens)? {
+            self.runner
+                .state_next(&self.extents, &dispatch.reads, &dispatch.writes);
             if dispatch.beside {
                 self.runner
                     .push_beside(dispatch.kernel, dispatch.groups, &dispatch.args)?;

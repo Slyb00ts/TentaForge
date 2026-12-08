@@ -873,6 +873,8 @@ struct FixtureState {
     /// The host memory registered for asynchronous moves (ABI 54 group 44), by (model raw, generation, id): its address
     /// and length.
     transfer_regions: BTreeMap<(u64, u64, u64), (usize, u64)>,
+    /// The regions of `transfer_regions` the fixture lent (ABI 76), with the layout their pages were allocated with.
+    lent_regions: BTreeMap<(u64, u64, u64), std::alloc::Layout>,
     /// The last region id handed out.
     next_transfer_region: u64,
     /// The moves not yet collected, by (model raw, generation, ticket).
@@ -1306,6 +1308,7 @@ impl FixtureState {
             pending_imports: BTreeMap::new(),
             pending_seat_imports: BTreeMap::new(),
             transfer_regions: BTreeMap::new(),
+            lent_regions: BTreeMap::new(),
             next_transfer_region: 0,
             transfers: BTreeMap::new(),
             import_chains: BTreeMap::new(),
@@ -8818,12 +8821,84 @@ extern "C" fn unregister_region(workspace: *const SeatContextRepr, region: u64) 
             Err(status) => return status,
         };
         let key = (workspace.model.0.raw, workspace.model.0.generation, region);
-        if state().transfer_regions.remove(&key).is_some() {
-            Status::OK
-        } else {
-            Status::INVALID
+        let mut state = state();
+        let Some((address, _)) = state.transfer_regions.remove(&key) else {
+            return Status::INVALID;
+        };
+        if let Some(layout) = state.lent_regions.remove(&key) {
+            ffi::fixture_free_lent_pages(address, layout);
+        }
+        Status::OK
+    })
+}
+
+/// **ABI 76 `lend_region`**: zeroed heap pages the fixture allocates at its transfer alignment and keeps as a group 44
+/// region of the model until its unregister frees them.
+extern "C" fn lend_region(
+    workspace: *const SeatContextRepr,
+    bytes: u64,
+    out: *mut crate::plugin::repr::LentRegionRepr,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::LendRegion;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let workspace = match transfer_workspace_preamble(workspace, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        let alignment = fixture_transfer_alignment();
+        let (Ok(length), Ok(align)) = (usize::try_from(bytes), usize::try_from(alignment)) else {
+            return Status::INVALID;
+        };
+        if !can_write(out) || bytes == 0 || !bytes.is_multiple_of(alignment) {
+            return Status::INVALID;
+        }
+        let Ok(layout) = std::alloc::Layout::from_size_align(length, align) else {
+            return Status::INVALID;
+        };
+        let address = ffi::fixture_lent_pages(layout);
+        if address == 0 {
+            return Status::BUSY;
+        }
+        let mut state = state();
+        state.next_transfer_region += 1;
+        let id = state.next_transfer_region;
+        let key = (workspace.model.0.raw, workspace.model.0.generation, id);
+        state.transfer_regions.insert(key, (address, bytes));
+        state.lent_regions.insert(key, layout);
+        drop(state);
+        let answer = crate::plugin::repr::LentRegionRepr {
+            struct_size: std::mem::size_of::<crate::plugin::repr::LentRegionRepr>(),
+            region: id,
+            address: address as u64,
+            bytes,
+        };
+        match ffi::write_out_within_call(function, out, answer) {
+            Ok(()) => Status::OK,
+            Err(_) => Status::INVALID,
         }
     })
+}
+
+/// **The regions the fixture has lent model `model` and not had given back** (ABI 76).
+#[must_use]
+pub fn lent_regions_of(model: (u64, u64)) -> usize {
+    state()
+        .lent_regions
+        .keys()
+        .filter(|key| (key.0, key.1) == model)
+        .count()
+}
+
+/// The fixture's region lending group (ABI 76 group 49).
+#[must_use]
+pub fn region_lending_table() -> crate::plugin::api::RegionLendingApi {
+    crate::plugin::api::RegionLendingApi {
+        struct_size: std::mem::size_of::<crate::plugin::api::RegionLendingApi>(),
+        lend_region: Some(lend_region),
+    }
 }
 
 /// **A window of a windowed import on the fixture** (ABI 60), or `None` for a whole import with no chain open on the seat
@@ -13858,6 +13933,7 @@ pub fn conforming_tables() -> PluginTables {
         prefix_transfer: OptionalApiTable::present(prefix_transfer_table()),
         batched_prefill: OptionalApiTable::present(batched_prefill_table()),
         prompt_chunk_run: OptionalApiTable::present(prompt_chunk_run_table()),
+        region_lending: OptionalApiTable::present(region_lending_table()),
         speech_window: OptionalApiTable::present(speech_window_table()),
         greedy_rows: OptionalApiTable::present(greedy_rows_table()),
         speech_synthesis: OptionalApiTable::present(speech_synthesis_table()),

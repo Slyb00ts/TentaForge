@@ -38,6 +38,7 @@
 
 use std::io;
 
+use super::fences::{Extents, Reach};
 use super::whisper_runner::WhisperRunner;
 use crate::emitter::graph_program::{
     EmbeddingArguments, GatherArguments, GatherGeometry, GraphArgumentError,
@@ -390,6 +391,8 @@ pub struct AmdPostNormEngine {
     layers: Vec<Layer>,
     scratch: Scratch,
     bytes: PostNormBytes,
+    /// **Every buffer of the engine's**, which its dispatches' stated ranges are cut by ([`super::fences`]).
+    extents: Extents,
 }
 
 // SAFETY: as for `ResidentEngine`: the buffers are mapped KFD allocations owned by the process, and
@@ -470,6 +473,19 @@ impl AmdPostNormEngine {
                 + sizes.iter().map(|bytes| allocated(*bytes)).sum::<u64>(),
             host: 0,
         };
+        let extents = Extents::new(
+            [
+                &arena,
+                &constants_buffer,
+                &scratch.ids,
+                &scratch.x,
+                &scratch.y,
+                &scratch.work,
+                &scratch.blocks,
+                &scratch.geometry,
+            ]
+            .map(|buffer| buffer.va()..buffer.va() + buffer.size() as u64),
+        );
         Ok(Self {
             opened_with: context.opened_with(),
             context,
@@ -485,6 +501,7 @@ impl AmdPostNormEngine {
             layers,
             scratch,
             bytes,
+            extents,
         })
     }
 
@@ -703,6 +720,13 @@ impl AmdPostNormEngine {
         let context = work + (self.pass as u64 + POST_NORM_ATTENTION_TILE) * 3 * h * 4;
         let up = work;
         let geometry = sc.geometry.va();
+        // (the stated ranges: the query, key and value rows and the attention's result are apart in the work buffer,
+        // so the output product reads a result written since the last acquire into bytes no one read since)
+        let work_end = work + sc.work.size() as u64;
+        let (qkv_rows, context_rows) = (
+            Reach::Bytes(qkv, context - qkv),
+            Reach::Bytes(context, work_end.saturating_sub(context)),
+        );
         let same = GatherGeometry::broadcast(&[w * h], &[w * h]).map_err(argument)?;
         let block = same.encode().map_err(argument)?;
         if block.len() as u64 > GEOMETRY_BYTES {
@@ -710,10 +734,12 @@ impl AmdPostNormEngine {
         }
         self.scratch.geometry.write(0, &block)?;
         let runner = &mut self.runner;
-        // `dst [w, rows] = src [w, columns] · weightᵀ + bias (+ residual)`, rows `stride` apart
+        let extents = &self.extents;
+        // `dst [w, rows] = src [w, columns] · weightᵀ + bias (+ residual)`, rows `stride` apart; `(dst, src)` reach
+        // what `reaches` names
         let product = |runner: &mut WhisperRunner<PostNormKernel>,
-                       dst: u64,
-                       src: u64,
+                       (dst, src): (u64, u64),
+                       reaches: (Reach, Reach),
                        linear: &Linear,
                        residual: Option<u64>,
                        stride: u64,
@@ -733,6 +759,16 @@ impl AmdPostNormEngine {
             .and_then(|args| args.with_stride(stride))
             .and_then(|args| if gelu { args.with_gelu() } else { Ok(args) })
             .map_err(own_argument)?;
+            runner.state_next(
+                extents,
+                &[
+                    reaches.1,
+                    Reach::Buffer(linear.weight),
+                    Reach::Buffer(linear.bias),
+                    Reach::Buffer(residual.unwrap_or(0)),
+                ],
+                &[reaches.0],
+            );
             if beside {
                 runner.push_beside(args.kernel(), args.workgroups(), &args.kernarg())
             } else {
@@ -742,6 +778,15 @@ impl AmdPostNormEngine {
         let norm = |runner: &mut WhisperRunner<PostNormKernel>, dst: u64, src: u64, gain: &Norm| {
             let args = LayerNormArguments::new(dst, src, gain.gain, gain.bias, w, h, epsilon)
                 .map_err(own_argument)?;
+            runner.state_next(
+                extents,
+                &[
+                    Reach::Buffer(src),
+                    Reach::Buffer(gain.gain),
+                    Reach::Buffer(gain.bias),
+                ],
+                &[Reach::Buffer(dst)],
+            );
             runner.push(
                 PostNormKernel::LayerNorm,
                 args.workgroups(),
@@ -751,6 +796,11 @@ impl AmdPostNormEngine {
         // the embedding: the token rows, each sequence's position rows, their sum, the norm
         let tokens = EmbeddingArguments::new(y, self.token_table, ids, w, s.vocabulary as u64, h)
             .map_err(argument)?;
+        runner.state_next(
+            extents,
+            &[Reach::Buffer(self.token_table), Reach::Buffer(ids)],
+            &[Reach::Buffer(y)],
+        );
         runner.push(
             PostNormKernel::Embedding,
             tokens.workgroups(),
@@ -765,6 +815,11 @@ impl AmdPostNormEngine {
             h,
         )
         .map_err(argument)?;
+        runner.state_next(
+            extents,
+            &[Reach::Buffer(self.position_table), Reach::Buffer(positions)],
+            &[Reach::Buffer(work)],
+        );
         runner.push_beside(
             PostNormKernel::Embedding,
             rows.workgroups(),
@@ -779,6 +834,15 @@ impl AmdPostNormEngine {
             0,
         )
         .map_err(argument)?;
+        runner.state_next(
+            extents,
+            &[
+                Reach::Buffer(y),
+                Reach::Buffer(work),
+                Reach::Buffer(geometry),
+            ],
+            &[Reach::Buffer(y)],
+        );
         runner.push(PostNormKernel::Add, sum.workgroups(), &sum.kernarg())?;
         norm(runner, x, y, &self.embedding_norm)?;
         let attention = AttentionArguments::new(
@@ -798,29 +862,76 @@ impl AmdPostNormEngine {
         for layer in self.layers.iter().take(layers) {
             // attention: the query, key and value products side by side in a row, each sequence
             // over its own rows
-            product(runner, qkv, x, &layer.query, None, 3 * h, false, false)?;
-            product(runner, qkv + h * 4, x, &layer.key, None, 3 * h, false, true)?;
+            let rows = (qkv_rows, Reach::Buffer(x));
             product(
                 runner,
-                qkv + 2 * h * 4,
-                x,
+                (qkv, x),
+                rows,
+                &layer.query,
+                None,
+                3 * h,
+                false,
+                false,
+            )?;
+            product(
+                runner,
+                (qkv + h * 4, x),
+                rows,
+                &layer.key,
+                None,
+                3 * h,
+                false,
+                true,
+            )?;
+            product(
+                runner,
+                (qkv + 2 * h * 4, x),
+                rows,
                 &layer.value,
                 None,
                 3 * h,
                 false,
                 true,
             )?;
+            runner.state_next(extents, &[qkv_rows, Reach::Buffer(table)], &[context_rows]);
             runner.push(
                 PostNormKernel::Attention,
                 attention.workgroups(),
                 &attention.kernarg(),
             )?;
             // the output product and the residual, the norm
-            product(runner, y, context, &layer.output, Some(x), h, false, false)?;
+            product(
+                runner,
+                (y, context),
+                (Reach::Buffer(y), context_rows),
+                &layer.output,
+                Some(x),
+                h,
+                false,
+                false,
+            )?;
             norm(runner, x, y, &layer.attention_norm)?;
-            // the feed-forward, the GELU in the up product's epilogue
-            product(runner, up, x, &layer.up, None, f, true, false)?;
-            product(runner, y, up, &layer.down, Some(x), h, false, false)?;
+            // the feed-forward, the GELU in the up product's epilogue (its rows over the work buffer whole)
+            product(
+                runner,
+                (up, x),
+                (Reach::Buffer(up), Reach::Buffer(x)),
+                &layer.up,
+                None,
+                f,
+                true,
+                false,
+            )?;
+            product(
+                runner,
+                (y, up),
+                (Reach::Buffer(y), Reach::Buffer(up)),
+                &layer.down,
+                Some(x),
+                h,
+                false,
+                false,
+            )?;
             norm(runner, x, y, &layer.output_norm)?;
         }
         Ok(())

@@ -687,7 +687,7 @@ fn the_check_24_classifier_follows_the_declaration_and_the_ledger() {
     // ABI 28 check 36, ABI 30 check 37, ABI 31 check 38, ABI 32 check 39, ABI 33 check 40, ABI 35 check 41, ABI 36 check 42 and
     // ABI 38 check 43, ABI 39 check 44, ABI 41 check 45, ABI 42 check 46, ABI 43 check 47, ABI 44 check 48, ABI 45 check 49, ABI 46 check 50, ABI 47 check 51, ABI 49 check 52, ABI 54 check 53, ABI 56 check 54, ABI 59 check 55, ABI 66 check 56, ABI 67 checks 57 and 58, ABI 70 check 59, ABI 72 checks 60 and 61 and ABI 75 check 62.
     assert_eq!(
-        ConformanceCheck::ALL[ConformanceCheck::ALL.len() - 39],
+        ConformanceCheck::ALL[ConformanceCheck::ALL.len() - 40],
         ConformanceCheck::PlacementCapabilitiesFollowDeclaration
     );
 }

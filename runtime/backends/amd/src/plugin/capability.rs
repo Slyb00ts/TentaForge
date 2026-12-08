@@ -569,6 +569,10 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // the other seats step (`plugin::transfer_async`). Offered together with
     // `prefix_transfer_async_table`; a worker-hosted plugin has it cleared by the bridge.
     capabilities.prefix_transfer_async = true;
+    // ABI 76 group 49: the regions are lent from driver-owned memory (`GTT`, mapped into every card of
+    // the model), so the kernel's reclaim never makes KFD evict the process's queues over them.
+    // Offered together with `region_lending_table`.
+    capabilities.region_lending = true;
     // ABI 50: the one byte budget for everything a sequence holds (`POOL_ONE_BUDGET`)
     capabilities.one_budget_pool = true;
     capabilities.seat_image = true;

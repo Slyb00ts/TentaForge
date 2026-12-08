@@ -68,7 +68,9 @@ pub struct MovePool {
     /// The bytes registered, whole chunks.
     pub reserved: u64,
     pub chunks: usize,
-    /// The wall time the chunks took to be made and touched, and to be registered.
+    /// **Whether the chunks are the backend's memory** (ABI 76, `lend_region`), else the host's pages registered with it.
+    pub lent: bool,
+    /// The wall time the chunks took to be made and touched, and to be registered (lent chunks: no touch, the lends).
     pub touched: Duration,
     pub registered: Duration,
     /// Why less than the share was reserved; `None` where the share was.
@@ -406,8 +408,68 @@ impl TierMoves {
             share,
             reserved: self.registered(),
             chunks: self.chunks.len(),
+            lent: false,
             touched: started.elapsed().saturating_sub(registered),
             registered,
+            cut_by,
+            refused,
+            memory_budget: 0,
+        }
+    }
+
+    /// **Reserves the pool once from the backend's own memory** (ABI 76, group 49; ADR-0013 amendment of 2026-12-08 on
+    /// lent regions): the chunks `share` asks for under the backend's `bound` ([`chunks_for`]), each lent by `lend` (the
+    /// backend's `lend_region` of [`MOVE_CHUNK_BYTES`], answering its id or the refusal's text) in order, nothing touched:
+    /// the backend allocates the pages. A refused lend is tried [`REGISTER_RETRY_PAUSES`]' four more times, and only a
+    /// chunk refused every time ends the reservation, said by name with the last refusal's text. A pool already reserved
+    /// lends nothing more and answers what it holds. The answer's `memory_budget` is the caller's to fill.
+    pub(crate) fn reserve_lent(
+        &mut self,
+        share: u64,
+        bound: u64,
+        mut lend: impl FnMut(u64) -> Result<u64, String>,
+    ) -> MovePool {
+        if !self.chunks.is_empty() || share == 0 {
+            return MovePool {
+                share,
+                reserved: self.registered(),
+                chunks: self.chunks.len(),
+                lent: true,
+                ..MovePool::default()
+            };
+        }
+        let (wanted, mut cut_by) = chunks_for(share, bound);
+        let started = Instant::now();
+        let mut refused = None;
+        for _ in 0..wanted {
+            let mut answer = lend(MOVE_CHUNK_BYTES);
+            for pause in REGISTER_RETRY_PAUSES {
+                if answer.is_ok() {
+                    break;
+                }
+                std::thread::sleep(pause);
+                answer = lend(MOVE_CHUNK_BYTES);
+            }
+            match answer {
+                Ok(id) => self.chunks.push(Chunk {
+                    id,
+                    moving: false,
+                    readers: None,
+                }),
+                Err(text) => {
+                    cut_by = Some(MovePoolCut::Refused);
+                    refused = Some(text);
+                    break;
+                }
+            }
+        }
+        MovePool {
+            share,
+            reserved: self.registered(),
+            chunks: self.chunks.len(),
+            lent: true,
+            touched: Duration::ZERO,
+            registered: started.elapsed(),
             cut_by,
             refused,
             memory_budget: 0,
@@ -867,6 +929,45 @@ mod tests {
                 .reserve(0, u64::MAX, |_| Err("refused".to_owned()))
                 .chunks,
             0
+        );
+    }
+
+    /// **A pool the backend lends is its chunks, lent one by one, nothing touched** (ABI 76): a share of three chunks under
+    /// a bound of two lends two chunks of [`MOVE_CHUNK_BYTES`], cut by the bound, said `lent`; asked again it lends nothing;
+    /// a lend refused once is tried again, and one refused every time cuts the pool with the backend's text.
+    ///
+    /// **Mutation.** Lend past the bound, or drop the retry: a row moves.
+    #[test]
+    fn a_lent_pool_is_lent_chunk_by_chunk_under_the_bound() {
+        let mut moves = TierMoves::default();
+        let mut asked = Vec::new();
+        let pool = moves.reserve_lent(3 * MOVE_CHUNK_BYTES, 2 * MOVE_CHUNK_BYTES, |bytes| {
+            asked.push(bytes);
+            if asked.len() == 1 {
+                return Err("busy once".to_owned());
+            }
+            Ok(asked.len() as u64)
+        });
+        assert_eq!(asked, vec![MOVE_CHUNK_BYTES; 3]);
+        assert_eq!(
+            (pool.reserved, pool.chunks, pool.lent, pool.cut_by),
+            (
+                2 * MOVE_CHUNK_BYTES,
+                2,
+                true,
+                Some(MovePoolCut::RegisteredBound)
+            )
+        );
+        let again = moves.reserve_lent(3 * MOVE_CHUNK_BYTES, u64::MAX, |_| {
+            panic!("a pool already reserved lent again")
+        });
+        assert_eq!((again.chunks, again.lent), (2, true));
+        assert_eq!(moves.take(1, 64), Some(vec![2]));
+        let mut refused = TierMoves::default();
+        let pool = refused.reserve_lent(MOVE_CHUNK_BYTES, u64::MAX, |_| Err("refused".to_owned()));
+        assert_eq!(
+            (pool.reserved, pool.cut_by, pool.refused.as_deref()),
+            (0, Some(MovePoolCut::Refused), Some("refused"))
         );
     }
 

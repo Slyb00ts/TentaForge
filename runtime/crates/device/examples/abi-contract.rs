@@ -40,10 +40,11 @@ fn declared() -> PredicateSet {
         GreedyRows, GreedyVerify, MemoryAndCopy, MemoryCapabilities, ModelArtifactLoad,
         ModelEncode, ModelExecutionState, ModelStepRows, PersistentTier, PlacementCapabilities,
         PrefixTransfer, PrefixTransferAsync, PromptChunkRun, RecurrentSnapshots, RefusalReason,
-        SampledRows, SampledSoftCap, SeatImage, SeatLifecycle, ServingSupport, SharedGraphWeights,
-        SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis,
-        SpeechWindow, StateBinding, StateTiering, TensorComposition, TensorExchange, TensorGraph,
-        TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
+        RegionLending, SampledRows, SampledSoftCap, SeatImage, SeatLifecycle, ServingSupport,
+        SharedGraphWeights, SpeculativeDraft, SpeculativeSampling, SpeculativeVerify, SpeechBatch,
+        SpeechSynthesis, SpeechWindow, StateBinding, StateTiering, TensorComposition,
+        TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers,
+        WeightStreaming,
     };
     PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -94,6 +95,7 @@ fn declared() -> PredicateSet {
         .with(DiskDirectory)
         .with(TensorGraphAsync)
         .with(PromptChunkRun)
+        .with(RegionLending)
 }
 
 fn generation() -> u64 {

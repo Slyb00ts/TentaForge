@@ -26,12 +26,12 @@ use crate::plugin::api::{
     MemoryApi, ModelArtifactLoadApi, ModelEncodeApi, ModelExecutionStateApi, ModelStepRowsApi,
     OpenedDeviceIdentityApi, OpenedDeviceIdentityReport, OptionalApiTable, PersistentStateApi,
     PlacementCapabilitiesApi, PluginTables, PrefixTransferApi, PrefixTransferAsyncApi,
-    PromptChunkRunApi, QueuesEventsApi, RecurrentSnapshotsApi, RefusalReasonApi, SampledRowsApi,
-    SeatImageApi, SeatLifecycleApi, ServingSupportApi, SharedGraphWeightsApi, SpeculativeVerifyApi,
-    SpeechBatchApi, SpeechSynthesisApi, SpeechWindowApi, StateApi, StateEncodingApi,
-    StateTieringApi, StateTransitionRepr, TelemetryHealthApi, TensorCompositionApi,
-    TensorExchangeApi, TensorGraphApi, TensorGraphAsyncApi, TensorSpanApi, TowerAttachmentApi,
-    WeightStreamingApi, WrongAnswerDeclarationRepr,
+    PromptChunkRunApi, QueuesEventsApi, RecurrentSnapshotsApi, RefusalReasonApi, RegionLendingApi,
+    SampledRowsApi, SeatImageApi, SeatLifecycleApi, ServingSupportApi, SharedGraphWeightsApi,
+    SpeculativeVerifyApi, SpeechBatchApi, SpeechSynthesisApi, SpeechWindowApi, StateApi,
+    StateEncodingApi, StateTieringApi, StateTransitionRepr, TelemetryHealthApi,
+    TensorCompositionApi, TensorExchangeApi, TensorGraphApi, TensorGraphAsyncApi, TensorSpanApi,
+    TowerAttachmentApi, WeightStreamingApi, WrongAnswerDeclarationRepr,
 };
 use crate::plugin::negotiation::NegotiationOfferRepr;
 use crate::plugin::repr::DiskDirectoryRepr;
@@ -62,6 +62,10 @@ use crate::plugin::repr::{
     GraphLoadAnswerRepr, GraphLoadRepr, GraphOutputRepr, GraphPortRepr, GraphRequestRepr,
     GraphTensorRepr,
 };
+use crate::plugin::repr::{
+    LentRegionRepr, TransferAnswerRepr, TransferAsyncLimitsRepr, TransferSegmentRepr,
+    TransferStateRepr,
+};
 use crate::plugin::repr::{SeatImageAnswerRepr, SeatImageLimitsRepr, SeatImageRepr};
 use crate::plugin::repr::{
     SourceOperationContext, SourceParentEndpoint, SourceParentReply, SourceParentRequest,
@@ -70,9 +74,6 @@ use crate::plugin::repr::{StepStateRepr, SynthesisRequestRepr, VoiceInfoRepr};
 use crate::plugin::repr::{
     TensorCompositionRepr, TensorLinkRepr, TensorMemberRepr, TensorPlacementQueryRepr,
     TensorPlacementRepr, TensorRankRepr,
-};
-use crate::plugin::repr::{
-    TransferAnswerRepr, TransferAsyncLimitsRepr, TransferSegmentRepr, TransferStateRepr,
 };
 use crate::plugin::repr::{
     UnitClassRepr, UnitHomeCountsRepr, UnitHomesRepr, UnitTierBytesRepr, UnitTierLedgerRepr,
@@ -309,6 +310,9 @@ abi_types!(
     TensorGraphAsyncApi,
     OptionalApiTable<PromptChunkRunApi>,
     PromptChunkRunApi,
+    OptionalApiTable<RegionLendingApi>,
+    RegionLendingApi,
+    LentRegionRepr,
 );
 
 const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout {
@@ -320,7 +324,7 @@ const fn pinned(name: &'static str, size: usize, align: usize) -> AbiTypeLayout 
 /// A row here is the contract. Changing one is changing the ABI, which is why it takes an edit in
 /// this file and a version bump, and why the artifact reads this list rather than measuring
 /// independently.
-pub const PINNED_LAYOUT: [AbiTypeLayout; 206] = [
+pub const PINNED_LAYOUT: [AbiTypeLayout; 209] = [
     pinned("Status", 4, 4),
     pinned("OpaqueHandle", 16, 8),
     pinned("SliceRepr<u64>", 16, 8),
@@ -379,7 +383,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 206] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2392, 8),
+    pinned("PluginTables", 2416, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -527,6 +531,9 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 206] = [
     pinned("TensorGraphAsyncApi", 32, 8),
     pinned("OptionalApiTable<PromptChunkRunApi>", 24, 8),
     pinned("PromptChunkRunApi", 16, 8),
+    pinned("OptionalApiTable<RegionLendingApi>", 24, 8),
+    pinned("RegionLendingApi", 16, 8),
+    pinned("LentRegionRepr", 32, 8),
 ];
 
 #[cfg(test)]
@@ -839,7 +846,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2392);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2416);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -972,6 +979,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PluginTables, tensor_graph_async), 2328);
         // ABI 72 appends group 48's wrapper at the old end, 2368; the structure grows by its 24 bytes to 2392.
         assert_eq!(std::mem::offset_of!(PluginTables, prompt_chunk_run), 2368);
+        // ABI 76 appends group 49's wrapper at the old end, 2392; the structure grows by its 24 bytes to 2416.
+        assert_eq!(std::mem::offset_of!(PluginTables, region_lending), 2392);
     }
 
     /// Group 33's representation and table, by size, alignment and every field offset (ABI 32).
@@ -1323,6 +1332,22 @@ mod tests {
         assert_eq!(offset_of!(PromptChunkRunApi, prefill_chunk_run), 8);
         assert_eq!(size_of::<OptionalApiTable<PromptChunkRunApi>>(), 24);
         assert_eq!(offset_of!(OptionalApiTable<PromptChunkRunApi>, table), 8);
+    }
+
+    /// Group 49's table and answer, by size, alignment and every field offset (ABI 76).
+    #[test]
+    fn region_lending_representations_are_laid_out_as_the_contract_states() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<RegionLendingApi>(), 16);
+        assert_eq!(align_of::<RegionLendingApi>(), 8);
+        assert_eq!(offset_of!(RegionLendingApi, lend_region), 8);
+        assert_eq!(size_of::<OptionalApiTable<RegionLendingApi>>(), 24);
+        assert_eq!(offset_of!(OptionalApiTable<RegionLendingApi>, table), 8);
+        assert_eq!(size_of::<LentRegionRepr>(), 32);
+        assert_eq!(align_of::<LentRegionRepr>(), 8);
+        assert_eq!(offset_of!(LentRegionRepr, region), 8);
+        assert_eq!(offset_of!(LentRegionRepr, address), 16);
+        assert_eq!(offset_of!(LentRegionRepr, bytes), 24);
     }
 
     /// Group 47's table, by size, alignment and every field offset (ABI 67).
