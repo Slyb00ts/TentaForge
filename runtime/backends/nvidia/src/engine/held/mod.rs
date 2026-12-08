@@ -132,7 +132,7 @@ pub fn weights_on_card_bytes(
     }
     // the `qwen4-exp` stream engine (`stream::NvidiaStreamEngine::cut`)
     if profile == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME {
-        return crate::stream::weight_sizes(tensors).map(|sizes| held_bytes(sizes, integrated));
+        return crate::stream::weight_sizes(tensors).map(packed_bytes);
     }
     // Gemma 4's program of the dense engine (`dense::DenseEngine::from_gemma4`)
     if profile == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME {
@@ -404,6 +404,17 @@ fn counted(
     size: usize,
     reserve: fn(&Arc<Card>) -> Result<GrowableBuffer, crate::driver::DriverError>,
 ) -> super::R<Option<DeviceBuffer>> {
+    counted_as(card, kind, size, reserve, false)
+}
+
+/// [`counted`], where `packed` places a buffer of any size in the kind's reservation, end to end at 256 bytes.
+fn counted_as(
+    card: &Arc<Card>,
+    kind: HeldKind,
+    size: usize,
+    reserve: fn(&Arc<Card>) -> Result<GrowableBuffer, crate::driver::DriverError>,
+    packed: bool,
+) -> super::R<Option<DeviceBuffer>> {
     OPEN.with(|open| -> super::R<Option<DeviceBuffer>> {
         let mut open = open.borrow_mut();
         let Some(tally) = open[kind as usize]
@@ -412,7 +423,7 @@ fn counted(
         else {
             return Ok(None);
         };
-        if size as u64 >= GRANULE {
+        if !packed && size as u64 >= GRANULE {
             let granule = allocation_granule(card.info().integrated);
             tally.large += (size as u64).div_ceil(granule) * granule;
             return Ok(None);
@@ -461,6 +472,39 @@ pub(crate) fn weight_of(card: &Arc<Card>, bytes: usize) -> super::R<DeviceBuffer
         Some(range) => Ok(range),
         None => card.alloc(bytes.max(16)).map_err(super::fail),
     }
+}
+
+/// **A weight of `bytes` bytes on `card` packed end to end with the build's other weights** (at 256 bytes, in one
+/// reservation mapped by 2 MiB granules), where [`weight_of`] gives a buffer of 2 MiB or more its own allocation rounded to
+/// the granule. A build that takes every weight so wastes under one granule in all, where its own allocations waste up to
+/// one each: about 0.5 GB of Qwen4-35B-A3B's 1,200 large buffers. The engine prices it by [`packed_bytes`].
+///
+/// # Errors
+/// A driver refusal.
+pub(crate) fn packed_weight_of(card: &Arc<Card>, bytes: usize) -> super::R<DeviceBuffer> {
+    match counted_as(card, HeldKind::Weights, bytes.max(16), reserve_packed, true)? {
+        Some(range) => Ok(range),
+        None => card.alloc(bytes.max(16)).map_err(super::fail),
+    }
+}
+
+/// The address range a build's packed weights reserve: more than any card holds.
+const PACKED_RESERVATION: usize = 256 << 30;
+
+/// The reservation a build's packed weights lie in ([`packed_weight_of`]).
+fn reserve_packed(card: &Arc<Card>) -> Result<GrowableBuffer, crate::driver::DriverError> {
+    card.reserve_growable(PACKED_RESERVATION, GRANULE as usize)
+}
+
+/// **The bytes weights of `sizes` take packed** ([`packed_weight_of`]): end to end at 256 bytes, rounded once to the 2 MiB
+/// their reservation maps by.
+#[must_use]
+pub(crate) fn packed_bytes(sizes: impl IntoIterator<Item = u64>) -> u64 {
+    let total: u64 = sizes
+        .into_iter()
+        .map(|bytes| bytes.max(16).div_ceil(SMALL_ALIGN) * SMALL_ALIGN)
+        .sum();
+    total.div_ceil(GRANULE) * GRANULE
 }
 
 /// The reservation a kind's small buffers lie in (the weights' here, the step buffers' in [`steps`], so the memory audit
@@ -577,6 +621,8 @@ mod tests {
     #[test]
     fn large_weights_round_each_and_small_ones_once() {
         assert_eq!(held_bytes([GRANULE], false), GRANULE);
+        assert_eq!(super::packed_bytes([GRANULE + 1, GRANULE + 1]), 3 * GRANULE);
+        assert_eq!(super::packed_bytes([16, 300]), GRANULE);
         assert_eq!(held_bytes([GRANULE + 1], false), 2 * GRANULE);
         assert_eq!(held_bytes([16, 16, 16], false), GRANULE);
         let small = [300, 70_000, 16, 1_048_576, 1_048_000];

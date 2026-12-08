@@ -325,7 +325,7 @@ pub(crate) fn computed_profile(
     }
     if profile.name == NVIDIA_STREAM_PROFILE && profile.version != NVIDIA_STREAM_PROFILE_VERSION {
         return Err(NvidiaRefusal::NotComputed(format!(
-            "profile {} version {} (the converted Flash-Next artifact) is not run by the NVIDIA engine, which runs              version {NVIDIA_STREAM_PROFILE_VERSION} (a llama.cpp qwen4exp GGUF) only",
+            "profile {} version {} (the converted Flash-Next artifact) is not run by the NVIDIA engine, which runs version {NVIDIA_STREAM_PROFILE_VERSION} (a llama.cpp qwen4exp GGUF) only",
             profile.name, profile.version
         )));
     }

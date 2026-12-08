@@ -803,3 +803,26 @@ fn the_vision_tower_version_2_is_computed_with_f16_and_raw_q8_planes() {
     let v1 = capability_row(&reference("qwen3vl-vision-tower")).expect("version 1");
     assert!(!v1.advertises(9));
 }
+
+/// **The `qwen4-exp` version 2 profile's row is answered and admitted** (TF-P02-140): the stream engine's load asks it
+/// first, and a row the host cannot admit fences the load before anything is read.
+#[test]
+fn the_qwen4_exp_gguf_profile_row_is_admitted() {
+    let profile = resident_profiles()
+        .expect("the registry")
+        .iter()
+        .find(|profile| {
+            profile.name == super::NVIDIA_STREAM_PROFILE
+                && profile.version == super::NVIDIA_STREAM_PROFILE_VERSION
+        })
+        .expect("the GGUF member's profile");
+    let reference = ProfileRefRepr::new(
+        profile.name,
+        profile.version,
+        repr(&profile.body_hash),
+        repr(&profile.schema_ref),
+    )
+    .expect("a reference");
+    let row = capability_row(&reference).expect("its row");
+    row.validate(&reference).expect("a row the host admits");
+}

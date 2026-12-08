@@ -775,8 +775,8 @@ impl Namer<'_> {
             padded as usize * k as usize,
             padded as usize * k as usize / 32 * 4,
         );
-        let codes = held::weight_of(self.card, data)?;
-        let scales = held::weight_of(self.card, scale)?;
+        let codes = held::packed_weight_of(self.card, data)?;
+        let scales = held::packed_weight_of(self.card, scale)?;
         self.fill.name_split(
             name,
             (&codes, &scales),
@@ -800,7 +800,7 @@ impl Namer<'_> {
             )));
         }
         let padded = n.next_multiple_of(16);
-        let w = held::weight_of(self.card, padded as usize * k as usize * 2)?;
+        let w = held::packed_weight_of(self.card, padded as usize * k as usize * 2)?;
         w.fill(0).map_err(fail)?;
         self.fill.name(
             name,
@@ -832,7 +832,7 @@ impl Namer<'_> {
             )));
         }
         let bytes = values as usize * 4;
-        let buffer = held::weight_of(self.card, bytes)?;
+        let buffer = held::packed_weight_of(self.card, bytes)?;
         self.fill
             .name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::F32s))?;
         Ok(buffer)
@@ -847,7 +847,7 @@ impl Namer<'_> {
             )));
         }
         let bytes = values as usize * 2;
-        let buffer = held::weight_of(self.card, bytes)?;
+        let buffer = held::packed_weight_of(self.card, bytes)?;
         self.fill
             .name(name, &buffer, (0, bytes), (WeightForm::Copy, Pull::Bf16))?;
         Ok(buffer)
@@ -860,7 +860,7 @@ impl Namer<'_> {
         let (hidden, width, experts) = (shape.engine.hidden, shape.expert_width, shape.experts);
         let row = hidden as usize / 256 * 144;
         let chunk = width as usize * row;
-        let buffer = held::weight_of(self.card, 2 * chunk * experts as usize)?;
+        let buffer = held::packed_weight_of(self.card, 2 * chunk * experts as usize)?;
         let merged = format!("{prefix}.ffn_gate_up_exps.weight");
         if source(self.sources, &merged).is_ok() {
             let dims = self.record(&merged, &[Q4_K])?;
@@ -904,7 +904,7 @@ impl Namer<'_> {
             )));
         }
         let bytes = hidden as usize * (width as usize / 256 * 144) * experts as usize;
-        let buffer = held::weight_of(self.card, bytes)?;
+        let buffer = held::packed_weight_of(self.card, bytes)?;
         self.fill.name(
             &name,
             &buffer,
@@ -1687,7 +1687,7 @@ fn e_<T>(result: Result<T, crate::emitter::EmitError>) -> R<T> {
 }
 
 /// **The bytes the stream engine's weights take on its card** (`NvidiaStreamEngine::cut`), priced from the manifest's tensors
-/// as the cut allocates them ([`held::held_bytes`]): a `Q8_0` matrix its codes and `f32` scales of its rows padded to
+/// as the cut allocates them, packed ([`held::packed_bytes`]): a `Q8_0` matrix its codes and `f32` scales of its rows padded to
 /// whole tiles, a `BF16` matrix its rows padded to whole tiles, a `Q4_K` expert stack its blocks, an `f32` vector its
 /// values; the word table stays on the host, and the indexer's and the drafter's records are not read. `None` for a
 /// record of another encoding.

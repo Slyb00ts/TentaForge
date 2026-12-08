@@ -357,12 +357,15 @@ impl ModelArtifactLoadCapabilityRepr {
     pub const MOST_HELD_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
     /// ADR-0035: the chunk-tree manifest. Version 1 is refused at registration and by the codec.
     pub const MANIFEST_VERSION: u32 = 2;
-    pub const KNOWN_ENCODINGS: u64 = 0b1_1111_1111;
+    /// The fixed encoding codes a capability row may advertise: 0 to 9, code 9 the raw `Q8_0` a profile keeps as a GGUF
+    /// file stores it (ADR-0012 amendment of 2026-12-08). Not a layout word: no version moves with it.
+    pub const KNOWN_ENCODINGS: u64 = 0b11_1111_1111;
     /// The schedule classes a capability row may name: 0 the dense engine, 1 the mixed engine and
     /// 2 the encoder-decoder speech schedule (ADR-0016 amendment of 2026-10-27), 3 the voice
-    /// schedule (ADR-0016 amendment of 2026-11-01) and 4 the routed-experts schedule (ADR-0016
-    /// amendment of 2026-11-05).
-    pub const KNOWN_SCHEDULE_CLASSES: u64 = 0b1_1111;
+    /// schedule (ADR-0016 amendment of 2026-11-01), 4 the routed-experts schedule (ADR-0016
+    /// amendment of 2026-11-05) and 5 the routed-stream schedule, with NVIDIA's `Stream` engine, the
+    /// first that computes it (ADR-0068 amendment of 2026-12-08, TF-P02-140).
+    pub const KNOWN_SCHEDULE_CLASSES: u64 = 0b11_1111;
     /// The most tickets any backend may keep live on one executable (ABI 36).
     pub const MAX_IN_FLIGHT_LIMIT: u32 = 64;
 
@@ -9469,9 +9472,9 @@ pub const UNIT_PROFILE_MAX_COUNTS: usize = 1024 * 1024 / std::mem::size_of::<u32
 
 /// **The identity numbers of the routed-stream profile** (ADR-0068 section 13.4), held in the
 /// device crate so the codec, the converter and every backend's refusal name one value: the
-/// resident profile kind, its schedule class and its binding schema. No backend computes the
-/// schedule yet, so [`ModelArtifactLoadCapabilityRepr::KNOWN_SCHEDULE_CLASSES`] gains its bit
-/// with the first one that does, and every backend refuses the profile by this name until then.
+/// resident profile kind, its schedule class and its binding schema.
+/// [`ModelArtifactLoadCapabilityRepr::KNOWN_SCHEDULE_CLASSES`] holds its bit since NVIDIA's `Stream`
+/// engine computes it (TF-P02-140); a backend that does not refuses the profile by this name.
 pub mod stream_profile {
     /// The resident profile's name.
     pub const NAME: &str = "qwen4-exp";

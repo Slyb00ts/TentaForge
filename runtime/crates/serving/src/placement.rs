@@ -1195,14 +1195,15 @@ pub fn device_probe_of_reports(
 /// `WorkingSetRepr::host_resident_weight_bytes`): the backend's statement `claimed`, held to what the
 /// manifest says is there. `embedding` is the manifest's `token_embd.weight` as `(encoding, length)`; only a BF16
 /// resident embedding ([`BF16_RESIDENT`]) or one stored as ggml K-quant rows (Q4_K 3 and 7, Q6_K 4 and 8, Q5_K
-/// [`Q5_K_RESIDENT`]: the NVIDIA engine keeps those in host memory too, a row of raw blocks a token) can be the
+/// [`Q5_K_RESIDENT`]: the NVIDIA engine keeps those in host memory too, a row of raw blocks a token; raw `Q8_0`, fixed
+/// code 9, as a `qwen4-exp` GGUF stores it, which NVIDIA's stream engine keeps on the host) can be the
 /// host-resident part, so any other encoding, or none, counts nothing, and a claim above the embedding's bytes counts the embedding. The clamp errs only toward counting the
 /// weights on the card: a backend that over-claims, or a worker that did not get the variable the backend reads,
 /// can make the host over-count the card, never under-count it.
 #[must_use]
 pub fn host_resident_counted(claimed: u64, embedding: Option<(u32, u64)>) -> u64 {
     match embedding {
-        Some((BF16_RESIDENT | 3 | 4 | 7 | 8 | Q5_K_RESIDENT, length)) => claimed.min(length),
+        Some((BF16_RESIDENT | 3 | 4 | 7 | 8 | 9 | Q5_K_RESIDENT, length)) => claimed.min(length),
         _ => 0,
     }
 }
@@ -3245,7 +3246,9 @@ mod tests {
             host_resident_counted(500, Some((BF16_RESIDENT, 1_000))),
             500
         );
-        assert_eq!(host_resident_counted(1_000, Some((9, 1_000))), 0);
+        // a raw `Q8_0` embedding (code 9), as a `qwen4-exp` GGUF keeps it
+        assert_eq!(host_resident_counted(500, Some((9, 1_000))), 500);
+        assert_eq!(host_resident_counted(1_000, Some((6, 1_000))), 0);
         // a K-quant embedding is host-resident too, held to its own length (the 27B Q4_K_M file's Q4_K table: 715,161,600 bytes)
         assert_eq!(
             host_resident_counted(2_539_683_840, Some((3, 715_161_600))),

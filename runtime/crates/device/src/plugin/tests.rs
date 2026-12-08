@@ -2064,9 +2064,9 @@ fn model_load_capability_echoes_profile_and_rejects_invalid_rows() {
             value
         },
         {
-            // a class past the routed-experts schedule (class 4) is no class a row may name
+            // a class past the routed-stream schedule (class 5) is no class a row may name
             let mut value = valid;
-            value.supported_schedule_classes |= 1 << 5;
+            value.supported_schedule_classes |= 1 << 6;
             value
         },
         {
