@@ -27815,23 +27815,28 @@ fn a_request_short_of_room_spills_a_cached_prefix_before_exporting_it() {
 /// 2026-12-09: an 8K prefix spilled 394 of its 1,152 blocks for the gap of a 32K request, which then went past the card
 /// beside the other 758 and read its history in place, 169.6 s to its first token against 30.9 s where the prefix was
 /// dropped): a request short by fewer blocks than the cached prefix holds asks the spill for the whole prefix, and the
-/// backend plans all of it; a store with room for fewer is asked that room alone.
+/// backend plans all of it; a store with room for fewer is asked that room alone. **A prefix whose drop frees fewer
+/// blocks than it holds is asked the gap alone** (the review of cf5279324: a candidate is weighed by what its spill moves,
+/// and was asked for that, the blocks it shares with a longer handle moved into the store for a gap they did not close).
 ///
-/// **Mutation.** Ask the gap alone: the first world asks fewer blocks than the prefix holds.
+/// **Mutation.** Ask the gap alone: the first world asks fewer blocks than the prefix holds. Ask what the candidate was
+/// weighed by (its spill's room): the third world asks the whole prefix.
 #[test]
 fn a_cached_prefix_spilled_for_room_is_asked_what_its_drop_frees() {
-    let world_of = |room: Option<usize>| {
+    let world_with = |room: Option<usize>, frees_most: Option<usize>| {
         let mut steps = ScriptedSteps::new(vec![0; 64])
             .sharing_blocks()
             .budgeted(1024);
         steps.moves_async = true;
         steps.spills_prefixes = true;
         steps.prefix_store_room = room;
+        steps.holding_frees_most = frees_most;
         tiered_world(
             steps,
             crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
         )
     };
+    let world_of = |room: Option<usize>| world_with(room, None);
     let mut world = world_of(None);
     run_one(&mut world, &long_generation()).expect("the first request is answered");
     let (handle, ..) = share_words(&world, "publish")[0];
@@ -27864,6 +27869,16 @@ fn a_cached_prefix_spilled_for_room_is_asked_what_its_drop_frees() {
     assert!(
         spilled.iter().all(|spill| spill.1 <= 2),
         "a spill asked past the store's room: {spilled:?}"
+    );
+    // a prefix a drop of which frees one block is asked the gap, not the blocks its spill would move
+    let mut shared = world_with(None, Some(1));
+    run_one(&mut shared, &long_generation()).expect("the first request is answered");
+    let _ = run_one(&mut shared, &unrelated_generation());
+    let spilled = share_words(&shared, "spill-prefix");
+    assert!(!spilled.is_empty(), "the prefix was spilled for room");
+    assert!(
+        spilled.iter().all(|spill| (spill.1 as usize) < held),
+        "a spill asked the whole prefix of {held} blocks: {spilled:?}"
     );
 }
 
@@ -27935,7 +27950,7 @@ fn a_cached_prefix_never_takes_the_store_slots_a_live_window_keeps() {
     );
 }
 
-/// **What a prefix may take of the store is its free blocks past one window's reach** (`prefix_store_room_of`): a store of
+/// **What a prefix may take of the store is its free blocks past one window's reach** (`prefix_store_room`): a store of
 /// one window gives a prefix nothing, a larger one what lies past the window, in card blocks, and no report or no block
 /// nothing.
 ///
@@ -27967,12 +27982,16 @@ fn a_prefix_takes_only_the_store_free_past_one_windows_reach() {
     assert_eq!(reach.div_ceil(16), 2_080);
     assert_eq!(crate::execute::window_reach(32_768, 256), reach);
     // the reach in the store's blocks a live request keeps there: one lane's every block (`request_blocks_of`)
-    let room = |placement, (store_block, card): (usize, usize), reach: usize| {
-        crate::execute::prefix_store_room_of(
-            placement,
-            (store_block, card),
-            crate::execute::request_blocks_of(None, 256, reach, store_block).may_go_below,
-        )
+    let room = |placement: Option<PlacementReportRepr>,
+                (store_block, card): (usize, usize),
+                reach: usize| {
+        placement.map_or(0, |placement| {
+            tenta_pool_runtime::prefix_store_room(
+                usize::try_from(placement.store_free).unwrap_or(usize::MAX),
+                (store_block, card),
+                crate::execute::request_blocks_of(None, 256, reach, store_block).may_go_below,
+            )
+        })
     };
     assert_eq!(room(Some(store(2_047)), (16, 16), reach), 0);
     assert_eq!(room(Some(store(4_000)), (16, 16), reach), 1_920);

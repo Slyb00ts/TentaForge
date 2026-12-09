@@ -15230,7 +15230,7 @@ fn several_models_store_holders(
 /// ([`tenta_serving::execute::TOP_UP_QUANTUM`], ADR-0055), so a request of the whole window is promised what the store
 /// was sized for (the review of 6ea2bfba6).
 fn window_reach(positions: usize) -> usize {
-    // the serving layer's one reach, which its prefix spills keep free (`tenta_serving::execute::prefix_store_room_of`)
+    // the serving layer's one reach, which its prefix spills keep free (`tenta_pool_runtime::prefix_store_room`)
     tenta_serving::execute::window_reach(
         positions,
         admission_padding(0, crate::backend::chunk_shape()),

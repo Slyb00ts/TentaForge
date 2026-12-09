@@ -202,6 +202,9 @@ impl<E: StepEngine> ServedModel<E> {
             eprintln!("tenta-backend-nvidia staging_windows_kept cause=\"{error}\"");
         }
         self.settle_spill_jobs(ahead);
+        if ahead {
+            self.start_write_throughs_due();
+        }
     }
 
     /// **The spill jobs that landed committed** (`SeatPool::settle`: a landed job waits for rest, so one beside a chained

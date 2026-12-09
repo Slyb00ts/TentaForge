@@ -729,6 +729,9 @@ pub struct BlockTable {
     /// first plan (boxed, as the spills): without it every count of this table is what it was before
     /// fills existed.
     fills: Option<Box<FillPlans>>,
+    /// **The write-through copies of published prefixes** ([`Self::plan_handle_mirror`]), made with the first plan
+    /// (boxed, as the spills).
+    mirrors: Option<Box<mirrors::Mirrors>>,
     /// **The regions that are rings** ([`Self::hold_ring_on_card`]; ADR-0069 amendment of 2026-12-05): a promised
     /// ring is never spilled or sunk. Empty on every table without one.
     rings: Vec<bool>,
@@ -1127,6 +1130,7 @@ impl BlockTable {
             spill_floor: 0,
             spills: None,
             fills: None,
+            mirrors: None,
             renamed: Vec::new(),
             store_unordered: false,
             store_base: 0,
@@ -1489,6 +1493,7 @@ impl BlockTable {
             spill_floor: 0,
             spills: None,
             fills: None,
+            mirrors: None,
             renamed: Vec::new(),
             store_unordered: false,
             store_base: 0,
@@ -1610,7 +1615,7 @@ impl BlockTable {
             return Err(CapacityRefusal::OffsetOverflow { at: limit });
         }
         let promised = self.promised_unmapped();
-        let free = self.free.len().saturating_sub(pool - limit) + self.store_free.len();
+        let free = self.free.len().saturating_sub(pool - limit) + self.store_free();
         let (promised, free) = if self.deep_slots == 0 {
             (promised, free)
         } else {
@@ -1925,7 +1930,7 @@ impl BlockTable {
         let floor = self.tier_floor_blocks.min(promise);
         let lacks = floor.saturating_sub(on_card);
         let rest = unmapped - lacks.min(unmapped);
-        let store = rest.min(self.store_free.len());
+        let store = rest.min(self.store_free());
         let gives = alone.min(on_card.saturating_sub(floor));
         (lacks + (rest - store), store, gives)
     }
@@ -1940,7 +1945,7 @@ impl BlockTable {
     fn card_account(&self, index: usize) -> (usize, usize, usize) {
         let (own, filling, spillable) = self.tier_reach(index);
         let (tier_card, tier_store, gives) = self.tier_gives();
-        let slots = self.store_free.len() - tier_store;
+        let slots = self.store_free() - tier_store;
         let room = self.free_blocks() + (spillable + gives).min(slots);
         let unmapped: usize = self
             .reserved
@@ -1977,7 +1982,7 @@ impl BlockTable {
             .filter(|(other, _)| *other != index)
             .map(|(_, (reserved, filled))| reserved.saturating_sub(*filled))
             .sum();
-        let card = (self.free_blocks() + spillable.min(self.store_free.len()))
+        let card = (self.free_blocks() + spillable.min(self.store_free()))
             .saturating_sub(promised + filling);
         (lacks, card)
     }
@@ -2096,7 +2101,7 @@ impl BlockTable {
             .filter(|(other, _)| *other != index)
             .map(|(_, (reserved, filled))| reserved.saturating_sub(*filled))
             .sum();
-        let free = self.free_blocks() + self.store_free.len();
+        let free = self.free_blocks() + self.store_free();
         let (_, rising, sinkable) = self.deep_reach(index);
         let sinks =
             (self.stage_gain(Some((index, needed))) + sinkable).min(self.deep_free() + rising);
@@ -2129,7 +2134,7 @@ impl BlockTable {
         if self.card_only && self.past_card.binary_search(&index).is_err() {
             return (self.free_blocks().saturating_sub(self.card_taken(index)), 0);
         }
-        let free = self.free_blocks() + self.store_free.len();
+        let free = self.free_blocks() + self.store_free();
         if self.deep_slots == 0 {
             return (free.saturating_sub(promised), 0);
         }
@@ -2174,10 +2179,13 @@ impl BlockTable {
 
     /// **The card's room for the live rings, beside region `index`**, `(taken, room)` ([`Self::ring_card_short`]):
     /// `room` the free blocks and the card blocks a spill can move to the store's free slots (those rows other than the
-    /// live rings and `index` hold alone), `taken` what the other live rings take of it (their unmapped promise and the
-    /// card blocks they hold beside another holder). Counted from the rows, never stored.
+    /// live rings and `index` hold alone, or map alone beside prefix handles where frozen blocks spill,
+    /// [`Self::spill_frozen_blocks`]: a second turn's seat that attached its first turn's prefix past the card spills
+    /// that prefix's full lanes for its rings), `taken` what the other live rings take of it (their unmapped promise and
+    /// the card blocks they hold beside another holder). Counted from the rows, never stored.
     fn ring_card_room(&self, index: usize) -> (usize, usize) {
         let (mut taken, mut spillable) = (0_usize, 0_usize);
+        let rows = self.spill_frozen.then(|| self.row_holders());
         for (region, held) in self.filled.iter().copied().enumerate() {
             if region == index {
                 continue;
@@ -2199,16 +2207,19 @@ impl BlockTable {
             } else if !self.card_only || self.past_card.binary_search(&region).is_ok() {
                 // (a table that promises from the card spills for a ring only the blocks of the regions promised past
                 // it: a seat past the card makes its own rings' room so)
+                let row_alone = |entry: u32| {
+                    rows.as_ref()
+                        .is_some_and(|rows| rows.get(entry as usize).copied() == Some(1))
+                };
                 spillable += row
                     .iter()
-                    .filter(|&&entry| !self.is_store(entry) && holders(entry) == 1)
+                    .filter(|&&entry| {
+                        !self.is_store(entry) && (holders(entry) == 1 || row_alone(entry))
+                    })
                     .count();
             }
         }
-        (
-            taken,
-            self.free_blocks() + spillable.min(self.store_free.len()),
-        )
+        (taken, self.free_blocks() + spillable.min(self.store_free()))
     }
 
     /// **The store slots a sink can free for a spill**: the slots the row of an unpromised region
@@ -2539,7 +2550,7 @@ impl BlockTable {
                 within += unmapped;
             }
         }
-        within + past.saturating_sub(self.store_free.len())
+        within + past.saturating_sub(self.store_free())
     }
 
     /// **Whether a region outside `own` holds a live promise past the card** ([`Self::past_card`] with a promise): one
@@ -2698,7 +2709,7 @@ impl BlockTable {
                 continue;
             };
             if let Err(refusal) = self.reserve_region(region, positions, (false, its_own_staged)) {
-                let refusal = self.seats_whole_lack(refusal, &needs, &order, at, past);
+                let refusal = self.seats_whole_lack(refusal, &needs, &before, (&order, at), past);
                 for &(index, blocks) in &before {
                     if let Some(promise) = self.reserved.get_mut(index) {
                         *promise = blocks;
@@ -2713,15 +2724,17 @@ impl BlockTable {
     }
 
     /// **[`Self::reserve_together`]'s refusal widened to the seat's whole lack**: `refusal` is the region at `refused` of
-    /// `order` refused, and every region promised after it from the same room adds its growth (its need past the blocks
-    /// it holds) to the blocks wanted. The card's room is a ring's, and a full lane's where the table promises from the
+    /// `order` refused, and every region promised after it from the same room adds its growth to the blocks wanted: its
+    /// need past the blocks it holds or its promise before the call, whichever is more (the room already left out a
+    /// standing promise's unmapped blocks: two rings promised 40 each and holding 10 of 80 free blocks, topped up to 70,
+    /// lack 40, not 70), and the rise of its own deep blocks. The card's room is a ring's, and a full lane's where the table promises from the
     /// card and the seat is not `past` it; every other full lane's is the pool's. Any other refusal is answered as it is.
     fn seats_whole_lack(
         &self,
         refusal: CapacityRefusal,
         needs: &[(usize, usize, bool)],
-        order: &[usize],
-        refused: usize,
+        before: &[(usize, usize)],
+        (order, refused): (&[usize], usize),
         past: bool,
     ) -> CapacityRefusal {
         let CapacityRefusal::PoolExhausted { wanted, free } = refusal else {
@@ -2736,10 +2749,16 @@ impl BlockTable {
             .iter()
             .skip_while(|&&at| at != refused)
             .skip(1)
-            .filter_map(|&at| needs.get(at))
-            .filter(|&&(_, _, ring)| from_the_card(ring) == room)
-            .map(|&(index, needed, _)| {
-                needed.saturating_sub(self.filled.get(index).copied().unwrap_or(0))
+            .filter_map(|&at| needs.get(at).zip(before.get(at)))
+            .filter(|&(&(_, _, ring), _)| from_the_card(ring) == room)
+            .map(|(&(index, needed, _), &(_, promised))| {
+                let held = self.filled.get(index).copied().unwrap_or(0);
+                let rise = if needed == 0 {
+                    0
+                } else {
+                    self.promise_room(index).1
+                };
+                needed.saturating_sub(held.max(promised)) + rise
             })
             .sum();
         CapacityRefusal::PoolExhausted {
@@ -2932,6 +2951,7 @@ impl BlockTable {
             self.store_free.push(physical);
             self.store_unordered = true;
         } else {
+            self.void_mirror(physical);
             self.free.push(physical);
             self.free_unordered = true;
         }
@@ -3344,10 +3364,11 @@ impl BlockTable {
         self.store_slots
     }
 
-    /// How many of the store's slots hold no spilled block.
+    /// **How many of the store's slots a plan may take**: those holding no spilled block, and those holding a landed
+    /// write-through copy ([`Self::mirrored_slots`]), which a plan takes back when no other is free.
     #[must_use]
     pub fn store_free(&self) -> usize {
-        self.store_free.len()
+        self.store_free.len() + self.mirrored_slots()
     }
 
     /// **One past the highest store slot a row holds** (counted from the store's first slot; zero when none is held): the
@@ -3377,9 +3398,9 @@ impl BlockTable {
             && ((entry - self.store_base) as usize) < self.store_slots + self.deep_slots
     }
 
-    /// **Whether a row maps a slot of the host store** (a deep slot is the disk tier's): a seat whose history streams from
-    /// below the card, as [`Self::store_extent`] reads any slot held. A
-    /// slot only prefix handles hold (a cached prefix spilled whole, [`Self::plan_handle_spill`]) is no row's, so it
+    /// **Whether a row maps a slot of the host store or a deep slot behind it** (the disk tier's, which rises into the
+    /// store before the row's step): a seat whose history streams from below the card, as [`Self::store_extent`] reads
+    /// any slot held. A slot only prefix handles hold (a cached prefix spilled whole, [`Self::plan_handle_spill`]) is no row's, so it
     /// makes nothing stream until a seat attaches it. Counted from the rows, never stored.
     #[must_use]
     pub fn rows_in_the_store(&self) -> bool {
@@ -3390,12 +3411,7 @@ impl BlockTable {
             region
                 .checked_mul(self.row_entries)
                 .and_then(|base| self.entries.get(base..base + held))
-                .is_some_and(|row| {
-                    row.iter().any(|entry| {
-                        self.is_store(*entry)
-                            && ((*entry - self.store_base) as usize) < self.store_slots
-                    })
-                })
+                .is_some_and(|row| row.iter().any(|entry| self.is_store(*entry)))
         })
     }
 
@@ -3568,7 +3584,7 @@ impl BlockTable {
             let to = if down {
                 self.deep.as_mut().and_then(|deep| deep.free.pop())
             } else {
-                self.store_free.pop()
+                self.take_store_slot()
             };
             let Some(to) = to else {
                 break;
@@ -3750,7 +3766,7 @@ impl BlockTable {
         let mut moves = Vec::new();
         let first = if self.spill_frozen { 0 } else { frozen };
         for block in first..before.min(held) {
-            if moves.len() == count || self.store_free.is_empty() {
+            if moves.len() == count || self.store_free() == 0 {
                 break;
             }
             let entry = self.entry_index(region, block)?;
@@ -3758,7 +3774,7 @@ impl BlockTable {
             if !self.spills(physical, block >= frozen, rows) {
                 continue;
             }
-            let Some(slot) = self.store_free.pop() else {
+            let Some(slot) = self.take_store_slot() else {
                 break;
             };
             if let Some(cell) = self.entries.get_mut(entry) {
@@ -3775,6 +3791,7 @@ impl BlockTable {
             if holders > 1 {
                 self.note_renamed(physical, slot);
             }
+            self.void_mirror(physical);
             self.free.push(physical);
             self.free_unordered = true;
             moves.push(SpilledBlock {
@@ -3900,7 +3917,7 @@ impl BlockTable {
         let mut plans = Vec::new();
         let mut planned = 0;
         for &(region, before) in regions {
-            if planned == count || self.store_free.is_empty() {
+            if planned == count || self.store_free() == 0 {
                 break;
             }
             if self.live_ring(region) {
@@ -3923,7 +3940,8 @@ impl BlockTable {
 
     /// **Plans a spill of up to `count` of `blocks` that only prefix handles hold** (a cached prefix
     /// whose seat is gone): each card block of the list, in its order, that is held (by handles alone:
-    /// no row maps it), not in the store and not planned already, given the lowest free store slot.
+    /// no row maps it), not in the store, not planned already and with no write-through copy (one is
+    /// committed by [`Self::commit_mirrors`], or lands as the copy it is), given the lowest free store slot.
     /// The plan names [`Self::NO_REGION`]; its commit ([`Self::commit_spill`]) moves every holder to
     /// the slot and names the move in [`Self::take_renamed`] (the handles naming the card block name
     /// the slot), and a block a row came to map by then, or that every holder gave back, is no move.
@@ -3953,18 +3971,19 @@ impl BlockTable {
         let id = spills.last;
         let mut moves = Vec::new();
         for (index, &physical) in blocks.iter().enumerate() {
-            if moves.len() == count || self.store_free.is_empty() {
+            if moves.len() == count || self.store_free() == 0 {
                 break;
             }
             let at = physical as usize;
             let movable = !self.is_store(physical)
                 && !self.is_planned(physical)
+                && !self.is_mirrored(physical)
                 && self.refs.get(at).is_some_and(|holders| *holders > 0)
                 && rows.get(at).copied() == Some(0);
             if !movable {
                 continue;
             }
-            let Some(slot) = self.store_free.pop() else {
+            let Some(slot) = self.take_store_slot() else {
                 break;
             };
             if let Some(mark) = self
@@ -4024,7 +4043,7 @@ impl BlockTable {
         let mut moves = Vec::new();
         let first = if self.spill_frozen { 0 } else { frozen };
         for block in first..before.min(held) {
-            if moves.len() == count || self.store_free.is_empty() {
+            if moves.len() == count || self.store_free() == 0 {
                 break;
             }
             let physical = self
@@ -4035,7 +4054,7 @@ impl BlockTable {
             if !self.spills(physical, block >= frozen, rows) {
                 continue;
             }
-            let Some(slot) = self.store_free.pop() else {
+            let Some(slot) = self.take_store_slot() else {
                 break;
             };
             if let Some(mark) = self
@@ -4076,6 +4095,9 @@ impl BlockTable {
     pub fn commit_spill(&mut self, plan: PlannedSpill) -> CapacityResult<Spilled> {
         if plan.region == Self::NO_REGION {
             return Ok(self.commit_handle_spill(plan));
+        }
+        if plan.region == Self::MIRROR_REGION {
+            return Ok(self.commit_mirror_plan(plan));
         }
         // every index the commit reads is checked before anything moves: a refusal cancels the whole
         // plan (each slot back, each block the row's), never part of it
@@ -4126,6 +4148,7 @@ impl BlockTable {
             if holders > 1 {
                 self.note_renamed(moved.card, moved.store);
             }
+            self.void_mirror(moved.card);
             self.free.push(moved.card);
             self.free_unordered = true;
             committed.push(moved);
@@ -4165,6 +4188,7 @@ impl BlockTable {
                 *count = holders;
             }
             self.note_renamed(moved.card, moved.store);
+            self.void_mirror(moved.card);
             self.free.push(moved.card);
             self.free_unordered = true;
             committed.push(moved);
@@ -4173,8 +4197,13 @@ impl BlockTable {
     }
 
     /// **Cancels a planned spill**: its store slots go back to the store and its card blocks are the
-    /// row's as they were (the row was never changed). Nothing else of the table moves.
+    /// row's as they were (the row was never changed). Nothing else of the table moves. A write-through
+    /// plan's card blocks have no copy any more.
     pub fn cancel_spill(&mut self, plan: PlannedSpill) {
+        if plan.region == Self::MIRROR_REGION {
+            self.end_mirror_plan(&plan, true);
+            return;
+        }
         for (moved, _) in self
             .take_plan(plan.id)
             .map(|record| record.moves)
@@ -4191,6 +4220,10 @@ impl BlockTable {
     /// copies only read them), and its store slots stay reserved for the table's life, never handed
     /// out again, since a copy may still write them.
     pub fn abandon_spill(&mut self, plan: PlannedSpill) {
+        if plan.region == Self::MIRROR_REGION {
+            self.end_mirror_plan(&plan, false);
+            return;
+        }
         for (moved, _) in self
             .take_plan(plan.id)
             .map(|record| record.moves)
@@ -4215,9 +4248,14 @@ impl BlockTable {
 
     /// **The card blocks one planned spill holds and will free at its commit** (its moves not voided):
     /// [`Self::held_by_spills`] of `plan` alone, so a caller can tell its plans apart by what asked
-    /// for them (ABI 62's `leaving`); zero for a plan the table no longer holds.
+    /// for them (ABI 62's `leaving`); zero for a plan the table no longer holds. A write-through plan
+    /// ([`Self::plan_handle_mirror`]) answers the card blocks its commit would free, which
+    /// [`Self::held_by_spills`] never counts.
     #[must_use]
     pub fn held_by_spill(&self, plan: &PlannedSpill) -> usize {
+        if plan.region == Self::MIRROR_REGION {
+            return self.held_by_mirror(plan);
+        }
         self.spills
             .as_ref()
             .and_then(|spills| spills.plans.iter().find(|held| held.id == plan.id))
@@ -4912,7 +4950,7 @@ impl BlockTable {
         let mut moved = 0;
         let rows = self.spill_frozen.then(|| self.row_holders());
         for &(region, before) in regions {
-            if moved == count || self.store_free.is_empty() {
+            if moved == count || self.store_free() == 0 {
                 break;
             }
             if self.live_ring(region) {
@@ -4990,6 +5028,7 @@ impl BlockTable {
         if let Some(count) = self.refs.get_mut(at) {
             *count = 0;
         }
+        self.void_mirror(from);
         self.free.push(from);
         self.free_unordered = true;
         let row = MappedRow {
@@ -5081,6 +5120,7 @@ impl BlockTable {
             if let Some(count) = self.refs.get_mut(*to as usize) {
                 *count = holders;
             }
+            self.void_mirror(*from);
             self.free.push(*from);
         }
         self.free_unordered = true;
@@ -5346,6 +5386,7 @@ impl BlockTable {
                 Some(count) => {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
+                        self.void_mirror(physical);
                         self.free.push(physical);
                         self.free_unordered = true;
                         returned += 1;
@@ -5606,6 +5647,8 @@ impl BlockTable {
             .ok_or(CapacityRefusal::OffsetOverflow { at: region.index() })
     }
 }
+
+mod mirrors;
 
 #[cfg(test)]
 mod relocation_tests {
@@ -8030,6 +8073,72 @@ mod spill_tests {
             .expect("the handle's blocks were the room");
     }
 
+    /// **A ring's room counts the frozen blocks a row maps alone beside a prefix handle** (the 3090's long
+    /// turns of 2026-12-09: a 64K second turn attached its first turn's prefix, 1,911 of whose full-lane card blocks its
+    /// row mapped beside the handle, and its rings were refused against the card's 585 free blocks as a request that
+    /// never fits, `400`): on 8 card blocks and 16 store slots, the first seat holds a ring of one block and a full lane
+    /// of 5 that a handle shares. The second seat's ring of 6 is promised: the card's 2 free blocks and the 5 the first
+    /// seat's full lane spills. Without frozen spills the same promise is refused.
+    ///
+    /// **Mutation caught:** a block held beside a handle left out of the spillable room (the first table refuses the
+    /// promise), or counted where frozen blocks do not spill (the second table promises it).
+    #[test]
+    fn a_rings_room_counts_the_frozen_blocks_a_row_maps_alone() {
+        let table_of = |frozen: bool| {
+            let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+            let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+            table.add_store(16).expect("a store");
+            if frozen {
+                table.spill_frozen_blocks();
+            }
+            table.hold_ring_on_card(0).expect("a ring");
+            table.hold_ring_on_card(2).expect("a ring");
+            table
+                .reserve_together(&[(0, 16), (1, 80)])
+                .expect("the first seat");
+            table.map_through(0, 16).expect("its ring");
+            table.map_through(1, 80).expect("its full lane");
+            let _ = table.share(1, 5).expect("a handle over the full lane");
+            assert_eq!(table.free_blocks(), 2);
+            table
+        };
+        table_of(true)
+            .reserve_together(&[(2, 96), (3, 16)])
+            .expect("the ring's room is the full lane's spill");
+        assert_eq!(
+            table_of(false).reserve_together(&[(2, 96), (3, 16)]),
+            Err(CapacityRefusal::PoolExhausted { wanted: 6, free: 2 })
+        );
+    }
+
+    /// **A seat's whole lack counts a later lane's standing promise as room already taken** (the review of cf5279324):
+    /// two rings promised 40 blocks each, holding 10, on 100 card blocks (80 free), topped up to 70 each. The first ring
+    /// is refused for 60 against the 50 the second's unmapped 30 leave, and the second's growth past its standing
+    /// promise is 30, so the seat lacks 40: what a spill must free for the whole seat to be promised.
+    ///
+    /// **Mutation caught:** a later lane's growth counted past the blocks it holds alone (the lack is 70, so the host
+    /// spills 30 blocks more than the seat needs).
+    #[test]
+    fn a_seats_lack_on_a_top_up_counts_the_standing_promises() {
+        let geometry = CacheGeometry::new(2048, 2, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 100).expect("a pool");
+        table.hold_ring_on_card(0).expect("a ring");
+        table.hold_ring_on_card(1).expect("a ring");
+        table
+            .reserve_together(&[(0, 640), (1, 640)])
+            .expect("forty blocks each");
+        table.map_through(0, 160).expect("ten blocks");
+        table.map_through(1, 160).expect("ten blocks");
+        assert_eq!(table.free_blocks(), 80);
+        let Err(CapacityRefusal::PoolExhausted { wanted, free }) =
+            table.reserve_together(&[(0, 1120), (1, 1120)])
+        else {
+            panic!("a top-up past the card is refused");
+        };
+        assert_eq!(wanted.saturating_sub(free), 40);
+        assert_eq!((table.promised(0), table.promised(1)), (Ok(40), Ok(40)));
+    }
+
     /// **A staged request's rings map beside what its full lanes take below the store** (the switch's card set found
     /// it, 2026-12-05): the seat of the test above staged on 8 card blocks and 3 store slots, its two full lanes promised
     /// 4 blocks each and its rings 2. The rings were promised with the full lanes' deep part off their room, and every
@@ -8711,7 +8820,8 @@ mod spill_tests {
     /// seated at the floor word, its 2K prompt 1.74 s against 1.40): `rows_in_the_store` is false while the handle alone
     /// holds the slots, true once a row attaches them, false again once that row goes.
     ///
-    /// **Mutation.** Read any slot held (`store_extent`): the first assertion fails.
+    /// **Mutation.** Read any slot held (`store_extent`): the first assertion fails. Count the store's shallow slots
+    /// alone: the deep row's assertion fails.
     #[test]
     fn a_slot_only_a_handle_holds_is_no_rows() {
         let geometry = CacheGeometry::new(256, 2, 8, 16).expect("a geometry");
@@ -8740,6 +8850,17 @@ mod spill_tests {
         assert!(table.rows_in_the_store(), "a row maps them");
         table.release(1).expect("released");
         assert!(!table.rows_in_the_store());
+        // a row whose blocks sank into deep slots streams from below the card as well
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(4).expect("a store");
+        table.add_deep_store(4).expect("deep slots");
+        table.map_through(0, 64).expect("four blocks");
+        let (_, spilled) = table.spill(0, 2, 4).expect("a spill");
+        assert_eq!(spilled.len(), 2);
+        let plan = table.plan_sink(0, 2, 4).expect("a sink");
+        assert_eq!(plan.moves().len(), 2);
+        table.commit_shift(plan).expect("a commit");
+        assert!(table.rows_in_the_store(), "a row maps deep slots");
     }
 
     /// **A planned frozen block moves with its handles at the commit, and plans over several regions

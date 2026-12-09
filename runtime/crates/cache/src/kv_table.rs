@@ -219,7 +219,16 @@ impl KvTable {
         }
     }
 
-    /// The store's slots that hold a spilled block now.
+    /// [`BlockTable::blocks_per_region`]: the blocks one region holds at most; none on a grid card.
+    pub fn blocks_per_region(&self) -> usize {
+        match self {
+            Self::Whole(table) => table.blocks_per_region(),
+            Self::Sliced { .. } => 0,
+        }
+    }
+
+    /// The store's slots that hold a spilled block now (a landed write-through copy's slot is free room,
+    /// [`BlockTable::store_free`]).
     pub fn store_held(&self) -> usize {
         match self {
             Self::Whole(table) => table.store_slots() - table.store_free(),
@@ -279,6 +288,51 @@ impl KvTable {
         match self {
             Self::Whole(table) => table.plan_handle_spill(blocks, count),
             Self::Sliced { .. } => Err(CapacityRefusal::SharingUnsupported),
+        }
+    }
+
+    /// [`BlockTable::plan_handle_mirror`]: the write-through copy of a published prefix's blocks; a grid card copies
+    /// nothing.
+    pub fn plan_handle_mirror(
+        &mut self,
+        blocks: &[u32],
+        count: usize,
+    ) -> CapacityResult<crate::PlannedSpill> {
+        match self {
+            Self::Whole(table) => table.plan_handle_mirror(blocks, count),
+            Self::Sliced { .. } => Err(CapacityRefusal::SharingUnsupported),
+        }
+    }
+
+    /// [`BlockTable::land_mirror`]: the copies that stand; none on a grid card.
+    pub fn land_mirror(&mut self, plan: crate::PlannedSpill) -> usize {
+        match self {
+            Self::Whole(table) => table.land_mirror(plan),
+            Self::Sliced { .. } => 0,
+        }
+    }
+
+    /// [`BlockTable::committable_mirrors`]: the card blocks a commit of landed copies frees now; none on a grid card.
+    pub fn committable_mirrors(&self, blocks: &[u32], count: usize) -> Vec<u32> {
+        match self {
+            Self::Whole(table) => table.committable_mirrors(blocks, count),
+            Self::Sliced { .. } => Vec::new(),
+        }
+    }
+
+    /// [`BlockTable::commit_mirrors`]: the moves committed; none on a grid card.
+    pub fn commit_mirrors(&mut self, blocks: &[u32], count: usize) -> Vec<crate::SpilledBlock> {
+        match self {
+            Self::Whole(table) => table.commit_mirrors(blocks, count),
+            Self::Sliced { .. } => Vec::new(),
+        }
+    }
+
+    /// [`BlockTable::mirrored_slots`]: the store slots landed copies hold; none on a grid card.
+    pub fn mirrored_slots(&self) -> usize {
+        match self {
+            Self::Whole(table) => table.mirrored_slots(),
+            Self::Sliced { .. } => 0,
         }
     }
 

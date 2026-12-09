@@ -176,7 +176,7 @@ pub use seat_pool::{
 };
 pub use spill_jobs::{SpillCause, SpillJob, SpillJobs, job_moves, leaving_of, release_moves};
 pub use spill_order::{SeatHold, SpillOrder, spill_order};
-pub use spill_roads::{SpillDevice, SpillHost, SpillQueue};
+pub use spill_roads::{SpillDevice, SpillHost, SpillQueue, prefix_store_room};
 pub use staged_legs::{SPILL_SETS, TierStaging};
 pub use tickets::{
     ChainedAsk, ChainedCollected, ChainedPick, ChainedRounds, ChainedStep, ChainedWord, Collected,

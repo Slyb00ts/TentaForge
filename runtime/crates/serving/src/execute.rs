@@ -11124,17 +11124,19 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             store => store,
         };
         // a live request's blocks in the store are its full lanes' alone: its rings stay on the card
-        prefix_store_room_of(
-            self.workspace_figures().map(|(_, placement)| placement),
-            (store, card),
-            request_blocks_of(
-                self.ring_lanes.as_ref(),
-                self.prompt_word_rows,
-                reach,
-                store,
+        self.workspace_figures().map_or(0, |(_, placement)| {
+            tenta_pool_runtime::prefix_store_room(
+                usize::try_from(placement.store_free).unwrap_or(usize::MAX),
+                (store, card),
+                request_blocks_of(
+                    self.ring_lanes.as_ref(),
+                    self.prompt_word_rows,
+                    reach,
+                    store,
+                )
+                .may_go_below,
             )
-            .may_go_below,
-        )
+        })
     }
 
     fn prefix_spill_room(&self, _handle: u64, positions: usize) -> usize {
@@ -13385,7 +13387,7 @@ pub fn window_store_bytes(
 /// **The positions one whole served window of `window` reaches**: the window, an opening's `padding` (the placement's
 /// `admission_padding`, the executor's least prefill chunk or the configured chunk) and the quantum every request is
 /// promised past what it holds ([`TOP_UP_QUANTUM`], ADR-0055). The one reach `tenta` sizes a host key/value store by
-/// (its `window_store_need`) and the serving layer keeps free of cached prefixes ([`prefix_store_room_of`]).
+/// (its `window_store_need`) and the serving layer keeps free of cached prefixes ([`tenta_pool_runtime::prefix_store_room`]).
 #[must_use]
 pub const fn window_reach(window: usize, padding: usize) -> usize {
     window
@@ -13453,34 +13455,6 @@ fn ring_park_bytes(executor: &dyn ModelStepExecutor, positions: usize) -> u64 {
         return 0;
     }
     executor.prefix_bytes(positions.div_ceil(block).saturating_mul(block)) as u64
-}
-
-/// **The card blocks a cached prefix may be spilled into the store** (the review of 6ea2bfba6): the store's free blocks
-/// past the blocks one whole served window reaches (`reach`, in the store's blocks, a request's blocks that may go below
-/// the card: [`request_blocks_of`]), which stay a live request's, in the card's blocks (`blocks` is the store's block and the card's, in positions; a spill is asked
-/// in card blocks), rounded down. Zero with no report or no block. A store of one window by default (the owner's decision of 2026-12-04) keeps every
-/// slot for live requests, so a prefix short of card room leaves for the prefix cache's own tier as where the backend
-/// spills none; a store a written `--ram` enlarged gives prefixes what lies past one window. Counted against the free
-/// blocks, not the store's whole, so a live request's own blocks already in the store keep a window's more beside them:
-/// a prefix gives way first.
-pub(crate) fn prefix_store_room_of(
-    placement: Option<PlacementReportRepr>,
-    (store, card): (usize, usize),
-    reach: usize,
-) -> usize {
-    match placement {
-        Some(placement) if store > 0 && card > 0 => {
-            let past = usize::try_from(placement.store_free)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(reach);
-            if store == card {
-                past
-            } else {
-                past.saturating_mul(store) / card
-            }
-        }
-        _ => 0,
-    }
 }
 
 /// **The blocks of a request of `need` blocks that lie past the card and the host store together, on a pool whose one staged seat
@@ -22881,7 +22855,11 @@ impl ExecutorFlowRuntime {
     /// the blocks a drop of it frees, within the store's room (a spill frees every block of the handle's on the card,
     /// holders and all, and the backend plans what it can move), oldest first. What the backend planned leaves the card as it settles the move, so it is room on its
     /// way ([`Self::demotions_coming`]) and the handle is no room candidate for [`ROOM_MOVE_PATIENCE`]
-    /// ([`Self::cached_room`]); the handle stays cached, warm and attachable. Answers each handle that planned blocks with
+    /// ([`Self::cached_room`]); the handle stays cached, warm and attachable. An export of it taken past the patience while
+    /// the spill is still in flight reads the card blocks the spill copies, and is safe by the device's word: a spill's
+    /// commit runs only after every copy job that touches the card blocks it frees (`tenta_pool_runtime`'s
+    /// `order_before_block_moves`, an export's jobs among them), so no block is given back under an export's read; one
+    /// taken after the commit reads the handle's store slots. Answers each handle that planned blocks with
     /// the blocks planned; none, with nothing asked, where the backend spills no prefix. A spill the backend refuses plans
     /// nothing (never the request's end).
     ///
@@ -22916,7 +22894,7 @@ impl ExecutorFlowRuntime {
             return Ok(spilled);
         }
         let mut planned_all = 0_usize;
-        for &(handle, freed) in cached {
+        for &(handle, _) in cached {
             let left = gap.saturating_sub(planned_all);
             if left == 0 {
                 break;
@@ -22943,7 +22921,15 @@ impl ExecutorFlowRuntime {
             // the rest of its blocks on the card where a drop gave them all (Gemma 4 31B on a 3090, 2026-12-09: an 8K
             // prefix spilled 394 of its 1,152 blocks for a 32K request, which then went past the card beside the other
             // 758 and read its history in place, 169.6 s to its first token against 30.9 s where the prefix was dropped)
-            let asked = left.max(freed).min(room.saturating_sub(planned_all));
+            // **what a drop frees, never the whole handle** (the review of cf5279324): a candidate is weighed by what its
+            // spill moves ([`Self::cached_room`]), the blocks it shares with a longer handle among them, and asked for that
+            // it moved them all into the store for a gap they did not close
+            let drop_frees = self.executor.try_borrow().map_or(0, |executor| {
+                executor
+                    .prefix_holding(RequestSlotId::new(0), Some(handle))
+                    .map_or(0, |(freed, _)| freed)
+            });
+            let asked = left.max(drop_frees).min(room.saturating_sub(planned_all));
             let planned = self
                 .executor
                 .try_borrow_mut()
@@ -27519,10 +27505,10 @@ impl ExecutorFlowRuntime {
     }
 
     /// **The road an import's card room of `gap` blocks takes** ([`RoomFor::ImportThroughTheStore`]): through the host
-    /// store where the backend spills prefixes and the store's free blocks (ABI 61's `store_free`) hold the whole gap,
-    /// which is what the store takes in all: the blocks a cached prefix in the way spills (at most the gap, the spill
-    /// asks for no more) and the import's lead, the image's blocks the card still lacks after them. Every other room is
-    /// as asked.
+    /// store where the backend spills prefixes and the store's free blocks (ABI 61's `store_free`) hold the whole gap.
+    /// The store may take more than the gap: a cached prefix in the way is asked for the gap or for what a drop of it
+    /// frees, whichever is more ([`Self::spill_cached_prefixes`], within the store's room), and the import's lead takes
+    /// the image's blocks the card still lacks after them. Every other room is as asked.
     fn import_road(&self, room_for: RoomFor, gap: usize) -> RoomFor {
         let through_the_store = room_for == RoomFor::Import
             && gap > 0

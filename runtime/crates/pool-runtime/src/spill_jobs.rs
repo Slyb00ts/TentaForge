@@ -58,6 +58,10 @@ pub enum SpillCause {
     /// 2026-11-25): the block its base lies inside filled back onto the card, or one block of the
     /// seat's own spilled for that fill's card block.
     Write,
+    /// **A published prefix's blocks copied into the store while they stay on the card**
+    /// (`start_write_through`): it lands as copies beside the card blocks and frees nothing; the room
+    /// road commits a landed copy with no copy of its own (`start_prefix_spill`).
+    WriteThrough,
 }
 
 impl SpillCause {
@@ -75,6 +79,7 @@ impl SpillCause {
             Self::Rise => "rise",
             Self::Exchange => "exchange",
             Self::Write => "write",
+            Self::WriteThrough => "write-through",
         }
     }
 
@@ -342,6 +347,41 @@ impl SpillJobs {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
+    }
+
+    /// **Whether a job that moves a block is in flight**: one beside the write-throughs, which copy a
+    /// published prefix's blocks and move none (a road that waits for a spill's room or its rest
+    /// does not wait for them).
+    #[must_use]
+    pub fn moving(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.cause != SpillCause::WriteThrough)
+    }
+
+    /// **The write-throughs in flight that copy any of `blocks`, made prefix spills** (the room road
+    /// asks the prefix while its copies are on their way): each commits at its landing as a spill,
+    /// its card blocks ABI 62's `leaving` until then. Answers their plans' card blocks a commit would
+    /// free (`held`, the table's [`tenta_cache::BlockTable::held_by_spill`]).
+    pub fn spill_the_writes_of(
+        &mut self,
+        blocks: &[u32],
+        held: impl Fn(&PlannedSpill) -> usize,
+    ) -> usize {
+        let mut leaving = 0;
+        for job in &mut self.jobs {
+            let names = job.cause == SpillCause::WriteThrough
+                && job.plans.iter().any(|plan| {
+                    plan.moves()
+                        .iter()
+                        .any(|moved| blocks.contains(&moved.card))
+                });
+            if names {
+                job.cause = SpillCause::Prefix;
+                leaving += job.plans.iter().map(&held).sum::<usize>();
+            }
+        }
+        leaving
     }
 
     /// How many spills are in flight.

@@ -7196,6 +7196,7 @@ mod pass_rules_tests {
             (Backend::Amd, true, false, false, true),
             (Backend::Amd, false, false, false, false),
             (Backend::Amd, true, true, true, true),
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             (Backend::Nvidia, true, false, false, true),
             (Backend::Cpu, true, true, true, false),
             (Backend::Cpu, true, true, false, true),

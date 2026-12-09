@@ -202,7 +202,7 @@ impl SeatPool {
         if device.compute().in_flight().chained > 0 {
             return Ok(StepWrite::InFlight);
         }
-        let in_flight = !pool.spill_jobs.is_empty();
+        let in_flight = pool.spill_jobs.moving();
         if pool.table.free_blocks() == 0 {
             // a job in flight may free a card block at its commit; otherwise one block of the
             // seat's own below the base leaves for the store

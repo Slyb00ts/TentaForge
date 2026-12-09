@@ -1201,3 +1201,82 @@ fn room_road_a_seat_past_the_card_leaves_the_others_their_card_blocks() {
         );
     }
 }
+
+/// **A ring's step asks the room its sibling rings' promises leave** (the 3090's 64K second turn of 2026-12-09: its
+/// ten rings, whose blocks the first turn's prefix held, each grew into new card blocks; its step asked 77 blocks of the
+/// card's 153 free, nothing spilled, and each ring's map, which leaves its sibling rings their unmapped promises, was
+/// refused until the request's patience ended, `429`): on a table that promises from the card and spills frozen blocks, a
+/// seat past the card steps a word at a time to 16K, a handle shares every lane there, and it steps on a block at a time
+/// for two words (past them the handle's ring blocks hold the card, which the host's room road gives). Every lane of
+/// every step maps, the seat's own full-lane blocks spilling for its rings.
+///
+/// **Mutation caught:** the step asking beside the other seats' promises alone (a ring's map after the share is refused
+/// with the store's slots free).
+#[test]
+fn room_road_a_ring_maps_beside_its_own_seats_other_rings() {
+    let (word, total, shared) = (256_usize, 65_536_usize, 16_384_usize);
+    for road in [Some(SpillRoad::Compute), None] {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .remove(3);
+        let rows = crate::KvRows::of(&shape).expect("rows").lanes();
+        let lanes = SeatLanes::of(&rows, 16, 1, word).expect("lanes");
+        let geometry = CacheGeometry::new(total, lanes.regions(), 8, 16).expect("a geometry");
+        let rings: usize = {
+            let mut probe = BlockTable::pooled(geometry, 40_000).expect("a pool");
+            lanes.hold_rings(&mut probe).expect("rings");
+            lanes.reserve(&mut probe, 0, total).expect("promised");
+            (0..lanes.lanes())
+                .filter(|&lane| lanes.window(lane).is_some())
+                .map(|lane| probe.promised(lanes.region(0, lane)).expect("promised"))
+                .sum()
+        };
+        let mut table = BlockTable::pooled(geometry, rings + 512).expect("a pool");
+        table.add_store(2 * total / 16).expect("a store");
+        lanes.hold_rings(&mut table).expect("rings");
+        table.promise_the_store_past_the_card();
+        table.spill_frozen_blocks();
+        lanes.reserve(&mut table, 0, total).expect("past the card");
+        let regions = lanes.regions();
+        let mut host = host([0, 0, 0, 0], road);
+        host.pool = SeatPool::cut(
+            KvTable::Whole(table),
+            None,
+            regions,
+            None,
+            &host.arenas.geometry(),
+        );
+        host.pool.lanes = lanes;
+        for (region, _) in host.pool.lanes.lane_regions(0) {
+            host.pool.granted[region] = 64;
+        }
+        let mut base = 0;
+        while base < shared + 2 * word {
+            if base == shared {
+                let pool = &mut host.pool;
+                let KvTable::Whole(table) = &mut pool.table else {
+                    unreachable!("a whole pool")
+                };
+                pool.lanes
+                    .share_lanes(table, 0, shared)
+                    .expect("a handle over every lane");
+            }
+            // (a word a step to the share, a block a step after it: a step that asks less than its rings' promises)
+            let reach = base + if base < shared { word } else { 16 };
+            SeatPool::card_room_for(&mut host, 0, base, reach, &[(0, base)])
+                .unwrap_or_else(|error| panic!("{road:?}: the room at {base}: {error}"));
+            let pool = &mut host.pool;
+            let KvTable::Whole(table) = &mut pool.table else {
+                unreachable!("a whole pool")
+            };
+            pool.lanes
+                .map_and_rows(table, 0, reach)
+                .unwrap_or_else(|error| panic!("{road:?}: the map at {base}: {error:?}"));
+            let mark = pool.lanes.mark(0, reach, reach);
+            pool.lanes.commit(table, mark).expect("committed");
+            land(&mut host);
+            SeatPool::advance_spill_jobs(&mut host).expect("committed");
+            base = reach;
+        }
+    }
+}

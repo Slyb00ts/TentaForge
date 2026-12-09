@@ -2266,6 +2266,8 @@ pub(crate) struct ServedModel<E: StepEngine> {
     rings_priced: u64,
     /// The prefix handles (groups 28 and 29).
     shares: crate::plugin::sharing::PrefixShares,
+    /// The publications whose write-through the next settled word starts ([`Self::start_write_throughs_due`]).
+    write_throughs_due: Vec<PrefixShareRepr>,
     /// Seats with a verified run waiting for its commit: the position the run started at, its length and the verify
     /// pass it was verified in (group 22).
     pending: BTreeMap<usize, (usize, usize, u64)>,
@@ -2384,6 +2386,7 @@ impl<E: StepEngine> ServedModel<E> {
             ring_refusal_named: None,
             rings_priced: 0,
             shares: crate::plugin::sharing::PrefixShares::default(),
+            write_throughs_due: Vec::new(),
             flight: flight::NvidiaFlightSlot::default(),
             flight_marks: Vec::new(),
             chained: chained::ChainedBook::default(),
@@ -4033,11 +4036,12 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **ABI 59 group 28 `spill_prefix`**: up to `blocks` of the handle's card blocks that only prefix handles hold,
-    /// oldest first, planned into the host store as a job on the card's copy queue (`SeatPool::start_prefix_spill`),
-    /// committed by a later word's settle, the handle's list renamed then ([`Self::rename_spilled_blocks`]). Answers the
-    /// blocks planned: zero for an absent handle and for one the asking scope may not reach (answered as an absent one),
-    /// one a group 44 export reads, a model whose spills are not jobs, and where every block is mapped by a seat, in the
-    /// store already or planned.
+    /// oldest first, into the host store (`SeatPool::start_prefix_spill`): the blocks whose write-through copy landed
+    /// ([`Self::publish_prefix`]) committed in the word, the handle's list renamed before it answers; a write-through in
+    /// flight and the rest as a job on the card's copy queue, committed by a later word's settle and renamed then
+    /// ([`Self::rename_spilled_blocks`]). Answers the blocks committed and planned: zero for an absent handle and for one
+    /// the asking scope may not reach (answered as an absent one), one a group 44 export reads, a model whose spills are
+    /// not jobs, and where every block is mapped by a seat, in the store already or planned.
     ///
     /// # Errors
     /// A seat outside the workspace; the shared road's refusal (a drain refused, a queue refused).
@@ -4058,6 +4062,7 @@ impl<E: StepEngine> ServedModel<E> {
             let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
             pool.start_prefix_spill(&mut device, &list, count)?
         };
+        self.rename_spilled_blocks();
         if planned > 0 {
             eprintln!(
                 "tenta-backend-nvidia spill_prefix handle={} asked={blocks} planned={planned} of={}",
@@ -5163,7 +5168,10 @@ impl<E: StepEngine> ServedModel<E> {
 
     // ---- groups 28 and 29: prefix handles and their snapshots -----------------------------------------
 
-    /// **`publish_prefix`** (group 28).
+    /// **`publish_prefix`** (group 28). **A published prefix is written through into the host store** where a pool of
+    /// lanes on one card spills its frozen blocks (`Self::add_store`): the next settled word copies its blocks
+    /// ([`Self::start_write_throughs_due`]), beside the steps, and they stay on the card, so the room road's later ask of
+    /// it commits the landed copies with no copy and no wait (`Self::spill_prefix`). A store of one window copies nothing.
     pub(crate) fn publish_prefix(&mut self, share: &PrefixShareRepr) -> NvidiaResult<u32> {
         let seat = index(share.slot)?;
         self.not_pending(seat)?;
@@ -5171,7 +5179,46 @@ impl<E: StepEngine> ServedModel<E> {
         if self.seat_has_images(seat) || self.engine.region_pooled() {
             return Ok(0);
         }
-        self.shares.publish(&mut self.seats, &self.engine, share)
+        let published = self.shares.publish(&mut self.seats, &self.engine, share)?;
+        if published > 0
+            && self.seats.lanes() > 1
+            && self.seats.store_slots() > 0
+            && self.engine.spills_on_its_device()
+        {
+            self.write_throughs_due.push(*share);
+        }
+        Ok(published)
+    }
+
+    /// **The write-throughs of the publications before this word** (`SeatPool::start_write_through`), at a settled
+    /// word's start: a handle given back since copies nothing. A prompt's publication runs before its first token is
+    /// answered, so the host's planning and enqueue of its copies fall in the word after it, never in the prompt's.
+    pub(crate) fn start_write_throughs_due(&mut self) {
+        for share in std::mem::take(&mut self.write_throughs_due) {
+            let Some(list) = self.shares.spillable(&share) else {
+                continue;
+            };
+            let started = Instant::now();
+            let planned = {
+                let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
+                pool.start_write_through(&mut device, &list)
+            };
+            // (the copy is the room road's head start, never the publication's: a refused one is named and the
+            // handle stands, the queue's loss reached again by the next move that rides it)
+            match planned {
+                Ok(0) => {}
+                Ok(planned) => eprintln!(
+                    "tenta-backend-nvidia write_through handle={} planned={planned} of={} host_ms={:.1}",
+                    share.handle,
+                    list.len(),
+                    started.elapsed().as_secs_f64() * 1e3
+                ),
+                Err(refusal) => eprintln!(
+                    "tenta-backend-nvidia write_through handle={} refused={refusal}",
+                    share.handle
+                ),
+            }
+        }
     }
 
     /// **`attach_prefix`** (group 28).

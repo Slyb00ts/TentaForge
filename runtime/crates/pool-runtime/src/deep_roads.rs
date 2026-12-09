@@ -534,7 +534,7 @@ impl SeatPool {
         // nothing more
         {
             let pool = host.pool_mut();
-            if pool.table.deep_free() == 0 || !pool.spill_jobs.is_empty() {
+            if pool.table.deep_free() == 0 || pool.spill_jobs.moving() {
                 return Ok(());
             }
         }

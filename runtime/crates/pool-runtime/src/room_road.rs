@@ -572,6 +572,24 @@ impl SeatPool {
         if wanted > 0 && (!staged.is_empty() || pool.table.promises_from_the_card()) {
             wanted += pool.table.promised_card_beside(&regions);
         }
+        // **a lane promised from the card alone maps beside its own seat's other lanes' promises too** (the 3090's 64K
+        // second turn of 2026-12-09: its ten rings, whose blocks the first turn's prefix holds, each grow into new card
+        // blocks; asked beside the other seats alone, the step's 77 blocks fit the card's 153 free, nothing spilled, and
+        // each ring's map, which leaves its sibling rings their unmapped promises, was refused until the request's
+        // patience ended, `429`): the step asks what its neediest such lane's map leaves free, so the seat's own frozen
+        // full-lane blocks spill for it
+        if wanted > 0 && pool.table.promises_from_the_card() {
+            for &(region, _, reach) in asking {
+                if !pool.table.promised_from_the_card_alone(region) {
+                    continue;
+                }
+                let held = pool.table.held(region).map_err(table_error::<H>)?;
+                let short = reach.div_ceil(block_positions).saturating_sub(held);
+                if short > 0 {
+                    wanted = wanted.max(short + pool.table.promised_card_beside(&[region]));
+                }
+            }
+        }
         if wanted <= pool.table.free_blocks() {
             return Ok(());
         }
