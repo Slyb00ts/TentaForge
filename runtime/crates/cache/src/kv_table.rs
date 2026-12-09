@@ -541,10 +541,15 @@ impl KvTable {
     }
 
     /// [`BlockTable::promised_unmapped_beside`] past [`BlockTable::store_free`]: the card blocks the promises of every
-    /// region but `regions` still map beyond what the store's free slots take; none on a grid card.
+    /// region but `regions` still map beyond what the store's free slots take; none on a grid card. **On a table that
+    /// promises from the card** ([`BlockTable::promises_from_the_card`]) a promise within the card is the card's whole,
+    /// whatever the store holds free ([`BlockTable::card_taken_beside`]).
     #[must_use]
     pub fn promised_card_beside(&self, regions: &[usize]) -> usize {
         match self {
+            Self::Whole(table) if table.promises_from_the_card() => {
+                table.card_taken_beside(regions)
+            }
             Self::Whole(table) => table
                 .promised_unmapped_beside(regions)
                 .saturating_sub(table.store_free()),

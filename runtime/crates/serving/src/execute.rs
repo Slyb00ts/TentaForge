@@ -13710,6 +13710,19 @@ pub(crate) struct SpeculationTally {
     /// ([`PLAIN_REFRESH_ROUNDS`]): a plain step for every seat that leaves
     /// [`Self::gate_drafting`], the side of the crossover, where it stood.
     gate_refresh: std::cell::Cell<bool>,
+    /// **Whether the gate's last decision was the verify round that re-measures its calibration while it stands on
+    /// plain** ([`GATE_REMEASURE_PLAIN_ROUNDS`]): the seats draft the gate's lengths, and [`Self::gate_drafting`], the
+    /// side of the crossover, stays where it stood.
+    gate_remeasure: std::cell::Cell<bool>,
+    /// The verify rounds the re-measure under way still runs.
+    gate_remeasure_left: std::cell::Cell<usize>,
+    /// Whether a re-measure was made since the gate last drafted.
+    gate_remeasured: std::cell::Cell<bool>,
+    /// The plain rounds the gate chose since it last drafted or re-measured.
+    gate_plain_run: std::cell::Cell<usize>,
+    /// The re-measures in a row that left the gate on plain: each doubles the plain rounds before the next, up to
+    /// [`GATE_REMEASURE_BACKOFF_MOST`] times.
+    gate_remeasure_backoff: std::cell::Cell<usize>,
     /// What the gate's last decision read, for the line that says why it changed side: served by a verify round,
     /// served by a plain step, the calibration, the plain step's milliseconds.
     gate_last: std::cell::Cell<(f64, f64, f64, f64)>,
@@ -14340,6 +14353,19 @@ const GATE_PRIOR_TRIALS: f64 = 2.0;
 /// round, so a few outweigh it and one alone moves it half way; faded by plain rounds, the
 /// calibration returns to one.
 const GATE_CALIBRATION_PRIOR: f64 = 1.0;
+
+/// **The plain rounds over the same seats after which a gate held plain by its calibration re-measures it**
+/// (2026-12-09): two verify rounds of the uncalibrated lengths, the second held to their expectation. At most two
+/// rounds in eighteen while the verify round loses, and the cadence stretches to two in 130 while re-measures keep
+/// the gate plain.
+const GATE_REMEASURE_PLAIN_ROUNDS: usize = 16;
+
+/// **The verify rounds a re-measure runs**: the first after plain rounds is cold (its seats' drafters were fed no pass
+/// ahead, a price of changing side the executor does not sample), the second is the sample.
+const GATE_REMEASURE_ROUNDS: usize = 2;
+
+/// The most the re-measure's cadence is stretched to (128 plain rounds) while each re-measure leaves the gate plain.
+const GATE_REMEASURE_BACKOFF_MOST: usize = 8;
 
 /// Expectations the gate keeps until their rounds' samples arrive.
 const GATE_EXPECTATIONS_KEPT: usize = 4;
@@ -16420,7 +16446,9 @@ impl ExecutorBackend {
             // so a gather that did not dispatch cannot turn the gate's plain round into a verify
             // round (the review's L3).
             if gate.is_some()
-                && (!speculation.tally.gate_drafting.get() || speculation.tally.gate_refresh.get())
+                && ((!speculation.tally.gate_drafting.get()
+                    && !speculation.tally.gate_remeasure.get())
+                    || speculation.tally.gate_refresh.get())
             {
                 speculation.chosen.set(Some((position, 0, false)));
                 return 0;
@@ -29952,7 +29980,6 @@ impl ExecutorFlowRuntime {
         if refreshing {
             lengths.iter_mut().for_each(|length| *length = 0);
         }
-        let drafting = lengths.iter().any(|length| *length > 0);
         // **Only a round over the same seats as the one before it is held to its expectation**:
         // the first verify round after a request joined (its drafter cold, its prompt just
         // written) served 56% of what was expected on the pair at sixteen clients, and as the
@@ -29966,15 +29993,62 @@ impl ExecutorFlowRuntime {
         if let Ok(mut previous) = tally.gate_slots.try_borrow_mut() {
             *previous = sorted;
         }
+        // **A gate that stands on plain only because of its calibration re-measures it** (2026-12-09): every
+        // [`GATE_REMEASURE_PLAIN_ROUNDS`] plain rounds over the same seats, where the uncalibrated prices would
+        // draft, two rounds draft the uncalibrated lengths and the second is held to their expectation, so the
+        // calibration takes a fresh sample. The calibration otherwise learns only from the verify rounds the gate chose: one early round
+        // that served under its expectation (8 clients on one R9700 behind the TTFT phase's cached prompts) kept the
+        // gate plain for about 200 rounds while plain rounds faded it, and the cell read 173 against 195.
+        let mut expected_raw = verify_served / calibration.max(f64::MIN_POSITIVE);
+        let plain_chosen = !refreshing && lengths.iter().all(|length| *length == 0);
+        let remeasure_due = tally.gate_plain_run.get()
+            >= GATE_REMEASURE_PLAIN_ROUNDS * tally.gate_remeasure_backoff.get().max(1);
+        // (a re-measure is two verify rounds: the first after plain rounds is cold, its drafters fed no pass ahead, and
+        // the executor samples only a warm one)
+        let continuing = tally.gate_remeasure_left.get() > 0;
+        tally.gate_remeasure_left.set(0);
+        let mut remeasure = false;
+        if plain_chosen && same_seats && calibration < 1.0 && (remeasure_due || continuing) {
+            let (raw, raw_served, _) = round_draft_choice(
+                (&rates, &yields),
+                limit,
+                widest.saturating_mul(calls),
+                &prices,
+                (tally.gate_drafting.get(), tally.prompts_waiting.get()),
+                1.0,
+            );
+            if raw.iter().any(|length| *length > 0) {
+                lengths = raw;
+                expected_raw = raw_served;
+                remeasure = true;
+                if !continuing {
+                    tally.gate_remeasure_left.set(GATE_REMEASURE_ROUNDS - 1);
+                }
+                // the last re-measure left the gate on plain: the next waits twice as long
+                if !continuing && !tally.gate_drafting.get() && tally.gate_remeasured.get() {
+                    tally.gate_remeasure_backoff.set(
+                        (tally.gate_remeasure_backoff.get().max(1) * 2)
+                            .min(GATE_REMEASURE_BACKOFF_MOST),
+                    );
+                }
+            }
+        }
+        let drafting = lengths.iter().any(|length| *length > 0);
+        if remeasure || drafting && !refreshing {
+            tally.gate_plain_run.set(0);
+        } else if plain_chosen {
+            tally
+                .gate_plain_run
+                .set(tally.gate_plain_run.get().saturating_add(1));
+        }
+        if drafting && !remeasure {
+            tally.gate_remeasure_backoff.set(1);
+        }
         if drafting {
             // What this round is expected to serve, before calibration, named by the dispatch
             // that will open it: what its own sample is read against.
             if same_seats && let Ok(mut pending) = tally.gate_expected.try_borrow_mut() {
-                pending.push((
-                    next_dispatch,
-                    seats.len(),
-                    verify_served / calibration.max(f64::MIN_POSITIVE),
-                ));
+                pending.push((next_dispatch, seats.len(), expected_raw));
                 let excess = pending.len().saturating_sub(GATE_EXPECTATIONS_KEPT);
                 pending.drain(..excess);
             }
@@ -29988,6 +30062,13 @@ impl ExecutorFlowRuntime {
         } else if !refreshing {
             tally.forget_calibration(seats.len());
             tally.fade_yields();
+        }
+        tally.gate_remeasure.set(remeasure);
+        // (a re-measure is remembered until the gate drafts, so the next one reads whether it moved the gate)
+        if remeasure {
+            tally.gate_remeasured.set(true);
+        } else if drafting {
+            tally.gate_remeasured.set(false);
         }
         if gate_trace() {
             let mean = rates.iter().sum::<f64>() / rates.len().max(1) as f64;
@@ -30010,7 +30091,8 @@ impl ExecutorFlowRuntime {
             eprintln!(
                 "tenta gate seats={} live={live} limit={limit} plain_ms={:.2} verify=[{}] \
                  mean_rate={mean:.3} mean_yield={mean_yield:.3} drafted={} served_verify={verify_served:.1} \
-                 calibration={calibration:.3} served_plain={plain_served:.1} drafting={drafting}",
+                 calibration={calibration:.3} served_plain={plain_served:.1} drafting={drafting} \
+                 remeasure={remeasure}",
                 seats.len(),
                 prices.plain * 1e3,
                 verify.join(" "),
@@ -30022,7 +30104,7 @@ impl ExecutorFlowRuntime {
             tally
                 .gate_last
                 .replace((verify_served, plain_served, calibration, prices.plain * 1e3));
-        if !refreshing && drafting != tally.gate_drafting.get() {
+        if !refreshing && !remeasure && drafting != tally.gate_drafting.get() {
             if gate_trace() {
                 let entry: Vec<String> = prices
                     .verify

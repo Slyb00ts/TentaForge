@@ -111,8 +111,8 @@ pub fn dflash_drafter_device_bytes(
 }
 
 /// **The device bytes Gemma 4's DFlash drafter takes** (a shape whose layers attend under their own windows, ADR-0016
-/// amendment of 2026-12-07): its image's card part and every buffer it allocates, its context pool included (a fixed
-/// pool of `GEMMA4_DRAFT_POSITIONS` positions over every seat, whatever the seats).
+/// amendment of 2026-12-07): its image's card part and every buffer it allocates. Its context pool is not in it: every
+/// extent of it is a record of the target card's `P` (the coordinator's design of 2026-12-08).
 fn gemma4_dflash_device_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
 ) -> std::io::Result<u64> {
@@ -402,9 +402,11 @@ pub fn dflash_unlent_device_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
     append_rows: usize,
 ) -> std::io::Result<u64> {
-    // Gemma 4's drafter appends from its own capture and buffers, which its device bytes already price
+    // Gemma 4's drafter appends from its own capture and buffers, which its device bytes already price; beside a target
+    // that backs its pool whole at the cut (a stage, a rank, a member) its context pool is backed whole at the attach,
+    // where one whole card maps it an extent at a time as records of `P` (the coordinator's design of 2026-12-08)
     if shape.has_layer_windows() {
-        return Ok(0);
+        return Ok(crate::kernels::gemma4::dflash::Gemma4Drafter::context_pool_bytes(shape));
     }
     crate::kernels::dflash::DFlashDrafter::unlent_bytes(shape, append_rows)
 }

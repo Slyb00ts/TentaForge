@@ -2512,9 +2512,17 @@ impl BlockTable {
     /// only what the store's free slots cannot hold (taken whole, a seat's own ring found no block beside its full lane's
     /// promise). `usize::MAX` leaves no region out.
     fn card_taken(&self, index: usize) -> usize {
+        self.card_taken_beside(&[index])
+    }
+
+    /// **What the promises of every region but `regions` take of the card** on a table that promises from it
+    /// ([`Self::card_taken`] over several regions, a seat's lanes): the card blocks a step of `regions` must leave free
+    /// beside its own, since a region promised past the card maps any free card block while its spills make room.
+    #[must_use]
+    pub fn card_taken_beside(&self, regions: &[usize]) -> usize {
         let (mut within, mut past) = (0_usize, 0_usize);
         for (other, (reserved, filled)) in self.reserved.iter().zip(&self.filled).enumerate() {
-            if other == index {
+            if regions.contains(&other) {
                 continue;
             }
             let unmapped = reserved.saturating_sub(*filled);

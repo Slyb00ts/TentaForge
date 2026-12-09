@@ -2945,11 +2945,12 @@ impl crate::kernels::schedule::AmdPoolEngine for NativePrefillEngine {
     }
 
     fn spare_record_bytes(&self) -> u64 {
-        self.pass_scratch_spare_bytes()
+        self.pass_scratch_spare_bytes() + self.drafter_spare_bytes()
     }
 
     fn records_still_wanted(&self, _region: Option<usize>, _optional: bool) -> u64 {
-        0
+        // (Gemma 4's drafter's contexts of the promised seats, records of `P` by the one-pool rule of 2026-12-08)
+        self.drafter_records_wanted()
     }
 
     fn seat_record_charges(&self) -> tenta_pool_runtime::RecordCharges {
@@ -2957,7 +2958,9 @@ impl crate::kernels::schedule::AmdPoolEngine for NativePrefillEngine {
     }
 
     fn give_back_spare_records(&mut self) -> io::Result<()> {
-        // (Gemma 4's pass scratch spare, ADR-0067 amendment of 2026-12-08: a room road's first give)
+        // (Gemma 4's pass scratch spare, ADR-0067 amendment of 2026-12-08: a room road's first give; and its drafter's
+        // context extents no block holds, records of `P` since the design of 2026-12-08)
+        self.give_back_drafter_extents();
         self.give_back_pass_scratch().map(|_| ())
     }
 
@@ -3004,7 +3007,8 @@ impl crate::kernels::schedule::AmdPoolEngine for NativePrefillEngine {
     }
 
     fn hold_promised_records(&self) -> Result<(), tenta_cache::one_budget::Shortfall> {
-        Ok(())
+        self.pool
+            .hold_promised_records(self.pool_ledger.as_deref(), self)
     }
 
     fn store_registered_bytes(&self) -> u64 {
@@ -3046,7 +3050,8 @@ impl tenta_pool_runtime::RecordDemand for NativePrefillEngine {
     }
 
     fn records_still_wanted(&self, _region: Option<usize>, _optional: bool) -> u64 {
-        0
+        // (Gemma 4's drafter's contexts of the promised seats, records of `P` by the one-pool rule of 2026-12-08)
+        self.drafter_records_wanted()
     }
 
     fn seat_record_charges(&self) -> tenta_pool_runtime::RecordCharges {
@@ -3277,12 +3282,12 @@ impl NativePrefillEngine {
     }
 
     /// **The card's free blocks for a promise** (the placement report's `free`): the backed free
-    /// blocks and the blocks the budget still backs, whole extents only; this pool keeps no
-    /// record.
+    /// blocks and the blocks the budget still backs past the records the promised seats still want
+    /// (Gemma 4's drafter's contexts), whole extents only.
     #[must_use]
     pub(crate) fn card_free_blocks(&self) -> usize {
         self.pool
-            .card_free_blocks_beside(self.pool_ledger.as_deref(), 0)
+            .card_free_blocks_past(self.pool_ledger.as_deref(), self, false)
     }
 
     /// The card blocks leaving in spill jobs the host's words asked for (ABI 62's `leaving`).
@@ -6641,6 +6646,67 @@ impl NativePrefillEngine {
         Ok(returned)
     }
 
+    /// Notes `positions` as every lane of `seat`'s promise (the spill order, the fill ahead and the drafter's contexts
+    /// read it).
+    fn grant_lanes(&mut self, seat: usize, positions: usize) {
+        for lane in 0..self.pool.lanes.lanes() {
+            let at = self.pool.lanes.region(seat, lane);
+            if let Some(granted) = self.pool.granted.get_mut(at) {
+                *granted = positions;
+            }
+        }
+    }
+
+    /// **Whether the budget holds the drafter's contexts of the promised seats** (Gemma 4's, the one-pool rule of
+    /// 2026-12-08): their bytes still wanted are held ahead where the budget has them; where it does not, the free top
+    /// key/value extents are given back for them (the records' own road, `give_back_kv_for`), and what is still short is
+    /// answered as `(wanted, room)` blocks of this pool, for the host's room road. `None` where they fit.
+    ///
+    /// # Errors
+    /// A card that refuses a wait or an unmap of the give.
+    fn drafter_room_short(&mut self) -> io::Result<Option<(usize, usize)>> {
+        let wanted = self.drafter_records_wanted();
+        let Some(ledger) = self.pool_ledger.clone() else {
+            return Ok(None);
+        };
+        if wanted == 0 || self.pool.extents.is_none() {
+            return Ok(None);
+        }
+        let mut free = ledger.available();
+        if wanted > free {
+            let (spill_reach, whole) =
+                (self.pool.spill_jobs.card_reach(), self.whole_on_one_card());
+            let (pool, mut device) = crate::kernels::schedule::AmdPoolEngine::pool_parts(self);
+            pool.give_back_kv_for(
+                &mut tenta_pool_runtime::Paired::new(&mut device.arenas, &mut device.compute),
+                wanted - free,
+                spill_reach,
+                whole,
+            )?;
+            free = ledger.available();
+        }
+        // (the extents are mapped now, at the promise: no pass the gate prices maps memory)
+        if wanted <= free && self.back_promised_contexts() {
+            return Ok(None);
+        }
+        let free = ledger.available();
+        let wanted = self.drafter_records_wanted();
+        if wanted <= free {
+            return Ok(None);
+        }
+        let short = wanted - free;
+        let block = self
+            .pool
+            .extents
+            .map_or(1, |extents| {
+                self.pool.extent_charge(self.pool_ledger.as_deref())
+                    / extents.extent_blocks.max(1) as u64
+            })
+            .max(1);
+        let room = self.pool.table.free_blocks();
+        Ok(Some((room + short.div_ceil(block) as usize, room)))
+    }
+
     /// **Promises `seat`'s lanes enough blocks to reach `positions`** (`SeatLanes::reserve`: every lane at once, a
     /// refusal changing none), the table's answer.
     fn reserve_lanes(
@@ -6672,6 +6738,12 @@ impl NativePrefillEngine {
             "a reservation names a cache region this engine does not hold",
         )?;
         let live = self.pool.table.promised_regions();
+        let before = self
+            .pool
+            .granted
+            .get(self.pool.lanes.region(region, 0))
+            .copied()
+            .unwrap_or(0);
         // **A pool backed on demand backs what the promise lacks** and asks again (the mixed
         // engine's rule at its own promise): a budget that cannot answers the room the table has
         // after the backing (a backing that stopped short keeps the extents it mapped), never
@@ -6734,11 +6806,15 @@ impl NativePrefillEngine {
         }
         // the spill order and the fill ahead read which seats hold a promise (a live request), each lane's region
         if answer.is_none() {
-            for lane in 0..self.pool.lanes.lanes() {
-                let at = self.pool.lanes.region(region, lane);
-                if let Some(granted) = self.pool.granted.get_mut(at) {
-                    *granted = positions;
-                }
+            self.grant_lanes(region, positions);
+            // **the drafter's context is promised with the blocks** (the one-pool rule of 2026-12-08): where the budget
+            // cannot hold the promised seats' contexts, the promise is taken back and the room it lacks answered, which
+            // the host's room road makes as for any block (a cached prefix dropped, an idle seat spilled, or a wait)
+            if let Some(short) = self.drafter_room_short()? {
+                self.reserve_lanes(region, before)?
+                    .map_err(io::Error::other)?;
+                self.grant_lanes(region, before);
+                return Ok(Some(short));
             }
         }
         Ok(answer)
@@ -8982,8 +9058,12 @@ impl NativePrefillEngine {
         if self.pool.extents.is_none() || blocks == 0 {
             return Ok(tenta_pool_runtime::Backing::Backed);
         }
-        let limit = self.pool.table.block_limit() + blocks;
-        tenta_pool_runtime::back_kv(&mut crate::kernels::schedule::AmdPoolHost(self), limit)
+        // (past the records the promised seats still want: Gemma 4's drafter's contexts are promised with their blocks)
+        tenta_pool_runtime::back_kv_past_records(
+            &mut crate::kernels::schedule::AmdPoolHost(self),
+            blocks,
+            false,
+        )
     }
 
     /// **Gives the pool's backed tail back where another workspace shares the card's budget**

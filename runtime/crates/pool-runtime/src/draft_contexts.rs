@@ -248,6 +248,9 @@ pub struct DraftContexts {
     /// **The published prefixes whose drafter blocks are held**, by handle.
     prefixes: HashMap<u64, HeldPrefix>,
     published: u64,
+    /// **The blocks one extent of the pool holds** where the pool is backed an extent at a time as records of `P`
+    /// ([`Self::back_in_extents`]); `None` for a pool backed whole.
+    extent_blocks: Option<usize>,
 }
 
 fn other(error: impl std::fmt::Debug) -> io::Error {
@@ -280,7 +283,167 @@ impl DraftContexts {
             chained: vec![0; seats],
             prefixes: HashMap::new(),
             published: 0,
+            extent_blocks: None,
         })
+    }
+
+    /// **The pool backed an extent of `extent_blocks` blocks at a time, as records of the device's `P`** (the coordinator's
+    /// design of 2026-12-08, as vLLM's drafter layers are cache groups of the target's one pool): no block is handed out
+    /// until the device backs its extent ([`Self::grow_to`]), and whole extents no block holds go back
+    /// ([`Self::spare_extents`], [`Self::shrink_to`]). Blocks are handed lowest first, so the held blocks stay low.
+    ///
+    /// # Errors
+    /// An extent of no block, or a table that holds a block already.
+    pub fn back_in_extents(&mut self, extent_blocks: usize) -> io::Result<()> {
+        if extent_blocks == 0 {
+            return Err(io::Error::other("a drafter pool extent of no block"));
+        }
+        self.table.limit_blocks(0).map_err(other)?;
+        self.extent_blocks = Some(extent_blocks);
+        Ok(())
+    }
+
+    /// The blocks one extent holds, `None` for a pool backed whole.
+    #[must_use]
+    pub const fn extent_blocks(&self) -> Option<usize> {
+        self.extent_blocks
+    }
+
+    /// **The extents backed now**: the table's limit over an extent's blocks (zero for a pool backed whole).
+    #[must_use]
+    pub fn backed_extents(&self) -> usize {
+        self.extent_blocks
+            .map_or(0, |blocks| self.table.block_limit().div_ceil(blocks))
+    }
+
+    /// **The extents the whole pool spans** (zero for a pool backed whole).
+    #[must_use]
+    pub fn pool_extents(&self) -> usize {
+        self.extent_blocks
+            .map_or(0, |blocks| self.table.pool_blocks().div_ceil(blocks))
+    }
+
+    /// **The extents to back past those backed for `wanted` more blocks to be handed out**: none where the free blocks
+    /// cover them, none for a pool backed whole, and never past the pool.
+    #[must_use]
+    pub fn extents_for(&self, wanted: usize) -> usize {
+        let Some(blocks) = self.extent_blocks else {
+            return 0;
+        };
+        let free = self.table.free_blocks();
+        if wanted <= free {
+            return 0;
+        }
+        (wanted - free)
+            .div_ceil(blocks)
+            .min(self.pool_extents().saturating_sub(self.backed_extents()))
+    }
+
+    /// **The device backed the first `extents` extents**: their blocks may be handed out.
+    ///
+    /// # Errors
+    /// A table that refuses the limit.
+    pub fn grow_to(&mut self, extents: usize) -> io::Result<()> {
+        let Some(blocks) = self.extent_blocks else {
+            return Ok(());
+        };
+        let limit = (extents * blocks).min(self.table.pool_blocks());
+        if limit > self.table.block_limit() {
+            self.table.limit_blocks(limit).map_err(other)?;
+        }
+        Ok(())
+    }
+
+    /// **The backed extents past `keep` spare ones that no block holds**, from the top: what the device may give back.
+    #[must_use]
+    pub fn spare_extents(&self, keep: usize) -> usize {
+        let Some(blocks) = self.extent_blocks else {
+            return 0;
+        };
+        let held = self.table.held_extent().div_ceil(blocks);
+        self.backed_extents().saturating_sub(held + keep)
+    }
+
+    /// **The pool keeps its first `extents` extents** (at least those a block is held in): the blocks past them go out of
+    /// every row's reach before the device unmaps them.
+    ///
+    /// # Errors
+    /// A table that refuses the limit (a block held past it).
+    pub fn shrink_to(&mut self, extents: usize) -> io::Result<()> {
+        let Some(blocks) = self.extent_blocks else {
+            return Ok(());
+        };
+        let limit = (extents * blocks).min(self.table.pool_blocks());
+        if limit < self.table.block_limit() {
+            self.table.limit_blocks(limit).map_err(other)?;
+        }
+        Ok(())
+    }
+
+    /// **The blocks the reaches `(seat, positions, restart)` map past what their seats hold** (a restart maps from
+    /// nothing): what a pass or a draft call may take of the pool, for the device to back first.
+    #[must_use]
+    pub fn blocks_for(&self, reaches: impl IntoIterator<Item = (usize, usize, bool)>) -> usize {
+        reaches
+            .into_iter()
+            .map(|(seat, positions, restart)| {
+                let held = if restart {
+                    0
+                } else {
+                    self.table.held(seat).unwrap_or(0)
+                };
+                positions.div_ceil(DRAFT_BLOCK).saturating_sub(held)
+            })
+            .sum()
+    }
+
+    /// **The extents the pool must hold for the promised seats** (the one-pool rule of 2026-12-08: a drafter's contexts
+    /// are promised as the target's blocks are): each promised seat's context through its promise (`promised`, positions)
+    /// and the draft's two blocks past it, and the blocks the published prefixes hold, at most the pool, in whole extents;
+    /// never fewer than the extents a held block already reaches. Zero for a pool backed whole.
+    #[must_use]
+    pub fn promised_extents(&self, promised: impl IntoIterator<Item = usize>) -> usize {
+        let Some(extent) = self.extent_blocks else {
+            return 0;
+        };
+        let seats: usize = promised
+            .into_iter()
+            .filter(|&positions| positions > 0)
+            .map(|positions| positions.div_ceil(DRAFT_BLOCK) + 2)
+            .sum();
+        let prefixes: usize = self.prefixes.values().map(|held| held.blocks.len()).sum();
+        let blocks = (seats + prefixes).min(self.table.pool_blocks());
+        blocks
+            .div_ceil(extent)
+            .max(self.table.held_extent().div_ceil(extent))
+            .min(self.pool_extents())
+    }
+
+    /// **The blocks a draft call may map**: every seat whose context stands somewhere, through its draft's block and the
+    /// one past it ([`Self::can_draft`]'s reach).
+    #[must_use]
+    pub fn blocks_for_drafts(&self) -> usize {
+        self.blocks_for(
+            self.held
+                .iter()
+                .enumerate()
+                .filter_map(|(seat, held)| held.map(|held| (seat, held + 2 * DRAFT_BLOCK, false))),
+        )
+    }
+
+    /// **`seats` let their contexts go** (the coordinator's lever of 2026-12-08, as vLLM's cache groups hold nothing for a
+    /// request that does not draft): a seat the drafter proposes nothing for holds no block of its pool, and drafts nothing
+    /// more until its seat starts again from position zero (a context is never rebuilt past the target's captures, which
+    /// are not kept). Answers how many seats held one.
+    pub fn let_go(&mut self, seats: &[usize]) -> usize {
+        let mut gone = 0;
+        for &seat in seats {
+            if self.held(seat).is_some() {
+                self.release(seat);
+                gone += 1;
+            }
+        }
+        gone
     }
 
     /// The table's bytes, for the device's first copy.
@@ -745,6 +908,60 @@ mod tests {
         contexts.expect_run(1, 23, &[9], None);
         let plan = contexts.plan_draft(&[(0, 23, 5)], 3, &mut write);
         assert_eq!(plan.drafting, vec![(0, 23, 5)]);
+    }
+
+    /// **A pool backed in extents hands out no block past its backed extents, grows by whole extents and gives back only
+    /// the extents no block holds**; a seat let go holds nothing.
+    ///
+    /// **Mutation caught:** a limit not set at the start (every block handed out unbacked), an extent count that ignores the
+    /// free blocks, a spare count that gives back a held extent, or a let-go that counts a seat holding nothing.
+    #[test]
+    fn a_pool_backed_in_extents_grows_and_gives_back_whole_extents() {
+        let mut contexts = DraftContexts::new(4, 4096, 1024).unwrap();
+        let mut write = no_write();
+        contexts.back_in_extents(4).unwrap();
+        assert_eq!(contexts.backed_extents(), 0);
+        // nothing backed: an append maps nothing and the seat drafts nothing
+        assert!(
+            contexts
+                .plan_append(&[(0, 0, 40, 0)], &mut write)
+                .is_empty()
+        );
+        // 40 rows and a block past them: four blocks, one extent
+        let wanted = contexts.blocks_for([(0, 56, true)]);
+        assert_eq!(wanted, 4);
+        assert_eq!(contexts.extents_for(wanted), 1);
+        contexts.grow_to(1).unwrap();
+        assert_eq!(contexts.extents_for(wanted), 0);
+        let runs = contexts.plan_append(&[(0, 0, 40, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(0), Some(40));
+        // a second seat's 70 rows: five blocks, two more extents than the one free block... none free, two extents
+        let wanted = contexts.blocks_for([(1, 86, true)]);
+        assert_eq!((wanted, contexts.extents_for(wanted)), (6, 2));
+        contexts.grow_to(3).unwrap();
+        let runs = contexts.plan_append(&[(1, 0, 70, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.spare_extents(0), 0);
+        // the first seat goes: its extent is the lowest, so no extent at the top is spare yet
+        contexts.release(0);
+        assert_eq!(contexts.spare_extents(0), 0);
+        contexts.release(1);
+        assert_eq!(
+            (contexts.spare_extents(0), contexts.spare_extents(1)),
+            (3, 2)
+        );
+        contexts.shrink_to(1).unwrap();
+        assert_eq!(contexts.backed_extents(), 1);
+        // the promised seats' extents: 100 positions and two blocks (9 blocks) beside 40 (5 blocks), three extents of 4
+        assert_eq!(contexts.promised_extents([100, 0, 40]), 4);
+        assert_eq!(contexts.promised_extents([]), 0);
+        // a seat let go holds nothing, and a seat holding nothing is not counted
+        let runs = contexts.plan_append(&[(2, 0, 8, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(2), Some(8));
+        assert_eq!(contexts.let_go(&[2, 3]), 1);
+        assert_eq!(contexts.held(2), None);
     }
 
     fn no_write() -> impl FnMut(usize, &[u8]) -> io::Result<()> {

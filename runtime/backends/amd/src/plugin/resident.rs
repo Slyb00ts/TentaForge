@@ -6042,12 +6042,12 @@ impl LoadedModel {
                 drafter.gemma4 = Some(lent);
                 return Err(gemma4_drafter_refused());
             };
-            let Some(program) = engine.gemma4_program_mut() else {
+            if engine.gemma4_program_mut().is_none() {
                 drafter.gemma4 = Some(lent);
                 return Err(gemma4_drafter_refused());
-            };
-            return program
-                .attach_dflash(lent)
+            }
+            return engine
+                .attach_gemma4_dflash(lent)
                 .map_err(|error| verify_refusal(&error));
         }
         let shipped = match drafter.drafter.as_deref() {

@@ -1141,22 +1141,123 @@ impl NativePrefillEngine {
         }
     }
 
+    /// **Attaches Gemma 4's drafter to this engine's program**, its context pool drawing on the card's one byte budget
+    /// where the model is whole on this card (each extent a record of `P`, the coordinator's design of 2026-12-08), and
+    /// backed whole beside a target with no budget or one that backs its own pool whole (a stage, a rank, a member).
+    ///
+    /// # Errors
+    ///
+    /// No Gemma 4 program here, an extent the card refuses where the pool is backed whole, or the program's refusal.
+    pub(crate) fn attach_gemma4_dflash(
+        &mut self,
+        mut drafter: Box<crate::kernels::gemma4::dflash::Gemma4Drafter>,
+    ) -> io::Result<()> {
+        // (a stage, a rank and a member back their pools whole at the cut: their drafter's pool is backed whole too, the
+        // host pricing it in its attach bytes, `dflash_unlent_device_bytes`)
+        let ledger = self
+            .pool_ledger
+            .clone()
+            .filter(|_| self.whole_on_one_card());
+        let Some(program) = self.gemma4_program_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this dense engine runs no resident Gemma 4 program",
+            ));
+        };
+        drafter.draw_contexts_on(ledger)?;
+        program.attach_dflash(drafter)
+    }
+
+    /// **The bytes of `P` the drafter's contexts of the promised seats still want mapped** (the one-pool rule of
+    /// 2026-12-08: a drafting seat's context is promised with its blocks): each seat's promised positions (`granted`,
+    /// lane zero's region) through the drafter's shared demand (`DraftContexts::promised_extents`). Zero where the model is not whole on this card (the pool is backed whole there) or no
+    /// drafter is attached.
+    pub(crate) fn drafter_records_wanted(&self) -> u64 {
+        if !self.whole_on_one_card() {
+            return 0;
+        }
+        let ProgramPart::Gemma4(part) = &self.program else {
+            return 0;
+        };
+        part.engine
+            .as_ref()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash)
+            .map_or(0, |drafter| {
+                drafter.record_bytes_wanted(self.promised_positions())
+            })
+    }
+
+    /// Every seat's promised positions (lane zero's region's grant), in seat order.
+    fn promised_positions(&self) -> Vec<usize> {
+        let lanes = &self.pool.lanes;
+        (0..lanes.seats())
+            .map(|seat| {
+                self.pool
+                    .granted
+                    .get(lanes.region(seat, 0))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// **Backs the drafter's contexts of the promised seats now** (at a promise, so no pass maps them): `false` where the
+    /// budget refused an extent. `true` where the model is not whole on this card or no drafter is attached.
+    pub(crate) fn back_promised_contexts(&mut self) -> bool {
+        if !self.whole_on_one_card() {
+            return true;
+        }
+        let promised = self.promised_positions();
+        self.gemma4_program_mut()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+            .is_none_or(|drafter| drafter.back_promised(promised))
+    }
+
+    /// **The drafter's context extents no block holds, given back** (a room road's give, beside the pass scratch's): the
+    /// bytes they held.
+    pub(crate) fn give_back_drafter_extents(&mut self) -> u64 {
+        if !self.whole_on_one_card() {
+            return 0;
+        }
+        let Some(drafter) = self
+            .gemma4_program_mut()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash_mut)
+        else {
+            return 0;
+        };
+        let bytes = drafter.spare_context_bytes();
+        if bytes > 0 {
+            drafter.settle();
+            drafter.give_back_spare_extents(0);
+        }
+        bytes
+    }
+
+    /// The bytes of `P` the drafter's backed context extents no block holds take.
+    pub(crate) fn drafter_spare_bytes(&self) -> u64 {
+        let ProgramPart::Gemma4(part) = &self.program else {
+            return 0;
+        };
+        part.engine
+            .as_ref()
+            .and_then(crate::kernels::gemma4::Gemma4Engine::dflash)
+            .map_or(
+                0,
+                crate::kernels::gemma4::dflash::Gemma4Drafter::spare_context_bytes,
+            )
+    }
+
     /// **Whether Gemma 4's drafter proposes nothing in this round** (`gemma4::gemma4_draft_seats_at_most`, the measured
-    /// row of the layers' encoding): more seats hold a promise than the row's count. A seat the host keeps warm between
-    /// requests holds positions and no promise, and is not counted (NVIDIA's lesson of `DRAFT_SEAT_LIMIT`).
+    /// row of the layers' encoding): more seats ran in one of the last steps than the row's count
+    /// (`Gemma4Engine::live_seats`). A seat the host keeps warm between requests runs in none and is not counted (NVIDIA's
+    /// lesson of `DRAFT_SEAT_LIMIT`; a count of promised seats counted them, and held the one card plain at 8 clients).
     pub(crate) fn gemma4_drafts_nothing(&self) -> bool {
         let ProgramPart::Gemma4(part) = &self.program else {
             return false;
         };
-        let Some(most) = part
-            .engine
+        part.engine
             .as_ref()
-            .and_then(crate::kernels::gemma4::Gemma4Engine::draft_seats_at_most)
-        else {
-            return false;
-        };
-        self.table()
-            .is_ok_and(|table| self.pool.lanes.promised_seats(table) > most)
+            .is_some_and(crate::kernels::gemma4::Gemma4Engine::past_draft_line)
     }
 
     /// **The prompt words a lone run of one seat may join into one pass** (the ADR-0013 amendment of 2026-12-08): the

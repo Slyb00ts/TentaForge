@@ -70,9 +70,10 @@ pub(crate) mod dflash;
 /// `evidence/TF-P02-104/gemma4-31b-amd-drafter-cells-20261208.md`, R9700s, HTTP, speculation on against off, tokens a
 /// second). On the pair both releases gain at 8 clients and lost at 32 while the round gate chose (`Q4_0` 325 against 337,
 /// MXFP4 341 against 357); held plain past eight seats they stand at 336 and 361. One card draws no line: there the 32
-/// clients are bound by the pool the drafter's holding leaves (its requests wait for room with the drafter on and off),
-/// and the verify rounds the gate chooses serve more than plain steps would (168 to 174 against 150 held plain, 176 to
-/// 182 off). Every other encoding draws none until measured.
+/// clients are bound by the pool the drafter's holding leaves (its requests wait for room with the drafter on and off,
+/// and at most nine seats run a step at once), so a plain step serves no more than a verify round: held plain past eight
+/// live seats with every context let go, 154 to 155 against 154 to 176 drawing none, 176 to 182 off
+/// (`evidence/TF-P02-104/gemma4-31b-amd-drafter-pool-records-20261208.md`). Every other encoding draws none until measured.
 pub(crate) const fn gemma4_draft_seats_at_most(kind: Kind, ranks: usize) -> Option<usize> {
     match (kind, ranks) {
         (_, 0 | 1) => None,
@@ -2753,6 +2754,13 @@ impl Gemma4Engine {
     pub(crate) fn draft_seats_at_most(&self) -> Option<usize> {
         self.dflash.as_ref()?;
         gemma4_draft_seats_at_most(self.layers.first()?.query.kind, self.ranks)
+    }
+
+    /// **Whether the drafter proposes nothing now**: more seats ran in one of the last steps than its line
+    /// ([`Self::draft_seats_at_most`], `Self::live_seats`).
+    pub(crate) fn past_draft_line(&self) -> bool {
+        self.draft_seats_at_most()
+            .is_some_and(|most| self.live_seats() > most)
     }
 
     pub(crate) fn wide_mapped(&self) -> bool {

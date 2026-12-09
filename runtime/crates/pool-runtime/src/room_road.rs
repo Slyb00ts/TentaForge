@@ -565,7 +565,11 @@ impl SeatPool {
         // promises still map past the store's free slots. Taken, a member of its pass found its lanes' room promised
         // away and its mapping was refused after the pass began. Its spills into the store raise what it asks as much as
         // they free; its sinks make the room (its own store slots, below)
-        if wanted > 0 && !staged.is_empty() {
+        // **so does every seat's on a table that promises from the card** (the four 121K Gemma 4 requests of 2026-12-08):
+        // a seat promised past it maps any free card block while its spills make room, and asked beside its own blocks
+        // alone, three past-card seats' full lanes took the blocks the seats' rings were promised, no block went to the
+        // store, and a ring's map was refused with the store nearly empty (`kv_pool_exhausted`, 429)
+        if wanted > 0 && (!staged.is_empty() || pool.table.promises_from_the_card()) {
             wanted += pool.table.promised_card_beside(&regions);
         }
         if wanted <= pool.table.free_blocks() {
