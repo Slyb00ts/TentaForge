@@ -193,6 +193,14 @@ impl<E: StepEngine> ServedModel<E> {
                 |error| engine_failed("engine-logits")(from_io(error)),
             );
         }
+        // the windows of prompts written go back first, so the fill-back takes their room in this settle
+        if ahead
+            && !self.flight.is_live()
+            && !self.chained.is_live()
+            && let Err(error) = self.settle_staging_windows()
+        {
+            eprintln!("tenta-backend-nvidia staging_windows_kept cause=\"{error}\"");
+        }
         self.settle_spill_jobs(ahead);
     }
 
@@ -232,11 +240,12 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **Whether a word's settle spills and fills ahead of need** (`SeatPool::settle`'s `ahead`: the
-    /// watermark's spill ahead, the fill-back, the sink ahead): on a pool whose store is the disk tier (one depth, the
-    /// GB10), where a seat's blocks come back to the card only by the fill-back; the cards with a host store settle
-    /// without it until their own series turns it on. A word that only reads never settles ahead.
+    /// watermark's spill ahead, the fill-back, the sink ahead): on every pool with a store, a host store or the disk tier
+    /// itself (one depth, the GB10), where a promised seat's stored blocks come back to the card only by the fill-back (a
+    /// decode over a host store otherwise reads them over the link at every step). A word that only reads never settles
+    /// ahead.
     pub(crate) fn settles_ahead(&self) -> bool {
-        self.seats.store_is_the_tier()
+        self.seats.store_slots() > 0
     }
 
     /// **What `poll_step` answers** of `key`'s ticket, without waiting; `None` when it is not this model's.

@@ -542,11 +542,6 @@ impl NvidiaSeatPool {
         self.card_spills && self.store.is_some()
     }
 
-    /// Whether the pool's store is the disk tier itself (one depth).
-    pub(crate) fn store_is_the_tier(&self) -> bool {
-        self.map().store_is_the_tier()
-    }
-
     /// **The seat the tier's slots are promised to now** (decision 9, `BlockTable::tiered_region`): the one live request
     /// whose own need passes the card, set by its promise and cleared when that promise ends; `None` on a pool whose store
     /// is not the tier.
@@ -1193,12 +1188,12 @@ impl NvidiaSeatPool {
 
     /// **Whether a batch reaching `reaches` would leave a block in the host store** (a trial on a copy of the table, as
     /// [`Self::admit_batch`] makes, nothing changed): a seat holding a store slot already, or one the batch's growth
-    /// spills into it.
+    /// spills into it. A slot only a cached prefix holds streams nothing (`BlockTable::rows_in_the_store`).
     pub(crate) fn batch_streams(&self, reaches: &[(usize, usize)]) -> NvidiaResult<bool> {
         if self.store.is_none() {
             return Ok(false);
         }
-        if self.store_extent() > 0 {
+        if self.map().rows_in_the_store() {
             return Ok(true);
         }
         // a batch whose growth the free blocks hold spills nothing: no trial (a step's common case, no copy of the table)
@@ -1215,7 +1210,7 @@ impl NvidiaSeatPool {
             self.trial_spill(&mut trial, seat, positions)?;
             trial.map_through(seat, positions).map_err(refused)?;
         }
-        Ok(trial.store_extent() > 0)
+        Ok(trial.rows_in_the_store())
     }
 
     /// **Maps `seat`'s blocks through `positions` and answers its row**: the pool block id of each
@@ -1440,7 +1435,7 @@ impl NvidiaSeatPool {
     pub(crate) fn share(&mut self, seat: usize, blocks: usize) -> NvidiaResult<Vec<u32>> {
         self.admit(seat)?;
         if self.lanes() > 1 {
-            // (a ring pool has no store below it, so no lane holds a store slot)
+            // (a lane's store slots are shared as its card blocks are: a ring pool's handles name them)
             let positions = blocks.checked_mul(BLOCK).ok_or(NvidiaRefusal::TooLarge)?;
             let (table, lanes) = self.table_and_lanes();
             return lanes.share_lanes(table, seat, positions).map_err(refused);
@@ -1675,6 +1670,11 @@ impl NvidiaSeatPool {
     /// One past the highest store slot a seat holds (zero when none is).
     pub(crate) fn store_extent(&self) -> usize {
         self.map().store_extent()
+    }
+
+    /// **Whether a seat's row maps a slot of the host store** (`BlockTable::rows_in_the_store`): something streams.
+    pub(crate) fn rows_in_the_store(&self) -> bool {
+        self.map().rows_in_the_store()
     }
 
     /// The store's slots (zero without a store).

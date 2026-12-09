@@ -1325,9 +1325,10 @@ impl SeatLanes {
 
 /// **A seat's promise on a pool backed on demand** (the dense engines' rule at a promise): `ask` promises the seat's lanes
 /// and answers the shortfall `(wanted, room)`, `back` backs `blocks` more of the pool and answers whether the pool grew.
-/// The table refuses a seat of several lanes by its first lane short, with that lane's own lack, so the pool is backed
-/// and asked again at most `asks` times (a seat's lanes: once a lane; zero on a pool not backed on demand), stopping
-/// where a backing adds no block. A refused promise never answers room for itself.
+/// The table names a seat of several lanes its whole lack from the refused lane's room (`BlockTable::reserve_together`),
+/// and a lane promised from another room (a full lane past the card) answers its own at a later ask, so the pool is
+/// backed and asked again at most `asks` times (a seat's lanes; zero on a pool not backed on demand), stopping where a
+/// backing adds no block. A refused promise never answers room for itself.
 ///
 /// # Errors
 ///

@@ -2573,7 +2573,14 @@ impl BlockTable {
     /// **Promises several regions as one** (a seat's lanes, ADR-0069 amendment of 2026-12-05, decision 5): each
     /// `(region, positions)` as [`Self::reserve`]. A refusal puts back every promise and the table's stage
     /// and tier (the staged regions, the tiered region and its bound of writes) exactly as they stood, so a refusal
-    /// changes nothing; the refusal is the region's own. One region is [`Self::reserve`] itself.
+    /// changes nothing. One region is [`Self::reserve`] itself.
+    ///
+    /// **A refusal names the seat's whole lack from the refused region's room**: the refused region's wanted blocks and
+    /// the growth of every region after it promised from the same room (the card's, for a ring and for a full lane a
+    /// table promises from the card; the pool's, for a full lane promised the store). Named by the refused region alone,
+    /// the room the host made closed one lane at a time: Gemma 4 31B's 2K after an 8K on a 3090 (2026-12-09) was short of
+    /// its seventh ring by 7 blocks, the cached prefix spilled those 7, and the eighth ring's 129 then had no room the
+    /// spilled prefix could still give, so the request was refused as one that never fits.
     ///
     /// **The regions are staged together** (decision 8 of the 2026-11-23 amendment by lane, road (3c) of the
     /// 2026-12-05 one): with no region staged, where the regions' needs together pass the card and the store
@@ -2686,11 +2693,12 @@ impl BlockTable {
                 .all(|staged| needs.iter().any(|&(index, _, _)| index == *staged));
         let mut order: Vec<usize> = (0..promises.len()).collect();
         order.sort_by_key(|&at| !needs.get(at).is_some_and(|&(_, _, ring)| ring));
-        for at in order {
+        for &at in &order {
             let Some(&(region, positions)) = promises.get(at) else {
                 continue;
             };
             if let Err(refusal) = self.reserve_region(region, positions, (false, its_own_staged)) {
+                let refusal = self.seats_whole_lack(refusal, &needs, &order, at, past);
                 for &(index, blocks) in &before {
                     if let Some(promise) = self.reserved.get_mut(index) {
                         *promise = blocks;
@@ -2702,6 +2710,42 @@ impl BlockTable {
             }
         }
         Ok(())
+    }
+
+    /// **[`Self::reserve_together`]'s refusal widened to the seat's whole lack**: `refusal` is the region at `refused` of
+    /// `order` refused, and every region promised after it from the same room adds its growth (its need past the blocks
+    /// it holds) to the blocks wanted. The card's room is a ring's, and a full lane's where the table promises from the
+    /// card and the seat is not `past` it; every other full lane's is the pool's. Any other refusal is answered as it is.
+    fn seats_whole_lack(
+        &self,
+        refusal: CapacityRefusal,
+        needs: &[(usize, usize, bool)],
+        order: &[usize],
+        refused: usize,
+        past: bool,
+    ) -> CapacityRefusal {
+        let CapacityRefusal::PoolExhausted { wanted, free } = refusal else {
+            return refusal;
+        };
+        let from_the_card = |ring: bool| ring || (self.card_only && !past);
+        let Some(&(_, _, ring)) = needs.get(refused) else {
+            return refusal;
+        };
+        let room = from_the_card(ring);
+        let later: usize = order
+            .iter()
+            .skip_while(|&&at| at != refused)
+            .skip(1)
+            .filter_map(|&at| needs.get(at))
+            .filter(|&&(_, _, ring)| from_the_card(ring) == room)
+            .map(|&(index, needed, _)| {
+                needed.saturating_sub(self.filled.get(index).copied().unwrap_or(0))
+            })
+            .sum();
+        CapacityRefusal::PoolExhausted {
+            wanted: wanted.saturating_add(later),
+            free,
+        }
     }
 
     /// **Says how far the tiered region's request writes**, where its promise says more: a device
@@ -3331,6 +3375,28 @@ impl BlockTable {
         self.store_slots != 0
             && entry >= self.store_base
             && ((entry - self.store_base) as usize) < self.store_slots + self.deep_slots
+    }
+
+    /// **Whether a row maps a slot of the host store** (a deep slot is the disk tier's): a seat whose history streams from
+    /// below the card, as [`Self::store_extent`] reads any slot held. A
+    /// slot only prefix handles hold (a cached prefix spilled whole, [`Self::plan_handle_spill`]) is no row's, so it
+    /// makes nothing stream until a seat attaches it. Counted from the rows, never stored.
+    #[must_use]
+    pub fn rows_in_the_store(&self) -> bool {
+        if self.store_slots == 0 {
+            return false;
+        }
+        self.filled.iter().enumerate().any(|(region, held)| {
+            region
+                .checked_mul(self.row_entries)
+                .and_then(|base| self.entries.get(base..base + held))
+                .is_some_and(|row| {
+                    row.iter().any(|entry| {
+                        self.is_store(*entry)
+                            && ((*entry - self.store_base) as usize) < self.store_slots
+                    })
+                })
+        })
     }
 
     /// **Gives the store `slots` deep slots behind its own** (a disk tier under a host store,
@@ -8031,9 +8097,15 @@ mod spill_tests {
             .expect("twelve blocks");
         assert_eq!(table.staged_regions(), [0, 1]);
         // a second seat waits while the set holds the card and the store
-        let refused = Err(CapacityRefusal::PoolExhausted { wanted: 1, free: 0 });
-        assert_eq!(table.reserve(2, 16), refused);
-        assert_eq!(table.reserve_together(&[(2, 16), (3, 16)]), refused);
+        assert_eq!(
+            table.reserve(2, 16),
+            Err(CapacityRefusal::PoolExhausted { wanted: 1, free: 0 })
+        );
+        // (the seat's whole lack: both of its lanes' blocks)
+        assert_eq!(
+            table.reserve_together(&[(2, 16), (3, 16)]),
+            Err(CapacityRefusal::PoolExhausted { wanted: 2, free: 0 })
+        );
         assert_eq!(table.staged_regions(), [0, 1]);
         // lane 0's three oldest blocks spilled: they sink for lane 0 and for lane 1, for nobody else
         table.map_through(0, 64).expect("four blocks");
@@ -8632,6 +8704,42 @@ mod spill_tests {
         let (_, committed) = table.commit_spill(plan).expect("a commit");
         assert!(committed.is_empty());
         assert_eq!((table.free_blocks(), table.store_free()), (8, 4));
+    }
+
+    /// **A slot only a cached prefix holds streams nothing; a row that maps one does** (Gemma 4 31B on a 3090,
+    /// 2026-12-09: a prefix spilled whole into the store read as a seat streaming from it, every later request was
+    /// seated at the floor word, its 2K prompt 1.74 s against 1.40): `rows_in_the_store` is false while the handle alone
+    /// holds the slots, true once a row attaches them, false again once that row goes.
+    ///
+    /// **Mutation.** Read any slot held (`store_extent`): the first assertion fails.
+    #[test]
+    fn a_slot_only_a_handle_holds_is_no_rows() {
+        let geometry = CacheGeometry::new(256, 2, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(4).expect("a store");
+        table.spill_frozen_blocks();
+        assert!(!table.rows_in_the_store());
+        table.map_through(0, 64).expect("four blocks");
+        let handle = table.share(0, 4).expect("a handle");
+        table.release(0).expect("the seat is gone");
+        let plan = table.plan_handle_spill(&handle, 4).expect("a plan");
+        let (_, committed) = table.commit_spill(plan).expect("a commit");
+        assert_eq!(committed.len(), 4);
+        let renamed: Vec<u32> = handle
+            .iter()
+            .map(|block| {
+                committed
+                    .iter()
+                    .find(|moved| moved.card == *block)
+                    .map_or(*block, |moved| moved.store)
+            })
+            .collect();
+        assert!(table.store_extent() > 0, "the handle holds the slots");
+        assert!(!table.rows_in_the_store(), "no row maps them");
+        table.adopt(1, &renamed).expect("an attach");
+        assert!(table.rows_in_the_store(), "a row maps them");
+        table.release(1).expect("released");
+        assert!(!table.rows_in_the_store());
     }
 
     /// **A planned frozen block moves with its handles at the commit, and plans over several regions

@@ -343,15 +343,17 @@ impl<E: StepEngine> ServedModel<E> {
         Ok(())
     }
 
-    /// **The staging windows go back to `P` where no seat is promised past the card any more** (asked at a word's start,
-    /// before its promise).
+    /// **The staging windows go back to `P` where no seat promised past the card still writes its prompt** (asked at a
+    /// word's start, before its promise, and at a settle ahead of need before the fill-back, which takes the room they
+    /// leave): a seat past its prompt reads its decode rows in place and stages nothing.
     ///
     /// # Errors
     /// A driver refusal of the unmap's wait.
     pub(crate) fn settle_staging_windows(&mut self) -> NvidiaResult<()> {
-        if self.engine.staging_windows_mapped() == 0
-            || (0..self.taken.len()).any(|seat| self.seats.promised_past_the_card(seat))
-        {
+        let seats = &self.seats;
+        self.staging_prompts
+            .retain(|&seat| seats.promised_past_the_card(seat));
+        if self.engine.staging_windows_mapped() == 0 || !self.staging_prompts.is_empty() {
             return Ok(());
         }
         self.engine

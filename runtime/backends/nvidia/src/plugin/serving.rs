@@ -2320,6 +2320,10 @@ pub(crate) struct ServedModel<E: StepEngine> {
     /// **The wide prompt word's pass scratch record** ([`pass_scratch::ServedScratch`]), `None` where the engine's step
     /// buffers are whole.
     scratch: Option<pass_scratch::ServedScratch>,
+    /// **The seats promised past the card whose prompt may still stage** (ADR-0069 amendment of 2026-12-09): each set by its
+    /// new promise past the card and cleared by its first step of one row; the staging windows go back once none is left
+    /// ([`Self::settle_staging_windows`]).
+    staging_prompts: std::collections::BTreeSet<usize>,
 }
 
 impl<E: StepEngine> ServedModel<E> {
@@ -2402,6 +2406,7 @@ impl<E: StepEngine> ServedModel<E> {
             pending_tier: None,
             card_key: next_card_key(),
             scratch: None,
+            staging_prompts: std::collections::BTreeSet::new(),
         })
     }
 
@@ -2448,6 +2453,15 @@ impl<E: StepEngine> ServedModel<E> {
         self.seats.add_store(slots, rule)?;
         if self.engine.spills_on_its_device() {
             self.seats.spill_on_the_card();
+            // **a pool of lanes on one whole card spills and fills a published prefix's blocks with its seat's** (AMD's
+            // rule for the engine that serves Gemma 4), the handles renamed after the moves (`Self::rename_spilled_blocks`):
+            // its seats' handles already name store slots, and a long prompt's decode fills them back. A pool of one lane
+            // keeps them on the card, as AMD's dense engine does: its handles name card blocks alone (`share`), and a
+            // spilled prefix there is demoted from the store under the next request's decode (Bielik 7B's 9.4K decode
+            // 5 % slower)
+            if self.seats.lanes() > 1 {
+                self.seats.table_mut().spill_frozen_blocks();
+            }
         }
         Ok(())
     }
@@ -2934,8 +2948,8 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(short);
         }
         // backed only past the records the promised seats still want (their pages, the rings priced and not made), which
-        // the account's own hold does not keep from its own backing; a seat of several lanes is refused by its first lane
-        // short, with that lane's own lack, so it is backed and asked again once a lane at most (`promise_backed`'s rule)
+        // the account's own hold does not keep from its own backing; a seat of several lanes is answered its whole lack a
+        // room, so it is backed and asked again once a lane at most (`promise_backed`'s rule)
         for _ in 0..self.seats.lanes() {
             let Some((wanted, room)) = short else {
                 break;
@@ -3315,7 +3329,12 @@ impl<E: StepEngine> ServedModel<E> {
         }
         // **a seat promised past the card maps the staging windows** (ADR-0069 amendment of 2026-12-09): its lone prompt's
         // passes stage their stored history on the card once a layer; where `P` cannot back them they read it in place
-        if shortfall.is_none() && positions > 0 && self.seats.promised_past_the_card(seat) {
+        if shortfall.is_none()
+            && positions > 0
+            && before == 0
+            && self.seats.promised_past_the_card(seat)
+        {
+            self.staging_prompts.insert(seat);
             self.take_staging_windows()?;
         }
         // streaming key/value rings a promise taken back (refused, or the warm-up's whole window given back) no longer needs go back to `P`
@@ -3774,7 +3793,7 @@ impl<E: StepEngine> ServedModel<E> {
         // because the promises' blocks fit the card's budget without rings and nothing was asked)
         let grows = self.engine.streamed_device_bytes() > 0
             && !self.engine.rings_carry(longest)
-            && (make || self.seats.store_extent() > 0);
+            && (make || self.seats.rows_in_the_store());
         // a batch the admission found streaming is made its rings even where the promises' blocks fit the card's budget:
         // the bytes held for the price are what keep its blocks from the card
         if wanted <= card && !(make && self.rings_priced > 0) && !grows {
@@ -3967,7 +3986,7 @@ impl<E: StepEngine> ServedModel<E> {
         }
         if self.budget.is_none()
             || self.engine.streamed_device_bytes() == 0
-            || self.seats.store_extent() > 0
+            || self.seats.rows_in_the_store()
         {
             return Ok(());
         }
@@ -4608,6 +4627,12 @@ impl<E: StepEngine> ServedModel<E> {
     /// # Errors
     /// As [`Self::admit_blocks`].
     pub(crate) fn admit_blocks_from(&mut self, runs: &[(usize, usize, usize)]) -> NvidiaResult<()> {
+        // a seat's step of one row is past its prompt: it stages nothing more
+        for &(seat, first, reach) in runs {
+            if reach <= first + 1 {
+                self.staging_prompts.remove(&seat);
+            }
+        }
         if self.seats.card_spills() {
             return self.admit_room(runs);
         }
@@ -5960,6 +5985,10 @@ mod tests {
         /// **A pass scratch past a floor** (`None`: whole step buffers): its tails' bytes a row past the floor, the room
         /// `P` or the card leaves them, and the rows mapped; a pass wider than the rows mapped is the engine's error.
         scratch: Option<FakeScratch>,
+        /// **The staging windows' bytes** (zero: none), whether they are mapped, and how many times they were mapped.
+        staging_bytes: u64,
+        staging_mapped: bool,
+        staging_maps: usize,
         /// The account the pool joined (`join_device_ledger`): the scripted arenas' maps and the drafter's ring records
         /// are its grants, so a ring is taken only where the account has its room.
         account: Option<std::sync::Arc<tenta_cache::device_ledger::Account>>,
@@ -6476,6 +6505,30 @@ mod tests {
             if let Some(scratch) = self.scratch.as_mut() {
                 scratch.mapped_rows = scratch.floor;
             }
+            Ok(freed)
+        }
+
+        fn staging_windows_bytes(&self) -> u64 {
+            self.staging_bytes
+        }
+
+        fn staging_windows_mapped(&self) -> u64 {
+            if self.staging_mapped {
+                self.staging_bytes
+            } else {
+                0
+            }
+        }
+
+        fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
+            self.staging_mapped = true;
+            self.staging_maps += 1;
+            Ok(true)
+        }
+
+        fn unmap_staging_windows(&mut self) -> Result<u64, EngineError> {
+            let freed = StepEngine::staging_windows_mapped(self);
+            self.staging_mapped = false;
             Ok(freed)
         }
         fn prompt_cut_grid(&self) -> u64 {
@@ -9272,15 +9325,16 @@ mod tests {
         assert_eq!(served.engine.tier_opened, Some((12, 8)));
     }
 
-    /// **On one depth every word that reaches the engine settles ahead of need, a pure read and a retire never do** (the
-    /// review of the settle ahead: `SeatPool::settle`'s own rule, and no job enqueued before an engine is dropped): over
-    /// the one-depth pool of the test above, a word through `ServedCell::with`, a read through `ServedCell::with_word`
-    /// and the retire record `true`, `false`, `false`; a pool whose store is not the tier settles every word without it.
+    /// **On a pool with a store every word that reaches the engine settles ahead of need, a pure read and a retire never
+    /// do** (the review of the settle ahead: `SeatPool::settle`'s own rule, and no job enqueued before an engine is
+    /// dropped): over the one-depth pool of the test above, a word through `ServedCell::with`, a read through
+    /// `ServedCell::with_word` and the retire record `true`, `false`, `false`; over a host store (two depths) a word and a
+    /// read record `true`, `false`; a pool with no store settles every word without it.
     ///
-    /// **Mutation.** Settle ahead in a read or in `retire`, or drop the one-depth predicate from `settle_flight`: a row
-    /// fails.
+    /// **Mutation.** Settle ahead in a read or in `retire`, drop the store predicate from `settle_flight`, or keep it to
+    /// the tier alone: a row fails.
     #[test]
-    fn every_word_but_a_read_settles_ahead_on_one_depth() {
+    fn every_word_but_a_read_settles_ahead_over_a_store() {
         use crate::plugin::serving::flight::SETTLED_AHEAD;
         let taken = || SETTLED_AHEAD.with(|settled| std::mem::take(&mut *settled.borrow_mut()));
         let ask = tenta_pool_runtime::deep_queue::DiskStoreAsk {
@@ -9315,9 +9369,31 @@ mod tests {
             "a step, a read, then the retire"
         );
 
-        let host_store = crate::plugin::models::ServedCell::new(served(3, 12, 16));
+        let no_store = crate::plugin::models::ServedCell::new(served(3, 12, 16));
+        no_store.with(|_| Ok(())).expect("a word that steps");
+        assert_eq!(taken(), vec![false], "no store, nothing ahead");
+
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served(3, 12, 16).seats().block_bytes();
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 2,
+            quantum: 1,
+        };
+        let host_store = crate::plugin::models::ServedCell::new(served_with_store_on_one_budget(
+            &ledger,
+            (3, 12, 8),
+            10 * block,
+            (12, rule),
+        ));
         host_store.with(|_| Ok(())).expect("a word that steps");
-        assert_eq!(taken(), vec![false], "no tier, nothing ahead");
+        host_store
+            .with_word(crate::plugin::models::WordSettle::Reads, |_| Ok(()))
+            .expect("a word that reads");
+        assert_eq!(
+            taken(),
+            vec![true, false],
+            "a host store settles ahead, a read never"
+        );
     }
 
     /// **The pool's jobs are fed at the card's feed point only after a word's own last host copy, and only on the GB10**
@@ -10488,6 +10564,141 @@ mod tests {
         .expect("served");
         served.bind_word(32).expect("bound");
         (served, lanes, window)
+    }
+
+    /// **A served pool of E2B's ring lanes over a card of `card` blocks with a host store of `slots` slots**, one budget of
+    /// `p` blocks' bytes over scripted arenas in extents of 4 blocks, the engine's staging windows `staging` bytes (zero:
+    /// none): the dense Gemma 4 engine's road past the card.
+    fn ring_served_with_store(
+        seats: usize,
+        card: usize,
+        slots: usize,
+        p: usize,
+        staging: u64,
+    ) -> (
+        ServedModel<FakeEngine>,
+        tenta_cache::device_ledger::DeviceLedger,
+    ) {
+        let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
+        let max_blocks = 4 * window / CUDA_POOL_BLOCK_POSITIONS as usize;
+        let limits = EngineLimits {
+            seats,
+            pool_blocks: card,
+            max_blocks,
+            max_rows: 64,
+            verify_lanes: seats,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        let mut engine = FakeEngine::in_lanes(seats, lanes);
+        engine.staging_bytes = staging;
+        let mut served = ServedModel::new(engine, &small_shape(), &limits).expect("served");
+        served.bind_word(32).expect("bound");
+        let block = served.seats().block_bytes();
+        served.engine.pool_arenas = Some(
+            pool_views::scripted::ScriptedArenas::new(1, 4, card, block / 2, None).with_store(
+                u32::try_from(card).expect("a card"),
+                u32::try_from(slots).expect("a store"),
+            ),
+        );
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        served.engine.ledger = Some(ledger.clone());
+        served.engine.ring_bytes = block;
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 2,
+            quantum: 1,
+        };
+        served.add_store(slots, rule).expect("a store");
+        served
+            .hold_under_budget(p as u64 * block, None)
+            .expect("a budget");
+        (served, ledger)
+    }
+
+    /// **The staging windows are mapped for a new promise past the card, kept while its prompt is written and given back at
+    /// the settle after its first decode row; a top-up maps none** (ADR-0069 amendment of 2026-12-09, the fill-back's
+    /// room): over E2B's ring lanes on a card of 128 blocks with a host store, seat 0 is promised 2,000 positions (past
+    /// the card) and maps the windows once; its prompt's 62 chunks, each after a word's settle, keep them; its first decode
+    /// row clears its prompt and the next settle unmaps them; the promise stated again (as a top-up is) maps nothing; the promise given
+    /// back and asked again (a new request on the warm seat) maps them again.
+    ///
+    /// **Mutation caught:** the old rule (the windows kept while any seat is promised past the card: they stay mapped
+    /// through the decode), the windows mapped at a top-up, or the prompt cleared by a chunk.
+    #[test]
+    fn the_staging_windows_go_back_after_the_prompt_and_a_top_up_maps_none() {
+        let (mut served, _ledger) = ring_served_with_store(2, 128, 256, 128, 1);
+        let row = served.row_bytes();
+        assert_eq!(served.reserve_seat(0, 2000).expect("asked").granted, 1);
+        assert!(served.seats.promised_past_the_card(0));
+        let windows = |served: &ServedModel<FakeEngine>| {
+            (served.engine.staging_mapped, served.engine.staging_maps)
+        };
+        assert_eq!(windows(&served), (true, 1), "mapped for the new promise");
+        let mut at = 0;
+        while at < 1984 {
+            served.settle_flight();
+            served
+                .prefill(0, at as u64, &[1; 32], row)
+                .expect("seat 0's chunk");
+            at += 32;
+        }
+        assert!(
+            served.seats().shared().table.store_held() > 0,
+            "the prompt passed the card"
+        );
+        served.settle_flight();
+        assert_eq!(windows(&served), (true, 1), "kept through the prompt");
+        let mut presence = [0];
+        served
+            .decode_batched(&[step(0, 2, at as u64)], &mut presence, row)
+            .expect("the first decode row");
+        assert_eq!(
+            windows(&served),
+            (true, 1),
+            "the decode row's own word ran with them"
+        );
+        served.settle_flight();
+        assert_eq!(
+            windows(&served),
+            (false, 1),
+            "given back at the next settle"
+        );
+        assert_eq!(served.reserve_seat(0, 2000).expect("asked").granted, 1);
+        assert_eq!(windows(&served), (false, 1), "a top-up maps none");
+        served.reserve_seat(0, 0).expect("the promise given back");
+        assert_eq!(served.reserve_seat(0, 2000).expect("asked").granted, 1);
+        assert_eq!(windows(&served), (true, 2), "a new promise maps them again");
+    }
+
+    /// **A cached prefix spilled whole into the host store streams nothing** (Gemma 4 31B on a 3090, 2026-12-09: the
+    /// store slots a spilled prefix held read as a seat streaming, so every later request was seated at the floor word,
+    /// its 2K prompt 1.74 s against 1.40): over E2B's ring lanes with a host store, seat 0's prompt is published, the
+    /// seat released and the prefix spilled whole; the promises do not stream and the next request is promised at once.
+    ///
+    /// **Mutation caught:** a batch read as streaming where any store slot is held (`store_extent`).
+    #[test]
+    fn a_prefix_spilled_whole_streams_nothing() {
+        let (mut served, _ledger) = ring_served_with_store(2, 128, 256, 128, 0);
+        assert_eq!(served.reserve_seat(0, 256).expect("asked").granted, 1);
+        ring_prompted(&mut served, 0, 256, 0);
+        served.settle_flight();
+        let handle = served
+            .seats
+            .share(0, 256 / CUDA_POOL_BLOCK_POSITIONS as usize)
+            .expect("a prefix");
+        served.reserve_seat(0, 0).expect("the promise given back");
+        served.seats.release(0).expect("the seat released");
+        let table = &mut served.seats.shared_mut().table;
+        let plan = table
+            .plan_handle_spill(&handle, handle.len())
+            .expect("a plan");
+        let (_, committed) = table.commit_spill(plan).expect("landed");
+        assert!(!committed.is_empty(), "the prefix spilled");
+        served.rename_spilled_blocks();
+        assert!(served.seats().store_extent() > 0, "the prefix holds slots");
+        assert!(!served.promises_stream(), "a cached prefix streams nothing");
+        assert_eq!(served.reserve_seat(1, 256).expect("asked").granted, 1);
+        assert!(!served.promises_stream());
     }
 
     /// Seat `seat` of `served` prompted from zero through `end` in chunks of 32, then decoded one row at a time through
@@ -17449,6 +17660,123 @@ mod tests {
         }
         eprintln!(
             "{} rows equal; reuses' blocks in the store {in_store:?}, waits {waits:?}",
+            rows.len()
+        );
+    }
+
+    /// **The dense fill-back's script** (a host store, two depths): seat 1 writes a prompt of 3,000 tokens and stays
+    /// promised; seat 0 is promised 9,000 and writes its prompt past what the card has left, so its oldest blocks go to the
+    /// store; seat 1 is released (its card blocks free); seat 0 decodes 64 rows, every word settling ahead first, as the
+    /// served words do. Every deciding and decode row's bits, seat 0's blocks in the store before its decode and after it,
+    /// and the blocks the fills committed.
+    fn dense_fill_script(
+        served: &mut ServedModel<crate::plugin::span::NvidiaResidentEngine>,
+    ) -> (Vec<Vec<u32>>, usize, usize, u64) {
+        const STEPS: u64 = 64;
+        let token = |seed: u32, position: u64| {
+            1_000 + ((u64::from(seed) * 7_919 + position * 104_729) % 30_000) as u32
+        };
+        let bits = |rows: &[f32]| rows.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let row = served.row_bytes();
+        let mut rows = Vec::new();
+        let mut waits = TierWaits::default();
+        let stored = |served: &ServedModel<crate::plugin::span::NvidiaResidentEngine>| {
+            let held = served.seats().held(0);
+            served.seats().store_base().map_or(0, |base| {
+                served
+                    .seats()
+                    .blocks_of(
+                        0,
+                        held.div_ceil(crate::engine::CUDA_POOL_BLOCK_POSITIONS as usize),
+                    )
+                    .expect("seat 0")
+                    .iter()
+                    .filter(|&&block| block >= base)
+                    .count()
+            })
+        };
+        for (seat, length) in [(1_u32, 3_000_u64), (0, 9_000)] {
+            let granted = asked_until_answered(served, "a reservation", &mut waits, |served| {
+                served.reserve_seat(seat, length + STEPS)
+            })
+            .granted;
+            assert_eq!(granted, 1, "seat {seat} promised");
+            let mut first = 0;
+            while first < length {
+                let len = 256.min(length - first);
+                let chunk = PrefillChunkIn {
+                    slot: seat,
+                    decides: first + len == length,
+                    decode_row: false,
+                    first,
+                    tokens: (first..first + len).map(|p| token(seat, p)).collect(),
+                    prompt_end: length,
+                };
+                let mut out = vec![0.0_f32; served.vocabulary];
+                asked_until_answered(served, "a prompt chunk", &mut waits, |served| {
+                    let mut views: Vec<&mut [f32]> = if chunk.decides {
+                        vec![out.as_mut_slice()]
+                    } else {
+                        Vec::new()
+                    };
+                    served.prefill_rows(std::slice::from_ref(&chunk), &mut views)
+                });
+                if chunk.decides {
+                    rows.push(bits(&out));
+                }
+                first += len;
+            }
+        }
+        let before = stored(served);
+        served.release_seat(1).expect("seat 1 released");
+        let mut presence = vec![0_u8; 1];
+        for position in 9_000..9_000 + STEPS {
+            let out = asked_until_answered(served, "a decode step", &mut waits, |served| {
+                served.decode_batched(&[step(0, token(0, position), position)], &mut presence, row)
+            });
+            rows.push(bits(&out));
+        }
+        let filled = served.seats().shared().spill_jobs.filled;
+        (rows, before, stored(served), filled)
+    }
+
+    /// **A dense seat filled back from the host store once its neighbour leaves decodes the rows of a pool that stored
+    /// nothing** (the fill-back over a host store, 2026-12-09: a fill moves bytes and renames rows; no kernel, order or
+    /// split changes): the reference holds every block on the card (1,400 blocks); the streamed run cuts the card to 700,
+    /// fewer than the two prompts' 751, over a host store of 2 GiB ([`dense_fill_script`]). Every row of the two runs is
+    /// equal bit for bit; seat 0 held blocks in the store after its prompt and fewer after its decode, the fills having
+    /// committed blocks.
+    ///
+    /// **Mutation (by reading, not run):** `settles_ahead` kept to the tier: nothing fills and seat 0 keeps every stored
+    /// block, so `after < before` fails.
+    #[test]
+    #[ignore = "a GPU process: opens TENTA_NVIDIA_TP_CARDS' first card (CUDA_DEVICE_ORDER=PCI_BUS_ID) and reads Bielik 7B"]
+    fn a_dense_seat_filled_back_from_the_host_store_answers_the_resident_rows() {
+        let Some(ordinals) = served_cards_or_skip(1) else {
+            return;
+        };
+        let driver = crate::driver::Driver::load().expect("the driver");
+        let card = driver.open(ordinals[0]).expect("a card");
+        let Some(mut resident) = dense_served_model(&card, (1_400, 1_024, 2), None, None) else {
+            return;
+        };
+        let (reference, stored, _, _) = dense_fill_script(&mut resident);
+        assert_eq!(stored, 0, "nothing below the resident pool");
+        drop(resident);
+        let mut served = dense_served_model(&card, (700, 1_024, 2), Some(2 << 30), None)
+            .expect("the file read once");
+        let (rows, before, after, filled) = dense_fill_script(&mut served);
+        assert_eq!(rows.len(), reference.len(), "the rows read");
+        for (index, (a, b)) in reference.iter().zip(&rows).enumerate() {
+            assert_eq!(a, b, "the rows of answer {index}");
+        }
+        assert!(before > 0, "seat 0's prompt passed the card");
+        assert!(
+            after < before && filled > 0,
+            "seat 0's stored blocks came back: {before} before, {after} after, {filled} filled"
+        );
+        eprintln!(
+            "{} rows equal; seat 0's blocks in the store {before} before its decode, {after} after; {filled} filled",
             rows.len()
         );
     }

@@ -433,15 +433,21 @@ impl Gemma4Drafter {
                 arena.draw_on(ledger.clone());
             }
         }
+        // (the pool and the block past it, never the arena's reach past them)
+        let pool_end = self
+            .contexts
+            .arena_extents(CONTEXT_EXTENT_BLOCKS)
+            .min(self.group_slots(false));
         for ring in [false, true] {
             let slots = self.group_slots(ring);
+            let end = if ring { slots } else { pool_end };
             // under a budget the table's extent past its pool is mapped now (a ring row names no block past its ring)
             let first = match (ledgered, ring) {
                 (true, false) => self.contexts.pool_extents(),
                 (true, true) => slots,
                 (false, _) => 0,
             };
-            for extent in first..slots {
+            for extent in first..end {
                 if let Err(error) = self.map_extent(extent, ring) {
                     self.unmap_extents(0..self.group_slots(false), false);
                     self.unmap_extents(0..self.group_slots(true), true);
@@ -450,7 +456,7 @@ impl Gemma4Drafter {
             }
         }
         if !ledgered {
-            self.contexts.grow_to(self.group_slots(false))?;
+            self.contexts.grow_to(pool_end)?;
             self.contexts.ring_grow_to(self.group_slots(true));
         }
         Ok(())

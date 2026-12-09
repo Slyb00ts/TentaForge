@@ -5302,10 +5302,11 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         let planned = blocks
             .min(frees)
             .min(self.spill_plans_most.unwrap_or(u64::MAX));
+        // (the blocks asked in the slot's place: a spill names no slot)
         self.share_calls.push((
             "spill-prefix",
             handle,
-            0,
+            u32::try_from(blocks).unwrap_or(u32::MAX),
             usize::try_from(planned).unwrap_or(0),
         ));
         // the planned blocks leave the card when the job commits (ABI 62's `leaving`)
@@ -27808,6 +27809,62 @@ fn a_request_short_of_room_spills_a_cached_prefix_before_exporting_it() {
         "a backend without the predicate was asked to spill"
     );
     assert_eq!(share_words(&control, "enqueue-export").len(), 1);
+}
+
+/// **A cached prefix spilled for room is asked at least the blocks a drop of it frees** (Gemma 4 31B on a 3090,
+/// 2026-12-09: an 8K prefix spilled 394 of its 1,152 blocks for the gap of a 32K request, which then went past the card
+/// beside the other 758 and read its history in place, 169.6 s to its first token against 30.9 s where the prefix was
+/// dropped): a request short by fewer blocks than the cached prefix holds asks the spill for the whole prefix, and the
+/// backend plans all of it; a store with room for fewer is asked that room alone.
+///
+/// **Mutation.** Ask the gap alone: the first world asks fewer blocks than the prefix holds.
+#[test]
+fn a_cached_prefix_spilled_for_room_is_asked_what_its_drop_frees() {
+    let world_of = |room: Option<usize>| {
+        let mut steps = ScriptedSteps::new(vec![0; 64])
+            .sharing_blocks()
+            .budgeted(1024);
+        steps.moves_async = true;
+        steps.spills_prefixes = true;
+        steps.prefix_store_room = room;
+        tiered_world(
+            steps,
+            crate::prefix_tiers::TierBudgets::memory(crate::tier_moves::MOVE_CHUNK_BYTES),
+        )
+    };
+    let mut world = world_of(None);
+    run_one(&mut world, &long_generation()).expect("the first request is answered");
+    let (handle, ..) = share_words(&world, "publish")[0];
+    let held = world
+        .steps
+        .borrow()
+        .share_handles
+        .iter()
+        .find(|shared| shared.0 == handle)
+        .map_or(0, |shared| shared.1);
+    let waited = run_one(&mut world, &unrelated_generation());
+    assert!(
+        matches!(waited, Err(ServingRefusal::TierRoomComing { .. })),
+        "{waited:?}"
+    );
+    let spilled = share_words(&world, "spill-prefix");
+    assert_eq!(spilled.len(), 1, "{spilled:?}");
+    assert!(held > 0);
+    assert!(
+        spilled[0].1 as usize >= held,
+        "asked {} of a prefix of {held} blocks",
+        spilled[0].1
+    );
+    assert_eq!(spilled[0].2, held, "the whole prefix planned");
+    // a store with room for two blocks past the live window: those two alone
+    let mut capped = world_of(Some(2));
+    run_one(&mut capped, &long_generation()).expect("the first request is answered");
+    let _ = run_one(&mut capped, &unrelated_generation());
+    let spilled = share_words(&capped, "spill-prefix");
+    assert!(
+        spilled.iter().all(|spill| spill.1 <= 2),
+        "a spill asked past the store's room: {spilled:?}"
+    );
 }
 
 /// **A cached prefix is never spilled into the slots one live window keeps in the host store** (the review of 6ea2bfba6:

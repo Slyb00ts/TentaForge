@@ -548,16 +548,15 @@ fn a_new_generation_forgets_the_marked_heads() {
     );
 }
 
-/// **A seat of several lanes on a pool backed on demand is promised once the pool backs every lane's lack** (the dense engines'
-/// rule at a promise, `promise_backed`): the table refuses the seat by its first lane short and names only that lane's
-/// lack, so one backing and one more ask leave the next lane short (what refused the 12B's first request with rings
-/// on: 47 blocks wanted, 15 of room, 4,159 free); asked once a lane, the seat is promised, and a backing that adds no
-/// block stops the asks.
+/// **A seat of several lanes on a pool backed on demand is promised at one backing of its whole lack** (the dense
+/// engines' rule at a promise, `promise_backed`): the table names the seat's whole lack, every lane's, so one backing and
+/// one more ask promise it (named by its first lane short alone, the 12B's first request with rings on was refused: 47
+/// blocks wanted, 15 of room, 4,159 free, and a lane was backed an ask), and a backing that adds no block stops the asks.
 ///
-/// **Mutation caught:** the seat asked once whatever its lanes, the backing sized to the whole shortfall's room twice,
+/// **Mutation caught:** the lack named by the refused lane alone, the backing sized to the whole shortfall's room twice,
 /// or the asks going on past a backing that grew nothing.
 #[test]
-fn a_seat_of_lanes_backed_on_demand_is_promised_once_every_lane_is_backed() {
+fn a_seat_of_lanes_backed_on_demand_is_promised_at_one_backing() {
     let lanes = gemma(2, 2, 256);
     assert!(lanes.lanes() >= 2);
     let pool = 2_000;
@@ -583,20 +582,10 @@ fn a_seat_of_lanes_backed_on_demand_is_promised_once_every_lane_is_backed() {
         engine.1 += 1;
         Ok(limit > before)
     };
-    // the first lane's lack alone: one backing leaves the second lane short, by name, with no promise held
     let mut once = fresh();
-    let short = promise_backed(&mut once, 1, ask, back).expect("an answer");
-    let (wanted, room) = short.expect("the second lane short");
-    assert!(room < wanted, "{wanted} {room}");
-    assert_eq!(lanes.promised_seats(&once.0), 0);
-    // once a lane: promised, no lane backed twice
-    let mut each = fresh();
-    assert_eq!(
-        promise_backed(&mut each, lanes.lanes(), ask, back),
-        Ok(None)
-    );
-    assert!((2..=lanes.lanes()).contains(&each.1), "{}", each.1);
-    assert_eq!(lanes.promised_seats(&each.0), 1);
+    assert_eq!(promise_backed(&mut once, 1, ask, back), Ok(None));
+    assert_eq!(once.1, 1, "one backing");
+    assert_eq!(lanes.promised_seats(&once.0), 1);
     // a backing that grows nothing ends the asks: a pool at its whole size is asked once more and answers short
     let mut whole = fresh();
     whole.0.limit_blocks(pool).expect("the whole pool");
@@ -614,6 +603,54 @@ fn a_seat_of_lanes_backed_on_demand_is_promised_once_every_lane_is_backed() {
     let answer = promise_backed(&mut full, 5, ask, back).expect("an answer");
     assert!(answer.is_some());
     assert_eq!(full.1, 1, "the asks stop at the backing that grew nothing");
+}
+
+/// **A seat of rings refused beside a cached prefix is promised once the prefix spills the lack it was answered**
+/// (Gemma 4 31B on a 3090, 2026-12-09: a 2K after an 8K was short of its seventh ring by 7 blocks, the prefix spilled 7
+/// and the eighth ring's 129 then had no room the spilled prefix could still give, so the request was refused as one that
+/// never fits). The 31B's lanes on a table promising from the card, with a store and frozen spills: a seat's published
+/// prefix outlives it, the next seat is refused, the prefix's blocks spill for exactly the lack answered, and the seat
+/// is promised.
+///
+/// **Mutation caught:** the lack named by the refused lane alone (the second ask is refused), or the growth of a lane
+/// promised from another room counted in it.
+#[test]
+fn a_seat_refused_beside_a_cached_prefix_is_promised_once_its_lack_spills() {
+    let mut lanes = gemma(3, 2, 256);
+    assert!(lanes.lanes() > 2);
+    let mut table = table(&lanes, 4_096, 1_300);
+    table.add_store(2_000).expect("a store");
+    table.spill_frozen_blocks();
+    table.promise_the_store_past_the_card();
+    lanes.hold_rings(&mut table).expect("rings");
+    lanes
+        .reserve(&mut table, 0, 1_024)
+        .expect("the first request");
+    lanes
+        .map_and_rows(&mut table, 0, 1_024)
+        .expect("its blocks");
+    let handle = lanes.share_lanes(&mut table, 0, 1_024).expect("a prefix");
+    lanes
+        .release(&mut table, 0)
+        .expect("the first request ended");
+    let (wanted, free) = match lanes.reserve(&mut table, 1, 2_048) {
+        Err(CapacityRefusal::PoolExhausted { wanted, free }) => (wanted, free),
+        other => panic!("the second request is short: {other:?}"),
+    };
+    let card = table.free_blocks();
+    assert!(wanted - free <= handle.len(), "{wanted} {free}");
+    let plan = table
+        .plan_handle_spill(&handle, wanted - free)
+        .expect("a plan");
+    assert_eq!(plan.moves().len(), wanted - free);
+    let (_, committed) = table.commit_spill(plan).expect("landed");
+    assert_eq!(committed.len(), wanted - free);
+    assert_eq!(
+        table.free_blocks(),
+        card + wanted - free,
+        "the lack spilled"
+    );
+    assert_eq!(lanes.reserve(&mut table, 1, 2_048), Ok(()));
 }
 
 /// **Marks of passes that ran commit oldest first, a stale one dropping nothing and refusing nothing** (the review's

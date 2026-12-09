@@ -648,6 +648,14 @@ impl DraftContexts {
             .map_or(0, |blocks| self.table.pool_blocks().div_ceil(blocks))
     }
 
+    /// **The extents of `extent_blocks` blocks the pool and the block past it span** (a tile past a row's last block reads
+    /// the block physically after it): a pool backed whole maps these and no more; past [`Self::pool_extents`] the last of
+    /// them holds only the block past the pool and is mapped with the pool's last extent.
+    #[must_use]
+    pub fn arena_extents(&self, extent_blocks: usize) -> usize {
+        (self.table.pool_blocks() + 1).div_ceil(extent_blocks.max(1))
+    }
+
     /// **The extents to back past those backed for `wanted` more blocks to be handed out**: none where the free blocks
     /// cover them, none for a pool backed whole, and never past the pool.
     #[must_use]
@@ -1375,6 +1383,23 @@ mod tests {
         assert!(contexts.ring_shrink_to(2).is_err());
         assert!(contexts.ring_shrink_to(3).is_ok());
         assert_eq!(contexts.ring_backed_extents(), 3);
+    }
+
+    /// **A pool's arena spans its blocks and the block past them, never the reach of the largest pool**: 64 blocks (one
+    /// seat of 992 positions) take a second extent for the block past them, 1,032 blocks (four seats of 4,096) hold it in
+    /// their last extent, and the largest pool's 4,096 blocks take 65 extents.
+    ///
+    /// **Mutation caught:** the block past the pool left out, or the arena's reservation (4,097 blocks) counted.
+    #[test]
+    fn a_pools_arena_spans_its_blocks_and_the_block_past_them() {
+        let extents = |seats, window| {
+            let mut contexts = DraftContexts::new(seats, window, 1024).unwrap();
+            contexts.back_in_extents(64).unwrap();
+            (contexts.pool_extents(), contexts.arena_extents(64))
+        };
+        assert_eq!(extents(1, 992), (1, 2));
+        assert_eq!(extents(4, 4096), (17, 17));
+        assert_eq!(extents(8, 65_536), (64, 65));
     }
 
     /// **A pool backed in extents hands out no block past its backed extents, grows by whole extents and gives back only

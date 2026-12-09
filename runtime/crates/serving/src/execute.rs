@@ -22684,8 +22684,9 @@ impl ExecutorFlowRuntime {
     }
 
     /// **Spills the cached prefixes `cached` names into the model's host store before any is exported for room** (ABI 59
-    /// `spill_prefix`, the shape agreed with AMD on 2026-11-18): each asked for what is still short of `gap` (a spill frees
-    /// every block of the handle's on the card, holders and all, and the backend plans what it can move), oldest first. What the backend planned leaves the card as it settles the move, so it is room on its
+    /// `spill_prefix`, the shape agreed with AMD on 2026-11-18): each asked for what is still short of `gap`, and at least
+    /// the blocks a drop of it frees, within the store's room (a spill frees every block of the handle's on the card,
+    /// holders and all, and the backend plans what it can move), oldest first. What the backend planned leaves the card as it settles the move, so it is room on its
     /// way ([`Self::demotions_coming`]) and the handle is no room candidate for [`ROOM_MOVE_PATIENCE`]
     /// ([`Self::cached_room`]); the handle stays cached, warm and attachable. Answers each handle that planned blocks with
     /// the blocks planned; none, with nothing asked, where the backend spills no prefix. A spill the backend refuses plans
@@ -22714,14 +22715,15 @@ impl ExecutorFlowRuntime {
         // what the store cannot give a prefix is the road of a backend that spills none
         // (the reach at the padding the last open was promised: a prefix is cached only once a request has opened)
         let padding = self.opening_padding(self.opened_chunk.get());
-        let gap = gap.min(self.executor.try_borrow().map_or(0, |executor| {
+        let room = self.executor.try_borrow().map_or(0, |executor| {
             executor.prefix_store_room(window_reach(executor.versions().context_window(), padding))
-        }));
+        });
+        let gap = gap.min(room);
         if gap == 0 {
             return Ok(spilled);
         }
         let mut planned_all = 0_usize;
-        for &(handle, _freed) in cached {
+        for &(handle, freed) in cached {
             let left = gap.saturating_sub(planned_all);
             if left == 0 {
                 break;
@@ -22744,7 +22746,11 @@ impl ExecutorFlowRuntime {
             // blocks with a longer one was the last holder of 128 of its 9,728, and a 226K import's room was spilled 128
             // blocks a time, 76 asks 2 s apart, a 166 s TTFT): a spill moves every holder with its block, so it frees the
             // handle's card blocks, and the backend caps what it plans at what it can move
-            let asked = left;
+            // **and never less than a drop of it frees** (within the store's room): a prefix spilled for a gap alone left
+            // the rest of its blocks on the card where a drop gave them all (Gemma 4 31B on a 3090, 2026-12-09: an 8K
+            // prefix spilled 394 of its 1,152 blocks for a 32K request, which then went past the card beside the other
+            // 758 and read its history in place, 169.6 s to its first token against 30.9 s where the prefix was dropped)
+            let asked = left.max(freed).min(room.saturating_sub(planned_all));
             let planned = self
                 .executor
                 .try_borrow_mut()

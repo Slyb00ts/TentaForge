@@ -1382,6 +1382,61 @@ fn spill_roads_the_fill_back_beside_a_tiered_request() {
     );
 }
 
+/// **Over a host store a request whose prompt passes the card fills back only once it is written** (NVIDIA's cards with a
+/// host store, 2026-12-09; two depths, the store not the tier): seat 3 holds six blocks and four of them lie in the
+/// store, seat 0 holds four. While its prompt is still to write (promised sixteen blocks, ten unmapped) the ten free
+/// blocks are the high mark's four and its own writes', and nothing fills; promised ten (four unmapped: its decode's
+/// quantum), the two free blocks past them fill, the newest of its stored blocks first.
+///
+/// **Mutation caught:** the room of the promises left out of a seat's own fill (its prompt's blocks fill and spill again),
+/// or the oldest stored blocks filled first.
+#[test]
+fn spill_roads_the_fill_back_over_a_host_store_waits_for_the_prompt() {
+    let mut host = host([4, 0, 0, 6], Some(SpillRoad::CopyQueueJobs));
+    let KvTable::Whole(table) = &mut host.pool.table else {
+        panic!("a whole table");
+    };
+    table.reserve(3, 256).expect("the prompt's promise");
+    host.pool.granted[3] = 256;
+    assert_eq!(start(&mut host, &[(3, 4)], 4), Ok(4));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        (
+            store_blocks(&host, 3),
+            host.pool.table.free_blocks(),
+            host.pool.table.fill_keeps(3)
+        ),
+        (4, 10, 10)
+    );
+    SeatPool::fill_ahead(&mut host).expect("nothing");
+    assert!(
+        host.pool.spill_jobs.is_empty(),
+        "a block the prompt's next chunk would spill again was filled"
+    );
+    let KvTable::Whole(table) = &mut host.pool.table else {
+        panic!("a whole table");
+    };
+    table.reserve(3, 160).expect("the decode's quantum left");
+    host.pool.granted[3] = 160;
+    SeatPool::fill_ahead(&mut host).expect("filled");
+    assert_eq!(host.pool.spill_jobs.get(0).map(SpillJob::blocks), Some(2));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(store_blocks(&host, 3), 2);
+    let store_from = host.pool.table.store_base();
+    let blocks = host.pool.table.region_blocks(3, 6).expect("seat 3");
+    assert!(
+        blocks[..2]
+            .iter()
+            .all(|&block| block as usize >= store_from)
+            && blocks[2..]
+                .iter()
+                .all(|&block| (block as usize) < store_from),
+        "the newest stored blocks came back first: {blocks:?}"
+    );
+}
+
 /// **The fill-back brings the promised seats' store blocks back onto the card past the high mark**:
 /// a promised seat no move holds has its store blocks planned onto the free blocks past the high
 /// mark, newest first, after a drain; a drain that fails gives the plans back; an idle seat's store

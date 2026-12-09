@@ -96,7 +96,7 @@ pub fn gemma4_drafter_buffer_sizes(
     let rotary = (positions * shape.head_dim / 2 * 4) as u64;
     let seats_table = draft_contexts::geometry_blocks(window, 1) * 4;
     let arenas = if contexts_in_p { 0 } else { 2 * shape.layers };
-    let mut sizes = vec![context_arena_reserved(b.arena) as u64; arenas];
+    let mut sizes = vec![context_arena_reserved(b.arena, shape.kv_width()) as u64; arenas];
     // the prompt slots: the six taps in half, the positions, the items
     for _ in 0..DEFERRED_PROMPT_PASSES {
         sizes.extend([
@@ -168,10 +168,16 @@ pub fn gemma4_drafter_device_bytes(
     Ok(held::held_bytes(sizes, integrated))
 }
 
-/// **An arena's reservation**: `arena` bytes in whole extents of [`CONTEXT_EXTENT_BLOCKS`] blocks.
-const fn context_arena_reserved(arena: usize) -> usize {
-    let extent = CONTEXT_EXTENT_BLOCKS * DRAFT_BLOCK * 1024 * 2;
+/// **An arena's reservation**: `arena` bytes in whole extents of [`CONTEXT_EXTENT_BLOCKS`] blocks of a key row of
+/// `kv_width` (the attach's own extent).
+const fn context_arena_reserved(arena: usize, kv_width: usize) -> usize {
+    let extent = context_extent_bytes(kv_width);
     arena.div_ceil(extent) * extent
+}
+
+/// The bytes of one extent of one arena at a key row of `kv_width`, half precision.
+const fn context_extent_bytes(kv_width: usize) -> usize {
+    CONTEXT_EXTENT_BLOCKS * DRAFT_BLOCK * kv_width * 2
 }
 
 /// **The rows the `f32` capture holds**: a pass of at most [`SMALL_PRODUCT_ROWS`] rows that is not a prompt's captures there
@@ -188,7 +194,6 @@ fn slot_capture_bytes(shape: &DFlashShape, rows: usize) -> usize {
 /// The drafter's kernels, loaded for its card's target.
 struct DrafterKernels {
     _modules: Vec<Arc<LoadedModule>>,
-    q8: Function,
     q8_small: Function,
     /// `q8_step_gemm_f16` and `f32_to_f16_rows`: the products past [`SMALL_PRODUCT_ROWS`] rows.
     q8_half: Function,
@@ -207,7 +212,6 @@ impl DrafterKernels {
         let t = target_of(card)?;
         let mut keep = Vec::new();
         Ok(Self {
-            q8: load_kernel(card, e(dk::q8_step_gemm(t))?, &mut keep)?,
             q8_small: load_kernel(card, e(dk::q8_step_gemm_small(t))?, &mut keep)?,
             q8_half: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(t))?, &mut keep)?,
             to_half: load_kernel(card, e(encoder_flash::f32_to_f16_rows(t))?, &mut keep)?,
@@ -378,8 +382,8 @@ impl Gemma4Drafter {
         let appended = rows.max(draft_rows);
         let alloc = |bytes: usize| held::drafter_alloc(card, bytes);
         // (each arena reserved whole and backed by none: [`Self::draw_contexts_on`] maps it)
-        let extent_bytes = CONTEXT_EXTENT_BLOCKS * DRAFT_BLOCK * kv * 2;
-        let reserved = shared.arena.div_ceil(extent_bytes) * extent_bytes;
+        let extent_bytes = context_extent_bytes(kv);
+        let reserved = context_arena_reserved(shared.arena, kv);
         let mut arenas = Vec::with_capacity(2 * shape.layers);
         for _ in 0..2 * shape.layers {
             arenas.push(
@@ -463,42 +467,71 @@ impl Gemma4Drafter {
     }
 
     /// **The context pool draws on `account` from now on** (the target card's one byte budget: AMD's `draw_contexts_on`, the
-    /// coordinator's design of 2026-12-08): the extent past the pool (its last block's) is mapped now and every other as a
-    /// promised seat's context takes it. Beside a target with no budget the whole pool is mapped now and counted with the
-    /// drafter's buffers. What was mapped before goes back first (a drafter attached before its target joined the ledger),
-    /// so this runs only while no seat holds a context.
+    /// coordinator's design of 2026-12-08): nothing is mapped now, every extent is mapped as a promised seat's context takes
+    /// it, and the extent of the block past the pool with the pool's last ([`Self::map_pool_extent`]), so a budget never
+    /// refuses the drafter at its attach. Beside a target with no budget the pool and the block past it are mapped now
+    /// ([`DraftContexts::arena_extents`]) and counted with the drafter's buffers. What was mapped before goes back first (a
+    /// drafter attached before its target joined the ledger); a context held refuses before anything changes.
     ///
     /// # Errors
-    /// An extent the card refuses (nothing of the pool left mapped), or a context held.
+    /// A context held (nothing changed), or with no budget an extent the card refuses (nothing of the pool left mapped).
     pub(crate) fn draw_contexts_on(
         &mut self,
         card: &Arc<Card>,
         account: Option<&Arc<tenta_cache::device_ledger::Account>>,
     ) -> R<()> {
+        if account.is_some() {
+            self.contexts
+                .back_in_extents(CONTEXT_EXTENT_BLOCKS)
+                .map_err(fail)?;
+        }
         let slots = self.slots();
         self.unmap_extents(0..slots);
         self.whole_pool.clear();
-        let first = match account {
-            Some(account) => {
-                for arena in &mut self.arenas {
-                    arena.attach_account(Arc::clone(account)).map_err(fail)?;
+        let Some(account) = account else {
+            let whole = self
+                .contexts
+                .arena_extents(CONTEXT_EXTENT_BLOCKS)
+                .min(slots);
+            for extent in 0..whole {
+                if let Err(error) = self.map_extent(extent) {
+                    self.unmap_extents(0..slots);
+                    return Err(error);
                 }
-                self.contexts
-                    .back_in_extents(CONTEXT_EXTENT_BLOCKS)
-                    .map_err(fail)?;
-                self.contexts.pool_extents()
             }
-            None => 0,
-        };
-        for extent in first..slots {
-            if let Err(error) = self.map_extent(extent) {
-                self.unmap_extents(0..slots);
-                return Err(error);
-            }
-        }
-        if account.is_none() {
             let mapped: usize = self.arenas.iter().map(GrowableBuffer::mapped_bytes).sum();
             self.whole_pool = held::class_accounts(card, 0, mapped as u64);
+            return Ok(());
+        };
+        // (nothing is mapped, so no attach is refused)
+        for arena in &mut self.arenas {
+            arena.attach_account(Arc::clone(account)).map_err(fail)?;
+        }
+        Ok(())
+    }
+
+    /// **The extents mapped with pool extent `extent`**: itself, and with the pool's last the extent past it where the block
+    /// past the pool begins one of its own.
+    fn extent_span(&self, extent: usize) -> std::ops::Range<usize> {
+        let past = self
+            .contexts
+            .arena_extents(CONTEXT_EXTENT_BLOCKS)
+            .min(self.slots());
+        if extent + 1 == self.contexts.pool_extents() {
+            extent..past.max(extent + 1)
+        } else {
+            extent..extent + 1
+        }
+    }
+
+    /// Maps pool extent `extent` and what goes with it ([`Self::extent_span`]); none where one refuses.
+    fn map_pool_extent(&mut self, extent: usize) -> R<()> {
+        let span = self.extent_span(extent);
+        for at in span.clone() {
+            if let Err(error) = self.map_extent(at) {
+                self.unmap_extents(span.start..at);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -544,7 +577,7 @@ impl Gemma4Drafter {
         let from = self.contexts.backed_extents();
         let mut backed = from;
         for extent in from..from + extents {
-            match self.map_extent(extent) {
+            match self.map_pool_extent(extent) {
                 Ok(()) => {
                     backed = extent + 1;
                     self.told_short = false;
@@ -573,7 +606,7 @@ impl Gemma4Drafter {
         let mut backed = from;
         let mut whole = true;
         for extent in from..wanted {
-            if self.map_extent(extent).is_err() {
+            if self.map_pool_extent(extent).is_err() {
                 whole = false;
                 break;
             }
@@ -583,18 +616,46 @@ impl Gemma4Drafter {
         whole
     }
 
-    /// **Gives back the backed extents no block holds**, from the top; the extents given.
+    /// **Gives back the backed extents no block holds**, from the top, each unmapped before the pool shrinks past it: an
+    /// extent whose unmap the card refused stays backed, and the extents given are the ones unmapped. An extent left part
+    /// mapped (one arena refused after another gave) is out of reach too, and its next map maps what it lacks.
     pub(crate) fn give_back_spare_extents(&mut self) -> usize {
         let spare = self.contexts.spare_extents(0);
         if spare == 0 {
             return 0;
         }
         let backed = self.contexts.backed_extents();
-        if self.contexts.shrink_to(backed - spare).is_err() {
+        let mut kept = backed;
+        let mut given = 0;
+        for extent in (backed - spare..backed).rev() {
+            let span = self.extent_span(extent);
+            let (at, len) = (
+                span.start * self.extent_bytes,
+                span.len() * self.extent_bytes,
+            );
+            let mut refused = None;
+            for (index, arena) in self.arenas.iter_mut().enumerate() {
+                if arena.unmap(at, len).is_err() {
+                    refused = Some(index);
+                    break;
+                }
+            }
+            match refused {
+                None => {
+                    kept = extent;
+                    given += 1;
+                }
+                Some(0) => break,
+                Some(_) => {
+                    kept = extent;
+                    break;
+                }
+            }
+        }
+        if self.contexts.shrink_to(kept).is_err() {
             return 0;
         }
-        self.unmap_extents(backed - spare..backed);
-        spare
+        given
     }
 
     /// The bytes of `P` one extent of every arena takes (in the card's granules).
@@ -607,10 +668,14 @@ impl Gemma4Drafter {
     }
 
     /// **The bytes of `P` the promised seats' contexts still want mapped** (`promised`, each seat's promised positions): the
-    /// extents they need past those backed. Zero for a pool mapped whole.
+    /// extents they need past those backed, the block past the pool's with the last ([`Self::extent_span`]). Zero for a
+    /// pool mapped whole.
     pub(crate) fn record_bytes_wanted(&self, promised: &[usize]) -> u64 {
         let wanted = self.contexts.promised_extents(promised.iter().copied());
-        wanted.saturating_sub(self.contexts.backed_extents()) as u64 * self.extent_charge()
+        let extents: usize = (self.contexts.backed_extents()..wanted)
+            .map(|extent| self.extent_span(extent).len())
+            .sum();
+        extents as u64 * self.extent_charge()
     }
 
     /// The bytes of `P` the backed extents no block holds take (a room road's to give back).
@@ -701,18 +766,8 @@ impl Gemma4Drafter {
             self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
             return self.half_product(stream, (kind, index), Arg::Ptr(&self.work.half), out, rows);
         }
-        let (kernel, c) = if rows <= SMALL_PRODUCT_ROWS {
-            (
-                &self.kernels.q8_small,
-                dk::q8_small_launch_config(k, n, rows).ok_or("the drafter's product launch")?,
-            )
-        } else {
-            (
-                &self.kernels.q8,
-                dk::q8_launch_config(k, n, rows).ok_or("the drafter's product launch")?,
-            )
-        };
-        kernel.launch(
+        let c = dk::q8_small_launch_config(k, n, rows).ok_or("the drafter's product launch")?;
+        self.kernels.q8_small.launch(
             c.grid,
             c.block,
             0,

@@ -6748,7 +6748,7 @@ impl NativePrefillEngine {
         // engine's rule at its own promise): a budget that cannot answers the room the table has
         // after the backing (a backing that stopped short keeps the extents it mapped), never
         // the room before it, which a fresh pool answers as nothing; a seat of several lanes is
-        // refused by its first lane short, so it is asked once a lane (`promise_backed`)
+        // answered its whole lack a room, so it is asked at most once a lane (`promise_backed`)
         let asks = if self.pool.extents.is_some() {
             self.pool.lanes.lanes()
         } else {
