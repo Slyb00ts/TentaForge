@@ -3189,7 +3189,28 @@ impl NativePrefillEngine {
         }
         let mut blocks = 0_usize;
         let mut room = usize::MAX;
-        for &(seat, base, reach) in rows {
+        // **each lane of a seat by its own region and its own first position** (`SeatLanes::lane_regions`, as the room
+        // road reads them; one lane: the seat from zero, as before): a Gemma 4 seat's first region is a sliding lane's
+        // ring, which holds its window alone, and read as the seat from position zero it lacked every block of the
+        // prompt, so beside a cached prefix's blocks each step of a 63K request was refused its chain and ran unchained,
+        // 4 to 6 % slower than with the cache off (2026-12-09)
+        let rows: Vec<(usize, usize, usize)> = rows
+            .iter()
+            .flat_map(|&(seat, base, reach)| {
+                self.pool
+                    .lanes
+                    .lane_regions(seat)
+                    .into_iter()
+                    .map(move |(region, first)| {
+                        (
+                            region,
+                            base.saturating_sub(first),
+                            reach.saturating_sub(first),
+                        )
+                    })
+            })
+            .collect();
+        for (seat, base, reach) in rows {
             let (Ok(held), Ok(free)) = (
                 self.pool.table.held(seat),
                 self.pool.table.mapping_room(seat),
