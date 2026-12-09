@@ -58,7 +58,7 @@ const Q4_ONE_ROW_PRODUCT_ROWS: usize = 32;
 /// walk, which answers a pair's row bit for bit as the sixteen-row tile does, rather than the tile road's sort, gather
 /// and sixteen-row tiles (eight rows' 64 pairs over 256 experts fill a tile one or two rows deep). The combine counters
 /// of [`routed_working_bytes`] are cut for this many rows.
-const PAIR_ROWS: usize = 8;
+pub(super) const PAIR_ROWS: usize = 8;
 
 /// **The rows the routed block's buffers are cut for**: a prompt pass runs the block in sub-passes
 /// of [`crate::kernels::working::CHUNK_TOKENS`] rows (so a pass of 8,192 rows does not cut a
@@ -227,9 +227,9 @@ impl RoutedBuffers {
 }
 
 /// The routed block's buffers as the card addresses them ([`RoutedBuffers::addresses`]).
-/// The passes of thirty-two experts a routed-stream model's router (256 experts and the shared gate's row) takes,
-/// one workgroup each of `MoeRoutePartialsE256` (`kernel-forge`'s `QWEN4_ROUTE_PASSES`).
-pub(crate) const ROUTE_E256_PASSES: usize = 9;
+/// The passes of four experts a routed-stream model's router (256 experts and the shared gate's row) takes, one
+/// workgroup each of `MoeRoutePartialsE256` (`kernel-forge`'s `QWEN4_ROUTE_PASSES`).
+pub(crate) const ROUTE_E256_PASSES: usize = 65;
 /// Rows one workgroup of `MoeRoutePartialsE256` scores, each router term read once for them (`kernel-forge`'s
 /// `QWEN4_ROUTE_PARTIAL_ROWS`); every row's partials are its bits alone.
 pub(crate) const ROUTE_E256_PARTIAL_ROWS: usize = 8;

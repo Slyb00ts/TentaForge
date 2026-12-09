@@ -184,26 +184,6 @@ pub(crate) fn slice_bases(out: &mut Source, activation_step: usize) {
     out.line("s_mov_b32 s10, s42");
 }
 
-/// `token_tiles` of one is the shape a continuation uses: a single token padded to the sixteen a
-/// matrix instruction covers. `row_tiles` above one is what pays for that, because the activation
-/// tile is then read once for that many row tiles rather than once for each.
-pub fn write(token_tiles: usize, row_tiles: usize) -> String {
-    write_shaped(token_tiles, row_tiles, token_tiles == 1)
-}
-
-/// **One token tile with `flat` false is the tiled sixteen-token shape a small batch wants.**
-///
-/// The two used to be one decision here — `let flat = TOKEN_TILES == 1` — exactly as they were in
-/// the `Q6_K` generator before `TF-P02-052` separated them, and for the same reason: when the only
-/// caller of a single tile was a continuation, the flat form was the only thing a single tile could
-/// mean. It is not any more. `TF-P02-057` made a batched pass as wide as its batch, and `Q8_0` was
-/// then the one encoding with nothing between a single token and a hundred and twenty-eight of
-/// them: a batch of eight was dispatched over a hundred and twenty-eight rows and threw away a
-/// hundred and twenty, which measured about `14 ms` of a `67.8 ms` step.
-pub fn write_shaped(token_tiles: usize, row_tiles: usize, flat: bool) -> String {
-    write_hoisted(token_tiles, row_tiles, flat, false)
-}
-
 /// **`hoist` issues a whole super-block's weights, and as many of its activation steps as the
 /// registers hold, before anything is waited on.**
 ///
@@ -220,6 +200,12 @@ pub fn write_shaped(token_tiles: usize, row_tiles: usize, flat: bool) -> String 
 /// `28 * ROW_TILES` registers for the weights and `8 * TOKEN_TILES * (banks - 1)` for the
 /// activations, which is why it is a parameter and not the shape. On the sixteen-token tile it is
 /// `407 → 564 GB/s` by the skip pricing, and `4.6` to `4.9 ms` off a batched step.
+///
+/// **The single token is hoisted too** (Qwen4-35B-A3B's decode, 2026-12-09): one row's product is a few super-blocks a
+/// wave over few workgroups, so the bytes a wave keeps in flight set its rate. Cold weights, the R9700, one row: the
+/// stream read's 260-row plane of 8,192 7.85 -> 7.18 us, its 8,192-row plane of 256 7.31 -> 6.52, the 12,288-row
+/// projection of 2,048 49.1 -> 46.2, 2,048 of 4,096 19.2 -> 17.8, the shared expert's 512 of 2,048 6.25 -> 4.95, the
+/// same sums in the same order.
 ///
 /// The wide prompt tile stays unhoisted. At 184 registers it is already past a hundred and fifty,
 /// and hoisting takes it to 208, which LLVM's gfx1201 model puts at seven waves a SIMD instead of
@@ -700,7 +686,7 @@ mod tests {
             (8, false, false),
             (1, false, true),
             (2, false, false),
-            (1, true, false),
+            (1, true, true),
         ] {
             let program = super::write_hoisted(token_tiles, 1, flat, hoist);
             for lane_byte in [0_usize, 8] {

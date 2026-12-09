@@ -32,6 +32,9 @@ pub const DELTA_RULE_SEGMENT: u32 = 2_112;
 /// keys, the ranks, the peak and the exponentials). Bound to `kernel-forge`'s `moe::ROUTE_THREADS`
 /// and `moe::ROUTE_GROUP_SEGMENT`.
 pub const MOE_ROUTE_THREADS: u16 = 512;
+/// Threads of a `MoeRoutePartialsE256` workgroup: four experts' sixteen partial lanes (`kernel-forge`'s
+/// `QWEN4_ROUTE_PARTIAL_THREADS`).
+pub const MOE_ROUTE_PARTIALS_THREADS: u16 = 64;
 pub const MOE_ROUTE_GROUP_SEGMENT: u32 = 5_440;
 /// **The routed feed-forward's sort**: one lane an expert, and the experts' tile counts in local
 /// memory. Bound to `moe::GROUP_THREADS`.
@@ -2350,7 +2353,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_WAVES * 32,
             Self::MoeRoute => MOE_ROUTE_THREADS,
             Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
-            Self::MoeRoutePartialsE256 => MOE_ROUTE_THREADS,
+            Self::MoeRoutePartialsE256 => MOE_ROUTE_PARTIALS_THREADS,
             Self::MoeGroup => MOE_GROUP_THREADS,
             Self::MoeGroupE256 => MOE_GROUP_E256_THREADS,
             Self::QsaIndexSelect => QSA_INDEX_SELECT_THREADS,

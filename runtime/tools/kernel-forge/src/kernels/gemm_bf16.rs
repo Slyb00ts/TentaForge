@@ -91,10 +91,13 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
     let TOKEN_TILES = token_tiles;
     // thirty-two value dwords: the eight groups of a half-step this lane reads, four a group
     let code = 8;
-    let af = code + 32;
+    // **The single token holds a whole step's values** (both halves' sixty-four dwords, and all eight groups' activations
+    // of a half at once): a step is one stop on memory instead of five, the order of every sum unchanged (cold weights,
+    // the R9700: 2,048 rows of 4,096 33.2 -> 30.3 us, Qwen4's stream read of 260 rows of 8,192 11.8 -> 11.6)
+    let af = code + if flat { 64 } else { 32 };
     // How many of the half-block's eight groups hold their activations at once; see `gemm_q6`.
     let groups_held = if flat {
-        2
+        8
     } else {
         (64 / (4 * TOKEN_TILES)).clamp(2, 8)
     };
@@ -259,7 +262,17 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
     };
     out.comment("two half blocks of eight groups");
     for half in 0..2 {
-        for quad in 0..8 {
+        // the single token's codes of a half sit in their own registers, both halves issued at the first
+        let held = if flat { 32 * half } else { 0 };
+        for quad in (0..8).filter(|_| !flat || half == 0) {
+            if flat {
+                out.line(&format!(
+                    "global_load_dwordx4 v[{}:{}], v{wq}, s[6:7] offset:{}",
+                    code + 32 + 4 * quad,
+                    code + 32 + 4 * quad + 3,
+                    128 + 16 * quad
+                ));
+            }
             out.line(&format!(
                 "global_load_dwordx4 v[{}:{}], v{wq}, s[6:7] offset:{}",
                 code + 4 * quad,
@@ -313,7 +326,7 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
                 );
             }
             for index in (0..4).filter(|_| !f16) {
-                let word = code + 4 * local + index;
+                let word = code + held + 4 * local + index;
                 out.line(&format!("v_lshlrev_b32 v{pair}, 16, v{word}"));
                 out.line(&format!("v_and_b32 v{}, 0xffff0000, v{word}", pair + 1));
                 out.line(&format!("v_mul_f32 v{pair}, s22, v{pair}"));

@@ -13127,6 +13127,9 @@ impl ScheduleEngine {
         buffers: routed::RoutedBufferAddresses,
         at: StreamFeedPlanes<'_>,
         count: usize,
+        // the rows the routed block answers: a batched step's real rows where they are few enough to run a pair a
+        // tile, the pass's tile otherwise
+        routed_rows: usize,
     ) -> io::Result<(Vec<Dispatch>, stream_layer::PendingWrite)> {
         let scratch = self.working.stream.as_ref().ok_or_else(|| {
             refused(
@@ -13235,7 +13238,7 @@ impl ScheduleEngine {
                 router: self.vector_va + routed.router * 4,
                 planes: at.experts,
             },
-            count,
+            routed_rows,
         );
         feed.extend(beside_the_router(shared, routed_plan));
         // the feed-forward's write, left to the next read's norm
@@ -21450,6 +21453,15 @@ impl ScheduleEngine {
                         shared: bases,
                     },
                     count,
+                    // **A batched step of up to eight requests routes its real rows alone**: the pass is padded to
+                    // its sixteen-row tile, and the padding's experts (a copy of the last request's, never read)
+                    // took the sixteen-row tile road; its real rows run a pair a tile over the one-row products,
+                    // whose bits are the tile's. The padding's rows keep the stream read's mix, which no seat's
+                    // state, cache or answer reads (a step's stateful stages walk its seats alone).
+                    match pass.steps() {
+                        Some(_) if real <= routed::PAIR_ROWS => real,
+                        _ => count,
+                    },
                 );
                 match feed {
                     Ok((feed, write)) => {

@@ -988,7 +988,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             ),
             "q8_gemm_f16_gfx1201_v1.s",
         ),
-        "gemm-q8-t1" => (kernels::gemm_q8::write(1, 1), "q8_gemm_f16_t1_gfx1201_v1.s"),
+        "gemm-q8-t1" => (
+            kernels::gemm_q8::write_hoisted(1, 1, true, true),
+            "q8_gemm_f16_t1_gfx1201_v1.s",
+        ),
         "gemm-q8-t16" => (
             kernels::gemm_q8::write_hoisted(1, 1, false, true),
             "q8_gemm_f16_t16_gfx1201_v1.s",
@@ -4151,6 +4154,16 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::moe::ROUTE_THREADS as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "MOE_ROUTE_THREADS",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_ROUTE_PARTIAL_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "MOE_ROUTE_PARTIALS_THREADS",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_ROUTE_PASSES as u64,
+            host: "backends/amd/src/kernels/schedule/routed.rs",
+            constant: "ROUTE_E256_PASSES",
         },
         HostConstant {
             generated: kernels::moe::ROUTE_GROUP_SEGMENT as u64,

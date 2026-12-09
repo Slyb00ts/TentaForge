@@ -3162,7 +3162,7 @@ fn bf16_gemm_f16_t1_spec() -> ModuleSpec {
         instruction_set_version: "gfx1201-bf16-gemm-f16-t1-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Bf16GemmF16T1KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0008,
+        compute_pgm_rsrc1: 0xe00c_000f,
         source_bytes: Bf16GemmF16T1KernelIr::V1.canonical_bytes(),
         program: bf16_gemm_f16_t1_program().to_vec(),
     }
@@ -6397,7 +6397,7 @@ fn q8_gemm_f16_t1_spec() -> ModuleSpec {
         instruction_set_version: "gfx1201-q8-gemm-f16-t1-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Q8GemmF16T1KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00c_0006,
+        compute_pgm_rsrc1: 0xe00c_000d,
         source_bytes: Q8GemmF16T1KernelIr::V1.canonical_bytes(),
         program: q8_gemm_f16_t1_program().to_vec(),
     }

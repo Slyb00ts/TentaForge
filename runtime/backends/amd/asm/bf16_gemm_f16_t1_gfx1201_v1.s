@@ -39,38 +39,38 @@
         // 2^16 and 2^-16
         s_mov_b32 s22, 0x47800000
         s_mov_b32 s23, 0x37800000
-        v_and_b32 v66, 1, v2
-        v_mul_u32_u24 v64, 16, v66
-        v_add_u32 v64, s17, v64
-        v_lshrrev_b32 v65, 1, v2
-        v_mul_u32_u24 v65, 16, v65
-        v_add_u32 v65, s19, v65
+        v_and_b32 v122, 1, v2
+        v_mul_u32_u24 v120, 16, v122
+        v_add_u32 v120, s17, v120
+        v_lshrrev_b32 v121, 1, v2
+        v_mul_u32_u24 v121, 16, v121
+        v_add_u32 v121, s19, v121
         // this lane's half of every group: two hundred and fifty-six bytes a half
-        v_lshlrev_b32 v67, 8, v4
-        v_add_u32 v66, v64, v3
-        v_lshrrev_b32 v70, s25, v66
-        v_mul_lo_u32 v60, s18, v70
-        v_and_b32 v70, s27, v66
-        v_mul_u32_u24 v70, 512, v70
-        v_add_u32 v60, v70, v60
-        v_add_u32 v61, v67, v60
+        v_lshlrev_b32 v123, 8, v4
+        v_add_u32 v122, v120, v3
+        v_lshrrev_b32 v126, s25, v122
+        v_mul_lo_u32 v116, s18, v126
+        v_and_b32 v126, s27, v122
+        v_mul_u32_u24 v126, 512, v126
+        v_add_u32 v116, v126, v116
+        v_add_u32 v117, v123, v116
         // Each row held once: the lane term is which half of the contraction step this
         // lane carries, its column's row the lane's, the last row standing for the
         // columns past the rows (their sums are never written).
         s_mul_i32 s24, s10, 512
-        v_min_u32 v69, s13, v3
-        v_mul_lo_u32 v62, s24, v69
-        v_lshlrev_b32 v68, 4, v4
-        v_add_u32 v62, v62, v68
-        v_add_u32 v63, 256, v62
-        v_mov_b32 v52, 0
-        v_mov_b32 v53, 0
-        v_mov_b32 v54, 0
-        v_mov_b32 v55, 0
-        v_mov_b32 v56, 0
-        v_mov_b32 v57, 0
-        v_mov_b32 v58, 0
-        v_mov_b32 v59, 0
+        v_min_u32 v125, s13, v3
+        v_mul_lo_u32 v118, s24, v125
+        v_lshlrev_b32 v124, 4, v4
+        v_add_u32 v118, v118, v124
+        v_add_u32 v119, 256, v118
+        v_mov_b32 v108, 0
+        v_mov_b32 v109, 0
+        v_mov_b32 v110, 0
+        v_mov_b32 v111, 0
+        v_mov_b32 v112, 0
+        v_mov_b32 v113, 0
+        v_mov_b32 v114, 0
+        v_mov_b32 v115, 0
         s_lshr_b32 s42, s10, s38
         s_mul_i32 s43, s41, s42
         s_mul_i32 s40, s43, s26
@@ -86,452 +86,434 @@
         s_mov_b32 s21, 0
 .Lsuperblock:
         // two half blocks of eight groups
-        global_load_dwordx4 v[8:11], v61, s[6:7] offset:0
-        global_load_dwordx4 v[12:15], v61, s[6:7] offset:16
-        global_load_dwordx4 v[16:19], v61, s[6:7] offset:32
-        global_load_dwordx4 v[20:23], v61, s[6:7] offset:48
-        global_load_dwordx4 v[24:27], v61, s[6:7] offset:64
-        global_load_dwordx4 v[28:31], v61, s[6:7] offset:80
-        global_load_dwordx4 v[32:35], v61, s[6:7] offset:96
-        global_load_dwordx4 v[36:39], v61, s[6:7] offset:112
+        global_load_dwordx4 v[40:43], v117, s[6:7] offset:128
+        global_load_dwordx4 v[8:11], v117, s[6:7] offset:0
+        global_load_dwordx4 v[44:47], v117, s[6:7] offset:144
+        global_load_dwordx4 v[12:15], v117, s[6:7] offset:16
+        global_load_dwordx4 v[48:51], v117, s[6:7] offset:160
+        global_load_dwordx4 v[16:19], v117, s[6:7] offset:32
+        global_load_dwordx4 v[52:55], v117, s[6:7] offset:176
+        global_load_dwordx4 v[20:23], v117, s[6:7] offset:48
+        global_load_dwordx4 v[56:59], v117, s[6:7] offset:192
+        global_load_dwordx4 v[24:27], v117, s[6:7] offset:64
+        global_load_dwordx4 v[60:63], v117, s[6:7] offset:208
+        global_load_dwordx4 v[28:31], v117, s[6:7] offset:80
+        global_load_dwordx4 v[64:67], v117, s[6:7] offset:224
+        global_load_dwordx4 v[32:35], v117, s[6:7] offset:96
+        global_load_dwordx4 v[68:71], v117, s[6:7] offset:240
+        global_load_dwordx4 v[36:39], v117, s[6:7] offset:112
         // Every group this bank holds is issued before any of them is waited
         // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v62, s[8:9] offset:0
-        global_load_dwordx4 v[48:51], v62, s[8:9] offset:32
+        global_load_dwordx4 v[76:79], v118, s[8:9] offset:0
+        global_load_dwordx4 v[80:83], v118, s[8:9] offset:32
+        global_load_dwordx4 v[84:87], v118, s[8:9] offset:64
+        global_load_dwordx4 v[88:91], v118, s[8:9] offset:96
+        global_load_dwordx4 v[92:95], v118, s[8:9] offset:128
+        global_load_dwordx4 v[96:99], v118, s[8:9] offset:160
+        global_load_dwordx4 v[100:103], v118, s[8:9] offset:192
+        global_load_dwordx4 v[104:107], v118, s[8:9] offset:224
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v8
-        v_and_b32 v71, 0xffff0000, v8
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v9
-        v_and_b32 v71, 0xffff0000, v9
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v10
-        v_and_b32 v71, 0xffff0000, v10
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v11
-        v_and_b32 v71, 0xffff0000, v11
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
+        v_lshlrev_b32 v126, 16, v8
+        v_and_b32 v127, 0xffff0000, v8
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v9
+        v_and_b32 v127, 0xffff0000, v9
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v10
+        v_and_b32 v127, 0xffff0000, v10
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v11
+        v_and_b32 v127, 0xffff0000, v11
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[76:79], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v12
-        v_and_b32 v71, 0xffff0000, v12
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v13
-        v_and_b32 v71, 0xffff0000, v13
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v14
-        v_and_b32 v71, 0xffff0000, v14
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v15
-        v_and_b32 v71, 0xffff0000, v15
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
+        v_lshlrev_b32 v126, 16, v12
+        v_and_b32 v127, 0xffff0000, v12
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v13
+        v_and_b32 v127, 0xffff0000, v13
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v14
+        v_and_b32 v127, 0xffff0000, v14
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v15
+        v_and_b32 v127, 0xffff0000, v15
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[80:83], v[108:115]
+        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        v_lshlrev_b32 v126, 16, v16
+        v_and_b32 v127, 0xffff0000, v16
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v17
+        v_and_b32 v127, 0xffff0000, v17
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v18
+        v_and_b32 v127, 0xffff0000, v18
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v19
+        v_and_b32 v127, 0xffff0000, v19
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[84:87], v[108:115]
+        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        v_lshlrev_b32 v126, 16, v20
+        v_and_b32 v127, 0xffff0000, v20
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v21
+        v_and_b32 v127, 0xffff0000, v21
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v22
+        v_and_b32 v127, 0xffff0000, v22
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v23
+        v_and_b32 v127, 0xffff0000, v23
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[88:91], v[108:115]
+        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        v_lshlrev_b32 v126, 16, v24
+        v_and_b32 v127, 0xffff0000, v24
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v25
+        v_and_b32 v127, 0xffff0000, v25
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v26
+        v_and_b32 v127, 0xffff0000, v26
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v27
+        v_and_b32 v127, 0xffff0000, v27
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[92:95], v[108:115]
+        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        v_lshlrev_b32 v126, 16, v28
+        v_and_b32 v127, 0xffff0000, v28
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v29
+        v_and_b32 v127, 0xffff0000, v29
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v30
+        v_and_b32 v127, 0xffff0000, v30
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v31
+        v_and_b32 v127, 0xffff0000, v31
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[96:99], v[108:115]
+        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        v_lshlrev_b32 v126, 16, v32
+        v_and_b32 v127, 0xffff0000, v32
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v33
+        v_and_b32 v127, 0xffff0000, v33
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v34
+        v_and_b32 v127, 0xffff0000, v34
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v35
+        v_and_b32 v127, 0xffff0000, v35
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[100:103], v[108:115]
+        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
+        v_lshlrev_b32 v126, 16, v36
+        v_and_b32 v127, 0xffff0000, v36
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v37
+        v_and_b32 v127, 0xffff0000, v37
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v38
+        v_and_b32 v127, 0xffff0000, v38
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v39
+        v_and_b32 v127, 0xffff0000, v39
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[104:107], v[108:115]
         // Every group this bank holds is issued before any of them is waited
         // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v62, s[8:9] offset:64
-        global_load_dwordx4 v[48:51], v62, s[8:9] offset:96
+        global_load_dwordx4 v[76:79], v119, s[8:9] offset:0
+        global_load_dwordx4 v[80:83], v119, s[8:9] offset:32
+        global_load_dwordx4 v[84:87], v119, s[8:9] offset:64
+        global_load_dwordx4 v[88:91], v119, s[8:9] offset:96
+        global_load_dwordx4 v[92:95], v119, s[8:9] offset:128
+        global_load_dwordx4 v[96:99], v119, s[8:9] offset:160
+        global_load_dwordx4 v[100:103], v119, s[8:9] offset:192
+        global_load_dwordx4 v[104:107], v119, s[8:9] offset:224
         s_wait_loadcnt 0x0
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v16
-        v_and_b32 v71, 0xffff0000, v16
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v17
-        v_and_b32 v71, 0xffff0000, v17
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v18
-        v_and_b32 v71, 0xffff0000, v18
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v19
-        v_and_b32 v71, 0xffff0000, v19
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
+        v_lshlrev_b32 v126, 16, v40
+        v_and_b32 v127, 0xffff0000, v40
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v41
+        v_and_b32 v127, 0xffff0000, v41
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v42
+        v_and_b32 v127, 0xffff0000, v42
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v43
+        v_and_b32 v127, 0xffff0000, v43
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[76:79], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v20
-        v_and_b32 v71, 0xffff0000, v20
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v21
-        v_and_b32 v71, 0xffff0000, v21
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v22
-        v_and_b32 v71, 0xffff0000, v22
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v23
-        v_and_b32 v71, 0xffff0000, v23
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v62, s[8:9] offset:128
-        global_load_dwordx4 v[48:51], v62, s[8:9] offset:160
-        s_wait_loadcnt 0x0
+        v_lshlrev_b32 v126, 16, v44
+        v_and_b32 v127, 0xffff0000, v44
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v45
+        v_and_b32 v127, 0xffff0000, v45
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v46
+        v_and_b32 v127, 0xffff0000, v46
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v47
+        v_and_b32 v127, 0xffff0000, v47
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[80:83], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v24
-        v_and_b32 v71, 0xffff0000, v24
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v25
-        v_and_b32 v71, 0xffff0000, v25
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v26
-        v_and_b32 v71, 0xffff0000, v26
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v27
-        v_and_b32 v71, 0xffff0000, v27
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
+        v_lshlrev_b32 v126, 16, v48
+        v_and_b32 v127, 0xffff0000, v48
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v49
+        v_and_b32 v127, 0xffff0000, v49
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v50
+        v_and_b32 v127, 0xffff0000, v50
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v51
+        v_and_b32 v127, 0xffff0000, v51
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[84:87], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v28
-        v_and_b32 v71, 0xffff0000, v28
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v29
-        v_and_b32 v71, 0xffff0000, v29
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v30
-        v_and_b32 v71, 0xffff0000, v30
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v31
-        v_and_b32 v71, 0xffff0000, v31
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v62, s[8:9] offset:192
-        global_load_dwordx4 v[48:51], v62, s[8:9] offset:224
-        s_wait_loadcnt 0x0
+        v_lshlrev_b32 v126, 16, v52
+        v_and_b32 v127, 0xffff0000, v52
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v53
+        v_and_b32 v127, 0xffff0000, v53
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v54
+        v_and_b32 v127, 0xffff0000, v54
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v55
+        v_and_b32 v127, 0xffff0000, v55
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[88:91], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v32
-        v_and_b32 v71, 0xffff0000, v32
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v33
-        v_and_b32 v71, 0xffff0000, v33
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v34
-        v_and_b32 v71, 0xffff0000, v34
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v35
-        v_and_b32 v71, 0xffff0000, v35
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
+        v_lshlrev_b32 v126, 16, v56
+        v_and_b32 v127, 0xffff0000, v56
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v57
+        v_and_b32 v127, 0xffff0000, v57
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v58
+        v_and_b32 v127, 0xffff0000, v58
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v59
+        v_and_b32 v127, 0xffff0000, v59
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[92:95], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v36
-        v_and_b32 v71, 0xffff0000, v36
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v37
-        v_and_b32 v71, 0xffff0000, v37
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v38
-        v_and_b32 v71, 0xffff0000, v38
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v39
-        v_and_b32 v71, 0xffff0000, v39
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
-        global_load_dwordx4 v[8:11], v61, s[6:7] offset:128
-        global_load_dwordx4 v[12:15], v61, s[6:7] offset:144
-        global_load_dwordx4 v[16:19], v61, s[6:7] offset:160
-        global_load_dwordx4 v[20:23], v61, s[6:7] offset:176
-        global_load_dwordx4 v[24:27], v61, s[6:7] offset:192
-        global_load_dwordx4 v[28:31], v61, s[6:7] offset:208
-        global_load_dwordx4 v[32:35], v61, s[6:7] offset:224
-        global_load_dwordx4 v[36:39], v61, s[6:7] offset:240
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v63, s[8:9] offset:0
-        global_load_dwordx4 v[48:51], v63, s[8:9] offset:32
-        s_wait_loadcnt 0x0
+        v_lshlrev_b32 v126, 16, v60
+        v_and_b32 v127, 0xffff0000, v60
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v61
+        v_and_b32 v127, 0xffff0000, v61
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v62
+        v_and_b32 v127, 0xffff0000, v62
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v63
+        v_and_b32 v127, 0xffff0000, v63
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[96:99], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v8
-        v_and_b32 v71, 0xffff0000, v8
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v9
-        v_and_b32 v71, 0xffff0000, v9
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v10
-        v_and_b32 v71, 0xffff0000, v10
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v11
-        v_and_b32 v71, 0xffff0000, v11
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
+        v_lshlrev_b32 v126, 16, v64
+        v_and_b32 v127, 0xffff0000, v64
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v65
+        v_and_b32 v127, 0xffff0000, v65
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v66
+        v_and_b32 v127, 0xffff0000, v66
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v67
+        v_and_b32 v127, 0xffff0000, v67
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[100:103], v[108:115]
         // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v12
-        v_and_b32 v71, 0xffff0000, v12
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v13
-        v_and_b32 v71, 0xffff0000, v13
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v14
-        v_and_b32 v71, 0xffff0000, v14
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v15
-        v_and_b32 v71, 0xffff0000, v15
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v63, s[8:9] offset:64
-        global_load_dwordx4 v[48:51], v63, s[8:9] offset:96
-        s_wait_loadcnt 0x0
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v16
-        v_and_b32 v71, 0xffff0000, v16
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v17
-        v_and_b32 v71, 0xffff0000, v17
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v18
-        v_and_b32 v71, 0xffff0000, v18
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v19
-        v_and_b32 v71, 0xffff0000, v19
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v20
-        v_and_b32 v71, 0xffff0000, v20
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v21
-        v_and_b32 v71, 0xffff0000, v21
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v22
-        v_and_b32 v71, 0xffff0000, v22
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v23
-        v_and_b32 v71, 0xffff0000, v23
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v63, s[8:9] offset:128
-        global_load_dwordx4 v[48:51], v63, s[8:9] offset:160
-        s_wait_loadcnt 0x0
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v24
-        v_and_b32 v71, 0xffff0000, v24
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v25
-        v_and_b32 v71, 0xffff0000, v25
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v26
-        v_and_b32 v71, 0xffff0000, v26
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v27
-        v_and_b32 v71, 0xffff0000, v27
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v28
-        v_and_b32 v71, 0xffff0000, v28
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v29
-        v_and_b32 v71, 0xffff0000, v29
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v30
-        v_and_b32 v71, 0xffff0000, v30
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v31
-        v_and_b32 v71, 0xffff0000, v31
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
-        // Every group this bank holds is issued before any of them is waited
-        // on; the wait that follows covers the codes too.
-        global_load_dwordx4 v[44:47], v63, s[8:9] offset:192
-        global_load_dwordx4 v[48:51], v63, s[8:9] offset:224
-        s_wait_loadcnt 0x0
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v32
-        v_and_b32 v71, 0xffff0000, v32
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v33
-        v_and_b32 v71, 0xffff0000, v33
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v34
-        v_and_b32 v71, 0xffff0000, v34
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v35
-        v_and_b32 v71, 0xffff0000, v35
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[44:47], v[52:59]
-        // each dword two BF16 values: widened, times 2^16, narrowed to a half pair
-        v_lshlrev_b32 v70, 16, v36
-        v_and_b32 v71, 0xffff0000, v36
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v40, v70, v71
-        v_lshlrev_b32 v70, 16, v37
-        v_and_b32 v71, 0xffff0000, v37
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v41, v70, v71
-        v_lshlrev_b32 v70, 16, v38
-        v_and_b32 v71, 0xffff0000, v38
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v42, v70, v71
-        v_lshlrev_b32 v70, 16, v39
-        v_and_b32 v71, 0xffff0000, v39
-        v_mul_f32 v70, s22, v70
-        v_mul_f32 v71, s22, v71
-        v_cvt_pk_rtz_f16_f32 v43, v70, v71
-        v_wmma_f32_16x16x16_f16 v[52:59], v[40:43], v[48:51], v[52:59]
-        v_add_u32 v60, s26, v60
-        v_add_u32 v61, s26, v61
-        v_add_u32 v62, 512, v62
-        v_add_u32 v63, 512, v63
+        v_lshlrev_b32 v126, 16, v68
+        v_and_b32 v127, 0xffff0000, v68
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v72, v126, v127
+        v_lshlrev_b32 v126, 16, v69
+        v_and_b32 v127, 0xffff0000, v69
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v73, v126, v127
+        v_lshlrev_b32 v126, 16, v70
+        v_and_b32 v127, 0xffff0000, v70
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v74, v126, v127
+        v_lshlrev_b32 v126, 16, v71
+        v_and_b32 v127, 0xffff0000, v71
+        v_mul_f32 v126, s22, v126
+        v_mul_f32 v127, s22, v127
+        v_cvt_pk_rtz_f16_f32 v75, v126, v127
+        v_wmma_f32_16x16x16_f16 v[108:115], v[72:75], v[104:107], v[108:115]
+        v_add_u32 v116, s26, v116
+        v_add_u32 v117, s26, v117
+        v_add_u32 v118, 512, v118
+        v_add_u32 v119, 512, v119
         s_add_u32 s21, s21, 1
         s_cmp_lt_u32 s21, s10
         s_cbranch_scc1 .Lsuperblock
         // the 2^16 the weights carried, taken back
-        v_mul_f32 v52, s23, v52
-        v_mul_f32 v53, s23, v53
-        v_mul_f32 v54, s23, v54
-        v_mul_f32 v55, s23, v55
-        v_mul_f32 v56, s23, v56
-        v_mul_f32 v57, s23, v57
-        v_mul_f32 v58, s23, v58
-        v_mul_f32 v59, s23, v59
+        v_mul_f32 v108, s23, v108
+        v_mul_f32 v109, s23, v109
+        v_mul_f32 v110, s23, v110
+        v_mul_f32 v111, s23, v111
+        v_mul_f32 v112, s23, v112
+        v_mul_f32 v113, s23, v113
+        v_mul_f32 v114, s23, v114
+        v_mul_f32 v115, s23, v115
         // the result, token major
         // Only the columns of the rows are written: the columns past them answered the
         // last row again, and the buffer downstream holds the rows, not sixteen columns.
         v_cmp_ge_u32 vcc_lo, s13, v3
         s_and_b32 exec_lo, exec_lo, vcc_lo
-        v_lshlrev_b32 v68, 3, v4
-        v_add_u32 v66, v65, v3
-        v_mul_lo_u32 v66, s11, v66
-        v_add_u32 v67, v64, v68
-        v_add_u32 v66, v67, v66
-        v_lshlrev_b32 v66, 2, v66
-        global_store_dwordx4 v66, v[52:55], s[4:5]
-        global_store_dwordx4 v66, v[56:59], s[4:5] offset:16
+        v_lshlrev_b32 v124, 3, v4
+        v_add_u32 v122, v121, v3
+        v_mul_lo_u32 v122, s11, v122
+        v_add_u32 v123, v120, v124
+        v_add_u32 v122, v123, v122
+        v_lshlrev_b32 v122, 2, v122
+        global_store_dwordx4 v122, v[108:111], s[4:5]
+        global_store_dwordx4 v122, v[112:115], s[4:5] offset:16
         // the same rows into the mirror, when there is one, its tokens only
         s_cmp_eq_u64 s[34:35], 0
         s_cbranch_scc1 .Lnomirror0
-        v_add_u32 v67, v65, v3
-        v_cmp_gt_u32 vcc_lo, s33, v67
+        v_add_u32 v123, v121, v3
+        v_cmp_gt_u32 vcc_lo, s33, v123
         s_and_saveexec_b32 s36, vcc_lo
-        global_store_dwordx4 v66, v[52:55], s[34:35]
-        global_store_dwordx4 v66, v[56:59], s[34:35] offset:16
+        global_store_dwordx4 v122, v[108:111], s[34:35]
+        global_store_dwordx4 v122, v[112:115], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
 .Lnomirror0:
         // the stream read's fold: s[48:49] counters, s[50:51] out, s[52:53] its half form, s[54:55] c,

@@ -16,9 +16,9 @@ use super::program::{Dispatch, Program};
 use super::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
 
-/// The router's passes of thirty-two experts, the rows a workgroup scores and one row's partials (`schedule::routed`'s
+/// The router's passes of four experts, the rows a workgroup scores and one row's partials (`schedule::routed`'s
 /// `ROUTE_E256_PASSES`, `ROUTE_E256_PARTIAL_ROWS` and `ROUTE_E256_PARTIAL_BYTES`).
-const ROUTE_E256_PASSES: usize = 9;
+const ROUTE_E256_PASSES: usize = 65;
 const ROUTE_E256_PARTIAL_ROWS: usize = 8;
 const ROUTE_E256_PARTIAL_BYTES: usize = 257 * 16 * 4;
 
