@@ -80,7 +80,9 @@ mod voice;
 /// A sealed arena's record by name, which a tensor group's rank reads its pieces by.
 pub(crate) use model_load::{NVIDIA_DENSE_PROFILE_NAME, source_named};
 /// The step logic's engine calls, which `crate::dense_step` answers for the dense llama engine.
-pub(crate) use serving::{NvidiaSpeechRegion, ServedPoolDevice, StepEngine, empty_page_window};
+pub(crate) use serving::{
+    NvidiaSpeechRegion, ServedPoolDevice, StepEngine, empty_page_window, engine_failed,
+};
 
 /// The conformance matrix, behind the `matrix` feature: `tenta-conformance` is unshipped by design.
 #[cfg(all(test, feature = "matrix"))]
@@ -91,6 +93,8 @@ mod memory_parts_tests;
 mod release_golden_tests;
 #[cfg(test)]
 mod speech_tests;
+#[cfg(test)]
+mod stream_chunk_run_card_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

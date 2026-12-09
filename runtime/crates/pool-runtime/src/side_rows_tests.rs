@@ -55,7 +55,10 @@ fn key(slot: u32, token: u32, position: u64) -> SideRowKey {
 /// **`tenta_ngram`'s reference of one seat's tokens**: the decoded values of every token's heads, fed from position
 /// zero, read through the crate's own gather.
 fn reference_values(tokens: &[u32]) -> Vec<f32> {
-    let (directory, mut table) = table_file("reference");
+    // each call its own directory: the tests run at once and each removes what it made
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (directory, mut table) = table_file(&format!("reference-{call}"));
     let gather = gather();
     let mut seat = NgramSeat::default();
     let mut rows = Vec::new();
@@ -200,5 +203,48 @@ fn an_uncommitted_stage_leaves_the_records() {
     assert_eq!(side.history(0), before);
     // a token whose row would be past a table the hash was not built for is never read
     assert!(side.plan(&[key(0, 2, 1)]).is_ok());
+    std::fs::remove_dir_all(directory).expect("clean");
+}
+
+/// **A chunk run's stage is its chunks' words**: the one payload is the chunks' payloads in order, and a run that wrote
+/// `completed` chunks whole leaves the record where the words of those chunks alone leave it (none for zero).
+#[test]
+fn a_runs_stage_is_its_chunks_words_and_commits_what_it_wrote() {
+    let tokens = [1_u32, 7, 2, 9, 3, 3, 6];
+    let chunks: [&[u32]; 3] = [&tokens[..3], &tokens[3..5], &tokens[5..]];
+    let keyed: Vec<Vec<SideRowKey>> = chunks
+        .iter()
+        .scan(0_u64, |at, chunk| {
+            let keys = chunk
+                .iter()
+                .zip(*at..)
+                .map(|(token, position)| key(4, *token, position))
+                .collect();
+            *at += chunk.len() as u64;
+            Some(keys)
+        })
+        .collect();
+    let views: Vec<&[SideRowKey]> = keyed.iter().map(Vec::as_slice).collect();
+    let (directory, table) = table_file("run");
+    let mut words = NgramSideRows::new(gather(), Box::new(table));
+    let mut payload = Vec::new();
+    let mut after = Vec::new();
+    for keys in &keyed {
+        let staged = words.stage(keys).expect("a chunk's word");
+        payload.extend(decoded(&staged.rows));
+        words.commit(staged.histories);
+        after.push(words.history(4));
+    }
+    assert_eq!(payload, reference_values(&tokens));
+    for completed in 0..=chunks.len() {
+        let (directory, table) = table_file(&format!("run-{completed}"));
+        let mut run = NgramSideRows::new(gather(), Box::new(table));
+        let staged = run.stage_run(&views).expect("the run");
+        assert_eq!(decoded(&staged.rows), payload);
+        run.commit(staged.through(completed));
+        let expected = completed.checked_sub(1).and_then(|last| after[last]);
+        assert_eq!(run.history(4), expected, "completed {completed}");
+        std::fs::remove_dir_all(directory).expect("clean");
+    }
     std::fs::remove_dir_all(directory).expect("clean");
 }

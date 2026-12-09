@@ -120,6 +120,23 @@ pub struct StagedRows {
     pub histories: PendingHistories,
 }
 
+/// **A prompt chunk run's stage**: the payload of every chunk's rows, and the records at each chunk's end.
+#[derive(Debug)]
+pub struct StagedRun {
+    pub rows: StepSideRows,
+    cuts: Vec<PendingHistories>,
+}
+
+impl StagedRun {
+    /// The records to commit where the run wrote its first `completed` chunks whole: none for zero.
+    pub fn through(mut self, completed: usize) -> PendingHistories {
+        match completed.checked_sub(1) {
+            Some(last) if last < self.cuts.len() => self.cuts.swap_remove(last),
+            _ => PendingHistories::default(),
+        }
+    }
+}
+
 /// **The host's n-gram side rows of one served model**: the gather (hash, row encoding and width), the table's reader,
 /// each seat's record and each handle's.
 pub struct NgramSideRows {
@@ -184,9 +201,24 @@ impl NgramSideRows {
     ///
     /// A row of a seat that does not stand at its position, or a row past the table.
     pub fn plan(&self, keys: &[SideRowKey]) -> Result<PlannedRows, SideRowRefusal> {
+        self.plan_cut(keys, &[]).map(|(planned, _)| planned)
+    }
+
+    /// [`Self::plan`], with the records as they stand after each of `ends` keys too (ascending counts of `keys`: a
+    /// prompt chunk run's chunk ends), in `ends`' order.
+    fn plan_cut(
+        &self,
+        keys: &[SideRowKey],
+        ends: &[usize],
+    ) -> Result<(PlannedRows, Vec<PendingHistories>), SideRowRefusal> {
         let mut advanced: Vec<(u32, SeatHistory)> = Vec::new();
         let mut indices = Vec::with_capacity(keys.len() * self.gather.hash().heads());
-        for key in keys {
+        let mut cuts = Vec::with_capacity(ends.len());
+        let mut next_end = ends.iter().peekable();
+        while next_end.next_if(|end| **end == 0).is_some() {
+            cuts.push(PendingHistories::default());
+        }
+        for (taken, key) in keys.iter().enumerate() {
             let at = advanced.iter_mut().find(|(slot, _)| *slot == key.slot);
             let held = at
                 .as_ref()
@@ -213,16 +245,22 @@ impl NgramSideRows {
                 Some((_, kept)) => *kept = history,
                 None => advanced.push((key.slot, history)),
             }
+            while next_end.next_if(|end| **end == taken + 1).is_some() {
+                cuts.push(PendingHistories(advanced.clone()));
+            }
         }
         let rows = self.gather.hash().table_rows();
         if let Some(row) = indices.iter().find(|row| **row >= rows) {
             return Err(SideRowRefusal::PastTheTable { row: *row, rows });
         }
-        Ok(PlannedRows {
-            keys: keys.to_vec(),
-            indices,
-            histories: PendingHistories(advanced),
-        })
+        Ok((
+            PlannedRows {
+                keys: keys.to_vec(),
+                indices,
+                histories: PendingHistories(advanced),
+            },
+            cuts,
+        ))
     }
 
     /// **The planned rows read from the table** (the overlap's second half): the payload and the records to commit.
@@ -252,6 +290,34 @@ impl NgramSideRows {
     pub fn stage(&mut self, keys: &[SideRowKey]) -> Result<StagedRows, SideRowRefusal> {
         let planned = self.plan(keys)?;
         self.read(planned)
+    }
+
+    /// **A prompt chunk run's side rows** (ABI 72 beside ABI 78): every chunk's keys staged as one payload, and the
+    /// records as they stand at each chunk's end. A run that wrote `completed` chunks whole commits
+    /// [`StagedRun::through`]`(completed)`, so the host's record stands where the seat stands; one that wrote none
+    /// commits nothing.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::stage`] refuses over the run's keys.
+    pub fn stage_run(&mut self, chunks: &[&[SideRowKey]]) -> Result<StagedRun, SideRowRefusal> {
+        let keys: Vec<SideRowKey> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        let ends: Vec<usize> = chunks
+            .iter()
+            .scan(0_usize, |end, chunk| {
+                *end += chunk.len();
+                Some(*end)
+            })
+            .collect();
+        let (planned, cuts) = self.plan_cut(&keys, &ends)?;
+        let staged = self.read(planned)?;
+        Ok(StagedRun {
+            rows: staged.rows,
+            cuts,
+        })
     }
 
     /// **The step that read a stage answered**: its seats' records advance.

@@ -2516,13 +2516,11 @@ pub(crate) fn compose_pass_rules(
         mixed_feeds_drafter: mixed_pass_feeds_drafter(backend),
         drafter_verify_rows,
         pass_cost: card_pass_cost(backend, &facts, compute_capability),
-        // one seat's chunks in one word (ABI 72): where the plugin declares it, on seats that rewind, with no drafter
-        // attached unless the backend's run feeds it as the words would (`chunk_run_feeds_drafter`); a handle at its own
-        // end (a ring's, ABI 73) ends the run whose last chunk lands there (`FlowBackend::publishes_at`, ADR-0013
-        // amendment of 2026-12-08)
-        chunk_run: facts.chunk_run
-            && facts.seats_rewind
-            && (!facts.drafter_attached || chunk_run_feeds_drafter(backend)),
+        // one seat's chunks in one word (ABI 72): where the plugin declares it, with no drafter attached unless the
+        // backend's run feeds it as the words would (`chunk_run_feeds_drafter`); a handle at its own end (a ring's,
+        // ABI 73, or a recurrent seat's snapshot) ends the run whose last chunk lands there (`FlowBackend::publishes_at`,
+        // ADR-0013 amendments of 2026-12-08 and 2026-12-09: a recurrent seat runs too)
+        chunk_run: facts.chunk_run && (!facts.drafter_attached || chunk_run_feeds_drafter(backend)),
         decode_gap: decode_gap(backend),
     };
     (rules, line)
@@ -7154,18 +7152,20 @@ mod pass_rules_tests {
         }
     }
 
-    /// **A prompt chunk run is ruled in only where the plugin declares it, the seats rewind and no drafter is attached
-    /// that the run would not feed** (ABI 72, group 48; a handle at its own end, ABI 73, ends the run whose last chunk
-    /// lands there, the flow's rule, ADR-0013 amendment of 2026-12-08): AMD's run feeds its drafter
-    /// (`chunk_run_feeds_drafter`), the CPU's does not.
+    /// **A prompt chunk run is ruled in only where the plugin declares it and no drafter is attached that the run
+    /// would not feed, whether the seats rewind or carry a recurrence** (ABI 72, group 48; a handle at its own end ends
+    /// the run whose last chunk lands there, the flow's rule, ADR-0013 amendments of 2026-12-08 and 2026-12-09): AMD's
+    /// run feeds its drafter (`chunk_run_feeds_drafter`), the CPU's does not.
     #[test]
-    fn a_chunk_run_follows_the_declaration_rewinding_seats_and_the_drafter() {
+    fn a_chunk_run_follows_the_declaration_and_the_drafter() {
         let shape = qwen38_27b();
         for (backend, declared, rewinds, drafter, ruled) in [
             (Backend::Amd, true, true, false, true),
             (Backend::Amd, false, true, false, false),
-            (Backend::Amd, true, false, false, false),
+            (Backend::Amd, true, false, false, true),
+            (Backend::Amd, false, false, false, false),
             (Backend::Amd, true, true, true, true),
+            (Backend::Nvidia, true, false, false, true),
             (Backend::Cpu, true, true, true, false),
             (Backend::Cpu, true, true, false, true),
         ] {

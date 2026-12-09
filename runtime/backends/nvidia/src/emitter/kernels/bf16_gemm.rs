@@ -1215,8 +1215,9 @@ mod card {
         }
     }
 
-    /// Every block of the tiled product answers `bf16_gemm`'s outputs bit for bit at 1, 8, 9, 128 and 1,000 rows over
-    /// every product of the Stream engine, activations holding zeros, huge values, subnormals, infinities and NaNs.
+    /// Every block of the tiled product answers `bf16_gemm`'s outputs bit for bit at 1, 8, 9, 128, 1,000 and 2,048 rows
+    /// (a Stream engine's wide prompt pass) over every product of the Stream engine, activations holding zeros, huge
+    /// values, subnormals, infinities and NaNs.
     #[test]
     #[ignore = "opens card 0"]
     fn the_tiled_product_is_the_plain_products_bits_at_every_row_count() {
@@ -1229,7 +1230,7 @@ mod card {
                 .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
                 .collect();
             let wb = upload(&card, &w);
-            for m in [1u32, 8, 9, 128, 1000] {
+            for m in [1u32, 8, 9, 128, 1000, 2048] {
                 let x = activations(m as usize, k as usize, &mut rng);
                 let xb = upload(
                     &card,

@@ -2363,6 +2363,13 @@ impl BlockTable {
         let was_past = self.past_card.binary_search(&index).is_ok();
         let past =
             self.card_only && needed != 0 && (was_past || (decides && needed > self.card_blocks()));
+        // **one seat past the card at a time**: a region newly past it waits while another's promise is past it
+        if past && !was_past && self.another_past_the_card(&[index]) {
+            return Err(CapacityRefusal::PoolExhausted {
+                wanted: needed,
+                free: self.card_blocks(),
+            });
+        }
         if past
             && !was_past
             && let Some(refusal) = self.the_cache_before_the_store()
@@ -2535,6 +2542,15 @@ impl BlockTable {
         within + past.saturating_sub(self.store_free.len())
     }
 
+    /// **Whether a region outside `own` holds a live promise past the card** ([`Self::past_card`] with a promise): one
+    /// seat past the card at a time (the four 121K Gemma 4 requests of 2026-12-09). Two seats past the card each read
+    /// their stored blocks over the link at every step, and together they decode slower than one after the other.
+    fn another_past_the_card(&self, own: &[usize]) -> bool {
+        self.past_card.iter().any(|&other| {
+            !own.contains(&other) && self.reserved.get(other).copied().unwrap_or(0) != 0
+        })
+    }
+
     /// Puts region `index` in or out of [`Self::past_card`].
     fn set_past_card(&mut self, index: usize, past: bool) {
         match (self.past_card.binary_search(&index), past) {
@@ -2596,6 +2612,19 @@ impl BlockTable {
         });
         let past = self.card_only && {
             let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
+            if !promised_past && need > self.card_blocks() {
+                // **one seat past the card at a time** (the four 121K Gemma 4 requests of 2026-12-09): a seat newly past
+                // it waits in the queue while another seat's promise is past it, as requests that together pass the
+                // card and the store wait for the disk tier (decision 8 of the 2026-11-23 amendment), so no two seats
+                // decode over the link at once
+                let own: Vec<usize> = needs.iter().map(|&(index, _, _)| index).collect();
+                if self.another_past_the_card(&own) {
+                    return Err(CapacityRefusal::PoolExhausted {
+                        wanted: need,
+                        free: self.card_blocks(),
+                    });
+                }
+            }
             promised_past || need > self.card_blocks()
         };
         if past

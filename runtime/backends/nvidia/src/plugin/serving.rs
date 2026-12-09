@@ -31,6 +31,7 @@
 // Wired into the C tables by the executor in a later slice; the tests exercise every item.
 #![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) mod chunk_run;
 mod prefill;
 pub(crate) use encode::NvidiaEncodeRequest;
 pub(crate) use prefill::PrefillChunkIn;
@@ -176,6 +177,25 @@ pub(crate) trait StepEngine {
     /// The pass scratch's bytes mapped past the floor now, a record of `P` beside the blocks (zero with none).
     fn pass_scratch_mapped(&self) -> u64 {
         0
+    }
+    /// **The widest prompt pass a chunk run's passes join into now** (ABI 72 group 48, the Stream engine's wide pass: the
+    /// pass scratch's mapped rows), `None` for an engine that runs a run's chunks a pass each.
+    fn wide_pass_rows(&self) -> Option<usize> {
+        None
+    }
+    /// **A wide prompt pass** (ABI 72 group 48): one seat's consecutive prompt rows cut in `pieces` (each at most a pass
+    /// of the floor), every piece's rows the bits of its own `step_prompt` pass; `headless` when no row is read, else the
+    /// pass's last row is answered as `logits(rows.len() - 1)`.
+    ///
+    /// # Errors
+    /// An engine without wide passes, or as [`Self::step`].
+    fn step_wide(
+        &mut self,
+        _rows: &[StepRow],
+        _pieces: &[usize],
+        _headless: bool,
+    ) -> Result<(), EngineError> {
+        Err(EngineError("this engine runs no wide prompt pass".into()))
     }
     /// **Maps the pass scratch for passes of `rows` rows**, all or nothing; `false` where `P` or the card cannot back it.
     ///

@@ -556,7 +556,7 @@ fn the_route_and_the_group_are_the_schedules_bits() {
     let (card, map) = open_card();
     for experts in [64usize, 256] {
         let layer = Layer::new(&card, experts, 0x7e57 ^ experts as u64);
-        for m in [1usize, 7, 128] {
+        for m in [1usize, 7, 128, 129, 2048] {
             let mut rng = Rng(0xa11ce ^ (m * 131 + experts) as u64);
             let mut x = random_rows(m, HIDDEN, 1.0, &mut rng);
             if m > 2 {
@@ -603,9 +603,16 @@ fn the_route_and_the_group_are_the_schedules_bits() {
             eprintln!("experts {experts} m={m}: route and group bit-exact");
         }
     }
-    // the group alone over its widest shape: 128 rows, 1,024 experts
+    // the group alone over its widest shapes: 128 rows of 1,024 experts, a wide prompt pass's 2,048 rows of 256
     let mut rng = Rng(0x9e0);
-    for (m, experts) in [(128usize, 1024usize), (128, 8), (3, 1000)] {
+    for (m, experts) in [
+        (128usize, 1024usize),
+        (128, 8),
+        (3, 1000),
+        (2048, 256),
+        (1000, 64),
+        (2047, 32),
+    ] {
         let host_ids = random_ids(m, experts, &mut rng);
         let ids = upload(&card, &u32_bytes(&host_ids));
         for groups in [1usize, 4] {
@@ -644,7 +651,7 @@ fn the_grouped_products_are_the_ungrouped_products_bits() {
     let (card, map) = open_card();
     let experts = 64usize;
     let layer = Layer::new(&card, experts, 0x6e0);
-    for m in [1usize, 5, 33, 128] {
+    for m in [1usize, 5, 33, 128, 2048] {
         let mut rng = Rng(0xbead ^ m as u64);
         let x = random_rows(m, HIDDEN, 1.0, &mut rng);
         let ids = random_ids(m, experts, &mut rng);
@@ -744,7 +751,9 @@ fn the_grouped_products_are_the_ungrouped_products_bits() {
 }
 
 /// The whole road on the card: route, group, gate and up, `silu * up`, down, combine. The combine is the host's
-/// over the card's own order and outputs, bit for bit; and a row's output is the same alone and in a batch of 33.
+/// over the card's own order and outputs, bit for bit; and a row's output is the same alone and in a batch of 33 or of
+/// a wide prompt pass's 2,048 (every tiling of the grouped products, and the group's bitmap at 64 words an expert), and
+/// each of the wide batch's 128-row pieces is that piece's own pass.
 #[test]
 #[ignore = "opens card 0"]
 fn a_rows_routed_output_is_its_own_alone_and_in_a_batch() {
@@ -752,91 +761,107 @@ fn a_rows_routed_output_is_its_own_alone_and_in_a_batch() {
     let experts = 64usize;
     let layer = Layer::new(&card, experts, 0x50);
     let mut rng = Rng(0x10e);
-    let m = 33usize;
-    let x = random_rows(m, HIDDEN, 1.0, &mut rng);
-    let shared = random_rows(m, HIDDEN, 1.0, &mut rng);
-    let run = |rows: &[f32], shared_rows: &[f32]| -> Vec<u32> {
-        let m = rows.len() / HIDDEN;
-        let slots = m * TOP_K;
-        let xb = upload(&card, &f32_bytes(rows));
-        let (ids, weights, gates) = route_on_card(&card, &map, &layer, &xb, m);
-        let tiling = grouped_tiling(slots as u32, experts as u32);
-        let grouped = group_on_card(&card, &map, &ids, m, experts, tiling.1);
-        let quantised = quantise_on_card(&card, &map, &xb, m, HIDDEN);
-        let (gate, up) = gate_up_on_card(
-            &card,
-            &map,
-            &layer,
-            &quantised,
-            &grouped.order,
-            &grouped.work,
-            slots,
-            tiling,
-        );
-        let h = silu_quantise_on_card(&card, &map, &gate, &up, slots);
-        let o = down_on_card(&card, &map, &layer, &h, &grouped.work, slots, tiling);
-        let shared_card = upload(&card, &f32_bytes(shared_rows));
-        let y = combine_on_card(
-            &card,
-            &map,
-            &o,
-            &grouped.slot_of,
-            &weights,
-            &shared_card,
-            &gates,
-            m,
-        );
-        // the combine against the host's, over the card's own order and outputs
-        let host_ids = read_words(&ids, slots);
-        let order = routed_order(&host_ids, TOP_K, experts, 8 * tiling.1).unwrap();
-        let w: Vec<f32> = read_words(&weights, slots)
-            .into_iter()
-            .map(f32::from_bits)
+    for m in [33usize, 2048] {
+        let x = random_rows(m, HIDDEN, 1.0, &mut rng);
+        let shared = random_rows(m, HIDDEN, 1.0, &mut rng);
+        let run = |rows: &[f32], shared_rows: &[f32]| -> Vec<u32> {
+            let m = rows.len() / HIDDEN;
+            let slots = m * TOP_K;
+            let xb = upload(&card, &f32_bytes(rows));
+            let (ids, weights, gates) = route_on_card(&card, &map, &layer, &xb, m);
+            let tiling = grouped_tiling(slots as u32, experts as u32);
+            let grouped = group_on_card(&card, &map, &ids, m, experts, tiling.1);
+            let quantised = quantise_on_card(&card, &map, &xb, m, HIDDEN);
+            let (gate, up) = gate_up_on_card(
+                &card,
+                &map,
+                &layer,
+                &quantised,
+                &grouped.order,
+                &grouped.work,
+                slots,
+                tiling,
+            );
+            let h = silu_quantise_on_card(&card, &map, &gate, &up, slots);
+            let o = down_on_card(&card, &map, &layer, &h, &grouped.work, slots, tiling);
+            let shared_card = upload(&card, &f32_bytes(shared_rows));
+            let y = combine_on_card(
+                &card,
+                &map,
+                &o,
+                &grouped.slot_of,
+                &weights,
+                &shared_card,
+                &gates,
+                m,
+            );
+            // the combine against the host's, over the card's own order and outputs
+            let host_ids = read_words(&ids, slots);
+            let order = routed_order(&host_ids, TOP_K, experts, 8 * tiling.1).unwrap();
+            let w: Vec<f32> = read_words(&weights, slots)
+                .into_iter()
+                .map(f32::from_bits)
+                .collect();
+            let o_host: Vec<f32> = read_words(&o, slots * HIDDEN)
+                .into_iter()
+                .map(f32::from_bits)
+                .collect();
+            let g: Vec<f32> = read_words(&gates, m)
+                .into_iter()
+                .map(f32::from_bits)
+                .collect();
+            let want = combine_reference(&order, &w, &o_host, HIDDEN, shared_rows, &g).unwrap();
+            assert!(
+                y.iter().zip(&want).all(|(a, b)| same(*a, b.to_bits())),
+                "m={m}: the combine against the host's"
+            );
+            y
+        };
+        let batch = run(&x, &shared);
+        for row in [0usize, 16, m - 1] {
+            let alone = run(
+                &x[row * HIDDEN..(row + 1) * HIDDEN],
+                &shared[row * HIDDEN..(row + 1) * HIDDEN],
+            );
+            assert_eq!(
+                alone,
+                batch[row * HIDDEN..(row + 1) * HIDDEN].to_vec(),
+                "row {row} alone against the batch"
+            );
+        }
+        // reversed: every row the same bits at another place
+        let reversed: Vec<f32> = (0..m)
+            .rev()
+            .flat_map(|r| x[r * HIDDEN..(r + 1) * HIDDEN].to_vec())
             .collect();
-        let o_host: Vec<f32> = read_words(&o, slots * HIDDEN)
-            .into_iter()
-            .map(f32::from_bits)
+        let reversed_shared: Vec<f32> = (0..m)
+            .rev()
+            .flat_map(|r| shared[r * HIDDEN..(r + 1) * HIDDEN].to_vec())
             .collect();
-        let g: Vec<f32> = read_words(&gates, m)
-            .into_iter()
-            .map(f32::from_bits)
-            .collect();
-        let want = combine_reference(&order, &w, &o_host, HIDDEN, shared_rows, &g).unwrap();
-        assert!(
-            y.iter().zip(&want).all(|(a, b)| same(*a, b.to_bits())),
-            "m={m}: the combine against the host's"
-        );
-        y
-    };
-    let batch = run(&x, &shared);
-    for row in [0usize, 16, m - 1] {
-        let alone = run(
-            &x[row * HIDDEN..(row + 1) * HIDDEN],
-            &shared[row * HIDDEN..(row + 1) * HIDDEN],
-        );
-        assert_eq!(
-            alone,
-            batch[row * HIDDEN..(row + 1) * HIDDEN].to_vec(),
-            "row {row} alone against the batch"
-        );
+        let back = run(&reversed, &reversed_shared);
+        for position in 0..m {
+            let row = m - 1 - position;
+            assert_eq!(
+                back[position * HIDDEN..(position + 1) * HIDDEN],
+                batch[row * HIDDEN..(row + 1) * HIDDEN],
+                "row {row} reversed"
+            );
+        }
+        // a wide pass's rows are each 128-row pass's: the batch cut in passes of 128 answers the same rows
+        if m > 128 {
+            for (piece, at) in (0..m).step_by(128).enumerate() {
+                let end = (at + 128).min(m);
+                let cut = run(
+                    &x[at * HIDDEN..end * HIDDEN],
+                    &shared[at * HIDDEN..end * HIDDEN],
+                );
+                assert_eq!(
+                    cut,
+                    batch[at * HIDDEN..end * HIDDEN].to_vec(),
+                    "the wide pass's piece {piece} against its own pass"
+                );
+            }
+        }
+        eprintln!("the routed road: a row's output its own alone, in a batch of {m} and reversed");
     }
-    // reversed: every row the same bits at another place
-    let reversed: Vec<f32> = (0..m)
-        .rev()
-        .flat_map(|r| x[r * HIDDEN..(r + 1) * HIDDEN].to_vec())
-        .collect();
-    let reversed_shared: Vec<f32> = (0..m)
-        .rev()
-        .flat_map(|r| shared[r * HIDDEN..(r + 1) * HIDDEN].to_vec())
-        .collect();
-    let back = run(&reversed, &reversed_shared);
-    for position in 0..m {
-        let row = m - 1 - position;
-        assert_eq!(
-            back[position * HIDDEN..(position + 1) * HIDDEN],
-            batch[row * HIDDEN..(row + 1) * HIDDEN],
-            "row {row} reversed"
-        );
-    }
-    eprintln!("the routed road: a row's output its own alone, in a batch of {m} and reversed");
 }

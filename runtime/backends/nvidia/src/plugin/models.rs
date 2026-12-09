@@ -822,9 +822,11 @@ fn plan_workspace(
         if vision {
             return Ok(placement::vision_working_bytes(&snapshot.shape));
         }
-        if let Some(bytes) =
-            placement::stream_working_bytes(&snapshot.shape, limits, device.card.info().integrated)
-        {
+        if let Some(bytes) = placement::stream_working_bytes(
+            &snapshot.shape,
+            limits,
+            (device.card.info().integrated, one_budget),
+        ) {
             return bytes;
         }
         if let Some(bytes) = placement::gemma4_working_bytes(

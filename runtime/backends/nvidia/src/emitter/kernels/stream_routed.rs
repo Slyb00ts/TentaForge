@@ -53,10 +53,18 @@ use tenta_schedule::routed::{RoutedOrder, RouterPick, max_work_items, route_row,
 pub const ROUTE_MAX_EXPERTS: u32 = 992;
 /// The most experts a row chooses.
 pub const MAX_TOP_K: u32 = 32;
-/// The most rows of a pass [`stream_group`] orders (the pass ceiling, CLAUDE.md).
-pub const GROUP_MAX_ROWS: u32 = 128;
+/// The most rows of a pass [`stream_group`] orders: a wide prompt pass's (the Stream engine's chunk run, ABI 72), the
+/// pass ceiling's 128 rows of every other pass (CLAUDE.md) included.
+pub const GROUP_MAX_ROWS: u32 = 2048;
 /// The most experts [`stream_group`] orders: four a thread of its 256.
 pub const GROUP_MAX_EXPERTS: u32 = 1024;
+/// The most bitmap words [`stream_group`]'s dynamic shared memory holds (`experts x ceil(rows / 32)`): 2,048 rows of 256
+/// experts, or 128 rows of 1,024.
+pub const GROUP_MAX_BITMAP_WORDS: u32 = 16_384;
+
+/// **The most slots (`rows * top_k`) one `stream_group` pass orders**: each expert's count and the running total are
+/// packed in the low 16 bits of a word.
+pub const GROUP_MAX_SLOTS: u32 = 0xffff;
 /// Threads of [`stream_group`]'s one block and of [`stream_combine`]'s blocks.
 const BLOCK: u32 = 256;
 /// Static shared memory a kernel may declare.
@@ -70,14 +78,17 @@ const ROUTE_CHOSEN: u32 = 640;
 const ROUTE_SORTED: u32 = 768;
 const ROUTE_FIXED: u32 = 896;
 
-/// [`stream_group`]'s shared memory: four bitmap words an expert, the packed exclusive prefix an expert, the warps'
-/// totals.
-const GROUP_BITMAP: u32 = 0;
-const GROUP_PACKED: u32 = GROUP_MAX_EXPERTS * 16;
+/// [`stream_group`]'s dynamic shared memory: the packed exclusive prefix an expert, the warps' totals, then the bitmap
+/// of `ceil(rows / 32)` words an expert ([`group_shared_bytes`]).
+const GROUP_PACKED: u32 = 0;
 const GROUP_TOTALS: u32 = GROUP_PACKED + GROUP_MAX_EXPERTS * 4;
-const GROUP_SHARED: u32 = GROUP_TOTALS + 32;
+const GROUP_BITMAP: u32 = GROUP_TOTALS + 32;
+const GROUP_MAX_SHARED: u32 = GROUP_BITMAP + GROUP_MAX_BITMAP_WORDS * 4;
+/// The most dynamic shared memory a block takes on every target this backend runs (sm_86's opt-in bound).
+const DYNAMIC_SHARED_LIMIT: u32 = 99 * 1024;
 const _: () = assert!(
-    GROUP_SHARED <= SHARED_LIMIT
+    GROUP_MAX_SHARED <= DYNAMIC_SHARED_LIMIT
+        && GROUP_BITMAP.is_multiple_of(16)
         && LOGIT_SHARED <= SHARED_LIMIT
         && ROUTE_FIXED + 4 * ROUTE_MAX_EXPERTS <= SHARED_LIMIT
 );
@@ -745,7 +756,15 @@ pub fn stream_route_rule(target: Target, experts: u32) -> Result<PtxKernel, Emit
     k.finish()
 }
 
-/// The launch of [`stream_group`] for a pass of `rows` rows: one block of 256 threads.
+/// **The dynamic shared memory [`stream_group`] takes for `rows` rows over `experts` experts**: the packed prefixes and
+/// the warps' totals ([`GROUP_BITMAP`] bytes), then a bitmap of `ceil(rows / 32)` words an expert.
+#[must_use]
+pub const fn group_shared_bytes(rows: u32, experts: u32) -> u32 {
+    GROUP_BITMAP + experts * rows.div_ceil(32) * 4
+}
+
+/// The launch of [`stream_group`] for a pass of `rows` rows: one block of 256 threads, [`group_shared_bytes`] of dynamic
+/// shared memory.
 ///
 /// # Errors
 /// [`RoutedShapeRefusal`] naming the violated part of the kernel's contract.
@@ -764,8 +783,14 @@ pub fn group_launch_config(
     if experts == 0 || experts > GROUP_MAX_EXPERTS {
         return Err(RoutedShapeRefusal::BadExperts(experts));
     }
+    if experts * rows.div_ceil(32) > GROUP_MAX_BITMAP_WORDS {
+        return Err(RoutedShapeRefusal::TooManyRows(rows));
+    }
     if top_k == 0 || top_k > MAX_TOP_K || top_k > experts {
         return Err(RoutedShapeRefusal::BadTopK(top_k));
+    }
+    if rows * top_k > GROUP_MAX_SLOTS {
+        return Err(RoutedShapeRefusal::TooManyRows(rows));
     }
     if tokens == 0 {
         return Err(RoutedShapeRefusal::BadTokens);
@@ -773,7 +798,7 @@ pub fn group_launch_config(
     Ok(LaunchConfig {
         grid: [1, 1, 1],
         block: [BLOCK, 1, 1],
-        dynamic_shared_bytes: 0,
+        dynamic_shared_bytes: group_shared_bytes(rows, experts),
     })
 }
 
@@ -782,7 +807,8 @@ pub fn group_launch_config(
 /// ascending, as [`stream_route_rule`] writes them), `order` and `slot_of` (`[rows * top_k]` u32), `offsets`
 /// (`[experts + 1]` u32), `work` (the work list, [`work_list_bytes`] bytes, `work` 16-byte aligned), words `rows`,
 /// `top_k`, `experts`, `tokens` (the grouped product's token tile, `8 * groups`). An id at or above `experts` is
-/// left out (the host refuses it). Launch [`group_launch_config`].
+/// left out (the host refuses it). The bitmap holds `ceil(rows / 32)` words an expert in dynamic shared memory, so one
+/// kernel orders a decode pass of one row and a wide prompt pass of [`GROUP_MAX_ROWS`]; launch [`group_launch_config`].
 ///
 /// # Errors
 /// A builder error.
@@ -790,7 +816,7 @@ pub fn group_launch_config(
 pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     let mut k = KernelBuilder::new(target, "stream_group")?;
     k.exact_block([BLOCK, 1, 1])?;
-    k.shared(GROUP_SHARED, 0);
+    k.shared(0, GROUP_MAX_SHARED);
     for name in ["ids", "order", "slot_of", "offsets", "work"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -822,21 +848,26 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
         r32(&mut k),
         r32(&mut k),
     );
+    // the bitmap's words an expert, and its base (past the packed prefixes and the totals)
+    let (words, bitmap) = (r32(&mut k), r32(&mut k));
     let a = r64(&mut k);
     let (done, inside, ok) = (pred(&mut k), pred(&mut k), pred(&mut k));
     k.line(format!("mov.u32 {tid}, %tid.x;"));
     k.line(format!("shr.u32 {warp}, {tid}, 5;"));
     k.line(format!("and.b32 {lane}, {tid}, 31;"));
     k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!("add.u32 {bitmap}, {sbase}, {GROUP_BITMAP};"));
     k.line(format!("mul.lo.u32 {slots}, {rows}, {top_k};"));
-    // the bitmap cleared: four words an expert
+    k.line(format!("add.u32 {words}, {rows}, 31;"));
+    k.line(format!("shr.u32 {words}, {words}, 5;"));
+    // the bitmap cleared: `words` words an expert
     k.line(format!("mov.u32 {s}, {tid};"));
-    k.line(format!("shl.b32 {tmp}, {experts}, 2;"));
+    k.line(format!("mul.lo.u32 {tmp}, {experts}, {words};"));
     k.label("CLEAR")?;
     k.line(format!("setp.ge.u32 {done}, {s}, {tmp};"));
     k.line(format!("@{done} bra CLEARED;"));
-    k.line(format!("mad.lo.u32 {sa}, {s}, 4, {sbase};"));
-    k.line(format!("st.shared.u32 [{sa}+{GROUP_BITMAP}], 0;"));
+    k.line(format!("mad.lo.u32 {sa}, {s}, 4, {bitmap};"));
+    k.line(format!("st.shared.u32 [{sa}], 0;"));
     k.line(format!("add.u32 {s}, {s}, {BLOCK};"));
     k.line("bra CLEAR;");
     k.label("CLEARED")?;
@@ -851,35 +882,45 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("setp.lt.u32 {inside}, {e}, {experts};"));
     k.line(format!("div.u32 {row}, {s}, {top_k};"));
     k.line(format!("shr.u32 {tmp}, {row}, 5;"));
-    k.line(format!("mad.lo.u32 {tmp}, {e}, 4, {tmp};"));
-    k.line(format!("mad.lo.u32 {sa}, {tmp}, 4, {sbase};"));
+    k.line(format!("mad.lo.u32 {tmp}, {e}, {words}, {tmp};"));
+    k.line(format!("mad.lo.u32 {sa}, {tmp}, 4, {bitmap};"));
     k.line(format!("and.b32 {tmp}, {row}, 31;"));
     k.line(format!("shl.b32 {bit}, 1, {tmp};"));
     k.line(format!(
-        "@{inside} atom.shared.or.b32 {tmp}, [{sa}+{GROUP_BITMAP}], {bit};"
+        "@{inside} atom.shared.or.b32 {tmp}, [{sa}], {bit};"
     ));
     k.line(format!("add.u32 {s}, {s}, {BLOCK};"));
     k.line("bra MARK;");
     k.label("MARKED")?;
     k.line("bar.sync 0;");
     // thread t's experts 4t .. 4t + 3: each one's count and items, packed `count | items << 16`
-    let words: Vec<Reg> = (0..4).map(|_| r32(&mut k)).collect();
     let packed: Vec<Reg> = (0..4).map(|_| r32(&mut k)).collect();
-    let (total, count, items) = (r32(&mut k), r32(&mut k), r32(&mut k));
+    let (total, count, items, w, word) = (
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+    );
     k.line(format!("mov.u32 {total}, 0;"));
     for (q, value) in packed.iter().enumerate() {
         k.line(format!("mad.lo.u32 {e}, {tid}, 4, {q};"));
         k.line(format!("setp.lt.u32 {inside}, {e}, {experts};"));
-        k.line(format!("mad.lo.u32 {sa}, {e}, 16, {sbase};"));
-        k.line(format!(
-            "@{inside} ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{sa}+{GROUP_BITMAP}];",
-            words[0], words[1], words[2], words[3]
-        ));
         k.line(format!("mov.u32 {count}, 0;"));
-        for word in &words {
-            k.line(format!("popc.b32 {tmp}, {word};"));
-            k.line(format!("@{inside} add.u32 {count}, {count}, {tmp};"));
-        }
+        k.line(format!("@!{inside} bra COUNTED{q};"));
+        k.line(format!("mul.lo.u32 {tmp}, {e}, {words};"));
+        k.line(format!("mad.lo.u32 {sa}, {tmp}, 4, {bitmap};"));
+        k.line(format!("mov.u32 {w}, 0;"));
+        k.label(&format!("COUNT{q}"))?;
+        k.line(format!("setp.ge.u32 {done}, {w}, {words};"));
+        k.line(format!("@{done} bra COUNTED{q};"));
+        k.line(format!("ld.shared.u32 {word}, [{sa}];"));
+        k.line(format!("popc.b32 {tmp}, {word};"));
+        k.line(format!("add.u32 {count}, {count}, {tmp};"));
+        k.line(format!("add.u32 {sa}, {sa}, 4;"));
+        k.line(format!("add.u32 {w}, {w}, 1;"));
+        k.line(format!("bra COUNT{q};"));
+        k.label(&format!("COUNTED{q}"))?;
         k.line(format!("add.u32 {items}, {count}, {tokens};"));
         k.line(format!("sub.u32 {items}, {items}, 1;"));
         k.line(format!("div.u32 {items}, {items}, {tokens};"));
@@ -965,15 +1006,9 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
         "@{ok} st.global.v4.u32 [{work}], {{{item}, {zero}, {zero}, {zero}}};"
     ));
     k.line("bar.sync 0;");
-    // each slot's position: its expert's offset and the expert's rows below its row
-    let (row_word, row_bit, mask, position, full) = (
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-    );
-    let (below, at) = (pred(&mut k), pred(&mut k));
+    // each slot's position: its expert's offset and the expert's rows below its row (the words below the row's whole,
+    // the row's own word below its bit)
+    let (row_word, row_bit, position, full) = (r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
     k.line(format!("mov.u32 {s}, {tid};"));
     k.label("PLACE")?;
     k.line(format!("setp.ge.u32 {done}, {s}, {slots};"));
@@ -987,24 +1022,26 @@ pub fn stream_group(target: Target) -> Result<PtxKernel, EmitError> {
     k.line(format!("and.b32 {row_bit}, {row}, 31;"));
     k.line(format!("shl.b32 {full}, 1, {row_bit};"));
     k.line(format!("sub.u32 {full}, {full}, 1;"));
-    k.line(format!("mad.lo.u32 {sa}, {e}, 16, {sbase};"));
-    k.line(format!(
-        "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{sa}+{GROUP_BITMAP}];",
-        words[0], words[1], words[2], words[3]
-    ));
     k.line(format!("mad.lo.u32 {sa}, {e}, 4, {sbase};"));
     k.line(format!("ld.shared.u32 {position}, [{sa}+{GROUP_PACKED}];"));
     k.line(format!("and.b32 {position}, {position}, 0xffff;"));
-    for (q, word) in words.iter().enumerate() {
-        // a word below the row's counts whole, the row's own word below its bit, a word above none
-        k.line(format!("setp.gt.u32 {below}, {row_word}, {q};"));
-        k.line(format!("setp.eq.u32 {at}, {row_word}, {q};"));
-        k.line(format!("selp.b32 {mask}, {full}, 0, {at};"));
-        k.line(format!("selp.b32 {mask}, 0xffffffff, {mask}, {below};"));
-        k.line(format!("and.b32 {mask}, {mask}, {word};"));
-        k.line(format!("popc.b32 {mask}, {mask};"));
-        k.line(format!("add.u32 {position}, {position}, {mask};"));
-    }
+    k.line(format!("mul.lo.u32 {tmp}, {e}, {words};"));
+    k.line(format!("mad.lo.u32 {sa}, {tmp}, 4, {bitmap};"));
+    k.line(format!("mov.u32 {w}, 0;"));
+    k.label("BELOW")?;
+    k.line(format!("setp.ge.u32 {done}, {w}, {row_word};"));
+    k.line(format!("@{done} bra OWN;"));
+    k.line(format!("ld.shared.u32 {word}, [{sa}];"));
+    k.line(format!("popc.b32 {tmp}, {word};"));
+    k.line(format!("add.u32 {position}, {position}, {tmp};"));
+    k.line(format!("add.u32 {sa}, {sa}, 4;"));
+    k.line(format!("add.u32 {w}, {w}, 1;"));
+    k.line("bra BELOW;");
+    k.label("OWN")?;
+    k.line(format!("ld.shared.u32 {word}, [{sa}];"));
+    k.line(format!("and.b32 {word}, {word}, {full};"));
+    k.line(format!("popc.b32 {tmp}, {word};"));
+    k.line(format!("add.u32 {position}, {position}, {tmp};"));
     k.line(format!("mad.wide.u32 {a}, {position}, 4, {order};"));
     k.line(format!("st.global.u32 [{a}], {s};"));
     k.line(format!("mad.wide.u32 {a}, {s}, 4, {slot_of};"));
@@ -1429,7 +1466,11 @@ mod tests {
                 assert_eq!(rule.descriptor.bounds.max_local_bytes, 0);
             }
             let group = stream_group(target).unwrap();
-            assert_eq!(group.descriptor.bounds.static_shared_bytes, GROUP_SHARED);
+            assert_eq!(group.descriptor.bounds.static_shared_bytes, 0);
+            assert_eq!(
+                group.descriptor.bounds.max_dynamic_shared_bytes,
+                GROUP_MAX_SHARED
+            );
             let text = group.image.text();
             assert!(text.contains("atom.shared.or.b32"));
             assert_eq!(text.matches("st.global.v4.u32").count(), 5);
@@ -1634,10 +1675,35 @@ mod tests {
             Err(RoutedShapeRefusal::BadHidden(20_000))
         );
         assert_eq!(group_launch_config(128, 256, 8, 8).unwrap().grid, [1, 1, 1]);
+        // the bitmap a pass's own: a decode row's one word an expert, a wide prompt pass's 64
         assert_eq!(
-            group_launch_config(129, 256, 8, 8),
-            Err(RoutedShapeRefusal::TooManyRows(129))
+            group_launch_config(1, 256, 8, 8)
+                .unwrap()
+                .dynamic_shared_bytes,
+            GROUP_BITMAP + 256 * 4
         );
+        assert_eq!(
+            group_launch_config(2048, 256, 8, 32)
+                .unwrap()
+                .dynamic_shared_bytes,
+            GROUP_BITMAP + 256 * 64 * 4
+        );
+        assert_eq!(
+            group_launch_config(2049, 256, 8, 8),
+            Err(RoutedShapeRefusal::TooManyRows(2049))
+        );
+        // past the bitmap's words: 2,048 rows of 1,024 experts
+        assert_eq!(
+            group_launch_config(2048, 1024, 8, 8),
+            Err(RoutedShapeRefusal::TooManyRows(2048))
+        );
+        assert!(group_launch_config(128, 1024, 8, 8).is_ok());
+        // a pass's slots are counted in 16 bits: 2,048 rows at top-k 32 (65,536 slots) would wrap the total
+        assert_eq!(
+            group_launch_config(2048, 256, 32, 8),
+            Err(RoutedShapeRefusal::TooManyRows(2048))
+        );
+        assert!(group_launch_config(2047, 256, 32, 8).is_ok());
         // decode at one row: 8 items, 1,024 rows of gate and up in two-tile blocks; down 2,048 rows
         let (rt, groups) = grouped_tiling(8, 256);
         assert_eq!((rt, groups), (2, 1));

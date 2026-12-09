@@ -1526,8 +1526,9 @@ mod card {
     }
 
     /// **`q8_gemm_s8_tiled` (three and four stages) answers `q8_gemm_s8`'s bits** (eight groups, the grouped product
-    /// the engines take past one group of tokens) at every row count the tiled road takes, over the Stream and dense
-    /// engines' shapes, the scales spread over several binades and some zero.
+    /// the engines take past one group of tokens) at every row count the tiled road takes, a Stream engine's wide
+    /// prompt pass of 2,048 rows included, over the Stream and dense engines' shapes, the scales spread over several
+    /// binades and some zero.
     #[test]
     #[ignore = "runs on an NVIDIA card"]
     fn the_tiled_product_answers_the_grouped_products_bits() {
@@ -1565,7 +1566,7 @@ mod card {
                 .flat_map(|_| scale(&mut seed).to_le_bytes())
                 .collect();
             let (w_codes, w_scales) = (up(&codes), up(&w_scales));
-            for m in [9_u32, 16, 63, 64, 65, 100, 128] {
+            for m in [9_u32, 16, 63, 64, 65, 100, 128, 129, 1000, 2048] {
                 let x_codes: Vec<u8> = (0..m * k).map(|_| noise(&mut seed) as u8).collect();
                 let x_scales: Vec<u8> = (0..m * k / 32)
                     .flat_map(|_| scale(&mut seed).to_le_bytes())

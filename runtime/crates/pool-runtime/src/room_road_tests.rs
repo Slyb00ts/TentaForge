@@ -1060,56 +1060,102 @@ fn room_road_the_spill_word_moves_nothing_where_no_extent_empties() {
     }
 }
 
-/// **Three seats promised past the card prefill together, their rings' card blocks left to them** (the four 121K
-/// Gemma 4 31B requests of 2026-12-08): on a table that promises from the card, three seats whose full lanes pass the
-/// card each ask the room of a 256-row word and map every lane, the batch's members named; every seat writes its whole
-/// window, each step's room spilling the oldest full-lane blocks into the store, and no ring's map is refused.
-///
-/// **Mutation caught:** a step of a seat past the card that asks beside its own blocks alone (its full lane maps the
-/// card blocks the other seats' rings were promised, nothing spills, a ring's map is refused at the 9,728th position
-/// with the store empty).
-#[test]
-fn room_road_three_seats_past_the_card_leave_the_rings_their_card_blocks() {
+/// The closed Gemma 4 31B shape's lanes for four seats at a `word`-row prompt word, a table of `total` positions a
+/// region whose card holds four seats' rings and a quarter of one full lane (a seat of `total` positions passes it),
+/// the store three full lanes, promising from the card.
+fn gemma_past_the_card(word: usize, total: usize) -> (SeatLanes, BlockTable) {
     let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
         .expect("the closed shapes")
         .remove(3);
     let rows = crate::KvRows::of(&shape).expect("rows").lanes();
-    let (word, total, block) = (256_usize, 65_536_usize, 16_usize);
+    let block = 16;
+    let lanes = SeatLanes::of(&rows, block, 4, word).expect("lanes");
+    let full = (0..lanes.lanes())
+        .filter(|&lane| lanes.window(lane).is_none())
+        .count();
+    let geometry = CacheGeometry::new(total, lanes.regions(), 8, block).expect("a geometry");
+    let full_blocks = total / block;
+    // (one seat's rings, as its promise counts them)
+    let rings: usize = {
+        let mut probe = BlockTable::pooled(geometry, 60_000).expect("a pool");
+        lanes.hold_rings(&mut probe).expect("rings");
+        lanes.reserve(&mut probe, 0, total).expect("promised");
+        (0..lanes.lanes())
+            .filter(|&lane| lanes.window(lane).is_some())
+            .map(|lane| probe.promised(lanes.region(0, lane)).expect("promised"))
+            .sum()
+    };
+    let mut table =
+        BlockTable::pooled(geometry, 4 * rings + full * full_blocks / 4).expect("a pool");
+    table.add_store(3 * full * full_blocks).expect("a store");
+    lanes.hold_rings(&mut table).expect("rings");
+    table.promise_the_store_past_the_card();
+    (lanes, table)
+}
+
+/// The region of `seat`'s full lane.
+fn full_lane(lanes: &SeatLanes, seat: usize) -> usize {
+    let lane = (0..lanes.lanes())
+        .find(|&lane| lanes.window(lane).is_none())
+        .expect("a full lane");
+    lanes.region(seat, lane)
+}
+
+/// **One seat past the card at a time** (the four 121K Gemma 4 31B requests of 2026-12-09: three seats past the card
+/// together decoded over the link at 0.7 to 1.4 tokens a second, and the four took 1,705 s where one after another
+/// takes about 840): a seat whose need passes the card is promised the store, a second one is refused while the first
+/// holds its promise (the host's queue waits on it) and promised once the first is released; a seat the card holds is
+/// promised beside the one past it.
+///
+/// **Mutation caught:** no bound on the seats past the card (the second promised at once), the bound read off a released
+/// seat's stale mark, or the bound taken against a seat within the card.
+#[test]
+fn room_road_one_seat_past_the_card_at_a_time() {
+    let total = 65_536;
+    let (mut lanes, mut table) = gemma_past_the_card(256, total);
+    lanes
+        .reserve(&mut table, 0, total)
+        .expect("the first seat past the card");
+    assert!(table.promised_past_the_card(full_lane(&lanes, 0)));
+    assert!(
+        matches!(
+            lanes.reserve(&mut table, 1, total),
+            Err(tenta_cache::CapacityRefusal::PoolExhausted { .. })
+        ),
+        "a second seat past the card waits"
+    );
+    assert!(!table.promised_past_the_card(full_lane(&lanes, 1)));
+    assert_eq!(table.promised(full_lane(&lanes, 1)).expect("promised"), 0);
+    lanes
+        .reserve(&mut table, 2, total / 16)
+        .expect("a seat the card holds, beside it");
+    assert!(!table.promised_past_the_card(full_lane(&lanes, 2)));
+    lanes.release(&mut table, 0).expect("released");
+    lanes
+        .reserve(&mut table, 1, total)
+        .expect("the second seat past the card, once the first is released");
+    assert!(table.promised_past_the_card(full_lane(&lanes, 1)));
+}
+
+/// **A seat past the card prefills beside seats the card holds, their card blocks left to them** (the four 121K
+/// Gemma 4 31B requests of 2026-12-08): on a table that promises from the card, a seat whose full lane passes the card
+/// and two the card holds each ask the room of a 256-row word and map every lane, the batch's members named; every
+/// seat writes its whole window, the step of the seat past the card spilling its oldest full-lane blocks into the
+/// store, and no other seat's map is refused.
+///
+/// **Mutation caught:** a step of a seat past the card that asks beside its own blocks alone (its full lane maps the
+/// card blocks the other seats were promised, nothing spills, their map is refused with the store empty).
+#[test]
+fn room_road_a_seat_past_the_card_leaves_the_others_their_card_blocks() {
+    let (word, total) = (256_usize, 65_536_usize);
+    let ends = [total, total / 16, total / 16];
     for road in [Some(SpillRoad::Compute), None] {
-        let lanes = SeatLanes::of(&rows, block, 4, word).expect("lanes");
+        let (lanes, mut table) = gemma_past_the_card(word, total);
+        for (seat, &end) in ends.iter().enumerate() {
+            lanes.reserve(&mut table, seat, end).expect("promised");
+        }
+        assert!(table.promised_past_the_card(full_lane(&lanes, 0)));
         let regions = lanes.regions();
-        let full = (0..lanes.lanes())
-            .filter(|&lane| lanes.window(lane).is_none())
-            .count();
-        let geometry = CacheGeometry::new(total, regions, 8, block).expect("a geometry");
-        let full_blocks = total / block;
-        // (one seat's rings, as its promise counts them)
-        let rings: usize = {
-            let mut probe = BlockTable::pooled(geometry, 60_000).expect("a pool");
-            lanes.hold_rings(&mut probe).expect("rings");
-            lanes.reserve(&mut probe, 0, total).expect("promised");
-            (0..lanes.lanes())
-                .filter(|&lane| lanes.window(lane).is_some())
-                .map(|lane| probe.promised(lanes.region(0, lane)).expect("promised"))
-                .sum()
-        };
-        // a card that holds four seats' rings and a quarter of one full lane: each seat passes it
-        let card = 4 * rings + full * full_blocks / 4;
-        let mut table = BlockTable::pooled(geometry, card).expect("a pool");
-        table.add_store(3 * full * full_blocks).expect("a store");
-        lanes.hold_rings(&mut table).expect("rings");
-        table.promise_the_store_past_the_card();
-        for seat in 0..3 {
-            lanes
-                .reserve(&mut table, seat, total)
-                .expect("promised past the card");
-        }
-        for seat in 0..3 {
-            let full_lane = (0..lanes.lanes())
-                .find(|&lane| lanes.window(lane).is_none())
-                .expect("a full lane");
-            assert!(table.promised_past_the_card(lanes.region(seat, full_lane)));
-        }
         let mut host = host([0, 0, 0, 0], road);
         host.pool = SeatPool::cut(
             KvTable::Whole(table),
@@ -1126,9 +1172,10 @@ fn room_road_three_seats_past_the_card_leave_the_rings_their_card_blocks() {
         }
         let mut base = 0;
         while base < total {
-            let writes: Vec<(usize, usize)> = (0..3).map(|seat| (seat, base)).collect();
             let reach = base + word;
-            for seat in 0..3 {
+            let seats: Vec<usize> = (0..3).filter(|&seat| reach <= ends[seat]).collect();
+            let writes: Vec<(usize, usize)> = seats.iter().map(|&seat| (seat, base)).collect();
+            for &seat in &seats {
                 SeatPool::card_room_for(&mut host, seat, base, reach, &writes).unwrap_or_else(
                     |error| panic!("{road:?}: seat {seat}'s room at {base}: {error}"),
                 );
@@ -1150,7 +1197,7 @@ fn room_road_three_seats_past_the_card_leave_the_rings_their_card_blocks() {
         }
         assert!(
             host.pool.table.store_held() > 0,
-            "{road:?}: the full lanes spilled"
+            "{road:?}: the full lane spilled"
         );
     }
 }

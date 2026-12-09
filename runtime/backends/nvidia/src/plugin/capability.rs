@@ -100,6 +100,11 @@ pub(crate) fn nvidia_capabilities(limits: DeviceLimits) -> DeviceCapabilities {
     capabilities.tensor_composition = true;
     capabilities.prefix_transfer = true;
     capabilities.batched_prefill = true;
+    // ABI 72 group 48 (the ADR-0013 amendments of 2026-12-04 and 2026-12-08): one seat's consecutive prompt chunks in one
+    // word. The Stream engine (schedule class 5) joins them into wide passes of up to 2,048 rows on the pass scratch record
+    // of `P`, every chunk's rows the bits of its own passes; every other engine runs them as its chunks' own
+    // `prefill_rows` calls, the same answers.
+    capabilities.prompt_chunk_run = true;
     // ADR-0043: the ABI 17 encode group (the Qwen3 encoder: output 1, the last hidden state, and output 2, the logits at
     // named ids; the mean pooling of ABI 19 is not declared).
     capabilities.model_encode = true;

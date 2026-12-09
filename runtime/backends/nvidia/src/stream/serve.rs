@@ -3,8 +3,9 @@
 // Description: The serving step logic's engine calls (`plugin::StepEngine`) on the `Stream` engine: the step and prompt
 //              words over its pass, the logits and the picks of each seat's last row, the seats' recurrent pages as
 //              snapshot pages (every GDN layer's state and window, the n-gram layer's convolution history), the
-//              seats' pages taken and given back, the host's staged side rows (ABI 78). There is no key/value image or spill (the pool is fixed on the
-//              card), no verification (the MTP drafter is F4) and no DFlash drafter.
+//              seats' pages taken and given back, the host's staged side rows (ABI 78), and under the one byte budget the
+//              pool device the shared manager backs the pool through and the pages as records of `P`. There is no
+//              key/value image or spill (no host store), no verification (the MTP drafter is F4) and no DFlash drafter.
 // Example: let served = ServedModel::new(NvidiaResidentEngine::Stream(Box::new(engine)), &shape, &limits)?;
 // =============================================================================
 
@@ -27,10 +28,7 @@ impl NvidiaStreamEngine {
             return Err(EngineError(format!("seat {slot} is outside the engine's")));
         }
         self.stream.synchronize().map_err(fail)?;
-        let page = self
-            .seat_pages
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)[slot];
+        let page = self.page_held(slot);
         let mut out = Vec::with_capacity(self.snapshot_bytes() as usize);
         for (buffer, bytes) in self.page_parts() {
             let at = out.len();
@@ -71,7 +69,8 @@ impl NvidiaStreamEngine {
 }
 
 impl StepEngine for NvidiaStreamEngine {
-    /// The seat's block-table row, kept on the host and written with each pass's rows.
+    /// The seat's block-table row, kept on the host and written with each pass's rows; under the one budget the blocks it
+    /// names past the mapped frontier mapped first (the shared manager backs them before, so this maps nothing then).
     fn set_table_row(&mut self, slot: usize, row: &[u32]) -> Result<(), EngineError> {
         let width = self.limits.max_blocks;
         if slot >= self.limits.seats || row.len() > width {
@@ -81,10 +80,8 @@ impl StepEngine for NvidiaStreamEngine {
                 self.limits.seats
             )));
         }
-        let at = slot * width;
-        self.tables[at..at + row.len()].copy_from_slice(row);
-        self.tables[at + row.len()..at + width].fill(0);
-        Ok(())
+        self.map_pool_for(row)?;
+        self.write_table_row(slot, row)
     }
 
     /// The seat's page zeroed: a step from position zero starts a new sequence.
@@ -93,7 +90,7 @@ impl StepEngine for NvidiaStreamEngine {
         self.reset(slot)
     }
 
-    /// The seat's page zeroed and given back.
+    /// The seat's page given back (zeroed when it is next taken).
     fn release_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.stream.synchronize().map_err(fail)?;
         self.release(slot)
@@ -116,6 +113,141 @@ impl StepEngine for NvidiaStreamEngine {
 
     fn state_pages_free(&self) -> usize {
         self.free_pages()
+    }
+
+    fn state_pages_spare(&self) -> usize {
+        self.spare_pages()
+    }
+
+    fn state_page_bytes(&self) -> u64 {
+        self.snapshot_bytes()
+    }
+
+    fn state_records_still_wanted(&self, promised: &[usize]) -> u64 {
+        self.records_still_wanted(promised)
+    }
+
+    /// The page arenas' mapped bytes: the one budget's records of `P` beside the blocks (zero outside it).
+    fn one_budget_state_mapped(&self) -> u64 {
+        self.pages_mapped_bytes()
+    }
+
+    /// **A block of the seat pool over every arena**: each QSA layer's key and value halves and its indexer lane (the
+    /// shape's key/value block holds no lane), the figure `plugin::placement::kv_block_bytes` prices and the extents'
+    /// bytes over their blocks.
+    fn pool_block_bytes(&self) -> Option<u64> {
+        use crate::engine::pool_device::PoolEngine as _;
+        let arenas = 3 * self.shape.engine.attention_layers();
+        Some(
+            (0..arenas)
+                .map(|arena| self.arena_block_size(arena) as u64)
+                .sum(),
+        )
+    }
+
+    fn pool_mapped_blocks(&self) -> usize {
+        self.pool_frontier
+    }
+
+    /// **This engine as the shared pool manager's device** (ADR-0069): its pools and indexer lanes in extents, no scratch
+    /// block and no host store.
+    fn pool_device(
+        &mut self,
+        in_flight: tenta_pool_runtime::InFlight,
+    ) -> crate::plugin::ServedPoolDevice<'_> {
+        crate::plugin::ServedPoolDevice::Stream(crate::engine::pool_device::NvidiaPoolDevice::over(
+            self, in_flight,
+        ))
+    }
+
+    /// How the pool is backed in extents of the one byte budget (its card blocks alone), `None` for a fixed pool.
+    fn pool_extents(&self) -> Option<tenta_cache::kv_extents::KvExtents> {
+        crate::engine::pool_device::pool_extents_for(self)
+    }
+
+    /// The pool arenas' mapped bytes (every arena at its own block: the lanes beside the pools).
+    fn pool_mapped_bytes(&self, _block_bytes: u64) -> u64 {
+        NvidiaStreamEngine::pool_mapped_bytes(self)
+    }
+
+    fn card_free_now(&self) -> Option<u64> {
+        self._card.reported_free().ok()
+    }
+
+    fn trim_state_pages(&self) -> crate::plugin::error::NvidiaResult<usize> {
+        self.trim_pages()
+            .map_err(crate::plugin::engine_failed("engine-trim-state-pages"))
+    }
+
+    fn one_budget_fixed_slack(&self) -> u64 {
+        self.fixed_slack()
+    }
+
+    /// The seat's page where it holds one (the one budget's records of a seat; zero outside it).
+    fn seat_record_bytes(&self, slot: usize) -> u64 {
+        if self.is_one_budget() && self.page_held(slot).is_some() {
+            self.snapshot_bytes()
+        } else {
+            0
+        }
+    }
+
+    fn next_state_page_map_bytes(&self) -> u64 {
+        self.next_page_map_bytes()
+    }
+
+    /// **Charges the engine's maps to its card's ledger** under `p` (the one budget); `None` outside it.
+    fn join_device_ledger(
+        &mut self,
+        p: u64,
+    ) -> crate::plugin::error::NvidiaResult<
+        Option<std::sync::Arc<tenta_cache::device_ledger::Account>>,
+    > {
+        let granule = self.growable_granule_bytes();
+        if granule == 0 {
+            return Ok(None);
+        }
+        let account = std::sync::Arc::new(self._card.ledger().account(p, granule).map_err(
+            |mismatch| crate::plugin::error::NvidiaRefusal::NotComputed(mismatch.to_string()),
+        )?);
+        self.attach_ledger(&account)
+            .map_err(crate::plugin::engine_failed("engine-attach-ledger"))?;
+        Ok(Some(account))
+    }
+
+    /// The chunk run's pass scratch: the wide words' bytes past the floor, whatever words the seat pool offers (a chunk
+    /// run, not a seating, takes the record).
+    fn pass_scratch_words(&self, _words: &[usize]) -> Option<tenta_pool_runtime::PassScratchWords> {
+        NvidiaStreamEngine::pass_scratch_words(self)
+    }
+
+    fn pass_scratch_mapped(&self) -> u64 {
+        self.tails.mapped_past_the_floor()
+    }
+
+    fn map_pass_scratch(&mut self, rows: usize) -> Result<bool, EngineError> {
+        self.tails.map_to(rows)
+    }
+
+    fn zero_pass_scratch(&self) -> Result<(), EngineError> {
+        self.tails.zero_past_the_floor()
+    }
+
+    fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
+        self.tails.unmap_to_the_floor()
+    }
+
+    fn wide_pass_rows(&self) -> Option<usize> {
+        Some(NvidiaStreamEngine::wide_pass_rows(self))
+    }
+
+    fn step_wide(
+        &mut self,
+        rows: &[StepRow],
+        pieces: &[usize],
+        headless: bool,
+    ) -> Result<(), EngineError> {
+        self.wide_pass(rows, pieces, !headless)
     }
 
     fn step(&mut self, rows: &[StepRow], per_seat: usize) -> Result<(), EngineError> {

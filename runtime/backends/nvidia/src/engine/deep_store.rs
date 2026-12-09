@@ -245,6 +245,7 @@ mod tests {
         let resolve = NvidiaResolve {
             pools: vec![1 << 40, 2 << 40],
             block_bytes: BLOCK as u64,
+            arena_block_bytes: Vec::new(),
             resident: 4,
             store: Some(StoreSpots {
                 layout,

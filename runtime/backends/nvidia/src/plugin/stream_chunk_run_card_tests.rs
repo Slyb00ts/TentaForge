@@ -1,0 +1,443 @@
+// =============================================================================
+// File: stream_chunk_run_card_tests.rs
+// Description: The permanent card test of the Stream engine's prompt chunk run (ABI 72 group 48, part C of the Stream
+//              series): Qwen4-35B-A3B admitted, produced, uploaded and sealed through the in-process adapter as the host
+//              loads it, one prompt run on one seat as joined wide passes of up to 2,048 rows and on another as one
+//              `prefill_rows` word a chunk; every state the prompt leaves and every row it answers compared bit for bit.
+//              Hardware, run by hand.
+// Example: cargo test -p tenta-backend-nvidia --lib --features nvidia stream_chunk_run_card_tests -- --ignored --nocapture
+// =============================================================================
+
+use crate::plugin::serving::PrefillChunkIn;
+use crate::plugin::serving::chunk_run::JOINED_PASSES;
+use crate::plugin::{executor, hosting};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use tenta_device::plugin::api::BackendCreateInfo;
+use tenta_device::plugin::groups::GroupFunction;
+use tenta_device::plugin::hosting::{
+    BackendAdapter, SourceModelBeginReply, SourceParentInstallReply, TrustedModelTransport,
+};
+use tenta_device::plugin::repr::{
+    BatchedStepRepr, ContentHashRepr, ModelLoadContextRepr, PrecisionRoleRepr as Role,
+    SeatContextRepr, SecurityEnvelope, SideRowKey, SourceOperationContext, SourceParentEndpoint,
+    SourceParentReply, SourceParentRequest, WorkspacePolicyRepr, precision_role as role,
+};
+use tenta_device::plugin::status::Status;
+use tenta_device::plugin::version::PLUGIN_ABI_VERSION;
+use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
+use tenta_serving::producer::ManifestProducer;
+
+const SECURITY: SecurityEnvelope = SecurityEnvelope {
+    security_context: 1,
+    tenant: 1,
+};
+/// The served window, the id bound and the prompt pass of the workspace.
+const POSITIONS: u64 = 4_096;
+const SEATS: u64 = 4;
+const CHUNK: u64 = 128;
+/// The one byte budget: the two seats' blocks and pages and the pass scratch's 2,048 rows.
+const P: u64 = 8 << 30;
+/// The decode steps after the prompt.
+const STEPS: usize = 2;
+
+/// The source parent's endpoint: this backend never calls it; the ABI requires a callable one.
+extern "C" fn source_parent(
+    _context: *mut core::ffi::c_void,
+    _request: *const SourceParentRequest,
+    _reply: *mut SourceParentReply,
+) -> Status {
+    Status::INVALID
+}
+
+fn source_context(row: u64) -> SourceOperationContext {
+    SourceOperationContext {
+        struct_size: std::mem::size_of::<SourceOperationContext>() as u64,
+        revision: 1,
+        reserved: 0,
+        endpoint_id: 1,
+        parent_incarnation: 1,
+        row_id: row,
+        row_incarnation: row,
+        transport_incarnation: 1,
+        operation_nonce: row,
+    }
+}
+
+/// `count` token ids of the fixed request, a function of `seed` alone.
+fn tokens(seed: u64, count: usize, vocabulary: u64) -> Vec<u32> {
+    let mut state = seed;
+    (0..count)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (1_000 + (state >> 33) % (vocabulary - 2_000)) as u32
+        })
+        .collect()
+}
+
+/// The chunks of the prompt: run A, eight chunks of the host's 128 rows ending at position 1,024, a snapshot point; run
+/// B, fourteen more, one of 256 (two passes of its own), one of 128 and a deciding tail of 200 (a pass of 128 and one of
+/// 72), so the run's first wide pass is 2,048 rows and its second 328.
+fn chunk_lengths() -> (Vec<usize>, Vec<usize>) {
+    let a = vec![128; 8];
+    let mut b = vec![128; 14];
+    b.extend([256, 128, 200]);
+    (a, b)
+}
+
+/// `chunks` of `lengths` from position `first` over `text`, the last deciding where `decides`.
+fn chunks_of(
+    slot: u32,
+    text: &[u32],
+    first: usize,
+    lengths: &[usize],
+    decides: bool,
+    end: usize,
+) -> Vec<PrefillChunkIn> {
+    let mut at = first;
+    lengths
+        .iter()
+        .enumerate()
+        .map(|(index, &len)| {
+            let chunk = PrefillChunkIn {
+                slot,
+                decides: decides && index + 1 == lengths.len(),
+                decode_row: false,
+                first: at as u64,
+                tokens: text[at..at + len].to_vec(),
+                prompt_end: end as u64,
+            };
+            at += len;
+            chunk
+        })
+        .collect()
+}
+
+/// The side-row keys of a chunk.
+fn keys_of(chunk: &PrefillChunkIn) -> Vec<SideRowKey> {
+    chunk
+        .tokens
+        .iter()
+        .zip(chunk.first..)
+        .map(|(&token, position)| SideRowKey {
+            slot: chunk.slot,
+            token,
+            position,
+        })
+        .collect()
+}
+
+/// The count of values two rows differ in.
+fn differing(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len())
+}
+
+/// **A prompt run as joined wide passes leaves every state and answers every row bit for bit as its chunks' own words**
+/// (ABI 72 group 48 on the Stream engine; part C of the Stream series).
+///
+/// Qwen4-35B-A3B (`qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf` under the test-models directory) is loaded as the host loads
+/// it, under one byte budget with the pass scratch. One prompt of 3,400 tokens is written twice: seat 0 by two chunk
+/// runs ([`ServedModel::prefill_chunk_run`]: run A of eight 128-row chunks, headless, joined into one pass of 1,024 rows;
+/// run B of seventeen chunks, joined into passes of 2,048 and 328 rows), seat 1 by one `prefill_rows` word a chunk, the
+/// host's road before group 48. Each word's side rows are staged as the host stages them (one payload a run, one a word).
+/// Then two decode steps on both seats.
+///
+/// **Held bit for bit:** at position 1,024, the end of run A and a snapshot point the host's `publishes_at` names on
+/// the chunk grid, the snapshot of seat 0's page against seat 1's (every GDN state, convolution window, n-gram
+/// history and the indexer's ring); at the prompt's end every block the prompt wrote in every arena (each QSA layer's
+/// keys and values and its indexer lane) and the page again; the deciding row of the prompt's last chunk; each decode
+/// step's row. The joined road is proven taken (three wide passes counted).
+///
+/// **Mutations caught** (each run on the GB10, 2026-12-09): the GDN layers' pieces run in reverse order, so the state is
+/// not carried piece after piece (the snapshot at 1,024 differs in 34,484,928 of 35,704,832 bytes); every piece's
+/// attention handed the wide pass's first position instead of its own (`qsa_piece`'s `pass_firsts`; 29,184,368 bytes
+/// differ). Both are in `stream::step`.
+#[test]
+#[ignore = "a GPU process: opens card 0 and loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB)"]
+fn a_joined_chunk_run_answers_its_chunks_own_words_bit_for_bit() {
+    let path = PathBuf::from(tenta_test_models::path(
+        "qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M.gguf",
+    ));
+    if !path.exists() {
+        skipped!("{} is not here", path.display());
+        return;
+    }
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut admission = ModelAdmissionBody::prepare();
+    assert!(AdmittedModel::admit(&mut admission, &path), "admitted");
+    let model = admission.model().expect("the admitted model");
+    let schema = ManifestProducer::decoder_binding_schema().expect("the binding schema");
+    let produced = ManifestProducer::produce(model, &schema).expect("the manifest");
+    // a qwen4exp file's load snapshot is its resident metadata's, as the host's session takes it
+    let snapshot =
+        tenta_serving::qwen4exp_artifact::qwen4exp_load_snapshot(model).expect("the snapshot");
+    let vocabulary = snapshot.shape.vocabulary as usize;
+
+    let mut adapter = hosting::in_process_adapter(1).expect("the adapter builds");
+    let backend = adapter
+        .create(BackendCreateInfo {
+            struct_size: std::mem::size_of::<BackendCreateInfo>(),
+            abi_version: PLUGIN_ABI_VERSION,
+            generation: u32::try_from(adapter.generation()).expect("small"),
+            security: SECURITY,
+        })
+        .expect("created");
+    let device = adapter
+        .open_device(backend, 1, SECURITY)
+        .expect("card 0 opens");
+    let plan = [Role::request(
+        role::POOL_ACCOUNTING,
+        Role::REQUIRED,
+        Role::NATIVE,
+        [1, 0, 0, 0],
+    )];
+    let manifest_bytes = produced.manifest().encode().expect("encoded");
+    let artifact_hash = ContentHashRepr::of(produced.content_address()).expect("a hash");
+
+    static PARENT: u8 = 1;
+    let endpoint = SourceParentEndpoint {
+        struct_size: std::mem::size_of::<SourceParentEndpoint>(),
+        revision: 1,
+        reserved: 0,
+        context: std::ptr::from_ref(&PARENT).cast_mut().cast(),
+        callback: Some(source_parent),
+    };
+    let installation = SourceOperationContext {
+        row_id: 0,
+        row_incarnation: 0,
+        operation_nonce: 0,
+        ..source_context(1)
+    };
+    let mut install_reply: Option<SourceParentInstallReply> = None;
+    adapter
+        .install_source_parent(device, &endpoint, &installation, &mut install_reply)
+        .expect("installed");
+    let context = ModelLoadContextRepr {
+        struct_size: std::mem::size_of::<ModelLoadContextRepr>() as u64,
+        security: SECURITY,
+        device_incarnation: device.generation(),
+        source_operation: source_context(4),
+    };
+    let policy = WorkspacePolicyRepr {
+        struct_size: std::mem::size_of::<WorkspacePolicyRepr>(),
+        pool_kind: WorkspacePolicyRepr::POOL_ONE_BUDGET,
+        pool_reserved: 0,
+        pool_value: P,
+        weights_on_card_kind: WorkspacePolicyRepr::WEIGHTS_FIT,
+        weights_on_card_value: 0,
+        kv_in_host: 0,
+        seats: SEATS as u32,
+        seats_reserved: 0,
+        selected_context: POSITIONS,
+        prefill_chunk_tokens: CHUNK,
+    };
+    let mut reply: Option<SourceModelBeginReply> = None;
+    let pair = adapter
+        .begin_model_load(
+            device,
+            &context,
+            &manifest_bytes,
+            artifact_hash,
+            &snapshot,
+            &policy,
+            &mut reply,
+        )
+        .expect("begun");
+    let mut answer = vec![Role::UNWRITTEN; plan.len()];
+    adapter
+        .set_precision_plan(pair.load, &context, &plan, &mut answer)
+        .expect("the plan");
+    produced
+        .upload::<tenta_serving::ServingRefusal>(model, |chunk| {
+            adapter
+                .write_model_chunk(
+                    pair.load,
+                    &context,
+                    chunk.component,
+                    chunk.offset,
+                    chunk.bytes,
+                    ContentHashRepr::of(&chunk.hash).expect("a hash"),
+                )
+                .expect("a chunk written");
+            Ok(())
+        })
+        .expect("the upload");
+    let sealed = adapter
+        .seal_model(pair.load, pair.workspace, &context)
+        .expect("sealed");
+    let seat = SeatContextRepr {
+        struct_size: std::mem::size_of::<SeatContextRepr>(),
+        security: SECURITY,
+        device_incarnation: device.generation(),
+        model: sealed,
+        workspace: pair.workspace,
+        slot: 0,
+        reserved: 0,
+    };
+
+    // the bodies of the words, on the sealed model
+    let served = {
+        let mut state = crate::plugin::models::models();
+        let dev = state.device_of_model(seat.model).expect("the device");
+        state
+            .served(&dev, &seat, GroupFunction::PrefillRows)
+            .expect("the served model")
+    };
+    let mut side = tenta_serving::side_rows::side_rows_of(model)
+        .expect("the side rows")
+        .expect("a qwen4exp model reads side rows");
+    let (a, b) = chunk_lengths();
+    let prompt: usize = a.iter().sum::<usize>() + b.iter().sum::<usize>();
+    let split: usize = a.iter().sum();
+    let text = tokens(90_210, prompt + STEPS, vocabulary as u64);
+    let window = (prompt + STEPS) as u64;
+    JOINED_PASSES.store(0, Ordering::Relaxed);
+    let (snapshots, states, prompt_rows, decode_rows) = served
+        .with(|model| {
+            for _ in 0..2 {
+                let acquired = model.acquire_seat()?;
+                assert_eq!(acquired.exhausted, 0, "a seat id is free");
+                model.reserve_seat(acquired.seat, window)?;
+            }
+            let mut prompt_rows = vec![vec![0.0_f32; vocabulary]; 2];
+            let mut snapshots = Vec::new();
+            // seat 0: two chunk runs, each staged as one payload
+            for (first, lengths, decides) in [(0, &a, false), (split, &b, true)] {
+                let chunks = chunks_of(0, &text, first, lengths, decides, prompt);
+                let keys: Vec<Vec<SideRowKey>> = chunks.iter().map(keys_of).collect();
+                let staged = side
+                    .stage_run(&keys.iter().map(Vec::as_slice).collect::<Vec<_>>())
+                    .expect("the run's side rows");
+                model.stage_side_rows(0, staged.rows.clone())?;
+                let (completed, stopped) = if decides {
+                    model.prefill_chunk_run(&chunks, &mut [prompt_rows[0].as_mut_slice()])
+                } else {
+                    model.prefill_chunk_run(&chunks, &mut [])
+                };
+                assert!(stopped.is_none(), "the run answers OK: {stopped:?}");
+                assert_eq!(completed as usize, chunks.len(), "every chunk written");
+                side.commit(staged.through(chunks.len()));
+                if !decides {
+                    snapshots.push(model.stream_seat_state(0, split).pop().expect("the page"));
+                }
+            }
+            // seat 1: one word a chunk
+            for (first, lengths, decides) in [(0, &a, false), (split, &b, true)] {
+                let chunks = chunks_of(1, &text, first, lengths, decides, prompt);
+                for chunk in &chunks {
+                    let staged = side.stage(&keys_of(chunk)).expect("the word's side rows");
+                    model.stage_side_rows(0, staged.rows)?;
+                    if chunk.decides {
+                        model.prefill_rows(
+                            std::slice::from_ref(chunk),
+                            &mut [prompt_rows[1].as_mut_slice()],
+                        )?;
+                    } else {
+                        model.prefill_rows(std::slice::from_ref(chunk), &mut [])?;
+                    }
+                    side.commit(staged.histories);
+                }
+                if !decides {
+                    snapshots.push(model.stream_seat_state(1, split).pop().expect("the page"));
+                }
+            }
+            let states = [
+                model.stream_seat_state(0, prompt),
+                model.stream_seat_state(1, prompt),
+            ];
+            let mut decode_rows = vec![vec![vec![0.0_f32; vocabulary]; 2]; STEPS];
+            for (at, rows) in decode_rows.iter_mut().enumerate() {
+                let steps: Vec<BatchedStepRepr> = (0..2)
+                    .map(|slot| BatchedStepRepr {
+                        struct_size: std::mem::size_of::<BatchedStepRepr>(),
+                        slot,
+                        token: text[prompt + at],
+                        position: (prompt + at) as u64,
+                    })
+                    .collect();
+                let keys: Vec<SideRowKey> = steps
+                    .iter()
+                    .map(|step| SideRowKey {
+                        slot: step.slot,
+                        token: step.token,
+                        position: step.position,
+                    })
+                    .collect();
+                let staged = side.stage(&keys).expect("the step's side rows");
+                model.stage_side_rows(0, staged.rows)?;
+                let mut presence = vec![0_u8; 2];
+                let mut into: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+                model.decode_rows(&steps, &mut presence, &mut into)?;
+                assert!(presence.iter().all(|mark| *mark == 1), "every row answered");
+                side.commit(staged.histories);
+            }
+            Ok((snapshots, states, prompt_rows, decode_rows))
+        })
+        .expect("the prompt runs");
+    drop(served);
+
+    let joined = JOINED_PASSES.load(Ordering::Relaxed);
+    assert_eq!(
+        joined, 3,
+        "run A one wide pass of 1,024 rows, run B one of 2,048 and one of 328"
+    );
+    let snapshot = differing(&snapshots[0], &snapshots[1]);
+    eprintln!(
+        "stream chunk run: wide passes {joined}; snapshot at {split}: {} bytes, {snapshot} differ",
+        snapshots[0].len()
+    );
+    assert_eq!(
+        snapshot, 0,
+        "the snapshot at {split} differs in {snapshot} bytes"
+    );
+    let [joined_state, words_state] = &states;
+    assert_eq!(joined_state.len(), words_state.len());
+    let mut blocks_differing = 0;
+    for (index, (x, y)) in joined_state.iter().zip(words_state).enumerate() {
+        let count = differing(x, y);
+        if count > 0 {
+            blocks_differing += 1;
+            eprintln!(
+                "state entry {index} of {} differs in {count} of {} bytes",
+                joined_state.len(),
+                x.len()
+            );
+        }
+    }
+    eprintln!(
+        "stream chunk run: {} state entries ({} bytes) compared at {prompt}",
+        joined_state.len(),
+        joined_state.iter().map(Vec::len).sum::<usize>()
+    );
+    assert_eq!(blocks_differing, 0, "the seat states differ");
+    let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+    assert!(
+        prompt_rows[0].iter().all(|v| v.is_finite()),
+        "a finite deciding row"
+    );
+    let rows_differ = bits(&prompt_rows[0])
+        .iter()
+        .zip(bits(&prompt_rows[1]))
+        .filter(|(x, y)| **x != *y)
+        .count();
+    assert_eq!(
+        rows_differ, 0,
+        "the deciding row differs in {rows_differ} of {vocabulary}"
+    );
+    for (at, rows) in decode_rows.iter().enumerate() {
+        assert_eq!(bits(&rows[0]), bits(&rows[1]), "decode step {at} differs");
+    }
+
+    adapter
+        .release_workspace(seat.workspace, &context)
+        .expect("the workspace released");
+    adapter
+        .release_model(seat.model, &context)
+        .expect("the model released");
+    adapter.close_device(device).expect("the device closes");
+    adapter.destroy(backend).expect("the backend goes");
+    executor::reset();
+}

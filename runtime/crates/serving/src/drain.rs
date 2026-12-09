@@ -96,6 +96,13 @@ pub struct DrainWatch {
     /// `(when the seated prompts' written positions last grew, their sum then)`
     /// ([`Self::prompts_written`]).
     prompts: Option<(Instant, u64)>,
+    /// Whether a seat was prefilling when the seats were last seen ([`Self::observe`]).
+    was_prefilling: bool,
+    /// `(when the last prefilling seat was seen done, the tokens committed then)`: the decode's own window. The rate
+    /// is taken from here once it holds one ([`Self::expected_release`]), so the time the prompts took is no part of
+    /// it (one seat past the card at a time, 2026-12-09: a 154 s prompt and one token made the bound expect 39,451 s
+    /// and refuse the three requests queued behind a seat about to decode at 11.8 tokens a second).
+    decode_from: Option<(Instant, u64)>,
 }
 
 /// How often the rate's window moves on.
@@ -112,6 +119,8 @@ impl DrainWatch {
             previous: None,
             anchor: None,
             prompts: None,
+            was_prefilling: false,
+            decode_from: None,
         }
     }
 
@@ -120,10 +129,14 @@ impl DrainWatch {
         *self = Self::new();
     }
 
-    /// A request was seated at `now`; the first one starts the busy period.
+    /// A request was seated at `now`; the first one starts the busy period. **A seat taken is its prompt's first
+    /// progress**, as a position written is ([`Self::prompts_written`]): the requests queued behind it wait while it
+    /// starts (one seat past the card at a time, 2026-12-09: the first request's end left its model idle, the next one
+    /// was seated, and the two behind it were refused at once as behind a pool with no progress).
     pub fn seated(&mut self, now: Instant) {
         self.started.get_or_insert(now);
         self.anchor.get_or_insert((now, 0));
+        self.prompts = Some((now, self.prompts.map_or(0, |(_, written)| written)));
     }
 
     /// A request ended having committed `tokens`; they stay counted after its seat is gone.
@@ -165,6 +178,7 @@ impl DrainWatch {
         seats: &[SeatProgress],
     ) -> DrainVerdict {
         let (stall, hard) = (limits.stall, limits.hard);
+        self.observe(now, seats);
         // **Never shorter than the old fixed bound.** An estimate taken while the first prompts
         // are still being written is far too pessimistic; it may only *extend* a wait past the
         // stall limit, never end one before it.
@@ -179,8 +193,14 @@ impl DrainWatch {
             && self
                 .prompts
                 .is_some_and(|(at, _)| now.saturating_duration_since(at) < stall);
+        // **The decode just began**: the last prompt is in, but the decode's own window is shorter than a rate's, so no
+        // estimate stands yet; the wait goes on until one does
+        let settling = self
+            .decode_from
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) < MIN_RATE_WINDOW);
         let keep = waited < hard
             && (writing
+                || settling
                 || expected.is_some_and(|expected| waited.saturating_add(expected) <= hard));
         if keep {
             DrainVerdict::Wait
@@ -196,6 +216,7 @@ impl DrainWatch {
     /// go to swapped-out seats being restored, so it is optimistic while any are out, and an
     /// open-ended request (its budget the half-window ceiling) makes it pessimistic.
     pub fn expected_release(&mut self, now: Instant, seats: &[SeatProgress]) -> Option<Duration> {
+        self.observe(now, seats);
         let decoding = seats
             .iter()
             .filter(|seat| !seat.swapped && !seat.prefilling)
@@ -205,12 +226,7 @@ impl DrainWatch {
             .filter(|seat| !seat.swapped && !seat.prefilling)
             .map(|seat| seat.max_tokens.saturating_sub(seat.generated_tokens))
             .min()?;
-        let live = seats
-            .iter()
-            .map(|seat| seat.generated_tokens)
-            .fold(self.finished_tokens, u64::saturating_add);
-        self.high_water = self.high_water.max(live);
-        let committed_now = self.high_water;
+        let committed_now = self.committed(seats);
         if let Some((at, _)) = self.anchor
             && now
                 .checked_duration_since(at)
@@ -219,7 +235,14 @@ impl DrainWatch {
             self.previous = self.anchor;
             self.anchor = Some((now, committed_now));
         }
-        let (from, committed_then) = self.previous.or(self.anchor)?;
+        // (the decode's own window once it holds a rate: the prompts' time is no part of it)
+        let decode = self.decode_from.filter(|&(at, then)| {
+            committed_now > then
+                && now
+                    .checked_duration_since(at)
+                    .is_some_and(|window| window >= MIN_RATE_WINDOW)
+        });
+        let (from, committed_then) = decode.or(self.previous).or(self.anchor)?;
         let window = now.checked_duration_since(from)?;
         let committed = committed_now.saturating_sub(committed_then);
         if window < MIN_RATE_WINDOW || committed == 0 || decoding == 0 {
@@ -232,6 +255,30 @@ impl DrainWatch {
             return None;
         }
         Some(Duration::try_from_secs_f64(expected).unwrap_or(Duration::MAX))
+    }
+
+    /// The tokens the busy period has committed, the seats' live ones counted, never falling.
+    fn committed(&mut self, seats: &[SeatProgress]) -> u64 {
+        let live = seats
+            .iter()
+            .map(|seat| seat.generated_tokens)
+            .fold(self.finished_tokens, u64::saturating_add);
+        self.high_water = self.high_water.max(live);
+        self.high_water
+    }
+
+    /// **Notes whether a seat is prefilling**: the first time none is after one was, the decode's own window starts
+    /// ([`Self::decode_from`]); a seat prefilling again ends it.
+    fn observe(&mut self, now: Instant, seats: &[SeatProgress]) {
+        let prefilling = seats.iter().any(|seat| seat.prefilling && !seat.swapped);
+        if prefilling {
+            self.was_prefilling = true;
+            self.decode_from = None;
+        } else if self.was_prefilling {
+            self.was_prefilling = false;
+            let committed = self.committed(seats);
+            self.decode_from = Some((now, committed));
+        }
     }
 }
 
@@ -559,11 +606,13 @@ mod tests {
             slow.verdict(base + secs(131), secs(131), &beside(4)),
             DrainVerdict::Wait
         );
-        // the prompts are in: the same rate decides
-        let decoding = vec![seat(9, 8, 400, false), seat(1, 0, 640, false)];
+        // the prompts are in: the decode's own window decides, at the same slow rate
+        let decoding = |generated| vec![seat(9, generated, 400, false), seat(1, 0, 640, false)];
         slow.prompts_written(base + secs(260), 2048 * 14);
+        let _ = slow.expected_release(base + secs(260), &decoding(8));
+        slow.prompts_written(base + secs(320), 2048 * 14);
         assert!(matches!(
-            slow.verdict(base + secs(260), secs(260), &decoding),
+            slow.verdict(base + secs(320), secs(320), &decoding(10)),
             DrainVerdict::Refuse {
                 expected: Some(_),
                 ..
@@ -578,6 +627,66 @@ mod tests {
             watch.prompts_written(base + secs(119), 2048);
             assert!(refused(watch.verdict(base + secs(121), secs(121), &seats)));
         }
+    }
+
+    /// **The rate is the decode's own once the last prompt is in** (one seat past the card at a time, 2026-12-09): one
+    /// seat writes a 154 s prompt and commits its first token; the request queued behind it, past the stall limit,
+    /// waits while the decode's window holds no rate yet, and then by that rate (11.8 tokens a second, 255 left: about
+    /// 22 s), not by one over the prompt's time (one token in 154 s: about 39,000 s, past the hard limit).
+    ///
+    /// **Mutation caught:** the rate taken over the prompt's time, or no wait while the decode's window holds no rate.
+    #[test]
+    fn the_rate_is_the_decodes_own_once_the_prompt_is_in() {
+        let base = Instant::now();
+        let mut watch = DrainWatch::new();
+        watch.seated(base);
+        let mut writing = seat(1, 0, 256, false);
+        writing.prefilling = true;
+        for tick in 0..=15 {
+            watch.prompts_written(base + secs(tick * 10), 8192 * (tick + 1));
+            let _ = watch.expected_release(base + secs(tick * 10), &[writing]);
+        }
+        watch.prompts_written(base + secs(154), 8192 * 17);
+        let _ = watch.expected_release(base + secs(154), &[writing]);
+        // the prompt is in and its first token committed: no rate yet, the wait goes on
+        let at = base + Duration::from_millis(154_300);
+        assert_eq!(
+            watch.verdict(at, secs(154), &[seat(1, 1, 256, false)]),
+            DrainVerdict::Wait
+        );
+        // two seconds of decode at 11.8 tokens a second
+        let later = at + secs(2);
+        let expected = watch
+            .expected_release(later, &[seat(1, 25, 256, false)])
+            .expect("a rate");
+        assert!(expected > secs(15) && expected < secs(30), "{expected:?}");
+        assert_eq!(
+            watch.verdict(later, secs(156), &[seat(1, 25, 256, false)]),
+            DrainVerdict::Wait
+        );
+    }
+
+    /// **A seat taken is its prompt's first progress** (one seat past the card at a time, 2026-12-09): the model's only
+    /// seat ended (its watch idle), the queue's head was seated, and the requests behind it, past the stall limit, wait
+    /// while it starts its prompt, and to the stall limit past the seating only.
+    ///
+    /// **Mutation caught:** a seating that starts no prompt clock (the requests behind it refused at once).
+    #[test]
+    fn a_seat_taken_is_its_prompts_first_progress() {
+        let base = Instant::now();
+        let mut watch = DrainWatch::new();
+        watch.idle();
+        watch.seated(base);
+        let mut starting = seat(2, 0, 256, false);
+        starting.prefilling = true;
+        assert_eq!(
+            watch.verdict(base, secs(182), &[starting]),
+            DrainVerdict::Wait
+        );
+        assert!(matches!(
+            watch.verdict(base + secs(120), secs(302), &[starting]),
+            DrainVerdict::Refuse { expected: None, .. }
+        ));
     }
 
     /// Prefilling seats have committed nothing and are not decoding.

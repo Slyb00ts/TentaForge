@@ -714,11 +714,24 @@ fn seat_records_of(
     state_value_bytes: u32,
     lanes_are_records: bool,
 ) -> Option<tenta_pool_runtime::SeatRecords> {
-    // the stream engine's pages are a fixed count its working set prices, no record of `P`
-    if shape.recurrence_present == 0 || shape.stream.stream_present != 0 {
+    if shape.recurrence_present == 0 {
         return None;
     }
     let engine = engine_shape(shape).ok()?;
+    // **the stream engine's page** (`stream::StreamEngineShape::page_bytes`: every GDN layer's state and window, the n-gram
+    // history and every QSA layer's ring of raw indexer keys), the engine's own figure; it verifies nothing yet (F4)
+    if shape.stream.stream_present != 0 {
+        let stream = crate::stream::StreamEngineShape::of_repr(&engine, shape).ok()?;
+        let format = if state_value_bytes == 2 {
+            crate::emitter::kernels::recurrence::StateFormat::F16
+        } else {
+            crate::emitter::kernels::recurrence::StateFormat::F32
+        };
+        return Some(tenta_pool_runtime::SeatRecords {
+            state: stream.page_bytes(format),
+            verify: 0,
+        });
+    }
     let state = engine.seat_state_bytes_in(state_value_bytes);
     if state == 0 {
         return None;
@@ -1691,13 +1704,13 @@ pub(crate) fn gemma4_working_bytes(
     )
 }
 
-/// **The card bytes the `qwen4-exp` stream engine allocates at its build for `limits`** (its step buffers and its seats'
-/// recurrent pages, [`crate::stream::working_parts`]'s pass scratch in the card's granule); `None` for every other
-/// shape, a shape the engine does not run refused by name.
+/// **The card bytes the `qwen4-exp` stream engine allocates at its build for `limits`** (its step buffers and, outside the
+/// one budget, its seats' recurrent pages: [`crate::stream::working_parts`]'s pass scratch in the card's granule); `None`
+/// for every other shape, a shape the engine does not run refused by name.
 pub(crate) fn stream_working_bytes(
     shape: &ModelShapeRepr,
     limits: &EngineLimits,
-    integrated: bool,
+    (integrated, one_budget): (bool, bool),
 ) -> Option<NvidiaResult<u64>> {
     if shape.stream.stream_present == 0 {
         return None;
@@ -1712,7 +1725,7 @@ pub(crate) fn stream_working_bytes(
             max_rows: limits.max_rows.min(crate::stream::STREAM_MAX_ROWS),
             ..*limits
         };
-        crate::stream::working_parts(&stream, &limits, 4, integrated)
+        crate::stream::working_parts(&stream, &limits, 4, (integrated, one_budget))
             .pass_scratch
             .iter()
             .sum()
@@ -1819,8 +1832,9 @@ pub(crate) fn gemma4_working_parts(
     gemma4_parts_at((honest, block), &engine, &limits, floor, query)
 }
 
-/// **The working set of the `qwen4-exp` stream engine** on one card: its step buffers and its seats' recurrent pages
-/// ([`crate::stream::working_parts`]), the runtime's code, and the weights the manifest's tensors place on the card.
+/// **The working set of the `qwen4-exp` stream engine** on one card: its step buffers and, outside the one budget, its
+/// seats' recurrent pages ([`crate::stream::working_parts`]; under it the pages are records of `P`), the runtime's code,
+/// and the weights the manifest's tensors place on the card.
 ///
 /// # Errors
 /// A shape the stream engine does not run, or a card without its compute capability.
@@ -1840,8 +1854,17 @@ fn stream_working_parts(
     let stream = crate::stream::StreamEngineShape::of_repr(&engine, shape).map_err(|_| {
         NvidiaRefusal::PlacementUnanswered("a qwen4-exp shape the stream engine does not run")
     })?;
-    let mut parts =
-        crate::stream::working_parts(&stream, &limits, query.state_value_bytes, query.integrated);
+    // under the one budget every id may take a page (`models::plan_workspace`): the pages are records of `P`
+    let one_budget = query.mode == PoolMode::OneBudget;
+    if one_budget {
+        limits.state_pages = 0;
+    }
+    let mut parts = crate::stream::working_parts(
+        &stream,
+        &limits,
+        query.state_value_bytes,
+        (query.integrated, one_budget),
+    );
     parts.code.extend(
         Some(super::runtime_overhead::runtime_overhead_bytes(
             query.compute_capability,
@@ -1915,8 +1938,12 @@ pub(crate) fn gemma4_parts_at(
     let floor = scratch_floor
         .unwrap_or(limits.max_rows)
         .min(limits.max_rows);
-    let sizes =
-        crate::engine::held::held_at_the_floor(&at(floor)?, &widest, (floor, limits.max_rows));
+    let sizes = crate::engine::held::held_at_the_floor(
+        &at(floor)?,
+        &widest,
+        (floor, limits.max_rows),
+        crate::engine::held::TailRule::FloorGranule,
+    );
     let mut parts = tenta_pool_runtime::WorkingParts {
         pass_scratch: crate::engine::held::held_allocations(sizes, query.integrated),
         ..tenta_pool_runtime::WorkingParts::default()

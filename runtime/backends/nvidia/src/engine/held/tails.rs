@@ -12,19 +12,36 @@ use std::sync::Arc;
 use super::{GRANULE, HeldKind, counted};
 use crate::driver::{Card, DeviceBuffer, GrowableBuffer};
 
-/// **Whether a step buffer of `floor` bytes at `rows.0` rows and `widest` bytes at `rows.1` rows has a tail**: the
-/// floor narrower than the widest word, the buffer's bytes a whole count a row and the same count at both, and at least a
-/// granule at the floor (a buffer of its own allocation, so its tail is whole granules of its own). The one rule the build
-/// ([`StepTails::zeros`]) and the working set's price ([`held_at_the_floor`]) read.
+/// **Which step buffers have a tail**: the one rule the build ([`StepTails::zeros`]) and the working set's price
+/// ([`held_at_the_floor`]) read, an engine's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TailRule {
+    /// A buffer of at least a granule at the floor (a buffer of its own allocation, so its tail is whole granules of its
+    /// own): the dense engines', whose floor is a word of hundreds of rows.
+    FloorGranule,
+    /// A buffer of at least two granules at the widest word, its floor mapped in whole granules of its own: the Stream
+    /// engine's, whose floor of 128 rows leaves many buffers under a granule that a 2,048-row pass makes sixteen times
+    /// wider (kept whole at the widest they would be a permanent part of almost 200 MB).
+    WideGranules,
+}
+
+/// **Whether a step buffer of `floor` bytes at `rows.0` rows and `widest` bytes at `rows.1` rows has a tail** under
+/// `rule`: the floor narrower than the widest word, the buffer's bytes a whole count a row and the same count at both, and
+/// as large as the rule asks.
 #[must_use]
 pub(crate) const fn grows(
     floor: u64,
     widest: u64,
     (floor_rows, widest_rows): (usize, usize),
+    rule: TailRule,
 ) -> bool {
+    let large = match rule {
+        TailRule::FloorGranule => floor >= GRANULE,
+        TailRule::WideGranules => widest >= 2 * GRANULE,
+    };
     floor_rows > 0
         && floor_rows < widest_rows
-        && floor >= GRANULE
+        && large
         && floor.is_multiple_of(floor_rows as u64)
         && widest == floor / floor_rows as u64 * widest_rows as u64
 }
@@ -33,11 +50,21 @@ pub(crate) const fn grows(
 /// buffer with a tail ([`grows`]) its floor's, every other its widest's. What the working set prices as the pass
 /// scratch (each then an allocation by `held_allocations`' rule).
 #[must_use]
-pub(crate) fn held_at_the_floor(floor: &[u64], widest: &[u64], rows: (usize, usize)) -> Vec<u64> {
+pub(crate) fn held_at_the_floor(
+    floor: &[u64],
+    widest: &[u64],
+    rows: (usize, usize),
+    rule: TailRule,
+) -> Vec<u64> {
     floor
         .iter()
         .zip(widest)
-        .map(|(&low, &high)| if grows(low, high, rows) { low } else { high })
+        .map(|(&low, &high)| match (grows(low, high, rows, rule), rule) {
+            (false, _) => high,
+            (true, TailRule::FloorGranule) => low,
+            // its floor mapped in whole granules, an allocation of its own
+            (true, TailRule::WideGranules) => low.next_multiple_of(GRANULE),
+        })
         .collect()
 }
 
@@ -60,6 +87,7 @@ impl Tail {
 /// **An engine's growable step buffers**: each reserved at the widest word, mapped at the floor at the build, and mapped
 /// past it to the rows a wider pass takes ([`Self::map_to`]); a pass is never wider than [`Self::mapped_rows`].
 pub(crate) struct StepTails {
+    rule: TailRule,
     floor_rows: usize,
     widest_rows: usize,
     mapped_rows: usize,
@@ -71,7 +99,14 @@ impl StepTails {
     /// `floor_rows` at or past the widest no buffer grows and every buffer is a plain step buffer.
     #[must_use]
     pub(crate) const fn new(floor_rows: usize, widest_rows: usize) -> Self {
+        Self::under(TailRule::FloorGranule, floor_rows, widest_rows)
+    }
+
+    /// [`Self::new`] under `rule`.
+    #[must_use]
+    pub(crate) const fn under(rule: TailRule, floor_rows: usize, widest_rows: usize) -> Self {
         Self {
+            rule,
             floor_rows,
             widest_rows,
             mapped_rows: if floor_rows < widest_rows {
@@ -114,23 +149,32 @@ impl StepTails {
         widest: u64,
     ) -> super::super::R<DeviceBuffer> {
         let widest_bytes = usize::try_from(widest).map_err(super::super::fail)?;
-        if !grows(floor, widest, (self.floor_rows, self.widest_rows)) {
+        if !grows(
+            floor,
+            widest,
+            (self.floor_rows, self.widest_rows),
+            self.rule,
+        ) {
             return super::step_zeros(card, widest_bytes);
         }
-        let floor_bytes = usize::try_from(floor).map_err(super::super::fail)?;
         // one extent the whole reservation, so a tail's map is one run and its unmap gives it back whole
-        let mut buffer = card
+        let buffer = card
             .reserve_growable(widest_bytes, widest_bytes)
             .map_err(super::super::fail)?;
+        let mut tail = Tail {
+            buffer,
+            per_row: floor / self.floor_rows as u64,
+        };
+        // the floor's rows in whole granules (a floor of a granule or more is whole granules already)
+        let floor_bytes = tail.end(self.floor_rows);
         let _ = counted(card, HeldKind::Steps, floor_bytes, |card| {
             card.reserve_growable(super::SMALL_RESERVATION, GRANULE as usize)
         })?;
-        buffer.map(0, floor_bytes).map_err(super::super::fail)?;
-        let view = buffer.buffer();
-        self.tails.push(Tail {
-            buffer,
-            per_row: floor / self.floor_rows as u64,
-        });
+        tail.buffer
+            .map(0, floor_bytes)
+            .map_err(super::super::fail)?;
+        let view = tail.buffer.buffer();
+        self.tails.push(tail);
         Ok(view)
     }
 
@@ -277,12 +321,45 @@ mod tests {
         let hidden = 5_376 * 4;
         let floor = [logits * 256, hidden * 256, 16 * 256, 9 << 20];
         let widest = [logits * 1_024, hidden * 1_024, 16 * 1_024, 9 << 20];
-        let held = held_at_the_floor(&floor, &widest, rows);
+        let held = held_at_the_floor(&floor, &widest, rows, TailRule::FloorGranule);
         assert_eq!(held, [logits * 256, hidden * 256, 16 * 1_024, 9 << 20]);
-        assert!(!grows(logits * 256, logits * 1_024, (1_024, 1_024)));
+        assert!(!grows(
+            logits * 256,
+            logits * 1_024,
+            (1_024, 1_024),
+            TailRule::FloorGranule
+        ));
         assert!(
-            !grows(16 * 256, 16 * 1_024, rows),
+            !grows(16 * 256, 16 * 1_024, rows, TailRule::FloorGranule),
             "under a granule at the floor"
         );
+    }
+
+    /// **Under the Stream engine's rule a buffer grows where it reaches two granules at the widest word**, its floor priced
+    /// in whole granules: a hidden row of 2,048 `f32` (1 MiB at 128 rows, 16 MiB at 2,048) grows and is priced at one
+    /// granule; a buffer under two granules at the widest stays whole.
+    ///
+    /// **Mutation caught:** the floor rule kept for the Stream engine (its 1 MiB floors kept whole at 16 MiB), or a grown
+    /// floor priced at its bytes rather than its granule.
+    #[test]
+    fn under_the_wide_rule_a_buffer_grows_where_the_widest_reaches_two_granules() {
+        let rows = (128, 2_048);
+        let hidden = 2_048 * 4;
+        let floor = [hidden * 128, 128 * 128, 9 << 20];
+        let widest = [hidden * 2_048, 128 * 2_048, 9 << 20];
+        let held = held_at_the_floor(&floor, &widest, rows, TailRule::WideGranules);
+        assert_eq!(held, [GRANULE, 128 * 2_048, 9 << 20]);
+        assert!(grows(
+            hidden * 128,
+            hidden * 2_048,
+            rows,
+            TailRule::WideGranules
+        ));
+        assert!(!grows(
+            hidden * 128,
+            hidden * 2_048,
+            rows,
+            TailRule::FloorGranule
+        ));
     }
 }

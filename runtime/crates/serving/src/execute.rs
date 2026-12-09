@@ -4333,12 +4333,11 @@ impl AdapterModelStepExecutor {
         });
         if built.side_rows.is_some() {
             // **The host knows every token it stages**: no chained round (the device picks a step's token the host has
-            // not seen), no speculation and no chunk run (whose partial answer would leave a seat's record between
-            // chunks) for such a model
+            // not seen) and no speculation for such a model; a chunk run stages its chunks' rows as one payload and
+            // commits each seat's record through the chunks it wrote (`stage_run_side_rows`)
             built.chained_offered = Some(false);
             built.chained_sampled_offered = Some(false);
             built.verify_offered = false;
-            built.chunk_run_offered = false;
         }
         built.tell(&ExecutorEvent::RecyclesBlocks {
             recycles: built.pool_blocks().is_some(),
@@ -7708,6 +7707,54 @@ impl AdapterModelStepExecutor {
             .stage_side_rows(&workspace, &staged.rows)
             .map_err(|refusal| plugin_refused(SUBJECT, &refusal))?;
         Ok(Some(staged.histories))
+    }
+
+    /// **A prompt chunk run's side rows, staged on the workspace before the run's word** (ABI 72 beside ABI 78): every
+    /// chunk's rows as one payload, and the records at each chunk's end; the host commits
+    /// [`tenta_pool_runtime::side_rows::StagedRun::through`] the chunks the run wrote whole, so the seat's record
+    /// stands where the seat does (a `PARTIAL` run commits none: its seat steps no more).
+    fn stage_run_side_rows(
+        &mut self,
+        inputs: &[tenta_device::plugin::repr::PrefillChunkInput<'_>],
+    ) -> ServingResult<Option<tenta_pool_runtime::side_rows::StagedRun>> {
+        const SUBJECT: &str = "staging a prompt chunk run's side rows";
+        let staged = match self.side_rows.as_mut() {
+            None => return Ok(None),
+            Some(Err(why)) => {
+                return Err(ServingRefusal::ExecutorRefused {
+                    subject: SUBJECT,
+                    reason: why.clone(),
+                });
+            }
+            Some(Ok(side)) => {
+                let keyed: Vec<Vec<tenta_device::plugin::repr::SideRowKey>> = inputs
+                    .iter()
+                    .map(|input| {
+                        side_steps_of(std::slice::from_ref(input))
+                            .iter()
+                            .map(|step| tenta_device::plugin::repr::SideRowKey {
+                                slot: step.slot,
+                                token: step.token,
+                                position: step.position,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let chunks: Vec<&[tenta_device::plugin::repr::SideRowKey]> =
+                    keyed.iter().map(Vec::as_slice).collect();
+                side.stage_run(&chunks)
+                    .map_err(|refusal| ServingRefusal::ExecutorRefused {
+                        subject: SUBJECT,
+                        reason: refusal.to_string(),
+                    })?
+            }
+        };
+        let workspace = self.workspace_seat_context()?;
+        self.resources
+            .execution()
+            .stage_side_rows(&workspace, &staged.rows)
+            .map_err(|refusal| plugin_refused(SUBJECT, &refusal))?;
+        Ok(Some(staged))
     }
 
     /// **The word that read a stage answered**: its seats' n-gram records advance.
@@ -11592,7 +11639,27 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         if !self.chunk_run_offered || chunks.len() < 2 {
             return Ok(0);
         }
-        self.chunk_run_call(chunks)
+        // a model that reads side rows stages the run's rows as one payload: the run is the chunks its bounds hold
+        let take = match self.side_rows.as_ref() {
+            Some(Ok(side)) => {
+                let key_bytes = u64::from(side.heads()) * u64::from(side.row_bytes());
+                let mut keys = 0_u64;
+                chunks
+                    .iter()
+                    .take_while(|chunk| {
+                        keys += chunk.tokens.len() as u64;
+                        keys <= tenta_device::plugin::repr::STEP_SIDE_ROWS_MAX_ROWS
+                            && keys.saturating_mul(key_bytes)
+                                <= tenta_device::plugin::repr::STEP_SIDE_ROWS_MAX_BYTES
+                    })
+                    .count()
+            }
+            _ => chunks.len(),
+        };
+        match chunks.get(..take) {
+            Some(run) if take >= 2 => self.chunk_run_call(run),
+            _ => Ok(0),
+        }
     }
 
     fn prepare_mixed_prefill_batch(
@@ -12093,6 +12160,7 @@ impl AdapterModelStepExecutor {
             })
             .collect();
         guard_row_tails(&mut buffers);
+        let side = self.stage_run_side_rows(&inputs)?;
         let started = std::time::Instant::now();
         let span = hot_trace::Span::start();
         let answer = {
@@ -12153,7 +12221,9 @@ impl AdapterModelStepExecutor {
                     reason: "a refused run counted every chunk it was asked".to_owned(),
                 });
             }
-            // the chunks written whole are held; none of them decides (only the run's last may, and it was not written)
+            // the chunks written whole are held; none of them decides (only the run's last may, and it was not written);
+            // the seat's n-gram record stands at their end, where the seat does
+            self.commit_side_rows(side.map(|run| run.through(completed)));
             for chunk in chunks.iter().take(completed) {
                 self.prepared_prefill.push((chunk.clone(), None));
             }
@@ -12172,6 +12242,7 @@ impl AdapterModelStepExecutor {
                     .to_owned(),
             });
         }
+        self.commit_side_rows(side.map(|run| run.through(chunks.len())));
         for row in &mut buffers {
             words_from_le(row);
         }

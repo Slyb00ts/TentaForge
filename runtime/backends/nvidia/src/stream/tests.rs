@@ -1,4 +1,5 @@
-//! Host tests of the stream engine: its shape's admission and figures and the working set's parts. No card is touched.
+//! Host tests of the stream engine: its shape's admission and figures, the working set's parts, its pool's arenas of two
+//! block sizes in extents and its pages taken and trimmed. No card is touched.
 
 use super::*;
 
@@ -114,31 +115,108 @@ fn a_shape_outside_the_kernels_is_refused_by_name() {
 fn the_working_set_prices_every_buffer_the_build_allocates() {
     let s = shape();
     let l = limits(4, 128);
-    let sizes = step_sizes(&s, &l);
+    let sizes = step_sizes(&s, &l, 128);
     // every buffer the build takes is named once
     let mut names: Vec<&str> = sizes.iter().map(|(name, _)| *name).collect();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), sizes.len());
     assert!(sizes.iter().all(|(_, bytes)| *bytes > 0));
-    // four pages: 30 states and 30 windows, the histories, then the 10 indexer rings
+    // a page a seat outside the one budget: 30 states and 30 windows, the histories, then the 10 indexer rings
     let pages = page_allocations(&s, &l, recurrence::StateFormat::F32);
     assert_eq!(pages.len(), 71);
     assert_eq!(
         pages.iter().sum::<u64>(),
         4 * s.page_bytes(recurrence::StateFormat::F32)
     );
-    let parts = working_parts(&s, &l, 4, false);
+    let parts = working_parts(&s, &l, 4, (false, false));
     let floor: u64 = sizes.iter().map(|(_, bytes)| bytes).sum::<u64>() + pages.iter().sum::<u64>();
     let priced: u64 = parts.pass_scratch.iter().sum();
     assert!(priced >= floor, "{priced} below the buffers' {floor}");
     assert_eq!(parts.host_resident_weights, 248_320 * 2048 / 32 * 34);
-    // a pass wider than the routed group kernel is cut to it
-    let wide = step_sizes(&s, &limits(4, 512));
-    assert_eq!(wide, sizes);
-    // the pages are one a seat below the fixed count
-    assert_eq!(stream_state_pages(&limits(2, 128)), 2);
-    assert_eq!(stream_state_pages(&limits(64, 128)), STREAM_STATE_PAGES);
+    // under the one budget the pages are records of `P`: the working set prices the step buffers alone, at any seat count
+    let one = working_parts(&s, &l, 4, (false, true));
+    let buffers: u64 = sizes.iter().map(|(_, bytes)| bytes).sum();
+    let priced_one: u64 = one.pass_scratch.iter().sum();
+    assert!(priced_one >= buffers && priced_one < floor, "{priced_one}");
+    assert_eq!(
+        page_allocations(&s, &limits(64, 128), recurrence::StateFormat::F32)
+            .iter()
+            .sum::<u64>(),
+        64 * s.page_bytes(recurrence::StateFormat::F32),
+        "a page a seat: no fixed count"
+    );
+    // a floor wider than the pass ceiling is cut to it
+    assert_eq!(step_sizes(&s, &limits(4, 512), 128), sizes);
+    assert_eq!(wide_rows(&limits(4, 512)), (128, STREAM_WIDE_ROWS));
+}
+
+/// **A wide pass's buffers are the pass scratch, priced at the floor**: the buffers a wide pass writes whole follow its
+/// 2,048 rows, the ones it reads a piece at a time (the seat table, the indexer's scores and selection, the attention's
+/// workspace) and the head's stay at the floor's, and the working set prices every buffer that grows at the floor, so
+/// the gigabyte past it is never a permanent part.
+///
+/// **Mutation caught:** the table or the scores sized by the wide rows (a 2,048-row table of every block), or the working
+/// set priced at the wide pass.
+#[test]
+fn a_wide_passs_buffers_grow_past_the_floor_and_are_priced_at_it() {
+    let s = shape();
+    let l = limits(4, 128);
+    let (floor, wide) = (
+        step_sizes(&s, &l, 128),
+        step_sizes(&s, &l, STREAM_WIDE_ROWS),
+    );
+    let of = |sizes: &[(&str, u64)], name: &str| {
+        sizes
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, bytes)| *bytes)
+            .unwrap()
+    };
+    for name in [
+        "stream",
+        "x",
+        "expert_out",
+        "gate",
+        "attn_gated",
+        "index_q",
+        "table_rows",
+    ] {
+        assert_eq!(
+            of(&wide, name),
+            16 * of(&floor, name),
+            "{name} follows the rows"
+        );
+    }
+    for name in [
+        "table",
+        "index_scores",
+        "select",
+        "flash_work",
+        "logits",
+        "x_last",
+        "cos",
+    ] {
+        assert_eq!(
+            of(&wide, name),
+            of(&floor, name),
+            "{name} stays at the floor"
+        );
+    }
+    let floor_sum: u64 = floor.iter().map(|(_, bytes)| bytes).sum();
+    let wide_sum: u64 = wide.iter().map(|(_, bytes)| bytes).sum();
+    assert!(
+        wide_sum - floor_sum > 1 << 30,
+        "{wide_sum} against {floor_sum}"
+    );
+    let priced: u64 = working_parts(&s, &l, 4, (false, true))
+        .pass_scratch
+        .iter()
+        .sum();
+    assert!(
+        priced < floor_sum + (64 << 20),
+        "the working set {priced} prices the wide pass, not the floor's {floor_sum}"
+    );
 }
 
 #[test]
@@ -149,10 +227,223 @@ fn the_pool_holds_a_key_and_a_value_pool_and_an_indexer_lane_of_every_qsa_layer(
     assert!(
         pools[..20]
             .iter()
-            .all(|bytes| *bytes == 256 * 2 * 16 * 256 * 2)
+            .all(|arena| *arena == (256, 2 * 16 * 256 * 2))
     );
     // four pooled f16 keys of 128 a block
-    assert!(pools[20..].iter().all(|bytes| *bytes == 256 * 4 * 128 * 2));
+    assert!(pools[20..].iter().all(|arena| *arena == (256, 4 * 128 * 2)));
+}
+
+/// **Extent `i` of every arena is the bytes of the same blocks** (arenas of two block sizes, `pool.rs`): on a card of 2 MiB
+/// granules the stream engine's extent is 2,048 blocks, a key or value pool's extent 32 MiB and a lane's 2 MiB, so extent
+/// `i` of a lane is `[2 MiB i, 2 MiB (i + 1))` and of a pool `[32 MiB i, 32 MiB (i + 1))`, the blocks `[2,048 i, 2,048
+/// (i + 1))` in both; each arena's reservation is whole extents, so its last extent is whole too; and the resolve answers a
+/// lane's blocks at the lane's bytes and a pool's at the pool's.
+///
+/// **Mutation.** Range a lane by the pool's extent (32 MiB), or resolve a lane's block at the pool's block: this fails.
+#[test]
+fn every_arena_maps_the_same_blocks_of_an_extent_at_its_own_block() {
+    use crate::engine::pool_device::{NvidiaResolve, arena_extent_bytes, extent_range_in};
+    use tenta_pool_runtime::{ArenaId, DeviceAddr, Loc, Resolve};
+    let s = shape();
+    let granule = 2 << 20;
+    // 5,000 blocks: three extents, the last one in part
+    let l = EngineLimits {
+        pool_blocks: 5_000,
+        ..limits(4, 128)
+    };
+    let arenas = pool_allocations(&s, &l);
+    let sizes: Vec<usize> = arenas.iter().map(|(_, block)| *block).collect();
+    let blocks = pool::stream_extent_blocks(&sizes, granule);
+    assert_eq!(blocks, 2_048);
+    let pool_block = sizes[0];
+    let pool_extent = blocks * pool_block;
+    assert_eq!(pool_extent, 32 << 20);
+    for (arena, &(count, block)) in arenas.iter().enumerate() {
+        let extent = arena_extent_bytes((pool_extent, blocks), pool_block, block);
+        assert_eq!(
+            extent,
+            blocks * block,
+            "arena {arena}: the extent's blocks at its block"
+        );
+        assert!(
+            extent.is_multiple_of(granule),
+            "arena {arena}: whole granules"
+        );
+        // the reservation `pool::pool_arena` makes: whole extents over the arena's blocks
+        let reserved = count.div_ceil(blocks) * extent;
+        assert_eq!(reserved / extent, 3);
+        for index in 0..3_u32 {
+            let (from, len) = extent_range_in(extent, index, reserved).expect("an extent");
+            assert_eq!((from, len), (index as usize * extent, extent));
+            assert_eq!(
+                from / block,
+                index as usize * blocks,
+                "the same first block"
+            );
+        }
+        assert_eq!(
+            extent_range_in(extent, 3, reserved),
+            None,
+            "past the reservation"
+        );
+    }
+    // a lane's extent 1: its blocks 2,048..4,095 at the lane's bytes
+    let lane = 25;
+    let lane_extent = arena_extent_bytes((pool_extent, blocks), pool_block, sizes[lane]);
+    assert_eq!(lane_extent, 2 << 20);
+    assert_eq!(
+        extent_range_in(lane_extent, 1, 3 * lane_extent),
+        Some((2 << 20, 2 << 20))
+    );
+    let resolve = NvidiaResolve {
+        pools: (0..30_u64).map(|arena| arena << 40).collect(),
+        block_bytes: pool_block as u64,
+        arena_block_bytes: sizes.iter().map(|block| *block as u64).collect(),
+        resident: 5_000,
+        store: None,
+        pages: Vec::new(),
+        mapped: 4_096,
+        disk: None,
+    };
+    let at = |arena: u64, block: u64, bytes: u64| DeviceAddr((arena << 40) + block * bytes);
+    assert_eq!(
+        resolve.pieces(ArenaId(lane as u32), 2_048, 3),
+        vec![(at(lane as u64, 2_048, 1_024), 3 * 1_024)]
+    );
+    assert_eq!(
+        resolve.pieces(ArenaId(3), 2_048, 3),
+        vec![(at(3, 2_048, 16_384), 3 * 16_384)]
+    );
+    assert_eq!(
+        resolve.resolve(Loc::Block {
+            arena: ArenaId(lane as u32),
+            block: 4_095,
+            offset: 1_024 + 7,
+        }),
+        Some(DeviceAddr(at(lane as u64, 4_096, 1_024).0 + 7)),
+        "an offset past a lane's block is the next block's"
+    );
+    // what the frontier maps (4,096 blocks) holds a lane's mapped blocks and no lane byte past them
+    assert!(resolve.holds(at(lane as u64, 0, 1_024).0, 4_096 * 1_024));
+    assert!(!resolve.holds(at(lane as u64, 0, 1_024).0, 4_096 * 1_024 + 1));
+}
+
+/// **A page taken maps every arena up to it, and the trim gives the pages past the highest held back** (the one budget's
+/// pages, `pool.rs`, over the shared page table): scripted arenas of Qwen4-35B-A3B's page parts at a 2 MiB granule, each
+/// map and unmap the pure ranges the engine asks its arenas for. Three seats take pages 0, 1 and 2 (each mapping its page in
+/// every arena), seats 2 and 1 go, the trim unmaps every granule past page 0 that page 0 does not share, and the next seat
+/// takes page 1 again through a map, zeroed because a seat held it.
+///
+/// **Mutation.** Trim to the pages held rather than the highest one, keep the granule the live page shares, or skip the map
+/// of a page past a lowered frontier: this fails.
+#[test]
+fn a_page_is_taken_by_its_map_and_given_back_by_the_trim() {
+    use crate::engine::pages::{PageMemory, PageTake, RecurrentPagePool};
+    let s = shape();
+    let granule = 2 << 20;
+    let format = recurrence::StateFormat::F32;
+    let l = limits(4, 128);
+    // every arena's page bytes: the page parts' order does not matter to the frontier
+    let parts: Vec<usize> = page_allocations(&s, &l, format)
+        .iter()
+        .map(|bytes| (*bytes / l.pages() as u64) as usize)
+        .collect();
+    assert_eq!(parts.iter().sum::<usize>() as u64, s.page_bytes(format));
+    struct Arenas {
+        parts: Vec<(usize, usize)>,
+        reserved: Vec<usize>,
+        mapped_pages: usize,
+        mapped: Vec<usize>,
+        zeroed: Vec<usize>,
+    }
+    impl PageMemory for Arenas {
+        fn map_up_to(&mut self, page: usize) -> R<bool> {
+            if page < self.mapped_pages {
+                return Ok(true);
+            }
+            let (ranges, needed) = pool::page_ranges(&self.parts, self.mapped_pages, page);
+            let mut granules = 0;
+            for ((from, len), (mapped, (_, granule))) in
+                ranges.iter().zip(self.mapped.iter_mut().zip(&self.parts))
+            {
+                let end = (from + len).next_multiple_of(*granule);
+                granules += end.saturating_sub(*mapped);
+                *mapped = (*mapped).max(end);
+            }
+            assert_eq!(granules, needed, "the map takes the granules it priced");
+            self.mapped_pages = page + 1;
+            Ok(true)
+        }
+        fn zero(&mut self, page: usize) -> R<()> {
+            self.zeroed.push(page);
+            Ok(())
+        }
+        fn frontier(&self) -> Option<usize> {
+            Some(self.mapped_pages)
+        }
+    }
+    let mut arenas = Arenas {
+        parts: parts.iter().map(|one| (*one, granule)).collect(),
+        reserved: parts
+            .iter()
+            .map(|one| (4 * one).next_multiple_of(granule))
+            .collect(),
+        mapped_pages: 0,
+        mapped: vec![0; parts.len()],
+        zeroed: Vec::new(),
+    };
+    let mut table = RecurrentPagePool::new(4, 4, s.page_bytes(format));
+    for seat in 0..3 {
+        assert_eq!(
+            table.take(seat, &mut arenas).unwrap(),
+            PageTake::Taken(seat)
+        );
+    }
+    assert_eq!(arenas.mapped_pages, 3);
+    // a state arena's page is a granule: three mapped; a ring's 2 KiB: one granule holds all three
+    let state = parts.iter().position(|one| *one == 2 << 20).unwrap();
+    let ring = parts.iter().position(|one| *one == 4 * 128 * 4).unwrap();
+    assert_eq!(
+        (arenas.mapped[state], arenas.mapped[ring]),
+        (3 << 21, 2 << 20)
+    );
+    table.give_back(2);
+    table.give_back(1);
+    assert_eq!(table.top(), 1);
+    // the trim: every arena past page 0, the granule page 0 shares kept
+    let mut freed = 0;
+    for (index, &(one, granule)) in arenas.parts.iter().enumerate() {
+        if let Some((from, len)) = pool::trim_range(
+            (one, granule, arenas.reserved[index]),
+            arenas.mapped_pages,
+            table.top(),
+        ) {
+            let kept = from.next_multiple_of(granule);
+            freed += arenas.mapped[index].saturating_sub(kept);
+            assert!(
+                from + len >= arenas.mapped[index],
+                "arena {index}: every mapped granule past page 0 is in the range"
+            );
+            arenas.mapped[index] = kept;
+        }
+    }
+    arenas.mapped_pages = table.top();
+    table.note_frontier(arenas.frontier());
+    assert_eq!(arenas.mapped[state], 2 << 20, "page 0's granule stays");
+    assert_eq!(
+        arenas.mapped[ring],
+        2 << 20,
+        "the granule page 0 shares stays"
+    );
+    assert!(
+        freed >= 2 * (30 << 21),
+        "two pages of every state arena go back: {freed}"
+    );
+    assert_eq!(table.spare_pages(), 0, "no free page has memory behind it");
+    // page 1 is taken again through a map, and zeroed: a seat held it
+    assert_eq!(table.take(3, &mut arenas).unwrap(), PageTake::Taken(1));
+    assert_eq!(arenas.mapped_pages, 2);
+    assert_eq!(arenas.zeroed, vec![1]);
 }
 
 #[test]
@@ -163,4 +454,21 @@ fn the_cut_reads_neither_the_word_table_nor_the_drafter() {
     assert!(!read_by_the_cut("blk.40.nextn.eh_proj.weight"));
     assert!(read_by_the_cut("blk.3.attn_q.weight"));
     assert!(read_by_the_cut("output.weight"));
+}
+
+/// **A wide pass is no wider than the shape's group kernel orders**: Qwen4-35B-A3B's 256 experts at top-k 8 join 2,048
+/// rows; 512 experts fill the bitmap at 1,024; top-k 32 would wrap the 16-bit slot count at 2,048 rows and joins 1,920
+/// (whole floor passes). Catches a wide pass read from the scratch alone, and a bound off by a floor pass.
+#[test]
+fn a_wide_pass_is_no_wider_than_the_group_kernel_orders() {
+    let mut s = shape();
+    assert_eq!(widest_pass_rows(&s), STREAM_WIDE_ROWS);
+    s.experts = 512;
+    assert_eq!(widest_pass_rows(&s), 1_024);
+    s.experts = 256;
+    s.top_k = 32;
+    assert_eq!(widest_pass_rows(&s), 1_920);
+    s.experts = 992;
+    s.top_k = 8;
+    assert_eq!(widest_pass_rows(&s), 512);
 }

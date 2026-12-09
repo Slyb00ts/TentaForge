@@ -144,6 +144,48 @@ impl<E: StepEngine> ServedModel<E> {
         if self.scratch.is_none() {
             return Ok(true);
         }
+        self.scratch_room_for(word)
+    }
+
+    /// **Takes the pass scratch for a chunk run's wide passes of up to `rows` rows** (ABI 72 group 48, the Stream engine's
+    /// wide pass): the region taken or grown for the narrowest word that holds them, the free top extents of the pool given
+    /// back for it once where the budget lacks the room. `false` with nothing taken where there is no record or still no
+    /// room: the run's chunks then run a pass each, the same bits a row. Given back by [`Self::give_run_scratch`].
+    ///
+    /// # Errors
+    /// A device refusal that is not for room.
+    pub(crate) fn take_run_scratch(&mut self, rows: usize) -> NvidiaResult<bool> {
+        if self.scratch.is_none() {
+            return Ok(false);
+        }
+        self.scratch_room_for(rows)
+    }
+
+    /// **The run's pass scratch given back to `P` whole** once its passes ran (never kept as a permanent part): the region
+    /// released and unmapped, back at the floor.
+    ///
+    /// # Errors
+    /// A driver refusal of the unmap's wait.
+    pub(crate) fn give_run_scratch(&mut self) -> NvidiaResult<()> {
+        let Some(scratch) = self.scratch.as_mut() else {
+            return Ok(());
+        };
+        let mut device = ScratchDevice {
+            engine: &mut self.engine,
+            words: &scratch.words,
+            account: None,
+            slack: 0,
+        };
+        scratch
+            .records
+            .give_pass_scratch(&mut device, false)
+            .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+        Ok(())
+    }
+
+    /// The take of the region for `word` ([`Self::take_scratch_for`]), the free top extents of the pool given back once
+    /// for it where the budget lacks the room: whether it is held now.
+    fn scratch_room_for(&mut self, word: usize) -> NvidiaResult<bool> {
         for asked in 0..2 {
             if self.take_scratch_for(word)? {
                 return Ok(true);

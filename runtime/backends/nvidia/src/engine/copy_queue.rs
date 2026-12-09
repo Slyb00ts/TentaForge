@@ -1189,6 +1189,7 @@ mod tests {
         NvidiaResolve {
             pools: pools.iter().map(|pool| pool.address()).collect(),
             block_bytes: 1 << 20,
+            arena_block_bytes: Vec::new(),
             resident: blocks,
             store: None,
             pages,

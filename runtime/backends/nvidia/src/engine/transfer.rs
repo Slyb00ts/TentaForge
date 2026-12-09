@@ -809,6 +809,7 @@ mod tests {
         let resolve = NvidiaResolve {
             pools: (0..arenas as u64).map(|arena| (arena + 1) << 32).collect(),
             block_bytes: BLOCK_BYTES,
+            arena_block_bytes: Vec::new(),
             resident: blocks,
             store: None,
             pages: Vec::new(),

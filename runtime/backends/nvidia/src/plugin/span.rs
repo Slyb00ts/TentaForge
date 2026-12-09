@@ -846,6 +846,7 @@ pub(crate) fn cut_engine<A: NvidiaArena>(
             &sealed.shape,
             limits,
             state_format,
+            one_budget,
         )
         .map(|cut| {
             (
@@ -1471,6 +1472,8 @@ impl StepEngine for NvidiaResidentEngine {
     fn pool_block_bytes(&self) -> Option<u64> {
         match self {
             Self::Vision(engine) => StepEngine::pool_block_bytes(&**engine),
+            // the stream engine's block holds each QSA layer's indexer lane beside its keys and values
+            Self::Stream(engine) => StepEngine::pool_block_bytes(&**engine),
             // a block of the one pool is held on every card, each rank's lane block of its own rows: a replicated key
             // head's whole on each, a share's half, and the 12B's sliding half beside its full kind's one key head whole
             // (its rank's lane block the model's own bytes), so the pool's bytes are the ranks' sum, never the model's
@@ -1557,11 +1560,32 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    // the pass scratch is one card's dense engine's alone: a group's ranks keep their scratch whole
+    // the pass scratch is one card's dense engine's and the Stream engine's (its chunk run's wide passes): a group's
+    // ranks keep their scratch whole
     fn pass_scratch_words(&self, words: &[usize]) -> Option<tenta_pool_runtime::PassScratchWords> {
         match self {
             Self::Dense(engine) => StepEngine::pass_scratch_words(&**engine, words),
+            Self::Stream(engine) => StepEngine::pass_scratch_words(&**engine, words),
             _ => None,
+        }
+    }
+
+    fn wide_pass_rows(&self) -> Option<usize> {
+        match self {
+            Self::Stream(engine) => StepEngine::wide_pass_rows(&**engine),
+            _ => None,
+        }
+    }
+
+    fn step_wide(
+        &mut self,
+        rows: &[StepRow],
+        pieces: &[usize],
+        headless: bool,
+    ) -> Result<(), EngineError> {
+        match self {
+            Self::Stream(engine) => StepEngine::step_wide(&mut **engine, rows, pieces, headless),
+            _ => Err(EngineError("this engine runs no wide prompt pass".into())),
         }
     }
 
@@ -1575,6 +1599,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn pass_scratch_mapped(&self) -> u64 {
         match self {
             Self::Dense(engine) => StepEngine::pass_scratch_mapped(&**engine),
+            Self::Stream(engine) => StepEngine::pass_scratch_mapped(&**engine),
             _ => 0,
         }
     }
@@ -1582,6 +1607,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn map_pass_scratch(&mut self, rows: usize) -> Result<bool, EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::map_pass_scratch(&mut **engine, rows),
+            Self::Stream(engine) => StepEngine::map_pass_scratch(&mut **engine, rows),
             _ => Ok(true),
         }
     }
@@ -1589,6 +1615,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn zero_pass_scratch(&self) -> Result<(), EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::zero_pass_scratch(&**engine),
+            Self::Stream(engine) => StepEngine::zero_pass_scratch(&**engine),
             _ => Ok(()),
         }
     }
@@ -1596,6 +1623,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::unmap_pass_scratch(&mut **engine),
+            Self::Stream(engine) => StepEngine::unmap_pass_scratch(&mut **engine),
             _ => Ok(0),
         }
     }
@@ -2780,10 +2808,11 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    /// The hybrid engine's spare pages on one card; a tensor group is never one budget.
+    /// The hybrid or the stream engine's spare pages on one card; a tensor group is never one budget.
     fn state_pages_spare(&self) -> usize {
         match self {
             Self::Card(engine) => StepEngine::state_pages_spare(&**engine),
+            Self::Stream(engine) => StepEngine::state_pages_spare(&**engine),
             _ => 0,
         }
     }
@@ -2791,6 +2820,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn state_page_bytes(&self) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::state_page_bytes(&**engine),
+            Self::Stream(engine) => StepEngine::state_page_bytes(&**engine),
             Self::Group(group) => group.engine.state_page_bytes(),
             _ => 0,
         }
@@ -2800,6 +2830,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn state_records_still_wanted(&self, promised: &[usize]) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::state_records_still_wanted(&**engine, promised),
+            Self::Stream(engine) => StepEngine::state_records_still_wanted(&**engine, promised),
             _ => (self
                 .state_pages_missing(promised)
                 .saturating_sub(self.state_pages_spare()) as u64)
@@ -2811,6 +2842,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::one_budget_state_mapped(&**engine),
             Self::Dense(engine) => StepEngine::one_budget_state_mapped(&**engine),
+            Self::Stream(engine) => StepEngine::one_budget_state_mapped(&**engine),
             _ => 0,
         }
     }
@@ -2840,11 +2872,13 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::pool_mapped_blocks(&**engine),
             Self::Dense(engine) => StepEngine::pool_mapped_blocks(&**engine),
+            Self::Stream(engine) => StepEngine::pool_mapped_blocks(&**engine),
             _ => 0,
         }
     }
 
-    /// The hybrid or the dense engine's device on one card; none for a tensor group (never one budget) or an encoder.
+    /// The hybrid, the dense or the stream engine's device on one card; none for a tensor group (never one budget) or an
+    /// encoder.
     fn pool_device(
         &mut self,
         in_flight: tenta_pool_runtime::InFlight,
@@ -2852,6 +2886,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::pool_device(&mut **engine, in_flight),
             Self::Dense(engine) => StepEngine::pool_device(&mut **engine, in_flight),
+            Self::Stream(engine) => StepEngine::pool_device(&mut **engine, in_flight),
             _ => crate::plugin::serving::ServedPoolDevice::None,
         }
     }
@@ -2896,11 +2931,12 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    /// The hybrid or the dense engine's extents on one card; none for every other engine (no pool device).
+    /// The hybrid, the dense or the stream engine's extents on one card; none for every other engine (no pool device).
     fn pool_extents(&self) -> Option<tenta_cache::kv_extents::KvExtents> {
         match self {
             Self::Card(engine) => StepEngine::pool_extents(&**engine),
             Self::Dense(engine) => StepEngine::pool_extents(&**engine),
+            Self::Stream(engine) => StepEngine::pool_extents(&**engine),
             _ => None,
         }
     }
@@ -2908,6 +2944,8 @@ impl StepEngine for NvidiaResidentEngine {
     fn pool_mapped_bytes(&self, block_bytes: u64) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
+            // the stream engine's arenas of two block sizes, each at its own
+            Self::Stream(engine) => StepEngine::pool_mapped_bytes(&**engine, block_bytes),
             // the whole-input encoder's pool is its key/value region, mapped as long inputs reach it
             Self::Encoder(engine) => engine.region_mapped_bytes(),
             _ => u64::try_from(self.pool_mapped_blocks())
@@ -2919,6 +2957,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn trim_state_pages(&self) -> NvidiaResult<usize> {
         match self {
             Self::Card(engine) => StepEngine::trim_state_pages(&**engine),
+            Self::Stream(engine) => StepEngine::trim_state_pages(&**engine),
             _ => Ok(0),
         }
     }
@@ -2927,6 +2966,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::card_free_now(&**engine),
             Self::Dense(engine) => engine.card().reported_free().ok(),
+            Self::Stream(engine) => StepEngine::card_free_now(&**engine),
             // the whole-input encoder's report names its key/value region's maps
             Self::Encoder(engine) => engine.card().reported_free().ok(),
             // the post-norm encoder maps no pool either
@@ -2938,6 +2978,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn one_budget_fixed_slack(&self) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::one_budget_fixed_slack(&**engine),
+            Self::Stream(engine) => StepEngine::one_budget_fixed_slack(&**engine),
             _ => 0,
         }
     }
@@ -2953,6 +2994,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn seat_record_bytes(&self, slot: usize) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::seat_record_bytes(&**engine, slot),
+            Self::Stream(engine) => StepEngine::seat_record_bytes(&**engine, slot),
             _ => 0,
         }
     }
@@ -2960,6 +3002,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn next_state_page_map_bytes(&self) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::next_state_page_map_bytes(&**engine),
+            Self::Stream(engine) => StepEngine::next_state_page_map_bytes(&**engine),
             _ => 0,
         }
     }
@@ -2970,6 +3013,7 @@ impl StepEngine for NvidiaResidentEngine {
     ) -> NvidiaResult<Option<std::sync::Arc<tenta_cache::device_ledger::Account>>> {
         match self {
             Self::Card(engine) => StepEngine::join_device_ledger(&mut **engine, p),
+            Self::Stream(engine) => StepEngine::join_device_ledger(&mut **engine, p),
             Self::Dense(engine) => {
                 let granule = engine.growable_granule_bytes();
                 if granule == 0 {

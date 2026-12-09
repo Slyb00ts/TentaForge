@@ -1130,6 +1130,7 @@ mod tests {
         NvidiaResolve {
             pools: vec![1 << 40, 2 << 40],
             block_bytes: block,
+            arena_block_bytes: Vec::new(),
             resident: card,
             store: None,
             pages: Vec::new(),

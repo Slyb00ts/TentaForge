@@ -164,6 +164,9 @@ pub(crate) fn block_move_pieces(moves: &[(u32, u32)], one: usize) -> Vec<(usize,
 pub(crate) struct NvidiaResolve {
     pub pools: Vec<u64>,
     pub block_bytes: u64,
+    /// **Each pool arena's bytes a block**, where the arenas' blocks are not all [`Self::block_bytes`] (the `Stream` engine's
+    /// indexer lanes beside its key and value pools); empty where every arena's block is [`Self::block_bytes`].
+    pub arena_block_bytes: Vec<u64>,
     pub resident: u32,
     pub store: Option<StoreSpots>,
     /// The snapshot pages a transfer may name ([`SNAPSHOT_PAGES`]); none but where a word that moves pages lists them.
@@ -208,6 +211,14 @@ pub(crate) enum Located {
 }
 
 impl NvidiaResolve {
+    /// **The bytes one card block takes in pool arena `arena`** ([`Self::arena_block_bytes`], else [`Self::block_bytes`]).
+    pub(crate) fn block_of(&self, arena: usize) -> u64 {
+        self.arena_block_bytes
+            .get(arena)
+            .copied()
+            .unwrap_or(self.block_bytes)
+    }
+
     /// **Where `place` lies**: a byte of a card block in its pool, or of a store slot in its registered chunk; `None` for a
     /// record, a region, an arena past the pools, a slot past the store or in a chunk not registered.
     pub(crate) fn locate(&self, place: Loc) -> Option<Located> {
@@ -224,7 +235,7 @@ impl NvidiaResolve {
         let bytes = if block >= self.resident {
             self.store.as_ref()?.layout.block_bytes as u64
         } else {
-            self.block_bytes
+            self.block_of(index)
         }
         .max(1);
         let at = block.checked_add(u32::try_from(offset / bytes).ok()?)?;
@@ -232,7 +243,7 @@ impl NvidiaResolve {
         if at < self.resident {
             return Some(Located::Pool {
                 arena: index,
-                at: u64::from(at) * self.block_bytes + within,
+                at: u64::from(at) * bytes + within,
             });
         }
         let store = self.store.as_ref()?;
@@ -256,8 +267,11 @@ impl NvidiaResolve {
             return false;
         };
         let inside = |base: u64, length: u64| address >= base && end <= base.saturating_add(length);
-        let card = u64::from(self.mapped.min(self.resident)) * self.block_bytes;
-        self.pools.iter().any(|&base| inside(base, card))
+        let card = u64::from(self.mapped.min(self.resident));
+        self.pools
+            .iter()
+            .enumerate()
+            .any(|(arena, &base)| inside(base, card * self.block_of(arena)))
             || self.store.as_ref().is_some_and(|store| {
                 store
                     .chunks
@@ -309,9 +323,10 @@ impl Resolve for NvidiaResolve {
             return Vec::new();
         };
         if end <= self.resident {
+            let block = self.block_of(arena.0 as usize);
             return vec![(
-                DeviceAddr(base + u64::from(first) * self.block_bytes),
-                u64::from(count) * self.block_bytes,
+                DeviceAddr(base + u64::from(first) * block),
+                u64::from(count) * block,
             )];
         }
         let Some(store) = self.store.as_ref().filter(|_| first >= self.resident) else {
@@ -380,8 +395,21 @@ pub(crate) trait PoolEngine {
     fn pool_maps(&self) -> &[GrowableBuffer];
     /// The same, to map and unmap.
     fn pool_maps_mut(&mut self) -> &mut [GrowableBuffer];
-    /// **The bytes one block takes in one pool**, the kernels' own (never a reservation over the block count).
+    /// **The bytes one block takes in one pool**, the kernels' own (never a reservation over the block count): the first
+    /// arena's, whose growable extent counts the extent's blocks ([`extent_blocks_for`]).
     fn pool_block_size(&self) -> usize;
+    /// **The bytes one block takes in arena `arena`** (arena order): [`Self::pool_block_size`] for every arena of an engine
+    /// whose arenas' blocks are one size (the hybrid and the dense engine); the `Stream` engine's indexer lanes take fewer.
+    /// Every range the device maps, gives back, resolves or copies in an arena is its blocks times this.
+    fn arena_block_size(&self, arena: usize) -> usize {
+        let _ = arena;
+        self.pool_block_size()
+    }
+    /// **Every arena's buffer, arena order** (one a growable map of [`Self::pool_maps`] in the one-budget mode): the
+    /// attention pools' keys then values a layer ([`Self::kv_pools`]) unless the engine holds arenas past them.
+    fn arena_buffers(&self) -> Vec<&DeviceBuffer> {
+        self.kv_pools().into_iter().flatten().collect()
+    }
     /// The blocks the card's pool holds (the table hands out at most these).
     fn card_pool_blocks(&self) -> usize;
     /// The blocks mapped now from the pool's start.
@@ -583,13 +611,24 @@ pub(crate) fn store_extent_of(
 /// **Where `engine`'s blocks lie** ([`NvidiaResolve`]): its pools' addresses, its true block bytes, its card blocks, its
 /// store's chunks and its mapped frontier (every card block where its pool is fixed).
 pub(crate) fn resolve_of(engine: &(impl PoolEngine + ?Sized)) -> NvidiaResolve {
+    let pools: Vec<u64> = engine
+        .arena_buffers()
+        .into_iter()
+        .map(DeviceBuffer::address)
+        .collect();
+    let block = engine.pool_block_size();
+    let arena_block_bytes = if (0..pools.len()).all(|arena| engine.arena_block_size(arena) == block)
+    {
+        Vec::new()
+    } else {
+        (0..pools.len())
+            .map(|arena| engine.arena_block_size(arena) as u64)
+            .collect()
+    };
     NvidiaResolve {
-        pools: engine
-            .kv_pools()
-            .iter()
-            .flat_map(|sides| sides.map(DeviceBuffer::address))
-            .collect(),
-        block_bytes: engine.pool_block_size() as u64,
+        pools,
+        block_bytes: block as u64,
+        arena_block_bytes,
         resident: u32::try_from(engine.card_pool_blocks()).unwrap_or(u32::MAX),
         store: engine.pool_store_spots(),
         pages: Vec::new(),
@@ -619,6 +658,49 @@ pub(crate) fn extent_bytes_for(engine: &(impl PoolEngine + ?Sized)) -> usize {
         .pool_maps()
         .first()
         .map_or(0, crate::driver::GrowableBuffer::extent_bytes)
+}
+
+/// **The bytes of one extent of `engine`'s pool in arena `arena`**: [`extent_bytes_for`] where the arena's blocks are the
+/// pool's ([`PoolEngine::pool_block_size`]), else the extent's blocks times the arena's block ([`extent_blocks_for`] times
+/// [`PoolEngine::arena_block_size`]): extent `i` of arena `a` is the bytes of the same blocks in every arena. An engine
+/// whose arenas' blocks differ chooses an extent whose blocks are whole granules in every arena (the `Stream` engine's
+/// `stream::stream_extent_blocks`), so no granule lies in two extents of any arena.
+pub(crate) fn arena_extent_bytes_for(engine: &(impl PoolEngine + ?Sized), arena: usize) -> usize {
+    arena_extent_bytes(
+        (extent_bytes_for(engine), extent_blocks_for(engine)),
+        engine.pool_block_size(),
+        engine.arena_block_size(arena),
+    )
+}
+
+/// [`arena_extent_bytes_for`] from its figures: the pool's extent `(bytes, blocks)` over blocks of `pool_block`, an arena
+/// of blocks of `arena_block`.
+#[must_use]
+pub(crate) const fn arena_extent_bytes(
+    (extent_bytes, extent_blocks): (usize, usize),
+    pool_block: usize,
+    arena_block: usize,
+) -> usize {
+    if arena_block == pool_block {
+        extent_bytes
+    } else {
+        extent_blocks * arena_block
+    }
+}
+
+/// **The byte range of extent `index` in an arena of extents of `extent` bytes**, cut at its reservation of `reserved`
+/// bytes; `None` past it or without extents.
+#[must_use]
+pub(crate) fn extent_range_in(
+    extent: usize,
+    index: u32,
+    reserved: usize,
+) -> Option<(usize, usize)> {
+    if extent == 0 {
+        return None;
+    }
+    let from = (index as usize).checked_mul(extent)?;
+    (from < reserved).then(|| (from, extent.min(reserved - from)))
 }
 
 /// **A one-budget pool's extent over blocks of `block` bytes**, `(bytes, blocks)`: the whole granules of `granule` bytes
@@ -846,14 +928,14 @@ impl<E: PoolEngine + ?Sized> NvidiaPoolDevice<'_, E> {
         transfer.with_queue(compute, &self.resolve, call)
     }
 
-    /// The byte range of extent `index` in a pool, cut at the pool's reservation; `None` past it or without extents.
-    fn extent_range(&self, index: u32, reserved: usize) -> Option<(usize, usize)> {
-        let bytes = extent_bytes_for(&*self.engine);
-        if bytes == 0 {
-            return None;
-        }
-        let from = (index as usize).checked_mul(bytes)?;
-        (from < reserved).then(|| (from, bytes.min(reserved - from)))
+    /// The byte range of extent `index` in arena `arena`, cut at the arena's reservation; `None` past it or without
+    /// extents ([`arena_extent_bytes_for`]).
+    fn extent_range(&self, arena: usize, index: u32, reserved: usize) -> Option<(usize, usize)> {
+        extent_range_in(
+            arena_extent_bytes_for(&*self.engine, arena),
+            index,
+            reserved,
+        )
     }
 
     /// The bytes of the scratch block a padded graph row writes (the block after the card's blocks), `None` for an engine
@@ -886,10 +968,10 @@ impl<E: PoolEngine + ?Sized> NvidiaPoolDevice<'_, E> {
         for arena in 0..self.engine.pool_maps().len() {
             let reserved = self.engine.pool_maps()[arena].reserved();
             let (from, _) = self
-                .extent_range(first, reserved)
+                .extent_range(arena, first, reserved)
                 .ok_or(NvidiaRefusal::InvalidCall("an extent past the pool"))?;
             let (last, last_len) = self
-                .extent_range(end_extent.saturating_sub(1).max(first), reserved)
+                .extent_range(arena, end_extent.saturating_sub(1).max(first), reserved)
                 .ok_or(NvidiaRefusal::InvalidCall("an extent past the pool"))?;
             let to = last + last_len;
             let pool = &mut self.engine.pool_maps_mut()[arena];
@@ -1059,21 +1141,29 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
         let host_extents = resolve.store.as_ref().map_or(0, |store| {
             store.layout.slots.div_ceil(store.layout.chunk_slots.max(1))
         });
+        // an arena past the layers' keys and values (the `Stream` engine's indexer lane of layer `l`) is a part of the
+        // layer's key half, as the host prices it
+        let sides = 2 * self.engine.kv_pools().len();
         resolve
             .pools
             .iter()
             .enumerate()
             .map(|(arena, &base)| {
-                let layer = u32::try_from(arena / 2).unwrap_or(u32::MAX);
+                let layer = u32::try_from(if arena < sides {
+                    arena / 2
+                } else {
+                    arena - sides
+                })
+                .unwrap_or(u32::MAX);
                 ArenaGeometry {
-                    kind: if arena % 2 == 0 {
+                    kind: if arena >= sides || arena % 2 == 0 {
                         ArenaKind::Key { layer }
                     } else {
                         ArenaKind::Value { layer }
                     },
                     base: DeviceAddr(base),
-                    block_bytes: resolve.block_bytes,
-                    extent_bytes: extent_bytes_for(&*self.engine) as u64,
+                    block_bytes: resolve.block_of(arena),
+                    extent_bytes: arena_extent_bytes_for(&*self.engine, arena) as u64,
                     extents: u32::try_from(extents).unwrap_or(u32::MAX),
                     host_extents: u32::try_from(host_extents).unwrap_or(u32::MAX),
                     // the block a padded graph row's key and value go to, right after the card's blocks, mapped at the
@@ -1158,7 +1248,7 @@ impl<E: PoolEngine + ?Sized> PoolArena for NvidiaPoolDevice<'_, E> {
         let mut freed = 0;
         for arena in 0..self.engine.pool_maps().len() {
             let reserved = self.engine.pool_maps()[arena].reserved();
-            let Some((from, len)) = self.extent_range(index, reserved) else {
+            let Some((from, len)) = self.extent_range(arena, index, reserved) else {
                 return Ok(false);
             };
             if holds_scratch(from, len, scratch) {
@@ -1249,7 +1339,7 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
             });
         }
         let resolve = &self.resolve;
-        let pools = self.engine.kv_pools();
+        let pools = self.engine.arena_buffers();
         let engine = &*self.engine;
         let stream = engine.pool_stream();
         let range = |_| NvidiaRefusal::InvalidCall("a copy past its pool or its store chunk");
@@ -1268,7 +1358,11 @@ impl<E: PoolEngine + ?Sized> ComputeOrder for NvidiaPoolDevice<'_, E> {
             };
             let pool = |arena: usize, at: u64| {
                 let at = usize::try_from(at).map_err(|_| NvidiaRefusal::TooLarge)?;
-                pools[arena / 2][arena % 2].view(at, bytes).map_err(range)
+                pools
+                    .get(arena)
+                    .ok_or(NvidiaRefusal::InvalidCall("a copy past the pools"))?
+                    .view(at, bytes)
+                    .map_err(range)
             };
             match (source, target) {
                 (
@@ -1413,6 +1507,7 @@ mod tests {
                 .map(|arena| (arena + 1) << 32)
                 .collect(),
             block_bytes: bytes,
+            arena_block_bytes: Vec::new(),
             resident,
             store: Some(StoreSpots {
                 layout,
@@ -2029,6 +2124,7 @@ mod tests {
                 .map(|arena| (arena + 1) << 32)
                 .collect(),
             block_bytes: bytes,
+            arena_block_bytes: Vec::new(),
             resident: card,
             store: None,
             pages: Vec::new(),
@@ -2183,7 +2279,7 @@ mod tests {
         let reserved = device.engine.pool_maps()[0].reserved();
         for n in 1..=extents.extents {
             let (from, len) = device
-                .extent_range(u32::try_from(n - 1).expect("an index"), reserved)
+                .extent_range(0, u32::try_from(n - 1).expect("an index"), reserved)
                 .expect("an extent in the reservation");
             assert_eq!(len, 6 << 20, "extent {n}: whole");
             assert!(

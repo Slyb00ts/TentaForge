@@ -522,6 +522,8 @@ pub fn tables() -> PluginTables {
         ),
         prefix_transfer: OptionalApiTable::present(model_tables::prefix_transfer_table()),
         batched_prefill: OptionalApiTable::present(model_tables::batched_prefill_table()),
+        // ABI 72 group 48: one seat's prompt chunks in one word, joined into wide passes by the Stream engine
+        prompt_chunk_run: OptionalApiTable::present(model_tables::prompt_chunk_run_table()),
         model_encode: OptionalApiTable::present(crate::plugin::encode::model_encode_table()),
         compute_precision: OptionalApiTable::present(model_tables::compute_precision_table()),
         speech_window: OptionalApiTable::present(crate::plugin::speech::speech_window_table()),
