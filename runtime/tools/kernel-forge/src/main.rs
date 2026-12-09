@@ -2448,6 +2448,22 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         host: "backends/amd/src/kernels/qwen.rs",
         constant: "GEMM_Q4_BLOCK_BYTES",
     },
+    // **The one-row products the stream read folds into** (the decode fusion series): a fold key's columns are a
+    // workgroup's rows.
+    HostGeometry {
+        source: "q8_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/stream_layer.rs",
+        constant: "FOLD_GROUP_ROWS",
+    },
+    HostGeometry {
+        source: "bf16_gemm_f16_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/stream_layer.rs",
+        constant: "FOLD_GROUP_ROWS",
+    },
     // **The routed experts' one-row forms** (the decode fusion series): a workgroup's rows and a super-block's bytes.
     HostGeometry {
         source: "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
@@ -4852,6 +4868,23 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::rerank::CANDIDATE_SHIFT_ARGUMENT as u64,
             host: "backends/amd/src/kernels/rerank.rs",
             constant: "RERANK_CANDIDATE_SHIFT_ARGUMENT",
+        },
+        // The stream read's fold in the one-row `Q8_0` and BF16 products (`gemm_q8::stream_fold`): where it reads its
+        // word and which operation each code names.
+        HostConstant {
+            generated: kernels::gemm_q8::STREAM_FOLD_ARGUMENT as u64,
+            host: "backends/amd/src/kernels/product.rs",
+            constant: "STREAM_FOLD_ARGUMENT",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemm_q8::STREAM_FOLD_SILU),
+            host: "backends/amd/src/kernels/product.rs",
+            constant: "STREAM_FOLD_SILU",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemm_q8::STREAM_FOLD_MIX),
+            host: "backends/amd/src/kernels/product.rs",
+            constant: "STREAM_FOLD_MIX",
         },
         HostConstant {
             generated: kernels::rerank::SLICE_ARGUMENT as u64,

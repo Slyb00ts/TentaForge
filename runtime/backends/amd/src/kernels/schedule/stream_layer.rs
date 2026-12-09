@@ -24,7 +24,7 @@ use std::io;
 
 use tenta_core_types::ModelShape;
 
-use crate::kernels::program::Dispatch;
+use crate::kernels::program::{Dispatch, Program};
 use crate::kernels::qwen::{DispatchRunner, allocation_bytes};
 use crate::kernels::stream::{
     FusedWrite, NormStrides, Operand, Quartered, STREAM_OP_BROADCAST, STREAM_OP_MIX,
@@ -40,6 +40,10 @@ const MIX_ROWS_MULTIPLE: usize = 128;
 /// **The most planes a layer's mixer output is cut into** (`product::contraction_slices` of a 2,048-row plane of 4,096
 /// columns: two); a plane cut into more writes `hidden` whole.
 pub(crate) const MIXER_SLICES: usize = 2;
+
+/// **The rows a one-row product's workgroup writes** (`gemm_q8::stream_fold`'s key): a fold key answers this many
+/// columns.
+pub(super) const FOLD_GROUP_ROWS: usize = 32;
 
 /// **The rows the stream's buffers are cut for**: every row a pass of the engine can carry (its prompt pass, a batched
 /// step of the seats, a verify pass).
@@ -91,6 +95,10 @@ pub(crate) struct StreamLayout {
     pub(crate) zeros: u64,
     /// The shared expert's gate logit (`f32`, one a row), written by the router.
     pub(crate) shared_logit: u64,
+    /// **The one-row read's fold counters** ([`FOLD_GROUP_ROWS`]): a read's `fold_words` words, its `down` product's
+    /// keys (`rank / 32`) then its `up` product's (`hidden / 32`), each back at zero when its product ends.
+    pub(crate) fold: u64,
+    pub(crate) fold_words: usize,
     /// The router's partials (`routed::ROUTE_E256_PARTIAL_BYTES` a row), written by `MoeRoutePartialsE256`.
     pub(crate) route_partials: u64,
     /// Values of a row's n-gram table rows (`table_heads · table_width`).
@@ -179,6 +187,8 @@ impl StreamLayout {
         let low_half = take(rows * rank * 2);
         let zeros = take(rows * hidden * 4);
         let shared_logit = take(rows * 4);
+        let fold_words = rank.div_ceil(FOLD_GROUP_ROWS) + hidden.div_ceil(FOLD_GROUP_ROWS);
+        let fold = take(reads * fold_words * 4);
         let route_partials = take(rows * super::routed::ROUTE_E256_PARTIAL_BYTES);
         let values = stream.table_heads * stream.table_width;
         let ngram_in = take(rows * values * 4);
@@ -221,6 +231,8 @@ impl StreamLayout {
             low_half,
             zeros,
             shared_logit,
+            fold,
+            fold_words,
             route_partials,
             values,
             ngram_in,
@@ -518,6 +530,57 @@ pub(super) fn read(
     x_half: Option<u64>,
     before: Option<PendingWrite>,
 ) -> io::Result<Vec<Dispatch>> {
+    read_folding(scratch, at, count, epsilon, x, x_half, before, true)
+}
+
+/// **Whether a product can run a fold at its end** ([`fold`]): one dispatch of a one-row `Q8_0` or BF16 product.
+fn foldable(products: &[Dispatch]) -> bool {
+    matches!(
+        products,
+        [product] if matches!(product.program, Program::Q8GemmF16T1 | Program::Bf16GemmF16T1)
+    )
+}
+
+/// **The fold word of a one-row product** (`gemm_q8::stream_fold`): its counters, `out` and its half form, the normed
+/// rows `c`, the fold, the waves a key waits for (every wave of `keyed` workgroups), the fold's width and the row groups
+/// a key stands for.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fold(
+    product: &mut Dispatch,
+    counters: u64,
+    out: u64,
+    half: Option<u64>,
+    c: u64,
+    operation: u64,
+    keyed: usize,
+    width: usize,
+    groups: usize,
+) {
+    let waves = usize::from(product.program.threads()) / 32;
+    let at = crate::kernels::product::STREAM_FOLD_ARGUMENT;
+    product.arguments.extend([
+        (at, counters),
+        (at + 0x08, out),
+        (at + 0x10, half.unwrap_or(0)),
+        (at + 0x18, c),
+        (at + 0x20, operation | (((keyed * waves) as u64) << 32)),
+        (at + 0x28, width as u64 | ((groups as u64) << 32)),
+    ]);
+}
+
+/// [`read`], its `silu` run by the `down` product's last waves and its mean by the `up` product's where `folds` and the
+/// pass is one row of the one-row products (`gemm_q8::stream_fold`: `StreamOps`' bits, two launches fewer a read).
+#[allow(clippy::too_many_arguments)]
+fn read_folding(
+    scratch: &StreamScratch,
+    at: &ReadAt<'_>,
+    count: usize,
+    epsilon: f32,
+    x: u64,
+    x_half: Option<u64>,
+    before: Option<PendingWrite>,
+    folds: bool,
+) -> io::Result<Vec<Dispatch>> {
     let l = scratch.layout;
     if let Some(write) = before
         && (write.count != count || !(1..=l.slices).contains(&write.slices))
@@ -592,34 +655,81 @@ pub(super) fn read(
             l.width,
         ));
     }
-    plan.extend((at.down)(scratch.at(l.half), scratch.at(l.mix)));
-    plan.push(
-        ops(
-            STREAM_OP_SILU,
+    let counters = scratch.at(l.fold) + (at.read * l.fold_words * 4) as u64;
+    let up_counters = counters + (l.rank.div_ceil(FOLD_GROUP_ROWS) * 4) as u64;
+    let mut down = (at.down)(scratch.at(l.half), scratch.at(l.mix));
+    // a key of the `down` product is its row group, met by every slice's workgroup of it
+    let folds_silu = folds && flat && foldable(&down);
+    if folds_silu {
+        fold(
+            &mut down[0],
+            counters,
+            scratch.at(l.low),
+            Some(scratch.at(l.low_half)),
+            0,
+            crate::kernels::product::STREAM_FOLD_SILU,
+            at.slices,
             l.rank,
-            count,
-            Operand::new(scratch.at(l.low), l.rank),
-            Operand::new(scratch.at(l.mix), at.mix_columns),
-            Operand::default(),
-            Operand::default(),
-            [0; 3],
-        )
-        .map(|dispatch| {
-            let dispatch = dispatch.with_slices(at.slices as u32, l.mix_slice as u32);
-            if flat {
-                dispatch.with_flat_half(scratch.at(l.low_half))
-            } else {
-                dispatch
-            }
-        })
-        .and_then(|dispatch| dispatch.mixed())
-        .map_err(refused)?,
-    );
+            u32::MAX as usize,
+        );
+    }
+    plan.extend(down);
+    if !folds_silu {
+        plan.push(
+            ops(
+                STREAM_OP_SILU,
+                l.rank,
+                count,
+                Operand::new(scratch.at(l.low), l.rank),
+                Operand::new(scratch.at(l.mix), at.mix_columns),
+                Operand::default(),
+                Operand::default(),
+                [0; 3],
+            )
+            .map(|dispatch| {
+                let dispatch = dispatch.with_slices(at.slices as u32, l.mix_slice as u32);
+                if flat {
+                    dispatch.with_flat_half(scratch.at(l.low_half))
+                } else {
+                    dispatch
+                }
+            })
+            .and_then(|dispatch| dispatch.mixed())
+            .map_err(refused)?,
+        );
+    }
     if !flat {
         plan.push((at.half)(scratch.at(l.low_half), scratch.at(l.low), l.rank));
     }
     // the `up` product's output lands over the quarter rows, which nothing reads past the half form above
-    plan.extend((at.up)(scratch.at(l.low_half), scratch.at(l.quarter)));
+    let mut up = (at.up)(scratch.at(l.low_half), scratch.at(l.quarter));
+    // a key of the `up` product is a row group of one branch, met by the four branches' workgroups of it
+    let folds_mix = folds
+        && flat
+        && foldable(&up)
+        && l.branches == 4
+        && l.hidden.is_multiple_of(FOLD_GROUP_ROWS)
+        && !up[0]
+            .arguments
+            .iter()
+            .any(|&(word, _)| word == crate::kernels::product::SLICE_ARGUMENT);
+    if folds_mix {
+        fold(
+            &mut up[0],
+            up_counters,
+            x,
+            x_half,
+            scratch.at(l.normed),
+            crate::kernels::product::STREAM_FOLD_MIX,
+            l.branches,
+            l.hidden,
+            l.hidden / FOLD_GROUP_ROWS,
+        );
+    }
+    plan.extend(up);
+    if folds_mix {
+        return Ok(plan);
+    }
     plan.push(
         ops(
             STREAM_OP_MIX,

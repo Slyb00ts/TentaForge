@@ -411,6 +411,9 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
             out.label(&format!(".Lnomirror{tile}"));
         }
     }
+    if flat {
+        super::gemm_q8::stream_fold(&mut out, rows_per_group);
+    }
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");
     out.finish()

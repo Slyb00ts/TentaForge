@@ -631,6 +631,15 @@ pub fn pass_width_admitted(count: usize) -> std::io::Result<()> {
 /// the slices' count as a shift in the word's low half, the bytes between two slices' outputs in its high half.
 pub const SLICE_ARGUMENT: usize = 0x80;
 
+/// **Where a one-row `Q8_0` or BF16 product reads the stream read's fold** (`kernel-forge`'s
+/// `gemm_q8::STREAM_FOLD_ARGUMENT`): the counters (zero: none), the output, its half form and the normed rows, then the
+/// fold and the waves a key waits for, then the width and the row groups a key stands for.
+pub const STREAM_FOLD_ARGUMENT: usize = 136;
+/// The fold that writes `silu` of the `down`-and-inject product's rank columns (`OP_SILU`'s bits).
+pub const STREAM_FOLD_SILU: u64 = 1;
+/// The fold that writes the branches' gated mean of the `up` product (`OP_MIX`'s bits).
+pub const STREAM_FOLD_MIX: u64 = 2;
+
 /// The most slices a contraction is cut into, as a shift: sixteen.
 pub const MOST_SLICES_SHIFT: u32 = 4;
 

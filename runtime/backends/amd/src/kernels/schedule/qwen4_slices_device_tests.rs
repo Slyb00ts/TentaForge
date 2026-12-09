@@ -62,13 +62,19 @@ struct Weights {
 }
 
 fn weights(kind: Kind, seed: u64) -> Weights {
+    shaped(kind, seed, ROWS, REAL_ROWS, COLUMNS)
+}
+
+/// [`weights`] of `rows` rows (`real_rows` of them real) over `columns`.
+fn shaped(kind: Kind, seed: u64, rows: usize, real_rows: usize, columns: usize) -> Weights {
+    let steps = columns / 256;
     let block = crate::kernels::resident::kernel_block_bytes(kind);
-    let mut bytes = vec![0_u8; ROWS * STEPS * block];
-    let mut values = vec![0.0_f64; ROWS * COLUMNS];
+    let mut bytes = vec![0_u8; rows * steps * block];
+    let mut values = vec![0.0_f64; rows * columns];
     let mut index = 0;
-    for row in 0..REAL_ROWS {
-        for step in 0..STEPS {
-            let at = interleaved(row, step, STEPS, block);
+    for row in 0..real_rows {
+        for step in 0..steps {
+            let at = interleaved(row, step, steps, block);
             let out = &mut bytes[at..at + block];
             match kind {
                 Kind::Q8 => {
@@ -84,7 +90,7 @@ fn weights(kind: Kind, seed: u64) -> Weights {
                         index += 1;
                         let code = (unit(seed ^ 0x55, index) * 127.0) as i8;
                         out[16 + element] = (code as u8) ^ 0x80;
-                        values[row * COLUMNS + 256 * step + element] =
+                        values[row * columns + 256 * step + element] =
                             f16_to_f64(scales[element / 32]) * f64::from(code);
                     }
                 }
@@ -95,7 +101,7 @@ fn weights(kind: Kind, seed: u64) -> Weights {
                         let bits = (value.to_bits() >> 16) as u16;
                         let at = tenta_execution_artifact::bf16_resident_offset(element);
                         out[at..at + 2].copy_from_slice(&bits.to_le_bytes());
-                        values[row * COLUMNS + 256 * step + element] =
+                        values[row * columns + 256 * step + element] =
                             f64::from(f32::from_bits(u32::from(bits) << 16));
                     }
                 }
@@ -106,9 +112,9 @@ fn weights(kind: Kind, seed: u64) -> Weights {
     let plane = Plane {
         offset: 0,
         scales: 0,
-        rows: ROWS,
-        groups: REAL_ROWS.div_ceil(INTERLEAVE),
-        columns: COLUMNS,
+        rows,
+        groups: real_rows.div_ceil(INTERLEAVE),
+        columns,
         kind,
         bytes: bytes.len(),
         block_bytes: block,
@@ -688,4 +694,176 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
     println!(
         "qwen4-shared activation rows={count} slices={slices} worst={worst:.3e} alone_equal=true"
     );
+}
+
+/// **The stream read's folds answer the launches they replace** (the decode fusion series, step 4): at one row, the
+/// `down`-and-inject product with its `silu` folded against the product then `OP_SILU` (the rank columns and their half
+/// form, over the plane's sixteen slices), and the `up` product with the branches' mean folded against the product then
+/// `OP_MIX` (`x` and its half form), for the `Q8_0` and the BF16 planes; each fold twice, and its counters back at zero.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_stream_read_folds_answer_the_unfolded_bits() {
+    use super::stream_layer::{FOLD_GROUP_ROWS, fold};
+    use crate::kernels::product::{STREAM_FOLD_MIX, STREAM_FOLD_SILU};
+    use crate::kernels::stream::STREAM_OP_MIX;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let width = BRANCHES * HIDDEN;
+    let allocate = |runner: &DispatchRunner, bytes: usize| {
+        runner
+            .allocate_device(bytes.max(256) as u64)
+            .expect("a buffer")
+    };
+    let halves = |buffer: &MemoryBuffer, count: usize| {
+        let mut bytes = vec![0_u8; 2 * count];
+        buffer.read(0, &mut bytes).expect("the halves read");
+        bytes
+    };
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+    let row: Vec<f32> = (0..COLUMNS).map(|index| unit(29, index) * 2.0).collect();
+    let row = device(&mut runner, &floats(&row));
+    let half_row = allocate(&runner, 16 * COLUMNS * 2);
+    let low: Vec<f32> = (0..RANK).map(|index| unit(31, index)).collect();
+    let low = device(&mut runner, &floats(&low));
+    let low_half = allocate(&runner, 16 * RANK * 2);
+    runner
+        .submit(&[
+            half(half_row.va(), row.va(), COLUMNS, 1),
+            half(low_half.va(), low.va(), RANK, 1),
+        ])
+        .expect("the half rows");
+    let normed: Vec<f32> = (0..width).map(|index| unit(37, index) * 3.0).collect();
+    let normed = device(&mut runner, &floats(&normed));
+    let counters = allocate(&runner, 4_096);
+    let zeroed = |counters: &MemoryBuffer| {
+        counters
+            .read_f32(0, 1_024)
+            .expect("the counters")
+            .iter()
+            .all(|word| word.to_bits() == 0)
+    };
+    for (kind, seed) in [(Kind::Q8, 3), (Kind::Bf16, 5)] {
+        // `silu` of the `down` product's rank columns
+        let down = weights(kind, seed);
+        let shift = contraction_slices(&down.plane);
+        let slices = 1_usize << shift;
+        let mix_slice = MOST * ROWS;
+        let down_bytes = device(&mut runner, &down.bytes);
+        let mix = allocate(&runner, slices * mix_slice * 4);
+        let product = || {
+            let mut product = gemm(&down.plane, mix.va(), half_row.va(), down_bytes.va(), 1);
+            slice_contraction(&mut product, shift, (mix_slice * 4) as u32);
+            product
+        };
+        let (low_a, low_half_a) = (allocate(&runner, RANK * 4), allocate(&runner, RANK * 2));
+        let silu = ops(
+            STREAM_OP_SILU,
+            RANK,
+            1,
+            Operand::new(low_a.va(), RANK),
+            Operand::new(mix.va(), ROWS),
+            Operand::default(),
+            Operand::default(),
+            [0; 3],
+        )
+        .map(|dispatch| {
+            dispatch
+                .with_slices(slices as u32, mix_slice as u32)
+                .with_flat_half(low_half_a.va())
+        })
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("SiLU");
+        runner.submit(&[product(), silu]).expect("unfolded SiLU");
+        let (low_a, low_half_a) = (
+            low_a.read_f32(0, RANK).expect("read"),
+            halves(&low_half_a, RANK),
+        );
+        for round in 0..2 {
+            let (low_b, low_half_b) = (allocate(&runner, RANK * 4), allocate(&runner, RANK * 2));
+            let mut folded = product();
+            fold(
+                &mut folded,
+                counters.va(),
+                low_b.va(),
+                Some(low_half_b.va()),
+                0,
+                STREAM_FOLD_SILU,
+                slices,
+                RANK,
+                u32::MAX as usize,
+            );
+            runner.submit(&[folded]).expect("folded SiLU");
+            assert!(
+                same(&low_a, &low_b.read_f32(0, RANK).expect("read")),
+                "{kind:?} round {round}: the folded SiLU is not OP_SILU's"
+            );
+            assert_eq!(
+                low_half_a,
+                halves(&low_half_b, RANK),
+                "{kind:?} round {round}: the folded SiLU's half form is not OP_SILU's"
+            );
+            assert!(
+                zeroed(&counters),
+                "{kind:?} round {round}: a SiLU key's counter stayed"
+            );
+        }
+        // the branches' mean of the `up` product
+        let up = shaped(kind, seed + 10, width, width, RANK);
+        assert_eq!(
+            contraction_slices(&up.plane),
+            0,
+            "{kind:?}: the up plane is whole"
+        );
+        let up_bytes = device(&mut runner, &up.bytes);
+        let quarter = allocate(&runner, width * 4);
+        let product = || gemm(&up.plane, quarter.va(), low_half.va(), up_bytes.va(), 1);
+        let (x_a, x_half_a) = (allocate(&runner, HIDDEN * 4), allocate(&runner, HIDDEN * 2));
+        let mean = ops(
+            STREAM_OP_MIX,
+            HIDDEN,
+            1,
+            Operand::new(x_a.va(), HIDDEN),
+            Operand::new(quarter.va(), width),
+            Operand::default(),
+            Operand::new(normed.va(), width),
+            [0; 3],
+        )
+        .map(|dispatch| dispatch.with_flat_half(x_half_a.va()))
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("the mean");
+        runner.submit(&[product(), mean]).expect("unfolded mean");
+        let (x_a, x_half_a) = (
+            x_a.read_f32(0, HIDDEN).expect("read"),
+            halves(&x_half_a, HIDDEN),
+        );
+        for round in 0..2 {
+            let (x_b, x_half_b) = (allocate(&runner, HIDDEN * 4), allocate(&runner, HIDDEN * 2));
+            let mut folded = product();
+            fold(
+                &mut folded,
+                counters.va() + 512,
+                x_b.va(),
+                Some(x_half_b.va()),
+                normed.va(),
+                STREAM_FOLD_MIX,
+                BRANCHES,
+                HIDDEN,
+                HIDDEN / FOLD_GROUP_ROWS,
+            );
+            runner.submit(&[folded]).expect("folded mean");
+            assert!(
+                same(&x_a, &x_b.read_f32(0, HIDDEN).expect("read")),
+                "{kind:?} round {round}: the folded mean is not OP_MIX's"
+            );
+            assert_eq!(
+                x_half_a,
+                halves(&x_half_b, HIDDEN),
+                "{kind:?} round {round}: the folded mean's half form is not OP_MIX's"
+            );
+            assert!(
+                zeroed(&counters),
+                "{kind:?} round {round}: a mean key's counter stayed"
+            );
+        }
+        println!("qwen4-stream-folds {kind:?} slices={slices} silu_equal=true mean_equal=true");
+    }
 }

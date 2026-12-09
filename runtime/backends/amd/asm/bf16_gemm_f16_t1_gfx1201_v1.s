@@ -534,6 +534,254 @@
         global_store_dwordx4 v66, v[56:59], s[34:35] offset:16
         s_mov_b32 exec_lo, s36
 .Lnomirror0:
+        // the stream read's fold: s[48:49] counters, s[50:51] out, s[52:53] its half form, s[54:55] c,
+        // s56 the fold, s57 the waves a key waits for, s58 the width, s59 the groups a key stands for
+        s_load_dwordx8 s[48:55], s[0:1], 0x88
+        s_load_dwordx4 s[56:59], s[0:1], 0xa8
+        // the product's output, its first slice's plane
+        s_load_dwordx2 s[60:61], s[0:1], 0x0
+        s_wait_kmcnt 0x0
+        s_cmp_eq_u64 s[48:49], 0
+        s_cbranch_scc1 .Lfolded
+        s_mov_b32 s62, s16
+.Lfold_key:
+        s_cmp_ge_u32 s62, s59
+        s_cbranch_scc0 .Lfold_keyed
+        s_sub_u32 s62, s62, s59
+        s_branch .Lfold_key
+.Lfold_keyed:
+        s_mul_i32 s63, s62, 32
+        s_cmp_ge_u32 s63, s58
+        s_cbranch_scc1 .Lfolded
+        // this wave's rows are in the level-two cache before it announces itself
+        s_wait_storecnt 0x0
+        s_mov_b32 exec_lo, 1
+        s_lshl_b32 s64, s62, 2
+        v_mov_b32 v5, s64
+        v_mov_b32 v6, 1
+        global_atomic_add_u32 v7, v5, v6, s[48:49] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_readfirstlane_b32 s64, v7
+        s_add_u32 s64, s64, 1
+        s_cmp_lg_u32 s64, s57
+        s_cbranch_scc1 .Lfolded
+        // the last: the counter back to zero for the next product, every other wave is past it
+        v_mov_b32 v6, 0
+        global_store_dword v5, v6, s[48:49] scope:SCOPE_DEV
+        s_mov_b32 exec_lo, -1
+        v_and_b32 v8, 31, v0
+        v_add_u32 v8, s63, v8
+        v_cmp_gt_u32 vcc_lo, s58, v8
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        v_lshlrev_b32 v9, 2, v8
+        // StreamOps keeps single-precision denormals; this product flushes them
+        s_denorm_mode 0xf
+        s_cmp_eq_u32 s56, 2
+        s_cbranch_scc1 .Lfold_mix
+        // SiLU: the slices' planes (s38 their count as a shift, s39 the bytes between two), all issued, then
+        // added in ascending order
+        s_lshl_b32 s65, 1, s38
+        v_mov_b32 v6, v9
+        global_load_dword v10, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 1
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v11, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 2
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v12, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 3
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v13, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 4
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v14, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 5
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v15, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 6
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v16, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 7
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v17, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 8
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v18, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 9
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v19, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 10
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v20, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 11
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v21, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 12
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v22, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 13
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v23, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 14
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v24, v6, s[60:61] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 15
+        s_cbranch_scc0 .Lfold_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v25, v6, s[60:61] scope:SCOPE_DEV
+.Lfold_loaded:
+        s_wait_loadcnt 0x0
+        s_cmp_gt_u32 s65, 1
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v11
+        s_cmp_gt_u32 s65, 2
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v12
+        s_cmp_gt_u32 s65, 3
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v13
+        s_cmp_gt_u32 s65, 4
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v14
+        s_cmp_gt_u32 s65, 5
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v15
+        s_cmp_gt_u32 s65, 6
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v16
+        s_cmp_gt_u32 s65, 7
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v17
+        s_cmp_gt_u32 s65, 8
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v18
+        s_cmp_gt_u32 s65, 9
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v19
+        s_cmp_gt_u32 s65, 10
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v20
+        s_cmp_gt_u32 s65, 11
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v21
+        s_cmp_gt_u32 s65, 12
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v22
+        s_cmp_gt_u32 s65, 13
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v23
+        s_cmp_gt_u32 s65, 14
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v24
+        s_cmp_gt_u32 s65, 15
+        s_cbranch_scc0 .Lfold_summed
+        v_add_f32 v10, v10, v25
+.Lfold_summed:
+        v_mul_f32 v5, 0xbfb8aa3b, v10
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v6, v5
+        s_nop 1
+        v_mul_f32 v4, v10, v6
+        global_store_dword v9, v4, s[50:51]
+        s_cmp_eq_u64 s[52:53], 0
+        s_cbranch_scc1 .Lfold_silu_half
+        v_cvt_f16_f32 v24, v4
+        v_and_b32 v25, 1, v8
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v8, 1, 1
+        v_and_b32 v27, -4, v8
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[52:53]
+.Lfold_silu_half:
+        s_branch .Lfolded
+.Lfold_mix:
+        // the mean: each branch's sigmoid gate times its normed branch, from the first, then a quarter
+        s_mul_i32 s66, s58, 0
+        v_add_u32 v6, s66, v8
+        v_lshlrev_b32 v6, 2, v6
+        global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
+        global_load_dword v4, v6, s[54:55] scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v7, v5, v4
+        s_mul_i32 s66, s58, 1
+        v_add_u32 v6, s66, v8
+        v_lshlrev_b32 v6, 2, v6
+        global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
+        global_load_dword v4, v6, s[54:55] scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        s_mul_i32 s66, s58, 2
+        v_add_u32 v6, s66, v8
+        v_lshlrev_b32 v6, 2, v6
+        global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
+        global_load_dword v4, v6, s[54:55] scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        s_mul_i32 s66, s58, 3
+        v_add_u32 v6, s66, v8
+        v_lshlrev_b32 v6, 2, v6
+        global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV
+        global_load_dword v4, v6, s[54:55] scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v5, v5, v4
+        v_add_f32 v7, v7, v5
+        v_mul_f32 v7, 0x3e800000, v7
+        global_store_dword v9, v7, s[50:51]
+        s_cmp_eq_u64 s[52:53], 0
+        s_cbranch_scc1 .Lfold_mix_half
+        v_cvt_f16_f32 v24, v7
+        v_and_b32 v25, 1, v8
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v8, 1, 1
+        v_and_b32 v27, -4, v8
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[52:53]
+.Lfold_mix_half:
+.Lfolded:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0
         s_endpgm

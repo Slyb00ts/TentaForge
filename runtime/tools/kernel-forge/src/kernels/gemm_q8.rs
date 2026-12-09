@@ -36,6 +36,124 @@ const ACTIVATION_STEP_BYTES: usize = 256 * 2;
 /// half and the bytes between two slices' outputs in its high half; zero for a product whose contraction is one piece.
 pub const SLICE_ARGUMENT: usize = 0x80;
 
+/// **Where a one-row product reads the stream read's fold** (`0x88`): the counters (zero: no fold), the fold's output,
+/// its half form (`half_flat`'s order, zero: none) and the normed rows the mean reads; at `0xa8` the fold
+/// ([`STREAM_FOLD_SILU`] or [`STREAM_FOLD_MIX`]) and the waves a key's counter waits for; at `0xb0` the fold's width
+/// and the row groups a key stands for.
+pub const STREAM_FOLD_ARGUMENT: usize = 0x88;
+/// `low = silu(Σ slices)` of the `down`-and-inject product's rank columns, as `OP_SILU` sums and rounds them.
+pub const STREAM_FOLD_SILU: u32 = 1;
+/// `x = (Σ_b sigmoid(a_b) · c_b) · 1/4` of the `up` product's four branches, as `OP_MIX` rounds it.
+pub const STREAM_FOLD_MIX: u32 = 2;
+
+/// **The stream read's elementwise step, by the last wave to store a key's rows** (one row): a key is the product's row
+/// group modulo the groups it stands for (the `down` product's slices of a group meet on one key, the `up` product's
+/// four branches of 32 columns on another), its counter is back at zero for the next product, and the last wave runs
+/// the operation over the key's 32 columns with `StreamOps`' single-precision denormals, the slices and branches in
+/// its order. A product of more than one row, or without the word, skips it.
+pub(crate) fn stream_fold(out: &mut Source, group_rows: usize) {
+    assert_eq!(group_rows, 32, "a key's columns are one wave's lanes");
+    out.comment("the stream read's fold: s[48:49] counters, s[50:51] out, s[52:53] its half form, s[54:55] c,");
+    out.comment("s56 the fold, s57 the waves a key waits for, s58 the width, s59 the groups a key stands for");
+    out.line(&format!(
+        "s_load_dwordx8 s[48:55], s[0:1], {STREAM_FOLD_ARGUMENT:#x}"
+    ));
+    out.line(&format!(
+        "s_load_dwordx4 s[56:59], s[0:1], {:#x}",
+        STREAM_FOLD_ARGUMENT + 0x20
+    ));
+    out.comment("the product's output, its first slice's plane");
+    out.line("s_load_dwordx2 s[60:61], s[0:1], 0x0");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_cmp_eq_u64 s[48:49], 0");
+    out.line("s_cbranch_scc1 .Lfolded");
+    out.line("s_mov_b32 s62, s16");
+    out.label(".Lfold_key");
+    out.line("s_cmp_ge_u32 s62, s59");
+    out.line("s_cbranch_scc0 .Lfold_keyed");
+    out.line("s_sub_u32 s62, s62, s59");
+    out.line("s_branch .Lfold_key");
+    out.label(".Lfold_keyed");
+    out.line(&format!("s_mul_i32 s63, s62, {group_rows}"));
+    out.line("s_cmp_ge_u32 s63, s58");
+    out.line("s_cbranch_scc1 .Lfolded");
+    out.comment("this wave's rows are in the level-two cache before it announces itself");
+    out.line("s_wait_storecnt 0x0");
+    out.line("s_mov_b32 exec_lo, 1");
+    out.line("s_lshl_b32 s64, s62, 2");
+    out.line("v_mov_b32 v5, s64");
+    out.line("v_mov_b32 v6, 1");
+    out.line("global_atomic_add_u32 v7, v5, v6, s[48:49] th:TH_ATOMIC_RETURN scope:SCOPE_DEV");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_readfirstlane_b32 s64, v7");
+    out.line("s_add_u32 s64, s64, 1");
+    out.line("s_cmp_lg_u32 s64, s57");
+    out.line("s_cbranch_scc1 .Lfolded");
+    out.comment(
+        "the last: the counter back to zero for the next product, every other wave is past it",
+    );
+    out.line("v_mov_b32 v6, 0");
+    out.line("global_store_dword v5, v6, s[48:49] scope:SCOPE_DEV");
+    out.line("s_mov_b32 exec_lo, -1");
+    out.line("v_and_b32 v8, 31, v0");
+    out.line("v_add_u32 v8, s63, v8");
+    out.line("v_cmp_gt_u32 vcc_lo, s58, v8");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("v_lshlrev_b32 v9, 2, v8");
+    out.comment("StreamOps keeps single-precision denormals; this product flushes them");
+    out.line("s_denorm_mode 0xf");
+    out.line(&format!("s_cmp_eq_u32 s56, {STREAM_FOLD_MIX}"));
+    out.line("s_cbranch_scc1 .Lfold_mix");
+    out.comment("SiLU: the slices' planes (s38 their count as a shift, s39 the bytes between two), all issued, then");
+    out.comment("added in ascending order");
+    out.line("s_lshl_b32 s65, 1, s38");
+    out.line("v_mov_b32 v6, v9");
+    for slice in 0..16 {
+        if slice > 0 {
+            out.line(&format!("s_cmp_gt_u32 s65, {slice}"));
+            out.line("s_cbranch_scc0 .Lfold_loaded");
+            out.line("v_add_u32 v6, s39, v6");
+        }
+        out.line(&format!(
+            "global_load_dword v{}, v6, s[60:61] scope:SCOPE_DEV",
+            10 + slice
+        ));
+    }
+    out.label(".Lfold_loaded");
+    out.line("s_wait_loadcnt 0x0");
+    for slice in 1..16 {
+        out.line(&format!("s_cmp_gt_u32 s65, {slice}"));
+        out.line("s_cbranch_scc0 .Lfold_summed");
+        out.line(&format!("v_add_f32 v10, v10, v{}", 10 + slice));
+    }
+    out.label(".Lfold_summed");
+    super::stream::silu(out, 4, 10, 5);
+    out.line("global_store_dword v9, v4, s[50:51]");
+    super::stream::store_half_flat(out, 4, 8, 52, ".Lfold_silu_half");
+    out.line("s_branch .Lfolded");
+    out.label(".Lfold_mix");
+    out.comment("the mean: each branch's sigmoid gate times its normed branch, from the first, then a quarter");
+    for branch in 0..4 {
+        out.line(&format!("s_mul_i32 s66, s58, {branch}"));
+        out.line("v_add_u32 v6, s66, v8");
+        out.line("v_lshlrev_b32 v6, 2, v6");
+        out.line("global_load_dword v3, v6, s[60:61] scope:SCOPE_DEV");
+        out.line("global_load_dword v4, v6, s[54:55] scope:SCOPE_DEV");
+        out.line("s_wait_loadcnt 0x0");
+        super::stream::sigmoid(out, 5, 3, 6);
+        if branch == 0 {
+            out.line("v_mul_f32 v7, v5, v4");
+        } else {
+            out.line("v_mul_f32 v5, v5, v4");
+            out.line("v_add_f32 v7, v7, v5");
+        }
+    }
+    out.line("v_mul_f32 v7, 0x3e800000, v7");
+    out.line("global_store_dword v9, v7, s[50:51]");
+    super::stream::store_half_flat(out, 7, 8, 52, ".Lfold_mix_half");
+    out.label(".Lfolded");
+}
+
 /// **Reads the slices word and takes the slice from the workgroup's identifier** (`SLICE_ARGUMENT`): the low `shift`
 /// bits of the identifier name the slice (`s41`) and the rest is the identifier the program read before (`s14`).
 /// `s[38:39]` hold the word, `s40` is free after. A product of one slice reads a zero word and runs as it always did.
@@ -489,6 +607,9 @@ pub fn write_hoisted_grouped(
                 source + 7
             ));
         }
+    }
+    if flat {
+        stream_fold(&mut out, rows_per_group);
     }
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");

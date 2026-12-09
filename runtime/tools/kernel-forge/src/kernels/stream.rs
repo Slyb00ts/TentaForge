@@ -116,7 +116,7 @@ fn barrier(out: &mut Source) {
 }
 
 /// `result = sigmoid(value)` = `1 / (1 + 2^(-value * log2 e))`, `scratch` free.
-fn sigmoid(out: &mut Source, result: u32, value: u32, scratch: u32) {
+pub(crate) fn sigmoid(out: &mut Source, result: u32, value: u32, scratch: u32) {
     out.line(&format!("v_mul_f32 v{scratch}, {LOG2E_NEGATED}, v{value}"));
     out.line(&format!("v_exp_f32 v{scratch}, v{scratch}"));
     out.line("s_nop 1");
@@ -126,7 +126,7 @@ fn sigmoid(out: &mut Source, result: u32, value: u32, scratch: u32) {
 }
 
 /// `result = silu(value)` = `value * sigmoid(value)`, `scratch` and `scratch + 1` free.
-fn silu(out: &mut Source, result: u32, value: u32, scratch: u32) {
+pub(crate) fn silu(out: &mut Source, result: u32, value: u32, scratch: u32) {
     sigmoid(out, scratch + 1, value, scratch);
     out.line(&format!("v_mul_f32 v{result}, v{value}, v{}", scratch + 1));
 }
@@ -405,7 +405,7 @@ pub fn product() -> String {
 /// **The half form of one row's element**, `v{value}` at element `v{index}` of the row, into `s[{base}:{base}+1]` where
 /// that is not zero, in the single-token products' order (`half_flat`'s pack: each eight's elements 1 and 2, 5 and 6
 /// swapped). Takes `v24..v27`.
-fn store_half_flat(out: &mut Source, value: u32, index: u32, base: u32, skip: &str) {
+pub(crate) fn store_half_flat(out: &mut Source, value: u32, index: u32, base: u32, skip: &str) {
     out.line(&format!("s_cmp_eq_u64 s[{base}:{}], 0", base + 1));
     out.line(&format!("s_cbranch_scc1 {skip}"));
     out.line(&format!("v_cvt_f16_f32 v24, v{value}"));
