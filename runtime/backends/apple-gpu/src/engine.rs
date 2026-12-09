@@ -1517,7 +1517,10 @@ impl DenseEngine {
             && self.prompt_pipelines(seat, tokens.len())
             && self.ring_pipeline_ready(seat, chunk)
         {
-            return self.prefill_pipelined(device, arena, seat, tokens, chunk, pick);
+            let answer = self.prefill_pipelined(device, arena, seat, tokens, chunk, pick);
+            // the seat's rings promised for its own word again, on every answer (`SeatPool::ring_pipeline_ended`)
+            self.pool.ring_pipeline_ended(seat, chunk);
+            return answer;
         }
         let mut answers = None;
         for (index, pass) in tokens.chunks(chunk).enumerate() {
@@ -1551,12 +1554,13 @@ impl DenseEngine {
     }
 
     /// **A ring seat's pipelined prompt is ready** (a pool of one lane always is): its rings promised for the wide word
-    /// before any pass is on the device. A pool short of it runs the passes one at a time.
+    /// before any pass is on the device, the seat's word the pipeline's until it ended (`SeatPool::ring_pipeline`). A
+    /// pool short of it runs the passes one at a time.
     fn ring_pipeline_ready(&mut self, seat: usize, chunk: usize) -> bool {
         !self.pool.laned()
             || self
                 .pool
-                .ring_run(seat, PIPELINED_PROMPT_PASSES * chunk)
+                .ring_pipeline(seat, PIPELINED_PROMPT_PASSES * chunk)
                 .is_ok()
     }
 
@@ -1727,8 +1731,6 @@ impl DenseEngine {
             self.pool
                 .prompt_completed(failure.is_none() && matches!(answer, Some(Ok(_))));
         }
-        // the seat's rings promised for its own word again (never refused: a lowering asks no block)
-        let _ = self.pool.ring_run(seat, chunk);
         if !held_before {
             self.scratch.hold_dropped(false);
         }
@@ -1871,6 +1873,13 @@ impl DenseEngine {
         // amendment of 2026-12-05, decisions 4 and 6)
         self.pool
             .admit_ring_runs(infos.iter().map(|info| (info.seat, info.first, info.count)))?;
+        // **a decoding seat's rings are promised at the decode word** (`SeatPool::ring_runs`): a decode, verify or chained
+        // run lowers the promise once the rings' heads dropped there, a prompt chunk asks the prompt word's back, before
+        // any block is written, backed or mapped; a refused raise is an ordinary `BUSY` that changed no seat's word (a
+        // pipelined prompt's seat keeps the pipeline's wide word)
+        let worded: Vec<(usize, usize)> =
+            infos.iter().map(|info| (info.seat, info.count)).collect();
+        self.pool.ring_runs(&worded)?;
         let tokens: Vec<u32> = runs
             .iter()
             .flat_map(|&(_, run_tokens)| run_tokens.iter().copied())

@@ -1802,6 +1802,11 @@ pub trait ModelStepExecutor: fmt::Debug {
         false
     }
 
+    /// **The load fell: the next round is a coordinated probe** ([`load_fell`], 2026-12-09), and the probe's backoff
+    /// starts again, so the gate prices the new load by a verify round of its own instead of the verdict the old load
+    /// left (8 clients after 32 on one R9700 ran Gemma 4 31B plain at 213 tok/s where 8 alone drafted at 230 to 236).
+    fn reprobe(&mut self) {}
+
     /// **Whether the plain price has gone [`PLAIN_REFRESH_ROUNDS`] verify rounds without a new
     /// sample**: the round gate then runs one plain round, which measures it again.
     fn plain_price_stale(&self) -> bool {
@@ -3578,6 +3583,11 @@ pub struct AdapterModelStepExecutor {
     /// that does not pay costs a whole verify round of every seat (on Metal with eight clients on
     /// prose, one in sixteen rounds cost 9%).
     probe_backoff: usize,
+    /// **Rounds a probe the gate asked for because the load moved stays due** ([`ModelStepExecutor::reprobe`]): from the
+    /// next round over several seats, spent by the next verify pass, or given up after [`ROUND_PROBE_PLAIN_ROUNDS`]
+    /// rounds where no seat drafted (a drafter that proposes nothing). While due, no step rides the chain: a chained
+    /// step holds the next one prepared, and a drafter refuses its draft beside a chain in flight.
+    probe_now: usize,
     /// **Verify rounds over several seats since the last plain round** (the plain price's age,
     /// [`PLAIN_REFRESH_ROUNDS`]) and how many times longer than that the gate waits: doubled (to
     /// [`ROUND_PROBE_BACKOFF_MOST`]) while a refreshed plain price confirms the old one, one again
@@ -4116,6 +4126,7 @@ impl AdapterModelStepExecutor {
             round_committed: std::cell::Cell::new(0),
             last_verify_round: None,
             probe_backoff: 1,
+            probe_now: 0,
             verify_rounds_since_plain: 0,
             plain_refresh_backoff: 1,
             flushed_seconds: std::cell::Cell::new(0.0),
@@ -5092,6 +5103,10 @@ impl AdapterModelStepExecutor {
     /// start at the position the kept step already folded), and only greedy: a kept sampled pick is
     /// not adopted.
     fn chain_ready(&self, steps: &[BatchedStep]) -> bool {
+        // a probe the load's move asked for drafts first ([`Self::probe_now`])
+        if self.probe_now > 0 {
+            return false;
+        }
         let sampled_rides = self.rewinds
             && self.sampled_offered != Some(false)
             && self.chained_sampled_offered != Some(false);
@@ -7293,6 +7308,12 @@ impl AdapterModelStepExecutor {
         );
         self.plain_rounds_since_verify = count;
         self.probe_backoff = backoff;
+        // a verify pass over several seats is the probe the load's move asked for; a plain round leaves it due a while
+        self.probe_now = if verify && seats > 1 {
+            0
+        } else {
+            self.probe_now.saturating_sub(1)
+        };
     }
 
     /// **A plain step a verify pass ran and nobody took is committed to nothing**, with its row.
@@ -9066,8 +9087,15 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     fn round_probe_due(&self) -> bool {
         !self.timing_free_policy
             && self.last_seats > 1
-            && self.plain_rounds_since_verify
-                >= (ROUND_PROBE_PLAIN_ROUNDS * self.probe_backoff).max(self.probe_budget_rounds())
+            && (self.probe_now > 0
+                || self.plain_rounds_since_verify
+                    >= (ROUND_PROBE_PLAIN_ROUNDS * self.probe_backoff)
+                        .max(self.probe_budget_rounds()))
+    }
+
+    fn reprobe(&mut self) {
+        self.probe_now = ROUND_PROBE_PLAIN_ROUNDS;
+        self.probe_backoff = 1;
     }
 
     fn plain_price_stale(&self) -> bool {
@@ -13646,6 +13674,9 @@ pub struct SpeculationCounts {
     /// **Seats the gate let go** ([`SEAT_LET_GO_ROUNDS`] rounds in a row with no draft even at uncalibrated prices):
     /// they draft nothing more and stop feeding the drafter.
     pub gate_let_go: u64,
+    /// **Loads the gate probed again because they fell** ([`load_fell`]): a request joined a load half the most live
+    /// since the last re-probe, or less.
+    pub gate_reprobes: u64,
     /// Asks the drafter answered with no proposal (its context unknown for the seat, or the AMD ring pool dry:
     /// the seat has no ring). Those requests draft by prompt lookup.
     pub drafter_empty: u64,
@@ -13692,6 +13723,7 @@ impl SpeculationCounts {
                 .gate_table_plain
                 .saturating_sub(earlier.gate_table_plain),
             gate_let_go: self.gate_let_go.saturating_sub(earlier.gate_let_go),
+            gate_reprobes: self.gate_reprobes.saturating_sub(earlier.gate_reprobes),
             drafter_empty: self.drafter_empty.saturating_sub(earlier.drafter_empty),
             lanes: self.lanes,
             lane_limited_rounds: self
@@ -13830,6 +13862,8 @@ pub(crate) struct SpeculationTally {
     seats_let_go: RefCell<std::collections::HashSet<RequestSlotId>>,
     /// Seats let go since the start.
     gate_let_go: std::cell::Cell<u64>,
+    /// Loads probed again ([`SpeculationCounts::gate_reprobes`]).
+    gate_reprobes: std::cell::Cell<u64>,
     /// **The seats the table road holds to a plain step in the round being gathered** ([`Self::table_cut`]),
     /// cleared with every new round.
     table_plain_now: RefCell<std::collections::HashSet<RequestSlotId>>,
@@ -13894,6 +13928,21 @@ pub(crate) struct SpeculationTally {
     /// **Served against expected, by seat count**, as decayed weight and weighted sum
     /// ([`Self::calibration`]).
     calibrations: RefCell<std::collections::BTreeMap<usize, (f64, f64)>>,
+    /// **The most live requests since the gate last re-probed**, and **whether the load has fallen from it since**
+    /// ([`load_fell`]): a request joining a load half that size or less asks the executor for a probe
+    /// ([`ModelStepExecutor::reprobe`]) at the next gate, and the re-measure's backoff starts again. A growing load only
+    /// raises the reference: its verify rounds cost more as it grows, and the gate's prices hold it plain by themselves.
+    load_reference: std::cell::Cell<usize>,
+    reprobe_due: std::cell::Cell<bool>,
+}
+
+/// **Whether a load of `live` requests has fallen from the `reference`, the most live since the last re-probe**
+/// (2026-12-09): to half of it or less. A plain verdict a heavy load left is held by the probe's backoff where a lighter
+/// load would draft (8 clients after 32); a growing load is no move (a probe at each doubling of a load ramping to 32
+/// cost Qwen 27B 1 to 2 % at 32 clients). A first load (no reference) is none either: the executor's first rounds probe.
+#[must_use]
+pub(crate) const fn load_fell(reference: usize, live: usize) -> bool {
+    reference > 0 && live.saturating_mul(2) <= reference
 }
 
 /// One request's place in [`SpeculationTally::live`], given back when its backend is dropped,
@@ -13906,6 +13955,18 @@ impl LiveSeat {
     /// the verify lanes ([`lane_holders`]).
     fn join(tally: Rc<SpeculationTally>, slot: RequestSlotId, speculates: bool) -> Self {
         tally.live.set(tally.live.get().saturating_add(1));
+        let live = tally.live.get();
+        let reference = tally.load_reference.get();
+        if live > reference {
+            tally.load_reference.set(live);
+        } else if load_fell(reference, live) {
+            tally.load_reference.set(live);
+            tally.reprobe_due.set(true);
+            tally.gate_remeasure_backoff.set(1);
+            tally
+                .gate_reprobes
+                .set(tally.gate_reprobes.get().saturating_add(1));
+        }
         if let Ok(mut seats) = tally.seat_acceptance.try_borrow_mut() {
             seats.remove(&slot);
         }
@@ -13979,6 +14040,7 @@ impl SpeculationTally {
             gate_table_rounds: self.gate_table.get(),
             gate_table_plain: self.gate_table_plain.get(),
             gate_let_go: self.gate_let_go.get(),
+            gate_reprobes: self.gate_reprobes.get(),
             lanes: self.lanes.get(),
             lane_limited_rounds: self.lane_limited.get(),
             lane_cuts: self.lane_cuts.get(),
@@ -30019,6 +30081,13 @@ impl ExecutorFlowRuntime {
         tally: &SpeculationTally,
         seats: &[RequestSlotId],
     ) -> Option<Vec<(RequestSlotId, usize)>> {
+        // **the load fell** ([`load_fell`]): the executor probes the new load at its next round over several seats
+        if tally.reprobe_due.get()
+            && let Ok(mut executor) = self.executor.try_borrow_mut()
+        {
+            tally.reprobe_due.set(false);
+            executor.reprobe();
+        }
         // A card's width table decides a round alone only while no prompt waits for it: a verify
         // round's extra time is then charged to the waiting prompts by the priced gate.
         // (the measured prices the table road judges a seat by, at the round's own seats)
@@ -30905,6 +30974,41 @@ mod adaptive_draft_tests {
         }
         assert!(tally.let_go(seats[1]));
         assert_eq!(tally.counts().gate_let_go, 2, "a seat let go twice");
+    }
+
+    /// **A load that falls to half the most live since the last re-probe is probed again** ([`super::load_fell`]): a load
+    /// growing to 32 asks no probe, and once all are gone eight new requests ask one, as the first of them joins
+    /// (2026-12-09: 8 clients after 32 ran plain on Gemma 4 31B, the gate holding the 32-client verdict); a load within
+    /// half of the reference asks none, and the first load ever is no fall.
+    ///
+    /// **Mutations.** A first load counted; a growing load counted; a load within half counted; the probe not asked.
+    #[test]
+    fn a_load_that_falls_to_half_is_probed_again() {
+        use super::{LiveSeat, load_fell};
+        use std::rc::Rc;
+        use tenta_executor::slot::RequestSlotId;
+        assert!(!load_fell(0, 1), "a first load");
+        assert!(load_fell(32, 16) && load_fell(32, 1));
+        assert!(!load_fell(32, 17) && !load_fell(8, 16) && !load_fell(8, 8));
+        let tally = Rc::new(super::SpeculationTally::default());
+        let first: Vec<LiveSeat> = (0..32)
+            .map(|seat| LiveSeat::join(Rc::clone(&tally), RequestSlotId::new(seat), true))
+            .collect();
+        assert_eq!(tally.counts().gate_reprobes, 0, "a growing load");
+        assert!(!tally.reprobe_due.get());
+        assert_eq!(tally.load_reference.get(), 32);
+        drop(first);
+        let second: Vec<LiveSeat> = (0..8)
+            .map(|seat| LiveSeat::join(Rc::clone(&tally), RequestSlotId::new(seat), true))
+            .collect();
+        assert!(tally.reprobe_due.get(), "the new load is probed");
+        assert_eq!(
+            tally.counts().gate_reprobes,
+            1,
+            "one probe as the load fell"
+        );
+        assert_eq!(tally.load_reference.get(), 8);
+        drop(second);
     }
 
     #[test]

@@ -244,6 +244,15 @@ pub(crate) struct Gemma4Drafter {
     /// it is the step with no drafter (2026-12-09: the capture copies of every 32-row step cost 4 % of the 32-client rate
     /// on one R9700).
     captures: bool,
+    /// **Steps named so far, and the step each seat's context started at** (a run from position zero): past the line a
+    /// context younger than [`LIVE_STEPS`] steps is kept, so a load that fell below the line drafts from its first
+    /// requests on, where the line, a maximum over the last steps, still stands past it (2026-12-09: 8 clients after 32
+    /// on one R9700 never drafted, every new seat's context refused or let go in the steps the old load still counted).
+    steps: usize,
+    born: Vec<usize>,
+    /// **The seats of the step about to run where every one of them is young**: a step of new requests alone, whose
+    /// count is the live seats ([`Gemma4Engine::live_seats`]) whatever the old load's steps counted.
+    fresh: Option<usize>,
 }
 
 /// The steps over which the live seats are the most any of them ran (one block of decode rows).
@@ -369,6 +378,9 @@ impl Gemma4Drafter {
             contexts,
             run_seats: Vec::new(),
             captures: true,
+            steps: 0,
+            born: Vec::new(),
+            fresh: None,
             stepped: std::collections::VecDeque::with_capacity(LIVE_STEPS),
             past_line: false,
             layers,
@@ -592,8 +604,20 @@ impl Gemma4Drafter {
     pub(super) fn note_steps(&mut self, seats: &[usize], chained: bool) {
         self.contexts.note_steps(seats, chained);
         if self.past_line {
-            self.contexts.let_go(seats);
+            let old: Vec<usize> = seats
+                .iter()
+                .copied()
+                .filter(|seat| !self.young(*seat))
+                .collect();
+            self.contexts.let_go(&old);
         }
+    }
+
+    /// Whether `seat`'s context started within the last [`LIVE_STEPS`] steps (past the line it is kept).
+    fn young(&self, seat: usize) -> bool {
+        self.born
+            .get(seat)
+            .is_some_and(|born| self.steps.saturating_sub(*born) < LIVE_STEPS)
     }
 
     /// **A step carried `runs`** (`(seat, rows)`): a seat the host's gate held plain for the shared idle passes lets its
@@ -672,13 +696,23 @@ impl Gemma4Drafter {
         if count == 0 || count > self.capture_slot(0, lane).1 {
             return Ok(());
         }
-        // past the drafter's line no seat starts a context (it would append its prompt for drafts it is not given)
+        // a run from position zero starts its seat's context at this step
+        for &(seat, first, ..) in runs {
+            if first == 0 {
+                if self.born.len() <= seat {
+                    self.born.resize(seat + 1, 0);
+                }
+                self.born[seat] = self.steps;
+            }
+        }
+        // past the drafter's line a seat starts a context only as a young one (the line may be the old load's), and a
+        // seat let go starts none
         let kept_runs: Vec<(usize, usize, usize, usize)>;
         let runs = if self.past_line {
             kept_runs = runs
                 .iter()
                 .copied()
-                .filter(|&(seat, ..)| self.contexts.held(seat).is_some())
+                .filter(|&(seat, first, ..)| first == 0 || self.contexts.held(seat).is_some())
                 .collect();
             if kept_runs.is_empty() {
                 return Ok(());
@@ -1026,6 +1060,10 @@ impl Gemma4Engine {
                 drafter.stepped.pop_front();
             }
             drafter.stepped.push_back(distinct.len());
+            drafter.steps = drafter.steps.wrapping_add(1);
+            drafter.fresh = (!distinct.is_empty()
+                && distinct.iter().all(|seat| drafter.young(*seat)))
+            .then_some(distinct.len());
             drafter.run_seats = seats;
         }
         let past_line = self.past_draft_line();
@@ -1042,11 +1080,16 @@ impl Gemma4Engine {
     }
 
     /// **The live seats**: the most any of the last [`LIVE_STEPS`] steps ran (a seat kept warm between requests runs in
-    /// none, NVIDIA's lesson of `DRAFT_SEAT_LIMIT`).
+    /// none, NVIDIA's lesson of `DRAFT_SEAT_LIMIT`), or the step's own seats where every one of them is young (a load
+    /// of new requests alone is not judged by the steps of the load before it).
     pub(crate) fn live_seats(&self) -> usize {
         self.dflash
             .as_ref()
-            .and_then(|drafter| drafter.stepped.iter().max().copied())
+            .and_then(|drafter| {
+                drafter
+                    .fresh
+                    .or_else(|| drafter.stepped.iter().max().copied())
+            })
             .unwrap_or(0)
     }
 
