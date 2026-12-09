@@ -60,11 +60,23 @@ fn select_best(out: &mut Source, value: u32, index: u32) {
 /// `GreedyPickRepr::of_row` of the row: the value is the element at the token (the lowest index
 /// holding the largest value is the first the fold `v > best ? v : best` keeps), negative infinity
 /// and `u32::MAX` when no element held a number.
+///
+/// **The pick spreads over workgroups** (Qwen4-35B-A3B's decode, 2026-12-09): one workgroup's scan of a quarter
+/// of a million logits measured 289 µs a token with the card otherwise idle. With a share buffer at byte thirty-two
+/// and a workgroup count and share length at byte forty, workgroup `w` scans `[w * share, (w + 1) * share)` of the
+/// row, leaves its fold (token, count, value) in the buffer, and the workgroup that arrives last (one device-scope
+/// counter at the buffer's start, which it sets back to zero) folds every share with the same rule and writes the
+/// word and the record. The fold is associative and the count a sum of integers, so the answer is the one workgroup's
+/// whatever the split. A count of one or zero is the one workgroup alone, which writes directly and touches no buffer.
 const COUNT: u32 = 48;
 const NEGATIVE_INFINITY: u32 = 49;
 const COUNT_STEP: u32 = 50;
 /// The record, four consecutive registers for one store.
 const RECORD: u32 = 52;
+/// **A share's place in the buffer**: the counter alone on the first line, then sixteen bytes a workgroup.
+pub const PICK_SHARE_BASE: u32 = 64;
+/// Where the last-arrival flag waits in local memory, past the waves' pairs and counts.
+const LAST_FLAG: usize = 384;
 
 fn count_above(out: &mut Source, value: u32) {
     out.line(&format!(
@@ -103,9 +115,15 @@ fn write_variant(pick: bool) -> String {
         out.comment("s[10:11] the record, moved to s[20:21] before s10 counts the turns");
     }
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    if pick {
+        out.comment("s[24:25] the share buffer, s26 the workgroups, s27 the elements of a share");
+        out.line("s_load_dwordx4 s[24:27], s[0:1], 0x20");
+    }
     out.line("s_waitcnt lgkmcnt(0)");
     if pick {
         out.line("s_mov_b64 s[20:21], s[10:11]");
+        out.comment("s28 says the fold below is the last workgroup's fold of the shares");
+        out.line("s_mov_b32 s28, 0");
         out.line(&format!("v_mov_b32 v{COUNT}, 0"));
         out.line(&format!("v_mov_b32 v{NEGATIVE_INFINITY}, 0xff800000"));
     }
@@ -114,6 +132,16 @@ fn write_variant(pick: bool) -> String {
     out.comment("this thread's four consecutive elements inside a pass");
     out.line("v_lshlrev_b32 v1, 2, v0");
     out.line("s_mov_b32 s10, 0");
+    if pick {
+        out.comment(
+            "a workgroup of several scans its own share: from ttmp9 * s27 to its end or the row's",
+        );
+        out.line("s_cmp_le_u32 s26, 1");
+        out.line("s_cbranch_scc1 .Lturn");
+        out.line("s_mul_i32 s10, ttmp9, s27");
+        out.line("s_add_u32 s12, s10, s27");
+        out.line("s_min_u32 s8, s8, s12");
+    }
 
     out.comment(
         "Eight passes a turn, all in flight before any is waited on. What the row has left",
@@ -122,7 +150,11 @@ fn write_variant(pick: bool) -> String {
     out.label(".Lturn");
     out.line(&format!("s_add_u32 s12, s10, {}", UNROLL * block));
     out.line("s_cmp_gt_u32 s12, s8");
-    out.line("s_cbranch_scc1 .Ltail");
+    out.line(if pick {
+        "s_cbranch_scc1 .Lpass"
+    } else {
+        "s_cbranch_scc1 .Ltail"
+    });
     for pass in 0..UNROLL {
         out.line("v_add_u32 v4, s10, v1");
         out.line(&format!("v_add_u32 v4, {}, v4", pass * block));
@@ -152,6 +184,33 @@ fn write_variant(pick: bool) -> String {
     }
     out.line(&format!("s_add_u32 s10, s10, {}", UNROLL * block));
     out.line("s_branch .Lturn");
+
+    if pick {
+        out.comment("whole passes one at a time: a share is a few passes, never a whole turn");
+        out.label(".Lpass");
+        out.line(&format!("s_add_u32 s12, s10, {block}"));
+        out.line("s_cmp_gt_u32 s12, s8");
+        out.line("s_cbranch_scc1 .Ltail");
+        out.line("v_add_u32 v5, s10, v1");
+        out.line("v_lshlrev_b32 v4, 2, v5");
+        out.line(&format!(
+            "global_load_dwordx4 v[{BANK}:{}], v4, s[6:7]",
+            BANK + 3
+        ));
+        out.line("s_waitcnt vmcnt(0)");
+        for element in 0..4u32 {
+            let value = BANK + element;
+            if element == 0 {
+                select_best(&mut out, value, 5);
+            } else {
+                out.line(&format!("v_add_u32 v6, {element}, v5"));
+                select_best(&mut out, value, 6);
+            }
+            count_above(&mut out, value);
+        }
+        out.line(&format!("s_add_u32 s10, s10, {block}"));
+        out.line("s_branch .Lpass");
+    }
 
     out.comment("one element a thread, and only where the row still has one");
     out.label(".Ltail");
@@ -235,6 +294,10 @@ fn write_variant(pick: bool) -> String {
         }
     }
 
+    if pick {
+        share_and_close(&mut out, waves);
+    }
+
     out.comment("one thread writes the index it settled on");
     out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v0");
     out.line("s_and_saveexec_b32 s14, vcc_lo");
@@ -256,4 +319,84 @@ fn write_variant(pick: bool) -> String {
     out.line("s_mov_b32 exec_lo, s14");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **A workgroup of several leaves its share and the last one folds them all** ([`COUNT`]'s note). Every thread
+/// holds the workgroup's fold here. A workgroup alone, or the last one past its second fold, goes on to the write.
+fn share_and_close(out: &mut Source, waves: usize) {
+    out.line("s_cmp_eq_u32 s28, 1");
+    out.line("s_cbranch_scc1 .Lwrite");
+    out.line("s_cmp_le_u32 s26, 1");
+    out.line("s_cbranch_scc1 .Lwrite");
+    out.comment("one lane leaves the share (token, count, value) and announces the workgroup");
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v0");
+    out.line("s_mov_b32 s14, exec_lo");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line(&format!("v_mov_b32 v{}, v{BEST_INDEX}", RECORD));
+    out.line(&format!("v_mov_b32 v{}, v{COUNT}", RECORD + 1));
+    out.line(&format!("v_mov_b32 v{}, v{BEST}", RECORD + 2));
+    out.line(&format!("v_mov_b32 v{}, 0", RECORD + 3));
+    out.line("s_lshl_b32 s12, ttmp9, 4");
+    out.line(&format!("s_add_u32 s12, s12, {PICK_SHARE_BASE}"));
+    out.line("v_mov_b32 v4, s12");
+    out.line(&format!(
+        "global_store_dwordx4 v4, v[{}:{}], s[24:25] scope:SCOPE_DEV",
+        RECORD,
+        RECORD + 3
+    ));
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("v_mov_b32 v4, 0");
+    out.line("v_mov_b32 v5, 1");
+    out.line("global_atomic_add_u32 v6, v4, v5, s[24:25] th:TH_ATOMIC_RETURN scope:SCOPE_DEV");
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("v_add_u32 v6, 1, v6");
+    out.line("v_cmp_eq_u32 vcc_lo, s26, v6");
+    out.line("v_cndmask_b32_e64 v5, 0, 1, vcc_lo");
+    out.line(&format!("v_mov_b32 v7, {LAST_FLAG}"));
+    out.line("ds_store_b32 v7, v5");
+    out.line("s_mov_b32 exec_lo, s14");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line("s_barrier_signal -1");
+    out.line("s_barrier_wait -1");
+    out.line(&format!("v_mov_b32 v7, {LAST_FLAG}"));
+    out.line("ds_load_b32 v5, v7");
+    out.line("s_waitcnt lgkmcnt(0)");
+    out.line("v_readfirstlane_b32 s12, v5");
+    out.line("s_cmp_eq_u32 s12, 0");
+    out.line("s_cbranch_scc1 .Lleave");
+    out.comment(
+        "The last: every share reached the level-two cache before its atomic did, so these loads",
+    );
+    out.comment(
+        "take them from there. A thread a share; the threads past the shares hold nothing.",
+    );
+    out.line(&format!("v_mov_b32 v{BEST}, 0xff800000"));
+    out.line(&format!("v_mov_b32 v{BEST_INDEX}, 0xffffffff"));
+    out.line(&format!("v_mov_b32 v{COUNT}, 0"));
+    out.line("v_cmp_gt_u32_e32 vcc_lo, s26, v0");
+    out.line("s_mov_b32 s14, exec_lo");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("v_lshlrev_b32 v4, 4, v0");
+    out.line(&format!("v_add_u32 v4, {PICK_SHARE_BASE}, v4"));
+    out.line("global_load_dwordx4 v[12:15], v4, s[24:25] scope:SCOPE_DEV");
+    out.line("s_waitcnt vmcnt(0)");
+    out.line(&format!("v_mov_b32 v{BEST_INDEX}, v12"));
+    out.line(&format!("v_mov_b32 v{COUNT}, v13"));
+    out.line(&format!("v_mov_b32 v{BEST}, v14"));
+    out.line("s_mov_b32 exec_lo, s14");
+    out.comment("the counter back to zero for the next pick: every other workgroup is past it");
+    out.line("v_cmp_eq_u32_e32 vcc_lo, 0, v0");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("v_mov_b32 v4, 0");
+    out.line("global_store_dword v4, v4, s[24:25] scope:SCOPE_DEV");
+    out.line("s_waitcnt vmcnt(0)");
+    out.line("s_mov_b32 exec_lo, s14");
+    out.line("s_mov_b32 s28, 1");
+    out.comment(&format!(
+        "the {waves} waves' pairs were read before the flag's barrier, so the fold may write them again"
+    ));
+    out.line("s_branch .Lwave");
+    out.label(".Lleave");
+    out.line("s_endpgm");
+    out.label(".Lwrite");
 }

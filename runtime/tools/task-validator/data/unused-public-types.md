@@ -21,6 +21,10 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-09, ADR-0068, Qwen4-35B-A3B's one-row experts in AMD's Mixed engine.** `tenta-backend-amd` 453 -> **455**:
+  `emitter::Q4GemmF16ExpertsGluT1KernelIr` and `Q4GemmF16ExpertsT1KernelIr`, the kernel records of the one-row gate-up
+  product with its SiLU and of the one-row down product, named only by their own module specs as every kernel record is.
+  `kernel-forge`'s `FlatExperts` is `pub(crate)` and not counted. The scanner is unchanged.
 - **2026-12-09, ADR-0068 §9, the sparse attention's indexed cache in AMD's Mixed engine.** `tenta-backend-amd` 451 ->
   **453**: `emitter::AttentionWideIndexedKernelIr` and `KvAppendBatched512IndexedKernelIr`, the kernel records of the
   masked decode reader and the append into key blocks of seventeen rows, named only by their own module specs as every
@@ -1238,7 +1242,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
-- `tenta-backend-amd` — 453
+- `tenta-backend-amd` — 455
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
 - `tenta-backend-cpu` — 18

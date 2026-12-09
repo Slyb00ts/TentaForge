@@ -41,13 +41,12 @@ use crate::kernels::qwen::{
     DELTA_FOLD_OFFSET, DispatchRunner, ElementwiseOp, FP8_FOLD_FOLD_OFFSET, GEMM_NVFP4_BLOCK_BYTES,
     GEMM_Q4_BLOCK_BYTES, GEMM_Q5_BLOCK_BYTES, GEMM_Q6_BLOCK_BYTES, GEMM_Q8_ROWS_PER_GROUP,
     KV_APPEND_FOLD_OFFSET, ROTARY_FOLD_OFFSET, ROW_ENTRY_BYTES, ROW_ENTRY_SLOTS, argmax_arguments,
-    argmax_pick_arguments, attention_flash_wide_arguments, attention_sliced_arguments,
-    attention_tiled_arguments, caller_cache_row, carry_normalization, conv_arguments,
-    delta_arguments, elementwise_arguments, elementwise_flat, elementwise_half, embed_arguments,
-    fold_arguments, gelu_half_arguments, half_arguments, head_norm_rotary_arguments,
-    kv_append_arguments, norm_arguments, norm_tile_arguments, rotary_arguments,
-    rotary_imrope_arguments, rotary_pairs_table_arguments, row_mean_arguments, silu_half_arguments,
-    sliced_workgroups,
+    attention_flash_wide_arguments, attention_sliced_arguments, attention_tiled_arguments,
+    caller_cache_row, carry_normalization, conv_arguments, delta_arguments, elementwise_arguments,
+    elementwise_flat, elementwise_half, embed_arguments, fold_arguments, gelu_half_arguments,
+    half_arguments, head_norm_rotary_arguments, kv_append_arguments, norm_arguments,
+    norm_tile_arguments, rotary_arguments, rotary_imrope_arguments, rotary_pairs_table_arguments,
+    row_mean_arguments, silu_half_arguments, sliced_workgroups,
 };
 use crate::kernels::resident::{Kind, Plane, Q8_BLOCK, Q8_BLOCKS_PER_STEP};
 use crate::kernels::selection::{PICK_RECORDS, SELECTION_PAGES};
@@ -1666,8 +1665,12 @@ impl ScratchBytes {
                 .with_history(stream_layer::shape_history_elements(shape))
                 .bytes() as usize,
             ),
-            // the published rows' words, then the folded gated activation's two (TF-P02-104, S2-2)
-            counters: device(fp8_tail_at(shape.layers) + 8),
+            // the published rows' words, then the folded gated activation's two (TF-P02-104, S2-2), then a spread
+            // greedy pick's share buffer a selection page and stream
+            counters: device(
+                pick_shares_at(shape.layers)
+                    + SELECTION_PAGES * PICK_RECORDS * super::qwen::PICK_SHARE_BYTES,
+            ),
             // Gemma adds the sliding query stride to a packed pass's three tables.
             // A verify pass writes one bank of tables a run length beside the batched step's, and a
             // chained greedy step its own batched step's tables a selection page past them all
@@ -6236,6 +6239,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::Q4GemmF16T1c
         | Program::Q4GemmF16T16
         | Program::Q4GemmF16Experts
+        | Program::Q4GemmF16ExpertsGluT1
+        | Program::Q4GemmF16ExpertsT1
         | Program::Q4GemmF16T32
         | Program::Q4GemvF16
         | Program::Q4GemvF16C2
@@ -6518,6 +6523,64 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
 
 /// The four projections of a recurrence block as one plane, when a continuation asks for it and the
 /// arena really does hold them end to end. `None` keeps them apart.
+/// **The shared expert's chain run beside the router's** (ADR-0068): `shared` is its gate and up products (the second
+/// beside the first), its activation, its down product and its gate; `routed` the routed block, which opens with the
+/// router's partials, its route and its sort when its rows are one sub-pass. Each of the shared expert's four steps
+/// then takes one of the routed block's beside it, without a wait of its own: neither chain reads what the other
+/// writes (the router reads the block's input `f32` rows and writes its routes, logits and tables, the gather reads
+/// the input and the tables; the shared expert reads the input's half form and writes its own rows, its gate the
+/// logit the route wrote a group before), and each step still waits for everything before its group; the combine,
+/// which adds into the gated rows, waits for both. Any other shape is the two chains one after the other.
+fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispatch> {
+    let opens = routed.len() > 3
+        && routed[0].program == Program::MoeRoutePartialsE256
+        && routed[1].program == Program::MoeRouteE256Shared
+        && routed[2].program == Program::MoeGroupE256
+        && routed[3].barrier
+        && routed[3..]
+            .iter()
+            .all(|dispatch| dispatch.program != Program::MoeRoutePartialsE256);
+    let steps = shared.len() == 5 && shared[0].barrier && !shared[1].barrier;
+    if !(opens && steps) {
+        return shared.into_iter().chain(routed).collect();
+    }
+    let mut routed = routed.into_iter();
+    let mut shared = shared.into_iter();
+    let mut plan = Vec::with_capacity(shared.len() + routed.len());
+    // the gate and up products, the router's partials beside them; the activation, the route beside it; the down
+    // product, the sort beside it; the shared gate, the routed block's first step (its gather) beside it
+    plan.extend(shared.by_ref().take(2));
+    for step in std::iter::once(None).chain(shared.map(Some)) {
+        if let Some(mut step) = step {
+            step.barrier = true;
+            plan.push(step);
+        }
+        if let Some(mut beside) = routed.next() {
+            beside.barrier = false;
+            plan.push(beside);
+        }
+    }
+    plan.extend(routed);
+    plan
+}
+
+/// **The four projections of a recurrent block as two products**, where the query-key-value and
+/// output gate planes join and so do the decay and step planes, as [`merged_quad`]'s four do: the
+/// second pair's outputs then stand where the quad's do, a row group past the first's.
+///
+/// The decay and step planes join in the order they are stored (qwen4exp stores the step first, `ssm_beta_alpha`);
+/// the flag says the step's rows come first, so their outputs trade places.
+fn merged_pairs(layer: &Layer) -> Option<(Plane, Plane, bool)> {
+    let wide = layer.qkv?.joined(layer.gate?)?;
+    let (alpha, beta) = (layer.alpha?, layer.beta?);
+    let (coefficients, beta_first) = match alpha.joined(beta) {
+        Some(plane) => (plane, false),
+        None => (beta.joined(alpha)?, true),
+    };
+    let first = if beta_first { beta } else { alpha };
+    (first.rows <= GEMM_Q8_ROWS_PER_GROUP).then_some((wide, coefficients, beta_first))
+}
+
 fn merged_quad(layer: &Layer) -> Option<Plane> {
     let parts = [layer.qkv?, layer.gate?, layer.alpha?, layer.beta?];
     // The adjacency rule and the arithmetic of a join are `Plane`'s, not this function's: the dense
@@ -8958,6 +9021,12 @@ fn fold_norm_fp8(plan: &mut Vec<Dispatch>) {
 /// themselves through.
 const fn fp8_tail_at(layers: usize) -> usize {
     layers * 2 * 4
+}
+
+/// **Where the spread greedy picks' share buffers start in the counters** (`qwen::argmax_pick_spread`): past the
+/// folded activation's two words, on a line of their own, one buffer a selection page and stream.
+const fn pick_shares_at(layers: usize) -> usize {
+    (fp8_tail_at(layers) + 8).next_multiple_of(64)
 }
 
 /// **A program of `plan` that quantizes its rows to MXFP4 itself**, which the `decode-activation`
@@ -13089,7 +13158,10 @@ impl ScheduleEngine {
             count,
         );
         crate::kernels::product::slice_contraction(&mut gate_product, shift, (slice * 4) as u32);
-        feed.push(gate_product);
+        // **The shared expert and the router are two chains that read the same input and nothing of each other**, so
+        // each of the shared expert's three steps runs beside one of the router's (its partials, its route, its sort):
+        // the same programs over the same buffers, three waits a layer fewer
+        let mut shared = vec![gate_product];
         let mut up_product = gemm(
             &up,
             up_at,
@@ -13099,8 +13171,8 @@ impl ScheduleEngine {
         );
         crate::kernels::product::slice_contraction(&mut up_product, shift, (slice * 4) as u32);
         up_product.barrier = false;
-        feed.push(up_product);
-        feed.push(stream_layer::silu_mul(
+        shared.push(up_product);
+        shared.push(stream_layer::silu_mul(
             count,
             gate.rows,
             1 << shift,
@@ -13109,15 +13181,21 @@ impl ScheduleEngine {
             up_at,
             self.working.core.half_feed.va(),
         )?);
-        feed.push(gemm(
+        shared.push(gemm(
             &down,
             self.working.core.projected.va(),
             self.working.core.half_feed.va(),
             bases[2],
             count,
         ));
-        // the routed experts' sum into `hidden` over the zero rows, the router scoring the shared gate beside them
-        feed.extend(routed::routed_block(
+        shared.push(stream_layer::shared_gate(
+            scratch,
+            count,
+            self.working.core.projected.va(),
+        )?);
+        // the routed experts' sum into `hidden` over the gated shared expert, the router scoring the shared gate beside
+        // them
+        let routed_plan = routed::routed_block(
             &self.shape,
             routed,
             at.layer,
@@ -13129,19 +13207,16 @@ impl ScheduleEngine {
                 }),
                 normed: self.working.core.normed.va(),
                 hidden: self.working.core.hidden.va(),
-                // `+0 + routed` into `hidden`: the rows the clear wrote, read from the zero rows instead
-                residual: Some(scratch.at(scratch.layout.zeros)),
+                // `gated + routed` into `hidden`: `(+0 + routed) + gated` bit for bit (`stream_layer::shared_gate`)
+                residual: Some(self.working.core.projected.va()),
+                // the read's mix wrote one row's flat half beside its `f32` row
+                flat_half: (count == 1).then(|| self.working.core.half_hidden.va()),
                 router: self.vector_va + routed.router * 4,
                 planes: at.experts,
             },
             count,
-        ));
-        feed.push(stream_layer::shared_gate(
-            scratch,
-            count,
-            self.working.core.projected.va(),
-            self.working.core.hidden.va(),
-        )?);
+        );
+        feed.extend(beside_the_router(shared, routed_plan));
         // the feed-forward's write, left to the next read's norm
         Ok((
             feed,
@@ -17998,12 +18073,22 @@ impl ScheduleEngine {
             };
         }
         match self.working.core.selection.pick_va(stream) {
-            Some(record) => Dispatch {
-                program: Program::F32ArgmaxPick,
-                barrier: true,
-                workgroups: 1,
-                arguments: argmax_pick_arguments(word, source, self.argmax_rows, record),
-            },
+            // **Spread over workgroups** (the pick of one workgroup was 289 µs of Qwen4-35B-A3B's token): the
+            // stream's own share buffer on the page, so the picks of one pass run beside one another.
+            Some(record) => {
+                let shares = self.working.counters.va()
+                    + (pick_shares_at(self.shape.layers)
+                        + (self.working.core.selection.page() * PICK_RECORDS + stream)
+                            * super::qwen::PICK_SHARE_BYTES) as u64;
+                let (workgroups, arguments) =
+                    super::qwen::argmax_pick_spread(word, source, self.argmax_rows, record, shares);
+                Dispatch {
+                    program: Program::F32ArgmaxPick,
+                    barrier: true,
+                    workgroups,
+                    arguments,
+                }
+            }
             _ => Dispatch {
                 program: Program::F32Argmax,
                 barrier: true,
@@ -20742,19 +20827,26 @@ impl ScheduleEngine {
                 let quad = (count == 1 && split.is_none())
                     .then(|| merged_quad(layer))
                     .flatten();
-                let (qkv_out, gate_out, alpha_out, beta_out) = match quad {
-                    Some(_) => {
+                // **Four projections of two encodings are two products** (a `Q8_0` query-key-value
+                // and output gate, `BF16` decay and step, as qwen4exp stores them): each pair joined
+                // as `merged_quad` joins four, into the same places, so a row's bits are its own
+                // row's of the four products and every reader after them is the quad's.
+                let pair = (count == 1 && split.is_none() && quad.is_none())
+                    .then(|| merged_pairs(layer))
+                    .flatten();
+                let quad_layout = quad.is_some() || pair.is_some();
+                let (qkv_out, gate_out, alpha_out, beta_out) = match quad_layout {
+                    true => {
                         let base = work.recurrent_projections.va();
                         let gate = base + (channels * 4) as u64;
-                        let alpha = gate + (recurrence.value_heads * recurrence.state * 4) as u64;
-                        (
-                            base,
-                            gate,
-                            alpha,
-                            alpha + (GEMM_Q8_ROWS_PER_GROUP * 4) as u64,
-                        )
+                        let first = gate + (recurrence.value_heads * recurrence.state * 4) as u64;
+                        let second = first + (GEMM_Q8_ROWS_PER_GROUP * 4) as u64;
+                        match pair {
+                            Some((_, _, true)) => (base, gate, second, first),
+                            _ => (base, gate, first, second),
+                        }
                     }
-                    None => (
+                    false => (
                         work.qkv.va(),
                         work.gate_stream.va(),
                         work.coefficients.va(),
@@ -20771,15 +20863,33 @@ impl ScheduleEngine {
                     );
                 }
                 let products_from = plan.len();
-                match quad {
-                    Some(plane) => plan.push(gemm(
+                match (quad, pair) {
+                    (Some(plane), _) => plan.push(gemm(
                         &plane,
                         qkv_out,
                         work.core.half_hidden.va(),
                         base_of!(&plane),
                         count,
                     )),
-                    None => {
+                    (None, Some((wide, coefficients, beta_first))) => {
+                        let coefficients_out = if beta_first { beta_out } else { alpha_out };
+                        for (index, (plane, target)) in
+                            [(wide, qkv_out), (coefficients, coefficients_out)]
+                                .into_iter()
+                                .enumerate()
+                        {
+                            let mut dispatch = gemm(
+                                &plane,
+                                target,
+                                work.core.half_hidden.va(),
+                                base_of!(&plane),
+                                count,
+                            );
+                            dispatch.barrier = index == 0;
+                            plan.push(dispatch);
+                        }
+                    }
+                    (None, None) => {
                         for (projection, (plane, target)) in [
                             (layer.qkv.unwrap(), qkv_out),
                             (layer.gate.unwrap(), gate_out),
@@ -21035,7 +21145,7 @@ impl ScheduleEngine {
                 // their own rows** (TF-P02-095 S18): the same values the three copies after them
                 // moved, one barrier and three dispatches a layer fewer.
                 let mirrored = match verify {
-                    Some(verify) if quad.is_none() => mirror_saved_inputs(
+                    Some(verify) if !quad_layout => mirror_saved_inputs(
                         &mut plan[products_from..],
                         verify.saved_targets(work.verify_saved.va(), recurrent_index),
                         [qkv_out, alpha_out, beta_out],
@@ -21059,7 +21169,7 @@ impl ScheduleEngine {
                     && !fp8_rows
                     && count > 1
                     && !walks_a_sequence
-                    && quad.is_none()
+                    && !quad_layout
                     && delta_convolves(recurrence.state, recurrence.conv_kernel, &quantized);
                 let mut convolves = false;
                 match verify {
@@ -21403,6 +21513,7 @@ impl ScheduleEngine {
                         normed: work.core.normed.va(),
                         hidden: work.core.hidden.va(),
                         residual: None,
+                        flat_half: None,
                         router: self.vector_va + routed.router * 4,
                         planes,
                     },
@@ -33260,6 +33371,9 @@ mod flat_rows_device_tests;
 
 #[cfg(test)]
 mod qwen4_slices_device_tests;
+
+#[cfg(test)]
+mod qwen4_experts_device_tests;
 
 /// **The chained greedy step never arms a selection page on the host** (ABI 44 group 41, the
 /// design's risk 2): two pages are enough only because a chained pass's page is armed on the card by

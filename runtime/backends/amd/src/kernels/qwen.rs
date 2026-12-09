@@ -30,7 +30,7 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 203] = [
+pub const COMPARED_ELSEWHERE: [&str; 205] = [
     // the qwen4exp cache's decode reader and append (ADR-0068 §9), held by `kernels::qwen4_attention_device_tests`
     "AttentionWideIndexed",
     "KvAppendBatched512Indexed",
@@ -363,6 +363,10 @@ pub const COMPARED_ELSEWHERE: [&str; 203] = [
     "MoeGroup",
     "MoeGatherHalf",
     "Q4GemmF16Experts",
+    // the one-row forms of the qwen4exp experts (gate, up and SiLU over the row's flat half; the down product over the
+    // tile's flat half), held word for word against the tile road by `schedule::qwen4_experts_device_tests`
+    "Q4GemmF16ExpertsGluT1",
+    "Q4GemmF16ExpertsT1",
     "Q6GemmF16Experts",
     "MoeCombine",
 ];
@@ -2674,6 +2678,44 @@ pub fn argmax_pick_arguments(
     record: u64,
 ) -> Vec<(usize, u64)> {
     vec![(0, selection), (8, logits), (16, rows as u64), (24, record)]
+}
+
+/// **The most workgroups a greedy pick spreads over**, and the bytes of the share buffer one spread pick uses:
+/// the counter alone on the first line, then sixteen bytes a workgroup (kernel-forge `argmax::PICK_SHARE_BASE`).
+pub const PICK_MOST_SHARES: usize = 64;
+pub const PICK_SHARE_BYTES: usize = 64 + PICK_MOST_SHARES * 16;
+/// A share is whole passes of the pick's 1,024 threads, four elements each.
+const PICK_SHARE_GRAIN: usize = 4_096;
+
+/// **How a row of `rows` logits is cut over workgroups**: the workgroups and the elements of a share, a share at
+/// least one pass and at most [`PICK_MOST_SHARES`] of them.
+#[must_use]
+pub const fn pick_shares(rows: usize) -> (usize, usize) {
+    let even = rows.div_ceil(PICK_MOST_SHARES).div_ceil(PICK_SHARE_GRAIN) * PICK_SHARE_GRAIN;
+    let share = if even > PICK_SHARE_GRAIN {
+        even
+    } else {
+        PICK_SHARE_GRAIN
+    };
+    let workgroups = rows.div_ceil(share);
+    (if workgroups > 1 { workgroups } else { 1 }, share)
+}
+
+/// **The greedy pick spread over workgroups** ([`pick_shares`]): [`argmax_pick_arguments`], then the share buffer
+/// ([`PICK_SHARE_BYTES`], its counter zero between picks), the workgroups and the share's length. The dispatch is
+/// that many workgroups; the answer is the one workgroup's, word for word.
+pub fn argmax_pick_spread(
+    selection: u64,
+    logits: u64,
+    rows: usize,
+    record: u64,
+    shares: u64,
+) -> (u32, Vec<(usize, u64)>) {
+    let (workgroups, share) = pick_shares(rows);
+    let mut arguments = argmax_pick_arguments(selection, logits, rows, record);
+    arguments.push((32, shares));
+    arguments.push((40, workgroups as u64 | ((share as u64) << 32)));
+    (workgroups as u32, arguments)
 }
 
 /// **The sampled pick's arguments** (ABI 45 group 42, `Program::F32SampledPick`): the row and its

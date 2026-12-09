@@ -69,21 +69,22 @@ use super::{
     Mxfp4W4a8R64T64KernelIr, Mxfp4W4a8T256KernelIr, NucleusSamplingKernelIr, Nvfp4GemmF16KernelIr,
     Nvfp4GemmF16T1KernelIr, Nvfp4GemmF16T16KernelIr, Nvfp4GemmF16T32KernelIr,
     Nvfp4GemmF16T256KernelIr, PrefillHalfKernelIr, PrefillHalfMxKernelIr, PrefillQuantizeKernelIr,
-    ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsKernelIr, Q4GemmF16KernelIr,
-    Q4GemmF16T1KernelIr, Q4GemmF16T1cKernelIr, Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr,
-    Q4GemmWmmaKernelIr, Q4GemvC2KernelIr, Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr,
-    Q4GemvRowsKernelIr, Q4LoneRowKernelIr, Q5GemmF16KernelIr, Q5GemmF16T1KernelIr,
-    Q5GemmF16T16KernelIr, Q5GemmF16T32KernelIr, Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr,
-    Q6GemmF16T1KernelIr, Q6GemmF16T1cKernelIr, Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr,
-    Q6GemmWmmaKernelIr, Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr,
-    Q8GemmF16T16KernelIr, Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr,
-    Q40GemmF16KernelIr, Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr,
-    Q40W4a8T256KernelIr, QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr,
-    RmsApplyKernelIr, RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr,
-    RmsRowsKernelIr, RmsRowsSigmoidKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr,
-    RotaryBatchedKernelIr, RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr,
-    RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr,
-    SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
+    ProofKernelIr, Q4DecodeKernelIr, Q4GemmF16ExpertsGluT1KernelIr, Q4GemmF16ExpertsKernelIr,
+    Q4GemmF16ExpertsT1KernelIr, Q4GemmF16KernelIr, Q4GemmF16T1KernelIr, Q4GemmF16T1cKernelIr,
+    Q4GemmF16T16KernelIr, Q4GemmF16T32KernelIr, Q4GemmWmmaKernelIr, Q4GemvC2KernelIr,
+    Q4GemvF16C2KernelIr, Q4GemvF16KernelIr, Q4GemvKernelIr, Q4GemvRowsKernelIr, Q4LoneRowKernelIr,
+    Q5GemmF16KernelIr, Q5GemmF16T1KernelIr, Q5GemmF16T16KernelIr, Q5GemmF16T32KernelIr,
+    Q6GemmF16ExpertsKernelIr, Q6GemmF16KernelIr, Q6GemmF16T1KernelIr, Q6GemmF16T1cKernelIr,
+    Q6GemmF16T16KernelIr, Q6GemmF16T32KernelIr, Q6GemmWmmaKernelIr, Q6GemvKernelIr,
+    Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
+    Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, Q40GemmF16KernelIr,
+    Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, Q40W4a8T256KernelIr,
+    QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr, RmsApplyKernelIr,
+    RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr, RmsRowsKernelIr,
+    RmsRowsSigmoidKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr,
+    RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr, RotaryPairKernelIr,
+    RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr,
+    SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
     SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr, SpeculativePickKernelIr,
     StampKernelIr, StreamKernelIr, TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr,
     WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
@@ -171,7 +172,8 @@ use super::{
     prefill_half_mx_program, prefill_half_program, prefill_quantize_program, proof_program,
     q4_0_gemm_f16_program, q4_0_gemm_f16_t1c_program, q4_0_gemm_f16_t16_program,
     q4_0_gemm_f16_t32_program, q4_0_w4a8_t256_program, q4_decode_program,
-    q4_gemm_f16_experts_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
+    q4_gemm_f16_experts_glu_t1_program, q4_gemm_f16_experts_program,
+    q4_gemm_f16_experts_t1_program, q4_gemm_f16_program, q4_gemm_f16_t1_program,
     q4_gemm_f16_t1c_program, q4_gemm_f16_t16_program, q4_gemm_f16_t32_program,
     q4_gemm_wmma_program, q4_gemv_c2_program, q4_gemv_f16_c2_program, q4_gemv_f16_program,
     q4_gemv_program, q4_gemv_rows_program, q4_gemv_wave32_program, q4_lone_row_c_program,
@@ -871,6 +873,14 @@ pub(super) fn build_moe_gather_half(emitter: Emitter) -> Result<NativeModule, Em
 
 pub(super) fn build_q4_gemm_f16_experts(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, q4_gemm_f16_experts_spec())
+}
+pub(super) fn build_q4_gemm_f16_experts_t1(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_gemm_f16_experts_t1_spec())
+}
+pub(super) fn build_q4_gemm_f16_experts_glu_t1(
+    emitter: Emitter,
+) -> Result<NativeModule, EmitterError> {
+    build(emitter, q4_gemm_f16_experts_glu_t1_spec())
 }
 
 pub(super) fn build_q6_gemm_f16_experts(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -3944,6 +3954,28 @@ fn q4_gemm_f16_experts_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0018,
         source_bytes: Q4GemmF16ExpertsKernelIr::V1.canonical_bytes(),
         program: q4_gemm_f16_experts_program().to_vec(),
+    }
+}
+/// The routed experts' Q4_K down product at one row over each tile's own half row (the decode fusion series).
+fn q4_gemm_f16_experts_t1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-gemm-f16-experts-t1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q4GemmF16ExpertsT1KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0015,
+        source_bytes: Q4GemmF16ExpertsT1KernelIr::V1.canonical_bytes(),
+        program: q4_gemm_f16_experts_t1_program().to_vec(),
+    }
+}
+/// The routed experts' Q4_K gate and up products at one row fused with their activation (the decode fusion series).
+fn q4_gemm_f16_experts_glu_t1_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-q4-gemm-f16-experts-glu-t1-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Q4GemmF16ExpertsGluT1KernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0015,
+        source_bytes: Q4GemmF16ExpertsGluT1KernelIr::V1.canonical_bytes(),
+        program: q4_gemm_f16_experts_glu_t1_program().to_vec(),
     }
 }
 
@@ -7251,6 +7283,8 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-qsa-index-prep-v1" => Ok(qsa_index_prep_spec()),
         "gfx1201-moe-gather-half-v1" => Ok(moe_gather_half_spec()),
         "gfx1201-q4-gemm-f16-experts-v1" => Ok(q4_gemm_f16_experts_spec()),
+        "gfx1201-q4-gemm-f16-experts-t1-v1" => Ok(q4_gemm_f16_experts_t1_spec()),
+        "gfx1201-q4-gemm-f16-experts-glu-t1-v1" => Ok(q4_gemm_f16_experts_glu_t1_spec()),
         "gfx1201-q6-gemm-f16-experts-v1" => Ok(q6_gemm_f16_experts_spec()),
         "gfx1201-moe-combine-v1" => Ok(moe_combine_spec()),
         "gfx1201-attention-flash-v1" => Ok(attention_flash_spec()),

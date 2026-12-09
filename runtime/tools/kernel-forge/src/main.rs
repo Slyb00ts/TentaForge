@@ -761,6 +761,16 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::gemm_q4::write_experts(kernels::gemm_q4::Format::Q4K),
             "q4_gemm_f16_experts_gfx1201_v1.s",
         ),
+        // **The routed experts' one-row forms** (the decode fusion series): the gate and up fused with their
+        // activation, and the down product over each tile's own half row.
+        "gemm-q4-experts-glu-t1" => (
+            kernels::gemm_q4::write_experts_flat(kernels::gemm_q4::FlatExperts::Glu),
+            "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
+        ),
+        "gemm-q4-experts-t1" => (
+            kernels::gemm_q4::write_experts_flat(kernels::gemm_q4::FlatExperts::Down),
+            "q4_gemm_f16_experts_t1_gfx1201_v1.s",
+        ),
         "gemm-q6-experts" => (
             kernels::gemm_q6::write_experts(),
             "q6_gemm_f16_experts_gfx1201_v1.s",
@@ -1494,6 +1504,8 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q4-t16", "q4_gemm_f16_t16"),
     ("gemm-q6-t16", "q6_gemm_f16_t16"),
     ("gemm-q4-experts", "q4_gemm_f16_experts"),
+    ("gemm-q4-experts-glu-t1", "q4_gemm_f16_experts_glu_t1"),
+    ("gemm-q4-experts-t1", "q4_gemm_f16_experts_t1"),
     ("gemm-q6-experts", "q6_gemm_f16_experts"),
     ("moe-route", "moe_route"),
     ("moe-group", "moe_group"),
@@ -2436,6 +2448,36 @@ const HOST_GEOMETRY: &[HostGeometry] = &[
         host: "backends/amd/src/kernels/qwen.rs",
         constant: "GEMM_Q4_BLOCK_BYTES",
     },
+    // **The routed experts' one-row forms** (the decode fusion series): a workgroup's rows and a super-block's bytes.
+    HostGeometry {
+        source: "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/routed.rs",
+        constant: "Q4_ONE_ROW_PRODUCT_ROWS",
+    },
+    HostGeometry {
+        source: "q4_gemm_f16_experts_glu_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
+    // **The routed experts' one-row forms** (the decode fusion series): a workgroup's rows and a super-block's bytes.
+    HostGeometry {
+        source: "q4_gemm_f16_experts_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s17, s16,",
+        shift: false,
+        host: "backends/amd/src/kernels/schedule/routed.rs",
+        constant: "Q4_ONE_ROW_PRODUCT_ROWS",
+    },
+    HostGeometry {
+        source: "q4_gemm_f16_experts_t1_gfx1201_v1.s",
+        instruction: "s_mul_i32 s18, s10,",
+        shift: false,
+        host: "backends/amd/src/kernels/qwen.rs",
+        constant: "GEMM_Q4_BLOCK_BYTES",
+    },
     HostGeometry {
         source: "q4_gemm_f16_experts_gfx1201_v1.s",
         instruction: "s_lshl_b32 s19, s15,",
@@ -3252,6 +3294,13 @@ struct HostConstant {
 
 fn host_constants() -> Vec<HostConstant> {
     vec![
+        // **The routed experts' one-row forms** (the decode fusion series): the rows a workgroup answers, which the
+        // host divides a plane by for the grid.
+        HostConstant {
+            generated: kernels::gemm_q4::EXPERT_FLAT_GROUP_ROWS as u64,
+            host: "backends/amd/src/kernels/schedule/routed.rs",
+            constant: "Q4_ONE_ROW_PRODUCT_ROWS",
+        },
         // **Gemma 4 31B's FP8 cache** (ADR-0050 amendment of 2026-12-07): the norm's fixed key scale and its values'
         // byte run, which the backend checks a model's key norms against and encodes its test pools by.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -4116,6 +4165,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::moe::QWEN4_ROUTE_GROUP_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "MOE_ROUTE_E256_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::gemm_q4::EXPERTS_GLU_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "Q4_EXPERTS_GLU_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::moe::QWEN4_GROUP_THREADS as u64,

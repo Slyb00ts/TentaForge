@@ -80,6 +80,10 @@ pub const MOE_COMBINE_THREADS: u16 = 256;
 /// 107.82 tokens a second at a hundred and twenty-eight, 107.90 at a hundred and ninety-two.
 pub const KERNARG_BLOCK: usize = 192;
 
+/// **The local memory of the routed experts' fused one-row gate and up** (`Q4GemmF16ExpertsGluT1`): the gate's
+/// eight sums and the walk's four pointers a lane of its two waves, a dword apart by 256 bytes.
+pub const Q4_EXPERTS_GLU_GROUP_SEGMENT: u32 = 3_072;
+
 /// **Bytes one program's code object is given in the shared buffer.**
 ///
 /// A slot rather than a packed offset: `Program::index` is the slot, so a program's descriptor is
@@ -903,6 +907,8 @@ pub enum Program {
     /// **The routed experts' `Q4_K` product**: `Q4GemmF16T16`'s program over one expert-sorted tile,
     /// each tile reading its own expert's plane; a row answers what `Q4GemmF16T16` answers for it.
     Q4GemmF16Experts,
+    Q4GemmF16ExpertsT1,
+    Q4GemmF16ExpertsGluT1,
     /// **The routed experts' `Q6_K` product**: the same over `Q6GemmF16T16`.
     Q6GemmF16Experts,
     /// **The routed feed-forward's combine**: a row's eight expert outputs weighted and summed from
@@ -912,7 +918,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 271;
+    pub const COUNT: usize = 273;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1189,6 +1195,8 @@ impl Program {
         Self::QsaIndexPrep,
         Self::MoeGatherHalf,
         Self::Q4GemmF16Experts,
+        Self::Q4GemmF16ExpertsT1,
+        Self::Q4GemmF16ExpertsGluT1,
         Self::Q6GemmF16Experts,
         Self::MoeCombine,
     ];
@@ -1405,6 +1413,8 @@ impl Program {
             Self::QsaIndexPrep => "emit_qsa_index_prep",
             Self::MoeGatherHalf => "emit_moe_gather_half",
             Self::Q4GemmF16Experts => "emit_q4_gemm_f16_experts",
+            Self::Q4GemmF16ExpertsT1 => "emit_q4_gemm_f16_experts_t1",
+            Self::Q4GemmF16ExpertsGluT1 => "emit_q4_gemm_f16_experts_glu_t1",
             Self::Q6GemmF16Experts => "emit_q6_gemm_f16_experts",
             Self::MoeCombine => "emit_moe_combine",
             Self::AttentionFlashWideH12 => "emit_attention_flash_wide_h12",
@@ -1712,6 +1722,8 @@ impl Program {
             Self::QsaIndexPrep => emitter.emit_qsa_index_prep(),
             Self::MoeGatherHalf => emitter.emit_moe_gather_half(),
             Self::Q4GemmF16Experts => emitter.emit_q4_gemm_f16_experts(),
+            Self::Q4GemmF16ExpertsT1 => emitter.emit_q4_gemm_f16_experts_t1(),
+            Self::Q4GemmF16ExpertsGluT1 => emitter.emit_q4_gemm_f16_experts_glu_t1(),
             Self::Q6GemmF16Experts => emitter.emit_q6_gemm_f16_experts(),
             Self::MoeCombine => emitter.emit_moe_combine(),
             Self::AttentionFlashWideH12 => emitter.emit_attention_flash_wide_h12(),
@@ -2023,6 +2035,8 @@ impl Program {
             Self::QsaIndexPrep => Some("qsa_index_prep_gfx1201_v1.s"),
             Self::MoeGatherHalf => Some("moe_gather_half_gfx1201_v1.s"),
             Self::Q4GemmF16Experts => Some("q4_gemm_f16_experts_gfx1201_v1.s"),
+            Self::Q4GemmF16ExpertsT1 => Some("q4_gemm_f16_experts_t1_gfx1201_v1.s"),
+            Self::Q4GemmF16ExpertsGluT1 => Some("q4_gemm_f16_experts_glu_t1_gfx1201_v1.s"),
             Self::Q6GemmF16Experts => Some("q6_gemm_f16_experts_gfx1201_v1.s"),
             Self::MoeCombine => Some("moe_combine_gfx1201_v1.s"),
             Self::AttentionFlashWideH12 => Some("attention_flash_wide_h12_gfx1201_v1.s"),
@@ -2344,6 +2358,8 @@ impl Program {
             Self::QsaIndexPrep => QSA_INDEX_PREP_THREADS,
             Self::MoeGatherHalf => MOE_GATHER_THREADS,
             Self::Q4GemmF16Experts => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q4GemmF16ExpertsT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
+            Self::Q4GemmF16ExpertsGluT1 => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16Experts => GEMM_Q6_NARROW_WORKGROUP_THREADS,
             Self::MoeCombine => MOE_COMBINE_THREADS,
             Self::AttentionFlashWideH12 => 192,
@@ -2495,8 +2511,8 @@ impl Program {
             Self::F32Add => 0,
             Self::EmbedGather => 0,
             Self::F32Argmax => 64,
-            // the thirty-two waves' pairs, then their thirty-two counts
-            Self::F32ArgmaxPick => 384,
+            // the thirty-two waves' pairs, then their thirty-two counts, then the last-arrival flag
+            Self::F32ArgmaxPick => 388,
             // the scan's 256 partials, the draw's words and the eight waves' peaks
             Self::F32SampledPick => 2152,
             // the scans' 256 three-word partials, the buckets, the draws' words, the peaks and
@@ -2635,6 +2651,8 @@ impl Program {
             Self::QsaIndexPrep => QSA_INDEX_PREP_GROUP_SEGMENT,
             Self::MoeGatherHalf => 0,
             Self::Q4GemmF16Experts => 0,
+            Self::Q4GemmF16ExpertsT1 => 0,
+            Self::Q4GemmF16ExpertsGluT1 => Q4_EXPERTS_GLU_GROUP_SEGMENT,
             Self::Q6GemmF16Experts => 0,
             Self::MoeCombine => 0,
             Self::AttentionFlashWideH12 => 32_768,
@@ -3103,7 +3121,19 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 91] = [
+        const MIXED_ONLY: [(&str, &str); 94] = [
+            (
+                "MoeRoutePartialsE256",
+                "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
+            ),
+            (
+                "MoeRouteE256Shared",
+                "the qwen4exp route over 256 experts with the shared expert's gate logit (ADR-0068), the mixed engine's routed-stream step alone",
+            ),
+            (
+                "MoeGroupE256",
+                "the qwen4exp sort of a pass's rows by expert over 256 experts (ADR-0068), the mixed engine's routed-stream step alone",
+            ),
             (
                 "F32SampledPick",
                 "the sampled pick of ABI 45 group 42, which only the mixed engine makes on the card",

@@ -146,6 +146,108 @@ fn qwen4_the_wide_pick_answers_of_row_and_the_argmax_word() {
     picks_answer_of_row(&mut runner);
 }
 
+/// **The pick spread over workgroups, as Qwen4-35B-A3B's decode dispatches it** (`argmax_pick_spread`): every
+/// adversarial row, and rows whose ties, `NaN` runs, negative infinities and signed zeros sit on and across the
+/// shares' edges, answer `of_row` and the one workgroup's word and record, one share buffer serving every pick in
+/// turn (its counter back at zero after each).
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_spread_pick_answers_of_row_and_the_lone_workgroups_record() {
+    use super::qwen::{PICK_SHARE_BYTES, argmax_pick_spread, pick_shares};
+    const VOCABULARY: usize = 248_320;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let (workgroups, share) = pick_shares(VOCABULARY);
+    assert!(workgroups > 1, "a vocabulary row is spread");
+    let mut cases: Vec<(String, Vec<f32>)> = rows()
+        .into_iter()
+        .map(|(name, row)| (name.to_owned(), row))
+        .collect();
+    let edges = [share - 1, share, share + 1, 7 * share, VOCABULARY - 1];
+    let mut tied = vec![1.0_f32; VOCABULARY];
+    for at in edges {
+        tied[at] = 7.5;
+    }
+    cases.push(("ties-on-share-edges".into(), tied));
+    let mut late = vec![1.0_f32; VOCABULARY];
+    late[VOCABULARY - 1] = 2.0;
+    cases.push(("peak-in-the-last-share".into(), late));
+    let mut shares_of_nan = vec![f32::NAN; VOCABULARY];
+    shares_of_nan[3 * share + 5] = f32::NEG_INFINITY;
+    shares_of_nan[5 * share] = f32::NEG_INFINITY;
+    cases.push(("nan-shares-one-negative-infinity".into(), shares_of_nan));
+    let mut zeros = vec![-1.0_f32; VOCABULARY];
+    zeros[2 * share] = -0.0;
+    zeros[2 * share + 1] = 0.0;
+    zeros[share + 9] = 0.0;
+    cases.push(("signed-zeros-across-shares".into(), zeros));
+    let mut infinite = vec![f32::NEG_INFINITY; VOCABULARY];
+    infinite[6 * share - 1] = f32::INFINITY;
+    infinite[9 * share] = f32::INFINITY;
+    cases.push(("positive-infinity-in-two-shares".into(), infinite));
+    for length in [share - 1, share + 1, 2 * share + 3, 64 * share + 1] {
+        let mut row = vec![0.5_f32; length];
+        row[length - 1] = 3.0;
+        cases.push((format!("length-{length}"), row));
+    }
+    let shares = runner
+        .allocate_device(PICK_SHARE_BYTES as u64)
+        .expect("the share buffer");
+    let mut wrong = Vec::new();
+    for (name, row) in &cases {
+        let mut input = runner
+            .allocate_device((row.len() * 4) as u64)
+            .expect("the row");
+        input.write(0, &bytes_of(row)).expect("written");
+        let mut words = runner.allocate(4_096).expect("the words");
+        words.write(0, &[0xa5; 64]).expect("armed");
+        let (spread, arguments) = argmax_pick_spread(
+            words.va() + 4,
+            input.va(),
+            row.len(),
+            words.va() + 32,
+            shares.va(),
+        );
+        let plan = [
+            Dispatch {
+                program: Program::F32ArgmaxPick,
+                barrier: true,
+                workgroups: 1,
+                arguments: argmax_pick_arguments(
+                    words.va(),
+                    input.va(),
+                    row.len(),
+                    words.va() + 16,
+                ),
+            },
+            Dispatch {
+                program: Program::F32ArgmaxPick,
+                barrier: true,
+                workgroups: spread,
+                arguments,
+            },
+        ];
+        runner.submit(&plan).expect("submitted");
+        let mut answered = vec![0_u8; 48];
+        words.read(0, &mut answered).expect("read");
+        let lone_word = u32::from_le_bytes(answered[0..4].try_into().expect("four"));
+        let spread_word = u32::from_le_bytes(answered[4..8].try_into().expect("four"));
+        let lone = record_of(&answered[16..32]);
+        let record = record_of(&answered[32..48]);
+        let expected = GreedyPickRepr::of_row(row);
+        println!(
+            "spread-pick row={name} length={} workgroups={spread} expected={expected:?} record={record:?}",
+            row.len()
+        );
+        if record != expected || lone != expected || spread_word != lone_word {
+            wrong.push(name.clone());
+        }
+    }
+    let mut counter = [0_u8; 4];
+    shares.read(0, &mut counter).expect("the counter");
+    assert_eq!(counter, [0; 4], "the counter is back at zero");
+    assert!(wrong.is_empty(), "rows answered wrongly: {wrong:?}");
+}
+
 fn picks_answer_of_row(runner: &mut DispatchRunner) {
     let rows = rows();
     let mut wrong = Vec::new();

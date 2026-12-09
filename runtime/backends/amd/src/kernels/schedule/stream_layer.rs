@@ -27,9 +27,9 @@ use tenta_core_types::ModelShape;
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::{DispatchRunner, allocation_bytes};
 use crate::kernels::stream::{
-    FusedWrite, NormStrides, Operand, Quartered, STREAM_OP_BROADCAST, STREAM_OP_GATE_ADD,
-    STREAM_OP_MIX, STREAM_OP_SILU, STREAM_OP_SILU_MUL, STREAM_OP_WRITE, norm, ops, ple_conv,
-    ple_gate,
+    FusedWrite, NormStrides, Operand, Quartered, STREAM_OP_BROADCAST, STREAM_OP_MIX,
+    STREAM_OP_SIGMOID_GATE, STREAM_OP_SILU, STREAM_OP_SILU_MUL, STREAM_OP_WRITE, norm, ops,
+    ple_conv, ple_gate,
 };
 use crate::memory::MemoryBuffer;
 
@@ -739,23 +739,23 @@ pub(super) fn silu_mul(
     .map_err(refused)
 }
 
-/// **The shared expert's output gated and added**: `hidden = hidden + shared · σ(logit)` (one logit a row, the
-/// router's) — the routed experts' sum first, as the oracle adds them — in one launch.
+/// **The shared expert's output gated in place**: `shared = shared · σ(logit)` (one logit a row, the router's). The routed
+/// combine then adds the experts' sum into it: `gated + ffn`, which is `(+0 + ffn) + gated` — the routed experts' sum
+/// first, as the oracle adds them — bit for bit, an `f32` addition being commutative and the combine's sum never `-0`.
 pub(super) fn shared_gate(
     scratch: &StreamScratch,
     count: usize,
     shared: u64,
-    hidden: u64,
 ) -> io::Result<Dispatch> {
     let l = scratch.layout;
     ops(
-        STREAM_OP_GATE_ADD,
+        STREAM_OP_SIGMOID_GATE,
         l.hidden,
         count,
-        Operand::new(hidden, l.hidden),
+        Operand::new(shared, l.hidden),
         Operand::new(shared, l.hidden),
         Operand::new(scratch.at(l.shared_logit), 1),
-        Operand::new(hidden, l.hidden),
+        Operand::default(),
         // b[(j / 1) · 0 + j mod 1 + 0]: the row's one logit for every column
         [1, 0, 0],
     )
@@ -764,7 +764,7 @@ pub(super) fn shared_gate(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tenta_core_types::{MoeShape, RecurrenceShape, StreamShape};
 
