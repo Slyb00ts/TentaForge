@@ -12,6 +12,12 @@
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         // s[32:33] the quarter rows or zero, s[34:35] their half form or zero
         s_load_dwordx4 s[32:35], s[0:1], 0x40
+        // the write fused before the norm (zero `y`: none): s[36:37] y, s[38:39] the write's inputs, s40 y's row
+        // stride, s41 the inputs' row stride, s42 the branches' first input, s43 the slices, s44 their stride
+        s_load_dwordx8 s[36:43], s[0:1], 0x50
+        s_load_dword s44, s[0:1], 0x70
+        // s50 the slices `y` is summed over (zero or one: none), s51 the elements between two
+        s_load_dwordx2 s[50:51], s[0:1], 0x74
         s_wait_kmcnt 0x0
         s_mov_b32 s20, ttmp9
         s_mul_hi_u32 s21, s20, s19
@@ -33,6 +39,37 @@
         s_mul_i32 s25, s25, s10
         s_add_u32 s26, s10, 255
         s_lshr_b32 s26, s26, 8
+        // the fused write's gate of this group's branch: 2 sigmoid(v), v the slices' ascending sum
+        s_cmp_eq_u64 s[36:37], 0
+        s_cbranch_scc1 .Ln_unwritten
+        s_mul_i32 s45, s21, s41
+        s_add_u32 s45, s45, s42
+        s_add_u32 s45, s45, s22
+        s_lshl_b32 s45, s45, 2
+        s_load_dword s46, s[38:39], s45
+        s_wait_kmcnt 0x0
+        v_mov_b32 v20, s46
+        s_lshl_b32 s47, s44, 2
+        s_mov_b32 s48, 1
+.Ln_write_slices:
+        s_cmp_lt_u32 s48, s43
+        s_cbranch_scc0 .Ln_write_summed
+        s_add_u32 s45, s45, s47
+        s_load_dword s46, s[38:39], s45
+        s_wait_kmcnt 0x0
+        v_add_f32 v20, s46, v20
+        s_add_u32 s48, s48, 1
+        s_branch .Ln_write_slices
+.Ln_write_summed:
+        v_mul_f32 v21, 0xbfb8aa3b, v20
+        v_exp_f32 v21, v21
+        s_nop 1
+        v_add_f32 v21, 1.0, v21
+        v_rcp_f32 v29, v21
+        s_nop 1
+        v_add_f32 v29, v29, v29
+        s_mul_i32 s49, s21, s40
+.Ln_unwritten:
         v_mov_b32 v2, 0
         v_mov_b32 v3, v0
         s_mov_b32 s27, 0
@@ -43,6 +80,31 @@
         v_lshlrev_b32 v4, 2, v4
         global_load_dword v5, v4, s[6:7]
         s_wait_loadcnt 0x0
+        // the write, `x = x + 2 sigmoid(v) y`, stored back into the stream before it is squared
+        s_cmp_eq_u64 s[36:37], 0
+        s_cbranch_scc1 .Ln_square_plain
+        v_add_u32 v21, s49, v3
+        v_lshlrev_b32 v21, 2, v21
+        global_load_dword v22, v21, s[36:37]
+        s_wait_loadcnt 0x0
+        // `y`'s slices, added in ascending order
+        s_lshl_b32 s53, s51, 2
+        s_mov_b32 s52, 1
+        v_mov_b32 v24, v21
+.Ln_y_slices:
+        s_cmp_lt_u32 s52, s50
+        s_cbranch_scc0 .Ln_y_summed
+        v_add_u32 v24, s53, v24
+        global_load_dword v25, v24, s[36:37]
+        s_wait_loadcnt 0x0
+        v_add_f32 v22, v22, v25
+        s_add_u32 s52, s52, 1
+        s_branch .Ln_y_slices
+.Ln_y_summed:
+        v_mul_f32 v23, v29, v22
+        v_add_f32 v5, v5, v23
+        global_store_dword v4, v5, s[6:7]
+.Ln_square_plain:
         v_fmac_f32 v2, v5, v5
         s_mov_b32 exec_lo, s28
         v_add_u32 v3, 256, v3
@@ -133,6 +195,8 @@
         s_nop 1
         v_rcp_f32 v8, v8
         s_nop 1
+        // the written rows are read back below: every store of this thread retired first
+        s_wait_storecnt 0x0
         v_mov_b32 v3, v0
         s_mov_b32 s27, 0
 .Ln_scale:

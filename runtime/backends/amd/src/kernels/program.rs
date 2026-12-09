@@ -2169,7 +2169,7 @@ impl Program {
             Self::F32Add => 256,
             Self::EmbedGather => 256,
             Self::F32Argmax => 256,
-            Self::F32ArgmaxPick => 256,
+            Self::F32ArgmaxPick => 1_024,
             Self::F32SampledPick => 256,
             Self::F32SpeculativePick => 256,
             Self::ChainIds => super::schedule::CHAIN_ROWS as u16,
@@ -2445,8 +2445,8 @@ impl Program {
             Self::F32Add => 0,
             Self::EmbedGather => 0,
             Self::F32Argmax => 64,
-            // the eight waves' pairs, then their eight counts
-            Self::F32ArgmaxPick => 96,
+            // the thirty-two waves' pairs, then their thirty-two counts
+            Self::F32ArgmaxPick => 384,
             // the scan's 256 partials, the draw's words and the eight waves' peaks
             Self::F32SampledPick => 2152,
             // the scans' 256 three-word partials, the buckets, the draws' words, the peaks and

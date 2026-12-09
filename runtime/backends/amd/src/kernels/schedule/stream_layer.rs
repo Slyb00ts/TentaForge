@@ -27,14 +27,19 @@ use tenta_core_types::ModelShape;
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::{DispatchRunner, allocation_bytes};
 use crate::kernels::stream::{
-    NormStrides, Operand, Quartered, STREAM_OP_ADD, STREAM_OP_BROADCAST, STREAM_OP_MIX,
-    STREAM_OP_SIGMOID_GATE, STREAM_OP_SILU, STREAM_OP_WRITE, norm, ops, ple_conv, ple_gate,
+    FusedWrite, NormStrides, Operand, Quartered, STREAM_OP_BROADCAST, STREAM_OP_GATE_ADD,
+    STREAM_OP_MIX, STREAM_OP_SILU, STREAM_OP_SILU_MUL, STREAM_OP_WRITE, norm, ops, ple_conv,
+    ple_gate,
 };
 use crate::memory::MemoryBuffer;
 
 /// **The rows the stream's products write a padded row of**: a `down`-and-inject plane's rows are padded to the
 /// engine's row groups, so its output row is this many columns at most.
 const MIX_ROWS_MULTIPLE: usize = 128;
+
+/// **The most planes a layer's mixer output is cut into** (`product::contraction_slices` of a 2,048-row plane of 4,096
+/// columns: two); a plane cut into more writes `hidden` whole.
+pub(crate) const MIXER_SLICES: usize = 2;
 
 /// **The rows the stream's buffers are cut for**: every row a pass of the engine can carry (its prompt pass, a batched
 /// step of the seats, a verify pass).
@@ -59,6 +64,14 @@ pub(crate) struct StreamLayout {
     pub(crate) mix_columns: usize,
     /// The gated reads a model makes: two a layer and the final mixer's.
     pub(crate) reads: usize,
+    /// The most output planes a cut `down`-and-inject product writes (`product::contraction_slices`), and the elements
+    /// between two of them in the mix rows (`rows · mix_columns`).
+    pub(crate) slices: usize,
+    pub(crate) mix_slice: usize,
+    /// A layer's mixer output cut by its contraction ([`MIXER_SLICES`] planes of `hidden` `f32` a row), and the
+    /// elements between two planes (`rows · hidden`).
+    pub(crate) mixer: u64,
+    pub(crate) mixer_slice: usize,
     /// The four branches (`f32`, `width` a row).
     pub(crate) stream: u64,
     /// The stream normalised against the norm's weight (`f32`, `width` a row): the mean's branches.
@@ -68,7 +81,7 @@ pub(crate) struct StreamLayout {
     pub(crate) quarter: u64,
     /// The products' half-precision operand (`width` halves a row).
     pub(crate) half: u64,
-    /// The `down`-and-inject product's output (`f32`, `mix_columns` a row).
+    /// The `down`-and-inject product's output (`f32`, `mix_columns` a row), one plane a slice of its contraction.
     pub(crate) mix: u64,
     /// `silu` of the rank columns (`f32`, `rank` a row), then its half form (`rank` halves a row).
     pub(crate) low: u64,
@@ -103,6 +116,8 @@ impl StreamLayout {
         let width = branches * hidden;
         let mix_columns = (rank + branches).next_multiple_of(MIX_ROWS_MULTIPLE);
         let reads = 2 * shape.layers + 1;
+        let slices = 1_usize << crate::kernels::product::MOST_SLICES_SHIFT;
+        let mix_slice = rows * mix_columns;
         let mut at = 0_u64;
         let mut take = |bytes: usize| {
             let start = at;
@@ -113,7 +128,9 @@ impl StreamLayout {
         let normed = take(rows * width * 4);
         let quarter = take(rows * width * 4);
         let half = take(rows * width * 2);
-        let mix = take(rows * mix_columns * 4);
+        let mix = take(slices * mix_slice * 4);
+        let mixer_slice = rows * hidden;
+        let mixer = take(MIXER_SLICES * mixer_slice * 4);
         let low = take(rows * rank * 4);
         let low_half = take(rows * rank * 2);
         let zeros = take(rows * hidden * 4);
@@ -132,6 +149,10 @@ impl StreamLayout {
             rank,
             mix_columns,
             reads,
+            slices,
+            mix_slice,
+            mixer,
+            mixer_slice,
             stream: stream_at,
             normed,
             quarter,
@@ -336,6 +357,9 @@ pub(super) struct ReadAt<'a> {
     pub(super) norm: u64,
     /// Rows the `down`-and-inject product writes a row (its plane's rows).
     pub(super) mix_columns: usize,
+    /// The output planes the `down`-and-inject product writes, one a slice of its contraction (one: not cut), each
+    /// [`StreamLayout::mix_slice`] elements past the one before.
+    pub(super) slices: usize,
     /// `(activation, output) -> dispatches` of the `down`-and-inject product.
     pub(super) down: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
     /// The same of the `up` product.
@@ -351,8 +375,23 @@ fn refused(error: io::Error) -> io::Error {
     )
 }
 
+/// **A block's write into the stream not yet dispatched** (`count` rows of `y`, the inputs its read left `mix_columns`
+/// wide over `slices` planes): the next read's norm runs it first ([`read`]), or [`write`] dispatches it alone where
+/// anything else reads the stream first (the n-gram layer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingWrite {
+    pub(super) count: usize,
+    pub(super) mix_columns: usize,
+    pub(super) slices: usize,
+    pub(super) y: u64,
+    /// The planes `y` is summed over (one: `y` whole) and the elements between two.
+    pub(super) y_slices: usize,
+    pub(super) y_slice: usize,
+}
+
 /// **The gated read of `count` rows into `x`** (`hidden` `f32` a row): the two norms, `down`-and-inject, `silu`,
-/// `up` and the branches' mean. The write's sigmoid inputs stay in the mix rows for [`write`].
+/// `up` and the branches' mean, the norm first running `before`, the block's write the read follows, where there is
+/// one. The write's sigmoid inputs stay in the mix rows for the next [`PendingWrite`].
 pub(super) fn read(
     scratch: &StreamScratch,
     at: &ReadAt<'_>,
@@ -360,15 +399,31 @@ pub(super) fn read(
     epsilon: f32,
     x: u64,
     x_half: Option<u64>,
+    before: Option<PendingWrite>,
 ) -> io::Result<Vec<Dispatch>> {
     let l = scratch.layout;
-    if count > l.rows || at.mix_columns > l.mix_columns || at.read >= l.reads {
+    if let Some(write) = before
+        && (write.count != count || !(1..=l.slices).contains(&write.slices))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "a stream read of {count} rows and {} columns (read {}) past the {} rows and {} columns its buffers \
-                 were cut for",
-                at.mix_columns, at.read, l.rows, l.mix_columns
+                "a stream write of {} rows over {} slices fused into a read of {count} rows",
+                write.count, write.slices
+            ),
+        ));
+    }
+    if count > l.rows
+        || at.mix_columns > l.mix_columns
+        || at.read >= l.reads
+        || !(1..=l.slices).contains(&at.slices)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a stream read of {count} rows, {} columns and {} slices (read {}) past the {} rows, {} columns and {} \
+                 slices its buffers were cut for",
+                at.mix_columns, at.slices, at.read, l.rows, l.mix_columns, l.slices
             ),
         ));
     }
@@ -398,6 +453,18 @@ pub(super) fn read(
                 half: flat.then(|| scratch.at(l.half)),
             }),
         )
+        .and_then(|dispatch| match before {
+            Some(write) => dispatch.with_write(FusedWrite {
+                y: Operand::new(write.y, l.hidden),
+                inputs: Operand::new(scratch.at(l.mix), write.mix_columns),
+                first: l.rank as u32,
+                slices: write.slices as u32,
+                slice_stride: l.mix_slice as u32,
+                y_slices: write.y_slices as u32,
+                y_slice_stride: write.y_slice as u32,
+            }),
+            None => Ok(dispatch),
+        })
         .and_then(|dispatch| dispatch.mixed())
         .map_err(refused)?,
     );
@@ -421,6 +488,7 @@ pub(super) fn read(
             [0; 3],
         )
         .map(|dispatch| {
+            let dispatch = dispatch.with_slices(at.slices as u32, l.mix_slice as u32);
             if flat {
                 dispatch.with_flat_half(scratch.at(l.low_half))
             } else {
@@ -460,15 +528,34 @@ pub(super) fn read(
     Ok(plan)
 }
 
-/// **The gated write of `count` rows of `y`** (`hidden` `f32` a row) into the stream, the sigmoid inputs the read
-/// `mix_columns` wide left in the mix rows past the rank columns.
-pub(super) fn write(
-    scratch: &StreamScratch,
-    count: usize,
-    mix_columns: usize,
-    y: u64,
-) -> io::Result<Dispatch> {
+/// **The gated write `pending` as a launch of its own**: its `count` rows of `y` (`hidden` `f32` a row) into the
+/// stream, the sigmoid inputs the read `mix_columns` wide left in the mix rows past the rank columns, summed over the
+/// read's `slices` output planes.
+pub(super) fn write(scratch: &StreamScratch, pending: PendingWrite) -> io::Result<Dispatch> {
+    let PendingWrite {
+        count,
+        mix_columns,
+        slices,
+        y,
+        y_slices,
+        ..
+    } = pending;
     let l = scratch.layout;
+    if y_slices > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a stream write of a cut `y` dispatched without a norm to add its planes",
+        ));
+    }
+    if !(1..=l.slices).contains(&slices) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a stream write over {slices} slices; its buffers hold {}",
+                l.slices
+            ),
+        ));
+    }
     ops(
         STREAM_OP_WRITE,
         l.hidden,
@@ -479,6 +566,7 @@ pub(super) fn write(
         Operand::default(),
         [l.rank as u32, 0, 0],
     )
+    .map(|dispatch| dispatch.with_slices(slices as u32, l.mix_slice as u32))
     .and_then(|dispatch| dispatch.mixed())
     .map_err(refused)
 }
@@ -500,41 +588,62 @@ pub(super) fn broadcast(scratch: &StreamScratch, count: usize, rows: u64) -> io:
     .map_err(refused)
 }
 
-/// **The shared expert's output gated and added**: `shared · σ(logit)` in place (one logit a row, the router's), then
-/// `hidden = hidden + shared` — the routed experts' sum first, as the oracle adds them.
+/// **The shared expert's gated activation**: `half(silu(gate) · up)` of `count` rows `width` wide, each operand summed
+/// over its `slices` planes `slice` elements apart, into `out`'s half rows, or a single row's half form in the order
+/// the single-token product reads.
+pub(super) fn silu_mul(
+    count: usize,
+    width: usize,
+    slices: usize,
+    slice: usize,
+    gate: u64,
+    up: u64,
+    out: u64,
+) -> io::Result<Dispatch> {
+    ops(
+        STREAM_OP_SILU_MUL,
+        width,
+        count,
+        Operand::new(out, width),
+        Operand::new(gate, width),
+        Operand::default(),
+        Operand::new(up, width),
+        [0; 3],
+    )
+    .and_then(|dispatch| {
+        let dispatch = dispatch.with_slices(slices as u32, slice as u32);
+        let dispatch = if count == 1 {
+            dispatch.with_flat_half(out)
+        } else {
+            dispatch
+        };
+        dispatch.mixed()
+    })
+    .map_err(refused)
+}
+
+/// **The shared expert's output gated and added**: `hidden = hidden + shared · σ(logit)` (one logit a row, the
+/// router's) — the routed experts' sum first, as the oracle adds them — in one launch.
 pub(super) fn shared_gate(
     scratch: &StreamScratch,
     count: usize,
     shared: u64,
     hidden: u64,
-) -> io::Result<[Dispatch; 2]> {
+) -> io::Result<Dispatch> {
     let l = scratch.layout;
-    let gate = ops(
-        STREAM_OP_SIGMOID_GATE,
+    ops(
+        STREAM_OP_GATE_ADD,
         l.hidden,
         count,
-        Operand::new(shared, l.hidden),
+        Operand::new(hidden, l.hidden),
         Operand::new(shared, l.hidden),
         Operand::new(scratch.at(l.shared_logit), 1),
-        Operand::default(),
+        Operand::new(hidden, l.hidden),
         // b[(j / 1) · 0 + j mod 1 + 0]: the row's one logit for every column
         [1, 0, 0],
     )
     .and_then(|dispatch| dispatch.mixed())
-    .map_err(refused)?;
-    let add = ops(
-        STREAM_OP_ADD,
-        l.hidden,
-        count,
-        Operand::new(hidden, l.hidden),
-        Operand::new(hidden, l.hidden),
-        Operand::default(),
-        Operand::new(shared, l.hidden),
-        [0; 3],
-    )
-    .and_then(|dispatch| dispatch.mixed())
-    .map_err(refused)?;
-    Ok([gate, add])
+    .map_err(refused)
 }
 
 #[cfg(test)]
@@ -603,7 +712,7 @@ mod tests {
             (l.normed, 256 * l.width * 4),
             (l.quarter, 256 * l.width * 4),
             (l.half, 256 * l.width * 2),
-            (l.mix, 256 * l.mix_columns * 4),
+            (l.mix, l.slices * 256 * l.mix_columns * 4),
             (l.low, 256 * l.rank * 4),
             (l.low_half, 256 * l.rank * 2),
             (l.zeros, 256 * l.hidden * 4),

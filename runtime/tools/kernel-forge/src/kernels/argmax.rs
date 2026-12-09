@@ -12,12 +12,15 @@ use crate::asm::Source;
 /// them a full memory round trip. It measured **`1.36 ms` a token**, which was `3.9%` of a
 /// continuation, found by shortening the scan and watching `28.03 -> 29.15 t/s`.
 const THREADS: usize = 256;
-const WAVES: usize = THREADS / 32;
 /// Whole passes over the row in flight before any of them is waited on. Four elements a thread a
 /// pass, so a turn covers `THREADS * 4 * UNROLL` and the round trips go from one per thousand
 /// elements to one per eight thousand.
 const UNROLL: usize = 8;
-const BLOCK: usize = THREADS * 4;
+/// **The greedy pick's threads**: four times the selection's. The pick runs after every step's head, alone on the
+/// card, and one workgroup's scan of a quarter of a million logits is bound by its round trips: Qwen4-35B-A3B
+/// measured it at 257 µs a token on 256 threads. The answer is the same for any thread count: the fold keeps the
+/// lowest-index maximum whatever order it meets the elements in, and the count is a sum of integers.
+const GREEDY_PICK_THREADS: usize = 1_024;
 /// Where a turn's passes land. Eight passes of four elements is thirty-two registers.
 const BANK: u32 = 16;
 
@@ -82,6 +85,8 @@ pub fn write_pick() -> String {
 }
 
 fn write_variant(pick: bool) -> String {
+    let threads = if pick { GREEDY_PICK_THREADS } else { THREADS };
+    let (waves, block) = (threads / 32, threads * 4);
     let mut out = if pick {
         Source::new(
             "f32_argmax_pick_gfx1201_v1.s",
@@ -115,12 +120,12 @@ fn write_variant(pick: bool) -> String {
     );
     out.comment("over when it is not a whole turn goes through the masked body below.");
     out.label(".Lturn");
-    out.line(&format!("s_add_u32 s12, s10, {}", UNROLL * BLOCK));
+    out.line(&format!("s_add_u32 s12, s10, {}", UNROLL * block));
     out.line("s_cmp_gt_u32 s12, s8");
     out.line("s_cbranch_scc1 .Ltail");
     for pass in 0..UNROLL {
         out.line("v_add_u32 v4, s10, v1");
-        out.line(&format!("v_add_u32 v4, {}, v4", pass * BLOCK));
+        out.line(&format!("v_add_u32 v4, {}, v4", pass * block));
         out.line("v_lshlrev_b32 v4, 2, v4");
         out.line(&format!(
             "global_load_dwordx4 v[{}:{}], v4, s[6:7]",
@@ -131,7 +136,7 @@ fn write_variant(pick: bool) -> String {
     out.line("s_waitcnt vmcnt(0)");
     for pass in 0..UNROLL {
         out.line("v_add_u32 v5, s10, v1");
-        out.line(&format!("v_add_u32 v5, {}, v5", pass * BLOCK));
+        out.line(&format!("v_add_u32 v5, {}, v5", pass * block));
         for element in 0..4u32 {
             let value = BANK + pass as u32 * 4 + element;
             if element == 0 {
@@ -145,7 +150,7 @@ fn write_variant(pick: bool) -> String {
             }
         }
     }
-    out.line(&format!("s_add_u32 s10, s10, {}", UNROLL * BLOCK));
+    out.line(&format!("s_add_u32 s10, s10, {}", UNROLL * block));
     out.line("s_branch .Lturn");
 
     out.comment("one element a thread, and only where the row still has one");
@@ -164,7 +169,7 @@ fn write_variant(pick: bool) -> String {
         count_above(&mut out, 7);
     }
     out.line("s_mov_b32 exec_lo, s14");
-    out.line(&format!("s_add_u32 s10, s10, {THREADS}"));
+    out.line(&format!("s_add_u32 s10, s10, {threads}"));
     out.line("s_cmp_lt_u32 s10, s8");
     out.line("s_cbranch_scc1 .Ltail");
 
@@ -204,7 +209,7 @@ fn write_variant(pick: bool) -> String {
     if pick {
         out.comment("and its count after the eight pairs");
         out.line("v_lshlrev_b32 v10, 2, v8");
-        out.line(&format!("ds_store_b32 v10, v{COUNT} offset:{}", WAVES * 8));
+        out.line(&format!("ds_store_b32 v10, v{COUNT} offset:{}", waves * 8));
     }
     out.line("s_mov_b32 exec_lo, s14");
     out.line("s_waitcnt lgkmcnt(0)");
@@ -213,17 +218,17 @@ fn write_variant(pick: bool) -> String {
     out.line(&format!("v_mov_b32 v{BEST}, 0xff800000"));
     out.line(&format!("v_mov_b32 v{BEST_INDEX}, 0xffffffff"));
     out.line("v_mov_b32 v11, 0");
-    for wave in 0..WAVES {
+    for wave in 0..waves {
         out.line(&format!("ds_load_b64 v[12:13], v11 offset:{}", wave * 8));
         out.line("s_waitcnt lgkmcnt(0)");
         select_best(&mut out, 12, 13);
     }
     if pick {
         out.line(&format!("v_mov_b32 v{COUNT}, 0"));
-        for wave in 0..WAVES {
+        for wave in 0..waves {
             out.line(&format!(
                 "ds_load_b32 v12, v11 offset:{}",
-                WAVES * 8 + wave * 4
+                waves * 8 + wave * 4
             ));
             out.line("s_waitcnt lgkmcnt(0)");
             out.line(&format!("v_add_u32 v{COUNT}, v{COUNT}, v12"));

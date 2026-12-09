@@ -11,12 +11,17 @@
         // the mirror and the tokens it takes (TF-P02-095 S22; zero for none)
         s_load_dwordx2 s[34:35], s[0:1], 0x70
         s_load_dword s33, s[0:1], 0x6c
+        s_load_dwordx2 s[38:39], s[0:1], 0x80
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_lshrrev_b32 v2, 5, v0
         v_and_b32 v3, 15, v1
         v_lshrrev_b32 v4, 4, v1
-        s_mov_b32 s14, ttmp9
+        // the contraction's slices: the low bits of the identifier name the slice
+        s_lshl_b32 s40, 1, s38
+        s_add_i32 s40, s40, -1
+        s_and_b32 s41, ttmp9, s40
+        s_lshr_b32 s14, ttmp9, s38
         s_and_b32 s15, s14, s13
         s_lshr_b32 s16, s14, s12
         s_mul_i32 s17, s16, 128
@@ -64,6 +69,18 @@
         v_mov_b32 v81, 0
         v_mov_b32 v82, 0
         v_mov_b32 v83, 0
+        s_lshr_b32 s42, s10, s38
+        s_mul_i32 s43, s41, s42
+        s_mul_i32 s40, s43, s26
+        s_add_u32 s6, s6, s40
+        s_addc_u32 s7, s7, 0
+        s_mul_i32 s40, s43, 8192
+        s_add_u32 s8, s8, s40
+        s_addc_u32 s9, s9, 0
+        s_mul_i32 s40, s41, s39
+        s_add_u32 s4, s4, s40
+        s_addc_u32 s5, s5, 0
+        s_mov_b32 s10, s42
         s_mov_b32 s21, 0
 .Lsuperblock:
         // two half blocks of eight groups

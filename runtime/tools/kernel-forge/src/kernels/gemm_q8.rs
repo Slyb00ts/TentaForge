@@ -32,6 +32,40 @@ const SUB_BLOCKS: usize = 8;
 const STEP_BYTES: usize = 16 + 256;
 const ACTIVATION_STEP_BYTES: usize = 256 * 2;
 
+/// **Where a product reads the slices of its contraction** (`0x80`, one word): the slices' count as a shift in its low
+/// half and the bytes between two slices' outputs in its high half; zero for a product whose contraction is one piece.
+pub const SLICE_ARGUMENT: usize = 0x80;
+
+/// **Reads the slices word and takes the slice from the workgroup's identifier** (`SLICE_ARGUMENT`): the low `shift`
+/// bits of the identifier name the slice (`s41`) and the rest is the identifier the program read before (`s14`).
+/// `s[38:39]` hold the word, `s40` is free after. A product of one slice reads a zero word and runs as it always did.
+pub(crate) fn slice_prologue(out: &mut Source) {
+    out.comment("the contraction's slices: the low bits of the identifier name the slice");
+    out.line("s_lshl_b32 s40, 1, s38");
+    out.line("s_add_i32 s40, s40, -1");
+    out.line("s_and_b32 s41, ttmp9, s40");
+    out.line("s_lshr_b32 s14, ttmp9, s38");
+}
+
+/// **Moves a sliced product to its slice's steps** (after every figure that reads the whole contraction): the weights
+/// by the slice's first step at `s26` bytes a step, the activation by `activation_step` bytes a step, the output by the
+/// slice times the word's stride, and the loop's steps (`s10`) cut to a slice's. Each slice sums its own steps from zero
+/// in the order the whole product sums them; a consumer adds the slices in ascending order.
+pub(crate) fn slice_bases(out: &mut Source, activation_step: usize) {
+    out.line("s_lshr_b32 s42, s10, s38");
+    out.line("s_mul_i32 s43, s41, s42");
+    out.line("s_mul_i32 s40, s43, s26");
+    out.line("s_add_u32 s6, s6, s40");
+    out.line("s_addc_u32 s7, s7, 0");
+    out.line(&format!("s_mul_i32 s40, s43, {activation_step}"));
+    out.line("s_add_u32 s8, s8, s40");
+    out.line("s_addc_u32 s9, s9, 0");
+    out.line("s_mul_i32 s40, s41, s39");
+    out.line("s_add_u32 s4, s4, s40");
+    out.line("s_addc_u32 s5, s5, 0");
+    out.line("s_mov_b32 s10, s42");
+}
+
 /// `token_tiles` of one is the shape a continuation uses: a single token padded to the sixteen a
 /// matrix instruction covers. `row_tiles` above one is what pays for that, because the activation
 /// tile is then read once for that many row tiles rather than once for each.
@@ -181,12 +215,15 @@ pub fn write_hoisted_grouped(
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx2 s[12:13], s[0:1], 0x20");
     out.line("s_load_dword s25, s[0:1], 0x78");
+    out.line(&format!(
+        "s_load_dwordx2 s[38:39], s[0:1], {SLICE_ARGUMENT:#x}"
+    ));
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
     out.line("v_and_b32 v3, 15, v1");
     out.line("v_lshrrev_b32 v4, 4, v1");
-    out.line("s_mov_b32 s14, ttmp9");
+    slice_prologue(&mut out);
     out.line("s_and_b32 s15, s14, s13");
     out.line("s_lshr_b32 s16, s14, s12");
     out.line(&format!("s_mul_i32 s17, s16, {rows_per_group}"));
@@ -270,6 +307,7 @@ pub fn write_hoisted_grouped(
     for index in 0..8 * ROW_TILES * TOKEN_TILES {
         out.line(&format!("v_mov_b32 v{}, 0", acc + index));
     }
+    slice_bases(&mut out, act(8 * 1024));
     out.line("s_mov_b32 s21, 0");
     out.label(".Lsuperblock");
     out.comment("the eight scales of this lane's row, one load for the whole step");

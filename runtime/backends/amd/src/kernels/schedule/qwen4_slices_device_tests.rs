@@ -1,0 +1,679 @@
+// =============================================================================
+// File: qwen4_slices_device_tests.rs
+// Description: Card tests of a cut contraction (product::contraction_slices) on Qwen4-35B-A3B's stream planes: each
+//              slice of the Q8_0 and BF16 down-and-inject products is the product of its own columns bit for bit,
+//              their sum is within the host's bound, a row's slices are the same bits alone and inside every batch
+//              width, and SiLU and the stream write add the slices as the host adds them.
+// Example: cargo test -p tenta-backend-amd --features amd --release --lib qwen4_slices -- --ignored --nocapture
+// =============================================================================
+
+//! **The slices are chosen by the plane's shape alone** (`contraction_slices`), so a pass of one row and a pass of
+//! 256 cut the same plane the same way; what must hold is that every tile the products answer a row in (the one-row
+//! form, the sixteen- and thirty-two-token tiles, the wide tile) gives each slice the same bits, and that the
+//! consumers' ascending sum is the host's.
+
+use super::*;
+use crate::kernels::product::{contraction_slices, slice_contraction};
+use crate::kernels::qwen::DispatchRunner;
+use crate::kernels::resident::{INTERLEAVE, interleaved};
+use crate::kernels::stream::{Operand, STREAM_OP_SILU, STREAM_OP_WRITE, ops};
+use crate::memory::MemoryBuffer;
+
+/// A stream plane: 260 real rows laid at 384, a contraction of the four branches' 8,192.
+const ROWS: usize = 384;
+const REAL_ROWS: usize = 260;
+const COLUMNS: usize = 8_192;
+const STEPS: usize = COLUMNS / 256;
+/// The most rows a pass carries here, and the rows a slice's output plane holds.
+const MOST: usize = 256;
+const RANK: usize = 256;
+const HIDDEN: usize = 2_048;
+const BRANCHES: usize = 4;
+
+fn unit(seed: u64, index: usize) -> f32 {
+    let mut value = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(index as u64)
+        .wrapping_mul(1_442_695_040_888_963_407);
+    value ^= value >> 33;
+    ((value % 4_001) as f32 - 2_000.0) / 2_000.0
+}
+
+fn f16_to_f64(bits: u16) -> f64 {
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let mantissa = f64::from(bits & 0x3ff);
+    let magnitude = if exponent == 0 {
+        mantissa * 2f64.powi(-24)
+    } else {
+        (1.0 + mantissa / 1024.0) * 2f64.powi(exponent - 15)
+    };
+    if bits & 0x8000 == 0 {
+        magnitude
+    } else {
+        -magnitude
+    }
+}
+
+/// **A plane's resident bytes and its dequantized weights** (`[row][column]`, zero past the real rows).
+struct Weights {
+    plane: Plane,
+    bytes: Vec<u8>,
+    values: Vec<f64>,
+}
+
+fn weights(kind: Kind, seed: u64) -> Weights {
+    let block = crate::kernels::resident::kernel_block_bytes(kind);
+    let mut bytes = vec![0_u8; ROWS * STEPS * block];
+    let mut values = vec![0.0_f64; ROWS * COLUMNS];
+    let mut index = 0;
+    for row in 0..REAL_ROWS {
+        for step in 0..STEPS {
+            let at = interleaved(row, step, STEPS, block);
+            let out = &mut bytes[at..at + block];
+            match kind {
+                Kind::Q8 => {
+                    let mut scales = [0_u16; 8];
+                    for (block_index, scale) in scales.iter_mut().enumerate() {
+                        index += 1;
+                        // a normal half between about 0.004 and 0.008
+                        *scale = 0x1c00 | ((unit(seed, index).to_bits() >> 8) as u16 & 0x03ff);
+                        out[2 * block_index..2 * block_index + 2]
+                            .copy_from_slice(&scale.to_le_bytes());
+                    }
+                    for element in 0..256 {
+                        index += 1;
+                        let code = (unit(seed ^ 0x55, index) * 127.0) as i8;
+                        out[16 + element] = (code as u8) ^ 0x80;
+                        values[row * COLUMNS + 256 * step + element] =
+                            f16_to_f64(scales[element / 32]) * f64::from(code);
+                    }
+                }
+                Kind::Bf16 => {
+                    for element in 0..256 {
+                        index += 1;
+                        let value = unit(seed, index) * 0.05;
+                        let bits = (value.to_bits() >> 16) as u16;
+                        let at = tenta_execution_artifact::bf16_resident_offset(element);
+                        out[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+                        values[row * COLUMNS + 256 * step + element] =
+                            f64::from(f32::from_bits(u32::from(bits) << 16));
+                    }
+                }
+                _ => unreachable!("the stream planes are Q8_0 and BF16"),
+            }
+        }
+    }
+    let plane = Plane {
+        offset: 0,
+        scales: 0,
+        rows: ROWS,
+        groups: REAL_ROWS.div_ceil(INTERLEAVE),
+        columns: COLUMNS,
+        kind,
+        bytes: bytes.len(),
+        block_bytes: block,
+        group_shift: INTERLEAVE.trailing_zeros(),
+        tensor_scale: 1.0,
+    };
+    Weights {
+        plane,
+        bytes,
+        values,
+    }
+}
+
+/// **Slice `slice` of `weights` as a plane of its own**: the same rows over the slice's steps alone.
+fn sub_plane(weights: &Weights, slice: usize, slices: usize) -> (Plane, Vec<u8>) {
+    let block = weights.plane.block_bytes;
+    let steps = STEPS / slices;
+    let mut bytes = vec![0_u8; ROWS * steps * block];
+    for row in 0..ROWS {
+        for step in 0..steps {
+            let from = interleaved(row, slice * steps + step, STEPS, block);
+            let to = interleaved(row, step, steps, block);
+            bytes[to..to + block].copy_from_slice(&weights.bytes[from..from + block]);
+        }
+    }
+    let plane = Plane {
+        columns: COLUMNS / slices,
+        bytes: bytes.len(),
+        ..weights.plane
+    };
+    (plane, bytes)
+}
+
+fn device(runner: &mut DispatchRunner, bytes: &[u8]) -> MemoryBuffer {
+    let mut buffer = runner
+        .allocate_device(bytes.len().max(256) as u64)
+        .expect("a buffer");
+    buffer.write(0, bytes).expect("written");
+    buffer
+}
+
+fn floats(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// **The sliced product of rows `0..count` of `activations`** (`COLUMNS` `f32` a row): the rows converted to the pass's
+/// half layout, then the product cut as the engine cuts it, each slice's plane `MOST · ROWS` elements apart. Answers
+/// the slices' outputs, `[slice][row][ROWS]`.
+fn sliced(
+    runner: &mut DispatchRunner,
+    plane: &Plane,
+    base: u64,
+    activations: &MemoryBuffer,
+    count: usize,
+    shift: u32,
+) -> Vec<f32> {
+    let slices = 1 << shift;
+    let half_rows = runner
+        .allocate_device((MOST.max(16) * COLUMNS * 2) as u64)
+        .expect("the half rows");
+    let output = runner
+        .allocate_device((slices * MOST * ROWS * 4) as u64)
+        .expect("the slices");
+    let mut product = gemm(plane, output.va(), half_rows.va(), base, count);
+    slice_contraction(&mut product, shift, (MOST * ROWS * 4) as u32);
+    runner
+        .submit(&[
+            half(half_rows.va(), activations.va(), COLUMNS, count),
+            product,
+        ])
+        .expect("the sliced product runs");
+    output
+        .read_f32(0, slices * MOST * ROWS)
+        .expect("the slices read")
+}
+
+/// **Every slice is its own columns' product, the slices' sum is the host's within its bound, and a row's slices are
+/// the same bits alone and in every batch width**, for the `Q8_0` and the BF16 stream planes.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_a_cut_contraction_answers_a_row_alone_and_in_every_batch() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let rows: Vec<f32> = (0..MOST * COLUMNS)
+        .map(|index| unit(11, index) * 2.0)
+        .collect();
+    let activations = device(&mut runner, &floats(&rows));
+    for (kind, seed) in [(Kind::Q8, 3), (Kind::Bf16, 5)] {
+        let weights = weights(kind, seed);
+        let shift = contraction_slices(&weights.plane);
+        assert_eq!(
+            shift, 4,
+            "{kind:?}: a 384-row plane of 8,192 is cut in sixteen"
+        );
+        let slices = 1_usize << shift;
+        let weight_buffer = device(&mut runner, &weights.bytes);
+        let base = weight_buffer.va();
+        // one row alone: each slice against its own columns' product, the sum against the host
+        let single = sliced(&mut runner, &weights.plane, base, &activations, 1, shift);
+        let mut worst = 0.0_f64;
+        for row in 0..REAL_ROWS {
+            let mut sum = 0.0_f64;
+            let mut magnitude = 0.0_f64;
+            for column in 0..COLUMNS {
+                let product = weights.values[row * COLUMNS + column] * f64::from(rows[column]);
+                sum += product;
+                magnitude += product.abs();
+            }
+            let card: f64 = (0..slices)
+                .map(|slice| f64::from(single[slice * MOST * ROWS + row]))
+                .sum();
+            worst = worst.max((card - sum).abs() / magnitude.max(1e-6));
+        }
+        assert!(
+            worst < 4e-3,
+            "{kind:?}: the slices' sum is {worst:.3e} off the host"
+        );
+        for slice in 0..slices {
+            let (plane, bytes) = sub_plane(&weights, slice, slices);
+            let sub = device(&mut runner, &bytes);
+            let row_slice = device(
+                &mut runner,
+                &floats(&rows[slice * COLUMNS / slices..(slice + 1) * COLUMNS / slices]),
+            );
+            let half_row = runner
+                .allocate_device((COLUMNS * 2) as u64)
+                .expect("a half row");
+            let output = runner
+                .allocate_device((ROWS * 4) as u64)
+                .expect("an output");
+            runner
+                .submit(&[
+                    half(half_row.va(), row_slice.va(), COLUMNS / slices, 1),
+                    gemm(&plane, output.va(), half_row.va(), sub.va(), 1),
+                ])
+                .expect("the slice's own product runs");
+            let own = output.read_f32(0, ROWS).expect("read");
+            for row in 0..REAL_ROWS {
+                assert_eq!(
+                    own[row].to_bits(),
+                    single[slice * MOST * ROWS + row].to_bits(),
+                    "{kind:?}: slice {slice} row {row} is not its own columns' product"
+                );
+            }
+        }
+        // every batch width: a row's slices inside the batch against the same row run alone
+        let alone: Vec<Vec<f32>> = [0_usize, 1, 7, 15, 31, 63, 255]
+            .iter()
+            .map(|&row| {
+                let one = device(
+                    &mut runner,
+                    &floats(&rows[row * COLUMNS..(row + 1) * COLUMNS]),
+                );
+                sliced(&mut runner, &weights.plane, base, &one, 1, shift)
+            })
+            .collect();
+        let mut held = 0;
+        for count in [16_usize, 32, 64, 128, 256] {
+            let batch = sliced(
+                &mut runner,
+                &weights.plane,
+                base,
+                &activations,
+                count,
+                shift,
+            );
+            for (&row, alone) in [0_usize, 1, 7, 15, 31, 63, 255].iter().zip(&alone) {
+                if row >= count {
+                    continue;
+                }
+                for slice in 0..slices {
+                    for column in 0..REAL_ROWS {
+                        assert_eq!(
+                            batch[(slice * MOST + row) * ROWS + column].to_bits(),
+                            alone[slice * MOST * ROWS + column].to_bits(),
+                            "{kind:?}: row {row} of {count}, slice {slice}, output {column}"
+                        );
+                    }
+                }
+                held += 1;
+            }
+        }
+        println!(
+            "qwen4-slices {kind:?} slices={slices} worst_relative={worst:.3e} rows_held_alone_and_batched={held}"
+        );
+    }
+}
+
+/// **SiLU and the stream write add a cut contraction's slices in ascending order**: the same bits as the one-plane
+/// operation over the host's ascending sum of the slices.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_silu_and_the_write_add_the_slices_as_the_host_does() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let (slices, count, columns) = (16_usize, 16_usize, ROWS);
+    let stride = MOST * columns;
+    let planes: Vec<f32> = (0..slices * stride)
+        .map(|index| unit(17, index) * 3.0)
+        .collect();
+    let mut summed = vec![0.0_f32; stride];
+    for (at, sum) in summed.iter_mut().enumerate() {
+        *sum = planes[at];
+        for slice in 1..slices {
+            *sum += planes[slice * stride + at];
+        }
+    }
+    let cut = device(&mut runner, &floats(&planes));
+    let whole = device(&mut runner, &floats(&summed));
+    let silu = |runner: &mut DispatchRunner, mix: u64, slices: usize| {
+        let out = runner
+            .allocate_device((count * RANK * 4) as u64)
+            .expect("the low rows");
+        let dispatch = ops(
+            STREAM_OP_SILU,
+            RANK,
+            count,
+            Operand::new(out.va(), RANK),
+            Operand::new(mix, columns),
+            Operand::default(),
+            Operand::default(),
+            [0; 3],
+        )
+        .map(|dispatch| dispatch.with_slices(slices as u32, stride as u32))
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("SiLU");
+        runner.submit(&[dispatch]).expect("SiLU runs");
+        out.read_f32(0, count * RANK).expect("read")
+    };
+    let a = silu(&mut runner, cut.va(), slices);
+    let b = silu(&mut runner, whole.va(), 1);
+    assert!(
+        a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "SiLU over the slices is not SiLU over their sum"
+    );
+    let width = BRANCHES * HIDDEN;
+    let stream: Vec<f32> = (0..count * width).map(|index| unit(19, index)).collect();
+    let y: Vec<f32> = (0..count * HIDDEN).map(|index| unit(23, index)).collect();
+    let y = device(&mut runner, &floats(&y));
+    let write = |runner: &mut DispatchRunner, mix: u64, slices: usize| {
+        let out = device(runner, &floats(&stream));
+        let dispatch = ops(
+            STREAM_OP_WRITE,
+            HIDDEN,
+            count,
+            Operand::new(out.va(), width),
+            Operand::new(y.va(), HIDDEN),
+            Operand::new(mix, columns),
+            Operand::default(),
+            [RANK as u32, 0, 0],
+        )
+        .map(|dispatch| dispatch.with_slices(slices as u32, stride as u32))
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("the write");
+        runner.submit(&[dispatch]).expect("the write runs");
+        out.read_f32(0, count * width).expect("read")
+    };
+    let a = write(&mut runner, cut.va(), slices);
+    let b = write(&mut runner, whole.va(), 1);
+    assert!(
+        a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "the write over the slices is not the write over their sum"
+    );
+    println!("qwen4-slices consumers slices={slices} rows={count} silu_and_write_equal=true");
+}
+
+/// **A write run inside the next read's norm, and the shared expert's gate and addition in one launch, answer the
+/// unfused launches' bits**: the stream the fused norm leaves and its normed rows, quarter and single row's half form
+/// against `OP_WRITE` then the norm, over sixteen slices and over one, at one row and at sixteen, `y` whole and cut in two
+/// planes (against `OP_ADD` of the planes first); `OP_GATE_ADD` against
+/// `OP_SIGMOID_GATE` then `OP_ADD`.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
+    use crate::kernels::stream::{
+        FusedWrite, NormStrides, Quartered, STREAM_OP_ADD, STREAM_OP_GATE_ADD,
+        STREAM_OP_SIGMOID_GATE, norm,
+    };
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let width = BRANCHES * HIDDEN;
+    let columns = ROWS;
+    let stride = MOST * columns;
+    let weight: Vec<f32> = (0..width)
+        .map(|index| 1.0 + unit(29, index) * 0.5)
+        .collect();
+    let weight = device(&mut runner, &floats(&weight));
+    let strides = NormStrides {
+        row: width,
+        group: HIDDEN,
+    };
+    for (count, slices, y_slices) in [
+        (1_usize, 16_usize, 1_usize),
+        (16, 16, 1),
+        (16, 1, 1),
+        (1, 16, 2),
+        (16, 16, 2),
+    ] {
+        let stream: Vec<f32> = (0..count * width).map(|index| unit(31, index)).collect();
+        let y_plane = count * HIDDEN;
+        let y: Vec<f32> = (0..y_slices * y_plane)
+            .map(|index| unit(37, index) * 2.0)
+            .collect();
+        let mix: Vec<f32> = (0..slices * stride)
+            .map(|index| unit(41, index) * 3.0)
+            .collect();
+        let (y, mix) = (
+            device(&mut runner, &floats(&y)),
+            device(&mut runner, &floats(&mix)),
+        );
+        let run = |runner: &mut DispatchRunner, fused: bool| {
+            let rows = device(runner, &floats(&stream));
+            let normed = runner
+                .allocate_device((count * width * 4) as u64)
+                .expect("normed");
+            let quarter = runner
+                .allocate_device((count * width * 4) as u64)
+                .expect("quarter");
+            let half = runner
+                .allocate_device((count * width * 2) as u64)
+                .expect("half");
+            let summed = runner
+                .allocate_device((y_plane * 4) as u64)
+                .expect("summed");
+            let mut plan = Vec::new();
+            if !fused {
+                let whole = if y_slices == 1 {
+                    y.va()
+                } else {
+                    plan.push(
+                        ops(
+                            STREAM_OP_ADD,
+                            HIDDEN,
+                            count,
+                            Operand::new(summed.va(), HIDDEN),
+                            Operand::new(y.va(), HIDDEN),
+                            Operand::default(),
+                            Operand::new(y.va() + (y_plane * 4) as u64, HIDDEN),
+                            [0; 3],
+                        )
+                        .and_then(|dispatch| dispatch.mixed())
+                        .expect("the planes' sum"),
+                    );
+                    summed.va()
+                };
+                plan.push(
+                    ops(
+                        STREAM_OP_WRITE,
+                        HIDDEN,
+                        count,
+                        Operand::new(rows.va(), width),
+                        Operand::new(whole, HIDDEN),
+                        Operand::new(mix.va(), columns),
+                        Operand::default(),
+                        [RANK as u32, 0, 0],
+                    )
+                    .map(|dispatch| dispatch.with_slices(slices as u32, stride as u32))
+                    .and_then(|dispatch| dispatch.mixed())
+                    .expect("the write"),
+                );
+            }
+            let read = norm(
+                normed.va(),
+                rows.va(),
+                weight.va(),
+                HIDDEN,
+                BRANCHES,
+                count,
+                strides,
+                strides,
+                BRANCHES,
+                1e-6,
+                Some(Quartered {
+                    rows: quarter.va(),
+                    half: (count == 1).then(|| half.va()),
+                }),
+            )
+            .expect("the norm");
+            let read = if fused {
+                read.with_write(FusedWrite {
+                    y: Operand::new(y.va(), HIDDEN),
+                    inputs: Operand::new(mix.va(), columns),
+                    first: RANK as u32,
+                    slices: slices as u32,
+                    slice_stride: stride as u32,
+                    y_slices: y_slices as u32,
+                    y_slice_stride: y_plane as u32,
+                })
+                .expect("the fused write")
+            } else {
+                read
+            };
+            plan.push(read.mixed().expect("the norm in the mixed buffer"));
+            runner.submit(&plan).expect("the read runs");
+            let mut answer = rows.read_f32(0, count * width).expect("read");
+            answer.extend(normed.read_f32(0, count * width).expect("read"));
+            answer.extend(quarter.read_f32(0, count * width).expect("read"));
+            let mut halves = vec![0_u8; count * width * 2];
+            half.read(0, &mut halves).expect("read");
+            (answer, halves)
+        };
+        let (fused, fused_half) = run(&mut runner, true);
+        let (plain, plain_half) = run(&mut runner, false);
+        let differing = fused
+            .iter()
+            .zip(&plain)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            differing, 0,
+            "{count} rows over {slices} slices, y in {y_slices}: the fused write differs"
+        );
+        if count == 1 {
+            assert_eq!(fused_half, plain_half, "the single row's half form differs");
+        }
+        println!("qwen4-fused write rows={count} slices={slices} y_slices={y_slices} differing=0");
+    }
+    let count = 16;
+    let hidden: Vec<f32> = (0..count * HIDDEN).map(|index| unit(43, index)).collect();
+    let shared: Vec<f32> = (0..count * HIDDEN)
+        .map(|index| unit(47, index) * 2.0)
+        .collect();
+    let logits: Vec<f32> = (0..count).map(|index| unit(53, index) * 4.0).collect();
+    let logits = device(&mut runner, &floats(&logits));
+    let fused = {
+        let (hidden, shared) = (
+            device(&mut runner, &floats(&hidden)),
+            device(&mut runner, &floats(&shared)),
+        );
+        let dispatch = ops(
+            STREAM_OP_GATE_ADD,
+            HIDDEN,
+            count,
+            Operand::new(hidden.va(), HIDDEN),
+            Operand::new(shared.va(), HIDDEN),
+            Operand::new(logits.va(), 1),
+            Operand::new(hidden.va(), HIDDEN),
+            [1, 0, 0],
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("the gated addition");
+        runner.submit(&[dispatch]).expect("runs");
+        hidden.read_f32(0, count * HIDDEN).expect("read")
+    };
+    let plain = {
+        let (hidden, shared) = (
+            device(&mut runner, &floats(&hidden)),
+            device(&mut runner, &floats(&shared)),
+        );
+        let gate = ops(
+            STREAM_OP_SIGMOID_GATE,
+            HIDDEN,
+            count,
+            Operand::new(shared.va(), HIDDEN),
+            Operand::new(shared.va(), HIDDEN),
+            Operand::new(logits.va(), 1),
+            Operand::default(),
+            [1, 0, 0],
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("the gate");
+        let add = ops(
+            STREAM_OP_ADD,
+            HIDDEN,
+            count,
+            Operand::new(hidden.va(), HIDDEN),
+            Operand::new(hidden.va(), HIDDEN),
+            Operand::default(),
+            Operand::new(shared.va(), HIDDEN),
+            [0; 3],
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("the addition");
+        runner.submit(&[gate, add]).expect("runs");
+        hidden.read_f32(0, count * HIDDEN).expect("read")
+    };
+    assert!(
+        fused
+            .iter()
+            .zip(&plain)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "the gated addition differs from the gate and the addition"
+    );
+    println!("qwen4-fused gate_add rows={count} differing=0");
+}
+
+/// **The shared expert's gated activation sums its operands' slices and answers a row alone as inside a batch**:
+/// `half(silu(Σ gate) · Σ up)` over four slices of sixteen rows 512 wide, each row's half rows against the same row
+/// run alone (its flat half form, unpermuted) bit for bit, and every value within half precision of the host's.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
+    use crate::kernels::stream::STREAM_OP_SILU_MUL;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let (count, width, slices) = (16_usize, 512_usize, 4_usize);
+    let slice = count * width;
+    let gate: Vec<f32> = (0..slices * slice)
+        .map(|index| unit(59, index) * 2.0)
+        .collect();
+    let up: Vec<f32> = (0..slices * slice)
+        .map(|index| unit(61, index) * 2.0)
+        .collect();
+    let (gate_at, up_at) = (
+        device(&mut runner, &floats(&gate)),
+        device(&mut runner, &floats(&up)),
+    );
+    let run = |runner: &mut DispatchRunner, row: Option<usize>| {
+        let rows = if row.is_some() { 1 } else { count };
+        let skip = (row.unwrap_or(0) * width * 4) as u64;
+        let out = runner
+            .allocate_device((count * width * 2) as u64)
+            .expect("out");
+        let mut dispatch = ops(
+            STREAM_OP_SILU_MUL,
+            width,
+            rows,
+            Operand::new(out.va(), width),
+            Operand::new(gate_at.va() + skip, width),
+            Operand::default(),
+            Operand::new(up_at.va() + skip, width),
+            [0; 3],
+        )
+        .expect("the activation")
+        .with_slices(slices as u32, slice as u32);
+        if rows == 1 {
+            dispatch = dispatch.with_flat_half(out.va());
+        }
+        runner
+            .submit(&[dispatch.mixed().expect("mixed")])
+            .expect("runs");
+        let mut bytes = vec![0_u8; rows * width * 2];
+        out.read(0, &mut bytes).expect("read");
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect::<Vec<u16>>()
+    };
+    let batched = run(&mut runner, None);
+    let mut worst = 0.0_f64;
+    for row in 0..count {
+        let flat = run(&mut runner, Some(row));
+        for column in 0..width {
+            // half_flat's order: within each four, the pairs' two halves swapped
+            let at = (column & !3) | ((column & 1) << 1) | ((column >> 1) & 1);
+            assert_eq!(
+                flat[at],
+                batched[row * width + column],
+                "row {row} column {column}: alone and batched differ"
+            );
+            let sum = |values: &[f32]| {
+                (0..slices)
+                    .map(|s| f64::from(values[s * slice + row * width + column]))
+                    .sum::<f64>()
+            };
+            let (g, u) = (sum(&gate), sum(&up));
+            let host = g / (1.0 + (-g).exp()) * u;
+            let device = f16_to_f64(batched[row * width + column]);
+            worst = worst.max((device - host).abs() / host.abs().max(1.0));
+        }
+    }
+    assert!(
+        worst < 2e-3,
+        "the activation strays {worst:.3e} from the host"
+    );
+    println!(
+        "qwen4-shared activation rows={count} slices={slices} worst={worst:.3e} alone_equal=true"
+    );
+}

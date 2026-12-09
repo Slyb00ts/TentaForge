@@ -13,6 +13,9 @@
         s_load_dwordx4 s[20:23], s[0:1], 0x40
         // s[44:45] the half form of a single row's output (SiLU and the mix) or zero
         s_load_dwordx2 s[44:45], s[0:1], 0x50
+        // s46 the slices SiLU's `a` and the write's `b` are summed over (zero or one: none), s47 the
+        // elements between two slices
+        s_load_dwordx2 s[46:47], s[0:1], 0x58
         s_wait_kmcnt 0x0
         s_mov_b32 s26, ttmp9
         s_mul_hi_u32 s27, s26, s16
@@ -54,12 +57,29 @@
         s_cbranch_scc1 .Lo_add
         s_cmp_eq_u32 s12, 10
         s_cbranch_scc1 .Lo_copy
+        s_cmp_eq_u32 s12, 11
+        s_cbranch_scc1 .Lo_gate
+        s_cmp_eq_u32 s12, 12
+        s_cbranch_scc1 .Lo_silu_mul
         s_branch .Lo_end
 .Lo_silu:
         v_add_u32 v2, s31, v1
         v_lshlrev_b32 v2, 2, v2
         global_load_dword v3, v2, s[6:7]
         s_wait_loadcnt 0x0
+        // the slices of a cut contraction, added in ascending order
+        s_lshl_b32 s49, s47, 2
+        s_mov_b32 s48, 1
+.Lo_silu_slices:
+        s_cmp_lt_u32 s48, s46
+        s_cbranch_scc0 .Lo_silu_summed
+        v_add_u32 v2, s49, v2
+        global_load_dword v10, v2, s[6:7]
+        s_wait_loadcnt 0x0
+        v_add_f32 v3, v3, v10
+        s_add_u32 s48, s48, 1
+        s_branch .Lo_silu_slices
+.Lo_silu_summed:
         v_mul_f32 v5, 0xbfb8aa3b, v3
         v_exp_f32 v5, v5
         s_nop 1
@@ -207,7 +227,27 @@
         s_lshl_b32 s40, s40, 2
         s_load_dwordx4 s[36:39], s[8:9], s40
         s_wait_kmcnt 0x0
-        v_mov_b32 v3, s36
+        v_mov_b32 v20, s36
+        v_mov_b32 v21, s37
+        v_mov_b32 v22, s38
+        v_mov_b32 v23, s39
+        // the slices of a cut contraction, added in ascending order
+        s_lshl_b32 s49, s47, 2
+        s_mov_b32 s48, 1
+.Lo_write_slices:
+        s_cmp_lt_u32 s48, s46
+        s_cbranch_scc0 .Lo_write_summed
+        s_add_u32 s40, s40, s49
+        s_load_dwordx4 s[36:39], s[8:9], s40
+        s_wait_kmcnt 0x0
+        v_add_f32 v20, s36, v20
+        v_add_f32 v21, s37, v21
+        v_add_f32 v22, s38, v22
+        v_add_f32 v23, s39, v23
+        s_add_u32 s48, s48, 1
+        s_branch .Lo_write_slices
+.Lo_write_summed:
+        v_mov_b32 v3, v20
         v_mul_f32 v5, 0xbfb8aa3b, v3
         v_exp_f32 v5, v5
         s_nop 1
@@ -224,7 +264,7 @@
         v_mul_f32 v7, v4, v8
         v_add_f32 v6, v6, v7
         global_store_dword v2, v6, s[4:5]
-        v_mov_b32 v3, s37
+        v_mov_b32 v3, v21
         v_mul_f32 v5, 0xbfb8aa3b, v3
         v_exp_f32 v5, v5
         s_nop 1
@@ -241,7 +281,7 @@
         v_mul_f32 v7, v4, v8
         v_add_f32 v6, v6, v7
         global_store_dword v2, v6, s[4:5]
-        v_mov_b32 v3, s38
+        v_mov_b32 v3, v22
         v_mul_f32 v5, 0xbfb8aa3b, v3
         v_exp_f32 v5, v5
         s_nop 1
@@ -258,7 +298,7 @@
         v_mul_f32 v7, v4, v8
         v_add_f32 v6, v6, v7
         global_store_dword v2, v6, s[4:5]
-        v_mov_b32 v3, s39
+        v_mov_b32 v3, v23
         v_mul_f32 v5, 0xbfb8aa3b, v3
         v_exp_f32 v5, v5
         s_nop 1
@@ -312,6 +352,15 @@
         v_rcp_f32 v5, v6
         s_nop 1
         v_mul_f32 v4, v4, v5
+        // the gated addition: `c + gated`, the addition's own order
+        s_cmp_eq_u32 s12, 11
+        s_cbranch_scc0 .Lo_gate_store
+        v_add_u32 v2, s35, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v16, v2, s[10:11]
+        s_wait_loadcnt 0x0
+        v_add_f32 v4, v16, v4
+.Lo_gate_store:
         v_add_u32 v2, s34, v1
         v_lshlrev_b32 v2, 2, v2
         global_store_dword v2, v4, s[4:5]
@@ -383,6 +432,58 @@
         s_wait_loadcnt 0x0
         v_cvt_f16_f32 v3, v3
         global_store_short v4, v3, s[4:5]
+        s_branch .Lo_end
+.Lo_silu_mul:
+        v_add_u32 v2, s31, v1
+        v_lshlrev_b32 v2, 2, v2
+        global_load_dword v3, v2, s[6:7]
+        v_add_u32 v6, s35, v1
+        v_lshlrev_b32 v6, 2, v6
+        global_load_dword v11, v6, s[10:11]
+        s_wait_loadcnt 0x0
+        // the slices of both cut contractions, each added in ascending order
+        s_lshl_b32 s49, s47, 2
+        s_mov_b32 s48, 1
+.Lo_silu_mul_slices:
+        s_cmp_lt_u32 s48, s46
+        s_cbranch_scc0 .Lo_silu_mul_summed
+        v_add_u32 v2, s49, v2
+        v_add_u32 v6, s49, v6
+        global_load_dword v10, v2, s[6:7]
+        global_load_dword v12, v6, s[10:11]
+        s_wait_loadcnt 0x0
+        v_add_f32 v3, v3, v10
+        v_add_f32 v11, v11, v12
+        s_add_u32 s48, s48, 1
+        s_branch .Lo_silu_mul_slices
+.Lo_silu_mul_summed:
+        v_mul_f32 v5, 0xbfb8aa3b, v3
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v6, v5
+        s_nop 1
+        v_mul_f32 v4, v3, v6
+        v_mul_f32 v4, v4, v11
+        v_add_u32 v2, s34, v1
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc0 .Lo_silu_mul_flat
+        v_cvt_f16_f32 v24, v4
+        v_lshlrev_b32 v9, 1, v2
+        global_store_short v9, v24, s[4:5]
+        s_branch .Lo_end
+.Lo_silu_mul_flat:
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_silu_mul_half
+        v_cvt_f16_f32 v24, v4
+        v_and_b32 v25, 1, v2
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v2, 1, 1
+        v_and_b32 v27, -4, v2
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[44:45]
+.Lo_silu_mul_half:
         s_branch .Lo_end
 .Lo_add:
         v_add_u32 v2, s31, v1

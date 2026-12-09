@@ -55,12 +55,31 @@ pub const OP_KV_APPEND: u32 = 7;
 pub const OP_ADD: u32 = 8;
 /// The exchange's write with the partials added as they are (`--exchange-precision f32`).
 pub const OP_WRITE_EXCHANGE_F32: u32 = 9;
+/// The gated addition, `out = c + a · sigmoid(b[(j / p0) · p1 + j mod p0 + p2])`: the sigmoid gate and the
+/// addition after it in one launch, the same bits.
+pub const OP_GATE_ADD: u32 = 11;
+/// The gated activation into half precision, `out = half(silu(a) · c)`, `a` and `c` each summed over the slices of
+/// their cut contractions in ascending order: a single row's half form in `half_flat`'s order where `0x50` names it,
+/// else `out`'s rows in half precision.
+pub const OP_SILU_MUL: u32 = 12;
 /// The copy, `out = a`: a pass's rows staged between host pages and the card's memory in whole
 /// coalesced rows (the n-gram rows read once, a partial written once).
 pub const OP_COPY: u32 = 10;
 
 /// `-log2(e)`: `exp(-x)` as the base-two exponent the hardware has.
 const LOG2E_NEGATED: &str = "0xbfb8aa3b";
+/// **Where the elementwise family reads the slices of a cut contraction** (`0x58`): their count, then the elements
+/// between two slices (`0x5c`). SiLU sums its `a` and the write its four `b` over the slices in ascending order; zero or
+/// one is a contraction of one piece.
+pub const SLICES_ARGUMENT: usize = 0x58;
+
+/// **Where a norm reads the stream write fused before it** (`0x50`): `y`'s address (zero: no write), the write's
+/// inputs' address, `y`'s row stride, the inputs' row stride, the first branch's input column, the slices and their
+/// stride, as [`OP_WRITE`] reads them, then the slices `y` is summed over (a cut contraction's planes, in ascending
+/// order) and the elements between two. Each group of the norm is a branch: `x = x + 2 sigmoid(v_g) y` is stored back
+/// into the stream, then normalised.
+pub const NORM_WRITE_ARGUMENT: usize = 0x50;
+
 /// The canonical quiet NaN.
 const CANONICAL_NAN: &str = "0x7fc00000";
 const MINUS_INFINITY: &str = "0xff800000";
@@ -423,6 +442,22 @@ pub fn norm() -> String {
     out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
     out.comment("s[32:33] the quarter rows or zero, s[34:35] their half form or zero");
     out.line("s_load_dwordx4 s[32:35], s[0:1], 0x40");
+    out.comment("the write fused before the norm (zero `y`: none): s[36:37] y, s[38:39] the write's inputs, s40 y's row");
+    out.comment("stride, s41 the inputs' row stride, s42 the branches' first input, s43 the slices, s44 their stride");
+    out.line(&format!(
+        "s_load_dwordx8 s[36:43], s[0:1], {NORM_WRITE_ARGUMENT:#x}"
+    ));
+    out.line(&format!(
+        "s_load_dword s44, s[0:1], {:#x}",
+        NORM_WRITE_ARGUMENT + 0x20
+    ));
+    out.comment(
+        "s50 the slices `y` is summed over (zero or one: none), s51 the elements between two",
+    );
+    out.line(&format!(
+        "s_load_dwordx2 s[50:51], s[0:1], {:#x}",
+        NORM_WRITE_ARGUMENT + 0x24
+    ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s20, ttmp9");
     split(&mut out, ".Ln_split", 20, 21, 22, 11, 19);
@@ -437,6 +472,34 @@ pub fn norm() -> String {
     out.line("s_mul_i32 s25, s25, s10");
     out.line("s_add_u32 s26, s10, 255");
     out.line("s_lshr_b32 s26, s26, 8");
+    out.comment(
+        "the fused write's gate of this group's branch: 2 sigmoid(v), v the slices' ascending sum",
+    );
+    out.line("s_cmp_eq_u64 s[36:37], 0");
+    out.line("s_cbranch_scc1 .Ln_unwritten");
+    out.line("s_mul_i32 s45, s21, s41");
+    out.line("s_add_u32 s45, s45, s42");
+    out.line("s_add_u32 s45, s45, s22");
+    out.line("s_lshl_b32 s45, s45, 2");
+    out.line("s_load_dword s46, s[38:39], s45");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("v_mov_b32 v20, s46");
+    out.line("s_lshl_b32 s47, s44, 2");
+    out.line("s_mov_b32 s48, 1");
+    out.label(".Ln_write_slices");
+    out.line("s_cmp_lt_u32 s48, s43");
+    out.line("s_cbranch_scc0 .Ln_write_summed");
+    out.line("s_add_u32 s45, s45, s47");
+    out.line("s_load_dword s46, s[38:39], s45");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("v_add_f32 v20, s46, v20");
+    out.line("s_add_u32 s48, s48, 1");
+    out.line("s_branch .Ln_write_slices");
+    out.label(".Ln_write_summed");
+    sigmoid(&mut out, 29, 20, 21);
+    out.line("v_add_f32 v29, v29, v29");
+    out.line("s_mul_i32 s49, s21, s40");
+    out.label(".Ln_unwritten");
     out.line("v_mov_b32 v2, 0");
     out.line("v_mov_b32 v3, v0");
     out.line("s_mov_b32 s27, 0");
@@ -447,6 +510,33 @@ pub fn norm() -> String {
     out.line("v_lshlrev_b32 v4, 2, v4");
     out.line("global_load_dword v5, v4, s[6:7]");
     out.line("s_wait_loadcnt 0x0");
+    out.comment(
+        "the write, `x = x + 2 sigmoid(v) y`, stored back into the stream before it is squared",
+    );
+    out.line("s_cmp_eq_u64 s[36:37], 0");
+    out.line("s_cbranch_scc1 .Ln_square_plain");
+    out.line("v_add_u32 v21, s49, v3");
+    out.line("v_lshlrev_b32 v21, 2, v21");
+    out.line("global_load_dword v22, v21, s[36:37]");
+    out.line("s_wait_loadcnt 0x0");
+    out.comment("`y`'s slices, added in ascending order");
+    out.line("s_lshl_b32 s53, s51, 2");
+    out.line("s_mov_b32 s52, 1");
+    out.line("v_mov_b32 v24, v21");
+    out.label(".Ln_y_slices");
+    out.line("s_cmp_lt_u32 s52, s50");
+    out.line("s_cbranch_scc0 .Ln_y_summed");
+    out.line("v_add_u32 v24, s53, v24");
+    out.line("global_load_dword v25, v24, s[36:37]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_f32 v22, v22, v25");
+    out.line("s_add_u32 s52, s52, 1");
+    out.line("s_branch .Ln_y_slices");
+    out.label(".Ln_y_summed");
+    out.line("v_mul_f32 v23, v29, v22");
+    out.line("v_add_f32 v5, v5, v23");
+    out.line("global_store_dword v4, v5, s[6:7]");
+    out.label(".Ln_square_plain");
     out.line("v_fmac_f32 v2, v5, v5");
     out.line("s_mov_b32 exec_lo, s28");
     out.line("v_add_u32 v3, 256, v3");
@@ -461,6 +551,8 @@ pub fn norm() -> String {
     out.line("s_nop 1");
     out.line("v_rcp_f32 v8, v8");
     out.line("s_nop 1");
+    out.comment("the written rows are read back below: every store of this thread retired first");
+    out.line("s_wait_storecnt 0x0");
     out.line("v_mov_b32 v3, v0");
     out.line("s_mov_b32 s27, 0");
     out.label(".Ln_scale");
@@ -529,7 +621,9 @@ fn round_bf16(out: &mut Source, result: u32, value: u32) {
 /// - [`OP_KV_APPEND`]: the row as half precision into the cache `out` at the row's slot (`b`, a word
 ///   a row; `p0` elements a slot);
 /// - [`OP_ADD`]: `out = a + c`;
-/// - [`OP_COPY`]: `out = a`, every bit as read.
+/// - [`OP_COPY`]: `out = a`, every bit as read;
+/// - [`OP_GATE_ADD`]: `out = c + a · sigmoid(b[(j / p0) · p1 + j mod p0 + p2])`;
+/// - [`OP_SILU_MUL`]: `out = half(silu(Σ a) · Σ c)`, the half rows or a single row's flat half form.
 ///
 /// Kernel arguments: `out`, `a`, `b`, `c`, the operation, `width`, `rows`, `ceil(width / 256)`, its
 /// magic, the row strides of `a`, `b`, `out` and `c` (elements), `p0`, `p1`, `p2`, then at `0x50` where SiLU and the
@@ -548,6 +642,11 @@ pub fn ops() -> String {
     out.line("s_load_dwordx4 s[20:23], s[0:1], 0x40");
     out.comment("s[44:45] the half form of a single row's output (SiLU and the mix) or zero");
     out.line("s_load_dwordx2 s[44:45], s[0:1], 0x50");
+    out.comment("s46 the slices SiLU's `a` and the write's `b` are summed over (zero or one: none), s47 the");
+    out.comment("elements between two slices");
+    out.line(&format!(
+        "s_load_dwordx2 s[46:47], s[0:1], {SLICES_ARGUMENT:#x}"
+    ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s26, ttmp9");
     split(&mut out, ".Lo_split", 26, 27, 28, 15, 16);
@@ -572,6 +671,8 @@ pub fn ops() -> String {
         (OP_KV_APPEND, ".Lo_append"),
         (OP_ADD, ".Lo_add"),
         (OP_COPY, ".Lo_copy"),
+        (OP_GATE_ADD, ".Lo_gate"),
+        (OP_SILU_MUL, ".Lo_silu_mul"),
     ] {
         out.line(&format!("s_cmp_eq_u32 s12, {op}"));
         out.line(&format!("s_cbranch_scc1 {label}"));
@@ -583,6 +684,19 @@ pub fn ops() -> String {
     out.line("v_lshlrev_b32 v2, 2, v2");
     out.line("global_load_dword v3, v2, s[6:7]");
     out.line("s_wait_loadcnt 0x0");
+    out.comment("the slices of a cut contraction, added in ascending order");
+    out.line("s_lshl_b32 s49, s47, 2");
+    out.line("s_mov_b32 s48, 1");
+    out.label(".Lo_silu_slices");
+    out.line("s_cmp_lt_u32 s48, s46");
+    out.line("s_cbranch_scc0 .Lo_silu_summed");
+    out.line("v_add_u32 v2, s49, v2");
+    out.line("global_load_dword v10, v2, s[6:7]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_f32 v3, v3, v10");
+    out.line("s_add_u32 s48, s48, 1");
+    out.line("s_branch .Lo_silu_slices");
+    out.label(".Lo_silu_summed");
     silu(&mut out, 4, 3, 5);
     out.line("v_add_u32 v2, s34, v1");
     out.line("v_lshlrev_b32 v9, 2, v2");
@@ -647,7 +761,29 @@ pub fn ops() -> String {
     out.line("s_load_dwordx4 s[36:39], s[8:9], s40");
     out.line("s_wait_kmcnt 0x0");
     for branch in 0..4 {
-        out.line(&format!("v_mov_b32 v3, s{}", 36 + branch));
+        out.line(&format!("v_mov_b32 v{}, s{}", 20 + branch, 36 + branch));
+    }
+    out.comment("the slices of a cut contraction, added in ascending order");
+    out.line("s_lshl_b32 s49, s47, 2");
+    out.line("s_mov_b32 s48, 1");
+    out.label(".Lo_write_slices");
+    out.line("s_cmp_lt_u32 s48, s46");
+    out.line("s_cbranch_scc0 .Lo_write_summed");
+    out.line("s_add_u32 s40, s40, s49");
+    out.line("s_load_dwordx4 s[36:39], s[8:9], s40");
+    out.line("s_wait_kmcnt 0x0");
+    for branch in 0..4 {
+        out.line(&format!(
+            "v_add_f32 v{0}, s{1}, v{0}",
+            20 + branch,
+            36 + branch
+        ));
+    }
+    out.line("s_add_u32 s48, s48, 1");
+    out.line("s_branch .Lo_write_slices");
+    out.label(".Lo_write_summed");
+    for branch in 0..4 {
+        out.line(&format!("v_mov_b32 v3, v{}", 20 + branch));
         sigmoid(&mut out, 4, 3, 5);
         out.line("v_add_f32 v4, v4, v4");
         out.line(&format!("s_mul_i32 s41, s13, {branch}"));
@@ -676,6 +812,15 @@ pub fn ops() -> String {
     out.line("s_wait_loadcnt 0x0");
     sigmoid(&mut out, 5, 3, 6);
     out.line("v_mul_f32 v4, v4, v5");
+    out.comment("the gated addition: `c + gated`, the addition's own order");
+    out.line(&format!("s_cmp_eq_u32 s12, {OP_GATE_ADD}"));
+    out.line("s_cbranch_scc0 .Lo_gate_store");
+    out.line("v_add_u32 v2, s35, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v16, v2, s[10:11]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_f32 v4, v16, v4");
+    out.label(".Lo_gate_store");
     out.line("v_add_u32 v2, s34, v1");
     out.line("v_lshlrev_b32 v2, 2, v2");
     out.line("global_store_dword v2, v4, s[4:5]");
@@ -737,6 +882,43 @@ pub fn ops() -> String {
     out.line("s_wait_loadcnt 0x0");
     out.line("v_cvt_f16_f32 v3, v3");
     out.line("global_store_short v4, v3, s[4:5]");
+    out.line("s_branch .Lo_end");
+
+    out.label(".Lo_silu_mul");
+    out.line("v_add_u32 v2, s31, v1");
+    out.line("v_lshlrev_b32 v2, 2, v2");
+    out.line("global_load_dword v3, v2, s[6:7]");
+    out.line("v_add_u32 v6, s35, v1");
+    out.line("v_lshlrev_b32 v6, 2, v6");
+    out.line("global_load_dword v11, v6, s[10:11]");
+    out.line("s_wait_loadcnt 0x0");
+    out.comment("the slices of both cut contractions, each added in ascending order");
+    out.line("s_lshl_b32 s49, s47, 2");
+    out.line("s_mov_b32 s48, 1");
+    out.label(".Lo_silu_mul_slices");
+    out.line("s_cmp_lt_u32 s48, s46");
+    out.line("s_cbranch_scc0 .Lo_silu_mul_summed");
+    out.line("v_add_u32 v2, s49, v2");
+    out.line("v_add_u32 v6, s49, v6");
+    out.line("global_load_dword v10, v2, s[6:7]");
+    out.line("global_load_dword v12, v6, s[10:11]");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_add_f32 v3, v3, v10");
+    out.line("v_add_f32 v11, v11, v12");
+    out.line("s_add_u32 s48, s48, 1");
+    out.line("s_branch .Lo_silu_mul_slices");
+    out.label(".Lo_silu_mul_summed");
+    silu(&mut out, 4, 3, 5);
+    out.line("v_mul_f32 v4, v4, v11");
+    out.line("v_add_u32 v2, s34, v1");
+    out.line("s_cmp_eq_u64 s[44:45], 0");
+    out.line("s_cbranch_scc0 .Lo_silu_mul_flat");
+    out.line("v_cvt_f16_f32 v24, v4");
+    out.line("v_lshlrev_b32 v9, 1, v2");
+    out.line("global_store_short v9, v24, s[4:5]");
+    out.line("s_branch .Lo_end");
+    out.label(".Lo_silu_mul_flat");
+    store_half_flat(&mut out, 4, 2, 44, ".Lo_silu_mul_half");
     out.line("s_branch .Lo_end");
 
     out.label(".Lo_add");

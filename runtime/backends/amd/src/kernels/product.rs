@@ -627,6 +627,58 @@ pub fn pass_width_admitted(count: usize) -> std::io::Result<()> {
     ))
 }
 
+/// **Where a `Q8_0` or BF16 product reads the slices of its contraction** (`kernel-forge`'s `gemm_q8::SLICE_ARGUMENT`):
+/// the slices' count as a shift in the word's low half, the bytes between two slices' outputs in its high half.
+pub const SLICE_ARGUMENT: usize = 0x80;
+
+/// The most slices a contraction is cut into, as a shift: sixteen.
+pub const MOST_SLICES_SHIFT: u32 = 4;
+
+/// **How many slices a plane's contraction is cut into, as a shift: a function of the plane's shape alone**, never of
+/// the pass's rows, so a row's bits are the same alone and in any batch (every tile of the `Q8_0` and BF16 products reads
+/// the slices word). An interleaved plane of few row groups leaves most of the card idle while a few workgroups walk
+/// the whole contraction: Qwen4-35B-A3B's stream planes are 384 rows of 8,192 on twelve workgroups, its shared expert's
+/// 512 rows of 2,048 on sixteen. Such a plane is cut until its groups times its slices reach
+/// [`SLICED_WORKGROUPS`], each slice at least 512 values, sixteen at most; each slice sums its own steps from zero,
+/// writes its own output plane, and the product's consumer adds the planes in ascending order. Zero for every other
+/// plane, and for a plane whose products are not asked to cut, which run as they always did.
+#[must_use]
+pub fn contraction_slices(plane: &Plane) -> u32 {
+    if !matches!(plane.kind, Kind::Q8 | Kind::Bf16)
+        || plane.group_shift == 0
+        || plane.columns < 2_048
+    {
+        return 0;
+    }
+    let groups = plane.rows.div_ceil(1 << plane.group_shift);
+    let steps = plane.columns / 256;
+    let mut shift = 0;
+    while shift < MOST_SLICES_SHIFT
+        && groups << shift < SLICED_WORKGROUPS
+        && plane.columns >> (shift + 1) >= 512
+        && steps.is_multiple_of(1 << (shift + 1))
+    {
+        shift += 1;
+    }
+    shift
+}
+
+/// The workgroups a cut contraction's slices reach at least, where its columns allow: two a compute unit of the R9700.
+pub const SLICED_WORKGROUPS: usize = 128;
+
+/// **Cuts `product`'s contraction into `1 << shift` slices**, slice `s` writing its output `s · slice_bytes` past the
+/// product's: the grid times the slices (the low bits of a workgroup's identifier name its slice) and the slices word.
+pub fn slice_contraction(product: &mut Dispatch, shift: u32, slice_bytes: u32) {
+    if shift == 0 {
+        return;
+    }
+    product.workgroups <<= shift;
+    product.arguments.push((
+        SLICE_ARGUMENT,
+        u64::from(shift) | (u64::from(slice_bytes) << 32),
+    ));
+}
+
 /// **A product of a pass [`pass_width_admitted`] admitted**, for a plan builder that cannot refuse
 /// part-way through its pass. A width it did not admit still never reaches the card:
 /// `gemm_arguments` and `affine_gemm_arguments` assert the rule before the dispatch exists.
@@ -1317,6 +1369,55 @@ pub(crate) const fn reads_mxfp4_activation(program: Program) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{ROW_MAJOR_GEMV_ROWS, matrix_program};
+
+    /// **A contraction is cut by the plane's shape alone**: Qwen4-35B-A3B's stream planes (384 rows of 8,192, `Q8_0` and
+    /// BF16, interleaved) in sixteen slices of 512, its 256-row final read too; a wide plane, a short contraction, a
+    /// row-major plane and any other encoding not at all; the cut grid is the plain grid times the slices, with the
+    /// slices word. **Mutation caught:** a rule that reads the pass's rows, or a grid left uncut.
+    #[test]
+    fn a_contraction_is_cut_by_the_planes_shape_alone() {
+        use super::{SLICE_ARGUMENT, contraction_slices, slice_contraction};
+        use crate::kernels::resident::{Kind, row_major};
+        let interleaved = |rows, columns, kind| {
+            let mut plane = row_major(0, rows, columns, kind);
+            plane.group_shift = 5;
+            plane
+        };
+        assert_eq!(contraction_slices(&interleaved(384, 8_192, Kind::Q8)), 4);
+        assert_eq!(contraction_slices(&interleaved(384, 8_192, Kind::Bf16)), 4);
+        assert_eq!(contraction_slices(&interleaved(256, 8_192, Kind::Bf16)), 4);
+        assert_eq!(contraction_slices(&interleaved(256, 4_096, Kind::Q8)), 3);
+        assert_eq!(contraction_slices(&interleaved(1_024, 8_192, Kind::Q8)), 2);
+        assert_eq!(contraction_slices(&interleaved(384, 2_048, Kind::Q8)), 2);
+        assert_eq!(contraction_slices(&interleaved(512, 2_048, Kind::Q8)), 2);
+        assert_eq!(contraction_slices(&interleaved(2_048, 4_096, Kind::Q8)), 1);
+        assert_eq!(contraction_slices(&interleaved(4_096, 4_096, Kind::Q8)), 0);
+        assert_eq!(contraction_slices(&interleaved(384, 1_024, Kind::Q8)), 0);
+        assert_eq!(contraction_slices(&interleaved(384, 8_192, Kind::Q4)), 0);
+        assert_eq!(contraction_slices(&row_major(0, 384, 8_192, Kind::Q8)), 0);
+        let plane = interleaved(384, 8_192, Kind::Q8);
+        for tokens in [1, 16, 32, 64, 128, 256] {
+            let mut product = super::matrix_product_admitted(super::Product {
+                plane,
+                weights: 0x1000,
+                scales: 0,
+                output: 0x3000,
+                activation: 0x4000,
+                tokens,
+                residual: 0,
+                accumulate: false,
+                narrow_long: false,
+            });
+            let plain = product.workgroups;
+            slice_contraction(&mut product, contraction_slices(&plane), 4_096);
+            assert_eq!(product.workgroups, plain * 16, "a pass of {tokens}");
+            assert_eq!(
+                product.arguments.last(),
+                Some(&(SLICE_ARGUMENT, 4 | (4_096 << 32))),
+                "a pass of {tokens}"
+            );
+        }
+    }
 
     /// **An MXFP4 product of seventeen to thirty-two tokens is the pipelined sixteen-token tile over
     /// two token tiles** (TF-P02-095 S20; TF-P02-131 measured the streamed 32-token tile no faster in

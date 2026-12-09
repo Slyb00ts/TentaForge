@@ -9001,6 +9001,27 @@ fn half_rows(output: u64, input: u64, width: usize, count: usize, flat: bool) ->
 }
 
 /// **[`silu_half`] in the pass's layout**, as [`half_rows`].
+/// **Where a layer's mixer output product writes** (`y`, its shift and the bytes between two of its planes): a stream
+/// layer whose plane [`crate::kernels::product::contraction_slices`] cuts, within the stream's mixer planes, writes
+/// its slices there, which the write fused into the feed-forward read's norm adds in ascending order; every other
+/// layer writes `hidden` whole.
+fn stream_mixer_output(streamed: bool, work: &Scratch, plane: &Plane) -> (u64, u32, u32) {
+    let whole = (work.core.hidden.va(), 0, 0);
+    let Some(scratch) = work.stream.as_ref().filter(|_| streamed) else {
+        return whole;
+    };
+    let shift = crate::kernels::product::contraction_slices(plane);
+    let layout = scratch.layout;
+    if shift == 0 || 1 << shift > stream_layer::MIXER_SLICES || plane.rows != layout.hidden {
+        return whole;
+    }
+    (
+        scratch.at(layout.mixer),
+        shift,
+        (layout.mixer_slice * 4) as u32,
+    )
+}
+
 fn silu_rows(output: u64, gate: u64, up: u64, width: usize, count: usize, flat: bool) -> Dispatch {
     if flat {
         silu_half(output, gate, up, width * count, 1)
@@ -12691,6 +12712,7 @@ impl ScheduleEngine {
         at: &tenta_schedule::stream::StreamRead,
         count: usize,
         x: u64,
+        before: Option<stream_layer::PendingWrite>,
     ) -> io::Result<Vec<Dispatch>> {
         let scratch = self.working.stream.as_ref().ok_or_else(|| {
             refused(
@@ -12705,8 +12727,13 @@ impl ScheduleEngine {
         let up_base = self
             .weights
             .plane_base(up_plane.offset, up_plane.bytes as u64)?;
+        // the `down`-and-inject contraction cut in slices by the plane's shape alone, every pass the same
+        let shift = crate::kernels::product::contraction_slices(&down_plane);
+        let slice_bytes = (scratch.layout.mix_slice * 4) as u32;
         let down = move |activation: u64, output: u64| {
-            vec![gemm(&down_plane, output, activation, down_base, count)]
+            let mut product = gemm(&down_plane, output, activation, down_base, count);
+            crate::kernels::product::slice_contraction(&mut product, shift, slice_bytes);
+            vec![product]
         };
         let up = move |activation: u64, output: u64| {
             vec![gemm(&up_plane, output, activation, up_base, count)]
@@ -12719,6 +12746,7 @@ impl ScheduleEngine {
                 read,
                 norm: self.vector_va + at.norm * 4,
                 mix_columns: down_plane.rows,
+                slices: 1 << shift,
                 down: &down,
                 up: &up,
                 half: &to_half,
@@ -12728,6 +12756,7 @@ impl ScheduleEngine {
             x,
             // the block's products read the row's half form
             (x == self.working.core.normed.va()).then(|| self.working.core.half_hidden.va()),
+            before,
         )
     }
 
@@ -12906,60 +12935,85 @@ impl ScheduleEngine {
     /// **A routed stream's feed-forward of layer `index` over `count` rows** (ADR-0068): the mixer's output written into
     /// the stream, the stream read into the block's input, the shared expert gated beside the routed block and the sum
     /// written back.
+    #[allow(clippy::too_many_arguments)]
     fn stream_feed_plan(
         &self,
         index: usize,
         parts: &tenta_schedule::stream::StreamLayerParts,
+        mixer_y: (u64, usize),
         routed: &tenta_schedule::mixed::RoutedLayer,
         buffers: routed::RoutedBufferAddresses,
         at: StreamFeedPlanes<'_>,
         count: usize,
-    ) -> io::Result<Vec<Dispatch>> {
+    ) -> io::Result<(Vec<Dispatch>, stream_layer::PendingWrite)> {
         let scratch = self.working.stream.as_ref().ok_or_else(|| {
             refused(
                 io::ErrorKind::InvalidInput,
                 "a stream feed-forward on an engine cut without the stream's buffers",
             )
         })?;
-        let mut feed = vec![stream_layer::write(
-            scratch,
-            count,
-            parts.attn.down_inject.rows,
-            self.working.core.hidden.va(),
-        )?];
-        feed.extend(self.stream_read_plan(
+        // the mixer's write runs inside the feed-forward read's norm
+        let mut feed = self.stream_read_plan(
             2 * index + 1,
             &parts.ffn,
             count,
             self.working.core.normed.va(),
-        )?);
-        // the shared expert from the input's half form, into `projected`
+            Some(stream_layer::PendingWrite {
+                count,
+                mix_columns: parts.attn.down_inject.rows,
+                slices: 1 << crate::kernels::product::contraction_slices(&parts.attn.down_inject),
+                y: mixer_y.0,
+                y_slices: mixer_y.1,
+                y_slice: scratch.layout.mixer_slice,
+            }),
+        )?;
+        // the shared expert from the input's half form, into `projected`: its gate and up products cut by their shape
+        // (`product::contraction_slices`) into the quarter rows, which nothing reads past the read above, and
+        // `half(silu(gate) · up)` summing their slices
         let [gate, up, down] = parts.shared;
         let bases = at.shared;
-        feed.push(gemm(
+        let layout = scratch.layout;
+        let shift = crate::kernels::product::contraction_slices(&gate)
+            .max(crate::kernels::product::contraction_slices(&up));
+        let slice = layout.rows * gate.rows;
+        if gate.rows != up.rows || 2 * (slice << shift) > layout.rows * layout.width {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                "a shared expert's cut gate and up past the stream's quarter rows",
+            ));
+        }
+        let (gate_at, up_at) = (
+            scratch.at(layout.quarter),
+            scratch.at(layout.quarter) + ((slice << shift) * 4) as u64,
+        );
+        let mut gate_product = gemm(
             &gate,
-            self.working.core.feed_a.va(),
+            gate_at,
             self.working.core.half_hidden.va(),
             bases[0],
             count,
-        ));
+        );
+        crate::kernels::product::slice_contraction(&mut gate_product, shift, (slice * 4) as u32);
+        feed.push(gate_product);
         let mut up_product = gemm(
             &up,
-            self.working.core.feed_b.va(),
+            up_at,
             self.working.core.half_hidden.va(),
             bases[1],
             count,
         );
+        crate::kernels::product::slice_contraction(&mut up_product, shift, (slice * 4) as u32);
         up_product.barrier = false;
         feed.push(up_product);
-        feed.push(silu_rows(
-            self.working.core.half_feed.va(),
-            self.working.core.feed_a.va(),
-            self.working.core.feed_b.va(),
-            gate.rows,
+        feed.push(stream_layer::silu_mul(
             count,
-            false,
-        ));
+            gate.rows,
+            1 << shift,
+            slice,
+            gate_at,
+            up_at,
+            self.working.core.half_feed.va(),
+        )?);
         feed.push(gemm(
             &down,
             self.working.core.projected.va(),
@@ -12987,19 +13041,24 @@ impl ScheduleEngine {
             },
             count,
         ));
-        feed.extend(stream_layer::shared_gate(
+        feed.push(stream_layer::shared_gate(
             scratch,
             count,
             self.working.core.projected.va(),
             self.working.core.hidden.va(),
         )?);
-        feed.push(stream_layer::write(
-            scratch,
-            count,
-            parts.ffn.down_inject.rows,
-            self.working.core.hidden.va(),
-        )?);
-        Ok(feed)
+        // the feed-forward's write, left to the next read's norm
+        Ok((
+            feed,
+            stream_layer::PendingWrite {
+                count,
+                mix_columns: parts.ffn.down_inject.rows,
+                slices: 1 << crate::kernels::product::contraction_slices(&parts.ffn.down_inject),
+                y: self.working.core.hidden.va(),
+                y_slices: 1,
+                y_slice: 0,
+            },
+        ))
     }
 
     fn gate_program(&self, program: Program) -> Program {
@@ -19095,6 +19154,10 @@ impl ScheduleEngine {
                 }
             }};
         }
+        // **A block's write into the routed stream waits for the next read's norm** (ADR-0068): the layer's feed-forward
+        // leaves it here, the next layer's read or the final mixer runs it, and the n-gram layer, which reads the
+        // stream first, has it dispatched alone before itself
+        let mut pending_write: Option<stream_layer::PendingWrite> = None;
         for index in self.range.clone() {
             #[cfg(test)]
             if self.layer_cut.is_some_and(|cut| index > cut) {
@@ -19185,6 +19248,9 @@ impl ScheduleEngine {
             // it, and a prompt writes a tile of tokens no single workgroup owns.
             // **A routed stream's layer reads its input from the stream**, so no product publishes a normalized row
             let streamed = self.stream.as_deref().map(|parts| &parts.layers[index]);
+            // **A stream layer's mixer output**, where its write reads it: `hidden`, or the stream's mixer planes of a
+            // cut contraction (`stream_mixer_output`), and their slices
+            let mut mixer_y = (work.core.hidden.va(), 1_usize);
             let attn_norm_published = streamed.is_none()
                 && index > 0
                 && publishes(&self.layers[index - 1].ffn_down, count);
@@ -19220,18 +19286,30 @@ impl ScheduleEngine {
                 // the mixer's input `x` in the rows the hybrid's norm writes; the mixer's output product then writes
                 // `hidden` without adding to it, so `hidden` holds its output alone
                 // the n-gram layer adds itself into the stream before its layer reads it
-                let ngram = match self.stream.as_deref() {
-                    Some(stream) if stream.ngram.layer == index => {
-                        self.stream_ngram_plan(&stream.ngram, count, &ngram_runs)
-                    }
+                let ngram = match (self.stream.as_deref(), work.stream.as_ref()) {
+                    (Some(stream), Some(scratch)) if stream.ngram.layer == index => pending_write
+                        .take()
+                        .map(|write| stream_layer::write(scratch, write))
+                        .transpose()
+                        .and_then(|write| {
+                            self.stream_ngram_plan(&stream.ngram, count, &ngram_runs)
+                                .map(|ngram| write.into_iter().chain(ngram).collect::<Vec<_>>())
+                        }),
                     _ => Ok(Vec::new()),
                 };
+                let before = pending_write.take();
                 let read = ngram.and_then(|mut ngram| {
-                    self.stream_read_plan(2 * index, &parts.attn, count, work.core.normed.va())
-                        .map(|read| {
-                            ngram.extend(read);
-                            ngram
-                        })
+                    self.stream_read_plan(
+                        2 * index,
+                        &parts.attn,
+                        count,
+                        work.core.normed.va(),
+                        before,
+                    )
+                    .map(|read| {
+                        ngram.extend(read);
+                        ngram
+                    })
                 });
                 match read {
                     Ok(read) => plan.extend(read),
@@ -20285,10 +20363,12 @@ impl ScheduleEngine {
                         let accumulate = fuses_residual(&plane, count) && streamed.is_none();
                         fused = accumulate || streamed.is_some();
                         let output_base = base_of!(&plane);
+                        let (y_at, y_shift, y_slice) =
+                            stream_mixer_output(streamed.is_some(), work, &plane);
                         let mut product = gemm_publishing(
                             &plane,
                             if fused {
-                                work.core.hidden.va()
+                                y_at
                             } else {
                                 work.core.projected.va()
                             },
@@ -20298,6 +20378,8 @@ impl ScheduleEngine {
                             accumulate,
                             published_post,
                         );
+                        crate::kernels::product::slice_contraction(&mut product, y_shift, y_slice);
+                        mixer_y = (y_at, 1 << y_shift);
                         // a group past a pair splits this projection by its contraction (its key
                         // heads' columns), so one card cuts it into its canonical pieces as well
                         // (ADR-0049 S24-3)
@@ -20829,10 +20911,12 @@ impl ScheduleEngine {
                         // a stream layer's output alone into `hidden`, as the attention's above
                         let accumulate = fused && streamed.is_none();
                         fused = fused || streamed.is_some();
+                        let (y_at, y_shift, y_slice) =
+                            stream_mixer_output(streamed.is_some(), work, &plane);
                         let mut product = gemm_publishing(
                             &plane,
                             if fused {
-                                work.core.hidden.va()
+                                y_at
                             } else {
                                 work.core.projected.va()
                             },
@@ -20842,6 +20926,8 @@ impl ScheduleEngine {
                             accumulate,
                             published_post,
                         );
+                        crate::kernels::product::slice_contraction(&mut product, y_shift, y_slice);
+                        mixer_y = (y_at, 1 << y_shift);
                         // the sum a tensor-parallel group cuts between its cards' heads, cut here
                         // into its canonical pieces too, so one card answers what the pair and the
                         // groups of four and eight answer (TF-P02-095 S9, ADR-0049 S24-3)
@@ -20901,6 +20987,7 @@ impl ScheduleEngine {
                 let feed = self.stream_feed_plan(
                     index,
                     parts,
+                    mixer_y,
                     routed,
                     buffers.addresses(),
                     StreamFeedPlanes {
@@ -20911,7 +20998,10 @@ impl ScheduleEngine {
                     count,
                 );
                 match feed {
-                    Ok(feed) => plan.extend(feed),
+                    Ok((feed, write)) => {
+                        plan.extend(feed);
+                        pending_write = Some(write);
+                    }
                     Err(error) => {
                         if reached_card {
                             settle_folds(&mut self.state_positions, &folds, false);
@@ -21203,6 +21293,7 @@ impl ScheduleEngine {
                 &parts.final_mix,
                 count,
                 work.core.hidden.va(),
+                pending_write.take(),
             ) {
                 Ok(read) => plan.extend(read),
                 Err(error) => {
@@ -32817,6 +32908,9 @@ mod dispatch_levers_device_tests;
 
 #[cfg(test)]
 mod flat_rows_device_tests;
+
+#[cfg(test)]
+mod qwen4_slices_device_tests;
 
 /// **The chained greedy step never arms a selection page on the host** (ABI 44 group 41, the
 /// design's risk 2): two pages are enough only because a chained pass's page is armed on the card by

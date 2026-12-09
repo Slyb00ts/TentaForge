@@ -146,12 +146,22 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
     out.line(&format!(
         "s_load_dword s33, s[0:1], {MIRROR_ROWS_ARGUMENT:#x}"
     ));
+    if !f16 {
+        out.line(&format!(
+            "s_load_dwordx2 s[38:39], s[0:1], {:#x}",
+            super::gemm_q8::SLICE_ARGUMENT
+        ));
+    }
     out.line("s_waitcnt lgkmcnt(0)");
     out.line("v_and_b32 v1, 31, v0");
     out.line("v_lshrrev_b32 v2, 5, v0");
     out.line("v_and_b32 v3, 15, v1");
     out.line("v_lshrrev_b32 v4, 4, v1");
-    out.line("s_mov_b32 s14, ttmp9");
+    if f16 {
+        out.line("s_mov_b32 s14, ttmp9");
+    } else {
+        super::gemm_q8::slice_prologue(&mut out);
+    }
     if flat {
         out.comment("one token tile: every workgroup a row group; s13 is the flat rows less one");
         out.comment("(FLAT_ROWS_ARGUMENT), zero for the single token");
@@ -238,6 +248,9 @@ fn write_encoded(token_tiles: usize, flat: bool, encoding: Encoding) -> String {
     }
     for index in 0..8 * ROW_TILES * TOKEN_TILES {
         out.line(&format!("v_mov_b32 v{}, 0", acc + index));
+    }
+    if !f16 {
+        super::gemm_q8::slice_bases(&mut out, act(16 * 512));
     }
     out.line("s_mov_b32 s21, 0");
     out.label(".Lsuperblock");

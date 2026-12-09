@@ -499,6 +499,9 @@ pub fn route_for(experts: usize, shared_logit: bool) -> String {
     out.line("s_mov_b32 exec_lo, s30");
     barrier(&mut out);
 
+    if shared_logit {
+        chosen_tail(&mut out, experts, lds);
+    }
     out.comment("e = f32(tenta-exp(f64(f32(logit - m)))) of every expert");
     expert_lanes(&mut out, experts, ".Lexp_done");
     out.line("v_mov_b32 v23, v11");
@@ -578,6 +581,95 @@ pub fn route_for(experts: usize, shared_logit: bool) -> String {
     out.line("s_mov_b32 exec_lo, s30");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **The renormalised route's tail over its chosen experts alone** (the qwen4exp router, whose weights are always
+/// normalised by the chosen ones' sum): under the flag, only the eight chosen lanes take their exponential, the chosen
+/// experts' indices are laid out by rank and each chosen lane finds its slot (the chosen below its index) and lays its
+/// exponential there, so `Z` is the chosen ones' sum in ascending expert index from `+0` — the full fold's `Z`, whose
+/// every skipped term added `+0` to a sum that is never `-0` — and each weight the full tail's, bit for bit. Without the
+/// flag the program falls through to the full tail. Reads `v5` the lane's logit, `v11` its rank; ends the program.
+fn chosen_tail(out: &mut Source, experts: usize, lds: RouteLds) {
+    let (indices, sorted) = (lds.logits, lds.logits + 4 * ROUTE_TOP_K);
+    out.comment("the flag's tail over the chosen experts alone; without it the full tail below");
+    out.line("s_bitcmp1_b32 s11, 0");
+    out.line("s_cbranch_scc0 .Lchosen_skipped");
+    out.comment("each chosen lane: its exponential, its index at its rank");
+    expert_lanes(out, experts, ".Lchosen_exp_done");
+    out.comment("every expert lane's rank in v23: the exponential takes v11");
+    out.line("v_mov_b32 v23, v11");
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {ROUTE_TOP_K}, v23"));
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("s_cbranch_execz .Lchosen_exp_done");
+    out.line("v_mov_b32 v12, 0");
+    out.line(&format!("ds_load_b32 v13, v12 offset:{}", lds.peak));
+    out.line("s_wait_dscnt 0x0");
+    out.line("v_sub_f32 v5, v5, v13");
+    out.line("v_cvt_f64_f32 v[6:7], v5");
+    tenta_exp(out);
+    out.line("v_cvt_f32_f64 v24, v[14:15]");
+    out.line("v_lshlrev_b32 v7, 2, v23");
+    out.line(&format!("ds_store_b32 v7, v0 offset:{indices}"));
+    out.label(".Lchosen_exp_done");
+    out.line("s_mov_b32 exec_lo, s30");
+    barrier(out);
+    out.comment(
+        "each chosen lane: its slot, the chosen indices below its own, and its exponential there",
+    );
+    expert_lanes(out, experts, ".Lchosen_slot_done");
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {ROUTE_TOP_K}, v23"));
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("s_cbranch_execz .Lchosen_slot_done");
+    out.line("v_mov_b32 v12, 0");
+    out.line(&format!("ds_load_b128 v[28:31], v12 offset:{indices}"));
+    out.line(&format!(
+        "ds_load_b128 v[32:35], v12 offset:{}",
+        indices + 16
+    ));
+    out.line("s_wait_dscnt 0x0");
+    out.line("v_mov_b32 v27, 0");
+    for k in 0..ROUTE_TOP_K {
+        out.line(&format!("v_cmp_lt_u32 vcc_lo, v{}, v0", 28 + k));
+        out.line("v_cndmask_b32_e64 v60, 0, 1, vcc_lo");
+        out.line("v_add_nc_u32 v27, v27, v60");
+    }
+    out.line("v_lshlrev_b32 v7, 2, v27");
+    out.line(&format!("ds_store_b32 v7, v24 offset:{sorted}"));
+    out.label(".Lchosen_slot_done");
+    out.line("s_mov_b32 exec_lo, s30");
+    barrier(out);
+    out.comment("each chosen lane: Z the chosen ones' sum in ascending index from +0, p = e / Z, w = p * scale");
+    expert_lanes(out, experts, ".Lchosen_done");
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {ROUTE_TOP_K}, v23"));
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("s_cbranch_execz .Lchosen_done");
+    out.line("v_mov_b32 v12, 0");
+    out.line(&format!("ds_load_b128 v[28:31], v12 offset:{sorted}"));
+    out.line(&format!(
+        "ds_load_b128 v[32:35], v12 offset:{}",
+        sorted + 16
+    ));
+    out.line("s_wait_dscnt 0x0");
+    out.line("v_mov_b32 v61, 0");
+    for k in 0..ROUTE_TOP_K {
+        out.line(&format!("v_add_f32 v61, v61, v{}", 28 + k));
+    }
+    divide_f32(out, 62, 24, 61, [63, 64, 65, 66, 67]);
+    out.line("v_mul_f32 v62, s12, v62");
+    out.line(&format!(
+        "s_lshl_b32 s21, s16, {}",
+        (2 * ROUTE_TOP_K * 4).trailing_zeros()
+    ));
+    out.line("v_lshlrev_b32 v63, 2, v27");
+    out.line("v_add_nc_u32 v63, s21, v63");
+    out.line("global_store_dword v63, v0, s[4:5]");
+    out.line(&format!(
+        "global_store_dword v63, v62, s[4:5] offset:{}",
+        4 * ROUTE_TOP_K
+    ));
+    out.label(".Lchosen_done");
+    out.line("s_endpgm");
+    out.label(".Lchosen_skipped");
 }
 
 /// **The counting sort of a pass's pairs by expert, one workgroup a pass.**

@@ -134,6 +134,19 @@ fn record_of(bytes: &[u8]) -> GreedyPickRepr {
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_pick_program_answers_of_row_and_the_argmax_word() {
     let mut runner = DispatchRunner::open().expect("a card");
+    picks_answer_of_row(&mut runner);
+}
+
+/// **The pick of 1,024 threads Qwen4-35B-A3B's decode waits on** answers `of_row` and the selection word over the
+/// adversarial rows, on the card the qwen4 tests open.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_wide_pick_answers_of_row_and_the_argmax_word() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    picks_answer_of_row(&mut runner);
+}
+
+fn picks_answer_of_row(runner: &mut DispatchRunner) {
     let rows = rows();
     let mut wrong = Vec::new();
     for (name, row) in &rows {

@@ -78,6 +78,12 @@ pub const STREAM_OP_ADD: u32 = 8;
 pub const STREAM_OP_WRITE_EXCHANGE_F32: u32 = 9;
 /// `out = a`, every bit (kernel-forge `OP_COPY`).
 pub const STREAM_OP_COPY: u32 = 10;
+/// The gated addition, `out = c + a · sigmoid(b[...])`: [`STREAM_OP_SIGMOID_GATE`] and [`STREAM_OP_ADD`] in one launch,
+/// the same bits.
+pub const STREAM_OP_GATE_ADD: u32 = 11;
+/// `out = half(silu(Σ a) · Σ c)`, the slices of both cut contractions summed in ascending order: the half rows, or a
+/// single row's half form where [`StreamDispatch::with_flat_half`] names it (kernel-forge `OP_SILU_MUL`).
+pub const STREAM_OP_SILU_MUL: u32 = 12;
 
 /// Bytes a dispatch's argument block is given in the arena.
 const KERNARG_SLOT: usize = 256;
@@ -212,7 +218,54 @@ pub struct StreamDispatch {
     pub stage: &'static str,
 }
 
+/// **A stream write a norm runs before itself** (`kernel-forge`'s `NORM_WRITE_ARGUMENT`, `0x50`): `R_g = R_g +
+/// 2 sigmoid(v_g) · y` for each group `g` of the norm's input, a branch, `v_g` the inputs' column `first + g` summed over
+/// `slices` planes `slice_stride` elements apart, as [`STREAM_OP_WRITE`] computes it, bit for bit.
+#[derive(Clone, Copy, Debug)]
+pub struct FusedWrite {
+    pub y: Operand,
+    pub inputs: Operand,
+    pub first: u32,
+    pub slices: u32,
+    pub slice_stride: u32,
+    /// The planes `y` is summed over in ascending order (one: `y` whole) and the elements between two.
+    pub y_slices: u32,
+    pub y_slice_stride: u32,
+}
+
 impl StreamDispatch {
+    /// **A norm that first writes `write` into its input** (`0x50` on): the write's launch saved.
+    ///
+    /// # Errors
+    ///
+    /// A stride past 32 bits.
+    pub fn with_write(mut self, write: FusedWrite) -> io::Result<Self> {
+        let fields = words(&[
+            (0x50, Field::Pointer(write.y.at)),
+            (0x58, Field::Pointer(write.inputs.at)),
+            (0x60, Field::Word(word(write.y.stride)?)),
+            (0x64, Field::Word(word(write.inputs.stride)?)),
+            (0x68, Field::Word(write.first)),
+            (0x6c, Field::Word(write.slices.max(1))),
+            (0x70, Field::Word(write.slice_stride)),
+            (0x74, Field::Word(write.y_slices.max(1))),
+            (0x78, Field::Word(write.y_slice_stride)),
+        ]);
+        self.arguments.extend(fields);
+        Ok(self)
+    }
+
+    /// **SiLU or the write summing a cut contraction's `slices` output planes** (`0x58`, `stride` elements apart): SiLU
+    /// its `a`, the write its four `b`, added in ascending order. One slice is a contraction of one piece.
+    #[must_use]
+    pub fn with_slices(mut self, slices: u32, stride: u32) -> Self {
+        if slices > 1 {
+            self.arguments.push((0x58, u64::from(slices)));
+            self.arguments.push((0x5c, u64::from(stride)));
+        }
+        self
+    }
+
     /// **SiLU or the mix also writing its single row's half form at `at`** (`0x50`), the order the single-token
     /// products read (`half_flat`'s), in place of a conversion of its own.
     #[must_use]

@@ -1123,6 +1123,188 @@
         s_wait_dscnt 0x0
         s_barrier_signal -1
         s_barrier_wait 0xffff
+        // the flag's tail over the chosen experts alone; without it the full tail below
+        s_bitcmp1_b32 s11, 0
+        s_cbranch_scc0 .Lchosen_skipped
+        // each chosen lane: its exponential, its index at its rank
+        v_cmp_gt_u32 vcc_lo, 256, v0
+        s_and_saveexec_b32 s30, vcc_lo
+        s_cbranch_execz .Lchosen_exp_done
+        // every expert lane's rank in v23: the exponential takes v11
+        v_mov_b32 v23, v11
+        v_cmp_gt_u32 vcc_lo, 8, v23
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        s_cbranch_execz .Lchosen_exp_done
+        v_mov_b32 v12, 0
+        ds_load_b32 v13, v12 offset:20592
+        s_wait_dscnt 0x0
+        v_sub_f32 v5, v5, v13
+        v_cvt_f64_f32 v[6:7], v5
+        // tenta-exp: the special cases' masks (NaN, above the overflow, below the underflow bound)
+        v_cmp_u_f64_e64 s34, v[6:7], v[6:7]
+        v_cmp_lt_f64_e64 s35, s[46:47], v[6:7]
+        v_cmp_gt_f64_e64 s36, s[48:49], v[6:7]
+        // k = floor(x * INV_LN2 + 0.5)
+        v_mul_f64 v[8:9], s[40:41], v[6:7]
+        v_add_f64 v[8:9], 0.5, v[8:9]
+        v_floor_f64 v[8:9], v[8:9]
+        v_cvt_i32_f64 v11, v[8:9]
+        // r = (x - k * LN2_HI) - k * LN2_LO
+        v_mul_f64 v[12:13], s[42:43], v[8:9]
+        v_add_f64 v[12:13], v[6:7], -v[12:13]
+        v_mul_f64 v[14:15], s[44:45], v[8:9]
+        v_add_f64 v[12:13], v[12:13], -v[14:15]
+        // Horner from c13 down: p = c13, then p = p * r + c for c12 ... c0
+        v_mov_b32 v14, s76
+        v_mov_b32 v15, s77
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[74:75], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[72:73], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[70:71], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[68:69], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[66:67], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[64:65], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[62:63], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[60:61], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[58:59], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[56:57], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[54:55], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[52:53], v[14:15]
+        v_mul_f64 v[14:15], v[14:15], v[12:13]
+        v_add_f64 v[14:15], s[50:51], v[14:15]
+        // the scaling: v16 = a, v17 = b, then p = (p * 2^a) * 2^b
+        v_mov_b32 v16, v11
+        v_mov_b32 v17, 0
+        v_mov_b32 v18, 0x3ff
+        v_add_nc_u32 v22, 0xfffffc01, v11
+        v_cmp_lt_i32 vcc_lo, 0x3ff, v11
+        v_cndmask_b32 v16, v16, v18, vcc_lo
+        v_cndmask_b32 v17, v17, v22, vcc_lo
+        v_mov_b32 v18, 0xfffffc18
+        v_add_nc_u32 v22, 0x3e8, v11
+        v_cmp_gt_i32 vcc_lo, 0xfffffc03, v11
+        v_cndmask_b32 v16, v16, v22, vcc_lo
+        v_cndmask_b32 v17, v17, v18, vcc_lo
+        // 2^a and 2^b from their exponent bits
+        v_add_nc_u32 v16, 0x3ff, v16
+        v_lshlrev_b32 v19, 20, v16
+        v_mov_b32 v18, 0
+        v_add_nc_u32 v17, 0x3ff, v17
+        v_lshlrev_b32 v21, 20, v17
+        v_mov_b32 v20, 0
+        v_mul_f64 v[14:15], v[14:15], v[18:19]
+        v_mul_f64 v[14:15], v[14:15], v[20:21]
+        // below the underflow bound +0, above the overflow bound +inf, NaN itself
+        v_cndmask_b32_e64 v14, v14, 0, s36
+        v_cndmask_b32_e64 v15, v15, 0, s36
+        v_cndmask_b32_e64 v14, v14, 0, s35
+        v_mov_b32 v22, 0x7ff00000
+        v_cndmask_b32_e64 v15, v15, v22, s35
+        v_cndmask_b32_e64 v14, v14, v6, s34
+        v_cndmask_b32_e64 v15, v15, v7, s34
+        v_cvt_f32_f64 v24, v[14:15]
+        v_lshlrev_b32 v7, 2, v23
+        ds_store_b32 v7, v0 offset:16448
+.Lchosen_exp_done:
+        s_mov_b32 exec_lo, s30
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait 0xffff
+        // each chosen lane: its slot, the chosen indices below its own, and its exponential there
+        v_cmp_gt_u32 vcc_lo, 256, v0
+        s_and_saveexec_b32 s30, vcc_lo
+        s_cbranch_execz .Lchosen_slot_done
+        v_cmp_gt_u32 vcc_lo, 8, v23
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        s_cbranch_execz .Lchosen_slot_done
+        v_mov_b32 v12, 0
+        ds_load_b128 v[28:31], v12 offset:16448
+        ds_load_b128 v[32:35], v12 offset:16464
+        s_wait_dscnt 0x0
+        v_mov_b32 v27, 0
+        v_cmp_lt_u32 vcc_lo, v28, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_cmp_lt_u32 vcc_lo, v29, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_cmp_lt_u32 vcc_lo, v30, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_cmp_lt_u32 vcc_lo, v31, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_cmp_lt_u32 vcc_lo, v32, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_cmp_lt_u32 vcc_lo, v33, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_cmp_lt_u32 vcc_lo, v34, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_cmp_lt_u32 vcc_lo, v35, v0
+        v_cndmask_b32_e64 v60, 0, 1, vcc_lo
+        v_add_nc_u32 v27, v27, v60
+        v_lshlrev_b32 v7, 2, v27
+        ds_store_b32 v7, v24 offset:16480
+.Lchosen_slot_done:
+        s_mov_b32 exec_lo, s30
+        s_wait_dscnt 0x0
+        s_barrier_signal -1
+        s_barrier_wait 0xffff
+        // each chosen lane: Z the chosen ones' sum in ascending index from +0, p = e / Z, w = p * scale
+        v_cmp_gt_u32 vcc_lo, 256, v0
+        s_and_saveexec_b32 s30, vcc_lo
+        s_cbranch_execz .Lchosen_done
+        v_cmp_gt_u32 vcc_lo, 8, v23
+        s_and_b32 exec_lo, exec_lo, vcc_lo
+        s_cbranch_execz .Lchosen_done
+        v_mov_b32 v12, 0
+        ds_load_b128 v[28:31], v12 offset:16480
+        ds_load_b128 v[32:35], v12 offset:16496
+        s_wait_dscnt 0x0
+        v_mov_b32 v61, 0
+        v_add_f32 v61, v61, v28
+        v_add_f32 v61, v61, v29
+        v_add_f32 v61, v61, v30
+        v_add_f32 v61, v61, v31
+        v_add_f32 v61, v61, v32
+        v_add_f32 v61, v61, v33
+        v_add_f32 v61, v61, v34
+        v_add_f32 v61, v61, v35
+        v_div_scale_f32 v63, null, v61, v61, v24
+        v_rcp_f32 v64, v63
+        v_xor_b32 v63, 0x80000000, v63
+        v_fma_f32 v65, v63, v64, 1.0
+        v_fmac_f32 v64, v65, v64
+        v_div_scale_f32 v65, vcc_lo, v24, v61, v24
+        v_mul_f32 v66, v65, v64
+        v_fma_f32 v67, v63, v66, v65
+        v_fmac_f32 v66, v67, v64
+        v_fmac_f32 v65, v63, v66
+        v_div_fmas_f32 v63, v65, v64, v66
+        v_div_fixup_f32 v62, v63, v61, v24
+        v_mul_f32 v62, s12, v62
+        s_lshl_b32 s21, s16, 6
+        v_lshlrev_b32 v63, 2, v27
+        v_add_nc_u32 v63, s21, v63
+        global_store_dword v63, v0, s[4:5]
+        global_store_dword v63, v62, s[4:5] offset:32
+.Lchosen_done:
+        s_endpgm
+.Lchosen_skipped:
         // e = f32(tenta-exp(f64(f32(logit - m)))) of every expert
         v_cmp_gt_u32 vcc_lo, 256, v0
         s_and_saveexec_b32 s30, vcc_lo

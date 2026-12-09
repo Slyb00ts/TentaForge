@@ -2761,8 +2761,8 @@ pub struct StreamKernelIr {
 
 impl StreamKernelIr {
     pub const PRODUCT_BF16: Self = Self::new(*b"tf.stream.prod.1", 64);
-    pub const NORM: Self = Self::new(*b"tf.stream.norm.1", 80);
-    pub const OPS: Self = Self::new(*b"tf.stream.ops.v1", 88);
+    pub const NORM: Self = Self::new(*b"tf.stream.norm.1", 128);
+    pub const OPS: Self = Self::new(*b"tf.stream.ops.v1", 96);
     pub const PLE_GATE: Self = Self::new(*b"tf.stream.pleg.1", 48);
     pub const PLE_CONV: Self = Self::new(*b"tf.stream.plec.1", 64);
     pub const ATTENTION: Self = Self::new(*b"tf.stream.attn.1", 64);
@@ -3522,7 +3522,7 @@ impl MxQuantizeHalfKernelIr {
 impl Bf16GemmF16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3552,7 +3552,7 @@ impl F16GemmF16KernelIr {
 impl Bf16GemmF16T1KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 64,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3567,7 +3567,7 @@ impl Bf16GemmF16T1KernelIr {
 impl Bf16GemmF16T16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -3597,7 +3597,7 @@ impl F16GemmF16T16KernelIr {
 impl Bf16GemmF16T32KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -4661,7 +4661,7 @@ impl Q4GemvRowsKernelIr {
 impl Q8GemmF16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -6307,7 +6307,7 @@ impl Q6GemmF16T1cKernelIr {
 impl Q8GemmF16T1KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -6322,7 +6322,7 @@ impl Q8GemmF16T1KernelIr {
 impl Q8GemmF16T16KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -6337,7 +6337,7 @@ impl Q8GemmF16T16KernelIr {
 impl Q8GemmF16T32KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 256,
-        kernarg_bytes: 128,
+        kernarg_bytes: 136,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
