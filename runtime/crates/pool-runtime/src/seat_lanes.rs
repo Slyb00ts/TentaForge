@@ -526,10 +526,16 @@ impl SeatLanes {
     }
 
     /// **The prompt words seat `seat` may be seated at now, widest first** ([`seat_at_the_widest_word`]'s list): every
-    /// offered word for a seat that holds no promise and no block (a request starting from position zero); the floor
-    /// alone for one that holds blocks and no promise (a warm context a request continues: its chunks begin off the wider
-    /// words' grid, and its idle rings hold no more than their window, under the floor's bound); none for a seat whose
-    /// request holds a promise, which keeps its word.
+    /// offered word for a seat that holds no promise and no block (a request starting from position zero) while no other
+    /// seat holds a promise; the floor alone for one that holds blocks and no promise (a warm context a request continues:
+    /// its chunks begin off the wider words' grid, and its idle rings hold no more than their window, under the floor's
+    /// bound) and for any seat seated beside another request; none for a seat whose request holds a promise, which keeps
+    /// its word.
+    ///
+    /// **A wide word is a lone request's** (vLLM's `long_prefill_token_threshold`, applied only where more than one
+    /// request runs or waits): it widens a lone prompt's passes, where nothing else reads the weights, but beside another
+    /// request its rings hold `(word - floor) / block` more blocks a ring through its prompt, room the other requests'
+    /// promises wait for (`evidence/TF-P02-104/nvidia-gemma4-wide-word-20261209.md`).
     pub fn seating_words(&self, table: &BlockTable, seat: usize) -> CapacityResult<Vec<usize>> {
         self.check(seat)?;
         if self.word_rows == 0 {
@@ -545,8 +551,21 @@ impl SeatLanes {
         Ok(match (promised, held) {
             (true, _) => Vec::new(),
             (false, true) => vec![self.floor_rows],
+            (false, false) if self.another_seat_promised(table, seat)? => vec![self.floor_rows],
             (false, false) => self.offered_words(),
         })
+    }
+
+    /// Whether a seat other than `seat` holds a promise in any lane: a request open beside `seat`'s.
+    fn another_seat_promised(&self, table: &BlockTable, seat: usize) -> CapacityResult<bool> {
+        for other in (0..self.seats()).filter(|other| *other != seat) {
+            for lane in 0..self.lanes() {
+                if table.promised(self.region(other, lane))? > 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// **Seats seat `seat`'s request at prompt word `word`** (the coordinator's ruling of 2026-12-08): its rings are

@@ -3333,6 +3333,24 @@ pub(crate) fn unloaded_drafter(
     Ok(())
 }
 
+/// **What a model the catalogue names no drafter for becomes** (`reason`: no entry drafts for its file under this
+/// composition, or `--drafter-id` names none for it): served without one under its `tenta drafter=none` line where the
+/// operator did not write `--drafter on`; **the start's refusal where they wrote it for a server of this one model**
+/// (`written`), as CLAUDE.md's "a written `--drafter on` keeps its refusal" asks: an NVIDIA Gemma 4 pair, whose group
+/// carries no drafter and is catalogued none (`backend::serving_drafters`), had refused at the attach and would
+/// otherwise have started without it. A server of several models takes `--drafter on` for the models a drafter is
+/// catalogued for, and serves the others without one.
+///
+/// # Errors
+/// The written drafter's refusal ([`unloaded_drafter`], of kind `Unsupported`).
+fn uncatalogued_drafter(model_name: &str, written: bool, reason: &str) -> io::Result<()> {
+    unloaded_drafter(
+        model_name,
+        written,
+        &io::Error::new(io::ErrorKind::Unsupported, reason.to_owned()),
+    )
+}
+
 /// **What a drafter no candidate's plan placed becomes** (`skipped`: each candidate the catalogue
 /// names for the file and why its plan did not place it; `kind`: the last refusal's): the reason
 /// its `tenta drafter=none` line says for one the operator did not write, **the start's refusal
@@ -5945,6 +5963,11 @@ impl PluginHost {
                 None => "no pinned drafter is catalogued for this model file".to_owned(),
             };
             println!("tenta drafter=none reason=\"{reason}\" model={name}");
+            uncatalogued_drafter(
+                name,
+                written && !self.drafter_choice_per_file.get(),
+                &reason,
+            )?;
             record_drafter_decision(name, format!("none reason=\"{reason}\""));
             return Ok(());
         }
@@ -9921,6 +9944,17 @@ mod tests {
             super::unplanned_drafter("qwen", true, &[], kind).expect("none asked"),
             ""
         );
+        // **and with none catalogued**: a written `--drafter on` for one served model ends the start by name, an
+        // unwritten one serves without it
+        let reason = "no pinned drafter is catalogued for this model file";
+        let ended = super::uncatalogued_drafter("gemma", true, reason).unwrap_err();
+        assert_eq!(ended.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            ended.to_string(),
+            "model `gemma`: the drafter `--drafter on` asks for did not load: no pinned drafter is \
+             catalogued for this model file; drop `--drafter on` to serve without it"
+        );
+        super::uncatalogued_drafter("gemma", false, reason).expect("served without one");
     }
 
     /// **A drafter's load is held to its plan and the peak the plan keeps past the ceiling** (2026-11-16): NVIDIA's
@@ -10708,8 +10742,9 @@ mod tests {
     /// answered: one of the two runs names the wrong cause.
     /// **A drafter that yielded its room is not planned, and the next derivation's yields replace
     /// it** (TF-P02-132): with a yield for the model the plan says its reason with both counts
-    /// and holds no plan; once the yields are replaced (a replica's own derivation), the same name
-    /// plans as it otherwise would (here: no drafter catalogued for the fixture file).
+    /// and holds no plan, written or not; once the yields are replaced (a replica's own derivation),
+    /// the same name plans as it otherwise would (here: no drafter catalogued for the fixture file,
+    /// served without one unwritten and refused by name under a written `--drafter on`).
     ///
     /// **Mutation.** Skip the yield check, check it after the catalogue, keep a stale yield, or
     /// leave a written drafter no plan places out quietly: this fails.
@@ -10757,18 +10792,19 @@ mod tests {
         let manifest = tenta_serving::plugin::fixture::canonical_fixture_manifest();
         let address = tenta_serving::plugin::fixture::canonical_fixture_hash(&manifest);
         let name = "tf-p02-132-yielded";
+        let plan_written = |written: bool| {
+            plugin.plan_pinned_drafter(
+                std::path::Path::new("/dev/null"),
+                10,
+                (true, written),
+                (name, shape, 10, 2048, &manifest, address, None),
+                0,
+                (0, 0),
+                None,
+            )
+        };
         let plan = || {
-            plugin
-                .plan_pinned_drafter(
-                    std::path::Path::new("/dev/null"),
-                    10,
-                    (true, true),
-                    (name, shape, 10, 2048, &manifest, address, None),
-                    0,
-                    (0, 0),
-                    None,
-                )
-                .expect("a file the catalogue names no drafter for refuses nothing");
+            plan_written(true).expect("a yielded drafter, written or not, refuses nothing");
         };
         // a count of none beside the drafter: the pool it would refuse (TF-P02-132b), the one yield
         // left since the owner decision of 2026-11-02
@@ -10787,11 +10823,20 @@ mod tests {
             Some("none reason=drafter-would-refuse-the-pool slots_with=3 slots_without=10")
         );
         plugin.set_drafter_yields(Vec::new());
-        plan();
+        plan_written(false).expect("an unwritten drafter none is catalogued for refuses nothing");
         let decision = super::drafter_decision(name).expect("a decision");
         assert!(
             !decision.contains("drafter-would-refuse-the-pool"),
             "{decision}"
+        );
+        // with the yield gone, a written `--drafter on` over a file the catalogue names none for ends the start by name
+        let ended = plan_written(true).expect_err("a written drafter none is catalogued for");
+        assert_eq!(ended.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            ended
+                .to_string()
+                .contains("no pinned drafter is catalogued for this model file"),
+            "{ended}"
         );
         // **a written drafter no candidate's plan places ends the start; one the operator did not
         // write is left out** (the planner's own road, over a file the catalogue names a drafter

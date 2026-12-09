@@ -952,7 +952,8 @@ mod tests {
     /// one request at one prompt chunk of 1,024 and its padding of a chunk (2,048 positions) is 128 full-lane blocks and
     /// each of the ten rings at the smaller of its reach and its bound for that word (128 of 129), 1,408 lane blocks, the
     /// 128 whole blocks' own count; one position past it reaches a ring's bound. NVIDIA backs whole extents of 256, so the
-    /// floor is 1,536. The seat a counted exception weighs is that same request, 1,408 lane blocks.
+    /// floor is 1,536. The seat a counted exception weighs is one cut of the engine's grid and its padding (512 positions),
+    /// 352 lane blocks.
     ///
     /// **Mutation caught:** the rings counted past their bound or at their whole reach, the extent rounded down, or the
     /// floor taken from the whole blocks alone (zero past them in extents of 256).
@@ -984,8 +985,9 @@ mod tests {
         assert_eq!(narrow.request(34_816), 2_176 + 10 * 81);
         assert_eq!(narrow.floor_past_whole(34_816, 2_048, 256), 3_072 - 1_408);
         assert_eq!(laned.block_bytes(11 * 1_310_720), 1_310_720);
-        // (a counted exception's seat, one chunk and its padding: `placement::smallest_promise_blocks`' 128 whole blocks)
-        assert_eq!(laned.request_of_whole_blocks(128), 1_408);
+        // (a counted exception's seat, one cut of the engine's 256 grid and its padding: `placement::smallest_promise_blocks`'
+        // 32 whole blocks)
+        assert_eq!(laned.request_of_whole_blocks(32), 352);
     }
 
     /// **A ring pool's prompt word is the widest whose plan holds the whole window, else the narrowest** (the 31B on one

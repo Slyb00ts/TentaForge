@@ -1605,16 +1605,19 @@ fn a_wide_run_raises_a_seats_rings_past_its_own_word_for_that_run_alone() {
     );
 }
 
-/// **A seat is seated at the widest offered word its promise fits now, else the floor, and keeps it** (the coordinator's
-/// ruling of 2026-12-08): on the 31B's lanes offering 1,024 down to a floor of 256, a lone 2K request is seated at 1,024
-/// (its rings promised 129 blocks), a second request beside it whose wide promises the table cannot give takes the floor
-/// (81 blocks a ring) with nothing promised by the refused tries, and each keeps its word through its prompt runs; a
-/// warm seat (blocks held, no promise) is seated at the floor alone; a release puts the floor back; a run wider than its
-/// seat's word raises the word through the table (refused with nothing changed where the pool is short).
+/// **A lone seat is seated at the widest offered word its promise fits now, else the floor, and keeps it** (the
+/// coordinator's rulings of 2026-12-08 and 2026-12-09): on the 31B's lanes offering 1,024 down to a floor of 256, a lone
+/// 2K request is seated at 1,024 (its rings promised 129 blocks), a lone request whose wide promises the table cannot
+/// give takes the floor (81 blocks a ring) with nothing promised by the refused tries, a second request beside a
+/// promised one is offered the floor alone, and each keeps its word through its prompt runs; a warm seat (blocks held, no
+/// promise) is seated at the floor alone; a release puts the floor back, and the wide words once no other seat holds a
+/// promise; a run wider than its seat's word raises the word through the table (refused with nothing changed where the
+/// pool is short).
 ///
 /// **Mutation caught:** a seat seated by the batch or the seat count instead of its own promise, a refused try that
-/// leaves a promise behind, a word that changes between a request's prompt runs, a warm seat offered a wide word, a
-/// release that keeps a wide word, a ring promised at the widest word whatever the seat's.
+/// leaves a promise behind, a wide word offered beside another request's promise, a word that changes between a
+/// request's prompt runs, a warm seat offered a wide word, a release that keeps a wide word, a ring promised at the widest
+/// word whatever the seat's.
 #[test]
 fn a_seat_takes_the_widest_word_its_promise_fits_and_keeps_it() {
     let lanes = gemma(3, 3, 1_024).offering(256).expect("a floor");
@@ -1661,13 +1664,29 @@ fn a_seat_takes_the_widest_word_its_promise_fits_and_keeps_it() {
         129
     );
     let before = table.clone();
+    assert_eq!(
+        lanes.seating_words(&table, 1).expect("words"),
+        vec![256],
+        "beside a promised request the floor alone"
+    );
     assert_eq!(seat_one(&mut lanes, &mut table, 1), 256);
     assert_eq!(table.promised(lanes.region(1, ring)).expect("promised"), 81);
     assert_eq!(
         table.promised(lanes.region(0, ring)),
         before.promised(lanes.region(0, ring)),
-        "the first seat's promise untouched by the second's tries"
+        "the first seat's promise untouched by the second's seating"
     );
+    // a lone request whose wide promises the table cannot give takes the floor, the refused tries promising nothing
+    {
+        let mut alone = gemma(3, 3, 1_024).offering(256).expect("a floor");
+        let mut short = self::table(&alone, 8_192, floor);
+        assert_eq!(
+            alone.seating_words(&short, 2).expect("words"),
+            vec![1_024, 512, 256]
+        );
+        assert_eq!(seat_one(&mut alone, &mut short, 2), 256);
+        assert_eq!(short.promised(alone.region(2, ring)).expect("promised"), 81);
+    }
     // a run wider than its seat's word raises the word through the table: refused where the pool is short, nothing
     // changed
     let refused = (table.clone(), lanes.clone());
@@ -1698,18 +1717,21 @@ fn a_seat_takes_the_widest_word_its_promise_fits_and_keeps_it() {
         !lanes.seat_word(&table, 0, 1_024).expect("asked"),
         "no wide word for a warm seat"
     );
-    // a release puts the floor back, and an empty seat is offered every word
+    // a release puts the floor back; an empty seat beside the second's promise is offered the floor alone
     lanes.release(&mut table, 0).expect("released");
     assert_eq!(lanes.prompt_word(0), 256);
-    assert_eq!(
-        lanes.seating_words(&table, 0).expect("words"),
-        vec![1_024, 512, 256]
-    );
+    assert_eq!(lanes.seating_words(&table, 0).expect("words"), vec![256]);
     // and with the first seat's room back, the raise is given
     lanes
         .words_of_runs(&mut table, &[(1, 1_024)])
         .expect("raised");
     assert_eq!(lanes.prompt_word(1), 1_024);
+    // with no other request promised, an empty seat is offered every word
+    lanes.release(&mut table, 1).expect("released");
+    assert_eq!(
+        lanes.seating_words(&table, 0).expect("words"),
+        vec![1_024, 512, 256]
+    );
 }
 
 /// **A seat leans on the pass scratch from a seating past the floor until its first decode run or its release** (the
@@ -1744,6 +1766,10 @@ fn a_seat_leans_on_the_pass_scratch_from_a_wide_seating_to_its_first_decode_run(
     assert_eq!(lanes.wide_scratch_word(), Some(512));
     lanes.release(&mut table, 1).expect("released");
     assert_eq!(lanes.wide_scratch_word(), None);
+    // beside the other requests' promises a wide word is refused; alone it is seated again
+    assert!(!lanes.seat_word(&table, 1, 1_024).expect("asked"));
+    lanes.release(&mut table, 0).expect("released");
+    lanes.release(&mut table, 2).expect("released");
     assert!(lanes.seat_word(&table, 1, 1_024).expect("seated again"));
     assert_eq!(lanes.wide_scratch_word(), Some(1_024));
     lanes.end_leans();

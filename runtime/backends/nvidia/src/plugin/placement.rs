@@ -58,7 +58,7 @@ pub(crate) const fn runs_prompt_pass(rows: u64) -> bool {
 /// [`NVIDIA_PROMPT_PASS`] (its rows are the same bits however its prompt is cut and wherever a row lies in its pass,
 /// `gemma4_step`'s pass tests), every other program none. The seat capacity's `minimum_prefill_chunk` and the
 /// effective plan's reuse grid (`prompt-pass`'s `parameters[1]`).
-pub(crate) const fn prompt_cut_grid(gemma4: bool) -> u64 {
+pub const fn prompt_cut_grid(gemma4: bool) -> u64 {
     if gemma4 { NVIDIA_PROMPT_PASS } else { 0 }
 }
 /// The rows of a packed prompt pass (ABI 30 group 31): chunks of several seats share one read of every layer's

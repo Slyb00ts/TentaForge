@@ -12716,13 +12716,17 @@ fn counted_slots(
         };
         // **a seat of a pool laid out by lanes is a handle counted at its smallest promise** (ADR-0067; the 31B pair,
         // 2026-12-07: a reference request of 4,096 output tokens gave it 10 seats where 37 requests of a 2K prompt and 256
-        // tokens fit): one request at one prompt chunk and its padding, the smallest pool's own reach
-        // (`tenta_serving::placement::smallest_promise_blocks`), counted in lane blocks as the device promises it; a request
-        // past what the pool promises waits for its blocks at the head of its queue, and is promised its whole reach at its
-        // open where nothing can be swapped out for its growth (`promising_whole_reach`). A pool of one width keeps
-        // its reference request.
+        // tokens fit): one request of one cut of the engine's grid and the padding admission promises it
+        // (`tenta_serving::placement::smallest_promise_blocks` of the engine's least chunk, `backend::least_prompt_chunk`;
+        // the pair's 1,024-row pass on its 256 grid had counted a whole pass and its padding, 12 seats where 50 fit),
+        // counted in lane blocks as the device promises it; a request past what the pool promises waits for its blocks at
+        // the head of its queue, and is promised its whole reach at its open where nothing can be swapped out for its
+        // growth (`promising_whole_reach`). A pool of one width keeps its reference request.
         let reference = if lanes.is_some() {
-            tenta_serving::placement::smallest_promise_blocks(shape)
+            tenta_serving::placement::smallest_promise_blocks(
+                shape,
+                backend::least_prompt_chunk(arguments.backend, artifact.gemma4_text()),
+            )
         } else {
             reference
         };

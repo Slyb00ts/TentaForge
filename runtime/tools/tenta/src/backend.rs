@@ -2782,6 +2782,21 @@ pub(crate) fn nvidia_gemma4_pass(
     None
 }
 
+/// **The least prompt chunk `backend`'s engine states for a model, read before its load** (the seat capacity's
+/// `minimum_prefill_chunk` the load answers, by the backend's own rule): NVIDIA's Gemma 4 program cuts a prompt on its
+/// 256-row grid with the same bits whatever its pass (`tenta_backend_nvidia::plugin::prompt_cut_grid`), one card or a
+/// tensor group alike; zero for every other backend and model, whose chunk is the shape's. The slot count of a counted
+/// exception weighs a seat's smallest promise by it, as admission pads an opening by it
+/// (`tenta_serving::placement::smallest_promise_blocks`).
+pub(crate) fn least_prompt_chunk(backend: Backend, gemma4_text: bool) -> usize {
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    if matches!(backend, Backend::Nvidia) {
+        return tenta_backend_nvidia::plugin::prompt_cut_grid(gemma4_text) as usize;
+    }
+    let _ = (backend, gemma4_text);
+    0
+}
+
 /// **The prompt words a one-card Gemma 4 server weighs against its room**, widest first: where [`nvidia_gemma4_pass`]
 /// cut this model's pass and the start-up kept it (`pass`), every word of [`tenta_serving::slots::RING_PROMPT_WORDS`] up
 /// to it, each a pass whose rows and pool are the widest's bits (`gemma4_step`:

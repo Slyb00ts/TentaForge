@@ -300,7 +300,8 @@ impl NvidiaSeatPool {
     }
 
     /// **The prompt words `seat` may be seated at now, widest first** (`SeatLanes::seating_words`): every offered word for
-    /// a seat with no promise and no block, the floor for a warm seat, none for a seat whose request holds a promise.
+    /// a seat with no promise and no block while no other seat holds a promise, the floor for one seated beside another
+    /// request and for a warm seat, none for a seat whose request holds a promise.
     ///
     /// # Errors
     /// A seat outside the workspace.

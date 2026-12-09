@@ -71,12 +71,18 @@ pub use tenta_placement_host::{
 };
 
 /// **The blocks of a position's every row one seat's smallest promise takes** (ADR-0067: a seat is a handle): one request
-/// at one prompt chunk and its padding of a chunk, the smallest pool's own reach
-/// ([`tenta_placement_host::smallest_serving_blocks`] of one seat), which a count laid out by lanes weighs as the device
-/// promises it ([`crate::slots::PoolBlocks::request_of_whole_blocks`]).
+/// whose prompt is one cut of the engine's grid, and the padding admission promises it past its prompt, both
+/// [`admission_padding`] of the engine's least chunk (`engine_minimum`, the seat capacity's `minimum_prefill_chunk`;
+/// zero where the engine states none: the shape's chunk), which a count laid out by lanes weighs as the device promises it
+/// ([`crate::slots::PoolBlocks::request_of_whole_blocks`]). A pass wider than the grid is cut on it with the same bits and
+/// admission pads an opening by the grid alone (`execute::opening_padding`), so a seat holds no whole wide pass and the
+/// count does not fall with the pass width: the Gemma 4 31B pair's 1,024-row pass on its 256-row grid had counted 2,048
+/// positions a seat where admission promises a short request 512, and served 12 requests at once where its pool held 50
+/// (`evidence/TF-P02-104/nvidia-gemma4-wide-word-20261209.md`).
 #[must_use]
-pub const fn smallest_promise_blocks(shape: WindowShape) -> u64 {
-    tenta_placement_host::smallest_serving_blocks(1, shape, shape.prefill_chunk()) as u64
+pub const fn smallest_promise_blocks(shape: WindowShape, engine_minimum: usize) -> u64 {
+    let grid = admission_padding(engine_minimum, shape);
+    grid.saturating_add(grid).div_ceil(shape.block_positions()) as u64
 }
 
 /// **The window rule, over the pool a backend reports through the ABI** (ADR-0034 Stage 3, S3).
@@ -2847,11 +2853,13 @@ mod tests {
         );
     }
 
-    /// **A counted seat's smallest promise is the smallest pool's one request** (ADR-0067; the Gemma 4 31B pair,
-    /// 2026-12-07): one prompt chunk and its padding of a chunk, in whole blocks, 128 at a chunk of 1,024 on 16-position
-    /// blocks and 32 at 256.
+    /// **A counted seat's smallest promise is one cut of the engine's grid and the padding admission promises past it**
+    /// (ADR-0067; the Gemma 4 31B pair, 2026-12-09): on 16-position blocks, a 1,024-row pass on a 256-row grid 32 blocks,
+    /// as admission pads it (`execute::opening_padding`), and the same 32 at a 256-row pass; an engine that states no grid
+    /// is cut and padded by its whole chunk, 128 at 1,024.
     ///
-    /// **Mutation caught:** the padding left out (64) or the reference request's 4,096 output tokens counted.
+    /// **Mutation caught:** the padding left out (16), the pass's width counted where the engine states a grid (128), or
+    /// the reference request's 4,096 output tokens counted.
     #[test]
     fn a_counted_seats_smallest_promise_is_one_chunk_and_its_padding() {
         let shape = |chunk| {
@@ -2860,8 +2868,15 @@ mod tests {
                 std::num::NonZeroUsize::new(chunk).expect("a chunk"),
             )
         };
-        assert_eq!(super::smallest_promise_blocks(shape(1_024)), 128);
-        assert_eq!(super::smallest_promise_blocks(shape(256)), 32);
+        assert_eq!(super::smallest_promise_blocks(shape(1_024), 256), 32);
+        assert_eq!(super::smallest_promise_blocks(shape(256), 256), 32);
+        assert_eq!(super::smallest_promise_blocks(shape(1_024), 0), 128);
+        assert_eq!(super::smallest_promise_blocks(shape(256), 0), 32);
+        // the one rule admission pads an opening by
+        assert_eq!(
+            super::smallest_promise_blocks(shape(1_024), 256),
+            2 * super::admission_padding(256, shape(1_024)) as u64 / 16
+        );
     }
     /// **The host rules reach the binary through one door, and this module is the only road.**
     ///
@@ -2898,7 +2913,7 @@ mod tests {
         let production = this.split_once(&marker).expect("this module's tests").0;
         assert_eq!(
             production.matches("tenta_placement_host").count(),
-            21,
+            20,
             "the re-export, the window door's one call, the floor door's three — its answer's \
              type and the floor's two constructors — and the smallest serving cache the floor \
              and the weight prediction share, the probe door's two, its answer's type and its one \
@@ -2907,8 +2922,8 @@ mod tests {
              host tier's one call, and the disk tier's four — the door's split type, its answer's \
              type and the rule's one call, and the tiers' answer's type (ADR-0040), and the planned split's \
              three — the split it holds, its one wrap of a split the door answered and its one read (the review of \
-             ced0971da: the binary holds a split, never makes one), and a counted seat's smallest promise's one call \
-             (ADR-0067) — and nothing else: {production}"
+             ced0971da: the binary holds a split, never makes one) — and nothing else (a counted seat's smallest \
+             promise is the re-exported admission padding's, ADR-0067): {production}"
         );
         // **The probe's type is not re-exported either, and its door reads the reports whole**
         // (slice S6): both free figures are the reports' own, every tier, and the charge is the
