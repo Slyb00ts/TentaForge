@@ -698,6 +698,18 @@ impl DecodeGraphSet<CapturedGraph> {
         self.recorded.get(&m).map(|(graph, _)| graph.nodes())
     }
 
+    /// **Uploads the recorded graph of `m` rows to the card on `stream`** (`cuGraphUpload`), so its next launch pays
+    /// none of it; nothing where none is recorded.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn upload(&self, m: u32, stream: &Stream) -> Result<(), DriverError> {
+        match self.recorded.get(&m) {
+            Some((graph, _)) => graph.upload(stream),
+            None => Ok(()),
+        }
+    }
+
     /// **Instantiates `template`, the capture of `m` rows, when the card holds it**: its free figure must hold the
     /// template's estimate beside the margin, and an instantiation that still runs the card out of memory is declined
     /// the same way. Answers whether the graph is recorded; the card memory it took is measured for the next estimate.

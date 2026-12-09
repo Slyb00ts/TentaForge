@@ -483,11 +483,24 @@ impl NvidiaStreamEngine {
             )?;
             return Ok(planes);
         }
-        // one slice (`k_slices`: a wide product, or a contraction of no whole chunks of 64): the grouped product, the
-        // sliced one's chain whole (a decode row 4.1 against 5.4 us at 256 x 8,192 on the GB10, `k_slices`' diagnostic)
-        let groups = q8_gemm::token_groups(m);
-        let c = q8_gemm::gemm_launch_config(w.k, w.n, m, groups).ok_or("q8 product launch")?;
-        self.kernels.q8_gemm[groups as usize - 1].launch(
+        // one slice (`k_slices`: a wide product): the decode product, the sliced one's chain whole (a decode row 4.1
+        // against 5.4 us at 256 x 8,192 on the GB10, `k_slices`' diagnostic)
+        self.q8_decode(w, [codes, scale], [out, out], w.n, m)?;
+        Ok(whole)
+    }
+
+    /// **A decode pass's `Q8` product of one slice** (`q8_gemm_s8_decode`): rows below `split` to `outs[0]`, the rest to
+    /// `outs[1]`, each output its own rows' width.
+    fn q8_decode(
+        &self,
+        w: &Q8Rows<'_>,
+        [codes, scale]: [Arg<'_>; 2],
+        [out, out2]: [Arg<'_>; 2],
+        split: u32,
+        m: u32,
+    ) -> R<()> {
+        let c = q8_gemm::decode_launch_config(w.k, w.n, m, split).ok_or("q8 decode launch")?;
+        self.kernels.q8_decode.launch(
             c.grid,
             c.block,
             0,
@@ -497,13 +510,15 @@ impl NvidiaStreamEngine {
                 codes,
                 scale,
                 out,
+                out2,
                 Arg::U32(w.k),
                 Arg::U32(w.n),
                 Arg::U32(m),
+                Arg::U32(split),
             ],
             Some(&self.stream),
         )?;
-        Ok(whole)
+        Ok(())
     }
 
     /// **Where a decode product of `slices` slices writes**: the planes of slice region `region` for more than one slice
@@ -965,7 +980,9 @@ impl NvidiaStreamEngine {
 
     /// **A GDN mixer**: `[q k v | z]` and `[beta | alpha]`, the causal convolution, the delta rule with its sigmoid
     /// output gate (the prompt rule over a prompt pass), and `ssm_out`, whose output (its slices' planes on the decode
-    /// road) the next read's write takes. A decode pass's `[beta | alpha]` is one sliced product of both halves where
+    /// road) the next read's write takes. A decode pass's `[q k v | z]` is one launch of the decode product over the
+    /// whole matrix where the matrix and both parts take one slice, its two parts written to `mixed` and `z` (the
+    /// kernels after it read them as before). A decode pass's `[beta | alpha]` is one sliced product of both halves where
     /// the halves' slices are the whole's (each output's chain is its own 16-row tile's, so a half's bits are its own
     /// product's), the two halves summed apart in one launch.
     fn gdn<'a>(&'a self, gdn: &super::Gdn, s: &PassShape) -> R<Planes<'a>> {
@@ -975,7 +992,39 @@ impl NvidiaStreamEngine {
         let inner = e.value_heads * e.width;
         let hidden = e.hidden;
         let w = &gdn.qkv_gate;
-        let (codes_row, scale_row) = (w.k as usize, w.k as usize / 32 * 4);
+        let x = || [Arg::Ptr(&b.x_codes), Arg::Ptr(&b.x_scale)];
+        let one_slice = |n| k_slices::k_slices(self.target, hidden, n) == 1;
+        if s.m <= SLICED_DECODE_ROWS
+            && w.n == channels + inner
+            && one_slice(w.n)
+            && one_slice(channels)
+            && one_slice(inner)
+        {
+            // a decode pass: `[q k v | z]` in one launch, each output's chain its own tile's whatever the matrix's rows,
+            // so each part's bits are its own product's (`q8_gemm`'s decode test)
+            self.q8_decode(
+                &w.whole(),
+                x(),
+                [Arg::Ptr(&b.mixed), Arg::Ptr(&b.z)],
+                channels,
+                s.m,
+            )?;
+        } else {
+            self.qkv_gate_apart(w, s.m)?;
+        }
+        self.gdn_rest(gdn, s)
+    }
+
+    /// **`[q k v]` and `z` as two products** over the views of the merged matrix (a prompt pass, or a matrix that a
+    /// decode pass's slices cut).
+    fn qkv_gate_apart(&self, w: &super::Q8, m: u32) -> R<()> {
+        let b = &self.buffers;
+        let e = &self.shape.engine;
+        let channels = crate::engine::channels(e);
+        let inner = e.value_heads * e.width;
+        let hidden = e.hidden;
+        // a row's codes and its `f16` scales
+        let (codes_row, scale_row) = (w.k as usize, w.k as usize / 32 * 2);
         let qkv_codes = view(&w.codes, 0, channels, codes_row)?;
         let qkv_scales = view(&w.scales, 0, channels, scale_row)?;
         let z_codes = view(&w.codes, channels, inner, codes_row)?;
@@ -990,7 +1039,7 @@ impl NvidiaStreamEngine {
             },
             x(),
             Arg::Ptr(&b.mixed),
-            s.m,
+            m,
         )?;
         self.q8(
             &Q8Rows {
@@ -1001,8 +1050,16 @@ impl NvidiaStreamEngine {
             },
             x(),
             Arg::Ptr(&b.z),
-            s.m,
-        )?;
+            m,
+        )
+    }
+
+    /// A GDN mixer past `[q k v | z]`: `[beta | alpha]`, the pieces' convolution and delta rule, and `ssm_out`.
+    fn gdn_rest<'a>(&'a self, gdn: &super::Gdn, s: &PassShape) -> R<Planes<'a>> {
+        let b = &self.buffers;
+        let e = &self.shape.engine;
+        let inner = e.value_heads * e.width;
+        let hidden = e.hidden;
         let heads = e.value_heads;
         let halves = k_slices::k_slices(self.target, hidden, heads);
         if s.m <= SLICED_DECODE_ROWS

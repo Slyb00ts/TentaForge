@@ -1,6 +1,6 @@
 // =============================================================================
 // File: table.rs
-// Description: Where a pass's n-gram rows are read from (the table's file read in place through the system's file cache, by positional reads on a few threads) and the gather that hashes each fed token, reads its rows and writes their decoded values, head after head, into the buffer a device copies into its pass.
+// Description: Where a pass's n-gram rows are read from (the table's file read in place through the system's file cache, by positional reads on a few threads, a small pass's on the calling thread) and the gather that hashes each fed token, reads its rows and writes their decoded values, head after head, into the buffer a device copies into its pass.
 // Example: let mut table = TableFile::whole(file, offset, rows, row_bytes, 16); gather.gather(&mut table, &rows, &mut values)?;
 // =============================================================================
 
@@ -23,9 +23,32 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_owned())
 }
 
+/// **The rows a reader thread of [`TableFile`] takes at least**: a pass of fewer rows a thread is read on fewer threads,
+/// one of [`ROWS_A_READER`] rows or fewer on the calling thread itself. A thread's start and join cost more than its
+/// share of a decode step's reads: one decode row's 16 rows of Qwen4-35B-A3B's file read through the file cache took
+/// 3.4 to 3.6 us on the calling thread and 57 to 72 us on four threads started for them (the GB10 at rest, the medians
+/// of 2,000 passes of a C program of the same positional reads, its threads of 2 MiB stacks; TF-P02-140).
+const ROWS_A_READER: usize = 64;
+
+/// **The threads a read of `rows` rows takes** of a table read by up to `threads`: one a [`ROWS_A_READER`] rows, at
+/// least one (the calling thread, none started), at most `threads`.
+#[must_use]
+const fn readers_of(rows: usize, threads: usize) -> usize {
+    let wanted = rows / ROWS_A_READER;
+    let most = if threads == 0 { 1 } else { threads };
+    if wanted == 0 {
+        1
+    } else if wanted < most {
+        wanted
+    } else {
+        most
+    }
+}
+
 /// **The table read in place from its file** (ADR-0068 §4.4's disk home, §12's positional reader before `io_uring`):
 /// each shard's row zero at a known byte offset (one shard for a GGUF tensor, the converter's shards for its own table
-/// file), a pass's rows read by up to `threads` threads at once. The reads go through the system's file cache.
+/// file), a pass's rows read by up to `threads` threads at once ([`readers_of`]: a few rows on the calling thread). The
+/// reads go through the system's file cache.
 pub struct TableFile {
     file: std::fs::File,
     shards: Vec<u64>,
@@ -118,8 +141,15 @@ impl TableRows for TableFile {
             .iter()
             .map(|index| self.offset(*index))
             .collect::<io::Result<Vec<u64>>>()?;
-        let per = offsets.len().div_ceil(self.threads).max(1);
         let file = &self.file;
+        let readers = readers_of(offsets.len(), self.threads);
+        if readers == 1 {
+            for (slot, at) in into.chunks_mut(row_bytes).zip(&offsets) {
+                read_exact_at(file, slot, *at)?;
+            }
+            return Ok(());
+        }
+        let per = offsets.len().div_ceil(readers).max(1);
         std::thread::scope(|scope| {
             let handles: Vec<_> = into
                 .chunks_mut(per * row_bytes)
@@ -297,6 +327,16 @@ mod tests {
     }
 
     #[test]
+    fn a_few_rows_read_on_the_calling_thread() {
+        assert_eq!(readers_of(0, 4), 1);
+        assert_eq!(readers_of(16, 4), 1);
+        assert_eq!(readers_of(ROWS_A_READER, 4), 1);
+        assert_eq!(readers_of(2 * ROWS_A_READER, 4), 2);
+        assert_eq!(readers_of(2_048 * 16, 4), 4);
+        assert_eq!(readers_of(2_048, 0), 1);
+    }
+
+    #[test]
     fn the_table_file_reads_rows_in_place() {
         let directory = std::env::temp_dir().join(format!("tenta-ngram-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("directory");
@@ -317,6 +357,23 @@ mod tests {
         assert_eq!(into[..8], [4, 4, 4, 4, 1, 1, 1, 1]);
         assert!(sharded.read_rows(&[6], 4, &mut into[..4]).is_err());
         assert!(whole.read_rows(&[0], 3, &mut into[..3]).is_err());
+        // a pass past one reader's rows reads on several threads, each row where the calling thread would read it
+        let rows = 4 * ROWS_A_READER as u64 + 3;
+        let mut wide = vec![0_u8; 7];
+        for row in 0..rows {
+            wide.extend((row as u32).to_le_bytes());
+        }
+        std::fs::write(&path, &wide).expect("write");
+        let mut threaded = TableFile::whole(open(), 7, rows, 4, 3);
+        let indices: Vec<u64> = (0..rows).rev().collect();
+        let mut into = vec![0_u8; indices.len() * 4];
+        threaded.read_rows(&indices, 4, &mut into).expect("read");
+        for (slot, index) in into.chunks(4).zip(&indices) {
+            assert_eq!(
+                u64::from(u32::from_le_bytes(slot.try_into().expect("4"))),
+                *index
+            );
+        }
         std::fs::remove_dir_all(&directory).expect("clean");
         let derived = NgramHash::derive(&NgramConfig::flash_next(), 248_044).expect("derive");
         assert_eq!(derived.heads(), 16);

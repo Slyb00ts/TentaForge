@@ -392,6 +392,7 @@ mod card {
         sum: Function,
         sets: Function,
         q8_plain: Function,
+        q8_decode: Function,
         bf16_plain: Function,
         _keep: Vec<Arc<LoadedModule>>,
     }
@@ -401,8 +402,8 @@ mod card {
         let mut keep = Vec::new();
         let mut load = |kernel| load_kernel(card, kernel, &mut keep).expect("load");
         let ks = Kernels {
-            q8: load(q8_gemm::q8_gemm_s8_sliced(t, 1).unwrap()),
-            q8_tiled: load(q8_gemm::q8_gemm_s8_tiled_sliced(t, Q8_STAGES).unwrap()),
+            q8: load(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, 1).unwrap()),
+            q8_tiled: load(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(t, Q8_STAGES).unwrap()),
             bf16: load(bf16_gemm::bf16_gemm_sliced(t).unwrap()),
             bf16_tiled: bf16_gemm::TiledBlock::ALL
                 .iter()
@@ -412,13 +413,16 @@ mod card {
             sum: load(sum_slices(t).unwrap()),
             sets: load(sum_slice_sets(t).unwrap()),
             q8_plain: load(q8_gemm::q8_gemm_s8(t, 1).unwrap()),
+            q8_decode: load(q8_gemm::q8_gemm_s8_decode_f16_scales(t).unwrap()),
             bf16_plain: load(bf16_gemm::bf16_gemm(t).unwrap()),
             _keep: keep,
         };
         (t, ks)
     }
 
-    /// A `Q8_0` matrix and its activations on the card and on the host.
+    /// A `Q8_0` matrix and its activations on the card and on the host: the weights' scales a file's `f16`, on the
+    /// card as the halves the Stream engine's kernels read and widened to `f32` (the plain product's), on the host
+    /// widened.
     struct Q8Case {
         k: usize,
         n: usize,
@@ -426,6 +430,7 @@ mod card {
         scales: Vec<f32>,
         w_codes: DeviceBuffer,
         w_scales: DeviceBuffer,
+        w_halves: DeviceBuffer,
         x_codes: Vec<i8>,
         x_scales: Vec<f32>,
     }
@@ -443,10 +448,23 @@ mod card {
     impl Q8Case {
         fn new(card: &Arc<Card>, rng: &mut Rng, (k, n): (usize, usize), tokens: usize) -> Self {
             let codes: Vec<i8> = (0..n * k).map(|_| rng.next() as i8).collect();
-            let scales: Vec<f32> = (0..n * k / 32).map(|_| scale(rng)).collect();
+            let halves: Vec<u16> = (0..n * k / 32)
+                .map(|_| crate::vision::f16_bits(scale(rng)).expect("a half"))
+                .collect();
+            let scales: Vec<f32> = halves
+                .iter()
+                .map(|h| crate::emitter::kernels::attention::f16_bits_to_f32(*h))
+                .collect();
             let raw: Vec<u8> = codes.iter().map(|c| *c as u8).collect();
             let w_codes = upload(card, &q8_gemm::q8_tile_major_repack(&raw, n, k));
             let w_scales = upload(card, &bytes_f32(&scales));
+            let w_halves = upload(
+                card,
+                &halves
+                    .iter()
+                    .flat_map(|h| h.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            );
             let x_codes: Vec<i8> = (0..tokens * k).map(|_| rng.next() as i8).collect();
             let x_scales: Vec<f32> = (0..tokens * k / 32).map(|_| scale(rng)).collect();
             Self {
@@ -456,6 +474,7 @@ mod card {
                 scales,
                 w_codes,
                 w_scales,
+                w_halves,
                 x_codes,
                 x_scales,
             }
@@ -520,11 +539,12 @@ mod card {
                 .launch(c.grid, c.block, c.dynamic_shared_bytes, &a, None)
                 .unwrap();
         } else if slices == 1 {
-            // the engine's one-slice decode: the grouped product
-            let c = q8_gemm::gemm_launch_config(k, n, m32, 1).unwrap();
-            ks.q8_plain
-                .launch(c.grid, c.block, 0, &args(&out), None)
-                .unwrap();
+            // the engine's one-slice decode: the decode product, one output
+            let c = q8_gemm::decode_launch_config(k, n, m32, n).unwrap();
+            let mut a = args(&out);
+            a.insert(5, Arg::Ptr(&out));
+            a.push(Arg::U32(n));
+            ks.q8_decode.launch(c.grid, c.block, 0, &a, None).unwrap();
         } else {
             let c = q8_gemm::sliced_launch_config(k, n, m32, 1, slices).unwrap();
             let parts = card.alloc(slices as usize * m * case.n * 4).expect("alloc");
@@ -537,7 +557,7 @@ mod card {
         floats(&out, m * case.n)
     }
 
-    /// A `Q8_0` product's arguments.
+    /// A `Q8_0` product's arguments on the Stream engine's road (its weights' `f16` scales).
     fn q8_args<'a>(
         case: &'a Q8Case,
         (x_codes, x_scales): (&'a DeviceBuffer, &'a DeviceBuffer),
@@ -546,7 +566,7 @@ mod card {
     ) -> Vec<Arg<'a>> {
         vec![
             Arg::Ptr(&case.w_codes),
-            Arg::Ptr(&case.w_scales),
+            Arg::Ptr(&case.w_halves),
             Arg::Ptr(x_codes),
             Arg::Ptr(x_scales),
             Arg::Ptr(out),
@@ -680,7 +700,7 @@ mod card {
 
     /// **The Stream engine's `Q8_0` products of every slice count, alone, in a decode group and in a prompt pass**:
     /// every window's rows are the 70-token prompt pass's bits, and every output is the host's restatement of the slices
-    /// bit for bit (the tiled pass whole, a lone row's).
+    /// bit for bit (the tiled pass whole, a lone row's), over the weights' `f16` scales the Stream engine's kernels widen.
     #[test]
     #[ignore = "opens card 0"]
     fn a_sliced_q8_products_rows_are_one_on_every_road_and_the_hosts_bits() {
@@ -824,9 +844,10 @@ mod card {
             let q8_args = |o| q8_args(&case, (&xc, &xs), o, (k, n, 1));
             let plain = time(&|| {
                 let c = q8_gemm::gemm_launch_config(k, n, 1, 1).unwrap();
-                ks.q8_plain
-                    .launch(c.grid, c.block, 0, &q8_args(&out), None)
-                    .unwrap();
+                // the plain product reads the widened scales
+                let mut args = q8_args(&out);
+                args[1] = Arg::Ptr(&case.w_scales);
+                ks.q8_plain.launch(c.grid, c.block, 0, &args, None).unwrap();
             });
             let sliced = time(&|| {
                 let c = q8_gemm::sliced_launch_config(k, n, 1, 1, slices).unwrap();

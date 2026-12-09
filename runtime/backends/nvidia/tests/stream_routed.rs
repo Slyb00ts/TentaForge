@@ -1100,3 +1100,79 @@ fn the_shared_experts_fused_launches_are_the_unfused_chains_bits() {
         "{t:?}: the shared expert's fused launches are the unfused chain's bits, rows alone the batch's"
     );
 }
+
+/// **Diagnostic**: a decode row's router logits (256 experts and the shared gate of 2,048), `stream_route_logits_rows`
+/// against the tiled `stream_route_logits`, the router rotated over `COPIES` copies (32: 64 MB, past the L2, so each
+/// launch reads its 2 MB from memory; 1: the router in the L2). The printed figure is wall time a launch over 4,000
+/// queued launches after 20,000 to raise the clock, so a short kernel's figure holds its launches' issue too; the
+/// kernel's own time is read under `nsys` (`cuda_gpu_kern_sum`).
+#[test]
+#[ignore = "opens card 0"]
+fn the_decode_router_times() {
+    const COPIES: usize = 32;
+    let (card, map) = open_card();
+    let experts = 256u32;
+    let mut rng = Rng(0x7140);
+    let copies: Vec<(DeviceBuffer, DeviceBuffer)> = (0..COPIES)
+        .map(|_| {
+            (
+                upload(&card, &f32_bytes(&random_rows(256, HIDDEN, 0.05, &mut rng))),
+                upload(&card, &f32_bytes(&random_rows(1, HIDDEN, 0.05, &mut rng))),
+            )
+        })
+        .collect();
+    let x = upload(&card, &f32_bytes(&random_rows(1, HIDDEN, 1.0, &mut rng)));
+    let logits = zeros(&card, route_logits_bytes(1, experts) as usize);
+    let gates = zeros(&card, 16);
+    for (name, kernel, config) in [
+        (
+            "rows",
+            load(
+                &map,
+                &card,
+                &stream_route_logits_rows(target(), experts).unwrap(),
+            ),
+            route_logits_rows_launch_config(1, HIDDEN as u32, experts).unwrap(),
+        ),
+        (
+            "tiled",
+            load(
+                &map,
+                &card,
+                &stream_route_logits(target(), experts).unwrap(),
+            ),
+            route_logits_launch_config(1, HIDDEN as u32, experts).unwrap(),
+        ),
+    ] {
+        let run = |i: usize| {
+            kernel
+                .launch(
+                    &config,
+                    &[
+                        Arg::Ptr(&x),
+                        Arg::Ptr(&copies[i % COPIES].0),
+                        Arg::Ptr(&copies[i % COPIES].1),
+                        Arg::Ptr(&logits),
+                        Arg::Ptr(&gates),
+                        Arg::U32(HIDDEN as u32),
+                        Arg::U32(1),
+                    ],
+                    None,
+                )
+                .unwrap();
+        };
+        for i in 0..20_000 {
+            run(i);
+        }
+        card.synchronize().unwrap();
+        let start = std::time::Instant::now();
+        for i in 0..4000 {
+            run(i);
+        }
+        card.synchronize().unwrap();
+        eprintln!(
+            "diagnostic: router of {experts} x {HIDDEN}, one row, {name}: {:.1} us a launch",
+            start.elapsed().as_secs_f64() * 1e6 / 4000.0
+        );
+    }
+}

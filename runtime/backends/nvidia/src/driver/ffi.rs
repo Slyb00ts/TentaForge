@@ -305,6 +305,7 @@ entry_points! {
     stream_end_capture: "cuStreamEndCapture" => fn(CuStream, *mut CuGraph);
     graph_instantiate: "cuGraphInstantiateWithFlags" => fn(*mut CuGraphExec, CuGraph, u64);
     graph_launch: "cuGraphLaunch" => fn(CuGraphExec, CuStream);
+    graph_upload: "cuGraphUpload" => fn(CuGraphExec, CuStream);
     graph_exec_destroy: "cuGraphExecDestroy" => fn(CuGraphExec);
     graph_destroy: "cuGraphDestroy" => fn(CuGraph);
     graph_get_nodes: "cuGraphGetNodes" => fn(CuGraph, *mut *mut c_void, *mut usize);
@@ -4556,6 +4557,27 @@ impl CapturedGraph {
     /// The nodes the capture recorded: what the instantiated graph's card memory grows with.
     pub(crate) const fn nodes(&self) -> usize {
         self.nodes
+    }
+
+    /// **Uploads the graph's work to the card on `stream`** (`cuGraphUpload`) ahead of its first launch, which then pays
+    /// none of it: the first replay after an instantiation or an update otherwise takes 190 to 230 us of host time in its
+    /// launch and finishes about 850 us later than a steady one (Qwen4-35B-A3B's decode graph on the GB10,
+    /// `evidence/TF-P02-140/gb10-tenta-qwen4-decode-past-llamacpp-20261209.md`). The next launch on the stream runs after it.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(crate) fn upload(&self, stream: &Stream) -> Result<(), DriverError> {
+        if !Arc::ptr_eq(&self.card, &stream.card) {
+            return Err(refusal(
+                "cuGraphUpload",
+                "the stream belongs to another card",
+            ));
+        }
+        self.card.bind()?;
+        // SAFETY: live exec and stream of one context.
+        self.card.driver.check("cuGraphUpload", unsafe {
+            (self.card.driver.entries.graph_upload)(self.exec, stream.handle)
+        })
     }
 
     /// Queues the recorded launches on `stream`, in their recorded order, and returns without waiting.

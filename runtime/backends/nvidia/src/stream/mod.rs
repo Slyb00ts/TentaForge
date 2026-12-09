@@ -350,8 +350,8 @@ fn window_bytes(e: &EngineShape) -> u64 {
     u64::from(e.taps) * u64::from(crate::engine::channels(e)) * 4
 }
 
-/// **A `Q8_0` matrix on the card**: its codes tile-major and its `f32` scales, `n` rows (padded to whole tiles with
-/// zero rows) of `k`.
+/// **A `Q8_0` matrix on the card**: its codes tile-major and its scales as the file's `f16` (row-major, `k / 32` a row,
+/// widened in the kernels: `q8_gemm`'s `_f16_scales` builders), `n` rows (padded to whole tiles with zero rows) of `k`.
 pub(crate) struct Q8 {
     pub(crate) codes: DeviceBuffer,
     pub(crate) scales: DeviceBuffer,
@@ -467,12 +467,13 @@ pub(crate) struct StreamLayer {
 pub(crate) struct Kernels {
     pub(crate) _modules: Vec<Arc<LoadedModule>>,
     pub(crate) q8_quant: Function,
-    /// `q8_gemm_s8` for one to eight token groups (index `groups - 1`).
-    pub(crate) q8_gemm: Vec<Function>,
-    /// A decode pass's `Q8` product (`q8_gemm_s8_sliced_g1`), its contraction cut into the slices of
+    /// A decode pass's `Q8` product of one slice (`q8_gemm_s8_decode_f16_scales`: a wide matrix, its loads a ring deep, a merged
+    /// matrix's two products written to their own outputs in one launch).
+    pub(crate) q8_decode: Function,
+    /// A decode pass's `Q8` product (`q8_gemm_s8_sliced_g1_f16_scales`), its contraction cut into the slices of
     /// [`k_slices::k_slices`], one a block-plane, summed by [`Self::sum_slices`].
     pub(crate) q8_sliced: Function,
-    /// The prompt rows' `Q8` product (`q8_gemm_s8_tiled_sliced`, staged through shared memory, the same slices summed in
+    /// The prompt rows' `Q8` product (`q8_gemm_s8_tiled_sliced_f16_scales`, staged through shared memory, the same slices summed in
     /// the block), the same bits as [`Self::q8_sliced`]'s at every row count, and its ring's stages (the main engine's:
     /// four on sm_121a).
     pub(crate) q8_tiled: Function,
@@ -513,7 +514,7 @@ pub(crate) struct Kernels {
     pub(crate) index_scores: Function,
     pub(crate) index_scores_row: Function,
     pub(crate) index_select: Function,
-    /// The router: its logits over a tile of rows (a decode pass's over a warp of four columns, `route_logits_rows`: the
+    /// The router: its logits over a tile of rows (a decode pass's with a warp a column, `route_logits_rows`: the
     /// same bits), then each row's rule (`stream_routed`).
     pub(crate) route_logits: Function,
     pub(crate) route_logits_rows: Function,
@@ -984,7 +985,7 @@ impl Namer<'_> {
         let padded = n.next_multiple_of(16);
         let (data, scale) = (
             padded as usize * k as usize,
-            padded as usize * k as usize / 32 * 4,
+            padded as usize * k as usize / 32 * 2,
         );
         let codes = held::packed_weight_of(self.card, data)?;
         let scales = held::packed_weight_of(self.card, scale)?;
@@ -992,7 +993,7 @@ impl Namer<'_> {
             name,
             (&codes, &scales),
             (data, scale),
-            (WeightForm::Q8Tiles { k }, Pull::Q8),
+            (WeightForm::Q8HalfTiles { k }, Pull::Q8),
         )?;
         Ok(Q8 {
             codes,
@@ -1546,14 +1547,6 @@ impl NvidiaStreamEngine {
             .ok_or_else(|| {
             crate::engine::unserved_attention(e.head_dim, e.q_heads, e.kv_heads)
         })?;
-        let mut q8_gemm_kernels = Vec::with_capacity(8);
-        for groups in 1..=8 {
-            q8_gemm_kernels.push(load_kernel(
-                card,
-                e_(q8_gemm::q8_gemm_s8(t, groups))?,
-                &mut keep,
-            )?);
-        }
         let mut gate_up = Vec::new();
         let mut down = Vec::new();
         for (row_tiles, groups) in ROUTED_TILINGS {
@@ -1570,11 +1563,22 @@ impl NvidiaStreamEngine {
         }
         Ok(Kernels {
             q8_quant: load_kernel(card, e_(q8_gemm::q8_quantize_f32(t))?, &mut keep)?,
-            q8_gemm: q8_gemm_kernels,
-            q8_sliced: load_kernel(card, e_(q8_gemm::q8_gemm_s8_sliced(t, 1))?, &mut keep)?,
+            q8_decode: load_kernel(
+                card,
+                e_(q8_gemm::q8_gemm_s8_decode_f16_scales(t))?,
+                &mut keep,
+            )?,
+            q8_sliced: load_kernel(
+                card,
+                e_(q8_gemm::q8_gemm_s8_sliced_f16_scales(t, 1))?,
+                &mut keep,
+            )?,
             q8_tiled: load_kernel(
                 card,
-                e_(q8_gemm::q8_gemm_s8_tiled_sliced(t, q8_tiled_stages))?,
+                e_(q8_gemm::q8_gemm_s8_tiled_sliced_f16_scales(
+                    t,
+                    q8_tiled_stages,
+                ))?,
                 &mut keep,
             )?,
             q8_tiled_stages,
@@ -2016,7 +2020,7 @@ fn e_<T>(result: Result<T, crate::emitter::EmitError>) -> R<T> {
 }
 
 /// **The bytes the stream engine's weights take on its card** (`NvidiaStreamEngine::cut`), priced from the manifest's tensors
-/// as the cut allocates them, packed ([`held::packed_bytes`]): a `Q8_0` matrix its codes and `f32` scales of its rows padded to
+/// as the cut allocates them, packed ([`held::packed_bytes`]): a `Q8_0` matrix its codes and `f16` scales of its rows padded to
 /// whole tiles, a `BF16` matrix its rows padded to whole tiles, a `Q4_K` expert stack its blocks, an `f32` vector its
 /// values; the word table stays on the host, and the drafter's records are not read. `None` for a
 /// record of another encoding.
@@ -2040,7 +2044,7 @@ pub(crate) fn weight_sizes(
             Q8_0 => {
                 let padded = n.next_multiple_of(16);
                 sizes.push(padded * k);
-                sizes.push(padded * k / 32 * 4);
+                sizes.push(padded * k / 32 * 2);
             }
             // the gate and up stacks share one buffer of both, priced at the gate's record
             Q4_K if tensor.name.ends_with("ffn_up_exps.weight") => {}

@@ -683,24 +683,32 @@ pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, Em
 
 /// The most rows of a pass [`stream_route_logits_rows`] computes (a decode pass's).
 pub const LOGIT_ROW_ROWS: u32 = 8;
-/// Columns (experts, the shared gate last) of a [`stream_route_logits_rows`] block: a warp of [`LOGIT_ROW_ROWS`] rows by
-/// four columns, a lane a logit (two columns, 129 blocks, took 20.7 against 19.5 us a launch on the GB10, 2026-12-09).
-pub const LOGIT_ROW_EXPERTS: u32 = 4;
-/// **The `k` of a [`stream_route_logits_rows`] chunk**: 256, a lane's eight router loads and sixteen `x` loads of 16 bytes
-/// in flight a chunk (64 took 21.8 us a launch for 2 MB in 2026-12-08's profile, 256 19.5 us on 2026-12-09; the rest is
-/// a logit's own chain of 2,048 dependent additions and the warp's shared reads, not the memory).
-pub const LOGIT_ROW_CHUNK: u32 = 256;
-/// The 16-byte pieces of a row's chunk.
-const LOGIT_ROW_PIECES: u32 = LOGIT_ROW_CHUNK / 4;
-/// A row's pitch in [`stream_route_logits_rows`]' shared chunk, in `f32` (odd: the eight rows' lanes reading one `j`
-/// meet in eight banks).
-const LOGIT_ROW_PITCH: u32 = LOGIT_ROW_CHUNK + 1;
-/// The shared chunk of [`stream_route_logits_rows`]: the block's router rows `[4][257]`, then its `x` rows `[8][257]`.
-const LOGIT_ROW_X_AREA: u32 = LOGIT_ROW_EXPERTS * LOGIT_ROW_PITCH * 4;
-const LOGIT_ROW_SHARED: u32 = LOGIT_ROW_X_AREA + LOGIT_ROW_ROWS * LOGIT_ROW_PITCH * 4;
+/// **The `k` of a [`stream_route_logits_rows`] chunk**: 512, a lane's four router loads of 16 bytes a chunk.
+pub const LOGIT_ROW_CHUNK: u32 = 512;
+/// The chunks of a [`stream_route_logits_rows`] warp's ring of router loads: four, a 2,048-wide router row's 8 KB in
+/// flight from the start, each chunk's chain run while the chunks behind it are still arriving.
+const LOGIT_ROW_RING: u32 = 4;
+/// A lane's 16-byte pieces of a router chunk.
+const LOGIT_ROW_LOADS: u32 = LOGIT_ROW_CHUNK / 4 / 32;
+/// The `j` of one pass of a chain's inner loop (unrolled).
+const LOGIT_ROW_UNROLL: u32 = 64;
+/// The groups of four `j` a [`stream_route_logits_rows`] chain reads from shared memory ahead of its additions.
+const LOGIT_ROW_AHEAD: usize = 4;
+/// The bytes of a router chunk in shared memory.
+const LOGIT_ROW_W_BYTES: u32 = LOGIT_ROW_CHUNK * 4;
+/// The pitch of an `x` row's chunk in shared memory: 16 bytes past the chunk, so the rows' lanes reading one `j` meet
+/// in different banks.
+const LOGIT_ROW_X_PITCH: u32 = LOGIT_ROW_CHUNK * 4 + 16;
+
+/// The shared memory of [`stream_route_logits_rows`] for a pass of `rows` rows: the router chunk, then two buffers of
+/// the rows' `x` chunks.
+const fn route_rows_shared(rows: u32) -> u32 {
+    LOGIT_ROW_W_BYTES + 2 * rows * LOGIT_ROW_X_PITCH
+}
 
 /// The launch of [`stream_route_logits_rows`] for a pass of `rows` rows (at most [`LOGIT_ROW_ROWS`]): grid
-/// `(ceil((experts + 1) / 4), 1, 1)` (the last column the shared gate's), block `(32, 1, 1)`.
+/// `(experts + 1, 1, 1)` (a warp a column, the last the shared gate's), block `(32, 1, 1)`, the rows' dynamic shared
+/// memory.
 ///
 /// # Errors
 /// [`RoutedShapeRefusal`] naming the violated part of the kernel's contract.
@@ -722,22 +730,26 @@ pub fn route_logits_rows_launch_config(
         return Err(RoutedShapeRefusal::BadHidden(hidden));
     }
     Ok(LaunchConfig {
-        grid: [(experts + 1).div_ceil(LOGIT_ROW_EXPERTS), 1, 1],
+        grid: [experts + 1, 1, 1],
         block: [32, 1, 1],
-        dynamic_shared_bytes: 0,
+        dynamic_shared_bytes: route_rows_shared(rows),
     })
 }
 
 /// Builds `stream_route_logits_rows_e{experts}` for `target`: **[`stream_route_logits`] for a decode pass** of up to
-/// [`LOGIT_ROW_ROWS`] rows, a warp a block of [`LOGIT_ROW_EXPERTS`] columns (experts, and column `experts` the shared
-/// gate, none where `shared_gate` is null) by the pass's rows, lane `l` the logit of row `l / 4` and column `l % 4`: the
-/// 257 columns of a 256-expert router are 65 blocks where [`stream_route_logits`] has nine, so a decode pass reads the
-/// router over the card's multiprocessors. The block's router rows and `x` rows go through shared memory
-/// [`LOGIT_ROW_CHUNK`] `k` at a time (the next
-/// chunk's loads issued before the current chunk's products); each logit is one thread's own chain
-/// `acc = add.rn(acc, mul.rn(w[e][j], x[j]))` from `+0` in ascending `j`, [`stream_route_logits`]' chain, so the same
-/// bits (`tenta_schedule::routed::router_logits`') at every row count. Parameters and outputs as
-/// [`stream_route_logits`]'; launch [`route_logits_rows_launch_config`].
+/// [`LOGIT_ROW_ROWS`] rows, **a warp a column** (expert `e`, and column `experts` the shared gate, none where
+/// `shared_gate` is null), lane `r` the logit of row `r`: the 257 columns of a 256-expert router are 257 warps, so a
+/// decode pass reads the 2 MB router over the whole card at once. A warp's lanes load its router row
+/// [`LOGIT_ROW_CHUNK`] `k` a chunk into registers, a ring of four chunks in flight, each chunk stored to shared memory
+/// as its turn comes; the rows' `x` chunks are copied to shared memory (`cp.async`, two buffers) a chunk ahead. Each
+/// logit is one thread's own chain `acc = add.rn(acc, mul.rn(w[e][j], x[j]))` from `+0` in ascending `j`,
+/// [`stream_route_logits`]' chain, so the same bits (`tenta_schedule::routed::router_logits`') at every row count.
+/// Measured on the GB10 (diagnostic, `nsys` over `tests/stream_routed.rs`' `the_decode_router_times`, one row, 256
+/// experts and the gate of 2,048, median of 24,000 launches): 16.3 us a launch, against 18.0 us for the warp of four
+/// columns by eight rows it replaces; 12.3 us with the router in the L2, the floor of a logit's 2,048 dependent
+/// additions (llama.cpp's `mul_mat_vec_f`, 11.2 us, sums a row in a tree of its threads, another order).
+/// Parameters and outputs as [`stream_route_logits`]'; launch [`route_logits_rows_launch_config`] (its dynamic shared
+/// memory the rows').
 ///
 /// # Panics
 /// For `experts` zero, not a multiple of 32 or above [`ROUTE_MAX_EXPERTS`].
@@ -752,7 +764,7 @@ pub fn stream_route_logits_rows(target: Target, experts: u32) -> Result<PtxKerne
     );
     let mut k = KernelBuilder::new(target, &format!("stream_route_logits_rows_e{experts}"))?;
     k.exact_block([32, 1, 1])?;
-    k.shared(LOGIT_ROW_SHARED, 0);
+    k.shared(0, route_rows_shared(LOGIT_ROW_ROWS));
     for name in ["x", "router", "shared_gate", "logits", "gate_logits"] {
         k.param(name, ArgKind::Ptr)?;
     }
@@ -766,7 +778,7 @@ pub fn stream_route_logits_rows(target: Target, experts: u32) -> Result<PtxKerne
     );
     let (logits, gate_logits) = (k.ld_param("logits")?, k.ld_param("gate_logits")?);
     let (hidden, rows) = (k.ld_param("hidden")?, k.ld_param("rows")?);
-    let (lane, e0, sbase, tmp, chunks, piece, prow, c4) = (
+    let (lane, col, sbase, tmp, chunks, at, inner, sptr) = (
         r32(&mut k),
         r32(&mut k),
         r32(&mut k),
@@ -776,131 +788,204 @@ pub fn stream_route_logits_rows(target: Target, experts: u32) -> Result<PtxKerne
         r32(&mut k),
         r32(&mut k),
     );
-    let (has_gate, ok, more, is_gate) = (pred(&mut k), pred(&mut k), pred(&mut k), pred(&mut k));
-    let (a, row_off) = (r64(&mut k), r64(&mut k));
+    let (xbuf, xother, xrow, buf_bytes) = (r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
+    let (has_gate, is_gate, active, more, past) = (
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+        pred(&mut k),
+    );
+    let (wp, a, row_off) = (r64(&mut k), r64(&mut k), r64(&mut k));
     k.line(format!("mov.u32 {lane}, %tid.x;"));
-    k.line(format!("mov.u32 {e0}, %ctaid.x;"));
-    k.line(format!("mul.lo.u32 {e0}, {e0}, {LOGIT_ROW_EXPERTS};"));
+    k.line(format!("mov.u32 {col}, %ctaid.x;"));
     k.line(format!("mov.u32 {sbase}, smem;"));
     k.line(format!("setp.ne.u64 {has_gate}, {shared_gate}, 0;"));
-    // a lane's copies of a chunk: piece `lane + 32 s` is row `piece / 64`, its 16 bytes `piece % 64`; the router's four
-    // rows are eight pieces a lane, the pass's eight `x` rows sixteen
-    let mut loads: Vec<(Reg, Reg, Reg)> = Vec::new();
-    let (ex, er) = (r32(&mut k), r32(&mut k));
-    let piece_shift = LOGIT_ROW_PIECES.trailing_zeros();
-    for s in 0..LOGIT_ROW_EXPERTS * LOGIT_ROW_PIECES / 32 {
-        let (ptr, valid, at) = (r64(&mut k), pred(&mut k), r32(&mut k));
-        k.line(format!("add.u32 {piece}, {lane}, {};", 32 * s));
-        k.line(format!("shr.u32 {prow}, {piece}, {piece_shift};"));
-        k.line(format!("and.b32 {c4}, {piece}, {};", LOGIT_ROW_PIECES - 1));
-        k.line(format!("add.u32 {ex}, {e0}, {prow};"));
-        k.line(format!("setp.lt.u32 {valid}, {ex}, {experts};"));
-        k.line(format!(
-            "setp.eq.and.u32 {is_gate}, {ex}, {experts}, {has_gate};"
-        ));
-        k.line(format!("min.u32 {er}, {ex}, {};", experts - 1));
-        k.line(format!("mul.wide.u32 {row_off}, {er}, {hidden};"));
-        k.line(format!("shl.b64 {row_off}, {row_off}, 2;"));
-        k.line(format!("add.u64 {ptr}, {router}, {row_off};"));
-        k.line(format!("selp.b64 {ptr}, {shared_gate}, {ptr}, {is_gate};"));
-        k.line(format!("mad.wide.u32 {ptr}, {c4}, 16, {ptr};"));
-        k.line(format!("or.pred {valid}, {valid}, {is_gate};"));
-        k.line(format!("mad.lo.u32 {at}, {prow}, {LOGIT_ROW_PITCH}, 0;"));
-        k.line(format!("mad.lo.u32 {at}, {c4}, 4, {at};"));
-        k.line(format!("mad.lo.u32 {at}, {at}, 4, {sbase};"));
-        loads.push((ptr, valid, at));
-    }
-    for s in 0..LOGIT_ROW_ROWS * LOGIT_ROW_PIECES / 32 {
-        let (ptr, valid, at) = (r64(&mut k), pred(&mut k), r32(&mut k));
-        k.line(format!("add.u32 {piece}, {lane}, {};", 32 * s));
-        k.line(format!("shr.u32 {prow}, {piece}, {piece_shift};"));
-        k.line(format!("and.b32 {c4}, {piece}, {};", LOGIT_ROW_PIECES - 1));
-        k.line(format!("setp.lt.u32 {valid}, {prow}, {rows};"));
-        k.line(format!("mul.wide.u32 {row_off}, {prow}, {hidden};"));
-        k.line(format!("shl.b64 {row_off}, {row_off}, 2;"));
-        k.line(format!("add.u64 {ptr}, {x}, {row_off};"));
-        k.line(format!("mad.wide.u32 {ptr}, {c4}, 16, {ptr};"));
-        k.line(format!("mad.lo.u32 {at}, {prow}, {LOGIT_ROW_PITCH}, 0;"));
-        k.line(format!("mad.lo.u32 {at}, {c4}, 4, {at};"));
-        k.line(format!("mad.lo.u32 {at}, {at}, 4, {sbase};"));
-        k.line(format!("add.u32 {at}, {at}, {LOGIT_ROW_X_AREA};"));
-        loads.push((ptr, valid, at));
-    }
-    let vals: Vec<[Reg; 4]> = (0..loads.len())
-        .map(|_| [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)])
-        .collect();
-    for reg in vals.iter().flatten() {
-        k.line(format!("mov.b32 {reg}, 0f00000000;"));
-    }
-    let issue = |k: &mut KernelBuilder| {
-        for ((ptr, valid, _), v) in loads.iter().zip(&vals) {
-            k.line(format!(
-                "@{valid} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{ptr}];",
-                v[0], v[1], v[2], v[3]
-            ));
-            k.line(format!("add.u64 {ptr}, {ptr}, {};", 4 * LOGIT_ROW_CHUNK));
-        }
-    };
-    // this lane's logit: row `lane / LOGIT_ROW_EXPERTS`, column `lane % LOGIT_ROW_EXPERTS`
-    let (my_row, my_col, wbase, xbase) = (r32(&mut k), r32(&mut k), r32(&mut k), r32(&mut k));
-    k.line(format!(
-        "shr.u32 {my_row}, {lane}, {};",
-        LOGIT_ROW_EXPERTS.trailing_zeros()
-    ));
-    k.line(format!(
-        "and.b32 {my_col}, {lane}, {};",
-        LOGIT_ROW_EXPERTS - 1
-    ));
-    k.line(format!(
-        "mad.lo.u32 {wbase}, {my_col}, {}, {sbase};",
-        4 * LOGIT_ROW_PITCH
-    ));
-    k.line(format!(
-        "mad.lo.u32 {xbase}, {my_row}, {}, {sbase};",
-        4 * LOGIT_ROW_PITCH
-    ));
-    k.line(format!("add.u32 {xbase}, {xbase}, {LOGIT_ROW_X_AREA};"));
-    let (acc, wv, xv, t) = (f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k));
-    k.line(format!("mov.b32 {acc}, 0f00000000;"));
+    k.line(format!("setp.eq.u32 {is_gate}, {col}, {experts};"));
+    // the gate's column of a router with no shared gate has nothing to do
+    k.line(format!("not.pred {more}, {has_gate};"));
+    k.line(format!("and.pred {past}, {is_gate}, {more};"));
+    k.line(format!("@{past} ret;"));
+    // the column's router row; a lane's pieces of a chunk at `16 (lane + 32 s)`
+    k.line(format!("min.u32 {tmp}, {col}, {};", experts - 1));
+    k.line(format!("mul.wide.u32 {row_off}, {tmp}, {hidden};"));
+    k.line(format!("shl.b64 {row_off}, {row_off}, 2;"));
+    k.line(format!("add.u64 {wp}, {router}, {row_off};"));
+    k.line(format!("selp.b64 {wp}, {shared_gate}, {wp}, {is_gate};"));
+    k.line(format!("mad.wide.u32 {wp}, {lane}, 16, {wp};"));
+    k.line(format!("setp.lt.u32 {active}, {lane}, {rows};"));
     k.line(format!(
         "shr.u32 {chunks}, {hidden}, {};",
         LOGIT_ROW_CHUNK.trailing_zeros()
     ));
-    issue(&mut k);
-    k.label("CHUNK")?;
-    for ((_, _, at), v) in loads.iter().zip(&vals) {
-        for (q, val) in v.iter().enumerate() {
-            k.line(format!("st.shared.f32 [{at}+{}], {val};", 4 * q));
-        }
-    }
-    k.line("bar.sync 0;");
-    k.line(format!("sub.u32 {chunks}, {chunks}, 1;"));
-    k.line(format!("setp.ne.u32 {more}, {chunks}, 0;"));
-    k.line(format!("@!{more} bra LAST;"));
-    issue(&mut k);
-    k.label("LAST")?;
-    // the logit's chain over the chunk's j in ascending order, nothing fused
-    for j in 0..LOGIT_ROW_CHUNK {
-        k.line(format!("ld.shared.f32 {wv}, [{wbase}+{}];", 4 * j));
-        k.line(format!("ld.shared.f32 {xv}, [{xbase}+{}];", 4 * j));
-        k.line(format!("mul.rn.f32 {t}, {wv}, {xv};"));
-        k.line(format!("add.rn.f32 {acc}, {acc}, {t};"));
-    }
-    k.line("bar.sync 0;");
-    k.line(format!("@{more} bra CHUNK;"));
-    let (col, is_expert, gate_col) = (r32(&mut k), pred(&mut k), pred(&mut k));
-    k.line(format!("add.u32 {col}, {e0}, {my_col};"));
-    k.line(format!("setp.lt.u32 {ok}, {my_row}, {rows};"));
-    k.line(format!("@!{ok} bra STORED;"));
-    k.line(format!("setp.lt.u32 {is_expert}, {col}, {experts};"));
+    // the `x` buffers: `rows` chunks of pitch `LOGIT_ROW_X_PITCH` each; this lane's row in the one being read
     k.line(format!(
-        "setp.eq.and.u32 {gate_col}, {col}, {experts}, {has_gate};"
+        "mul.lo.u32 {buf_bytes}, {rows}, {LOGIT_ROW_X_PITCH};"
     ));
-    k.line(format!("mad.lo.u32 {tmp}, {my_row}, {experts}, {col};"));
+    k.line(format!("add.u32 {xbuf}, {sbase}, {LOGIT_ROW_W_BYTES};"));
+    k.line(format!("add.u32 {xother}, {xbuf}, {buf_bytes};"));
+    k.line(format!("mul.lo.u32 {xrow}, {lane}, {LOGIT_ROW_X_PITCH};"));
+    // a lane's `x` copies: of each row below `rows`, the 16-byte pieces `lane + 32 q` of the chunk (`q < 4`), from
+    // `xsrc` (this lane's first piece of row 0 of the next chunk to copy) at `row * hidden * 4 + 512 q`
+    let pieces_per_lane = LOGIT_ROW_CHUNK / 4 / 32;
+    let (xsrc, row_bytes, src) = (r64(&mut k), r64(&mut k), r64(&mut k));
+    let (lane16, row_ok) = (r32(&mut k), pred(&mut k));
+    k.line(format!("mul.wide.u32 {row_bytes}, {hidden}, 4;"));
+    k.line(format!("mad.wide.u32 {xsrc}, {lane}, 16, {x};"));
+    k.line(format!("mul.lo.u32 {lane16}, {lane}, 16;"));
+    let copy_rows = |k: &mut KernelBuilder, into: Reg| {
+        k.line(format!("add.u32 {tmp}, {into}, {lane16};"));
+        k.line(format!("mov.u64 {src}, {xsrc};"));
+        for row in 0..LOGIT_ROW_ROWS {
+            k.line(format!("setp.lt.u32 {row_ok}, {row}, {rows};"));
+            for q in 0..pieces_per_lane {
+                k.line(format!(
+                    "@{row_ok} cp.async.cg.shared.global [{tmp}+{}], [{src}+{}], 16;",
+                    row * LOGIT_ROW_X_PITCH + 512 * q,
+                    512 * q
+                ));
+            }
+            k.line(format!("add.u64 {src}, {src}, {row_bytes};"));
+        }
+        k.line(format!("add.u64 {xsrc}, {xsrc}, {};", 4 * LOGIT_ROW_CHUNK));
+    };
+    // copies the next `x` chunk into the buffer at `into`, one commit group whether or not one is left
+    let copy_x = |k: &mut KernelBuilder, into: Reg, left: Reg, ok_more: Reg, tag: usize| {
+        k.line(format!("setp.gt.u32 {ok_more}, {left}, 1;"));
+        k.line(format!("@!{ok_more} bra.uni XNONE{tag};"));
+        copy_rows(k, into);
+        k.label(&format!("XNONE{tag}"))?;
+        k.line("cp.async.commit_group;");
+        Ok::<(), EmitError>(())
+    };
+    // the first `x` chunk
+    copy_rows(&mut k, xbuf);
+    k.line("cp.async.commit_group;");
+    // the ring: chunk `c`'s router pieces in `ring[c % LOGIT_ROW_RING]`
+    let ring: Vec<Vec<[Reg; 4]>> = (0..LOGIT_ROW_RING)
+        .map(|_| {
+            (0..LOGIT_ROW_LOADS)
+                .map(|_| [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)])
+                .collect()
+        })
+        .collect();
+    let chunk_bytes = 4 * LOGIT_ROW_CHUNK;
+    // loads the chunk `ahead` chunks past the pointer into `slot`, where it is a chunk of the row
+    let load = |k: &mut KernelBuilder, slot: &[[Reg; 4]], ahead: u32, ok: Reg| {
+        k.line(format!("setp.gt.u32 {ok}, {chunks}, {ahead};"));
+        for (s, v) in slot.iter().enumerate() {
+            k.line(format!(
+                "@{ok} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{wp}+{}];",
+                v[0],
+                v[1],
+                v[2],
+                v[3],
+                ahead * chunk_bytes + 512 * s as u32
+            ));
+        }
+    };
+    for (d, slot) in ring.iter().enumerate() {
+        load(&mut k, slot, d as u32, more);
+    }
+    let (acc, t) = (f32r(&mut k), f32r(&mut k));
+    let operands: Vec<([Reg; 4], [Reg; 4])> = (0..LOGIT_ROW_AHEAD)
+        .map(|_| {
+            (
+                [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)],
+                [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)],
+            )
+        })
+        .collect();
+    let xptr = r32(&mut k);
+    k.line(format!("mov.b32 {acc}, 0f00000000;"));
+    k.line(format!("mad.lo.u32 {at}, {lane}, 16, {sbase};"));
+    k.label("RING")?;
+    for (d, slot) in ring.iter().enumerate() {
+        k.line(format!("setp.eq.u32 {past}, {chunks}, 0;"));
+        k.line(format!("@{past} bra DONE;"));
+        // every lane's chain has read the chunk before: its router chunk and its `x` buffer may be written
+        k.line("bar.warp.sync 0xffffffff;");
+        for (s, v) in slot.iter().enumerate() {
+            k.line(format!(
+                "st.shared.v4.f32 [{at}+{}], {{{}, {}, {}, {}}};",
+                512 * s,
+                v[0],
+                v[1],
+                v[2],
+                v[3]
+            ));
+        }
+        copy_x(&mut k, xother, chunks, more, d)?;
+        load(&mut k, slot, LOGIT_ROW_RING, more);
+        k.line(format!("add.u64 {wp}, {wp}, {chunk_bytes};"));
+        // this chunk's `x` (every group but the next chunk's landed), seen by every lane
+        k.line("cp.async.wait_group 1;");
+        k.line("bar.warp.sync 0xffffffff;");
+        // the logit's chain over the chunk's j in ascending order, nothing fused
+        k.line(format!("@!{active} bra SKIP{d};"));
+        k.line(format!("mov.u32 {sptr}, {sbase};"));
+        k.line(format!("add.u32 {xptr}, {xbuf}, {xrow};"));
+        k.line(format!(
+            "mov.u32 {inner}, {};",
+            LOGIT_ROW_CHUNK / LOGIT_ROW_UNROLL
+        ));
+        k.label(&format!("INNER{d}"))?;
+        // the shared reads four groups of four `j` ahead of the chain
+        let groups = (LOGIT_ROW_UNROLL / 4) as usize;
+        let read = |k: &mut KernelBuilder, g: usize| {
+            let (w, xx) = &operands[g % LOGIT_ROW_AHEAD];
+            k.line(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{sptr}+{}];",
+                w[0],
+                w[1],
+                w[2],
+                w[3],
+                16 * g
+            ));
+            k.line(format!(
+                "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{xptr}+{}];",
+                xx[0],
+                xx[1],
+                xx[2],
+                xx[3],
+                16 * g
+            ));
+        };
+        for g in 0..LOGIT_ROW_AHEAD {
+            read(&mut k, g);
+        }
+        for g in 0..groups {
+            let (w, xx) = &operands[g % LOGIT_ROW_AHEAD];
+            for q in 0..4 {
+                k.line(format!("mul.rn.f32 {t}, {}, {};", w[q], xx[q]));
+                k.line(format!("add.rn.f32 {acc}, {acc}, {t};"));
+            }
+            if g + LOGIT_ROW_AHEAD < groups {
+                read(&mut k, g + LOGIT_ROW_AHEAD);
+            }
+        }
+        k.line(format!("add.u32 {sptr}, {sptr}, {};", 4 * LOGIT_ROW_UNROLL));
+        k.line(format!("add.u32 {xptr}, {xptr}, {};", 4 * LOGIT_ROW_UNROLL));
+        k.line(format!("sub.u32 {inner}, {inner}, 1;"));
+        k.line(format!("setp.ne.u32 {more}, {inner}, 0;"));
+        k.line(format!("@{more} bra INNER{d};"));
+        k.label(&format!("SKIP{d}"))?;
+        // the buffers swap
+        k.line(format!("mov.u32 {tmp}, {xbuf};"));
+        k.line(format!("mov.u32 {xbuf}, {xother};"));
+        k.line(format!("mov.u32 {xother}, {tmp};"));
+        k.line(format!("sub.u32 {chunks}, {chunks}, 1;"));
+    }
+    k.line("bra.uni RING;");
+    k.label("DONE")?;
+    k.line("cp.async.wait_all;");
+    k.line(format!("@!{active} bra STORED;"));
+    k.line(format!("setp.lt.u32 {more}, {col}, {experts};"));
+    k.line(format!("mad.lo.u32 {tmp}, {lane}, {experts}, {col};"));
     k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {logits};"));
-    k.line(format!("@{is_expert} st.global.f32 [{a}], {acc};"));
-    k.line(format!("mad.wide.u32 {a}, {my_row}, 4, {gate_logits};"));
-    k.line(format!("@{gate_col} st.global.f32 [{a}], {acc};"));
+    k.line(format!("@{more} st.global.f32 [{a}], {acc};"));
+    k.line(format!("mad.wide.u32 {a}, {lane}, 4, {gate_logits};"));
+    k.line(format!("@{is_gate} st.global.f32 [{a}], {acc};"));
     k.label("STORED")?;
     k.line("ret;");
     k.finish()

@@ -270,7 +270,7 @@ const fn q8_narrow_loads(target: Target) -> u32 {
 /// # Errors
 /// A group count outside `1..=8` or a builder error.
 pub fn q8_gemm_s8(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
-    q8_gemm_s8_build(target, groups, false)
+    q8_gemm_s8_build(target, groups, Form::Grouped, Scales::F32)
 }
 
 /// Builds `q8_gemm_s8_sliced_g<groups>`: [`q8_gemm_s8`] over **one slice of the contraction a block-plane**
@@ -283,7 +283,17 @@ pub fn q8_gemm_s8(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
 /// # Errors
 /// A group count outside `1..=8` or a builder error.
 pub fn q8_gemm_s8_sliced(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
-    q8_gemm_s8_build(target, groups, true)
+    q8_gemm_s8_build(target, groups, Form::Sliced, Scales::F32)
+}
+
+/// Builds `q8_gemm_s8_sliced_g<groups>_f16_scales`: [`q8_gemm_s8_sliced`] over **weights whose block scales are the
+/// file's `f16`** (`w_scale` two bytes a block, row-major, `K / 32` a row), each widened to `f32` (`cvt.f32.f16`, exact)
+/// before the same chain: the bits of [`q8_gemm_s8_sliced`] over the widened scales. Launch [`sliced_launch_config`].
+///
+/// # Errors
+/// A group count outside `1..=8` or a builder error.
+pub fn q8_gemm_s8_sliced_f16_scales(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
+    q8_gemm_s8_build(target, groups, Form::Sliced, Scales::F16)
 }
 
 /// The launch of [`q8_gemm_s8_sliced`] of `groups` groups for `n` rows of `k` elements, `m` tokens and `slices` slices:
@@ -308,22 +318,145 @@ pub fn sliced_launch_config(
         })
 }
 
-fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKernel, EmitError> {
+/// **The width of a weight matrix's block scales** as a product reads them: `f32` (the default, every engine but the
+/// Stream engine) or the file's own `f16` (two bytes a block of 32, the same row-major layout at half the width), widened
+/// to `f32` in the kernel before the same chain, so the same bits as over the widened `f32` scales.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scales {
+    F32,
+    F16,
+}
+
+/// The forms of the grouped product's builder: [`q8_gemm_s8`], [`q8_gemm_s8_sliced`] and [`q8_gemm_s8_decode`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Grouped,
+    Sliced,
+    /// The ring's depth in steps and the warps of a block (a tile each).
+    Decode(u32, u32),
+}
+
+/// **The steps of [`q8_gemm_s8_decode`]'s ring of loads** on `target`: a warp keeps this many steps' operands in flight,
+/// the next step's loads issued as each step is computed. Measured on the GB10 alone (diagnostic, one decode row,
+/// `q8_gemm`'s `the_decode_product_times`, four warps a block): 2,048 x 248,320 2,465 us (`q8_gemm_s8_g1`) -> 2,457 (4),
+/// 2,408 (8), 2,397 (12), 2,347 (16); 2,048 x 12,288 126.8 -> 120.6 us. Past 16 the registers grow and nothing is left:
+/// at 16 the product reads its codes and `f32` scales at 244 GB/s, the rate of its codes read alone (241 to 245 GB/s
+/// with no scale read). The other targets take the GB10's depth, unmeasured.
+const fn decode_ring(target: Target) -> u32 {
+    match target {
+        Target::Sm86 | Target::Sm89 | Target::Sm121a => 16,
+    }
+}
+
+/// Builds `q8_gemm_s8_decode`: **[`q8_gemm_s8`] of one token group for a decode pass of up to eight rows**, each warp's
+/// loads a ring of [`decode_ring`] steps deep (step `s + depth`'s weight fragment, scales and activation fragment issued
+/// as step `s` is computed), so a wide product's warps keep the card's memory busy instead of waiting one step's latency
+/// a step. Every output is the same chain as [`q8_gemm_s8`]'s (the same `s32` block dot, `fma(f32(dot), ws * xs, acc)`
+/// over the blocks in ascending order from `+0`), so the same bits at every row count, and [`q8_gemm_s8_tiled_sliced`]'s
+/// of one slice. **Two outputs**: the rows below `split` (a multiple of 16) are written to `out` (`[m][split]`), the
+/// rows from `split` on to `out2` (`[m][n - split]`), so one launch writes a merged matrix's two products to their own
+/// buffers (`split = n` writes `out` alone). Parameters `w_codes, w_scale, x_codes, x_scale, out, out2, k, n, m, split`;
+/// block `(32, DECODE_WARPS, 1)`, a warp a tile, grid `(ceil(N / 16 / DECODE_WARPS), 1, 1)` ([`decode_launch_config`]); `K` a
+/// multiple of 32, `N` of 16.
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_gemm_s8_decode(target: Target) -> Result<PtxKernel, EmitError> {
+    q8_gemm_s8_build(
+        target,
+        1,
+        Form::Decode(decode_ring(target), DECODE_WARPS),
+        Scales::F32,
+    )
+}
+
+/// Builds `q8_gemm_s8_decode_f16_scales`: [`q8_gemm_s8_decode`] over **weights whose block scales are the file's `f16`**
+/// (`w_scale` two bytes a block, row-major, `K / 32` a row), each loaded in the ring as its two bytes and widened to
+/// `f32` (`cvt.f32.f16`, exact) when its step is computed: the bits of [`q8_gemm_s8_decode`] over the widened scales,
+/// two bytes fewer read a block. Parameters and launch as [`q8_gemm_s8_decode`] ([`decode_launch_config`]). On the GB10
+/// (diagnostic, one decode row, `the_half_scale_decode_product_times`): the vocabulary head 2,048 x 248,320 2,380 ->
+/// 2,212 us, 2,048 x 12,288 about 121 -> 113 us.
+///
+/// # Errors
+/// Only a builder error.
+pub fn q8_gemm_s8_decode_f16_scales(target: Target) -> Result<PtxKernel, EmitError> {
+    q8_gemm_s8_build(
+        target,
+        1,
+        Form::Decode(decode_ring(target), DECODE_WARPS),
+        Scales::F16,
+    )
+}
+
+/// The most rows of a pass [`q8_gemm_s8_decode`] computes: its one group of eight tokens.
+pub const DECODE_MOST_TOKENS: u32 = 8;
+
+/// The launch of [`q8_gemm_s8_decode`] for `n` rows of `k` elements, `m` tokens (1 to [`DECODE_MOST_TOKENS`]) and the outputs
+/// split at `split` (a multiple of 16 up to `n`).
+#[must_use]
+pub fn decode_launch_config(k: u32, n: u32, m: u32, split: u32) -> Option<LaunchConfig> {
+    decode_warps_launch_config(k, n, m, split, DECODE_WARPS)
+}
+
+fn decode_warps_launch_config(
+    k: u32,
+    n: u32,
+    m: u32,
+    split: u32,
+    warps: u32,
+) -> Option<LaunchConfig> {
+    let mut config = (m <= DECODE_MOST_TOKENS && split <= n && split.is_multiple_of(16))
+        .then(|| gemm_launch_config(k, n, m, 1))
+        .flatten()?;
+    config.grid[0] = (n / 16).div_ceil(warps);
+    config.block[1] = warps;
+    Some(config)
+}
+
+/// The warps of a [`q8_gemm_s8_decode`] block, a 16-row tile each (one, two and four within 1 to 2 % of each other on
+/// the GB10's wide products; four the least, 2,347 against 2,357 us on the vocabulary head).
+pub const DECODE_WARPS: u32 = 4;
+
+fn q8_gemm_s8_build(
+    target: Target,
+    groups: u32,
+    form: Form,
+    scales: Scales,
+) -> Result<PtxKernel, EmitError> {
     if !(1..=8).contains(&groups) {
         return Err(EmitError::BadOperand("groups must be 1..=8"));
     }
-    let name = if sliced {
-        format!("q8_gemm_s8_sliced_g{groups}")
+    let sliced = form == Form::Sliced;
+    let decode = matches!(form, Form::Decode(..));
+    let half = scales == Scales::F16;
+    let name = match form {
+        Form::Sliced => format!("q8_gemm_s8_sliced_g{groups}"),
+        Form::Grouped => format!("q8_gemm_s8_g{groups}"),
+        Form::Decode(..) => "q8_gemm_s8_decode".to_string(),
+    };
+    let name = if half {
+        format!("{name}_f16_scales")
     } else {
-        format!("q8_gemm_s8_g{groups}")
+        name
     };
     let mut k = KernelBuilder::new(target, &name)?;
-    k.exact_block([32, 1, 1])?;
+    let warps = if let Form::Decode(_, warps) = form {
+        warps
+    } else {
+        1
+    };
+    k.exact_block([32, warps, 1])?;
     for name in ["w_codes", "w_scale", "x_codes", "x_scale", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
+    if decode {
+        k.param("out2", ArgKind::Ptr)?;
+    }
     for name in ["k", "n", "m"] {
         k.param(name, ArgKind::U32)?;
+    }
+    if decode {
+        k.param("split", ArgKind::U32)?;
     }
     let (w_codes, w_scale) = (k.ld_param("w_codes")?, k.ld_param("w_scale")?);
     let (x_codes, x_scale, out) = (
@@ -358,6 +491,14 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
     k.line(format!("sub.u32 {one_less}, {m}, 1;"));
     k.line(format!("setp.eq.u32 {empty}, {steps}, 0;"));
     k.line(format!("@{empty} ret;"));
+    if decode {
+        // the block's warps take consecutive tiles; a tile past the rows has nothing to do
+        k.line(format!("mov.u32 {tmp}, %tid.y;"));
+        k.line(format!("mad.lo.u32 {bx}, {bx}, {warps}, {tmp};"));
+        k.line(format!("mul.lo.u32 {tmp}, {bx}, 16;"));
+        k.line(format!("setp.ge.u32 {empty}, {tmp}, {n};"));
+        k.line(format!("@{empty} ret;"));
+    }
     // rows of this lane: g and g + 8 of the tile
     let (row0, row1) = (r(&mut k), r(&mut k));
     k.line(format!("mad.lo.u32 {row0}, {bx}, 16, {g};"));
@@ -368,14 +509,23 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
     k.line(format!("mad.wide.u32 {wp}, {tmp}, 512, {w_codes};"));
     k.line(format!("mul.wide.u32 {lane_off}, {tid}, 16;"));
     k.line(format!("add.u64 {wp}, {wp}, {lane_off};"));
-    // weight scales of the two rows at the step (`f32`: four bytes a block)
+    // weight scales of the two rows at the step (`f32`: four bytes a block; `f16` two)
     let (sw0, sw1, row_scale_bytes) = (rd(&mut k), rd(&mut k), r(&mut k));
     k.line(format!("shl.b32 {row_scale_bytes}, {steps}, 2;"));
+    let w_row_scale_bytes = if half {
+        let bytes = r(&mut k);
+        k.line(format!("shl.b32 {bytes}, {steps}, 1;"));
+        bytes
+    } else {
+        row_scale_bytes
+    };
+    // a weight scale's bytes
+    let ws_bytes = if half { 2 } else { 4 };
     k.line(format!(
-        "mad.wide.u32 {sw0}, {row0}, {row_scale_bytes}, {w_scale};"
+        "mad.wide.u32 {sw0}, {row0}, {w_row_scale_bytes}, {w_scale};"
     ));
     k.line(format!(
-        "mad.wide.u32 {sw1}, {row1}, {row_scale_bytes}, {w_scale};"
+        "mad.wide.u32 {sw1}, {row1}, {w_row_scale_bytes}, {w_scale};"
     ));
     // per group: the token this lane's B column is (base + g), the two tokens its C columns are (base + 2t, +1)
     struct Group {
@@ -435,9 +585,12 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
         k.line(format!("mul.lo.u32 {at}, {z}, {steps};"));
         k.line(format!("mul.wide.u32 {wide}, {at}, 512;"));
         k.line(format!("add.u64 {wp}, {wp}, {wide};"));
-        k.line(format!("mul.wide.u32 {wide}, {at}, 4;"));
+        k.line(format!("mul.wide.u32 {wide}, {at}, {ws_bytes};"));
         k.line(format!("add.u64 {sw0}, {sw0}, {wide};"));
         k.line(format!("add.u64 {sw1}, {sw1}, {wide};"));
+        if half {
+            k.line(format!("mul.wide.u32 {wide}, {at}, 4;"));
+        }
         for state in &group_state {
             k.line(format!("add.u64 {}, {}, {wide};", state.xs0, state.xs0));
             k.line(format!("add.u64 {}, {}, {wide};", state.xs1, state.xs1));
@@ -468,17 +621,25 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
     }
     // a batch of steps' loads is issued before any of them is computed, so they are in flight together; the steps are
     // then computed in order, the same chain of `fma`s as one step at a time
-    let batch = (q8_narrow_loads(target) / groups).max(1);
+    let batch = if let Form::Decode(depth, _) = form {
+        depth
+    } else {
+        (q8_narrow_loads(target) / groups).max(1)
+    };
+    // a half scale is loaded as its two bytes and widened when its step is computed, so the load stays in flight
+    let ws_class = if half { RegClass::B16 } else { RegClass::F32 };
     let operands: Vec<Step> = (0..batch)
         .map(|_| Step {
             a: [r(&mut k), r(&mut k), r(&mut k), r(&mut k)],
-            ws: [f(&mut k), f(&mut k)],
+            ws: [k.reg(ws_class), k.reg(ws_class)],
             b: (0..groups).map(|_| [r(&mut k), r(&mut k)]).collect(),
             xv: (0..groups).map(|_| [f(&mut k), f(&mut k)]).collect(),
         })
         .collect();
     let d = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
     let (p00, p01, p10, p11, fd) = (f(&mut k), f(&mut k), f(&mut k), f(&mut k), f(&mut k));
+    let widened = half.then(|| [f(&mut k), f(&mut k)]);
+    let ws_load = if half { "u16" } else { "f32" };
     let load = |k: &mut KernelBuilder, step: &Step, at: u32| {
         k.line(format!(
             "ld.global.nc.v4.u32 {{{},{},{},{}}}, [{wp}+{}];",
@@ -489,14 +650,14 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
             512 * at
         ));
         k.line(format!(
-            "ld.global.nc.f32 {}, [{sw0}+{}];",
+            "ld.global.nc.{ws_load} {}, [{sw0}+{}];",
             step.ws[0],
-            4 * at
+            ws_bytes * at
         ));
         k.line(format!(
-            "ld.global.nc.f32 {}, [{sw1}+{}];",
+            "ld.global.nc.{ws_load} {}, [{sw1}+{}];",
             step.ws[1],
-            4 * at
+            ws_bytes * at
         ));
         for ((state, bb), xv) in group_state.iter().zip(&step.b).zip(&step.xv) {
             k.line(format!(
@@ -526,13 +687,22 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
         }
     };
     let compute = |k: &mut KernelBuilder, step: &Step| -> Result<(), EmitError> {
+        let ws = match widened {
+            Some(wide) => {
+                for (into, from) in wide.iter().zip(step.ws) {
+                    k.line(format!("cvt.f32.f16 {into}, {from};"));
+                }
+                wide
+            }
+            None => step.ws,
+        };
         for ((state, bb), xv) in group_state.iter().zip(&step.b).zip(&step.xv) {
             k.mma_s8_m16n8k32_to(d, step.a, *bb, zero)?;
             // the four products' scales: c0 (row g, token 2t), c1 (row g, token 2t+1), c2, c3 (row g + 8)
-            k.line(format!("mul.rn.f32 {p00}, {}, {};", step.ws[0], xv[0]));
-            k.line(format!("mul.rn.f32 {p01}, {}, {};", step.ws[0], xv[1]));
-            k.line(format!("mul.rn.f32 {p10}, {}, {};", step.ws[1], xv[0]));
-            k.line(format!("mul.rn.f32 {p11}, {}, {};", step.ws[1], xv[1]));
+            k.line(format!("mul.rn.f32 {p00}, {}, {};", ws[0], xv[0]));
+            k.line(format!("mul.rn.f32 {p01}, {}, {};", ws[0], xv[1]));
+            k.line(format!("mul.rn.f32 {p10}, {}, {};", ws[1], xv[0]));
+            k.line(format!("mul.rn.f32 {p11}, {}, {};", ws[1], xv[1]));
             for (dr, scale, acc) in [
                 (d[0], p00, state.acc[0]),
                 (d[1], p01, state.acc[1]),
@@ -547,8 +717,8 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
     };
     let advance = |k: &mut KernelBuilder, by: u32| {
         k.line(format!("add.u64 {wp}, {wp}, {};", 512 * by));
-        k.line(format!("add.u64 {sw0}, {sw0}, {};", 4 * by));
-        k.line(format!("add.u64 {sw1}, {sw1}, {};", 4 * by));
+        k.line(format!("add.u64 {sw0}, {sw0}, {};", ws_bytes * by));
+        k.line(format!("add.u64 {sw1}, {sw1}, {};", ws_bytes * by));
         for state in &group_state {
             k.line(format!("add.u64 {}, {}, {};", state.xp, state.xp, 32 * by));
             k.line(format!("add.u64 {}, {}, {};", state.xs0, state.xs0, 4 * by));
@@ -557,7 +727,28 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
         k.line(format!("sub.u32 {steps}, {steps}, {by};"));
     };
     let again = p(&mut k);
-    if batch > 1 {
+    if decode {
+        // the ring: steps `0 .. batch` loaded ahead; each step computed, then its registers take the step `batch` on
+        k.line(format!("setp.lt.u32 {again}, {steps}, {batch};"));
+        k.line(format!("@{again} bra STEP;"));
+        for (at, step) in operands.iter().enumerate() {
+            load(&mut k, step, at as u32);
+        }
+        k.label("RING")?;
+        k.line(format!("setp.lt.u32 {again}, {steps}, {};", 2 * batch));
+        k.line(format!("@{again} bra DRAIN;"));
+        for (at, step) in operands.iter().enumerate() {
+            compute(&mut k, step)?;
+            load(&mut k, step, batch + at as u32);
+        }
+        advance(&mut k, batch);
+        k.line("bra.uni RING;");
+        k.label("DRAIN")?;
+        for step in &operands {
+            compute(&mut k, step)?;
+        }
+        advance(&mut k, batch);
+    } else if batch > 1 {
         k.label("BATCH")?;
         k.line(format!("setp.lt.u32 {again}, {steps}, {batch};"));
         k.line(format!("@{again} bra STEP;"));
@@ -582,6 +773,23 @@ fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKern
     // out[token][row]
     let (idx, ok0, ok1) = (r(&mut k), p(&mut k), p(&mut k));
     let addr = rd(&mut k);
+    let (out, n, row0, row1) = if decode {
+        // a tile from `split` on writes `out2`, `n - split` a row, its rows counted from `split`
+        let (out2, split) = (k.ld_param("out2")?, k.ld_param("split")?);
+        let (second, width, first) = (p(&mut k), r(&mut k), r(&mut k));
+        let (base, r0, r1) = (rd(&mut k), r(&mut k), r(&mut k));
+        k.line(format!("mul.lo.u32 {first}, {bx}, 16;"));
+        k.line(format!("setp.ge.u32 {second}, {first}, {split};"));
+        k.line(format!("sub.u32 {width}, {n}, {split};"));
+        k.line(format!("selp.u32 {width}, {width}, {split}, {second};"));
+        k.line(format!("selp.b64 {base}, {out2}, {out}, {second};"));
+        k.line(format!("selp.u32 {first}, {split}, 0, {second};"));
+        k.line(format!("sub.u32 {r0}, {row0}, {first};"));
+        k.line(format!("sub.u32 {r1}, {row1}, {first};"));
+        (base, width, r0, r1)
+    } else {
+        (out, n, row0, row1)
+    };
     for state in &group_state {
         k.line(format!("setp.lt.u32 {ok0}, {}, {m};", state.tok0));
         k.line(format!("setp.lt.u32 {ok1}, {}, {m};", state.tok1));
@@ -617,6 +825,7 @@ pub fn q8_gemm_s8_tiled(target: Target) -> Result<PtxKernel, EmitError> {
         Product::Q8,
         "q8_gemm_s8_tiled",
         false,
+        Scales::F32,
     )
 }
 
@@ -666,6 +875,7 @@ pub fn q8_gemm_s8_small(target: Target) -> Result<PtxKernel, EmitError> {
         Product::Q8,
         "q8_gemm_s8_small",
         false,
+        Scales::F32,
     )
 }
 
@@ -699,6 +909,7 @@ pub fn q8_gemm_s8_encoder(target: Target, tokens: u32) -> Result<PtxKernel, Emit
         Product::Q8,
         &format!("q8_gemm_s8_encoder_t{tokens}"),
         false,
+        Scales::F32,
     )
 }
 
@@ -723,6 +934,7 @@ pub fn q8_gemm_s8_tiled_stages(target: Target, stages: u32) -> Result<PtxKernel,
         Product::Q8,
         "q8_gemm_s8_tiled_stages",
         false,
+        Scales::F32,
     )
 }
 
@@ -744,6 +956,31 @@ pub fn q8_gemm_s8_tiled_sliced(target: Target, stages: u32) -> Result<PtxKernel,
         Product::Q8,
         "q8_gemm_s8_tiled_sliced",
         true,
+        Scales::F32,
+    )
+}
+
+/// Builds `q8_gemm_s8_tiled_sliced_f16_scales` with `stages` stages: [`q8_gemm_s8_tiled_sliced`] over **weights whose
+/// block scales are the file's `f16`** (`w_scale` two bytes a block, row-major, `K / 32` a row): a stage copies a weight
+/// row's two half scales (four bytes) into the first half of the row's scale slot, and each is widened to `f32`
+/// (`cvt.f32.f16`, exact) where it is read, before the same chain: the bits of [`q8_gemm_s8_tiled_sliced`] over the
+/// widened scales. The same stage bytes, so the same launch ([`tiled_stages_launch_config`]).
+///
+/// # Errors
+/// Only a builder error, or [`EmitError::BadOperand`] for a tile of more tokens than two activation pieces a thread
+/// cover (no tile built here has them).
+pub fn q8_gemm_s8_tiled_sliced_f16_scales(
+    target: Target,
+    stages: u32,
+) -> Result<PtxKernel, EmitError> {
+    q8_tiled(
+        target,
+        stages,
+        S8_LARGE,
+        Product::Q8,
+        "q8_gemm_s8_tiled_sliced_f16_scales",
+        true,
+        Scales::F16,
     )
 }
 
@@ -773,6 +1010,7 @@ pub fn fp8_gemm_tiled_stages(target: Target, stages: u32) -> Result<PtxKernel, E
         Product::Fp8,
         "fp8_gemm_tiled_stages",
         false,
+        Scales::F32,
     )
 }
 
@@ -813,6 +1051,7 @@ pub fn fp8_gemm_tiled_wide(target: Target, stages: u32) -> Result<PtxKernel, Emi
         Product::Fp8,
         "fp8_gemm_tiled_wide",
         false,
+        Scales::F32,
     )
 }
 
@@ -842,10 +1081,15 @@ fn q8_tiled(
     product: Product,
     name: &str,
     sliced: bool,
+    scales: Scales,
 ) -> Result<PtxKernel, EmitError> {
     let fp8 = product == Product::Fp8;
     if sliced && fp8 {
         return Err(EmitError::BadOperand("the FP8 product is not sliced"));
+    }
+    let half = scales == Scales::F16;
+    if half && fp8 {
+        return Err(EmitError::BadOperand("an FP8 product's row scales are f32"));
     }
     let S8Shape { rows, tokens } = shape;
     let threads = rows * 2;
@@ -894,6 +1138,12 @@ fn q8_tiled(
     let (half_k, scales_k, chunks, n_less) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     k.line(format!("mov.u32 {half_k}, {kk};"));
     k.line(format!("shr.u32 {scales_k}, {kk}, {scale_shift};"));
+    // half weight scales: a weight row's are `k / 16` bytes
+    let w_scales_k = half.then(|| {
+        let bytes = r(&mut k);
+        k.line(format!("shr.u32 {bytes}, {kk}, 4;"));
+        bytes
+    });
     k.line(format!("shr.u32 {chunks}, {kk}, 6;"));
     k.line(format!("setp.eq.u32 {empty}, {chunks}, 0;"));
     k.line(format!("@{empty} ret;"));
@@ -1004,9 +1254,26 @@ fn q8_tiled(
     k.line(format!(
         "selp.u64 {sc_base}, {w_scale}, {x_scale}, {scale_is_a};"
     ));
-    k.line(format!(
-        "mad.wide.u32 {gs}, {sc_src_row}, {scales_k}, {sc_base};"
-    ));
+    // half weight scales: a weight thread copies its row's four bytes a stage, an activation thread its token's eight
+    let half_duty = if let Some(w_scales_k) = w_scales_k {
+        let (stride, x_dutiful, step) = (r(&mut k), pr(&mut k), rd(&mut k));
+        k.line(format!(
+            "selp.u32 {stride}, {w_scales_k}, {scales_k}, {scale_is_a};"
+        ));
+        k.line(format!(
+            "mad.wide.u32 {gs}, {sc_src_row}, {stride}, {sc_base};"
+        ));
+        k.line(format!(
+            "setp.ge.and.u32 {x_dutiful}, {tid}, {rows}, {scale_dutiful};"
+        ));
+        k.line(format!("selp.u64 {step}, 4, {sw}, {scale_is_a};"));
+        Some((x_dutiful, step))
+    } else {
+        k.line(format!(
+            "mad.wide.u32 {gs}, {sc_src_row}, {scales_k}, {sc_base};"
+        ));
+        None
+    };
     k.line(format!("sub.u32 {tmp}, {tid}, {rows};"));
     k.line(format!("shl.b32 {tmp}, {tmp}, {sw_shift};"));
     k.line(format!("add.u32 {tmp}, {tmp}, {sb_off};"));
@@ -1034,7 +1301,17 @@ fn q8_tiled(
             k.line(format!("cp.async.cg.shared.global [{dst}], [{gb2}], 16;"));
             k.line(format!("add.u64 {gb2}, {gb2}, 64;"));
         }
-        if !fp8 {
+        if let Some((x_dutiful, step)) = half_duty {
+            k.line(format!("add.u32 {dst}, {ds}, {stage};"));
+            k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
+            k.line(format!(
+                "@{scale_is_a} cp.async.ca.shared.global [{dst}], [{gs}], 4;"
+            ));
+            k.line(format!(
+                "@{x_dutiful} cp.async.ca.shared.global [{dst}], [{gs}], {sw};"
+            ));
+            k.line(format!("add.u64 {gs}, {gs}, {step};"));
+        } else if !fp8 {
             k.line(format!("add.u32 {dst}, {ds}, {stage};"));
             k.line(format!("add.u32 {dst}, {dst}, {sbase};"));
             k.line(format!(
@@ -1096,6 +1373,7 @@ fn q8_tiled(
         k.reg(RegClass::F32),
         k.reg(RegClass::F32),
     );
+    let half_scale = half.then(|| [k.reg(RegClass::B16), k.reg(RegClass::B16)]);
     // This thread's fragment addresses inside a stage (relative to the stage base).
     let (fa0, fsa, fb, fsb) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
     k.line(format!("mul.lo.u32 {tmp}, {wid}, 16;"));
@@ -1174,7 +1452,14 @@ fn q8_tiled(
             512 * u
         ));
         // the weights' scales of this lane's two rows for block u
-        if !fp8 {
+        if let Some([h0, h1]) = half_scale {
+            // a row's slot holds its two half scales in its first four bytes
+            k.line(format!("add.u32 {tmp2}, {fsa}, {read_off};"));
+            k.line(format!("ld.shared.u16 {h0}, [{tmp2}+{}];", 2 * u));
+            k.line(format!("ld.shared.u16 {h1}, [{tmp2}+{}];", 8 * sw + 2 * u));
+            k.line(format!("cvt.f32.f16 {ws0}, {h0};"));
+            k.line(format!("cvt.f32.f16 {ws1}, {h1};"));
+        } else if !fp8 {
             k.line(format!("add.u32 {tmp2}, {fsa}, {read_off};"));
             k.line(format!("ld.shared.f32 {ws0}, [{tmp2}+{}];", 4 * u));
             k.line(format!("ld.shared.f32 {ws1}, [{tmp2}+{}];", 8 * sw + 4 * u));
@@ -1621,6 +1906,26 @@ pub fn embedding_gather_affine_f32(target: Target) -> Result<PtxKernel, EmitErro
 mod tests {
     use super::*;
 
+    /// The decode product builds on every target with its ten parameters, and its launch takes a warp a tile, up to
+    /// eight rows and a split on a tile's edge.
+    #[test]
+    fn the_decode_product_builds_and_launches_a_warp_a_tile() {
+        for target in Target::ALL {
+            let kernel = q8_gemm_s8_decode(target).unwrap();
+            assert_eq!(kernel.descriptor.args.len(), 10);
+        }
+        let c = decode_launch_config(2048, 12_288, 1, 8192).unwrap();
+        assert_eq!((c.grid, c.block), ([192, 1, 1], [32, DECODE_WARPS, 1]));
+        assert_eq!(
+            decode_launch_config(2048, 16, 8, 16).unwrap().grid,
+            [1, 1, 1]
+        );
+        assert!(decode_launch_config(2048, 12_288, 9, 8192).is_none());
+        assert!(decode_launch_config(2048, 12_288, 1, 8200).is_none());
+        assert!(decode_launch_config(2048, 12_288, 1, 12_304).is_none());
+        assert!(decode_launch_config(2048, 12_288, 0, 0).is_none());
+    }
+
     #[test]
     fn a_grid_just_past_a_round_of_the_multiprocessors_takes_a_narrower_tile() {
         // 2,048 rows are 16 row blocks: 10 token tiles of 64 are 160 blocks, an eleventh makes 176
@@ -1750,6 +2055,566 @@ mod card {
                     );
                 }
             }
+        }
+    }
+
+    /// A matrix of `n` rows of `k` on the card: tile-major codes and `f32` scales over several binades, some zero.
+    fn decode_matrix(
+        card: &std::sync::Arc<crate::driver::Card>,
+        seed: &mut u64,
+        k: u32,
+        n: u32,
+    ) -> (crate::driver::DeviceBuffer, crate::driver::DeviceBuffer) {
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let codes: Vec<u8> = (0..(k * n / 8) as usize)
+            .flat_map(|_| noise(seed).to_le_bytes())
+            .collect();
+        let scales: Vec<u8> = (0..n * k / 32)
+            .flat_map(|_| {
+                let r = noise(seed);
+                let v = if r.is_multiple_of(17) {
+                    0.0_f32
+                } else {
+                    ((r >> 11) as f32 / (1u64 << 53) as f32 + 0.5) * 2f32.powi((r % 9) as i32 - 6)
+                };
+                v.to_le_bytes()
+            })
+            .collect();
+        (
+            up(&q8_tile_major_repack(&codes, n as usize, k as usize)),
+            up(&scales),
+        )
+    }
+
+    /// **`q8_gemm_s8_decode` answers `q8_gemm_s8_g1`'s bits** at every decode row count (1 to 8) over the Stream
+    /// engine's wide `Q8_0` shapes (the GDN's `[q k v | z]` written to its two outputs at 8,192, the QSA's query, the
+    /// GDN's `z` alone, the vocabulary head), and at every depth of its ring (a ring deeper than the steps included).
+    ///
+    /// **Mutation caught:** a ring step computed out of order or loaded at another step, the second output's rows or
+    /// width off, a tile written to the wrong output.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn the_decode_product_answers_the_grouped_products_bits() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let grouped =
+            load_kernel(&card, q8_gemm_s8(target, 1).unwrap(), &mut keep).expect("grouped");
+        let decode =
+            load_kernel(&card, q8_gemm_s8_decode(target).unwrap(), &mut keep).expect("decode");
+        let deep = load_kernel(
+            &card,
+            q8_gemm_s8_build(target, 1, Form::Decode(80, 2), Scales::F32).unwrap(),
+            &mut keep,
+        )
+        .expect("a ring past the steps");
+        let shallow = load_kernel(
+            &card,
+            q8_gemm_s8_build(target, 1, Form::Decode(3, 1), Scales::F32).unwrap(),
+            &mut keep,
+        )
+        .expect("a ring of three");
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let read = |b: &crate::driver::DeviceBuffer, len: usize| {
+            let mut bytes = vec![0_u8; len];
+            b.read(&mut bytes).expect("read");
+            bytes
+        };
+        let mut seed = 0x0dec_0de5_7a7e_0001_u64;
+        for (k, n, split) in [
+            (2048_u32, 12_288_u32, 8192_u32),
+            (2048, 8192, 8192),
+            (2048, 4096, 0),
+            (2048, 248_320, 248_320),
+            (512, 2048, 1024),
+        ] {
+            let (w_codes, w_scales) = decode_matrix(&card, &mut seed, k, n);
+            for m in 1..=DECODE_MOST_TOKENS {
+                let x_codes: Vec<u8> = (0..m * k).map(|_| noise(&mut seed) as u8).collect();
+                let x_scales: Vec<u8> = (0..m * k / 32)
+                    .flat_map(|_| ((noise(&mut seed) % 1000) as f32 * 1e-3).to_le_bytes())
+                    .collect();
+                let (x_codes, x_scales) = (up(&x_codes), up(&x_scales));
+                let bytes = (m * n * 4) as usize;
+                let want_buf = card.alloc(bytes).expect("alloc");
+                let c = gemm_launch_config(k, n, m, 1).unwrap();
+                grouped
+                    .launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[
+                            Arg::Ptr(&w_codes),
+                            Arg::Ptr(&w_scales),
+                            Arg::Ptr(&x_codes),
+                            Arg::Ptr(&x_scales),
+                            Arg::Ptr(&want_buf),
+                            Arg::U32(k),
+                            Arg::U32(n),
+                            Arg::U32(m),
+                        ],
+                        None,
+                    )
+                    .expect("launch");
+                card.synchronize().expect("sync");
+                let want = read(&want_buf, bytes);
+                for (kernel, what, warps) in [
+                    (&decode, "decode", DECODE_WARPS),
+                    (&deep, "deep", 2),
+                    (&shallow, "three", 1),
+                ] {
+                    let (first, second) = (
+                        card.alloc(((m * split * 4) as usize).max(16))
+                            .expect("alloc"),
+                        card.alloc(((m * (n - split) * 4) as usize).max(16))
+                            .expect("alloc"),
+                    );
+                    first.fill(0x5a).unwrap();
+                    second.fill(0x5a).unwrap();
+                    let c = decode_warps_launch_config(k, n, m, split, warps).unwrap();
+                    kernel
+                        .launch(
+                            c.grid,
+                            c.block,
+                            0,
+                            &[
+                                Arg::Ptr(&w_codes),
+                                Arg::Ptr(&w_scales),
+                                Arg::Ptr(&x_codes),
+                                Arg::Ptr(&x_scales),
+                                Arg::Ptr(&first),
+                                Arg::Ptr(&second),
+                                Arg::U32(k),
+                                Arg::U32(n),
+                                Arg::U32(m),
+                                Arg::U32(split),
+                            ],
+                            None,
+                        )
+                        .expect("launch");
+                    card.synchronize().expect("sync");
+                    let (a, b) = (
+                        read(&first, (m * split * 4) as usize),
+                        read(&second, (m * (n - split) * 4) as usize),
+                    );
+                    let (row, rest) = ((split * 4) as usize, ((n - split) * 4) as usize);
+                    for t in 0..m as usize {
+                        let whole = &want[t * (row + rest)..(t + 1) * (row + rest)];
+                        assert!(
+                            a[t * row..(t + 1) * row] == whole[..row]
+                                && b[t * rest..(t + 1) * rest] == whole[row..],
+                            "{what}: k {k} n {n} split {split} m {m} token {t}: not the grouped product's bits"
+                        );
+                    }
+                }
+            }
+            eprintln!("decode {k} x {n} (split {split}): m = 1..8 the grouped product's bits");
+        }
+    }
+
+    /// **Diagnostic**: a decode row's wide `Q8_0` product, `q8_gemm_s8_g1` against `q8_gemm_s8_decode` at several depths
+    /// of its ring, over the Stream engine's shapes; the weights rotate over copies past the L2, so each launch reads
+    /// its matrix from memory. Kernel time a launch from 400 queued launches.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn the_decode_product_times() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let grouped =
+            load_kernel(&card, q8_gemm_s8(target, 1).unwrap(), &mut keep).expect("grouped");
+        let depths = [
+            (4_u32, 1_u32),
+            (8, 1),
+            (16, 1),
+            (8, 2),
+            (16, 2),
+            (8, 4),
+            (12, 4),
+            (16, 4),
+        ];
+        let rings: Vec<_> = depths
+            .iter()
+            .map(|&(d, w)| {
+                load_kernel(
+                    &card,
+                    q8_gemm_s8_build(target, 1, Form::Decode(d, w), Scales::F32).unwrap(),
+                    &mut keep,
+                )
+                .expect("ring")
+            })
+            .collect();
+        let mut seed = 0x0dec_0de5_7a7e_0002_u64;
+        for (k, n) in [
+            (2048_u32, 12_288_u32),
+            (2048, 8192),
+            (2048, 4096),
+            (4096, 2048),
+            (2048, 248_320),
+        ] {
+            let bytes = u64::from(k) * u64::from(n) * 36 / 32;
+            let copies = (256u64 << 20).div_ceil(bytes).clamp(1, 32);
+            let mats: Vec<_> = (0..copies)
+                .map(|_| decode_matrix(&card, &mut seed, k, n))
+                .collect();
+            let xc = card.alloc(k as usize).unwrap();
+            xc.fill(3).unwrap();
+            let xs = card.alloc((k / 32 * 4) as usize).unwrap();
+            xs.fill(0).unwrap();
+            let out = card.alloc((n * 4) as usize).unwrap();
+            let time = |f: &dyn Fn(usize)| {
+                for i in 0..20 {
+                    f(i % copies as usize);
+                }
+                card.synchronize().unwrap();
+                let start = std::time::Instant::now();
+                for i in 0..400 {
+                    f(i % copies as usize);
+                }
+                card.synchronize().unwrap();
+                start.elapsed().as_secs_f64() * 1e6 / 400.0
+            };
+            let plain = time(&|i| {
+                let c = gemm_launch_config(k, n, 1, 1).unwrap();
+                grouped
+                    .launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[
+                            Arg::Ptr(&mats[i].0),
+                            Arg::Ptr(&mats[i].1),
+                            Arg::Ptr(&xc),
+                            Arg::Ptr(&xs),
+                            Arg::Ptr(&out),
+                            Arg::U32(k),
+                            Arg::U32(n),
+                            Arg::U32(1),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+            });
+            let mut line = format!("diagnostic: {k} x {n} one row: g1 {plain:.1} us");
+            let mut best = plain;
+            for (&(d, w), ring) in depths.iter().zip(&rings) {
+                let us = time(&|i| {
+                    let c = decode_warps_launch_config(k, n, 1, n, w).unwrap();
+                    ring.launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[
+                            Arg::Ptr(&mats[i].0),
+                            Arg::Ptr(&mats[i].1),
+                            Arg::Ptr(&xc),
+                            Arg::Ptr(&xs),
+                            Arg::Ptr(&out),
+                            Arg::Ptr(&out),
+                            Arg::U32(k),
+                            Arg::U32(n),
+                            Arg::U32(1),
+                            Arg::U32(n),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                });
+                line += &format!(", d{d}w{w} {us:.1}");
+                best = best.min(us);
+            }
+            eprintln!("{line} ({:.0} GB/s at the best)", bytes as f64 / 1e3 / best);
+        }
+    }
+
+    /// A matrix of `n` rows of `k` with the file's `f16` scales: tile-major codes, the scales as halves and widened to
+    /// `f32` (exact), over the binades of a `Q8_0` file's scales, with zeros and subnormals among them.
+    struct HalfMatrix {
+        codes: crate::driver::DeviceBuffer,
+        halves: crate::driver::DeviceBuffer,
+        widened: crate::driver::DeviceBuffer,
+    }
+
+    fn half_matrix(
+        card: &std::sync::Arc<crate::driver::Card>,
+        seed: &mut u64,
+        k: u32,
+        n: u32,
+    ) -> HalfMatrix {
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let codes: Vec<u8> = (0..(k * n / 8) as usize)
+            .flat_map(|_| noise(seed).to_le_bytes())
+            .collect();
+        let halves: Vec<u16> = (0..n * k / 32)
+            .map(|_| {
+                let r = noise(seed);
+                let sign = ((r >> 20) & 1) as u16 * 0x8000;
+                match r % 23 {
+                    // zeros and subnormals
+                    0 => sign,
+                    1 => sign | (r >> 30) as u16 & 0x03ff,
+                    // exponents 2^-14 to 2^-1, any mantissa
+                    _ => sign | ((1 + (r >> 8) % 14) as u16) << 10 | (r >> 40) as u16 & 0x03ff,
+                }
+            })
+            .collect();
+        let widened: Vec<u8> = halves
+            .iter()
+            .flat_map(|h| super::super::attention::f16_bits_to_f32(*h).to_le_bytes())
+            .collect();
+        let halves: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+        HalfMatrix {
+            codes: up(&q8_tile_major_repack(&codes, n as usize, k as usize)),
+            halves: up(&halves),
+            widened: up(&widened),
+        }
+    }
+
+    /// **The Stream engine's `f16`-scale products answer the `f32`-scale products' bits over the widened scales**: the
+    /// decode product (both outputs of a split) and the sliced product (its planes) at every decode row count, 1 to 8,
+    /// and the tiled sliced product (four stages, the Stream engine's slices) at prompt passes of 9, 64 and 129 rows,
+    /// over the Stream engine's `Q8_0` shapes (the GDN's `[q k v | z]`, its `z`, the residual's `down_inject`, the
+    /// indexer and mixer products, the vocabulary head), the scales over a file's binades with zeros and subnormals.
+    ///
+    /// **Mutation caught:** a half scale read at an `f32` scale's stride or offset, a ring's half scale widened from
+    /// another step, a tiled stage's weight slot or activation slot copied at the other width.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn the_half_scale_products_answer_the_f32_scale_products_bits() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let mut load = |kernel| load_kernel(&card, kernel, &mut keep).expect("load");
+        let decode = [
+            load(q8_gemm_s8_decode(target).unwrap()),
+            load(q8_gemm_s8_decode_f16_scales(target).unwrap()),
+        ];
+        let sliced = [
+            load(q8_gemm_s8_sliced(target, 1).unwrap()),
+            load(q8_gemm_s8_sliced_f16_scales(target, 1).unwrap()),
+        ];
+        let tiled = [
+            load(q8_gemm_s8_tiled_sliced(target, 4).unwrap()),
+            load(q8_gemm_s8_tiled_sliced_f16_scales(target, 4).unwrap()),
+        ];
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let read = |b: &crate::driver::DeviceBuffer, len: usize| {
+            let mut bytes = vec![0_u8; len];
+            b.read(&mut bytes).expect("read");
+            bytes
+        };
+        let mut seed = 0x0f16_5ca1_e500_0001_u64;
+        for (k, n, split) in [
+            (2048_u32, 12_288_u32, 8192_u32),
+            (2048, 4096, 4096),
+            (8192, 272, 272),
+            (2048, 1024, 1024),
+            (2048, 512, 512),
+            (4096, 128, 128),
+            (512, 2048, 1024),
+            (2048, 248_320, 248_320),
+        ] {
+            let w = half_matrix(&card, &mut seed, k, n);
+            let slices = super::super::k_slices::k_slices(target, k, n);
+            // a product the rule does not cut is held cut in two as well: the sliced kernel's planes at a slice's offset
+            let cut = if slices > 1 { slices } else { 2 };
+            for m in (1..=DECODE_MOST_TOKENS).chain([9, 64, 129]) {
+                let x_codes: Vec<u8> = (0..m * k).map(|_| noise(&mut seed) as u8).collect();
+                let x_scales: Vec<u8> = (0..m * k / 32)
+                    .flat_map(|_| ((noise(&mut seed) % 1000) as f32 * 1e-3).to_le_bytes())
+                    .collect();
+                let (x_codes, x_scales) = (up(&x_codes), up(&x_scales));
+                let run = |kernel: &crate::driver::Function,
+                           scales: &crate::driver::DeviceBuffer,
+                           c: LaunchConfig,
+                           outs: usize,
+                           tail: &[Arg<'_>]| {
+                    let first = card.alloc(outs.max(16)).expect("alloc");
+                    first.fill(0x5a).unwrap();
+                    let mut args = vec![
+                        Arg::Ptr(&w.codes),
+                        Arg::Ptr(scales),
+                        Arg::Ptr(&x_codes),
+                        Arg::Ptr(&x_scales),
+                        Arg::Ptr(&first),
+                    ];
+                    args.extend_from_slice(tail);
+                    kernel
+                        .launch(c.grid, c.block, c.dynamic_shared_bytes, &args, None)
+                        .expect("launch");
+                    card.synchronize().expect("sync");
+                    read(&first, outs)
+                };
+                let both = |kernels: &[crate::driver::Function; 2],
+                            c: LaunchConfig,
+                            outs: usize,
+                            tail: &[Arg<'_>]| {
+                    [
+                        run(&kernels[0], &w.widened, c, outs, tail),
+                        run(&kernels[1], &w.halves, c, outs, tail),
+                    ]
+                };
+                let bytes = (m * n * 4) as usize;
+                if m <= DECODE_MOST_TOKENS {
+                    // the decode product: its second output after `out`, then `k, n, m, split`; both outputs read
+                    let second = card
+                        .alloc(((m * (n - split) * 4) as usize).max(16))
+                        .expect("alloc");
+                    let mut seconds = Vec::new();
+                    let c = decode_launch_config(k, n, m, split).unwrap();
+                    let tail = [
+                        Arg::Ptr(&second),
+                        Arg::U32(k),
+                        Arg::U32(n),
+                        Arg::U32(m),
+                        Arg::U32(split),
+                    ];
+                    let mut got = Vec::new();
+                    for (kernel, scales) in decode.iter().zip([&w.widened, &w.halves]) {
+                        second.fill(0x5a).unwrap();
+                        got.push(run(kernel, scales, c, (m * split * 4) as usize, &tail));
+                        seconds.push(read(&second, (m * (n - split) * 4) as usize));
+                    }
+                    assert!(
+                        got[0] == got[1] && seconds[0] == seconds[1],
+                        "decode: k {k} n {n} split {split} m {m}: the half scales' bits differ"
+                    );
+                    let c = sliced_launch_config(k, n, m, 1, cut).unwrap();
+                    let [a, b] = both(
+                        &sliced,
+                        c,
+                        bytes * cut as usize,
+                        &[Arg::U32(k), Arg::U32(n), Arg::U32(m)],
+                    );
+                    assert!(
+                        a == b,
+                        "sliced: k {k} n {n} m {m} ({cut} slices): the half scales' bits differ"
+                    );
+                } else {
+                    let c = tiled_stages_launch_config(k, n, m, 4).unwrap();
+                    let [a, b] = both(
+                        &tiled,
+                        c,
+                        bytes,
+                        &[
+                            Arg::U32(k),
+                            Arg::U32(n),
+                            Arg::U32(m),
+                            Arg::U32(k / 64 / slices),
+                        ],
+                    );
+                    assert!(
+                        a == b,
+                        "tiled: k {k} n {n} m {m} ({slices} slices): the half scales' bits differ"
+                    );
+                }
+            }
+            eprintln!(
+                "half scales {k} x {n} (split {split}, {slices} slices): m = 1..8, 9, 64, 129 the f32 scales' bits"
+            );
+        }
+    }
+
+    /// **Diagnostic**: a decode row's wide `Q8_0` product over `f32` scales (`q8_gemm_s8_decode`) and over the file's
+    /// `f16` scales (`q8_gemm_s8_decode_f16_scales`), on the vocabulary head and the GDN's `[q k v | z]`; the weights
+    /// rotate over copies past the L2. Kernel time a launch from 400 queued launches, alternated twice.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn the_half_scale_decode_product_times() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let kernels = [
+            load_kernel(&card, q8_gemm_s8_decode(target).unwrap(), &mut keep).expect("f32"),
+            load_kernel(
+                &card,
+                q8_gemm_s8_decode_f16_scales(target).unwrap(),
+                &mut keep,
+            )
+            .expect("f16"),
+        ];
+        let mut seed = 0x0f16_5ca1_e500_0002_u64;
+        for (k, n) in [(2048_u32, 248_320_u32), (2048, 12_288)] {
+            let copies = (256u64 << 20)
+                .div_ceil(u64::from(k) * u64::from(n) * 34 / 32)
+                .clamp(1, 32);
+            let mats: Vec<_> = (0..copies)
+                .map(|_| half_matrix(&card, &mut seed, k, n))
+                .collect();
+            let xc = card.alloc(k as usize).unwrap();
+            xc.fill(3).unwrap();
+            let xs = card.alloc((k / 32 * 4) as usize).unwrap();
+            xs.fill(0).unwrap();
+            let out = card.alloc((n * 4) as usize).unwrap();
+            let time = |kernel: &crate::driver::Function, half: bool| {
+                let launch = |i: usize| {
+                    let c = decode_launch_config(k, n, 1, n).unwrap();
+                    let scales = if half {
+                        &mats[i].halves
+                    } else {
+                        &mats[i].widened
+                    };
+                    kernel
+                        .launch(
+                            c.grid,
+                            c.block,
+                            0,
+                            &[
+                                Arg::Ptr(&mats[i].codes),
+                                Arg::Ptr(scales),
+                                Arg::Ptr(&xc),
+                                Arg::Ptr(&xs),
+                                Arg::Ptr(&out),
+                                Arg::Ptr(&out),
+                                Arg::U32(k),
+                                Arg::U32(n),
+                                Arg::U32(1),
+                                Arg::U32(n),
+                            ],
+                            None,
+                        )
+                        .unwrap();
+                };
+                for i in 0..20 {
+                    launch(i % copies as usize);
+                }
+                card.synchronize().unwrap();
+                let start = std::time::Instant::now();
+                for i in 0..400 {
+                    launch(i % copies as usize);
+                }
+                card.synchronize().unwrap();
+                start.elapsed().as_secs_f64() * 1e6 / 400.0
+            };
+            let mut line = format!("diagnostic: {k} x {n} one row:");
+            for round in 0..2 {
+                let (wide, half) = (time(&kernels[0], false), time(&kernels[1], true));
+                let gb = |us: f64, block: u64| {
+                    (u64::from(k) * u64::from(n) * block / 32) as f64 / 1e3 / us
+                };
+                line += &format!(
+                    " [{round}] f32 scales {wide:.1} us ({:.0} GB/s), f16 scales {half:.1} us ({:.0} GB/s);",
+                    gb(wide, 36),
+                    gb(half, 34)
+                );
+            }
+            eprintln!("{line}");
         }
     }
 

@@ -629,3 +629,92 @@ fn a_replayed_stream_decode_step_answers_the_plain_steps_bits() {
         }
     }
 }
+
+/// **A diagnostic, not a gate: the decode graph's launch timed** (TF-P02-140). Qwen4-35B-A3B sealed as the host loads it;
+/// two seats written with a prompt of 1,000 tokens; then for one row and for two, four decode steps (the step buffers then
+/// hold a decode pass of that many rows) and the pass's graph retargeted and replayed 40 times, with and without
+/// `cuGraphUpload` after the update: the launch's host time, launch to the card's wait returned and the card's time of one
+/// replay queued behind another (its kernels alone), each a median; the first launch after the update apart; the upload
+/// call; the plain pass's launches. Printed, nothing held.
+#[test]
+#[ignore = "a GPU process, a diagnostic: opens card 0 and loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB)"]
+fn stream_decode_graph_launch_timing() {
+    const PROMPT: [usize; 8] = [128, 128, 128, 128, 128, 128, 128, 104];
+    const SEATS: usize = 2;
+    let prompt: usize = PROMPT.iter().sum();
+    with_sealed_qwen4(4_096, SEATS as u64, |served, model, vocabulary| {
+        let mut side = tenta_serving::side_rows::side_rows_of(model)
+            .expect("the side rows")
+            .expect("a qwen4exp model reads side rows");
+        let text = tokens(4_242, prompt + 16, vocabulary as u64);
+        served
+            .with(|model| {
+                for slot in 0..SEATS as u32 {
+                    let acquired = model.acquire_seat()?;
+                    model.reserve_seat(acquired.seat, (prompt + 16) as u64)?;
+                    let mut deciding = vec![0.0_f32; vocabulary];
+                    for chunk in &chunks_of(slot, &text, 0, &PROMPT, true, prompt) {
+                        let staged = side.stage(&keys_of(chunk)).expect("the word's side rows");
+                        model.stage_side_rows(0, staged.rows)?;
+                        if chunk.decides {
+                            model.prefill_rows(
+                                std::slice::from_ref(chunk),
+                                &mut [deciding.as_mut_slice()],
+                            )?;
+                        } else {
+                            model.prefill_rows(std::slice::from_ref(chunk), &mut [])?;
+                        }
+                        side.commit(staged.histories);
+                    }
+                }
+                let mut next = [prompt; SEATS];
+                for m in [1_usize, 2] {
+                    for _ in 0..4 {
+                        let steps: Vec<BatchedStepRepr> = (0..m as u32)
+                            .map(|slot| {
+                                let at = next[slot as usize];
+                                next[slot as usize] += 1;
+                                BatchedStepRepr {
+                                    struct_size: std::mem::size_of::<BatchedStepRepr>(),
+                                    slot,
+                                    token: text[at],
+                                    position: at as u64,
+                                }
+                            })
+                            .collect();
+                        let keys: Vec<SideRowKey> = steps
+                            .iter()
+                            .map(|step| SideRowKey {
+                                slot: step.slot,
+                                token: step.token,
+                                position: step.position,
+                            })
+                            .collect();
+                        let staged = side.stage(&keys).expect("the step's side rows");
+                        model.stage_side_rows(0, staged.rows)?;
+                        let mut presence = vec![0_u8; m];
+                        let mut rows = vec![vec![0.0_f32; vocabulary]; m];
+                        let mut into: Vec<&mut [f32]> =
+                            rows.iter_mut().map(Vec::as_mut_slice).collect();
+                        model.decode_rows(&steps, &mut presence, &mut into)?;
+                        side.commit(staged.histories);
+                    }
+                    for upload in [false, true] {
+                        let [first_host, first_wall, host, wall, card, upload_us, plain_host, plain_wall] = model
+                            .stream_engine()
+                            .time_decode_replays(m as u32, 40, upload)
+                            .expect("the replays");
+                        eprintln!(
+                            "decode graph timing m={m} upload={upload}: launch host {host:.0} us, launch to waited \
+                             {wall:.0} us, card {card:.0} us, waited less card {:.0} us; first after the update: host \
+                             {first_host:.0} us, waited {first_wall:.0} us; the upload call {upload_us:.0} us; the plain \
+                             launches host {plain_host:.0} us, waited {plain_wall:.0} us",
+                            wall - card
+                        );
+                    }
+                }
+                Ok(())
+            })
+            .expect("the timing runs");
+    });
+}

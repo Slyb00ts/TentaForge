@@ -32,6 +32,13 @@
 //! **Unlike vLLM's full graphs** a step is never padded to a captured batch size: a row count's order is its own (the
 //! products' tilings change with it), so each count of 1 to [`SLICED_DECODE_ROWS`] has its own graph and a padded row would
 //! change no bit only by a proof this engine does not have. There is no piecewise mode: the whole decode pass is one graph.
+//!
+//! **Why one graph, not pieces.** A steady replay's `cuGraphLaunch` takes 2 us of host time and the card starts within
+//! 1 to 9 us of it (Qwen4-35B-A3B, 1,254 nodes, on the GB10); the 823 us a launch nsys showed was its own
+//! `--cuda-graph-trace=node`. The same pass captured as 2, 4 and 8 graphs of consecutive layers launched back to back took
+//! 4, 7 and 15 us and ran no faster on the card, and their first launch after an update took 440 to 760 us of host time
+//! against one graph's 190 to 230 (`evidence/TF-P02-140/gb10-tenta-qwen4-decode-past-llamacpp-20261209.md`). A recorded graph is
+//! uploaded at its recording (`cuGraphUpload`), so the first step that replays it pays none of that.
 
 use super::step::PassShape;
 use super::{NvidiaStreamEngine, R, SLICED_DECODE_ROWS, StreamEngineShape};
@@ -245,12 +252,17 @@ impl NvidiaStreamEngine {
         if !self.graph_set.worth_capturing(&self._card, s.m)? {
             return Ok(false);
         }
-        match self.capture_decode(s)? {
-            Some(template) => self
-                .graph_set
-                .admit(&self._card, s.m, s.table_blocks, template),
-            None => Ok(false),
+        let Some(template) = self.capture_decode(s)? else {
+            return Ok(false);
+        };
+        let recorded = self
+            .graph_set
+            .admit(&self._card, s.m, s.table_blocks, template)?;
+        if recorded {
+            // its first launch then pays no upload (at the seal, every recorded count's first served step)
+            self.graph_set.upload(s.m, &self.stream).map_err(fail)?;
         }
+        Ok(recorded)
     }
 
     /// Captures the launches of decode pass `s` (nothing runs); `None` where the capture was skipped.
@@ -308,6 +320,75 @@ impl NvidiaStreamEngine {
     /// Turns the decode graphs off (every decode step its kernels directly) or back on.
     pub(crate) const fn set_decode_graphs(&mut self, on: bool) {
         self.graph_set.set_enabled(on);
+    }
+
+    /// **A diagnostic: the replay of the decode graph of `m` rows timed `reps` times** over the buffers the last decode
+    /// pass of `m` rows left, at the reach its graph holds (its replays write the same seats' state again, so the bits
+    /// after it are not a step's). The graph is retargeted to twice its reach and back first, as a served step's retarget
+    /// leaves it, and with `upload` uploaded (`cuGraphUpload`) after that update. Answers, in microseconds, `[the first
+    /// launch's host time, the first launch to the card's wait returned, then the medians of the launch's host time,
+    /// launch to the card's wait returned, the card's time of a replay queued behind another, then the upload call's host
+    /// time, the plain pass's launches' host time and their launch to the card's wait returned]`.
+    pub(crate) fn time_decode_replays(&mut self, m: u32, reps: usize, upload: bool) -> R<[f64; 8]> {
+        let reach = self
+            .graph_set
+            .recorded_grid(m)
+            .expect("a decode pass of m rows recorded its graph");
+        for at in [2 * reach, reach] {
+            let template = self
+                .capture_decode(&PassShape::decode(m, at))?
+                .expect("a capture");
+            self.graph_set.retarget(m, &template, at).map_err(fail)?;
+        }
+        let uploaded = std::time::Instant::now();
+        if upload {
+            self.graph_set.upload(m, &self.stream).map_err(fail)?;
+        }
+        let upload_us = uploaded.elapsed().as_secs_f64() * 1e6;
+        self.stream.synchronize().map_err(fail)?;
+        let (e0, e1) = (
+            self._card.create_event().map_err(fail)?,
+            self._card.create_event().map_err(fail)?,
+        );
+        let (mut host, mut wall, mut card) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..=reps {
+            let t0 = std::time::Instant::now();
+            assert!(self.graph_set.launch(m, &self.stream).map_err(fail)?);
+            let t1 = std::time::Instant::now();
+            self.stream.synchronize().map_err(fail)?;
+            let t2 = std::time::Instant::now();
+            host.push(t1.duration_since(t0).as_secs_f64() * 1e6);
+            wall.push(t2.duration_since(t0).as_secs_f64() * 1e6);
+            // the card's own time: a replay queued while the one before still runs
+            assert!(self.graph_set.launch(m, &self.stream).map_err(fail)?);
+            e0.record(Some(&self.stream)).map_err(fail)?;
+            assert!(self.graph_set.launch(m, &self.stream).map_err(fail)?);
+            e1.record(Some(&self.stream)).map_err(fail)?;
+            self.stream.synchronize().map_err(fail)?;
+            card.push(f64::from(e1.elapsed_ms_since(&e0).map_err(fail)?) * 1e3);
+        }
+        // the plain pass's launches, for reference
+        let t0 = std::time::Instant::now();
+        self.launches(&PassShape::decode(m, reach), true)?;
+        let plain_host = t0.elapsed().as_secs_f64() * 1e6;
+        self.stream.synchronize().map_err(fail)?;
+        let plain_wall = t0.elapsed().as_secs_f64() * 1e6;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let first = (host.remove(0), wall.remove(0));
+        card.remove(0);
+        Ok([
+            first.0,
+            first.1,
+            median(host),
+            median(wall),
+            median(card),
+            upload_us,
+            plain_host,
+            plain_wall,
+        ])
     }
 
     /// `(nodes, card bytes)` of every graph instantiated so far.

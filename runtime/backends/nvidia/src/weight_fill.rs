@@ -150,6 +150,43 @@ fn finite_halves(bytes: &[u8]) -> R<()> {
     Ok(())
 }
 
+/// **`Q8_0` blocks split into their codes and their scales' own `f16` bytes**, as the file stores them.
+fn split_q8_0_halves(blocks: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (mut codes, mut scales) = (
+        Vec::with_capacity(blocks.len() / 34 * 32),
+        Vec::with_capacity(blocks.len() / 34 * 2),
+    );
+    for block in blocks.as_chunks::<34>().0 {
+        scales.extend_from_slice(&block[..2]);
+        codes.extend_from_slice(&block[2..]);
+    }
+    (codes, scales)
+}
+
+/// **`f32` scales (little-endian bytes) narrowed back to the `f16` they were widened from**: a value no `f16` holds
+/// exactly refused (a `Q8_0` scale read whole was the file's `f16`, widened by the source).
+fn narrowed_halves(scales: &[u8]) -> R<Vec<u8>> {
+    let mut half = Vec::with_capacity(scales.len() / 2);
+    for word in scales.as_chunks::<4>().0 {
+        let value = f32::from_le_bytes(*word);
+        let wide = value.to_bits();
+        // a half's infinity or NaN widens to the same sign, an all-ones exponent and its payload thirteen bits up
+        let narrowed = if value.is_finite() {
+            crate::vision::f16_bits(value)
+        } else {
+            Some((((wide >> 16) & 0x8000) | 0x7c00 | ((wide & 0x007f_ffff) >> 13)) as u16)
+        };
+        let bits = narrowed
+            .filter(|bits| {
+                crate::emitter::kernels::attention::f16_bits_to_f32(*bits).to_bits()
+                    == value.to_bits()
+            })
+            .ok_or_else(|| EngineError(format!("a Q8_0 scale {value:e} that no f16 holds")))?;
+        half.extend_from_slice(&bits.to_le_bytes());
+    }
+    Ok(half)
+}
+
 /// `values` rounded to nearest-even half precision, a value a half cannot hold refused.
 fn half_of(values: &[f32]) -> R<Vec<u8>> {
     let mut half = Vec::with_capacity(values.len() * 2);
@@ -220,6 +257,10 @@ pub(crate) enum WeightForm {
     Nvfp4Tiles { k: u32 },
     /// `Q8_0` blocks split, the codes tile-major (`q8_gemm::q8_tile_major_repack`), the scales as `f32` rows.
     Q8Tiles { k: u32 },
+    /// `Q8_0` blocks split, the codes tile-major (`q8_gemm::q8_tile_major_repack`), the scales as the file's `f16` rows,
+    /// the same row-major layout as [`Self::Q8Tiles`]' at half the width (the Stream engine's products, whose kernels
+    /// widen each scale exactly: `q8_gemm`'s `_f16_scales` builders).
+    Q8HalfTiles { k: u32 },
     /// `Q8_0` blocks split, the codes as rows, the scales as `f32` rows (an embedding table).
     Q8Rows { k: u32 },
     /// FP8 codes tile-major (`q8_gemm::q8_tile_major_repack`); the row scales, one `f32` a row, arrive after the
@@ -273,7 +314,7 @@ impl WeightForm {
             Self::Q5kTiles { .. } => Some(176),
             Self::Q6kTiles { .. } | Self::Q6kInterleave { .. } => Some(210),
             Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some(136),
-            Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some(272),
+            Self::Q8Tiles { .. } | Self::Q8HalfTiles { .. } | Self::Q8Rows { .. } => Some(272),
             Self::Fp8Tiles { .. } => Some(256),
             Self::EncoderKquant { bits: 4, .. } => Some(144),
             Self::EncoderKquant { bits: 5, .. } => Some(176),
@@ -296,6 +337,7 @@ impl WeightForm {
             | Self::Mxfp4S8 { k }
             | Self::Nvfp4Tiles { k }
             | Self::Q8Tiles { k }
+            | Self::Q8HalfTiles { k }
             | Self::Q8Rows { k }
             | Self::Fp8Tiles { k }
             | Self::EncoderKquant { k, .. }
@@ -330,6 +372,7 @@ impl WeightForm {
             Self::Mxfp4Tiles { .. } | Self::Mxfp4S8 { .. } => Some((k / 2, k / 32)),
             Self::Nvfp4Tiles { .. } | Self::Q4_0Rows { .. } => Some((k / 2, k / 16)),
             Self::Q8Tiles { .. } | Self::Q8Rows { .. } => Some((k, k / 32 * 4)),
+            Self::Q8HalfTiles { .. } => Some((k, k / 32 * 2)),
             Self::Fp8Tiles { .. } => Some((k, 4)),
             Self::EncoderKquant { .. } | Self::Affine { .. } => Some((k, k / 32 * 4)),
             Self::AffinePacked { bits, .. } => Some((k * u64::from(bits) / 8, k / 64 * 4)),
@@ -384,6 +427,10 @@ impl WeightForm {
             Self::Q8Tiles { .. } => {
                 let (codes, scales) = split_q8_0(&rows);
                 (tiles(&codes), Some(f32_bytes(scales)), None)
+            }
+            Self::Q8HalfTiles { .. } => {
+                let (codes, scales) = split_q8_0_halves(&rows);
+                (tiles(&codes), Some(scales), None)
             }
             Self::Q8Rows { .. } => {
                 let (codes, scales) = split_q8_0(&rows);
@@ -563,7 +610,10 @@ impl UnitTransform {
                 // which is padded with zero rows to the tile (a matrix whose rows are not whole tiles, the gated
                 // residual's 260-row `down_inject`: its last run, since the padded rows' place is where a next run
                 // would begin, which the destination then refuses as out of order)
-                let pads = matches!(self.product, WeightForm::Q8Tiles { .. });
+                let pads = matches!(
+                    self.product,
+                    WeightForm::Q8Tiles { .. } | WeightForm::Q8HalfTiles { .. }
+                );
                 if !at.is_multiple_of(unit) || !length.is_multiple_of(if pads { row } else { unit })
                 {
                     return Err(EngineError(format!(
@@ -1340,6 +1390,13 @@ impl Destination {
                         borrowed(scale),
                         None,
                     ),
+                    WeightForm::Q8HalfTiles { .. } => (
+                        Cow::Owned(q8_gemm::q8_tile_major_repack(data, n, k)),
+                        Some(Cow::Owned(narrowed_halves(scale).map_err(|error| {
+                            EngineError(format!("{name}: {}", error.0))
+                        })?)),
+                        None,
+                    ),
                     WeightForm::Q8Rows { .. } => {
                         (Cow::Borrowed(data.as_slice()), borrowed(scale), None)
                     }
@@ -2019,6 +2076,25 @@ mod tests {
         assert_eq!(strided_pieces(strided(2), 6, 3), None);
     }
 
+    /// **A `Q8_0` source's widened scales narrow back to the file's own halves**: every finite half (normal, subnormal,
+    /// both zeros) and the infinities come back bit for bit, and a scale no half holds is refused.
+    ///
+    /// **Mutation.** Round instead of refusing: `1 + 2^-12` narrows to `1`.
+    #[test]
+    fn a_q8_sources_widened_scales_narrow_back_to_the_files_halves() {
+        let halves: Vec<u16> = (0..=u16::MAX)
+            .filter(|bits| bits & 0x7c00 != 0x7c00 || bits & 0x03ff == 0)
+            .collect();
+        let widened: Vec<u8> = halves
+            .iter()
+            .flat_map(|bits| crate::loader::f16_value(*bits).to_le_bytes())
+            .collect();
+        let narrowed = narrowed_halves(&widened).expect("every half");
+        let want: Vec<u8> = halves.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+        assert_eq!(narrowed, want);
+        assert!(narrowed_halves(&(1.0_f32 + 2f32.powi(-12)).to_le_bytes()).is_err());
+    }
+
     /// The whole tensor's codes and scales in `form`, as the engines' whole road writes them from a source read whole.
     fn whole_of(form: WeightForm, blocks: &[u8], n: usize) -> (Vec<u8>, Vec<u8>) {
         let k = form.k() as usize;
@@ -2043,6 +2119,11 @@ mod tests {
                     q8_gemm::q8_tile_major_repack(&codes, n, k),
                     f32_bytes(scales),
                 )
+            }
+            WeightForm::Q8HalfTiles { .. } => {
+                // the file's own scale bytes
+                let (codes, halves) = split_q8_0_halves(blocks);
+                (q8_gemm::q8_tile_major_repack(&codes, n, k), halves)
             }
             WeightForm::Q8Rows { .. } => {
                 let (codes, scales) = split_q8_0(blocks);
@@ -2113,6 +2194,7 @@ mod tests {
             WeightForm::Mxfp4S8 { k: 512 },
             WeightForm::Nvfp4Tiles { k: 512 },
             WeightForm::Q8Tiles { k: 512 },
+            WeightForm::Q8HalfTiles { k: 512 },
             WeightForm::Q8Rows { k: 512 },
             WeightForm::Q4_0Rows { k: 512 },
             WeightForm::Fp8Tiles { k: 512 },
