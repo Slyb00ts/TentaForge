@@ -10053,6 +10053,12 @@ impl RowVa {
         Self(table + mapped.at() as u64)
     }
 
+    /// **A ring row of the drafter's sliding layers** (`tenta_pool_runtime::draft_contexts::WindowRow`): built only from
+    /// the row a seat's ring answers, the way [`Self::mapped`] is built only from a mapping.
+    pub(crate) fn window(table: u64, row: tenta_pool_runtime::draft_contexts::WindowRow) -> Self {
+        Self(table + row.at() as u64)
+    }
+
     /// **A ring row** (the streamed KV ring's table, `kv_ring`): built only from the [`StagedRow`] a
     /// ring table answers, the way [`Self::mapped`] is built only from a mapping.
     ///
