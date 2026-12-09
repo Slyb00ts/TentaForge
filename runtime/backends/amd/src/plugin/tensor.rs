@@ -3153,14 +3153,24 @@ mod dense_rehearsal_tests {
         let takes = &chunk[chunk
             .find("pub(crate) fn pass_takes_room(")
             .expect("the reading")..];
-        let takes = &takes[..takes.find("blocks > room }").expect("its end")];
-        assert!(takes.contains("if !self.pool.table.has_store() { return false; }"));
-        assert!(takes.contains(
-            "match self.pool.table.writes_below_the_card(seat, base) { Ok(writes) if writes == \
+        let takes = &takes[..takes
+            .find("pub(crate) fn settle_spill_jobs(")
+            .expect("its end")];
+        assert!(takes.contains("self.pool.lanes.pass_takes_room(&self.pool.table, rows)"));
+        let lanes = squeeze(include_str!(
+            "../../../../crates/pool-runtime/src/seat_lanes.rs"
+        ));
+        let shared = &lanes[lanes
+            .find("pub fn pass_takes_room(")
+            .expect("the shared reading")..];
+        let shared = &shared[..shared.find("blocks > room }").expect("its end")];
+        assert!(shared.contains("if !table.has_store() { return false; }"));
+        assert!(shared.contains(
+            "match table.writes_below_the_card(region, base) { Ok(writes) if writes == \
              tenta_cache::WritesBelow::default() => {} _ => return true, }"
         ));
-        assert!(takes.contains(
-            "blocks = blocks.saturating_add(reach.div_ceil(KV_BLOCK_POSITIONS).saturating_sub(held)); \
+        assert!(shared.contains(
+            "blocks = blocks.saturating_add(reach.div_ceil(self.block).saturating_sub(held)); \
              room = room.min(free);"
         ));
     }

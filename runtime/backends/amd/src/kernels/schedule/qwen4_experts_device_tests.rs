@@ -166,6 +166,7 @@ fn qwen4_one_row_experts_answer_the_gather_roads_bits() {
                 hidden: outputs[road].va(),
                 residual: Some(residual.va()),
                 flat_half: fused.then(|| flat_half.va()),
+                pair_tiles: false,
                 shared_logit: Some(SharedRouter {
                     logit: logits[road].va(),
                     partials: partials[road].va(),

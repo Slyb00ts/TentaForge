@@ -1280,3 +1280,78 @@ fn room_road_a_ring_maps_beside_its_own_seats_other_rings() {
         }
     }
 }
+
+/// **A pass's room is read lane by lane** (`SeatLanes::pass_takes_room`; AMD's Gemma 4 31B of 2026-12-09: the chain's
+/// check read a seat's first lane, a sliding ring of its window alone, as the seat from position zero, so beside a
+/// cached prefix every one-row step of a 63K request was refused its chain). A Gemma 4 seat written to 60,000 positions
+/// over a card whose free blocks are far fewer than its blocks: its next step takes no room, read lane by lane, where
+/// its ring region read from position zero lacks every block; a step a lane cannot map is still one that takes room. One
+/// lane reads as the seat from zero.
+///
+/// **Mutation caught:** a row read as its seat's first region from position zero (the step after 60,000 takes room).
+#[test]
+fn room_road_a_pass_reads_its_room_lane_by_lane() {
+    let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+        .expect("the closed shapes")
+        .remove(3);
+    let rows = crate::KvRows::of(&shape).expect("rows").lanes();
+    let (block, total, written) = (16, 65_536, 60_000);
+    let mut lanes = SeatLanes::of(&rows, block, 2, 256).expect("lanes");
+    let full = (0..lanes.lanes())
+        .filter(|&lane| lanes.window(lane).is_none())
+        .count();
+    let geometry = CacheGeometry::new(total, lanes.regions(), 8, block).expect("a geometry");
+    // the seat's full lanes through `total` and its rings, and 64 blocks to spare
+    let rings: usize = {
+        let mut probe = BlockTable::pooled(geometry, 60_000).expect("a pool");
+        lanes.hold_rings(&mut probe).expect("rings");
+        lanes.reserve(&mut probe, 0, total).expect("promised");
+        (0..lanes.lanes())
+            .filter(|&lane| lanes.window(lane).is_some())
+            .map(|lane| probe.promised(lanes.region(0, lane)).expect("promised"))
+            .sum()
+    };
+    let mut table =
+        BlockTable::pooled(geometry, 2 * rings + full * (total / block) + 64).expect("a pool");
+    table.add_store(full * total / block).expect("a store");
+    lanes.hold_rings(&mut table).expect("rings");
+    lanes.reserve(&mut table, 0, total).expect("promised");
+    let mut at = 0;
+    while at < written {
+        let reach = (at + 256).min(written);
+        lanes.map_and_rows(&mut table, 0, reach).expect("mapped");
+        let mark = lanes.mark(0, reach, reach);
+        lanes.commit(&mut table, mark).expect("committed");
+        at = reach;
+    }
+    let ring = lanes.region(0, 0);
+    assert!(lanes.window(0).is_some(), "the first lane is a ring");
+    let table = KvTable::Whole(table);
+    let (held, free) = (
+        table.held(ring).expect("held"),
+        table.mapping_room(ring).expect("room"),
+    );
+    assert!(
+        (written + 1).div_ceil(block) - held > free,
+        "the ring read from position zero lacks more blocks ({held} held) than the card has free ({free})"
+    );
+    assert!(
+        !lanes.pass_takes_room(&table, &[(0, written, written + 1)]),
+        "the next step of a seat its card holds takes no room"
+    );
+    assert!(
+        lanes.pass_takes_room(&table, &[(1, 0, total)]),
+        "a seat whose full lanes the card cannot map takes room"
+    );
+    // one lane: the seat from zero
+    let one = SeatLanes::one(1, block);
+    let geometry = CacheGeometry::new(4_096, 1, 8, block).expect("a geometry");
+    let mut table = BlockTable::pooled(geometry, 128).expect("a pool");
+    table.add_store(256).expect("a store");
+    one.reserve(&mut table, 0, 4_096).expect("promised");
+    one.map_and_rows(&mut table, 0, 1_024).expect("mapped");
+    let table = KvTable::Whole(table);
+    assert!(!one.pass_takes_room(&table, &[(0, 1_024, 1_025)]));
+    assert!(!one.pass_takes_room(&table, &[(0, 1_024, 2_048)]));
+    assert!(one.pass_takes_room(&table, &[(0, 1_024, 4_096)]));
+}

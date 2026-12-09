@@ -23,6 +23,7 @@
 //! zero, and every call is the table's own call, so its table is byte for byte what it was.
 
 use tenta_cache::capacity::MappedRow;
+use tenta_cache::kv_table::KvTable;
 use tenta_cache::{BlockTable, CapacityRefusal, CapacityResult};
 
 use crate::kv_rows::KvLanes;
@@ -788,6 +789,44 @@ impl SeatLanes {
             })
             .collect();
         table.map_and_rows(&maps)
+    }
+
+    /// **Whether a pass over `rows` (each a seat, the position its rows begin at and the position they reach) may be
+    /// refused for room on `table`'s card**: never without a store, whose mappings the host's promise holds; with one,
+    /// where the write's word has something to do for a lane (a block from its rows' first position on lies below the
+    /// card or is leaving it) or where the blocks the lanes still lack pass the card's free blocks any of them may map now.
+    /// **Each lane by its own region and its own first position** ([`Self::lane_regions`], as the room road reads them;
+    /// one lane: the seat from zero): a Gemma 4 seat's first region is a sliding lane's ring, which holds its window
+    /// alone, and read as the seat from position zero it lacked every block of the prompt, so beside a cached prefix's
+    /// blocks each step of a 63K request was refused its chain and ran unchained, 3 to 6 % slower than with the cache off
+    /// (AMD, 2026-12-09). A table it cannot read answers that the pass may be refused.
+    #[must_use]
+    pub fn pass_takes_room(&self, table: &KvTable, rows: &[(usize, usize, usize)]) -> bool {
+        if !table.has_store() {
+            return false;
+        }
+        let mut blocks = 0_usize;
+        let mut room = usize::MAX;
+        for &(seat, base, reach) in rows {
+            if self.check(seat).is_err() {
+                return true;
+            }
+            for (region, first) in self.lane_regions(seat) {
+                let (base, reach) = (base.saturating_sub(first), reach.saturating_sub(first));
+                let (Ok(held), Ok(free)) = (table.held(region), table.mapping_room(region)) else {
+                    return true;
+                };
+                // (the write's word's own first reading: nothing below the card from the base on is nothing for it to
+                // cut or fill)
+                match table.writes_below_the_card(region, base) {
+                    Ok(writes) if writes == tenta_cache::WritesBelow::default() => {}
+                    _ => return true,
+                }
+                blocks = blocks.saturating_add(reach.div_ceil(self.block).saturating_sub(held));
+                room = room.min(free);
+            }
+        }
+        blocks > room
     }
 
     /// **One past the last block a seat holds**, counted from position zero: its first lane's head and row. Every lane

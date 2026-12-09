@@ -288,7 +288,8 @@ pub fn write_experts(format: Format) -> String {
 /// row, so a row's answer is its column's bits in either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlatExperts {
-    /// The gate and the up products of the tile's expert over the input's flat half (no gather), then
+    /// The gate and the up products of the tile's expert over its row's flat half (no gather: tile `t` is the pass's
+    /// pair `t`, so row `t / 8`'s half row at `0x98` bytes a row), then
     /// `half(silu(gate) · up)` in `SiluHalf`'s operations and order, stored as the down product's flat half of the
     /// tile (`0x9c` the bytes a tile's half row takes): the up plane at `0x90`.
     Glu,
@@ -318,6 +319,10 @@ pub(crate) fn write_experts_flat(form: FlatExperts) -> String {
 /// answers thirty-two rows and the grid twice the tile product's (a one-row step's expert products are latency, not
 /// bytes in flight); a row's arithmetic is its own row tile's whatever tiles share the wave.
 pub const EXPERT_FLAT_ROW_TILES: usize = 1;
+
+/// **The pairs of a row in the one-row experts' forms** (the router's top eight): the host lays a pass of a few rows
+/// out a pair a tile, row-major, so tile `t` is row `t / 8`'s pair `t % 8` (one row's tiles are its eight pairs).
+pub const EXPERT_PAIRS_A_ROW: usize = 8;
 
 /// Rows one workgroup of the one-row experts' forms answers: its two waves' row tiles.
 pub(crate) const EXPERT_FLAT_GROUP_ROWS: usize = 16 * EXPERT_FLAT_ROW_TILES * FLAT_WAVES;
@@ -581,12 +586,25 @@ fn write_format_columned(
     if experts {
         expert_plane(&mut out);
     }
-    if flat_experts.is_some() {
+    if glu {
+        out.comment("the tile's row's half row in: base + (tile / eight) * bytes (a pair a tile, eight a row)");
+        out.line(&format!(
+            "s_lshr_b32 s42, s15, {}",
+            EXPERT_PAIRS_A_ROW.trailing_zeros()
+        ));
+        out.line("s_mul_hi_u32 s43, s42, s40");
+        out.line("s_mul_i32 s42, s42, s40");
+        out.line("s_add_u32 s8, s8, s42");
+        out.line("s_addc_u32 s9, s9, s43");
+        out.comment("the tile's own half row out: base + tile * bytes");
+    } else if flat_experts.is_some() {
         out.comment("the tile's own half row in and out: base + tile * bytes");
         out.line("s_mul_i32 s42, s15, s40");
         out.line("s_mul_hi_u32 s43, s15, s40");
         out.line("s_add_u32 s8, s8, s42");
         out.line("s_addc_u32 s9, s9, s43");
+    }
+    if flat_experts.is_some() {
         out.line("s_mul_i32 s42, s15, s41");
         out.line("s_mul_hi_u32 s43, s15, s41");
         out.line("s_add_u32 s4, s4, s42");
@@ -1574,9 +1592,10 @@ fn write_format_columned(
 /// **The combine, run by the last wave to store a row group of the one-row down product** (the decode fusion
 /// series): `MoeCombine`'s arithmetic over the group's thirty-two elements, so the combine's own dispatch is gone.
 ///
-/// Kernarg (zero at `0x38`: no combine): `0x38` the row out, `0x40` the residual row, `0x48` the routes, `0x50` the
-/// places, `0x58` a counter a row group (zero between steps, set back by the wave that combines), `0x60` the width
-/// `n`, `0x64` the tiles that store (the row's experts). Every wave of every tile stores its sixteen rows, waits for
+/// Kernarg (zero at `0x38`: no combine): `0x38` the first row out, `0x40` the first residual row, `0x48` the routes,
+/// `0x50` the places, `0x58` a counter a row group of each row (zero between steps, set back by the wave that
+/// combines), `0x60` the width `n`, `0x64` the tiles that store a row (its experts, a power of two). Tile `t` belongs
+/// to row `t / tiles` ([`EXPERT_PAIRS_A_ROW`]'s layout), whose rows out and in, route, places and counters are its own. Every wave of every tile stores its sixteen rows, waits for
 /// them and announces itself through the group's device-scope counter; the one that finds it was the last of
 /// `tiles · waves` reads the eight experts' rows back from the level-two cache and writes, an element a lane,
 /// `x + ((((+0 + f32(w0 · y0)) + f32(w1 · y1)) + …)` over the row's slots in their order (ascending expert, the
@@ -1590,10 +1609,38 @@ fn combine_after_down(out: &mut Source) {
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_eq_u64 s[48:49], 0");
     out.line("s_cbranch_scc1 .Lcombined");
+    out.comment("the tile's row r = tile / tiles a row: its route (64 bytes a row), places (32), rows out and in (4 n)");
+    out.line("s_ff1_i32_b32 s77, s59");
+    out.line("s_lshr_b32 s76, s15, s77");
+    out.line(&format!(
+        "s_lshl_b32 s77, s76, {}",
+        (2 * EXPERT_PAIRS_A_ROW * 4).trailing_zeros()
+    ));
+    out.line("s_add_u32 s52, s52, s77");
+    out.line("s_addc_u32 s53, s53, 0");
+    out.line(&format!(
+        "s_lshl_b32 s77, s76, {}",
+        (EXPERT_PAIRS_A_ROW * 4).trailing_zeros()
+    ));
+    out.line("s_add_u32 s54, s54, s77");
+    out.line("s_addc_u32 s55, s55, 0");
+    out.line("s_mul_i32 s77, s76, s58");
+    out.line("s_lshl_b32 s77, s77, 2");
+    out.line("s_add_u32 s48, s48, s77");
+    out.line("s_addc_u32 s49, s49, 0");
+    out.line("s_add_u32 s50, s50, s77");
+    out.line("s_addc_u32 s51, s51, 0");
+    out.comment("its counter: row r's row group, n / 32 groups a row");
+    out.line(&format!(
+        "s_lshr_b32 s77, s58, {}",
+        EXPERT_FLAT_GROUP_ROWS.trailing_zeros()
+    ));
+    out.line("s_mul_i32 s77, s77, s76");
+    out.line("s_add_u32 s77, s77, s16");
     out.comment("this wave's rows are in the level-two cache before it announces itself");
     out.line("s_wait_storecnt 0x0");
     out.line("s_mov_b32 exec_lo, 1");
-    out.line("s_lshl_b32 s76, s16, 2");
+    out.line("s_lshl_b32 s76, s77, 2");
     out.line("v_mov_b32 v1, s76");
     out.line("v_mov_b32 v3, 1");
     out.line("global_atomic_add_u32 v2, v1, v3, s[56:57] th:TH_ATOMIC_RETURN scope:SCOPE_DEV");

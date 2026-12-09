@@ -42,11 +42,13 @@
         s_mul_hi_u32 s37, s35, s34
         s_add_u32 s6, s6, s36
         s_addc_u32 s7, s7, s37
-        // the tile's own half row in and out: base + tile * bytes
-        s_mul_i32 s42, s15, s40
-        s_mul_hi_u32 s43, s15, s40
+        // the tile's row's half row in: base + (tile / eight) * bytes (a pair a tile, eight a row)
+        s_lshr_b32 s42, s15, 3
+        s_mul_hi_u32 s43, s42, s40
+        s_mul_i32 s42, s42, s40
         s_add_u32 s8, s8, s42
         s_addc_u32 s9, s9, s43
+        // the tile's own half row out: base + tile * bytes
         s_mul_i32 s42, s15, s41
         s_mul_hi_u32 s43, s15, s41
         s_add_u32 s4, s4, s42

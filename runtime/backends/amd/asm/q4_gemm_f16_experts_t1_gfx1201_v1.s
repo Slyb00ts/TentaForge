@@ -1051,10 +1051,29 @@
         s_wait_kmcnt 0x0
         s_cmp_eq_u64 s[48:49], 0
         s_cbranch_scc1 .Lcombined
+        // the tile's row r = tile / tiles a row: its route (64 bytes a row), places (32), rows out and in (4 n)
+        s_ff1_i32_b32 s77, s59
+        s_lshr_b32 s76, s15, s77
+        s_lshl_b32 s77, s76, 6
+        s_add_u32 s52, s52, s77
+        s_addc_u32 s53, s53, 0
+        s_lshl_b32 s77, s76, 5
+        s_add_u32 s54, s54, s77
+        s_addc_u32 s55, s55, 0
+        s_mul_i32 s77, s76, s58
+        s_lshl_b32 s77, s77, 2
+        s_add_u32 s48, s48, s77
+        s_addc_u32 s49, s49, 0
+        s_add_u32 s50, s50, s77
+        s_addc_u32 s51, s51, 0
+        // its counter: row r's row group, n / 32 groups a row
+        s_lshr_b32 s77, s58, 5
+        s_mul_i32 s77, s77, s76
+        s_add_u32 s77, s77, s16
         // this wave's rows are in the level-two cache before it announces itself
         s_wait_storecnt 0x0
         s_mov_b32 exec_lo, 1
-        s_lshl_b32 s76, s16, 2
+        s_lshl_b32 s76, s77, 2
         v_mov_b32 v1, s76
         v_mov_b32 v3, 1
         global_atomic_add_u32 v2, v1, v3, s[56:57] th:TH_ATOMIC_RETURN scope:SCOPE_DEV

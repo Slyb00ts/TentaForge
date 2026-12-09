@@ -3360,6 +3360,7 @@ impl TensorStep {
                 hidden: self.partial,
                 residual: Some(self.zeros),
                 flat_half: None,
+                pair_tiles: false,
                 router,
                 // every share is an address of its own, read from a base of zero
                 planes: [shard.gate.offset, shard.up.offset, shard.down.offset],

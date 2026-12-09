@@ -805,15 +805,21 @@ fn one_row_sort_chosen(out: &mut Source) {
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_eq_u64 s[80:81], 0");
     out.line("s_cbranch_scc1 .Lchosen_done");
-    out.line("v_lshlrev_b32 v63, 2, v27");
+    out.comment("the pair p = row * 8 + slot is tile p (a pair a tile, row-major)");
+    out.line(&format!(
+        "s_lshl_b32 s89, s16, {}",
+        ROUTE_TOP_K.trailing_zeros()
+    ));
+    out.line("v_add_nc_u32 v66, s89, v27");
+    out.line("v_lshlrev_b32 v63, 2, v66");
     out.line("global_store_dword v63, v0, s[80:81]");
     out.line(&format!(
-        "v_lshlrev_b32 v64, {}, v27",
+        "v_lshlrev_b32 v64, {}, v66",
         EXPERT_TILE_ROWS.trailing_zeros()
     ));
     out.line("global_store_dword v63, v64, s[84:85]");
     out.line("v_lshlrev_b32 v65, 2, v64");
-    out.line("global_store_dword v65, v27, s[82:83]");
+    out.line("global_store_dword v65, v66, s[82:83]");
 }
 
 /// [`one_row_sort_chosen`]'s other words, by every lane: the counts, the table past the chosen and the padding rows.
@@ -824,14 +830,20 @@ fn one_row_sort_rest(out: &mut Source, experts: usize) {
     out.line("s_wait_kmcnt 0x0");
     out.line("s_cmp_eq_u64 s[80:81], 0");
     out.line("s_cbranch_scc1 .Lsorted");
-    out.comment("an expert's count: one where chosen (its rank below eight), zero elsewhere");
+    out.comment("an expert's count: one where chosen (its rank below eight), zero elsewhere; no counts at zero (a pass");
+    out.comment(
+        "of several rows, each row's workgroup laying out its own pairs, writes only those)",
+    );
+    out.line("v_lshlrev_b32 v61, 2, v0");
+    out.line("s_cmp_eq_u64 s[86:87], 0");
+    out.line("s_cbranch_scc1 .Lcounted");
     out.line(&format!("v_cmp_gt_u32 vcc_lo, {experts}, v0"));
     out.line("s_and_saveexec_b32 s31, vcc_lo");
     out.line(&format!("v_cmp_gt_u32 vcc_lo, {ROUTE_TOP_K}, v23"));
     out.line("v_cndmask_b32_e64 v60, 0, 1, vcc_lo");
-    out.line("v_lshlrev_b32 v61, 2, v0");
     out.line("global_store_dword v61, v60, s[86:87]");
     out.line("s_mov_b32 exec_lo, s31");
+    out.label(".Lcounted");
     out.comment("the table past the eight chosen tiles empty, to its length");
     out.line("v_mov_b32 v62, -1");
     out.line(&format!("v_cmp_le_u32 vcc_lo, {ROUTE_TOP_K}, v0"));

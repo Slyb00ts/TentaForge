@@ -53,6 +53,12 @@ const Q4_PRODUCT_ROWS: usize = 64;
 /// Rows of one workgroup of the one-row `Q4_K` expert forms (`Q4GemmF16ExpertsGluT1`, `Q4GemmF16ExpertsT1`): two waves of
 /// one row tile (`kernel-forge`'s `gemm_q4::EXPERT_FLAT_GROUP_ROWS`).
 const Q4_ONE_ROW_PRODUCT_ROWS: usize = 32;
+/// **The most rows a pass runs over the one-row expert forms a pair a tile** (`kernel-forge`'s
+/// `gemm_q4::EXPERT_PAIRS_A_ROW` layout): a step of up to eight rows reads each of its pairs' planes with the one-row
+/// walk, which answers a pair's row bit for bit as the sixteen-row tile does, rather than the tile road's sort, gather
+/// and sixteen-row tiles (eight rows' 64 pairs over 256 experts fill a tile one or two rows deep). The combine counters
+/// of [`routed_working_bytes`] are cut for this many rows.
+const PAIR_ROWS: usize = 8;
 
 /// **The rows the routed block's buffers are cut for**: a prompt pass runs the block in sub-passes
 /// of [`crate::kernels::working::CHUNK_TOKENS`] rows (so a pass of 8,192 rows does not cut a
@@ -120,8 +126,9 @@ pub(crate) fn routed_working_bytes(moe: &MoeShape, hidden: usize, rows: usize) -
         tiles * 4,
         sorted * 4,
         rows * k * 4,
-        // an expert's count, then the one-row down product's combine counters (a word a row group, [`combine_counters`])
-        (experts + hidden / Q4_ONE_ROW_PRODUCT_ROWS) * 4,
+        // an expert's count, then the one-row down product's combine counters (a word a row group of each of up to
+        // [`PAIR_ROWS`] rows, [`combine_counters`])
+        (experts + PAIR_ROWS * hidden / Q4_ONE_ROW_PRODUCT_ROWS) * 4,
         sorted * hidden * 2,
         sorted * width * 4,
         sorted * width * 4,
@@ -324,6 +331,10 @@ pub(super) struct RoutedAddresses {
     /// **The normalized row's flat half** (`half_flat`'s order), where a one-row pass's stages wrote it: the one-row
     /// experts' products read it in place of a gathered tile ([`one_row_experts`]). `None` gathers.
     pub(super) flat_half: Option<u64>,
+    /// **A pass of several rows (up to [`PAIR_ROWS`]) may run its experts a pair a tile** ([`one_row_experts`]): its
+    /// route lays the pairs out and its rows' flat half is converted into the gather's buffer in place of the gather.
+    /// A function of the engine, never of the routing: every pass of the engine up to the bound takes it.
+    pub(super) pair_tiles: bool,
     /// **Row zero of the shared expert's gate logit** (`f32`, one a row) and of the router's partials
     /// ([`ROUTE_E256_PARTIAL_BYTES`] a row), where the router scores it (a routed-stream model's router of 256 experts,
     /// its row past the last expert the shared gate, ADR-0068); `None` scores none.
@@ -386,12 +397,13 @@ fn experts_dispatch(
     }
 }
 
-/// **The gate-and-up and down products of a one-row sub-pass** (the decode fusion series), where every expert plane is
-/// `Q4_K` and the gate and up planes are one size: `Q4GemmF16ExpertsGluT1` reads the row's flat half `flat_half` (no
-/// gather) and writes each tile's `half(silu(gate) · up)` as the down product's flat half (`SiluHalf` gone), and
-/// `Q4GemmF16ExpertsT1` reads each tile's own. Column zero of a tile is its one row in both and in the sixteen-token
-/// tile, so the down product's rows are that tile's bits (`qwen4_experts_device_tests` holds both against the gather,
-/// the tile products and `SiluHalf`).
+/// **The gate-and-up and down products of a sub-pass of up to [`PAIR_ROWS`] rows, a pair a tile** (the decode fusion
+/// series), where every expert plane is `Q4_K` and the gate and up planes are one size: tile `t` is pair `t` (row
+/// `t / 8`, as the route laid it out), `Q4GemmF16ExpertsGluT1` reads its row's flat half at `flat_half` (no gather) and
+/// writes the tile's `half(silu(gate) · up)` as the down product's flat half (`SiluHalf` gone), and
+/// `Q4GemmF16ExpertsT1` reads each tile's own and combines each row's eight into the residual. Column zero of a tile is
+/// its one row in both and in the sixteen-token tile, so a row's answer is that tile's bits alone and beside any rows
+/// (`qwen4_experts_device_tests` holds both against the gather, the tile products and `SiluHalf`).
 #[allow(clippy::too_many_arguments)]
 fn one_row_experts(
     layer: &RoutedLayer,
@@ -399,8 +411,8 @@ fn one_row_experts(
     buffers: &RoutedBufferAddresses,
     at: &RoutedAddresses,
     flat_half: u64,
-    filled: usize,
-    // the row the combine writes and the residual it adds to, and the model's width
+    rows: usize,
+    // the first row the combine writes and the first residual it adds to, and the model's width
     combine: (u64, u64),
     hidden: usize,
 ) -> Option<[Dispatch; 2]> {
@@ -410,9 +422,11 @@ fn one_row_experts(
         || gate.rows != up.rows
         || gate.columns != up.columns
         || layer.gate_plane_bytes != layer.up_plane_bytes
+        || rows > PAIR_ROWS
     {
         return None;
     }
+    let pairs = rows * layer.top_k;
     let half_row = (layer.width * 2) as u64;
     let mut fused = experts_dispatch(
         gate,
@@ -420,21 +434,24 @@ fn one_row_experts(
         at.planes[0],
         buffers.activated,
         flat_half,
-        (filled, buffers.tiles),
+        (pairs, buffers.tiles),
         true,
         true,
     );
     fused.program = Program::Q4GemmF16ExpertsGluT1;
-    fused
-        .arguments
-        .extend([(144, at.planes[1]), (152, 0), (156, half_row)]);
+    // a row's flat half in (the tile's row's), a tile's half row out
+    fused.arguments.extend([
+        (144, at.planes[1]),
+        (152, (hidden * 2) as u64),
+        (156, half_row),
+    ]);
     let mut product = experts_dispatch(
         down,
         layer.down_plane_bytes,
         at.planes[2],
         buffers.experts,
         buffers.activated,
-        (filled, buffers.tiles),
+        (pairs, buffers.tiles),
         true,
         true,
     );
@@ -458,8 +475,8 @@ fn one_row_experts(
     Some([fused, product])
 }
 
-/// **The one-row down product's combine counters**: a word a row group past the experts' counts in the counts
-/// buffer ([`routed_working_bytes`]), zero between steps (the wave that combines a group sets its word back).
+/// **The one-row down product's combine counters**: a word a row group of each row past the experts' counts in the
+/// counts buffer ([`routed_working_bytes`]), zero between steps (the wave that combines a group sets its word back).
 const fn combine_counters(buffers: &RoutedBufferAddresses, layer: &RoutedLayer) -> u64 {
     buffers.counts + (layer.experts * 4) as u64
 }
@@ -537,19 +554,41 @@ pub(super) fn routed_block(
             }
             None => (Program::MoeRoute, Program::MoeGroup, 1),
         };
+        // **A pass of up to [`PAIR_ROWS`] rows of the stream's router runs its experts a pair a tile**
+        // ([`one_row_experts`]): one row reads the flat half its stages wrote, several rows a flat half converted into
+        // the gather's buffer (no pair reads another row's)
+        let routes_itself =
+            route_program == Program::MoeRouteE256Shared && first == 0 && layer.normalise;
+        let pair_input = match rows {
+            1 => at.flat_half,
+            _ if at.pair_tiles => Some(buffers.gathered),
+            _ => None,
+        };
+        let one_row = pair_input.filter(|_| routes_itself).and_then(|flat_half| {
+            one_row_experts(
+                layer,
+                planes,
+                &buffers,
+                &at,
+                flat_half,
+                rows,
+                (row_at(at.hidden), row_at(at.residual.unwrap_or(at.hidden))),
+                hidden,
+            )
+        });
         // **A one-row pass's route writes its sort** (`kernel-forge`'s `moe::one_row_sort_chosen`): its slots are its
-        // experts in ascending index, so the tiles, the places and the padding are the sort's words without it
-        let sorts_itself = route_program == Program::MoeRouteE256Shared
-            && rows == 1
-            && first == 0
-            && layer.normalise;
+        // experts in ascending index, so the tiles, the places and the padding are the sort's words without it; a pass
+        // of several rows a pair a tile has each row's workgroup lay out its own pairs (row-major), and no counts or
+        // padding (nothing on that road reads them)
+        let sorts_itself = routes_itself && (rows == 1 || one_row.is_some());
         if sorts_itself {
+            let several = rows > 1;
             route.extend([
                 (0x40, buffers.tiles),
                 (0x48, buffers.slots),
                 (0x50, buffers.places),
-                (0x58, buffers.counts),
-                (0x60, tiles as u64),
+                (0x58, if several { 0 } else { buffers.counts }),
+                (0x60, if several { 0 } else { tiles as u64 }),
             ]);
         }
         plan.push(Dispatch {
@@ -574,21 +613,16 @@ pub(super) fn routed_block(
                 ],
             });
         }
-        let one_row = at
-            .flat_half
-            .filter(|_| rows == 1 && first == 0)
-            .and_then(|flat_half| {
-                one_row_experts(
-                    layer,
-                    planes,
-                    &buffers,
-                    &at,
-                    flat_half,
-                    filled,
-                    (row_at(at.hidden), row_at(at.residual.unwrap_or(at.hidden))),
-                    hidden,
-                )
+        if one_row.is_some() && rows > 1 {
+            // the rows' flat half, as one row's stages write it: `half_flat` over the rows as one row of them all
+            let elements = rows * hidden;
+            plan.push(Dispatch {
+                program: Program::HalfFlat,
+                barrier: true,
+                workgroups: elements.div_ceil(2_048) as u32,
+                arguments: half_arguments(buffers.gathered, row_at(at.normed), elements),
             });
+        }
         let gathers = one_row.is_none();
         plan.extend(one_row.into_iter().flatten());
         if gathers {
@@ -861,6 +895,7 @@ mod tests {
             hidden: 0x2_0000_0000,
             residual: None,
             flat_half: None,
+            pair_tiles: false,
             router: 0x3_0000_0000,
             planes: [0x4_0000_0000, 0x5_0000_0000, 0x6_0000_0000],
         };

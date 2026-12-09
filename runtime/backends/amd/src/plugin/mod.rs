@@ -118,6 +118,8 @@ mod post_norm_card_tests;
 #[cfg(test)]
 mod prompt_tail_card_tests;
 #[cfg(test)]
+mod qwen4_card_tests;
+#[cfg(test)]
 mod refusal_golden_tests;
 #[cfg(test)]
 mod refusal_routing_tests;

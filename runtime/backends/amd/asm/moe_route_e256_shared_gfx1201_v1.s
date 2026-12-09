@@ -1308,12 +1308,15 @@
         s_wait_kmcnt 0x0
         s_cmp_eq_u64 s[80:81], 0
         s_cbranch_scc1 .Lchosen_done
-        v_lshlrev_b32 v63, 2, v27
+        // the pair p = row * 8 + slot is tile p (a pair a tile, row-major)
+        s_lshl_b32 s89, s16, 3
+        v_add_nc_u32 v66, s89, v27
+        v_lshlrev_b32 v63, 2, v66
         global_store_dword v63, v0, s[80:81]
-        v_lshlrev_b32 v64, 4, v27
+        v_lshlrev_b32 v64, 4, v66
         global_store_dword v63, v64, s[84:85]
         v_lshlrev_b32 v65, 2, v64
-        global_store_dword v65, v27, s[82:83]
+        global_store_dword v65, v66, s[82:83]
 .Lchosen_done:
         s_mov_b32 exec_lo, s30
         s_load_dwordx8 s[80:87], s[0:1], 0x40
@@ -1321,14 +1324,18 @@
         s_wait_kmcnt 0x0
         s_cmp_eq_u64 s[80:81], 0
         s_cbranch_scc1 .Lsorted
-        // an expert's count: one where chosen (its rank below eight), zero elsewhere
+        // an expert's count: one where chosen (its rank below eight), zero elsewhere; no counts at zero (a pass
+        // of several rows, each row's workgroup laying out its own pairs, writes only those)
+        v_lshlrev_b32 v61, 2, v0
+        s_cmp_eq_u64 s[86:87], 0
+        s_cbranch_scc1 .Lcounted
         v_cmp_gt_u32 vcc_lo, 256, v0
         s_and_saveexec_b32 s31, vcc_lo
         v_cmp_gt_u32 vcc_lo, 8, v23
         v_cndmask_b32_e64 v60, 0, 1, vcc_lo
-        v_lshlrev_b32 v61, 2, v0
         global_store_dword v61, v60, s[86:87]
         s_mov_b32 exec_lo, s31
+.Lcounted:
         // the table past the eight chosen tiles empty, to its length
         v_mov_b32 v62, -1
         v_cmp_le_u32 vcc_lo, 8, v0

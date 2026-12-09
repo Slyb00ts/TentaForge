@@ -13252,6 +13252,8 @@ impl ScheduleEngine {
                 residual: Some(self.working.core.projected.va()),
                 // the read's mix wrote one row's flat half beside its `f32` row
                 flat_half: (count == 1).then(|| self.working.core.half_hidden.va()),
+                // a step of a few rows reads each pair's planes with the one-row walk
+                pair_tiles: true,
                 router: self.vector_va + routed.router * 4,
                 planes: at.experts,
             },
@@ -21555,6 +21557,7 @@ impl ScheduleEngine {
                         hidden: work.core.hidden.va(),
                         residual: None,
                         flat_half: None,
+                        pair_tiles: false,
                         router: self.vector_va + routed.router * 4,
                         planes,
                     },

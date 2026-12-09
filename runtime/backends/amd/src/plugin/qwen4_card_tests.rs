@@ -1,0 +1,307 @@
+// =============================================================================
+// File: qwen4_card_tests.rs
+// Description: Qwen4-35B-A3B (`qwen4exp`, schedule class 5) through the words on the card: a row's bits are its own,
+// a prompt chunk alone and packed with 2 and 8 seats' chunks, a decode row alone and inside steps of 2 and 8 seats,
+// the n-gram side rows staged before every word as serving stages them (ABI 78, group 50).
+// Example: cargo test --release -p tenta-backend-amd --lib plugin::qwen4_card_tests -- --ignored --nocapture --test-threads=1
+// =============================================================================
+
+use std::rc::Rc;
+
+use super::executor;
+use super::vision_card_tests::{Host, Resident, argmax};
+use tenta_device::plugin::hosting::TrustedModelTransport;
+use tenta_device::plugin::repr::{BatchedStepRepr, PrefillChunkInput, SideRowKey};
+use tenta_pool_runtime::side_rows::NgramSideRows;
+use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
+use tenta_serving::ports::{PromptEncoder, PromptText};
+use tenta_serving::producer::ManifestProducer;
+
+/// Seats the test holds: the widest batch it compares.
+const SEATS: usize = 8;
+
+/// Decode steps compared after each prompt.
+const STEPS: usize = 6;
+
+const QUESTIONS: [&str; SEATS] = [
+    "What is the capital of France?",
+    "Explain in two sentences why the sky is blue at noon and red at sunset.",
+    "Write a short poem about a lighthouse keeper who counts the waves every night.",
+    "List three differences between a compiler and an interpreter, briefly.",
+    "A train leaves at 9:40 and arrives at 13:05. How long is the journey? Show the subtraction step by step.",
+    "Translate into Polish: The weather was cold, but the children played outside until dinner.",
+    "Describe how a hash map resolves collisions with open addressing and with chaining, and when each is \
+     the better choice for a cache that is read far more often than it is written.",
+    "Summarise the plot of a story in which a clockmaker builds a clock that runs backwards, and the town \
+     around it slowly forgets its own history, one day at a time, until only the clockmaker remembers.",
+];
+
+fn bits(row: &[f32]) -> Vec<u32> {
+    row.iter().map(|value| value.to_bits()).collect()
+}
+
+fn differing(one: &[f32], two: &[f32]) -> usize {
+    bits(one)
+        .iter()
+        .zip(bits(two))
+        .filter(|(a, b)| **a != *b)
+        .count()
+}
+
+/// **The model loaded through the words**, its side rows' reader and the prompts in its chat template.
+struct Loaded {
+    host: Host,
+    text: Resident,
+    vocabulary: usize,
+    side: NgramSideRows,
+    prompts: Vec<Vec<u32>>,
+}
+
+fn load() -> Option<Loaded> {
+    let file = std::path::PathBuf::from(tenta_test_models::path(
+        "qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
+    ));
+    if !file.exists() {
+        eprintln!("SKIPPED: {} is absent", file.display());
+        return None;
+    }
+    let mut original = ModelAdmissionBody::prepare();
+    assert!(
+        AdmittedModel::admit(&mut original, &file),
+        "{:?}",
+        original.refusal()
+    );
+    let model = Rc::clone(original.model().expect("the admitted model"));
+    let snapshot = tenta_serving::qwen4exp_artifact::qwen4exp_load_snapshot(&model)
+        .expect("the load snapshot");
+    let vocabulary = snapshot.shape.vocabulary as usize;
+    let produced = ManifestProducer::produce_qwen4exp(&model).expect("the stream manifest");
+    let side = tenta_serving::side_rows::side_rows_of(&model)
+        .expect("the side rows' reader")
+        .expect("a qwen4exp step reads side rows");
+    let mut host = Host::open();
+    let text = host.load_spanning(
+        produced.manifest(),
+        &snapshot,
+        2048,
+        vocabulary as u64 * 4,
+        SEATS as u32,
+        crate::kernels::working::CHUNK_TOKENS as u64,
+        false,
+        |write| {
+            produced
+                .upload(&model, |chunk| -> Result<(), Box<dyn std::error::Error>> {
+                    write(chunk.component, chunk.offset, chunk.bytes, chunk.hash)
+                        .map_err(|error| format!("{error:?}"))?;
+                    Ok(())
+                })
+                .expect("every chunk was written");
+            Ok(())
+        },
+    );
+    let encoder = model.encoder_without_framing().expect("an encoder");
+    let prompts = QUESTIONS
+        .iter()
+        .map(|question| {
+            encoder
+                .encode(&PromptText::markup(&format!(
+                    "<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
+                )))
+                .expect("encoded")
+        })
+        .collect();
+    Some(Loaded {
+        host,
+        text,
+        vocabulary,
+        side,
+        prompts,
+    })
+}
+
+impl Loaded {
+    /// The side rows of `keys` staged on the workspace, as serving stages them before a word; the records the word
+    /// advances are committed by the caller once it answered.
+    fn stage(&mut self, keys: &[SideRowKey]) -> tenta_pool_runtime::side_rows::PendingHistories {
+        let staged = self.side.stage(keys).expect("the side rows");
+        let workspace = self.host.seat(&self.text, 0);
+        self.host
+            .adapter
+            .stage_side_rows(&workspace, &staged.rows)
+            .expect("staged");
+        staged.histories
+    }
+
+    /// Every seat of `slots` cut to nothing, then their whole prompts in one `prefill_rows` call (each one chunk from
+    /// position zero, deciding), answering each seat's last row.
+    fn prompts_packed(&mut self, slots: &[usize]) -> Vec<Vec<f32>> {
+        for slot in slots {
+            self.side.release(*slot as u32);
+            self.host.fresh_seat(&self.text, *slot as u32, 1024);
+        }
+        let prompts = self.prompts.clone();
+        let keys: Vec<SideRowKey> = slots
+            .iter()
+            .flat_map(|slot| {
+                prompts[*slot]
+                    .iter()
+                    .enumerate()
+                    .map(|(position, token)| SideRowKey {
+                        slot: *slot as u32,
+                        token: *token,
+                        position: position as u64,
+                    })
+            })
+            .collect();
+        let histories = self.stage(&keys);
+        let inputs: Vec<PrefillChunkInput<'_>> = slots
+            .iter()
+            .map(|slot| PrefillChunkInput {
+                slot: *slot as u32,
+                decides: true,
+                decode_row: false,
+                first_position: 0,
+                tokens: &prompts[*slot],
+                prompt_end: prompts[*slot].len() as u64,
+            })
+            .collect();
+        let mut rows = vec![vec![0.0_f32; self.vocabulary]; slots.len()];
+        let seat = self.host.seat(&self.text, 0);
+        {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            self.host
+                .adapter
+                .prefill_rows(self.text.executable, &seat, &inputs, &mut views)
+                .expect("a prefill");
+        }
+        self.side.commit(histories);
+        rows
+    }
+
+    /// One `step_rows` word of `steps` (slot, token, position), its side rows staged first, answering every row.
+    fn steps(&mut self, steps: &[(usize, u32, u64)]) -> Vec<Vec<f32>> {
+        let keys: Vec<SideRowKey> = steps
+            .iter()
+            .map(|(slot, token, position)| SideRowKey {
+                slot: *slot as u32,
+                token: *token,
+                position: *position,
+            })
+            .collect();
+        let histories = self.stage(&keys);
+        let reprs: Vec<BatchedStepRepr> = keys.iter().map(SideRowKey::step).collect();
+        let mut rows = vec![vec![0.0_f32; self.vocabulary]; steps.len()];
+        let mut presence = vec![0_u8; steps.len()];
+        let seat = self.host.seat(&self.text, 0);
+        {
+            let mut views: Vec<&mut [f32]> = rows.iter_mut().map(Vec::as_mut_slice).collect();
+            self.host
+                .adapter
+                .step_rows(
+                    self.text.executable,
+                    &seat,
+                    &reprs,
+                    &mut views,
+                    &mut presence,
+                )
+                .expect("a step");
+        }
+        assert!(presence.iter().all(|mark| *mark == 1), "every row written");
+        self.side.commit(histories);
+        rows
+    }
+}
+
+/// **A Qwen4 row's bits are its own: a prompt chunk alone and packed with 2 and 8 seats' chunks, a decode row alone
+/// and inside steps of 2 and 8 seats** (CLAUDE.md "One path": the permanent solo-versus-N test of the family).
+///
+/// Eight seats hold chat prompts of different lengths. Alone, each prompt is prefilled in its own call and stepped
+/// [`STEPS`] greedy tokens in words of one row, every row kept. Then the seats are cut back to nothing and the same
+/// prompts are prefilled in calls of 2 and of 8 chunks and stepped with the same tokens in words of 2 and of 8 rows;
+/// every row, prompt and decode, is compared with its lone run bit for bit. The model is recurrent (it cannot rewind a
+/// seat), so every batch starts from position zero again.
+///
+/// **Mutation caught:** a kernel, tile, conversion or sum order chosen by the batch (the several-rows shared expert
+/// activation stored half rows a tile road read as its own layout, 46939d8fc), a row reading a neighbour's routing,
+/// side rows or state, a decode record of another seat.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let Some(mut loaded) = load() else {
+        return;
+    };
+    let lengths: Vec<usize> = loaded.prompts.iter().map(Vec::len).collect();
+    println!("qwen4 prompt lengths={lengths:?}");
+    // ---- alone ------------------------------------------------------------------------------
+    let mut prompt_rows = Vec::with_capacity(SEATS);
+    let mut decode_rows: Vec<Vec<Vec<f32>>> = Vec::with_capacity(SEATS);
+    let mut tokens: Vec<Vec<u32>> = Vec::with_capacity(SEATS);
+    for (slot, length) in lengths.iter().enumerate() {
+        let row = loaded
+            .prompts_packed(&[slot])
+            .into_iter()
+            .next()
+            .expect("a row");
+        assert!(
+            row.iter().all(|value| value.is_finite()),
+            "a row of numbers"
+        );
+        let mut token = argmax(&row);
+        prompt_rows.push(row);
+        let mut seat_tokens = Vec::with_capacity(STEPS);
+        let mut seat_rows = Vec::with_capacity(STEPS);
+        for step in 0..STEPS {
+            seat_tokens.push(token);
+            let row = loaded
+                .steps(&[(slot, token, (length + step) as u64)])
+                .into_iter()
+                .next()
+                .expect("a row");
+            token = argmax(&row);
+            seat_rows.push(row);
+        }
+        tokens.push(seat_tokens);
+        decode_rows.push(seat_rows);
+    }
+    println!("qwen4 greedy tokens alone={tokens:?}");
+    // ---- in batches ---------------------------------------------------------------------------
+    for count in [2_usize, 8] {
+        let mut prompt_differing = 0;
+        let mut decode_differing = 0;
+        for group in (0..SEATS).collect::<Vec<_>>().chunks(count) {
+            let rows = loaded.prompts_packed(group);
+            prompt_differing += group
+                .iter()
+                .zip(&rows)
+                .map(|(slot, row)| differing(row, &prompt_rows[*slot]))
+                .sum::<usize>();
+            for step in 0..STEPS {
+                let steps: Vec<(usize, u32, u64)> = group
+                    .iter()
+                    .map(|slot| (*slot, tokens[*slot][step], (lengths[*slot] + step) as u64))
+                    .collect();
+                let rows = loaded.steps(&steps);
+                decode_differing += group
+                    .iter()
+                    .zip(&rows)
+                    .map(|(slot, row)| differing(row, &decode_rows[*slot][step]))
+                    .sum::<usize>();
+            }
+        }
+        println!(
+            "qwen4 batch={count} prompt_differing={prompt_differing} decode_differing={decode_differing}"
+        );
+        assert_eq!(
+            prompt_differing, 0,
+            "a prompt row packed with {count} chunks"
+        );
+        assert_eq!(
+            decode_differing, 0,
+            "a decode row inside a step of {count} rows"
+        );
+    }
+    drop(loaded);
+    executor::reset();
+}
