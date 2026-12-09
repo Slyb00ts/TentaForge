@@ -136,10 +136,13 @@ impl IndexLayout {
     /// word each).
     pub(crate) const MOST_WORDS: usize = 1_024;
 
-    /// The words a row of a window of `window` positions takes, `None` past [`Self::MOST_WORDS`].
+    /// The words a row of a window of `window` positions takes, `None` past [`Self::MOST_WORDS`]: its last position's
+    /// blocks (the indexer runs a pass's real rows alone, every one before the window's end).
     #[must_use]
     pub(crate) const fn words(window: usize) -> Option<usize> {
-        let words = tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(window));
+        let words = tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(
+            window.saturating_sub(1),
+        ));
         if words > Self::MOST_WORDS {
             None
         } else {
@@ -764,6 +767,15 @@ pub(super) fn shared_gate(
 mod tests {
     use super::*;
     use tenta_core_types::{MoeShape, RecurrenceShape, StreamShape};
+
+    /// **A window of 131,072 positions fits the selection's words**: its last position sees 32,768 blocks, the
+    /// selection's most; one position more is refused.
+    #[test]
+    fn a_window_of_131072_positions_takes_the_most_words() {
+        assert_eq!(IndexLayout::words(131_072), Some(IndexLayout::MOST_WORDS));
+        assert_eq!(IndexLayout::words(131_073), None);
+        assert_eq!(IndexLayout::words(1), Some(1));
+    }
 
     /// **Qwen4-35B-A3B's shape** as its GGUF states it: 40 layers of 2,048, four branches over a rank of 256.
     pub(crate) fn qwen4_35b() -> ModelShape {
