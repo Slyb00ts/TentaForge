@@ -54,6 +54,47 @@ fn f16_to_f64(bits: u16) -> f64 {
     }
 }
 
+/// `x` rounded to half precision to nearest, ties to even (`v_cvt_f16_f32` under the default mode), subnormals kept.
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32;
+    let mantissa = bits & 0x007f_ffff;
+    if exponent == 0xff {
+        return sign
+            | 0x7c00
+            | if mantissa == 0 {
+                0
+            } else {
+                0x0200 | (mantissa >> 13) as u16
+            };
+    }
+    let half_exponent = exponent - 127 + 15;
+    if half_exponent >= 0x1f {
+        return sign | 0x7c00;
+    }
+    let (value, shift) = if half_exponent <= 0 {
+        if half_exponent < -10 {
+            return sign;
+        }
+        (mantissa | 0x0080_0000, (14 - half_exponent) as u32)
+    } else {
+        (mantissa, 13)
+    };
+    let mut rounded = value >> shift;
+    let rest = value & ((1 << shift) - 1);
+    let halfway = 1 << (shift - 1);
+    if rest > halfway || (rest == halfway && rounded & 1 == 1) {
+        rounded += 1;
+    }
+    let field = if half_exponent <= 0 {
+        rounded
+    } else {
+        ((half_exponent as u32) << 10) + rounded
+    };
+    sign | field as u16
+}
+
 /// **A plane's resident bytes and its dequantized weights** (`[row][column]`, zero past the real rows).
 struct Weights {
     plane: Plane,
@@ -612,8 +653,9 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
 }
 
 /// **The shared expert's gated activation sums its operands' slices and answers a row alone as inside a batch**:
-/// `half(silu(Σ gate) · Σ up)` over four slices of sixteen rows 512 wide, each row's half rows against the same row
-/// run alone (its flat half form, unpermuted) bit for bit, and every value within half precision of the host's.
+/// `silu(Σ gate) · Σ up` over four slices of sixteen rows 512 wide, each row's `f32` rows (rounded to half as the pass's
+/// conversion rounds them, to nearest even) against the same row run alone (its flat half form, unpermuted) bit for
+/// bit, and every value within half precision of the host's.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
@@ -635,7 +677,7 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
         let rows = if row.is_some() { 1 } else { count };
         let skip = (row.unwrap_or(0) * width * 4) as u64;
         let out = runner
-            .allocate_device((count * width * 2) as u64)
+            .allocate_device((count * width * 4) as u64)
             .expect("out");
         let mut dispatch = ops(
             STREAM_OP_SILU_MUL,
@@ -655,14 +697,23 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
         runner
             .submit(&[dispatch.mixed().expect("mixed")])
             .expect("runs");
-        let mut bytes = vec![0_u8; rows * width * 2];
-        out.read(0, &mut bytes).expect("read");
-        bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect::<Vec<u16>>()
+        // one row's flat half form, several rows' `f32` rows rounded to half as the conversion after them rounds
+        if rows == 1 {
+            let mut bytes = vec![0_u8; width * 2];
+            out.read(0, &mut bytes).expect("read");
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect::<Vec<u16>>()
+        } else {
+            out.read_f32(0, rows * width)
+                .expect("read")
+                .into_iter()
+                .map(f32_to_f16)
+                .collect::<Vec<u16>>()
+        }
     };
     let batched = run(&mut runner, None);
     let mut worst = 0.0_f64;

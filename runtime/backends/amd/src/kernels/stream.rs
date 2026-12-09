@@ -83,8 +83,8 @@ pub const STREAM_OP_COPY: u32 = 10;
 /// The gated addition, `out = c + a · sigmoid(b[...])`: [`STREAM_OP_SIGMOID_GATE`] and [`STREAM_OP_ADD`] in one launch,
 /// the same bits.
 pub const STREAM_OP_GATE_ADD: u32 = 11;
-/// `out = half(silu(Σ a) · Σ c)`, the slices of both cut contractions summed in ascending order: the half rows, or a
-/// single row's half form where [`StreamDispatch::with_flat_half`] names it (kernel-forge `OP_SILU_MUL`).
+/// `out = silu(Σ a) · Σ c`, the slices of both cut contractions summed in ascending order: the `f32` rows, or a single
+/// row's half form where [`StreamDispatch::with_flat_half`] names it (kernel-forge `OP_SILU_MUL`).
 pub const STREAM_OP_SILU_MUL: u32 = 12;
 
 /// Bytes a dispatch's argument block is given in the arena.

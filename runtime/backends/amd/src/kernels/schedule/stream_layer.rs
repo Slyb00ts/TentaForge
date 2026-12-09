@@ -815,9 +815,9 @@ pub(super) fn broadcast(scratch: &StreamScratch, count: usize, rows: u64) -> io:
     .map_err(refused)
 }
 
-/// **The shared expert's gated activation**: `half(silu(gate) · up)` of `count` rows `width` wide, each operand summed
-/// over its `slices` planes `slice` elements apart, into `out`'s half rows, or a single row's half form in the order
-/// the single-token product reads.
+/// **The shared expert's gated activation**: `silu(gate) · up` of `count` rows `width` wide, each operand summed over its
+/// `slices` planes `slice` elements apart, into `out`'s `f32` rows, which the pass converts into the tile its products
+/// read, or a single row's half form in the order the single-token product reads.
 pub(super) fn silu_mul(
     count: usize,
     width: usize,

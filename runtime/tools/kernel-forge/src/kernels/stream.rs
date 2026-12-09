@@ -62,9 +62,9 @@ pub const OP_WRITE_EXCHANGE_F32: u32 = 9;
 /// The gated addition, `out = c + a · sigmoid(b[(j / p0) · p1 + j mod p0 + p2])`: the sigmoid gate and the
 /// addition after it in one launch, the same bits.
 pub const OP_GATE_ADD: u32 = 11;
-/// The gated activation into half precision, `out = half(silu(a) · c)`, `a` and `c` each summed over the slices of
-/// their cut contractions in ascending order: a single row's half form in `half_flat`'s order where `0x50` names it,
-/// else `out`'s rows in half precision.
+/// The gated activation, `silu(a) · c`, `a` and `c` each summed over the slices of their cut contractions in ascending
+/// order: a single row's half form in `half_flat`'s order where `0x50` names it, else `out`'s `f32` rows, which the
+/// pass converts into the tile its products read (a batched step's products read no half rows).
 pub const OP_SILU_MUL: u32 = 12;
 /// The copy, `out = a`: a pass's rows staged between host pages and the card's memory in whole
 /// coalesced rows (the n-gram rows read once, a partial written once).
@@ -654,7 +654,7 @@ fn round_bf16(out: &mut Source, result: u32, value: u32) {
 /// - [`OP_ADD`]: `out = a + c`;
 /// - [`OP_COPY`]: `out = a`, every bit as read;
 /// - [`OP_GATE_ADD`]: `out = c + a · sigmoid(b[(j / p0) · p1 + j mod p0 + p2])`;
-/// - [`OP_SILU_MUL`]: `out = half(silu(Σ a) · Σ c)`, the half rows or a single row's flat half form.
+/// - [`OP_SILU_MUL`]: `out = silu(Σ a) · Σ c`, the `f32` rows or a single row's flat half form.
 ///
 /// Kernel arguments: `out`, `a`, `b`, `c`, the operation, `width`, `rows`, `ceil(width / 256)`, its
 /// magic, the row strides of `a`, `b`, `out` and `c` (elements), `p0`, `p1`, `p2`, then at `0x50` where SiLU and the
@@ -944,9 +944,9 @@ pub fn ops() -> String {
     out.line("v_add_u32 v2, s34, v1");
     out.line("s_cmp_eq_u64 s[44:45], 0");
     out.line("s_cbranch_scc0 .Lo_silu_mul_flat");
-    out.line("v_cvt_f16_f32 v24, v4");
-    out.line("v_lshlrev_b32 v9, 1, v2");
-    out.line("global_store_short v9, v24, s[4:5]");
+    out.comment("several rows: the f32 rows, which the pass's own conversion turns into the tile its products read");
+    out.line("v_lshlrev_b32 v9, 2, v2");
+    out.line("global_store_dword v9, v4, s[4:5]");
     out.line("s_branch .Lo_end");
     out.label(".Lo_silu_mul_flat");
     store_half_flat(&mut out, 4, 2, 44, ".Lo_silu_mul_half");

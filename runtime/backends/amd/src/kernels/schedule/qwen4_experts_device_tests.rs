@@ -58,7 +58,7 @@ fn q4k_blocks(seed: u64, bytes: usize) -> Vec<u8> {
         .flat_map(|index| mix(seed, index).to_le_bytes())
         .take(bytes)
         .collect();
-    for (block, chunk) in out.chunks_exact_mut(144).enumerate() {
+    for (block, chunk) in out.as_chunks_mut::<144>().0.iter_mut().enumerate() {
         let d = half_bits(unit(seed ^ 0xd, block) * 0.000_5);
         let m = half_bits(unit(seed ^ 0x3, block) * 0.000_2);
         chunk[0..2].copy_from_slice(&d.to_le_bytes());
@@ -154,10 +154,7 @@ fn qwen4_one_row_experts_answer_the_gather_roads_bits() {
             upload(&runner, &vec![0x5a; HIDDEN * 4]),
             upload(&runner, &vec![0x5a; HIDDEN * 4]),
         ];
-        let logits = [
-            upload(&runner, &vec![0xa5; 4]),
-            upload(&runner, &vec![0xa5; 4]),
-        ];
+        let logits = [upload(&runner, &[0xa5; 4]), upload(&runner, &[0xa5; 4])];
         let partials = [
             upload(&runner, &vec![0xa5; routed::ROUTE_E256_PARTIAL_BYTES]),
             upload(&runner, &vec![0xa5; routed::ROUTE_E256_PARTIAL_BYTES]),

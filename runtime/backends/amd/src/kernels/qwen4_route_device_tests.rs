@@ -317,12 +317,12 @@ fn qwen4_a_one_row_route_writes_the_sorts_words() {
         let input = upload(&runner, &floats(&hidden));
         let mut words = Vec::new();
         for fused in [false, true] {
-            let routes = upload(&runner, &vec![0xa5; 2 * TOP_K * 4]);
-            let shared = upload(&runner, &vec![0xa5; 4]);
+            let routes = upload(&runner, &[0xa5; 2 * TOP_K * 4]);
+            let shared = upload(&runner, &[0xa5; 4]);
             let partials = upload(&runner, &vec![0xa5; ROUTE_E256_PARTIAL_BYTES]);
             let tiles = upload(&runner, &vec![0x5a; capacity * 4]);
             let slots = upload(&runner, &vec![0x5a; capacity * TILE * 4]);
-            let places = upload(&runner, &vec![0x5a; TOP_K * 4]);
+            let places = upload(&runner, &[0x5a; TOP_K * 4]);
             let counts = upload(&runner, &vec![0x5a; EXPERTS * 4]);
             let mut route = vec![
                 (0, routes.va()),

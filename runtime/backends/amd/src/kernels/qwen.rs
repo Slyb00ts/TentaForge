@@ -960,6 +960,9 @@ pub struct DispatchRunner {
     /// the host copy [`Self::submit`] compares a plan's blocks against, so an unchanged block is
     /// not written again. Empty until the first submission, which writes every block it uses.
     written: Vec<u8>,
+    /// **The host buffer a submission's argument blocks are assembled in**, kept from one submission to the next so a
+    /// step allocates and faults in no page of it (a 1,000-dispatch plan's blocks are 192 KB).
+    assembly: Vec<u8>,
     kernarg_va: u64,
     descriptor_vas: [u64; Program::COUNT],
     context: NativeContext,
@@ -1399,6 +1402,7 @@ impl DispatchRunner {
             code,
             kernargs,
             written: Vec::new(),
+            assembly: Vec::new(),
             kernarg_va,
             descriptor_vas,
             context,
@@ -2237,7 +2241,9 @@ impl DispatchRunner {
         // writes is the old one: a block is cleared, then its fields are written in order, a later
         // field over an earlier one where they overlap.
         let used = plan.len() * KERNARG_BLOCK;
-        let mut blocks = vec![0u8; used + 8];
+        let mut blocks = std::mem::take(&mut self.assembly);
+        blocks.clear();
+        blocks.resize(used + 8, 0);
         for (index, dispatch) in plan.iter().enumerate() {
             let base = index * KERNARG_BLOCK;
             blocks[base..base + KERNARG_BLOCK].fill(0);
@@ -2261,6 +2267,7 @@ impl DispatchRunner {
             KERNARG_BLOCK,
             |at, bytes| kernargs.write(at, bytes),
         )?;
+        self.assembly = blocks;
         self.signal.arm()?;
         let started = std::time::Instant::now();
         // **The cross-card link** (multi-GPU slice E2): a gate ahead of the first dispatch, and the

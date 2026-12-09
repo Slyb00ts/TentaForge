@@ -6524,7 +6524,9 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
 /// The four projections of a recurrence block as one plane, when a continuation asks for it and the
 /// arena really does hold them end to end. `None` keeps them apart.
 /// **The shared expert's chain run beside the router's** (ADR-0068): `shared` is its gate and up products (the second
-/// beside the first), its activation, its down product and its gate; `routed` the routed block, which opens with the
+/// beside the first), its activation (for several rows the activation's `f32` rows and their conversion into the
+/// down product's tile, which waits for the activation and takes nothing beside it), its down product and its gate;
+/// `routed` the routed block, which opens with the
 /// router's partials, its route and its sort when its rows are one sub-pass. Each of the shared expert's four steps
 /// then takes one of the routed block's beside it, without a wait of its own: neither chain reads what the other
 /// writes (the router reads the block's input `f32` rows and writes its routes, logits and tables, the gather reads
@@ -6547,23 +6549,31 @@ fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispat
         && routed[2..]
             .iter()
             .all(|dispatch| dispatch.program != Program::MoeRoutePartialsE256);
-    let steps = shared.len() == 5 && shared[0].barrier && !shared[1].barrier;
+    // the activation's conversion into the down product's tile, where several rows have one
+    let converts = shared.len() == 6 && shared[3].program == Program::PrefillHalf;
+    let steps = (shared.len() == 5 || converts) && shared[0].barrier && !shared[1].barrier;
     if !(opens && steps) {
         return shared.into_iter().chain(routed).collect();
     }
     let mut routed = routed.into_iter();
     let mut shared = shared.into_iter();
     let mut plan = Vec::with_capacity(shared.len() + routed.len());
-    // the gate and up products, the router's partials beside them; the activation, the route beside it; the down
-    // product, the sort beside it (where the pass has one); the shared gate, the routed block's first step past the
-    // route and the sort beside it
+    // the gate and up products, the router's partials beside them; the activation, the route beside it (its
+    // conversion after it, alone); the down product, the sort beside it (where the pass has one); the shared gate,
+    // the routed block's first step past the route and the sort beside it
     plan.extend(shared.by_ref().take(2));
-    for (index, step) in std::iter::once(None).chain(shared.map(Some)).enumerate() {
+    let mut index = 0;
+    for step in std::iter::once(None).chain(shared.map(Some)) {
         if let Some(mut step) = step {
             step.barrier = true;
+            let conversion = converts && step.program == Program::PrefillHalf;
             plan.push(step);
+            if conversion {
+                continue;
+            }
         }
-        if index == 2 && !sorts {
+        index += 1;
+        if index == 3 && !sorts {
             continue;
         }
         if let Some(mut beside) = routed.next() {
@@ -13183,15 +13193,35 @@ impl ScheduleEngine {
         crate::kernels::product::slice_contraction(&mut up_product, shift, (slice * 4) as u32);
         up_product.barrier = false;
         shared.push(up_product);
-        shared.push(stream_layer::silu_mul(
-            count,
-            gate.rows,
-            1 << shift,
-            slice,
-            gate_at,
-            up_at,
-            self.working.core.half_feed.va(),
-        )?);
+        // one row's flat half form written by the activation itself; several rows' `f32` rows converted into the tile
+        // the down product reads, by the conversion every other activation of the pass takes
+        if count == 1 {
+            shared.push(stream_layer::silu_mul(
+                count,
+                gate.rows,
+                1 << shift,
+                slice,
+                gate_at,
+                up_at,
+                self.working.core.half_feed.va(),
+            )?);
+        } else {
+            shared.push(stream_layer::silu_mul(
+                count,
+                gate.rows,
+                1 << shift,
+                slice,
+                gate_at,
+                up_at,
+                self.working.core.feed_a.va(),
+            )?);
+            shared.push(half(
+                self.working.core.half_feed.va(),
+                self.working.core.feed_a.va(),
+                gate.rows,
+                count,
+            ));
+        }
         shared.push(gemm(
             &down,
             self.working.core.projected.va(),

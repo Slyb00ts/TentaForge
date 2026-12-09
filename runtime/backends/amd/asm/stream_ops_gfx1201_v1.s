@@ -468,9 +468,9 @@
         v_add_u32 v2, s34, v1
         s_cmp_eq_u64 s[44:45], 0
         s_cbranch_scc0 .Lo_silu_mul_flat
-        v_cvt_f16_f32 v24, v4
-        v_lshlrev_b32 v9, 1, v2
-        global_store_short v9, v24, s[4:5]
+        // several rows: the f32 rows, which the pass's own conversion turns into the tile its products read
+        v_lshlrev_b32 v9, 2, v2
+        global_store_dword v9, v4, s[4:5]
         s_branch .Lo_end
 .Lo_silu_mul_flat:
         s_cmp_eq_u64 s[44:45], 0
