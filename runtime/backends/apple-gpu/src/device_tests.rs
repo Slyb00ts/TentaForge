@@ -4409,7 +4409,8 @@ fn the_decode_tile_spread_moves_no_bit() {
     ] {
         let matrix = block_matrix(&mut numbers, format, rows, columns);
         let interleaved = interleaved_rows(&matrix, rows, columns);
-        let split = kernels.product_split_of(format, matrix.len());
+        let split =
+            kernels.product_split_of(GemvShape::new(format, rows, columns).expect("a shape"));
         for (shift, bytes) in [(0, &matrix), (5, &interleaved)] {
             let shape = GemvShape::new(format, rows, columns)
                 .expect("a shape")
@@ -4538,7 +4539,8 @@ fn decode_tile_spread_speed() {
         }
         let shape = GemvShape::new(format, rows, columns).expect("a shape");
         let matrix = block_matrix(&mut numbers, format, rows, columns);
-        let split = kernels.product_split_of(format, matrix.len());
+        let split =
+            kernels.product_split_of(GemvShape::new(format, rows, columns).expect("a shape"));
         let counts: Vec<usize> = [8, 4, 2, 1].into_iter().filter(|&c| c <= split).collect();
         let copies = if matrix.len() > 200_000_000 {
             8
@@ -4832,7 +4834,7 @@ fn decode_chain_spread(label: &str, seed: u64, shapes: &[(BlockFormat, u32, u32)
         .flat_map(|shape| tokens.iter().map(move |tokens| (shape, tokens)))
     {
         let shape = GemvShape::new(format, rows, columns).expect("a shape");
-        let split = kernels.product_split_of(format, shape.weight_bytes());
+        let split = kernels.product_split_of(shape);
         let matrix = block_matrix(&mut numbers, format, rows, columns);
         let layers: Vec<_> = (0..LAYERS).map(|_| filled(device, &matrix)).collect();
         let input: Vec<f32> = (0..tokens * columns)

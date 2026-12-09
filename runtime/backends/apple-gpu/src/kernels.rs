@@ -244,9 +244,20 @@ const DELTA_SPLIT: usize = 4;
 /// Threadgroups a width-128 head's columns are cut over in `gated_delta_w128_h16`.
 const DELTA_COLUMN_BLOCKS: usize = 4;
 /// The virtual K groups of the matrix-unit product of a matrix: the SIMD groups of its decode tile
-/// (4 for a large matrix, more for a small one), which the prompt product reproduces group by group.
-/// A property of the format and the matrix alone, so every row of every pass sums in one order.
-pub(crate) fn product_split(format: BlockFormat, weight_bytes: usize) -> usize {
+/// (4 for a large matrix, more for a small one, one for an affine matrix of [`AFFINE_ONE_ACCUMULATOR`]), which the
+/// prompt product reproduces group by group. A property of the format and the matrix's shape alone, never of a row
+/// count, a batch or a caller, so every row of every pass sums in one order.
+pub(crate) fn product_split(shape: GemvShape) -> usize {
+    let format = shape.format();
+    let weight_bytes = shape.weight_bytes();
+    if let BlockFormat::Affine(setting) = format
+        && weight_bytes > NAXD_SMALL_BYTES
+        && AFFINE_ONE_ACCUMULATOR
+            .iter()
+            .any(|(bits, class)| *bits == setting.bits() && class.holds(shape))
+    {
+        return 1;
+    }
     if weight_bytes > NAXD_SMALL_BYTES {
         NAXD_SPLIT
     } else if matches!(
@@ -264,6 +275,52 @@ pub(crate) fn product_split(format: BlockFormat, weight_bytes: usize) -> usize {
         NAXD_SPLIT_SMALL
     }
 }
+
+/// The shapes of an affine matrix [`product_split`] reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AffineShapeClass {
+    /// A matrix whose columns (K) are at least this many times its rows (N): a model's down projection, which few row
+    /// tiles cover and whose K is long.
+    ReducingBy(u32),
+}
+
+impl AffineShapeClass {
+    fn holds(self, shape: GemvShape) -> bool {
+        match self {
+            Self::ReducingBy(times) => shape.columns() >= times * shape.rows(),
+        }
+    }
+}
+
+/// **The affine matrices summed with one accumulator over K** (split 1: the prompt product `nax_affine_gemm_one_*`, the
+/// decode tile `nax_decode_affine_one_*`, MLX's own order), each a width and a shape class, applied above
+/// [`NAXD_SMALL_BYTES`] (the matrices measured; a smaller one keeps its split of eight). A row holds where the
+/// one-accumulator decode tile is at most 2 % slower than the split tile at 2 to 16 tokens and the prompt product no
+/// slower at 512 rows. Measured on the M5 Max, 2026-12-09, every Gemma 4 31B matrix the engine runs past
+/// [`NAXD_SMALL_BYTES`], group 64, the production pipelines sustained and alternated in one process (diagnostic;
+/// decode at 2, 4, 8, 16 tokens in us, split four then one; the prompt product at 512 rows in us):
+/// - 8 bits, down 5376 x 21504: 292.3, 294.4, 301.0, 308.0 against 268.1, 266.7, 270.8, 278.3; 2762.6 against 2529.1.
+/// - 8 bits, full attention's output 5376 x 16384: 219.1, 223.1, 224.9, 231.8 against 200.1, 199.7, 203.1, 206.5;
+///   2096.7 against 1907.9.
+/// - 4 bits, down 5376 x 21504: 186.6, 195.8, 216.2, 221.7 against 185.9, 187.8, 190.0, 196.5; 2516.5 against 2488.2.
+///
+/// Left at four: 8 bits, sliding attention's output 5376 x 8192 (78.3 against 84.8 at 2 tokens), its query 8192 x 5376
+/// (61.6 against 94.4), full attention's query 16384 x 5376 (186.4 against 209.6), the gate and the up 21504 x 5376
+/// (242.9 against 277.2), the head 262144 x 5376 (2665.8 against 2754.5); 4 bits, full attention's output 5376 x 16384
+/// (129.4 against 140.5), and the gate and the up, whose prompt product the probe had at 51.8 against 50.6 TFLOPS and
+/// whose decode tile at 7 to 9 % slower. Every one of them is faster in the prompt product under one accumulator; the
+/// decode tile, one chain a 32-row tile, needs a long K over few rows to keep up with the split tile.
+pub(crate) const AFFINE_ONE_ACCUMULATOR: [(u32, AffineShapeClass); 2] = [
+    (8, AffineShapeClass::ReducingBy(3)),
+    (4, AffineShapeClass::ReducingBy(4)),
+];
+
+/// The widths with a one-accumulator prompt product and decode tile (`nax_affine_gemm_one_b*`,
+/// `nax_decode_affine_one_b*`), in their order: the widths of [`AFFINE_ONE_ACCUMULATOR`].
+const AFFINE_ONE_BITS: [u32; 2] = [4, 8];
+
+/// The SIMD groups of the one-accumulator affine decode tile (`NAXO_SIMD_GROUPS` in the source).
+const NAXO_SIMD_GROUPS: usize = 2;
 
 /// The SIMD groups sharing a decode tile's K range: 4 for a large matrix, 16 (more loads in flight)
 /// for one of at most [`NAXD_SMALL_BYTES`], which four groups leave latency-bound. The choice
@@ -550,9 +607,14 @@ struct MppKernels {
     /// four ways and (`_s8`) eight.
     nax_decode_affine: Vec<MetalPipeline>,
     nax_decode_affine_s8: Vec<MetalPipeline>,
+    /// The one-accumulator affine decode tile (`nax_decode_affine_one_t`), one pipeline a width of
+    /// [`AFFINE_ONE_BITS`] and group of `AFFINE_GROUPS`, the groups of a width side by side.
+    nax_decode_affine_one: Vec<MetalPipeline>,
     /// The affine prompt product (`nax_affine_gemm_t`), one pipeline a width and group: `AFFINE_BITS` by
     /// `AFFINE_GROUPS`, the groups of a width side by side.
     nax_affine_gemm: Vec<MetalPipeline>,
+    /// The one-accumulator affine prompt product, laid out as [`Self::nax_decode_affine_one`].
+    nax_affine_gemm_one: Vec<MetalPipeline>,
     nax_decode_bf16: MetalPipeline,
     nax_decode_bf16_s16: MetalPipeline,
     nax_decode_mxfp4: MetalPipeline,
@@ -1089,6 +1151,28 @@ impl KernelSet {
                                 .map(move |group| (bits, group))
                         })
                         .map(|(bits, group)| pipeline(&format!("nax_affine_gemm_b{bits}_g{group}")))
+                        .collect::<Result<_, _>>()?,
+                    nax_affine_gemm_one: AFFINE_ONE_BITS
+                        .iter()
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| (bits, group))
+                        })
+                        .map(|(bits, group)| {
+                            pipeline(&format!("nax_affine_gemm_one_b{bits}_g{group}"))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    nax_decode_affine_one: AFFINE_ONE_BITS
+                        .iter()
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| (bits, group))
+                        })
+                        .map(|(bits, group)| {
+                            pipeline(&format!("nax_decode_affine_one_b{bits}_g{group}"))
+                        })
                         .collect::<Result<_, _>>()?,
                     nax_decode_bf16: pipeline("nax_decode_bf16")?,
                     nax_decode_bf16_s16: pipeline("nax_decode_bf16_s16")?,
@@ -2689,7 +2773,8 @@ impl KernelSet {
     }
 
     /// **The decode tile of an affine step** (MLX 2-8 bit): the K groups of the prompt product's order for the same
-    /// split (`product_split`: eight for a matrix of at most [`NAXD_SMALL_BYTES`], four above), a SIMD group a K
+    /// split (`product_split`: eight for a matrix of at most [`NAXD_SMALL_BYTES`], four above, and one, the tile of
+    /// [`Self::gemv_nax_decode_affine_one`], for a matrix of [`AFFINE_ONE_ACCUMULATOR`]), a SIMD group a K
     /// group, each run of 32 k two 16 x 32 x 16 operations, so a row's bits are the prompt product's
     /// (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`).
     /// A width that is not whole 128-wide steps has no tile and takes the prompt product.
@@ -2710,11 +2795,15 @@ impl KernelSet {
                 reason: "no tokens".to_owned(),
             });
         }
-        let split = product_split(shape.format(), shape.weight_bytes());
+        let split = product_split(shape);
         let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
             kernel: "gemv_nax_decode",
             reason: "the matrix-unit kernels did not compile".to_owned(),
         })?;
+        if split == 1 {
+            return self
+                .gemv_nax_decode_affine_one(shape, bits, group, tokens, weights, input, output);
+        }
         let width = tenta_execution_artifact::AFFINE_BITS
             .iter()
             .position(|known| *known == bits)
@@ -2770,6 +2859,86 @@ impl KernelSet {
                 1,
             ],
             [fixed_threads(pipeline, split * SIMD_WIDTH)?, 1, 1],
+        ))
+    }
+
+    /// **The one-accumulator decode tile of an affine step** (`nax_decode_affine_one_t`, a matrix whose
+    /// [`product_split`] is one): 16 tokens by 32 weight rows a threadgroup of [`NAXO_SIMD_GROUPS`] SIMD groups, whose
+    /// threads stage each 128-wide step and whose first SIMD group runs the one accumulator, so a row's bits are the
+    /// one-accumulator prompt product's (`the_affine_decode_tile_writes_the_bits_of_the_prompt_product`).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_nax_decode_affine_one<'a>(
+        &'a self,
+        shape: GemvShape,
+        bits: u32,
+        group: u32,
+        tokens: u32,
+        weights: impl KernelInput<'a>,
+        input: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let refused = || MetalError::InvalidShape {
+            kernel: "gemv_nax_decode",
+            reason: format!(
+                "an affine setting of {bits} bits and group {group} has no one-accumulator tile"
+            ),
+        };
+        let mpp = self.mpp.as_ref().ok_or(MetalError::InvalidShape {
+            kernel: "gemv_nax_decode",
+            reason: "the matrix-unit kernels did not compile".to_owned(),
+        })?;
+        let width = AFFINE_ONE_BITS
+            .iter()
+            .position(|known| *known == bits)
+            .ok_or_else(refused)?;
+        let grouping = tenta_execution_artifact::AFFINE_GROUPS
+            .iter()
+            .position(|known| *known == group as usize)
+            .ok_or_else(refused)?;
+        let pipeline = &mpp.nax_decode_affine_one
+            [width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping];
+        if !shape.columns().is_multiple_of(128) {
+            let product = GemmShape::new(shape.format(), tokens, shape.rows(), shape.columns())?
+                .with_group_shift(shape.group_shift())?;
+            return self.gemm_mpp_f16(product, weights, input, output);
+        }
+        at_least("weights", weights.byte_len(), shape.weight_bytes())?;
+        at_least(
+            "input",
+            input.byte_len(),
+            shape.input_bytes() / 2 * tokens as usize,
+        )?;
+        at_least(
+            "output",
+            output.byte_len(),
+            shape.output_bytes() * tokens as usize,
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                weights.bind(),
+                input.bind(),
+                output.bind(),
+                MetalBinding::Inline(words(&[
+                    tokens,
+                    shape.rows(),
+                    shape.input_bytes() as u32 / 4,
+                    shape.group_shift(),
+                    bits,
+                    group,
+                    1,
+                ])),
+            ],
+            [
+                (shape.rows() as usize).div_ceil(32),
+                (tokens as usize).div_ceil(16),
+                1,
+            ],
+            [
+                fixed_threads(pipeline, NAXO_SIMD_GROUPS * SIMD_WIDTH)?,
+                1,
+                1,
+            ],
         ))
     }
 
@@ -2829,11 +2998,11 @@ impl KernelSet {
     }
 
     /// The K groups of a matrix's order on this device: the step order's groups, else [`product_split`].
-    pub(crate) fn product_split_of(&self, format: BlockFormat, weight_bytes: usize) -> usize {
-        if self.step_order(format) {
+    pub(crate) fn product_split_of(&self, shape: GemvShape) -> usize {
+        if self.step_order(shape.format()) {
             STEP_ORDER_GROUPS
         } else {
-            product_split(format, weight_bytes)
+            product_split(shape)
         }
     }
 
@@ -2854,7 +3023,7 @@ impl KernelSet {
         if self.step_order(shape.format()) {
             return STEP_ORDER_GROUPS;
         }
-        let split = product_split(shape.format(), shape.weight_bytes());
+        let split = product_split(shape);
         let tiles = shape.rows().div_ceil(32);
         let spreads = self.mpp.as_ref().is_some_and(|mpp| mpp.hand_layout)
             && split == NAXD_SPLIT_SMALL_FP4
@@ -3063,7 +3232,7 @@ impl KernelSet {
         })?;
         let small = shape.weight_bytes() <= NAXD_SMALL_BYTES;
         let steps = self.step_order(shape.format());
-        let split = self.product_split_of(shape.format(), shape.weight_bytes());
+        let split = self.product_split_of(shape);
         let (vector_pipelines, vector_rows_table): (&[MetalPipeline], &[u32]) = match shape.format()
         {
             BlockFormat::Q4K if steps => (&mpp.vec_decode_q4k_steps, &VECTOR_STEP_ROWS_Q4K),
@@ -4911,7 +5080,7 @@ impl KernelSet {
                     matrix.group_shift(),
                     affine_setting(matrix.format())[0],
                     affine_setting(matrix.format())[1],
-                    self.product_split_of(matrix.format(), matrix.weight_bytes()) as u32,
+                    self.product_split_of(matrix) as u32,
                 ])),
             ],
             [
@@ -4953,8 +5122,21 @@ impl KernelSet {
                 kernel: "nax_affine_gemm",
                 reason: format!("an affine group of {group} columns has no prompt product"),
             })?;
-        let pipeline =
-            &mpp.nax_affine_gemm[width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping];
+        let split = self.product_split_of(matrix);
+        let pipeline = if split == 1 {
+            let one = AFFINE_ONE_BITS
+                .iter()
+                .position(|known| *known == bits)
+                .ok_or_else(|| MetalError::InvalidShape {
+                    kernel: "nax_affine_gemm",
+                    reason: format!(
+                        "an affine width of {bits} bits has no one-accumulator product"
+                    ),
+                })?;
+            &mpp.nax_affine_gemm_one[one * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping]
+        } else {
+            &mpp.nax_affine_gemm[width * tenta_execution_artifact::AFFINE_GROUPS.len() + grouping]
+        };
         at_least("weights", weights.byte_len(), matrix.weight_bytes())?;
         at_least(
             "input",
@@ -4975,7 +5157,7 @@ impl KernelSet {
                     matrix.group_shift(),
                     bits,
                     group,
-                    self.product_split_of(matrix.format(), matrix.weight_bytes()) as u32,
+                    self.product_split_of(matrix) as u32,
                 ])),
             ],
             [

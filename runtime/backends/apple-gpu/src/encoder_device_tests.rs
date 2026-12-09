@@ -453,6 +453,97 @@ fn affine_products_and_gather_read_every_exact_setting() {
             }
         }
     }
+    one_accumulator_products_read_their_definition(&device, &kernels);
+}
+
+/// **The products of a matrix summed with one accumulator** (`AFFINE_ONE_ACCUMULATOR`: a long-K reducing matrix past
+/// `NAXD_SMALL_BYTES`, split 1) against the host's definition of that order: each token's activations
+/// rounded to half, each weight the product's (`affine_product_weight`), one `f32` accumulator from +0.0 adding the
+/// products in k order. The matrix unit adds sixteen products of an operation in its own way, so the device stands
+/// within a bound of the definition, and of the exact sum, rather than on its bits. One and three tokens take the
+/// decode tile, forty the prompt product (`run_product`).
+fn one_accumulator_products_read_their_definition(device: &MetalDevice, kernels: &KernelSet) {
+    use crate::shape::{GemmShape, GemvShape};
+    use tenta_execution_artifact::AffineResident;
+    for (bits, group, rows, columns) in [
+        (8_u32, 64_usize, 2_050_usize, 16_384_usize),
+        (8, 32, 2_040, 14_336),
+        (4, 64, 2_070, 28_672),
+        (4, 128, 2_050, 32_768),
+    ] {
+        let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
+        let gemv = GemvShape::new(format, rows as u32, columns as u32)
+            .unwrap()
+            .with_group_shift(5)
+            .unwrap();
+        assert_eq!(
+            kernels.product_split_of(gemv),
+            1,
+            "{bits} bits group {group} {rows}x{columns}: a matrix of one accumulator"
+        );
+        let table = uploaded(device, &affine_resident(bits, group, rows, columns)).unwrap();
+        let most = 40_usize;
+        let input: Vec<f32> = (0..most * columns)
+            .map(|i| ((i * 11 % 101) as f32 - 50.0) / 128.0)
+            .collect();
+        let halves: Vec<f32> = input.iter().map(|x| fp16_to_f32(f32_to_fp16(*x))).collect();
+        let operands = uploaded(device, &floats(&input)).unwrap();
+        for count in [1_usize, 3, most] {
+            let mut result = uploaded(device, &floats(&vec![13.25; count * rows])).unwrap();
+            crate::test_support::run_product(
+                device,
+                kernels,
+                GemmShape::new(format, count as u32, rows as u32, columns as u32)
+                    .unwrap()
+                    .with_group_shift(5)
+                    .unwrap(),
+                &table,
+                &operands,
+                &mut result,
+            )
+            .unwrap();
+            let got = read(&result);
+            let mut worst = 0.0_f64;
+            for row in 0..rows {
+                let weights: Vec<f32> = (0..columns)
+                    .map(|c| {
+                        let (step, within) = (c / 128, c % 128);
+                        let (scale, bias) = affine_resident_scale(row, step, within / group);
+                        affine_product_weight(
+                            affine_resident_code(bits, row, step, within),
+                            scale,
+                            bias,
+                        )
+                    })
+                    .collect();
+                for token in 0..count {
+                    let x = &halves[token * columns..(token + 1) * columns];
+                    let mut accumulator = 0.0_f32;
+                    let mut exact = 0.0_f64;
+                    let mut absolute = 0.0_f64;
+                    for (a, w) in x.iter().zip(&weights) {
+                        // a product of two halves is an f32 exactly
+                        accumulator += a * w;
+                        exact += f64::from(*a) * f64::from(*w);
+                        absolute += (f64::from(*a) * f64::from(*w)).abs();
+                    }
+                    let bound = 2e-6 * absolute + 1e-6;
+                    let device_sum = f64::from(got[token * rows + row]);
+                    let off = (device_sum - f64::from(accumulator))
+                        .abs()
+                        .max((device_sum - exact).abs());
+                    assert!(
+                        off <= bound,
+                        "{bits} bits group {group} {rows}x{columns}, {count} tokens: token {token} row {row}: device {device_sum} against the definition {accumulator} and the exact {exact} (bound {bound})"
+                    );
+                    worst = worst.max(off / bound);
+                }
+            }
+            eprintln!(
+                "affine one accumulator bits={bits} group={group} {rows}x{columns} tokens={count} worst={worst:.3} of the bound verdict=pass"
+            );
+        }
+    }
 }
 
 /// **Several inputs in one attention dispatch answer each input's bits as its own dispatch does.**
@@ -575,6 +666,18 @@ fn packed_attention_inputs_answer_the_bits_of_each_alone() {
     }
 }
 
+/// The scale and bias of group `g` of step `step` of `row` in [`affine_resident`]'s pattern.
+fn affine_resident_scale(row: usize, step: usize, g: usize) -> (f32, f32) {
+    let scale = (1 + (row + step + g) % 3) as f32 / 256.0;
+    let bias = ((row * 3 + step + g) % 7) as f32 / 32.0 - 0.125;
+    (scale, bias)
+}
+
+/// The code at `c` (0 to 127) of step `step` of `row` in [`affine_resident`]'s pattern.
+fn affine_resident_code(bits: u32, row: usize, step: usize, c: usize) -> u32 {
+    ((row * 17 + step * 13 + c * 7 + (row ^ c) * 5) as u32) & ((1 << bits) - 1)
+}
+
 /// An affine resident of `rows` x `columns`, 32-row interleaved (`group_shift` 5, a resident model's layout), whose
 /// scales, biases and codes are a fixed pattern.
 fn affine_resident(bits: u32, group: usize, rows: usize, columns: usize) -> Vec<u8> {
@@ -586,13 +689,12 @@ fn affine_resident(bits: u32, group: usize, rows: usize, columns: usize) -> Vec<
         for step in 0..steps {
             let at = ((row / 32 * steps + step) * 32 + row % 32) * stride;
             for g in 0..128 / group {
-                let scale = (1 + (row + step + g) % 3) as f32 / 256.0;
-                let bias = ((row * 3 + step + g) % 7) as f32 / 32.0 - 0.125;
+                let (scale, bias) = affine_resident_scale(row, step, g);
                 bytes[at + 8 * g..at + 8 * g + 4].copy_from_slice(&scale.to_le_bytes());
                 bytes[at + 8 * g + 4..at + 8 * g + 8].copy_from_slice(&bias.to_le_bytes());
             }
             for c in 0..128 {
-                let q = ((row * 17 + step * 13 + c * 7 + (row ^ c) * 5) as u32) & ((1 << bits) - 1);
+                let q = affine_resident_code(bits, row, step, c);
                 let chunk = c / 8;
                 let start = at + header + (chunk % 2 * 8 + chunk / 2) * bits as usize;
                 for bit in 0..bits as usize {
@@ -607,8 +709,10 @@ fn affine_resident(bits: u32, group: usize, rows: usize, columns: usize) -> Vec<
 
 /// **The affine decode tile writes the bits of the prompt product** (the permanent equality behind
 /// `gemv_nax_decode`'s affine route, ADR-0050's one-order rule): every setting the engines read (2 to 8 bits, groups of
-/// 32, 64 and 128), a matrix of one K group (at most `NAXD_SMALL_BYTES`) and one of four (above it), the tokens
-/// batched (two full tiles of 16 and a tail) and each alone, against the prompt product over the same input.
+/// 32, 64 and 128), matrices of each split `product_split` gives (eight at most `NAXD_SMALL_BYTES`, four above it, one
+/// for a long-K reducing matrix above it: `AFFINE_ONE_ACCUMULATOR`), each with a row count that ends no
+/// tile, the tokens batched (2, 3, 5, 16 and 37: two full tiles of 16 and a tail) and each alone, against the prompt
+/// product over the same input. Every element is compared bit for bit, the sign of a zero included.
 #[test]
 #[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
@@ -624,15 +728,25 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
         return;
     }
     let tokens = 37_usize;
-    for (bits, group, rows, columns) in [
-        (2_u32, 32_usize, 70_usize, 512_usize),
-        (3, 128, 40, 896),
-        (4, 64, 70, 1_024),
-        (5, 64, 33, 1_280),
-        (6, 32, 64, 2_048),
-        (8, 64, 100, 1_024),
-        (8, 128, 8_704, 4_096),
-        (4, 32, 5_120, 9_216),
+    for (bits, group, rows, columns, expected_split) in [
+        (2_u32, 32_usize, 70_usize, 512_usize, 8_usize),
+        (3, 128, 40, 896, 8),
+        (4, 64, 70, 1_024, 8),
+        (5, 64, 33, 1_280, 8),
+        (6, 32, 64, 2_048, 8),
+        (8, 64, 100, 1_024, 8),
+        (4, 32, 5_120, 9_216, 8),
+        // past `NAXD_SMALL_BYTES`: four where K is short against N, one for an 8-bit K of at least three times N and a
+        // 4-bit K of at least four times N
+        (4, 64, 11_030, 5_376, 4),
+        (8, 128, 8_704, 4_096, 4),
+        (8, 64, 6_000, 8_192, 4),
+        (4, 64, 8_190, 16_384, 4),
+        (8, 64, 2_050, 16_384, 1),
+        (8, 32, 2_040, 14_336, 1),
+        (4, 64, 2_070, 28_672, 1),
+        (4, 32, 2_050, 24_576, 1),
+        (4, 128, 2_050, 32_768, 1),
     ] {
         let format = BlockFormat::Affine(AffineResident::new(bits, group).unwrap());
         let bytes = affine_resident(bits, group, rows, columns);
@@ -641,9 +755,20 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
             .unwrap()
             .with_group_shift(5)
             .unwrap();
-        let split = kernels.product_split_of(format, gemv.weight_bytes());
+        let split = kernels.product_split_of(gemv);
+        assert_eq!(
+            split, expected_split,
+            "{bits} bits group {group} {rows}x{columns}: the split of the matrix"
+        );
+        // some activations negative zero and some products cancelling, so a sum of a zero sign is reached
         let input: Vec<f32> = (0..tokens * columns)
-            .map(|i| ((i * 11 % 101) as f32 - 50.0) / 128.0)
+            .map(|i| {
+                if i % 97 == 0 {
+                    -0.0
+                } else {
+                    ((i * 11 % 101) as f32 - 50.0) / 128.0
+                }
+            })
             .collect();
         let source = uploaded(&device, &floats(&input)).unwrap();
         let mut half = device.allocate(tokens * columns * 2).unwrap();
@@ -667,19 +792,21 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
                 .unwrap()])
             .unwrap();
         let prompt = read(&prompt);
-        let mut batched = uploaded(&device, &floats(&vec![f32::NAN; tokens * rows])).unwrap();
-        device
-            .run(&[kernels
-                .gemv_nax_decode(gemv, tokens as u32, &table, &half, &mut batched)
-                .unwrap()])
-            .unwrap();
-        let batched = read(&batched);
-        for (at, (got, want)) in batched.iter().zip(&prompt).enumerate() {
-            assert_eq!(
-                got.to_bits(),
-                want.to_bits(),
-                "{bits} bits group {group} {rows}x{columns} (split {split}): element {at} batched decode {got} against the prompt product {want}"
-            );
+        for count in [2_usize, 3, 5, 16, tokens] {
+            let mut batched = uploaded(&device, &floats(&vec![f32::NAN; count * rows])).unwrap();
+            device
+                .run(&[kernels
+                    .gemv_nax_decode(gemv, count as u32, &table, &half, &mut batched)
+                    .unwrap()])
+                .unwrap();
+            let batched = read(&batched);
+            for (at, (got, want)) in batched.iter().zip(&prompt).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{bits} bits group {group} {rows}x{columns} (split {split}): {count} tokens, element {at} batched decode {got} against the prompt product {want}"
+                );
+            }
         }
         for token in [0_usize, 15, 16, tokens - 1] {
             let row = uploaded(
@@ -717,8 +844,8 @@ fn the_affine_decode_tile_writes_the_bits_of_the_prompt_product() {
 /// **The two routes of a product agree on both sides of the row limit that chooses between them** (the choice is by
 /// the pass's total rows, so it must never move a bit): an affine plane takes the decode tile below 33 rows
 /// (`ENCODER_AFFINE_DECODE_MAX_TOKENS`) and the prompt product from 33, a Q8 step plane the tile below 192
-/// (`ENCODER_DECODE_MAX_TOKENS`) and the prompt product from 192. Each row count is run through both kernels over the
-/// same input and every element compared.
+/// (`ENCODER_DECODE_MAX_TOKENS`) and the prompt product from 192; the affine plane at a split of eight and an 8-bit one
+/// at a split of one. Each row count is run through both kernels over the same input and every element compared.
 #[test]
 #[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder() {
@@ -747,13 +874,25 @@ fn the_decode_tile_and_the_prompt_product_agree_at_the_row_limits_of_the_encoder
             q8.push((next() & 0xff) as u8);
         }
     }
-    for (format, bytes, counts) in [
+    // an 8-bit plane past `NAXD_SMALL_BYTES`, summed with one accumulator (`AFFINE_ONE_ACCUMULATOR`)
+    let (one_rows, one_columns) = (2_050_usize, 16_384_usize);
+    let one = BlockFormat::Affine(AffineResident::new(8, 64).unwrap());
+    for (format, rows, columns, bytes, counts) in [
         (
             affine,
+            rows,
+            columns,
             affine_resident(4, 64, rows, columns),
             [31_usize, 32, 33, 34],
         ),
-        (BlockFormat::Q8Step, q8, [191, 192, 193, 194]),
+        (
+            one,
+            one_rows,
+            one_columns,
+            affine_resident(8, 64, one_rows, one_columns),
+            [31, 32, 33, 34],
+        ),
+        (BlockFormat::Q8Step, rows, columns, q8, [191, 192, 193, 194]),
     ] {
         let table = uploaded(&device, &bytes).unwrap();
         let gemv = GemvShape::new(format, rows as u32, columns as u32)
