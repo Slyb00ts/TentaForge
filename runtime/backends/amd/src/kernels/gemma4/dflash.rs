@@ -39,7 +39,7 @@ use std::io;
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
 use tenta_pool_runtime::draft_contexts::{
     self, CONTEXT_EXTENT_BLOCKS, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContexts,
-    DrafterBuffers, ring_arena_bytes,
+    DrafterBuffers, RingCopy, ring_arena_bytes, ring_bytes,
 };
 
 use super::Gemma4Engine;
@@ -744,9 +744,44 @@ impl Gemma4Drafter {
         self.contexts.set_prompt_ends(ends);
     }
 
-    /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`; the shared bookkeeping's).
+    /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`; the shared bookkeeping's), and the
+    /// window behind its end copied from the seat's ring into the handle's (`DraftContexts::publish`), once the append in
+    /// flight wrote it: a copy that fails leaves the handle its full layers alone.
     pub(crate) fn publish(&mut self, seat: usize, handle: u64, positions: usize) {
-        self.contexts.publish(seat, handle, positions);
+        // (a publication that keeps no window waits for nothing: past the drafter's line, 32 clients publish a prefix
+        // each and hold no context)
+        let Some(copy) = self.contexts.publish(seat, handle, positions) else {
+            return;
+        };
+        self.settle();
+        if let Err(error) = self.copy_ring(copy) {
+            eprintln!("tenta-backend-amd gemma4_drafter_window_publish_failed {error}");
+            self.contexts.forget_window(handle);
+        }
+    }
+
+    /// **Runs a [`RingCopy`]**: every sliding layer's keys and values of one ring into another, block for block, waited
+    /// for (the drafter's queue runs in order, so the seat's next append writes after it).
+    fn copy_ring(&mut self, ring: RingCopy) -> io::Result<()> {
+        let bytes = ring_bytes(CACHE_ROW);
+        let mut plan = Vec::new();
+        for layer in 0..self.windowed.len() {
+            if !self.ringed(layer) {
+                continue;
+            }
+            for arena in [&self.keys[layer], &self.values[layer]] {
+                plan.push(copy(
+                    arena.va() + (ring.to * bytes) as u64,
+                    arena.va() + (ring.from * bytes) as u64,
+                    bytes,
+                ));
+            }
+        }
+        if plan.is_empty() {
+            return Ok(());
+        }
+        self.runner.submit(&plan)?;
+        Ok(())
     }
 
     /// **Waits for the append left in flight**, if any: a failed one leaves its seats drafting nothing (the target's
@@ -764,16 +799,28 @@ impl Gemma4Drafter {
     }
 
     /// **A prefix attached to the empty `seat`** (`attach_prefix`; the shared bookkeeping's, its row written here).
+    ///
+    /// **Where the handle keeps its window** the seat's ring is backed first and the handle's ring copied into it, so the
+    /// seat drafts from its first row; a copy that fails leaves the seat drafting nothing until it starts again.
     pub(crate) fn attach(&mut self, seat: usize, handle: u64, positions: usize) {
         self.settle();
+        if self.contexts.keeps_window(handle) {
+            self.back_blocks(0, 1);
+        }
         let Self {
             contexts,
             table_buffer,
             ..
         } = self;
-        contexts.attach(seat, handle, positions, &mut |at, row| {
+        let copy = contexts.attach(seat, handle, positions, &mut |at, row| {
             table_buffer.write(at, row)
         });
+        if let Some(copy) = copy
+            && let Err(error) = self.copy_ring(copy)
+        {
+            eprintln!("tenta-backend-amd gemma4_drafter_window_attach_failed {error}");
+            self.contexts.forget(seat);
+        }
     }
 
     /// **A prefix handle dropped** (`drop_prefix`).

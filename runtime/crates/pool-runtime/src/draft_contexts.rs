@@ -68,7 +68,30 @@ pub const RINGS: usize = GEMMA4_DRAFT_POSITIONS / DRAFT_BLOCK / RING_BLOCKS;
 /// **The bytes of one sliding layer's keys (or values) over every ring**, half precision at a key row of `kv_width`.
 #[must_use]
 pub const fn ring_arena_bytes(kv_width: usize) -> usize {
-    RINGS * RING_BLOCKS * DRAFT_BLOCK * kv_width * 2
+    RINGS * ring_bytes(kv_width)
+}
+
+/// **The bytes of one ring of one sliding layer's keys (or values)**, half precision at a key row of `kv_width`: ring `k`
+/// begins `k` times this past its arena's start.
+#[must_use]
+pub const fn ring_bytes(kv_width: usize) -> usize {
+    RING_BLOCKS * DRAFT_BLOCK * kv_width * 2
+}
+
+/// **The blocks behind a position a draft there reads in a sliding layer** (a whole block's position: the block of
+/// `q - DRAFT_RADIUS` on): what a ring must still hold at a published prefix's end for the prefix to keep its window.
+pub const WINDOW_BLOCKS: usize = DRAFT_RADIUS.div_ceil(DRAFT_BLOCK);
+
+/// **A ring the device copies whole, block for block** (2026-12-09, the prefix window): every sliding layer's keys and
+/// values of ring `from` into ring `to` ([`ring_bytes`] each, at `ring * ring_bytes` past the layer's arena). A ring's
+/// block `b` lies at `b mod RING_BLOCKS` in any ring, so the copy holds the same positions where the same rows read them.
+/// [`DraftContexts::publish`] answers one from the publishing seat's ring into the handle's, [`DraftContexts::attach`] one
+/// from the handle's into the attaching seat's; a device that cannot run it calls [`DraftContexts::forget_window`]
+/// (a publication) or [`DraftContexts::forget`] (an attach).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingCopy {
+    pub from: usize,
+    pub to: usize,
 }
 
 /// **The steps since a seat's last draft ask, for a seat that never asked one** (a new seat, or one let go): a block, so it
@@ -353,15 +376,23 @@ impl WindowRow {
     }
 }
 
+/// **Who holds a ring**: a seat that holds a context, or a published prefix that keeps the window at its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingHolder {
+    Seat(usize),
+    Prefix(u64),
+}
+
 /// **The rings of the sliding layers** ([`DraftContexts::ring_windows`]): ring `k` is the blocks `k * RING_BLOCKS ..
 /// (k + 1) * RING_BLOCKS` of the sliding layers' arenas and its row of the table never changes; a seat holds one while it
-/// holds a context. Backed an extent of [`CONTEXT_EXTENT_BLOCKS`] blocks at a time, as records of the device's `P`.
+/// holds a context, and a published prefix one while it keeps its window ([`DraftContexts::publish`]). Backed an extent
+/// of [`CONTEXT_EXTENT_BLOCKS`] blocks at a time, as records of the device's `P`.
 struct Rings {
     /// Where ring zero's row begins in the table's bytes, and the bytes of a row.
     at: usize,
     row_bytes: usize,
-    /// The seat each ring is held by.
-    holder: Vec<Option<usize>>,
+    /// The seat or prefix each ring is held by.
+    holder: Vec<Option<RingHolder>>,
     /// The ring each seat holds, and the first position its ring was written from (zero for a context from zero).
     of_seat: Vec<Option<usize>>,
     from: Vec<usize>,
@@ -376,11 +407,12 @@ impl Rings {
         if rings < RINGS { rings } else { RINGS }
     }
 
-    /// One past the highest ring held.
+    /// **One past the highest ring a seat holds**: a prefix's ring is a cached record, given back with the extents past it
+    /// ([`DraftContexts::ring_shrink_to`]).
     fn top(&self) -> usize {
         self.holder
             .iter()
-            .rposition(Option::is_some)
+            .rposition(|holder| matches!(holder, Some(RingHolder::Seat(_))))
             .map_or(0, |ring| ring + 1)
     }
 
@@ -403,11 +435,13 @@ struct Kept {
 }
 
 /// **A published prefix's drafter blocks**: the blocks of its first `positions`, one holder's reference on each, and the
-/// order it was published in (the oldest is given back first).
+/// order it was published in (the oldest is given back first); and **the ring that keeps its sliding layers' window**
+/// behind its end, with the first position that ring was written from, where it keeps one.
 struct HeldPrefix {
     blocks: Vec<u32>,
     positions: usize,
     order: u64,
+    window: Option<(usize, usize)>,
 }
 
 /// **An append's run that continues its seat's context**: `rows` rows of the pass from row `row` at the seat's `first`
@@ -564,22 +598,47 @@ impl DraftContexts {
     }
 
     /// **Takes the lowest backed ring free for `seat`, written from `from`**; `false` where none is (a seat keeps the ring
-    /// it holds).
-    fn take_ring(&mut self, seat: usize, from: usize) -> bool {
-        let Some(rings) = self.rings.as_mut() else {
+    /// it holds). With none free, the oldest published prefix's window ring goes first (a cached record), never the one of
+    /// `keep`.
+    fn take_ring(&mut self, seat: usize, from: usize, keep: Option<u64>) -> bool {
+        let Some(rings) = self.rings.as_ref() else {
             return true;
         };
         if rings.of_seat.get(seat).copied().flatten().is_some() {
             return true;
         }
         let usable = rings.usable();
+        if !rings.holder.iter().take(usable).any(Option::is_none) {
+            match self.oldest_window(usable, keep) {
+                Some((handle, _)) => self.forget_window(handle),
+                None => return false,
+            }
+        }
+        let Some(rings) = self.rings.as_mut() else {
+            return true;
+        };
         let Some(ring) = rings.holder.iter().take(usable).position(Option::is_none) else {
             return false;
         };
-        put(&mut rings.holder, ring, Some(seat));
+        put(&mut rings.holder, ring, Some(RingHolder::Seat(seat)));
         put(&mut rings.of_seat, seat, Some(ring));
         put(&mut rings.from, seat, from);
         true
+    }
+
+    /// **The oldest published prefix keeping its window in one of the first `usable` rings**, never `keep`: its handle and
+    /// ring.
+    fn oldest_window(&self, usable: usize, keep: Option<u64>) -> Option<(u64, usize)> {
+        self.prefixes
+            .iter()
+            .filter(|(handle, _)| Some(**handle) != keep)
+            .filter_map(|(handle, held)| {
+                held.window
+                    .filter(|(ring, _)| *ring < usable)
+                    .map(|(ring, _)| (held.order, *handle, ring))
+            })
+            .min()
+            .map(|(_, handle, ring)| (handle, ring))
     }
 
     /// `seat`'s ring given back.
@@ -591,6 +650,32 @@ impl DraftContexts {
             put(&mut rings.of_seat, seat, None);
             put(&mut rings.from, seat, 0);
         }
+    }
+
+    /// **A published prefix keeps its window no more** (its ring given back): a copy the device could not run, a ring a
+    /// seat needed, or extents given back under pressure. The prefix's full layers stay, and a seat that attaches it
+    /// drafts once it has written a radius, as before the window was kept.
+    pub fn forget_window(&mut self, handle: u64) {
+        let Some((ring, _)) = self
+            .prefixes
+            .get_mut(&handle)
+            .and_then(|held| held.window.take())
+        else {
+            return;
+        };
+        if let Some(rings) = self.rings.as_mut()
+            && rings.holder.get(ring).copied().flatten() == Some(RingHolder::Prefix(handle))
+        {
+            put(&mut rings.holder, ring, None);
+        }
+    }
+
+    /// Whether the published prefix `handle` keeps its sliding layers' window.
+    #[must_use]
+    pub fn keeps_window(&self, handle: u64) -> bool {
+        self.prefixes
+            .get(&handle)
+            .is_some_and(|held| held.window.is_some())
     }
 
     /// **The rings `seats` would take** (each seat that holds none, once): what a pass may take of the rings, for the device
@@ -648,7 +733,8 @@ impl DraftContexts {
         }
     }
 
-    /// **The backed ring extents past `keep` spare ones that no held ring reaches**, from the top.
+    /// **The backed ring extents past `keep` spare ones that no seat's ring reaches**, from the top (a published prefix's
+    /// window ring is a cached record, given back with them).
     #[must_use]
     pub fn ring_spare_extents(&self, keep: usize) -> usize {
         self.rings.as_ref().map_or(0, |rings| {
@@ -662,6 +748,7 @@ impl DraftContexts {
     /// # Errors
     /// A held ring past the extents.
     pub fn ring_shrink_to(&mut self, extents: usize) -> io::Result<()> {
+        let mut gone = Vec::new();
         if let Some(rings) = self.rings.as_mut() {
             if extents < rings.extents_of(0) {
                 return Err(io::Error::other(
@@ -669,6 +756,16 @@ impl DraftContexts {
                 ));
             }
             rings.backed = rings.backed.min(extents);
+            // a prefix's ring past the extents kept is a cached record given back with them
+            let usable = rings.usable();
+            for holder in rings.holder.iter().skip(usable).flatten() {
+                if let RingHolder::Prefix(handle) = holder {
+                    gone.push(*handle);
+                }
+            }
+        }
+        for handle in gone {
+            self.forget_window(handle);
         }
         Ok(())
     }
@@ -1051,57 +1148,119 @@ impl DraftContexts {
     /// **A prefix published from `seat`'s first `positions`**: the drafter keeps its blocks of them under `handle`, where its
     /// context holds them all from zero. A seat whose context does not reach them publishes nothing of the drafter's, and the
     /// seats that attach the handle draft nothing until they start from zero.
-    pub fn publish(&mut self, seat: usize, handle: u64, positions: usize) {
+    ///
+    /// **Where the sliding layers keep rings, the prefix keeps the window behind its end** (2026-12-09, as vLLM's DFlash
+    /// sliding manager caches a hit's last window of blocks and SGLang's window component keeps a node's window live): a
+    /// ring of its own, a cached record taken only where one is backed and free (else the oldest prefix's), which the answer
+    /// asks the device to copy the seat's ring into ([`RingCopy`]) before the seat writes on. Only where the seat's ring
+    /// still holds that window: written from zero or a radius behind the end, and the seat not past the end by more than
+    /// the ring's spare blocks. A seat that attaches the handle at its end then drafts from its first row.
+    pub fn publish(&mut self, seat: usize, handle: u64, positions: usize) -> Option<RingCopy> {
         if positions == 0
             || !positions.is_multiple_of(DRAFT_BLOCK)
             || self.prefixes.contains_key(&handle)
             || self.base(seat) != 0
             || self.held(seat).is_none_or(|held| held < positions)
         {
-            return;
+            return None;
         }
-        if let Ok(blocks) = self.table.share(seat, positions / DRAFT_BLOCK) {
-            self.published += 1;
-            self.prefixes.insert(
-                handle,
-                HeldPrefix {
-                    blocks,
-                    positions,
-                    order: self.published,
-                },
-            );
+        let blocks = self.table.share(seat, positions / DRAFT_BLOCK).ok()?;
+        self.published += 1;
+        self.prefixes.insert(
+            handle,
+            HeldPrefix {
+                blocks,
+                positions,
+                order: self.published,
+                window: None,
+            },
+        );
+        self.keep_window(seat, handle, positions)
+    }
+
+    /// [`Self::publish`]'s window: the ring the prefix `handle` keeps, and the copy into it.
+    fn keep_window(&mut self, seat: usize, handle: u64, positions: usize) -> Option<RingCopy> {
+        let held = self.held(seat)?;
+        // the ring still holds the window's blocks: the last write (a draft's two blocks past the context at most) has
+        // not come round to the window's first block
+        let reach = held + 2 * DRAFT_BLOCK;
+        if !self.window_ready(seat, positions)
+            || reach > positions + (RING_BLOCKS - WINDOW_BLOCKS) * DRAFT_BLOCK
+        {
+            return None;
         }
+        let rings = self.rings.as_ref()?;
+        let from_ring = rings.of_seat.get(seat).copied().flatten()?;
+        let from = rings.from.get(seat).copied().unwrap_or(0);
+        let usable = rings.usable();
+        let free = rings.holder.iter().take(usable).position(Option::is_none);
+        let ring = match free {
+            Some(ring) => ring,
+            None => {
+                let (owner, ring) = self.oldest_window(usable, Some(handle))?;
+                self.forget_window(owner);
+                ring
+            }
+        };
+        let rings = self.rings.as_mut()?;
+        put(&mut rings.holder, ring, Some(RingHolder::Prefix(handle)));
+        if let Some(prefix) = self.prefixes.get_mut(&handle) {
+            prefix.window = Some((ring, from));
+        }
+        Some(RingCopy {
+            from: from_ring,
+            to: ring,
+        })
     }
 
     /// **A prefix attached to the empty `seat`**: the handle's first `positions` of the drafter's context adopted where the
-    /// drafter holds them, the seat drafting nothing otherwise.
-    pub fn attach(&mut self, seat: usize, handle: u64, positions: usize, write: &mut RowWrite<'_>) {
+    /// drafter holds them, the seat drafting nothing otherwise. **Attached at the handle's end where it keeps its window**
+    /// ([`Self::publish`]), the seat takes a ring at once and the answer asks the device to copy the handle's ring into it
+    /// ([`RingCopy`]), so the seat drafts from its first row; elsewhere (no window kept, no ring free, an attach short of
+    /// the end) it drafts once it has written a radius.
+    pub fn attach(
+        &mut self,
+        seat: usize,
+        handle: u64,
+        positions: usize,
+        write: &mut RowWrite<'_>,
+    ) -> Option<RingCopy> {
         self.release(seat);
-        let Some(held) = self.prefixes.get(&handle) else {
-            return;
-        };
+        let held = self.prefixes.get(&handle)?;
         if positions == 0 || !positions.is_multiple_of(DRAFT_BLOCK) || positions > held.positions {
-            return;
+            return None;
         }
-        let Some(blocks) = held.blocks.get(..positions / DRAFT_BLOCK) else {
-            return;
-        };
-        let Ok(mapped) = self.table.adopt(seat, blocks) else {
-            return;
-        };
+        // an attach past where a lone request last stopped drafting holds no context, as a prompt there builds none
+        // ([`LongVerdict`]; one in `LONG_PROBE_REQUESTS` does)
+        if !self.verdict.opens(positions) {
+            return None;
+        }
+        let window = held.window.filter(|_| positions == held.positions);
+        let blocks = held.blocks.get(..positions / DRAFT_BLOCK)?;
+        let mapped = self.table.adopt(seat, blocks).ok()?;
         if let Some(row) = mapped.to_send()
             && write(mapped.at(), row).is_err()
         {
             let _ = self.table.release(seat);
-            return;
+            return None;
         }
         if let Some(entry) = self.held.get_mut(seat) {
             *entry = Some(positions);
         }
+        let (from_ring, from) = window?;
+        if !self.take_ring(seat, from, Some(handle)) {
+            return None;
+        }
+        let to = self.rings.as_ref()?.of_seat.get(seat).copied().flatten()?;
+        Some(RingCopy {
+            from: from_ring,
+            to,
+        })
     }
 
-    /// **A prefix handle dropped**: the drafter's references on its blocks given back.
+    /// **A prefix handle dropped**: the drafter's references on its blocks given back, and its window's ring.
     pub fn drop_prefix(&mut self, handle: u64) {
+        self.forget_window(handle);
         if let Some(held) = self.prefixes.remove(&handle) {
             let _ = self.table.unshare(&held.blocks);
         }
@@ -1228,7 +1387,7 @@ impl DraftContexts {
             }
             match self.row(seat, first + rows + DRAFT_BLOCK, write) {
                 // a seat holding a context holds a ring where the sliding layers keep rings, written from its first row
-                Ok(mapped) if self.take_ring(seat, first) => kept.push(ContextAppend {
+                Ok(mapped) if self.take_ring(seat, first, None) => kept.push(ContextAppend {
                     seat,
                     first,
                     rows,
@@ -1617,6 +1776,88 @@ mod tests {
         assert!(contexts.ring_shrink_to(2).is_err());
         assert!(contexts.ring_shrink_to(3).is_ok());
         assert_eq!(contexts.ring_backed_extents(), 3);
+    }
+
+    /// **A published prefix keeps the window behind its end in a ring of its own, and a seat that attaches it there drafts
+    /// from its first row** (2026-12-09): the publication asks a copy of the seat's ring into a free ring, two seats attach
+    /// one handle each into a ring of its own, a seat that attaches short of the end or a prefix the seat had written far
+    /// past keeps no window, a seat that finds no ring free takes the oldest prefix's, and extents given back take the
+    /// prefix rings past them.
+    ///
+    /// **Mutation caught:** a window kept where the ring wrote over it, an attach short of the end answered a copy, a
+    /// seat's ring taken for a prefix, a prefix's ring counted as a seat's for the spare extents, a dropped handle that
+    /// keeps its ring, or an attach past the kept verdict that holds a context.
+    #[test]
+    fn a_published_prefix_keeps_its_window_for_the_seats_that_attach_it() {
+        let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
+        let mut write = no_write();
+        contexts.ring_windows();
+        let extents = contexts.ring_extents_for(3);
+        contexts.ring_grow_to(extents);
+        let runs = contexts.plan_append(&[(0, 0, 4096, 0)], &mut write);
+        contexts.appended(&runs);
+        // the seat's ring 0 into the free ring 1
+        assert_eq!(
+            contexts.publish(0, 7, 4096),
+            Some(RingCopy { from: 0, to: 1 })
+        );
+        assert!(contexts.keeps_window(7));
+        // a prefix the seat wrote far past: its full layers, no window
+        assert_eq!(contexts.publish(0, 8, 2048), None);
+        assert!(!contexts.keeps_window(8));
+        contexts.release(0);
+        // two seats attach the handle at its end, each into a ring of its own, and draft at once
+        assert_eq!(
+            contexts.attach(2, 7, 4096, &mut write),
+            Some(RingCopy { from: 1, to: 0 })
+        );
+        assert_eq!(
+            contexts.attach(3, 7, 4096, &mut write),
+            Some(RingCopy { from: 1, to: 2 })
+        );
+        assert!(contexts.window_ready(2, 4096) && contexts.can_draft(3, 4096, &mut write));
+        // short of the end: no copy, a radius to write
+        assert_eq!(contexts.attach(1, 7, 2048, &mut write), None);
+        assert!(!contexts.window_ready(1, 2048));
+        // a seat that finds no ring free takes the prefix's
+        let runs = contexts.plan_append(&[(1, 2048, 16, 0)], &mut write);
+        assert_eq!(runs.len(), 1);
+        assert!(!contexts.keeps_window(7));
+        // a publication with no ring free and no prefix ring to take keeps no window
+        assert_eq!(contexts.publish(2, 9, 4096), None);
+        contexts.release(3);
+        assert_eq!(
+            contexts.publish(2, 10, 4096),
+            Some(RingCopy { from: 0, to: 2 })
+        );
+        // the seats' rings reach two rings' extents (272 blocks: five), the prefix's ring is spare and goes with them
+        assert_eq!(contexts.ring_spare_extents(0), extents - 5);
+        contexts.ring_shrink_to(5).unwrap();
+        assert!(!contexts.keeps_window(10));
+        // a dropped handle gives its ring back
+        contexts.ring_grow_to(extents);
+        contexts.release(1);
+        assert_eq!(
+            contexts.publish(2, 11, 4096),
+            Some(RingCopy { from: 0, to: 1 })
+        );
+        contexts.drop_prefix(11);
+        assert_eq!(contexts.rings_for([1]), 1);
+        let runs = contexts.plan_append(&[(1, 0, 16, 0)], &mut write);
+        assert_eq!(
+            runs[0].window.map(WindowRow::at),
+            contexts.window_row(1).map(WindowRow::at)
+        );
+        assert!(!contexts.keeps_window(11));
+        // an attach past where a lone request stopped drafting holds no context, but one in `LONG_PROBE_REQUESTS`
+        contexts.verdict.lost_from = Some(4096);
+        assert_eq!(contexts.attach(3, 10, 4096, &mut write), None);
+        assert_eq!(contexts.held(3), None);
+        for _ in 1..LONG_PROBE_REQUESTS - 1 {
+            contexts.attach(3, 10, 4096, &mut write);
+        }
+        contexts.attach(3, 10, 4096, &mut write);
+        assert_eq!(contexts.held(3), Some(4096));
     }
 
     /// **A pool's arena spans its blocks and the block past them, never the reach of the largest pool**: 64 blocks (one

@@ -7180,11 +7180,11 @@ impl AdapterModelStepExecutor {
                 }
             }
             let seconds = (elapsed - drafted - prompts - flushed).max(0.0) + was_drafted;
-            if gate_trace() && was_seats > 1 {
+            if gate_trace() {
                 eprintln!(
                     "tenta round {} seats={was_seats} rows={was_rows} seconds_ms={:.2} \
                      elapsed_ms={:.2} prompts_ms={:.2} drafted_ms={:.2} flushed_ms={:.2} \
-                     verify_run={}",
+                     verify_run={} committed={} warm={was_warm}",
                     if was_verify { "verify" } else { "plain" },
                     seconds * 1e3,
                     elapsed * 1e3,
@@ -7192,6 +7192,7 @@ impl AdapterModelStepExecutor {
                     drafted * 1e3,
                     flushed * 1e3,
                     self.verify_rounds_since_plain,
+                    self.round_committed.get(),
                 );
             }
             // What the gate expected of this round, read before the round itself is recorded.
@@ -7266,7 +7267,13 @@ impl AdapterModelStepExecutor {
                     .insert((was_seats, calls), self.dispatches);
             }
             let committed = self.round_committed.replace(0);
-            if was_seats == 1 {
+            // **a round that carried a prompt is no lone sample**: its interval runs from the request's first dispatch
+            // through the time between requests and the prompt, which the prompt's seconds cover only in part (a Qwen
+            // 3.8 27B second turn's first verify round read 2,048 ms for a round of 45 ms on the R9700, and the time gate
+            // held the turn plain: 8.4 s against 3.3 s for its first turn)
+            if was_seats == 1 && prompts > 0.0 {
+                self.last_lone_round = (None, None);
+            } else if was_seats == 1 {
                 self.last_lone_round = match (was_verify, was_warm) {
                     (true, true) => (
                         Some(VerifyRoundSample {
