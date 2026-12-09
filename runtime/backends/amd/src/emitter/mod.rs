@@ -1992,7 +1992,7 @@ pub struct MoeRouteE256SharedKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
-/// Closed gfx1201 wave32 program of the qwen4exp router's partials (ADR-0068): one workgroup a row and pass of thirty-two experts, each lane's sixteen interleaved terms of ADR-0066's product stored for the router to fold.
+/// Closed gfx1201 wave32 program of the qwen4exp router's partials (ADR-0068): one workgroup eight rows and a pass of thirty-two experts, each lane's sixteen interleaved terms of ADR-0066's product a row stored for the router to fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeRoutePartialsE256KernelIr {
     pub workgroup_size: u16,

@@ -207,17 +207,30 @@ pub const QWEN4_ROUTE_PASSES: usize = (QWEN4_ROUTE_EXPERTS + 1).div_ceil(ROUTE_T
 /// Bytes of one row's partials in the buffer [`route_partials`] writes and [`route_for`] reads.
 pub const QWEN4_ROUTE_PARTIAL_BYTES: usize = (QWEN4_ROUTE_EXPERTS + 1) * PARTIALS * 4;
 
-/// **The qwen4exp router's partials, one workgroup a row and pass** (the decode's router was one workgroup a row,
-/// nine dependent passes over a 2 MB router, 38 us a layer): workgroup `w` scores pass `w mod 9` of row `w / 9`
-/// and stores its lanes' sixteen interleaved partials at the row's place, `(i * 16 + l) * 4` bytes in, the same
-/// partials, in the same order, that [`route_for`]'s pass loop kept in local memory, so the router's answer is
-/// unchanged bit for bit. Kernarg block: `0x00` the partials out, `0x08` the hidden rows (`f32`, `n` a row), `0x10`
-/// the router (`f32`, expert-major, `n` a row), `0x18` `n`.
+/// Rows a workgroup of [`route_partials`] scores: each lane's router terms are read once for all of them.
+pub const QWEN4_ROUTE_PARTIAL_ROWS: usize = 8;
+
+/// **The qwen4exp router's partials, one workgroup eight rows and a pass** (the decode's router was one workgroup a
+/// row, nine dependent passes over a 2 MB router, 38 us a layer; a workgroup a row then read the 2 MB router once a
+/// row, the prompt's router bound by those reads): workgroup `w` scores pass `w mod 9` of rows `8 (w / 9) ..` and
+/// stores each row's lanes' sixteen interleaved partials at the row's place, `(i * 16 + l) * 4` bytes in. A lane reads
+/// a router term once and multiplies it with each row's own value, and every row's sum runs from `+0` over the same
+/// terms in the same order as one row alone: the partials [`route_for`]'s pass loop kept in local memory, bit for bit,
+/// whatever rows share the workgroup. A row at or past the count is neither read nor summed nor stored. Kernarg block:
+/// `0x00` the partials out, `0x08` the hidden rows (`f32`, `n` a row), `0x10` the router (`f32`, expert-major, `n` a
+/// row), `0x18` `n`, `0x1c` the rows.
 #[must_use]
 pub fn route_partials() -> String {
     let experts = QWEN4_ROUTE_EXPERTS;
     let passes = QWEN4_ROUTE_PASSES;
-    // `row = mulhi(w, magic) >> shift` for every workgroup index a dispatch can have
+    let rows = QWEN4_ROUTE_PARTIAL_ROWS;
+    let half = ROUTE_THREADS / PARTIALS;
+    // registers: router terms v24.., the rows' values from v40, sums from v176, row offsets from v184
+    let values = 40;
+    let sums = values + rows * UNROLL;
+    let offsets = sums + rows;
+    assert!(offsets + rows <= 256);
+    // `group = mulhi(w, magic) >> shift` for every workgroup index a dispatch can have
     let (magic, shift) = (0..32_u32)
         .find_map(|shift| {
             let magic = (1_u64 << (32 + shift)).div_ceil(passes as u64);
@@ -230,30 +243,122 @@ pub fn route_partials() -> String {
         .expect("a magic for the passes");
     let mut out = Source::new(
         "moe_route_partials_e256_gfx1201_v1.s",
-        "Project-owned gfx1201 partials of the qwen4exp router (ADR-0068), one workgroup a row and pass of thirty-two experts: each lane's sixteen interleaved terms of ADR-0066's product from +0 in ascending order, each term a separate f32 multiply, stored for the router to fold.",
+        "Project-owned gfx1201 partials of the qwen4exp router (ADR-0068), one workgroup eight rows and a pass of thirty-two experts: each lane's sixteen interleaved terms of ADR-0066's product from +0 in ascending order, each term a separate f32 multiply, a router term read once for the eight rows, stored for the router to fold.",
     );
-    out.comment("s[4:5] partials out, s[6:7] hidden rows, s[8:9] router, s10 n");
+    out.comment("s[4:5] partials out, s[6:7] hidden rows, s[8:9] router, s10 n, s11 rows");
     out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
     out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
     out.line("s_wait_kmcnt 0x0");
-    out.comment("s16 = the row, s24 = the pass");
+    out.comment("s16 = the first row, s24 = the pass, s17 = the last row");
     out.line(&format!("s_mul_hi_u32 s16, ttmp9, 0x{magic:x}"));
     out.line(&format!("s_lshr_b32 s16, s16, {shift}"));
     out.line(&format!("s_mul_i32 s24, s16, {passes}"));
     out.line("s_sub_u32 s24, ttmp9, s24");
-    out.line("s_mul_i32 s22, s16, s10");
-    out.line("s_lshl_b32 s22, s22, 2");
-    out.line("s_add_u32 s18, s6, s22");
-    out.line("s_addc_u32 s19, s7, 0");
-    out.line(&format!("s_mul_i32 s22, s16, {QWEN4_ROUTE_PARTIAL_BYTES}"));
-    out.line("s_add_u32 s4, s4, s22");
-    out.line("s_addc_u32 s5, s5, 0");
+    out.line(&format!("s_lshl_b32 s16, s16, {}", rows.trailing_zeros()));
+    out.line("s_sub_u32 s17, s11, 1");
+    out.comment("s25 = the rows of this workgroup within the count: a row past them is neither read nor summed");
+    out.line("s_sub_u32 s25, s11, s16");
+    out.line(&format!("s_min_u32 s25, s25, {rows}"));
+    out.comment("v1 = the partial l, v2 = the expert of the first half");
+    out.line(&format!("v_and_b32 v1, {}, v0", PARTIALS - 1));
+    out.line(&format!(
+        "v_lshrrev_b32 v2, {}, v0",
+        PARTIALS.trailing_zeros()
+    ));
+    out.comment("each row's values at its own offset (clamped to the last row)");
+    for row in 0..rows {
+        out.line(&format!("s_add_u32 s22, s16, {row}"));
+        out.line("s_min_u32 s22, s22, s17");
+        out.line("s_mul_i32 s22, s22, s10");
+        out.line("s_lshl_b32 s22, s22, 2");
+        out.line(&format!("v_lshlrev_b32 v{}, 2, v1", offsets + row));
+        out.line(&format!("v_add_nc_u32 v{0}, s22, v{0}", offsets + row));
+    }
     for pass in 0..passes {
         out.line(&format!("s_cmp_lg_u32 s24, {pass}"));
         out.line(&format!("s_cbranch_scc1 .Lnot{pass}"));
-        score_passes(&mut out, experts, pass..pass + 1, |out| {
-            out.line("global_store_dword v7, v6, s[4:5]");
-        });
+        // the shared gate's row is the one past the experts: its sixteen partials are lanes 0..16's alone
+        if pass * half >= experts {
+            out.line(&format!("v_cmp_gt_u32 vcc_lo, {PARTIALS}, v0"));
+            out.line("s_and_saveexec_b32 s30, vcc_lo");
+        }
+        out.comment(&format!(
+            "experts {}..{}: lane (i, l) sums t_j = Wr[i][j] * h[j] for j = l, l + 16, ..., a sum a row",
+            pass * half,
+            (pass + 1) * half
+        ));
+        out.line(&format!("v_add_nc_u32 v3, {}, v2", pass * half));
+        out.line("v_mul_lo_u32 v4, v3, s10");
+        out.line("v_add_nc_u32 v4, v4, v1");
+        out.line("v_lshlrev_b32 v4, 2, v4");
+        for row in 0..rows {
+            out.line(&format!("v_mov_b32 v{}, 0", sums + row));
+        }
+        out.line("s_mov_b32 s20, 0");
+        out.label(&format!(".Lterms{pass}"));
+        for step in 0..UNROLL {
+            out.line(&format!(
+                "global_load_dword v{}, v4, s[8:9] offset:{}",
+                24 + step,
+                4 * PARTIALS * step
+            ));
+        }
+        for row in 0..rows {
+            if row > 0 {
+                out.line(&format!("s_cmp_le_u32 s25, {row}"));
+                out.line(&format!("s_cbranch_scc1 .Lread{pass}"));
+            }
+            for step in 0..UNROLL {
+                out.line(&format!(
+                    "global_load_dword v{}, v{}, s[6:7] offset:{}",
+                    values + row * UNROLL + step,
+                    offsets + row,
+                    4 * PARTIALS * step
+                ));
+            }
+        }
+        out.label(&format!(".Lread{pass}"));
+        out.line("s_wait_loadcnt 0x0");
+        out.comment("each term rounded on its own, then added: never fused");
+        for row in 0..rows {
+            if row > 0 {
+                out.line(&format!("s_cmp_le_u32 s25, {row}"));
+                out.line(&format!("s_cbranch_scc1 .Lsummed{pass}"));
+            }
+            for step in 0..UNROLL {
+                let value = values + row * UNROLL + step;
+                out.line(&format!("v_mul_f32 v{value}, v{}, v{value}", 24 + step));
+                out.line(&format!("v_add_f32 v{0}, v{0}, v{value}", sums + row));
+            }
+        }
+        out.label(&format!(".Lsummed{pass}"));
+        let advance = 4 * PARTIALS * UNROLL;
+        out.line(&format!("v_add_nc_u32 v4, 0x{advance:x}, v4"));
+        for row in 0..rows {
+            out.line(&format!(
+                "v_add_nc_u32 v{0}, 0x{advance:x}, v{0}",
+                offsets + row
+            ));
+        }
+        out.line(&format!("s_add_u32 s20, s20, {}", PARTIALS * UNROLL));
+        out.line("s_cmp_lt_u32 s20, s10");
+        out.line(&format!("s_cbranch_scc1 .Lterms{pass}"));
+        out.line(&format!(
+            "v_lshlrev_b32 v7, {}, v3",
+            PARTIALS.trailing_zeros()
+        ));
+        out.line("v_add_nc_u32 v7, v7, v1");
+        out.line("v_lshlrev_b32 v7, 2, v7");
+        out.comment("each row's partials at its place, a row past the count storing none");
+        for row in 0..rows {
+            out.line(&format!("s_add_u32 s22, s16, {row}"));
+            out.line("s_cmp_lt_u32 s22, s11");
+            out.line(&format!("s_cbranch_scc0 .Lstored{pass}"));
+            out.line(&format!("s_mul_i32 s22, s22, {QWEN4_ROUTE_PARTIAL_BYTES}"));
+            out.line("v_add_nc_u32 v8, s22, v7");
+            out.line(&format!("global_store_dword v8, v{}, s[4:5]", sums + row));
+        }
+        out.label(&format!(".Lstored{pass}"));
         out.line("s_endpgm");
         out.label(&format!(".Lnot{pass}"));
     }

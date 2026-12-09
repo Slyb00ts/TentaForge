@@ -16,10 +16,16 @@ use super::program::{Dispatch, Program};
 use super::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
 
-/// The router's passes of thirty-two experts and one row's partials (`schedule::routed`'s `ROUTE_E256_PASSES` and
-/// `ROUTE_E256_PARTIAL_BYTES`).
+/// The router's passes of thirty-two experts, the rows a workgroup scores and one row's partials (`schedule::routed`'s
+/// `ROUTE_E256_PASSES`, `ROUTE_E256_PARTIAL_ROWS` and `ROUTE_E256_PARTIAL_BYTES`).
 const ROUTE_E256_PASSES: usize = 9;
+const ROUTE_E256_PARTIAL_ROWS: usize = 8;
 const ROUTE_E256_PARTIAL_BYTES: usize = 257 * 16 * 4;
+
+/// `schedule::routed::route_partials_workgroups`: a workgroup a pass of every eight rows.
+const fn route_partials_workgroups(rows: usize) -> u32 {
+    (rows.div_ceil(ROUTE_E256_PARTIAL_ROWS) * ROUTE_E256_PASSES) as u32
+}
 
 const HIDDEN: usize = 2_048;
 const EXPERTS: usize = 256;
@@ -80,11 +86,12 @@ fn same(left: f32, right: f32) -> bool {
 /// **The qwen4exp router answers the oracle bit for bit, its shared gate logit too.**
 ///
 /// A synthetic router of 256 experts and the shared gate's row past them (scaled as a trained router's logits are, a
-/// few units), forty rows: every logit, the eight experts in ascending index, their renormalised weights and the shared
+/// few units), thirty-seven rows (eight a partials workgroup, the last workgroup five): every logit, the eight experts in ascending index, their renormalised weights and the shared
 /// gate's logit.
 ///
 /// **Mutation caught:** the shared row's partials folded in another order or read from a lane past sixteen, a selection
-/// that ranks the shared row, a normaliser over every expert, a key whose index field is narrower than 256 experts.
+/// that ranks the shared row, a normaliser over every expert, a key whose index field is narrower than 256 experts, a partials
+/// workgroup whose rows share one sum or read one row's values, a row past the count stored over the next row's place.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_qwen4_router_answers_the_oracle_bit_for_bit() {
@@ -92,7 +99,7 @@ fn the_qwen4_router_answers_the_oracle_bit_for_bit() {
     let router: Vec<f32> = (0..(EXPERTS + 1) * HIDDEN)
         .map(|index| pseudo_random(0x4e1, index) / 32.0)
         .collect();
-    let rows = 40;
+    let rows = 37;
     let hidden: Vec<f32> = (0..rows * HIDDEN)
         .map(|index| pseudo_random(0x77 + (index / HIDDEN) as u64, index % HIDDEN))
         .collect();
@@ -107,12 +114,13 @@ fn the_qwen4_router_answers_the_oracle_bit_for_bit() {
             Dispatch {
                 program: Program::MoeRoutePartialsE256,
                 barrier: true,
-                workgroups: (rows * ROUTE_E256_PASSES) as u32,
+                workgroups: route_partials_workgroups(rows),
                 arguments: vec![
                     (0, partials.va()),
                     (8, input.va()),
                     (16, router_buffer.va()),
                     (24, HIDDEN as u64),
+                    (28, rows as u64),
                 ],
             },
             Dispatch {

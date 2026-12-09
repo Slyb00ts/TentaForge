@@ -3855,13 +3855,13 @@ fn moe_route_e256_shared_spec() -> ModuleSpec {
         program: moe_route_e256_shared_program().to_vec(),
     }
 }
-/// Closed gfx1201 wave32 program of the qwen4exp router's partials (ADR-0068): one workgroup a row and pass of thirty-two experts, each lane's sixteen interleaved terms of ADR-0066's product stored for the router to fold.
+/// Closed gfx1201 wave32 program of the qwen4exp router's partials (ADR-0068): one workgroup eight rows and a pass of thirty-two experts, each lane's sixteen interleaved terms of ADR-0066's product a row stored for the router to fold.
 fn moe_route_partials_e256_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-moe-route-partials-e256-v1",
         kernel_abi_version: 1,
         kernarg_bytes: MoeRoutePartialsE256KernelIr::V1.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00f_0006,
+        compute_pgm_rsrc1: 0xe00f_0016,
         source_bytes: MoeRoutePartialsE256KernelIr::V1.canonical_bytes(),
         program: moe_route_partials_e256_program().to_vec(),
     }

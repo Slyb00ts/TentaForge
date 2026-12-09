@@ -200,6 +200,14 @@ impl RoutedBuffers {
 /// The passes of thirty-two experts a routed-stream model's router (256 experts and the shared gate's row) takes,
 /// one workgroup each of `MoeRoutePartialsE256` (`kernel-forge`'s `QWEN4_ROUTE_PASSES`).
 pub(crate) const ROUTE_E256_PASSES: usize = 9;
+/// Rows one workgroup of `MoeRoutePartialsE256` scores, each router term read once for them (`kernel-forge`'s
+/// `QWEN4_ROUTE_PARTIAL_ROWS`); every row's partials are its bits alone.
+pub(crate) const ROUTE_E256_PARTIAL_ROWS: usize = 8;
+
+/// **The grid of `MoeRoutePartialsE256` over `rows` rows**: a workgroup a pass of every eight rows.
+pub(crate) const fn route_partials_workgroups(rows: usize) -> u32 {
+    (rows.div_ceil(ROUTE_E256_PARTIAL_ROWS) * ROUTE_E256_PASSES) as u32
+}
 /// Bytes of one row's router partials: 257 scored rows of sixteen `f32` (`kernel-forge`'s
 /// `QWEN4_ROUTE_PARTIAL_BYTES`).
 pub(crate) const ROUTE_E256_PARTIAL_BYTES: usize = 257 * 16 * 4;
@@ -402,12 +410,13 @@ pub(super) fn routed_block(
                 plan.push(Dispatch {
                     program: Program::MoeRoutePartialsE256,
                     barrier: true,
-                    workgroups: (rows * ROUTE_E256_PASSES) as u32,
+                    workgroups: route_partials_workgroups(rows),
                     arguments: vec![
                         (0, partials),
                         (8, row_at(at.normed)),
                         (16, at.router),
                         (24, hidden as u64),
+                        (28, rows as u64),
                     ],
                 });
                 route.push((48, router.logit + (first * 4) as u64));
