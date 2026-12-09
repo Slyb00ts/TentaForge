@@ -1284,6 +1284,23 @@ impl Streaming {
         self.store.mapped.is_some()
     }
 
+    /// **A store read in place's one chunk, and where layer `layer`'s keys and values lie in it at slot zero**, with the
+    /// bytes of a slot of one side: what a staged pass copies from ([`super::staged_reads`]); `None` for a store the card
+    /// only copies out of and into, or a layer past the store's.
+    pub(super) fn store_source(
+        &self,
+        layer: usize,
+    ) -> Option<(&PinnedBuffer, usize, usize, usize)> {
+        self.store.mapped?;
+        if layer >= self.attention_layers {
+            return None;
+        }
+        let chunk = self.store.chunks.first()?;
+        let side =
+            |side: usize| (layer * 2 + side) * self.store.chunk_slots * self.arena_block_bytes;
+        Some((chunk, side(0), side(1), self.arena_block_bytes))
+    }
+
     /// The bytes of one block of one pool side.
     pub(super) const fn block_bytes(&self) -> usize {
         self.arena_block_bytes
@@ -2298,6 +2315,9 @@ impl StreamAttention<'_> {
 #[derive(Default)]
 pub(crate) struct KvStreamSide {
     pub(super) streaming: Option<Streaming>,
+    /// **The staging windows of a store read in place** (`super::staged_reads`, a record of `P` mapped with the pass
+    /// scratch past its floor); `None` for an engine whose store is not read in place.
+    staged: Option<super::staged_reads::StagedWindows>,
     /// **The bytes the streaming rings are charged to the engine's account** (a record of `P` made where a seat streams):
     /// what the rings made hold, so the budget's free bytes, which the pool backs extents from, never count them.
     rings_charged: u64,
@@ -2480,6 +2500,72 @@ impl KvStreamSide {
     /// keys' and values' bases and the first store id; `None` without such a store.
     pub(crate) fn read_in_place(&self, layer: usize) -> Option<(u64, u64, u32)> {
         self.streaming.as_ref()?.read_in_place(layer)
+    }
+
+    /// **Opens the staging windows of a store read in place**: `slots` slots of `slot_bytes` a window and `records_bytes`
+    /// of split records, reserved and not mapped, their later maps charged to `account` where given, with a table row of
+    /// `max_blocks` entries.
+    ///
+    /// # Errors
+    /// No store read in place, or a driver refusal.
+    pub(crate) fn open_staged_windows(
+        &mut self,
+        card: &Arc<Card>,
+        (slots, slot_bytes, max_blocks): (u32, usize, usize),
+        records_bytes: usize,
+        account: Option<&Arc<Account>>,
+    ) -> R<()> {
+        if !self.reads_in_place() {
+            return Err(EngineError(
+                "staging windows open over a store read in place alone".into(),
+            ));
+        }
+        let mut windows = super::staged_reads::StagedWindows::new(
+            card,
+            (slots, slot_bytes),
+            records_bytes,
+            max_blocks,
+        )?;
+        if let Some(account) = account {
+            windows.charge_later_maps(account);
+        }
+        self.staged = Some(windows);
+        Ok(())
+    }
+
+    /// The staging windows ([`Self::open_staged_windows`]).
+    pub(crate) const fn staged_windows(&self) -> Option<&super::staged_reads::StagedWindows> {
+        self.staged.as_ref()
+    }
+
+    /// The staging windows, to map, plan or clear.
+    pub(crate) const fn staged_windows_mut(
+        &mut self,
+    ) -> Option<&mut super::staged_reads::StagedWindows> {
+        self.staged.as_mut()
+    }
+
+    /// **What attention layer `layer` (its pool pair's index in the store) of lane `lane` reads staged**, its key heads
+    /// `width` bytes a position at `offset` bytes of a store row of `pitch` bytes: `None` where the pass in flight stages
+    /// nothing of the lane.
+    pub(crate) fn staged_layer(
+        &self,
+        (lane, layer): (usize, usize),
+        (width, pitch, offset): (usize, usize, usize),
+    ) -> Option<super::staged_reads::StagedLayer<'_>> {
+        let (store, keys_at, values_at, block_bytes) =
+            self.streaming.as_ref()?.store_source(layer)?;
+        self.staged.as_ref()?.layer(
+            lane,
+            store,
+            super::staged_reads::StagedSource {
+                width,
+                pitch,
+                block_bytes,
+                keys_at: keys_at + offset,
+                values_at: values_at + offset,
+            },
+        )
     }
 
     /// Whether the engine's store is read in place ([`Self::read_in_place`]): it makes no streaming ring.

@@ -655,12 +655,35 @@ pub(crate) fn kv_block_bytes(
         value_encoding,
         block_positions: u64::from(CUDA_POOL_BLOCK_POSITIONS),
         cache_layers,
-        key_bytes_per_block: per_block,
+        key_bytes_per_block: per_block.saturating_add(index_lane_bytes(shape, e4m3)?),
         value_bytes_per_block: per_block,
         key_slack_bytes: 0,
         value_slack_bytes: 0,
         most_pool_bytes: 0,
     })
+}
+
+/// **A `qwen4-exp` block's indexer lane, a layer** (`stream::StreamEngineShape::index_lane_bytes`: the pooled `f16` key of
+/// each of the block's indexer blocks), priced as part of the block's key half; zero for every other shape. The stream
+/// engine's cache is `f16`: E4M3 is refused there.
+fn index_lane_bytes(shape: &ModelShapeRepr, e4m3: bool) -> NvidiaResult<u64> {
+    let stream = &shape.stream;
+    if stream.stream_present == 0 {
+        return Ok(0);
+    }
+    if e4m3 {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "the qwen4-exp stream engine's cache holds f16 keys and values",
+        ));
+    }
+    if stream.index_block == 0
+        || !u64::from(CUDA_POOL_BLOCK_POSITIONS).is_multiple_of(stream.index_block)
+    {
+        return Err(NvidiaRefusal::PlacementUnanswered(
+            "an indexer block that does not divide a pool block",
+        ));
+    }
+    Ok(u64::from(CUDA_POOL_BLOCK_POSITIONS) / stream.index_block * stream.index_head_dim * 2)
 }
 
 /// **The records of `P` one seat of `shape` takes** (ADR-0069 step 7's `Pricing::seat_records`, [`NvidiaPricing`]'s

@@ -299,11 +299,11 @@ impl StepEngine for DenseEngine {
         self.kv_stream().device_bytes()
     }
 
-    /// A streamed pool's rings, tables and records and the pass scratch's rows past the floor: the one budget's records
-    /// of `P` beside the blocks (the engine streams under the one budget alone, and holds no recurrent arena or drafter
-    /// ring).
+    /// A streamed pool's rings, tables and records, the pass scratch's rows past the floor and the staging windows: the
+    /// one budget's records of `P` beside the blocks (the engine streams under the one budget alone, and holds no
+    /// recurrent arena or drafter ring).
     fn one_budget_state_mapped(&self) -> u64 {
-        self.kv_stream().device_bytes() + self.pass_scratch_mapped()
+        self.kv_stream().device_bytes() + self.pass_scratch_mapped() + self.staging_windows_mapped()
     }
 
     fn pass_scratch_words(&self, words: &[usize]) -> Option<tenta_pool_runtime::PassScratchWords> {
@@ -328,6 +328,22 @@ impl StepEngine for DenseEngine {
 
     fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
         Self::unmap_pass_scratch(self)
+    }
+
+    fn staging_windows_bytes(&self) -> u64 {
+        Self::staging_windows_bytes(self)
+    }
+
+    fn staging_windows_mapped(&self) -> u64 {
+        Self::staging_windows_mapped(self)
+    }
+
+    fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
+        Self::map_staging_windows(self)
+    }
+
+    fn unmap_staging_windows(&mut self) -> Result<u64, EngineError> {
+        Self::unmap_staging_windows(self)
     }
 
     fn enable_verify(&mut self, _lanes: usize) -> Result<(), EngineError> {

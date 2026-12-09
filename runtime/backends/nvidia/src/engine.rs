@@ -38,6 +38,7 @@ pub(crate) mod pool_device;
 #[cfg(test)]
 mod prompt_class_tests;
 mod runs;
+pub(crate) mod staged_reads;
 pub(crate) mod tier_store;
 pub(crate) mod transfer;
 mod verify;
@@ -696,8 +697,7 @@ pub struct StepRow {
     pub position: u32,
 }
 
-/// Positions in a pool block (the host's block length for this engine).
-pub const CUDA_POOL_BLOCK_POSITIONS: u32 = 16;
+pub use crate::kernel::CUDA_POOL_BLOCK_POSITIONS;
 
 /// **Today's prompt-chunk recurrence kernels before the group form** (the per-token chain over a chunk's rows, every value
 /// the one-token kernel's): three on sm_86 and sm_89 (the 128-row loop of the fused kernel does not fit their instruction
@@ -9360,8 +9360,9 @@ impl Engine {
                                     quantized: None,
                                     scale: 1.0 / (head_dim as f32).sqrt(),
                                     place: None,
+                                    select: None,
                                 }
-                                .pass(k_pool, v_pool, ring)?;
+                                .pass(k_pool, v_pool, ring, None)?;
                             } else {
                                 return Err("an attention the engine does not hold".into());
                             }

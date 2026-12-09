@@ -37,6 +37,23 @@ use super::paged_flash::{
     emit_half_widen, emit_half_zero, emit_mma_half, emit_piece_split, half_output_saturates,
     key_tile, paged_flash_split_supports,
 };
+use super::paged_flash_split::{
+    SELECTION_BLOCK_POSITIONS, SelectedRow, SelectionScratch, emit_next_attended,
+    emit_row_tile_bits, emit_selection_mask, emit_unattended_piece,
+};
+
+/// **The registers of a decode block that reads its row's selection** ([`paged_flash_decode_split_selected_f16`]): the
+/// row's selection, the scratch of its reads, the attended blocks of the tile walked (`cur`) and of the next (`next`),
+/// and the mask's scratch.
+struct Selection {
+    row: SelectedRow,
+    scratch: SelectionScratch,
+    cur: Reg,
+    next: Reg,
+    lane_bits: Reg,
+    x: Reg,
+    off: Reg,
+}
 
 /// Positions a split covers (a multiple of every key tile) for a rank of many key heads. Part of the numerics of a row.
 pub const PAGED_FLASH_DECODE_SPLIT: u32 = 256;
@@ -289,6 +306,7 @@ pub fn paged_flash_decode_split_f16(
         accumulate,
         false,
         RecordColumns::of(accumulate),
+        false,
     )
 }
 
@@ -312,6 +330,7 @@ pub fn paged_flash_decode_split_e4m3(
         accumulate,
         false,
         RecordColumns::of(accumulate),
+        false,
     )
 }
 
@@ -353,6 +372,37 @@ pub fn paged_flash_decode_split_windowed_f16(
         accumulate,
         true,
         RecordColumns::of(accumulate),
+        false,
+    )
+}
+
+/// Builds `paged_flash_decode_split_f16_d{head_dim}{_acc16}{_hrec}_sel`: [`paged_flash_decode_split_f16`] reading a
+/// selection of each row's key blocks (Qwen4-35B-A3B's sparse attention). Its parameters are that kernel's, then `select`
+/// (one `u32` word a bit of 32 blocks of [`super::paged_flash_split::SELECTION_BLOCK_POSITIONS`] positions,
+/// `select_words` words a row, the launch's rows from its first) and `select_words`. A row of length `len` (its position
+/// `len - 1`) attends key position `q < len` iff `q >= 4 * (len / 4)` (the tail) or bit `(q / 4) % 32` of
+/// `select[row * select_words + (q / 4) / 32]` is set (a word past `select_words` sets none). A position the row does
+/// not attend scores `-inf` (its probability an exact zero, the row's maximum unmoved) and its key and value copies are
+/// zero-filled (read nothing); a key tile none of whose positions the row attends is skipped, which leaves the split's
+/// state as walking it would (an all `-inf` tile multiplies every sum by one, or keeps the empty state empty). Every
+/// other instruction is the kernel's own, in its order, so a row whose selection sets every block below `len / 4` has
+/// that kernel's bits. Built over an f16 pool without a window, below heads of 512.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
+pub fn paged_flash_decode_split_selected_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_decode_split(
+        target,
+        head_dim,
+        false,
+        accumulate,
+        false,
+        RecordColumns::of(accumulate),
+        true,
     )
 }
 
@@ -373,7 +423,8 @@ pub(super) fn emit_tier_select(
 
 /// The decode kernel whose records keep their output's columns as `record` says: the builders pass the accumulation's
 /// own ([`RecordColumns::of`]); `f32` columns under half accumulators are built for the test that holds the two to the
-/// same bits alone.
+/// same bits alone. `selected` reads each row's selection ([`paged_flash_decode_split_selected_f16`]).
+#[allow(clippy::fn_params_excessive_bools)]
 pub(super) fn paged_flash_decode_split(
     target: Target,
     head_dim: u32,
@@ -381,6 +432,7 @@ pub(super) fn paged_flash_decode_split(
     accumulate: AttentionAccumulate,
     windowed: bool,
     record: RecordColumns,
+    selected: bool,
 ) -> Result<PtxKernel, EmitError> {
     if record == RecordColumns::Half && accumulate == AttentionAccumulate::F32 {
         return Err(EmitError::BadOperand(
@@ -405,6 +457,11 @@ pub(super) fn paged_flash_decode_split(
             "heads of 512 are built over an f16 pool",
         ));
     }
+    if selected && (e4m3 || windowed || wide_head) {
+        return Err(EmitError::BadOperand(
+            "a selection is read over an f16 pool without a window, below heads of 512",
+        ));
+    }
     let d = head_dim;
     let key_tile = key_tile(d);
     let ksteps = d / 16;
@@ -426,11 +483,12 @@ pub(super) fn paged_flash_decode_split(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_decode_split_{}_d{d}{}{}{}",
+            "paged_flash_decode_split_{}_d{d}{}{}{}{}",
             if e4m3 { "e4m3" } else { "f16" },
             accumulate.suffix(),
             record.suffix(),
-            if windowed { "_win" } else { "" }
+            if windowed { "_win" } else { "" },
+            if selected { "_sel" } else { "" }
         ),
     )?;
     k.exact_block([128, 1, 1])?;
@@ -467,6 +525,10 @@ pub(super) fn paged_flash_decode_split(
         k.param(name, ArgKind::Ptr)?;
     }
     k.param("tier_from", ArgKind::U32)?;
+    if selected {
+        k.param("select", ArgKind::Ptr)?;
+        k.param("select_words", ArgKind::U32)?;
+    }
     if windowed {
         k.param("window", ArgKind::U32)?;
         k.param("pitch", ArgKind::U32)?;
@@ -644,6 +706,27 @@ pub(super) fn paged_flash_decode_split(
     let tbase = rd(&mut k);
     k.line(format!("mul.lo.u32 {tmp}, {row}, {max_blocks};"));
     k.line(format!("mad.wide.u32 {tbase}, {tmp}, 4, {table};"));
+    // the row's selection (the launch's row `row`, of length `kmax`): the tile's attended blocks (`cur`, `next` the next
+    // tile's), one bit a block
+    let selection = if selected {
+        let (select, words) = (k.ld_param("select")?, k.ld_param("select_words")?);
+        Some(Selection {
+            row: SelectedRow {
+                select,
+                words,
+                row,
+                len: kmax,
+            },
+            scratch: SelectionScratch::new(&mut k),
+            cur: r(&mut k),
+            next: r(&mut k),
+            lane_bits: r(&mut k),
+            x: r(&mut k),
+            off: p(&mut k),
+        })
+    } else {
+        None
+    };
 
     // state
     let half = accumulate == AttentionAccumulate::F16;
@@ -691,6 +774,20 @@ pub(super) fn paged_flash_decode_split(
         k.line(format!("and.b32 {tmp}, {low}, {};", !(key_tile - 1)));
         k.line(format!("max.u32 {ts}, {ts}, {tmp};"));
     }
+    // under a selection the walk starts at the split's first tile the row attends a position of
+    let tile_blocks = key_tile / SELECTION_BLOCK_POSITIONS;
+    let advance = |k: &mut KernelBuilder, sel: &Selection, cand: Reg, bits: Reg, label: &str| {
+        emit_next_attended(
+            k,
+            (cand, end, key_tile),
+            (bits, sel.scratch.flag),
+            label,
+            |k, tile, out| emit_row_tile_bits(k, sel.row, sel.scratch, tile, out, tile_blocks),
+        )
+    };
+    if let Some(sel) = &selection {
+        advance(&mut k, sel, ts, sel.cur, "SKIP_FIRST")?;
+    }
 
     // the staging registers
     let (piece, key, part, pos, blk, dst, size) = (
@@ -721,7 +818,8 @@ pub(super) fn paged_flash_decode_split(
     );
     // A half-precision tile's copies: the keys (`values` false) or the values of the positions `tile ..` through the
     // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing).
-    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool| {
+    // Under a selection a position in a block the row leaves out (`bits`, the tile's attended blocks) is zero-filled too.
+    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool, bits: Option<Reg>| {
         for j in 0..per_thread {
             k.line(format!("add.u32 {piece}, {tid}, {};", 128 * j));
             emit_piece_split(k, key, part, piece, parts);
@@ -729,6 +827,9 @@ pub(super) fn paged_flash_decode_split(
             k.line(format!("setp.lt.u32 {inside}, {pos}, {kmax};"));
             if let Some(low) = low {
                 k.line(format!("setp.ge.and.u32 {inside}, {pos}, {low}, {inside};"));
+            }
+            if let Some(bits) = bits {
+                emit_unattended_piece(k, (key, bits, tmp, inside));
             }
             k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
             k.line(format!("sub.u32 {tmp}, {kmax}, 1;"));
@@ -792,7 +893,7 @@ pub(super) fn paged_flash_decode_split(
     // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
     // while its scores are formed, the next tile's keys while its probabilities meet the values.
     if !e4m3 {
-        copy_f16(&mut k, ts, false);
+        copy_f16(&mut k, ts, false, selection.as_ref().map(|sel| sel.cur));
     }
     let next_ts = r(&mut k);
 
@@ -897,7 +998,7 @@ pub(super) fn paged_flash_decode_split(
         }
         k.line("bar.sync 0;");
     } else {
-        copy_f16(&mut k, ts, true);
+        copy_f16(&mut k, ts, true, selection.as_ref().map(|sel| sel.cur));
         // the tile's keys are in (its values may still be on their way)
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
@@ -1028,10 +1129,19 @@ pub(super) fn paged_flash_decode_split(
         }
     }
     if !e4m3 {
-        // every warp has read the keys: the next tile's go in their place
+        // every warp has read the keys: the next tile's go in their place (under a selection, the next tile the row
+        // attends a position of)
         k.line("bar.sync 0;");
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
-        copy_f16(&mut k, next_ts, false);
+        if let Some(sel) = &selection {
+            advance(&mut k, sel, next_ts, sel.next, "SKIP_NEXT")?;
+        }
+        copy_f16(
+            &mut k,
+            next_ts,
+            false,
+            selection.as_ref().map(|sel| sel.next),
+        );
     }
     // ---- the mask: a key at or past the row's length, or below its first visible position, scores -inf; a visible
     // -inf score is NaN first (half accumulators without a window saturated it already), so a non-finite input reaches
@@ -1058,6 +1168,11 @@ pub(super) fn paged_flash_decode_split(
                 }
                 k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
             }
+        }
+        // a position the row's selection leaves out scores -inf (both rows of the tile are the row's heads)
+        if let Some(sel) = &selection {
+            k.line(format!("mov.b32 {}, {};", sel.lane_bits, sel.cur));
+            emit_selection_mask(&mut k, &s, ([sel.lane_bits; 2], t), (sel.x, sel.off));
         }
     }
     // ---- online softmax ----
@@ -1207,7 +1322,13 @@ pub(super) fn paged_flash_decode_split(
         }
     }
     k.line("bar.sync 0;");
-    k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+    if let Some(sel) = &selection {
+        // the next tile the row attends a position of, whose keys are on their way
+        k.line(format!("mov.u32 {ts}, {next_ts};"));
+        k.line(format!("mov.b32 {}, {};", sel.cur, sel.next));
+    } else {
+        k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+    }
     k.line("bra TILES;");
 
     // ---- the sums over the quad, the output divided, stored for the rows the tile holds ----

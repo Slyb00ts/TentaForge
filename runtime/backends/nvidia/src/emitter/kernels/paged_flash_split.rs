@@ -588,6 +588,324 @@ pub(super) fn emit_effective_split(
     Ok(eff)
 }
 
+/// **Positions a selection's bit covers** (Qwen4-35B-A3B's sparse attention, `tenta_reference::qwen4_exp`): a row reads
+/// `select[row * select_words + (q / 4) / 32]`, bit `(q / 4) % 32`, for key position `q`.
+pub const SELECTION_BLOCK_POSITIONS: u32 = 4;
+
+/// Words of the union of a prompt tile's rows' selections a block of the selection-reading tile kernel keeps in shared
+/// memory (1 KiB): the union covers a split of up to `32 * 256 * 4` = 32,768 positions from its start, and a key tile
+/// past it is taken as attended (walked, each row masked by its own selection), so the bound moves no bit.
+const SELECTION_UNION_WORDS: u32 = 256;
+
+/// **What a selection-reading kernel reads one row's attended blocks from**: `select`, `select_words`, the row's index
+/// (its selection is `select + row * select_words` words) and its length (its complete blocks `len / 4`, the tail past
+/// them always attended). Registers the kernel keeps anyway, so a selection holds no address across the tiles.
+#[derive(Clone, Copy)]
+pub(super) struct SelectedRow {
+    pub(super) select: Reg,
+    pub(super) words: Reg,
+    pub(super) row: Reg,
+    pub(super) len: Reg,
+}
+
+/// The scratch registers of [`emit_row_tile_bits`] and [`emit_next_attended`].
+#[derive(Clone, Copy)]
+pub(super) struct SelectionScratch {
+    pub(super) block: Reg,
+    pub(super) word: Reg,
+    pub(super) shift: Reg,
+    pub(super) address: Reg,
+    pub(super) flag: Reg,
+}
+
+impl SelectionScratch {
+    pub(super) fn new(k: &mut KernelBuilder) -> Self {
+        Self {
+            block: k.reg(RegClass::B32),
+            word: k.reg(RegClass::B32),
+            shift: k.reg(RegClass::B32),
+            address: k.reg(RegClass::B64),
+            flag: k.reg(RegClass::Pred),
+        }
+    }
+}
+
+/// The low `bits` bits set.
+const fn low_bits(bits: u32) -> u32 {
+    if bits >= 32 {
+        u32::MAX
+    } else {
+        (1 << bits) - 1
+    }
+}
+
+/// Emits into `out` the blocks of the key tile at `tile` (a multiple of the key tile, so its `tile_blocks` blocks lie in
+/// one selection word) that `row` attends: bit `j` for block `tile / 4 + j`, set where the row's selection sets it (a
+/// word past `select_words` reads none) or where the block lies in the row's tail (`tile / 4 + j >= len / 4`).
+pub(super) fn emit_row_tile_bits(
+    k: &mut KernelBuilder,
+    row: SelectedRow,
+    s: SelectionScratch,
+    tile: Reg,
+    out: Reg,
+    tile_blocks: u32,
+) {
+    let SelectionScratch {
+        block,
+        word,
+        address,
+        flag,
+        ..
+    } = s;
+    k.line(format!("shr.u32 {block}, {tile}, 2;"));
+    k.line(format!("shr.u32 {word}, {block}, 5;"));
+    k.line(format!("setp.lt.u32 {flag}, {word}, {};", row.words));
+    k.line(format!("mov.u32 {out}, 0;"));
+    k.line(format!(
+        "@{flag} mad.lo.u32 {word}, {}, {}, {word};",
+        row.row, row.words
+    ));
+    k.line(format!(
+        "@{flag} mad.wide.u32 {address}, {word}, 4, {};",
+        row.select
+    ));
+    k.line(format!("@{flag} ld.global.nc.u32 {out}, [{address}];"));
+    emit_tail_bits(k, s, out, row.len, tile_blocks);
+}
+
+/// Shifts the selection word in `out` to the tile's first block (`s.block`) and adds the blocks at or past `len / 4` (the
+/// tail of a row of `len` positions), keeping the tile's `tile_blocks` bits.
+fn emit_tail_bits(
+    k: &mut KernelBuilder,
+    s: SelectionScratch,
+    out: Reg,
+    len: Reg,
+    tile_blocks: u32,
+) {
+    let SelectionScratch {
+        block, word, shift, ..
+    } = s;
+    k.line(format!("and.b32 {shift}, {block}, 31;"));
+    k.line(format!("shr.b32 {out}, {out}, {shift};"));
+    // the tail: blocks from `max(len / 4, block) - block` on (a shift of 32 or more leaves none)
+    k.line(format!(
+        "shr.u32 {shift}, {len}, {};",
+        SELECTION_BLOCK_POSITIONS.trailing_zeros()
+    ));
+    k.line(format!("max.u32 {shift}, {shift}, {block};"));
+    k.line(format!("sub.u32 {shift}, {shift}, {block};"));
+    k.line(format!("mov.b32 {word}, 0xFFFFFFFF;"));
+    k.line(format!("shl.b32 {word}, {word}, {shift};"));
+    k.line(format!("or.b32 {out}, {out}, {word};"));
+    k.line(format!("and.b32 {out}, {out}, {};", low_bits(tile_blocks)));
+}
+
+/// Emits the advance of `cand` (a key tile) to the first tile at or past it, before `end`, whose `bits` (`tile_bits`'s
+/// answer for it) are not zero, or to the first tile at or past `end`; `bits` is that tile's (zero past `end`). Every
+/// thread of the block takes the same branches where `tile_bits` answers the same for all of them.
+pub(super) fn emit_next_attended(
+    k: &mut KernelBuilder,
+    (cand, end, key_tile): (Reg, Reg, u32),
+    (bits, more): (Reg, Reg),
+    label: &str,
+    tile_bits: impl Fn(&mut KernelBuilder, Reg, Reg),
+) -> Result<(), EmitError> {
+    k.line(format!("mov.u32 {bits}, 0;"));
+    k.label(&format!("{label}_LOOP"))?;
+    k.line(format!("setp.ge.u32 {more}, {cand}, {end};"));
+    k.line(format!("@{more} bra {label}_DONE;"));
+    tile_bits(k, cand, bits);
+    k.line(format!("setp.ne.u32 {more}, {bits}, 0;"));
+    k.line(format!("@{more} bra {label}_DONE;"));
+    k.line(format!("add.u32 {cand}, {cand}, {key_tile};"));
+    k.line(format!("bra {label}_LOOP;"));
+    k.label(&format!("{label}_DONE"))?;
+    Ok(())
+}
+
+/// Emits the zero-fill of a copied piece whose key (`key`, its index in the tile) lies in a block that `bits` (the tile's
+/// attended blocks) leaves out: `inside` cleared, so its copy reads nothing. `scratch` is free.
+pub(super) fn emit_unattended_piece(
+    k: &mut KernelBuilder,
+    (key, bits, scratch, inside): (Reg, Reg, Reg, Reg),
+) {
+    k.line(format!("shr.u32 {scratch}, {key}, 2;"));
+    k.line(format!("shr.b32 {scratch}, {bits}, {scratch};"));
+    k.line(format!("and.b32 {scratch}, {scratch}, 1;"));
+    k.line(format!("setp.ne.and.u32 {inside}, {scratch}, 0, {inside};"));
+}
+
+/// Emits the selection's mask of a lane's scores `s` (the key tile's columns `nt * 8 + 2 t + (i & 1)`, rows `i < 2` and
+/// `i >= 2`, block `2 nt + t / 2` of the tile): a score whose position's block the row's tile bits (`rows`, shifted here by
+/// the lane's `t / 2`) leave out is `-inf`, so its probability is an exact zero and the row's maximum does not move. `x`
+/// and `off` are scratch.
+pub(super) fn emit_selection_mask(
+    k: &mut KernelBuilder,
+    s: &[[Reg; 4]],
+    (rows, t): ([Reg; 2], Reg),
+    (x, off): (Reg, Reg),
+) {
+    k.line(format!("shr.u32 {x}, {t}, 1;"));
+    if rows[0] == rows[1] {
+        k.line(format!("shr.b32 {}, {}, {x};", rows[0], rows[0]));
+    } else {
+        for row in rows {
+            k.line(format!("shr.b32 {row}, {row}, {x};"));
+        }
+    }
+    for (nt, c) in s.iter().enumerate() {
+        for (half, row) in rows.iter().enumerate() {
+            k.line(format!("and.b32 {x}, {row}, {};", 1u32 << (2 * nt)));
+            k.line(format!("setp.eq.u32 {off}, {x}, 0;"));
+            for reg in &c[2 * half..2 * half + 2] {
+                k.line(format!("@{off} mov.b32 {reg}, 0fFF800000;"));
+            }
+        }
+    }
+}
+
+/// **What a block of the selection-reading tile kernel keeps**: its lane's two rows' selections, the union of the block's
+/// rows' selections in shared memory (`union`, from the split's first word `first_word`), the shortest of its rows'
+/// lengths (`shortest`, its first row's: the tail of the union), the attended blocks of the tile walked (`cur`, the
+/// union's) and of the next (`next`), and the scratch of the reads and of the mask.
+struct TileSelection {
+    row0: SelectedRow,
+    row1: SelectedRow,
+    union: Reg,
+    first_word: Reg,
+    shortest: Reg,
+    cur: Reg,
+    next: Reg,
+    lane_bits: [Reg; 2],
+    scratch: SelectionScratch,
+    x: Reg,
+    off: Reg,
+}
+
+/// The registers [`emit_selection_union`] reads: the block's threads and thread, the lane's two rows
+/// (`gr0`, `gr1`) and their lengths, the block's first row and valid rows, `lens`, the split's positions and where the union
+/// lies (the shared base and the bytes past it).
+struct UnionInputs {
+    threads: u32,
+    tid: Reg,
+    rows: (Reg, Reg, Reg, Reg),
+    tile_rows: (Reg, Reg),
+    lens: Reg,
+    split_at: (Reg, Reg),
+    union_at: (Reg, u32),
+}
+
+/// Emits a selection-reading tile block's start: the lane's rows' selections, and the union of the block's rows'
+/// selections over the split's words (at most [`SELECTION_UNION_WORDS`] from its first) ORed into shared memory, every
+/// thread a row's words (the rows past the block's valid ones are its last), then the block's meeting.
+fn emit_selection_union(
+    k: &mut KernelBuilder,
+    inputs: UnionInputs,
+) -> Result<TileSelection, EmitError> {
+    let UnionInputs {
+        threads,
+        tid,
+        rows: (gr0, gr1, len0, len1),
+        tile_rows: (base_row, valid),
+        lens,
+        split_at: (start, end),
+        union_at: (sbase, past),
+    } = inputs;
+    let (select, words) = (k.ld_param("select")?, k.ld_param("select_words")?);
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let row_of = |gr: Reg, len: Reg| SelectedRow {
+        select,
+        words,
+        row: gr,
+        len,
+    };
+    let (row0, row1) = (row_of(gr0, len0), row_of(gr1, len1));
+    let (union, first_word, shortest) = (r(k), r(k), r(k));
+    k.line(format!("add.u32 {union}, {sbase}, {past};"));
+    // the split's first word (a split starts at a multiple of 128 positions) and the shortest row, the first
+    k.line(format!("shr.u32 {first_word}, {start}, 7;"));
+    let at = rd(k);
+    k.line(format!("mad.wide.u32 {at}, {base_row}, 4, {lens};"));
+    k.line(format!("ld.global.u32 {shortest}, [{at}];"));
+    // the union from zero
+    let (slot, zero, word, last, row) = (r(k), r(k), r(k), r(k), r(k));
+    let (more, any) = (k.reg(RegClass::Pred), k.reg(RegClass::Pred));
+    k.line(format!("mov.u32 {zero}, 0;"));
+    k.line(format!("mad.lo.u32 {slot}, {tid}, 4, {union};"));
+    for j in 0..SELECTION_UNION_WORDS.div_ceil(threads) {
+        if (j + 1) * threads > SELECTION_UNION_WORDS {
+            k.line(format!(
+                "setp.lt.u32 {more}, {tid}, {};",
+                SELECTION_UNION_WORDS - j * threads
+            ));
+            k.line(format!(
+                "@{more} st.shared.u32 [{slot}+{}], {zero};",
+                4 * j * threads
+            ));
+        } else {
+            k.line(format!(
+                "st.shared.u32 [{slot}+{}], {zero};",
+                4 * j * threads
+            ));
+        }
+    }
+    k.line("bar.sync 0;");
+    // a thread's row (`tid % 64`, the last valid one past them) and its words from `first_word + tid / 64`, a step of
+    // `threads / 64`, to the split's last (at most the union's)
+    let rows_a_step = threads / PAGED_FLASH_ROWS;
+    k.line(format!("and.b32 {row}, {tid}, {};", PAGED_FLASH_ROWS - 1));
+    k.line(format!("sub.u32 {word}, {valid}, 1;"));
+    k.line(format!("min.u32 {row}, {row}, {word};"));
+    k.line(format!("add.u32 {row}, {row}, {base_row};"));
+    let words_at = rd(k);
+    k.line(format!("mul.lo.u32 {word}, {row}, {words};"));
+    k.line(format!("mad.wide.u32 {words_at}, {word}, 4, {select};"));
+    k.line(format!("sub.u32 {last}, {end}, 1;"));
+    k.line(format!("shr.u32 {last}, {last}, 7;"));
+    k.line(format!(
+        "add.u32 {word}, {first_word}, {};",
+        SELECTION_UNION_WORDS - 1
+    ));
+    k.line(format!("min.u32 {last}, {last}, {word};"));
+    k.line(format!(
+        "shr.u32 {word}, {tid}, {};",
+        PAGED_FLASH_ROWS.trailing_zeros()
+    ));
+    k.line(format!("add.u32 {word}, {word}, {first_word};"));
+    let (value, address) = (r(k), rd(k));
+    k.label("UNION_LOOP")?;
+    k.line(format!("setp.gt.u32 {more}, {word}, {last};"));
+    k.line(format!("@{more} bra UNION_DONE;"));
+    k.line(format!("setp.lt.u32 {any}, {word}, {words};"));
+    k.line(format!("mov.u32 {value}, 0;"));
+    k.line(format!(
+        "@{any} mad.wide.u32 {address}, {word}, 4, {words_at};"
+    ));
+    k.line(format!("@{any} ld.global.nc.u32 {value}, [{address}];"));
+    k.line(format!("setp.ne.u32 {any}, {value}, 0;"));
+    k.line(format!("sub.u32 {slot}, {word}, {first_word};"));
+    k.line(format!("mad.lo.u32 {slot}, {slot}, 4, {union};"));
+    k.line(format!("@{any} red.shared.or.b32 [{slot}], {value};"));
+    k.line(format!("add.u32 {word}, {word}, {rows_a_step};"));
+    k.line("bra UNION_LOOP;");
+    k.label("UNION_DONE")?;
+    k.line("bar.sync 0;");
+    Ok(TileSelection {
+        row0,
+        row1,
+        union,
+        first_word,
+        shortest,
+        cur: r(k),
+        next: r(k),
+        lane_bits: [r(k), r(k)],
+        scratch: SelectionScratch::new(k),
+        x: r(k),
+        off: k.reg(RegClass::Pred),
+    })
+}
+
 /// Builds `paged_flash_split_f16_d{head_dim}`. Parameters `q, k_pool, v_pool, table, lens, partial`, `q_heads`,
 /// `kv_heads`, `max_blocks`, `per_seat`, `splits` (records a (row, head) of `partial`), `split` (positions a split), `row_base` (added, wrapping, to a
 /// row's index to give its record row: the launch's records start at its first row when this is the negated index of it),
@@ -631,14 +949,18 @@ pub fn paged_flash_prompt_split_f16(
         accumulate,
         false,
         RecordColumns::of(accumulate),
+        false,
     )
 }
 
 /// Builds `paged_flash_split_f16_d{head_dim}{_acc16}_win`: [`paged_flash_prompt_split_f16`] over a sliding window. Its
 /// parameters are that kernel's, then `window` and `pitch` (`u32`) and `origins` (one `u32` a row: a seat's rows read
-/// position `p` at table entry `(p >> 4) - origins[row]`), then `tier_k`, `tier_v` and `tier_from`: an entry at or past
-/// `tier_from` names slot `entry - tier_from` of a host store read in place over those bases (`u32::MAX` for none), the
-/// offset arithmetic after the base the same, so a block's bits do not depend on where it lies: a row of length `len` sees the positions
+/// position `p` at table entry `(p >> 4) - origins[row]`), then `tier_k`, `tier_v`, `tier_from` and `tier_pitch`: an entry
+/// at or past `tier_from` names slot `entry - tier_from` over those bases (`u32::MAX` for none), its 16 rows `tier_pitch`
+/// elements apart (a host store read in place: the pool's `pitch`, its bases at the layer's offset; a staged pass's
+/// window, `tenta_pool_runtime::staged_pass`: the layer's key heads alone, its bases at the window), then `records_from`,
+/// the first split the records hold (the run's `first_split`; a staged part launches a span of the run's splits from a
+/// later one and writes their records in the run's slots), the offset arithmetic after the base the same, so a block's bits do not depend on where it lies: a row of length `len` sees the positions
 /// `max(0, len - window) .. len` (`tenta_schedule::shared_kv::first_visible` of its position), every position at
 /// `window` 0. Its pools are position-major, as the windowed decode kernel's
 /// ([`super::paged_flash_decode::paged_flash_decode_split_windowed_f16`], whose bases, alignment and 64-bit placement it
@@ -650,8 +972,8 @@ pub fn paged_flash_prompt_split_f16(
 /// position rounded down to the key tile, 32 positions at heads of 256) to its last row's length, and the host
 /// launches a run's splits from `first_split`, the split holding the least first visible position of the run's rows
 /// ([`PromptAttentionRun::Tiles`]), so a row far past the window launches, walks and keeps the splits of its window
-/// alone. Its records are the launch's splits only: a (row, head) holds `splits - first_split` of them, split `z` in
-/// slot `z - first_split` ([`paged_flash_combine_windowed_f32`] reads them so). A split below `first_split` holds no
+/// alone. Its records are the run's splits only: a (row, head) holds `splits - records_from` of them, split `z` in
+/// slot `z - records_from` ([`paged_flash_combine_windowed_f32`] reads them so). A split below `first_split` holds no
 /// position a row of the launch sees, so its block would have returned at once and its record is never read: the
 /// launch's grid, not a row's bits, is what the bound changes. A visible score that is not
 /// finite makes the head's outputs NaN, as in the decode kernel. A tile wholly below a row's
@@ -683,6 +1005,7 @@ pub fn paged_flash_prompt_split_windowed_f16(
         accumulate,
         true,
         RecordColumns::of(accumulate),
+        false,
     )
 }
 
@@ -703,13 +1026,49 @@ pub fn paged_flash_prompt_split_e4m3(
         accumulate,
         false,
         RecordColumns::of(accumulate),
+        false,
+    )
+}
+
+/// Builds `paged_flash_split_f16_d{head_dim}{_acc16}{_hrec}_sel`: [`paged_flash_prompt_split_f16`] reading a selection
+/// of each row's key blocks (Qwen4-35B-A3B's sparse attention). Its parameters are that kernel's, then `select` (one
+/// `u32` a bit of 32 blocks of [`SELECTION_BLOCK_POSITIONS`] positions, `select_words` words a row, indexed by the pass's
+/// row as `lens` is) and `select_words`. A row of length `len` attends key position `q < len` iff `q >= 4 * (len / 4)`
+/// (the tail) or bit `(q / 4) % 32` of `select[row * select_words + (q / 4) / 32]` is set (a word past `select_words`
+/// sets none): a position it leaves out scores `-inf`, so its probability is an exact zero and the row's maximum does
+/// not move, as [`super::paged_flash_decode::paged_flash_decode_split_selected_f16`] masks it. A block first ORs its rows'
+/// words over its split into shared memory (the union, [`SELECTION_UNION_WORDS`] words from the split's start, a tile past
+/// them taken as attended): a key tile no row of the block attends a position of is skipped, and a position no row
+/// attends is zero-filled in the copies. A row the tile walks but does not attend keeps its state (an all `-inf` tile
+/// multiplies its sums by one, or leaves the empty state empty), so a row's bits do not depend on the rows beside it
+/// (while the sequence's values are finite: a value of a position another row attends meets the row's zero weight, as
+/// past a row's length in the kernel without a selection). Every other instruction is the kernel's own, in its order, so
+/// a row whose selection sets every block below `len / 4` has that kernel's bits. Built over an f16 pool without a window,
+/// below heads of 512.
+///
+/// # Errors
+/// [`EmitError::BadOperand`] for a head width the kernel is not built for, or a builder error.
+pub fn paged_flash_prompt_split_selected_f16(
+    target: Target,
+    head_dim: u32,
+    accumulate: AttentionAccumulate,
+) -> Result<PtxKernel, EmitError> {
+    paged_flash_split(
+        target,
+        head_dim,
+        false,
+        accumulate,
+        false,
+        RecordColumns::of(accumulate),
+        true,
     )
 }
 
 /// The split kernel whose records keep their output's columns as `columns` says: the builders pass the accumulation's
 /// own ([`RecordColumns::of`]); `f32` columns under half accumulators (the widened values, as the combine of half columns
-/// widens them) are built for the test that holds the two to the same bits alone.
-#[allow(clippy::too_many_lines)]
+/// widens them) are built for the test that holds the two to the same bits alone. `selected` reads each row's selection
+/// ([`paged_flash_prompt_split_selected_f16`]).
+#[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
 fn paged_flash_split(
     target: Target,
     head_dim: u32,
@@ -717,6 +1076,7 @@ fn paged_flash_split(
     accumulate: AttentionAccumulate,
     windowed: bool,
     record: RecordColumns,
+    selected: bool,
 ) -> Result<PtxKernel, EmitError> {
     if record == RecordColumns::Half && accumulate == AttentionAccumulate::F32 {
         return Err(EmitError::BadOperand(
@@ -742,6 +1102,11 @@ fn paged_flash_split(
             "heads of 512 are built over an f16 pool",
         ));
     }
+    if selected && (e4m3 || windowed || wide_head) {
+        return Err(EmitError::BadOperand(
+            "a selection is read over an f16 pool without a window, below heads of 512",
+        ));
+    }
     let threads = paged_flash_split_threads(head_dim);
     let d = head_dim;
     let key_tile = key_tile(d);
@@ -763,11 +1128,12 @@ fn paged_flash_split(
     let mut k = KernelBuilder::new(
         target,
         &format!(
-            "paged_flash_split_{}_d{d}{}{}{}",
+            "paged_flash_split_{}_d{d}{}{}{}{}",
             if e4m3 { "e4m3" } else { "f16" },
             accumulate.suffix(),
             record.suffix(),
-            if windowed { "_win" } else { "" }
+            if windowed { "_win" } else { "" },
+            if selected { "_sel" } else { "" }
         ),
     )?;
     k.exact_block([threads, 1, 1])?;
@@ -783,6 +1149,9 @@ fn paged_flash_split(
     if ring {
         debug_assert_eq!(4 * tile_bytes + SPLIT_EXCHANGE_BYTES, split_ring_bytes(d));
         k.shared(0, split_ring_bytes(d));
+    } else if selected {
+        // the key and value tiles, then the union of the rows' selections over the split
+        k.shared(2 * tile_bytes + 4 * SELECTION_UNION_WORDS, 0);
     } else {
         k.shared(2 * tile_bytes, 0);
     }
@@ -807,6 +1176,10 @@ fn paged_flash_split(
     k.param("first_split", ArgKind::U32)?;
     k.param("walk", ArgKind::U32)?;
     k.param("walkers", ArgKind::U32)?;
+    if selected {
+        k.param("select", ArgKind::Ptr)?;
+        k.param("select_words", ArgKind::U32)?;
+    }
     if windowed {
         k.param("window", ArgKind::U32)?;
         k.param("pitch", ArgKind::U32)?;
@@ -819,6 +1192,10 @@ fn paged_flash_split(
             k.param(name, ArgKind::Ptr)?;
         }
         k.param("tier_from", ArgKind::U32)?;
+        k.param("tier_pitch", ArgKind::U32)?;
+        // **the first split the records hold** (a part of a staged pass launches some of the run's splits, its records in
+        // the run's slots): the run's own first split for a launch over the run
+        k.param("records_from", ArgKind::U32)?;
     }
     let (q, kp, vp, table, lens, partial) = (
         k.ld_param("q")?,
@@ -966,16 +1343,14 @@ fn paged_flash_split(
     } else {
         None
     };
-    // a block's bytes under a window (`16` positions of `pitch` halves): a block is placed by a 64-bit product of its
-    // entry, so a pool reaches the table's every block whatever its pitch
-    let block_bytes = row_pitch.map(|row_pitch| {
-        let bytes = r(&mut k);
-        k.line(format!(
-            "mul.lo.u32 {bytes}, {row_pitch}, {};",
-            FLASH_BLOCK_POSITIONS * 2
-        ));
-        bytes
-    });
+    // a block's bytes under a window (`16` positions of `pitch` halves, [`block_pitch`]): a block is placed by a 64-bit
+    // product of its entry, so a pool reaches the table's every block whatever its pitch
+    // a copied block's own pitch and bytes: the tier's where its id names a tier slot (`tier_pitch`), else the pool's
+    let block_pitch = if windowed {
+        Some((k.ld_param("tier_pitch")?, r(&mut k), r(&mut k)))
+    } else {
+        None
+    };
     let lows = if windowed {
         let window = k.ld_param("window")?;
         let (low0, low1, lowest, short) = (r(&mut k), r(&mut k), r(&mut k), p(&mut k));
@@ -1089,6 +1464,7 @@ fn paged_flash_split(
     };
     // the base a copy of block id `block` reads over: the store's where the id names a store slot (the id made the
     // slot's), else the pool's
+    // (and, under a window, the block's pitch and bytes: [`block_pitch`]'s registers)
     let tier_base = |k: &mut KernelBuilder, block: Reg, values: bool| -> Reg {
         let pool = if values { vp } else { kp };
         match tier {
@@ -1103,6 +1479,17 @@ fn paged_flash_split(
                         (tier_k, pool)
                     },
                 );
+                if let (Some((tier_pitch, pitch_now, bytes_now)), Some(row_pitch)) =
+                    (block_pitch, row_pitch)
+                {
+                    k.line(format!(
+                        "selp.b32 {pitch_now}, {tier_pitch}, {row_pitch}, {deep};"
+                    ));
+                    k.line(format!(
+                        "mul.lo.u32 {bytes_now}, {pitch_now}, {};",
+                        FLASH_BLOCK_POSITIONS * 2
+                    ));
+                }
                 base
             }
             None => pool,
@@ -1260,6 +1647,58 @@ fn paged_flash_split(
         k.line(format!("and.b32 {tmp}, {lowest}, {};", !(key_tile - 1)));
         k.line(format!("max.u32 {ts}, {ts}, {tmp};"));
     }
+    let tile_blocks = key_tile / SELECTION_BLOCK_POSITIONS;
+    let selection = if selected {
+        Some(emit_selection_union(
+            &mut k,
+            UnionInputs {
+                threads,
+                tid,
+                rows: (gr0, gr1, len0, len1),
+                tile_rows: (base_row, valid),
+                lens,
+                split_at: (start, end),
+                union_at: (sbase, 2 * tile_bytes),
+            },
+        )?)
+    } else {
+        None
+    };
+    // the tile's attended blocks of any row of the block: the union's, past its words every block
+    let union_bits = |k: &mut KernelBuilder, sel: &TileSelection, tile: Reg, out: Reg| {
+        let s = sel.scratch;
+        k.line(format!("shr.u32 {}, {tile}, 2;", s.block));
+        k.line(format!("shr.u32 {}, {tile}, 7;", s.word));
+        k.line(format!(
+            "sub.u32 {}, {}, {};",
+            s.word, s.word, sel.first_word
+        ));
+        k.line(format!(
+            "setp.lt.u32 {}, {}, {SELECTION_UNION_WORDS};",
+            s.flag, s.word
+        ));
+        k.line(format!("mov.b32 {out}, 0xFFFFFFFF;"));
+        k.line(format!(
+            "@{} mad.lo.u32 {}, {}, 4, {};",
+            s.flag, s.word, s.word, sel.union
+        ));
+        k.line(format!("@{} ld.shared.u32 {out}, [{}];", s.flag, s.word));
+        emit_tail_bits(k, s, out, sel.shortest, tile_blocks);
+    };
+    let advance =
+        |k: &mut KernelBuilder, sel: &TileSelection, cand: Reg, bits: Reg, label: &str| {
+            emit_next_attended(
+                k,
+                (cand, end, key_tile),
+                (bits, sel.scratch.flag),
+                label,
+                |k, tile, out| union_bits(k, sel, tile, out),
+            )
+        };
+    if let Some(sel) = &selection {
+        // the walk starts at the split's first tile a row of the block attends a position of
+        advance(&mut k, sel, ts, sel.cur, "SKIP_FIRST")?;
+    }
 
     // the staging registers
     let (piece, key, part, pos, blk, dst, size) = (
@@ -1308,7 +1747,13 @@ fn paged_flash_split(
     // A half-precision tile's copies: the keys (`values` false) or the values of the positions `tile ..` through the
     // block table, a position past `kmax` zero-filled (its copy names a held position and reads nothing), into the key
     // tile at `stage` (the value tile follows it).
-    let copy_f16 = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg], stage: Reg| {
+    // Under a selection a position in a block no row of the block attends (`bits`, the tile's union) is zero-filled too.
+    let copy_f16 = |k: &mut KernelBuilder,
+                    tile: Reg,
+                    values: bool,
+                    blocks: &[Reg],
+                    stage: Reg,
+                    bits: Option<Reg>| {
         let keys_a_step = threads / parts;
         for j in 0..per_thread {
             k.line(format!("add.u32 {piece}, {tid}, {};", threads * j));
@@ -1319,6 +1764,9 @@ fn paged_flash_split(
                 k.line(format!(
                     "setp.ge.and.u32 {inside}, {pos}, {lowest}, {inside};"
                 ));
+            }
+            if let Some(bits) = bits {
+                emit_unattended_piece(k, (key, bits, tmp, inside));
             }
             k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
             if hoisted {
@@ -1354,9 +1802,9 @@ fn paged_flash_split(
                     FLASH_BLOCK_POSITIONS - 1
                 ));
             }
-            let base = if let (Some(block_bytes), Some(row_pitch)) = (block_bytes, row_pitch) {
+            let base = if let Some((_, row_pitch, block_bytes)) = block_pitch {
                 let base = tier_base(k, tmp, values);
-                // the block's bytes in 64 bits, then the piece's elements inside it
+                // the block's bytes in 64 bits, then the piece's elements inside it, at the block's own pitch
                 k.line(format!("mul.wide.u32 {wide}, {tmp}, {block_bytes};"));
                 k.line(format!("mul.lo.u32 {tmp}, {tmp2}, {row_pitch};"));
                 k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
@@ -1403,11 +1851,10 @@ fn paged_flash_split(
             (r(&mut k), r(&mut k), r(&mut k), r(&mut k), rd(&mut k));
         k.line(format!("shr.u32 {key0}, {tid}, 6;"));
         k.line(format!("and.b32 {column}, {tid}, 63;"));
-        if let Some(row_pitch) = row_pitch {
-            // position-major: the key's row of `pitch` elements, the key head's place in it, then the piece
-            k.line(format!("mul.lo.u32 {tmp}, {key0}, {row_pitch};"));
-            k.line(format!("mad.lo.u32 {tmp}, {kvh}, {d}, {tmp};"));
-            k.line(format!("shl.b32 {tmp}, {tmp}, 1;"));
+        if row_pitch.is_some() {
+            // position-major: the key head's place in a row, then the piece (the key's row, at the copied block's own
+            // pitch, is added by each copy)
+            k.line(format!("mul.lo.u32 {tmp}, {kvh}, {};", d * 2));
         } else {
             // the source's offset in a block: the key's row, then the piece
             k.line(format!("mul.lo.u32 {tmp}, {key0}, {};", d * 2));
@@ -1428,13 +1875,16 @@ fn paged_flash_split(
         let Some((key0, even, odd, src)) = ring_thread else {
             return;
         };
-        let base = if let Some(block_bytes) = block_bytes {
+        let row_step = block_pitch.map(|(_, row_pitch, _)| row_pitch);
+        let base = if let Some((_, row_pitch, block_bytes)) = block_pitch {
             // position-major: the block's first row, `16 * pitch` elements a block, placed in 64 bits as in [`copy_f16`]
-            // (a store slot's over the store's base)
+            // (a tier slot's over the tier's base, at the tier's pitch), then the key's row
             k.line(format!("mov.b32 {tmp}, {block};"));
             let base = tier_base(k, tmp, values);
             k.line(format!("mul.wide.u32 {src_k}, {tmp}, {block_bytes};"));
             k.line(format!("add.u64 {src_k}, {src_k}, {src};"));
+            k.line(format!("mul.lo.u32 {tmp}, {key0}, {row_pitch};"));
+            k.line(format!("mad.wide.u32 {src_k}, {tmp}, 2, {src_k};"));
             base
         } else {
             let block_bytes = FLASH_BLOCK_POSITIONS * d * 2;
@@ -1461,7 +1911,7 @@ fn paged_flash_split(
                 ));
             }
             k.line(format!("selp.b32 {size}, 16, 0, {inside};"));
-            if let Some(row_pitch) = row_pitch {
+            if let Some(row_pitch) = row_step {
                 // the source of the keys `keys` rows on: `pitch` elements a row, so the step is a register's
                 if j > 0 {
                     k.line(format!(
@@ -1486,13 +1936,20 @@ fn paged_flash_split(
         }
         k.line("cp.async.commit_group;");
     };
-    let copy = |k: &mut KernelBuilder, tile: Reg, values: bool, blocks: &[Reg], stage: Reg| {
+    let copy = |k: &mut KernelBuilder,
+                tile: Reg,
+                values: bool,
+                blocks: &[Reg],
+                stage: Reg,
+                bits: Option<Reg>| {
         if pipelined {
             ring_copy(k, tile, values, blocks[0], stage);
         } else {
-            copy_f16(k, tile, values, blocks, stage);
+            copy_f16(k, tile, values, blocks, stage, bits);
         }
     };
+    let cur_bits = selection.as_ref().map(|sel| sel.cur);
+    let next_bits = selection.as_ref().map(|sel| sel.next);
     // A half-precision cache overlaps the copies with the arithmetic: the first keys before the loop, a tile's values
     // while its scores are formed, the next tile's keys while its probabilities meet the values. The ring (heads of
     // 512) copies a whole tile a tile ahead instead: the first tile's keys and values before the loop, the next tile's
@@ -1501,7 +1958,7 @@ fn paged_flash_split(
         if hoisted {
             load_blocks(&mut k, ts, &cur);
         }
-        copy(&mut k, ts, false, &cur, sbase);
+        copy(&mut k, ts, false, &cur, sbase, cur_bits);
     }
     let next_ts = r(&mut k);
     // the ring's stages (the one read, the one filled), the warp pair's barrier (1 to 4, 64 threads) and the tile whose
@@ -1513,14 +1970,14 @@ fn paged_flash_split(
         k.line(format!("add.u32 {fill}, {sbase}, {};", 2 * tile_bytes));
         k.line(format!("shr.u32 {pair}, {wid}, 1;"));
         k.line(format!("add.u32 {pair}, {pair}, 1;"));
-        copy(&mut k, ts, true, &cur, read);
+        copy(&mut k, ts, true, &cur, read, None);
         // `cur` now holds the next tile's block, the one the loop's first copies name
         k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
         load_blocks(&mut k, next_ts, &cur);
         if pipelined {
             // the next tile's keys into the other stage and the block of the tile after it (`nxt`), then this tile's
             // scores once its keys have landed (its values and the next keys may still be on their way)
-            copy(&mut k, next_ts, false, &cur, fill);
+            copy(&mut k, next_ts, false, &cur, fill, None);
             k.line(format!("add.u32 {ahead}, {ts}, {};", 2 * key_tile));
             load_blocks(&mut k, ahead, &nxt);
             k.line("cp.async.wait_group 2;");
@@ -1604,11 +2061,17 @@ fn paged_flash_split(
         k.line("cp.async.wait_group 0;");
         k.line("bar.sync 0;");
     } else {
-        if hoisted {
+        // under a selection the next tile is the next one a row of the block attends a position of
+        if hoisted || selection.is_some() {
             k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        }
+        if let Some(sel) = &selection {
+            advance(&mut k, sel, next_ts, sel.next, "SKIP_NEXT")?;
+        }
+        if hoisted {
             load_blocks(&mut k, next_ts, &nxt);
         }
-        copy(&mut k, ts, true, &cur, sbase);
+        copy(&mut k, ts, true, &cur, sbase, cur_bits);
         // the tile's keys are in (its values may still be on their way)
         k.line("cp.async.wait_group 1;");
         k.line("bar.sync 0;");
@@ -1635,13 +2098,13 @@ fn paged_flash_split(
         if half {
             scores(&mut k, fill, &s16n, &s)?;
         }
-        copy(&mut k, next_ts, true, &cur, fill);
-        copy(&mut k, after_next, false, &nxt, read);
+        copy(&mut k, next_ts, true, &cur, fill, None);
+        copy(&mut k, after_next, false, &nxt, read, None);
     } else if let Some((_, fill, ..)) = ring_regs {
         // the next tile's keys and values into the stage the meeting freed, issued behind the scores' products so
         // that their address arithmetic fills the products' latency rather than delaying the first of them
-        copy(&mut k, next_ts, false, &cur, fill);
-        copy(&mut k, next_ts, true, &cur, fill);
+        copy(&mut k, next_ts, false, &cur, fill, None);
+        copy(&mut k, next_ts, true, &cur, fill, None);
     }
     for (c, h) in s.iter().zip(&s16) {
         if windowed || wide_head {
@@ -1731,15 +2194,19 @@ fn paged_flash_split(
         }
     }
     if !e4m3 && !ring {
-        // every warp has read the keys: the next tile's go in their place
+        // every warp has read the keys: the next tile's go in their place (under a selection `next_ts` is the next
+        // tile a row attends a position of, formed at the tile's start)
         k.line("bar.sync 0;");
-        k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        if selection.is_none() {
+            k.line(format!("add.u32 {next_ts}, {ts}, {key_tile};"));
+        }
         copy(
             &mut k,
             next_ts,
             false,
             if hoisted { &nxt } else { &cur },
             sbase,
+            next_bits,
         );
     }
     // ---- the mask: a key at or past the row's length scores -inf (the keys left before the length, per row) ----
@@ -1778,6 +2245,13 @@ fn paged_flash_split(
                 }
                 k.line(format!("@{bad} mov.b32 {reg}, 0fFF800000;"));
             }
+        }
+        // a position a row's selection leaves out scores -inf: each of the lane's two rows by its own bits
+        if let Some(sel) = &selection {
+            for (row, bits) in [sel.row0, sel.row1].into_iter().zip(sel.lane_bits) {
+                emit_row_tile_bits(&mut k, row, sel.scratch, ts, bits, tile_blocks);
+            }
+            emit_selection_mask(&mut k, &s, (sel.lane_bits, t), (sel.x, sel.off));
         }
     }
     // ---- online softmax ----
@@ -1973,7 +2447,13 @@ fn paged_flash_split(
             k.line(format!("mov.b32 {n}, {f};"));
         }
     }
-    k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+    if let Some(sel) = &selection {
+        // the next tile a row attends a position of, whose keys are on their way
+        k.line(format!("mov.u32 {ts}, {next_ts};"));
+        k.line(format!("mov.b32 {}, {};", sel.cur, sel.next));
+    } else {
+        k.line(format!("add.u32 {ts}, {ts}, {key_tile};"));
+    }
     k.line("bra TILES;");
 
     // ---- the split's sums over the quad, stored with its maximum and output for the rows the tile holds ----
@@ -2014,12 +2494,12 @@ fn paged_flash_split(
                 "setp.eq.and.u32 {first_lane}, {h}, 0, {first_lane};"
             ));
         }
-        // under a window a (row, head) holds the records of the splits `first_split..splits` alone: `splits -
-        // first_split` of them, split `z` in slot `z - first_split`
+        // under a window a (row, head) holds the records of the splits `records_from..splits` alone: `splits -
+        // records_from` of them, split `z` in slot `z - records_from`
         let (held, slot) = if windowed {
-            let (held, slot) = (r(&mut k), r(&mut k));
-            k.line(format!("sub.u32 {held}, {splits}, {first_split};"));
-            k.line(format!("sub.u32 {slot}, {z}, {first_split};"));
+            let (held, slot, records_from) = (r(&mut k), r(&mut k), k.ld_param("records_from")?);
+            k.line(format!("sub.u32 {held}, {splits}, {records_from};"));
+            k.line(format!("sub.u32 {slot}, {z}, {records_from};"));
             (held, slot)
         } else {
             (splits, z)
@@ -3024,13 +3504,13 @@ mod tests {
                 let combine = paged_flash_combine_f32(t, d, a).expect("builds");
                 assert_eq!(combine.descriptor.bounds.exact_block, Some([d, 1, 1]));
                 // the windowed builds: the same block, ring, exchange and rule; the attention three words more (`window`,
-                // `pitch`, `origins`; the prompt's six, with the store's `tier_k`, `tier_v` and `tier_from`, which the
-                // plain decode build already takes), the combine two (`window`, `first_split`)
+                // `pitch`, `origins`; the prompt's eight, with the tier's `tier_k`, `tier_v`, `tier_from` and `tier_pitch`
+                // and `records_from`, the first three of which the plain decode build already takes), the combine two (`window`, `first_split`)
                 let win_prompt = paged_flash_prompt_split_windowed_f16(t, d, a).expect("builds");
                 let win_decode = paged_flash_decode_split_windowed_f16(t, d, a).expect("builds");
                 let win_combine = paged_flash_combine_windowed_f32(t, d, a).expect("builds");
                 for (plain, windowed, more) in [
-                    (&prompt, &win_prompt, 6),
+                    (&prompt, &win_prompt, 8),
                     (&decode, &win_decode, 3),
                     (&combine, &win_combine, 2),
                 ] {
@@ -3326,8 +3806,16 @@ mod tests {
         }
         // half columns hold half accumulators only
         assert!(
-            paged_flash_split(Target::Sm86, 128, false, single, false, RecordColumns::Half)
-                .is_err()
+            paged_flash_split(
+                Target::Sm86,
+                128,
+                false,
+                single,
+                false,
+                RecordColumns::Half,
+                false
+            )
+            .is_err()
         );
         // the workspace and a launch's heads follow the columns: a 1,024-row pass of heads of 512 over 32 splits in a
         // workspace of sixteen head-tiles of 64 splits in `f32` takes two heads a launch in `f32` columns, three in half
@@ -3348,6 +3836,175 @@ mod tests {
         );
         assert_eq!(prompt_tile_all_heads_bytes(8, 512, 128, half), 68_157_440);
     }
+
+    /// The SHA-256 of the PTX text of every split attention kernel without a selection for `target`, in a fixed order:
+    /// for each head width the split builds take, the decode and prompt tile kernels (f16, E4M3, windowed) at both
+    /// accumulations and both record columns, then the combines (plain, windowed, gated, quantised, the windowed
+    /// activation blocks) and the unsplit prompt kernels. A build the width refuses adds its name.
+    fn split_attention_text_digest(target: Target) -> String {
+        use crate::emitter::kernels::{paged_flash, paged_flash_decode};
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        let mut add = |name: &str, kernel: Result<PtxKernel, EmitError>| match kernel {
+            Ok(kernel) => hash.update(kernel.image.text().as_bytes()),
+            Err(_) => hash.update(format!("refused {name}").as_bytes()),
+        };
+        let widths = (64..=256)
+            .step_by(16)
+            .filter(|&d| paged_flash_supports(d))
+            .chain([PAGED_FLASH_WIDE_HEAD]);
+        let builds = [
+            (AttentionAccumulate::F32, RecordColumns::F32),
+            (AttentionAccumulate::F16, RecordColumns::F32),
+            (AttentionAccumulate::F16, RecordColumns::Half),
+        ];
+        for d in widths {
+            for (accumulate, record) in builds {
+                for (e4m3, windowed) in [(false, false), (true, false), (false, true)] {
+                    add(
+                        "decode",
+                        paged_flash_decode::paged_flash_decode_split(
+                            target, d, e4m3, accumulate, windowed, record, false,
+                        ),
+                    );
+                    add(
+                        "prompt",
+                        paged_flash_split(target, d, e4m3, accumulate, windowed, record, false),
+                    );
+                }
+            }
+            for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                add("combine", paged_flash_combine_f32(target, d, accumulate));
+                add(
+                    "combine windowed",
+                    paged_flash_combine_windowed_f32(target, d, accumulate),
+                );
+                add(
+                    "gated",
+                    paged_flash_combine_gated_f32(target, d, accumulate),
+                );
+                add(
+                    "quantised",
+                    paged_flash_combine_quantize_f32(target, d, accumulate),
+                );
+                for blocks in [
+                    ActivationBlocks::Q8,
+                    ActivationBlocks::Mxfp4,
+                    ActivationBlocks::F32,
+                ] {
+                    add(
+                        "blocks",
+                        paged_flash_combine_blocks_windowed_f32(target, d, accumulate, blocks),
+                    );
+                }
+            }
+            add("unsplit", paged_flash::paged_flash_prompt_f16(target, d));
+            add(
+                "unsplit e4m3",
+                paged_flash::paged_flash_prompt_e4m3(target, d),
+            );
+        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The selection-reading builds are named apart from the kernels without a selection, take `select` and
+    /// `select_words` after those kernels' parameters, and are refused over an E4M3 pool, a window and heads of 512.
+    #[test]
+    fn the_selected_kernels_are_built_apart_and_refused_outside_their_reach() {
+        use crate::emitter::kernels::paged_flash_decode;
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
+                for d in [64, 128, 256] {
+                    let rec = RecordColumns::of(accumulate).suffix();
+                    let acc = accumulate.suffix();
+                    let decode = paged_flash_decode::paged_flash_decode_split_selected_f16(
+                        target, d, accumulate,
+                    )
+                    .expect("the selected decode builds");
+                    let tiles = paged_flash_prompt_split_selected_f16(target, d, accumulate)
+                        .expect("the selected tiles build");
+                    assert_eq!(
+                        decode.descriptor.name,
+                        format!("paged_flash_decode_split_f16_d{d}{acc}{rec}_sel")
+                    );
+                    assert_eq!(
+                        tiles.descriptor.name,
+                        format!("paged_flash_split_f16_d{d}{acc}{rec}_sel")
+                    );
+                    for (kernel, last) in [(&decode, "tier_from"), (&tiles, "walkers")] {
+                        let text = kernel.image.text();
+                        let at = |name: &str| text.find(&format!(" {name}")).expect(name);
+                        assert!(at(&format!("{last},")) < at("select,"));
+                        assert!(at("select,") < at("select_words\n"));
+                    }
+                    assert!(tiles.image.text().contains("red.shared.or.b32"));
+                }
+            }
+            for (e4m3, windowed, record) in [
+                (true, false, RecordColumns::F32),
+                (false, true, RecordColumns::F32),
+            ] {
+                assert!(
+                    paged_flash_decode::paged_flash_decode_split(
+                        target,
+                        128,
+                        e4m3,
+                        AttentionAccumulate::F32,
+                        windowed,
+                        record,
+                        true
+                    )
+                    .is_err()
+                );
+                assert!(
+                    paged_flash_split(
+                        target,
+                        128,
+                        e4m3,
+                        AttentionAccumulate::F32,
+                        windowed,
+                        record,
+                        true
+                    )
+                    .is_err()
+                );
+            }
+            assert!(
+                paged_flash_decode::paged_flash_decode_split_selected_f16(
+                    target,
+                    PAGED_FLASH_WIDE_HEAD,
+                    AttentionAccumulate::F32
+                )
+                .is_err()
+            );
+            assert!(
+                paged_flash_prompt_split_selected_f16(
+                    target,
+                    PAGED_FLASH_WIDE_HEAD,
+                    AttentionAccumulate::F32
+                )
+                .is_err()
+            );
+        }
+    }
+
+    /// **The selection-mask builds left the text of every split attention kernel without a selection as it was**: the
+    /// digests are those of the staged pass's windowed tiles (`records_from` and a staged part's bases, measured by the card tests and served texts of
+    /// `evidence/TF-P02-104/nvidia-gemma4-staged-pass-20261209.md`), every unwindowed build's text as before the selection, so every model's attention runs the
+    /// kernels its card tests and goldens were measured on. A change to one of those kernels changes a digest and is
+    /// measured before the digests move.
+    #[test]
+    fn the_split_attention_kernels_without_a_selection_are_the_same_text() {
+        assert_eq!(
+            [Target::Sm86, Target::Sm89, Target::Sm121a].map(split_attention_text_digest),
+            [
+                "1e124afc5d239c89e1fe20cd86a86a8c14d0266b693d026dfcb0b167b774bc69",
+                "1e124afc5d239c89e1fe20cd86a86a8c14d0266b693d026dfcb0b167b774bc69",
+                "62a5d64ae00f1513f72ae0644509f718f2cf8bfe83275dda27e9ffb4ac464e9a",
+            ]
+            .map(str::to_owned)
+        );
+    }
 }
 
 /// The one attention order on a card: for every head width, a prompt pass cut by the engine's own planner
@@ -3358,6 +4015,7 @@ mod tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod flash_order {
     use super::*;
+    use crate::driver::Function;
     use crate::driver::{Arg, Driver};
     use crate::emitter::kernels::paged_flash_decode::{
         paged_flash_decode_launch_config, paged_flash_decode_split_e4m3,
@@ -4580,7 +5238,21 @@ mod flash_order {
         /// **A host store read in place** (windowed kernels only): every other block of the table, from its second, is
         /// copied into a mapped host store at a slot of its own and the table names the store's id, the block left in the
         /// pool NaN, so a read of the pool's copy reaches an output.
-        store: bool,
+        store: Store,
+    }
+
+    /// Where the fixture's odd blocks lie ([`Layout::store`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Store {
+        /// Every block in the pool.
+        Pool,
+        /// The odd blocks in a mapped host store, read in place by every kernel.
+        InPlace,
+        /// The odd blocks in the mapped host store and (the layer's key heads alone, `tier_pitch` of the windowed
+        /// prompt tiles) in a staging buffer on the card at the same slot: the decode attention reads the store in place,
+        /// the prompt tiles a split a launch out of the staging buffer (`tenta_pool_runtime::staged_pass`'s parts), their
+        /// records in the run's slots (`records_from`).
+        Staged,
     }
 
     /// A layer's place in the windowed kernels' position-major pool: `pitch` elements a position, the layer's key heads
@@ -4602,7 +5274,7 @@ mod flash_order {
         splits_a_block: None,
         walkers: None,
         place: None,
-        store: false,
+        store: Store::Pool,
     };
 
     /// The outputs of the windowed fixture and what the reference needs of it.
@@ -4731,6 +5403,7 @@ mod flash_order {
                     plan.accumulate,
                     windowed_pool,
                     columns,
+                    false,
                 ),
             ),
             load(paged_flash_split(
@@ -4740,6 +5413,7 @@ mod flash_order {
                 plan.accumulate,
                 windowed_pool,
                 columns,
+                false,
             )),
             load(combine_kernel(
                 t,
@@ -4917,29 +5591,40 @@ mod flash_order {
         // **a host store read in place** (`layout.store`): every odd pool block lies in a mapped host store at slot
         // `id / 2`, named `tier_from + id / 2` by the table, its pool copy NaN
         assert!(
-            !layout.store || window.is_some(),
+            layout.store == Store::Pool || window.is_some(),
             "a store is read by the windowed kernels"
         );
         let pool_blocks = seats * max_blocks as u32;
-        let stored = |id: u32| layout.store && id % 2 == 1;
+        let stored = |id: u32| layout.store != Store::Pool && id % 2 == 1;
         let block_halves = bp as usize * pitch;
+        // a staged slot: the layer's key heads of the block's 16 positions, side by side
+        let layer_halves = (kv_heads * head_dim) as usize;
         let mut store_buffers = Vec::new();
+        let mut staged_buffers = Vec::new();
         let mut rows_of_side = |head_major: &[u16]| -> crate::driver::DeviceBuffer {
             let mut rows = position_major(head_major);
-            if layout.store {
+            if layout.store != Store::Pool {
                 let slots = pool_blocks as usize / 2;
                 let (mut store, address) = card
                     .alloc_pinned_mapped((slots * block_halves * 2).max(16))
                     .expect("a mapped store");
+                let mut staged = vec![0x7e00u16; (slots * bp as usize * layer_halves).max(8)];
                 for id in (0..pool_blocks).filter(|&id| stored(id)) {
                     let block =
                         &mut rows[id as usize * block_halves..(id as usize + 1) * block_halves];
                     store
                         .copy_in((id as usize / 2) * block_halves * 2, &bytes(block))
                         .expect("the store's slot");
+                    for position in 0..bp as usize {
+                        let from = position * pitch + layer_offset;
+                        let to = ((id as usize / 2) * bp as usize + position) * layer_halves;
+                        staged[to..to + layer_halves]
+                            .copy_from_slice(&block[from..from + layer_halves]);
+                    }
                     block.fill(0x7e00);
                 }
                 store_buffers.push((store, address));
+                staged_buffers.push(up(&bytes(&staged)));
             }
             up(&bytes(&rows))
         };
@@ -4956,6 +5641,16 @@ mod flash_order {
                 pool_blocks,
             ),
             _ => (0, 0, u32::MAX),
+        };
+        // what the prompt tiles read a tier slot over: the store at the pool's pitch, or the staging buffer at the layer's
+        let tile_tier: (u64, u64, u32, u32) = match (layout.store, staged_buffers.as_slice()) {
+            (Store::Staged, [k_staged, v_staged]) => (
+                k_staged.address(),
+                v_staged.address(),
+                pool_blocks,
+                layer_halves as u32,
+            ),
+            _ => (tier.0, tier.1, tier.2, pitch as u32),
         };
         // the head-major pool, or (`at`, the windowed kernels) the rows from the layer's place, `at` bytes in
         fn layer_view<'a>(
@@ -5210,48 +5905,88 @@ mod flash_order {
                             prompt_head_group(t, rows, held, q_heads, head_dim, sized, work_floats);
                         (vec![(first_tile, count, first_row, rows)], group)
                     };
+                    // the launches' spans of splits: the run's, or (a staged store) the staged pass's parts of one
+                    // split, as many a launch as the pass launches together
+                    let spans: Vec<PromptSplitSpan> = if layout.store == Store::Staged {
+                        let together = crate::engine::staged_reads::STAGED_PARTS_A_LAUNCH as u32;
+                        (first_split..splits)
+                            .step_by(together as usize)
+                            .map(|first| PromptSplitSpan {
+                                first,
+                                count: together.min(splits - first),
+                                splits,
+                                split,
+                            })
+                            .collect()
+                    } else {
+                        vec![span]
+                    };
+                    let run_first_split = first_split;
                     for (first_tile, count, first_row, rows) in parts {
                         for head_first in (0..q_heads).step_by(group as usize) {
+                            for span in &spans {
+                                let first_split = span.first;
+                                let launch = if layout.store == Store::Staged {
+                                    paged_flash_split_launch_config(
+                                        m, per_seat, q_heads, head_dim, *span, most,
+                                    )
+                                    .unwrap()
+                                } else {
+                                    launch
+                                };
+                                let heads = group.min(q_heads - head_first);
+                                let launch = match layout.walkers {
+                                    Some(walkers) => launch.walked_by(walkers, heads, count),
+                                    None => {
+                                        launch.spread(heads, count, card.info().multiprocessors)
+                                    }
+                                };
+                                let fc = launch.config;
+                                tile_blocks +=
+                                    fc.grid.iter().map(|&n| u64::from(n)).product::<u64>();
+                                launches.push([fc.grid[0], fc.grid[1], span.count]);
+                                let mut args = vec![
+                                    Arg::Ptr(&q_buffer),
+                                    Arg::View(&k_layer),
+                                    Arg::View(&v_layer),
+                                    Arg::Ptr(&table),
+                                    Arg::Ptr(&lens_buffer),
+                                    Arg::Ptr(&work),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(kv_heads),
+                                    Arg::U32(max_blocks as u32),
+                                    Arg::U32(per_seat),
+                                    Arg::U32(splits),
+                                    Arg::U32(split),
+                                    Arg::U32(0u32.wrapping_sub(first_row)),
+                                    Arg::U32(scale.to_bits()),
+                                    Arg::U32(first_tile),
+                                    Arg::U32(head_first),
+                                    Arg::U32(heads),
+                                    Arg::U32(first_split),
+                                    Arg::U32(launch.walk),
+                                    Arg::U32(launch.walkers),
+                                ];
+                                args.extend(pool_tail(0));
+                                if window.is_some() {
+                                    args.extend([
+                                        Arg::U64(tile_tier.0),
+                                        Arg::U64(tile_tier.1),
+                                        Arg::U32(tile_tier.2),
+                                        Arg::U32(tile_tier.3),
+                                        Arg::U32(run_first_split),
+                                    ]);
+                                }
+                                // the records a head group's launches leave unwritten stay at their fill
+                                if layout.splits_a_block.is_some() && span.first == spans[0].first {
+                                    work.fill(0xff).unwrap();
+                                }
+                                tiles
+                                    .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
+                                    .unwrap();
+                            }
+                            let first_split = run_first_split;
                             let heads = group.min(q_heads - head_first);
-                            let launch = match layout.walkers {
-                                Some(walkers) => launch.walked_by(walkers, heads, count),
-                                None => launch.spread(heads, count, card.info().multiprocessors),
-                            };
-                            let fc = launch.config;
-                            tile_blocks += fc.grid.iter().map(|&n| u64::from(n)).product::<u64>();
-                            launches.push([fc.grid[0], fc.grid[1], held]);
-                            let mut args = vec![
-                                Arg::Ptr(&q_buffer),
-                                Arg::View(&k_layer),
-                                Arg::View(&v_layer),
-                                Arg::Ptr(&table),
-                                Arg::Ptr(&lens_buffer),
-                                Arg::Ptr(&work),
-                                Arg::U32(q_heads),
-                                Arg::U32(kv_heads),
-                                Arg::U32(max_blocks as u32),
-                                Arg::U32(per_seat),
-                                Arg::U32(splits),
-                                Arg::U32(split),
-                                Arg::U32(0u32.wrapping_sub(first_row)),
-                                Arg::U32(scale.to_bits()),
-                                Arg::U32(first_tile),
-                                Arg::U32(head_first),
-                                Arg::U32(heads),
-                                Arg::U32(first_split),
-                                Arg::U32(launch.walk),
-                                Arg::U32(launch.walkers),
-                            ];
-                            args.extend(pool_tail(0));
-                            if window.is_some() {
-                                args.extend([Arg::U64(tier.0), Arg::U64(tier.1), Arg::U32(tier.2)]);
-                            }
-                            if layout.splits_a_block.is_some() {
-                                work.fill(0xff).unwrap();
-                            }
-                            tiles
-                                .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
-                                .unwrap();
                             if layout.splits_a_block.is_some() {
                                 // the launch's records: `[row][head][slot]` from its first row and head, a (row,
                                 // head) holding `splits - first_split` slots under a window and `splits` without
@@ -5794,7 +6529,10 @@ mod flash_order {
     /// **A block read in place from a host store answers the pool's bits** (ignored: a card): the windowed builds over a
     /// table whose every odd block lies in a mapped host store (`Layout::store`: the pool's copy NaN, so a read of it
     /// reaches an output), against the same fixture with every block in the pool: the decode attention in a batch and
-    /// every row alone and the prompt pass's tiles, bit for bit. Gemma 4's full layers (heads of 512 at `window` 0, the
+    /// every row alone and the prompt pass's tiles, bit for bit. **And staged** ([`Store::Staged`], ADR-0069 amendment of
+    /// 2026-12-08): the prompt tiles over the store's slots copied to the card at the layer's own pitch, a launch the
+    /// parts a staged pass launches together (`STAGED_PARTS_A_LAUNCH` splits, the last launch the splits left),
+    /// their records in the run's slots, the pool's bits. Gemma 4's full layers (heads of 512 at `window` 0, the
     /// 31B's 32/4 at a place in rows of 4,096 and the 12B's 8/1 in rows of 2,048, the architecture's walk and walks of
     /// three) and its sliding layers (heads of 256 at a window of 512), under single precision and half accumulators.
     #[test]
@@ -5831,7 +6569,7 @@ mod flash_order {
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for (head_dim, q_heads, kv_heads, window, at, layout) in cases {
             for accumulate in [AttentionAccumulate::F32, AttentionAccumulate::F16] {
-                let run = |store: bool| {
+                let run = |store: Store| {
                     windowed(
                         head_dim,
                         q_heads,
@@ -5847,7 +6585,8 @@ mod flash_order {
                         },
                     )
                 };
-                let (pool, stored) = (run(false), run(true));
+                let (pool, stored, staged) =
+                    (run(Store::Pool), run(Store::InPlace), run(Store::Staged));
                 let what =
                     format!("d{head_dim} q{q_heads} kv{kv_heads} window {window} {accumulate:?}");
                 assert!(pool.tiled > 0, "{what}: no row ran through the tile kernel");
@@ -5856,10 +6595,12 @@ mod flash_order {
                     pool.batch.iter().chain(&pool.tile).all(|v| v.is_finite()),
                     "{what}: the pool answers a value that is not finite"
                 );
+                assert_eq!(staged.tiled, pool.tiled, "{what}: the rows tiled staged");
                 for (road, a, b) in [
                     ("decode", &stored.batch, &pool.batch),
                     ("alone", &stored.solo, &pool.solo),
                     ("prompt", &stored.tile, &pool.tile),
+                    ("prompt staged", &staged.tile, &pool.tile),
                 ] {
                     identical(&bits(a), &bits(b), &format!("{what}: {road}"));
                 }
@@ -5884,7 +6625,7 @@ mod flash_order {
             splits_a_block: None,
             walkers: None,
             place: None,
-            store: false,
+            store: Store::Pool,
         };
         for (head_dim, q_heads, kv_heads) in [(256, 8, 1), (128, 16, 2)] {
             for window in [100, 512] {
@@ -6234,7 +6975,7 @@ mod flash_order {
             splits_a_block: None,
             walkers: None,
             place: None,
-            store: false,
+            store: Store::Pool,
         };
         let card = Driver::load().expect("driver").open(0).expect("card 0");
         let t = crate::engine::target_of(&card).expect("a served card");
@@ -6333,7 +7074,7 @@ mod flash_order {
             splits_a_block: Some(1),
             walkers: None,
             place: None,
-            store: false,
+            store: Store::Pool,
         };
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
         for accumulate in [None, Some(AttentionAccumulate::F32)] {
@@ -6888,5 +7629,596 @@ mod flash_order {
         }
         // the gated and quantised combines ran over every plain pool below heads of 512 (widths of 32s, all three here)
         assert_eq!((gated_checked, quantised_checked), (9, 9));
+    }
+
+    /// **The selected attention's fixture**: three seats of 128 prompt rows of Qwen4-35B-A3B's attention shape (16 query
+    /// heads over 2 key heads of 256), the first short of the selection's budget (every block selected), the others past
+    /// it, over random f16 pools; the pass's lengths, table and queries, and the engine's plan for them.
+    struct Selected {
+        card: std::sync::Arc<crate::driver::Card>,
+        t: crate::kernel::Target,
+        plan: crate::engine::FlashDecodePlan,
+        head_dim: u32,
+        q_heads: u32,
+        kv_heads: u32,
+        per_seat: u32,
+        firsts: [u32; 3],
+        max_blocks: usize,
+        lens: Vec<u32>,
+        keys: Vec<u16>,
+        values: Vec<u16>,
+        q_host: Vec<f32>,
+        k_pool: crate::driver::DeviceBuffer,
+        v_pool: crate::driver::DeviceBuffer,
+        q: crate::driver::DeviceBuffer,
+        table: crate::driver::DeviceBuffer,
+        len_d: crate::driver::DeviceBuffer,
+        work: crate::driver::DeviceBuffer,
+        work_floats: usize,
+    }
+
+    /// The rows' outputs of one selection: the decode attention in batches and every row alone, the prompt pass as the
+    /// engine cuts it, and the rows the tile kernel took.
+    struct SelectedRun {
+        batch: Vec<f32>,
+        solo: Vec<f32>,
+        tile: Vec<f32>,
+        tiled: u32,
+    }
+
+    impl Selected {
+        fn new(accumulate: Option<AttentionAccumulate>) -> Self {
+            let card = Driver::load().expect("driver").open(0).expect("card 0");
+            let t = crate::engine::target_of(&card).expect("a served card");
+            let (head_dim, q_heads, kv_heads, per_seat) = (256u32, 16u32, 2u32, 128u32);
+            let bp = CUDA_POOL_BLOCK_POSITIONS;
+            // a seat inside the budget of 512 blocks (2,048 positions), one past it, one far past it (several splits on
+            // every architecture)
+            let firsts = [37u32, 2_900, 9_000];
+            let seats = firsts.len() as u32;
+            let m = seats * per_seat;
+            let max_blocks = (firsts[2] + per_seat).div_ceil(bp) as usize;
+            let limits = EngineLimits {
+                seats: seats as usize,
+                pool_blocks: seats as usize * max_blocks,
+                max_blocks,
+                max_rows: m as usize,
+                verify_lanes: 0,
+                state_pages: 0,
+                attention_accumulate: accumulate,
+            };
+            let plan = flash_decode_plan(t, head_dim, q_heads, kv_heads, &limits).expect("a plan");
+            let up = |bytes: &[u8]| {
+                let b = card.alloc(bytes.len().max(16)).expect("alloc");
+                b.write(bytes).expect("write");
+                b
+            };
+            let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+            let pool_elems = seats as usize * max_blocks * (kv_heads * bp * head_dim) as usize;
+            let mut halves = |scale: f32| -> Vec<u16> {
+                (0..pool_elems).map(|_| half(rng.unit() * scale)).collect()
+            };
+            let (keys, values) = (halves(2.0), halves(1.0));
+            let bytes = |h: &[u16]| h.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            let width = (q_heads * head_dim) as usize;
+            let q_host: Vec<f32> = (0..m as usize * width).map(|_| rng.unit() * 3.0).collect();
+            let lens: Vec<u32> = (0..m)
+                .map(|r| firsts[(r / per_seat) as usize] + r % per_seat + 1)
+                .collect();
+            let a = plan.accumulate;
+            let work_floats =
+                split_workspace_floats(plan.rows as usize, q_heads, head_dim, plan.splits, a).max(
+                    prompt_workspace_floats(
+                        head_dim,
+                        prompt_tile_splits(head_dim, plan.splits, a),
+                        a,
+                    ),
+                );
+            Self {
+                k_pool: up(&bytes(&keys)),
+                v_pool: up(&bytes(&values)),
+                q: up(&q_host
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>()),
+                table: up(&(0..m)
+                    .flat_map(|r| {
+                        let seat = r / per_seat;
+                        (0..max_blocks as u32)
+                            .flat_map(move |b| (seat * max_blocks as u32 + b).to_le_bytes())
+                    })
+                    .collect::<Vec<u8>>()),
+                len_d: up(&lens
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>()),
+                work: card.alloc(work_floats * 4).expect("workspace"),
+                card,
+                t,
+                plan,
+                head_dim,
+                q_heads,
+                kv_heads,
+                per_seat,
+                firsts,
+                max_blocks,
+                lens,
+                keys,
+                values,
+                q_host,
+                work_floats,
+            }
+        }
+
+        /// The selection's words a row: a bit for each block of 4 positions the table reaches.
+        fn words(&self) -> u32 {
+            (self.max_blocks as u32 * CUDA_POOL_BLOCK_POSITIONS / SELECTION_BLOCK_POSITIONS)
+                .div_ceil(32)
+        }
+
+        /// The selection of every row as `chosen(row, block)` names its complete blocks (the bits past them left clear).
+        fn selection(&self, chosen: impl Fn(usize, u32) -> bool) -> Vec<u32> {
+            let words = self.words() as usize;
+            let mut select = vec![0u32; self.lens.len() * words];
+            for (row, &len) in self.lens.iter().enumerate() {
+                for block in 0..len / SELECTION_BLOCK_POSITIONS {
+                    if chosen(row, block) {
+                        select[row * words + (block / 32) as usize] |= 1 << (block % 32);
+                    }
+                }
+            }
+            select
+        }
+
+        /// Whether `row` attends key position `at`: its tail, or a block its selection sets.
+        fn attends(&self, select: &[u32], row: usize, at: u32) -> bool {
+            let words = self.words() as usize;
+            let (len, block) = (self.lens[row], at / SELECTION_BLOCK_POSITIONS);
+            at < len
+                && (block >= len / SELECTION_BLOCK_POSITIONS
+                    || select[row * words + (block / 32) as usize] >> (block % 32) & 1 == 1)
+        }
+
+        /// The rows' outputs through `decode`, `tiles` and `combine`, the selected kernels' with `select` (its words
+        /// uploaded), the kernels without a selection with `None`.
+        fn run(
+            &self,
+            (decode, tiles, combine): (&Function, &Function, &Function),
+            select: Option<&[u32]>,
+        ) -> SelectedRun {
+            let (q_heads, kv_heads, head_dim, per_seat) =
+                (self.q_heads, self.kv_heads, self.head_dim, self.per_seat);
+            let (plan, max_blocks) = (self.plan, self.max_blocks);
+            let m = self.lens.len() as u32;
+            let width = (q_heads * head_dim) as usize;
+            let words = self.words();
+            let select_d = select.map(|select| {
+                let bytes: Vec<u8> = select.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let b = self.card.alloc(bytes.len()).expect("alloc");
+                b.write(&bytes).expect("write");
+                b
+            });
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let outs = [0, 1, 2].map(|_| self.card.alloc(m as usize * width * 4).expect("out"));
+            let decode_rows =
+                |out: &crate::driver::DeviceBuffer, from: u32, to: u32, chunk: u32| {
+                    let mut first = from;
+                    while first < to {
+                        let count = (to - first).min(chunk);
+                        let (r, n) = (first as usize, count as usize);
+                        let v_q = self.q.view(r * width * 4, n * width * 4).unwrap();
+                        let v_table = self
+                            .table
+                            .view(r * max_blocks * 4, n * max_blocks * 4)
+                            .unwrap();
+                        let v_len = self.len_d.view(r * 4, n * 4).unwrap();
+                        let v_out = out.view(r * width * 4, n * width * 4).unwrap();
+                        let v_select = select_d.as_ref().map(|b| {
+                            b.view(r * words as usize * 4, n * words as usize * 4)
+                                .unwrap()
+                        });
+                        let fc =
+                            paged_flash_decode_launch_config(count, kv_heads, plan.splits).unwrap();
+                        let mut args = vec![
+                            Arg::View(&v_q),
+                            Arg::Ptr(&self.k_pool),
+                            Arg::Ptr(&self.v_pool),
+                            Arg::View(&v_table),
+                            Arg::View(&v_len),
+                            Arg::Ptr(&self.work),
+                            Arg::U32(q_heads),
+                            Arg::U32(kv_heads),
+                            Arg::U32(max_blocks as u32),
+                            Arg::U32(1),
+                            Arg::U32(plan.splits),
+                            Arg::U32(plan.split),
+                            Arg::U32(0),
+                            Arg::U32(scale.to_bits()),
+                            Arg::U64(0),
+                            Arg::U64(0),
+                            Arg::U32(u32::MAX),
+                        ];
+                        if let Some(v_select) = &v_select {
+                            args.extend([Arg::View(v_select), Arg::U32(words)]);
+                        }
+                        decode.launch(fc.grid, fc.block, 0, &args, None).unwrap();
+                        let cc =
+                            paged_flash_combine_launch_config(count, q_heads, head_dim).unwrap();
+                        combine
+                            .launch(
+                                cc.grid,
+                                cc.block,
+                                0,
+                                &[
+                                    Arg::Ptr(&self.work),
+                                    Arg::View(&v_len),
+                                    Arg::View(&v_out),
+                                    Arg::U32(q_heads),
+                                    Arg::U32(plan.splits),
+                                    Arg::U32(plan.split),
+                                    Arg::U32(0),
+                                    Arg::U32(0),
+                                    Arg::U32(q_heads),
+                                ],
+                                None,
+                            )
+                            .unwrap();
+                        self.card.synchronize().unwrap();
+                        first += count;
+                    }
+                };
+            decode_rows(&outs[0], 0, m, plan.rows);
+            decode_rows(&outs[1], 0, m, 1);
+            let a = plan.accumulate;
+            let mut tiled = 0;
+            for run in prompt_runs(
+                self.t,
+                per_seat,
+                &self.firsts,
+                kv_heads,
+                (head_dim, a),
+                0,
+                self.work_floats,
+            ) {
+                match run {
+                    PromptAttentionRun::Rows { first_row, rows } => {
+                        decode_rows(&outs[2], first_row, first_row + rows, plan.rows);
+                    }
+                    PromptAttentionRun::Tiles {
+                        first_tile,
+                        tiles: count,
+                        first_row,
+                        rows,
+                        splits,
+                        split,
+                        ..
+                    } => {
+                        tiled += rows;
+                        let span = PromptSplitSpan {
+                            first: 0,
+                            count: splits,
+                            splits,
+                            split,
+                        };
+                        let launch = paged_flash_split_launch_config(
+                            m,
+                            per_seat,
+                            q_heads,
+                            head_dim,
+                            span,
+                            prompt_walk(self.t, head_dim),
+                        )
+                        .unwrap();
+                        let mut fc = launch.config;
+                        fc.grid[1] = count;
+                        let group = prompt_head_group(
+                            self.t,
+                            rows,
+                            splits,
+                            q_heads,
+                            head_dim,
+                            a,
+                            self.work_floats,
+                        );
+                        for head_first in (0..q_heads).step_by(group as usize) {
+                            let heads = group.min(q_heads - head_first);
+                            fc.grid[0] = heads;
+                            let mut args = vec![
+                                Arg::Ptr(&self.q),
+                                Arg::Ptr(&self.k_pool),
+                                Arg::Ptr(&self.v_pool),
+                                Arg::Ptr(&self.table),
+                                Arg::Ptr(&self.len_d),
+                                Arg::Ptr(&self.work),
+                                Arg::U32(q_heads),
+                                Arg::U32(kv_heads),
+                                Arg::U32(max_blocks as u32),
+                                Arg::U32(per_seat),
+                                Arg::U32(splits),
+                                Arg::U32(split),
+                                Arg::U32(0u32.wrapping_sub(first_row)),
+                                Arg::U32(scale.to_bits()),
+                                Arg::U32(first_tile),
+                                Arg::U32(head_first),
+                                Arg::U32(heads),
+                                Arg::U32(0),
+                                Arg::U32(launch.walk),
+                                Arg::U32(launch.walkers),
+                            ];
+                            if let Some(select_d) = &select_d {
+                                args.extend([Arg::Ptr(select_d), Arg::U32(words)]);
+                            }
+                            tiles
+                                .launch(fc.grid, fc.block, fc.dynamic_shared_bytes, &args, None)
+                                .unwrap();
+                            let v_len = self
+                                .len_d
+                                .view(first_row as usize * 4, rows as usize * 4)
+                                .unwrap();
+                            let v_out = outs[2]
+                                .view(first_row as usize * width * 4, rows as usize * width * 4)
+                                .unwrap();
+                            let cc =
+                                paged_flash_combine_launch_config(rows, heads, head_dim).unwrap();
+                            combine
+                                .launch(
+                                    cc.grid,
+                                    cc.block,
+                                    0,
+                                    &[
+                                        Arg::Ptr(&self.work),
+                                        Arg::View(&v_len),
+                                        Arg::View(&v_out),
+                                        Arg::U32(q_heads),
+                                        Arg::U32(splits),
+                                        Arg::U32(split),
+                                        Arg::U32(0),
+                                        Arg::U32(head_first),
+                                        Arg::U32(heads),
+                                    ],
+                                    None,
+                                )
+                                .unwrap();
+                        }
+                        self.card.synchronize().unwrap();
+                    }
+                }
+            }
+            let read = |b: &crate::driver::DeviceBuffer| {
+                let mut bytes = vec![0u8; m as usize * width * 4];
+                b.read(&mut bytes).unwrap();
+                #[allow(clippy::chunks_exact_to_as_chunks)]
+                // as_chunks is newer than the workspace's rustc
+                bytes
+                    .chunks_exact(4)
+                    .map(|w| f32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect::<Vec<f32>>()
+            };
+            SelectedRun {
+                batch: read(&outs[0]),
+                solo: read(&outs[1]),
+                tile: read(&outs[2]),
+                tiled,
+            }
+        }
+
+        /// The largest difference of `got` (every `stride`-th row) from the `f64` attention over the positions `select`
+        /// names (the queries rounded to half as the kernels round them).
+        fn worst_against_the_reference(&self, got: &[f32], select: &[u32], stride: usize) -> f64 {
+            let d = self.head_dim as usize;
+            let (width, group) = (
+                self.q_heads as usize * d,
+                (self.q_heads / self.kv_heads) as usize,
+            );
+            let bp = CUDA_POOL_BLOCK_POSITIONS as usize;
+            let scale = f64::from(1.0 / (self.head_dim as f32).sqrt());
+            let mut worst = 0.0_f64;
+            for row in (0..self.lens.len()).step_by(stride) {
+                let seat = row / self.per_seat as usize;
+                let seen: Vec<usize> = (0..self.lens[row])
+                    .filter(|&at| self.attends(select, row, at))
+                    .map(|at| at as usize)
+                    .collect();
+                for head in 0..self.q_heads as usize {
+                    let kvh = head / group;
+                    let element = |pool: &[u16], at: usize, i: usize| {
+                        let block = seat * self.max_blocks + at / bp;
+                        widen(pool[((block * self.kv_heads as usize + kvh) * bp + at % bp) * d + i])
+                    };
+                    let query: Vec<f64> = (0..d)
+                        .map(|i| widen(half(self.q_host[row * width + head * d + i])))
+                        .collect();
+                    let scores: Vec<f64> = seen
+                        .iter()
+                        .map(|&at| {
+                            (0..d)
+                                .map(|i| query[i] * element(&self.keys, at, i))
+                                .sum::<f64>()
+                                * scale
+                        })
+                        .collect();
+                    let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                    let total: f64 = weights.iter().sum();
+                    for i in 0..d {
+                        let want = seen
+                            .iter()
+                            .zip(&weights)
+                            .map(|(&at, w)| w * element(&self.values, at, i))
+                            .sum::<f64>()
+                            / total;
+                        let value = f64::from(got[row * width + head * d + i]);
+                        assert!(
+                            value.is_finite(),
+                            "row {row} head {head} element {i} is {value}"
+                        );
+                        worst = worst.max((value - want).abs());
+                    }
+                }
+            }
+            worst
+        }
+    }
+
+    /// The selected kernels of the fixture's plan (through the loader a Stream engine takes) and the kernels without a
+    /// selection.
+    fn selected_and_plain(
+        fx: &Selected,
+        keep: &mut Vec<std::sync::Arc<crate::driver::LoadedModule>>,
+    ) -> (crate::engine::FlashDecode, [Function; 2]) {
+        let selected = crate::engine::pass_attention::selected_flash_decode(
+            &fx.card,
+            fx.head_dim,
+            fx.plan,
+            keep,
+        )
+        .expect("the selected set loads");
+        let a = fx.plan.accumulate;
+        let mut load = |k: Result<PtxKernel, EmitError>| {
+            load_kernel(&fx.card, k.expect("builds"), keep).expect("loads")
+        };
+        let plain = [
+            load(paged_flash_decode_split_f16(fx.t, fx.head_dim, a)),
+            load(paged_flash_prompt_split_f16(fx.t, fx.head_dim, a)),
+        ];
+        (selected, plain)
+    }
+
+    /// **A selection of every complete block answers the attention without a selection, bit for bit** (ignored: a
+    /// card): Qwen4-35B-A3B's attention shape over three seats inside and past the budget, the decode kernel in
+    /// batches and alone and the prompt pass as the engine cuts it, at the architecture's accumulation and in single
+    /// precision.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_selection_of_every_block_answers_the_attention_without_one() {
+        for accumulate in [None, Some(AttentionAccumulate::F32)] {
+            let fx = Selected::new(accumulate);
+            let what = format!("{:?} {:?}", fx.t, fx.plan.accumulate);
+            let mut keep = Vec::new();
+            let (selected, [decode, tiles]) = selected_and_plain(&fx, &mut keep);
+            let prompt_tiles = selected.prompt_tiles.as_ref().expect("the selected tiles");
+            let every = fx.selection(|_, _| true);
+            let masked = fx.run(
+                (&selected.decode, prompt_tiles, &selected.combine),
+                Some(&every),
+            );
+            let plain = fx.run((&decode, &tiles, &selected.combine), None);
+            assert!(
+                masked.tiled > 0,
+                "{what}: no row ran through the tile kernel"
+            );
+            same_bits(
+                &masked.batch,
+                &plain.batch,
+                &format!("{what}: the decode batch"),
+            );
+            same_bits(
+                &masked.solo,
+                &plain.solo,
+                &format!("{what}: the decode rows alone"),
+            );
+            same_bits(
+                &masked.tile,
+                &plain.tile,
+                &format!("{what}: the prompt pass"),
+            );
+            same_bits(
+                &masked.tile,
+                &masked.batch,
+                &format!("{what}: tile against decode"),
+            );
+            eprintln!(
+                "SELECT-EVERY {what}: {} rows tiled, bit for bit",
+                masked.tiled
+            );
+        }
+    }
+
+    /// **A selected row attends what its selection names, in one order** (ignored: a card): every row of the fixture
+    /// selects its own random quarter of its complete blocks and none of its middle third (whole key tiles and splits that
+    /// no row of a tile attends); a decode row alone and in a batch, and a prompt-tile row and the decode row of its
+    /// length, are bit for bit the same; a prompt-tile row keeps its bits when the other rows of its tile select
+    /// differently; and every output is within the window test's tolerance of the `f64` attention over the selected
+    /// positions and the tail (5e-4 with single-precision accumulators, 1e-2 with half ones).
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_selected_row_attends_what_its_selection_names_in_one_order() {
+        for accumulate in [None, Some(AttentionAccumulate::F32)] {
+            let fx = Selected::new(accumulate);
+            let what = format!("{:?} {:?}", fx.t, fx.plan.accumulate);
+            let mut keep = Vec::new();
+            let (selected, _) = selected_and_plain(&fx, &mut keep);
+            let prompt_tiles = selected.prompt_tiles.as_ref().expect("the selected tiles");
+            let kernels = (&selected.decode, prompt_tiles, &selected.combine);
+            // a row's own random choice, a function of the row, the block and a seed
+            let choice = |seed: u64| {
+                move |row: usize, block: u32| {
+                    let mut rng = Rng((seed ^ (row as u64) << 24 ^ u64::from(block))
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        | 1);
+                    rng.unit();
+                    rng.unit() < -0.5
+                }
+            };
+            let lens = fx.lens.clone();
+            let gap = move |row: usize, block: u32| {
+                let complete = lens[row] / SELECTION_BLOCK_POSITIONS;
+                (complete / 3..2 * complete / 3).contains(&block)
+            };
+            // the indexer selects `min(512, complete)` blocks, so a row with a complete block selects one: here its last
+            // (a row of a multiple of 4 positions has no tail, and a selection of none would attend nothing)
+            let lens = fx.lens.clone();
+            let last =
+                move |row: usize, block: u32| block + 1 == lens[row] / SELECTION_BLOCK_POSITIONS;
+            let first = fx.selection(|row, block| {
+                last(row, block) || !gap(row, block) && choice(1)(row, block)
+            });
+            // the odd rows choose again; the even rows keep their choice
+            let second = fx.selection(|row, block| {
+                last(row, block)
+                    || !gap(row, block) && choice(if row % 2 == 0 { 1 } else { 2 })(row, block)
+            });
+            let one = fx.run(kernels, Some(&first));
+            let two = fx.run(kernels, Some(&second));
+            assert!(one.tiled > 0, "{what}: no row ran through the tile kernel");
+            same_bits(
+                &one.batch,
+                &one.solo,
+                &format!("{what}: a decode row against itself alone"),
+            );
+            same_bits(
+                &one.tile,
+                &one.batch,
+                &format!("{what}: a prompt-tile row against the decode row"),
+            );
+            same_bits(
+                &two.tile,
+                &two.batch,
+                &format!("{what}: the second selection's tile against its decode"),
+            );
+            let width = (fx.q_heads * fx.head_dim) as usize;
+            for row in (0..fx.lens.len()).step_by(2) {
+                let at = row * width..(row + 1) * width;
+                same_bits(
+                    &one.tile[at.clone()],
+                    &two.tile[at],
+                    &format!("{what}: row {row} beside rows that select differently"),
+                );
+            }
+            let tolerance = if fx.plan.accumulate == AttentionAccumulate::F32 {
+                5e-4
+            } else {
+                1e-2
+            };
+            let worst = fx.worst_against_the_reference(&one.batch, &first, 7);
+            eprintln!(
+                "SELECT-SPARSE {what}: {} rows tiled; largest difference from the f64 attention {worst:.3e}",
+                one.tiled
+            );
+            assert!(
+                worst <= tolerance,
+                "{what}: {worst:e} past the tolerance {tolerance:e}"
+            );
+        }
     }
 }

@@ -15,3 +15,7 @@ pub use descriptor::{
     PtxKernelDescriptor,
 };
 pub use target::Target;
+
+/// Positions in a pool block (the host's block length for this engine); outside the engine's gate, since the
+/// emitter's kernels, built on every host, are cut by it.
+pub const CUDA_POOL_BLOCK_POSITIONS: u32 = 16;

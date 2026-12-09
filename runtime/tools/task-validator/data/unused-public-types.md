@@ -1255,7 +1255,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-placement` — 1
 - `tenta-placement-host` — 0
 - `tenta-plan` — 10
-- `tenta-pool-runtime` — 29
+- `tenta-pool-runtime` — 30 (29 until TF-P02-104's staged pass, 2026-12-09: `staged_pass::StagedPassRefusal` is named on stderr by its words, never by its type outside the crate)
 - `tenta-processors` — 25
 - `tenta-quant` — 37
 - `tenta-reference` — 63 (64 until TF-P02-104, 2026-12-07: NVIDIA's dense tensor group names, inside its own crate, a name one of these types also carries, and the scan compares names)

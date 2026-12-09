@@ -62,6 +62,7 @@ pub mod rms_norm;
 pub mod rotary;
 pub mod sampled_pick;
 pub mod stream_ngram;
+pub mod stream_qsa;
 pub mod stream_residual;
 pub mod stream_routed;
 pub mod top_candidates;

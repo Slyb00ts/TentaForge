@@ -156,16 +156,15 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ));
     }
     // **a pair's rank of the 31B over the FP8 cache** (ADR-0049 amendment of 2026-12-07, the group's FP8 cache)
-    for (name, shape) in [(
+    let (name, shape) = (
         kernels::attention_flash_wide::GEMMA4_RANK_SLIDING_ATTENTION_FP8,
         kernels::attention_flash_wide::GEMMA4_RANK_SLIDING_FP8_SHAPE,
-    )] {
-        if kernel == name.0 {
-            return Some((
-                kernels::attention_flash_wide::write_gemma4_attention_fp8(shape),
-                name.1,
-            ));
-        }
+    );
+    if kernel == name.0 {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_attention_fp8(shape),
+            name.1,
+        ));
     }
     // (the rank's full layers' shared walk, over half precision and the FP8 cache)
     if kernel == kernels::attention_flash_wide::GEMMA4_RANK_SHARED_ATTENTION.0 {

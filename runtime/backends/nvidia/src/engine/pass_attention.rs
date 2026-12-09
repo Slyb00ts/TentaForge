@@ -6,7 +6,7 @@
 //              staged in a ring, the three spans of its splits (the resident span over the layer's own pool, the ring
 //              span over the ring, the resident tail) and the parts of a span past the ring, combined once. Its
 //              inputs are device types only.
-// Example: PassAttention { stream, fd, .. }.pass(k_pool, v_pool, ring)?;
+// Example: PassAttention { stream, fd, .. }.pass(k_pool, v_pool, ring, staged)?;
 // =============================================================================
 
 use super::{EngineError, FlashDecode, R, f, kv_stream, rows_of, write_target};
@@ -33,7 +33,12 @@ pub(crate) const NO_TIER: (u64, u64, u32) = (0, 0, u32::MAX);
 /// `fd`, the workspace `work` and the decode grid. A caller fills those from the engine and the card, never from the
 /// batch. `scale` multiplies the scores (`1 / sqrt(head_dim)`, or 1 for Gemma 4's unscaled scores); `place`, where
 /// given, is a layer of a position-major pool whose `fd` holds the windowed builds ([`WindowedPlace`]), which read `q`
-/// in `f16` (`f32` otherwise).
+/// in `f16` (`f32` otherwise). `select`, where given, is each row's selection of its key blocks and its words a row
+/// (Qwen4-35B-A3B's sparse attention, `u32` `[m][select_words]`, indexed by the pass's row as `lens` is), read by the
+/// selected builds an `fd` of [`selected_flash_decode`] holds (an `fd` loaded without them takes `None`): a row attends
+/// the positions its selection names and its tail ([`paged_flash_decode::paged_flash_decode_split_selected_f16`]), and a
+/// row whose selection names every complete block has the bits it has without one. A selection reads the layer's own
+/// pools whole: a streamed round or a windowed place is refused with it.
 #[derive(Clone, Copy)]
 pub(crate) struct PassAttention<'a> {
     pub(crate) stream: &'a Stream,
@@ -58,6 +63,39 @@ pub(crate) struct PassAttention<'a> {
     pub(crate) quantized: Option<QuantisedRows<'a>>,
     pub(crate) scale: f32,
     pub(crate) place: Option<WindowedPlace>,
+    pub(crate) select: Option<(&'a DeviceBuffer, u32)>,
+}
+
+/// **The one-row tensor-core attention's kernels that read a selection** of each row's key blocks over an f16 pool of
+/// heads of `head_dim` under `plan` ([`PassAttention::select`]): the selected decode split and prompt tile kernels, and the
+/// plain and gated combines (the combines read the records as they read any). The set a Stream engine loads where its
+/// attention layers select their blocks; launched with `select: None` its kernels would read no selection words.
+///
+/// # Errors
+/// A kernel the emitter refuses for the width, or one the card does not load.
+pub(crate) fn selected_flash_decode(
+    card: &std::sync::Arc<crate::driver::Card>,
+    head_dim: u32,
+    plan: super::FlashDecodePlan,
+    keep: &mut Vec<std::sync::Arc<crate::driver::LoadedModule>>,
+) -> R<FlashDecode> {
+    let (t, a) = (plan.target, plan.accumulate);
+    let mut load = |kernel| super::load_kernel(card, super::e(kernel)?, keep);
+    Ok(FlashDecode {
+        decode: load(paged_flash_decode::paged_flash_decode_split_selected_f16(
+            t, head_dim, a,
+        ))?,
+        combine: load(paged_flash_split::paged_flash_combine_f32(t, head_dim, a))?,
+        combine_gated: Some(load(paged_flash_split::paged_flash_combine_gated_f32(
+            t, head_dim, a,
+        ))?),
+        combine_quantized: None,
+        prompt_tiles: Some(load(
+            paged_flash_split::paged_flash_prompt_split_selected_f16(t, head_dim, a),
+        )?),
+        multiprocessors: card.info().multiprocessors,
+        plan,
+    })
 }
 
 /// **The output product's quantised rows a combine writes** in place of the attention's `f32` rows, the kind
@@ -119,6 +157,29 @@ pub(crate) struct WindowedPlace {
 }
 
 impl PassAttention<'_> {
+    /// **A selection reads the layer's own pools whole**: refused with a streamed round (`ring`) or a windowed place, before
+    /// any launch.
+    fn selection_reach(&self, ring: Option<&kv_stream::LayerRing<'_>>) -> R<()> {
+        if self.select.is_some() && (ring.is_some() || self.place.is_some()) {
+            return Err(
+                "a selection of key blocks reads no streamed round and no windowed place".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The rows `[from, from + count)` of the selection, with its words a row, as a launch's arguments (none without
+    /// one).
+    fn selection_rows(
+        &self,
+        from: usize,
+        count: usize,
+    ) -> R<Option<(crate::driver::DeviceView<'_>, u32)>> {
+        self.select
+            .map(|(select, words)| Ok((byte_rows(select, 4 * words as usize, from, count)?, words)))
+            .transpose()
+    }
+
     /// **The pools' bases the kernels read**: the pools themselves, or (a windowed place) views from the layer's offset.
     /// Only the plain split kernels and the plain combine take a place's arguments, so a windowed place with a gate, a
     /// quantised combine or a streamed pass (whose part launches take the ring's spans) is refused before any launch.
@@ -179,12 +240,26 @@ impl PassAttention<'_> {
     }
 
     /// The arguments a windowed place adds after the prompt tiles' own: [`Self::attention_tail`] from the launch's first
-    /// row, then the store's bases and first id ([`Self::place_store`]); none without a place.
-    fn prompt_tail(&self) -> Vec<Arg<'static>> {
+    /// row, then the tier's bases, first id and pitch (`tier`: the store's, [`Self::place_store`] at the pool's pitch, or
+    /// a staged part's window) and the first split the run's records hold (`records_from`); none without a place.
+    fn prompt_tail(
+        &self,
+        tier: Option<(u64, u64, u32, u32)>,
+        records_from: u32,
+    ) -> Vec<Arg<'static>> {
         let mut tail = self.attention_tail(0);
-        if self.place.is_some() {
-            let (keys, values, from) = self.place_store();
-            tail.extend([Arg::U64(keys), Arg::U64(values), Arg::U32(from)]);
+        if let Some(place) = self.place {
+            let (keys, values, from, pitch) = tier.unwrap_or_else(|| {
+                let (keys, values, from) = self.place_store();
+                (keys, values, from, place.pitch)
+            });
+            tail.extend([
+                Arg::U64(keys),
+                Arg::U64(values),
+                Arg::U32(from),
+                Arg::U32(pitch),
+                Arg::U32(records_from),
+            ]);
         }
         tail
     }
@@ -234,6 +309,7 @@ impl PassAttention<'_> {
         let gated = gate.is_some();
         // an ungated pass reads no gate rows and writes no gated output
         let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
+        self.selection_reach(ring)?;
         let bases = self.bases(k_pool, v_pool, ring.is_some())?;
         // the rows in launches of at most `plan.rows`, the workspace reused in stream order
         let (plan, mut first) = (fd.plan, rows_from);
@@ -307,6 +383,7 @@ impl PassAttention<'_> {
                     rows_of(&len_d, 1, from, count)?,
                     work_of(from, count)?,
                 );
+                let rows_select = self.selection_rows(from, count)?;
                 let mut args = vec![
                     Arg::View(&rows_q),
                     keys,
@@ -326,6 +403,9 @@ impl PassAttention<'_> {
                     Arg::U64(tier_v),
                     Arg::U32(tier_from),
                 ];
+                if let Some((select, words)) = &rows_select {
+                    args.extend([Arg::View(select), Arg::U32(*words)]);
+                }
                 args.extend(self.attention_tail(from));
                 fd.decode.launch(grid, fc.block, 0, &args, Some(stream))?;
                 Ok(())
@@ -535,15 +615,17 @@ impl PassAttention<'_> {
     /// prompt pass's rows in tiles of 64 that share their keys and values where the decode attention keeps its base
     /// split, the others row by row, over the rows `[lo, hi)` of the pass (a round of a streamed step, or every row).
     /// Answers whether the combines wrote the quantised rows (`quantized`) in place of the output: every combine of the
-    /// pass or none.
+    /// pass or none. `staged` is a staged pass's layer (`staged_reads`): a tile run over the split its parts were cut for
+    /// attends them out of the staging windows, the same splits' records as the run's one launch.
     ///
     /// # Errors
-    /// As [`Self::decode_rows`].
+    /// As [`Self::decode_rows`]; a staged part's copy refused.
     pub(crate) fn pass(
         &self,
         k_pool: &DeviceBuffer,
         v_pool: &DeviceBuffer,
         ring: Option<&kv_stream::LayerRing<'_>>,
+        staged: Option<&super::staged_reads::StagedLayer<'_>>,
     ) -> R<bool> {
         let PassAttention {
             stream,
@@ -568,6 +650,7 @@ impl PassAttention<'_> {
         let gated = gate.is_some();
         // an ungated pass reads no gate rows and writes no gated output
         let (attn_gated, qgate) = gate.unwrap_or((attn_out, attn_out));
+        self.selection_reach(ring)?;
         let (lo, hi) = ring.map_or((0, m), |ring| ring.rows);
         // the activation blocks' combine is the windowed build, so a windowed place's alone
         let quantized = match self.quantized {
@@ -804,6 +887,24 @@ impl PassAttention<'_> {
                     // a windowed run launches and keeps its splits from `first_split` (0 without a window, and so on
                     // every streamed step)
                     let held = splits - first_split;
+                    // **a staged pass's run** (`staged_reads`, a lone prompt's run over the split its parts were cut for):
+                    // every head attends the history part by part out of the windows, its records in the windows' own, so
+                    // the store is read once a layer; a run of more rows than one head's records there fit reads in place
+                    let staged_run = staged.filter(|layer| {
+                        ring.is_none()
+                            && first_split == 0
+                            && layer.split() == (split, splits)
+                            && layer.records().len() / 4
+                                >= paged_flash_split::split_workspace_floats(
+                                    rows as usize,
+                                    1,
+                                    head_dim,
+                                    held,
+                                    fd.plan.accumulate,
+                                )
+                    });
+                    let staged_work = staged_run.map(|layer| layer.records());
+                    let work: &DeviceBuffer = staged_work.as_ref().unwrap_or(flash_work);
                     let group = paged_flash_split::prompt_head_group(
                         target,
                         rows,
@@ -811,7 +912,7 @@ impl PassAttention<'_> {
                         q_heads,
                         head_dim,
                         fd.plan.accumulate,
-                        flash_work.len() / 4,
+                        work.len() / 4,
                     );
                     // the run's tiles, or (a streamed step) runs of tiles whose seats' ring spans start
                     // at the same split and whose resident tails start at the same split: (first tile,
@@ -851,13 +952,14 @@ impl PassAttention<'_> {
                             runs
                         }
                     };
+                    let first_split_of_run = first_split;
                     for head_first in (0..q_heads).step_by(group as usize) {
                         let heads = group.min(q_heads - head_first);
                         let span = |(keys, values): (Arg<'_>, Arg<'_>),
                                     (table, table_blocks): (&DeviceBuffer, u32),
                                     (tile_first, tiles_count): (u32, u32),
-                                    first_split: u32,
-                                    splits_count: u32|
+                                    (first_split, splits_count): (u32, u32),
+                                    tier: Option<(u64, u64, u32, u32)>|
                          -> R<()> {
                             // the rule's walk where the launch admits it: a span that ends at the rows' last
                             // split, of whole key tiles (a span of a streamed step that ends before it walks
@@ -879,7 +981,7 @@ impl PassAttention<'_> {
                                 values,
                                 Arg::Ptr(table),
                                 Arg::Ptr(&len_d),
-                                Arg::Ptr(&flash_work),
+                                Arg::Ptr(work),
                                 Arg::U32(q_heads),
                                 Arg::U32(kv_heads),
                                 Arg::U32(table_blocks),
@@ -895,7 +997,11 @@ impl PassAttention<'_> {
                                 Arg::U32(fc.walk),
                                 Arg::U32(fc.walkers),
                             ];
-                            args.extend(self.prompt_tail());
+                            // the selection's rows are the pass's, as the lengths' are
+                            if let Some((select, words)) = self.select {
+                                args.extend([Arg::Ptr(select), Arg::U32(words)]);
+                            }
+                            args.extend(self.prompt_tail(tier, first_split_of_run));
                             tiles.launch(
                                 fc.config.grid,
                                 fc.config.block,
@@ -907,13 +1013,43 @@ impl PassAttention<'_> {
                         };
                         for &(tile_first, tiles_count, zr, tail) in &tile_runs {
                             let part = (tile_first, tiles_count);
+                            if let Some(layer) = staged_run {
+                                let parts = layer.parts();
+                                for first in (0..parts.len())
+                                    .step_by(super::staged_reads::STAGED_PARTS_A_LAUNCH)
+                                {
+                                    let end = (first + super::staged_reads::STAGED_PARTS_A_LAUNCH)
+                                        .min(parts.len());
+                                    for index in first..end {
+                                        layer.stage(index, stream)?;
+                                    }
+                                    let (Some(head), Some(last)) =
+                                        (parts.get(first), parts.get(end - 1))
+                                    else {
+                                        continue;
+                                    };
+                                    let (from_split, to_split) =
+                                        (head.splits.start, last.splits.end);
+                                    span(
+                                        pools(),
+                                        (layer.table(), max_blocks),
+                                        part,
+                                        (from_split, to_split - from_split),
+                                        Some(layer.tier()),
+                                    )?;
+                                    for index in first..end {
+                                        layer.release(index, stream)?;
+                                    }
+                                }
+                                continue;
+                            }
                             if zr > first_split {
                                 span(
                                     pools(),
                                     (&table_d, max_blocks),
                                     part,
-                                    first_split,
-                                    zr - first_split,
+                                    (first_split, zr - first_split),
+                                    None,
                                 )?;
                             }
                             if let Some(ring) = ring.filter(|_| tail > zr) {
@@ -921,19 +1057,25 @@ impl PassAttention<'_> {
                                     (Arg::Ptr(ring.keys), Arg::Ptr(ring.values)),
                                     (ring.table, ring.table_blocks),
                                     part,
-                                    zr,
-                                    tail - zr,
+                                    (zr, tail - zr),
+                                    None,
                                 )?;
                             }
                             if splits > tail {
-                                span(pools(), (&table_d, max_blocks), part, tail, splits - tail)?;
+                                span(
+                                    pools(),
+                                    (&table_d, max_blocks),
+                                    part,
+                                    (tail, splits - tail),
+                                    None,
+                                )?;
                             }
                         }
                         // the combine of the run's rows within `[lo, hi)`, their records from
                         // their rows of the run's workspace
                         let (first, count_rows) = (from as usize, (to - from) as usize);
                         let records = rows_of(
-                            &flash_work,
+                            work,
                             (heads
                                 * held
                                 * paged_flash_split::split_record_floats(

@@ -1,7 +1,7 @@
 // =============================================================================
 // File: stream_routed.rs
 // Description: The routed feed-forward kernels of a class-5 model (`emitter::kernels::stream_routed`, TF-P02-140
-//              slice F1a) on a real card: `stream_route` and `stream_group` against `tenta_schedule::routed`'s host
+//              slice F1a) on a real card: `stream_route_logits` then `stream_route_rule`, and `stream_group`, against `tenta_schedule::routed`'s host
 //              functions bit for bit, the grouped Q4_K products against the ungrouped `q4k_gemm` of each slot's expert
 //              and row bit for bit at every tiling, `stream_combine` against the host combine, and a row's output the
 //              same alone and in a batch through the whole road. Ignored by default (a GPU process on card 0); run by
@@ -19,8 +19,9 @@ use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{
 };
 use tenta_backend_nvidia::emitter::kernels::stream_routed::{
     QuantisedRow, combine_launch_config, combine_reference, group_launch_config,
-    grouped_launch_config, grouped_tiling, q4k_row_product, quantise_row, route_launch_config,
-    route_reference, stream_combine, stream_down, stream_gate_up, stream_group, stream_route,
+    grouped_launch_config, grouped_tiling, q4k_row_product, quantise_row, route_logits_bytes,
+    route_logits_launch_config, route_reference, route_rule_launch_config, stream_combine,
+    stream_down, stream_gate_up, stream_group, stream_route_logits, stream_route_rule,
     work_list_bytes, work_words,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
@@ -233,7 +234,7 @@ impl Layer {
     }
 }
 
-/// The route of `m` rows on the card: ids, weights and gate logits.
+/// The route of `m` rows on the card (the tiled logits, then the rule a row): ids, weights and gate logits.
 fn route_on_card(
     card: &Arc<Card>,
     map: &ModuleMap,
@@ -241,28 +242,37 @@ fn route_on_card(
     x: &DeviceBuffer,
     m: usize,
 ) -> (DeviceBuffer, DeviceBuffer, DeviceBuffer) {
-    let loaded = load(
-        map,
-        card,
-        &stream_route(target(), layer.experts as u32).unwrap(),
-    );
+    let experts = layer.experts as u32;
+    let logits_kernel = load(map, card, &stream_route_logits(target(), experts).unwrap());
+    let rule_kernel = load(map, card, &stream_route_rule(target(), experts).unwrap());
     let (ids, weights, gates) = (
         zeros(card, m * TOP_K * 4),
         zeros(card, m * TOP_K * 4),
         zeros(card, m * 4),
     );
-    loaded
+    let logits = zeros(card, route_logits_bytes(m as u32, experts) as usize);
+    logits_kernel
         .launch(
-            &route_launch_config(m as u32, HIDDEN as u32, layer.experts as u32, TOP_K as u32)
-                .unwrap(),
+            &route_logits_launch_config(m as u32, HIDDEN as u32, experts).unwrap(),
             &[
                 Arg::Ptr(x),
                 Arg::Ptr(&layer.router_card),
                 Arg::Ptr(&layer.shared_gate_card),
-                Arg::Ptr(&ids),
-                Arg::Ptr(&weights),
+                Arg::Ptr(&logits),
                 Arg::Ptr(&gates),
                 Arg::U32(HIDDEN as u32),
+                Arg::U32(m as u32),
+            ],
+            None,
+        )
+        .unwrap();
+    rule_kernel
+        .launch(
+            &route_rule_launch_config(m as u32, experts, TOP_K as u32).unwrap(),
+            &[
+                Arg::Ptr(&logits),
+                Arg::Ptr(&ids),
+                Arg::Ptr(&weights),
                 Arg::U32(TOP_K as u32),
             ],
             None,
@@ -536,7 +546,7 @@ fn combine_on_card(
 
 // ---- the tests -------------------------------------------------------------------------------------------------
 
-/// `stream_route` is `tenta_schedule::routed::route_row` of the ascending logits, and the gate logit the ascending
+/// `stream_route_logits` then `stream_route_rule` is `tenta_schedule::routed::route_row` of the ascending logits, and the gate logit the ascending
 /// product, bit for bit: ordinary rows, a zero row (every logit equal, the lowest experts chosen), a row with a
 /// NaN (every weight NaN), at 1, 7 and 128 rows; `stream_group` of the card's ids is `routed_order`'s order,
 /// positions, offsets and work list at every token tile, and of host ids over 1,024 experts.

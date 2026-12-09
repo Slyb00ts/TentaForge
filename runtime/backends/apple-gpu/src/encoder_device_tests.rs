@@ -320,6 +320,23 @@ fn encoder_primitives_match_independent_arithmetic() {
     close(&read(&mean), &expected, 1e-6);
 }
 
+/// **The definition of an affine product's weight** (`affine_weight` of the prompt product and the decode tile): the
+/// code, the scale and the bias each as half, `code · scale + bias` rounded to half once (one `fma` in half). The exact
+/// sum is taken in `f64` and is an `f32` here (the settings' codes, scales and biases span fewer than 24 bits), so the one
+/// rounding to half is `f32_to_fp16`'s. The gather keeps the `f32` weight, `fma(scale, code, bias)`.
+fn affine_product_weight(code: u32, scale: f32, bias: f32) -> f32 {
+    let half = |value: f32| f64::from(fp16_to_f32(f32_to_fp16(value)));
+    let exact = half(code as f32).mul_add(half(scale), half(bias));
+    #[allow(clippy::cast_possible_truncation)]
+    let narrow = exact as f32;
+    assert_eq!(
+        f64::from(narrow),
+        exact,
+        "the setting's weight is not an f32"
+    );
+    fp16_to_f32(f32_to_fp16(narrow))
+}
+
 #[test]
 #[ignore = "opens the designated Metal device; run alone on the Apple GPU"]
 fn affine_products_and_gather_read_every_exact_setting() {
@@ -337,12 +354,14 @@ fn affine_products_and_gather_read_every_exact_setting() {
                 let stride = header + 16 * bits as usize;
                 let mut bytes = vec![0_u8; 128 * steps * stride];
                 let mut weights = vec![0_f32; rows * columns];
+                let mut product_weights = vec![0_f32; rows * columns];
                 for row in 0..rows {
                     for step in 0..steps {
                         let at = ((row / 32 * steps + step) * 32 + row % 32) * stride;
                         for g in 0..128 / group {
-                            let scale = (1 + (row + step + g) % 3) as f32 / 256.0;
-                            let bias = ((row * 3 + step + g) % 7) as f32 / 32.0 - 0.125;
+                            // neither held by half exactly, so the products' rounding of them is read
+                            let scale = (1 + (row + step + g) % 3) as f32 / 300.0;
+                            let bias = ((row * 3 + step + g) % 7) as f32 / 30.0 - 0.125;
                             bytes[at + 8 * g..at + 8 * g + 4].copy_from_slice(&scale.to_le_bytes());
                             bytes[at + 8 * g + 4..at + 8 * g + 8]
                                 .copy_from_slice(&bias.to_le_bytes());
@@ -350,6 +369,8 @@ fn affine_products_and_gather_read_every_exact_setting() {
                                 let q = ((row * 17 + step * 13 + c * 7) as u32) & ((1 << bits) - 1);
                                 weights[row * columns + step * 128 + c] =
                                     scale.mul_add(q as f32, bias);
+                                product_weights[row * columns + step * 128 + c] =
+                                    affine_product_weight(q, scale, bias);
                                 let chunk = c / 8;
                                 let start =
                                     at + header + (chunk % 2 * 8 + chunk / 2) * bits as usize;
@@ -416,7 +437,7 @@ fn affine_products_and_gather_read_every_exact_setting() {
                         for row in 0..rows {
                             let terms = (0..columns).map(|c| {
                                 f64::from(input[token * columns + c])
-                                    * f64::from(weights[row * columns + c])
+                                    * f64::from(product_weights[row * columns + c])
                             });
                             let sum: f64 = terms.clone().sum();
                             let absolute: f64 = terms.map(f64::abs).sum();

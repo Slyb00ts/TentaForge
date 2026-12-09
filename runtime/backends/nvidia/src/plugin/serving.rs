@@ -198,6 +198,30 @@ pub(crate) trait StepEngine {
     fn unmap_pass_scratch(&mut self) -> Result<u64, EngineError> {
         Ok(0)
     }
+    /// **The staging windows' bytes** of a store read in place (ADR-0069 amendment of 2026-12-09): zero for an engine
+    /// that stages nothing.
+    fn staging_windows_bytes(&self) -> u64 {
+        0
+    }
+    /// The staging windows' bytes mapped now, a record of `P` beside the blocks (zero with none).
+    fn staging_windows_mapped(&self) -> u64 {
+        0
+    }
+    /// **Maps the staging windows**, all or nothing; `false` where `P` or the card cannot back them (the passes then read
+    /// the store in place).
+    ///
+    /// # Errors
+    /// A driver refusal that is not for room.
+    fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// **Unmaps the staging windows** after the card's work, answering the bytes given back to `P`.
+    ///
+    /// # Errors
+    /// A driver refusal of the unmap's wait.
+    fn unmap_staging_windows(&mut self) -> Result<u64, EngineError> {
+        Ok(0)
+    }
     /// Zeroes seat `slot`'s recurrent state and convolution window.
     ///
     /// # Errors
@@ -3109,6 +3133,7 @@ impl<E: StepEngine> ServedModel<E> {
             Vec::new()
         };
         self.settle_pass_scratch();
+        self.settle_staging_windows()?;
         // (a wide word's promise is taken with the pass scratch its passes need: where the scratch finds no room the
         // promise is taken back and the next word tried)
         // **the cached prefixes' blocks are a wide word's room** (the coordinator's ruling of 2026-12-08: the 31B's 2K
@@ -3131,7 +3156,8 @@ impl<E: StepEngine> ServedModel<E> {
                     return Ok(false);
                 }
                 // **a seat promised past the card takes the floor word** (its rings and its pass scratch the least, so the
-                // card's blocks go to its full lanes): a wider word's promise is taken back
+                // card's blocks go to its full lanes, and its staged passes stage its history once a layer: one head group
+                // at the floor; ADR-0069 amendment of 2026-12-09): a wider word's promise is taken back
                 if served.seats.promised_past_the_card(seat) {
                     served.seats.reserve(seat, 0)?;
                     let _ = served.hold_promises();
@@ -3182,6 +3208,11 @@ impl<E: StepEngine> ServedModel<E> {
         {
             self.make_ring_room([seat])?;
             let _ = self.engine.dflash_take_ring(seat);
+        }
+        // **a seat promised past the card maps the staging windows** (ADR-0069 amendment of 2026-12-09): its lone prompt's
+        // passes stage their stored history on the card once a layer; where `P` cannot back them they read it in place
+        if shortfall.is_none() && positions > 0 && self.seats.promised_past_the_card(seat) {
+            self.take_staging_windows()?;
         }
         // streaming key/value rings a promise taken back (refused, or the warm-up's whole window given back) no longer needs go back to `P`
         let _ = self.drop_unused_rings();

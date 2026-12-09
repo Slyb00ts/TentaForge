@@ -3627,27 +3627,28 @@ impl DeviceView<'_> {
 }
 
 impl DeviceView<'_> {
-    /// **Queues a copy of `rows` rows of `width` bytes, packed in `host` from `host_offset`, into rows `pitch` bytes apart
-    /// from the view's start** (`cuMemcpy2DAsync`) on `stream` and returns without waiting: the bytes of each row past
-    /// `width` keep what they held. Ordered as [`Self::write_async`]; `host` must stay allocated and unwritten until the
-    /// copy completes. No row: nothing is queued.
+    /// **Queues a copy of `rows` rows of `width` bytes, `host_pitch` bytes apart in `host` from `host_offset`, into rows
+    /// `pitch` bytes apart from the view's start** (`cuMemcpy2DAsync`) on `stream` and returns without waiting: the bytes
+    /// of each row past `width` keep what they held on both sides. Ordered as [`Self::write_async`]; `host` must stay
+    /// allocated and unwritten until the copy completes. No row: nothing is queued.
     pub fn write_rows_async(
         &self,
         host: &PinnedBuffer,
         host_offset: usize,
-        (width, rows, pitch): (usize, usize, usize),
+        (width, rows, host_pitch, pitch): (usize, usize, usize, usize),
         stream: &Stream,
     ) -> Result<(), DriverError> {
         if width == 0 || rows == 0 {
             return Ok(());
         }
-        let source_end = width
-            .checked_mul(rows)
+        let source_end = host_pitch
+            .checked_mul(rows - 1)
+            .and_then(|bytes| bytes.checked_add(width))
             .and_then(|bytes| bytes.checked_add(host_offset));
-        if source_end.is_none_or(|end| end > host.bytes) {
+        if width > host_pitch || source_end.is_none_or(|end| end > host.bytes) {
             return Err(refusal(
                 "cuMemcpy2DAsync",
-                "the rows leave the pinned buffer",
+                "the rows are wider than their host pitch or leave the pinned buffer",
             ));
         }
         let destination_end = pitch
@@ -3673,7 +3674,7 @@ impl DeviceView<'_> {
             src_host: unsafe { host.pointer.cast::<u8>().add(host_offset).cast() },
             src_device: 0,
             src_array: std::ptr::null_mut(),
-            src_pitch: width,
+            src_pitch: host_pitch,
             dst_x_in_bytes: 0,
             dst_y: 0,
             dst_memory_type: MEMORY_TYPE_DEVICE,

@@ -76,6 +76,12 @@ inline uint affine_code(ulong packed, uint j) {
     return uint((packed >> (j * BITS)) & ((1ul << BITS) - 1ul));
 }
 
+// **An affine product's weight** (the prompt product `nax_affine_gemm_t` and the decode tile `nax_decode_affine_t`, one
+// definition for both): `fma(half(code), scale, bias)` in half, the scale and bias of `f32` rounded to half first, as
+// MLX dequantises (the owner's approval of 2026-12-07, the coordinator's choice of 2026-12-08). The gather and the lone
+// decode row (`vec_decode_affine_lone_row_t`) keep their `f32` weights.
+inline half affine_weight(uint code, half scale, half bias) { return fma(half(code), scale, bias); }
+
 // One item dequantises 64 elements (Q4_K: a group of one row, the low nibbles of its 32 bytes
 // being sub-block 2g and the high nibbles 2g + 1, so each byte is read once) or 32 (Q6_K: a
 // quarter of a half of one row). MPP_KC / 64 or MPP_KC / 32 items a row.
@@ -3997,7 +4003,7 @@ NAX_GEMM_INSTANCE("nax_nvfp4_gemm_h_64", MPP_FORMAT_NVFP4, 64)
 // `matmul2d` operations of 16 x 32 x 16 (k 0-15, then 16-31, each sixteen in its own place), into one accumulator
 // from +0.0; the groups' sums are added in group order to a total from +0.0 (a group with no step adds nothing, which
 // adding its +0.0 would not change). The decode tile (`nax_decode_affine_t`) sums in the same order, so a row's bits
-// are the same whichever ran it. The weight is `half(fma(scale, code, bias))` with float scale and bias.
+// are the same whichever ran it. The weight is `affine_weight`, dequantised in half.
 //
 // The loop follows MLX's staged quantized product (`qmm_t_nax_staged_impl` and `QuantizedBlockLoaderStaged` of
 // mlx/backend/metal/kernels/quantized_nax.h, and `BaseNAXFrag` of steel/gemm/nax.h; Copyright (c) 2023-2025 Apple Inc.,
@@ -4068,16 +4074,16 @@ struct NaxaLoader {
             const ulong low = run[from / 4];
             const ulong high = from / 4 + 1 < int(BITS) ? ulong(run[from / 4 + 1]) : 0ul;
             const ulong packed = ((high << 32) | low) >> (8 * (from % 4));
-            const float s = scale[j / 2];
-            const float b = bias[j / 2];
-            const half4 lo = half4(half(fma(s, float(affine_code<BITS>(packed, 0)), b)),
-                                   half(fma(s, float(affine_code<BITS>(packed, 1)), b)),
-                                   half(fma(s, float(affine_code<BITS>(packed, 2)), b)),
-                                   half(fma(s, float(affine_code<BITS>(packed, 3)), b)));
-            const half4 hi = half4(half(fma(s, float(affine_code<BITS>(packed, 4)), b)),
-                                   half(fma(s, float(affine_code<BITS>(packed, 5)), b)),
-                                   half(fma(s, float(affine_code<BITS>(packed, 6)), b)),
-                                   half(fma(s, float(affine_code<BITS>(packed, 7)), b)));
+            const half s = half(scale[j / 2]);
+            const half b = half(bias[j / 2]);
+            const half4 lo = half4(affine_weight(affine_code<BITS>(packed, 0), s, b),
+                                   affine_weight(affine_code<BITS>(packed, 1), s, b),
+                                   affine_weight(affine_code<BITS>(packed, 2), s, b),
+                                   affine_weight(affine_code<BITS>(packed, 3), s, b));
+            const half4 hi = half4(affine_weight(affine_code<BITS>(packed, 4), s, b),
+                                   affine_weight(affine_code<BITS>(packed, 5), s, b),
+                                   affine_weight(affine_code<BITS>(packed, 6), s, b),
+                                   affine_weight(affine_code<BITS>(packed, 7), s, b));
             *(threadgroup uint4 *)(destination + 16 * j) = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
         }
     }
@@ -5735,7 +5741,7 @@ template [[host_name("nax_decode_f16_s16")]] kernel void nax_decode_f16_t<16>(de
 // then 16-31) into one accumulator from +0.0, and the groups' sums meet in group order from +0.0, so a row's bits do
 // not depend on which of the two ran it. A tile is 16 tokens by 32 weight rows; SPLIT SIMD groups, one a K group. On
 // the hand layout a lane's four codes of an operation are four of one 8-code chunk (`fn % 8` into chunk
-// `(k + fn) / 8`); the weight is the one the prompt product stages, `half(fma(scale, code, bias))`.
+// `(k + fn) / 8`); the weight is the one the prompt product stages, `affine_weight`.
 template <uint SPLIT, uint BITS>
 kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                               device const half *input [[buffer(1)]],
@@ -5794,14 +5800,14 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                 // the lane's two chunks of this run (one an operation), and their scale and bias, for each of its four
                 // weight rows: a scale group is at least 32 wide, so one run lies in one
                 ulong packed[2][4];
-                float scale[4];
-                float bias[4];
+                half scale[4];
+                half bias[4];
                 const uint pair = 2 * ((s * 32) >> shift);
                 #pragma unroll
                 for (uint t = 0; t < 4; ++t) {
                     device const float *header = (device const float *)step[t];
-                    scale[t] = header[pair];
-                    bias[t] = header[pair + 1];
+                    scale[t] = half(header[pair]);
+                    bias[t] = half(header[pair + 1]);
                     #pragma unroll
                     for (uint u = 0; u < 2; ++u) {
                         const uint chunk = s * 4 + 2 * u + fn / 8;
@@ -5828,8 +5834,7 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                     for (uint t = 0; t < 4; ++t) {
                         #pragma unroll
                         for (uint j = 0; j < 4; ++j) {
-                            const half w =
-                                half(fma(scale[t], float(affine_code<BITS>(packed[u][t], fn % 8 + j)), bias[t]));
+                            const half w = affine_weight(affine_code<BITS>(packed[u][t], fn % 8 + j), scale[t], bias[t]);
                             if (t < 2) {
                                 b0[4 * t + j] = w;
                             } else {
@@ -5856,7 +5861,7 @@ kernel void nax_decode_affine_t(device const uchar *weights [[buffer(0)]],
                                 affine_chunk<BITS>(step + header_bytes + ((chunk % 2) * 8 + chunk / 2) * BITS);
                             device const float *header = (device const float *)step;
                             const uint pair = 2 * (k >> shift);
-                            w = half(fma(header[pair], float(affine_code<BITS>(packed, k % 8)), header[pair + 1]));
+                            w = affine_weight(affine_code<BITS>(packed, k % 8), half(header[pair]), half(header[pair + 1]));
                         }
                         if (e < 8) {
                             b0[e] = w;

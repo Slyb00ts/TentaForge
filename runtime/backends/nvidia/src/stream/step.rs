@@ -11,7 +11,7 @@
 use crate::driver::{Arg, DeviceBuffer};
 use crate::emitter::kernels::{
     attention_prep, bf16_gemm, greedy_pick, kquant_gemm, q8_gemm, recurrence, stream_ngram,
-    stream_residual, stream_routed,
+    stream_qsa, stream_residual, stream_routed,
 };
 use crate::engine::pass_attention::PassAttention;
 use crate::engine::{
@@ -20,8 +20,9 @@ use crate::engine::{
 
 use super::{Bf16, NvidiaStreamEngine, Q8, R, ROUTED_TILINGS, Residual, StreamMatrix, StreamMixer};
 
-/// The refusal of a row past the dense attention's reach.
-pub(crate) const INDEXER_NOT_WRITTEN: &str = "the indexer is not written yet";
+/// The rows past which a pass's `BF16` products take the tiled product over rows rounded once (a prompt chunk); a
+/// decode pass's take `bf16_gemm`, which rounds in the warp. Both answer the same bits (`bf16_gemm`'s card tests).
+const TILED_BF16_FROM: u32 = 8;
 
 /// The refusal of a step row the host staged no side rows for (ABI 78).
 pub(crate) const NO_SIDE_ROWS: &str =
@@ -93,7 +94,6 @@ impl NvidiaStreamEngine {
             )));
         }
         let seats = m / per_seat;
-        let reach = self.shape.dense_attention_positions();
         let positions = (self.limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize) as u32;
         for chunk in rows.chunks(per_seat) {
             if chunk
@@ -117,12 +117,6 @@ impl NvidiaStreamEngine {
             }
         }
         for row in rows {
-            if row.position >= reach {
-                return Err(EngineError(format!(
-                    "position {} is past the dense attention's {reach}: {INDEXER_NOT_WRITTEN}",
-                    row.position
-                )));
-            }
             if row.position >= positions {
                 return Err(EngineError(format!(
                     "position {} is past the engine's {positions}",
@@ -181,12 +175,16 @@ impl NvidiaStreamEngine {
             self.shape.branches as usize,
         );
         let stream_width = hidden * branches;
-        let mut stream = vec![0_f32; m * stream_width];
+        // the stream's rows as the card reads them: each row's embedding in every branch
+        let mut stream = Vec::with_capacity(m * stream_width * 4);
         let mut row_values = vec![0_f32; hidden];
-        for (row, values) in rows.iter().zip(stream.chunks_mut(stream_width)) {
+        let mut row_bytes = Vec::with_capacity(hidden * 4);
+        for row in rows {
             self.embedding_row(row.token, &mut row_values)?;
-            for branch in values.chunks_mut(hidden) {
-                branch.copy_from_slice(&row_values);
+            row_bytes.clear();
+            row_bytes.extend(row_values.iter().flat_map(|v| v.to_le_bytes()));
+            for _ in 0..branches {
+                stream.extend_from_slice(&row_bytes);
             }
         }
         // the seats' pages, taken now (admitted above)
@@ -195,7 +193,11 @@ impl NvidiaStreamEngine {
             pages.push(self.page_for(row.slot as usize)?);
         }
         let words = |values: &mut dyn Iterator<Item = u32>| -> Vec<u8> {
-            values.flat_map(u32::to_le_bytes).collect()
+            let mut bytes = Vec::with_capacity(4 * values.size_hint().0);
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes
         };
         let b = &self.buffers;
         let put = |buffer: &DeviceBuffer, bytes: &[u8]| -> R<()> {
@@ -204,13 +206,7 @@ impl NvidiaStreamEngine {
                 .and_then(|view| view.write(bytes))
                 .map_err(fail)
         };
-        put(
-            &b.stream,
-            &stream
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        )?;
+        put(&b.stream, &stream)?;
         // the table's rows after the embedding's, before layer 0's kernels (the seam an asynchronous copy would take)
         put(&b.table_rows, &table_bytes)?;
         put(&b.ids, &words(&mut rows.iter().map(|r| r.token)))?;
@@ -222,20 +218,30 @@ impl NvidiaStreamEngine {
             &words(&mut (0..seats).map(|s| (s * per_seat) as u32)),
         )?;
         put(&b.counts, &words(&mut (0..seats).map(|_| per_seat as u32)))?;
+        // each row's seat table cut to the blocks the pass's furthest row reaches: what every kernel of the pass reads by
+        // the stride it is given, a row reading no block past its own position
         let max_blocks = self.limits.max_blocks;
-        put(
-            &b.table,
-            &words(&mut rows.iter().flat_map(|row| {
-                let at = row.slot as usize * max_blocks;
-                self.tables[at..at + max_blocks].iter().copied()
-            })),
-        )?;
+        let table_blocks = rows
+            .iter()
+            .map(|row| (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1)
+            .max()
+            .unwrap_or(1)
+            .min(max_blocks);
+        let mut table = Vec::with_capacity(m * table_blocks * 4);
+        for row in rows {
+            let at = row.slot as usize * max_blocks;
+            for block in &self.tables[at..at + table_blocks] {
+                table.extend_from_slice(&block.to_le_bytes());
+            }
+        }
+        put(&b.table, &table)?;
         let firsts: Vec<u32> = rows.iter().step_by(per_seat).map(|r| r.position).collect();
         let shape = Shape {
             m: m as u32,
             seats: seats as u32,
             per: per_seat as u32,
             prompt,
+            table_blocks: table_blocks as u32,
         };
         for (index, layer) in self.layers.iter().enumerate() {
             if index == self.shape.table_layer {
@@ -291,6 +297,31 @@ impl NvidiaStreamEngine {
 
     /// `out = w x` over `m` rows of `Q8_0` activations.
     fn q8(&self, w: &Q8Rows<'_>, x: [Arg<'_>; 2], out: Arg<'_>, m: u32) -> R<()> {
+        // more than one group of tokens: the tiled product, the same bits as the grouped one's (`q8_gemm`'s tests), as
+        // the main engine takes it
+        if let Some(c) = (m > 8)
+            .then(|| q8_gemm::tiled_stages_launch_config(w.k, w.n, m, self.kernels.q8_tiled_stages))
+            .flatten()
+        {
+            let [codes, scale] = x;
+            self.kernels.q8_tiled.launch(
+                c.grid,
+                c.block,
+                c.dynamic_shared_bytes,
+                &[
+                    w.codes,
+                    w.scales,
+                    codes,
+                    scale,
+                    out,
+                    Arg::U32(w.k),
+                    Arg::U32(w.n),
+                    Arg::U32(m),
+                ],
+                Some(&self.stream),
+            )?;
+            return Ok(());
+        }
         let groups = q8_gemm::token_groups(m);
         let c = q8_gemm::gemm_launch_config(w.k, w.n, m, groups).ok_or("q8 product launch")?;
         let [codes, scale] = x;
@@ -339,8 +370,61 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
-    /// `out = w x` over `m` rows of `f32` activations (`BF16` weights), or a run of its rows.
-    fn bf16(&self, w: Arg<'_>, (k, n): (u32, u32), x: Arg<'_>, out: Arg<'_>, m: u32) -> R<()> {
+    /// **`x`'s rows rounded to `BF16` once for the tiled products that read them** (`round_rows_bf16` into `x_bf16`):
+    /// a pass of more than [`TILED_BF16_FROM`] rows; `None` for a decode pass, whose products round in the warp.
+    fn rounded(&self, x: &DeviceBuffer, k: u32, m: u32) -> R<Option<&DeviceBuffer>> {
+        if m <= TILED_BF16_FROM {
+            return Ok(None);
+        }
+        let pairs = k * m / 2;
+        let c = bf16_gemm::round_rows_launch_config(pairs).ok_or("bf16 rounding launch")?;
+        let out = &self.buffers.x_bf16;
+        self.kernels.round_bf16.launch(
+            c.grid,
+            c.block,
+            0,
+            &[Arg::Ptr(x), Arg::Ptr(out), Arg::U32(pairs)],
+            Some(&self.stream),
+        )?;
+        Ok(Some(out))
+    }
+
+    /// `out = w x` over `m` rows of `f32` activations (`BF16` weights), or a run of its rows. `rounded`, `x`'s rows
+    /// rounded by [`Self::rounded`], takes the tiled product (`bf16_gemm_tiled`, the block the weight's rows choose):
+    /// the same bits as `bf16_gemm`'s at every row count (`bf16_gemm`'s card tests).
+    fn bf16(
+        &self,
+        w: Arg<'_>,
+        (k, n): (u32, u32),
+        x: Arg<'_>,
+        rounded: Option<&DeviceBuffer>,
+        out: Arg<'_>,
+        m: u32,
+    ) -> R<()> {
+        if let Some(rounded) = rounded {
+            let block = bf16_gemm::TiledBlock::of_rows(n);
+            let c = bf16_gemm::launch_config_tiled(k, n, m, block)
+                .map_err(|e| EngineError(format!("{e:?}")))?;
+            let at = bf16_gemm::TiledBlock::ALL
+                .iter()
+                .position(|b| *b == block)
+                .ok_or("a tiled block the engine did not load")?;
+            self.kernels.bf16_tiled[at].launch(
+                c.grid,
+                c.block,
+                c.dynamic_shared_bytes,
+                &[
+                    w,
+                    Arg::Ptr(rounded),
+                    out,
+                    Arg::U32(k),
+                    Arg::U32(n),
+                    Arg::U32(m),
+                ],
+                Some(&self.stream),
+            )?;
+            return Ok(());
+        }
         let c = bf16_gemm::launch_config(k, n, m).map_err(|e| EngineError(format!("{e:?}")))?;
         self.kernels.bf16_gemm.launch(
             c.grid,
@@ -369,7 +453,15 @@ impl NvidiaStreamEngine {
                 m,
             ),
             StreamMatrix::Bf16(Bf16 { w, k, n }) => {
-                self.bf16(Arg::Ptr(w), (*k, *n), Arg::Ptr(x), Arg::Ptr(out), m)
+                let rounded = self.rounded(x, *k, m)?;
+                self.bf16(
+                    Arg::Ptr(w),
+                    (*k, *n),
+                    Arg::Ptr(x),
+                    rounded,
+                    Arg::Ptr(out),
+                    m,
+                )
             }
         }
     }
@@ -569,10 +661,12 @@ impl NvidiaStreamEngine {
         let heads = e.value_heads;
         let beta_w = view(&gdn.beta_alpha.w, 0, heads, hidden as usize * 2)?;
         let alpha_w = view(&gdn.beta_alpha.w, heads, heads, hidden as usize * 2)?;
+        let rounded = self.rounded(&b.x, hidden, s.m)?;
         self.bf16(
             Arg::View(&beta_w),
             (hidden, heads),
             Arg::Ptr(&b.x),
+            rounded,
             Arg::Ptr(&b.beta),
             s.m,
         )?;
@@ -580,6 +674,7 @@ impl NvidiaStreamEngine {
             Arg::View(&alpha_w),
             (hidden, heads),
             Arg::Ptr(&b.x),
+            rounded,
             Arg::Ptr(&b.alpha),
             s.m,
         )?;
@@ -693,7 +788,7 @@ impl NvidiaStreamEngine {
         self.q8(&qsa.v.whole(), x(), Arg::Ptr(&b.vproj), s.m)?;
         let c = attention_prep::launch_config(s.m, e.q_heads, e.kv_heads)
             .ok_or("attention prep launch")?;
-        let max_blocks = self.limits.max_blocks as u32;
+        let max_blocks = s.table_blocks;
         self.kernels.prep.launch(
             c.grid,
             c.block,
@@ -721,6 +816,7 @@ impl NvidiaStreamEngine {
             ],
             Some(&self.stream),
         )?;
+        let select_words = self.index(qsa, s, firsts)?;
         PassAttention {
             stream: &self.stream,
             fd: &self.kernels.flash,
@@ -744,8 +840,9 @@ impl NvidiaStreamEngine {
             quantized: None,
             scale: 1.0 / (e.head_dim as f32).sqrt(),
             place: None,
+            select: Some((&b.select, select_words)),
         }
-        .pass(&qsa.k_pool, &qsa.v_pool, None)?;
+        .pass(&qsa.k_pool, &qsa.v_pool, None, None)?;
         let qd = e.q_heads * e.head_dim;
         self.quantise(Arg::Ptr(&b.attn_gated), &b.a_codes, &b.a_scale, qd, s.m)?;
         self.q8(
@@ -754,6 +851,140 @@ impl NvidiaStreamEngine {
             Arg::Ptr(&b.y),
             s.m,
         )
+    }
+
+    /// **The QSA indexer of a layer** (`stream_qsa`, ADR-0068 §9): its products of the layer's input, its rotated queries
+    /// and the pooled keys of the blocks the pass closes, the seats' open blocks kept in their rings, every visible block's
+    /// score and each row's selection in `select`, whose words a row it answers. At every length: below 2,051 positions
+    /// every block is selected, so the attention is the dense one's, and a row's selection is its own alone or in a batch.
+    fn index(&self, qsa: &super::Qsa, s: Shape, firsts: &[u32]) -> R<u32> {
+        let b = &self.buffers;
+        let st = Some(&self.stream);
+        let shape = &self.shape;
+        let rounded = self.rounded(&b.x, qsa.index_q.k, s.m)?;
+        self.bf16(
+            Arg::Ptr(&qsa.index_q.w),
+            (qsa.index_q.k, qsa.index_q.n),
+            Arg::Ptr(&b.x),
+            rounded,
+            Arg::Ptr(&b.index_q),
+            s.m,
+        )?;
+        self.bf16(
+            Arg::Ptr(&qsa.index_k.w),
+            (qsa.index_k.k, qsa.index_k.n),
+            Arg::Ptr(&b.x),
+            rounded,
+            Arg::Ptr(&b.index_k),
+            s.m,
+        )?;
+        // the table's stride is the pass's; the scores' stride and the selection's words are the engine's
+        let max_blocks = s.table_blocks;
+        let narrow = |value: u64| {
+            u32::try_from(value).map_err(|_| EngineError("an indexer stride past 32 bits".into()))
+        };
+        let score_stride = narrow(shape.index_blocks(self.limits.max_blocks))?;
+        let select_words = narrow(shape.select_words(self.limits.max_blocks))?;
+        // the most indexer blocks a row of the pass sees: its furthest row's
+        let most_blocks = firsts
+            .iter()
+            .map(|first| (first + s.per) / shape.index_block)
+            .max()
+            .unwrap_or(0);
+        let c = stream_qsa::prep_launch_config(s.m).ok_or("indexer prep launch")?;
+        self.kernels.index_prep.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(&b.index_q),
+                Arg::Ptr(&b.index_k),
+                Arg::Ptr(&qsa.index_q_norm),
+                Arg::Ptr(&qsa.index_k_norm),
+                Arg::Ptr(&b.cos),
+                Arg::Ptr(&b.sin),
+                Arg::Ptr(&b.pos),
+                Arg::Ptr(&b.table),
+                Arg::Ptr(&b.pages),
+                Arg::Ptr(&qsa.index_ring),
+                Arg::Ptr(&b.index_q_rotated),
+                Arg::Ptr(&qsa.index_keys),
+                Arg::U32(s.per),
+                Arg::U32(max_blocks),
+                f(shape.engine.eps),
+            ],
+            st,
+        )?;
+        // the open blocks' raw keys, after the prep read the ring
+        let c = stream_qsa::ring_launch_config(s.seats).ok_or("indexer ring launch")?;
+        self.kernels.index_ring.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(&b.index_k),
+                Arg::Ptr(&b.pos),
+                Arg::Ptr(&b.pages),
+                Arg::Ptr(&qsa.index_ring),
+                Arg::U32(s.per),
+            ],
+            st,
+        )?;
+        // a seat's tile of rows streams its keys once (a prompt chunk); a pass of one row a seat scores a row a block
+        // (both answer the same bits, held by `stream_qsa`'s card tests)
+        if s.per > 1 {
+            let c = stream_qsa::scores_launch_config(s.seats, s.per, most_blocks)
+                .ok_or("indexer scores launch")?;
+            self.kernels.index_scores.launch(
+                c.grid,
+                c.block,
+                c.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(&b.index_q_rotated),
+                    Arg::Ptr(&qsa.index_keys),
+                    Arg::Ptr(&b.pos),
+                    Arg::Ptr(&b.table),
+                    Arg::Ptr(&b.index_scores),
+                    Arg::U32(s.per),
+                    Arg::U32(max_blocks),
+                    Arg::U32(score_stride),
+                ],
+                st,
+            )?;
+        } else {
+            let c = stream_qsa::scores_row_launch_config(s.m, most_blocks)
+                .ok_or("indexer row scores launch")?;
+            self.kernels.index_scores_row.launch(
+                c.grid,
+                c.block,
+                c.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(&b.index_q_rotated),
+                    Arg::Ptr(&qsa.index_keys),
+                    Arg::Ptr(&b.pos),
+                    Arg::Ptr(&b.table),
+                    Arg::Ptr(&b.index_scores),
+                    Arg::U32(max_blocks),
+                    Arg::U32(score_stride),
+                ],
+                st,
+            )?;
+        }
+        let c = stream_qsa::select_launch_config(s.m).ok_or("indexer select launch")?;
+        self.kernels.index_select.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(&b.index_scores),
+                Arg::Ptr(&b.pos),
+                Arg::Ptr(&b.select),
+                Arg::U32(score_stride),
+                Arg::U32(select_words),
+            ],
+            st,
+        )?;
+        Ok(select_words)
     }
 
     /// **The routed feed-forward and the shared expert** over `m` rows, into `y`.
@@ -768,8 +999,9 @@ impl NvidiaStreamEngine {
             self.shape.expert_width,
         );
         let refusal = |e: stream_routed::RoutedShapeRefusal| EngineError(format!("{e:?}"));
-        let c = stream_routed::route_launch_config(m, hidden, experts, top_k).map_err(refusal)?;
-        self.kernels.route.launch(
+        // the router's logits over a tile of rows, then each row's rule: one answer at every row count
+        let c = stream_routed::route_logits_launch_config(m, hidden, experts).map_err(refusal)?;
+        self.kernels.route_logits.launch(
             c.grid,
             c.block,
             c.dynamic_shared_bytes,
@@ -777,10 +1009,22 @@ impl NvidiaStreamEngine {
                 Arg::Ptr(&b.x),
                 Arg::Ptr(&r.router),
                 Arg::Ptr(&r.shared_gate),
-                Arg::Ptr(&b.route_ids),
-                Arg::Ptr(&b.route_weights),
+                Arg::Ptr(&b.route_logits),
                 Arg::Ptr(&b.gate_logits),
                 Arg::U32(hidden),
+                Arg::U32(m),
+            ],
+            Some(st),
+        )?;
+        let c = stream_routed::route_rule_launch_config(m, experts, top_k).map_err(refusal)?;
+        self.kernels.route_rule.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::Ptr(&b.route_logits),
+                Arg::Ptr(&b.route_ids),
+                Arg::Ptr(&b.route_weights),
                 Arg::U32(top_k),
             ],
             Some(st),
@@ -1098,4 +1342,6 @@ struct Shape {
     seats: u32,
     per: u32,
     prompt: bool,
+    /// The pass's table stride: the blocks its furthest row reaches (`b.table` holds each row's seat table cut to it).
+    table_blocks: u32,
 }

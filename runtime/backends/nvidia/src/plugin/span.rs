@@ -1600,6 +1600,34 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    fn staging_windows_bytes(&self) -> u64 {
+        match self {
+            Self::Dense(engine) => StepEngine::staging_windows_bytes(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn staging_windows_mapped(&self) -> u64 {
+        match self {
+            Self::Dense(engine) => StepEngine::staging_windows_mapped(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn map_staging_windows(&mut self) -> Result<bool, EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::map_staging_windows(&mut **engine),
+            _ => Ok(false),
+        }
+    }
+
+    fn unmap_staging_windows(&mut self) -> Result<u64, EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::unmap_staging_windows(&mut **engine),
+            _ => Ok(0),
+        }
+    }
+
     fn reset_slot(&self, slot: usize) -> Result<(), EngineError> {
         match self {
             Self::Card(engine) => StepEngine::reset_slot(&**engine, slot),

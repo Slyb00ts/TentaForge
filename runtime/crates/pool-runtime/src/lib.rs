@@ -105,6 +105,7 @@ pub mod spill_order;
 pub mod spill_roads;
 pub mod stage_reads;
 pub mod staged_legs;
+pub mod staged_pass;
 pub mod stream_plan;
 pub mod tickets;
 pub mod transfer;

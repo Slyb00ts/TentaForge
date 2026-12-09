@@ -375,6 +375,20 @@ impl Gemma4Part {
         &self.kv_lanes
     }
 
+    /// The query heads of every layer.
+    pub(super) const fn query_heads(&self) -> u32 {
+        self.query_heads
+    }
+
+    /// **The full layers' lane and pool pair, their key heads and head width** (the layers that see every position, whose
+    /// blocks a store read in place holds past the card, `staged_reads`): the first full layer's; `None` for none.
+    pub(super) fn full_lane(&self) -> Option<(usize, usize, u32, u32)> {
+        self.layers
+            .iter()
+            .find(|layer| !layer.sliding)
+            .map(|layer| (layer.lane, layer.slot, layer.kv_heads, layer.head))
+    }
+
     /// **The entries a row of lane `lane`'s step table takes under `limits`** ([`lane_table_blocks`]), as the kernels'
     /// row stride.
     ///
@@ -2305,6 +2319,20 @@ impl DenseEngine {
             ],
             stream,
         )?;
+        // a staged pass's reads of this full layer's blocks past the card (`staged_reads`): its key heads, a store row's
+        // bytes and its place in a row
+        let staged = if layer.sliding {
+            None
+        } else {
+            self.kv.staged_layer(
+                (layer.lane, layer.slot),
+                (
+                    (kv_heads * head) as usize * 2,
+                    gemma.pitch as usize * 2,
+                    layer.offset as usize * 2,
+                ),
+            )
+        };
         let quantised = PassAttention {
             stream,
             fd: if layer.sliding { &k.sliding } else { &k.full },
@@ -2344,8 +2372,9 @@ impl DenseEngine {
                     .read_in_place(layer.slot)
                     .unwrap_or(crate::engine::pass_attention::NO_TIER),
             }),
+            select: None,
         }
-        .pass(k_pool, v_pool, None)?;
+        .pass(k_pool, v_pool, None, staged.as_ref())?;
         if !quantised {
             gemma.quantize(&b.attention, q_heads * head, m, stream)?;
         }

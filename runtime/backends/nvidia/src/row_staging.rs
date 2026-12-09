@@ -139,7 +139,7 @@ impl RowStaging {
         }
         region.copy_in(from, bytes)?;
         self.queued = true;
-        view.write_rows_async(region, from, (width, rows, pitch), stream)?;
+        view.write_rows_async(region, from, (width, rows, width, pitch), stream)?;
         self.used = from + bytes.len();
         Ok(())
     }

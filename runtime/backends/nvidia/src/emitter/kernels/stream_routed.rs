@@ -1,25 +1,27 @@
 // =============================================================================
 // File: stream_routed.rs
 // Description: The routed feed-forward of a class-5 (`qwen4exp`) model on sm_86, sm_89 and sm_121a (TF-P02-140,
-//              slice F1a): `stream_route` (the router's f32 product and the router rule), `stream_group` (the pass's
+//              slice F1a): `stream_route_logits` (the router's f32 product, tiled) and `stream_route_rule` (the router
+//              rule a row), `stream_group` (the pass's
 //              counting sort into the slot order and the work list), the grouped Q4_K products over a stack of
 //              experts (gate and up as one launch of two halves, then down), and `stream_combine` (a row's routed
 //              sum in the schedule's order, then the sigmoid-gated shared expert). Every order is
 //              `tenta_schedule::routed`'s; the products are `kquant_gemm`'s Q4_K definition, a row's own bits.
-// Example: let k = stream_route(Target::Sm89, 256)?; let c = route_launch_config(rows, 2048, 256, 8)?;
+// Example: let k = stream_route_logits(Target::Sm89, 256)?; let c = route_logits_launch_config(rows, 2048, 256)?;
 // =============================================================================
 
 //! **The device half of `tenta_schedule::routed`** (ADR-0068 amendment of 2026-12-08, decisions 3, 5(a) and 6;
 //! `evidence/TF-P02-140/nvidia-stream-engine-design-20261208.md`, "The routed feed-forward (F1)"). A pass of `m` rows:
 //!
-//! 1. [`stream_route`], a block a row: the router's logits (`router` `[experts][hidden]` f32, ggml's `ffn_gate_inp`),
-//!    each `sum_j f32(w[e][j] * x[j])` in ascending `j` from `+0` by one thread an expert, and the shared expert's
-//!    gate logit (`[hidden]` f32) the same by one more thread; then the router rule of
+//! 1. [`stream_route_logits`], a block a tile of 8 rows by 32 columns: the router's logits (`router` `[experts][hidden]`
+//!    f32, ggml's `ffn_gate_inp`), each `sum_j f32(w[e][j] * x[j])` in ascending `j` from `+0` by one thread's own
+//!    chain, and the shared expert's gate logit (`[hidden]` f32) the same as one more column, into `logits[row][e]`
+//!    and `gate_logits[row]`; then [`stream_route_rule`], a block a row, the router rule of
 //!    `tenta_schedule::routed::route_row` bit for bit: the largest logit, `e_i = f32(tenta_exp(f64(l_i - mx)))` (the
 //!    graph engine's exact exponential), `Z` summed in ascending order from `+0`, `p_i = e_i / Z` (`div.rn`), the top
 //!    `k` of the `p_i` by `ranks_above` (as 64-bit keys: a probability's ordered bits above the inverted index, a NaN
 //!    the lowest value), the chosen sorted ascending, `Zk` their ascending sum and each weight `p_i / Zk`.
-//!    It writes `ids[row][k]`, `weights[row][k]` and `gate_logits[row]`.
+//!    It writes `ids[row][k]` and `weights[row][k]`.
 //! 2. [`stream_group`], one block: a bitmap of each expert's rows (a row holds an expert at most once), the counts
 //!    and the work items' counts as one exclusive scan, and each slot's position `offset[e] + |rows of e below its
 //!    row|`: `tenta_schedule::routed::routed_order`'s `order`, `slot_of`, `offsets` and work list, bit for bit.
@@ -46,7 +48,8 @@ use crate::emitter::{EmitError, KernelBuilder, PtxKernel, Reg, RegClass};
 use crate::kernel::{ArgKind, LaunchConfig, Target};
 use tenta_schedule::routed::{RoutedOrder, RouterPick, max_work_items, route_row, router_logits};
 
-/// The most experts [`stream_route`] takes: a thread an expert and one warp more in a block of at most 1,024.
+/// The most experts [`stream_route_logits`] and [`stream_route_rule`] take (the rule a thread an expert in a block of at
+/// most 1,024).
 pub const ROUTE_MAX_EXPERTS: u32 = 992;
 /// The most experts a row chooses.
 pub const MAX_TOP_K: u32 = 32;
@@ -56,11 +59,11 @@ pub const GROUP_MAX_ROWS: u32 = 128;
 pub const GROUP_MAX_EXPERTS: u32 = 1024;
 /// Threads of [`stream_group`]'s one block and of [`stream_combine`]'s blocks.
 const BLOCK: u32 = 256;
-/// Static shared memory a kernel may declare, and the dynamic shared memory [`stream_route`] may take.
+/// Static shared memory a kernel may declare.
 const SHARED_LIMIT: u32 = 48 * 1024;
 
-/// [`stream_route`]'s shared memory: two rounds of warp keys (31 warps of 8 bytes, padded to 32), the warps' maxima,
-/// the chosen experts and the sorted ones; then the probabilities, then the row's `x`.
+/// [`stream_route_rule`]'s shared memory: two rounds of warp keys (31 warps of 8 bytes, padded to 32), the warps'
+/// maxima, the chosen experts and the sorted ones; then the probabilities.
 const ROUTE_KEYS: u32 = 0;
 const ROUTE_WARP_MAX: u32 = 512;
 const ROUTE_CHOSEN: u32 = 640;
@@ -73,6 +76,11 @@ const GROUP_BITMAP: u32 = 0;
 const GROUP_PACKED: u32 = GROUP_MAX_EXPERTS * 16;
 const GROUP_TOTALS: u32 = GROUP_PACKED + GROUP_MAX_EXPERTS * 4;
 const GROUP_SHARED: u32 = GROUP_TOTALS + 32;
+const _: () = assert!(
+    GROUP_SHARED <= SHARED_LIMIT
+        && LOGIT_SHARED <= SHARED_LIMIT
+        && ROUTE_FIXED + 4 * ROUTE_MAX_EXPERTS <= SHARED_LIMIT
+);
 
 /// Why a routed launch is refused before any driver call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +92,7 @@ pub enum RoutedShapeRefusal {
     BadExperts(u32),
     /// `top_k` zero, above [`MAX_TOP_K`] or above the experts.
     BadTopK(u32),
-    /// `hidden` zero, not a multiple of 4, or past the shared memory of [`stream_route`].
+    /// `hidden` zero or not a multiple of [`LOGIT_CHUNK`].
     BadHidden(u32),
     /// A token tile of zero.
     BadTokens,
@@ -111,187 +119,57 @@ fn pred(k: &mut KernelBuilder) -> Reg {
     k.reg(RegClass::Pred)
 }
 
-/// The dynamic shared memory of [`stream_route`] for `experts` and `hidden`.
-#[must_use]
-pub const fn route_shared_bytes(experts: u32, hidden: u32) -> u32 {
-    ROUTE_FIXED + 4 * experts + 4 * hidden
-}
-
-/// The launch of [`stream_route`] for `rows` rows: grid `(rows, 1, 1)`, block `(experts + 32, 1, 1)`, the dynamic
-/// shared memory of [`route_shared_bytes`].
-///
-/// # Errors
-/// [`RoutedShapeRefusal`] naming the violated part of the kernel's contract.
-pub fn route_launch_config(
-    rows: u32,
-    hidden: u32,
+/// The registers [`emit_route_rule`] reads: the block's own figures, the thread's logit `acc` (expert `tid`'s where
+/// `is_expert`), scratch registers, the outputs and `top_k`.
+struct RuleRegs {
     experts: u32,
-    top_k: u32,
-) -> Result<LaunchConfig, RoutedShapeRefusal> {
-    if rows == 0 {
-        return Err(RoutedShapeRefusal::NoRows);
-    }
-    if experts == 0 || !experts.is_multiple_of(32) || experts > ROUTE_MAX_EXPERTS {
-        return Err(RoutedShapeRefusal::BadExperts(experts));
-    }
-    if top_k == 0 || top_k > MAX_TOP_K || top_k > experts {
-        return Err(RoutedShapeRefusal::BadTopK(top_k));
-    }
-    if hidden == 0
-        || !hidden.is_multiple_of(4)
-        || u64::from(ROUTE_FIXED) + 4 * u64::from(experts) + 4 * u64::from(hidden)
-            > u64::from(SHARED_LIMIT)
-    {
-        return Err(RoutedShapeRefusal::BadHidden(hidden));
-    }
-    Ok(LaunchConfig {
-        grid: [rows, 1, 1],
-        block: [experts + 32, 1, 1],
-        dynamic_shared_bytes: route_shared_bytes(experts, hidden),
-    })
+    tid: Reg,
+    row: Reg,
+    warp: Reg,
+    lane: Reg,
+    sbase: Reg,
+    sa: Reg,
+    tmp: Reg,
+    a: Reg,
+    acc: Reg,
+    t: Reg,
+    v: [Reg; 4],
+    is_expert: Reg,
+    gt: Reg,
+    ids: Reg,
+    weights: Reg,
+    top_k: Reg,
 }
 
-/// Builds `stream_route_e{experts}` for `target`: a block a row, thread `e < experts` expert `e`'s logit, thread
-/// `experts` the shared gate's (none where `shared_gate` is null), then the router rule (the module comment), bit for
-/// bit `tenta_schedule::routed::route_row` of the logits `tenta_schedule::routed::router_logits` gives. Parameters
-/// `x` (`[rows][hidden]` f32), `router` (`[experts][hidden]` f32), `shared_gate` (`[hidden]` f32 or null), `ids`
-/// (`[rows][top_k]` u32, ascending), `weights` (`[rows][top_k]` f32), `gate_logits` (`[rows]` f32), words `hidden`,
-/// `top_k`; every pointer 16-byte aligned. Launch [`route_launch_config`].
-///
-/// # Panics
-/// For `experts` zero, not a multiple of 32 or above [`ROUTE_MAX_EXPERTS`].
-///
-/// # Errors
-/// A builder error.
+/// **The router rule of one row** over the logits the block's threads hold (thread `e < experts` expert `e`'s in
+/// `acc`), `tenta_schedule::routed::route_row` bit for bit (the module comment), into `ids[row]` and `weights[row]`;
+/// it ends the kernel. The shared memory from `smem` holds [`ROUTE_FIXED`] bytes and the `experts` probabilities. Every
+/// warp of the block takes part in its shuffles and barriers.
 #[allow(clippy::too_many_lines)]
-pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError> {
-    assert!(
-        experts > 0 && experts.is_multiple_of(32) && experts <= ROUTE_MAX_EXPERTS,
-        "experts a multiple of 32 up to {ROUTE_MAX_EXPERTS}"
-    );
-    let threads = experts + 32;
+fn emit_route_rule(k: &mut KernelBuilder, regs: &RuleRegs) -> Result<(), EmitError> {
+    let RuleRegs {
+        experts,
+        tid,
+        row,
+        warp,
+        lane,
+        sbase,
+        sa,
+        tmp,
+        a,
+        acc,
+        t,
+        ref v,
+        is_expert,
+        gt,
+        ids,
+        weights,
+        top_k,
+    } = *regs;
     let warps = experts / 32;
     let probabilities = ROUTE_FIXED;
-    let x_area = ROUTE_FIXED + 4 * experts;
-    let mut k = KernelBuilder::new(target, &format!("stream_route_e{experts}"))?;
-    k.exact_block([threads, 1, 1])?;
-    k.shared(0, SHARED_LIMIT);
-    for name in [
-        "x",
-        "router",
-        "shared_gate",
-        "ids",
-        "weights",
-        "gate_logits",
-    ] {
-        k.param(name, ArgKind::Ptr)?;
-    }
-    for name in ["hidden", "top_k"] {
-        k.param(name, ArgKind::U32)?;
-    }
-    let (x, router, shared_gate) = (
-        k.ld_param("x")?,
-        k.ld_param("router")?,
-        k.ld_param("shared_gate")?,
-    );
-    let (ids, weights, gate_logits) = (
-        k.ld_param("ids")?,
-        k.ld_param("weights")?,
-        k.ld_param("gate_logits")?,
-    );
-    let (hidden, top_k) = (k.ld_param("hidden")?, k.ld_param("top_k")?);
-    let (tid, row, warp, lane, sbase, i, sa, tmp) = (
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-    );
-    let (xrow, a, wrow) = (r64(&mut k), r64(&mut k), r64(&mut k));
-    let (done, is_expert, is_gate, has_gate, does, gt) = (
-        pred(&mut k),
-        pred(&mut k),
-        pred(&mut k),
-        pred(&mut k),
-        pred(&mut k),
-        pred(&mut k),
-    );
-    k.line(format!("mov.u32 {tid}, %tid.x;"));
-    k.line(format!("mov.u32 {row}, %ctaid.x;"));
-    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
-    k.line(format!("and.b32 {lane}, {tid}, 31;"));
-    k.line(format!("mov.u32 {sbase}, smem;"));
-    // the row's x into shared memory, four elements a thread a turn
-    k.line(format!("mul.wide.u32 {xrow}, {row}, {hidden};"));
-    k.line(format!("shl.b64 {xrow}, {xrow}, 2;"));
-    k.line(format!("add.u64 {xrow}, {xrow}, {x};"));
-    let v: Vec<Reg> = (0..4).map(|_| f32r(&mut k)).collect();
-    let xs: Vec<Reg> = (0..4).map(|_| f32r(&mut k)).collect();
-    k.line(format!("shl.b32 {i}, {tid}, 2;"));
-    k.label("XLOAD")?;
-    k.line(format!("setp.ge.u32 {done}, {i}, {hidden};"));
-    k.line(format!("@{done} bra XLOADED;"));
-    k.line(format!("mul.wide.u32 {a}, {i}, 4;"));
-    k.line(format!("add.u64 {a}, {a}, {xrow};"));
-    k.line(format!(
-        "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{a}];",
-        v[0], v[1], v[2], v[3]
-    ));
-    k.line(format!("mad.lo.u32 {sa}, {i}, 4, {sbase};"));
-    k.line(format!(
-        "st.shared.v4.f32 [{sa}+{x_area}], {{{}, {}, {}, {}}};",
-        v[0], v[1], v[2], v[3]
-    ));
-    k.line(format!("add.u32 {i}, {i}, {};", 4 * threads));
-    k.line("bra XLOAD;");
-    k.label("XLOADED")?;
-    k.line("bar.sync 0;");
-    // the thread's row of the product: expert `tid`'s, or (thread `experts`) the shared gate's
-    k.line(format!("setp.lt.u32 {is_expert}, {tid}, {experts};"));
-    k.line(format!("setp.ne.u64 {has_gate}, {shared_gate}, 0;"));
-    k.line(format!(
-        "setp.eq.and.u32 {is_gate}, {tid}, {experts}, {has_gate};"
-    ));
-    k.line(format!("or.pred {does}, {is_expert}, {is_gate};"));
-    k.line(format!("mul.wide.u32 {wrow}, {tid}, {hidden};"));
-    k.line(format!("shl.b64 {wrow}, {wrow}, 2;"));
-    k.line(format!("add.u64 {wrow}, {wrow}, {router};"));
-    k.line(format!(
-        "selp.b64 {wrow}, {shared_gate}, {wrow}, {is_gate};"
-    ));
-    let (acc, t) = (f32r(&mut k), f32r(&mut k));
-    k.line(format!("mov.b32 {acc}, 0f00000000;"));
-    k.line(format!("@!{does} bra DOTTED;"));
-    k.line(format!("mov.u32 {i}, 0;"));
-    k.label("DOT")?;
-    k.line(format!("setp.ge.u32 {done}, {i}, {hidden};"));
-    k.line(format!("@{done} bra DOTTED;"));
-    k.line(format!("mul.wide.u32 {a}, {i}, 4;"));
-    k.line(format!("add.u64 {a}, {a}, {wrow};"));
-    k.line(format!(
-        "ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{a}];",
-        v[0], v[1], v[2], v[3]
-    ));
-    k.line(format!("mad.lo.u32 {sa}, {i}, 4, {sbase};"));
-    k.line(format!(
-        "ld.shared.v4.f32 {{{}, {}, {}, {}}}, [{sa}+{x_area}];",
-        xs[0], xs[1], xs[2], xs[3]
-    ));
-    for (w, xv) in v.iter().zip(&xs) {
-        k.line(format!("mul.rn.f32 {t}, {w}, {xv};"));
-        k.line(format!("add.rn.f32 {acc}, {acc}, {t};"));
-    }
-    k.line(format!("add.u32 {i}, {i}, 4;"));
-    k.line("bra DOT;");
-    k.label("DOTTED")?;
-    k.line(format!("mad.wide.u32 {a}, {row}, 4, {gate_logits};"));
-    k.line(format!("@{is_gate} st.global.f32 [{a}], {acc};"));
-
     // the largest logit: a NaN is never larger, -inf where none is a number (the warps' in ascending order)
-    let (mv, other, bits) = (f32r(&mut k), f32r(&mut k), r32(&mut k));
+    let (mv, other, bits) = (f32r(&mut *k), f32r(&mut *k), r32(&mut *k));
     k.line(format!("mov.b32 {mv}, 0fFF800000;"));
     k.line(format!("setp.gt.and.f32 {gt}, {acc}, {mv}, {is_expert};"));
     k.line(format!("@{gt} mov.f32 {mv}, {acc};"));
@@ -304,7 +182,7 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
         k.line(format!("setp.gt.f32 {gt}, {other}, {mv};"));
         k.line(format!("@{gt} mov.f32 {mv}, {other};"));
     }
-    let (lead, lead_expert) = (pred(&mut k), pred(&mut k));
+    let (lead, lead_expert) = (pred(&mut *k), pred(&mut *k));
     k.line(format!("setp.eq.u32 {lead}, {lane}, 0;"));
     k.line(format!(
         "setp.lt.and.u32 {lead_expert}, {warp}, {warps}, {lead};"
@@ -314,7 +192,7 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
         "@{lead_expert} st.shared.f32 [{sa}+{ROUTE_WARP_MAX}], {mv};"
     ));
     k.line("bar.sync 0;");
-    let top = f32r(&mut k);
+    let top = f32r(&mut *k);
     k.line(format!("mov.b32 {top}, 0fFF800000;"));
     for w in 0..warps {
         k.line(format!(
@@ -325,15 +203,15 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
         k.line(format!("@{gt} mov.f32 {top}, {other};"));
     }
     // the exponentials, their sum in ascending order from +0, the probabilities
-    let (d, e) = (f32r(&mut k), f32r(&mut k));
+    let (d, e) = (f32r(&mut *k), f32r(&mut *k));
     k.line(format!("sub.rn.f32 {d}, {acc}, {top};"));
-    emit_exp_f32(&mut k, d, e, "R")?;
+    emit_exp_f32(k, d, e, "R")?;
     k.line(format!("mad.lo.u32 {sa}, {tid}, 4, {sbase};"));
     k.line(format!(
         "@{is_expert} st.shared.f32 [{sa}+{probabilities}], {e};"
     ));
     k.line("bar.sync 0;");
-    let z = f32r(&mut k);
+    let z = f32r(&mut *k);
     k.line(format!("mov.b32 {z}, 0f00000000;"));
     for j in (0..experts).step_by(4) {
         k.line(format!(
@@ -344,11 +222,11 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
             v[3],
             probabilities + 4 * j
         ));
-        for value in &v {
+        for value in v {
             k.line(format!("add.rn.f32 {z}, {z}, {value};"));
         }
     }
-    let p = f32r(&mut k);
+    let p = f32r(&mut *k);
     k.line(format!("div.rn.f32 {p}, {e}, {z};"));
     k.line("bar.sync 0;");
     k.line(format!(
@@ -356,11 +234,11 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
     ));
     // the key: a NaN the lowest value, a number its ordered bits (a zero as +0), above the inverted index
     let (ord, lo, key, nan, negative) = (
-        r32(&mut k),
-        r32(&mut k),
-        r64(&mut k),
-        pred(&mut k),
-        pred(&mut k),
+        r32(&mut *k),
+        r32(&mut *k),
+        r64(&mut *k),
+        pred(&mut *k),
+        pred(&mut *k),
     );
     k.line(format!("add.rn.f32 {t}, {p}, 0f00000000;"));
     k.line(format!("mov.b32 {ord}, {t};"));
@@ -375,14 +253,14 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
     k.line(format!("selp.b64 {key}, {key}, 0, {is_expert};"));
     // top_k rounds: the warps' largest keys, the block's, the winner's key cleared
     let (round, best, held, ob, hi_bits, lo_bits) = (
-        r32(&mut k),
-        r64(&mut k),
-        r64(&mut k),
-        r64(&mut k),
-        r32(&mut k),
-        r32(&mut k),
+        r32(&mut *k),
+        r64(&mut *k),
+        r64(&mut *k),
+        r64(&mut *k),
+        r32(&mut *k),
+        r32(&mut *k),
     );
-    let (winner, mine, first_thread) = (r32(&mut k), pred(&mut k), pred(&mut k));
+    let (winner, mine, first_thread) = (r32(&mut *k), pred(&mut *k), pred(&mut *k));
     k.line(format!("setp.eq.u32 {first_thread}, {tid}, 0;"));
     k.line(format!("mov.u32 {round}, 0;"));
     k.label("PICK")?;
@@ -399,7 +277,7 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
         k.line(format!("max.u64 {held}, {held}, {ob};"));
     }
     // round r writes buffer r % 2, so the next round's writes cannot meet this round's reads
-    let buffer = r32(&mut k);
+    let buffer = r32(&mut *k);
     k.line(format!("and.b32 {buffer}, {round}, 1;"));
     k.line(format!("mad.lo.u32 {buffer}, {buffer}, 256, {sbase};"));
     k.line(format!("mad.lo.u32 {sa}, {warp}, 8, {buffer};"));
@@ -429,11 +307,11 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
     k.line("bar.sync 0;");
     // thread t < top_k: the rank of chosen[t] among the chosen by index, its place in the sorted list
     let (pick, j, c, cj, rank) = (
-        pred(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
-        r32(&mut k),
+        pred(&mut *k),
+        r32(&mut *k),
+        r32(&mut *k),
+        r32(&mut *k),
+        r32(&mut *k),
     );
     k.line(format!("setp.lt.u32 {pick}, {tid}, {top_k};"));
     k.line(format!("@!{pick} bra SORTED;"));
@@ -455,7 +333,7 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
     k.line("bar.sync 0;");
     k.line(format!("@!{pick} bra ROUTED;"));
     // Zk: the chosen probabilities in ascending expert order from +0; each weight p / Zk
-    let (zk, pj) = (f32r(&mut k), f32r(&mut k));
+    let (zk, pj) = (f32r(&mut *k), f32r(&mut *k));
     k.line(format!("mov.b32 {zk}, 0f00000000;"));
     k.line(format!("mov.u32 {j}, 0;"));
     k.label("RENORM")?;
@@ -479,6 +357,391 @@ pub fn stream_route(target: Target, experts: u32) -> Result<PtxKernel, EmitError
     k.line(format!("st.global.f32 [{a}], {pj};"));
     k.label("ROUTED")?;
     k.line("ret;");
+    Ok(())
+}
+
+/// Rows of a [`stream_route_logits`] block's tile one warp computes.
+const LOGIT_ROWS_PER_WARP: u32 = 4;
+/// Threads of a [`stream_route_logits`] block: two warps, a lane a column. Measured on the GB10 (256 experts of
+/// 2,048, passes of 128 rows): two warps of four rows ahead of four of four (9.5 against 9.9 ms a layer of 28,888
+/// rows), of two of eight (9.2 ms, but a one-row pass 35 against 19 us) and of rows of two (12.7 to 15.4 ms).
+const LOGIT_THREADS: u32 = 64;
+/// Rows of a [`stream_route_logits`] block's tile.
+pub const LOGIT_TILE_ROWS: u32 = LOGIT_ROWS_PER_WARP * LOGIT_THREADS / 32;
+/// Columns (experts, the shared gate last) of a [`stream_route_logits`] block's tile.
+pub const LOGIT_TILE_EXPERTS: u32 = 32;
+/// The `k` of one shared-memory chunk of [`stream_route_logits`]; `hidden` a multiple of it.
+pub const LOGIT_CHUNK: u32 = 64;
+/// A router row's pitch in the shared chunk, in `f32` (odd: lane `e` reading column `j` of row `e` meets no other
+/// lane's bank).
+const LOGIT_W_PITCH: u32 = LOGIT_CHUNK + 1;
+/// The shared chunk: the tile's router rows `[32][65]`, then the rows' `x` transposed `[64][tile rows]`.
+const LOGIT_X_AREA: u32 = LOGIT_TILE_EXPERTS * LOGIT_W_PITCH * 4;
+const LOGIT_SHARED: u32 = LOGIT_X_AREA + LOGIT_CHUNK * LOGIT_TILE_ROWS * 4;
+
+/// Bytes of [`stream_route_logits`]' output for a pass of `rows` rows: `[rows][experts]` `f32`.
+#[must_use]
+pub const fn route_logits_bytes(rows: u32, experts: u32) -> u64 {
+    rows as u64 * experts as u64 * 4
+}
+
+/// The launch of [`stream_route_logits`] for `rows` rows: grid `(experts / 32 + 1, ceil(rows / 8), 1)` (the last
+/// column of tiles the shared gate's), block `(64, 1, 1)`, no dynamic shared memory.
+///
+/// # Errors
+/// [`RoutedShapeRefusal`] naming the violated part of the kernel's contract.
+pub fn route_logits_launch_config(
+    rows: u32,
+    hidden: u32,
+    experts: u32,
+) -> Result<LaunchConfig, RoutedShapeRefusal> {
+    if rows == 0 {
+        return Err(RoutedShapeRefusal::NoRows);
+    }
+    if rows.div_ceil(LOGIT_TILE_ROWS) > 65_535 {
+        return Err(RoutedShapeRefusal::TooManyRows(rows));
+    }
+    if experts == 0 || !experts.is_multiple_of(32) || experts > ROUTE_MAX_EXPERTS {
+        return Err(RoutedShapeRefusal::BadExperts(experts));
+    }
+    if hidden == 0 || !hidden.is_multiple_of(LOGIT_CHUNK) {
+        return Err(RoutedShapeRefusal::BadHidden(hidden));
+    }
+    Ok(LaunchConfig {
+        grid: [
+            experts / LOGIT_TILE_EXPERTS + 1,
+            rows.div_ceil(LOGIT_TILE_ROWS),
+            1,
+        ],
+        block: [LOGIT_THREADS, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// The launch of [`stream_route_rule`] for `rows` rows: grid `(rows, 1, 1)`, block `(experts, 1, 1)`, no dynamic
+/// shared memory.
+///
+/// # Errors
+/// [`RoutedShapeRefusal`] naming the violated part of the kernel's contract.
+pub fn route_rule_launch_config(
+    rows: u32,
+    experts: u32,
+    top_k: u32,
+) -> Result<LaunchConfig, RoutedShapeRefusal> {
+    if rows == 0 {
+        return Err(RoutedShapeRefusal::NoRows);
+    }
+    if experts == 0 || !experts.is_multiple_of(32) || experts > ROUTE_MAX_EXPERTS {
+        return Err(RoutedShapeRefusal::BadExperts(experts));
+    }
+    if top_k == 0 || top_k > MAX_TOP_K || top_k > experts {
+        return Err(RoutedShapeRefusal::BadTopK(top_k));
+    }
+    Ok(LaunchConfig {
+        grid: [rows, 1, 1],
+        block: [experts, 1, 1],
+        dynamic_shared_bytes: 0,
+    })
+}
+
+/// Builds `stream_route_logits_e{experts}` for `target`: **the router's logits of a pass of any number of rows**, a
+/// block of two warps a tile of 8 rows (four a warp) by 32 columns (a lane a column) (expert `e`, and column `experts` the shared gate, none where `shared_gate`
+/// is null). The tile's router rows and `x` rows go through shared memory 64 `k` at a time, loaded coalesced (the next
+/// chunk's loads issued before the current chunk's products); each logit is one thread's own chain
+/// `acc = add.rn(acc, mul.rn(w[e][j], x[j]))` from `+0` in ascending `j`, so every logit is
+/// `tenta_schedule::routed::router_logits`' bits whatever the tile, the pass or its row
+/// count. Parameters `x` (`[rows][hidden]` f32), `router` (`[experts][hidden]` f32), `shared_gate` (`[hidden]` f32 or
+/// null), `logits` (`[rows][experts]` f32, [`route_logits_bytes`]), `gate_logits` (`[rows]` f32, written only where
+/// `shared_gate` is not null), words `hidden`, `rows`; every pointer 16-byte aligned. Launch
+/// [`route_logits_launch_config`]; then [`stream_route_rule`] over `logits`.
+///
+/// # Panics
+/// For `experts` zero, not a multiple of 32 or above [`ROUTE_MAX_EXPERTS`].
+///
+/// # Errors
+/// A builder error.
+#[allow(clippy::too_many_lines)]
+pub fn stream_route_logits(target: Target, experts: u32) -> Result<PtxKernel, EmitError> {
+    assert!(
+        experts > 0 && experts.is_multiple_of(32) && experts <= ROUTE_MAX_EXPERTS,
+        "experts a multiple of 32 up to {ROUTE_MAX_EXPERTS}"
+    );
+    let (threads, rows_per_warp, tile_rows) = (LOGIT_THREADS, LOGIT_ROWS_PER_WARP, LOGIT_TILE_ROWS);
+    let mut k = KernelBuilder::new(target, &format!("stream_route_logits_e{experts}"))?;
+    k.exact_block([threads, 1, 1])?;
+    k.shared(LOGIT_SHARED, 0);
+    for name in ["x", "router", "shared_gate", "logits", "gate_logits"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["hidden", "rows"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (x, router, shared_gate) = (
+        k.ld_param("x")?,
+        k.ld_param("router")?,
+        k.ld_param("shared_gate")?,
+    );
+    let (logits, gate_logits) = (k.ld_param("logits")?, k.ld_param("gate_logits")?);
+    let (hidden, rows) = (k.ld_param("hidden")?, k.ld_param("rows")?);
+    let (tid, lane, wid, e0, r0, sbase, col, tmp, chunks) = (
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+    );
+    let (has_gate, ok, more) = (pred(&mut k), pred(&mut k), pred(&mut k));
+    let a = r64(&mut k);
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("mov.u32 {e0}, %ctaid.x;"));
+    k.line(format!("shl.b32 {e0}, {e0}, 5;"));
+    k.line(format!("mov.u32 {r0}, %ctaid.y;"));
+    k.line(format!("mul.lo.u32 {r0}, {r0}, {tile_rows};"));
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!("setp.ne.u64 {has_gate}, {shared_gate}, 0;"));
+    // The router rows a thread loads: slot s is tile row (tid >> 4) + threads / 16 * s, its 16 bytes (tid & 15) of a
+    // chunk: a warp reads two rows' whole 256-byte runs. A row past the experts is the shared gate's (column `experts`) or none.
+    let c4 = r32(&mut k);
+    k.line(format!("and.b32 {c4}, {tid}, 15;"));
+    k.line(format!("shl.b32 {tmp}, {c4}, 2;"));
+    let mut w_ptr = Vec::new();
+    let mut w_ok = Vec::new();
+    let mut w_smem = Vec::new();
+    let (er, ex, is_gate) = (r32(&mut k), r32(&mut k), pred(&mut k));
+    let row_off = r64(&mut k);
+    for s in 0..512 / threads {
+        let (ptr, valid, at) = (r64(&mut k), pred(&mut k), r32(&mut k));
+        k.line(format!("shr.u32 {er}, {tid}, 4;"));
+        k.line(format!("add.u32 {er}, {er}, {};", threads / 16 * s));
+        k.line(format!("add.u32 {ex}, {e0}, {er};"));
+        k.line(format!("setp.lt.u32 {valid}, {ex}, {experts};"));
+        k.line(format!(
+            "setp.eq.and.u32 {is_gate}, {ex}, {experts}, {has_gate};"
+        ));
+        k.line(format!("mul.wide.u32 {row_off}, {ex}, {hidden};"));
+        k.line(format!("shl.b64 {row_off}, {row_off}, 2;"));
+        k.line(format!("add.u64 {ptr}, {router}, {row_off};"));
+        k.line(format!("selp.b64 {ptr}, {shared_gate}, {ptr}, {is_gate};"));
+        k.line(format!("mad.wide.u32 {ptr}, {c4}, 16, {ptr};"));
+        k.line(format!("or.pred {valid}, {valid}, {is_gate};"));
+        // its shared place: row er at pitch 65, columns 4 c4 ..
+        k.line(format!("mad.lo.u32 {at}, {er}, {LOGIT_W_PITCH}, {tmp};"));
+        k.line(format!("mad.lo.u32 {at}, {at}, 4, {sbase};"));
+        w_ptr.push(ptr);
+        w_ok.push(valid);
+        w_smem.push(at);
+    }
+    // The x rows a thread loads: slot s is tile row (tid % tile_rows), its 16 bytes tid / tile_rows + threads /
+    // tile_rows * s of a chunk; stored transposed (`[64][tile_rows]`), so a warp reads its rows of one `j` as one
+    // broadcast vector.
+    let mut x_ptr = Vec::new();
+    let mut x_ok = Vec::new();
+    let mut x_smem = Vec::new();
+    let (xr, xc, xl) = (r32(&mut k), r32(&mut k), r32(&mut k));
+    k.line(format!("rem.u32 {xl}, {tid}, {tile_rows};"));
+    k.line(format!("add.u32 {xr}, {r0}, {xl};"));
+    for s in 0..rows_per_warp / 2 {
+        let (ptr, valid, at) = (r64(&mut k), pred(&mut k), r32(&mut k));
+        k.line(format!("div.u32 {xc}, {tid}, {tile_rows};"));
+        k.line(format!("add.u32 {xc}, {xc}, {};", threads / tile_rows * s));
+        k.line(format!("setp.lt.u32 {valid}, {xr}, {rows};"));
+        k.line(format!("mul.wide.u32 {row_off}, {xr}, {hidden};"));
+        k.line(format!("shl.b64 {row_off}, {row_off}, 2;"));
+        k.line(format!("add.u64 {ptr}, {x}, {row_off};"));
+        k.line(format!("mad.wide.u32 {ptr}, {xc}, 16, {ptr};"));
+        // element (4 xc + q, row xl) at ((4 xc + q) * tile_rows + xl) * 4
+        k.line(format!("mul.lo.u32 {at}, {xc}, {};", 16 * tile_rows));
+        k.line(format!("mad.lo.u32 {at}, {xl}, 4, {at};"));
+        k.line(format!("add.u32 {at}, {at}, {sbase};"));
+        x_ptr.push(ptr);
+        x_ok.push(valid);
+        x_smem.push(at);
+    }
+    let w_vals: Vec<[Reg; 4]> = (0..512 / threads)
+        .map(|_| [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)])
+        .collect();
+    let x_vals: Vec<[Reg; 4]> = (0..rows_per_warp / 2)
+        .map(|_| [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)])
+        .collect();
+    for reg in w_vals.iter().chain(&x_vals).flatten() {
+        k.line(format!("mov.b32 {reg}, 0f00000000;"));
+    }
+    let issue = |k: &mut KernelBuilder| {
+        for ((ptr, valid), vals) in w_ptr.iter().zip(&w_ok).zip(&w_vals) {
+            k.line(format!(
+                "@{valid} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{ptr}];",
+                vals[0], vals[1], vals[2], vals[3]
+            ));
+        }
+        for ((ptr, valid), vals) in x_ptr.iter().zip(&x_ok).zip(&x_vals) {
+            k.line(format!(
+                "@{valid} ld.global.nc.v4.f32 {{{}, {}, {}, {}}}, [{ptr}];",
+                vals[0], vals[1], vals[2], vals[3]
+            ));
+        }
+        for ptr in w_ptr.iter().chain(&x_ptr) {
+            k.line(format!("add.u64 {ptr}, {ptr}, {};", 4 * LOGIT_CHUNK));
+        }
+    };
+    let accs: Vec<Reg> = (0..rows_per_warp).map(|_| f32r(&mut k)).collect();
+    for acc in &accs {
+        k.line(format!("mov.b32 {acc}, 0f00000000;"));
+    }
+    let (wv, t) = (f32r(&mut k), f32r(&mut k));
+    let xv: Vec<Reg> = (0..rows_per_warp).map(|_| f32r(&mut k)).collect();
+    let (wbase, xbase) = (r32(&mut k), r32(&mut k));
+    k.line(format!(
+        "mad.lo.u32 {wbase}, {lane}, {}, {sbase};",
+        4 * LOGIT_W_PITCH
+    ));
+    k.line(format!(
+        "mad.lo.u32 {xbase}, {wid}, {}, {sbase};",
+        4 * rows_per_warp
+    ));
+    k.line(format!("shr.u32 {chunks}, {hidden}, 6;"));
+    issue(&mut k);
+    k.label("CHUNK")?;
+    // the chunk in registers into shared memory
+    for (at, vals) in w_smem.iter().zip(&w_vals) {
+        for (q, val) in vals.iter().enumerate() {
+            k.line(format!("st.shared.f32 [{at}+{}], {val};", 4 * q));
+        }
+    }
+    for (at, vals) in x_smem.iter().zip(&x_vals) {
+        for (q, val) in vals.iter().enumerate() {
+            k.line(format!(
+                "st.shared.f32 [{at}+{}], {val};",
+                LOGIT_X_AREA + 4 * tile_rows * q as u32
+            ));
+        }
+    }
+    k.line("bar.sync 0;");
+    k.line(format!("sub.u32 {chunks}, {chunks}, 1;"));
+    k.line(format!("setp.ne.u32 {more}, {chunks}, 0;"));
+    k.line(format!("@!{more} bra LAST;"));
+    issue(&mut k);
+    k.label("LAST")?;
+    // each logit's chain over the chunk's 64 j in ascending order, nothing fused
+    for j in 0..LOGIT_CHUNK {
+        k.line(format!("ld.shared.f32 {wv}, [{wbase}+{}];", 4 * j));
+        for (part, regs) in xv.chunks(4).enumerate() {
+            let names: Vec<String> = regs.iter().map(ToString::to_string).collect();
+            k.line(format!(
+                "ld.shared.v{}.f32 {{{}}}, [{xbase}+{}];",
+                regs.len(),
+                names.join(", "),
+                LOGIT_X_AREA + 4 * tile_rows * j + 16 * part as u32
+            ));
+        }
+        for (acc, x) in accs.iter().zip(&xv) {
+            k.line(format!("mul.rn.f32 {t}, {wv}, {x};"));
+            k.line(format!("add.rn.f32 {acc}, {acc}, {t};"));
+        }
+    }
+    k.line("bar.sync 0;");
+    k.line(format!("@{more} bra CHUNK;"));
+    // the tile's logits: column `col` of rows r0 + rows_per_warp wid + i
+    let (row, is_expert, gate_col) = (r32(&mut k), pred(&mut k), pred(&mut k));
+    k.line(format!("add.u32 {col}, {e0}, {lane};"));
+    k.line(format!("setp.lt.u32 {is_expert}, {col}, {experts};"));
+    k.line(format!(
+        "setp.eq.and.u32 {gate_col}, {col}, {experts}, {has_gate};"
+    ));
+    for (i, acc) in accs.iter().enumerate() {
+        k.line(format!("mad.lo.u32 {row}, {wid}, {rows_per_warp}, {r0};"));
+        k.line(format!("add.u32 {row}, {row}, {i};"));
+        k.line(format!("setp.lt.u32 {ok}, {row}, {rows};"));
+        k.line(format!("@!{ok} bra STORED;"));
+        k.line(format!("mad.lo.u32 {tmp}, {row}, {experts}, {col};"));
+        k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {logits};"));
+        k.line(format!("@{is_expert} st.global.f32 [{a}], {acc};"));
+        k.line(format!("mad.wide.u32 {a}, {row}, 4, {gate_logits};"));
+        k.line(format!("@{gate_col} st.global.f32 [{a}], {acc};"));
+    }
+    k.label("STORED")?;
+    k.line("ret;");
+    k.finish()
+}
+
+/// Builds `stream_route_rule_e{experts}` for `target`: **the router rule of a pass's rows over their logits**, a
+/// block a row, thread `e` expert `e`'s logit read from `logits[row][e]` ([`stream_route_logits`]' output), then the
+/// router rule of the module comment (`tenta_schedule::routed::route_row` bit for bit). Parameters
+/// `logits` (`[rows][experts]` f32), `ids` (`[rows][top_k]` u32, ascending), `weights` (`[rows][top_k]` f32), word
+/// `top_k`; launch [`route_rule_launch_config`].
+///
+/// # Panics
+/// For `experts` zero, not a multiple of 32 or above [`ROUTE_MAX_EXPERTS`].
+///
+/// # Errors
+/// A builder error.
+pub fn stream_route_rule(target: Target, experts: u32) -> Result<PtxKernel, EmitError> {
+    assert!(
+        experts > 0 && experts.is_multiple_of(32) && experts <= ROUTE_MAX_EXPERTS,
+        "experts a multiple of 32 up to {ROUTE_MAX_EXPERTS}"
+    );
+    let mut k = KernelBuilder::new(target, &format!("stream_route_rule_e{experts}"))?;
+    k.exact_block([experts, 1, 1])?;
+    k.shared(ROUTE_FIXED + 4 * experts, 0);
+    for name in ["logits", "ids", "weights"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    k.param("top_k", ArgKind::U32)?;
+    let (logits, ids, weights) = (
+        k.ld_param("logits")?,
+        k.ld_param("ids")?,
+        k.ld_param("weights")?,
+    );
+    let top_k = k.ld_param("top_k")?;
+    let (tid, row, warp, lane, sbase, sa, tmp) = (
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+        r32(&mut k),
+    );
+    let a = r64(&mut k);
+    let (is_expert, gt) = (pred(&mut k), pred(&mut k));
+    let (acc, t) = (f32r(&mut k), f32r(&mut k));
+    let v = [f32r(&mut k), f32r(&mut k), f32r(&mut k), f32r(&mut k)];
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.x;"));
+    k.line(format!("shr.u32 {warp}, {tid}, 5;"));
+    k.line(format!("and.b32 {lane}, {tid}, 31;"));
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!("setp.lt.u32 {is_expert}, {tid}, {experts};"));
+    k.line(format!("mad.lo.u32 {tmp}, {row}, {experts}, {tid};"));
+    k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {logits};"));
+    k.line(format!("ld.global.f32 {acc}, [{a}];"));
+    emit_route_rule(
+        &mut k,
+        &RuleRegs {
+            experts,
+            tid,
+            row,
+            warp,
+            lane,
+            sbase,
+            sa,
+            tmp,
+            a,
+            acc,
+            t,
+            v,
+            is_expert,
+            gt,
+            ids,
+            weights,
+            top_k,
+        },
+    )?;
     k.finish()
 }
 
@@ -516,7 +779,7 @@ pub fn group_launch_config(
 
 /// Builds `stream_group` for `target`: one block orders a pass's slots as `tenta_schedule::routed::routed_order`
 /// does, bit for bit (the module comment). Parameters `ids` (`[rows][top_k]` u32, each row's experts strictly
-/// ascending, as [`stream_route`] writes them), `order` and `slot_of` (`[rows * top_k]` u32), `offsets`
+/// ascending, as [`stream_route_rule`] writes them), `order` and `slot_of` (`[rows * top_k]` u32), `offsets`
 /// (`[experts + 1]` u32), `work` (the work list, [`work_list_bytes`] bytes, `work` 16-byte aligned), words `rows`,
 /// `top_k`, `experts`, `tokens` (the grouped product's token tile, `8 * groups`). An id at or above `experts` is
 /// left out (the host refuses it). Launch [`group_launch_config`].
@@ -971,7 +1234,7 @@ pub fn shared_gate_factor(logit: f32) -> f32 {
     1.0 / (1.0 + exp_reference(-logit))
 }
 
-/// **One row's route and gate logit** as [`stream_route`] computes them: `tenta_schedule::routed::route_row` of
+/// **One row's route and gate logit** as [`stream_route_logits`] and [`stream_route_rule`] compute them: `tenta_schedule::routed::route_row` of
 /// `router_logits(router, x)`, and the shared gate's ascending product.
 #[must_use]
 pub fn route_reference(
@@ -1153,16 +1416,20 @@ mod tests {
     fn the_route_and_group_kernels_build_within_their_shared_memory() {
         for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
             for experts in [32, 64, 256, ROUTE_MAX_EXPERTS] {
-                let kernel = stream_route(target, experts).unwrap();
-                assert_eq!(kernel.descriptor.name, format!("stream_route_e{experts}"));
-                let text = kernel.image.text();
-                // the exact exponential of the router rule, and no fused product in the logits
-                assert!(text.contains("div.rn.f32"));
-                assert_eq!(kernel.descriptor.bounds.max_local_bytes, 0);
+                let logits = stream_route_logits(target, experts).unwrap();
+                assert_eq!(logits.descriptor.bounds.static_shared_bytes, LOGIT_SHARED);
+                assert_eq!(logits.descriptor.bounds.max_local_bytes, 0);
+                let rule = stream_route_rule(target, experts).unwrap();
+                // the router rule's correctly rounded division
+                assert!(rule.image.text().contains("div.rn.f32"));
+                assert_eq!(
+                    rule.descriptor.bounds.static_shared_bytes,
+                    ROUTE_FIXED + 4 * experts
+                );
+                assert_eq!(rule.descriptor.bounds.max_local_bytes, 0);
             }
             let group = stream_group(target).unwrap();
             assert_eq!(group.descriptor.bounds.static_shared_bytes, GROUP_SHARED);
-            const { assert!(GROUP_SHARED <= SHARED_LIMIT) };
             let text = group.image.text();
             assert!(text.contains("atom.shared.or.b32"));
             assert_eq!(text.matches("st.global.v4.u32").count(), 5);
@@ -1174,16 +1441,18 @@ mod tests {
     /// rounded division, and Sm89 takes the exponential in binary64.
     #[test]
     fn the_router_writes_the_definitions_operations() {
-        let text = stream_route(Target::Sm89, 256)
+        let text = stream_route_logits(Target::Sm89, 256)
             .unwrap()
             .image
             .text()
             .to_string();
-        let dot = &text[text.find("DOT:").unwrap()..text.find("DOTTED:").unwrap()];
-        assert_eq!(dot.matches("mul.rn.f32").count(), 4);
-        assert_eq!(dot.matches("add.rn.f32").count(), 4);
-        assert!(!dot.contains("fma"));
-        assert!(text.contains("mul.rn.f64"));
+        let dot = &text[text.find("LAST:").unwrap()..];
+        let dot = &dot[..dot.find("bar.sync").unwrap()];
+        assert_eq!(dot.matches("mul.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
+        assert_eq!(dot.matches("add.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
+        assert!(!text.contains("fma"));
+        let rule = stream_route_rule(Target::Sm89, 256).unwrap();
+        assert!(rule.image.text().contains("mul.rn.f64"));
         let combine = stream_combine(Target::Sm89)
             .unwrap()
             .image
@@ -1192,6 +1461,104 @@ mod tests {
         let ranks = &combine[combine.find("RANK:").unwrap()..];
         let ranks = &ranks[..ranks.find("bra RANK").unwrap()];
         assert!(!ranks.contains("fma"));
+    }
+
+    /// The tiled logits and the rule build for every target and expert count, take their parameters in order, keep
+    /// every logit a separate multiply and add (no `fma`) and spill nothing.
+    #[test]
+    fn the_tiled_router_builds_with_its_names_and_parameters() {
+        let names = |kernel: &PtxKernel| -> Vec<String> {
+            kernel
+                .descriptor
+                .args
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for experts in [32, 64, 256, ROUTE_MAX_EXPERTS] {
+                let logits = stream_route_logits(target, experts).unwrap();
+                assert_eq!(
+                    logits.descriptor.name,
+                    format!("stream_route_logits_e{experts}")
+                );
+                assert_eq!(
+                    names(&logits),
+                    [
+                        "x",
+                        "router",
+                        "shared_gate",
+                        "logits",
+                        "gate_logits",
+                        "hidden",
+                        "rows"
+                    ]
+                );
+                assert_eq!(logits.descriptor.bounds.exact_block, Some([64, 1, 1]));
+                assert_eq!(logits.descriptor.bounds.static_shared_bytes, LOGIT_SHARED);
+                assert_eq!(logits.descriptor.bounds.max_local_bytes, 0);
+                let text = logits.image.text();
+                assert!(!text.contains("fma"));
+                assert_eq!(text.matches("mul.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
+                assert_eq!(text.matches("add.rn.f32").count(), 4 * LOGIT_CHUNK as usize);
+                let rule = stream_route_rule(target, experts).unwrap();
+                assert_eq!(
+                    rule.descriptor.name,
+                    format!("stream_route_rule_e{experts}")
+                );
+                assert_eq!(names(&rule), ["logits", "ids", "weights", "top_k"]);
+                assert_eq!(rule.descriptor.bounds.exact_block, Some([experts, 1, 1]));
+                assert_eq!(
+                    rule.descriptor.bounds.static_shared_bytes,
+                    ROUTE_FIXED + 4 * experts
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_tiled_routers_launch_shapes_follow_the_pass() {
+        let logits = route_logits_launch_config(128, 2048, 256).unwrap();
+        assert_eq!(logits.grid, [9, 16, 1]);
+        assert_eq!(logits.block, [64, 1, 1]);
+        assert_eq!(logits.dynamic_shared_bytes, 0);
+        assert_eq!(
+            route_logits_launch_config(1, 2048, 256).unwrap().grid,
+            [9, 1, 1]
+        );
+        assert_eq!(
+            route_logits_launch_config(129, 2048, 256).unwrap().grid,
+            [9, 17, 1]
+        );
+        assert_eq!(
+            route_logits_launch_config(28_888, 2048, 256).unwrap().grid,
+            [9, 3611, 1]
+        );
+        assert_eq!(route_logits_bytes(128, 256), 131_072);
+        assert_eq!(
+            route_logits_launch_config(0, 2048, 256),
+            Err(RoutedShapeRefusal::NoRows)
+        );
+        assert_eq!(
+            route_logits_launch_config(1, 2048 + 32, 256),
+            Err(RoutedShapeRefusal::BadHidden(2080))
+        );
+        assert_eq!(
+            route_logits_launch_config(1, 2048, 250),
+            Err(RoutedShapeRefusal::BadExperts(250))
+        );
+        assert_eq!(
+            route_logits_launch_config(8 * 65_535 + 1, 2048, 256),
+            Err(RoutedShapeRefusal::TooManyRows(8 * 65_535 + 1))
+        );
+        let rule = route_rule_launch_config(1000, 256, 8).unwrap();
+        assert_eq!(rule.grid, [1000, 1, 1]);
+        assert_eq!(rule.block, [256, 1, 1]);
+        assert_eq!(rule.dynamic_shared_bytes, 0);
+        assert_eq!(
+            route_rule_launch_config(1, 256, 33),
+            Err(RoutedShapeRefusal::BadTopK(33))
+        );
     }
 
     #[test]
@@ -1244,20 +1611,26 @@ mod tests {
 
     #[test]
     fn the_launch_shapes_follow_the_pass() {
-        let route = route_launch_config(5, 2048, 256, 8).unwrap();
-        assert_eq!(route.grid, [5, 1, 1]);
-        assert_eq!(route.block, [288, 1, 1]);
-        assert_eq!(route.dynamic_shared_bytes, ROUTE_FIXED + 1024 + 8192);
+        let logits = route_logits_launch_config(5, 2048, 256).unwrap();
+        assert_eq!(logits.grid, [9, 1, 1]);
+        assert_eq!(logits.block, [64, 1, 1]);
+        let rule = route_rule_launch_config(5, 256, 8).unwrap();
+        assert_eq!(rule.grid, [5, 1, 1]);
+        assert_eq!(rule.block, [256, 1, 1]);
         assert_eq!(
-            route_launch_config(1, 2048, 250, 8),
+            route_logits_launch_config(1, 2048, 250),
             Err(RoutedShapeRefusal::BadExperts(250))
         );
         assert_eq!(
-            route_launch_config(1, 2048, 256, 33),
+            route_rule_launch_config(1, 250, 8),
+            Err(RoutedShapeRefusal::BadExperts(250))
+        );
+        assert_eq!(
+            route_rule_launch_config(1, 256, 33),
             Err(RoutedShapeRefusal::BadTopK(33))
         );
         assert_eq!(
-            route_launch_config(1, 20_000, 256, 8),
+            route_logits_launch_config(1, 20_000, 256),
             Err(RoutedShapeRefusal::BadHidden(20_000))
         );
         assert_eq!(group_launch_config(128, 256, 8, 8).unwrap().grid, [1, 1, 1]);
@@ -1359,5 +1732,309 @@ mod tests {
                 super::super::elementwise::sigmoid_mul_reference(x, g).to_bits()
             );
         }
+    }
+}
+
+/// **Card tests** of the tiled router: [`stream_route_logits`] then [`stream_route_rule`] against the host definition, bit
+/// for bit. Run:
+/// `cargo test --release -p tenta-backend-nvidia --features nvidia --lib stream_routed::card -- --ignored --nocapture
+/// --test-threads=1`.
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod card {
+    use super::*;
+    use crate::driver::{Arg, Card, DeviceBuffer, Driver, Function};
+    use crate::engine::load_kernel;
+    use std::sync::Arc;
+
+    const HIDDEN: u32 = 2048;
+    const TOP_K: u32 = 8;
+
+    struct Rng(u64);
+    impl Rng {
+        fn unit(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    fn upload(card: &Arc<Card>, values: &[f32]) -> DeviceBuffer {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let buffer = card.alloc(bytes.len().max(16)).expect("alloc");
+        buffer.write(&bytes).expect("write");
+        buffer
+    }
+
+    fn filled(card: &Arc<Card>, words: usize) -> DeviceBuffer {
+        let buffer = card.alloc((4 * words).max(16)).expect("alloc");
+        buffer.fill(0xff).expect("fill");
+        buffer
+    }
+
+    fn words(buffer: &DeviceBuffer, count: usize) -> Vec<u32> {
+        let mut bytes = vec![0u8; 4 * count];
+        buffer.read(&mut bytes).expect("read");
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    }
+
+    /// The same value: equal bits, or two NaNs (the host's NaN payload is not the card's).
+    fn same(a: u32, b: u32) -> bool {
+        a == b || (f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan())
+    }
+
+    struct Router {
+        experts: u32,
+        router: Vec<f32>,
+        shared_gate: Vec<f32>,
+        router_card: DeviceBuffer,
+        gate_card: DeviceBuffer,
+        logits: Function,
+        rule: Function,
+    }
+
+    impl Router {
+        /// A router of `experts` with two pairs of equal rows (ties on every row) and the three kernels.
+        fn new(
+            card: &Arc<Card>,
+            keep: &mut Vec<Arc<crate::driver::LoadedModule>>,
+            experts: u32,
+        ) -> Self {
+            let t = crate::engine::target_of(card).expect("a served card");
+            let mut rng = Rng(0x7e57 ^ u64::from(experts));
+            let h = HIDDEN as usize;
+            let mut router: Vec<f32> = (0..experts as usize * h)
+                .map(|_| 0.05 * rng.unit())
+                .collect();
+            for (from, to) in [(3usize, 5usize), (17, experts as usize - 1)] {
+                let row = router[from * h..(from + 1) * h].to_vec();
+                router[to * h..(to + 1) * h].copy_from_slice(&row);
+            }
+            let shared_gate: Vec<f32> = (0..h).map(|_| 0.05 * rng.unit()).collect();
+            Self {
+                experts,
+                router_card: upload(card, &router),
+                gate_card: upload(card, &shared_gate),
+                router,
+                shared_gate,
+                logits: load_kernel(card, stream_route_logits(t, experts).unwrap(), keep).unwrap(),
+                rule: load_kernel(card, stream_route_rule(t, experts).unwrap(), keep).unwrap(),
+            }
+        }
+
+        /// The tiled road: `out` ids, weights, gate logits; `logits` the `[m][experts]` buffer.
+        fn tiled(
+            &self,
+            x: &DeviceBuffer,
+            m: u32,
+            gate: bool,
+            logits: &DeviceBuffer,
+            out: [&DeviceBuffer; 3],
+        ) {
+            let c = route_logits_launch_config(m, HIDDEN, self.experts).unwrap();
+            let gate_arg = if gate {
+                Arg::Ptr(&self.gate_card)
+            } else {
+                Arg::U64(0)
+            };
+            self.logits
+                .launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[
+                        Arg::Ptr(x),
+                        Arg::Ptr(&self.router_card),
+                        gate_arg,
+                        Arg::Ptr(logits),
+                        Arg::Ptr(out[2]),
+                        Arg::U32(HIDDEN),
+                        Arg::U32(m),
+                    ],
+                    None,
+                )
+                .unwrap();
+            let c = route_rule_launch_config(m, self.experts, TOP_K).unwrap();
+            self.rule
+                .launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[
+                        Arg::Ptr(logits),
+                        Arg::Ptr(out[0]),
+                        Arg::Ptr(out[1]),
+                        Arg::U32(TOP_K),
+                    ],
+                    None,
+                )
+                .unwrap();
+        }
+    }
+
+    /// `m` rows of `x`: random, and from the third row on a zero row (every logit equal: the lowest experts chosen),
+    /// a row holding a NaN (every logit and weight NaN), a row of `-0` and a row of huge values (infinite logits).
+    fn rows(m: usize, seed: u64) -> Vec<f32> {
+        let h = HIDDEN as usize;
+        let mut rng = Rng(seed);
+        let mut x: Vec<f32> = (0..m * h).map(|_| rng.unit()).collect();
+        if m > 5 {
+            x[h..2 * h].fill(0.0);
+            x[2 * h + 17] = f32::NAN;
+            x[3 * h..4 * h].fill(-0.0);
+            for v in &mut x[4 * h..5 * h] {
+                *v *= 3.0e38;
+            }
+        }
+        x
+    }
+
+    /// The tiled road answers the host's logits, route (ids and weights) and gate logits bit for bit, at 1, 7, 128,
+    /// 129 and 1,000 rows, over 64 and 256 experts; without a shared gate it writes no gate logit and routes the same.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_tiled_router_is_the_hosts_bits() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let mut keep = Vec::new();
+        let h = HIDDEN as usize;
+        let k = TOP_K as usize;
+        for experts in [64u32, 256] {
+            let r = Router::new(&card, &mut keep, experts);
+            let e = experts as usize;
+            for m in [1usize, 7, 128, 129, 1000] {
+                let x = rows(m, 0xa11ce ^ (m * 131 + e) as u64);
+                let xb = upload(&card, &x);
+                let new = [filled(&card, m * k), filled(&card, m * k), filled(&card, m)];
+                let logits = filled(&card, m * e);
+                r.tiled(&xb, m as u32, true, &logits, [&new[0], &new[1], &new[2]]);
+                card.synchronize().unwrap();
+                let (ids, weights, gates, got_logits) = (
+                    words(&new[0], m * k),
+                    words(&new[1], m * k),
+                    words(&new[2], m),
+                    words(&logits, m * e),
+                );
+                for row in 0..m {
+                    let xr = &x[row * h..(row + 1) * h];
+                    let want_logits = tenta_schedule::routed::router_logits(&r.router, xr);
+                    for (j, l) in want_logits.iter().enumerate() {
+                        assert!(
+                            same(got_logits[row * e + j], l.to_bits()),
+                            "experts {experts} m={m}: row {row} logit {j}"
+                        );
+                    }
+                    let (want, gate) = route_reference(xr, &r.router, &r.shared_gate, k);
+                    assert_eq!(
+                        &ids[row * k..(row + 1) * k],
+                        want.experts.as_slice(),
+                        "experts {experts} m={m}: row {row}'s experts"
+                    );
+                    for (rank, w) in want.weights.iter().enumerate() {
+                        assert!(
+                            same(weights[row * k + rank], w.to_bits()),
+                            "experts {experts} m={m}: row {row} rank {rank}"
+                        );
+                    }
+                    assert!(same(gates[row], gate.to_bits()), "row {row}'s gate logit");
+                }
+                if m == 7 {
+                    let alone = [filled(&card, m * k), filled(&card, m * k), filled(&card, m)];
+                    r.tiled(
+                        &xb,
+                        m as u32,
+                        false,
+                        &logits,
+                        [&alone[0], &alone[1], &alone[2]],
+                    );
+                    card.synchronize().unwrap();
+                    assert_eq!(words(&alone[0], m * k), ids);
+                    assert_eq!(words(&alone[1], m * k), weights);
+                    assert!(words(&alone[2], m).iter().all(|&w| w == u32::MAX));
+                }
+                eprintln!("experts {experts} m={m}: the tiled router is the host's bits");
+            }
+        }
+    }
+
+    /// **Diagnostic**: the tiled road over a 28,888-row prompt, as one launch and as passes of 128 rows (the engine's),
+    /// and as many one-row passes; 256 experts of 2,048.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_routers_time_over_a_long_prompt() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let mut keep = Vec::new();
+        let r = Router::new(&card, &mut keep, 256);
+        let total = 28_888usize;
+        let x = rows(total, 0x51de);
+        let xb = upload(&card, &x);
+        let k = TOP_K as usize;
+        let out = [
+            filled(&card, total * k),
+            filled(&card, total * k),
+            filled(&card, total),
+        ];
+        let logits = filled(&card, total * 256);
+        let outs = [&out[0], &out[1], &out[2]];
+        let time = |f: &dyn Fn()| {
+            f();
+            card.synchronize().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..3 {
+                f();
+            }
+            card.synchronize().unwrap();
+            start.elapsed().as_secs_f64() * 1e3 / 3.0
+        };
+        let one_new = time(&|| r.tiled(&xb, total as u32, true, &logits, outs));
+        // passes of 128 rows from the prompt's start: each a view would be the engine's; here the pass's rows are the
+        // first 128 (the cost is the same at every offset)
+        let passes = total.div_ceil(128);
+        let per_new = time(&|| {
+            for p in 0..passes {
+                let m = (total - 128 * p).min(128) as u32;
+                r.tiled(&xb, m, true, &logits, outs);
+            }
+        });
+        let row_tiled = time(&|| {
+            for _ in 0..passes {
+                r.tiled(&xb, 1, true, &logits, outs);
+            }
+        });
+        eprintln!("diagnostic: {passes} one-row routes {row_tiled:.2} ms");
+        let per_rule = time(&|| {
+            for p in 0..passes {
+                let m = (total - 128 * p).min(128) as u32;
+                let c = route_rule_launch_config(m, 256, TOP_K).unwrap();
+                r.rule
+                    .launch(
+                        c.grid,
+                        c.block,
+                        0,
+                        &[
+                            Arg::Ptr(&logits),
+                            Arg::Ptr(outs[0]),
+                            Arg::Ptr(outs[1]),
+                            Arg::U32(TOP_K),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+            }
+        });
+        eprintln!("diagnostic: of the tiled passes, the rule {per_rule:.2} ms");
+        let attrs = |f: &Function| f.attributes().unwrap();
+        eprintln!(
+            "diagnostic, one layer of 28,888 rows: one launch {one_new:.2} ms; {passes} passes of 128 {per_new:.2} ms"
+        );
+        eprintln!(
+            "registers: logits {:?}, rule {:?}",
+            attrs(&r.logits),
+            attrs(&r.rule)
+        );
     }
 }

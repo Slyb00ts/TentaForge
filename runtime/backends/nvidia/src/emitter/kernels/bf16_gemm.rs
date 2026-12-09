@@ -525,6 +525,352 @@ fn build(
     k.finish()
 }
 
+/// A staged row's pitch in [`bf16_gemm_tiled`]'s shared memory (a weight row's or a token's 64 BF16 of a chunk, 128
+/// bytes, and 16 of padding): the eight rows a quarter of a warp reads at once fall in distinct banks.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+const TILED_PITCH: u32 = 144;
+/// Chunks of 64 `k` in [`bf16_gemm_tiled`]'s ring: three in flight ahead of the products.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+const TILED_STAGES: u32 = 4;
+
+/// **The block shapes of [`bf16_gemm_tiled`]**: weight rows by tokens a block, four warps. Measured on the GB10 at 128
+/// rows (the Stream engine's prompt pass; weights and activations in L2), against `bf16_gemm`'s 72 to 75, 42 to 48, 21,
+/// 14 and 11 us for `k x n` 8192 x 272, 256 x 8192, 2048 x 512, 2048 x 128 and 2048 x 32: 32 x 32 answers 38 to 41, 32,
+/// 16 to 17, 8 and 8 us, 64 x 64 answers 56 to 63, 22.5 to 23, 16, 17 and 16 to 17, 32 x 16 answers 60, 43, 21 to 22, 8
+/// and 6 (`round_rows_bf16` of the activations 2 to 6 us more, once for every product of one input). Diagnostic
+/// figures of `card::the_tiled_products_time_at_a_prompt_pass`. The product is bound by the L2's bytes: a block
+/// reads each weight row once for its tokens and each token once for its rows, so a larger block reads less, and the
+/// fewer blocks a narrow product has, the fewer multiprocessors run its `mma` chains.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TiledBlock {
+    /// 32 weight rows by 16 tokens: a warp one tile by one group.
+    Rows32Tokens16,
+    /// 32 weight rows by 32 tokens: a warp one tile by two groups.
+    Rows32Tokens32,
+    /// 64 weight rows by 64 tokens: a warp two tiles by four groups.
+    Rows64Tokens64,
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+impl TiledBlock {
+    pub const ALL: [Self; 3] = [
+        Self::Rows32Tokens16,
+        Self::Rows32Tokens32,
+        Self::Rows64Tokens64,
+    ];
+
+    /// The block a product of `n` weight rows takes (the measurements of the type's doc): the widest products (the
+    /// gated residual's `up`, `n` 8,192) the 64 x 64 block, the narrowest (the recurrence gates, `n` 32 or 64) the
+    /// 32 x 16 block, every other the 32 x 32 block. A function of the matrix alone, never of the rows.
+    #[must_use]
+    pub const fn of_rows(n: u32) -> Self {
+        if n >= 2048 {
+            Self::Rows64Tokens64
+        } else if n <= 64 {
+            Self::Rows32Tokens16
+        } else {
+            Self::Rows32Tokens32
+        }
+    }
+
+    /// Tiles of 16 rows a warp, groups of 8 tokens a warp, warps along the rows, warps along the tokens.
+    const fn warps(self) -> (usize, usize, u32, u32) {
+        match self {
+            Self::Rows32Tokens16 => (1, 1, 2, 2),
+            Self::Rows32Tokens32 => (1, 2, 2, 2),
+            Self::Rows64Tokens64 => (2, 4, 2, 2),
+        }
+    }
+
+    /// Weight rows a block computes.
+    #[must_use]
+    pub const fn rows(self) -> u32 {
+        let (wt, _, wr, _) = self.warps();
+        16 * wt as u32 * wr
+    }
+
+    /// Tokens a block computes.
+    #[must_use]
+    pub const fn tokens(self) -> u32 {
+        let (_, wg, _, wc) = self.warps();
+        8 * wg as u32 * wc
+    }
+
+    /// The dynamic shared memory of a block: [`TILED_STAGES`] chunks of its rows and tokens.
+    #[must_use]
+    pub const fn shared_bytes(self) -> u32 {
+        TILED_STAGES * (self.rows() + self.tokens()) * TILED_PITCH
+    }
+}
+
+/// The launch of [`bf16_gemm_tiled`] of `block` for `K`, `N` and `M`: block `(128, 1, 1)`, grid `(ceil(M / tokens),
+/// ceil(N / rows), 1)` (token blocks fastest), the dynamic shared memory of [`TiledBlock::shared_bytes`]; the shapes of
+/// [`launch_config`].
+///
+/// # Errors
+/// [`Bf16GemmShapeRefusal`] naming the violated part of the kernel's contract.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+pub(crate) fn launch_config_tiled(
+    k: u32,
+    n: u32,
+    m: u32,
+    block: TiledBlock,
+) -> Result<LaunchConfig, Bf16GemmShapeRefusal> {
+    let mut config = launch_config(k, n, m)?;
+    config.grid = [m.div_ceil(block.tokens()), n.div_ceil(block.rows()), 1];
+    config.dynamic_shared_bytes = block.shared_bytes();
+    Ok(config)
+}
+
+/// Builds `bf16_gemm_tiled_r{rows}_t{tokens}` for `target` and `block`: **the prompt form of [`bf16_gemm`], the same
+/// bits for every row**, over activations already rounded to BF16 (`x` BF16 rows `[M, K]`, [`round_rows_bf16`] of the
+/// `f32` rows, as for [`bf16_gemm_grouped`]); parameters `w`, `x`, `out`, `k`, `n`, `m` and the shape contract are
+/// [`bf16_gemm`]'s. A block of four warps, each `wt` tiles of 16 weight rows by `wg` groups of 8 tokens
+/// ([`TiledBlock`]), copies its weight rows and its tokens' rows 64 `k` at a time into a ring of [`TILED_STAGES`] chunks
+/// of shared memory (`cp.async`, three chunks in flight ahead of the products). Each thread then reads from shared
+/// memory what [`bf16_gemm`] reads from memory (its 32 bytes `16 t .. 16 t + 15` of each weight row and of each token of
+/// the chunk) and runs the same four `mma.m16n8k16` steps over them, so every output's accumulator is the same chain
+/// over the same operands in the same order: a weight row is still row `g` or `g + 8` of a tile that starts at a
+/// multiple of 16, a token column `g` of a group that starts at a multiple of 8, and the activations are rounded by the
+/// same `cvt.rn.bf16x2.f32`. Launch [`launch_config_tiled`].
+///
+/// # Errors
+/// Only a builder error.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))] // the engine that runs it is Linux and Windows only
+#[allow(clippy::too_many_lines)]
+pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKernel, EmitError> {
+    let (wt, wg, wr, wc) = block.warps();
+    let threads = 32 * wr * wc;
+    let (tn, tm) = (block.rows(), block.tokens());
+    let stages = TILED_STAGES;
+    let stage = (tn + tm) * TILED_PITCH;
+    let x_area = tn * TILED_PITCH;
+    let mut k = KernelBuilder::new(target, &format!("bf16_gemm_tiled_r{tn}_t{tm}"))?;
+    k.exact_block([threads, 1, 1])?;
+    k.shared(0, block.shared_bytes());
+    for name in ["w", "x", "out"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    for name in ["k", "n", "m"] {
+        k.param(name, ArgKind::U32)?;
+    }
+    let (w, x, out) = (k.ld_param("w")?, k.ld_param("x")?, k.ld_param("out")?);
+    let (kk, n, m) = (k.ld_param("k")?, k.ld_param("n")?, k.ld_param("m")?);
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let p = |k: &mut KernelBuilder| k.reg(RegClass::Pred);
+    let fr = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+
+    let (tid, wid, g, t, wri, wci, row0, tok0, steps, sbase, last_row, one_less) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (q32, at, issued, put, cur) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (ahead, wrap) = (p(&mut k), p(&mut k));
+    let wide = rd(&mut k);
+    k.line(format!("mov.u32 {tid}, %tid.x;"));
+    k.line(format!("shr.u32 {wid}, {tid}, 5;"));
+    k.line(format!("shr.u32 {g}, {tid}, 2;"));
+    k.line(format!("and.b32 {g}, {g}, 7;"));
+    k.line(format!("and.b32 {t}, {tid}, 3;"));
+    k.line(format!("rem.u32 {wri}, {wid}, {wr};"));
+    k.line(format!("div.u32 {wci}, {wid}, {wr};"));
+    // token blocks fastest across the grid (as `bf16_gemm`): the blocks that read one block of weight rows run together
+    k.line(format!("mov.u32 {row0}, %ctaid.y;"));
+    k.line(format!("mul.lo.u32 {row0}, {row0}, {tn};"));
+    k.line(format!("mov.u32 {tok0}, %ctaid.x;"));
+    k.line(format!("mul.lo.u32 {tok0}, {tok0}, {tm};"));
+    k.line(format!("shr.u32 {steps}, {kk}, 6;"));
+    k.line(format!("mov.u32 {sbase}, smem;"));
+    k.line(format!("sub.u32 {last_row}, {n}, 1;"));
+    k.line(format!("sub.u32 {one_less}, {m}, 1;"));
+
+    // A thread's copies: piece q of the weight rows (row q / 8, its 16 bytes q % 8 of the chunk's 128), clamped to the
+    // last row, and of the tokens (token q / 8 the same), clamped to the last token (their outputs are not stored); each
+    // the global address of the next chunk to copy and its place in a stage.
+    let mut pieces: Vec<(Reg, Reg)> = Vec::new();
+    for (base, count, first, last, area) in
+        [(w, tn, row0, last_row, 0), (x, tm, tok0, one_less, x_area)]
+    {
+        for s in 0..8 * count / threads {
+            let (ptr, place) = (rd(&mut k), r(&mut k));
+            k.line(format!("add.u32 {q32}, {tid}, {};", threads * s));
+            k.line(format!("shr.u32 {at}, {q32}, 3;"));
+            k.line(format!("mad.lo.u32 {place}, {at}, {TILED_PITCH}, {sbase};"));
+            if area > 0 {
+                k.line(format!("add.u32 {place}, {place}, {area};"));
+            }
+            k.line(format!("add.u32 {at}, {at}, {first};"));
+            k.line(format!("min.u32 {at}, {at}, {last};"));
+            k.line(format!("mul.wide.u32 {wide}, {at}, {kk};"));
+            k.line(format!("shl.b64 {wide}, {wide}, 1;"));
+            k.line(format!("add.u64 {ptr}, {base}, {wide};"));
+            k.line(format!("and.b32 {at}, {q32}, 7;"));
+            k.line(format!("mad.wide.u32 {ptr}, {at}, 16, {ptr};"));
+            k.line(format!("mad.lo.u32 {place}, {at}, 16, {place};"));
+            pieces.push((ptr, place));
+        }
+    }
+    // Copies the next chunk (where one is left) into the stage at `put` and moves on; one commit group either way.
+    let issue = |k: &mut KernelBuilder| {
+        k.line(format!("setp.lt.u32 {ahead}, {issued}, {steps};"));
+        for &(ptr, place) in &pieces {
+            k.line(format!("add.u32 {at}, {put}, {place};"));
+            k.line(format!(
+                "@{ahead} cp.async.cg.shared.global [{at}], [{ptr}], 16;"
+            ));
+            k.line(format!("@{ahead} add.u64 {ptr}, {ptr}, 128;"));
+        }
+        k.line("cp.async.commit_group;");
+        k.line(format!("add.u32 {issued}, {issued}, 1;"));
+        k.line(format!("add.u32 {put}, {put}, {stage};"));
+        k.line(format!("setp.eq.u32 {wrap}, {put}, {};", stages * stage));
+        k.line(format!("@{wrap} mov.u32 {put}, 0;"));
+    };
+
+    // The fragments' shared addresses in a stage: tile i's row g (row g + 8 is 8 pitches on), group q's token g, each
+    // at this thread's 32 bytes.
+    let mut a_at = Vec::new();
+    for i in 0..wt {
+        let a = r(&mut k);
+        k.line(format!("mad.lo.u32 {a}, {wri}, {}, {g};", 16 * wt));
+        k.line(format!("add.u32 {a}, {a}, {};", 16 * i));
+        k.line(format!("mad.lo.u32 {a}, {a}, {TILED_PITCH}, {sbase};"));
+        k.line(format!("mad.lo.u32 {a}, {t}, 32, {a};"));
+        a_at.push(a);
+    }
+    let mut b_at = Vec::new();
+    for q in 0..wg {
+        let b = r(&mut k);
+        k.line(format!("mad.lo.u32 {b}, {wci}, {}, {g};", 8 * wg));
+        k.line(format!("add.u32 {b}, {b}, {};", 8 * q));
+        k.line(format!("mad.lo.u32 {b}, {b}, {TILED_PITCH}, {sbase};"));
+        k.line(format!("mad.lo.u32 {b}, {t}, 32, {b};"));
+        b_at.push(b);
+    }
+    let c: Vec<Vec<[Reg; 4]>> = (0..wg)
+        .map(|_| {
+            (0..wt)
+                .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+                .collect()
+        })
+        .collect();
+    for acc in c.iter().flatten() {
+        for reg in acc {
+            k.line(format!("mov.b32 {reg}, 0f00000000;"));
+        }
+    }
+    // tile i: rows g and g + 8, group q: token g; eight words each, word j the BF16 pair of elements 2 j, 2 j + 1 of the
+    // thread's sixteen
+    let a_words: Vec<[[Reg; 8]; 2]> = (0..wt)
+        .map(|_| {
+            [
+                std::array::from_fn(|_| r(&mut k)),
+                std::array::from_fn(|_| r(&mut k)),
+            ]
+        })
+        .collect();
+    let b_words: Vec<[Reg; 8]> = (0..wg)
+        .map(|_| std::array::from_fn(|_| r(&mut k)))
+        .collect();
+    let (a_cur, b_cur) = (r(&mut k), r(&mut k));
+
+    k.line(format!("mov.u32 {issued}, 0;"));
+    k.line(format!("mov.u32 {put}, 0;"));
+    k.line(format!("mov.u32 {cur}, 0;"));
+    for _ in 0..stages - 1 {
+        issue(&mut k);
+    }
+    k.label("CHUNK")?;
+    // the chunk at `cur` has landed for every thread, and every thread is done with the stage the next copy takes
+    k.line(format!("cp.async.wait_group {};", stages - 2));
+    k.line("bar.sync 0;");
+    issue(&mut k);
+    let quad = |k: &mut KernelBuilder, regs: &[Reg], at: Reg, offset: u32| {
+        k.line(format!(
+            "ld.shared.v4.u32 {{{}, {}, {}, {}}}, [{at}+{offset}];",
+            regs[0], regs[1], regs[2], regs[3]
+        ));
+    };
+    for (rows, &a) in a_words.iter().zip(&a_at) {
+        k.line(format!("add.u32 {a_cur}, {a}, {cur};"));
+        for (half, row) in rows.iter().enumerate() {
+            let offset = 8 * TILED_PITCH * half as u32;
+            quad(&mut k, &row[..4], a_cur, offset);
+            quad(&mut k, &row[4..], a_cur, offset + 16);
+        }
+    }
+    for (token, &b) in b_words.iter().zip(&b_at) {
+        k.line(format!("add.u32 {b_cur}, {b}, {cur};"));
+        quad(&mut k, &token[..4], b_cur, x_area);
+        quad(&mut k, &token[4..], b_cur, x_area + 16);
+    }
+    // step s: elements 4 s .. 4 s + 3 of the thread's sixteen, the words 2 s, 2 s + 1 of each row and token
+    for (q, token) in b_words.iter().enumerate() {
+        for s in 0..4 {
+            let b = [token[2 * s], token[2 * s + 1]];
+            for (i, rows) in a_words.iter().enumerate() {
+                let a = [
+                    rows[0][2 * s],
+                    rows[1][2 * s],
+                    rows[0][2 * s + 1],
+                    rows[1][2 * s + 1],
+                ];
+                k.mma_bf16_m16n8k16(c[q][i], a, b)?;
+            }
+        }
+    }
+    k.line(format!("add.u32 {cur}, {cur}, {stage};"));
+    k.line(format!("setp.eq.u32 {wrap}, {cur}, {};", stages * stage));
+    k.line(format!("@{wrap} mov.u32 {cur}, 0;"));
+    k.line(format!("sub.u32 {steps}, {steps}, 1;"));
+    k.line(format!("sub.u32 {issued}, {issued}, 1;"));
+    k.line(format!("setp.ne.u32 {ahead}, {steps}, 0;"));
+    k.line(format!("@{ahead} bra CHUNK;"));
+
+    // out[token][row]: c0, c1 row g, tokens 2 t, 2 t + 1; c2, c3 row g + 8 of each tile.
+    let (tk0, tk1, row, idx) = (r(&mut k), r(&mut k), r(&mut k), r(&mut k));
+    let (ok0, ok1, row_ok, store0, store1) =
+        (p(&mut k), p(&mut k), p(&mut k), p(&mut k), p(&mut k));
+    let addr = rd(&mut k);
+    for (q, accs) in c.iter().enumerate() {
+        k.line(format!("mad.lo.u32 {tk0}, {wci}, {}, {tok0};", 8 * wg));
+        k.line(format!("add.u32 {tk0}, {tk0}, {};", 8 * q));
+        k.line(format!("mad.lo.u32 {tk0}, {t}, 2, {tk0};"));
+        k.line(format!("add.u32 {tk1}, {tk0}, 1;"));
+        k.line(format!("setp.lt.u32 {ok0}, {tk0}, {m};"));
+        k.line(format!("setp.lt.u32 {ok1}, {tk1}, {m};"));
+        for (i, acc) in accs.iter().enumerate() {
+            for (half, (v0, v1)) in [(acc[0], acc[1]), (acc[2], acc[3])].into_iter().enumerate() {
+                k.line(format!("mad.lo.u32 {row}, {wri}, {}, {row0};", 16 * wt));
+                k.line(format!("add.u32 {row}, {row}, {};", 16 * i + 8 * half));
+                k.line(format!("add.u32 {row}, {row}, {g};"));
+                k.line(format!("setp.lt.u32 {row_ok}, {row}, {n};"));
+                k.line(format!("and.pred {store0}, {row_ok}, {ok0};"));
+                k.line(format!("and.pred {store1}, {row_ok}, {ok1};"));
+                for (value, token, store) in [(v0, tk0, store0), (v1, tk1, store1)] {
+                    k.line(format!("mad.lo.u32 {idx}, {token}, {n}, {row};"));
+                    k.line(format!("mad.wide.u32 {addr}, {idx}, 4, {out};"));
+                    k.line(format!("@{store} st.global.f32 [{addr}], {value};"));
+                }
+            }
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
 /// Why a shape is refused before any driver call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bf16GemmShapeRefusal {
@@ -638,6 +984,69 @@ mod tests {
         assert_eq!(round_rows_launch_config(0), None);
     }
 
+    /// The tiled prompt product builds for every target and block with `bf16_gemm`'s parameters, runs the same `mma`
+    /// and rounds nothing (its activations are rounded already), and launches over the pass's tokens and the rows.
+    #[test]
+    fn the_tiled_product_builds_with_its_names_and_launch_shapes() {
+        for target in [Target::Sm86, Target::Sm89, Target::Sm121a] {
+            for block in TiledBlock::ALL {
+                let kernel = bf16_gemm_tiled(target, block).unwrap();
+                assert_eq!(
+                    kernel.descriptor.name,
+                    format!("bf16_gemm_tiled_r{}_t{}", block.rows(), block.tokens())
+                );
+                let names: Vec<&str> = kernel
+                    .descriptor
+                    .args
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect();
+                assert_eq!(names, ["w", "x", "out", "k", "n", "m"]);
+                assert_eq!(kernel.descriptor.bounds.exact_block, Some([128, 1, 1]));
+                assert_eq!(
+                    kernel.descriptor.bounds.max_dynamic_shared_bytes,
+                    block.shared_bytes()
+                );
+                assert_eq!(kernel.descriptor.bounds.max_local_bytes, 0);
+                let text = kernel.image.text();
+                let (wt, wg, _, _) = block.warps();
+                assert_eq!(
+                    text.matches("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+                        .count(),
+                    4 * wt * wg
+                );
+                assert!(!text.contains("cvt.rn.bf16x2.f32"));
+                assert!(text.contains("cp.async.cg.shared.global"));
+            }
+        }
+        assert_eq!(TiledBlock::of_rows(272), TiledBlock::Rows32Tokens32);
+        assert_eq!(TiledBlock::of_rows(512), TiledBlock::Rows32Tokens32);
+        assert_eq!(TiledBlock::of_rows(128), TiledBlock::Rows32Tokens32);
+        assert_eq!(TiledBlock::of_rows(8192), TiledBlock::Rows64Tokens64);
+        assert_eq!(TiledBlock::of_rows(32), TiledBlock::Rows32Tokens16);
+        let c = launch_config_tiled(2048, 512, 128, TiledBlock::Rows32Tokens32).unwrap();
+        assert_eq!(c.grid, [4, 16, 1]);
+        assert_eq!(c.block, [128, 1, 1]);
+        assert_eq!(c.dynamic_shared_bytes, 4 * 64 * 144);
+        let c = launch_config_tiled(256, 8192, 129, TiledBlock::Rows64Tokens64).unwrap();
+        assert_eq!(c.grid, [3, 128, 1]);
+        assert_eq!(c.dynamic_shared_bytes, 4 * 128 * 144);
+        assert_eq!(
+            launch_config_tiled(8192, 272, 1, TiledBlock::Rows32Tokens16)
+                .unwrap()
+                .grid,
+            [1, 9, 1]
+        );
+        assert_eq!(
+            launch_config_tiled(100, 16, 1, TiledBlock::Rows32Tokens32),
+            Err(Bf16GemmShapeRefusal::KNotAMultipleOf64(100))
+        );
+        assert_eq!(
+            launch_config_tiled(64, 16, 0, TiledBlock::Rows32Tokens32),
+            Err(Bf16GemmShapeRefusal::NoTokens)
+        );
+    }
+
     #[test]
     fn bf16_rounding_is_to_nearest_even() {
         assert_eq!(f32_to_bf16_bits(1.0), 0x3f80);
@@ -645,5 +1054,272 @@ mod tests {
         assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3f81_8000)), 0x3f82); // tie to even (up)
         assert_eq!(f32_to_bf16_bits(f32::from_bits(0x3f80_8001)), 0x3f81);
         assert!(f32::from_bits(u32::from(f32_to_bf16_bits(f32::NAN)) << 16).is_nan());
+    }
+}
+
+/// **Card tests**: [`bf16_gemm_tiled`] of every block over [`round_rows_bf16`]'s activations against [`bf16_gemm`] bit
+/// for bit. Run: `cargo test --release -p tenta-backend-nvidia --features nvidia --lib bf16_gemm::card -- --ignored
+/// --nocapture --test-threads=1`.
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod card {
+    use super::*;
+    use crate::driver::{Arg, Card, DeviceBuffer, Driver, Function};
+    use crate::engine::load_kernel;
+    use std::sync::Arc;
+
+    /// The Stream engine's products: the QSA indexer's (`k` 2,048 to 512 and 128), the gated residual's
+    /// `down_inject` (8,192 to 260 rows padded to 272) and `up` (256 to 8,192), the recurrence gates (2,048 to 32).
+    const SHAPES: [(u32, u32); 5] = [
+        (2048, 512),
+        (2048, 128),
+        (8192, 272),
+        (256, 8192),
+        (2048, 32),
+    ];
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn unit(&mut self, scale: f32) -> f32 {
+            ((self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+        }
+    }
+
+    fn upload(card: &Arc<Card>, bytes: &[u8]) -> DeviceBuffer {
+        let buffer = card.alloc(bytes.len().max(16)).expect("alloc");
+        buffer.write(bytes).expect("write");
+        buffer
+    }
+
+    fn read(buffer: &DeviceBuffer, bytes: usize) -> Vec<u8> {
+        let mut out = vec![0u8; bytes];
+        buffer.read(&mut out).expect("read");
+        out
+    }
+
+    /// `m` rows of `k` activations, from the third row on holding zeros, huge values, subnormals, infinities and NaNs.
+    fn activations(m: usize, k: usize, rng: &mut Rng) -> Vec<f32> {
+        let mut x: Vec<f32> = (0..m * k).map(|_| rng.unit(2.0)).collect();
+        if m > 2 {
+            let row = &mut x[2 * k..3 * k];
+            row[..64].fill(0.0);
+            row[64] = 3.0e38;
+            row[65] = -3.0e38;
+            row[66] = f32::from_bits(1);
+            row[67] = -f32::from_bits(0x0040_0000);
+            row[68] = f32::INFINITY;
+        }
+        if m > 4 {
+            x[4 * k + 129] = f32::NAN;
+        }
+        x
+    }
+
+    struct Kernels {
+        plain: Function,
+        round: Function,
+        tiled: Vec<(TiledBlock, Function)>,
+    }
+
+    fn kernels(card: &Arc<Card>, keep: &mut Vec<Arc<crate::driver::LoadedModule>>) -> Kernels {
+        let t = crate::engine::target_of(card).expect("a served card");
+        Kernels {
+            plain: load_kernel(card, bf16_gemm(t).unwrap(), keep).unwrap(),
+            round: load_kernel(card, round_rows_bf16(t).unwrap(), keep).unwrap(),
+            tiled: TiledBlock::ALL
+                .iter()
+                .map(|&b| {
+                    (
+                        b,
+                        load_kernel(card, bf16_gemm_tiled(t, b).unwrap(), keep).unwrap(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    impl Kernels {
+        fn plain(
+            &self,
+            w: &DeviceBuffer,
+            x: &DeviceBuffer,
+            out: &DeviceBuffer,
+            (k, n): (u32, u32),
+            m: u32,
+        ) {
+            let c = launch_config(k, n, m).unwrap();
+            self.plain
+                .launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[
+                        Arg::Ptr(w),
+                        Arg::Ptr(x),
+                        Arg::Ptr(out),
+                        Arg::U32(k),
+                        Arg::U32(n),
+                        Arg::U32(m),
+                    ],
+                    None,
+                )
+                .unwrap();
+        }
+
+        fn round(&self, x: &DeviceBuffer, xh: &DeviceBuffer, k: u32, m: u32) {
+            let pairs = m * k / 2;
+            let c = round_rows_launch_config(pairs).unwrap();
+            self.round
+                .launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &[Arg::Ptr(x), Arg::Ptr(xh), Arg::U32(pairs)],
+                    None,
+                )
+                .unwrap();
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn tiled(
+            &self,
+            block: TiledBlock,
+            w: &DeviceBuffer,
+            xh: &DeviceBuffer,
+            out: &DeviceBuffer,
+            (k, n): (u32, u32),
+            m: u32,
+        ) {
+            let f = &self.tiled.iter().find(|(b, _)| *b == block).unwrap().1;
+            let c = launch_config_tiled(k, n, m, block).unwrap();
+            f.launch(
+                c.grid,
+                c.block,
+                c.dynamic_shared_bytes,
+                &[
+                    Arg::Ptr(w),
+                    Arg::Ptr(xh),
+                    Arg::Ptr(out),
+                    Arg::U32(k),
+                    Arg::U32(n),
+                    Arg::U32(m),
+                ],
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    /// Every block of the tiled product answers `bf16_gemm`'s outputs bit for bit at 1, 8, 9, 128 and 1,000 rows over
+    /// every product of the Stream engine, activations holding zeros, huge values, subnormals, infinities and NaNs.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_tiled_product_is_the_plain_products_bits_at_every_row_count() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let mut keep = Vec::new();
+        let ks = kernels(&card, &mut keep);
+        let mut rng = Rng(0xbf16_7113_d000_0001);
+        for (k, n) in SHAPES {
+            let w: Vec<u8> = (0..(k * n) as usize)
+                .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
+                .collect();
+            let wb = upload(&card, &w);
+            for m in [1u32, 8, 9, 128, 1000] {
+                let x = activations(m as usize, k as usize, &mut rng);
+                let xb = upload(
+                    &card,
+                    &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                );
+                let xh = card.alloc((m * k * 2) as usize).expect("alloc");
+                let bytes = (m * n * 4) as usize;
+                let (want, got) = (card.alloc(bytes).unwrap(), card.alloc(bytes).unwrap());
+                want.fill(0x5a).unwrap();
+                ks.plain(&wb, &xb, &want, (k, n), m);
+                ks.round(&xb, &xh, k, m);
+                card.synchronize().unwrap();
+                let want = read(&want, bytes);
+                for block in TiledBlock::ALL {
+                    got.fill(0xa5).unwrap();
+                    ks.tiled(block, &wb, &xh, &got, (k, n), m);
+                    card.synchronize().unwrap();
+                    let got = read(&got, bytes);
+                    let differ = want
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(got.as_chunks::<4>().0)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert_eq!(differ, 0, "k={k} n={n} m={m} {block:?}: outputs differ");
+                }
+                let nan = want
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|c| f32::from_le_bytes(**c).is_nan())
+                    .count();
+                eprintln!("k={k} n={n} m={m}: every block bit-identical ({nan} NaN outputs)");
+            }
+        }
+    }
+
+    /// **Diagnostic**: each product of a 128-row pass, `bf16_gemm` against the rounding and every block of the tiled
+    /// product (weights and activations in L2), and the kernels' registers.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn the_tiled_products_time_at_a_prompt_pass() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let mut keep = Vec::new();
+        let ks = kernels(&card, &mut keep);
+        let m = 128u32;
+        let mut rng = Rng(0x7135_0000_0000_0007);
+        let time = |f: &dyn Fn()| {
+            for _ in 0..10 {
+                f();
+            }
+            card.synchronize().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..500 {
+                f();
+            }
+            card.synchronize().unwrap();
+            start.elapsed().as_secs_f64() * 1e6 / 500.0
+        };
+        for (k, n) in SHAPES {
+            let w: Vec<u8> = (0..(k * n) as usize)
+                .flat_map(|_| f32_to_bf16_bits(rng.unit(0.5)).to_le_bytes())
+                .collect();
+            let wb = upload(&card, &w);
+            let x = activations(m as usize, k as usize, &mut rng);
+            let xb = upload(
+                &card,
+                &x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+            );
+            let xh = card.alloc((m * k * 2) as usize).unwrap();
+            let out = card.alloc((m * n * 4) as usize).unwrap();
+            let plain = time(&|| ks.plain(&wb, &xb, &out, (k, n), m));
+            let round = time(&|| ks.round(&xb, &xh, k, m));
+            let mut line =
+                format!("k={k} n={n} m={m}: bf16_gemm {plain:.1} us, round {round:.1} us");
+            for block in TiledBlock::ALL {
+                let us = time(&|| ks.tiled(block, &wb, &xh, &out, (k, n), m));
+                let chosen = if TiledBlock::of_rows(n) == block {
+                    " (chosen)"
+                } else {
+                    ""
+                };
+                line += &format!(", {}x{} {us:.1}{chosen}", block.rows(), block.tokens());
+            }
+            eprintln!("diagnostic: {line}");
+        }
+        eprintln!("bf16_gemm {:?}", ks.plain.attributes().unwrap());
+        for (block, f) in &ks.tiled {
+            eprintln!("{block:?} {:?}", f.attributes().unwrap());
+        }
     }
 }

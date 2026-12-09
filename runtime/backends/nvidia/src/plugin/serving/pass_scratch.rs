@@ -252,6 +252,72 @@ impl<E: StepEngine> ServedModel<E> {
         Ok(freed > 0)
     }
 
+    /// **Maps the staging windows for a seat promised past the card** (ADR-0069 amendment of 2026-12-09), a record of `P`
+    /// beside the blocks: taken in the room beside the promises' hold, the free top extents of the pool given back for
+    /// them once where the budget lacks it. Nothing taken where it still lacks it: the seat's passes read the store in
+    /// place, as before, and the start line says so.
+    ///
+    /// # Errors
+    /// A device refusal that is not for room.
+    pub(crate) fn take_staging_windows(&mut self) -> NvidiaResult<()> {
+        let bytes = self.engine.staging_windows_bytes();
+        if bytes == 0 || self.engine.staging_windows_mapped() > 0 {
+            return Ok(());
+        }
+        let slack = self.engine.one_budget_fixed_slack();
+        let account = self
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.account.clone());
+        for asked in 0..2 {
+            let mut failed = None;
+            let engine = &mut self.engine;
+            let mapped = crate::engine::take_ring_room(account.as_deref(), bytes, slack, || {
+                match engine.map_staging_windows() {
+                    Ok(mapped) => mapped,
+                    Err(error) => {
+                        failed = Some(error);
+                        false
+                    }
+                }
+            });
+            if let Some(error) = failed {
+                return Err(NvidiaRefusal::NotComputed(error.0));
+            }
+            if mapped {
+                return Ok(());
+            }
+            if asked == 0 && self.seats.in_extents() {
+                let in_flight = self.pool_in_flight();
+                let mut device = self.engine.pool_device(in_flight);
+                self.seats
+                    .shared_mut()
+                    .give_back_kv_for(&mut device, bytes, 0, true)?;
+            }
+        }
+        eprintln!(
+            "tenta-backend-nvidia staged_pass=in-place reason=no-room-for-the-windows bytes={bytes}"
+        );
+        Ok(())
+    }
+
+    /// **The staging windows go back to `P` where no seat is promised past the card any more** (asked at a word's start,
+    /// before its promise).
+    ///
+    /// # Errors
+    /// A driver refusal of the unmap's wait.
+    pub(crate) fn settle_staging_windows(&mut self) -> NvidiaResult<()> {
+        if self.engine.staging_windows_mapped() == 0
+            || (0..self.taken.len()).any(|seat| self.seats.promised_past_the_card(seat))
+        {
+            return Ok(());
+        }
+        self.engine
+            .unmap_staging_windows()
+            .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
+        Ok(())
+    }
+
     /// **The bytes of the pass scratch's spare** (mapped, no seat leaning on it): room a room road gives back on demand.
     pub(crate) fn pass_scratch_spare_bytes(&self) -> u64 {
         self.scratch

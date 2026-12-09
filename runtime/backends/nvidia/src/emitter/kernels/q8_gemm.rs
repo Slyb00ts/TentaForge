@@ -1509,3 +1509,105 @@ mod tests {
         assert!(q8_gemm_s8_encoder(Target::Sm86, 32).is_err());
     }
 }
+
+/// The tiled prompt product against the grouped one on the card: the engines choose one by a step's rows, so this
+/// permanent test holds the choice to one answer.
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod card {
+    use super::*;
+    use crate::driver::{Arg, Driver};
+    use crate::engine::load_kernel;
+
+    fn noise(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// **`q8_gemm_s8_tiled` (three and four stages) answers `q8_gemm_s8`'s bits** (eight groups, the grouped product
+    /// the engines take past one group of tokens) at every row count the tiled road takes, over the Stream and dense
+    /// engines' shapes, the scales spread over several binades and some zero.
+    #[test]
+    #[ignore = "runs on an NVIDIA card"]
+    fn the_tiled_product_answers_the_grouped_products_bits() {
+        let card = Driver::load().expect("driver").open(0).expect("card 0");
+        let target = crate::engine::target_of(&card).expect("a served card");
+        let mut keep = Vec::new();
+        let grouped =
+            load_kernel(&card, q8_gemm_s8(target, 8).unwrap(), &mut keep).expect("grouped");
+        let tiled = [
+            load_kernel(&card, q8_gemm_s8_tiled(target).unwrap(), &mut keep).expect("tiled"),
+            load_kernel(
+                &card,
+                q8_gemm_s8_tiled_stages(target, 4).unwrap(),
+                &mut keep,
+            )
+            .expect("tiled, four stages"),
+        ];
+        let up = |bytes: &[u8]| {
+            let b = card.alloc(bytes.len().max(16)).expect("alloc");
+            b.write(bytes).expect("write");
+            b
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for (k, n) in [(2048_u32, 512_u32), (2048, 8192), (4096, 2048), (512, 2048)] {
+            let codes: Vec<u8> = (0..k * n).map(|_| noise(&mut seed) as u8).collect();
+            let scale = |seed: &mut u64| {
+                let r = noise(seed);
+                if r.is_multiple_of(17) {
+                    0.0_f32
+                } else {
+                    ((r >> 11) as f32 / (1u64 << 53) as f32 + 0.5) * 2f32.powi((r % 9) as i32 - 6)
+                }
+            };
+            let w_scales: Vec<u8> = (0..n * k / 32)
+                .flat_map(|_| scale(&mut seed).to_le_bytes())
+                .collect();
+            let (w_codes, w_scales) = (up(&codes), up(&w_scales));
+            for m in [9_u32, 16, 63, 64, 65, 100, 128] {
+                let x_codes: Vec<u8> = (0..m * k).map(|_| noise(&mut seed) as u8).collect();
+                let x_scales: Vec<u8> = (0..m * k / 32)
+                    .flat_map(|_| scale(&mut seed).to_le_bytes())
+                    .collect();
+                let (x_codes, x_scales) = (up(&x_codes), up(&x_scales));
+                let run = |kernel: &crate::driver::Function, c: LaunchConfig| {
+                    let out = card.alloc((m * n * 4) as usize).expect("alloc");
+                    kernel
+                        .launch(
+                            c.grid,
+                            c.block,
+                            c.dynamic_shared_bytes,
+                            &[
+                                Arg::Ptr(&w_codes),
+                                Arg::Ptr(&w_scales),
+                                Arg::Ptr(&x_codes),
+                                Arg::Ptr(&x_scales),
+                                Arg::Ptr(&out),
+                                Arg::U32(k),
+                                Arg::U32(n),
+                                Arg::U32(m),
+                            ],
+                            None,
+                        )
+                        .expect("launch");
+                    card.synchronize().expect("sync");
+                    let mut bytes = vec![0_u8; (m * n * 4) as usize];
+                    out.read(&mut bytes).expect("read");
+                    bytes
+                };
+                let want = run(&grouped, gemm_launch_config(k, n, m, 8).unwrap());
+                for (kernel, stages) in tiled.iter().zip([TILED_STAGES_OF_PLAIN, 4]) {
+                    let got = run(kernel, tiled_stages_launch_config(k, n, m, stages).unwrap());
+                    assert!(
+                        got == want,
+                        "k {k} n {n} m {m}: the tiled product of {stages} stages differs from the grouped"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The stages of [`q8_gemm_s8_tiled`]'s ring.
+    const TILED_STAGES_OF_PLAIN: u32 = crate::emitter::kernels::mxfp4_gemm::TILED_STAGES;
+}

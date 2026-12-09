@@ -700,6 +700,9 @@ pub struct BlockTable {
     /// ascending order: a seat's lanes that are not rings, where the seat's whole need passes the card's range
     /// ([`Self::reserve_together`]); for the life of their promise. Empty on every other table.
     past_card: Vec<usize>,
+    /// **The card blocks the last refusal of [`Self::the_cache_before_the_store`] counted**: asked again with no fewer,
+    /// the host's road gave nothing (a handle pinned, or none it may drop), and the seat is promised the store.
+    cache_refused: Option<usize>,
     /// **The most blocks the pool's budget can ever back on the card**, said with
     /// [`Self::hold_the_store_for_one_region`]: what "the card" is to that rule. A table may
     /// address far more than its budget backs (the Apple GPU's is its whole addressable range,
@@ -1135,6 +1138,7 @@ impl BlockTable {
             store_is_the_tier: false,
             card_only: false,
             past_card: Vec::new(),
+            cache_refused: None,
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
             tiered: None,
@@ -1496,6 +1500,7 @@ impl BlockTable {
             store_is_the_tier: false,
             card_only: false,
             past_card: Vec::new(),
+            cache_refused: None,
             tier_card_blocks: 0,
             tier_floor_blocks: 0,
             tiered: None,
@@ -2355,11 +2360,15 @@ impl BlockTable {
         // **on a table that promises from the card, a region past the card is promised the store** (ADR-0069 amendment
         // of 2026-12-08): decided here for a region promised alone, by its seat where several are promised as one
         // ([`Self::reserve_together`]), for the life of its promise
-        let past = self.card_only
-            && needed != 0
-            && (self.past_card.binary_search(&index).is_ok()
-                || (decides && needed > self.card_blocks()));
         let was_past = self.past_card.binary_search(&index).is_ok();
+        let past =
+            self.card_only && needed != 0 && (was_past || (decides && needed > self.card_blocks()));
+        if past
+            && !was_past
+            && let Some(refusal) = self.the_cache_before_the_store()
+        {
+            return Err(refusal);
+        }
         self.set_past_card(index, past);
         // **one region whose own need passes the card and the store together is staged**
         // (decision 8; only on a table with a stage window, one at a time, for the life of its
@@ -2574,13 +2583,19 @@ impl BlockTable {
         // **decided once a seat** (the review of 2026-12-08): a seat promised past the card stays so until its release,
         // whatever its later promises ask, so a lowered ring word never puts its full lanes, their store blocks and their
         // stage back under the card's rule, and a seat near the boundary is not read again at every promise
+        let promised_past = needs.iter().any(|&(index, needed, ring)| {
+            needed != 0 && !ring && self.past_card.binary_search(&index).is_ok()
+        });
         let past = self.card_only && {
             let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
-            let promised_past = needs.iter().any(|&(index, needed, ring)| {
-                needed != 0 && !ring && self.past_card.binary_search(&index).is_ok()
-            });
             promised_past || need > self.card_blocks()
         };
+        if past
+            && !promised_past
+            && let Some(refusal) = self.the_cache_before_the_store()
+        {
+            return Err(refusal);
+        }
         if self.card_only {
             for &(index, needed, ring) in &needs {
                 self.set_past_card(index, past && needed != 0 && !ring);
@@ -2684,6 +2699,19 @@ impl BlockTable {
     /// What dropping every handle would give back to the free list. Counted, not stored.
     #[must_use]
     pub fn cached_only_blocks(&self) -> usize {
+        self.cached_only_where(|_, _| true)
+    }
+
+    /// **How many card blocks one prefix handle alone holds** (no row, one holder, not a store slot): the card blocks
+    /// the host's road gives back by dropping handles one by one (it drops a handle for the blocks it is the last holder
+    /// of, [`Self::last_held_of`]); a block two handles share is freed only once one of them is gone, and is counted then.
+    #[must_use]
+    pub fn cached_only_card_blocks(&self) -> usize {
+        self.cached_only_where(|physical, holders| holders == 1 && !self.is_store(physical))
+    }
+
+    /// The blocks only prefix handles hold, of those `counts` names by block and holders.
+    fn cached_only_where(&self, counts: impl Fn(u32, u32) -> bool) -> usize {
         if self.refs.is_empty() {
             return 0;
         }
@@ -2701,8 +2729,33 @@ impl BlockTable {
         self.refs
             .iter()
             .zip(&mapped)
-            .filter(|(holders, rows)| **holders > 0 && **rows == 0)
+            .enumerate()
+            .filter(|(physical, (holders, rows))| {
+                **holders > 0
+                    && **rows == 0
+                    && u32::try_from(*physical).is_ok_and(|physical| counts(physical, **holders))
+            })
             .count()
+    }
+
+    /// **A seat going past the card takes the cached prefixes' card blocks first** (the coordinator's ruling of
+    /// 2026-12-08; NVIDIA's Gemma 4 31B on one 3090: a 32K prompt went into the store while a cached 8K prefix held about
+    /// 760 of the card's 2,622 blocks, and every pass read the history those blocks would have held over the link): a
+    /// promise about to be decided past the card is refused while prefix handles alone hold card blocks, short by those
+    /// blocks, so the host's road gives them and asks again. `None` where no card block is one handle's alone, and where
+    /// the last refusal counted no more blocks than now (the road gave nothing: the seat takes the store, never waits for
+    /// a block no handle it may drop frees).
+    fn the_cache_before_the_store(&mut self) -> Option<CapacityRefusal> {
+        let cached = self.cached_only_card_blocks();
+        if cached == 0 || self.cache_refused.is_some_and(|refused| cached >= refused) {
+            self.cache_refused = None;
+            return None;
+        }
+        self.cache_refused = Some(cached);
+        Some(CapacityRefusal::PoolExhausted {
+            wanted: self.free.len() + cached,
+            free: self.free.len(),
+        })
     }
 
     /// **How many of `physical` this holder is the last holder of on the card**: the card blocks giving them back would
@@ -7614,6 +7667,98 @@ mod spill_tests {
         assert!(!table.promised_past_the_card(0));
         table.reserve_together(&first(48)).expect("seven blocks");
         assert!(!table.promised_past_the_card(0), "within the card");
+    }
+
+    /// **A seat going past the card takes the cached prefixes' card blocks first** (the coordinator's ruling of
+    /// 2026-12-08): an 8-block card beside 16 store slots, seat 0 (regions 0 to 2, region 2 a ring) maps four blocks of a
+    /// full lane, publishes them and releases, so a prefix handle alone holds four card blocks. Seat 1 asks nine blocks,
+    /// past the card: refused short by the four, nothing promised; the handle dropped (the host's road), it is promised
+    /// past the card. A seat within the card is promised beside the handle as before.
+    ///
+    /// **Mutation caught:** the seat promised past the card beside the cached blocks (its full lanes then spill while the
+    /// cache keeps card blocks).
+    #[test]
+    fn a_seat_past_the_card_takes_the_cached_blocks_first() {
+        let geometry = CacheGeometry::new(256, 6, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(16).expect("a store");
+        table.hold_ring_on_card(2).expect("a ring");
+        table.hold_ring_on_card(5).expect("a ring");
+        table.promise_the_store_past_the_card();
+        table
+            .reserve_together(&[(0, 64), (1, 0), (2, 16)])
+            .expect("five blocks within the card");
+        table.map_through(0, 64).expect("four blocks");
+        let handle = table.share(0, 4).expect("published");
+        table.release(0).expect("released");
+        table
+            .reserve_together(&[(0, 0), (1, 0), (2, 0)])
+            .expect("its promise given back");
+        assert_eq!(table.cached_only_card_blocks(), 4);
+        // within the card: a seat of two blocks beside the handle
+        table
+            .reserve_together(&[(3, 16), (4, 0), (5, 16)])
+            .expect("within the card");
+        table
+            .reserve_together(&[(3, 0), (4, 0), (5, 0)])
+            .expect("given back");
+        let past = [(3, 64), (4, 64), (5, 16)];
+        assert_eq!(
+            table.reserve_together(&past),
+            Err(CapacityRefusal::PoolExhausted {
+                wanted: table.free_blocks() + 4,
+                free: table.free_blocks()
+            }),
+            "short by the cached blocks"
+        );
+        assert!(!table.promised_past_the_card(3));
+        assert_eq!(table.promised(3), Ok(0), "nothing promised");
+        table.unshare(&handle).expect("the host's road");
+        table.reserve_together(&past).expect("past the card");
+        assert!(table.promised_past_the_card(3) && table.promised_past_the_card(4));
+    }
+
+    /// **The cache rule never holds a seat for blocks the host cannot free** (the review of 2026-12-09): two handles over
+    /// the same four card blocks free none of them alone, so a seat past the card is promised the store at once; one
+    /// handle the host does not drop (pinned) refuses the seat once, and asked again with nothing given the seat is
+    /// promised the store.
+    ///
+    /// **Mutation caught:** a block of two holders counted (the seat refused for blocks no single drop frees), or a
+    /// refusal repeated with nothing given (the seat waits for good).
+    #[test]
+    fn the_cache_rule_counts_only_blocks_one_drop_frees_and_never_repeats_itself() {
+        let geometry = CacheGeometry::new(256, 6, 8, 16).expect("a geometry");
+        let past = [(3, 64), (4, 64), (5, 16)];
+        for shared_twice in [true, false] {
+            let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+            table.add_store(16).expect("a store");
+            table.hold_ring_on_card(2).expect("a ring");
+            table.hold_ring_on_card(5).expect("a ring");
+            table.promise_the_store_past_the_card();
+            table
+                .reserve_together(&[(0, 64), (1, 0), (2, 16)])
+                .expect("within the card");
+            table.map_through(0, 64).expect("four blocks");
+            let _first = table.share(0, 4).expect("published");
+            let _second = shared_twice.then(|| table.share(0, 4).expect("published again"));
+            table.release(0).expect("released");
+            table
+                .reserve_together(&[(0, 0), (1, 0), (2, 0)])
+                .expect("given back");
+            if shared_twice {
+                assert_eq!(table.cached_only_card_blocks(), 0, "two holders a block");
+                table
+                    .reserve_together(&past)
+                    .expect("past the card at once");
+            } else {
+                assert_eq!(table.cached_only_card_blocks(), 4);
+                assert!(table.reserve_together(&past).is_err(), "refused once");
+                table
+                    .reserve_together(&past)
+                    .expect("nothing given: past the card");
+            }
+            assert!(table.promised_past_the_card(3));
+        }
     }
 
     /// **A lower limit holds the promises within the card to the card** (the review of 2026-12-08): on a table that

@@ -17,8 +17,11 @@
 //! hands them over; `tenta-schedule`'s routed order the `stream_group` kernel follows); this module holds the device
 //! side alone.
 //!
-//! **What it does not do yet** (TF-P02-140 F2a): the QSA layers' indexer (a step past
-//! [`StreamEngineShape::dense_attention_positions`] positions is refused by name), the MTP drafter and verification (F4), the
+//! **The QSA layers' indexer** (F2b, ADR-0068 §9) runs at every length: its pooled keys are a lane of each pool block, the
+//! open block's raw keys a ring of the seat's page, and every row's selection a mask the attention reads (`stream_qsa`,
+//! `pass_attention::selected_flash_decode`).
+//!
+//! **What it does not do yet**: the MTP drafter and verification (F4), the
 //! recurrent pages as records of `P` (they are a fixed count of pages, [`STREAM_STATE_PAGES`], priced in the working
 //! set), and the key/value pool's one-budget backing (it is allocated whole at the cut, the host holding it by
 //! `hold_fixed_under_budget`).
@@ -32,9 +35,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::driver::{Card, DeviceBuffer, Function, LoadedModule, Stream};
 use crate::emitter::kernels::{
-    attention_prep, bf16_gemm, delta_group, elementwise, greedy_pick, kquant_gemm,
-    paged_flash_decode, paged_flash_split, q8_gemm, recurrence, rotary, stream_ngram,
-    stream_residual, stream_routed,
+    attention_prep, bf16_gemm, delta_group, elementwise, greedy_pick, kquant_gemm, q8_gemm,
+    recurrence, rotary, stream_ngram, stream_qsa, stream_residual, stream_routed,
 };
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{
@@ -53,6 +55,12 @@ type R<T> = Result<T, EngineError>;
 /// windows and n-gram history, about 67 MB for Qwen4-35B-A3B in `f32`. A fixed count until the pages are records of `P`
 /// (the hybrid engine's road): a seat past them waits for one ([`crate::engine::NO_STATE_PAGE`]).
 pub(crate) const STREAM_STATE_PAGES: usize = 4;
+
+/// The indexer's block of positions (`indexer_compress_ratio`), its query heads and their width, as its kernels
+/// (`stream_qsa`) are written for.
+pub(crate) const INDEX_BLOCK: u32 = 4;
+pub(crate) const INDEX_HEADS: u32 = 4;
+pub(crate) const INDEX_WIDTH: u32 = 128;
 
 /// The recurrent pages an engine of `limits` holds: [`STREAM_STATE_PAGES`], at most one a seat.
 #[must_use]
@@ -88,6 +96,9 @@ pub(crate) struct StreamEngineShape {
     pub(crate) table_conv_dilation: u32,
     pub(crate) index_budget: u32,
     pub(crate) index_block: u32,
+    /// The indexer's query heads and their width (its one key is as wide).
+    pub(crate) index_heads: u32,
+    pub(crate) index_width: u32,
 }
 
 impl StreamEngineShape {
@@ -118,8 +129,15 @@ impl StreamEngineShape {
             stream.table_conv_dilation,
             stream.index_budget,
             stream.index_block,
+            stream.index_heads,
+            stream.index_head_dim,
         ]
         .map(|value| value as u64);
+        if stream.index_kv_heads != 1 {
+            return Err(EngineError(
+                "the stream engine runs an indexer of one key head only".into(),
+            ));
+        }
         Self::of_widths(engine, stream.table_layer as u64, widths)
     }
 
@@ -154,12 +172,14 @@ impl StreamEngineShape {
                 stream.table_conv_dilation,
                 stream.index_budget,
                 stream.index_block,
+                stream.index_heads,
+                stream.index_head_dim,
             ],
         )
     }
 
     /// The shape of its widths (in [`Self::of_repr`]'s order), admitted.
-    fn of_widths(engine: &EngineShape, table_layer: u64, widths: [u64; 12]) -> R<Self> {
+    fn of_widths(engine: &EngineShape, table_layer: u64, widths: [u64; 14]) -> R<Self> {
         let narrow = |value: u64| {
             u32::try_from(value).map_err(|_| EngineError("a stream width past 32 bits".into()))
         };
@@ -176,6 +196,8 @@ impl StreamEngineShape {
             table_conv_dilation,
             index_budget,
             index_block,
+            index_heads,
+            index_width,
         ] = widths;
         let shape = Self {
             engine: *engine,
@@ -193,6 +215,8 @@ impl StreamEngineShape {
             table_conv_dilation: narrow(table_conv_dilation)?,
             index_budget: narrow(index_budget)?,
             index_block: narrow(index_block)?,
+            index_heads: narrow(index_heads)?,
+            index_width: narrow(index_width)?,
         };
         shape.admit()?;
         Ok(shape)
@@ -249,7 +273,38 @@ impl StreamEngineShape {
         {
             return refuse("rotary of that width");
         }
+        // the indexer's kernels (`stream_qsa`): blocks of 4 a pool block's 16 positions hold whole, 4 query heads of 128
+        // and one key, the rotary of 64 (half 32) its prep reads, a budget of the select kernel's 512 blocks
+        if self.index_block != INDEX_BLOCK
+            || self.index_heads != INDEX_HEADS
+            || self.index_width != INDEX_WIDTH
+            || e.rotary_dim != 2 * stream_qsa::INDEX_ROTARY_HALF as usize
+            || self.index_budget != stream_qsa::INDEX_BUDGET_BLOCKS * self.index_block
+        {
+            return refuse("indexer of that shape");
+        }
         Ok(())
+    }
+
+    /// **Bytes of a pool block's indexer lane, a layer**: the pooled `f16` key of each of its blocks of
+    /// [`Self::index_block`] positions.
+    pub(crate) const fn index_lane_bytes(&self) -> u64 {
+        (CUDA_POOL_BLOCK_POSITIONS / self.index_block) as u64 * self.index_width as u64 * 2
+    }
+
+    /// **Bytes of a seat's ring of raw indexer keys, a layer**: the `f32` raw keys of its open block's positions.
+    pub(crate) const fn index_ring_bytes(&self) -> u64 {
+        self.index_block as u64 * self.index_width as u64 * 4
+    }
+
+    /// The indexer's blocks a row of a seat of `max_blocks` pool blocks may see: the scores' stride.
+    pub(crate) const fn index_blocks(&self, max_blocks: usize) -> u64 {
+        max_blocks as u64 * (CUDA_POOL_BLOCK_POSITIONS / self.index_block) as u64
+    }
+
+    /// The selection mask's words a row: one bit an indexer block.
+    pub(crate) const fn select_words(&self, max_blocks: usize) -> u64 {
+        self.index_blocks(max_blocks).div_ceil(32)
     }
 
     /// Whether layer `layer` is a QSA layer (one in every `interval`, the last of each run).
@@ -278,18 +333,13 @@ impl StreamEngineShape {
         (self.table_conv_kernel - 1) * self.table_conv_dilation
     }
 
-    /// **The longest row the dense QSA attention answers** (`index_budget + index_block - 1` positions: below it the
-    /// indexer selects every position); a row past it needs the indexer, which is not written yet.
-    pub(crate) const fn dense_attention_positions(&self) -> u32 {
-        self.index_budget + self.index_block - 1
-    }
-
     /// Bytes of one seat's recurrent page: every GDN layer's state and convolution window, and the n-gram history.
     pub(crate) fn page_bytes(&self, format: recurrence::StateFormat) -> u64 {
         let e = &self.engine;
         let recurrent = (e.layers - e.attention_layers()) as u64;
         recurrent * (crate::engine::state_page_bytes(e, format) as u64 + window_bytes(e))
             + u64::from(self.history_rows()) * u64::from(self.stream_width()) * 4
+            + e.attention_layers() as u64 * self.index_ring_bytes()
     }
 }
 
@@ -366,6 +416,15 @@ pub(crate) struct Qsa {
     pub(crate) out: Q8,
     pub(crate) k_pool: DeviceBuffer,
     pub(crate) v_pool: DeviceBuffer,
+    /// The indexer's products (`BF16`: the query heads, then the one raw key) and its head norms.
+    pub(crate) index_q: Bf16,
+    pub(crate) index_k: Bf16,
+    pub(crate) index_q_norm: DeviceBuffer,
+    pub(crate) index_k_norm: DeviceBuffer,
+    /// The indexer lane of the pool: each pool block's pooled keys (`f16`, [`StreamEngineShape::index_lane_bytes`]).
+    pub(crate) index_keys: DeviceBuffer,
+    /// The seats' rings of raw indexer keys (`f32`, a page's [`StreamEngineShape::index_ring_bytes`]).
+    pub(crate) index_ring: DeviceBuffer,
 }
 
 pub(crate) enum StreamMixer {
@@ -408,7 +467,15 @@ pub(crate) struct Kernels {
     pub(crate) q8_quant: Function,
     /// `q8_gemm_s8` for one to eight token groups (index `groups - 1`).
     pub(crate) q8_gemm: Vec<Function>,
+    /// The prompt rows' `Q8` product (`q8_gemm_s8_tiled`, staged through shared memory), the same bits as
+    /// [`Self::q8_gemm`]'s at every row count, and its ring's stages (the main engine's: four on sm_121a).
+    pub(crate) q8_tiled: Function,
+    pub(crate) q8_tiled_stages: u32,
     pub(crate) bf16_gemm: Function,
+    /// The prompt rows' `BF16` products (`bf16_gemm_tiled`, one a [`bf16_gemm::TiledBlock::ALL`] block) over rows rounded
+    /// once by `round_bf16`: the same bits as [`Self::bf16_gemm`]'s.
+    pub(crate) bf16_tiled: Vec<Function>,
+    pub(crate) round_bf16: Function,
     /// The grouped norm, plain and with `Q8_0` codes.
     pub(crate) norm: [Function; 2],
     /// The mix's scalars, plain and with `Q8_0` codes.
@@ -425,7 +492,16 @@ pub(crate) struct Kernels {
     pub(crate) delta_group: DeltaGroup,
     pub(crate) prep: Function,
     pub(crate) flash: FlashDecode,
-    pub(crate) route: Function,
+    /// The QSA indexer's kernels (`stream_qsa`): its queries and pooled keys, the open blocks' rings, the scores of a
+    /// tile of a seat's rows or of one row, and the selection.
+    pub(crate) index_prep: Function,
+    pub(crate) index_ring: Function,
+    pub(crate) index_scores: Function,
+    pub(crate) index_scores_row: Function,
+    pub(crate) index_select: Function,
+    /// The router: its logits over a tile of rows, then each row's rule (`stream_routed`).
+    pub(crate) route_logits: Function,
+    pub(crate) route_rule: Function,
     pub(crate) group: Function,
     /// `stream_gate_up` and `stream_down` for each tiling of [`ROUTED_TILINGS`].
     pub(crate) gate_up: Vec<Function>,
@@ -485,6 +561,8 @@ pub(crate) struct Buffers {
     pub(crate) flash_work: DeviceBuffer,
     pub(crate) cos: DeviceBuffer,
     pub(crate) sin: DeviceBuffer,
+    pub(crate) route_logits: DeviceBuffer,
+    pub(crate) x_bf16: DeviceBuffer,
     pub(crate) route_ids: DeviceBuffer,
     pub(crate) route_weights: DeviceBuffer,
     pub(crate) gate_logits: DeviceBuffer,
@@ -518,6 +596,11 @@ pub(crate) struct Buffers {
     pub(crate) last_scale: DeviceBuffer,
     pub(crate) logits: DeviceBuffer,
     pub(crate) picked: DeviceBuffer,
+    pub(crate) index_q: DeviceBuffer,
+    pub(crate) index_k: DeviceBuffer,
+    pub(crate) index_q_rotated: DeviceBuffer,
+    pub(crate) index_scores: DeviceBuffer,
+    pub(crate) select: DeviceBuffer,
 }
 
 /// **The bytes of every step buffer of an engine of `shape` over `limits`**, in [`Buffers`]' order: the one list the
@@ -584,6 +667,8 @@ pub(crate) fn step_sizes(
         ("scalars", rows * u64::from(shape.branches) * 4),
         ("up", rows * stream * 4),
         ("x", rows * hidden * 4),
+        // a prompt pass's BF16 products' input rounded once, as wide as the widest (the stream's `down_inject`)
+        ("x_bf16", rows * u64::from(shape.stream_width()) * 2),
         ("x_codes", rows * hidden),
         ("x_scale", rows * hidden / 32 * 4),
         ("y", rows * hidden * 4),
@@ -605,6 +690,10 @@ pub(crate) fn step_sizes(
         ("flash_work", flash),
         ("cos", positions * half * 4),
         ("sin", positions * half * 4),
+        (
+            "route_logits",
+            stream_routed::route_logits_bytes(rows as u32, shape.experts),
+        ),
         ("route_ids", slots * 4),
         ("route_weights", slots * 4),
         ("gate_logits", rows * 4),
@@ -638,6 +727,21 @@ pub(crate) fn step_sizes(
         ("last_scale", seats.min(rows) * hidden / 32 * 4),
         ("logits", logit_rows * u64::from(e.vocabulary) * 4),
         ("picked", logit_rows * 16),
+        // the indexer's: its products, its rotated queries, a row's scores of every block it may see and its selection
+        (
+            "index_q",
+            rows * u64::from(shape.index_heads * shape.index_width) * 4,
+        ),
+        ("index_k", rows * u64::from(shape.index_width) * 4),
+        (
+            "index_q_rotated",
+            rows * u64::from(shape.index_heads * shape.index_width) * 4,
+        ),
+        (
+            "index_scores",
+            rows * shape.index_blocks(limits.max_blocks) * 4,
+        ),
+        ("select", rows * shape.select_words(limits.max_blocks) * 4),
     ]
 }
 
@@ -659,6 +763,11 @@ pub(crate) fn page_allocations(
         }
     }
     sizes.push(pages * u64::from(shape.history_rows()) * u64::from(shape.stream_width()) * 4);
+    // the indexer's rings, one a QSA layer
+    sizes.extend(std::iter::repeat_n(
+        pages * shape.index_ring_bytes(),
+        e.attention_layers(),
+    ));
     sizes
 }
 
@@ -697,12 +806,20 @@ pub(crate) fn working_parts(
     }
 }
 
-/// **The key/value pool's allocations**: a key and a value pool of `pool_blocks` blocks for every QSA layer.
+/// **The key/value pool's allocations**: a key and a value pool of `pool_blocks` blocks for every QSA layer, then every
+/// QSA layer's indexer lane (the pooled keys, [`StreamEngineShape::index_lane_bytes`] a block), which the host prices as
+/// part of a block's key half (`plugin::placement::kv_block_bytes`).
 #[must_use]
 pub(crate) fn pool_allocations(shape: &StreamEngineShape, limits: &EngineLimits) -> Vec<u64> {
     let e = &shape.engine;
     let half = e.kv_block_bytes_per_layer() / 2;
-    vec![half * limits.pool_blocks.max(1) as u64; 2 * e.attention_layers()]
+    let blocks = limits.pool_blocks.max(1) as u64;
+    let mut sizes = vec![half * blocks; 2 * e.attention_layers()];
+    sizes.extend(std::iter::repeat_n(
+        shape.index_lane_bytes() * blocks,
+        e.attention_layers(),
+    ));
+    sizes
 }
 
 /// **One tensor's record**, by its GGUF name, from the metadata's sources (sorted by name).
@@ -1075,6 +1192,21 @@ impl NvidiaStreamEngine {
                     out: namer.q8(&n("attn_output.weight"), qd, hidden)?,
                     k_pool: crate::engine::zeros(card, pool[0] as usize)?,
                     v_pool: crate::engine::zeros(card, pool[1] as usize)?,
+                    index_q: namer.bf16(
+                        &n("indexer.q_proj.weight"),
+                        hidden,
+                        shape.index_heads * shape.index_width,
+                    )?,
+                    index_k: namer.bf16(&n("indexer.k_proj.weight"), hidden, shape.index_width)?,
+                    index_q_norm: namer
+                        .vector(&n("indexer.q_norm.weight"), u64::from(shape.index_width))?,
+                    index_k_norm: namer
+                        .vector(&n("indexer.k_norm.weight"), u64::from(shape.index_width))?,
+                    index_keys: crate::engine::zeros(
+                        card,
+                        pool[2 * e.attention_layers()] as usize,
+                    )?,
+                    index_ring: held::step_zeros(card, pages * shape.index_ring_bytes() as usize)?,
                 }))
             } else {
                 StreamMixer::Gdn(Box::new(Gdn {
@@ -1244,6 +1376,12 @@ impl NvidiaStreamEngine {
         } else {
             delta_group::DeltaGroupOutput::Raw
         };
+        // the main engine's ring: four stages on the GB10, the shared default elsewhere
+        let q8_tiled_stages = if t == Target::Sm121a {
+            4
+        } else {
+            crate::emitter::kernels::mxfp4_gemm::TILED_STAGES
+        };
         let plan = crate::engine::flash_decode_plan(t, e.head_dim, e.q_heads, e.kv_heads, limits)
             .ok_or_else(|| {
             crate::engine::unserved_attention(e.head_dim, e.q_heads, e.kv_heads)
@@ -1273,7 +1411,24 @@ impl NvidiaStreamEngine {
         Ok(Kernels {
             q8_quant: load_kernel(card, e_(q8_gemm::q8_quantize_f32(t))?, &mut keep)?,
             q8_gemm: q8_gemm_kernels,
+            q8_tiled: if q8_tiled_stages == crate::emitter::kernels::mxfp4_gemm::TILED_STAGES {
+                load_kernel(card, e_(q8_gemm::q8_gemm_s8_tiled(t))?, &mut keep)?
+            } else {
+                load_kernel(
+                    card,
+                    e_(q8_gemm::q8_gemm_s8_tiled_stages(t, q8_tiled_stages))?,
+                    &mut keep,
+                )?
+            },
+            q8_tiled_stages,
             bf16_gemm: load_kernel(card, e_(bf16_gemm::bf16_gemm(t))?, &mut keep)?,
+            bf16_tiled: bf16_gemm::TiledBlock::ALL
+                .iter()
+                .map(|block| {
+                    load_kernel(card, e_(bf16_gemm::bf16_gemm_tiled(t, *block))?, &mut keep)
+                })
+                .collect::<R<Vec<_>>>()?,
+            round_bf16: load_kernel(card, e_(bf16_gemm::round_rows_bf16(t))?, &mut keep)?,
             norm: [
                 load_kernel(
                     card,
@@ -1360,50 +1515,28 @@ impl NvidiaStreamEngine {
                 split: None::<DeltaSplit>,
             },
             prep: load_kernel(card, e_(attention_prep::attention_prep_f16(t))?, &mut keep)?,
-            flash: FlashDecode {
-                decode: load_kernel(
-                    card,
-                    e_(paged_flash_decode::paged_flash_decode_split_f16(
-                        t,
-                        e.head_dim,
-                        plan.accumulate,
-                    ))?,
-                    &mut keep,
-                )?,
-                combine: load_kernel(
-                    card,
-                    e_(paged_flash_split::paged_flash_combine_f32(
-                        t,
-                        e.head_dim,
-                        plan.accumulate,
-                    ))?,
-                    &mut keep,
-                )?,
-                combine_quantized: None,
-                combine_gated: Some(load_kernel(
-                    card,
-                    e_(paged_flash_split::paged_flash_combine_gated_f32(
-                        t,
-                        e.head_dim,
-                        plan.accumulate,
-                    ))?,
-                    &mut keep,
-                )?),
-                prompt_tiles: Some(load_kernel(
-                    card,
-                    e_(paged_flash_split::paged_flash_prompt_split_f16(
-                        t,
-                        e.head_dim,
-                        plan.accumulate,
-                    ))?,
-                    &mut keep,
-                )?),
-                multiprocessors: card.info().multiprocessors,
-                plan,
-            },
-            route: load_kernel(
+            // the QSA attention reads each row's selection (the indexer's mask), at every length: the same kernels for a row
+            // alone and in any batch, decided at the load
+            flash: crate::engine::pass_attention::selected_flash_decode(
+                card, e.head_dim, plan, &mut keep,
+            )?,
+            index_prep: load_kernel(card, e_(stream_qsa::qsa_index_prep(t))?, &mut keep)?,
+            index_ring: load_kernel(card, e_(stream_qsa::qsa_index_ring(t))?, &mut keep)?,
+            index_scores: load_kernel(card, e_(stream_qsa::qsa_index_scores(t))?, &mut keep)?,
+            index_scores_row: load_kernel(
                 card,
-                e_(stream_routed::stream_route(t, shape.experts))?,
+                e_(stream_qsa::qsa_index_scores_row(t))?,
+                &mut keep,
+            )?,
+            index_select: load_kernel(card, e_(stream_qsa::qsa_index_select(t))?, &mut keep)?,
+            route_logits: load_kernel(
+                card,
+                e_(stream_routed::stream_route_logits(t, shape.experts))?,
+                &mut keep,
+            )?,
+            route_rule: load_kernel(
+                card,
+                e_(stream_routed::stream_route_rule(t, shape.experts))?,
                 &mut keep,
             )?,
             group: load_kernel(card, e_(stream_routed::stream_group(t))?, &mut keep)?,
@@ -1483,6 +1616,8 @@ impl NvidiaStreamEngine {
             flash_work: take("flash_work")?,
             cos: take("cos")?,
             sin: take("sin")?,
+            route_logits: take("route_logits")?,
+            x_bf16: take("x_bf16")?,
             route_ids: take("route_ids")?,
             route_weights: take("route_weights")?,
             gate_logits: take("gate_logits")?,
@@ -1516,6 +1651,11 @@ impl NvidiaStreamEngine {
             last_scale: take("last_scale")?,
             logits: take("logits")?,
             picked: take("picked")?,
+            index_q: take("index_q")?,
+            index_k: take("index_k")?,
+            index_q_rotated: take("index_q_rotated")?,
+            index_scores: take("index_scores")?,
+            select: take("select")?,
         };
         buffers.cos.write(&words(&cos)).map_err(fail)?;
         buffers.sin.write(&words(&sin)).map_err(fail)?;
@@ -1651,6 +1791,13 @@ impl NvidiaStreamEngine {
             &self.ngram.history,
             self.shape.history_rows() as usize * self.shape.stream_width() as usize * 4,
         ));
+        // every QSA layer's ring of its open block's raw indexer keys: a seat restored or continued at a position inside
+        // a block pools that block's earlier keys from it
+        for layer in &self.layers {
+            if let StreamMixer::Qsa(qsa) = &layer.mixer {
+                parts.push((&qsa.index_ring, self.shape.index_ring_bytes() as usize));
+            }
+        }
         parts
     }
 
@@ -1696,7 +1843,7 @@ fn e_<T>(result: Result<T, crate::emitter::EmitError>) -> R<T> {
 /// **The bytes the stream engine's weights take on its card** (`NvidiaStreamEngine::cut`), priced from the manifest's tensors
 /// as the cut allocates them, packed ([`held::packed_bytes`]): a `Q8_0` matrix its codes and `f32` scales of its rows padded to
 /// whole tiles, a `BF16` matrix its rows padded to whole tiles, a `Q4_K` expert stack its blocks, an `f32` vector its
-/// values; the word table stays on the host, and the indexer's and the drafter's records are not read. `None` for a
+/// values; the word table stays on the host, and the drafter's records are not read. `None` for a
 /// record of another encoding.
 #[must_use]
 pub(crate) fn weight_sizes(
@@ -1732,11 +1879,9 @@ pub(crate) fn weight_sizes(
     Some(sizes)
 }
 
-/// Whether the cut names tensor `name` on the card: every record but the word table (host), the indexer's (not written
-/// yet) and the drafter's (F4).
+/// Whether the cut names tensor `name` on the card: every record but the word table (host) and the drafter's (F4).
 fn read_by_the_cut(name: &str) -> bool {
     name != "token_embd.weight"
-        && !name.contains(".indexer.")
         && !name.contains(".nextn.")
         && !name.starts_with("per_layer_token_embd")
 }

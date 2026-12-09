@@ -2015,6 +2015,9 @@ impl DenseEngine {
             pool.attach_account(Arc::clone(account)).map_err(fail)?;
         }
         self.tails.attach_account(account)?;
+        if let Some(windows) = self.kv.staged_windows_mut() {
+            windows.charge_later_maps(account);
+        }
         self.ledger = Some(Arc::clone(account));
         Ok(())
     }
@@ -2071,6 +2074,45 @@ impl DenseEngine {
     /// A driver refusal of the unmap's wait.
     pub fn unmap_pass_scratch(&mut self) -> R<u64> {
         self.tails.unmap_to_the_floor()
+    }
+
+    /// **The staging windows' bytes** (`staged_reads`): zero where the engine reads no store in place.
+    #[must_use]
+    pub fn staging_windows_bytes(&self) -> u64 {
+        self.kv
+            .staged_windows()
+            .map_or(0, |windows| windows.bytes())
+    }
+
+    /// The staging windows' bytes mapped now, a record of `P` beside the blocks.
+    #[must_use]
+    pub fn staging_windows_mapped(&self) -> u64 {
+        self.kv
+            .staged_windows()
+            .map_or(0, |windows| windows.mapped_bytes())
+    }
+
+    /// **Maps the staging windows** for a seat promised past the card: `false` with nothing mapped where `P` or the
+    /// card cannot back them now, or the engine has none (its passes then read the store in place).
+    ///
+    /// # Errors
+    /// A driver refusal that is not for room.
+    pub fn map_staging_windows(&mut self) -> R<bool> {
+        match self.kv.staged_windows_mut() {
+            Some(windows) => windows.map(),
+            None => Ok(false),
+        }
+    }
+
+    /// **Unmaps the staging windows** after the card's work, answering the bytes given back to `P`.
+    ///
+    /// # Errors
+    /// A driver refusal of the unmap's wait.
+    pub fn unmap_staging_windows(&mut self) -> R<u64> {
+        match self.kv.staged_windows_mut() {
+            Some(windows) => windows.unmap(),
+            None => Ok(0),
+        }
     }
 
     /// **The attention this engine's streamed history is read by** ([`StreamAttention`]).
@@ -2150,6 +2192,56 @@ impl DenseEngine {
         )?;
         // the block ids run on past the pool into the host store
         self.limits.pool_blocks = total_blocks;
+        // **a store read in place is read staged by a lone prompt's pass** (`staged_reads`): windows of one split of the
+        // window's longest row each, of the full layers' key heads, mapped while a seat is promised past the card
+        if in_place
+            && let DenseProgram::Gemma4(gemma) = &self.program
+            && let Some((_, _, kv_heads, head)) = gemma.full_lane()
+        {
+            let longest = u32::try_from(self.limits.max_blocks)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(CUDA_POOL_BLOCK_POSITIONS);
+            let split = paged_flash_decode::paged_flash_decode_effective_split(
+                target_of(&self.card)?,
+                kv_heads,
+                longest,
+            );
+            let slot_bytes = (CUDA_POOL_BLOCK_POSITIONS * kv_heads * head) as usize * 2;
+            // every query head's split records of a pass's rows (the floor's, the word of a seat past the card) at the
+            // window's most splits
+            let target = target_of(&self.card)?;
+            let records_bytes = crate::engine::flash_decode_plan(
+                target,
+                head,
+                gemma.query_heads(),
+                kv_heads,
+                &self.limits,
+            )
+            .map_or(0, |plan| {
+                let rows = if self.tails.is_empty() {
+                    self.limits.max_rows
+                } else {
+                    self.tails.floor_rows()
+                };
+                4 * crate::emitter::kernels::paged_flash_split::split_workspace_floats(
+                    rows,
+                    gemma.query_heads(),
+                    head,
+                    plan.splits,
+                    plan.accumulate,
+                )
+            });
+            self.kv.open_staged_windows(
+                &self.card,
+                (
+                    split / CUDA_POOL_BLOCK_POSITIONS,
+                    slot_bytes,
+                    self.limits.max_blocks,
+                ),
+                records_bytes,
+                self.ledger.as_ref(),
+            )?;
+        }
         Ok(())
     }
 
@@ -2593,6 +2685,60 @@ impl DenseEngine {
     ///
     /// # Errors
     /// A ring lane's row wider than its lane's stride, refused by lane before anything is queued, or a driver refusal.
+    /// **Plans a staged pass** (`staged_reads`, ADR-0069 amendment of 2026-12-08): a lone prompt's pass (`per_seat` rows,
+    /// one seat) on a store read in place, whose full lane's history lies partly in the store, attends it out of the
+    /// staging windows where they are mapped; every other pass is cleared and reads in place.
+    fn plan_staged_pass(&mut self, rows: &[StepRow], per_seat: usize) -> R<()> {
+        let lanes = self.lanes;
+        let target = target_of(&self.card)?;
+        let DenseProgram::Gemma4(gemma) = &self.program else {
+            return Ok(());
+        };
+        let full = gemma.full_lane();
+        let Some(windows) = self.kv.staged_windows_mut() else {
+            return Ok(());
+        };
+        windows.clear();
+        let (Some((lane, slot, kv_heads, _)), [first, .., last]) = (full, rows) else {
+            return Ok(());
+        };
+        if per_seat < 2 || rows.len() != per_seat {
+            return Ok(());
+        }
+        let region = first.slot as usize * lanes + lane;
+        if self.origins.get(region).copied() != Some(0) {
+            return Ok(());
+        }
+        let held = self.table_entries.get(region).copied().unwrap_or(0);
+        let at = region * 4 * self.limits.max_blocks;
+        let Some(bytes) = self.tables.get(at..at + 4 * held) else {
+            return Ok(());
+        };
+        let entries: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        let Some((_, _, store_from)) = self.kv.read_in_place(slot) else {
+            return Ok(());
+        };
+        let longest = last.position + 1;
+        let split =
+            paged_flash_decode::paged_flash_decode_effective_split(target, kv_heads, longest);
+        let Some(windows) = self.kv.staged_windows_mut() else {
+            return Ok(());
+        };
+        windows.plan(
+            lane,
+            (split, longest.div_ceil(split.max(1))),
+            &entries,
+            (first.position / CUDA_POOL_BLOCK_POSITIONS) as usize,
+            (store_from, CUDA_POOL_BLOCK_POSITIONS),
+        );
+        windows.begin(&self.stream)
+    }
+
     fn write_rows(&self, rows: &[StepRow]) -> R<()> {
         // a ring lane's row goes up no wider than its entries: what lies past them on the card is another step's
         const _: () = assert!(
@@ -2716,6 +2862,15 @@ impl DenseEngine {
                 let view = step.origins(lane)?.view(0, bytes.len()).map_err(fail)?;
                 staging.put(&view, &bytes, &self.stream).map_err(fail)?;
             }
+        }
+        // a staged pass's table row (`staged_reads`)
+        if let Some((table, bytes)) = self
+            .kv
+            .staged_windows()
+            .and_then(crate::engine::staged_reads::StagedWindows::table_upload)
+        {
+            let view = table.view(0, bytes.len()).map_err(fail)?;
+            staging.put(&view, bytes, &self.stream).map_err(fail)?;
         }
         staging.seal(&self.stream).map_err(fail)
     }
@@ -2958,6 +3113,7 @@ impl DenseEngine {
                     .collect()
             },
         )?;
+        self.plan_staged_pass(rows, per_seat)?;
         self.write_rows(rows)?;
         self.launch_chain_ids(rows.len())?;
         let m = rows.len() as u32;
@@ -3630,8 +3786,9 @@ impl DenseEngine {
                             quantized: Some(QuantisedRows::Kquant([&b.xq, &b.xd, &b.xa])),
                             scale: 1.0 / (head_dim as f32).sqrt(),
                             place: None,
+                            select: None,
                         }
-                        .pass(k_pool, v_pool, ring)?;
+                        .pass(k_pool, v_pool, ring, None)?;
                     } else {
                         return Err("an attention the engine does not hold".into());
                     }
