@@ -200,6 +200,187 @@ impl BlockTable {
             .collect()
     }
 
+    /// **The handle-only card blocks whose landed copy a commit takes now** (a fill-back's room, [`Self::commit_mirrors`] of
+    /// them): up to `count` card blocks with a landed live copy that a holder holds and no row maps, lowest first.
+    #[must_use]
+    pub fn unmapped_mirrors(&self, count: usize) -> Vec<u32> {
+        let Some(mirrors) = self.mirrors.as_ref() else {
+            return Vec::new();
+        };
+        let cards: Vec<u32> = mirrors.of_card.keys().copied().collect();
+        self.committable_mirrors(&cards, count)
+    }
+
+    /// **The card blocks a spill of `regions` (each `(region, before)`, as [`Self::spill`]) finds copied already**: up to
+    /// `count` of the blocks the spill would pick, in its order, whose landed live copy stands
+    /// ([`Self::commit_row_mirrors`] commits these).
+    ///
+    /// # Errors
+    /// A region outside the geometry.
+    pub fn row_mirrors(
+        &self,
+        regions: &[(usize, usize)],
+        count: usize,
+    ) -> CapacityResult<Vec<u32>> {
+        Ok(self
+            .row_mirror_picks(regions, count)?
+            .into_iter()
+            .map(|(_, _, physical)| physical)
+            .collect())
+    }
+
+    /// **A spill of `regions` that takes the landed copies first, with no copy** (a record's room or a step's spill asked
+    /// of a seat whose blocks a write-through copied): each block [`Self::row_mirrors`] names, up to `count`, takes its
+    /// copy's slot, every holder with it (this row, the handles named in [`Self::take_renamed`]), and the card block is
+    /// free. Answers each changed region's row to send and its moves, in [`Self::spill`]'s shape. **The caller runs it
+    /// with no pass in flight** and after every copy job that reads the freed blocks.
+    ///
+    /// # Errors
+    /// A region outside the geometry, with nothing moved.
+    pub fn commit_row_mirrors(
+        &mut self,
+        regions: &[(usize, usize)],
+        count: usize,
+    ) -> CapacityResult<Vec<Spilled>> {
+        let picks = self.row_mirror_picks(regions, count)?;
+        let mut answers: Vec<Spilled> = Vec::new();
+        for (region, block, physical) in picks {
+            let Some(copy) = self.take_live_mirror(physical) else {
+                continue;
+            };
+            let entry = self.entry_index(region, block)?;
+            if let Some(cell) = self.entries.get_mut(entry) {
+                *cell = copy.store;
+            }
+            let holders = self
+                .refs
+                .get_mut(physical as usize)
+                .map_or(1, std::mem::take);
+            if let Some(count) = self.holder_count_mut(copy.store) {
+                *count = holders;
+            }
+            if holders > 1 {
+                self.note_renamed(physical, copy.store);
+            }
+            self.free.push(physical);
+            self.free_unordered = true;
+            let moved = SpilledBlock {
+                block,
+                card: physical,
+                store: copy.store,
+            };
+            match answers.last_mut() {
+                Some((row, moves)) if row.region() == region => moves.push(moved),
+                _ => answers.push((MappedRow::sent(0, None, region), vec![moved])),
+            }
+        }
+        for (row, _) in &mut answers {
+            let region = row.region();
+            let held = self.filled.get(region).copied().unwrap_or(0);
+            let _tail = self.fill_tail(region, held)?;
+            *row = MappedRow::sent(
+                self.row_offset_bytes(region)?,
+                Some(self.row_le_bytes(region)?),
+                region,
+            );
+        }
+        Ok(answers)
+    }
+
+    /// [`Self::row_mirrors`]' picks, `(region, block, card block)` each, in the spill's order.
+    fn row_mirror_picks(
+        &self,
+        regions: &[(usize, usize)],
+        count: usize,
+    ) -> CapacityResult<Vec<(usize, usize, u32)>> {
+        let Some(mirrors) = self.mirrors.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if !self.spill_frozen || mirrors.of_card.is_empty() {
+            return Ok(Vec::new());
+        }
+        let landed = |physical: u32| {
+            mirrors.of_card.get(&physical).is_some_and(|id| {
+                mirrors
+                    .plans
+                    .iter()
+                    .any(|record| record.id == *id && record.landed)
+            })
+        };
+        let rows = self.row_holders();
+        let mut picks = Vec::new();
+        for &(region, before) in regions {
+            let index = self.geometry.region(region)?.index();
+            if self.live_ring(index) {
+                continue;
+            }
+            let held = self.filled.get(index).copied().unwrap_or(0);
+            let frozen = self.frozen.get(index).copied().unwrap_or(0);
+            for block in 0..before.min(held) {
+                if picks.len() == count {
+                    return Ok(picks);
+                }
+                let physical = self
+                    .entries
+                    .get(self.entry_index(index, block)?)
+                    .copied()
+                    .unwrap_or(super::UNMAPPED);
+                if self.spills(physical, block >= frozen, Some(&rows)) && landed(physical) {
+                    picks.push((index, block, physical));
+                }
+            }
+        }
+        Ok(picks)
+    }
+
+    /// **Splits off the live copies of `plan` whose card blocks are among `blocks`** (the room road asks one handle's
+    /// blocks while a write-through of several is in flight): those moves leave `plan` for a plan of their own, the same
+    /// copies under a new id, which lands with them. A voided move, or one whose card block another copy names now,
+    /// stays. `None` where no move is asked.
+    pub fn split_mirror(
+        &mut self,
+        plan: &mut PlannedSpill,
+        blocks: &[u32],
+    ) -> Option<PlannedSpill> {
+        if plan.region != Self::MIRROR_REGION {
+            return None;
+        }
+        let id = plan.id;
+        let mirrors = self.mirrors.as_mut()?;
+        let at = mirrors.plans.iter().position(|record| record.id == id)?;
+        let record = mirrors.plans.get(at)?;
+        let (taken, kept): (Vec<_>, Vec<_>) =
+            record.moves.iter().copied().partition(|(moved, void)| {
+                !void
+                    && blocks.contains(&moved.card)
+                    && mirrors.of_card.get(&moved.card) == Some(&id)
+            });
+        if taken.is_empty() {
+            return None;
+        }
+        let landed = record.landed;
+        mirrors.last += 1;
+        let split = mirrors.last;
+        for (moved, _) in &taken {
+            mirrors.of_card.insert(moved.card, split);
+        }
+        if let Some(record) = mirrors.plans.get_mut(at) {
+            record.moves = kept;
+        }
+        mirrors.plans.push(MirrorPlan {
+            id: split,
+            landed,
+            moves: taken.clone(),
+        });
+        plan.moves
+            .retain(|moved| !taken.iter().any(|(gone, _)| gone.card == moved.card));
+        Some(PlannedSpill {
+            id: split,
+            region: Self::MIRROR_REGION,
+            moves: taken.into_iter().map(|(moved, _)| moved).collect(),
+        })
+    }
+
     /// **The store slots landed copies hold**: free store room a plan takes back ([`Self::take_store_slot`]).
     #[must_use]
     pub fn mirrored_slots(&self) -> usize {
@@ -444,5 +625,90 @@ mod tests {
         assert_eq!(spilled.len(), 2, "the copies' slots were taken back");
         assert_eq!(table.mirrored_slots(), 0);
         assert!(table.commit_mirrors(&handle, 4).is_empty());
+    }
+
+    /// **A spill of a row takes its landed copies with no copy** (a record's room asked of a seat that attached a
+    /// written-through prefix): the four blocks the row and the handle hold move to their copies' slots, the row names the
+    /// slots, the handle is renamed and the card blocks are free; a copy still in flight is no spill's.
+    ///
+    /// **Mutation caught:** a copy in flight committed (the first call moves four), or the handle not renamed
+    /// (`take_renamed` is empty).
+    #[test]
+    fn a_rows_spill_takes_its_landed_copies() {
+        let (mut table, handle) = published(4);
+        let plan = table.plan_handle_mirror(&handle, 8).expect("a plan");
+        assert!(table.row_mirrors(&[(0, 4)], 8).expect("picks").is_empty());
+        assert!(
+            table
+                .commit_row_mirrors(&[(0, 4)], 8)
+                .expect("a commit")
+                .is_empty(),
+            "the copies are in flight"
+        );
+        table.land_mirror(plan);
+        assert_eq!(table.row_mirrors(&[(0, 4)], 3).expect("picks").len(), 3);
+        let spilled = table.commit_row_mirrors(&[(0, 4)], 8).expect("a commit");
+        assert_eq!(spilled.len(), 1);
+        let (row, moves) = &spilled[0];
+        assert_eq!(moves.len(), 4);
+        assert!(row.to_send().is_some());
+        assert_eq!(table.free_blocks(), 8);
+        assert_eq!(table.mirrored_slots(), 0);
+        assert!((0..4).all(|block| {
+            table
+                .mapped(0, block)
+                .expect("the row")
+                .is_some_and(|physical| table.is_store(physical))
+        }));
+        assert_eq!(table.take_renamed().len(), 4);
+    }
+
+    /// **A handle-only block's landed copy is a fill's room**: with the seat mapping the blocks none is offered; once it
+    /// is gone all four are.
+    ///
+    /// **Mutation caught:** a block a row maps offered (the first read answers four).
+    #[test]
+    fn unmapped_mirrors_leave_a_mapped_block_out() {
+        let (mut table, handle) = published(4);
+        let plan = table.plan_handle_mirror(&handle, 8).expect("a plan");
+        table.land_mirror(plan);
+        assert!(table.unmapped_mirrors(8).is_empty());
+        table.release(0).expect("the seat is gone");
+        assert_eq!(table.unmapped_mirrors(8).len(), 4);
+        assert_eq!(table.unmapped_mirrors(2).len(), 2);
+    }
+
+    /// **A split takes only the asked handle's live copies** (the review of 2f32b6b5a, its Medium 1): one write-through of
+    /// two handles' blocks, the second handle dropped and one of its card blocks mapped again by a row, is asked for every
+    /// block of both; only the first handle's four moves leave, the voided ones stay with the write-through, and both
+    /// plans land.
+    ///
+    /// **Mutation caught:** a voided move or another copy's block taken (the split moves five or seven), or the split's
+    /// moves still counted on the write-through (its `held_by_spill` reads seven).
+    #[test]
+    fn a_split_takes_the_asked_live_copies_alone() {
+        let (mut table, first) = published(8);
+        table.map_through(1, 48).expect("three blocks");
+        let second = table.share(1, 3).expect("a handle");
+        let both: Vec<u32> = first.iter().chain(second.iter()).copied().collect();
+        let mut plan = table.plan_handle_mirror(&both, 8).expect("a plan");
+        assert_eq!(plan.moves().len(), 7);
+        table.release(1).expect("the second seat is gone");
+        table.unshare(&second).expect("dropped");
+        table.map_through(1, 16).expect("a block again");
+        let asked = table.split_mirror(&mut plan, &both).expect("a split");
+        assert_eq!(asked.moves().len(), 4);
+        assert!(
+            asked
+                .moves()
+                .iter()
+                .all(|moved| first.contains(&moved.card))
+        );
+        assert_eq!(table.held_by_spill(&asked), 4);
+        assert_eq!(table.held_by_spill(&plan), 0);
+        assert!(table.split_mirror(&mut plan, &both).is_none());
+        assert_eq!(table.land_mirror(asked), 4);
+        assert_eq!(table.land_mirror(plan), 0);
+        assert_eq!(table.mirrored_slots(), 4);
     }
 }

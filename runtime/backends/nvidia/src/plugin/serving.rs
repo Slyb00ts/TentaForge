@@ -2200,6 +2200,11 @@ pub(crate) const HELD_BACK_REASONS: [&str; 3] = [
 /// **A promise's shortfall**: the blocks it asks and the blocks the pool has beside the live ones, `None` for a grant.
 type BlocksShort = Option<(usize, usize)>;
 
+/// **The least unwritten prompt a seat promised past the card stages for** (the staging windows' rule, ADR-0069
+/// amendment of 2026-12-09): one widest prompt word (`placement::PACKED_PROMPT_ROWS`). A shorter one reads its history
+/// in place.
+const STAGED_PROMPT_ROWS: usize = crate::plugin::placement::PACKED_PROMPT_ROWS as usize;
+
 /// **Why the streaming rings were not made**: the bytes they lack, or the work on the card that holds the blocks their room
 /// needs moved (a wait: asked again at the next boundary).
 #[derive(Debug, PartialEq, Eq)]
@@ -3098,7 +3103,8 @@ impl<E: StepEngine> ServedModel<E> {
     /// compaction that follows gives the extents back. Nothing where the spills could not make the room (the blocks they
     /// can move, no more than the store takes, short of it: the shortfall is answered as it stands, nothing moved), for a
     /// pool without extents or a store, or where the budget already holds `map`. The reason where work on the card holds
-    /// the blocks, and `a-transfer-in-flight` where spills still landing hold the room.
+    /// the blocks, and `a-transfer-in-flight` where spills still landing hold the room. `beside` card blocks the cut keeps
+    /// past those (the windows' road: the card part the promises still take) are counted kept too.
     ///
     /// # Errors
     /// A spill the device or the table refuses (torn where the table had moved).
@@ -3106,6 +3112,7 @@ impl<E: StepEngine> ServedModel<E> {
         &mut self,
         map: u64,
         writes: &[(usize, usize)],
+        beside: usize,
     ) -> NvidiaResult<Option<&'static str>> {
         let Some(extents) = self.seats.shared().extents else {
             return Ok(None);
@@ -3127,9 +3134,7 @@ impl<E: StepEngine> ServedModel<E> {
         };
         // the spill's count is the shared road's (`card_room_for`: the blocks past what the card keeps, the road's own
         // job netting the spills still landing); only what they leave is checked against the blocks that can move
-        let count = self
-            .blocks_kept_on_card()
-            .saturating_sub(extents.limit(floor));
+        let count = (self.blocks_kept_on_card() + beside).saturating_sub(extents.limit(floor));
         if count == 0 {
             return Ok(None);
         }
@@ -3331,14 +3336,18 @@ impl<E: StepEngine> ServedModel<E> {
             let _ = self.engine.dflash_take_ring(seat);
         }
         // **a seat promised past the card maps the staging windows** (ADR-0069 amendment of 2026-12-09): its lone prompt's
-        // passes stage their stored history on the card once a layer; where `P` cannot back them they read it in place
+        // passes stage their stored history on the card once a layer; where `P` cannot back them they read it in place.
+        // **Only a prompt of one widest word or more** stages: a turn that writes a few hundred tokens past an attached
+        // prefix (the 64K second turn's 359) reads its history in place, and its windows' room would cost the cached
+        // prefixes more than the staging gains
         if shortfall.is_none()
             && positions > 0
             && before == 0
             && self.seats.promised_past_the_card(seat)
+            && (positions as usize).saturating_sub(self.seats.held(seat)) >= STAGED_PROMPT_ROWS
         {
             self.staging_prompts.insert(seat);
-            self.take_staging_windows()?;
+            self.take_staging_windows(true)?;
         }
         // streaming key/value rings a promise taken back (refused, or the warm-up's whole window given back) no longer needs go back to `P`
         let _ = self.drop_unused_rings();
@@ -3910,7 +3919,7 @@ impl<E: StepEngine> ServedModel<E> {
             held_back = self.record_room_beside(needed, self.blocks_kept_on_card())?;
         }
         if held_back.is_none() && tenta_pool_runtime::budget_free(self.account()) < needed {
-            held_back = self.spill_for_records(needed, writes)?;
+            held_back = self.spill_for_records(needed, writes, 0)?;
             if held_back.is_none() {
                 held_back = self.record_room_beside(needed, self.blocks_kept_on_card())?;
             }
@@ -5192,32 +5201,54 @@ impl<E: StepEngine> ServedModel<E> {
 
     /// **The write-throughs of the publications before this word** (`SeatPool::start_write_through`), at a settled
     /// word's start: a handle given back since copies nothing. A prompt's publication runs before its first token is
-    /// answered, so the host's planning and enqueue of its copies fall in the word after it, never in the prompt's.
+    /// answered, so the host's planning and enqueue of its copies fall in the word after it, never in the prompt's. **One
+    /// chunk a word** (`tenta_pool_runtime::WRITE_THROUGH_BLOCKS_A_WORD`, the review of 2f32b6b5a, its Medium 2): none
+    /// while a write-through is still on the copy queue, and a handle whose chunk was whole stays due for the next word,
+    /// so a step's spill behind them waits for one chunk at most.
     pub(crate) fn start_write_throughs_due(&mut self) {
-        for share in std::mem::take(&mut self.write_throughs_due) {
+        let copying = self
+            .seats
+            .shared()
+            .spill_jobs
+            .iter()
+            .any(|job| job.cause() == tenta_pool_runtime::SpillCause::WriteThrough);
+        if copying || self.write_throughs_due.is_empty() {
+            return;
+        }
+        let padding = usize::try_from(self.engine.prompt_cut_grid()).unwrap_or(usize::MAX);
+        let mut due = std::mem::take(&mut self.write_throughs_due).into_iter();
+        while let Some(share) = due.next() {
             let Some(list) = self.shares.spillable(&share) else {
                 continue;
             };
             let started = Instant::now();
             let planned = {
                 let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
-                pool.start_write_through(&mut device, &list)
+                pool.start_write_through(&mut device, &list, padding)
             };
             // (the copy is the room road's head start, never the publication's: a refused one is named and the
             // handle stands, the queue's loss reached again by the next move that rides it)
             match planned {
-                Ok(0) => {}
-                Ok(planned) => eprintln!(
-                    "tenta-backend-nvidia write_through handle={} planned={planned} of={} host_ms={:.1}",
-                    share.handle,
-                    list.len(),
-                    started.elapsed().as_secs_f64() * 1e3
-                ),
+                Ok(0) => continue,
+                Ok(planned) => {
+                    eprintln!(
+                        "tenta-backend-nvidia write_through handle={} planned={planned} of={} host_ms={:.1}",
+                        share.handle,
+                        list.len(),
+                        started.elapsed().as_secs_f64() * 1e3
+                    );
+                    // the chunk is on the queue: this handle's rest and the later handles wait for the next word
+                    if planned == tenta_pool_runtime::WRITE_THROUGH_BLOCKS_A_WORD {
+                        self.write_throughs_due.push(share);
+                    }
+                }
                 Err(refusal) => eprintln!(
                     "tenta-backend-nvidia write_through handle={} refused={refusal}",
                     share.handle
                 ),
             }
+            self.write_throughs_due.extend(due);
+            return;
         }
     }
 
@@ -10667,7 +10698,7 @@ mod tests {
     /// room): over E2B's ring lanes on a card of 128 blocks with a host store, seat 0 is promised 2,000 positions (past
     /// the card) and maps the windows once; its prompt's 62 chunks, each after a word's settle, keep them; its first decode
     /// row clears its prompt and the next settle unmaps them; the promise stated again (as a top-up is) maps nothing; the promise given
-    /// back and asked again (a new request on the warm seat) maps them again.
+    /// back, the seat released and asked again (a new request from position zero) maps them again.
     ///
     /// **Mutation caught:** the old rule (the windows kept while any seat is promised past the card: they stay mapped
     /// through the decode), the windows mapped at a top-up, or the prompt cleared by a chunk.
@@ -10713,8 +10744,52 @@ mod tests {
         assert_eq!(served.reserve_seat(0, 2000).expect("asked").granted, 1);
         assert_eq!(windows(&served), (false, 1), "a top-up maps none");
         served.reserve_seat(0, 0).expect("the promise given back");
+        served.release_seat(0).expect("released");
         assert_eq!(served.reserve_seat(0, 2000).expect("asked").granted, 1);
         assert_eq!(windows(&served), (true, 2), "a new promise maps them again");
+    }
+
+    /// **A seat promised past the card after an attached prefix maps the staging windows, and a short turn maps none**
+    /// (the 3090's 120K first turn after two cached 64K turns, 2026-12-09: 1,952 s in place against 161 s with the cache
+    /// off): over E2B's ring lanes on a card of 128 blocks with a host store, seat 0's 768-position prompt is published and
+    /// the seat released; seat 1 attaches it, so the card's blocks are the prefix's, and is promised 2,000 positions past
+    /// the card with windows of 40 blocks' bytes the budget does not hold. The record's road spills the seat's own
+    /// attached blocks and gives the extents back, and the windows map. A turn whose unwritten prompt is shorter than one
+    /// widest word maps none.
+    ///
+    /// **Mutation caught:** the windows' room asked of the free top extents alone (they read in place), or a short turn's
+    /// windows mapped.
+    #[test]
+    fn a_seat_past_the_card_after_an_attached_prefix_maps_the_windows() {
+        let (mut served, _ledger) = ring_served_with_store(2, 128, 512, 128, 0);
+        let block = served.seats().block_bytes();
+        assert_eq!(served.reserve_seat(0, 1024).expect("asked").granted, 1);
+        ring_prompted(&mut served, 0, 768, 0);
+        served.settle_flight();
+        assert_eq!(served.publish_prefix(&share_of(0, 7, 768, 5)), Ok(1));
+        served.reserve_seat(0, 0).expect("the promise given back");
+        served.release_seat(0).expect("released");
+        served.settle_flight();
+        assert_eq!(served.attach_prefix(&share_of(1, 7, 768, 5)), Ok(768));
+        served.engine.staging_bytes = 40 * block;
+        assert!(
+            tenta_pool_runtime::budget_free(served.account()) < 40 * block,
+            "the budget lacks the windows"
+        );
+        assert_eq!(served.reserve_seat(1, 2000).expect("asked").granted, 1);
+        assert!(served.seats.promised_past_the_card(1));
+        assert_eq!(
+            (served.engine.staging_mapped, served.engine.staging_maps),
+            (true, 1),
+            "the windows mapped"
+        );
+        // a turn of a few hundred tokens past its attached prefix reads in place
+        served.reserve_seat(1, 0).expect("the promise given back");
+        served.settle_flight();
+        assert!(!served.engine.staging_mapped);
+        assert_eq!(served.reserve_seat(1, 1500).expect("asked").granted, 1);
+        assert!(served.seats.promised_past_the_card(1));
+        assert_eq!(served.engine.staging_maps, 1, "a short turn maps none");
     }
 
     /// **A cached prefix spilled whole into the host store streams nothing** (Gemma 4 31B on a 3090, 2026-12-09: the

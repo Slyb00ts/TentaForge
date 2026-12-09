@@ -131,6 +131,18 @@ impl NvidiaSeatPool {
         }
     }
 
+    /// **The card blocks the promises still take on a table that promises from the card**
+    /// (`BlockTable::card_taken_beside` of no region: a ring lane's unmapped promise, and what the store cannot hold of a
+    /// promise past the card), which a limit of the table keeps below it (`BlockTable::limit_blocks`); zero on any other.
+    pub(crate) fn card_taken(&self) -> usize {
+        let map = self.map();
+        if map.promises_from_the_card() {
+            map.card_taken_beside(&[])
+        } else {
+            0
+        }
+    }
+
     /// The pool's one card's whole table (the disk tier's deep slots are added behind its store's).
     pub(crate) fn table_mut(&mut self) -> &mut BlockTable {
         self.map_mut()

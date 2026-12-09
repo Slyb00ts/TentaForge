@@ -203,6 +203,27 @@ fn arena_ids<A: PoolArena>(arena: &A) -> Vec<ArenaId> {
         .collect()
 }
 
+/// **The byte ranges of `cards` in every arena** as the copy queue resolves them (one range a run of blocks): what a
+/// commit that frees the blocks orders behind ([`CopyQueue::order_before_block_moves`]).
+fn card_pieces<D: SpillDevice>(device: &D, cards: &[u32]) -> Vec<(DeviceAddr, DeviceAddr)> {
+    let mut cards = cards.to_vec();
+    cards.sort_unstable();
+    let runs = block_runs(&cards);
+    let arenas = arena_ids(device.arena());
+    let queue = device.queue();
+    arenas
+        .iter()
+        .flat_map(|&arena| {
+            runs.iter().flat_map(move |&(first, count)| {
+                queue
+                    .pieces(arena, first, u32::try_from(count).unwrap_or(u32::MAX))
+                    .into_iter()
+                    .map(|(start, bytes)| (start, DeviceAddr(start.0 + bytes)))
+            })
+        })
+        .collect()
+}
+
 /// A block table refusal as the device's error.
 fn table_error<D: DeviceErrors>(refusal: tenta_cache::CapacityRefusal) -> D::Error {
     D::pool_refusal(PoolRefusal::Table(refusal))
@@ -320,11 +341,64 @@ impl SeatPool {
         // every pass that wrote the blocks has finished (an idle seat's last pass is long done; the
         // asking seat's tail, which its pass writes, is never planned)
         device.compute_mut().quiesce()?;
+        let written = self.commit_landed_copies(device, seats, count)?;
+        if written == count {
+            return Ok(written);
+        }
         let plans = self
             .table
-            .plan_spill_in_order(seats, count)
+            .plan_spill_in_order(seats, count - written)
             .map_err(table_error::<D>)?;
         self.enqueue_moves(device, plans, Vec::new(), cause)
+            .map(|planned| written + planned)
+    }
+
+    /// **A spill of `seats` takes the blocks a write-through copied first, with no copy** (the 3090's 120K turn after two
+    /// cached 64K turns of 2026-12-09: the staging windows' room was the seat's own attached prefix, whose card blocks had
+    /// landed copies): each block the spill would pick whose landed copy stands is committed to the copy's slot now, the
+    /// rows sent and the handles renamed in the table's `take_renamed` ([`BlockTable::commit_row_mirrors`]), after every
+    /// copy job that reads the freed blocks. **The caller has drained the compute order.** Answers the blocks moved, up to
+    /// `count`; the rest is the spill's own.
+    ///
+    /// # Errors
+    /// An ordering behind a copy or a row the device refuses (torn where the table moved), or a table refusal.
+    pub fn commit_landed_copies<D: SpillDevice>(
+        &mut self,
+        device: &mut D,
+        seats: &[(usize, usize)],
+        count: usize,
+    ) -> Result<usize, D::Error> {
+        let cards = self
+            .table
+            .row_mirrors(seats, count)
+            .map_err(table_error::<D>)?;
+        if cards.is_empty() {
+            return Ok(0);
+        }
+        let touched = card_pieces(&*device, &cards);
+        device.queue_mut().order_before_block_moves(&touched)?;
+        let spilled = self
+            .table
+            .commit_row_mirrors(seats, count)
+            .map_err(table_error::<D>)?;
+        let moved: usize = spilled.iter().map(|(_, moves)| moves.len()).sum();
+        for (row, _) in &spilled {
+            if let Some(bytes) = row.to_send() {
+                device
+                    .compute_mut()
+                    .send_row(RowTable::Pool, row.at(), bytes)
+                    .map_err(D::torn)?;
+            }
+        }
+        self.kv_use.spilled += moved as u64;
+        self.spill_jobs.note_committed(moved, moved, 0);
+        eprintln!(
+            "{} spill_seat written_through={moved} card_free={} store_held={}",
+            device.constants().log_prefix,
+            self.table.free_blocks(),
+            self.table.store_held(),
+        );
+        Ok(moved)
     }
 
     /// **Starts a spill of up to `count` of a cached prefix's `blocks` that only prefix handles hold**
@@ -368,22 +442,7 @@ impl SeatPool {
         device.compute_mut().quiesce()?;
         let landed = self.table.committable_mirrors(blocks, count);
         if !landed.is_empty() {
-            let mut cards = landed.clone();
-            cards.sort_unstable();
-            let runs = block_runs(&cards);
-            let arenas = arena_ids(device.arena());
-            let queue = device.queue();
-            let touched: Vec<(DeviceAddr, DeviceAddr)> = arenas
-                .iter()
-                .flat_map(|&arena| {
-                    runs.iter().flat_map(move |&(first, count)| {
-                        queue
-                            .pieces(arena, first, u32::try_from(count).unwrap_or(u32::MAX))
-                            .into_iter()
-                            .map(|(start, bytes)| (start, DeviceAddr(start.0 + bytes)))
-                    })
-                })
-                .collect();
+            let touched = card_pieces(&*device, &landed);
             device.queue_mut().order_before_block_moves(&touched)?;
         }
         let committed = self.table.commit_mirrors(&landed, count).len();
@@ -397,10 +456,7 @@ impl SeatPool {
                 self.table.store_held(),
             );
         }
-        let table = &self.table;
-        let coming = self
-            .spill_jobs
-            .spill_the_writes_of(blocks, |plan| table.held_by_spill(plan));
+        let coming = self.spill_jobs.spill_the_writes_of(&mut self.table, blocks);
         let rest = count.saturating_sub(committed + coming);
         if rest == 0 {
             return Ok(committed + coming);
@@ -420,12 +476,13 @@ impl SeatPool {
     /// **Starts the write-through of a published prefix's `blocks` into the host store** (the room
     /// road's copy made before anyone asks: vLLM 0.34's offloading stores each completed block behind
     /// the forward that wrote it, `wait_stream` on its transfer stream): a copy of each card block a
-    /// handle holds that has none yet, at most [`Self::write_through_room`], as a job on the copy queue
-    /// ordered behind the compute work already queued ([`CopyQueue::after_compute`]), with no wait
-    /// and beside a chained pass: a published block never changes while a holder stands. The card
-    /// blocks stay every holder's; the job lands as copies ([`BlockTable::land_mirror`]) and frees
-    /// nothing. Answers the blocks planned: none on a pool whose spills are not jobs, past the room,
-    /// or where every block has its copy.
+    /// handle holds that has none yet, at most [`Self::write_through_room`] (of the device's opening
+    /// `padding`) and [`WRITE_THROUGH_BLOCKS_A_WORD`], as a job on the copy queue ordered behind the
+    /// compute work already queued ([`CopyQueue::after_compute`]), with no wait and beside a chained
+    /// pass: a published block never changes while a holder stands. The card blocks stay every
+    /// holder's; the job lands as copies ([`BlockTable::land_mirror`]) and frees nothing. Answers the
+    /// blocks planned: none on a pool whose spills are not jobs, past the room, or where every block
+    /// has its copy; a caller whose answer is the chunk's whole asks again at its next word.
     ///
     /// # Errors
     /// The compute order refused, a plan the table refuses, or a queue refused.
@@ -433,11 +490,14 @@ impl SeatPool {
         &mut self,
         device: &mut D,
         blocks: &[u32],
+        padding: usize,
     ) -> Result<usize, D::Error> {
         if blocks.is_empty() || !self.spills_as_jobs(device) {
             return Ok(0);
         }
-        let room = self.write_through_room();
+        let room = self
+            .write_through_room(padding)
+            .min(WRITE_THROUGH_BLOCKS_A_WORD);
         if room == 0 {
             return Ok(0);
         }
@@ -457,20 +517,23 @@ impl SeatPool {
     }
 
     /// **What a write-through may take of the store** ([`prefix_store_room`]): its free slots that
-    /// hold nothing (a landed copy's slot left out) past one whole window of every full lane (each a
-    /// region's every block), which a live request's blocks that may go below the card keep. A store
-    /// of one window gives a write-through nothing.
+    /// hold nothing (a landed copy's slot left out) past one whole served window of every full lane
+    /// ([`window_reach`] of a region's positions and the device's opening `padding`, in blocks), which
+    /// a live request's blocks that may go below the card keep: the reach the serving layer keeps free
+    /// of its prefix spills. A store of one window gives a write-through nothing.
     #[must_use]
-    pub fn write_through_room(&self) -> usize {
+    pub fn write_through_room(&self, padding: usize) -> usize {
         let full_lanes = (0..self.lanes.lanes())
             .filter(|&lane| self.lanes.window(lane).is_none())
             .count();
+        let block = self.lanes.block().max(1);
+        let reach = window_reach(self.table.blocks_per_region() * block, padding).div_ceil(block);
         prefix_store_room(
             self.table
                 .store_slots()
                 .saturating_sub(self.table.store_held() + self.table.mirrored_slots()),
             (1, 1),
-            full_lanes.saturating_mul(self.table.blocks_per_region()),
+            full_lanes.saturating_mul(reach),
         )
     }
 
@@ -889,7 +952,7 @@ impl SeatPool {
     /// # Errors
     /// The rest refused (the job released: cancelled, or abandoned where the queue was lost
     /// uncertainly), a plan the table refuses, or a row the device refuses.
-    pub fn commit_spill_job<H: SpillHost>(host: &mut H, job: SpillJob) -> Result<(), H::Error> {
+    pub fn commit_spill_job<H: SpillHost>(host: &mut H, mut job: SpillJob) -> Result<(), H::Error> {
         let (first, rest_ms) = {
             let (pool, mut device) = host.spill_parts();
             let first = pool.table.store_held() == job.blocks();
@@ -940,6 +1003,10 @@ impl SeatPool {
                 let uncertain = device.queue().lost_uncertainly();
                 job.release(&mut pool.table, uncertain);
                 return Err(error);
+            }
+            // the write-through copies riding the job land as copies: they free nothing
+            for plan in job.take_mirrors() {
+                pool.table.land_mirror(plan);
             }
             (first, rest_ms)
         };
@@ -1247,10 +1314,10 @@ impl SeatPool {
         // only): a pool backed close to its use (a record, shadow or ring that found the budget
         // short took back top extents) has no backed free blocks past the high mark for them; idle
         // seats' and unheld handles' store blocks are not filled, so they back nothing
-        let short = {
+        let wanted = {
             let (pool, _device) = host.spill_parts();
             let store_from = pool.table.store_base();
-            let wanted = seats.iter().try_fold(0_usize, |sum, &seat| {
+            seats.iter().try_fold(0_usize, |sum, &seat| {
                 let held = pool.table.held(seat).map_err(table_error::<H>)?;
                 let blocks = pool
                     .table
@@ -1262,7 +1329,35 @@ impl SeatPool {
                         .filter(|&&block| block as usize >= store_from)
                         .count(),
                 )
-            })?;
+            })?
+        };
+        // **a block only cached handles hold whose write-through copy landed is the fill's room** (the 3090's 64K first
+        // turn of 2026-12-09, 3.7 % slower to decode with the cache on: the published prefix's ring blocks its seat had
+        // moved past held 140 card blocks the fill took off): as vLLM 0.34's free queue hands out a cached block no
+        // request holds, the copy is committed, every handle renamed to its slot, and the card block is free, no copy made
+        if wanted > 0 {
+            let (pool, mut device) = host.spill_parts();
+            let lack = base
+                .saturating_add(pool.table.promised_card_unmapped())
+                .saturating_add(wanted)
+                .saturating_sub(pool.table.free_blocks());
+            let cards = pool.table.unmapped_mirrors(lack);
+            if !cards.is_empty() {
+                let touched = card_pieces(&device, &cards);
+                device.queue_mut().order_before_block_moves(&touched)?;
+                let committed = pool.table.commit_mirrors(&cards, lack).len();
+                pool.kv_use.spilled += committed as u64;
+                pool.spill_jobs.note_committed(committed, committed, 0);
+                eprintln!(
+                    "{} fill_room written_through={committed} card_free={} store_held={}",
+                    device.constants().log_prefix,
+                    pool.table.free_blocks(),
+                    pool.table.store_held(),
+                );
+            }
+        }
+        let short = {
+            let (pool, _device) = host.spill_parts();
             let short = base
                 .saturating_add(pool.table.promised_card_unmapped())
                 .saturating_add(wanted)
@@ -1316,6 +1411,34 @@ impl SeatPool {
         pool.enqueue_moves(&mut device, Vec::new(), fills, SpillCause::Fill)
             .map(|_| ())
     }
+}
+
+/// **The most blocks one write-through job copies** ([`SeatPool::start_write_through`], the review of 2f32b6b5a, its
+/// Medium 2): a step's spill rides the same copy queue behind it, so it waits for one chunk at most (128 blocks of the
+/// 31B, about 70 ms on a 3090's link), never for a whole published prompt's copies; vLLM 0.34 cuts its stores by what
+/// each step computed. A device asks the rest at its next words.
+pub const WRITE_THROUGH_BLOCKS_A_WORD: usize = 128;
+
+/// **Positions a request is promised beyond what it needs now**, and tops up by.
+///
+/// Every request is promised its prompt, the prefill's padding and this much, not its whole reach
+/// (ADR-0055). Sixteen blocks of sixteen positions: a top-up is a host-side count on the pool (no
+/// step), asked a few hundred tokens apart, and a request of a long answer holds no more than this
+/// past what it wrote. It was 512 (ADR-0039 amendment of 2026-10-21) while only requests naming no
+/// `max_tokens` grew; with every request growing and a pool that runs dry swapping one out, the
+/// smaller grant admits more requests per pool.
+pub const TOP_UP_QUANTUM: usize = 256;
+
+/// **The positions one whole served window of `window` reaches**: the window, an opening's `padding` (the placement's
+/// `admission_padding`, the executor's least prefill chunk or the configured chunk) and the quantum every request is
+/// promised past what it holds ([`TOP_UP_QUANTUM`], ADR-0055). The one reach a host key/value store is sized by, and
+/// the one both the serving layer's prefix spills and a device's write-throughs keep free of cached prefixes
+/// ([`prefix_store_room`], [`SeatPool::write_through_room`]).
+#[must_use]
+pub const fn window_reach(window: usize, padding: usize) -> usize {
+    window
+        .saturating_add(padding)
+        .saturating_add(TOP_UP_QUANTUM)
 }
 
 /// **The card blocks a cached prefix may take of a host store** (the review of 6ea2bfba6; the host's spill of a cached

@@ -1632,7 +1632,7 @@ fn whole(host: &mut Host) -> &mut BlockTable {
 /// pass.
 #[test]
 fn spill_roads_a_published_prefix_written_through_frees_its_card_blocks_at_the_ask() {
-    let mut host = host_over(256, 16, 32, [4, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    let mut host = host_over(256, 16, 48, [4, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
     let handle = {
         let table = whole(&mut host);
         table.spill_frozen_blocks();
@@ -1640,7 +1640,7 @@ fn spill_roads_a_published_prefix_written_through_frees_its_card_blocks_at_the_a
     };
     host.compute.chained = 1;
     let (pool, mut device) = host.spill_parts();
-    assert_eq!(pool.start_write_through(&mut device, &handle), Ok(4));
+    assert_eq!(pool.start_write_through(&mut device, &handle, 0), Ok(4));
     assert!(host.compute.log.is_empty(), "no drain");
     assert_eq!(
         (host.pool.leaving_blocks(), host.pool.landing_blocks()),
@@ -1671,7 +1671,7 @@ fn spill_roads_a_published_prefix_written_through_frees_its_card_blocks_at_the_a
 /// card after the landing), or a void copy's slot given back under the copy (or never).
 #[test]
 fn spill_roads_a_write_through_in_flight_is_waited_as_a_spill_and_a_dropped_handle_voids_it() {
-    let mut host = host_over(256, 16, 32, [4, 4, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    let mut host = host_over(256, 16, 48, [4, 4, 0, 0], Some(SpillRoad::CopyQueueJobs));
     let (first, second) = {
         let table = whole(&mut host);
         table.spill_frozen_blocks();
@@ -1682,7 +1682,7 @@ fn spill_roads_a_write_through_in_flight_is_waited_as_a_spill_and_a_dropped_hand
         (first, second)
     };
     let (pool, mut device) = host.spill_parts();
-    assert_eq!(pool.start_write_through(&mut device, &first), Ok(4));
+    assert_eq!(pool.start_write_through(&mut device, &first, 0), Ok(4));
     let (pool, mut device) = host.spill_parts();
     assert_eq!(pool.start_prefix_spill(&mut device, &first, 4), Ok(4));
     assert_eq!(host.pool.leaving_blocks(), 4);
@@ -1699,7 +1699,7 @@ fn spill_roads_a_write_through_in_flight_is_waited_as_a_spill_and_a_dropped_hand
     );
     // a handle dropped under its write-through
     let (pool, mut device) = host.spill_parts();
-    assert_eq!(pool.start_write_through(&mut device, &second), Ok(4));
+    assert_eq!(pool.start_write_through(&mut device, &second, 0), Ok(4));
     assert_eq!(host.pool.table.store_held(), 8);
     whole(&mut host).unshare(&second).expect("dropped");
     assert_eq!(host.pool.table.free_blocks(), 16);
@@ -1717,4 +1717,176 @@ fn spill_roads_a_write_through_in_flight_is_waited_as_a_spill_and_a_dropped_hand
         ),
         (4, 0)
     );
+}
+
+/// **A write-through keeps one whole served window of the store, as the host's prefix spills read it** (the review of
+/// 2f32b6b5a, its Medium 3): over a region of 256 positions a store of 48 slots gives a write-through what lies past
+/// `window_reach(256, padding)`, the window, the padding and the 256-position quantum, in blocks: 16 slots with no
+/// padding, 15 with one block's.
+///
+/// **Mutation caught:** the room read past the region alone (32), or past the window without the padding (16 with it).
+#[test]
+fn spill_roads_a_write_through_keeps_one_served_windows_reach() {
+    let host = host_over(256, 16, 48, [0; 4], Some(SpillRoad::CopyQueueJobs));
+    assert_eq!(window_reach(256, 16), 256 + 16 + TOP_UP_QUANTUM);
+    assert_eq!(host.pool.write_through_room(0), 16);
+    assert_eq!(host.pool.write_through_room(16), 15);
+}
+
+/// **A write-through copies one chunk a call** (the review of 2f32b6b5a, its Medium 2: a step's spill rides the same
+/// copy queue behind it): a handle of 200 blocks is planned 128 copies, and the next call, once they landed, the 72 left.
+///
+/// **Mutation caught:** a whole handle's copies in one job (200).
+#[test]
+fn spill_roads_write_through_chunks_a_word() {
+    let mut host = host_over(
+        4096,
+        256,
+        600,
+        [200, 0, 0, 0],
+        Some(SpillRoad::CopyQueueJobs),
+    );
+    let handle = {
+        let table = whole(&mut host);
+        table.spill_frozen_blocks();
+        table.share(0, 200).expect("a handle")
+    };
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(
+        pool.start_write_through(&mut device, &handle, 0),
+        Ok(WRITE_THROUGH_BLOCKS_A_WORD)
+    );
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("landed");
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_write_through(&mut device, &handle, 0), Ok(72));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("landed");
+    assert_eq!(host.pool.table.mirrored_slots(), 200);
+}
+
+/// **The room road's ask takes only the asked handle's live copies of a write-through** (the review of 2f32b6b5a, its
+/// Medium 1): one write-through copies two handles' blocks; the second handle is dropped under it and one of its card
+/// blocks published again by a third. The third's ask finds no live copy of its block in flight and plans its own
+/// spill; the first's ask makes its four copies a spill, leaving at the landing, and the voided ones land as nothing.
+///
+/// **Mutation caught:** a job converted by a voided move (the third's ask answers the first's four as coming), or a
+/// whole job counted as leaving (eight), or the riding copies committed (the first's commit frees the others' slots).
+#[test]
+fn spill_roads_the_room_roads_ask_takes_the_asked_live_copies_alone() {
+    let mut host = host_over(256, 16, 48, [4, 4, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    let (first, second) = {
+        let table = whole(&mut host);
+        table.spill_frozen_blocks();
+        let first = table.share(0, 4).expect("a handle");
+        let second = table.share(1, 4).expect("a handle");
+        assert!(table.release(0).expect("released"));
+        assert!(table.release(1).expect("released"));
+        (first, second)
+    };
+    let both: Vec<u32> = first.iter().chain(&second).copied().collect();
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_write_through(&mut device, &both, 0), Ok(8));
+    let third = {
+        let table = whole(&mut host);
+        table.unshare(&second).expect("dropped");
+        table.map_through(2, 16).expect("a block again");
+        table.share(2, 1).expect("a handle")
+    };
+    assert!(
+        second.contains(&third[0]),
+        "the dropped handle's block again"
+    );
+    assert!(whole(&mut host).release(2).expect("released"));
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_prefix_spill(&mut device, &third, 1), Ok(1));
+    assert_eq!(host.pool.leaving_blocks(), 1);
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_prefix_spill(&mut device, &first, 4), Ok(4));
+    assert_eq!(host.pool.leaving_blocks(), 5);
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        (
+            host.pool.leaving_blocks(),
+            host.pool.table.free_blocks(),
+            host.pool.table.store_held(),
+            host.pool.table.mirrored_slots()
+        ),
+        (0, 16, 5, 0)
+    );
+}
+
+/// **A seat's spill takes the blocks a write-through copied first, with no copy** (the 3090's 120K turn after two cached
+/// 64K turns, 2026-12-09: the staging windows' room was the seat's own attached prefix): with the copies of its four
+/// blocks landed, a job spill and a synchronous spill of the seat both commit them to the copies' slots, the row sent
+/// and the handle renamed, no copy made.
+///
+/// **Mutation caught:** a spill that copies blocks whose copy landed (a job enqueued, a synchronous copy made).
+#[test]
+fn spill_roads_a_seats_spill_takes_its_landed_copies() {
+    for by_a_job in [true, false] {
+        let mut host = host_over(256, 16, 48, [4, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+        let handle = {
+            let table = whole(&mut host);
+            table.spill_frozen_blocks();
+            table.share(0, 4).expect("a handle")
+        };
+        let (pool, mut device) = host.spill_parts();
+        assert_eq!(pool.start_write_through(&mut device, &handle, 0), Ok(4));
+        land(&mut host);
+        SeatPool::advance_spill_jobs(&mut host).expect("landed");
+        let submitted = host.queue.copy.submitted;
+        if by_a_job {
+            assert_eq!(start(&mut host, &[(0, 4)], 4), Ok(4));
+        } else {
+            SeatPool::spill_seats(&mut host, &[(0, 4)], 4).expect("spilled");
+        }
+        assert_eq!(host.queue.copy.submitted, submitted, "no copy job");
+        assert!(host.compute.copies.is_empty(), "no copy");
+        assert!(host.pool.spill_jobs.is_empty());
+        assert_eq!(store_blocks(&host, 0), 4);
+        assert_eq!(host.pool.table.free_blocks(), 16);
+        assert_eq!(host.compute.rows.len(), 1, "the row sent");
+        assert_eq!(whole(&mut host).take_renamed().len(), 4);
+    }
+}
+
+/// **A block only cached handles hold whose copy landed is the fill-back's room** (the 3090's 64K first turn of
+/// 2026-12-09, slower to decode with the cache on): a promised seat's four store blocks find the card's free blocks at
+/// the high mark, beside twelve handle-only blocks written through; four of the copies are committed, the handles
+/// renamed, and the fill takes the four blocks they free.
+///
+/// **Mutation caught:** the fill reading only the free blocks (nothing fills), or committing more copies than it
+/// lacks (eight free after).
+#[test]
+fn spill_roads_a_fill_takes_the_room_of_written_through_handles() {
+    let mut host = host_over(256, 16, 48, [4, 4, 4, 4], Some(SpillRoad::CopyQueueJobs));
+    let handles: Vec<u32> = {
+        let table = whole(&mut host);
+        table.spill_frozen_blocks();
+        let mut handles = Vec::new();
+        for seat in 1..4 {
+            handles.extend(table.share(seat, 4).expect("a handle"));
+            assert!(table.release(seat).expect("released"));
+        }
+        handles
+    };
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_write_through(&mut device, &handles, 0), Ok(12));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("landed");
+    assert_eq!(start(&mut host, &[(0, 4)], 4), Ok(4));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        (store_blocks(&host, 0), host.pool.table.free_blocks()),
+        (4, 4)
+    );
+    host.pool.granted[0] = 64;
+    host.pool.kv_use.stamp(0);
+    SeatPool::fill_ahead(&mut host).expect("filled");
+    assert_eq!(host.pool.table.mirrored_slots(), 8);
+    assert_eq!(whole(&mut host).take_renamed().len(), 4);
+    assert_eq!(host.pool.spill_jobs.get(0).map(SpillJob::blocks), Some(4));
 }

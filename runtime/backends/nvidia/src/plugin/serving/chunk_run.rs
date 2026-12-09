@@ -80,6 +80,13 @@ impl<E: StepEngine> ServedModel<E> {
         chunks: &[PrefillChunkIn],
         rows: &mut [&mut [f32]],
     ) -> RunWritten {
+        let prompts: Vec<usize> = chunks
+            .iter()
+            .filter_map(|chunk| index(chunk.slot).ok())
+            .collect();
+        if let Err(refusal) = self.retake_staging_windows(&prompts) {
+            return (0, Some(refusal));
+        }
         let floor = self.prompt_pass_rows();
         let total: usize = chunks.iter().map(|chunk| chunk.tokens.len()).sum();
         let joins = chunks.len() > 1

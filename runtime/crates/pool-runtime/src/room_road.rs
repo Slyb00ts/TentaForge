@@ -950,10 +950,15 @@ impl SeatPool {
             device.compute_mut().quiesce()?;
             // a card whose transfer queue was lost uncertainly moves no block (A1 review M1)
             device.queue_mut().order_before_block_moves(&[])?;
-            let spilled = pool
-                .table
-                .spill_in_order(seats, count)
-                .map_err(table_error::<H>)?;
+            // the blocks a write-through copied go first, with no copy
+            let written = pool.commit_landed_copies(&mut device, seats, count)?;
+            let spilled = if written < count {
+                pool.table
+                    .spill_in_order(seats, count - written)
+                    .map_err(table_error::<H>)?
+            } else {
+                Vec::new()
+            };
             if spilled.is_empty() {
                 return Ok(());
             }

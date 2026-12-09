@@ -146,6 +146,13 @@ impl<E: StepEngine> ServedModel<E> {
                 "a flag a chunk, a row an unflagged deciding chunk, a record a flagged one",
             ));
         }
+        // a staged prompt whose reservation found no room for its windows takes them before its pass, where it can now
+        let prompts: Vec<usize> = chunks
+            .iter()
+            .filter(|chunk| !chunk.decode_row)
+            .filter_map(|chunk| index(chunk.slot).ok())
+            .collect();
+        self.retake_staging_windows(&prompts)?;
         let mut seats = Vec::with_capacity(chunks.len());
         let mut reaches = Vec::with_capacity(chunks.len());
         let mut runs = Vec::with_capacity(chunks.len());

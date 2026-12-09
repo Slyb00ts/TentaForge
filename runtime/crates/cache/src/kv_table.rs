@@ -328,6 +328,57 @@ impl KvTable {
         }
     }
 
+    /// [`BlockTable::unmapped_mirrors`]: handle-only card blocks with a landed copy; none on a grid card.
+    pub fn unmapped_mirrors(&self, count: usize) -> Vec<u32> {
+        match self {
+            Self::Whole(table) => table.unmapped_mirrors(count),
+            Self::Sliced { .. } => Vec::new(),
+        }
+    }
+
+    /// [`BlockTable::row_mirrors`]: the blocks a spill of `regions` finds copied already; none on a grid card.
+    ///
+    /// # Errors
+    /// As [`BlockTable::row_mirrors`].
+    pub fn row_mirrors(
+        &self,
+        regions: &[(usize, usize)],
+        count: usize,
+    ) -> CapacityResult<Vec<u32>> {
+        match self {
+            Self::Whole(table) => table.row_mirrors(regions, count),
+            Self::Sliced { .. } => Ok(Vec::new()),
+        }
+    }
+
+    /// [`BlockTable::commit_row_mirrors`]: the rows to send and the moves committed; none on a grid card.
+    ///
+    /// # Errors
+    /// As [`BlockTable::commit_row_mirrors`].
+    pub fn commit_row_mirrors(
+        &mut self,
+        regions: &[(usize, usize)],
+        count: usize,
+    ) -> CapacityResult<Vec<crate::capacity::Spilled>> {
+        match self {
+            Self::Whole(table) => table.commit_row_mirrors(regions, count),
+            Self::Sliced { .. } => Ok(Vec::new()),
+        }
+    }
+
+    /// [`BlockTable::split_mirror`]: the asked live copies of a write-through as a plan of their own; none on a grid
+    /// card.
+    pub fn split_mirror(
+        &mut self,
+        plan: &mut crate::PlannedSpill,
+        blocks: &[u32],
+    ) -> Option<crate::PlannedSpill> {
+        match self {
+            Self::Whole(table) => table.split_mirror(plan, blocks),
+            Self::Sliced { .. } => None,
+        }
+    }
+
     /// [`BlockTable::mirrored_slots`]: the store slots landed copies hold; none on a grid card.
     pub fn mirrored_slots(&self) -> usize {
         match self {

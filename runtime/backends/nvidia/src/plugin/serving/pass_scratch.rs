@@ -295,26 +295,70 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **Maps the staging windows for a seat promised past the card** (ADR-0069 amendment of 2026-12-09), a record of `P`
-    /// beside the blocks: taken in the room beside the promises' hold, the free top extents of the pool given back for
-    /// them once where the budget lacks it. Nothing taken where it still lacks it: the seat's passes read the store in
-    /// place, as before, and the start line says so.
+    /// beside the blocks, taken in the room beside the promises' hold. **Where the budget lacks it the record's room comes
+    /// by the pool's own road** (the 3090's 120K first turn after two cached 64K turns, 1,952 s in place against 161 s
+    /// with the cache off: the windows found the card held by the seat's own attached prefix): the top extents given back,
+    /// the blocks held in them moved below ([`Self::record_room_beside`]); what that leaves short, the seats' blocks
+    /// spilled below their keep tails, the asker's attached prefix among them, whose written-through blocks are committed
+    /// to their copies with no copy ([`Self::spill_for_records`], `SeatPool::commit_landed_copies`); then the cut again.
+    /// As vLLM 0.34 hands a cached block out before a live request waits, a cached prefix gives way first. Nothing taken
+    /// where it still lacks it or work on the card holds the blocks: the seat's passes read the store in place until a
+    /// later pass of its prompt takes them ([`Self::retake_staging_windows`]), and the line says so once (`name`).
     ///
     /// # Errors
-    /// A device refusal that is not for room.
-    pub(crate) fn take_staging_windows(&mut self) -> NvidiaResult<()> {
+    /// A device refusal that is not for room, or the road's (a cut refused once the table moved is torn).
+    pub(crate) fn take_staging_windows(&mut self, name: bool) -> NvidiaResult<()> {
         let bytes = self.engine.staging_windows_bytes();
         if bytes == 0 || self.engine.staging_windows_mapped() > 0 {
             return Ok(());
         }
+        if self.map_staging_windows(bytes)? {
+            return Ok(());
+        }
+        let mut held_back = None;
+        if self.seats.in_extents() {
+            let slack = self.engine.one_budget_fixed_slack();
+            let held_ahead = self.account().map_or(0, |account| account.held_ahead());
+            let asked = crate::engine::ring_room_asked(bytes, held_ahead, slack);
+            // (a table that promises from the card keeps the card blocks its promises still take below any cut: the
+            // seat's own rings beside its attached prefix. The spills count them kept, so the cut that follows reaches
+            // the floor the windows need)
+            let taken = self.seats.card_taken();
+            let kept = |served: &Self| served.blocks_kept_on_card() + taken;
+            held_back = self.record_room_beside(asked, kept(self))?;
+            if held_back.is_none() && tenta_pool_runtime::budget_free(self.account()) < asked {
+                held_back = self.spill_for_records(asked, &[], taken)?;
+                if held_back.is_none() {
+                    held_back = self.record_room_beside(asked, kept(self))?;
+                }
+            }
+            if held_back.is_none() && self.map_staging_windows(bytes)? {
+                return Ok(());
+            }
+        }
+        if name {
+            eprintln!(
+                "tenta-backend-nvidia staged_pass=in-place reason={} bytes={bytes}",
+                held_back.unwrap_or("no-room-for-the-windows")
+            );
+        }
+        Ok(())
+    }
+
+    /// **The windows' map in the room beside the promises' hold**, nothing given back: whether they are mapped.
+    ///
+    /// # Errors
+    /// A device refusal that is not for room.
+    fn map_staging_windows(&mut self, bytes: u64) -> NvidiaResult<bool> {
         let slack = self.engine.one_budget_fixed_slack();
         let account = self
             .budget
             .as_ref()
             .and_then(|budget| budget.account.clone());
-        for asked in 0..2 {
-            let mut failed = None;
-            let engine = &mut self.engine;
-            let mapped = crate::engine::take_ring_room(account.as_deref(), bytes, slack, || {
+        let mut failed = None;
+        let engine = &mut self.engine;
+        let mapped =
+            crate::engine::take_ring_room(account.as_deref(), bytes, slack, || {
                 match engine.map_staging_windows() {
                     Ok(mapped) => mapped,
                     Err(error) => {
@@ -323,24 +367,24 @@ impl<E: StepEngine> ServedModel<E> {
                     }
                 }
             });
-            if let Some(error) = failed {
-                return Err(NvidiaRefusal::NotComputed(error.0));
-            }
-            if mapped {
-                return Ok(());
-            }
-            if asked == 0 && self.seats.in_extents() {
-                let in_flight = self.pool_in_flight();
-                let mut device = self.engine.pool_device(in_flight);
-                self.seats
-                    .shared_mut()
-                    .give_back_kv_for(&mut device, bytes, 0, true)?;
-            }
+        match failed {
+            Some(error) => Err(NvidiaRefusal::NotComputed(error.0)),
+            None => Ok(mapped),
         }
-        eprintln!(
-            "tenta-backend-nvidia staged_pass=in-place reason=no-room-for-the-windows bytes={bytes}"
-        );
-        Ok(())
+    }
+
+    /// **A later pass of a staged prompt takes the windows its reservation could not** (work on the card held the blocks
+    /// then, or the room was short): asked before a prompt pass of a seat still writing a prompt promised past the card.
+    ///
+    /// # Errors
+    /// As [`Self::take_staging_windows`].
+    pub(crate) fn retake_staging_windows(&mut self, seats: &[usize]) -> NvidiaResult<()> {
+        if self.engine.staging_windows_mapped() > 0
+            || !seats.iter().any(|seat| self.staging_prompts.contains(seat))
+        {
+            return Ok(());
+        }
+        self.take_staging_windows(false)
     }
 
     /// **The staging windows go back to `P` where no seat promised past the card still writes its prompt** (asked at a

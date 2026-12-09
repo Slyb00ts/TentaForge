@@ -13384,16 +13384,10 @@ pub fn window_store_bytes(
     below.saturating_mul(rows) / lanes
 }
 
-/// **The positions one whole served window of `window` reaches**: the window, an opening's `padding` (the placement's
-/// `admission_padding`, the executor's least prefill chunk or the configured chunk) and the quantum every request is
-/// promised past what it holds ([`TOP_UP_QUANTUM`], ADR-0055). The one reach `tenta` sizes a host key/value store by
-/// (its `window_store_need`) and the serving layer keeps free of cached prefixes ([`tenta_pool_runtime::prefix_store_room`]).
-#[must_use]
-pub const fn window_reach(window: usize, padding: usize) -> usize {
-    window
-        .saturating_add(padding)
-        .saturating_add(TOP_UP_QUANTUM)
-}
+/// **The positions one whole served window of `window` reaches** ([`tenta_pool_runtime::window_reach`]): the one reach
+/// `tenta` sizes a host key/value store by (its `window_store_need`), the serving layer keeps free of cached prefixes
+/// ([`tenta_pool_runtime::prefix_store_room`]) and a device keeps free of its write-throughs.
+pub use tenta_pool_runtime::window_reach;
 
 /// **Gives the ring park an open spares** ([`ExecutorFlowRuntime::spared_park`]) **back to what it was when the open
 /// began**, when the open ends, by whichever exit: a park spared past its open would be kept from every later give-back
@@ -17455,15 +17449,10 @@ pub(crate) fn seats_to_evict(
 /// prefix and moves at most what is left of the prompt (`graftable` cuts the span to the remaining
 /// tokens), so it ends at or before `prompt`. The version before carried a term for it, and a
 /// critic's mutant that zeroed the term survived every suite because nothing could make it matter.
-/// **Positions a request is promised beyond what it needs now**, and tops up by.
-///
-/// Every request is promised its prompt, the prefill's padding and this much, not its whole reach
-/// (ADR-0055; [`ExecutorFlowRuntime::keep_promise`]). Sixteen blocks of sixteen positions: a top-up
-/// is a host-side count on the pool (no step), asked a few hundred tokens apart, and a request of a
-/// long answer holds no more than this past what it wrote. It was 512 (ADR-0039 amendment of
-/// 2026-10-21) while only requests naming no `max_tokens` grew; with every request growing and a
-/// pool that runs dry swapping one out, the smaller grant admits more requests per pool.
-pub const TOP_UP_QUANTUM: usize = 256;
+/// **Positions a request is promised beyond what it needs now**, and tops up by
+/// ([`tenta_pool_runtime::TOP_UP_QUANTUM`], beside the one window's reach a device reads too;
+/// [`ExecutorFlowRuntime::keep_promise`]).
+pub use tenta_pool_runtime::TOP_UP_QUANTUM;
 
 /// **Positions a seat must always have promised ahead of its next write**: the longest run a
 /// verify pass writes past the token it is fed (`LOOKUP_MAX_DRAFT` plus the token itself) with

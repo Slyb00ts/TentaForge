@@ -189,6 +189,10 @@ pub struct SpillJob {
     /// ([`tenta_cache::BlockTable::plan_sink`], [`tenta_cache::BlockTable::plan_rise`]): a job of
     /// these has no spill and no fill.
     shifts: Vec<PlannedShift>,
+    /// **The write-through copies riding it** ([`SpillJobs::spill_the_writes_of`]): a write-through whose asked copies
+    /// were made this spill's plans keeps its other copies here, landed as copies at the commit
+    /// ([`tenta_cache::BlockTable::land_mirror`]), never committed.
+    mirrors: Vec<PlannedSpill>,
     blocks: usize,
     started: Instant,
     cause: SpillCause,
@@ -215,6 +219,7 @@ impl SpillJob {
             plans,
             fills,
             shifts: Vec::new(),
+            mirrors: Vec::new(),
             blocks,
             started: Instant::now(),
             cause,
@@ -231,6 +236,7 @@ impl SpillJob {
             plans: Vec::new(),
             fills: Vec::new(),
             shifts,
+            mirrors: Vec::new(),
             blocks,
             started: Instant::now(),
             cause,
@@ -290,11 +296,17 @@ impl SpillJob {
         self.cause
     }
 
+    /// **The write-through copies riding it**, for its commit to land ([`Self::mirrors`]'s field doc).
+    pub fn take_mirrors(&mut self) -> Vec<PlannedSpill> {
+        std::mem::take(&mut self.mirrors)
+    }
+
     /// One past the highest card block its moves read or write (a voided one included).
     #[must_use]
     pub fn card_reach(&self) -> usize {
         self.plans
             .iter()
+            .chain(&self.mirrors)
             .flat_map(|plan| plan.moves().iter())
             .chain(self.fills.iter().flat_map(|fill| fill.moves().iter()))
             .map(|moved| moved.card as usize + 1)
@@ -312,6 +324,7 @@ impl SpillJob {
     /// lost uncertainly.
     pub fn release(self, table: &mut KvTable, uncertain: bool) {
         release_moves(table, self.plans, self.fills, uncertain);
+        release_moves(table, self.mirrors, Vec::new(), uncertain);
         release_shifts(table, self.shifts, uncertain);
     }
 }
@@ -359,27 +372,33 @@ impl SpillJobs {
             .any(|job| job.cause != SpillCause::WriteThrough)
     }
 
-    /// **The write-throughs in flight that copy any of `blocks`, made prefix spills** (the room road
-    /// asks the prefix while its copies are on their way): each commits at its landing as a spill,
-    /// its card blocks ABI 62's `leaving` until then. Answers their plans' card blocks a commit would
-    /// free (`held`, the table's [`tenta_cache::BlockTable::held_by_spill`]).
-    pub fn spill_the_writes_of(
-        &mut self,
-        blocks: &[u32],
-        held: impl Fn(&PlannedSpill) -> usize,
-    ) -> usize {
+    /// **The asked copies of the write-throughs in flight, made prefix spills** (the room road asks a handle's `blocks`
+    /// while their copies are on their way; the review of 2f32b6b5a, its Medium 1): of each write-through job, only the
+    /// moves whose card block is among `blocks` and still has that copy live are split off
+    /// ([`tenta_cache::BlockTable::split_mirror`]) and made the job's plans, which commit at its landing as a spill and are
+    /// ABI 62's `leaving` until then; its other copies ride the job and land as copies. Answers the card blocks the asked
+    /// plans' commits would free (the table's [`tenta_cache::BlockTable::held_by_spill`]).
+    pub fn spill_the_writes_of(&mut self, table: &mut KvTable, blocks: &[u32]) -> usize {
         let mut leaving = 0;
         for job in &mut self.jobs {
-            let names = job.cause == SpillCause::WriteThrough
-                && job.plans.iter().any(|plan| {
-                    plan.moves()
-                        .iter()
-                        .any(|moved| blocks.contains(&moved.card))
-                });
-            if names {
-                job.cause = SpillCause::Prefix;
-                leaving += job.plans.iter().map(&held).sum::<usize>();
+            if job.cause != SpillCause::WriteThrough {
+                continue;
             }
+            let asked: Vec<PlannedSpill> = job
+                .plans
+                .iter_mut()
+                .filter_map(|plan| table.split_mirror(plan, blocks))
+                .collect();
+            if asked.is_empty() {
+                continue;
+            }
+            leaving += asked
+                .iter()
+                .map(|plan| table.held_by_spill(plan))
+                .sum::<usize>();
+            let rest = std::mem::replace(&mut job.plans, asked);
+            job.mirrors.extend(rest);
+            job.cause = SpillCause::Prefix;
         }
         leaving
     }
