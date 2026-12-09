@@ -494,11 +494,6 @@ pub(crate) const INITIAL_COMMIT_BLOCKS: usize = 1024;
 pub(crate) const RING_SEAT_ONE_ROW: &str = "a Gemma 4 seat laid out by ring lanes is read lane by lane: this road reads \
      a seat as one row of blocks and is refused for it";
 
-/// **A Gemma 4 pool of ring lanes takes no key/value store below the device** (the one-region disk tier): a ring's
-/// blocks stay on the device, as NVIDIA's (`GEMMA4_NO_STORE_BELOW`), refused by name.
-pub(crate) const RING_NO_STORE_BELOW: &str = "a Gemma 4 pool of ring lanes holds its rings on the device and takes no \
-     key/value store below it (--nvme): serve it without the disk tier";
-
 /// **The refusal of every step after a ring's head failed to drop** (decision 3): the device's rows may no longer be
 /// the table's.
 pub(crate) const RING_FAULT: &str =
@@ -534,6 +529,12 @@ pub(crate) struct SeatPool {
     /// cache buffers already hold. `None` only while a backing has it lent ([`Self::lend_shared`]): the re-cut it
     /// runs reads nothing of the table, what it needs having been read before the map.
     shared: Option<tenta_pool_runtime::SeatPool>,
+    /// **The lanes of the shared pool while it is lent, and its row's entries** ([`Self::lend_shared`]), `None`
+    /// otherwise and on a pool of one lane: a road that runs on the lent pool (a spill job, a fill, a backing) still sends rows here, and a ring's row
+    /// is written by absolute position from its origin ([`Self::send`]). Read as one lane while lent, an idle seat's
+    /// ring spilled whole had its store ids written below its origin and its reach left unmapped (E2B, 2026-12-09:
+    /// "table entry 75 names block 4294967295"). No lent road moves an origin.
+    lent_lanes: Option<(tenta_pool_runtime::SeatLanes, usize)>,
     /// **The marks of the ring passes on the device and the ring fault** (ADR-0069 amendment of 2026-12-05, decision 3;
     /// the shared `RingMarks`): every call is empty on a pool of one lane.
     rings: tenta_pool_runtime::RingMarks,
@@ -712,12 +713,20 @@ impl SeatPool {
     /// # Errors
     /// A pool lent already, by name ([`lent_to_a_backing`]): one backing at a time.
     pub(crate) fn lend_shared(&mut self) -> AppleResult<tenta_pool_runtime::SeatPool> {
-        self.shared.take().ok_or_else(lent_to_a_backing)
+        let shared = self.shared.take().ok_or_else(lent_to_a_backing)?;
+        self.lent_lanes = match &shared.table {
+            tenta_cache::kv_table::KvTable::Whole(table) if shared.lanes.lanes() > 1 => {
+                Some((shared.lanes.clone(), table.row_entries()))
+            }
+            _ => None,
+        };
+        Ok(shared)
     }
 
     /// **Takes the shared pool back from a backing**, and states the promises' hold for what the backing left.
     pub(crate) fn return_shared(&mut self, shared: tenta_pool_runtime::SeatPool) {
         self.shared = Some(shared);
+        self.lent_lanes = None;
         let _ = self.hold_promises();
     }
 
@@ -861,6 +870,7 @@ impl SeatPool {
         }
         Ok(Self {
             shared: Some(shared),
+            lent_lanes: None,
             rings: tenta_pool_runtime::RingMarks::new(seats),
             prompt_marks: std::collections::VecDeque::new(),
             deferring: false,
@@ -1475,6 +1485,7 @@ impl SeatPool {
         );
         shared.lay_lanes(lanes).map_err(refused)?;
         self.shared = Some(shared);
+        self.lent_lanes = None;
         // the promises this pool holds are the new shared pool's grants too ([`Self::set_promise`])
         for seat in 0..self.promised.len() {
             self.sync_grants(seat);
@@ -2487,6 +2498,10 @@ impl SeatPool {
         }
         self.admit(seat)?;
         let region = self.shared().lanes.region(seat, lane);
+        // a full lane past the device is read through the stream window's tables (`crate::kv_stream`), never its row
+        if self.region_blocks_on_disk(region) > 0 {
+            return Err(step_on_disk(seat));
+        }
         let at = self.map().row_offset_bytes(region).map_err(refused)?;
         Ok(MetalView::new(
             &self.table,
@@ -2711,6 +2726,8 @@ impl SeatPool {
                 );
             }
         }
+        // never a block on the key/value disk tier (a full lane past the device): such a seat moves as no image
+        self.refuse_on_disk(seat, &image)?;
         Ok(image)
     }
 
@@ -2825,9 +2842,11 @@ impl SeatPool {
         // **and an idle row's blocks spill to the store for a promise** (decision 9: the table counts the blocks an
         // unpromised row alone holds on the card as far as the store has free slots for them), so they leave the
         // blocks in use before the promise maps (the tiered seat's own excluded: its promise is not 0)
+        // (the table's regions: a seat of lanes spills by its lanes' rows)
         let idle: Vec<(usize, usize)> = (0..self.held.len())
             .filter(|&seat| self.promised.get(seat).is_some_and(|promise| *promise == 0))
-            .map(|seat| (seat, self.held_blocks(seat)))
+            .flat_map(|seat| self.seat_regions(seat))
+            .map(|region| (region, tenta_schedule::seat::held_by(self.map(), region)))
             .filter(|&(_, held)| held > 0)
             .collect();
         let spills = if unheld == 0 || (idle.is_empty() && giving == 0) {
@@ -2980,7 +2999,13 @@ impl SeatPool {
             ));
         }
         if self.laned() {
-            // a handle at its own end (ABI 73): every lane's blocks from the head a step at `positions` reads
+            // a handle at its own end (ABI 73) holds every block of the seat, so a seat whose full lane lies partly on
+            // the disk tier publishes nothing, as a seat of one lane: the handle would name store ids, and it would keep
+            // the seat's rings and card tail out of the next tiered request's room when the seat is released
+            if self.body_on_disk(seat) {
+                return Err(on_disk(seat));
+            }
+            // every lane's blocks from the head a step at `positions` reads
             let (table, lanes) = self.table_and_lanes();
             return lanes.share_lanes(table, seat, positions).map_err(refused);
         }
@@ -3111,17 +3136,52 @@ impl SeatPool {
         self.map().store_free()
     }
 
-    /// Tests: **how many blocks `seat` holds on the key/value disk tier** (entries at or past the store's base); 0 on a
-    /// pool without a store.
+    /// Tests: **how many blocks `seat` holds on the key/value disk tier** (entries at or past the store's base), every
+    /// lane's on a pool of lanes; 0 on a pool without a store.
     #[cfg(test)]
     pub(crate) fn blocks_on_disk(&self, seat: usize) -> usize {
+        self.seat_regions(seat)
+            .into_iter()
+            .map(|region| self.region_blocks_on_disk(region))
+            .sum()
+    }
+
+    /// Tests: **each lane of `seat`, whether it is a ring and how many of its blocks lie on the key/value disk tier**
+    /// (one lane, no ring, on a pool of one lane).
+    #[cfg(test)]
+    pub(crate) fn lanes_on_disk(&self, seat: usize) -> Vec<(bool, usize)> {
+        let ring = |lane: usize| self.laned() && self.shared().lanes.window(lane).is_some();
+        self.seat_regions(seat)
+            .into_iter()
+            .enumerate()
+            .map(|(lane, region)| (ring(lane), self.region_blocks_on_disk(region)))
+            .collect()
+    }
+
+    /// **The table's regions of `seat`**: its lanes' on a pool of lanes (in lane order), the seat itself otherwise.
+    fn seat_regions(&self, seat: usize) -> Vec<usize> {
+        if self.laned() {
+            return self
+                .shared()
+                .lanes
+                .lane_regions(seat)
+                .into_iter()
+                .map(|(region, _)| region)
+                .collect();
+        }
+        vec![seat]
+    }
+
+    /// **How many blocks region `region` holds on the key/value disk tier** (entries at or past the store's base); 0 on a
+    /// pool without a store.
+    fn region_blocks_on_disk(&self, region: usize) -> usize {
         let map = self.map();
         if map.store_slots() == 0 {
             return 0;
         }
-        (0..self.held_blocks(seat))
+        (0..tenta_schedule::seat::held_by(map, region))
             .filter(|&block| {
-                map.mapped(seat, block)
+                map.mapped(region, block)
                     .ok()
                     .flatten()
                     .is_some_and(|id| id >= map.store_base())
@@ -3129,17 +3189,31 @@ impl SeatPool {
             .count()
     }
 
-    /// **Whether any block `seat` holds lies on the key/value disk tier** (an entry at or past the store's base): such a
-    /// seat moves as no image ([`on_disk`]); `false` on a pool without a store.
+    /// **Whether any block `seat` holds lies on the key/value disk tier** (an entry at or past the store's base; any
+    /// lane's on a pool of lanes): such a seat moves as no image ([`on_disk`]); `false` on a pool without a store.
     pub(crate) fn body_on_disk(&self, seat: usize) -> bool {
-        let map = self.map();
-        map.store_slots() > 0
-            && (0..self.held_blocks(seat)).any(|block| {
-                map.mapped(seat, block)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|id| id >= map.store_base())
-            })
+        self.map().store_slots() > 0
+            && self
+                .seat_regions(seat)
+                .into_iter()
+                .any(|region| self.region_blocks_on_disk(region) > 0)
+    }
+
+    /// **Whether any block of `seat`'s lane `lane` lies on the key/value disk tier** (lane 0 of a pool of one lane is the
+    /// seat): the lanes a pass streams (`crate::kv_stream::StreamedPass::of`). `false` on a pool without a store.
+    pub(crate) fn lane_on_disk(&self, seat: usize, lane: usize) -> bool {
+        self.lane_region(seat, lane)
+            .is_some_and(|region| self.region_blocks_on_disk(region) > 0)
+    }
+
+    /// The table's region of `seat`'s lane `lane` (the seat itself for lane 0 of a pool of one lane); `None` past the
+    /// lanes.
+    fn lane_region(&self, seat: usize, lane: usize) -> Option<usize> {
+        if self.laned() {
+            let lanes = &self.shared().lanes;
+            return (lane < lanes.lanes()).then(|| lanes.region(seat, lane));
+        }
+        (lane == 0).then_some(seat)
     }
 
     /// **Whether any block of the pool lies on the key/value disk tier now** (a store slot in use): one figure, so a
@@ -3149,18 +3223,47 @@ impl SeatPool {
         map.store_slots() > 0 && map.store_free() < map.store_slots()
     }
 
-    /// **The block ids of `seat`'s first `count` blocks as the table holds them, store ids included** (ADR-0069 B3,
-    /// commit 3): read only by a pass's stream plan (`crate::kv_stream`, dense and hybrid), which binds no store id to a
-    /// kernel; every other reader takes [`Self::row`] or [`Self::mapped_blocks`], which refuse a seat on disk.
-    pub(crate) fn stream_blocks(&self, seat: usize, count: usize) -> AppleResult<Vec<u32>> {
+    /// **The block ids of the first `count` blocks of `seat`'s lane `lane` by absolute position, store ids included**
+    /// (ADR-0069 B3, commit 3; lane 0 of a pool of one lane is the seat's row): read only by a pass's stream plan
+    /// (`crate::kv_stream`, dense, hybrid and Gemma 4's lanes), which binds no store id to a kernel; every other reader
+    /// takes [`Self::row`], [`Self::lane_row`] or [`Self::mapped_blocks`], which refuse a row on disk. Entry `i` names
+    /// position `16 i`'s block: a lane whose head dropped (a ring) names its head block at every entry below its origin,
+    /// as its device row does (`crate::placement::ring_row_writes`); no kernel reads them but the fill under the window's
+    /// first chunk, which a sliding row masks. A ring holds its window on the device while its request lives, so only an
+    /// idle seat's ring spilled whole and stepped again at its end is streamed.
+    pub(crate) fn stream_blocks(
+        &self,
+        seat: usize,
+        lane: usize,
+        count: usize,
+    ) -> AppleResult<Vec<u32>> {
         self.admit(seat)?;
-        self.refuse_lanes()?;
+        let region = self
+            .lane_region(seat, lane)
+            .ok_or_else(|| refused("a lane past the pool's lanes"))?;
+        let origin = if self.laned() {
+            self.shared().lanes.origin(seat, lane)
+        } else {
+            0
+        };
+        let entry = |block: usize| -> AppleResult<u32> {
+            self.map()
+                .mapped(region, block)
+                .map_err(refused)?
+                .ok_or_else(|| refused("a block of this seat is not mapped"))
+        };
+        let head = if origin > 0 && count > origin {
+            Some(entry(0)?)
+        } else {
+            None
+        };
         (0..count)
-            .map(|block| {
-                self.map()
-                    .mapped(seat, block)
-                    .map_err(refused)?
-                    .ok_or_else(|| refused("a block of this seat is not mapped"))
+            .map(|block| match (block.checked_sub(origin), head) {
+                (Some(index), _) => entry(index),
+                (None, Some(head)) => Ok(head),
+                (None, None) => Err(AppleRefusal::NotComputed(format!(
+                    "{RING_DROPPED}: lane {lane} of seat {seat} holds nothing from its origin"
+                ))),
             })
             .collect()
     }
@@ -3285,11 +3388,9 @@ impl SeatPool {
                 "a key/value disk store of no slot".to_owned(),
             ));
         }
-        if self.laned() {
-            return Err(AppleRefusal::PrecisionRefused(
-                RING_NO_STORE_BELOW.to_owned(),
-            ));
-        }
+        // (a pool of ring lanes takes the tier too, ADR-0069 amendment of 2026-12-08 on the one-depth tier: its rings are
+        // held on the device while their request lives, `BlockTable::hold_ring_on_card`, and a seat whose whole need
+        // passes the card has its largest full lane promised the tier, `BlockTable::reserve_together`)
         let card = self.tier_card_blocks();
         if floor == 0 || floor > card {
             return Err(AppleRefusal::PrecisionRefused(floor_refusal(floor, card)));
@@ -3370,13 +3471,21 @@ impl SeatPool {
                 return Err(AppleRefusal::OutOfRange);
             }
         }
-        if self.laned() {
+        // (the shared pool's lanes, or theirs while a road runs on the lent pool)
+        let lanes = match &self.shared {
+            Some(shared) => Some((&shared.lanes, self.map().row_entries())),
+            None => self
+                .lent_lanes
+                .as_ref()
+                .map(|(lanes, entries)| (lanes, *entries)),
+        }
+        .filter(|(lanes, _)| lanes.lanes() > 1);
+        if let Some((lanes, entries)) = lanes {
             // a lane's row by absolute position (decision 2): the shared row shifted by the lane's origin, the head
             // under it (`placement::ring_row_writes`)
-            let row_bytes = self.map().row_entries() * 4;
+            let row_bytes = entries * 4;
             let region = at / row_bytes.max(1);
             let offset = at % row_bytes.max(1);
-            let lanes = &self.shared().lanes;
             let origin = lanes.origin(lanes.seat_of(region), region % lanes.lanes());
             let base = at - offset;
             for (place, data) in crate::placement::ring_row_writes(offset, bytes, row_bytes, origin)
@@ -3772,13 +3881,6 @@ mod tests {
                 "lane {lane}: the next step's walk reads only live blocks"
             );
         }
-        let refused = pool
-            .add_store(64, 1)
-            .expect_err("no store below a ring pool");
-        assert!(
-            format!("{refused:?}").contains(super::RING_NO_STORE_BELOW),
-            "{refused:?}"
-        );
         pool.release(0).expect("released");
         assert_eq!(pool.held_blocks(0), 0);
         for (lane, laid) in lanes.lanes().iter().enumerate() {

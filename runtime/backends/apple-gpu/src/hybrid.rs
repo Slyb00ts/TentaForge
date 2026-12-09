@@ -3884,6 +3884,7 @@ impl HybridEngine {
             &self.pool,
             self.stream_window.as_ref(),
             &stream_runs,
+            0,
         )?;
         // The recurrence's shapes exist only for a model that has one: the row-wide ones, and each
         // run's own convolution, normalisation and delta shapes.

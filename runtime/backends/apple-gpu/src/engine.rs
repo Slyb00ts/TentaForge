@@ -1456,7 +1456,7 @@ impl DenseEngine {
     /// **Cuts the stream window** (ADR-0069 B3; the dense engine under the disk tier, the amendment of 2026-11-25) once
     /// the pool has its disk store, for passes of at most `rows` rows: one attention layer's blocks
     /// ([`kv_stream::StreamWindow::for_steps`], the hybrid engine's figures over this engine's widths), Gemma 4's one
-    /// pool row's (`kv_stream::encode_gemma4_attention`).
+    /// lane slot's, a full lane's plan at a time (`kv_stream::encode_gemma4_attention`).
     ///
     /// # Errors
     /// A pool with no store, or a buffer the device refuses.
@@ -2089,6 +2089,7 @@ impl DenseEngine {
             &self.pool,
             self.stream_window.as_ref(),
             &stream_runs,
+            0,
         )?;
         // a streamed pass stages through the store's queue while the engine is borrowed for the encoding: the carry and
         // the store are taken out for the pass and given back after it, whatever it answers (a carry lost to a refusal

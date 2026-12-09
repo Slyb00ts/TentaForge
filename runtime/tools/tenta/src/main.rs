@@ -22178,8 +22178,8 @@ mod tests {
     /// 2026-12-02: kind 16 is a dense model like the others): the dense engine is Llama's causal block and Gemma 4's,
     /// every other family the mixed schedule's, as the releases' table this replaced answered (ADR-0070: the file's
     /// family decides, so every fine-tune of a base takes its base's engine). And AMD's dense engine (2026-12-03) and
-    /// NVIDIA's (2026-12-08) take the stores below their device for Gemma 4 (`backend::gemma4_text_takes_stores`; the
-    /// Apple GPU's pool of ring lanes refuses them since 2026-12-08), NVIDIA's the host store alone
+    /// NVIDIA's (2026-12-08) and the Apple GPU's (its one-depth tier, 2026-12-09) take the stores below their device for
+    /// Gemma 4 (`backend::gemma4_text_takes_stores`), NVIDIA's the host store alone
     /// (`backend::gemma4_text_takes_the_disk_store`).
     #[test]
     fn every_family_keeps_its_engine_and_gemma4_text_is_dense() {
@@ -22204,8 +22204,9 @@ mod tests {
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             crate::backend::Backend::Nvidia,
         ] {
-            // (the Apple GPU's pool of ring lanes refuses a store below it since 2026-12-08)
             let disk = backend == crate::backend::Backend::Amd;
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            let disk = disk || backend == crate::backend::Backend::AppleGpu;
             let takes = disk;
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             let takes = takes || backend == crate::backend::Backend::Nvidia;
@@ -22224,7 +22225,7 @@ mod tests {
 
     /// **Gemma 4's store offers are keyed on its profile, never on its shape** (the review of d97a44251, its Medium):
     /// a shape that drifted from the closed one, or a shape the closed list cannot be read for, is still answered Gemma
-    /// 4's row (`backend::gemma4_text_takes_stores`: AMD's and NVIDIA's;
+    /// 4's row (`backend::gemma4_text_takes_stores`: AMD's, NVIDIA's and the Apple GPU's;
     /// `backend::gemma4_text_takes_the_disk_store`: not NVIDIA's), and the same shape under another profile is answered
     /// the dense engines' row. A tensor group of Gemma 4 is offered none.
     ///
@@ -22458,9 +22459,9 @@ mod tests {
 
     /// **Gemma 4 E2B's own load snapshot's shape through the store offers** (the review of d97a44251): the shape the
     /// session plans with (`gemma4_artifact::gemma4_load_snapshot`) under the profile's word is offered the host and
-    /// the disk store on AMD alone (`backend::gemma4_text_takes_stores`; the Apple GPU's pool of ring lanes refuses the
-    /// stores since 2026-12-08) and the host store alone on NVIDIA, never as a tensor group, and the CPU's dense row
-    /// would have offered it one.
+    /// the disk store on AMD and the Apple GPU (`backend::gemma4_text_takes_stores`; a unified device plans no host
+    /// store, so the Apple GPU's offer is the disk store's) and the host store alone on NVIDIA, never as a tensor group,
+    /// and the CPU's dense row would have offered it one.
     #[test]
     #[ignore = "admits Gemma 4 E2B's 3.3 GB QAT file without a device"]
     fn gemma4_e2bs_load_snapshot_shape_is_offered_the_stores_by_its_rows() {
@@ -22495,6 +22496,8 @@ mod tests {
             Backend::Nvidia,
         ] {
             let amd = backend == Backend::Amd;
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            let amd = amd || backend == Backend::AppleGpu;
             let host = amd;
             #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
             let host = host || backend == Backend::Nvidia;

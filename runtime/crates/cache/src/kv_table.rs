@@ -419,6 +419,15 @@ impl KvTable {
         }
     }
 
+    /// [`BlockTable::store_is_the_tier`]; never on a grid card.
+    #[must_use]
+    pub fn store_is_the_tier(&self) -> bool {
+        match self {
+            Self::Whole(table) => table.store_is_the_tier(),
+            Self::Sliced { .. } => false,
+        }
+    }
+
     /// [`BlockTable::tier_floor_blocks`]; zero on a grid card.
     #[must_use]
     pub fn tier_floor_blocks(&self) -> usize {

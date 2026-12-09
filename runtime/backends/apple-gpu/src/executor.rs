@@ -2905,6 +2905,46 @@ impl AppleBackend {
         }
     }
 
+    /// **The one dense engine's card of the tier's rule** (`SeatPool::tier_card_blocks`, tests only); `None` for no
+    /// engine, another engine or a pool with no store.
+    #[cfg(all(
+        test,
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    ))]
+    pub(crate) fn dense_tier_card_blocks(&self) -> Option<usize> {
+        match &self.engines.values().next()?.engine {
+            PlatformEngine::Dense(engine) => engine
+                .seats()
+                .jobs()
+                .has_store()
+                .then(|| engine.seats().tier_card_blocks()),
+            _ => None,
+        }
+    }
+
+    /// **The one dense engine's `seat` by lane** (tests only): each lane's `(ring, blocks on the key/value disk tier)`,
+    /// and whether the table promises the tier to a region now; `None` for no engine or another engine.
+    #[cfg(all(
+        test,
+        feature = "apple-gpu",
+        any(target_os = "macos", target_os = "ios"),
+        target_arch = "aarch64"
+    ))]
+    pub(crate) fn dense_lanes_on_the_tier(
+        &self,
+        seat: usize,
+    ) -> Option<(Vec<(bool, usize)>, bool)> {
+        match &self.engines.values().next()?.engine {
+            PlatformEngine::Dense(engine) => {
+                let pool = engine.seats();
+                Some((pool.lanes_on_disk(seat), pool.tiered_seat().is_some()))
+            }
+            _ => None,
+        }
+    }
+
     /// **The one dense engine's `seat`: the blocks it holds and how many of them are on the key/value disk tier** (tests
     /// only); `None` for no engine or another engine.
     #[cfg(all(

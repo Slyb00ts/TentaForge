@@ -2601,6 +2601,29 @@ impl BlockTable {
                 self.set_past_card(index, past && needed != 0 && !ring);
             }
         }
+        // **on a table whose store is the tier, a seat of rings is tiered by its whole need** (ADR-0069 amendment of
+        // 2026-12-08, decision 2, on a one-memory device's one-depth tier, the Apple GPU's): where nothing is tiered and
+        // the seat's rings and full lanes together pass the card the budget backs, its largest full lane takes the tier,
+        // for the life of its promise (a release clears it, [`Self::reserve_region`]), so the choice is made once a seat.
+        // Read by one lane's need alone, a full lane the card could hold beside nothing but not beside its own rings was
+        // never tiered, and its request waited for room the card never had. **One region is tiered**: a seat of two full
+        // lanes (Gemma 4 E4B) tiers the larger, and the other is the card's account's, so such a seat is served past the
+        // card only while that lane fits the card beside the rings (a known limit, the coordinator's word of 2026-12-08).
+        // A refusal puts `tiered` back below.
+        if self.store_is_the_tier
+            && self.tiered.is_none()
+            && needs.iter().any(|&(_, needed, ring)| ring && needed != 0)
+        {
+            let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
+            if need > self.tier_card_blocks
+                && let Some(&(index, _, _)) = needs
+                    .iter()
+                    .filter(|&&(_, needed, ring)| needed != 0 && !ring)
+                    .max_by_key(|&&(index, needed, _)| (needed, std::cmp::Reverse(index)))
+            {
+                self.tiered = Some(index);
+            }
+        }
         if self.stage_window != 0 && self.staged.is_empty() && (!self.card_only || past) {
             let need: usize = needs.iter().map(|&(_, needed, _)| needed).sum();
             let members: Vec<usize> = needs
@@ -5831,6 +5854,59 @@ mod ring_head_tests {
             .reserve_together(&[(2, 208), (3, 16)])
             .expect("promised");
         assert_eq!((table.promised(2), table.promised(3)), (Ok(13), Ok(1)));
+    }
+
+    /// **A seat of rings on a table whose store is the tier is tiered by its whole need** (ADR-0069 amendment of
+    /// 2026-12-08, decision 2, on the Apple GPU's one-depth tier): an 8-block card beside a 12-slot tier, a seat of one
+    /// full lane (region 0) and one ring (region 1). A seat of 4 and 3 blocks fits the card and is tiered nowhere. A seat
+    /// of 6 and 3 blocks passes the card though its full lane alone does not: its full lane takes the tier and the seat
+    /// is promised, the ring from the card. A lowered ring word keeps the choice; a release ends it. Two seats' regions
+    /// promised together with no ring are read region by region, as before: refused where neither alone passes the card.
+    ///
+    /// **Mutation caught:** the tier read by one region's need alone (the 6-and-3 seat refused for good, though the tier
+    /// would hold its full lane), or the choice read again at a later promise.
+    #[test]
+    fn a_ring_seat_past_the_card_takes_the_tier_by_its_whole_need() {
+        let geometry = CacheGeometry::new(256, 4, 8, 16).expect("a geometry");
+        let mut table = BlockTable::pooled(geometry, 8).expect("a pool");
+        table.add_store(12).expect("the tier");
+        table.hold_the_store_for_one_region(8, 2).expect("set");
+        table.hold_ring_on_card(1).expect("a ring");
+        table.hold_ring_on_card(3).expect("a ring");
+        // within the card: tiered nowhere
+        table
+            .reserve_together(&[(0, 64), (1, 48)])
+            .expect("seven blocks within the card");
+        assert_eq!(table.tiered_region(), None);
+        table.reserve_together(&[(0, 0), (1, 0)]).expect("released");
+        // past the card by its rings and its full lane together: the full lane takes the tier
+        table
+            .reserve_together(&[(0, 96), (1, 48)])
+            .expect("nine blocks past the card");
+        assert_eq!(table.tiered_region(), Some(0));
+        assert_eq!((table.promised(0), table.promised(1)), (Ok(6), Ok(3)));
+        // the ring and the full lane map the card whole (the room road spills the full lane's oldest blocks for the rest)
+        table.map_through(1, 48).expect("the ring on the card");
+        table
+            .map_through(0, 80)
+            .expect("five blocks of the full lane");
+        assert_eq!(table.free_blocks(), 0);
+        // a lowered ring word keeps the choice
+        table
+            .reserve_together(&[(0, 96), (1, 32)])
+            .expect("a lowered ring word");
+        assert_eq!(table.tiered_region(), Some(0), "read again at a promise");
+        table.release(0).expect("released");
+        table.release(1).expect("released");
+        table
+            .reserve_together(&[(0, 0), (1, 0)])
+            .expect("its promise given back");
+        assert_eq!(table.tiered_region(), None, "a release ends it");
+        // no ring among the regions: each read by its own need, as before (neither passes the card, and the two
+        // together find no room on it)
+        let before = table.clone();
+        assert!(table.reserve_together(&[(0, 96), (2, 48)]).is_err());
+        assert_eq!(table, before, "nothing changed");
     }
 
     /// An identity table holds every block and drops none.

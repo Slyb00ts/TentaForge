@@ -851,13 +851,23 @@ impl DenseEngine {
             .iter()
             .map(|info| (info.seat, info.first, info.count))
             .collect();
-        let pass_stream = crate::kv_stream::StreamedPass::of(
-            device,
-            &self.pool,
-            self.stream_window.as_ref(),
-            &stream_runs,
-        )?;
-        let streamed = pass_stream.is_some();
+        // **by lane** (ADR-0069 amendment of 2026-12-08 on the one-depth tier): each lane whose seats hold a block on
+        // the tier is its own plan by absolute position; a ring holds its window on the device while its request lives
+        // (only an idle seat's ring spilled whole is planned, as it steps again at its end), and a lane with nothing on
+        // the tier is read through its row as before
+        let lane_count = self.gemma4()?.lanes.lanes().len();
+        let pass_streams: Vec<Option<crate::kv_stream::StreamedPass>> = (0..lane_count)
+            .map(|lane| {
+                crate::kv_stream::StreamedPass::of(
+                    device,
+                    &self.pool,
+                    self.stream_window.as_ref(),
+                    &stream_runs,
+                    lane,
+                )
+            })
+            .collect::<AppleResult<_>>()?;
+        let streamed = pass_streams.iter().any(Option::is_some);
         // the runs before the skip, and after it (each run's last row alone, one after another)
         let full_spans: Vec<Span> = infos
             .iter()
@@ -978,24 +988,27 @@ impl DenseEngine {
                     .collect()
             })
             .collect();
-        let carries: Vec<Vec<Option<(usize, usize)>>> = match &pass_stream {
-            Some(stream) => units
-                .iter()
-                .map(|layer| crate::kv_stream::gemma4_carries(stream, layer).0)
-                .collect(),
-            None => Vec::new(),
-        };
-        let carry_bytes = match &pass_stream {
-            Some(stream) => units
-                .iter()
-                .map(|layer| crate::kv_stream::gemma4_carries(stream, layer).1)
-                .max()
-                .unwrap_or(0),
-            None => 0,
-        };
+        // (each layer's carries by its lane's plan: a layer of a lane with nothing on the tier has none)
+        let layer_lanes: Vec<usize> = self
+            .gemma4()?
+            .layers
+            .iter()
+            .map(|layer| layer.lane)
+            .collect();
+        let (carries, carry_sizes): (Vec<_>, Vec<usize>) = units
+            .iter()
+            .zip(&layer_lanes)
+            .map(
+                |(layer, &lane)| match pass_streams.get(lane).and_then(Option::as_ref) {
+                    Some(stream) => crate::kv_stream::gemma4_carries(stream, layer),
+                    None => (vec![None; layer.len()], 0),
+                },
+            )
+            .unzip();
+        let carry_bytes = carry_sizes.into_iter().max().unwrap_or(0);
         // the carry and the store are taken out for the pass and given back after it, whatever it answers
-        let mut carry = match (&pass_stream, self.stream_window.as_mut()) {
-            (Some(_), Some(window)) => Some(window.take_carry(device, carry_bytes)?),
+        let mut carry = match (streamed, self.stream_window.as_mut()) {
+            (true, Some(window)) => Some(window.take_carry(device, carry_bytes)?),
             _ => None,
         };
         let sliding_width = self.gemma4()?.sliding_frequencies.len() * 2;
@@ -1144,21 +1157,25 @@ impl DenseEngine {
             let kernels = &this.kernels;
             // a streamed run's card table (its append's, its resident prefix's and tail's), every other run's pool row
             // a seat of ring lanes reads a row a lane (by absolute position, the head under the origin)
-            let lane_count = program.lanes.lanes().len();
+            // (a streamed lane's run reads its lane's card table; every other lane its row)
             let run_tables: Vec<Vec<MetalView<'_>>> = infos
                 .iter()
                 .enumerate()
                 .map(|(run, info)| {
-                    match pass_stream.as_ref().and_then(|stream| {
-                        stream
-                            .card_table(run)
-                            .filter(|_| stream.from(run).is_some())
-                    }) {
-                        Some(table) => Ok(vec![table; lane_count]),
-                        None => (0..lane_count)
-                            .map(|lane| this.pool.lane_row(info.seat, lane))
-                            .collect(),
-                    }
+                    (0..lane_count)
+                        .map(|lane| {
+                            match pass_streams.get(lane).and_then(Option::as_ref).and_then(
+                                |stream| {
+                                    stream
+                                        .card_table(run)
+                                        .filter(|_| stream.from(run).is_some())
+                                },
+                            ) {
+                                Some(table) => Ok(table),
+                                None => this.pool.lane_row(info.seat, lane),
+                            }
+                        })
+                        .collect()
                 })
                 .collect::<AppleResult<_>>()?;
             let epsilon = program.epsilon;
@@ -1462,7 +1479,7 @@ impl DenseEngine {
                     .iter()
                     .all(|attention| matches!(attention, RunAttention::Piece { .. }))
                     && this.arena_product_reads_half(layer.output, n_rows);
-                if let Some(stream) = pass_stream.as_ref() {
+                if let Some(stream) = pass_streams.get(layer.lane).and_then(Option::as_ref) {
                     let (Some(window), Some(store)) = (this.stream_window.as_ref(), store.as_mut())
                     else {
                         return Err(AppleRefusal::NotComputed(
@@ -1489,7 +1506,7 @@ impl DenseEngine {
                             store,
                             carry: carry_slot,
                             carries: &carries[index],
-                            row: layer.place.row,
+                            slot: layer.slot,
                             layer: index,
                         },
                     )?;

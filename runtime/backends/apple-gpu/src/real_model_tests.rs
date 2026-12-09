@@ -13275,6 +13275,477 @@ fn dense_tier_reuses_answer_the_resident_rows(
     (in_place, read)
 }
 
+/// **Gemma 4 E2B's ring seat past the device, reused at its end on the tier, answers the resident rows, bit for bit**
+/// (ADR-0069 amendment of 2026-12-08 on the one-depth tier; `kv_stream::encode_gemma4_attention` by lane): the script
+/// of [`gemma4_ring_tier_answers_the_resident_rows`] under a budget of 24 MiB, where E2B's full lane alone passes the
+/// device, so the 3,600-token prompt's oldest full-lane blocks leave for the tier while the rings stay on the device.
+/// The decode rows' partials take the tier's leading blocks in place.
+///
+/// **Mutation.** Bind a full lane's stream window to the layer's row instead of its lane slot, plan the rings as a
+/// streamed lane, or bind a streamed lane's row in place of its card table: a row differs or a step is refused.
+#[test]
+#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
+fn gemma4_e2b_a_ring_seat_reused_at_its_end_on_the_tier_answers_the_resident_rows() {
+    let tier = gemma4_ring_tier_answers_the_resident_rows(
+        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
+        24 << 20,
+        tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_NONE,
+    );
+    assert_eq!(
+        tier.in_place,
+        Some(true),
+        "an unsealed tier is mapped at the cut"
+    );
+    assert!(
+        tier.read > 0,
+        "blocks of the tier were read in place: {}",
+        tier.read
+    );
+}
+
+/// [`gemma4_e2b_a_ring_seat_reused_at_its_end_on_the_tier_answers_the_resident_rows`] over a sealed tier: every block
+/// of the tier takes the copy road, and the rows are the same.
+#[test]
+#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
+fn gemma4_e2b_a_ring_seat_reused_at_its_end_on_a_sealed_tier_answers_the_resident_rows() {
+    let tier = gemma4_ring_tier_answers_the_resident_rows(
+        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
+        24 << 20,
+        tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_AES_256_GCM,
+    );
+    assert_eq!(tier.in_place, Some(false), "a sealed tier is never mapped");
+    assert_eq!(tier.read, 0, "nothing of a sealed tier is read in place");
+}
+
+/// **A ring seat past the device by its whole need is served from the tier, its rings never leaving the device**
+/// (ADR-0069 amendment of 2026-12-08, decision 2 on the one-depth tier, `BlockTable::reserve_together`): E2B under a
+/// budget of 28 MiB (about 290 blocks of a lane's 96 KiB), where the request's full lane alone (4,096 positions, 256
+/// blocks) is within the device's blocks but its rings and its full lane together are not. The seat's full lane is
+/// promised the tier, its oldest blocks spill there, and every row is a resident start's, bit for bit.
+///
+/// **Mutation.** Tier a seat by one lane's need alone (`reserve_together`'s seat rule off): the promise is refused for
+/// room (the window promised short), and this fails at the promise. Let a spill take a live ring: a ring lane holds a block on the
+/// tier, and this fails.
+#[test]
+#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
+fn gemma4_e2b_a_ring_seat_past_the_device_answers_the_resident_rows() {
+    let tier = gemma4_ring_tier_answers_the_resident_rows(
+        &PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf")),
+        28 << 20,
+        tenta_device::plugin::repr::precision_role::KV_DISK_SEAL_NONE,
+    );
+    assert!(
+        tier.full_lane_within_the_card,
+        "the full lane alone passes the device under this budget: the case is the seat's whole need"
+    );
+}
+
+/// **An idle seat's ring on the tier is read back at the seat's own end, bit for bit** (`BlockTable::hold_ring_on_card`'s
+/// doc: an idle ring moves with its seat; on a table whose store is the tier the room road takes an idle seat's keep
+/// tail last, rings among its lanes, `SeatPool::card_room_for`): E2B under a budget of 24 MiB with two seats. Seat 0
+/// writes a 1,200-token prompt and 4 greedy steps and goes idle (its promise lowered to nothing, its blocks kept); seat
+/// 1 asks a window past the device and writes a 3,600-token prompt and 4 steps, and the room it takes spills seat 0's
+/// full lane and then blocks of a ring onto the tier. Seat 1 is released, and seat 0 is promised again and reused at its
+/// end: a row of a known token and 7 greedy steps, a 300-token turn and 8 steps, its ring lanes' tier blocks read
+/// through the stream window by lane (`SeatPool::stream_blocks`: absolute positions, the head block below a ring's
+/// origin) until the write road brings them back. Every row of both seats is a two-seat pool's that holds everything
+/// (4 GiB).
+///
+/// **Mutation.** The room road's last class (an idle seat's tail on a table whose store is the tier) taken out: seat
+/// 1's step waits for ever three blocks short (the table promised it those blocks). A ring's row sent while the shared
+/// pool is lent read as a pool of one lane (`SeatPool::send` without its lent lanes): a spill writes the ring's store
+/// ids below its origin and the reuse's step is refused, "table entry 75 names block 4294967295". Read a ring lane's
+/// tier blocks by the lane's row index instead of absolute position (`stream_blocks` without the origin): a row of
+/// seat 0's reuse differs.
+#[test]
+#[ignore = "reads the Gemma 4 E2B file twice; run with --ignored"]
+fn gemma4_e2b_an_idle_seats_ring_on_the_tier_answers_the_resident_rows_at_its_end() {
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    const WINDOW: u64 = 4_096;
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let path = PathBuf::from(tenta_test_models::path("bench/gemma-4-E2B_q4_0-it.gguf"));
+    let first: Vec<u32> = (0..1_200_u32)
+        .map(|index| 3 + (index * 11) % 30_500)
+        .collect();
+    let past: Vec<u32> = (0..3_600_u32)
+        .map(|index| 1 + (index * 7) % 31_000)
+        .collect();
+    let turn: Vec<u32> = (0..300_u32)
+        .map(|index| 19 + (index * 3) % 28_000)
+        .collect();
+    /// One step of `seat` from `at`, asked again while the device answers an ordinary `BUSY` (a fill or a rise in
+    /// flight, or the room the pool's spills make).
+    fn step(
+        stepping: &mut Stepping,
+        (seat, at): (u32, usize),
+        tokens: &[u32],
+        intent: &mut u64,
+    ) -> (u32, Vec<u8>) {
+        let mut waits = 0_usize;
+        loop {
+            *intent += 1;
+            match stepping.seat_row(seat, at as u64, tokens, *intent) {
+                Ok((event, token, row)) => {
+                    stepping
+                        .adapter
+                        .wait_event(event, u64::MAX)
+                        .expect("waited");
+                    return (token, row);
+                }
+                Err(tenta_device::plugin::error::PluginRefusal::PluginRefused {
+                    status: Status::BUSY,
+                    ..
+                }) => {
+                    let reason = last_reason();
+                    assert!(
+                        reason.contains("a-transfer-in-flight")
+                            || reason.contains("pool_room_short"),
+                        "seat {seat}, a step from {at}: {reason}"
+                    );
+                    waits += 1;
+                    assert!(waits < 10_000, "a wait that never ends: {reason}");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(refused) => {
+                    panic!(
+                        "seat {seat}, a step from {at}: {refused:?}: {}",
+                        last_reason()
+                    )
+                }
+            }
+        }
+    }
+    /// `tokens` in passes of 512 from `at` and `steps` greedy steps after them, every row kept; answers the next
+    /// position.
+    fn write(
+        stepping: &mut Stepping,
+        (seat, at): (u32, usize),
+        (tokens, steps): (&[u32], usize),
+        intent: &mut u64,
+        rows: &mut Vec<Vec<u8>>,
+    ) -> usize {
+        let mut token = 0;
+        for from in (0..tokens.len()).step_by(512) {
+            let end = (from + 512).min(tokens.len());
+            let (next, row) = step(stepping, (seat, at + from), &tokens[from..end], intent);
+            rows.push(row);
+            token = next;
+        }
+        let mut position = at + tokens.len();
+        for _ in 0..steps {
+            let (next, row) = step(stepping, (seat, position), &[token], intent);
+            rows.push(row);
+            token = next;
+            position += 1;
+        }
+        position
+    }
+    /// The rows of the script, and seat 0's lanes `(ring, on the tier)` before its reuse.
+    fn script(
+        stepping: &mut Stepping,
+        (first, past, turn): (&[u32], &[u32], &[u32]),
+    ) -> (Vec<Vec<u8>>, LanesOnTheTier) {
+        let mut intent = 120_000_u64;
+        let mut rows = Vec::new();
+        let promise = |stepping: &mut Stepping, seat: u32, window: u64| {
+            let answer = stepping
+                .adapter
+                .reserve_seat(&stepping.seat(seat), window)
+                .expect("an answer");
+            // a promise lowered to nothing is granted too: the seat keeps its blocks, idle
+            assert_eq!(
+                answer.granted, 1,
+                "seat {seat} promised {window}: {answer:?}"
+            );
+        };
+        // seat 0's request, then idle: its promise lowered to nothing, its blocks kept
+        promise(stepping, 0, WINDOW / 2);
+        let end = write(stepping, (0, 0), (first, 4), &mut intent, &mut rows);
+        promise(stepping, 0, 0);
+        // seat 1's request past the device takes the idle seat's blocks, rings among them
+        promise(stepping, 1, WINDOW);
+        write(stepping, (1, 0), (past, 4), &mut intent, &mut rows);
+        stepping
+            .adapter
+            .release_seat(&stepping.seat(1))
+            .expect("seat 1 released");
+        let before_reuse = executor::backend().dense_lanes_on_the_tier(0);
+        // seat 0 promised again and reused at its own end
+        // (one row of a known token from the end, then 7 greedy steps: decode rows over the tier's ring blocks)
+        promise(stepping, 0, WINDOW / 2);
+        let position = write(stepping, (0, end), (&[7], 7), &mut intent, &mut rows);
+        write(stepping, (0, position), (turn, 8), &mut intent, &mut rows);
+        (rows, before_reuse)
+    }
+    let seating = |bytes: u64| Seating::OneBudgetWindowed {
+        seats: 2,
+        bytes,
+        window: WINDOW,
+    };
+    let accounting = Role::request(
+        role::POOL_ACCOUNTING,
+        Role::REQUIRED,
+        Role::NATIVE,
+        [1, 0, 0, 0],
+    );
+    executor::reset();
+    let mut whole = Stepping::open_seated_planned(&path, seating(4 << 30), &[accounting]);
+    let (reference, held) = script(&mut whole, (&first, &past, &turn));
+    drop(whole);
+    executor::reset();
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/apple-gpu-gemma4-tier-test");
+    let _directory = DiskDirectory::at(&directory);
+    let plan = [
+        accounting,
+        Role::request(
+            role::KV_DISK_STORE,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [2 << 30, role::KV_DISK_SEAL_NONE, 0, 0],
+        ),
+    ];
+    let mut tiered = Stepping::open_seated_planned(&path, seating(24 << 20), &plan);
+    let card = executor::backend()
+        .dense_tier_card_blocks()
+        .expect("the dense engine's tier");
+    let (rows, before_reuse) = script(&mut tiered, (&first, &past, &turn));
+    drop(tiered);
+    executor::reset();
+    eprintln!(
+        "real_model {} gemma4 idle ring on the tier: tier_card_blocks={card}; reference lanes={held:?}; seat 0's lanes \
+         before its reuse={before_reuse:?}; {} rows",
+        path.display(),
+        rows.len()
+    );
+    let (held, _) = held.expect("the dense engine");
+    assert!(
+        held.iter().all(|&(_, on_tier)| on_tier == 0),
+        "the reference holds everything on the device"
+    );
+    let (lanes, _) = before_reuse.expect("the dense engine");
+    assert!(
+        lanes.iter().any(|&(ring, on_tier)| ring && on_tier > 0),
+        "the idle seat's ring left for the tier before its reuse: {lanes:?}"
+    );
+    assert_eq!(rows.len(), reference.len());
+    for (index, (row, held)) in rows.iter().zip(&reference).enumerate() {
+        assert!(
+            row == held,
+            "row {index}: the tiered load differs from the pool that holds everything"
+        );
+    }
+}
+
+/// A seat's lanes `(ring, blocks on the tier)` and whether the table promises the tier now
+/// (`dense_lanes_on_the_tier`).
+type LanesOnTheTier = Option<(Vec<(bool, usize)>, bool)>;
+
+/// What [`gemma4_ring_tier_answers_the_resident_rows`] answers: whether the window read the tier in place, the blocks it
+/// read so, and whether the request's full lane alone was within the device's blocks.
+struct RingTier {
+    in_place: Option<bool>,
+    read: u64,
+    full_lane_within_the_card: bool,
+}
+
+/// **The ring tier's script** for the Gemma 4 model at `path` under a tiered budget of `budget` bytes, over a tier sealed
+/// as `seal` says, every row compared with a pool that holds everything: seat 0 promised a window of 4,096 positions, a
+/// prompt of 3,600 tokens in passes of 512, 4 greedy steps, a turn at its own end (a 400-token chunk and 24 steps: a
+/// ring seat stands only at its end, decision 7 of 2026-12-05), then a new request from position zero (a 300-token
+/// prompt and 8 steps). After every step no ring lane holds a block on the tier; after the prompt the table promises the
+/// tier to a region and the full lane holds blocks there.
+fn gemma4_ring_tier_answers_the_resident_rows(
+    path: &std::path::Path,
+    budget: u64,
+    seal: u64,
+) -> RingTier {
+    use tenta_device::plugin::repr::{PrecisionRoleRepr as Role, precision_role as role};
+    const WINDOW: usize = 4_096;
+    const BLOCK: usize = 16;
+    let _plugin = executor::plugin_lock();
+    let _device = DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prompt: Vec<u32> = (0..3_600_u32)
+        .map(|index| 1 + (index * 7) % 31_000)
+        .collect();
+    let turn: Vec<u32> = (0..400_u32)
+        .map(|index| 11 + (index * 13) % 30_000)
+        .collect();
+    let again: Vec<u32> = (0..300_u32)
+        .map(|index| 17 + (index * 5) % 29_000)
+        .collect();
+    /// One step of seat 0 from `first`, asked again while the device answers an ordinary `BUSY` (a fill in flight, or
+    /// the room the pool's spills make); after it, no ring lane holds a block on the tier.
+    fn step(
+        stepping: &mut Stepping,
+        first: usize,
+        tokens: &[u32],
+        intent: &mut u64,
+    ) -> (u32, Vec<u8>) {
+        let mut waits = 0_usize;
+        loop {
+            *intent += 1;
+            match stepping.seat_row(0, first as u64, tokens, *intent) {
+                Ok((event, token, row)) => {
+                    stepping
+                        .adapter
+                        .wait_event(event, u64::MAX)
+                        .expect("waited");
+                    if let Some((lanes, _)) = executor::backend().dense_lanes_on_the_tier(0) {
+                        assert!(
+                            lanes.iter().all(|&(ring, on_tier)| !ring || on_tier == 0),
+                            "a step from {first}: a ring left the device: {lanes:?}"
+                        );
+                    }
+                    return (token, row);
+                }
+                Err(tenta_device::plugin::error::PluginRefusal::PluginRefused {
+                    status: Status::BUSY,
+                    ..
+                }) => {
+                    let reason = last_reason();
+                    assert!(
+                        reason.contains("a-transfer-in-flight")
+                            || reason.contains("pool_room_short"),
+                        "a step from {first}: {reason}"
+                    );
+                    waits += 1;
+                    assert!(waits < 10_000, "a wait that never ends: {reason}");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(refused) => panic!("a step from {first}: {refused:?}: {}", last_reason()),
+            }
+        }
+    }
+    /// The rows of the script, and the seat's lanes `(ring, on the tier)` and the tier's promise after the prompt.
+    fn script(
+        stepping: &mut Stepping,
+        (prompt, turn, again): (&[u32], &[u32], &[u32]),
+    ) -> (Vec<Vec<u8>>, LanesOnTheTier) {
+        let mut intent = 90_000_u64;
+        let mut rows = Vec::new();
+        let promise = stepping
+            .adapter
+            .reserve_seat(&stepping.seat(0), WINDOW as u64)
+            .expect("an answer");
+        assert_eq!(promise.granted, 1, "the window promised: {promise:?}");
+        let decode = |stepping: &mut Stepping,
+                      (from, token, steps): (usize, u32, usize),
+                      intent: &mut u64,
+                      rows: &mut Vec<Vec<u8>>| {
+            let mut token = token;
+            for at in from..from + steps {
+                let (next, row) = step(stepping, at, &[token], intent);
+                rows.push(row);
+                token = next;
+            }
+        };
+        // the prompt in passes of 512 (the ring word), then 4 greedy steps
+        let mut token = 0;
+        for at in (0..prompt.len()).step_by(512) {
+            let end = (at + 512).min(prompt.len());
+            let (next, row) = step(stepping, at, &prompt[at..end], &mut intent);
+            rows.push(row);
+            token = next;
+        }
+        decode(stepping, (prompt.len(), token, 4), &mut intent, &mut rows);
+        let after_prompt = executor::backend().dense_lanes_on_the_tier(0);
+        // a turn at the seat's own end
+        let end = prompt.len() + 4;
+        let (token, row) = step(stepping, end, turn, &mut intent);
+        rows.push(row);
+        decode(
+            stepping,
+            (end + turn.len(), token, 24),
+            &mut intent,
+            &mut rows,
+        );
+        // a new request from position zero on the same seat
+        stepping
+            .adapter
+            .truncate_seat(&stepping.seat(0), 0)
+            .expect("the host's cut to nothing");
+        let (token, row) = step(stepping, 0, again, &mut intent);
+        rows.push(row);
+        decode(stepping, (again.len(), token, 8), &mut intent, &mut rows);
+        (rows, after_prompt)
+    }
+    let seating = |bytes: u64| Seating::OneBudgetWindowed {
+        seats: 1,
+        bytes,
+        window: WINDOW as u64,
+    };
+    let accounting = Role::request(
+        role::POOL_ACCOUNTING,
+        Role::REQUIRED,
+        Role::NATIVE,
+        [1, 0, 0, 0],
+    );
+    executor::reset();
+    let mut whole = Stepping::open_seated_planned(path, seating(4 << 30), &[accounting]);
+    let (reference, held) = script(&mut whole, (&prompt, &turn, &again));
+    drop(whole);
+    executor::reset();
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/apple-gpu-gemma4-tier-test");
+    let _directory = DiskDirectory::at(&directory);
+    let plan = [
+        accounting,
+        Role::request(
+            role::KV_DISK_STORE,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [2 << 30, seal, 0, 0],
+        ),
+    ];
+    let mut tiered = Stepping::open_seated_planned(path, seating(budget), &plan);
+    let card = executor::backend()
+        .dense_tier_card_blocks()
+        .expect("the dense engine's tier");
+    let read_before =
+        crate::kv_stream::READ_IN_PLACE_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
+    let (rows, after_prompt) = script(&mut tiered, (&prompt, &turn, &again));
+    let in_place = executor::backend().dense_tier_read_in_place();
+    let read = crate::kv_stream::READ_IN_PLACE_BLOCKS.load(std::sync::atomic::Ordering::Relaxed)
+        - read_before;
+    drop(tiered);
+    executor::reset();
+    eprintln!(
+        "real_model {} gemma4 ring tier seal={seal} budget={budget}: tier_card_blocks={card}; reference lanes={held:?}; \
+         tiered lanes after the prompt={after_prompt:?}; {} rows; read_in_place={in_place:?} blocks_read_in_place={read}",
+        path.display(),
+        rows.len()
+    );
+    assert_eq!(rows.len(), reference.len());
+    for (index, (row, held)) in rows.iter().zip(&reference).enumerate() {
+        assert!(
+            row == held,
+            "row {index}: the tiered load differs from the pool that holds everything"
+        );
+    }
+    let (held, _) = held.expect("the dense engine");
+    assert!(
+        held.iter().all(|&(_, on_tier)| on_tier == 0),
+        "the reference holds everything on the device"
+    );
+    let (lanes, tiered_now) = after_prompt.expect("the dense engine");
+    assert!(tiered_now, "the seat past the device is promised the tier");
+    assert!(
+        lanes.iter().any(|&(ring, on_tier)| !ring && on_tier > 0),
+        "the prompt's oldest full-lane blocks left for the tier: {lanes:?}"
+    );
+    RingTier {
+        in_place,
+        read,
+        full_lane_within_the_card: WINDOW / BLOCK <= card,
+    }
+}
+
 /// **A streamed dense model verifies speculative rows, and every row is the single step's of the
 /// model held whole, bit for bit** (ABI 20 group 22 over ADR-0040): Bielik 7B once whole, two
 /// prompts stepped token by token for the reference rows, then placed under `--weights-on-card

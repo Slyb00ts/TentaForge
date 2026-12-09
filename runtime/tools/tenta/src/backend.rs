@@ -938,11 +938,15 @@ pub(crate) const fn rewinding_seats_take_stores(
 ///   pool's (`dense_disk_tier_card_tests::a_gemma4_seat_past_the_card_and_the_store_steps_staged_with_the_resident_rows`);
 ///   and the served requests from the host store and staged from the tier answer a resident start's texts
 ///   (`evidence/TF-P02-104/gemma4-amd-stores-20261203.md`). One card only: Gemma 4 forms no tensor group.
-/// - The Apple GPU: no (2026-12-08). Its Gemma 4 pool is laid out by ring lanes (ADR-0069 amendment of 2026-12-05):
-///   a ring holds the window behind a seat's end on the device, and the one-region tier and its stream window read a
-///   seat as one row of blocks, so a pool of rings refuses the disk store by name (`seats::RING_NO_STORE_BELOW`), as
-///   NVIDIA's does. The tier it served before the rings (2026-12-04,
-///   `evidence/TF-P02-104/apple-gemma4-disk-tier-served-20261204.md`) waits for the tier's lane roads.
+/// - The Apple GPU: yes (2026-12-09). A unified device plans no host store (role 19), so its store is the disk tier
+///   alone, one depth, under a written `--nvme` (`BlockTable::hold_the_store_for_one_region`). Its pool is laid out by
+///   ring lanes (ADR-0069 amendment of 2026-12-05): a ring stays on the device while its request lives, and a seat whose
+///   whole need passes the device's blocks has its largest full lane promised the tier (`BlockTable::reserve_together`,
+///   ADR-0069 amendment of 2026-12-08, decision 2 on the one-depth tier). Its program reads a full lane's tiered blocks
+///   through the stream window by lane (`kv_stream::encode_gemma4_attention`), every row a resident pool's
+///   (`real_model_tests::gemma4_e2b_a_ring_seat_past_the_device_answers_the_resident_rows`). One region is tiered at a
+///   time, so a seat of two full lanes (E4B) is served past the device only while its second full lane fits the device
+///   beside its rings (a known limit).
 /// - The CPU: no. Its Gemma 4 program is the oracle (the dense decoder's, not served to users) and reads no tier.
 /// - NVIDIA: the host store, yes (2026-12-08), on one whole card under the one byte budget. A seat whose whole need
 ///   passes the card is promised the store for its full lanes (`BlockTable::promise_the_store_past_the_card`, ADR-0069
@@ -955,15 +959,16 @@ pub(crate) const fn gemma4_text_takes_stores(backend: Backend) -> bool {
         Backend::Amd => true,
         Backend::Cpu => false,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => false,
+        Backend::AppleGpu => true,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => true,
     }
 }
 
 /// **Whether `backend`'s dense engine takes the key/value disk store below its device for Gemma 4's text block** (role
-/// 21), of the backends [`gemma4_text_takes_stores`] lists: AMD's, which steps a staged seat through its stream window.
-/// Not NVIDIA's: its program runs no pass staged from the disk and reads no tier
+/// 21), of the backends [`gemma4_text_takes_stores`] lists: AMD's, which steps a staged seat through its stream window,
+/// and the Apple GPU's, whose one store is the tier and whose program reads a full lane's tiered blocks through its
+/// stream window. Not NVIDIA's: its program runs no pass staged from the disk and reads no tier
 /// block, so the backend refuses the role by name (`placement::GEMMA4_NO_DISK_TIER`), on a discrete card and on the
 /// GB10, whose dense store would be the tier itself.
 pub(crate) const fn gemma4_text_takes_the_disk_store(backend: Backend) -> bool {
@@ -971,7 +976,7 @@ pub(crate) const fn gemma4_text_takes_the_disk_store(backend: Backend) -> bool {
         Backend::Amd => true,
         Backend::Cpu => false,
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => false,
+        Backend::AppleGpu => true,
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         Backend::Nvidia => false,
     }

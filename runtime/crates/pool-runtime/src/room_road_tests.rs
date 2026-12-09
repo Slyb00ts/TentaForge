@@ -279,6 +279,58 @@ fn room_road_the_tiered_request_gives_before_the_askers_own() {
     }
 }
 
+/// **On a table whose store is the tier an idle seat's keep tail goes last** (decision 9's one depth: the table counts
+/// every block an unpromised row holds alone in the room it promises, `BlockTable::tier_reach`): a full card of 16
+/// blocks, seat 0 promised from the card alone with nine blocks and asking one more from position zero (nothing of its
+/// own below the block it writes), seat 1 live and seat 2 idle each at the keep tail of two, seat 3 the tiered request
+/// at its floor of three. No class of the order gives; the idle seat's tail gives exactly the block, and the live
+/// seat's and the tiered request's stay. Off the tier a card of seats at their tails keeps the idle one's and the step
+/// is short. (Kept on the tier, an idle Gemma 4 E2B seat's rings and its full lane's tail stayed on the card and the
+/// tiered seat's step waited for ever three blocks short: the Apple GPU, 2026-12-09.)
+///
+/// **Mutation caught:** the tails' class taken out (the step is short on the tier), taken off the tier too (the step
+/// is answered off it), or a live seat's tail in it (seat 1 gives).
+#[test]
+fn room_road_an_idle_tail_goes_last_under_the_tier() {
+    for road in [SpillRoad::Compute, SpillRoad::CopyQueueJobs] {
+        let mut host = host_over(256, 16, 12, [9, 2, 2, 3], Some(road));
+        let KvTable::Whole(table) = &mut host.pool.table else {
+            panic!("a whole table");
+        };
+        table
+            .hold_the_store_for_one_region(8, 3)
+            .expect("the store is the tier");
+        table.reserve(3, 11 * 16).expect("the tiered promise");
+        assert_eq!(table.tiered_region(), Some(3));
+        table.reserve(0, 10 * 16).expect("the card's promise");
+        host.pool.granted[3] = 11 * 16;
+        host.pool.granted[0] = 10 * 16;
+        promise(&mut host, 1);
+        host.queue.lands_on_wait = true;
+        if SeatPool::card_room_for(&mut host, 0, 0, 10 * 16, &[]).is_err() {
+            // (the jobs road's spill lands and the step asks again)
+            land(&mut host);
+            SeatPool::card_room_for(&mut host, 0, 0, 10 * 16, &[]).expect("room");
+        }
+        assert_eq!(
+            [0, 1, 2, 3].map(|seat| stored(&host, seat)),
+            [0, 0, 1, 0],
+            "{road:?}: the idle tail, exactly the block"
+        );
+        // off the tier: every other seat at its keep tail, seat 2 idle, and the step is short
+        let mut host = host_over(256, 16, 12, [10, 2, 2, 2], Some(road));
+        host.pool.granted[0] = 11 * 16;
+        promise(&mut host, 1);
+        promise(&mut host, 3);
+        host.queue.lands_on_wait = true;
+        assert!(
+            SeatPool::card_room_for(&mut host, 0, 0, 11 * 16, &[]).is_err(),
+            "{road:?}: off the tier the idle tail stays"
+        );
+        assert_eq!(stored(&host, 2), 0, "{road:?}");
+    }
+}
+
 /// **On the jobs road the idle seats give by a job and the step waits for it**, the synchronous
 /// spill only for what the job leaves short; beside a host move's copies the step does not wait,
 /// so the asker spills its own. **Mutation caught:** the wait beside a host move, no wait, or the

@@ -275,8 +275,14 @@ fn pass(
         offset: 0,
         rows: count,
     }];
-    let stream = StreamedPass::of(device, &host.pool, window.as_deref(), &[(0, first, count)])
-        .expect("the pass's plan");
+    let stream = StreamedPass::of(
+        device,
+        &host.pool,
+        window.as_deref(),
+        &[(0, first, count)],
+        0,
+    )
+    .expect("the pass's plan");
     let streamed = stream.as_ref().map(|stream| {
         (
             stream.plan().rounds.len(),
@@ -854,7 +860,7 @@ fn a_pass_with_no_seat_on_disk_builds_no_plan_and_allocates_nothing() {
             // with the window and without it: a card-only pass never asks for one
             for window in [Some(&window), None] {
                 assert!(
-                    StreamedPass::of(device, &host.pool, window, &runs)
+                    StreamedPass::of(device, &host.pool, window, &runs, 0)
                         .expect("no refusal")
                         .is_none()
                 );
@@ -1102,7 +1108,7 @@ fn a_hybrid_pass_with_no_run_on_disk_builds_nothing_and_a_restart_on_disk_runs_r
     for runs in [[(1, 599, 1)], [(1, 536, 64)]] {
         for window in [Some(&window), None] {
             assert!(
-                StreamedPass::of(device, &host.pool, window, &runs)
+                StreamedPass::of(device, &host.pool, window, &runs, 0)
                     .expect("no refusal")
                     .is_none()
             );
@@ -1114,7 +1120,8 @@ fn a_hybrid_pass_with_no_run_on_disk_builds_nothing_and_a_restart_on_disk_runs_r
             device,
             &host.pool,
             Some(&window),
-            &[(0, 600, 1), (1, 600, 1)]
+            &[(0, 600, 1), (1, 600, 1)],
+            0
         )
         .expect("planned")
         .is_some()
@@ -1145,7 +1152,7 @@ fn a_hybrid_pass_with_no_run_on_disk_builds_nothing_and_a_restart_on_disk_runs_r
     assert_eq!((free, leaving), (slots, 0), "every disk slot free again");
     host.pool.map_through(0, 64).expect("seat 0 from 0");
     assert!(
-        StreamedPass::of(device, &host.pool, Some(&window), &[(0, 0, 64)])
+        StreamedPass::of(device, &host.pool, Some(&window), &[(0, 0, 64)], 0)
             .expect("no refusal")
             .is_none(),
         "a start again runs resident"

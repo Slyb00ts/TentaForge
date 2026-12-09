@@ -111,6 +111,11 @@ pub(crate) struct StreamWindow {
     /// **The unsealed tier's file, mapped where the window is cut** ([`MappedTier`]): its blocks read in place; `None`
     /// for a sealed tier, whose blocks take the copy road.
     mapped: Option<MappedTier>,
+    /// Each window: the command buffer its last reader was encoded in (the batch's serial, its index), `None` before
+    /// the first load into it. **The window's, not a pass's plan's**: a Gemma 4 pass that streams several full lanes
+    /// stages them through the same two windows, each lane's plan in turn, so a window is staged again only once its
+    /// last reader of any plan completed (a reader of an earlier batch's serial is no reader of this one).
+    readers: Cell<[Option<(u64, usize)>; STREAM_WINDOWS]>,
 }
 
 /// **The tier's file mapped read-only and shared, with the no-copy Metal buffer over it**
@@ -260,6 +265,7 @@ impl StreamWindow {
             part_rows,
             carry: Some(carry),
             mapped,
+            readers: Cell::new([None; STREAM_WINDOWS]),
         })
     }
 
@@ -468,9 +474,6 @@ pub(crate) struct StreamedPass {
     table: MetalBuffer,
     /// Each streamed run: its row with every store id named as block 0 (the append's and the resident prefix's).
     card_tables: Vec<Option<MetalBuffer>>,
-    /// Each window: the command buffer its last reader was encoded in (the batch's serial, its index), `None` before
-    /// the pass's first load into it.
-    readers: Cell<[Option<(u64, usize)>; STREAM_WINDOWS]>,
     /// **Each decode or verify run's span read in place** ([`MappedTier`]): the end of its leading tier blocks, cut
     /// down to the chunk grid, and the table naming their tier slots; `None` for a prompt run, a run whose span begins
     /// on a card block or holds less than a chunk of tier blocks there, and every run where the tier is not mapped.
@@ -480,8 +483,14 @@ pub(crate) struct StreamedPass {
 }
 
 impl StreamedPass {
-    /// **The plan of a pass of `runs`** (`(seat, first position, rows)`, the pass's order), `None` where no run's seat
-    /// holds a block on the disk tier: the card-only road, nothing built, nothing allocated.
+    /// **The plan of a pass of `runs`** (`(seat, first position, rows)`, the pass's order) **over lane `lane` of their
+    /// seats** (lane 0 of a pool of one lane is the seat's row: the dense and the hybrid engine), `None` where no run's
+    /// seat holds a block of that lane on the disk tier: the card-only road, nothing built, nothing allocated. A Gemma
+    /// 4 pass of ring lanes plans each lane apart (ADR-0069 amendment of 2026-12-08 on the one-depth tier), each by
+    /// absolute position ([`SeatPool::stream_blocks`]): its full lanes are rows from position zero, as a seat of one
+    /// lane is, and its rings stay on the device while their request lives, so a ring is planned only where an idle
+    /// seat's ring was spilled whole and the seat steps again at its end (a round below every sliding row's window is
+    /// neither staged nor dispatched).
     ///
     /// # Errors
     /// A seat on disk and no stream window, the plan's refusal ([`checked_plan`]), a run cut across rounds (wider
@@ -491,8 +500,9 @@ impl StreamedPass {
         pool: &SeatPool,
         window: Option<&StreamWindow>,
         runs: &[(usize, usize, usize)],
+        lane: usize,
     ) -> AppleResult<Option<Self>> {
-        if !pool.any_on_disk() || !runs.iter().any(|&(seat, ..)| pool.body_on_disk(seat)) {
+        if !pool.any_on_disk() || !runs.iter().any(|&(seat, ..)| pool.lane_on_disk(seat, lane)) {
             return Ok(None);
         }
         let window = window.ok_or_else(|| {
@@ -508,7 +518,9 @@ impl StreamedPass {
         let block = pool.paging().block_positions() as usize;
         let ids = runs
             .iter()
-            .map(|&(seat, first, count)| pool.stream_blocks(seat, (first + count).div_ceil(block)))
+            .map(|&(seat, first, count)| {
+                pool.stream_blocks(seat, lane, (first + count).div_ceil(block))
+            })
             .collect::<AppleResult<Vec<_>>>()?;
         let mut rows = Vec::new();
         for (&(seat, first, count), table) in runs.iter().zip(&ids) {
@@ -675,7 +687,6 @@ impl StreamedPass {
             round_runs,
             table,
             card_tables,
-            readers: Cell::new([None; STREAM_WINDOWS]),
         }))
     }
 
@@ -733,7 +744,7 @@ impl StreamedPass {
     /// staged runs but those the pass reads in place: a card block copied out of the pool's arena, a store block read
     /// and unsealed from the tier), through the pool's copy queue, and waits their copies. Answers the blocks staged. `layer` is the pool's ordinal of an attention layer (its arenas
     /// are the queue's places `2 layer` and `2 layer + 1`; a hybrid's recurrent layers hold none and are not counted), or
-    /// for Gemma 4 the pool row the layer reads (`KvRows`: the row's arenas are `2 row` and `2 row + 1`).
+    /// for Gemma 4 the lane slot the layer reads (`KvLanes::of_row`: the slot's arenas are `2 slot` and `2 slot + 1`).
     ///
     /// # Errors
     /// The queue's refusal or its failure, or copies that do not land within the queue's stall.
@@ -1186,7 +1197,7 @@ pub(crate) fn encode_layer<'s>(
             let timed = crate::diagnostics::get().stage_times.then(Instant::now);
             if round.write_back.is_empty() && !round.fresh_group {
                 batch.flush()?;
-                if let Some((serial, reader)) = stream.readers.get()[into]
+                if let Some((serial, reader)) = window.readers.get()[into]
                     && serial == batch.serial()
                 {
                     batch.wait_committed(reader)?;
@@ -1259,9 +1270,9 @@ pub(crate) fn encode_layer<'s>(
                 }
             }
             // the window's last reader: the command buffer the round's last dispatch is in
-            let mut readers = stream.readers.get();
+            let mut readers = window.readers.get();
             readers[into] = Some((batch.serial(), batch.committed()));
-            stream.readers.set(readers);
+            window.readers.set(readers);
         }
         // each streamed run's resident tail, its last part: read in place through its card table, after the window's
         // parts (a chunked run's partials, combined below in the one ascending order; a prompt run's carry resumed)
@@ -1405,16 +1416,18 @@ pub(crate) struct Gemma4Slots {
     pub(crate) half: Option<usize>,
 }
 
-/// **A Gemma 4 layer's streamed attention** (ADR-0069 B3 over `KvRows`): the pass's plan, the window, the store, the
-/// carry's slot and the units' carries, the pool row the layer reads (its arenas `2 row`, `2 row + 1`) and the
-/// layer's ordinal among the pass's loads.
+/// **A Gemma 4 layer's streamed attention** (ADR-0069 B3 over `KvRows`, by lane since the ring lanes): the plan of the
+/// layer's lane (a full lane's, or an idle seat's ring spilled whole), the window, the store, the carry's slot and the
+/// units' carries, the lane slot the layer reads (`KvLanes::of_row`: its arenas `2 slot`, `2 slot + 1`, which hold the
+/// slot's row of every lane's blocks, so a block id names the same bytes in the pool, in the tier and in the window)
+/// and the layer's ordinal among the pass's loads.
 pub(crate) struct Gemma4Streamed<'q, 's> {
     pub(crate) stream: &'s StreamedPass,
     pub(crate) window: &'s StreamWindow,
     pub(crate) store: &'q mut PoolStore,
     pub(crate) carry: usize,
     pub(crate) carries: &'s [Option<(usize, usize)>],
-    pub(crate) row: usize,
+    pub(crate) slot: usize,
     pub(crate) layer: usize,
 }
 
@@ -1453,7 +1466,7 @@ pub(crate) fn encode_gemma4_attention<'s>(
         store,
         carry: carry_slot,
         carries,
-        row,
+        slot,
         layer,
     } = streamed;
     let table_of = |run: usize| tables.get(run).copied().ok_or(AppleRefusal::OutOfRange);
@@ -1588,7 +1601,7 @@ pub(crate) fn encode_gemma4_attention<'s>(
         }
     }
     let window_paging = paging.with_blocks(window.slots)?;
-    // **the in-place read**: the row's keys and values arenas in the tier's mapping, over the tier's slots
+    // **the in-place read**: the lane slot's keys and values arenas in the tier's mapping, over the tier's slots
     let mapped = match window.mapped.as_ref().and_then(|tier| tier.buffer.as_ref()) {
         Some(buffer) => {
             let geometry = store.disk.geometry();
@@ -1596,7 +1609,7 @@ pub(crate) fn encode_gemma4_attention<'s>(
             let at_of = |side: usize| {
                 geometry
                     .offset(
-                        ArenaId(u32::try_from(2 * row + side).unwrap_or(u32::MAX)),
+                        ArenaId(u32::try_from(2 * slot + side).unwrap_or(u32::MAX)),
                         0,
                     )
                     .and_then(|at| usize::try_from(at).ok())
@@ -1700,7 +1713,7 @@ pub(crate) fn encode_gemma4_attention<'s>(
         let (window_keys, window_values) = (&window.keys[into], &window.values[into]);
         if round.write_back.is_empty() && !round.fresh_group {
             batch.flush()?;
-            if let Some((serial, reader)) = stream.readers.get()[into]
+            if let Some((serial, reader)) = window.readers.get()[into]
                 && serial == batch.serial()
             {
                 batch.wait_committed(reader)?;
@@ -1708,7 +1721,7 @@ pub(crate) fn encode_gemma4_attention<'s>(
         } else {
             batch.flush_and_wait()?;
         }
-        stream.stage(store, round, row, into, paging)?;
+        stream.stage(store, round, slot, into, paging)?;
         let mut first_dispatch = true;
         for (unit_index, begin, end, is_last) in parts {
             if begin >= end {
@@ -1774,9 +1787,9 @@ pub(crate) fn encode_gemma4_attention<'s>(
                 }
             }
         }
-        let mut readers = stream.readers.get();
+        let mut readers = window.readers.get();
         readers[into] = Some((batch.serial(), batch.committed()));
-        stream.readers.set(readers);
+        window.readers.set(readers);
     }
     // each streamed unit's resident tail, its last part, through its card table
     let mut first_dispatch = true;

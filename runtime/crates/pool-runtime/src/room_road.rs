@@ -628,6 +628,41 @@ impl SeatPool {
         if wanted > free && !host.pool_mut().waits_its_landing(&regions, wanted) {
             let _ = back_kv_past_records(host, wanted - free, false)?;
         }
+        // **an idle seat's keep tail goes last where the store is the tier** (decision 9's one depth): the table promises
+        // the tiered request every block an unpromised row holds alone (`BlockTable::tier_reach`), its tail too, so what
+        // the order's classes and the backing past the promised records (an unpromised drafter's ring, above) leave
+        // short is taken from the idle seats' tails, least recently mapped first, never while blocks land for it. Kept,
+        // an idle Gemma 4 E2B seat's rings (the keep tail's 33 blocks each) and its full lane's tail stayed on the card
+        // while the tiered seat's own gave nothing more, and its step waited for ever three blocks short (the Apple
+        // GPU, 2026-12-09)
+        if host.pool_mut().table.store_is_the_tier() {
+            let pool = host.pool_mut();
+            let mut tails: Vec<(u64, usize, usize)> = Vec::new();
+            for hold in &holds {
+                if hold.promised
+                    || hold.pinned
+                    || hold.moving
+                    || hold.tiered
+                    || regions.contains(&hold.seat)
+                    || writes.iter().any(|&(member, _)| member == hold.seat)
+                {
+                    continue;
+                }
+                let held = pool.table.held(hold.seat).map_err(table_error::<H>)?;
+                if held > hold.before {
+                    tails.push((hold.last_mapped, hold.seat, held));
+                }
+            }
+            tails.sort_unstable();
+            let tails: Vec<(usize, usize)> = tails
+                .into_iter()
+                .map(|(_, seat, held)| (seat, held))
+                .collect();
+            let short = wanted > pool.table.free_blocks() + pool.landing_blocks();
+            if short && !tails.is_empty() && !pool.waits_its_landing(&regions, wanted) {
+                Self::spill_step(host, &regions, wanted, &tails, spill_blocks)?;
+            }
+        }
         // **a spill that found no store slot sinks the slots of seats outside the step** (the
         // amendment's decision 4: never the asker's nor a member's of its batch, whose pass reads
         // them): what the spills in flight, the store's free slots and the sinks in flight do not
