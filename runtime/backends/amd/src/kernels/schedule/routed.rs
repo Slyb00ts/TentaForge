@@ -36,7 +36,7 @@ use crate::kernels::chunk::{
     ATTENTION_DECODE_SPLIT, AttentionRoad, AttentionSpread, DecodeAttentionAddresses, DenseHeads,
     attention_slices, attention_split_scratch_bytes, decode_attention_plan,
 };
-use crate::kernels::program::{Dispatch, Program};
+use crate::kernels::program::{Dispatch, Program, moe_group_e256_workgroups};
 use crate::kernels::qwen::{
     allocation_bytes, gemm_arguments, half_arguments, silu_half_arguments, sliced_workgroups,
 };
@@ -401,7 +401,7 @@ pub(super) fn routed_block(
             // no logits read back
             (40, 0),
         ];
-        let (route_program, group_program) = match at.shared_logit {
+        let (route_program, group_program, group_workgroups) = match at.shared_logit {
             Some(router) => {
                 // **The router's logits are scored a pass of thirty-two experts a workgroup** (the decode's router
                 // was one workgroup walking nine dependent passes over a 2 MB router, 38 us a layer); the route then
@@ -421,9 +421,13 @@ pub(super) fn routed_block(
                 });
                 route.push((48, router.logit + (first * 4) as u64));
                 route.push((56, partials));
-                (Program::MoeRouteE256Shared, Program::MoeGroupE256)
+                (
+                    Program::MoeRouteE256Shared,
+                    Program::MoeGroupE256,
+                    moe_group_e256_workgroups(rows),
+                )
             }
-            None => (Program::MoeRoute, Program::MoeGroup),
+            None => (Program::MoeRoute, Program::MoeGroup, 1),
         };
         plan.push(Dispatch {
             program: route_program,
@@ -434,7 +438,7 @@ pub(super) fn routed_block(
         plan.push(Dispatch {
             program: group_program,
             barrier: true,
-            workgroups: 1,
+            workgroups: group_workgroups,
             arguments: vec![
                 (0, buffers.routes),
                 (8, buffers.tiles),

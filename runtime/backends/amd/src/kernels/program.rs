@@ -39,9 +39,18 @@ pub const MOE_GROUP_THREADS: u16 = 64;
 pub const MOE_GROUP_GROUP_SEGMENT: u32 = 256;
 /// The qwen4exp router's local memory: 257 scored rows (`kernel-forge` `moe::QWEN4_ROUTE_GROUP_SEGMENT`).
 pub const MOE_ROUTE_E256_GROUP_SEGMENT: u32 = 21_684;
-/// The qwen4exp counting sort: one lane and one tile count an expert of 256.
+/// The qwen4exp counting sort: one lane and three counts an expert of 256, a workgroup every `MOE_GROUP_E256_ROWS`
+/// rows of a pass (`moe::SORT_ROWS`).
 pub const MOE_GROUP_E256_THREADS: u16 = 256;
-pub const MOE_GROUP_E256_GROUP_SEGMENT: u32 = 1_024;
+pub const MOE_GROUP_E256_GROUP_SEGMENT: u32 = 3_072;
+pub const MOE_GROUP_E256_ROWS: usize = 32;
+
+/// **The qwen4exp sort's workgroups over a pass of `rows` rows**: one every [`MOE_GROUP_E256_ROWS`] rows, one at least.
+#[must_use]
+pub const fn moe_group_e256_workgroups(rows: usize) -> u32 {
+    let groups = rows.div_ceil(MOE_GROUP_E256_ROWS);
+    (if groups == 0 { 1 } else { groups }) as u32
+}
 /// The qwen4exp indexer's programs (ADR-0068 §9): threads and local memory (`kernel-forge`'s `qsa` constants).
 pub const QSA_INDEX_PREP_THREADS: u16 = 128;
 pub const QSA_INDEX_PREP_GROUP_SEGMENT: u32 = 2_688;

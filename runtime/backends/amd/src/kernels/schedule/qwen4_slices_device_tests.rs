@@ -524,7 +524,17 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
         if count == 1 {
             assert_eq!(fused_half, plain_half, "the single row's half form differs");
         }
-        println!("qwen4-fused write rows={count} slices={slices} y_slices={y_slices} differing=0");
+        // the answer's digest, a norm's change held to the bits of the program before it
+        let digest = fused
+            .iter()
+            .map(|value| u64::from(value.to_bits()))
+            .chain(fused_half.iter().map(|byte| u64::from(*byte)))
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, word| {
+                (hash ^ word).wrapping_mul(0x0100_0000_01b3)
+            });
+        println!(
+            "qwen4-fused write rows={count} slices={slices} y_slices={y_slices} differing=0 digest={digest:016x}"
+        );
     }
     let count = 16;
     let hidden: Vec<f32> = (0..count * HIDDEN).map(|index| unit(43, index)).collect();

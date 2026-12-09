@@ -32,6 +32,10 @@ pub const PRODUCT_STEP: usize = 256;
 pub const PRODUCT_GROUP_SEGMENT: usize = PRODUCT_ROWS * PRODUCT_SUBTILE * 32 * 4;
 /// Local memory of the norm and the n-gram gate: a partial a thread, then the eight wave sums.
 pub const NORM_GROUP_SEGMENT: usize = THREADS * 4 + 64;
+/// Elements of a norm's group one thread holds in registers between its two loops.
+const NORM_HELD: usize = 16;
+/// The widest group a norm takes: every element held by a thread.
+pub const NORM_MOST_GROUP: usize = THREADS * NORM_HELD;
 /// Positions one attention chunk covers: a thread each for the scores.
 pub const ATTENTION_CHUNK: usize = 256;
 /// Local memory of the attention: the group's queries, its trees, and the weights transposed.
@@ -426,12 +430,12 @@ fn store_half_flat(out: &mut Source, value: u32, index: u32, base: u32, skip: &s
 /// strides, `out`'s row and group strides (elements), the weight groups (1 or `groups`), `eps`,
 /// `1 / group`, the magic of `groups`, then at `0x40` the quarter rows (`out · 0.25` at `out`'s place, exact: the
 /// routed stream's read scales its products' input by a quarter) or zero, and at `0x48` their half form for a
-/// single-token product (one row, `half_flat`'s order) or zero.
+/// single-token product (one row, `half_flat`'s order) or zero. A group is at most [`NORM_MOST_GROUP`] elements.
 #[must_use]
 pub fn norm() -> String {
     let mut out = Source::new(
         "stream_norm_gfx1201_v1.s",
-        "Project-owned gfx1201 grouped root-mean-square norm (Flash-Next stream engine, TF-P02-138 F3b): one workgroup a row and group, each thread's squares in ascending element order, each wave's lanes added in lane order and the eight wave sums in wave order, then x * (1 / sqrt(sum / n + eps)) * w; a row's bits are its own.",
+        "Project-owned gfx1201 grouped root-mean-square norm (Flash-Next stream engine, TF-P02-138 F3b): one workgroup a row and group, each thread holding its elements in registers between the two loops, its squares in ascending element order, each wave's lanes added in lane order and the eight wave sums in wave order, then x * (1 / sqrt(sum / n + eps)) * w; a row's bits are its own.",
     );
     out.comment("s[4:5] out, s[6:7] in, s[8:9] w, s10 group, s11 groups, s12 in row stride,");
     out.comment(
@@ -500,49 +504,92 @@ pub fn norm() -> String {
     out.line("v_add_f32 v29, v29, v29");
     out.line("s_mul_i32 s49, s21, s40");
     out.label(".Ln_unwritten");
-    out.line("v_mov_b32 v2, 0");
-    out.line("v_mov_b32 v3, v0");
-    out.line("s_mov_b32 s27, 0");
-    out.label(".Ln_square");
-    out.line("v_cmp_gt_u32 vcc_lo, s10, v3");
-    out.line("s_and_saveexec_b32 s28, vcc_lo");
-    out.line("v_add_u32 v4, s23, v3");
-    out.line("v_lshlrev_b32 v4, 2, v4");
-    out.line("global_load_dword v5, v4, s[6:7]");
-    out.line("s_wait_loadcnt 0x0");
+    // **The row's values are held in registers between the two loops**: thread `t` holds elements
+    // `t + 256 i` in `v[40 + i]` (zero past the group, whose square adds `+0` to a sum that is never
+    // `-0`: the same bits as the lane that skipped it), every load of a loop issued before one wait.
+    // The squares are added in ascending `i` as the walk added them, and the scale reads the very
+    // values the stream was written with, so a row's bits are the walk's.
+    let held = |i: usize| 40 + i as u32;
+    let side = |i: usize| 56 + i as u32;
+    let slice = |i: usize| 72 + i as u32;
+    // `body(out, i)` for every held element the group has: `s26` of them, `v3` its element, `exec`
+    // the lanes inside the group (restored from `s28` after)
+    let each = |out: &mut Source, tag: &str, body: &dyn Fn(&mut Source, usize)| {
+        for i in 0..NORM_HELD {
+            out.line(&format!("s_cmp_le_u32 s26, {i}"));
+            out.line(&format!("s_cbranch_scc1 {tag}_end"));
+            out.line(&format!("v_add_u32 v3, 0x{:x}, v0", THREADS * i));
+            out.line("v_cmp_gt_u32 vcc_lo, s10, v3");
+            out.line("s_and_saveexec_b32 s28, vcc_lo");
+            body(out, i);
+            out.line("s_mov_b32 exec_lo, s28");
+        }
+        out.label(&format!("{tag}_end"));
+    };
+    for i in 0..NORM_HELD {
+        out.line(&format!("v_mov_b32 v{}, 0", held(i)));
+    }
+    each(&mut out, ".Ln_load", &|out, i| {
+        out.line("v_add_u32 v4, s23, v3");
+        out.line("v_lshlrev_b32 v4, 2, v4");
+        out.line(&format!("global_load_dword v{}, v4, s[6:7]", held(i)));
+    });
     out.comment(
         "the write, `x = x + 2 sigmoid(v) y`, stored back into the stream before it is squared",
     );
     out.line("s_cmp_eq_u64 s[36:37], 0");
-    out.line("s_cbranch_scc1 .Ln_square_plain");
-    out.line("v_add_u32 v21, s49, v3");
-    out.line("v_lshlrev_b32 v21, 2, v21");
-    out.line("global_load_dword v22, v21, s[36:37]");
-    out.line("s_wait_loadcnt 0x0");
+    out.line("s_cbranch_scc1 .Ln_square");
+    each(&mut out, ".Ln_y_load", &|out, i| {
+        out.line("v_add_u32 v21, s49, v3");
+        out.line("v_lshlrev_b32 v21, 2, v21");
+        out.line(&format!("global_load_dword v{}, v21, s[36:37]", side(i)));
+    });
     out.comment("`y`'s slices, added in ascending order");
     out.line("s_lshl_b32 s53, s51, 2");
     out.line("s_mov_b32 s52, 1");
-    out.line("v_mov_b32 v24, v21");
+    out.line("s_mov_b32 s54, 0");
     out.label(".Ln_y_slices");
     out.line("s_cmp_lt_u32 s52, s50");
     out.line("s_cbranch_scc0 .Ln_y_summed");
-    out.line("v_add_u32 v24, s53, v24");
-    out.line("global_load_dword v25, v24, s[36:37]");
+    out.line("s_add_u32 s54, s54, s53");
+    each(&mut out, ".Ln_y_slice", &|out, i| {
+        out.line("v_add_u32 v21, s49, v3");
+        out.line("v_lshlrev_b32 v21, 2, v21");
+        out.line("v_add_u32 v21, s54, v21");
+        out.line(&format!("global_load_dword v{}, v21, s[36:37]", slice(i)));
+    });
     out.line("s_wait_loadcnt 0x0");
-    out.line("v_add_f32 v22, v22, v25");
+    each(&mut out, ".Ln_y_add", &|out, i| {
+        out.line(&format!(
+            "v_add_f32 v{}, v{}, v{}",
+            side(i),
+            side(i),
+            slice(i)
+        ));
+    });
     out.line("s_add_u32 s52, s52, 1");
     out.line("s_branch .Ln_y_slices");
     out.label(".Ln_y_summed");
-    out.line("v_mul_f32 v23, v29, v22");
-    out.line("v_add_f32 v5, v5, v23");
-    out.line("global_store_dword v4, v5, s[6:7]");
-    out.label(".Ln_square_plain");
-    out.line("v_fmac_f32 v2, v5, v5");
-    out.line("s_mov_b32 exec_lo, s28");
-    out.line("v_add_u32 v3, 256, v3");
-    out.line("s_add_u32 s27, s27, 1");
-    out.line("s_cmp_lt_u32 s27, s26");
-    out.line("s_cbranch_scc1 .Ln_square");
+    out.line("s_wait_loadcnt 0x0");
+    each(&mut out, ".Ln_write", &|out, i| {
+        out.line(&format!("v_mul_f32 v23, v29, v{}", side(i)));
+        out.line(&format!("v_add_f32 v{}, v{}, v23", held(i), held(i)));
+        out.line("v_add_u32 v4, s23, v3");
+        out.line("v_lshlrev_b32 v4, 2, v4");
+        out.line(&format!("global_store_dword v4, v{}, s[6:7]", held(i)));
+    });
+    out.label(".Ln_square");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_mov_b32 v2, 0");
+    for i in 0..NORM_HELD {
+        out.line(&format!("v_fmac_f32 v2, v{}, v{}", held(i), held(i)));
+    }
+    out.comment("the weights loaded while the workgroup sums");
+    each(&mut out, ".Ln_w_load", &|out, i| {
+        out.line("v_add_u32 v20, s25, v3");
+        out.line("v_lshlrev_b32 v20, 2, v20");
+        out.line(&format!("global_load_dword v{}, v20, s[8:9]", side(i)));
+    });
     out.line("v_lshlrev_b32 v6, 2, v0");
     workgroup_sum(&mut out, 8, 2, 6, 10, 28);
     out.line("v_mul_f32 v8, s18, v8");
@@ -551,41 +598,25 @@ pub fn norm() -> String {
     out.line("s_nop 1");
     out.line("v_rcp_f32 v8, v8");
     out.line("s_nop 1");
-    out.comment("the written rows are read back below: every store of this thread retired first");
-    out.line("s_wait_storecnt 0x0");
-    out.line("v_mov_b32 v3, v0");
-    out.line("s_mov_b32 s27, 0");
-    out.label(".Ln_scale");
-    out.line("v_cmp_gt_u32 vcc_lo, s10, v3");
-    out.line("s_and_saveexec_b32 s28, vcc_lo");
-    out.line("v_add_u32 v4, s23, v3");
-    out.line("v_lshlrev_b32 v4, 2, v4");
-    out.line("global_load_dword v5, v4, s[6:7]");
-    out.line("v_add_u32 v20, s25, v3");
-    out.line("v_lshlrev_b32 v20, 2, v20");
-    out.line("global_load_dword v21, v20, s[8:9]");
-    out.line("v_add_u32 v22, s24, v3");
-    out.line("v_lshlrev_b32 v22, 2, v22");
     out.line("s_wait_loadcnt 0x0");
-    out.line("v_mul_f32 v5, v5, v8");
-    out.line("v_mul_f32 v5, v5, v21");
-    out.line("global_store_dword v22, v5, s[4:5]");
-    out.comment("the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token");
-    out.comment(
-        "products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)",
-    );
-    out.line("s_cmp_eq_u64 s[32:33], 0");
-    out.line("s_cbranch_scc1 .Ln_stored");
-    out.line("v_mul_f32 v23, 0.25, v5");
-    out.line("global_store_dword v22, v23, s[32:33]");
-    out.line("v_lshrrev_b32 v28, 2, v22");
-    store_half_flat(&mut out, 23, 28, 34, ".Ln_half_stored");
-    out.label(".Ln_stored");
-    out.line("s_mov_b32 exec_lo, s28");
-    out.line("v_add_u32 v3, 256, v3");
-    out.line("s_add_u32 s27, s27, 1");
-    out.line("s_cmp_lt_u32 s27, s26");
-    out.line("s_cbranch_scc1 .Ln_scale");
+    each(&mut out, ".Ln_scale", &|out, i| {
+        out.line("v_add_u32 v22, s24, v3");
+        out.line("v_lshlrev_b32 v22, 2, v22");
+        out.line(&format!("v_mul_f32 v5, v{}, v8", held(i)));
+        out.line(&format!("v_mul_f32 v5, v5, v{}", side(i)));
+        out.line("global_store_dword v22, v5, s[4:5]");
+        out.comment("the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token");
+        out.comment(
+            "products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)",
+        );
+        out.line("s_cmp_eq_u64 s[32:33], 0");
+        out.line(&format!("s_cbranch_scc1 .Ln_stored{i}"));
+        out.line("v_mul_f32 v23, 0.25, v5");
+        out.line("global_store_dword v22, v23, s[32:33]");
+        out.line("v_lshrrev_b32 v28, 2, v22");
+        store_half_flat(out, 23, 28, 34, &format!(".Ln_half_stored{i}"));
+        out.label(&format!(".Ln_stored{i}"));
+    });
     out.line("s_endpgm");
     out.finish()
 }

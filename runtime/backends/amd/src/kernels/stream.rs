@@ -45,6 +45,8 @@ pub const STREAM_PRODUCT_STEP: usize = 256;
 pub const STREAM_PRODUCT_SEGMENT: u32 = 4_096;
 /// Local memory of the norm and the n-gram gate (`stream::STREAM_NORM_SEGMENT`).
 pub const STREAM_NORM_SEGMENT: u32 = 1_088;
+/// The widest group a norm takes: sixteen elements a thread held in registers (`stream::NORM_MOST_GROUP`).
+pub const STREAM_NORM_MOST_GROUP: usize = 4_096;
 /// Local memory of the attention (`stream::STREAM_ATTENTION_SEGMENT`).
 pub const STREAM_ATTENTION_SEGMENT: u32 = 49_152;
 /// The most query heads one key/value head serves in the attention (`stream::ATTENTION_GROUP_MOST`).
@@ -472,6 +474,11 @@ pub fn norm(
 ) -> io::Result<StreamDispatch> {
     if weight_groups != 1 && weight_groups != groups {
         return Err(invalid("a norm's weight is one group or one a group"));
+    }
+    if group > STREAM_NORM_MOST_GROUP {
+        return Err(invalid(
+            "a norm's group is past the elements its threads hold",
+        ));
     }
     let groups_word = word(groups)?;
     Ok(StreamDispatch::new(

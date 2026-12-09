@@ -772,10 +772,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::moe::route_for(kernels::moe::QWEN4_ROUTE_EXPERTS, true),
             "moe_route_e256_shared_gfx1201_v1.s",
         ),
-        "moe-group-e256" => (
-            kernels::moe::group_for(kernels::moe::QWEN4_ROUTE_EXPERTS),
-            "moe_group_e256_gfx1201_v1.s",
-        ),
+        "moe-group-e256" => (kernels::moe::group_e256(), "moe_group_e256_gfx1201_v1.s"),
         "moe-route-partials-e256" => (
             kernels::moe::route_partials(),
             "moe_route_partials_e256_gfx1201_v1.s",
@@ -3498,6 +3495,11 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "STREAM_NORM_SEGMENT",
         },
         HostConstant {
+            generated: kernels::stream::NORM_MOST_GROUP as u64,
+            host: "backends/amd/src/kernels/stream.rs",
+            constant: "STREAM_NORM_MOST_GROUP",
+        },
+        HostConstant {
             generated: kernels::stream::ATTENTION_GROUP_SEGMENT as u64,
             host: "backends/amd/src/kernels/stream.rs",
             constant: "STREAM_ATTENTION_SEGMENT",
@@ -4099,6 +4101,16 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::moe::GROUP_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "MOE_GROUP_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::moe::SORT_ROWS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "MOE_GROUP_E256_ROWS",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "MOE_GROUP_E256_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::moe::QWEN4_ROUTE_GROUP_SEGMENT as u64,

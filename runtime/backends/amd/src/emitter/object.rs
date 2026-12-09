@@ -6629,7 +6629,7 @@ fn stream_norm_spec() -> ModuleSpec {
         instruction_set_version: "gfx1201-stream-norm-v1",
         kernel_abi_version: 1,
         kernarg_bytes: StreamKernelIr::NORM.kernarg_bytes,
-        compute_pgm_rsrc1: 0xe00f_0003,
+        compute_pgm_rsrc1: 0xe00f_000a,
         source_bytes: StreamKernelIr::NORM.canonical_bytes(),
         program: stream_norm_program().to_vec(),
     }

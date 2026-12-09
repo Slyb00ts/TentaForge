@@ -16,10 +16,11 @@
 //!   logit, `Z` the ascending sum of every expert's `e` (or of the chosen ones' when the flag asks
 //!   for the top-k normalisation), then `w = f32(p * scale)`. Denormals are kept, nothing is fused:
 //!   the oracle's (`tenta_reference::olmoe::route`) values bit for bit.
-//! - [`group`]: one workgroup a pass. A stable counting sort: expert `e`'s pairs `t * 8 + s` in
-//!   ascending `(t, s)`, cut into tiles of sixteen sorted rows, each expert's tiles in ascending
-//!   expert order, the rest of the table empty. Integers only; no atomics, so the layout is a
-//!   function of the routes alone. A row's bits do not depend on the layout anyway: the products
+//! - [`group`]: a workgroup every thirty-two rows of a pass. A stable counting sort: expert `e`'s
+//!   pairs `t * 8 + s` in ascending `(t, s)`, cut into tiles of sixteen sorted rows, each expert's
+//!   tiles in ascending expert order, the rest of the table empty. Integers only (the counts are
+//!   integer sums in local memory, the same in any order), so the layout is a function of the
+//!   routes alone. A row's bits do not depend on the layout anyway: the products
 //!   answer a row from its own operand column.
 //! - [`gather_half`]: `PrefillHalf`'s conversion with the row each tile slot names, so the tile it
 //!   writes is the tile `PrefillHalf` writes for a matrix holding those rows, and an empty slot a
@@ -49,6 +50,10 @@ const WALK_ROWS: usize = 8;
 pub const GROUP_THREADS: usize = ROUTE_EXPERTS;
 /// Local memory one [`group`] workgroup takes: every expert's tile count.
 pub const GROUP_SEGMENT: usize = ROUTE_EXPERTS * 4;
+/// Rows of the pass one [`group_e256`] workgroup places.
+pub const SORT_ROWS: usize = 32;
+/// Pairs a [`group_e256`] lane loads before one wait while it counts.
+const COUNT_LOADS: usize = 8;
 /// Threads of a [`gather_half`] workgroup, `PrefillHalf`'s.
 pub const GATHER_HALF_THREADS: usize = 256;
 /// Threads of a [`combine`] workgroup: two hundred and fifty-six columns of one row.
@@ -95,9 +100,10 @@ pub const ROUTE_GROUP_SEGMENT: usize = RouteLds::of(ROUTE_EXPERTS).bytes;
 pub const QWEN4_ROUTE_EXPERTS: usize = 256;
 /// Local memory one [`route_for`] workgroup of the qwen4exp router takes.
 pub const QWEN4_ROUTE_GROUP_SEGMENT: usize = RouteLds::of(QWEN4_ROUTE_EXPERTS + 1).bytes;
-/// Threads and local memory of the qwen4exp counting sort: one lane an expert, every expert's tile count.
+/// Threads and local memory of the qwen4exp counting sort: one lane an expert; every expert's pairs, its pairs
+/// before the workgroup's rows and its tiles.
 pub const QWEN4_GROUP_THREADS: usize = QWEN4_ROUTE_EXPERTS;
-pub const QWEN4_GROUP_SEGMENT: usize = QWEN4_ROUTE_EXPERTS * 4;
+pub const QWEN4_GROUP_SEGMENT: usize = 3 * QWEN4_ROUTE_EXPERTS * 4;
 
 const _: () = assert!(ROUTE_THREADS / PARTIALS * 2 == ROUTE_EXPERTS);
 const _: () = {
@@ -790,18 +796,9 @@ fn chosen_tail(out: &mut Source, experts: usize, lds: RouteLds) {
 /// lanes ever write one word and no order depends on timing.
 #[must_use]
 pub fn group() -> String {
-    group_for(ROUTE_EXPERTS)
-}
-
-/// [`group`] over `experts` experts, one lane an expert.
-#[must_use]
-pub fn group_for(experts: usize) -> String {
+    let experts = ROUTE_EXPERTS;
     let mut out = Source::new(
-        if experts == ROUTE_EXPERTS {
-            "moe_group_gfx1201_v1.s"
-        } else {
-            "moe_group_e256_gfx1201_v1.s"
-        },
+        "moe_group_gfx1201_v1.s",
         "Project-owned gfx1201 counting sort of a pass's (row, slot) pairs by expert (ADR-0066): one workgroup, one lane an expert, each lane counting its pairs, the tiles of sixteen rows laid out by an ascending prefix over the experts, then each lane placing its pairs in ascending (row, slot) order, so the tile table, the sorted rows and every pair's place are a function of the routes alone; integers only, no atomics.",
     );
     out.comment("s[4:5] routes, s[6:7] tiles, s[8:9] slots, s[10:11] places, s12 rows, s13 tiles,");
@@ -946,6 +943,315 @@ pub fn group_for(experts: usize) -> String {
         EXPERT_TILE_ROWS.trailing_zeros()
     ));
     out.line("v_mov_b32 v11, 0");
+    walk(&mut out, ".Lplace", &|out, base, row, tag| {
+        out.comment("at most one of a row's slots names this expert: v12 = which");
+        out.line("s_mov_b32 s20, 0");
+        out.line("v_mov_b32 v12, 0");
+        for slot in 0..ROUTE_TOP_K {
+            out.line(&format!("v_cmp_eq_u32 vcc_lo, s{}, v0", base + slot));
+            out.line("s_or_b32 s20, s20, vcc_lo");
+            out.line(&format!("v_cndmask_b32_e64 v12, v12, {slot}, vcc_lo"));
+        }
+        out.line("s_and_saveexec_b32 s21, s20");
+        out.line(&format!("s_cbranch_execz {tag}_next"));
+        out.comment("the pair: the row (the walk's first row and this one's place) times eight, plus the slot");
+        out.line(&format!("s_add_u32 s22, s16, {row}"));
+        out.line(&format!(
+            "s_lshl_b32 s22, s22, {}",
+            ROUTE_TOP_K.trailing_zeros()
+        ));
+        out.line("v_add_nc_u32 v13, s22, v12");
+        out.line("v_add_nc_u32 v14, v10, v11");
+        out.line("v_lshlrev_b32 v15, 2, v14");
+        out.line("global_store_dword v15, v13, s[8:9]");
+        out.line("v_lshlrev_b32 v15, 2, v13");
+        out.line("global_store_dword v15, v14, s[10:11]");
+        out.line("v_add_nc_u32 v11, 1, v11");
+        out.label(&format!("{tag}_next"));
+        out.line("s_mov_b32 exec_lo, s21");
+    });
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **The qwen4exp counting sort of a pass's pairs over 256 experts, a workgroup every [`SORT_ROWS`] rows.**
+///
+/// [`group`]'s kernarg block and words: `0x00` the routes (as [`route`] writes them), `0x08` the tile table (one expert
+/// a tile, `u32::MAX` past the last), `0x10` the slots (sixteen a tile: the pair `t * 8 + s` a
+/// sorted row holds, `u32::MAX` for a padding row), `0x18` where each pair landed (`8 T` words: its
+/// sorted row), `0x20` the rows `T`, `0x24` the tile table's length `C` (a power of two of at least
+/// `ceil(8 T / 16) + 64`), `0x28` the per-expert counts out. The grid is `ceil(T / SORT_ROWS)`
+/// workgroups.
+///
+/// Expert `e`'s pairs are its tiles' rows in ascending `(t, s)`; its first tile is the sum of the
+/// tiles of the experts below it. Every workgroup counts every pair of the pass (an integer sum in
+/// local memory, the same whatever order its adds land in) and, apart, the pairs of the rows before
+/// its own range; lane `e` then places its expert's pairs of the workgroup's rows in ascending
+/// `(t, s)` from the count of the rows before them. So every pair lands where one walk of the whole
+/// pass puts it, no two lanes of any workgroup write one word, and no word depends on timing. The
+/// first workgroup alone writes the counts, the tile table and the padding rows: every slot no pair
+/// takes, which no other workgroup writes.
+#[must_use]
+pub fn group_e256() -> String {
+    let experts = QWEN4_ROUTE_EXPERTS;
+    let mut out = Source::new(
+        "moe_group_e256_gfx1201_v1.s",
+        "Project-owned gfx1201 counting sort of a pass's (row, slot) pairs by expert (ADR-0066): a workgroup a range of rows, one lane an expert; each workgroup counts every pair and the pairs before its range in local memory (integer sums), the tiles of sixteen rows laid out by an ascending prefix over the experts, then each lane placing its pairs of the range in ascending (row, slot) order from the count before it, so the tile table, the sorted rows and every pair's place are a function of the routes alone.",
+    );
+    let totals = 0;
+    let before = 4 * experts;
+    let tiles_at = 8 * experts;
+    out.comment("s[4:5] routes, s[6:7] tiles, s[8:9] slots, s[10:11] places, s12 rows, s13 tiles,");
+    out.comment(
+        "s[14:15] counts, s17 this workgroup, s24 its first row, s25 the row past its last",
+    );
+    out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[12:15], s[0:1], 0x20");
+    out.line("s_mov_b32 s17, ttmp9");
+    out.comment(
+        "v[1:4] the empty word, v7 this expert's word in local memory, its two counts zero",
+    );
+    out.line("v_mov_b32 v1, -1");
+    out.line("v_mov_b32 v2, -1");
+    out.line("v_mov_b32 v3, -1");
+    out.line("v_mov_b32 v4, -1");
+    out.line("v_lshlrev_b32 v7, 2, v0");
+    out.line("v_mov_b32 v19, 0");
+    out.line(&format!("ds_store_b32 v7, v19 offset:{totals}"));
+    out.line(&format!("ds_store_b32 v7, v19 offset:{before}"));
+    out.line("v_mov_b32 v19, 1");
+    out.line("s_wait_kmcnt 0x0");
+    out.line(&format!("s_mul_i32 s24, s17, {SORT_ROWS}"));
+    out.line(&format!("s_add_u32 s25, s24, {SORT_ROWS}"));
+    out.line("s_min_u32 s25, s25, s12");
+    barrier(&mut out);
+
+    // **Every pair counted, a lane a pair**: pair `p` is the route word `(p / 8) * 16 + p mod 8`;
+    // `COUNT_LOADS` pairs a lane are loaded before one wait, an expert outside the table (a lane past
+    // the pass) counted nowhere.
+    out.comment(
+        "s26 the pairs, s27 the pairs before this workgroup's rows, s28 the walk's first pair",
+    );
+    out.line(&format!(
+        "s_lshl_b32 s26, s12, {}",
+        ROUTE_TOP_K.trailing_zeros()
+    ));
+    out.line(&format!(
+        "s_lshl_b32 s27, s24, {}",
+        ROUTE_TOP_K.trailing_zeros()
+    ));
+    out.line("s_mov_b32 s28, 0");
+    out.label(".Lcount");
+    out.line("v_add_nc_u32 v30, s28, v0");
+    for k in 0..COUNT_LOADS {
+        let pair = 30 + k;
+        let word = 20 + k;
+        if k > 0 {
+            out.line(&format!("v_add_nc_u32 v{pair}, 0x{:x}, v30", k * experts));
+        }
+        out.line(&format!("v_mov_b32 v{word}, -1"));
+        out.line(&format!("v_cmp_gt_u32 vcc_lo, s26, v{pair}"));
+        out.line("s_and_saveexec_b32 s29, vcc_lo");
+        out.line(&format!(
+            "v_lshrrev_b32 v28, {}, v{pair}",
+            ROUTE_TOP_K.trailing_zeros()
+        ));
+        out.line(&format!("v_and_b32 v29, {}, v{pair}", ROUTE_TOP_K - 1));
+        out.line("v_lshlrev_b32 v29, 2, v29");
+        out.line(&format!(
+            "v_lshl_or_b32 v28, v28, {}, v29",
+            (2 * ROUTE_TOP_K * 4).trailing_zeros()
+        ));
+        out.line(&format!("global_load_dword v{word}, v28, s[4:5]"));
+        out.line("s_mov_b32 exec_lo, s29");
+    }
+    out.line("s_wait_loadcnt 0x0");
+    for k in 0..COUNT_LOADS {
+        out.line(&format!("v_cmp_gt_u32 vcc_lo, {experts}, v{}", 20 + k));
+        out.line("s_and_saveexec_b32 s29, vcc_lo");
+        out.line(&format!("v_lshlrev_b32 v28, 2, v{}", 20 + k));
+        out.line(&format!("ds_add_u32 v28, v19 offset:{totals}"));
+        out.line(&format!("v_cmp_gt_u32 vcc_lo, s27, v{}", 30 + k));
+        out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+        out.line(&format!("ds_add_u32 v28, v19 offset:{before}"));
+        out.line("s_mov_b32 exec_lo, s29");
+    }
+    out.line(&format!(
+        "s_add_u32 s28, s28, 0x{:x}",
+        COUNT_LOADS * experts
+    ));
+    out.line("s_cmp_lt_u32 s28, s26");
+    out.line("s_cbranch_scc1 .Lcount");
+    barrier(&mut out);
+
+    out.comment(
+        "v5 = this expert's pairs, v11 = its pairs before this workgroup's rows, v6 = its tiles",
+    );
+    out.line(&format!("ds_load_b32 v5, v7 offset:{totals}"));
+    out.line(&format!("ds_load_b32 v11, v7 offset:{before}"));
+    out.line("s_wait_dscnt 0x0");
+    out.line(&format!("v_add_nc_u32 v6, {}, v5", EXPERT_TILE_ROWS - 1));
+    out.line(&format!(
+        "v_lshrrev_b32 v6, {}, v6",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
+    out.line(&format!("ds_store_b32 v7, v6 offset:{tiles_at}"));
+    barrier(&mut out);
+    out.comment("v8 = its first tile: the tiles of every expert below it, in ascending order; v16 = every tile");
+    out.line("v_mov_b32 v8, 0");
+    out.line("v_mov_b32 v16, 0");
+    out.line("v_mov_b32 v12, 0");
+    for group in 0..experts / 16 {
+        for quad in 0..4 {
+            out.line(&format!(
+                "ds_load_b128 v[{}:{}], v12 offset:{}",
+                24 + 4 * quad,
+                27 + 4 * quad,
+                tiles_at + 64 * group + 16 * quad
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        for k in 0..16 {
+            out.line(&format!("v_cmp_lt_u32_e64 s20, {}, v0", 16 * group + k));
+            out.line(&format!("v_cndmask_b32_e64 v9, 0, v{}, s20", 24 + k));
+            out.line("v_add_nc_u32 v8, v8, v9");
+            out.line(&format!("v_add_nc_u32 v16, v16, v{}", 24 + k));
+        }
+    }
+
+    out.comment("the first workgroup alone: the counts, the tile table and every padding row");
+    out.line("s_cmp_lg_u32 s17, 0");
+    out.line("s_cbranch_scc1 .Lplace_begin");
+    out.line("global_store_dword v7, v5, s[14:15]");
+    out.comment("its tiles named in the table");
+    out.line("v_mov_b32 v10, 0");
+    out.line("s_mov_b32 s21, exec_lo");
+    out.label(".Ltiles");
+    out.line("v_cmp_lt_u32 vcc_lo, v10, v6");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("s_cbranch_execz .Ltiles_done");
+    out.line("v_add_nc_u32 v13, v8, v10");
+    out.line("v_lshlrev_b32 v13, 2, v13");
+    out.line("global_store_dword v13, v0, s[6:7]");
+    out.line("v_add_nc_u32 v10, 1, v10");
+    out.line("s_branch .Ltiles");
+    out.label(".Ltiles_done");
+    out.line("s_mov_b32 exec_lo, s21");
+    out.comment("the table past the last tile empty");
+    out.line("v_add_nc_u32 v13, v16, v0");
+    out.label(".Lpast_tiles");
+    out.line("v_cmp_gt_u32 vcc_lo, s13, v13");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("s_cbranch_execz .Lpast_tiles_done");
+    out.line("v_lshlrev_b32 v14, 2, v13");
+    out.line("global_store_dword v14, v1, s[6:7]");
+    out.line(&format!("v_add_nc_u32 v13, 0x{experts:x}, v13"));
+    out.line("s_branch .Lpast_tiles");
+    out.label(".Lpast_tiles_done");
+    out.line("s_mov_b32 exec_lo, s21");
+    out.comment("its tiles' rows past its pairs: padding rows");
+    out.line(&format!(
+        "v_lshlrev_b32 v12, {}, v8",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
+    out.line("v_add_nc_u32 v13, v12, v5");
+    out.line(&format!(
+        "v_lshlrev_b32 v14, {}, v6",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
+    out.line("v_add_nc_u32 v14, v12, v14");
+    out.label(".Lpadding");
+    out.line("v_cmp_lt_u32 vcc_lo, v13, v14");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("s_cbranch_execz .Lpadding_done");
+    out.line("v_lshlrev_b32 v15, 2, v13");
+    out.line("global_store_dword v15, v1, s[8:9]");
+    out.line("v_add_nc_u32 v13, 1, v13");
+    out.line("s_branch .Lpadding");
+    out.label(".Lpadding_done");
+    out.line("s_mov_b32 exec_lo, s21");
+    out.comment("the rows past the last tile: padding, four a lane a store");
+    out.line(&format!(
+        "s_lshl_b32 s22, s13, {}",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
+    out.line(&format!(
+        "v_lshlrev_b32 v13, {}, v16",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
+    out.line("v_lshl_add_u32 v13, v0, 2, v13");
+    out.label(".Lpast_rows");
+    out.line("v_cmp_gt_u32 vcc_lo, s22, v13");
+    out.line("s_and_b32 exec_lo, exec_lo, vcc_lo");
+    out.line("s_cbranch_execz .Lpast_rows_done");
+    out.line("v_lshlrev_b32 v15, 2, v13");
+    out.line("global_store_dwordx4 v15, v[1:4], s[8:9]");
+    out.line(&format!("v_add_nc_u32 v13, 0x{:x}, v13", 4 * experts));
+    out.line("s_branch .Lpast_rows");
+    out.label(".Lpast_rows_done");
+    out.line("s_mov_b32 exec_lo, s21");
+    out.label(".Lplace_begin");
+
+    // **This workgroup's rows are walked eight a load**: a row's eight experts are a scalar load each;
+    // eight rows' loads are issued before one wait, each row's body then reads its own eight
+    // registers in row order, and a remainder of fewer than eight rows is walked one at a time: every
+    // lane visits the rows in ascending order either way.
+    let walk = |out: &mut Source, label: &str, body: &dyn Fn(&mut Source, usize, usize, &str)| {
+        out.line("s_mov_b32 s16, s24");
+        out.line(&format!(
+            "s_lshl_b32 s29, s24, {}",
+            (2 * ROUTE_TOP_K * 4).trailing_zeros()
+        ));
+        out.line("s_add_u32 s18, s4, s29");
+        out.line("s_addc_u32 s19, s5, 0");
+        out.line("s_sub_u32 s23, s25, s24");
+        out.line(&format!(
+            "s_lshr_b32 s23, s23, {}",
+            WALK_ROWS.trailing_zeros()
+        ));
+        out.line("s_cmp_eq_u32 s23, 0");
+        out.line(&format!("s_cbranch_scc1 {label}_tail"));
+        out.label(&format!("{label}_block"));
+        for row in 0..WALK_ROWS {
+            out.line(&format!(
+                "s_load_dwordx8 s[{}:{}], s[18:19], 0x{:x}",
+                40 + 8 * row,
+                47 + 8 * row,
+                row * 2 * ROUTE_TOP_K * 4
+            ));
+        }
+        out.line("s_waitcnt lgkmcnt(0)");
+        for row in 0..WALK_ROWS {
+            body(out, 40 + 8 * row, row, &format!("{label}_b{row}"));
+        }
+        out.line(&format!(
+            "s_add_u32 s18, s18, {}",
+            WALK_ROWS * 2 * ROUTE_TOP_K * 4
+        ));
+        out.line("s_addc_u32 s19, s19, 0");
+        out.line(&format!("s_add_u32 s16, s16, {WALK_ROWS}"));
+        out.line("s_sub_u32 s23, s23, 1");
+        out.line("s_cmp_lg_u32 s23, 0");
+        out.line(&format!("s_cbranch_scc1 {label}_block"));
+        out.label(&format!("{label}_tail"));
+        out.line("s_cmp_lt_u32 s16, s25");
+        out.line(&format!("s_cbranch_scc0 {label}_done"));
+        out.label(label);
+        out.line("s_load_dwordx8 s[40:47], s[18:19], 0x0");
+        out.line("s_waitcnt lgkmcnt(0)");
+        body(out, 40, 0, &format!("{label}_t"));
+        out.line(&format!("s_add_u32 s18, s18, {}", 2 * ROUTE_TOP_K * 4));
+        out.line("s_addc_u32 s19, s19, 0");
+        out.line("s_add_u32 s16, s16, 1");
+        out.line("s_cmp_lt_u32 s16, s25");
+        out.line(&format!("s_cbranch_scc1 {label}"));
+        out.label(&format!("{label}_done"));
+    };
+    out.comment("v10 = its first sorted row, v11 = its pairs placed before this workgroup's rows");
+    out.line(&format!(
+        "v_lshlrev_b32 v10, {}, v8",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
     walk(&mut out, ".Lplace", &|out, base, row, tag| {
         out.comment("at most one of a row's slots names this expert: v12 = which");
         out.line("s_mov_b32 s20, 0");

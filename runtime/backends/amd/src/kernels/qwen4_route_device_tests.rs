@@ -261,7 +261,7 @@ fn the_qwen4_sort_places_every_pair_as_a_host_counting_sort() {
             .submit(&[Dispatch {
                 program: Program::MoeGroupE256,
                 barrier: true,
-                workgroups: 1,
+                workgroups: super::program::moe_group_e256_workgroups(rows),
                 arguments: vec![
                     (0, route_buffer.va()),
                     (8, tile_buffer.va()),
