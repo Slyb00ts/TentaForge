@@ -103,9 +103,11 @@ pub fn dflash_drafter_device_bytes(
     seats: usize,
     // The prompt pass the drafter's load plans (ABI 22), its target's.
     append_rows: usize,
+    // The target's served window (Gemma 4's drafter addresses it in its block table).
+    window: usize,
 ) -> std::io::Result<u64> {
     if shape.has_layer_windows() {
-        return gemma4_dflash_device_bytes(shape);
+        return gemma4_dflash_device_bytes(shape, seats, window);
     }
     crate::kernels::dflash::DFlashDrafter::device_bytes(shape, seats, append_rows)
 }
@@ -115,6 +117,8 @@ pub fn dflash_drafter_device_bytes(
 /// extent of it is a record of the target card's `P` (the coordinator's design of 2026-12-08).
 fn gemma4_dflash_device_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
+    seats: usize,
+    window: usize,
 ) -> std::io::Result<u64> {
     let layout = tenta_execution_artifact::DFlashLayout::of(shape).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
@@ -126,7 +130,9 @@ fn gemma4_dflash_device_bytes(
     Ok(
         crate::kernels::qwen::allocation_bytes(layout.device_bytes() as u64).div_ceil(granule)
             * granule
-            + crate::kernels::gemma4::dflash::Gemma4Drafter::device_bytes(shape, cwsr_size),
+            + crate::kernels::gemma4::dflash::Gemma4Drafter::device_bytes(
+                shape, cwsr_size, seats, window,
+            )?,
     )
 }
 
@@ -158,11 +164,12 @@ pub fn dflash_drafter_one_budget_bytes(
     shape: &tenta_execution_artifact::DFlashShape,
     seats: usize,
     append_rows: usize,
+    window: usize,
 ) -> std::io::Result<(u64, u64)> {
     use crate::kernels::dflash::DFlashDrafter;
     // Gemma 4's drafter holds its own context pool and no ring of the budget
     if shape.has_layer_windows() {
-        return Ok((gemma4_dflash_device_bytes(shape)?, 0));
+        return Ok((gemma4_dflash_device_bytes(shape, seats, window)?, 0));
     }
     Ok((
         DFlashDrafter::device_bytes_in(
@@ -264,10 +271,11 @@ pub fn dflash_group_one_budget_bytes(
     seats: usize,
     append_rows: usize,
     ranks: usize,
+    window: usize,
 ) -> std::io::Result<Vec<u64>> {
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
-    shares[last] = dflash_drafter_one_budget_bytes(shape, seats, append_rows)?.0;
+    shares[last] = dflash_drafter_one_budget_bytes(shape, seats, append_rows, window)?.0;
     // (Gemma 4's drafter drafts whole on the last card: no rank shares its feed-forwards)
     if last > 0 && !shape.has_layer_windows() {
         shares[0] = crate::kernels::dflash::DFlashDrafter::mlp_shard_device_bytes(shape)?;
@@ -382,10 +390,11 @@ pub fn dflash_group_device_bytes(
     seats: usize,
     append_rows: usize,
     ranks: usize,
+    window: usize,
 ) -> std::io::Result<Vec<u64>> {
     let mut shares = vec![0; ranks.max(1)];
     let last = shares.len() - 1;
-    shares[last] = dflash_drafter_device_bytes(shape, seats, append_rows)?;
+    shares[last] = dflash_drafter_device_bytes(shape, seats, append_rows, window)?;
     // (Gemma 4's drafter drafts whole on the last card: no rank shares its feed-forwards)
     if last > 0 && !shape.has_layer_windows() {
         shares[0] = crate::kernels::dflash::DFlashDrafter::mlp_shard_device_bytes(shape)?;

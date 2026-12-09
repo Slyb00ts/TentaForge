@@ -9,7 +9,8 @@
 // =============================================================================
 
 //! **One pool of positions over every seat.** The drafter's context keys and values are half precision, a block of
-//! [`DRAFT_BLOCK`] positions at a time from one pool of [`GEMMA4_DRAFT_POSITIONS`] positions shared by every seat, a block of
+//! [`DRAFT_BLOCK`] positions at a time from one pool shared by every seat (every seat's served window where it is backed as
+//! records of `P`, [`DraftContexts::size_by_need`]; [`GEMMA4_DRAFT_POSITIONS`] where it is backed whole), a block of
 //! every drafter layer under one entry of the seat's row of the [`BlockTable`]. The device reads a position `p` of a seat at
 //! block `row[p / 16]`, offset `p % 16`, in each layer's arena. A seat's context covers its positions `base .. held`: the
 //! rows the target folded there were appended. A seat whose context the pool cannot hold (once the published prefixes'
@@ -34,9 +35,13 @@ use tenta_execution_artifact::DFlashShape;
 
 /// Positions of a block of the context pool, of a draft block and of a tile of the attention.
 pub const DRAFT_BLOCK: usize = 16;
-/// **Positions the drafter's context pool holds over every seat**: 65,536 positions of five layers' keys and values (a
-/// constant of the first cut; the host plans the drafter's bytes from it).
+/// **Positions the drafter's context pool holds over every seat where it is backed whole** (beside a target with no one
+/// byte budget): 65,536 positions of the keys and values (the host plans the drafter's bytes from it). A pool sized by
+/// need ([`DraftContexts::size_by_need`]) addresses every seat's served window instead, as records of `P`.
 pub const GEMMA4_DRAFT_POSITIONS: usize = 65_536;
+/// **The most blocks a pool sized by need addresses** (the target's own table's reach, ABI 74's `most_pool_bytes`):
+/// 2,097,152 positions, so a pool's address range stays bounded whatever seats and window are served.
+pub const DRAFT_POOL_MOST_BLOCKS: usize = 1 << 17;
 /// Requests one draft pass carries at most.
 pub const DRAFT_REQUESTS: usize = 8;
 /// **The blocks one extent of the context pool holds where it is backed as records of `P`** (the coordinator's design of
@@ -85,6 +90,69 @@ pub type RowWrite<'a> = dyn FnMut(usize, &[u8]) -> io::Result<()> + 'a;
 /// **What counts** ([`after_pass`]): +1 only for a pass that is not one seat's sequence and carries the seat as a one-row
 /// run, a decode step; prompt passes, single or packed, add nothing, nor does a pass the seat is not in.
 pub const DRAFTER_IDLE_PASSES: u32 = 32;
+
+/// **The shortest length a lone request's verdict is kept for** ([`LongVerdict`]): below it a verify's cost hardly grows
+/// with the length, so a request that stopped drafting there stopped for its content, which the host's gate judges
+/// again for every request at no price to its prompt.
+pub const LONG_VERDICT_LEAST: usize = 32_768;
+
+/// **A lone seat's verdict holds from its length less this fraction of it** ([`LongVerdict::lost_at`]): the seat is let go
+/// [`DRAFTER_IDLE_PASSES`] steps and more past its prompt, and a verify's cost a token moves little within an eighth of
+/// a length, so the same prompt asked again (a few dozen positions shorter than where its first answer was let go) meets
+/// the verdict.
+pub const LONG_VERDICT_MARGIN: usize = 8;
+
+/// **One long prompt in this many builds its context though the verdict says drafting lost there** ([`LongVerdict`]):
+/// the probe by which long content that drafts well wins the verdict back.
+pub const LONG_PROBE_REQUESTS: u32 = 16;
+
+/// **Where a lone request last stopped drafting, kept across requests** (2026-12-09, the coordinator's option A): the
+/// host's time gate (`tenta_serving`'s `lone_gate`) holds a lone request plain once a committed token of its verify rounds
+/// costs more than a plain step, so it asks no draft, and its context is let go after [`DRAFTER_IDLE_PASSES`]; a seat let
+/// go so alone at a length of [`LONG_VERDICT_LEAST`] or more keeps that length here (the least of them). A prompt ending
+/// there or past it builds no context: its rows are the drafter's 0.3 to 0.8 % of a 112K prompt's time (R9700, Gemma 4
+/// 31B) that a request held plain never reads. One such prompt in [`LONG_PROBE_REQUESTS`] builds its context anyway and
+/// is judged afresh, and a seat that still asked drafts when it was released past the length lifts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LongVerdict {
+    /// The least length a lone request stopped drafting at, `None` where none did.
+    pub lost_from: Option<usize>,
+    /// Long prompts that met the verdict since the start: every [`LONG_PROBE_REQUESTS`]-th builds its context.
+    pub met: u32,
+}
+
+impl LongVerdict {
+    /// **Whether a prompt ending at `end` builds its context**: below the verdict always; at or past it one in
+    /// [`LONG_PROBE_REQUESTS`].
+    pub fn opens(&mut self, end: usize) -> bool {
+        match self.lost_from {
+            Some(from) if end >= from => {
+                self.met = self.met.wrapping_add(1);
+                self.met.is_multiple_of(LONG_PROBE_REQUESTS)
+            }
+            _ => true,
+        }
+    }
+
+    /// **A lone seat let go after it asked nothing at `held` positions**: the verdict at the least such length less an
+    /// eighth ([`LONG_VERDICT_MARGIN`]), from [`LONG_VERDICT_LEAST`] on.
+    pub fn lost_at(&mut self, held: usize) {
+        if held >= LONG_VERDICT_LEAST {
+            let from = held - held / LONG_VERDICT_MARGIN;
+            self.lost_from = Some(self.lost_from.map_or(from, |old| old.min(from)));
+        }
+    }
+
+    /// **A seat released while it still asked drafts at `held` positions**: drafting paid there, so the verdict starts past
+    /// it.
+    pub fn paid_at(&mut self, held: usize) {
+        if let Some(from) = self.lost_from
+            && held >= from
+        {
+            self.lost_from = Some(held + 1);
+        }
+    }
+}
 
 /// **A seat's feed note**: whether it asked a draft since its last pass, whether it was drafting (it asked before the last
 /// pass), and the counted passes in a row it has not asked ([`after_pass`]).
@@ -368,6 +436,10 @@ pub struct DraftPlan {
 /// **The drafter's context bookkeeping on one card**: the pool's table and every seat's figures.
 pub struct DraftContexts {
     table: BlockTable,
+    /// The table's geometry, and **the blocks every seat's whole served window takes** (at most
+    /// [`DRAFT_POOL_MOST_BLOCKS`]): the pool [`Self::size_by_need`] cuts.
+    geometry: CacheGeometry,
+    need_blocks: usize,
     /// **The positions each seat's context holds**: `None` a seat that drafts nothing until it starts again.
     held: Vec<Option<usize>>,
     /// **The first position each seat's context holds** (a seat started past zero, [`Self::start_at`]); zero otherwise.
@@ -384,6 +456,10 @@ pub struct DraftContexts {
     /// **Each seat's feed note** ([`FeedNote`], [`Self::note_pass`]): a seat [`DRAFTER_IDLE_PASSES`] decode steps without
     /// an ask is let go.
     feed: Vec<FeedNote>,
+    /// **Where a lone request last stopped drafting** ([`LongVerdict`]), and each seat's prompt end in the call under way
+    /// (ABI 48, [`Self::set_prompt_ends`]).
+    verdict: LongVerdict,
+    prompt_ends: Vec<(usize, usize)>,
     /// **The chained steps each seat took since its last ordinary step**: a seat whose context could draft breaks its chain
     /// once a block of them, so the host's gate may try its drafts again.
     chained: Vec<usize>,
@@ -418,6 +494,8 @@ impl DraftContexts {
         .map_err(other)?;
         Ok(Self {
             table,
+            geometry,
+            need_blocks: geometry_blocks(window, seats).min(DRAFT_POOL_MOST_BLOCKS),
             held: vec![None; seats],
             base: vec![0; seats],
             expected: vec![None; seats],
@@ -425,6 +503,8 @@ impl DraftContexts {
             asking: vec![false; seats],
             since_ask: vec![NEVER_ASKED; seats],
             feed: vec![(false, false, 0); seats],
+            verdict: LongVerdict::default(),
+            prompt_ends: Vec::new(),
             chained: vec![0; seats],
             prefixes: HashMap::new(),
             published: 0,
@@ -612,6 +692,36 @@ impl DraftContexts {
         })
     }
 
+    /// **The pool addresses every seat's whole served window** (2026-12-09, as vLLM's drafter layers are cache groups of
+    /// the target's pool): never a fixed [`GEMMA4_DRAFT_POSITIONS`], so a request past it drafts. Only for a pool backed in
+    /// extents as records of `P` ([`Self::back_in_extents`], called after this): a backend that backs its pool whole
+    /// keeps the fixed pool, and one beside a target with no budget backs only its first [`GEMMA4_DRAFT_POSITIONS`].
+    ///
+    /// # Errors
+    /// A table that holds a block already, or refuses the pool.
+    pub fn size_by_need(&mut self) -> io::Result<()> {
+        if self.table.blocks_in_use() > 0 {
+            return Err(io::Error::other(
+                "a drafter pool resized while a block is held",
+            ));
+        }
+        self.table = BlockTable::pooled(self.geometry, self.need_blocks).map_err(other)?;
+        Ok(())
+    }
+
+    /// **The bytes one layer's keys (or values) take over every block of the pool and the block past it**, half precision
+    /// at a key row of `kv_width`: what a device reserves (and backs only as extents are taken).
+    #[must_use]
+    pub fn arena_bytes(&self, kv_width: usize) -> usize {
+        (self.table.pool_blocks() + 1) * DRAFT_BLOCK * kv_width * 2
+    }
+
+    /// The blocks the pool addresses.
+    #[must_use]
+    pub fn pool_blocks(&self) -> usize {
+        self.table.pool_blocks()
+    }
+
     /// **The pool backed an extent of `extent_blocks` blocks at a time, as records of the device's `P`** (the coordinator's
     /// design of 2026-12-08, as vLLM's drafter layers are cache groups of the target's one pool): no block is handed out
     /// until the device backs its extent ([`Self::grow_to`]), and whole extents no block holds go back
@@ -793,7 +903,27 @@ impl DraftContexts {
                 idle.push(seat);
             }
         }
+        // a seat let go alone: the host's gate held it plain at its length ([`LongVerdict`])
+        if let [(seat, _)] = runs
+            && idle.contains(seat)
+            && let Some(held) = self.held(*seat)
+        {
+            self.verdict.lost_at(held);
+        }
         self.let_go(&idle)
+    }
+
+    /// **Each seat's prompt end in the call under way** (ABI 48: `(seat, end)`, none outside a prompt call): what a run
+    /// from position zero is judged by ([`LongVerdict`]).
+    pub fn set_prompt_ends(&mut self, ends: &[(usize, usize)]) {
+        self.prompt_ends.clear();
+        self.prompt_ends.extend_from_slice(ends);
+    }
+
+    /// Where a lone request last stopped drafting ([`LongVerdict`]).
+    #[must_use]
+    pub const fn verdict(&self) -> LongVerdict {
+        self.verdict
     }
 
     /// **The table's bytes, for the device's first copy**: the full layers' rows, then each ring's row where the sliding
@@ -853,6 +983,15 @@ impl DraftContexts {
     /// and kept drafts gone.
     pub fn release(&mut self, seat: usize) {
         if seat < self.held.len() {
+            // a seat that still asked drafts paid at its length ([`LongVerdict`])
+            if let Some(held) = self.held(seat)
+                && self
+                    .since_ask
+                    .get(seat)
+                    .is_some_and(|since| *since < DRAFT_BLOCK)
+            {
+                self.verdict.paid_at(held);
+            }
             put(&mut self.held, seat, None);
             put(&mut self.base, seat, 0);
             put(&mut self.expected, seat, None);
@@ -1066,6 +1205,16 @@ impl DraftContexts {
             put(&mut self.kept, seat, None);
             if first == 0 {
                 self.release(seat);
+                // a prompt past where a lone request last stopped drafting builds no context, but one in
+                // `LONG_PROBE_REQUESTS` ([`LongVerdict`])
+                let end = self
+                    .prompt_ends
+                    .iter()
+                    .find(|(at, _)| *at == seat)
+                    .map(|(_, end)| *end);
+                if end.is_some_and(|end| !self.verdict.opens(end)) {
+                    continue;
+                }
                 put(&mut self.held, seat, Some(0));
             }
             let frozen = self.table.frozen_positions(seat).unwrap_or(usize::MAX);
@@ -1313,6 +1462,91 @@ mod tests {
         assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false), 1);
         assert_eq!(contexts.held(0), None, "the idle seat kept its context");
         assert_eq!(contexts.held(1), Some(23), "the asking seat was let go");
+    }
+
+    /// **A lone seat let go after asking nothing at a long length keeps that length: a prompt past it builds no context
+    /// but one in [`LONG_PROBE_REQUESTS`], and a seat that still asked drafts when released past it lifts it.**
+    ///
+    /// **Mutation caught:** a verdict set by a seat let go beside others, or below [`LONG_VERDICT_LEAST`]; a prompt past
+    /// the verdict that builds its context anyway, or never as a probe; a paying seat that does not lift it.
+    #[test]
+    fn a_lone_request_held_plain_at_a_long_length_keeps_its_verdict() {
+        let mut write = no_write();
+        let mut contexts = DraftContexts::new(2, 126_976, 1024).unwrap();
+        contexts.size_by_need().unwrap();
+        contexts.back_in_extents(CONTEXT_EXTENT_BLOCKS).unwrap();
+        contexts.grow_to(contexts.pool_extents()).unwrap();
+        let mut open = |contexts: &mut DraftContexts, seat: usize, rows: usize| {
+            contexts.set_prompt_ends(&[(seat, rows)]);
+            let runs = contexts.plan_append(&[(seat, 0, rows, 0)], &mut write);
+            contexts.appended(&runs);
+            contexts.set_prompt_ends(&[]);
+            !runs.is_empty()
+        };
+        // a seat held plain beside another sets nothing; alone at 40,000 positions it sets the verdict there
+        assert!(open(&mut contexts, 0, 40_000));
+        assert!(open(&mut contexts, 1, 40_000));
+        for _ in 0..DRAFTER_IDLE_PASSES {
+            contexts.note_pass(&[(0, 1), (1, 1)], false);
+        }
+        assert_eq!(contexts.verdict().lost_from, None);
+        assert!(open(&mut contexts, 0, 40_000));
+        for _ in 0..DRAFTER_IDLE_PASSES {
+            contexts.note_pass(&[(0, 1)], false);
+        }
+        assert_eq!(contexts.held(0), None);
+        assert_eq!(contexts.verdict().lost_from, Some(35_000));
+        // a shorter prompt builds its context; one past the verdict only once in `LONG_PROBE_REQUESTS`
+        assert!(open(&mut contexts, 0, 34_992));
+        let opened: Vec<bool> = (0..LONG_PROBE_REQUESTS)
+            .map(|_| open(&mut contexts, 1, 50_000))
+            .collect();
+        assert_eq!(opened.iter().filter(|opened| **opened).count(), 1);
+        assert!(opened[LONG_PROBE_REQUESTS as usize - 1]);
+        // the probe's seat asks drafts and is released past the verdict: drafting paid there
+        contexts.plan_draft(&[(1, 50_000, 7)], 15, &mut no_write());
+        contexts.note_steps(&[1], false);
+        contexts.release(1);
+        assert_eq!(contexts.verdict().lost_from, Some(50_001));
+        assert!(open(&mut contexts, 1, 50_000));
+        // a lone seat let go below `LONG_VERDICT_LEAST` sets nothing
+        let mut short = LongVerdict::default();
+        short.lost_at(LONG_VERDICT_LEAST - 1);
+        assert_eq!(short.lost_from, None);
+    }
+
+    /// **A pool sized by need addresses every seat's whole served window, at most [`DRAFT_POOL_MOST_BLOCKS`]**, so a seat
+    /// maps past [`GEMMA4_DRAFT_POSITIONS`]; the fixed pool refuses it.
+    ///
+    /// **Mutation caught:** the fixed pool kept, the reach not capped, or a resize that leaves a held block behind.
+    #[test]
+    fn a_pool_sized_by_need_reaches_every_seats_window() {
+        let mut write = no_write();
+        let mut fixed = DraftContexts::new(2, 126_976, 1024).unwrap();
+        assert_eq!(fixed.pool_blocks(), GEMMA4_DRAFT_POSITIONS / DRAFT_BLOCK);
+        assert!(fixed.row(0, 100_000, &mut write).is_err());
+        let mut contexts = DraftContexts::new(2, 126_976, 1024).unwrap();
+        contexts.size_by_need().unwrap();
+        assert_eq!(contexts.pool_blocks(), 2 * (126_976 + 32) / DRAFT_BLOCK);
+        assert_eq!(
+            contexts.arena_bytes(1024),
+            (contexts.pool_blocks() + 1) * 16 * 1024 * 2
+        );
+        contexts.back_in_extents(CONTEXT_EXTENT_BLOCKS).unwrap();
+        let wanted = contexts.blocks_for([(0, 100_016, true)]);
+        contexts.grow_to(contexts.extents_for(wanted)).unwrap();
+        let runs = contexts.plan_append(&[(0, 0, 100_000, 0)], &mut write);
+        contexts.appended(&runs);
+        assert_eq!(contexts.held(0), Some(100_000));
+        assert!(
+            contexts.size_by_need().is_err(),
+            "resized under a held block"
+        );
+        let wide = DraftContexts::new(128, 126_976, 1024).map(|mut contexts| {
+            contexts.size_by_need().unwrap();
+            contexts.pool_blocks()
+        });
+        assert_eq!(wide.unwrap(), DRAFT_POOL_MOST_BLOCKS);
     }
 
     /// **The sliding layers' rings**: each ring's row names its own blocks modulo [`RING_BLOCKS`] after the table's rows; a

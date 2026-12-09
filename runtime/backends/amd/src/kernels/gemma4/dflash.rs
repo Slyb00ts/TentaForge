@@ -18,7 +18,8 @@
 //! argmax, so a greedy proposal never applies it.
 //!
 //! The context keys and values are half precision, a block of sixteen positions at a time from one pool shared by
-//! every seat ([`GEMMA4_DRAFT_POSITIONS`] positions in all), a block of every layer under one entry of the seat's
+//! every seat (every seat's served window as records of `P`, [`GEMMA4_DRAFT_POSITIONS`] where no budget is named), a
+//! block of every layer under one entry of the seat's
 //! row. **A published prefix keeps the drafter's blocks of its positions** beside the target's
 //! ([`Gemma4Drafter::publish`]), and a seat that attaches it adopts them ([`Gemma4Drafter::attach`]), so a seat
 //! whose prompt reused a cached prefix (a chat's next turn) drafts from its first new row. A seat whose context the
@@ -274,17 +275,26 @@ impl Gemma4Drafter {
     /// and its own queue's (`DispatchRunner::device_allocations` on a card whose topology reports `cwsr_size`). **Its
     /// context pool is no part of it** (the coordinator's design of 2026-12-08, as vLLM's drafter layers are cache groups
     /// of the target's one pool): every extent of it is a record of the card's `P`, mapped as a seat's context grows.
-    #[must_use]
-    pub(crate) fn device_bytes(shape: &DFlashShape, cwsr_size: u32) -> u64 {
+    ///
+    /// # Errors
+    /// A geometry the block table refuses.
+    pub(crate) fn device_bytes(
+        shape: &DFlashShape,
+        cwsr_size: u32,
+        seats: usize,
+        window: usize,
+    ) -> io::Result<u64> {
         let buffers = DeviceBuffers::of(shape);
         let runner: u64 =
             DispatchRunner::device_allocations(cwsr_size, DispatchRunner::kernarg_kind())
                 .into_iter()
                 .map(granule_bytes)
                 .sum();
-        // the block table: a word an entry of every seat's row, a granule for any served pool
-        let table = granule_bytes(0);
-        buffers.pass_bytes() + table + runner
+        // the block table: a word an entry of every seat's row over its served window, and the rings' rows
+        let mut contexts = DraftContexts::new(seats, window, CACHE_ROW)?;
+        contexts.ring_windows();
+        let table = granule_bytes(contexts.table_bytes().len() as u64);
+        Ok(buffers.pass_bytes() + table + runner)
     }
 
     /// **The bytes its context pool takes backed whole**: every extent of every layer's keys and values (beside a target
@@ -300,8 +310,9 @@ impl Gemma4Drafter {
             .sum()
     }
 
-    /// **The extents a layer's keys (or values) are reserved in**: the full pool's for a full layer, the rings' for a
-    /// sliding one (`DraftContexts::ring_windows`: the sliding layers keep only their window).
+    /// **The extents a layer's keys (or values) take backed whole**: the whole-backed pool's
+    /// (`draft_contexts::GEMMA4_DRAFT_POSITIONS`) for a full layer, the rings' for a sliding one
+    /// (`DraftContexts::ring_windows`: the sliding layers keep only their window).
     fn arena_slots(shape: &DFlashShape, sliding: bool) -> usize {
         let bytes = if sliding {
             ring_arena_bytes(CACHE_ROW)
@@ -358,6 +369,7 @@ impl Gemma4Drafter {
         let context_norm = vector_va(base, &layout, DFlashVector::ContextNorm, 0)?;
         let output_norm = vector_va(base, &layout, DFlashVector::OutputNorm, 0)?;
         let mut contexts = DraftContexts::new(seats, window, CACHE_ROW)?;
+        contexts.size_by_need()?;
         contexts.back_in_extents(CONTEXT_EXTENT_BLOCKS)?;
         contexts.ring_windows();
         let table_bytes = contexts.table_bytes();
@@ -370,7 +382,12 @@ impl Gemma4Drafter {
         let mut keys = Vec::with_capacity(shape.layers);
         let mut values = Vec::with_capacity(shape.layers);
         for &sliding in &windowed {
-            let slots = Self::arena_slots(&shape, sliding);
+            // the full layers address every seat's served window (`DraftContexts::size_by_need`), the sliding ones a ring
+            let slots = if sliding {
+                Self::arena_slots(&shape, true)
+            } else {
+                (contexts.arena_bytes(CACHE_ROW) as u64).div_ceil(CONTEXT_EXTENT_BYTES) as usize
+            };
             keys.push(SlotArena::reserve(context, slots, CONTEXT_EXTENT_BYTES)?);
             values.push(SlotArena::reserve(context, slots, CONTEXT_EXTENT_BYTES)?);
         }
@@ -438,16 +455,18 @@ impl Gemma4Drafter {
             .contexts
             .arena_extents(CONTEXT_EXTENT_BLOCKS)
             .min(self.group_slots(false));
+        let whole = Self::arena_slots(&self.shape, false).min(pool_end);
         for ring in [false, true] {
             let slots = self.group_slots(ring);
-            let end = if ring { slots } else { pool_end };
-            // under a budget the table's extent past its pool is mapped now (a ring row names no block past its ring)
-            let first = match (ledgered, ring) {
-                (true, false) => self.contexts.pool_extents(),
-                (true, true) => slots,
-                (false, _) => 0,
+            // under a budget the table's extent past its pool is mapped now (a ring row names no block past its ring);
+            // beside a target with no budget the table's first `GEMMA4_DRAFT_POSITIONS` are backed whole, and every ring
+            let (first, last) = match (ledgered, ring) {
+                (true, false) => (self.contexts.pool_extents(), pool_end),
+                (true, true) => (slots, slots),
+                (false, false) => (0, whole),
+                (false, true) => (0, slots),
             };
-            for extent in first..end {
+            for extent in first..last {
                 if let Err(error) = self.map_extent(extent, ring) {
                     self.unmap_extents(0..self.group_slots(false), false);
                     self.unmap_extents(0..self.group_slots(true), true);
@@ -456,7 +475,7 @@ impl Gemma4Drafter {
             }
         }
         if !ledgered {
-            self.contexts.grow_to(pool_end)?;
+            self.contexts.grow_to(whole)?;
             self.contexts.ring_grow_to(self.group_slots(true));
         }
         Ok(())
@@ -718,6 +737,11 @@ impl Gemma4Drafter {
     /// context go (`DraftContexts::note_pass`), so it appends nothing more and its blocks go back.
     pub(super) fn note_pass(&mut self, runs: &[(usize, usize)]) {
         self.contexts.note_pass(runs, false);
+    }
+
+    /// **Each seat's prompt end in the call under way** (ABI 48; the shared bookkeeping's `LongVerdict` reads it).
+    pub(crate) fn set_prompt_ends(&mut self, ends: &[(usize, usize)]) {
+        self.contexts.set_prompt_ends(ends);
     }
 
     /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`; the shared bookkeeping's).

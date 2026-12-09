@@ -3165,8 +3165,8 @@ pub(crate) fn drafter_device_bytes(
     target: DrafterTarget<'_>,
 ) -> Option<std::io::Result<u64>> {
     // the NVIDIA DFlash drafter is cut for its target (its rotary tables over the window, its work over the target's pass
-    // rows) and the Apple GPU's DFlash drafter reads whether its target is recurrent (the stash); every other drafter's
-    // charge reads neither
+    // rows), AMD's Gemma 4 drafter its block table over the window, and the Apple GPU's DFlash drafter reads whether its
+    // target is recurrent (the stash); every other drafter's charge reads neither
     let _ = target;
     // **The Apple GPU's engine keeps a verify's partials at the window where a drafter is attached** (the coordinator's
     // ruling of 2026-12-04): the growth past the target's own kept partials is the drafter's charge
@@ -3189,6 +3189,7 @@ pub(crate) fn drafter_device_bytes(
                         shape,
                         seats,
                         prefill_chunk_tokens(),
+                        usize::try_from(target.window).unwrap_or(usize::MAX),
                     )
                     .map(|(fixed, _record)| fixed),
                 );
@@ -3261,6 +3262,7 @@ pub(crate) fn drafter_device_bytes(
                 shape,
                 seats,
                 prefill_chunk_tokens(),
+                usize::try_from(target.window).unwrap_or(usize::MAX),
             ),
         ),
         (Backend::Amd, DrafterSizing::DSpine(shape)) => Some(
@@ -3431,6 +3433,7 @@ pub(crate) fn drafter_group_device_bytes(
                     seats,
                     prefill_chunk_tokens(),
                     ranks,
+                    usize::try_from(target.window).unwrap_or(usize::MAX),
                 )
                 .ok()
             } else {
@@ -3439,6 +3442,7 @@ pub(crate) fn drafter_group_device_bytes(
                     seats,
                     prefill_chunk_tokens(),
                     ranks,
+                    usize::try_from(target.window).unwrap_or(usize::MAX),
                 )
                 .ok()
             }

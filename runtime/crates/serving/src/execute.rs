@@ -1831,6 +1831,13 @@ pub trait ModelStepExecutor: fmt::Debug {
         None
     }
 
+    /// **The last round one seat ran alone, as it served** (2026-12-09, `crate::lone_gate`): a warm verify round (its
+    /// `seats` one), or a plain step as `(dispatch, seconds)`, whichever closed last; what a lone request's time gate
+    /// judges its drafts by. Both `None` before one, and for an executor that measures nothing.
+    fn last_lone_round(&self) -> (Option<VerifyRoundSample>, Option<(u64, f64)>) {
+        (None, None)
+    }
+
     /// **The dispatches this executor has recorded** (TF-P02-130): the next dispatch is this plus
     /// one, which is how the round gate names the round it decides. Zero for an executor that
     /// measures nothing.
@@ -3577,6 +3584,8 @@ pub struct AdapterModelStepExecutor {
     /// **The last verify round over more than one seat, as served** (TF-P02-130): what the round
     /// gate holds its prediction to ([`ModelStepExecutor::last_verify_round`]).
     last_verify_round: Option<VerifyRoundSample>,
+    /// The last round one seat ran alone ([`ModelStepExecutor::last_lone_round`]).
+    last_lone_round: (Option<VerifyRoundSample>, Option<(u64, f64)>),
     /// **How many times longer than [`ROUND_PROBE_PLAIN_ROUNDS`] the coordinated probe waits**:
     /// doubled (to [`ROUND_PROBE_BACKOFF_MOST`]) each time a verify round served fewer tokens a
     /// second than a plain round of the same seats, one again when one serves as many. A probe
@@ -4125,6 +4134,7 @@ impl AdapterModelStepExecutor {
             deferred_commits: RefCell::new(Vec::new()),
             round_committed: std::cell::Cell::new(0),
             last_verify_round: None,
+            last_lone_round: (None, None),
             probe_backoff: 1,
             probe_now: 0,
             verify_rounds_since_plain: 0,
@@ -7256,6 +7266,21 @@ impl AdapterModelStepExecutor {
                     .insert((was_seats, calls), self.dispatches);
             }
             let committed = self.round_committed.replace(0);
+            if was_seats == 1 {
+                self.last_lone_round = match (was_verify, was_warm) {
+                    (true, true) => (
+                        Some(VerifyRoundSample {
+                            dispatch: was_dispatch,
+                            seats: 1,
+                            committed,
+                            seconds,
+                        }),
+                        None,
+                    ),
+                    (true, false) => (None, None),
+                    (false, _) => (None, Some((was_dispatch, seconds))),
+                };
+            }
             if was_verify && was_warm && was_seats > 1 && seconds > 0.0 {
                 self.last_verify_round = Some(VerifyRoundSample {
                     dispatch: was_dispatch,
@@ -9188,6 +9213,13 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             return None;
         }
         self.last_verify_round
+    }
+
+    fn last_lone_round(&self) -> (Option<VerifyRoundSample>, Option<(u64, f64)>) {
+        if self.timing_free_policy {
+            return (None, None);
+        }
+        self.last_lone_round
     }
 
     fn dispatches(&self) -> u64 {
@@ -13934,6 +13966,8 @@ pub(crate) struct SpeculationTally {
     /// raises the reference: its verify rounds cost more as it grows, and the gate's prices hold it plain by themselves.
     load_reference: std::cell::Cell<usize>,
     reprobe_due: std::cell::Cell<bool>,
+    /// **The time gate of a request alone** (`crate::lone_gate`), reset whenever a request joins or leaves.
+    lone: RefCell<crate::lone_gate::LoneGate>,
 }
 
 /// **Whether a load of `live` requests has fallen from the `reference`, the most live since the last re-probe**
@@ -13955,6 +13989,9 @@ impl LiveSeat {
     /// the verify lanes ([`lane_holders`]).
     fn join(tally: Rc<SpeculationTally>, slot: RequestSlotId, speculates: bool) -> Self {
         tally.live.set(tally.live.get().saturating_add(1));
+        if let Ok(mut lone) = tally.lone.try_borrow_mut() {
+            lone.reset();
+        }
         let live = tally.live.get();
         let reference = tally.load_reference.get();
         if live > reference {
@@ -13996,6 +14033,9 @@ impl LiveSeat {
 impl Drop for LiveSeat {
     fn drop(&mut self) {
         self.0.live.set(self.0.live.get().saturating_sub(1));
+        if let Ok(mut lone) = self.0.lone.try_borrow_mut() {
+            lone.reset();
+        }
         if let Ok(mut seats) = self.0.seat_acceptance.try_borrow_mut() {
             seats.remove(&self.1);
         }
@@ -16793,6 +16833,15 @@ impl ExecutorBackend {
             if speculation.tally.let_go(self.slot) {
                 break 'draft Vec::new();
             }
+            // **a request alone drafts only while its verify rounds pay by time** (`crate::lone_gate`)
+            if speculation.tally.live.get() == 1
+                && self.lone_plain(
+                    &speculation.tally,
+                    self.prompt_tokens.saturating_add(position),
+                )
+            {
+                break 'draft Vec::new();
+            }
             // **a seat steps plain where its round rides a prompt's call** (the ADR-0062 amendment of 2026-12-05): a draft
             // would decline the call
             if speculation.tally.riders_plain.get() {
@@ -17080,6 +17129,50 @@ impl ExecutorBackend {
         self.executor
             .try_borrow()
             .map_or(0.0, |executor| executor.verify_fixed_cost(seats))
+    }
+
+    /// **Whether this request, alone and `length` positions long, steps plain** (`crate::lone_gate`): the executor's last
+    /// lone round read first, then the gate asked once for the length.
+    fn lone_plain(&self, tally: &SpeculationTally, length: u64) -> bool {
+        let sample =
+            self.executor
+                .try_borrow()
+                .ok()
+                .and_then(|executor| match executor.last_lone_round() {
+                    (Some(verify), _) => Some(crate::lone_gate::LoneRoundSample {
+                        dispatch: verify.dispatch,
+                        verify: true,
+                        warm: true,
+                        committed: verify.committed,
+                        seconds: verify.seconds,
+                    }),
+                    (None, Some((dispatch, seconds))) => Some(crate::lone_gate::LoneRoundSample {
+                        dispatch,
+                        verify: false,
+                        warm: false,
+                        committed: 1,
+                        seconds,
+                    }),
+                    (None, None) => None,
+                });
+        let Ok(mut lone) = tally.lone.try_borrow_mut() else {
+            return false;
+        };
+        if let Some(sample) = sample {
+            lone.note(sample);
+        }
+        let plain = lone.plain_now(length);
+        if gate_trace() {
+            let (verify, plain_seconds, floor, held) = lone.trace();
+            eprintln!(
+                "tenta lone_gate slot={:?} length={length} plain={plain} verify_token_ms={:.2} plain_ms={:.2} \
+                 floor={floor:?} held={held}",
+                self.slot,
+                verify * 1e3,
+                plain_seconds * 1e3,
+            );
+        }
+        plain
     }
 
     /// What the executor measures one extra verify row to cost, against a plain step.

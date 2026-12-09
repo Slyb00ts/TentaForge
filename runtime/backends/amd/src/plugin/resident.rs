@@ -7110,8 +7110,11 @@ impl LoadedModel {
             return;
         }
         for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
-            if let ResidentEngine::Mixed(engine) = card {
-                engine.set_prompt_ends(ends);
+            match card {
+                ResidentEngine::Mixed(engine) => engine.set_prompt_ends(ends),
+                // Gemma 4's drafter: a prompt past where a lone request last stopped drafting builds no context
+                ResidentEngine::Dense(engine) => engine.set_gemma4_prompt_ends(ends),
+                _ => {}
             }
         }
     }
@@ -10069,7 +10072,11 @@ impl PendingLoad {
                         dflash.clone(),
                         std::rc::Rc::new(image),
                         seats,
-                        crate::kernels::gemma4::dflash::GEMMA4_DRAFT_POSITIONS,
+                        // its contexts address the target's served window (zero names none: the whole-backed pool's)
+                        usize::try_from(policy.selected_context)
+                            .ok()
+                            .filter(|&window| window > 0)
+                            .unwrap_or(crate::kernels::gemma4::dflash::GEMMA4_DRAFT_POSITIONS),
                     )
                     .map_err(|error| load_refusal(&error))?;
                     return Ok(LoadedDrafter {

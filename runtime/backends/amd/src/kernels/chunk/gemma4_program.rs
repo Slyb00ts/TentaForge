@@ -1102,6 +1102,17 @@ impl NativePrefillEngine {
         }
     }
 
+    /// **Each seat's prompt end in the call under way reaches Gemma 4's drafter** (ABI 48): a prompt past where a lone
+    /// request last stopped drafting builds no context (`tenta_pool_runtime::draft_contexts::LongVerdict`). Nothing for an
+    /// engine that runs no drafter.
+    pub(crate) fn set_gemma4_prompt_ends(&mut self, ends: &[(usize, usize)]) {
+        if let Ok(engine) = self.gemma4_engine()
+            && let Some(drafter) = engine.dflash_mut()
+        {
+            drafter.set_prompt_ends(ends);
+        }
+    }
+
     /// The resident Gemma 4 program of this engine.
     fn gemma4_engine(&mut self) -> io::Result<&mut Gemma4Engine> {
         match &mut self.program {
