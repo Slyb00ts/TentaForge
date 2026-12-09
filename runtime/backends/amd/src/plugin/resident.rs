@@ -9053,6 +9053,39 @@ impl MixedWeights for ScheduleCut {
     }
 }
 
+/// **A routed-stream load's arena** (schedule class 5): the host writes the file's tensors as the metadata places
+/// them, and each lands re-laid in the cut's arena or its vector arena once its last byte is in.
+pub(crate) struct StreamCut {
+    pub(crate) cut: ScheduleCut,
+    pub(crate) landing: tenta_schedule::stream::StreamLanding,
+}
+
+impl MixedWeights for StreamCut {
+    fn place(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        for landed in self.landing.land(offset, bytes)? {
+            match landed {
+                tenta_schedule::stream::StreamLanded::Arena { offset, bytes } => {
+                    self.cut.write_weights(offset, &bytes)?;
+                }
+                tenta_schedule::stream::StreamLanded::Vector { offset, values } => {
+                    self.cut.write_vectors(offset, &values)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> io::Result<ScheduleEngine> {
+        if !self.landing.whole() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "a routed-stream load sealed before every tensor landed",
+            ));
+        }
+        ScheduleEngine::finish(self.cut)
+    }
+}
+
 // SAFETY: the same argument `unsafe impl Send for ResidentEngine` makes, for the engine a load has
 // already cut: a mapped KFD allocation, its handle and its file descriptors belong to the process
 // and not to the thread that made them. A `PendingLoad` lives only inside `AmdBackend`, behind the
@@ -10529,6 +10562,52 @@ impl PendingLoad {
                 WeightsDestination::Mixed {
                     plan: Box::new(plan),
                     arena: Box::new(arena),
+                }
+            }
+            // **The routed-stream engine** (schedule class 5, a `qwen4exp` GGUF): the mixed engine with the stream's
+            // gated residual, the shared expert and the n-gram layer, whole on one card. The file's tensors are
+            // re-laid into the engine's own layout as they land.
+            tenta_device::plugin::repr::stream_profile::SCHEDULE_CLASS => {
+                let plan = plan::stream_plan(&metadata)
+                    .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+                crate::plugin::placement::admit_shape(
+                    tenta_device::plugin::repr::stream_profile::SCHEDULE_CLASS,
+                    &metadata.shape,
+                )?;
+                if !self.span.is_empty()
+                    || self.member.is_some()
+                    || self.emulated.is_some()
+                    || self.tensor_group()
+                {
+                    return Err(AmdPluginRefusal::SpanRefused(
+                        crate::plugin::placement::STREAM_SPAN_REFUSAL.to_owned(),
+                    ));
+                }
+                let parts = plan
+                    .stream
+                    .as_deref()
+                    .ok_or_else(|| AmdPluginRefusal::ModelManifest("no stream part".to_owned()))?;
+                let landing = tenta_schedule::stream::StreamLanding::new(parts, &metadata)
+                    .map_err(|error| AmdPluginRefusal::ModelManifest(error.to_string()))?;
+                let extent = self.extent()?;
+                let mut cut = plan::mixed_cut(
+                    &plan,
+                    extent.regions,
+                    extent.positions,
+                    extent.pool,
+                    self.weights_on_card()?,
+                    self.policy.kv_in_host,
+                    None,
+                    self.precision,
+                    self.card.clone(),
+                    self.pool_mode(),
+                )
+                .map_err(|error| load_refusal(&error))?;
+                self.promise_move_pool();
+                self.cap_budget(&mut cut);
+                WeightsDestination::Mixed {
+                    plan: Box::new(plan),
+                    arena: Box::new(StreamCut { cut, landing }),
                 }
             }
             // **The routed-experts engine** (schedule class 4, ADR-0066 amendment of 2026-11-05): the
@@ -13738,7 +13817,7 @@ mod tests {
         let mixed = &mixed[..mixed.find("pub fn mixed_cut_staged(").expect("staged")];
         assert!(
             mixed.contains(
-                "        streaming,\n        None,\n        precision,\n        card,\n        pool_mode,\n    )"
+                "        streaming,\n        None,\n        precision,\n        card,\n        pool_mode,\n        plan.stream.clone(),\n    )"
             ),
             "mixed_cut forwards no stage"
         );
@@ -14285,6 +14364,7 @@ mod tests {
                     length: 64,
                 },
             ],
+            stream: None,
         }
     }
 

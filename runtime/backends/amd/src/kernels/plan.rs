@@ -83,6 +83,16 @@ pub fn routed_plan(metadata: &ResidentMetadata, constants: &[u8]) -> io::Result<
     mixed::routed_plan(metadata, constants, kernel_block_bytes)
 }
 
+/// **The mixed plan of a `qwen4exp` GGUF** (schedule class 5): the file's row-major tensors re-laid into the
+/// interleaved step the mixed engine's products read, as they land (`tenta_schedule::stream`).
+pub fn stream_plan(metadata: &ResidentMetadata) -> io::Result<MixedPlan> {
+    tenta_schedule::stream::stream_plan(
+        metadata,
+        &tenta_execution_artifact::interleaved_format_recipes(),
+        kernel_block_bytes,
+    )
+}
+
 /// **The recurrence's `ssm_alpha` and `ssm_beta` planes are read at the engine's coefficient row
 /// width** ([`GEMM_Q8_ROWS_PER_GROUP`], 128): every buffer, offset and stride the mixed engine
 /// keeps for the two coefficient products (`coefficients`, `coefficients_b`, the merged
@@ -413,6 +423,7 @@ pub fn mixed_cut(
         precision,
         card,
         pool_mode,
+        plan.stream.clone(),
     )
 }
 
@@ -457,6 +468,7 @@ pub fn mixed_cut_staged(
         precision,
         None,
         pool_mode,
+        plan.stream.clone(),
     )
 }
 

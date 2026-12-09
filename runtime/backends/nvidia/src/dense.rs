@@ -2018,6 +2018,11 @@ impl DenseEngine {
         if let Some(windows) = self.kv.staged_windows_mut() {
             windows.charge_later_maps(account);
         }
+        // Gemma 4's drafter's context pool becomes records of `P` (attached before the ledger, it was mapped whole)
+        let card = self.card.clone();
+        if let Some(drafter) = self.gemma4_drafter_mut() {
+            drafter.draw_contexts_on(&card, Some(account))?;
+        }
         self.ledger = Some(Arc::clone(account));
         Ok(())
     }

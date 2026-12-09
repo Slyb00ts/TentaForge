@@ -37,7 +37,8 @@ use std::io;
 
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
 use tenta_pool_runtime::draft_contexts::{
-    self, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContexts, DrafterBuffers,
+    self, CONTEXT_EXTENT_BLOCKS, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContexts,
+    DrafterBuffers,
 };
 
 use super::Gemma4Engine;
@@ -77,10 +78,6 @@ const SPLIT_ARGUMENT: usize = 40;
 const SEAT_RECORD_BYTES: usize = 64;
 /// Bytes of one pick's record (the selection page's).
 const SELECTION_RECORD_BYTES: usize = 16;
-/// **The blocks one extent of the context pool holds** (the coordinator's design of 2026-12-08: the pool a record of `P`,
-/// backed an extent at a time): one allocation granule of a layer's keys, 64 blocks of 16 rows of 1,024 halves, so an
-/// extent over the five layers' keys and values is 20 MiB, 1,024 positions.
-const CONTEXT_EXTENT_BLOCKS: usize = 64;
 /// Bytes of one extent of one arena (a layer's keys or values).
 const CONTEXT_EXTENT_BYTES: u64 = (CONTEXT_EXTENT_BLOCKS * BLOCK * CACHE_ROW * 2) as u64;
 
@@ -591,6 +588,12 @@ impl Gemma4Drafter {
         if self.past_line {
             self.contexts.let_go(seats);
         }
+    }
+
+    /// **A step carried `runs`** (`(seat, rows)`): a seat the host's gate held plain for the shared idle passes lets its
+    /// context go (`DraftContexts::note_pass`), so it appends nothing more and its blocks go back.
+    pub(super) fn note_pass(&mut self, runs: &[(usize, usize)]) {
+        self.contexts.note_pass(runs, false);
     }
 
     /// **A prefix published from `seat`'s first `positions`** (`publish_prefix`; the shared bookkeeping's).

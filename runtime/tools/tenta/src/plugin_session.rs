@@ -13267,9 +13267,10 @@ mod drafter_candidate_tests {
             .map(|entry| entry.id)
         };
         for target in [mixed_target(), mxfp4_target()] {
+            // AMD runs DSpine but drafts with DFlash 2 by default since 2026-12-09
             assert_eq!(
                 first(Backend::Amd, &target),
-                Some(SERVING_DSPINE),
+                Some(SERVING_DEFAULT),
                 "{target:?}"
             );
             // the Apple GPU runs DSpine since its port's slice A4 and so prefers it as AMD does
@@ -13367,11 +13368,12 @@ mod drafter_candidate_tests {
         let dspine =
             tenta_serving::dflash::drafter_by_id(tenta_serving::dflash::CATALOGUE, SERVING_DSPINE)
                 .expect("pinned");
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
         assert_eq!(
             super::drafter_choice_reason(
                 dspine,
                 None,
-                Some(serving_drafters(Backend::Amd, &[mxfp4_target()], true))
+                Some(serving_drafters(Backend::AppleGpu, &[mxfp4_target()], true))
             ),
             "best-for-backend"
         );
@@ -13392,7 +13394,8 @@ mod drafter_candidate_tests {
         );
     }
 
-    /// **AMD drafts with DSpine only for a file whose head its DSpine drafter reads** (window a49-dsone; TF-P02-104,
+    /// **AMD's DSpine drafts only for a file whose head its DSpine drafter reads**, and AMD's default is DFlash 2 since
+    /// 2026-12-09 (window a49-dsone; TF-P02-104,
     /// DSpine over a quantized head): every candidate's base logit is its own head row through the rerank program of
     /// the head's encoding, `Bf16Rerank` (the MXFP4 W4A4 export's resident BF16 head) or `Q6Rerank` (the frozen Qwen 3.8
     /// 27B Q4_K_M's `Q6_K` head, which before that program planned DSpine, had its attach refused and served with no
@@ -13404,7 +13407,7 @@ mod drafter_candidate_tests {
     #[test]
     fn amd_drafts_with_dspine_only_where_it_reads_the_head() {
         use crate::backend::{Backend, drafts_for_target, dspine_passed_over, serving_drafters};
-        use tenta_serving::dflash::{DrafterKind, SERVING_DSPINE};
+        use tenta_serving::dflash::{DrafterKind, SERVING_DSPINE, SERVING_GEMMA4_DFLASH};
         for target in [mixed_target(), mxfp4_target()] {
             let targets = std::slice::from_ref(&target);
             for kind in [DrafterKind::DSpine, DrafterKind::DFlash] {
@@ -13418,18 +13421,25 @@ mod drafter_candidate_tests {
                 None,
                 Some(serving_drafters(Backend::Amd, targets, true)),
             ));
-            assert_eq!(ids.first().copied(), Some(SERVING_DSPINE), "{target:?}");
-            // DFlash 2 stays the preference behind DSpine
+            // DFlash 2 is AMD's default (2026-12-09); DSpine drafts where the operator names it
+            assert_eq!(ids.first().copied(), Some(SERVING_DEFAULT), "{target:?}");
             assert_eq!(
                 serving_drafters(Backend::Amd, targets, true),
-                &[SERVING_DSPINE, SERVING_DEFAULT],
+                &[SERVING_GEMMA4_DFLASH, SERVING_DEFAULT],
                 "{target:?}: {ids:?}"
+            );
+            assert_eq!(
+                drafter_candidates(Some(&target), Some(SERVING_DSPINE), None)
+                    .first()
+                    .map(|entry| entry.id),
+                Some(SERVING_DSPINE),
+                "{target:?}"
             );
             assert!(dspine_passed_over(Backend::Amd, targets).is_none());
         }
         assert_eq!(
             serving_drafters(Backend::Amd, &[], true),
-            &[SERVING_DSPINE, SERVING_DEFAULT]
+            &[SERVING_GEMMA4_DFLASH, SERVING_DEFAULT]
         );
         // a file DSpine does not name is not "passed over": it never was DSpine's
         assert!(dspine_passed_over(Backend::Amd, &[stock_target()]).is_none());

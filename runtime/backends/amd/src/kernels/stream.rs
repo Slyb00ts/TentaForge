@@ -254,6 +254,51 @@ impl StreamDispatch {
     }
 }
 
+impl StreamDispatch {
+    /// **The same dispatch in the mixed engine's plan** (ADR-0068, schedule class 5 in the mixed engine): the stream
+    /// programs the mixed code buffer carries, their argument words as written here (ascending offsets, so the mixed
+    /// runner's eight-byte stores leave each word as this list wrote it).
+    ///
+    /// # Errors
+    ///
+    /// A program the mixed code buffer does not carry.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the mixed engine's routed-stream layer (ADR-0068) dispatches it next"
+        )
+    )]
+    pub(crate) fn mixed(&self) -> io::Result<super::program::Dispatch> {
+        let program = match self.program {
+            StreamProgram::Norm => Program::StreamNorm,
+            StreamProgram::Ops => Program::StreamOps,
+            StreamProgram::PleGate => Program::StreamPleGate,
+            StreamProgram::PleConv => Program::StreamPleConv,
+            StreamProgram::ConvCausal => Program::ConvCausal,
+            StreamProgram::DeltaRule => Program::DeltaRule,
+            other => {
+                return Err(invalid(match other {
+                    StreamProgram::Product => {
+                        "the stream's BF16 product is not in the mixed code buffer"
+                    }
+                    StreamProgram::Attention => {
+                        "the stream's attention is not in the mixed code buffer"
+                    }
+                    _ => "a stream program the mixed code buffer does not carry",
+                }));
+            }
+        };
+        debug_assert!(self.arguments.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        Ok(super::program::Dispatch {
+            program,
+            workgroups: self.workgroups,
+            barrier: true,
+            arguments: self.arguments.clone(),
+        })
+    }
+}
+
 /// `floor((2^32 - 1) / divisor)`, the reciprocal the programs split a workgroup identifier by.
 #[must_use]
 pub const fn magic(divisor: u32) -> u32 {
@@ -1096,6 +1141,27 @@ pub const fn plane_bytes(rows: usize, columns: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream norm crosses into the mixed plan as its own program with every argument word in place, and the
+    /// stream's own product is refused there.
+    #[test]
+    fn a_stream_dispatch_crosses_into_the_mixed_plan() {
+        let strides = NormStrides {
+            row: 8_192,
+            group: 2_048,
+        };
+        let stream = norm(
+            0x1000, 0x2000, 0x3000, 2_048, 4, 3, strides, strides, 4, 1e-6,
+        )
+        .expect("a norm");
+        let mixed = stream.mixed().expect("carried");
+        assert_eq!(mixed.program, Program::StreamNorm);
+        assert_eq!(mixed.workgroups, 12);
+        assert_eq!(mixed.arguments, stream.arguments);
+        assert_eq!(mixed.program.group_segment(), STREAM_NORM_SEGMENT);
+        let product = product(0x1000, 0x2000, 0x3000, 8, 256, 1, 256, 8).expect("a product");
+        assert!(product.mixed().is_err());
+    }
 
     #[test]
     fn every_program_has_its_own_place_in_the_code_buffer() {

@@ -1347,3 +1347,65 @@ fn gguf_sources_are_refused_by_name() {
             .is_err()
     );
 }
+
+/// **The tensors an engine reads hold to the published file's sources**: every one present in an admitted encoding
+/// and of its dimensions, the experts' gate and up as the file splits them; a source in another encoding and a source
+/// of other dimensions are refused by name.
+#[test]
+fn qwen4_35b_a3b_stream_tensors_hold_to_the_published_sources() {
+    use crate::{StreamGateUp, StreamMixerTensors, StreamTensors};
+    let shape = qwen4_35b_a3b_gguf_shape();
+    let mut metadata = gguf_metadata(&qwen4_35b_a3b_gguf_spans());
+    let tensors = StreamTensors::of_sources(&shape, &metadata.sources).expect("the tensors");
+    assert!(matches!(
+        tensors.layers[0].routed.gate_up,
+        StreamGateUp::Split { .. }
+    ));
+    assert!(matches!(
+        tensors.layers[3].mixer,
+        StreamMixerTensors::Qsa(_)
+    ));
+    assert!(matches!(
+        tensors.layers[2].mixer,
+        StreamMixerTensors::Gdn(_)
+    ));
+    let figures = tensors.figures;
+    assert_eq!(
+        (figures.stream_width(), figures.channels(), figures.inner()),
+        (8_192, 8_192, 4_096)
+    );
+    assert_eq!((figures.table_values(), figures.history_rows()), (2_048, 9));
+    tensors.admit(&metadata.sources).expect("admitted");
+    // every source but the table's is one the engine reads (nothing of the file is left unread)
+    let read: std::collections::BTreeSet<&str> =
+        tensors.all().map(|tensor| tensor.name.as_str()).collect();
+    for source in &metadata.sources {
+        assert!(
+            read.contains(source.name.as_str()),
+            "{} is read by no engine",
+            source.name
+        );
+    }
+    let at = |metadata: &ResidentMetadata, name: &str| {
+        metadata
+            .sources
+            .iter()
+            .position(|source| source.name == name)
+            .expect("a source")
+    };
+    let router = at(&metadata, "blk.5.ffn_gate_inp.weight");
+    metadata.sources[router].source_encoding = 1;
+    let refusal = tensors
+        .admit(&metadata.sources)
+        .expect_err("a BF16 router")
+        .to_string();
+    assert!(refusal.contains("blk.5.ffn_gate_inp.weight"), "{refusal}");
+    metadata.sources[router].source_encoding = 0;
+    let out = at(&metadata, "blk.2.ssm_out.weight");
+    metadata.sources[out].source_dimensions = vec![2_048, 4_096];
+    let refusal = tensors
+        .admit(&metadata.sources)
+        .expect_err("a turned plane")
+        .to_string();
+    assert!(refusal.contains("blk.2.ssm_out.weight"), "{refusal}");
+}

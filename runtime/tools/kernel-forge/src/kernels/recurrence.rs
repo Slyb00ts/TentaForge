@@ -5,6 +5,7 @@
 // =============================================================================
 
 use crate::asm::{LN2, LOG2E, Source};
+use crate::kernels::norm_row::NormGate;
 
 /// Steps of four elements this pass keeps in flight at once, and where their operands land.
 const UNROLL: usize = 8;
@@ -20,7 +21,14 @@ const QUERY_BANK: usize = 120;
 
 /// The gated delta rule over a whole chunk, one workgroup per recurrence head.
 pub fn delta_rule() -> String {
-    delta_rule_for(false)
+    delta_rule_for(false, NormGate::Silu)
+}
+
+/// **The delta rule whose output gate is the logistic alone** (Qwen4-35B-A3B, `output_gate_type`
+/// sigmoid): [`delta_rule`]'s walk, the carried normalization's gate multiplier `sigmoid(g)` where
+/// the hybrid's is `g * sigmoid(g)`. Every other instruction is [`delta_rule`]'s.
+pub fn delta_rule_sigmoid() -> String {
+    delta_rule_for(false, NormGate::Sigmoid)
 }
 
 /// **The gated delta rule over a state kept in half precision** (the recurrent state of the AMD
@@ -29,15 +37,16 @@ pub fn delta_rule() -> String {
 /// chunk's last token has been walked. A head of any width but 128 is the streamed f32 walk's and
 /// is refused by the host.
 pub fn delta_rule_f16() -> String {
-    delta_rule_for(true)
+    delta_rule_for(true, NormGate::Silu)
 }
 
-fn delta_rule_for(half: bool) -> String {
+fn delta_rule_for(half: bool, gate: NormGate) -> String {
     let mut out = Source::new(
-        if half {
-            "delta_rule_f16_gfx1201_v1.s"
-        } else {
-            "delta_rule_gfx1201_v1.s"
+        match (half, gate) {
+            (true, NormGate::Silu) => "delta_rule_f16_gfx1201_v1.s",
+            (true, NormGate::Sigmoid) => "delta_rule_f16_sigmoid_gfx1201_v1.s",
+            (false, NormGate::Silu) => "delta_rule_gfx1201_v1.s",
+            (false, NormGate::Sigmoid) => "delta_rule_sigmoid_gfx1201_v1.s",
         },
         "Project-owned gfx1201 gated delta rule over a whole chunk, one workgroup per recurrence head. The state is held value-major so the thread that owns an output element owns a contiguous row of it, and the chunk is walked inside the program because the state is what makes the recurrence sequential; nothing else about it is.",
     );
@@ -301,9 +310,9 @@ fn delta_rule_for(half: bool) -> String {
     out.line("s_add_u32 s23, s23, 4");
     out.line("s_branch .Lwritetail");
     out.label(".Lwritedone");
-    delta_finish(&mut out, ".Lplain", ".Ltoken", false);
+    delta_finish(&mut out, ".Lplain", ".Ltoken", false, gate);
     out.line("s_endpgm");
-    delta_resident(&mut out, half);
+    delta_resident(&mut out, half, gate);
     out.finish()
 }
 
@@ -443,7 +452,7 @@ fn label_of(word: &str) -> &str {
 }
 
 /// The output normalization, the output and the cursors of the next token, back to `token`.
-fn delta_finish(out: &mut Source, plain: &str, token: &str, resident: bool) {
+fn delta_finish(out: &mut Source, plain: &str, token: &str, resident: bool, gate: NormGate) {
     out.comment(
         "The root-mean-square normalization of this head's output, the gate over it and the",
     );
@@ -507,7 +516,9 @@ fn delta_finish(out: &mut Source, plain: &str, token: &str, resident: bool) {
     out.line("v_add_f32 v55, 1.0, v55");
     out.line("v_rcp_f32 v55, v55");
     out.line("s_nop 1");
-    out.line("v_mul_f32 v55, v54, v55");
+    if gate == NormGate::Silu {
+        out.line("v_mul_f32 v55, v54, v55");
+    }
     out.line("v_mul_f32 v15, v55, v15");
     out.comment("the half-precision form, in the order a single mask over a packed word produces");
     out.line("v_cvt_f16_f32 v53, v15");
@@ -894,7 +905,7 @@ pub const DELTA_RULE_SEGMENT: usize = RESIDENT_ROWS_OFFSET + 2 * 1024;
 
 /// **The walk with the state row in registers** (TF-P02-021, eight clients): loaded from the
 /// source once, every token's two passes over it in the streamed walk's order, stored once.
-fn delta_resident(out: &mut Source, half: bool) {
+fn delta_resident(out: &mut Source, half: bool, gate: NormGate) {
     let steps = RESIDENT_WIDTH / 4;
     let chunks = RESIDENT_WIDTH / (UNROLL * 4);
     let state = |index: usize| RESIDENT_STATE + index;
@@ -1043,7 +1054,7 @@ fn delta_resident(out: &mut Source, half: bool) {
             ));
         }
     }
-    delta_finish(out, ".Lrplain", ".Lrtoken", true);
+    delta_finish(out, ".Lrplain", ".Lrtoken", true, gate);
     conv_window(out);
     if half {
         // rounded to nearest even, two to a register, in place from the front

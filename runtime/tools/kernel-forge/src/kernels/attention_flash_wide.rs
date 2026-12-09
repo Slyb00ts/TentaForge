@@ -236,6 +236,27 @@ const fn qwen35_small(key_heads: usize) -> Geometry {
     }
 }
 
+/// **Qwen4-35B-A3B's full-attention layers** (ADR-0068, schedule class 5 in the mixed engine): gated heads of 256,
+/// sixteen query heads over two key heads, eight to a key head, a compact cache row of two key heads. Every head's
+/// arithmetic is [`QWEN35`]'s; only the group, the head count and the strides it addresses by change.
+const QWEN4_Q16_KV2: Geometry = Geometry {
+    head_dim: 256,
+    query_stride: 16 * 256,
+    group: 8,
+    heads: 16,
+    kv_stride: 2 * 256,
+    causal: true,
+    radius: None,
+    split_head: false,
+    unit_scale: false,
+    grouped: true,
+    key_splits: 1,
+    grid: false,
+    seat_tiles: 1,
+    walk: None,
+    tile_out: false,
+};
+
 /// **One sequence slice of a tensor-parallel grid over `qwen35`'s heads** (ADR-0049 slice S24-8):
 /// the key-head group's `key_heads` key heads of 256 and their six query heads each — every key
 /// head (the twenty-four-head geometry), two or one — over the slice's blocks of the cache. Every
@@ -1214,6 +1235,11 @@ pub fn write_qwen35_small_q16() -> String {
     emit(qwen35_small(4), false)
 }
 
+/// **The prompt attention of Qwen4-35B-A3B's full-attention layers**: 16 heads of 256 over 2 key heads.
+pub fn write_qwen4_q16_kv2() -> String {
+    emit(QWEN4_Q16_KV2, false)
+}
+
 /// **One sequence slice of a tensor-parallel grid's prompt attention over `key_heads` of `qwen35`'s
 /// key heads** (ADR-0049 slice S24-8): four, two or one key heads, the slice's blocks, records of
 /// the partial softmax instead of the attended rows.
@@ -1589,6 +1615,11 @@ fn emit_body(
         Source::new(
             "attention_flash_wide_q16_gfx1201_v1.s",
             "Project-owned gfx1201 causal grouped-query prompt attention at Qwen3.5 4B's full-attention geometry: sixteen heads of two hundred and fifty-six elements over four key heads, four query heads to a key head, a cache row of one thousand and twenty-four, on half-precision matrix instructions. The twenty-four-head program's body emitted at this geometry: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
+        )
+    } else if HEAD_DIM == 256 && HEADS == 16 && GROUP == 8 {
+        Source::new(
+            "attention_flash_wide_q16_kv2_gfx1201_v1.s",
+            "Project-owned gfx1201 causal grouped-query prompt attention at Qwen4-35B-A3B's full-attention geometry: sixteen heads of two hundred and fifty-six elements over two key heads, eight query heads to a key head, a cache row of five hundred and twelve, on half-precision matrix instructions. The twenty-four-head program's body emitted at this geometry: one wave owns sixteen query tokens of one head and walks the key history in sixteen-key tiles.",
         )
     } else if HEAD_DIM == 256 && HEADS == 12 {
         Source::new(

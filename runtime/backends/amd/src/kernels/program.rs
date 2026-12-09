@@ -37,6 +37,11 @@ pub const MOE_ROUTE_GROUP_SEGMENT: u32 = 5_440;
 /// memory. Bound to `moe::GROUP_THREADS`.
 pub const MOE_GROUP_THREADS: u16 = 64;
 pub const MOE_GROUP_GROUP_SEGMENT: u32 = 256;
+/// The qwen4exp router's local memory: 257 scored rows (`kernel-forge` `moe::QWEN4_ROUTE_GROUP_SEGMENT`).
+pub const MOE_ROUTE_E256_GROUP_SEGMENT: u32 = 21_684;
+/// The qwen4exp counting sort: one lane and one tile count an expert of 256.
+pub const MOE_GROUP_E256_THREADS: u16 = 256;
+pub const MOE_GROUP_E256_GROUP_SEGMENT: u32 = 1_024;
 /// **The gather into the half-precision tile and the combine**: `PrefillHalf`'s workgroup, and two
 /// hundred and fifty-six columns of one row. Bound to `moe::GATHER_HALF_THREADS` and
 /// `moe::COMBINE_THREADS`.
@@ -116,11 +121,13 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// 249 in a hundred and forty-one, and the lone decode row's two `Q4_K` products (plan role 23) 251 in a hundred and
 /// forty-two, and Gemma 4 31B's DFlash drafter's sliding and full block attentions over every seat 253 in a
 /// hundred and forty-three, and the `Q4_0` prompt product on the eight-bit matrix instruction (Gemma 4 31B's FP8
-/// prompt mode, ADR-0016 amendment of 2026-12-07) 255 in a hundred and forty-four.
+/// prompt mode, ADR-0016 amendment of 2026-12-07) 255 in a hundred and forty-four, and the qwen4exp model's prompt
+/// attention, router, sort and four stream programs (ADR-0068, schedule class 5) 262 in a hundred and forty-eight, and
+/// its recurrence's sigmoid output gate (two norms and the delta rule) 265 in a hundred and fifty.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 144 * 65_536;
+pub const CODE_BYTES: u64 = 150 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -429,15 +436,29 @@ pub enum Program {
     Q4GemvC2,
     /// A row normalization, one workgroup to a row.
     RmsRow,
+    /// `RmsRow` whose gate is the logistic alone (Qwen4-35B-A3B's recurrence output gate).
+    RmsRowSigmoid,
     /// **Several narrow rows a workgroup** (TF-P02-095 S18): `RmsRow`'s arithmetic over rows of
     /// 128 or 256, eight or four to a workgroup, for a prompt's per-head norms.
     RmsRows,
+    /// `RmsRows` whose gate is the logistic alone.
+    RmsRowsSigmoid,
     /// The same with four passes over the row in flight, which is the shape a continuation runs.
     RmsRowWide,
     /// The length normalization the recurrence carries.
     L2Row,
     /// The elementwise operations of the recurrence: gates, decay, sums.
     Elementwise,
+    /// **The n-gram layer's dilated convolution into the stream** (`stream::ple_conv`), over each seat's history.
+    StreamPleConv,
+    /// **The n-gram layer's gate** (`stream::ple_gate`): one workgroup a row.
+    StreamPleGate,
+    /// **The routed-stream model's elementwise family** (`stream::ops`): the gated residual's SiLU, mean and write,
+    /// the sigmoid gate, the broadcast into the four branches, the copy.
+    StreamOps,
+    /// **The routed-stream model's grouped norm** (ADR-0068, `kernel-forge` `stream::norm`): one workgroup a row and
+    /// group of the four-branch stream, the effective weight as the file stores it.
+    StreamNorm,
     /// The rotary over the leading elements of a head, the rest carried through unturned.
     RotaryPartial,
     /// **The same rotary with each pair turned at its section's position id** (IMROPE, ADR-0065
@@ -449,6 +470,8 @@ pub enum Program {
     ConvCausal,
     /// One step of the gated delta rule.
     DeltaRule,
+    /// `DeltaRule` whose carried output gate is the logistic alone (Qwen4-35B-A3B).
+    DeltaRuleSigmoid,
     /// The same rule over a recurrent state kept in half precision.
     DeltaRuleF16,
     /// The same rule over a group of tokens, which is what a prompt uses.
@@ -607,6 +630,9 @@ pub enum Program {
     /// **Qwen3.5 4B: 16 heads over 4 key heads, prompt attention**: `AttentionFlashWide`'s body at four query heads to a key
     /// head of 256 (TF-P02-104).
     AttentionFlashWideQ16,
+    /// **Qwen4-35B-A3B: 16 heads over 2 key heads, prompt attention**: `AttentionFlashWide`'s body at eight query heads
+    /// to a key head of 256 (ADR-0068, schedule class 5 in the mixed engine).
+    AttentionFlashWideQ16Kv2,
     /// **One sequence slice of a tensor-parallel grid's decode and verify attention** (ADR-0049
     /// S24-8): `AttentionWide`'s scan and fold over the slice's compacted cache, a partial softmax
     /// record of every row and head in place of the attended row.
@@ -839,9 +865,13 @@ pub enum Program {
     /// equal values by ascending index) in ascending expert index, and their weights
     /// `f32(f32(e / Z) * scale)`; bit for bit `tenta_reference::olmoe::route`.
     MoeRoute,
+    /// **The qwen4exp router** (ADR-0068): `MoeRoute` over 256 experts with the shared expert's gate logit beside them.
+    MoeRouteE256Shared,
     /// **The counting sort of a pass's pairs by expert**: one workgroup, the tile table, every
     /// expert-sorted row's pair and every pair's sorted row, a function of the routes alone.
     MoeGroup,
+    /// **The qwen4exp counting sort**: `MoeGroup` over 256 experts.
+    MoeGroupE256,
     /// **`PrefillHalf` over the rows a pass's expert tiles name**, a padding slot a zero row.
     MoeGatherHalf,
     /// **The routed experts' `Q4_K` product**: `Q4GemmF16T16`'s program over one expert-sorted tile,
@@ -856,7 +886,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 255;
+    pub const COUNT: usize = 265;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -941,14 +971,21 @@ impl Program {
         Self::CopyFlat,
         Self::Q4GemvC2,
         Self::RmsRow,
+        Self::RmsRowSigmoid,
         Self::RmsRows,
+        Self::RmsRowsSigmoid,
         Self::RmsRowWide,
         Self::L2Row,
         Self::Elementwise,
+        Self::StreamPleConv,
+        Self::StreamPleGate,
+        Self::StreamOps,
+        Self::StreamNorm,
         Self::RotaryPartial,
         Self::RotaryImrope,
         Self::ConvCausal,
         Self::DeltaRule,
+        Self::DeltaRuleSigmoid,
         Self::DeltaRuleF16,
         Self::DeltaChunked,
         Self::DeltaWmma,
@@ -1014,6 +1051,7 @@ impl Program {
         Self::AttentionFlashWideH6,
         Self::AttentionFlashWideQ8,
         Self::AttentionFlashWideQ16,
+        Self::AttentionFlashWideQ16Kv2,
         Self::AttentionFlashH4,
         Self::AttentionFlashH8,
         Self::AttentionFlashH12,
@@ -1114,7 +1152,9 @@ impl Program {
         Self::AttentionDecodeMha128,
         Self::AttentionDecodeRowsMha128,
         Self::MoeRoute,
+        Self::MoeRouteE256Shared,
         Self::MoeGroup,
+        Self::MoeGroupE256,
         Self::MoeGatherHalf,
         Self::Q4GemmF16Experts,
         Self::Q6GemmF16Experts,
@@ -1239,14 +1279,21 @@ impl Program {
             Self::PrefillHalfMx => "emit_prefill_half_mx",
             Self::SiluHalfMx => "emit_silu_half_mx",
             Self::RmsRow => "emit_rms_row",
+            Self::RmsRowSigmoid => "emit_rms_row_sigmoid",
             Self::RmsRows => "emit_rms_rows",
+            Self::RmsRowsSigmoid => "emit_rms_rows_sigmoid",
             Self::RmsRowWide => "emit_rms_row_wide",
             Self::L2Row => "emit_l2_row",
             Self::Elementwise => "emit_elementwise",
+            Self::StreamPleConv => "emit_stream_ple_conv",
+            Self::StreamPleGate => "emit_stream_ple_gate",
+            Self::StreamOps => "emit_stream_ops",
+            Self::StreamNorm => "emit_stream_norm",
             Self::RotaryPartial => "emit_rotary_partial",
             Self::RotaryImrope => "emit_rotary_imrope",
             Self::ConvCausal => "emit_conv_causal",
             Self::DeltaRule => "emit_delta_rule",
+            Self::DeltaRuleSigmoid => "emit_delta_rule_sigmoid",
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
             Self::DeltaChunked => "emit_delta_chunked",
             Self::DeltaWmma => "emit_delta_wmma",
@@ -1315,7 +1362,9 @@ impl Program {
             Self::AttentionDecodeMha128 => "emit_attention_decode_mha128",
             Self::AttentionDecodeRowsMha128 => "emit_attention_decode_rows_mha128",
             Self::MoeRoute => "emit_moe_route",
+            Self::MoeRouteE256Shared => "emit_moe_route_e256_shared",
             Self::MoeGroup => "emit_moe_group",
+            Self::MoeGroupE256 => "emit_moe_group_e256",
             Self::MoeGatherHalf => "emit_moe_gather_half",
             Self::Q4GemmF16Experts => "emit_q4_gemm_f16_experts",
             Self::Q6GemmF16Experts => "emit_q6_gemm_f16_experts",
@@ -1323,6 +1372,7 @@ impl Program {
             Self::AttentionFlashWideH12 => "emit_attention_flash_wide_h12",
             Self::AttentionFlashWideQ8 => "emit_attention_flash_wide_q8",
             Self::AttentionFlashWideQ16 => "emit_attention_flash_wide_q16",
+            Self::AttentionFlashWideQ16Kv2 => "emit_attention_flash_wide_q16_kv2",
             Self::AttentionFlashWideH6 => "emit_attention_flash_wide_h6",
             Self::AttentionWideGrid => "emit_attention_wide_grid",
             Self::AttentionFlashWideGrid => "emit_attention_flash_wide_grid",
@@ -1528,14 +1578,21 @@ impl Program {
             Self::PrefillHalfMx => emitter.emit_prefill_half_mx(),
             Self::SiluHalfMx => emitter.emit_silu_half_mx(),
             Self::RmsRow => emitter.emit_rms_row(),
+            Self::RmsRowSigmoid => emitter.emit_rms_row_sigmoid(),
             Self::RmsRows => emitter.emit_rms_rows(),
+            Self::RmsRowsSigmoid => emitter.emit_rms_rows_sigmoid(),
             Self::RmsRowWide => emitter.emit_rms_row_wide(),
             Self::L2Row => emitter.emit_l2_row(),
             Self::Elementwise => emitter.emit_elementwise(),
+            Self::StreamPleConv => emitter.emit_stream_ple_conv(),
+            Self::StreamPleGate => emitter.emit_stream_ple_gate(),
+            Self::StreamOps => emitter.emit_stream_ops(),
+            Self::StreamNorm => emitter.emit_stream_norm(),
             Self::RotaryPartial => emitter.emit_rotary_partial(),
             Self::RotaryImrope => emitter.emit_rotary_imrope(),
             Self::ConvCausal => emitter.emit_conv_causal(),
             Self::DeltaRule => emitter.emit_delta_rule(),
+            Self::DeltaRuleSigmoid => emitter.emit_delta_rule_sigmoid(),
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
             Self::DeltaChunked => emitter.emit_delta_chunked(),
             Self::DeltaWmma => emitter.emit_delta_wmma(),
@@ -1606,7 +1663,9 @@ impl Program {
             Self::AttentionDecodeMha128 => emitter.emit_attention_decode_mha128(),
             Self::AttentionDecodeRowsMha128 => emitter.emit_attention_decode_rows_mha128(),
             Self::MoeRoute => emitter.emit_moe_route(),
+            Self::MoeRouteE256Shared => emitter.emit_moe_route_e256_shared(),
             Self::MoeGroup => emitter.emit_moe_group(),
+            Self::MoeGroupE256 => emitter.emit_moe_group_e256(),
             Self::MoeGatherHalf => emitter.emit_moe_gather_half(),
             Self::Q4GemmF16Experts => emitter.emit_q4_gemm_f16_experts(),
             Self::Q6GemmF16Experts => emitter.emit_q6_gemm_f16_experts(),
@@ -1614,6 +1673,7 @@ impl Program {
             Self::AttentionFlashWideH12 => emitter.emit_attention_flash_wide_h12(),
             Self::AttentionFlashWideQ8 => emitter.emit_attention_flash_wide_q8(),
             Self::AttentionFlashWideQ16 => emitter.emit_attention_flash_wide_q16(),
+            Self::AttentionFlashWideQ16Kv2 => emitter.emit_attention_flash_wide_q16_kv2(),
             Self::AttentionFlashWideH6 => emitter.emit_attention_flash_wide_h6(),
             Self::AttentionWideGrid => emitter.emit_attention_wide_grid(),
             Self::AttentionFlashWideGrid => emitter.emit_attention_flash_wide_grid(),
@@ -1825,14 +1885,21 @@ impl Program {
             Self::PrefillHalfMx => Some("prefill_half_mx_gfx1201_v1.s"),
             Self::SiluHalfMx => Some("silu_half_mx_gfx1201_v1.s"),
             Self::RmsRow => Some("rms_row_gfx1201_v1.s"),
+            Self::RmsRowSigmoid => Some("rms_row_sigmoid_gfx1201_v1.s"),
             Self::RmsRows => Some("rms_rows_gfx1201_v1.s"),
+            Self::RmsRowsSigmoid => Some("rms_rows_sigmoid_gfx1201_v1.s"),
             Self::RmsRowWide => Some("rms_row_wide_gfx1201_v1.s"),
             Self::L2Row => Some("l2_row_gfx1201_v1.s"),
             Self::Elementwise => Some("elementwise_gfx1201_v1.s"),
+            Self::StreamPleConv => Some("stream_ple_conv_gfx1201_v1.s"),
+            Self::StreamPleGate => Some("stream_ple_gate_gfx1201_v1.s"),
+            Self::StreamOps => Some("stream_ops_gfx1201_v1.s"),
+            Self::StreamNorm => Some("stream_norm_gfx1201_v1.s"),
             Self::RotaryPartial => Some("rotary_partial_gfx1201_v1.s"),
             Self::RotaryImrope => Some("rotary_imrope_gfx1201_v1.s"),
             Self::ConvCausal => Some("conv_causal_gfx1201_v1.s"),
             Self::DeltaRule => Some("delta_rule_gfx1201_v1.s"),
+            Self::DeltaRuleSigmoid => Some("delta_rule_sigmoid_gfx1201_v1.s"),
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
             Self::DeltaChunked => Some("delta_chunked_gfx1201_v1.s"),
             Self::DeltaWmma => Some("delta_wmma_gfx1201_v1.s"),
@@ -1901,7 +1968,9 @@ impl Program {
             Self::AttentionDecodeMha128 => Some("attention_decode_mha128_gfx1201_v1.s"),
             Self::AttentionDecodeRowsMha128 => Some("attention_decode_rows_mha128_gfx1201_v1.s"),
             Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
+            Self::MoeRouteE256Shared => Some("moe_route_e256_shared_gfx1201_v1.s"),
             Self::MoeGroup => Some("moe_group_gfx1201_v1.s"),
+            Self::MoeGroupE256 => Some("moe_group_e256_gfx1201_v1.s"),
             Self::MoeGatherHalf => Some("moe_gather_half_gfx1201_v1.s"),
             Self::Q4GemmF16Experts => Some("q4_gemm_f16_experts_gfx1201_v1.s"),
             Self::Q6GemmF16Experts => Some("q6_gemm_f16_experts_gfx1201_v1.s"),
@@ -1909,6 +1978,7 @@ impl Program {
             Self::AttentionFlashWideH12 => Some("attention_flash_wide_h12_gfx1201_v1.s"),
             Self::AttentionFlashWideQ8 => Some("attention_flash_wide_q8_gfx1201_v1.s"),
             Self::AttentionFlashWideQ16 => Some("attention_flash_wide_q16_gfx1201_v1.s"),
+            Self::AttentionFlashWideQ16Kv2 => Some("attention_flash_wide_q16_kv2_gfx1201_v1.s"),
             Self::AttentionFlashWideH6 => Some("attention_flash_wide_h6_gfx1201_v1.s"),
             Self::AttentionWideGrid => Some("attention_wide_grid_gfx1201_v1.s"),
             Self::AttentionFlashWideGrid => Some("attention_flash_wide_grid_gfx1201_v1.s"),
@@ -2022,6 +2092,8 @@ impl Program {
             | Self::AttentionFlashFp8CacheH12 => 6,
             // Qwen3.5's small hybrids: four query heads to a key head
             Self::AttentionFlashWideQ8 | Self::AttentionFlashWideQ16 => 4,
+            // Qwen4-35B-A3B: eight query heads to a key head
+            Self::AttentionFlashWideQ16Kv2 => 8,
             _ => 1,
         }
     }
@@ -2129,14 +2201,21 @@ impl Program {
             Self::PrefillHalfMx => 256,
             Self::SiluHalfMx => 256,
             Self::RmsRow => 256,
+            Self::RmsRowSigmoid => 256,
             Self::RmsRows => 256,
+            Self::RmsRowsSigmoid => 256,
             Self::RmsRowWide => 256,
             Self::L2Row => 256,
             Self::Elementwise => 256,
+            Self::StreamPleConv => 256,
+            Self::StreamPleGate => 256,
+            Self::StreamOps => 256,
+            Self::StreamNorm => 256,
             Self::RotaryPartial => 256,
             Self::RotaryImrope => 256,
             Self::ConvCausal => 128,
             Self::DeltaRule => 128,
+            Self::DeltaRuleSigmoid => 128,
             Self::DeltaRuleF16 => 128,
             Self::DeltaChunked => 128,
             Self::DeltaWmma => 128,
@@ -2204,7 +2283,9 @@ impl Program {
             Self::AttentionDecodeMha128 => ATTENTION_DECODE_WAVES * 32,
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_WAVES * 32,
             Self::MoeRoute => MOE_ROUTE_THREADS,
+            Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
             Self::MoeGroup => MOE_GROUP_THREADS,
+            Self::MoeGroupE256 => MOE_GROUP_E256_THREADS,
             Self::MoeGatherHalf => MOE_GATHER_THREADS,
             Self::Q4GemmF16Experts => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16Experts => GEMM_Q6_NARROW_WORKGROUP_THREADS,
@@ -2212,6 +2293,7 @@ impl Program {
             Self::AttentionFlashWideH12 => 192,
             Self::AttentionFlashWideQ8 => 128,
             Self::AttentionFlashWideQ16 => 128,
+            Self::AttentionFlashWideQ16Kv2 => 256,
             Self::AttentionFlashWideH6 => 192,
             Self::AttentionWideGrid => 256,
             Self::AttentionFlashWideGrid => 192,
@@ -2399,15 +2481,22 @@ impl Program {
             Self::PrefillHalfMx => 0,
             Self::SiluHalfMx => 0,
             Self::RmsRow => 64,
+            Self::RmsRowSigmoid => 64,
             // the eight waves' sums
             Self::RmsRows => 32,
+            Self::RmsRowsSigmoid => 32,
             Self::RmsRowWide => 64,
             Self::L2Row => 64,
             Self::Elementwise => 0,
+            Self::StreamPleConv => 0,
+            Self::StreamPleGate => super::stream::STREAM_NORM_SEGMENT,
+            Self::StreamOps => 0,
+            Self::StreamNorm => super::stream::STREAM_NORM_SEGMENT,
             Self::RotaryPartial => 0,
             Self::RotaryImrope => 0,
             Self::ConvCausal => 32,
             Self::DeltaRule => DELTA_RULE_SEGMENT,
+            Self::DeltaRuleSigmoid => DELTA_RULE_SEGMENT,
             Self::DeltaRuleF16 => DELTA_RULE_SEGMENT,
             Self::DeltaChunked => 18_560,
             // kernel-forge's delta_wmma::GROUP_SEGMENT
@@ -2479,7 +2568,9 @@ impl Program {
             Self::AttentionDecodeMha128 => ATTENTION_DECODE_GROUP_SEGMENT,
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_ROWS_SEGMENT,
             Self::MoeRoute => MOE_ROUTE_GROUP_SEGMENT,
+            Self::MoeRouteE256Shared => MOE_ROUTE_E256_GROUP_SEGMENT,
             Self::MoeGroup => MOE_GROUP_GROUP_SEGMENT,
+            Self::MoeGroupE256 => MOE_GROUP_E256_GROUP_SEGMENT,
             Self::MoeGatherHalf => 0,
             Self::Q4GemmF16Experts => 0,
             Self::Q6GemmF16Experts => 0,
@@ -2487,6 +2578,7 @@ impl Program {
             Self::AttentionFlashWideH12 => 32_768,
             Self::AttentionFlashWideQ8 => 32_768,
             Self::AttentionFlashWideQ16 => 32_768,
+            Self::AttentionFlashWideQ16Kv2 => 32_768,
             Self::AttentionFlashWideH6 => 32_768,
             Self::AttentionWideGrid => 8_320,
             Self::AttentionFlashWideGrid => 32_768,
@@ -2949,7 +3041,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 85] = [
+        const MIXED_ONLY: [(&str, &str); 89] = [
             (
                 "F32SampledPick",
                 "the sampled pick of ABI 45 group 42, which only the mixed engine makes on the card",
@@ -3113,6 +3205,10 @@ mod tests {
                 "Qwen3.5 4B's prompt attention, 16 heads of 256 over 4 key heads (TF-P02-104)",
             ),
             (
+                "AttentionFlashWideQ16Kv2",
+                "Qwen4-35B-A3B's prompt attention, 16 heads of 256 over 2 key heads (ADR-0068)",
+            ),
+            (
                 "AttentionFlashWideH6",
                 "one card's key head of a tensor-parallel group's prompt attention (S24-7)",
             ),
@@ -3250,6 +3346,10 @@ mod tests {
             ),
             ("DeltaRule", "the single-step delta rule"),
             (
+                "DeltaRuleSigmoid",
+                "the single-step delta rule whose output gate is the logistic alone (qwen4exp)",
+            ),
+            (
                 "Elementwise",
                 "the gates the recurrence and the attention output pass through",
             ),
@@ -3258,8 +3358,16 @@ mod tests {
                 "normalizes one row, which is what a schedule of one token at a time asks for",
             ),
             (
+                "RmsRowSigmoid",
+                "normalizes one row gated through the logistic alone (qwen4exp)",
+            ),
+            (
                 "RmsRows",
                 "a prompt's per-head norms, several narrow rows a workgroup (TF-P02-095 S18)",
+            ),
+            (
+                "RmsRowsSigmoid",
+                "the same rows whose gate is the logistic alone (qwen4exp)",
             ),
             (
                 "RotaryPartial",

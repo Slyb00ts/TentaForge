@@ -233,6 +233,15 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "rms_row_gfx1201_v1.s",
         ),
         "rms-rows" => (kernels::norm_row::write_rows(), "rms_rows_gfx1201_v1.s"),
+        // **Qwen4-35B-A3B's recurrence output gate**: the logistic alone, not SiLU.
+        "rms-row-sigmoid" => (
+            kernels::norm_row::write_sigmoid(),
+            "rms_row_sigmoid_gfx1201_v1.s",
+        ),
+        "rms-rows-sigmoid" => (
+            kernels::norm_row::write_rows_sigmoid(),
+            "rms_rows_sigmoid_gfx1201_v1.s",
+        ),
         "rms-row-wide" => (
             kernels::norm_row::write_wide(kernels::norm_row::Shape::RootMeanSquare),
             "rms_row_wide_gfx1201_v1.s",
@@ -363,6 +372,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "kv_append_batched_int4k_fp8v_gfx1201_v1.s",
         ),
         "delta-rule" => (kernels::recurrence::delta_rule(), "delta_rule_gfx1201_v1.s"),
+        "delta-rule-sigmoid" => (
+            kernels::recurrence::delta_rule_sigmoid(),
+            "delta_rule_sigmoid_gfx1201_v1.s",
+        ),
         "delta-rule-f16" => (
             kernels::recurrence::delta_rule_f16(),
             "delta_rule_f16_gfx1201_v1.s",
@@ -560,6 +573,11 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::write_qwen35_small_q16(),
             "attention_flash_wide_q16_gfx1201_v1.s",
         ),
+        // **Qwen4-35B-A3B's prompt attention**: 16 heads of 256 over 2 key heads.
+        "attention-flash-wide-q16-kv2" => (
+            kernels::attention_flash_wide::write_qwen4_q16_kv2(),
+            "attention_flash_wide_q16_kv2_gfx1201_v1.s",
+        ),
         "attention-flash-wide-h6" => (
             kernels::attention_flash_wide::write_qwen35_share_h6(),
             "attention_flash_wide_h6_gfx1201_v1.s",
@@ -745,6 +763,15 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
         ),
         "moe-route" => (kernels::moe::route(), "moe_route_gfx1201_v1.s"),
         "moe-group" => (kernels::moe::group(), "moe_group_gfx1201_v1.s"),
+        // **The qwen4exp router and sort** (ADR-0068): 256 experts, the shared expert's gate logit beside them.
+        "moe-route-e256-shared" => (
+            kernels::moe::route_for(kernels::moe::QWEN4_ROUTE_EXPERTS, true),
+            "moe_route_e256_shared_gfx1201_v1.s",
+        ),
+        "moe-group-e256" => (
+            kernels::moe::group_for(kernels::moe::QWEN4_ROUTE_EXPERTS),
+            "moe_group_e256_gfx1201_v1.s",
+        ),
         "moe-gather-half" => (kernels::moe::gather_half(), "moe_gather_half_gfx1201_v1.s"),
         "moe-combine" => (kernels::moe::combine(), "moe_combine_gfx1201_v1.s"),
         "gemm-q4-t32" => (
@@ -1193,6 +1220,8 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
 const EVERY: &[(&str, &str)] = &[
     ("rms-row", "rms_row"),
     ("rms-rows", "rms_rows"),
+    ("rms-row-sigmoid", "rms_row_sigmoid"),
+    ("rms-rows-sigmoid", "rms_rows_sigmoid"),
     ("rms-row-wide", "rms_row_wide"),
     ("l2-row", "l2_row"),
     ("elementwise", "elementwise"),
@@ -1252,6 +1281,7 @@ const EVERY: &[(&str, &str)] = &[
         "kv_append_batched_int4_keys_fp8_values",
     ),
     ("delta-rule", "delta_rule"),
+    ("delta-rule-sigmoid", "delta_rule_sigmoid"),
     ("delta-rule-f16", "delta_rule_f16"),
     ("attention-wide", "attention_wide"),
     ("attention-wide-grid", "attention_wide_grid"),
@@ -1305,6 +1335,10 @@ const EVERY: &[(&str, &str)] = &[
     ("attention-flash-wide-h6", "attention_flash_wide_h6"),
     ("attention-flash-wide-q8", "attention_flash_wide_q8"),
     ("attention-flash-wide-q16", "attention_flash_wide_q16"),
+    (
+        "attention-flash-wide-q16-kv2",
+        "attention_flash_wide_q16_kv2",
+    ),
     ("attention-flash-fp8", "attention_flash_fp8"),
     ("attention-flash-fp8-h12", "attention_flash_fp8_h12"),
     ("attention-flash-fp8-h6", "attention_flash_fp8_h6"),
@@ -1439,6 +1473,8 @@ const EVERY: &[(&str, &str)] = &[
     ("gemm-q6-experts", "q6_gemm_f16_experts"),
     ("moe-route", "moe_route"),
     ("moe-group", "moe_group"),
+    ("moe-route-e256-shared", "moe_route_e256_shared"),
+    ("moe-group-e256", "moe_group_e256"),
     ("moe-gather-half", "moe_gather_half"),
     ("moe-combine", "moe_combine"),
     ("gemm-q6-t32", "q6_gemm_f16_t32"),
@@ -4032,6 +4068,21 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::moe::GROUP_SEGMENT as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "MOE_GROUP_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_ROUTE_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "MOE_ROUTE_E256_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_GROUP_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "MOE_GROUP_E256_THREADS",
+        },
+        HostConstant {
+            generated: kernels::moe::QWEN4_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "MOE_GROUP_E256_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::moe::GATHER_HALF_THREADS as u64,

@@ -1813,6 +1813,20 @@ fn dense_format_recipes() -> Vec<ResidentFormatRecipe> {
     ]
 }
 
+/// **The interleaved resident step every mixed engine's products read**, one row a source encoding it keeps a matrix
+/// in: the mixed profile's `Q8_0`, `Q4_K` and `Q6_K` rows and the `BF16` row of the MXFP4 profile. An engine that lays a
+/// kept file's row-major tensors out itself (`tenta_schedule::stream::stream_plan`) re-lays each by these.
+#[must_use]
+pub fn interleaved_format_recipes() -> Vec<ResidentFormatRecipe> {
+    let mut recipes = mixed_format_recipes();
+    recipes.extend(
+        mxfp4_format_recipes()
+            .into_iter()
+            .filter(|recipe| recipe.source_encoding == 1),
+    );
+    recipes
+}
+
 fn mixed_format_recipes() -> Vec<ResidentFormatRecipe> {
     vec![
         ResidentFormatRecipe {

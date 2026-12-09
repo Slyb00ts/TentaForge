@@ -48,7 +48,10 @@ use crate::engine::{
 use crate::kernel::Target;
 use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use tenta_device::plugin::repr::StepSideRows;
-use tenta_execution_artifact::{ResidentMetadata, ResidentMetadataSource, StreamEncoding};
+use tenta_execution_artifact::{
+    ResidentMetadata, ResidentMetadataSource, StreamEncoding, StreamGateUp, StreamMixerTensors,
+    StreamResidualTensors, StreamTensors,
+};
 use tenta_ngram::{NgramHash, RowEncoding};
 
 type R<T> = Result<T, EngineError>;
@@ -1014,48 +1017,49 @@ impl Namer<'_> {
     /// **The routed experts' `[gate | up]` stack**: every expert's gate rows then its up rows, `2 * width` rows of
     /// `hidden` an expert, repacked by `repack_q4k` (the merged record as it lies, or the two records each landing an
     /// expert's rows at its place in the stack).
-    fn gate_up(&mut self, prefix: &str, shape: &StreamEngineShape) -> R<DeviceBuffer> {
+    fn gate_up(&mut self, stacks: &StreamGateUp, shape: &StreamEngineShape) -> R<DeviceBuffer> {
         let (hidden, width, experts) = (shape.engine.hidden, shape.expert_width, shape.experts);
         let row = hidden as usize / 256 * 144;
         let chunk = width as usize * row;
         let buffer = held::packed_weight_of(self.card, 2 * chunk * experts as usize)?;
-        let merged = format!("{prefix}.ffn_gate_up_exps.weight");
-        if source(self.sources, &merged).is_ok() {
-            let dims = self.record(&merged, &[Q4_K])?;
-            if dims != (hidden, 2 * width, experts) {
-                return Err(EngineError(format!("{merged} is {dims:?}")));
+        match stacks {
+            StreamGateUp::Merged(merged) => {
+                let dims = self.record(&merged.name, &[Q4_K])?;
+                if dims != (hidden, 2 * width, experts) {
+                    return Err(EngineError(format!("{} is {dims:?}", merged.name)));
+                }
+                self.fill.name(
+                    &merged.name,
+                    &buffer,
+                    (0, 2 * chunk * experts as usize),
+                    (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
+                )?;
             }
-            self.fill.name(
-                &merged,
-                &buffer,
-                (0, 2 * chunk * experts as usize),
-                (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
-            )?;
-            return Ok(buffer);
-        }
-        for (part, offset) in [("gate", 0), ("up", chunk)] {
-            let name = format!("{prefix}.ffn_{part}_exps.weight");
-            let dims = self.record(&name, &[Q4_K])?;
-            if dims != (hidden, width, experts) {
-                return Err(EngineError(format!(
-                    "{name} is {dims:?}, not {experts} experts of {width} rows of {hidden}"
-                )));
+            StreamGateUp::Split { gate, up } => {
+                for (tensor, offset) in [(gate, 0), (up, chunk)] {
+                    let name = &tensor.name;
+                    let dims = self.record(name, &[Q4_K])?;
+                    if dims != (hidden, width, experts) {
+                        return Err(EngineError(format!(
+                            "{name} is {dims:?}, not {experts} experts of {width} rows of {hidden}"
+                        )));
+                    }
+                    self.fill.name_strided(
+                        name,
+                        &buffer,
+                        (offset, chunk, 2 * chunk, experts as usize),
+                        (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
+                    )?;
+                }
             }
-            self.fill.name_strided(
-                &name,
-                &buffer,
-                (offset, chunk, 2 * chunk, experts as usize),
-                (WeightForm::Q4kTiles { k: hidden }, Pull::KQuantRows),
-            )?;
         }
         Ok(buffer)
     }
 
     /// The routed experts' `down` stack: `hidden` rows of `width` an expert, repacked by `repack_q4k`.
-    fn down(&mut self, prefix: &str, shape: &StreamEngineShape) -> R<DeviceBuffer> {
+    fn down(&mut self, name: &str, shape: &StreamEngineShape) -> R<DeviceBuffer> {
         let (hidden, width, experts) = (shape.engine.hidden, shape.expert_width, shape.experts);
-        let name = format!("{prefix}.ffn_down_exps.weight");
-        let dims = self.record(&name, &[Q4_K])?;
+        let dims = self.record(name, &[Q4_K])?;
         if dims != (width, hidden, experts) {
             return Err(EngineError(format!(
                 "{name} is {dims:?}, not {experts} experts of {hidden} rows of {width}"
@@ -1064,7 +1068,7 @@ impl Namer<'_> {
         let bytes = hidden as usize * (width as usize / 256 * 144) * experts as usize;
         let buffer = held::packed_weight_of(self.card, bytes)?;
         self.fill.name(
-            &name,
+            name,
             &buffer,
             (0, bytes),
             (WeightForm::Q4kTiles { k: width }, Pull::KQuantRows),
@@ -1232,98 +1236,99 @@ impl NvidiaStreamEngine {
             None
         };
         let (mut kv_maps, mut lane_maps, mut page_maps) = (Vec::new(), Vec::new(), Vec::new());
+        // the tensors every backend reads, by name, encodings and dimensions (`tenta_execution_artifact::StreamTensors`)
+        let tensors = StreamTensors::of_sources(&metadata.shape, &metadata.sources)
+            .and_then(|tensors| tensors.admit(&metadata.sources).map(|()| tensors))
+            .map_err(|refusal| EngineError(refusal.to_string()))?;
         let mut layers = Vec::with_capacity(e.layers);
-        for l in 0..e.layers {
-            let p = format!("blk.{l}");
-            let n = |part: &str| format!("{p}.{part}");
-            let residual = |namer: &mut Namer<'_>, kind: &str| -> R<Residual> {
+        for (l, named) in tensors.layers.iter().enumerate() {
+            let residual = |namer: &mut Namer<'_>, r: &StreamResidualTensors| -> R<Residual> {
                 Ok(Residual {
-                    norm: namer.vector(
-                        &n(&format!("hc_{kind}_norm.weight")),
-                        u64::from(stream_width),
-                    )?,
+                    norm: namer.vector(&r.norm.name, r.norm.values())?,
                     down_inject: namer.product(
-                        &n(&format!("hc_{kind}_down_inject.weight")),
+                        &r.down_inject.name,
                         stream_width,
                         rank + branches,
                     )?,
-                    up: namer.product(&n(&format!("hc_{kind}_up.weight")), rank, stream_width)?,
+                    up: namer.product(&r.up.name, rank, stream_width)?,
                 })
             };
-            let attn = residual(&mut namer, "attn")?;
-            let mixer = if shape.is_attention(l) {
-                StreamMixer::Qsa(Box::new(Qsa {
-                    q: namer.q8(&n("attn_q.weight"), hidden, 2 * qd)?,
-                    k: namer.q8(&n("attn_k.weight"), hidden, kv)?,
-                    v: namer.q8(&n("attn_v.weight"), hidden, kv)?,
-                    q_norm: namer.vector(&n("attn_q_norm.weight"), u64::from(e.head_dim))?,
-                    k_norm: namer.vector(&n("attn_k_norm.weight"), u64::from(e.head_dim))?,
-                    out: namer.q8(&n("attn_output.weight"), qd, hidden)?,
-                    k_pool: pool::pool_arena(card, pool[0], extent_blocks, &mut kv_maps)?,
-                    v_pool: pool::pool_arena(card, pool[1], extent_blocks, &mut kv_maps)?,
-                    index_q: namer.bf16(
-                        &n("indexer.q_proj.weight"),
-                        hidden,
-                        shape.index_heads * shape.index_width,
-                    )?,
-                    index_k: namer.bf16(&n("indexer.k_proj.weight"), hidden, shape.index_width)?,
-                    index_q_norm: namer
-                        .vector(&n("indexer.q_norm.weight"), u64::from(shape.index_width))?,
-                    index_k_norm: namer
-                        .vector(&n("indexer.k_norm.weight"), u64::from(shape.index_width))?,
-                    index_keys: pool::pool_arena(
-                        card,
-                        pool[2 * e.attention_layers()],
-                        extent_blocks,
-                        &mut lane_maps,
-                    )?,
-                    index_ring: pool::page_arena(
-                        card,
-                        (pages, shape.index_ring_bytes() as usize),
-                        one_budget,
-                        &mut page_maps,
-                    )?,
-                }))
-            } else {
-                StreamMixer::Gdn(Box::new(Gdn {
-                    qkv_gate: namer.q8(&n("attn_qkv_gate.weight"), hidden, channels + inner)?,
-                    beta_alpha: namer.bf16(
-                        &n("ssm_beta_alpha.weight"),
-                        hidden,
-                        2 * e.value_heads,
-                    )?,
-                    conv: namer.vector(&n("ssm_conv1d.weight"), u64::from(e.taps * channels))?,
-                    a: namer.vector(&n("ssm_a"), u64::from(e.value_heads))?,
-                    dt_bias: namer.vector(&n("ssm_dt.bias"), u64::from(e.value_heads))?,
-                    norm: namer.vector(&n("ssm_norm.weight"), u64::from(e.width))?,
-                    out: namer.q8(&n("ssm_out.weight"), inner, hidden)?,
-                    window: pool::page_arena(
-                        card,
-                        (pages, window_bytes(&e) as usize),
-                        one_budget,
-                        &mut page_maps,
-                    )?,
-                    state: pool::page_arena(
-                        card,
-                        (pages, crate::engine::state_page_bytes(&e, state_format)),
-                        one_budget,
-                        &mut page_maps,
-                    )?,
-                }))
+            let attn = residual(&mut namer, &named.attn)?;
+            let mixer = match &named.mixer {
+                StreamMixerTensors::Qsa(t) if shape.is_attention(l) => {
+                    StreamMixer::Qsa(Box::new(Qsa {
+                        q: namer.q8(&t.q.name, hidden, 2 * qd)?,
+                        k: namer.q8(&t.k.name, hidden, kv)?,
+                        v: namer.q8(&t.v.name, hidden, kv)?,
+                        q_norm: namer.vector(&t.q_norm.name, u64::from(e.head_dim))?,
+                        k_norm: namer.vector(&t.k_norm.name, u64::from(e.head_dim))?,
+                        out: namer.q8(&t.out.name, qd, hidden)?,
+                        k_pool: pool::pool_arena(card, pool[0], extent_blocks, &mut kv_maps)?,
+                        v_pool: pool::pool_arena(card, pool[1], extent_blocks, &mut kv_maps)?,
+                        index_q: namer.bf16(
+                            &t.index_q.name,
+                            hidden,
+                            shape.index_heads * shape.index_width,
+                        )?,
+                        index_k: namer.bf16(&t.index_k.name, hidden, shape.index_width)?,
+                        index_q_norm: namer
+                            .vector(&t.index_q_norm.name, u64::from(shape.index_width))?,
+                        index_k_norm: namer
+                            .vector(&t.index_k_norm.name, u64::from(shape.index_width))?,
+                        index_keys: pool::pool_arena(
+                            card,
+                            pool[2 * e.attention_layers()],
+                            extent_blocks,
+                            &mut lane_maps,
+                        )?,
+                        index_ring: pool::page_arena(
+                            card,
+                            (pages, shape.index_ring_bytes() as usize),
+                            one_budget,
+                            &mut page_maps,
+                        )?,
+                    }))
+                }
+                StreamMixerTensors::Gdn(t) if !shape.is_attention(l) => {
+                    StreamMixer::Gdn(Box::new(Gdn {
+                        qkv_gate: namer.q8(&t.qkv_gate.name, hidden, channels + inner)?,
+                        beta_alpha: namer.bf16(&t.beta_alpha.name, hidden, 2 * e.value_heads)?,
+                        conv: namer.vector(&t.conv.name, u64::from(e.taps * channels))?,
+                        a: namer.vector(&t.a.name, u64::from(e.value_heads))?,
+                        dt_bias: namer.vector(&t.dt_bias.name, u64::from(e.value_heads))?,
+                        norm: namer.vector(&t.norm.name, u64::from(e.width))?,
+                        out: namer.q8(&t.out.name, inner, hidden)?,
+                        window: pool::page_arena(
+                            card,
+                            (pages, window_bytes(&e) as usize),
+                            one_budget,
+                            &mut page_maps,
+                        )?,
+                        state: pool::page_arena(
+                            card,
+                            (pages, crate::engine::state_page_bytes(&e, state_format)),
+                            one_budget,
+                            &mut page_maps,
+                        )?,
+                    }))
+                }
+                _ => {
+                    return Err(EngineError(format!(
+                        "layer {l}'s mixer is not the engine shape's"
+                    )));
+                }
             };
-            let ffn = residual(&mut namer, "ffn")?;
+            let ffn = residual(&mut namer, &named.ffn)?;
+            let r = &named.routed;
             let routed = Routed {
-                router: namer.vector(
-                    &n("ffn_gate_inp.weight"),
-                    u64::from(shape.experts) * u64::from(hidden),
-                )?,
-                shared_gate: namer.vector(&n("ffn_gate_inp_shexp.weight"), u64::from(hidden))?,
-                gate_up: namer.gate_up(&p, &shape)?,
-                down: namer.down(&p, &shape)?,
+                router: namer.vector(&r.router.name, r.router.values())?,
+                shared_gate: namer.vector(&r.shared_gate.name, r.shared_gate.values())?,
+                gate_up: namer.gate_up(&r.gate_up, &shape)?,
+                down: namer.down(&r.down.name, &shape)?,
                 shared: [
-                    namer.q8(&n("ffn_gate_shexp.weight"), hidden, shape.shared_width)?,
-                    namer.q8(&n("ffn_up_shexp.weight"), hidden, shape.shared_width)?,
-                    namer.q8(&n("ffn_down_shexp.weight"), shape.shared_width, hidden)?,
+                    namer.q8(&r.shared[0].name, hidden, shape.shared_width)?,
+                    namer.q8(&r.shared[1].name, hidden, shape.shared_width)?,
+                    namer.q8(&r.shared[2].name, shape.shared_width, hidden)?,
                 ],
             };
             layers.push(StreamLayer {
@@ -1339,27 +1344,18 @@ impl NvidiaStreamEngine {
                 "the stream engine reads beta and alpha as two whole tiles of value heads".into(),
             ));
         }
-        let tp = format!("blk.{}", shape.table_layer);
+        let g = &tensors.ngram;
         let table_values = shape.table_values();
         let ngram = Ngram {
-            key: namer.q8(&format!("{tp}.ple_key.weight"), table_values, stream_width)?,
-            value: namer.q8(&format!("{tp}.ple_value.weight"), table_values, hidden)?,
+            key: namer.q8(&g.key.name, table_values, stream_width)?,
+            value: namer.q8(&g.value.name, table_values, hidden)?,
             conv: namer.bf16_bytes(
-                &format!("{tp}.ple_conv1d.weight"),
+                &g.conv.name,
                 u64::from(shape.table_conv_kernel) * u64::from(stream_width),
             )?,
-            norm_key: namer.vector(
-                &format!("{tp}.ple_norm_key.weight"),
-                u64::from(stream_width),
-            )?,
-            norm_query: namer.vector(
-                &format!("{tp}.ple_norm_query.weight"),
-                u64::from(stream_width),
-            )?,
-            norm_conv: namer.vector(
-                &format!("{tp}.ple_norm_conv.weight"),
-                u64::from(stream_width),
-            )?,
+            norm_key: namer.vector(&g.norm_key.name, u64::from(stream_width))?,
+            norm_query: namer.vector(&g.norm_query.name, u64::from(stream_width))?,
+            norm_conv: namer.vector(&g.norm_conv.name, u64::from(stream_width))?,
             history: pool::page_arena(
                 card,
                 (
@@ -1370,12 +1366,13 @@ impl NvidiaStreamEngine {
                 &mut page_maps,
             )?,
         };
+        let m = &tensors.final_mix;
         let final_mix = Residual {
-            norm: namer.vector("output_hc_norm.weight", u64::from(stream_width))?,
-            down_inject: namer.product("output_hc_down.weight", stream_width, rank)?,
-            up: namer.product("output_hc_up.weight", rank, stream_width)?,
+            norm: namer.vector(&m.norm.name, u64::from(stream_width))?,
+            down_inject: namer.product(&m.down_inject.name, stream_width, rank)?,
+            up: namer.product(&m.up.name, rank, stream_width)?,
         };
-        let head = namer.q8("output.weight", hidden, e.vocabulary)?;
+        let head = namer.q8(&tensors.head.name, hidden, e.vocabulary)?;
         // the word table stays on the host: its `Q8_0` rows, decoded a row a step
         let (k, vocabulary, _) = namer.record("token_embd.weight", &[Q8_0])?;
         if k != hidden || vocabulary != e.vocabulary {

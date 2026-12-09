@@ -9447,7 +9447,7 @@ fn serve_over_http(
                 println!(
                     "tenta speculation_gate model={} plain_rounds={} verify_rounds={} flips={} \
                      verify_steps={} drafted={} accepted={} lanes={} lane_limited_rounds={} \
-                     lane_cuts={} table_rounds={} table_plain={}",
+                     lane_cuts={} table_rounds={} table_plain={} let_go={}",
                     model.label(),
                     counts.gate_plain_rounds,
                     counts.gate_verify_rounds,
@@ -9460,6 +9460,7 @@ fn serve_over_http(
                     counts.lane_cuts,
                     counts.gate_table_rounds,
                     counts.gate_table_plain,
+                    counts.gate_let_go,
                 );
             }
             // **What preemption by swap did, a line a round** (ADR-0055).

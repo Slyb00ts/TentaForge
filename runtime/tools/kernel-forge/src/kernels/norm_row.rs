@@ -381,15 +381,45 @@ const WEIGHT: u32 = 72;
 const COLUMN: u32 = 88;
 
 pub fn write(shape: Shape) -> String {
-    body(shape, false)
+    body(shape, false, NormGate::Silu)
+}
+
+/// **A gate through its logistic alone** (Qwen4-35B-A3B's recurrence, `output_gate_type` sigmoid):
+/// [`write`]'s weighted program, the gate's multiplier `sigmoid(g)` where the hybrid's is
+/// `g * sigmoid(g)`. Every other instruction is [`write`]'s.
+pub fn write_sigmoid() -> String {
+    body(Shape::RootMeanSquare, false, NormGate::Sigmoid)
+}
+
+/// **What a gated normalization multiplies its row by**: the hybrid's `g * sigmoid(g)` (SiLU) or
+/// the logistic alone. A program without a gate address reads neither.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NormGate {
+    Silu,
+    Sigmoid,
+}
+
+/// The gate's multiplier from the logistic in `v[36..40]` of the gate in `v[32..36]`: SiLU
+/// multiplies the two, the logistic alone is already there.
+fn gate_multiplier(out: &mut Source, gate: NormGate) {
+    if gate == NormGate::Sigmoid {
+        return;
+    }
+    for index in 0..4 {
+        out.line(&format!(
+            "v_mul_f32 v{0}, v{1}, v{0}",
+            36 + index,
+            32 + index
+        ));
+    }
 }
 
 /// The same program with the passes above in flight, for the caller that runs one workgroup.
 pub fn write_wide(shape: Shape) -> String {
-    body(shape, true)
+    body(shape, true, NormGate::Silu)
 }
 
-fn body(shape: Shape, wide: bool) -> String {
+fn body(shape: Shape, wide: bool, gate: NormGate) -> String {
     // Only the plain weighted form folds an exchange's partials in (the hidden state's own norm).
     let fold = shape == Shape::RootMeanSquare && !wide;
     let mut out = match (shape, wide) {
@@ -400,6 +430,10 @@ fn body(shape: Shape, wide: bool) -> String {
         (Shape::Length, true) => Source::new(
             "l2_row_wide_gfx1201_v1.s",
             "The length normalization in the same shape, kept only so the pair is generated from one source.",
+        ),
+        (Shape::RootMeanSquare, false) if gate == NormGate::Sigmoid => Source::new(
+            "rms_row_sigmoid_gfx1201_v1.s",
+            "Project-owned gfx1201 root-mean-square normalization of one row per workgroup, the weighted program with its optional gate through the logistic alone (Qwen4-35B-A3B's recurrence output gate).",
         ),
         (Shape::RootMeanSquare, false) => Source::new(
             "rms_row_gfx1201_v1.s",
@@ -856,13 +890,7 @@ fn body(shape: Shape, wide: bool) -> String {
     for index in 0..4 {
         out.line(&format!("v_rcp_f32 v{0}, v{0}", 36 + index));
     }
-    for index in 0..4 {
-        out.line(&format!(
-            "v_mul_f32 v{0}, v{1}, v{0}",
-            36 + index,
-            32 + index
-        ));
-    }
+    gate_multiplier(&mut out, gate);
     for index in 0..4 {
         out.line(&format!(
             "v_mul_f32 v{0}, v{1}, v{0}",
@@ -900,9 +928,26 @@ fn body(shape: Shape, wide: bool) -> String {
 /// [`write`]'s; the caller sets no grouped rows, no half form and no tile, and its row count is a
 /// multiple of the rows a workgroup takes.
 pub fn write_rows() -> String {
+    rows_body(NormGate::Silu)
+}
+
+/// [`write_rows`] with the gate through its logistic alone ([`write_sigmoid`]'s rows form).
+pub fn write_rows_sigmoid() -> String {
+    rows_body(NormGate::Sigmoid)
+}
+
+fn rows_body(gate: NormGate) -> String {
     let mut out = Source::new(
-        "rms_rows_gfx1201_v1.s",
-        "Project-owned gfx1201 root-mean-square normalization of eight rows of 128 or four of 256 per workgroup, one or two waves a row, against a weight vector and an optional gate through its logistic. The one-row program's arithmetic per row, in the same order, without the six or seven idle waves a narrow row leaves it.",
+        if gate == NormGate::Sigmoid {
+            "rms_rows_sigmoid_gfx1201_v1.s"
+        } else {
+            "rms_rows_gfx1201_v1.s"
+        },
+        if gate == NormGate::Sigmoid {
+            "Project-owned gfx1201 root-mean-square normalization of eight rows of 128 or four of 256 per workgroup, the rows program with its optional gate through the logistic alone (Qwen4-35B-A3B's recurrence output gate)."
+        } else {
+            "Project-owned gfx1201 root-mean-square normalization of eight rows of 128 or four of 256 per workgroup, one or two waves a row, against a weight vector and an optional gate through its logistic. The one-row program's arithmetic per row, in the same order, without the six or seven idle waves a narrow row leaves it."
+        },
     );
     out.comment("s[4:5] output, s[6:7] input, s[8:9] weight, s10 width (128 or 256), s12 epsilon,");
     out.comment(
@@ -1023,13 +1068,7 @@ pub fn write_rows() -> String {
     for index in 0..4 {
         out.line(&format!("v_rcp_f32 v{0}, v{0}", 36 + index));
     }
-    for index in 0..4 {
-        out.line(&format!(
-            "v_mul_f32 v{0}, v{1}, v{0}",
-            36 + index,
-            32 + index
-        ));
-    }
+    gate_multiplier(&mut out, gate);
     for index in 0..4 {
         out.line(&format!(
             "v_mul_f32 v{0}, v{1}, v{0}",

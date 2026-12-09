@@ -43,5 +43,6 @@ pub mod rotary;
 pub mod routed;
 pub mod seat;
 pub mod shared_kv;
+pub mod stream;
 
 pub use fold::{FOLDED_UNKNOWN, admit_step_base, settle_folds};

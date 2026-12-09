@@ -21,6 +21,11 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-09, ADR-0068, Qwen4-35B-A3B in AMD's Mixed engine (schedule class 5).** `tenta-backend-amd` 442 -> **445**:
+  `emitter::RmsRowSigmoidKernelIr`, `RmsRowsSigmoidKernelIr` and `DeltaRuleSigmoidKernelIr`, the kernel records of the
+  recurrence's sigmoid output gate, named only by their own module specs as every kernel record is. `tenta-schedule`
+  14 -> **13**: `stream::StreamParts` is named by AMD's Mixed engine (`ScheduleEngine::stream`). The scanner is
+  unchanged.
 - **2026-12-08, TF-P02-140, kind 14 shape-general and the shared n-gram crate (ADR-0068 amendment of 2026-12-08).**
   `tenta-ngram` new at **2**: `NgramError`, read by callers through its message, and `TableFile`, the
   sharded table reader AMD's device tests open (a test is no consumer; the engine takes any `TableRows`). `tenta-backend-amd` 443 -> **440**: its `NgramHash`, `TableRows` and `TableFile`
@@ -1227,7 +1232,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
-- `tenta-backend-amd` — 440
+- `tenta-backend-amd` — 445
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
 - `tenta-backend-cpu` — 18
@@ -1241,7 +1246,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-cpu-simd` — 9
 - `tenta-device` — 186
 - `tenta-distributed` — 53
-- `tenta-execution-artifact` — 14 (15 until TF-P02-140's F2a, 2026-12-08: the NVIDIA `Stream` engine names the GGUF member's stream types; 14 until TF-P02-140's producer road, 2026-12-08: a GGUF member's stream block types)
+- `tenta-execution-artifact` — 18 (14 until 2026-12-09: the shared tensor list of a qwen4exp GGUF, `StreamTensors`, whose per-part types the class-5 plans name; 15 until TF-P02-140's F2a, 2026-12-08: the NVIDIA `Stream` engine names the GGUF member's stream types; 14 until TF-P02-140's producer road, 2026-12-08: a GGUF member's stream block types)
 - `tenta-executor` — 75
 - `tenta-fetch` — 6
 - `tenta-graph` — 1
@@ -1261,7 +1266,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-reference` — 63 (64 until TF-P02-104, 2026-12-07: NVIDIA's dense tensor group names, inside its own crate, a name one of these types also carries, and the scan compares names)
 - `tenta-request-runtime` — 56
 - `tenta-rng` — 1
-- `tenta-schedule` — 8 (6 until TF-P02-140's F1, 2026-12-08: the class-5 routed record's types, which the NVIDIA `Stream` engine and AMD's class-5 engine are to name)
+- `tenta-schedule` — 13 (14 until 2026-12-09's Mixed engine naming `stream::StreamParts`; 8 until 2026-12-09: the routed-stream part of a mixed plan, `stream::StreamParts` and its records, which AMD's Mixed engine will name; 6 until TF-P02-140's F1, 2026-12-08: the class-5 routed record's types, which the NVIDIA `Stream` engine and AMD's class-5 engine are to name)
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
 - `tenta-serving` — 152 (151 until TF-P02-104, 2026-12-08: `slots::RingWord`, the prompt word a ring pool's start chose and whether it holds the window, is read by the host through its fields; 152 until TF-P02-140, 2026-12-08: the converter's `RowDecodeRefusal` gave way to `tenta-ngram`'s row encodings; 152 since TF-P02-140's producer road, 2026-12-08: the `qwen4exp_artifact` module's types)

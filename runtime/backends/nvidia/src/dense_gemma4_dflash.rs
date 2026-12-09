@@ -40,109 +40,33 @@ use std::sync::Arc;
 
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
 use tenta_pool_runtime::draft_contexts::{
-    self, ContextAppend, DRAFT_BLOCK, DRAFT_REQUESTS, DraftContexts, DrafterBuffers,
+    self, CONTEXT_EXTENT_BLOCKS, ContextAppend, DRAFT_BLOCK, DRAFT_REQUESTS, DraftContexts,
+    DrafterBuffers,
 };
 
 use super::{Gemma4Part, R, view};
-use crate::driver::{Arg, Card, DeviceBuffer, DeviceView, Function, LoadedModule, Stream};
+use crate::driver::{
+    Arg, Card, DeviceBuffer, DeviceView, Function, GrowableBuffer, LoadedModule, Stream,
+};
 use crate::emitter::kernels::dflash as dk;
 use crate::emitter::kernels::{
-    elementwise, encoder_flash, greedy_pick, q8_gemm, q8_gemm_f16, rms_norm, rotary,
+    elementwise, encoder_flash, greedy_pick, q8_gemm_f16, rms_norm, rotary,
 };
 use crate::engine::{EngineError, StepRow, e, f, fail, held, load_kernel, target_of};
 
-/// Rows a product runs through the small kernel at most (the contraction split over a block's warps).
+/// **Rows a product runs through the small `f32` kernel at most** (the contraction split over a block's warps), which keep
+/// its bits (one client's draft, a decode round's append). **A product past them runs on the matrix unit** (a prompt
+/// chunk's append, a wide verify round's, a draft pass of more than four seats) over its activations rounded to half,
+/// reading the matrix where the image holds it (`q8_step_gemm_f16`: each tile's codes and block scales taken from the
+/// image's steps in the kernel, no second copy of the weights), as AMD's drafter runs its products over half rows. At
+/// eight clients on the GB10 the draft pass of eight seats took 76 ms on the `f32` kernels, the verify round beside it
+/// 170 ms against a plain step of 121, and the round gate stepped plain. A draft's proposals are the only thing that reads
+/// them: the target's bits never do.
 const SMALL_PRODUCT_ROWS: u32 = 64;
 /// **The prompt passes whose appends wait for the drafter's next use at most** (module doc): a slot each, its six taps in half
 /// precision, its positions and its append items (66 MB a slot at Gemma 4 31B's 1,024-row prompt pass). Eight hold a prompt
 /// of 8,192 positions whole; a longer prompt appends its oldest waiting pass before each pass past the eighth.
 const DEFERRED_PROMPT_PASSES: usize = 8;
-/// **The matrices whose products run on the matrix unit past [`SMALL_PRODUCT_ROWS`] rows** (a prompt chunk's append, a
-/// wide verify round's, a draft pass of more than four seats): the context projection of each tap, each layer's context key
-/// and value, and every matrix of the draft's five layers, held a second time tile-major (`s8` codes and `f32` block
-/// scales) for `q8_gemm_f16_tiled` over half-precision activations, as AMD's drafter runs its products over half rows. At
-/// eight clients on the GB10 the draft pass of eight seats took 76 ms on the `f32` kernels, the verify round beside it
-/// 170 ms against a plain step of 121, and the round gate stepped plain. A draft's proposals are the only thing that reads
-/// them: the target's bits never do. At most [`SMALL_PRODUCT_ROWS`] rows (one client's draft, a decode round's append)
-/// keep the `f32` kernels and their bits.
-const WIDE_PLANES: [DFlashMatrix; 10] = [
-    DFlashMatrix::Context,
-    DFlashMatrix::ContextKey,
-    DFlashMatrix::ContextValue,
-    DFlashMatrix::Query,
-    DFlashMatrix::Key,
-    DFlashMatrix::Value,
-    DFlashMatrix::Output,
-    DFlashMatrix::Gate,
-    DFlashMatrix::Up,
-    DFlashMatrix::Down,
-];
-
-/// **The tile-major planes of [`WIDE_PLANES`]** in `layout` for `shape`: `(kind, index, rows, columns)` each, the layout's
-/// own placement of the matrix.
-///
-/// # Errors
-/// A matrix the layout does not hold.
-fn wide_planes(
-    shape: &DFlashShape,
-    layout: &DFlashLayout,
-) -> R<Vec<(DFlashMatrix, usize, usize, usize)>> {
-    let mut planes = Vec::new();
-    for kind in WIDE_PLANES {
-        let count = if kind == DFlashMatrix::Context {
-            shape.target_layers.len()
-        } else {
-            shape.layers
-        };
-        for index in 0..count {
-            let placed = layout.placed_matrix(kind, index).map_err(fail)?;
-            planes.push((kind, index, placed.rows, placed.columns));
-        }
-    }
-    Ok(planes)
-}
-
-/// **One resident interleaved `Q8_0` matrix of the image, tile-major**: its `rows × columns` codes in the order
-/// `q8_gemm_f16_tiled` reads ([`q8_gemm::q8_tile_major_repack`] of the row-major `s8` codes) and its block scales, `f32`,
-/// `columns / 32` a row. Each code and scale is the image's own, exactly.
-fn tile_major_plane(bytes: &[u8], rows: usize, columns: usize) -> R<(Vec<u8>, Vec<u8>)> {
-    use tenta_execution_artifact::{
-        DFLASH_Q8_STEP_BYTES, DFLASH_Q8_STEP_COLUMNS, dflash_q8_step_offset,
-    };
-    let steps = columns / DFLASH_Q8_STEP_COLUMNS;
-    if !columns.is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
-        || !rows.is_multiple_of(16)
-        || bytes.len() < rows * steps * DFLASH_Q8_STEP_BYTES
-    {
-        return Err(refused("a drafter matrix the tile-major copy does not cut"));
-    }
-    let mut codes = vec![0_u8; rows * columns];
-    let mut scales = Vec::with_capacity(rows * columns / 32 * 4);
-    for row in 0..rows {
-        for step in 0..steps {
-            let at = dflash_q8_step_offset(row, step, steps);
-            let block = &bytes[at..at + DFLASH_Q8_STEP_BYTES];
-            for half in block[..16].as_chunks::<2>().0 {
-                let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes(*half));
-                scales.extend_from_slice(&scale.to_le_bytes());
-            }
-            let into = &mut codes[row * columns + step * DFLASH_Q8_STEP_COLUMNS..]
-                [..DFLASH_Q8_STEP_COLUMNS];
-            for (code, biased) in into.iter_mut().zip(&block[16..]) {
-                *code = biased ^ 0x80;
-            }
-        }
-    }
-    Ok((q8_gemm::q8_tile_major_repack(&codes, rows, columns), scales))
-}
-
-/// A matrix of [`WIDE_PLANES`] on the card, tile-major.
-struct PromptPlane {
-    kind: DFlashMatrix,
-    index: usize,
-    codes: DeviceBuffer,
-    scales: DeviceBuffer,
-}
 /// The bytes of the append items of one append (32 bytes an item): every layer's keys and values of up to 256 block
 /// segments.
 const ITEMS_BYTES: usize = 256 << 10;
@@ -155,17 +79,24 @@ fn refused(message: impl Into<String>) -> EngineError {
 
 /// **What the drafter's attach allocates on its card besides its image**, for a target of passes of `rows` rows over a
 /// served window of `window` positions: the shared table's buffers (`DrafterBuffers`), the normed keys and queries, both rotary tables, the block table, the seats' records, the append
-/// items, the positions, the ids and the picks, the half staging of an append's products and the tile-major planes they read
-/// ([`WIDE_PLANES`]). The pool's two arenas a layer are in it.
+/// items, the positions, the ids and the picks, and the half staging of the products on the matrix unit. The pool's two
+/// arenas a layer are in it only where `contexts_in_p` is not: under the one byte budget every extent of them is a record
+/// of the card's `P`, mapped as a promised seat's context takes it ([`Gemma4Drafter::draw_contexts_on`]).
 #[must_use]
-pub fn gemma4_drafter_buffer_sizes(shape: &DFlashShape, rows: usize, window: usize) -> Vec<u64> {
+pub fn gemma4_drafter_buffer_sizes(
+    shape: &DFlashShape,
+    rows: usize,
+    window: usize,
+    contexts_in_p: bool,
+) -> Vec<u64> {
     let b = DrafterBuffers::of(shape, rows, narrow_rows(rows));
     let draft_rows = DRAFT_REQUESTS * DRAFT_BLOCK;
     let appended = rows.max(draft_rows);
     let positions = window + 2 * DRAFT_BLOCK;
     let rotary = (positions * shape.head_dim / 2 * 4) as u64;
     let seats_table = draft_contexts::geometry_blocks(window, 1) * 4;
-    let mut sizes = vec![b.arena as u64; 2 * shape.layers];
+    let arenas = if contexts_in_p { 0 } else { 2 * shape.layers };
+    let mut sizes = vec![context_arena_reserved(b.arena) as u64; arenas];
     // the prompt slots: the six taps in half, the positions, the items
     for _ in 0..DEFERRED_PROMPT_PASSES {
         sizes.extend([
@@ -206,17 +137,8 @@ pub fn gemma4_drafter_buffer_sizes(shape: &DFlashShape, rows: usize, window: usi
     );
     sizes.push(rotary);
     sizes.push(rotary);
-    // the half rows of the products on the matrix unit, and the tile-major planes they read (a shape its layout refuses
-    // is refused by the attach and by `gemma4_drafter_device_bytes`)
+    // the half rows of the products on the matrix unit (which read the image's own steps)
     sizes.push(b.tile as u64);
-    let planes = DFlashLayout::of(shape)
-        .map_err(fail)
-        .and_then(|layout| wide_planes(shape, &layout))
-        .unwrap_or_default();
-    for (_, _, n, k) in planes {
-        sizes.push((n * k) as u64);
-        sizes.push((n * k / 8) as u64);
-    }
     // the block table: a row of every seat's entries (priced at the seats' rows the table holds: at most the pool's
     // blocks over the seats, `seats_table` a seat; the attach charges what it cuts)
     sizes.push(seats_table as u64);
@@ -225,7 +147,8 @@ pub fn gemma4_drafter_buffer_sizes(shape: &DFlashShape, rows: usize, window: usi
 
 /// **The device bytes Gemma 4's drafter takes on an NVIDIA card**: its image's card part and every buffer its attach cuts
 /// ([`gemma4_drafter_buffer_sizes`]) at what the card's allocations take (`held::held_bytes`), for a target of `seats` seats
-/// and passes of `rows` rows over a window of `window` positions on an `integrated` card or not.
+/// and passes of `rows` rows over a window of `window` positions on an `integrated` card or not, its context pool left out
+/// where `contexts_in_p` (the one byte budget).
 ///
 /// # Errors
 /// A shape whose layout the image refuses.
@@ -233,15 +156,22 @@ pub fn gemma4_drafter_device_bytes(
     shape: &DFlashShape,
     (seats, rows, window): (usize, usize, usize),
     integrated: bool,
+    contexts_in_p: bool,
 ) -> R<u64> {
     let layout = DFlashLayout::of(shape).map_err(fail)?;
-    let mut sizes = gemma4_drafter_buffer_sizes(shape, rows, window);
+    let mut sizes = gemma4_drafter_buffer_sizes(shape, rows, window, contexts_in_p);
     // the table holds every seat's row
     if let Some(table) = sizes.last_mut() {
         *table = (*table).saturating_mul(seats.max(1) as u64);
     }
     sizes.push(layout.device_bytes() as u64);
     Ok(held::held_bytes(sizes, integrated))
+}
+
+/// **An arena's reservation**: `arena` bytes in whole extents of [`CONTEXT_EXTENT_BLOCKS`] blocks.
+const fn context_arena_reserved(arena: usize) -> usize {
+    let extent = CONTEXT_EXTENT_BLOCKS * DRAFT_BLOCK * 1024 * 2;
+    arena.div_ceil(extent) * extent
 }
 
 /// **The rows the `f32` capture holds**: a pass of at most [`SMALL_PRODUCT_ROWS`] rows that is not a prompt's captures there
@@ -260,7 +190,7 @@ struct DrafterKernels {
     _modules: Vec<Arc<LoadedModule>>,
     q8: Function,
     q8_small: Function,
-    /// `q8_gemm_f16_tiled` and `f32_to_f16_rows`: an append's products past [`SMALL_PRODUCT_ROWS`] rows.
+    /// `q8_step_gemm_f16` and `f32_to_f16_rows`: the products past [`SMALL_PRODUCT_ROWS`] rows.
     q8_half: Function,
     to_half: Function,
     append: Function,
@@ -279,7 +209,7 @@ impl DrafterKernels {
         Ok(Self {
             q8: load_kernel(card, e(dk::q8_step_gemm(t))?, &mut keep)?,
             q8_small: load_kernel(card, e(dk::q8_step_gemm_small(t))?, &mut keep)?,
-            q8_half: load_kernel(card, e(q8_gemm_f16::q8_gemm_f16_tiled(t))?, &mut keep)?,
+            q8_half: load_kernel(card, e(q8_gemm_f16::q8_step_gemm_f16(t))?, &mut keep)?,
             to_half: load_kernel(card, e(encoder_flash::f32_to_f16_rows(t))?, &mut keep)?,
             append: load_kernel(card, e(dk::dflash_append_many_f16(t))?, &mut keep)?,
             attention: load_kernel(card, e(dk::dflash_paged_attention_f16(t))?, &mut keep)?,
@@ -353,16 +283,24 @@ pub(crate) struct Gemma4Drafter {
     shape: DFlashShape,
     layout: DFlashLayout,
     image: DeviceBuffer,
-    /// [`WIDE_PLANES`] tile-major.
-    planes: Vec<PromptPlane>,
     kernels: DrafterKernels,
     cos: DeviceBuffer,
     sin: DeviceBuffer,
     /// The positions the rotary tables reach.
     table_positions: usize,
-    /// Each layer's keys and values, `[blocks + 1][16][kv_width]` half precision.
+    /// Each layer's keys and values, `[blocks + 1][16][kv_width]` half precision: views of [`Self::arenas`].
     keys: Vec<DeviceBuffer>,
     values: Vec<DeviceBuffer>,
+    /// **Every layer's keys then its values, reserved whole and mapped an extent at a time** ([`CONTEXT_EXTENT_BLOCKS`]):
+    /// each extent a record of the card's `P` where the target is under the one byte budget ([`Self::draw_contexts_on`]),
+    /// the extent of the block past the pool mapped there at once; the whole pool mapped beside a target with no budget.
+    arenas: Vec<GrowableBuffer>,
+    /// The bytes of one extent of one arena.
+    extent_bytes: usize,
+    /// The account of a pool mapped whole (no budget): what it holds, as the drafter's other buffers are counted.
+    whole_pool: Vec<tenta_cache::device_ledger::Account>,
+    /// Whether a refused extent was told on stderr since the last one mapped (one line a shortage).
+    told_short: bool,
     /// The context pool's table on the card and its mirror on the host (the append places its segments by it).
     table: DeviceBuffer,
     mirror: Vec<u8>,
@@ -429,20 +367,6 @@ impl Gemma4Drafter {
             .ok_or_else(|| refused("the drafter's image is shorter than its layout"))?;
         let count = held::Held::open(card, held::HeldKind::Drafter);
         let image_buffer = held::drafter_upload(card, card_part)?;
-        let mut planes = Vec::new();
-        for (kind, index, rows_of, columns) in wide_planes(shape, &layout)? {
-            let placed = layout.placed_matrix(kind, index).map_err(fail)?;
-            let bytes = card_part
-                .get(placed.offset..placed.offset + placed.bytes())
-                .ok_or_else(|| refused("a drafter matrix past its image"))?;
-            let (codes, scales) = tile_major_plane(bytes, rows_of, columns)?;
-            planes.push(PromptPlane {
-                kind,
-                index,
-                codes: held::drafter_upload(card, &codes)?,
-                scales: held::drafter_upload(card, &scales)?,
-            });
-        }
         let weights = count.taken();
         let kernels = DrafterKernels::load(card)?;
         let table_positions = window + 2 * DRAFT_BLOCK;
@@ -453,12 +377,24 @@ impl Gemma4Drafter {
         let draft_rows = DRAFT_REQUESTS * DRAFT_BLOCK;
         let appended = rows.max(draft_rows);
         let alloc = |bytes: usize| held::drafter_alloc(card, bytes);
-        let mut keys = Vec::with_capacity(shape.layers);
-        let mut values = Vec::with_capacity(shape.layers);
-        for _ in 0..shape.layers {
-            keys.push(alloc(shared.arena)?);
-            values.push(alloc(shared.arena)?);
+        // (each arena reserved whole and backed by none: [`Self::draw_contexts_on`] maps it)
+        let extent_bytes = CONTEXT_EXTENT_BLOCKS * DRAFT_BLOCK * kv * 2;
+        let reserved = shared.arena.div_ceil(extent_bytes) * extent_bytes;
+        let mut arenas = Vec::with_capacity(2 * shape.layers);
+        for _ in 0..2 * shape.layers {
+            arenas.push(
+                card.reserve_growable(reserved, extent_bytes)
+                    .map_err(fail)?,
+            );
         }
+        let keys: Vec<DeviceBuffer> = arenas[..shape.layers]
+            .iter()
+            .map(GrowableBuffer::buffer)
+            .collect();
+        let values: Vec<DeviceBuffer> = arenas[shape.layers..]
+            .iter()
+            .map(GrowableBuffer::buffer)
+            .collect();
         let work = Work {
             capture: alloc(DrafterBuffers::of(shape, rows, narrow_rows(rows)).capture)?,
             half: alloc(shared.tile)?,
@@ -502,13 +438,16 @@ impl Gemma4Drafter {
             shape: shape.clone(),
             layout,
             image: image_buffer,
-            planes,
             kernels,
             cos,
             sin,
             table_positions,
             keys,
             values,
+            arenas,
+            extent_bytes,
+            whole_pool: Vec::new(),
+            told_short: false,
             table,
             mirror,
             contexts,
@@ -521,6 +460,162 @@ impl Gemma4Drafter {
             _small: small,
             _accounts: held::class_accounts(card, weights, bytes.saturating_sub(weights)),
         })
+    }
+
+    /// **The context pool draws on `account` from now on** (the target card's one byte budget: AMD's `draw_contexts_on`, the
+    /// coordinator's design of 2026-12-08): the extent past the pool (its last block's) is mapped now and every other as a
+    /// promised seat's context takes it. Beside a target with no budget the whole pool is mapped now and counted with the
+    /// drafter's buffers. What was mapped before goes back first (a drafter attached before its target joined the ledger),
+    /// so this runs only while no seat holds a context.
+    ///
+    /// # Errors
+    /// An extent the card refuses (nothing of the pool left mapped), or a context held.
+    pub(crate) fn draw_contexts_on(
+        &mut self,
+        card: &Arc<Card>,
+        account: Option<&Arc<tenta_cache::device_ledger::Account>>,
+    ) -> R<()> {
+        let slots = self.slots();
+        self.unmap_extents(0..slots);
+        self.whole_pool.clear();
+        let first = match account {
+            Some(account) => {
+                for arena in &mut self.arenas {
+                    arena.attach_account(Arc::clone(account)).map_err(fail)?;
+                }
+                self.contexts
+                    .back_in_extents(CONTEXT_EXTENT_BLOCKS)
+                    .map_err(fail)?;
+                self.contexts.pool_extents()
+            }
+            None => 0,
+        };
+        for extent in first..slots {
+            if let Err(error) = self.map_extent(extent) {
+                self.unmap_extents(0..slots);
+                return Err(error);
+            }
+        }
+        if account.is_none() {
+            let mapped: usize = self.arenas.iter().map(GrowableBuffer::mapped_bytes).sum();
+            self.whole_pool = held::class_accounts(card, 0, mapped as u64);
+        }
+        Ok(())
+    }
+
+    /// The extents every arena is reserved in.
+    fn slots(&self) -> usize {
+        self.arenas
+            .first()
+            .map_or(0, |arena| arena.reserved() / self.extent_bytes)
+    }
+
+    /// Maps extent `extent` of every arena, zeroed (a masked row's value must be finite); none where one refuses.
+    fn map_extent(&mut self, extent: usize) -> R<()> {
+        let at = extent * self.extent_bytes;
+        for index in 0..self.arenas.len() {
+            if let Err(error) = self.arenas[index].map(at, self.extent_bytes) {
+                self.unmap_extents(extent..extent + 1);
+                return Err(fail(error));
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmaps `extents` of every arena (an extent with no memory is passed over).
+    fn unmap_extents(&mut self, extents: std::ops::Range<usize>) {
+        let (at, len) = (
+            extents.start * self.extent_bytes,
+            extents.len() * self.extent_bytes,
+        );
+        for arena in &mut self.arenas {
+            let _ = arena.unmap(at, len);
+        }
+    }
+
+    /// **Backs the extents `wanted` more blocks take past the free ones** (the shared `DraftContexts::extents_for`), as far
+    /// as the budget maps them: a refused extent leaves the pool where it stood, and a context that finds no block drafts
+    /// nothing (the target's blocks come first).
+    fn back_blocks(&mut self, wanted: usize) {
+        let extents = self.contexts.extents_for(wanted);
+        if extents == 0 {
+            return;
+        }
+        let from = self.contexts.backed_extents();
+        let mut backed = from;
+        for extent in from..from + extents {
+            match self.map_extent(extent) {
+                Ok(()) => {
+                    backed = extent + 1;
+                    self.told_short = false;
+                }
+                Err(error) => {
+                    if !self.told_short {
+                        eprintln!(
+                            "tenta-backend-nvidia gemma4_drafter_extent_short backed={from} wanted={extents} {}",
+                            error.0
+                        );
+                        self.told_short = true;
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = self.contexts.grow_to(backed);
+    }
+
+    /// **Backs the extents the promised seats' contexts take** (`promised`, each seat's promised positions; the shared
+    /// `DraftContexts::promised_extents`), at the promise and not in a pass. `false` where an extent the budget refused
+    /// stopped it (the extents mapped before it stay).
+    pub(crate) fn back_promised(&mut self, promised: &[usize]) -> bool {
+        let wanted = self.contexts.promised_extents(promised.iter().copied());
+        let from = self.contexts.backed_extents();
+        let mut backed = from;
+        let mut whole = true;
+        for extent in from..wanted {
+            if self.map_extent(extent).is_err() {
+                whole = false;
+                break;
+            }
+            backed = extent + 1;
+        }
+        let _ = self.contexts.grow_to(backed);
+        whole
+    }
+
+    /// **Gives back the backed extents no block holds**, from the top; the extents given.
+    pub(crate) fn give_back_spare_extents(&mut self) -> usize {
+        let spare = self.contexts.spare_extents(0);
+        if spare == 0 {
+            return 0;
+        }
+        let backed = self.contexts.backed_extents();
+        if self.contexts.shrink_to(backed - spare).is_err() {
+            return 0;
+        }
+        self.unmap_extents(backed - spare..backed);
+        spare
+    }
+
+    /// The bytes of `P` one extent of every arena takes (in the card's granules).
+    fn extent_charge(&self) -> u64 {
+        self.arenas.len() as u64
+            * self
+                .arenas
+                .first()
+                .map_or(0, |arena| arena.extent_bytes() as u64)
+    }
+
+    /// **The bytes of `P` the promised seats' contexts still want mapped** (`promised`, each seat's promised positions): the
+    /// extents they need past those backed. Zero for a pool mapped whole.
+    pub(crate) fn record_bytes_wanted(&self, promised: &[usize]) -> u64 {
+        let wanted = self.contexts.promised_extents(promised.iter().copied());
+        wanted.saturating_sub(self.contexts.backed_extents()) as u64 * self.extent_charge()
+    }
+
+    /// The bytes of `P` the backed extents no block holds take (a room road's to give back).
+    pub(crate) fn spare_context_bytes(&self) -> u64 {
+        self.contexts.spare_extents(0) as u64 * self.extent_charge()
     }
 
     /// The drafter's shape.
@@ -601,9 +696,8 @@ impl Gemma4Drafter {
         rows: u32,
     ) -> R<()> {
         let (matrix, n, k) = self.matrix(kind, index)?;
-        // past the small kernel's rows a product runs on the matrix unit over the rows rounded to half (AMD's drafter),
-        // the plane's tile-major copy
-        if rows > SMALL_PRODUCT_ROWS && self.plane(kind, index).is_some() {
+        // past the small kernel's rows a product runs on the matrix unit over the rows rounded to half (AMD's drafter)
+        if rows > SMALL_PRODUCT_ROWS {
             self.to_half(stream, input, Arg::Ptr(&self.work.half), rows * k)?;
             return self.half_product(stream, (kind, index), Arg::Ptr(&self.work.half), out, rows);
         }
@@ -635,13 +729,6 @@ impl Gemma4Drafter {
         Ok(())
     }
 
-    /// The tile-major plane of matrix `kind`/`index`, where it has one ([`WIDE_PLANES`]).
-    fn plane(&self, kind: DFlashMatrix, index: usize) -> Option<&PromptPlane> {
-        self.planes
-            .iter()
-            .find(|plane| plane.kind == kind && plane.index == index)
-    }
-
     /// `count` values of `input`, `f32`, into `out` in half precision (round to nearest even).
     fn to_half(&self, stream: &Stream, input: Arg<'_>, out: Arg<'_>, count: u32) -> R<()> {
         let c =
@@ -656,8 +743,8 @@ impl Gemma4Drafter {
         Ok(())
     }
 
-    /// The product of matrix `kind`/`index` on the matrix unit over `rows` half rows of `input`, into `out` (`f32`): its
-    /// tile-major plane.
+    /// The product of matrix `kind`/`index` on the matrix unit over `rows` half rows of `input`, into `out` (`f32`), read
+    /// from the image's steps.
     fn half_product(
         &self,
         stream: &Stream,
@@ -666,11 +753,7 @@ impl Gemma4Drafter {
         out: Arg<'_>,
         rows: u32,
     ) -> R<()> {
-        let plane = self
-            .plane(kind, index)
-            .ok_or_else(|| refused("a drafter matrix with no tile-major plane"))?;
-        let placed = self.layout.placed_matrix(kind, index).map_err(fail)?;
-        let (n, k) = (placed.rows as u32, placed.columns as u32);
+        let (matrix, n, k) = self.matrix(kind, index)?;
         let g = q8_gemm_f16::f16_launch_config(k, n, rows)
             .ok_or("the drafter's half product launch")?;
         self.kernels.q8_half.launch(
@@ -678,8 +761,7 @@ impl Gemma4Drafter {
             g.block,
             0,
             &[
-                Arg::Ptr(&plane.codes),
-                Arg::Ptr(&plane.scales),
+                Arg::View(&matrix),
                 input,
                 out,
                 Arg::U32(k),
@@ -970,6 +1052,12 @@ impl Gemma4Drafter {
                 self.drop_waiting(seat);
             }
         }
+        // the extents the runs may take, backed first
+        let wanted = self.contexts.blocks_for(
+            runs.iter()
+                .map(|&(seat, first, rows, _)| (seat, first + rows + DRAFT_BLOCK, first == 0)),
+        );
+        self.back_blocks(wanted);
         staging.begin(stream).map_err(fail)?;
         let planned: Vec<ContextAppend> = {
             let Self {
@@ -1215,10 +1303,50 @@ impl super::super::DenseEngine {
             ));
         }
         gemma.drafter = None;
-        let drafter = Gemma4Drafter::new(&card, shape, image, (seats, rows, window))?;
+        let mut drafter = Gemma4Drafter::new(&card, shape, image, (seats, rows, window))?;
+        drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
         gemma.drafter = Some(Box::new(drafter));
         self.graph_set.clear();
         Ok(())
+    }
+
+    /// **The bytes of `P` Gemma 4's drafter's contexts of the promised seats still want mapped** (`promised`, each seat's
+    /// promised positions; the one-pool rule of 2026-12-08, as AMD's `drafter_records_wanted`): zero without a drafter or
+    /// with its pool mapped whole.
+    #[must_use]
+    pub(crate) fn gemma4_drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
+        self.gemma4_drafter()
+            .map_or(0, |drafter| drafter.record_bytes_wanted(promised))
+    }
+
+    /// **Backs Gemma 4's drafter's contexts of the promised seats now** (at a promise, so no pass maps them): `false` where
+    /// the budget refused an extent; `true` without a drafter.
+    pub(crate) fn back_gemma4_drafter_contexts(&mut self, promised: &[usize]) -> bool {
+        self.gemma4_drafter_mut()
+            .is_none_or(|drafter| drafter.back_promised(promised))
+    }
+
+    /// The bytes of `P` Gemma 4's drafter's backed context extents no block holds take.
+    #[must_use]
+    pub(crate) fn gemma4_drafter_spare_bytes(&self) -> u64 {
+        self.gemma4_drafter()
+            .map_or(0, Gemma4Drafter::spare_context_bytes)
+    }
+
+    /// **Gemma 4's drafter's context extents no block holds, given back** (a room road's give): the bytes they held. The
+    /// appends still waiting are queued first, so no extent an append will write is counted spare.
+    ///
+    /// # Errors
+    /// A driver refusal of an append queued.
+    pub(crate) fn give_back_gemma4_drafter_extents(&mut self) -> R<u64> {
+        let bytes = self.gemma4_drafter_spare_bytes();
+        if bytes == 0 {
+            return Ok(0);
+        }
+        self.gemma4_drafter_queue_waiting()?;
+        Ok(self.gemma4_drafter_mut().map_or(0, |drafter| {
+            drafter.give_back_spare_extents() as u64 * drafter.extent_charge()
+        }))
     }
 
     /// **Takes Gemma 4's drafter away**: its captures leave the pass, so the recorded graphs (which name its buffers) go.
@@ -1302,6 +1430,16 @@ impl super::super::DenseEngine {
         let mut seats: Vec<usize> = rows.iter().map(|row| row.slot as usize).collect();
         seats.dedup();
         drafter.contexts.note_steps(&seats, chained);
+        // a seat the host's gate held plain for the shared idle passes lets its context go (`DraftContexts::note_pass`)
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for row in rows {
+            let seat = row.slot as usize;
+            match runs.last_mut() {
+                Some((last, count)) if *last == seat => *count += 1,
+                _ => runs.push((seat, 1)),
+            }
+        }
+        drafter.contexts.note_pass(&runs, false);
         // a seat that steps expects no draft until a verify's picks name one (`ServedModel::verify_kinds`, read after this
         // pass): a decode or prompt row, a chained row
         for seat in &seats {
@@ -1341,6 +1479,8 @@ impl super::super::DenseEngine {
             let drafter = self
                 .gemma4_drafter_mut()
                 .ok_or_else(|| refused("no drafter is attached to this Gemma 4 program"))?;
+            // the extents a draft's blocks may take, backed first
+            drafter.back_blocks(drafter.contexts.blocks_for_drafts());
             let Gemma4Drafter {
                 contexts,
                 table,
@@ -1704,6 +1844,42 @@ pub(crate) fn test_drafter(model_dim: usize, vocabulary: u32) -> (DFlashShape, V
 mod tests {
     use super::*;
     use crate::driver::Driver;
+    use crate::emitter::kernels::q8_gemm;
+
+    /// **One resident interleaved `Q8_0` matrix of the image, tile-major** (the encoders' `q8_gemm_f16_tiled` operands, the
+    /// reference `q8_step_gemm_f16` answers the bits of): its `rows × columns` codes in the order
+    /// `q8_gemm_f16_tiled` reads ([`q8_gemm::q8_tile_major_repack`] of the row-major `s8` codes) and its block scales, `f32`,
+    /// `columns / 32` a row. Each code and scale is the image's own, exactly.
+    fn tile_major_plane(bytes: &[u8], rows: usize, columns: usize) -> R<(Vec<u8>, Vec<u8>)> {
+        use tenta_execution_artifact::{
+            DFLASH_Q8_STEP_BYTES, DFLASH_Q8_STEP_COLUMNS, dflash_q8_step_offset,
+        };
+        let steps = columns / DFLASH_Q8_STEP_COLUMNS;
+        if !columns.is_multiple_of(DFLASH_Q8_STEP_COLUMNS)
+            || !rows.is_multiple_of(16)
+            || bytes.len() < rows * steps * DFLASH_Q8_STEP_BYTES
+        {
+            return Err(refused("a drafter matrix the tile-major copy does not cut"));
+        }
+        let mut codes = vec![0_u8; rows * columns];
+        let mut scales = Vec::with_capacity(rows * columns / 32 * 4);
+        for row in 0..rows {
+            for step in 0..steps {
+                let at = dflash_q8_step_offset(row, step, steps);
+                let block = &bytes[at..at + DFLASH_Q8_STEP_BYTES];
+                for half in block[..16].as_chunks::<2>().0 {
+                    let scale = tenta_quant::fp16_to_f32(u16::from_le_bytes(*half));
+                    scales.extend_from_slice(&scale.to_le_bytes());
+                }
+                let into = &mut codes[row * columns + step * DFLASH_Q8_STEP_COLUMNS..]
+                    [..DFLASH_Q8_STEP_COLUMNS];
+                for (code, biased) in into.iter_mut().zip(&block[16..]) {
+                    *code = biased ^ 0x80;
+                }
+            }
+        }
+        Ok((q8_gemm::q8_tile_major_repack(&codes, rows, columns), scales))
+    }
 
     /// **A plane's tile-major copy holds the image's own codes and scales**: an interleaved `Q8_0` matrix of 32 rows by 512
     /// columns (two row groups, two steps), its codes and scales read back out of the copy where the tile-major order puts
@@ -1788,6 +1964,116 @@ mod tests {
             return f32::from_bits(sign);
         }
         f32::from_bits(sign | (exponent + 127 - 15) << 23 | mantissa << 13)
+    }
+
+    /// **The product read from the image's steps answers the tile-major copy's bits** (`q8_step_gemm_f16` against
+    /// `q8_gemm_f16_tiled` over [`tile_major_plane`], the copy the drafter held before): a drafter's feed-forward shape and
+    /// a small odd one (row groups, steps and token tiles cut part way, scales over the half's range with subnormals), the
+    /// same half activations; every output equal bit for bit, and a product of 130 rows equal to the first 130 rows of one
+    /// of 200 (a row's bits are the same beside other rows).
+    ///
+    /// **Mutation caught:** a word of another row or column, a step's scale of the neighbouring block, the codes' bias
+    /// taken twice, a step stride of another row group.
+    #[test]
+    #[ignore = "a GPU process: opens card 0"]
+    fn the_product_over_the_images_steps_answers_the_tile_major_copys_bits() {
+        use tenta_execution_artifact::{DFLASH_Q8_STEP_BYTES, dflash_q8_step_offset};
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let t = target_of(&card).unwrap();
+        let mut keep = Vec::new();
+        let steps_kernel = load_kernel(
+            &card,
+            e(q8_gemm_f16::q8_step_gemm_f16(t)).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        let tiled = load_kernel(
+            &card,
+            e(q8_gemm_f16::q8_gemm_f16_tiled(t)).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        let upload = |bytes: &[u8]| {
+            let buffer = card.alloc(bytes.len().max(16)).unwrap();
+            buffer.write(bytes).unwrap();
+            buffer
+        };
+        for (seed, (n, k, m)) in [
+            (1_u64, (96usize, 768usize, 130usize)),
+            (2, (1_024, 5_376, 200)),
+        ] {
+            let steps = k / 256;
+            let mut image = vec![0_u8; n * steps * DFLASH_Q8_STEP_BYTES];
+            for row in 0..n {
+                for step in 0..steps {
+                    let at = dflash_q8_step_offset(row, step, steps);
+                    for block in 0..8 {
+                        let i = (row * steps + step) * 8 + block;
+                        // scales over the half's range, a few subnormal
+                        let scale = if i % 97 == 0 {
+                            value(seed + 10, i).abs() * 6.0e-5
+                        } else {
+                            value(seed + 11, i) * 0.02
+                        };
+                        let bits = f32_to_half_bits(scale).to_le_bytes();
+                        image[at + 2 * block..at + 2 * block + 2].copy_from_slice(&bits);
+                    }
+                    for within in 0..256 {
+                        let code =
+                            (value(seed + 12, (row * k) + step * 256 + within) * 127.0) as i8;
+                        image[at + 16 + within] = (code as u8) ^ 0x80;
+                    }
+                }
+            }
+            let (codes, scales) = tile_major_plane(&image, n, k).unwrap();
+            let x: Vec<u8> = (0..200 * k)
+                .flat_map(|i| f32_to_half_bits(value(seed + 13, i) * 3.0).to_le_bytes())
+                .collect();
+            let (image_buffer, codes_buffer, scales_buffer, x_buffer) =
+                (upload(&image), upload(&codes), upload(&scales), upload(&x));
+            let out = card.alloc(200 * n * 4).unwrap();
+            let run = |steps_layout: bool, rows: usize| -> Vec<u8> {
+                let c = q8_gemm_f16::f16_launch_config(k as u32, n as u32, rows as u32).unwrap();
+                let mut args = if steps_layout {
+                    vec![Arg::Ptr(&image_buffer)]
+                } else {
+                    vec![Arg::Ptr(&codes_buffer), Arg::Ptr(&scales_buffer)]
+                };
+                args.extend([
+                    Arg::Ptr(&x_buffer),
+                    Arg::Ptr(&out),
+                    Arg::U32(k as u32),
+                    Arg::U32(n as u32),
+                    Arg::U32(rows as u32),
+                ]);
+                let kernel = if steps_layout { &steps_kernel } else { &tiled };
+                kernel.launch(c.grid, c.block, 0, &args, None).unwrap();
+                card.synchronize().unwrap();
+                let mut bytes = vec![0_u8; rows * n * 4];
+                out.view(0, bytes.len()).unwrap().read(&mut bytes).unwrap();
+                bytes
+            };
+            let want = run(false, m);
+            let got = run(true, m);
+            let differing = want
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(got.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(differing, 0, "n {n} k {k} m {m}: outputs whose bits differ");
+            assert!(
+                want.as_chunks::<4>().0.iter().any(|w| *w != [0; 4]),
+                "a product of zeros proves nothing"
+            );
+            let wide = run(true, 200);
+            assert_eq!(
+                &wide[..m * n * 4],
+                &got[..],
+                "a row's bits beside other rows"
+            );
+        }
     }
 
     /// **The paged drafter attention answers the host's definition** (`dflash_paged_attention_f16`, ADR-0016 amendment of

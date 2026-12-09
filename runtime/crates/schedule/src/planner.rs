@@ -522,21 +522,26 @@ pub fn multi_token_runs(lengths: impl IntoIterator<Item = usize>) -> usize {
     lengths.into_iter().filter(|length| *length > 1).count()
 }
 
-/// **How many runs of a round of `lengths` hold at most `lanes` runs of more than one token** (row 12): the longest
-/// prefix, in run order, that holds no more.
-pub fn lane_prefix(lengths: impl IntoIterator<Item = usize>, lanes: usize) -> usize {
+/// **A round of `lengths` cut to at most `lanes` runs of more than one token** (row 12): every run stays, the first
+/// `lanes` drafted runs in run order whole and every later one cut to its first token, a plain step. A run cut so needs
+/// no lane and no record, so the round keeps every seat in one pass: a prefix of the round left each seat past it to
+/// step alone (one R9700, Qwen 3.8 27B at 32 clients, 2026-12-09: a cut to eight drafted runs walked 24 seats alone,
+/// 34 ms each).
+pub fn lane_cut(lengths: impl IntoIterator<Item = usize>, lanes: usize) -> Vec<usize> {
     let mut multi = 0;
-    let mut count = 0;
-    for length in lengths {
-        if length > 1 {
-            if multi == lanes {
-                return count;
+    lengths
+        .into_iter()
+        .map(|length| {
+            if length <= 1 {
+                length
+            } else if multi < lanes {
+                multi += 1;
+                length
+            } else {
+                1
             }
-            multi += 1;
-        }
-        count += 1;
-    }
-    count
+        })
+        .collect()
 }
 
 /// **Runs of `lengths` cut, in order, into verify calls of at most `widest` rows each** (row 14, S6-0's fifth move): the
@@ -1360,7 +1365,7 @@ mod tests {
         DraftedRun, HOLD, MixedRounds, NextCall, ObservedCost, PROMPT_PASS_ROWS, PassCost,
         PassCostRow, PromptLeft, PromptReady, Ready, RefusedOffer, RidingRow, Road, Slice,
         StepReady, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word, chain_rides,
-        decode_round_due, lane_prefix, multi_token_runs, offer_stands, pack_mixed, pack_prompts,
+        decode_round_due, lane_cut, multi_token_runs, offer_stands, pack_mixed, pack_prompts,
         packed_width, plan_chunk_run, plan_prompt_call, plan_steps, plan_verify, plan_verify_lanes,
         prompt_fits, reads_picks, stated_prompt_cost, verify_calls, verify_gate_inputs,
         verify_width,
@@ -1746,7 +1751,7 @@ mod tests {
         assert!(reads_picks(2, false) && reads_picks(1, true) && !reads_picks(1, false));
     }
 
-    /// **The lanes and the cut over run lengths** (S6-0's fifth move): a prefix holds no more drafted runs than lanes; calls
+    /// **The lanes and the cut over run lengths** (S6-0's fifth move): a cut holds no more drafted runs than lanes and keeps every run; calls
     /// cut in run order never split a run.
     ///
     /// **Mutation (run).** Cut a call already at `widest` (`>=` for `>`): the 64-row call splits and this fails.
@@ -1754,9 +1759,9 @@ mod tests {
     fn the_lanes_and_the_calls_over_run_lengths() {
         let runs = [1, 3, 1, 4, 2, 1];
         assert_eq!(multi_token_runs(runs), 3);
-        assert_eq!(lane_prefix(runs, 3), 6);
-        assert_eq!(lane_prefix(runs, 2), 4);
-        assert_eq!(lane_prefix(runs, 0), 1);
+        assert_eq!(lane_cut(runs, 3), vec![1, 3, 1, 4, 2, 1]);
+        assert_eq!(lane_cut(runs, 2), vec![1, 3, 1, 4, 1, 1]);
+        assert_eq!(lane_cut(runs, 0), vec![1; 6]);
         assert_eq!(verify_calls([1; 64], 64), vec![0..64]);
         assert_eq!(verify_calls([4, 4, 60, 2], 64), vec![0..2, 2..4]);
         assert_eq!(

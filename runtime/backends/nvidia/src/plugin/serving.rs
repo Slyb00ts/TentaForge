@@ -1202,6 +1202,28 @@ pub(crate) trait StepEngine {
     fn dflash_trim_spare_rings(&self) -> u64 {
         0
     }
+    /// **The bytes of `P` the drafter's contexts of the promised seats still want mapped** (`promised`, each seat's promised
+    /// positions; Gemma 4's drafter on one card under the one byte budget, its context pool records of `P` by the one-pool
+    /// rule of 2026-12-08): zero for an engine whose drafter holds no such pool.
+    fn drafter_contexts_wanted(&self, _promised: &[usize]) -> u64 {
+        0
+    }
+    /// **Backs the drafter's contexts of the promised seats now** (at a promise, so no pass maps them): `false` where the
+    /// budget refused an extent.
+    fn back_drafter_contexts(&mut self, _promised: &[usize]) -> bool {
+        true
+    }
+    /// The bytes of `P` the drafter's backed context extents no block holds take.
+    fn drafter_spare_context_bytes(&self) -> u64 {
+        0
+    }
+    /// **The drafter's context extents no block holds, given back to `P`** (a room road's give): the bytes.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
+        Ok(0)
+    }
     /// Tells the engine how many requests the host has admitted (seats holding a promise).
     fn dflash_admitted(&mut self, _admitted: usize) {}
     /// **Why a chained step of seat `slot` at `position` is refused** by the drafter (an ordinary `BUSY`): the shared chain
@@ -2813,7 +2835,23 @@ impl<E: StepEngine> ServedModel<E> {
     /// The seat pool's refusal of the seat, or the device's of a map.
     fn reserve_backed(&mut self, seat: usize, positions: usize) -> NvidiaResult<BlocksShort> {
         let live = self.seats.admitted();
+        let before = self
+            .seats
+            .promised_positions()
+            .get(seat)
+            .copied()
+            .unwrap_or(0);
         let short = self.reserve_in_extents(seat, positions)?;
+        // **the drafter's context is promised with the blocks** (AMD's `reserve_sequence`, the one-pool rule of
+        // 2026-12-08): where the budget cannot hold the promised seats' contexts the promise is taken back and the room it
+        // lacks answered, which the host's room road makes as for any block (a cached prefix dropped, an idle seat spilled,
+        // or a wait)
+        if short.is_none()
+            && let Some(lacking) = self.drafter_room_short()?
+        {
+            self.seats.reserve(seat, before)?;
+            return Ok(Some(lacking));
+        }
         // **a seat promised past the card backs the card first** (AMD's `reserve_sequence`, ADR-0069 amendment of
         // 2026-12-08, decision 6): its full lanes' promise counts the store, so the promise backed nothing; as much of
         // what its lanes still map as the budget backs is backed now, so its blocks land on the card before any spills
@@ -2841,6 +2879,52 @@ impl<E: StepEngine> ServedModel<E> {
             return Ok(Some(shortfall));
         }
         Ok(short)
+    }
+
+    /// **Whether the budget holds Gemma 4's drafter's contexts of the promised seats** (AMD's `drafter_room_short`): their
+    /// bytes still wanted are mapped now where the budget has them (no pass maps them); where it does not, the free top
+    /// key/value extents are given back for them (the records' own road, `give_back_kv_for`), and what is still short is
+    /// answered as `(wanted, room)` blocks of the pool, for the host's room road. `None` where they fit, outside the one
+    /// budget, and without such a drafter.
+    ///
+    /// # Errors
+    /// The device's refusal of an unmap of the give.
+    fn drafter_room_short(&mut self) -> NvidiaResult<BlocksShort> {
+        let Some(account) = self
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.account.clone())
+        else {
+            return Ok(None);
+        };
+        let promised = self.seats.promised_positions();
+        let wanted = self.engine.drafter_contexts_wanted(&promised);
+        if wanted == 0 || !self.seats.in_extents() {
+            return Ok(None);
+        }
+        let mut free = tenta_pool_runtime::budget_free(Some(&account));
+        if wanted > free {
+            let in_flight = self.pool_in_flight();
+            let mut device = self.engine.pool_device(in_flight);
+            self.seats
+                .shared_mut()
+                .give_back_kv_for(&mut device, wanted - free, 0, true)?;
+            free = tenta_pool_runtime::budget_free(Some(&account));
+        }
+        if wanted <= free && self.engine.back_drafter_contexts(&promised) {
+            return Ok(None);
+        }
+        let wanted = self.engine.drafter_contexts_wanted(&promised);
+        let free = tenta_pool_runtime::budget_free(Some(&account));
+        if wanted <= free {
+            return Ok(None);
+        }
+        let room = self.seats.free_blocks();
+        let block = self.seats.block_bytes().max(1);
+        Ok(Some((
+            room + usize::try_from((wanted - free).div_ceil(block)).unwrap_or(usize::MAX),
+            room,
+        )))
     }
 
     /// [`Self::reserve_backed`]'s promise and its backing.
@@ -10084,12 +10168,12 @@ mod tests {
         );
     }
 
-    /// **A ring pool seats a lone request at the widest offered word its own promise fits, and answers it** (ABI 77, the
-    /// coordinator's rulings of 2026-12-08 and 2026-12-09): over E2B's lanes bound for 64 rows and offered a floor of 32,
-    /// the first request is seated at 64 and a second beside its promise at 32 (a wide word is a lone request's), each
-    /// answered its word, the first's promise as it was; each prefills in pieces of its own word. A request given back and
-    /// asked again on an empty pool is seated wide again. **Mutation.** Seat every request at the bound word, at the floor,
-    /// or by the seat count; answer no word: this fails.
+    /// **A ring pool seats each request at the widest offered word its own promise fits, and answers it** (ABI 77, the
+    /// coordinator's ruling of 2026-12-08): over E2B's lanes bound for 64 rows and offered a floor of 32, a pool that holds
+    /// one request's promise at 64 beside one at 32 seats the first at 64 and the second at 32, each answered its word,
+    /// the second's refused try leaving the first's promise as it was; each prefills in pieces of its own word. A request
+    /// given back and asked again on an empty pool is seated wide again. **Mutation.** Seat every request at the bound
+    /// word, at the floor, or by the seat count; answer no word: this fails.
     #[test]
     fn a_ring_pool_seats_a_request_at_the_widest_word_its_promise_fits() {
         let (lanes, _, window) = crate::plugin::seats::tests::e2b_lanes();
@@ -10147,10 +10231,10 @@ mod tests {
     /// grow 100 bytes a row past the floor:
     ///
     /// - with no room for the scratch a request whose wide promise fits is seated at the floor;
-    /// - with room it is seated at 64, the scratch mapped to 64 rows and its 64-row piece one pass; a second request
-    ///   beside it is seated at the floor (a wide word is a lone request's) and maps nothing more;
-    /// - a seat's first decode run ends its lean, and a release ends one: the region is the spare, counted as idle room,
-    ///   and a room road gives it back;
+    /// - with room it is seated at 64, the scratch mapped to 64 rows and its 64-row piece one pass; a second request at 64
+    ///   maps nothing more;
+    /// - a seat's first decode run ends its lean, and a release the last one: the region is the spare, counted as idle
+    ///   room, and a room road gives it back;
     /// - a room road revokes a region a seat leans on only when asked to: the seat's next 64-row piece runs as two passes
     ///   of 32, the rows a pass carries being the rows mapped.
     ///
@@ -10211,31 +10295,25 @@ mod tests {
             .prefill(0, 0, &[1; 64], bytes)
             .expect("one wide pass");
         assert_eq!(served.engine.calls.last(), Some(&(64, 64)));
-        // a second request beside the first's promise is seated at the floor, and maps nothing more
         let second = served.reserve_seat(1, reach as u64).expect("asked");
-        assert_eq!((second.granted, second.prompt_word), (1, 32));
+        assert_eq!((second.granted, second.prompt_word), (1, 64));
         assert_eq!(served.engine.pass_scratch_mapped(), 3_200, "one region");
-        // the first decode run ends seat 0's lean, the last one
+        // the first decode run ends seat 0's lean, seat 1's release the last
         let mut presence = [0];
         served
             .decode_batched(&[step(0, 2, 64)], &mut presence, bytes)
             .expect("a decode row");
-        assert_eq!(served.pass_scratch_spare_bytes(), 3_200);
+        assert_eq!(served.pass_scratch_spare_bytes(), 0, "seat 1 still leans");
         served.release_seat(1).expect("released");
+        assert_eq!(served.pass_scratch_spare_bytes(), 3_200);
         assert!(served.idle_room_beside(0));
         assert!(served.give_back_pass_scratch(false).expect("a room road"));
         assert_eq!(
             (served.pass_scratch_spare_bytes(), served.prompt_pass_rows()),
             (0, 32)
         );
-        // alone again a request is seated wide and leans; its release ends the lean
-        served.release_seat(0).expect("released");
-        let seated = served.reserve_seat(0, reach as u64).expect("asked");
-        assert_eq!(seated.prompt_word, 64);
-        assert_eq!(served.pass_scratch_spare_bytes(), 0, "seat 0 leans");
-        served.release_seat(0).expect("released");
-        assert_eq!(served.pass_scratch_spare_bytes(), 3_200);
         // a region a seat leans on goes only when revoked, and its next piece runs at the floor's passes
+        served.release_seat(0).expect("released");
         let seated = served.reserve_seat(0, reach as u64).expect("asked");
         assert_eq!(seated.prompt_word, 64);
         assert!(!served.give_back_pass_scratch(false).expect("unasked"));

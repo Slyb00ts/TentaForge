@@ -3095,13 +3095,15 @@ fn nvidia_dflash_device_bytes(
     rings_charged: bool,
     unified: bool,
 ) -> u64 {
-    // **Gemma 4's drafter** (a shape whose layers attend under their own windows) holds its own fixed context pool over
-    // every seat, whatever the budget: its image and every buffer its attach cuts
+    // **Gemma 4's drafter** (a shape whose layers attend under their own windows): its image and every buffer its attach
+    // cuts; its context pool beside a pool of seats only, since under the one byte budget every extent of it is a record of
+    // the card's `P` (the one-pool rule of 2026-12-08, AMD's)
     if shape.has_layer_windows() {
         return tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
             shape,
             (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
             unified,
+            !rings_charged,
         )
         .unwrap_or(u64::MAX);
     }
@@ -3315,7 +3317,8 @@ pub(crate) fn drafter_device_bytes(
 /// rank also the whole drafter it is lent. `None` for a backend or drafter that is never split.
 /// **The drafters a serving command prefers on `backend`, best first** (TF-P02-104 S4, the owner's strategy
 /// of choosing the best matching drafter): DSpine ([`tenta_serving::dflash::SERVING_DSPINE`]) where the backend
-/// runs it ([`runs_drafter_kind`]: AMD, and the Apple GPU since its port's slice A4), then the serving default, DFlash 2
+/// runs it ([`runs_drafter_kind`]: the Apple GPU since its port's slice A4; AMD runs it but prefers DFlash 2 since
+/// 2026-12-09, DSpine there being the operator's `--drafter-id`), then the serving default, DFlash 2
 /// ([`tenta_serving::dflash::SERVING_DEFAULT`]), which every file DSpine does not name keeps. The Apple GPU also
 /// takes DSpine's stock twin for the stock Q4_K_M file ([`tenta_serving::dflash::SERVING_DSPINE_STOCK`], measured in A5) and the SpeakLeash DFlash drafters of the two Bielik files
 /// ([`tenta_serving::dflash::SERVING_BIELIK_DFLASH`], slice B1). `targets` holds what the served file's header says of
@@ -3346,6 +3349,15 @@ pub(crate) fn serving_drafters(
             SERVING_DEFAULT,
         ];
     }
+    // **AMD drafts Qwen 3.8 27B with DFlash 2 by default** (owner, 2026-12-09, once the round gate's adaptive verify
+    // landed): on one R9700 it is level with DSpine at 32 clients and 25 % and 23 % faster at 8 and 1
+    // (`evidence/TF-P02-104/adaptive-verification-amd-20261209.md`); DSpine stays the operator's `--drafter-id`
+    if backend == Backend::Amd {
+        return &[
+            tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+            SERVING_DEFAULT,
+        ];
+    }
     // a file whose head the backend's DSpine drafter cannot read keeps DFlash 2 ([`drafts_for_target`])
     if runs_drafter_kind(backend, DrafterKind::DSpine)
         && targets
@@ -3353,8 +3365,8 @@ pub(crate) fn serving_drafters(
             .all(|target| drafts_for_target(backend, DrafterKind::DSpine, target.class.kind))
     {
         &[SERVING_DSPINE, SERVING_DEFAULT]
-    } else if backend == Backend::Amd || nvidia_hosts_gemma4_drafter(backend, one_card) {
-        // **Gemma 4 31B drafts by default on AMD and on one NVIDIA card** (ADR-0016 amendment of 2026-12-07): its DFlash
+    } else if nvidia_hosts_gemma4_drafter(backend, one_card) {
+        // **Gemma 4 31B drafts by default on AMD (above) and on one NVIDIA card** (ADR-0016 amendment of 2026-12-07): its DFlash
         // drafter inside Gemma's program of the dense engine; the catalogue matches it to the 31B's classes alone, and the
         // serving default stays last, where its stock twin is found
         &[

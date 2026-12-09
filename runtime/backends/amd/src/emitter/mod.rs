@@ -70,6 +70,7 @@ mod attention_flash_wide_h12;
 mod attention_flash_wide_h6;
 mod attention_flash_wide_int4_keys_fp8_values;
 mod attention_flash_wide_q16;
+mod attention_flash_wide_q16_kv2;
 mod attention_flash_wide_q8;
 mod attention_fp8;
 mod attention_fp8_fold;
@@ -96,6 +97,7 @@ mod copy_list;
 mod delta_chunked;
 mod delta_rule;
 mod delta_rule_f16;
+mod delta_rule_sigmoid;
 mod delta_wmma;
 mod dflash_conv;
 mod dspine_finish;
@@ -243,7 +245,9 @@ mod mlx_affine_q8_gemm_f16_t32;
 mod moe_combine;
 mod moe_gather_half;
 mod moe_group;
+mod moe_group_e256;
 mod moe_route;
+mod moe_route_e256_shared;
 mod mx_activation_fp8;
 mod mx_activation_fp8_maximum;
 mod mx_quantize_half;
@@ -320,8 +324,10 @@ mod q8_quantize;
 mod rms_batched;
 mod rms_fp8;
 mod rms_row;
+mod rms_row_sigmoid;
 mod rms_row_wide;
 mod rms_rows;
+mod rms_rows_sigmoid;
 mod rms_sum;
 mod rotary_batched;
 mod rotary_batched_heads;
@@ -573,7 +579,9 @@ pub enum Instruction {
     AttentionDecodeMha128Program,
     AttentionDecodeRowsMha128Program,
     MoeRouteProgram,
+    MoeRouteE256SharedProgram,
     MoeGroupProgram,
+    MoeGroupE256Program,
     MoeGatherHalfProgram,
     Q4GemmF16ExpertsProgram,
     Q6GemmF16ExpertsProgram,
@@ -581,6 +589,7 @@ pub enum Instruction {
     AttentionFlashWideH12Program,
     AttentionFlashWideQ8Program,
     AttentionFlashWideQ16Program,
+    AttentionFlashWideQ16Kv2Program,
     AttentionFlashWideH6Program,
     AttentionWideGridProgram,
     AttentionFlashWideGridProgram,
@@ -642,6 +651,7 @@ pub enum Instruction {
     KvAppendFp8R512Program,
     KvAppendFp8R256Program,
     DeltaRuleProgram,
+    DeltaRuleSigmoidProgram,
     DeltaRuleF16Program,
     ConvCausalProgram,
     RotaryPartialProgram,
@@ -654,7 +664,9 @@ pub enum Instruction {
     RotaryInt4Program,
     L2RowProgram,
     RmsRowProgram,
+    RmsRowSigmoidProgram,
     RmsRowsProgram,
+    RmsRowsSigmoidProgram,
     RmsRowWideProgram,
     Q8GemmF16Program,
     Q4GemvRowsProgram,
@@ -1803,9 +1815,21 @@ pub struct RmsRowsKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
+/// The rows RMS normalization whose gate is the logistic alone (Qwen4-35B-A3B's recurrence output gate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RmsRowsSigmoidKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmsRowKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The one-row RMS normalization whose gate is the logistic alone (Qwen4-35B-A3B's recurrence output gate).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RmsRowSigmoidKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -1844,6 +1868,12 @@ pub struct ConvCausalKernelIr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaRuleKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The gated delta rule whose carried output gate is the logistic alone (Qwen4-35B-A3B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaRuleSigmoidKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -1938,10 +1968,22 @@ pub struct MoeRouteKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
+/// The qwen4exp router (ADR-0068): 256 experts' logits, the top eight renormalised and the shared expert's gate logit beside them, one workgroup a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeRouteE256SharedKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
 
 /// The counting sort of a pass's (row, slot) pairs by expert into sixteen-row tiles (ADR-0066).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeGroupKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The qwen4exp counting sort of a pass's pairs over 256 experts (ADR-0068), one lane an expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeGroupE256KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -2037,6 +2079,12 @@ pub struct AttentionFlashWideQ8KernelIr {
 /// heads, four query heads to a key head. The twenty-four-head program's arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionFlashWideQ16KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// Qwen4-35B-A3B's prompt attention: sixteen heads of two hundred and fifty-six over two key heads, eight query heads to a key head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionFlashWideQ16Kv2KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -4631,6 +4679,20 @@ impl RmsRowsKernelIr {
         bytes
     }
 }
+impl RmsRowsSigmoidKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 72,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.rmsrows.sigmo");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 
 impl RmsRowKernelIr {
     pub const V1: Self = Self {
@@ -4647,6 +4709,26 @@ impl RmsRowKernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"gfx1201-rmsrow16");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl RmsRowSigmoidKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        // the two words at `0x48` name the tile the half form goes to, since `TF-P02-063`; the two
+        // addresses at `0x50` and the row count at `0x60` name the partials of an exchange the
+        // normalization adds to the row first, when it is handed them (ADR-0048); the word at
+        // `0x68` folds the MXFP4 activation quantization into the half form (TF-P02-095 S17), or
+        // the E4M3 one, whose codes form names its tile and scales at `0x70` and `0x78` (TF-P02-104
+        // S2-2b)
+        kernarg_bytes: 128,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.rmsrow.sigmoi");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -4747,6 +4829,23 @@ impl DeltaRuleKernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"gfx1201-deltarul");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl DeltaRuleSigmoidKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 128,
+        // a hundred and thirty-six bytes of arguments, then the row fold of `TF-P02-066` at a hundred
+        // and forty-four: a table, a shift and a row count; then the convolution and tile words of
+        // TF-P02-095 S22 at a hundred and sixty
+        kernarg_bytes: 192,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.deltarul.sigm");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -4940,6 +5039,20 @@ impl MoeRouteKernelIr {
         bytes
     }
 }
+impl MoeRouteE256SharedKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 512,
+        kernarg_bytes: 56,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.moe.route256\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 
 impl MoeGroupKernelIr {
     pub const V1: Self = Self {
@@ -4950,6 +5063,20 @@ impl MoeGroupKernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.moe.group\0\0\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl MoeGroupE256KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 48,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.moe.group256\0");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -5141,6 +5268,20 @@ impl AttentionFlashWideQ16KernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.attn.fw256q16");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl AttentionFlashWideQ16Kv2KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 32,
+        kernarg_bytes: 64,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.attn.fw256q2\0");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -6971,8 +7112,16 @@ impl Emitter {
                 output.extend_from_slice(&moe_route::program());
                 return Ok(());
             }
+            Instruction::MoeRouteE256SharedProgram => {
+                output.extend_from_slice(&moe_route_e256_shared::program());
+                return Ok(());
+            }
             Instruction::MoeGroupProgram => {
                 output.extend_from_slice(&moe_group::program());
+                return Ok(());
+            }
+            Instruction::MoeGroupE256Program => {
+                output.extend_from_slice(&moe_group_e256::program());
                 return Ok(());
             }
             Instruction::MoeGatherHalfProgram => {
@@ -7025,6 +7174,10 @@ impl Emitter {
             }
             Instruction::AttentionFlashWideQ16Program => {
                 output.extend_from_slice(&attention_flash_wide_q16::program());
+                return Ok(());
+            }
+            Instruction::AttentionFlashWideQ16Kv2Program => {
+                output.extend_from_slice(&attention_flash_wide_q16_kv2::program());
                 return Ok(());
             }
             Instruction::AttentionFlashH4Program => {
@@ -7511,8 +7664,16 @@ impl Emitter {
                 output.extend_from_slice(&rms_row::program());
                 return Ok(());
             }
+            Instruction::RmsRowSigmoidProgram => {
+                output.extend_from_slice(&rms_row_sigmoid::program());
+                return Ok(());
+            }
             Instruction::RmsRowsProgram => {
                 output.extend_from_slice(&rms_rows::program());
+                return Ok(());
+            }
+            Instruction::RmsRowsSigmoidProgram => {
+                output.extend_from_slice(&rms_rows_sigmoid::program());
                 return Ok(());
             }
             Instruction::RmsRowWideProgram => {
@@ -7875,6 +8036,10 @@ impl Emitter {
             }
             Instruction::DeltaRuleProgram => {
                 output.extend_from_slice(&delta_rule::program());
+                return Ok(());
+            }
+            Instruction::DeltaRuleSigmoidProgram => {
+                output.extend_from_slice(&delta_rule_sigmoid::program());
                 return Ok(());
             }
             Instruction::DeltaRuleF16Program => {
@@ -8524,9 +8689,15 @@ impl Emitter {
     pub fn emit_moe_route(self) -> Result<NativeModule, EmitterError> {
         object::build_moe_route(self)
     }
+    pub fn emit_moe_route_e256_shared(self) -> Result<NativeModule, EmitterError> {
+        object::build_moe_route_e256_shared(self)
+    }
 
     pub fn emit_moe_group(self) -> Result<NativeModule, EmitterError> {
         object::build_moe_group(self)
+    }
+    pub fn emit_moe_group_e256(self) -> Result<NativeModule, EmitterError> {
+        object::build_moe_group_e256(self)
     }
 
     pub fn emit_moe_gather_half(self) -> Result<NativeModule, EmitterError> {
@@ -8580,6 +8751,9 @@ impl Emitter {
     }
     pub fn emit_attention_flash_wide_q16(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_wide_q16(self)
+    }
+    pub fn emit_attention_flash_wide_q16_kv2(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_flash_wide_q16_kv2(self)
     }
     pub fn emit_attention_flash_wide_h12(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_flash_wide_h12(self)
@@ -9080,10 +9254,16 @@ impl Emitter {
     pub fn emit_rms_row(self) -> Result<NativeModule, EmitterError> {
         object::build_rms_row(self)
     }
+    pub fn emit_rms_row_sigmoid(self) -> Result<NativeModule, EmitterError> {
+        object::build_rms_row_sigmoid(self)
+    }
 
     /// Several narrow rows a workgroup of the weighted normalization (TF-P02-095 S18).
     pub fn emit_rms_rows(self) -> Result<NativeModule, EmitterError> {
         object::build_rms_rows(self)
+    }
+    pub fn emit_rms_rows_sigmoid(self) -> Result<NativeModule, EmitterError> {
+        object::build_rms_rows_sigmoid(self)
     }
 
     pub fn emit_rms_row_wide(self) -> Result<NativeModule, EmitterError> {
@@ -9546,6 +9726,9 @@ impl Emitter {
 
     pub fn emit_delta_rule(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_rule(self)
+    }
+    pub fn emit_delta_rule_sigmoid(self) -> Result<NativeModule, EmitterError> {
+        object::build_delta_rule_sigmoid(self)
     }
 
     pub fn emit_attention_wide(self) -> Result<NativeModule, EmitterError> {
@@ -10157,9 +10340,15 @@ fn attention_decode_rows_mha128_program() -> [Instruction; 1] {
 fn moe_route_program() -> [Instruction; 1] {
     [Instruction::MoeRouteProgram]
 }
+fn moe_route_e256_shared_program() -> [Instruction; 1] {
+    [Instruction::MoeRouteE256SharedProgram]
+}
 
 fn moe_group_program() -> [Instruction; 1] {
     [Instruction::MoeGroupProgram]
+}
+fn moe_group_e256_program() -> [Instruction; 1] {
+    [Instruction::MoeGroupE256Program]
 }
 
 fn moe_gather_half_program() -> [Instruction; 1] {
@@ -10205,6 +10394,9 @@ fn attention_flash_wide_q8_program() -> [Instruction; 1] {
 }
 fn attention_flash_wide_q16_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashWideQ16Program]
+}
+fn attention_flash_wide_q16_kv2_program() -> [Instruction; 1] {
+    [Instruction::AttentionFlashWideQ16Kv2Program]
 }
 fn attention_flash_wide_h12_program() -> [Instruction; 1] {
     [Instruction::AttentionFlashWideH12Program]
@@ -10646,9 +10838,15 @@ fn q8_gemm_f16_program() -> [Instruction; 1] {
 fn rms_row_program() -> [Instruction; 1] {
     [Instruction::RmsRowProgram]
 }
+fn rms_row_sigmoid_program() -> [Instruction; 1] {
+    [Instruction::RmsRowSigmoidProgram]
+}
 
 fn rms_rows_program() -> [Instruction; 1] {
     [Instruction::RmsRowsProgram]
+}
+fn rms_rows_sigmoid_program() -> [Instruction; 1] {
+    [Instruction::RmsRowsSigmoidProgram]
 }
 
 fn rms_row_wide_program() -> [Instruction; 1] {
@@ -11009,6 +11207,9 @@ fn conv_causal_program() -> [Instruction; 1] {
 
 fn delta_rule_program() -> [Instruction; 1] {
     [Instruction::DeltaRuleProgram]
+}
+fn delta_rule_sigmoid_program() -> [Instruction; 1] {
+    [Instruction::DeltaRuleSigmoidProgram]
 }
 
 fn delta_rule_f16_program() -> [Instruction; 1] {

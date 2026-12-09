@@ -2644,6 +2644,35 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
+    // Gemma 4's drafter's contexts: the dense engine on one card
+    fn drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
+        match self {
+            Self::Dense(engine) => StepEngine::drafter_contexts_wanted(&**engine, promised),
+            _ => 0,
+        }
+    }
+
+    fn back_drafter_contexts(&mut self, promised: &[usize]) -> bool {
+        match self {
+            Self::Dense(engine) => StepEngine::back_drafter_contexts(&mut **engine, promised),
+            _ => true,
+        }
+    }
+
+    fn drafter_spare_context_bytes(&self) -> u64 {
+        match self {
+            Self::Dense(engine) => StepEngine::drafter_spare_context_bytes(&**engine),
+            _ => 0,
+        }
+    }
+
+    fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
+        match self {
+            Self::Dense(engine) => StepEngine::give_back_drafter_contexts(&mut **engine),
+            _ => Ok(0),
+        }
+    }
+
     // a tensor group's and a span's rings are counted at attach: no spare records of `P`
     fn dflash_spare_ring_bytes(&self) -> u64 {
         match self {

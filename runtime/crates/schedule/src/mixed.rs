@@ -162,6 +162,10 @@ pub struct MixedPlan {
     pub vector_values: Vec<f32>,
     /// Every weights-span record, in manifest order. See [`ArenaSource`].
     pub arena_sources: Vec<ArenaSource>,
+    /// **The routed-stream part** (schedule class 5, [`crate::stream::stream_plan`]): the gated residual reads, the
+    /// shared expert, the n-gram layer, the final mixer and where each tensor of the file lands. `None` on every other
+    /// plan.
+    pub stream: Option<Box<crate::stream::StreamParts>>,
 }
 
 /// A mixed layer's optional plane: present for the roles that layer kind carries, absent otherwise.
@@ -624,6 +628,7 @@ fn plan_of(
         arena_bytes,
         vector_values,
         arena_sources,
+        stream: None,
     })
 }
 
@@ -909,6 +914,7 @@ pub fn routed_plan(
         arena_bytes,
         vector_values,
         arena_sources,
+        stream: None,
     })
 }
 

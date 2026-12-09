@@ -2770,6 +2770,12 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// trait opt out of the rule silently; the cross-process member's did): every executor and every wrapper says it.
     fn open_request(&mut self, slot: RequestSlotId, drafts: bool);
 
+    /// **Tells the executor that the request on `slot` drafts no more** (the gate let it go, 2026-12-09): from here it
+    /// is a request that does not draft, as [`Self::open_request`] with `drafts` false would have opened it, so on a
+    /// model whose seats cannot rewind it may ride the chained greedy step. The default keeps the seat as it was
+    /// opened, which only leaves it off the chain.
+    fn stop_drafting(&mut self, _slot: RequestSlotId) {}
+
     /// **Whether `slot`'s device state stands past what its request knows**: a chained greedy step
     /// of a seat that cannot rewind is in flight or adopted and not yet taken (ABI 44 group 41).
     /// Such a seat is described as resident at the step too when the step is its request's last
@@ -11715,6 +11721,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
     }
 
+    fn stop_drafting(&mut self, slot: RequestSlotId) {
+        if let Some(plain) = self.plain_seats.get_mut(slot.get() as usize) {
+            *plain = true;
+        }
+    }
+
     fn take_ahead(&mut self, slot: RequestSlotId) -> Option<BatchedStep> {
         if self.rewinds {
             return None;
@@ -13631,6 +13643,9 @@ pub struct SpeculationCounts {
     /// **Seat-rounds the table road held a seat to a plain step** ([`SpeculationTally::table_cut`]): a measured seat
     /// whose verify rows return less than [`TABLE_CUT_WORTH`] of a token each.
     pub gate_table_plain: u64,
+    /// **Seats the gate let go** ([`SEAT_LET_GO_ROUNDS`] rounds in a row with no draft even at uncalibrated prices):
+    /// they draft nothing more and stop feeding the drafter.
+    pub gate_let_go: u64,
     /// Asks the drafter answered with no proposal (its context unknown for the seat, or the AMD ring pool dry:
     /// the seat has no ring). Those requests draft by prompt lookup.
     pub drafter_empty: u64,
@@ -13676,6 +13691,7 @@ impl SpeculationCounts {
             gate_table_plain: self
                 .gate_table_plain
                 .saturating_sub(earlier.gate_table_plain),
+            gate_let_go: self.gate_let_go.saturating_sub(earlier.gate_let_go),
             drafter_empty: self.drafter_empty.saturating_sub(earlier.drafter_empty),
             lanes: self.lanes,
             lane_limited_rounds: self
@@ -13805,6 +13821,15 @@ pub(crate) struct SpeculationTally {
     gate_table: std::cell::Cell<u64>,
     /// Seat-rounds the table road held a seat to a plain step ([`Self::table_cut`]).
     gate_table_plain: std::cell::Cell<u64>,
+    /// **Gate rounds in a row each seat was given no draft even at uncalibrated prices** ([`Self::note_budgets`]): at
+    /// [`SEAT_LET_GO_ROUNDS`] the seat is let go.
+    seat_plain_rounds: RefCell<std::collections::HashMap<RequestSlotId, u32>>,
+    /// **The seats let go** ([`Self::note_budgets`]): drafting does not pay for them at the load they run at, so they
+    /// draft nothing more for the rest of their requests, no probe asks their drafter, and the drafter stops being fed
+    /// their rows (the backend's idle rule, `tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`).
+    seats_let_go: RefCell<std::collections::HashSet<RequestSlotId>>,
+    /// Seats let go since the start.
+    gate_let_go: std::cell::Cell<u64>,
     /// **The seats the table road holds to a plain step in the round being gathered** ([`Self::table_cut`]),
     /// cleared with every new round.
     table_plain_now: RefCell<std::collections::HashSet<RequestSlotId>>,
@@ -13890,6 +13915,12 @@ impl LiveSeat {
         if let Ok(mut seats) = tally.table_held_plain.try_borrow_mut() {
             seats.remove(&slot);
         }
+        if let Ok(mut seats) = tally.seat_plain_rounds.try_borrow_mut() {
+            seats.remove(&slot);
+        }
+        if let Ok(mut seats) = tally.seats_let_go.try_borrow_mut() {
+            seats.remove(&slot);
+        }
         if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
             if speculates {
                 drafting.insert(slot);
@@ -13911,6 +13942,12 @@ impl Drop for LiveSeat {
             seats.remove(&self.1);
         }
         if let Ok(mut seats) = self.0.table_held_plain.try_borrow_mut() {
+            seats.remove(&self.1);
+        }
+        if let Ok(mut seats) = self.0.seat_plain_rounds.try_borrow_mut() {
+            seats.remove(&self.1);
+        }
+        if let Ok(mut seats) = self.0.seats_let_go.try_borrow_mut() {
             seats.remove(&self.1);
         }
         if let Ok(mut drafting) = self.0.drafting_seats.try_borrow_mut() {
@@ -13941,6 +13978,7 @@ impl SpeculationTally {
             gate_flips: self.gate_flips.get(),
             gate_table_rounds: self.gate_table.get(),
             gate_table_plain: self.gate_table_plain.get(),
+            gate_let_go: self.gate_let_go.get(),
             lanes: self.lanes.get(),
             lane_limited_rounds: self.lane_limited.get(),
             lane_cuts: self.lane_cuts.get(),
@@ -14211,6 +14249,47 @@ impl SpeculationTally {
         plain
     }
 
+    /// **What the gate's uncalibrated budget gave each seat of a round** (`raw[i]` for `seats[i]`): a drafting seat
+    /// given nothing for [`SEAT_LET_GO_ROUNDS`] gate rounds in a row is let go ([`Self::let_go`]); a seat given a draft
+    /// starts the count again.
+    fn note_budgets(&self, seats: &[RequestSlotId], raw: &[usize]) -> Vec<RequestSlotId> {
+        let mut let_go = Vec::new();
+        let (Ok(mut rounds), Ok(mut gone), Ok(mut drafting)) = (
+            self.seat_plain_rounds.try_borrow_mut(),
+            self.seats_let_go.try_borrow_mut(),
+            self.drafting_seats.try_borrow_mut(),
+        ) else {
+            return let_go;
+        };
+        for (slot, length) in seats.iter().zip(raw) {
+            if gone.contains(slot) || !drafting.contains(slot) {
+                continue;
+            }
+            if *length > 0 {
+                rounds.remove(slot);
+                continue;
+            }
+            let held = rounds.entry(*slot).or_insert(0);
+            *held += 1;
+            if *held >= SEAT_LET_GO_ROUNDS {
+                rounds.remove(slot);
+                drafting.remove(slot);
+                gone.insert(*slot);
+                let_go.push(*slot);
+                self.gate_let_go
+                    .set(self.gate_let_go.get().saturating_add(1));
+            }
+        }
+        let_go
+    }
+
+    /// **Whether `slot` was let go** ([`Self::note_budgets`]): it drafts nothing more in its request.
+    fn let_go(&self, slot: RequestSlotId) -> bool {
+        self.seats_let_go
+            .try_borrow()
+            .is_ok_and(|gone| gone.contains(&slot))
+    }
+
     /// Whether the table road holds `slot` to a plain step in the round being gathered ([`Self::table_cut`]).
     fn table_plain(&self, slot: RequestSlotId) -> bool {
         self.table_plain_now
@@ -14404,6 +14483,15 @@ const TABLE_UNPRICED_PLAIN_MOST: u32 = 2;
 /// gives another backend a table revisits this counter** (count every round the seat rides plain, read at the
 /// driver). A starting figure.
 const TABLE_PROBE_ROUNDS: u32 = 16;
+
+/// **Gate rounds in a row with no draft at uncalibrated prices after which a seat is let go**
+/// ([`SpeculationTally::note_budgets`], 2026-12-09): it drafts nothing more in its request, no probe asks its drafter, and
+/// the backend stops feeding the drafter its rows after its own idle passes
+/// (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`). vLLM's DSpark runs its drafter every step whatever the
+/// budget; here a seat that does not pay at the load it runs at costs a plain step and no more. **Eight**: the count is
+/// of the gate's own rounds at uncalibrated prices (a chained round is not one, so at 32 clients on one R9700 32 of them
+/// were about 75 steps, and the drafter was fed for a third of a 256-token answer before it let the seats go).
+const SEAT_LET_GO_ROUNDS: u32 = 8;
 
 /// **How fast a seat's proposal yield forgets with each allowed draft** ([`SpeculationTally::yield_of`]): ten asks
 /// outweigh what came before them, so a seat whose drafter gets its ring back is priced as drafting again within a
@@ -14985,14 +15073,20 @@ pub fn multi_token_runs(runs: &[DraftRun]) -> usize {
     tenta_schedule::planner::multi_token_runs(runs.iter().map(|run| run.tokens.len()))
 }
 
-/// **`runs` with at most `lanes` runs of more than one token** ([`tenta_schedule::planner::lane_prefix`] over the runs'
-/// lengths). What the runtime offers again when a round outnumbered the backend's verify lanes; the runs past it take their
-/// own steps.
+/// **`runs` with at most `lanes` runs of more than one token** ([`tenta_schedule::planner::lane_cut`] over the runs'
+/// lengths): every run, the drafted runs past the first `lanes` cut to their first token. What the runtime offers again
+/// when a round outnumbered the backend's verify lanes or its records; the cut runs step plain in the same pass.
 #[must_use]
-pub fn lane_prefix(runs: &[DraftRun], lanes: usize) -> &[DraftRun] {
-    let length =
-        tenta_schedule::planner::lane_prefix(runs.iter().map(|run| run.tokens.len()), lanes);
-    runs.get(..length).unwrap_or(runs)
+pub fn lane_cut(runs: &[DraftRun], lanes: usize) -> Vec<DraftRun> {
+    let lengths = tenta_schedule::planner::lane_cut(runs.iter().map(|run| run.tokens.len()), lanes);
+    runs.iter()
+        .zip(lengths)
+        .map(|(run, length)| DraftRun {
+            slot: run.slot,
+            position: run.position,
+            tokens: run.tokens.get(..length).unwrap_or(&run.tokens).to_vec(),
+        })
+        .collect()
 }
 
 /// [`ModelStepExecutor::drafter_seat_room`]'s answer.
@@ -16508,8 +16602,9 @@ impl ExecutorBackend {
         // A card's width table decides a lone request's length alone only while no prompt waits for
         // its round; with prompts waiting the request's own price counts them (as the round gate's).
         let lone_beside_prompts = live <= 1 && speculation.tally.prompts_waiting.get() > 0;
+        // (where the gate budgeted the round, a seat drafts what it was given, none a plain step)
         if speculation.verifies && fixed.is_some() && !lone_beside_prompts {
-            return limit;
+            return gate.map_or(limit, |gated| gated.min(limit));
         }
         if speculation.verifies {
             // **The round gate made the round a plain step** (TF-P02-130): what it serves against
@@ -16630,6 +16725,10 @@ impl ExecutorBackend {
                     .saturating_add(position)
                     .saturating_sub(1),
             ) {
+                break 'draft Vec::new();
+            }
+            // **a seat the gate let go drafts nothing more** ([`SpeculationTally::note_budgets`]): no ask feeds its drafter
+            if speculation.tally.let_go(self.slot) {
                 break 'draft Vec::new();
             }
             // **a seat steps plain where its round rides a prompt's call** (the ADR-0062 amendment of 2026-12-05): a draft
@@ -29533,9 +29632,9 @@ impl FlowRuntime for ExecutorFlowRuntime {
     ///
     /// **A round with more multi-token runs than the backend's verify lanes is cut, not failed**
     /// (ADR-0050 amendment of 2026-10-28): answered [`ServingRefusal::VerifyLanesFull`] before any
-    /// seat moved, it is offered again as its longest prefix with fewer such runs ([`lane_prefix`])
-    /// until one is taken or none is left; the runs past it take their own steps, as the runs of
-    /// any round the executor did not prepare do.
+    /// seat moved, it is offered again with fewer such runs ([`lane_cut`]: every run, the drafted runs past the
+    /// ones kept cut to their first token) until one is taken; a cut that keeps no drafted run is the plain round.
+    /// The seats whose drafts were cut step plain in the same pass and draft nothing more this round.
     fn prepare_verify_batch(&self, runs: &[DraftRun]) -> ServingResult<usize> {
         if !self.batching || runs.len() < 2 {
             return Ok(0);
@@ -29551,7 +29650,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
         if let Some(tally) = &self.speculation {
             tally.plain_round.set(false);
         }
-        let mut offered = runs;
+        let mut offered: Vec<DraftRun> = runs.to_vec();
         // **A round refused for want of records is cut to the round that fits, in at most two cuts, or steps plain as
         // one batched step** (the 3090's lanes experiment of 2026-11-19: a round's first verify call answered
         // `records-short bytes=<N> need=lane` 5,468 times for 87 passes in 94.6 s. The loop took every first-call
@@ -29593,12 +29692,12 @@ impl FlowRuntime for ExecutorFlowRuntime {
             }
         };
         loop {
-            match executor.prepare_verify_batch(offered) {
+            match executor.prepare_verify_batch(&offered) {
                 Err(ServingRefusal::VerifyLanesFull { lanes }) => {
                     if let Some(tally) = &self.speculation {
                         SpeculationTally::add(&tally.lane_cuts, 1);
                     }
-                    let multi = multi_token_runs(offered);
+                    let multi = multi_token_runs(&offered);
                     let short = executor.verify_short();
                     let fewer = match short {
                         None => Some(lanes.min(multi.saturating_sub(1))),
@@ -29617,59 +29716,60 @@ impl FlowRuntime for ExecutorFlowRuntime {
                             fewer
                         }
                     };
-                    // **a cut for records that holds no draft is the plain round** (the review of 3f3b93e92: where
-                    // nothing fits and the round opens with two single-token runs, that prefix was offered as a
-                    // verify pass and every drafting seat then walked alone)
+                    // **a cut that holds no draft is the plain round** (the review of 3f3b93e92: where nothing fits, a
+                    // verify pass of plain runs is the plain batch the round steps as)
                     let cut = fewer
-                        .map(|fewer| lane_prefix(offered, fewer))
-                        .filter(|cut| short.is_none() || multi_token_runs(cut) > 0);
-                    match cut {
-                        Some(cut) if cut.len() < offered.len() && cut.len() >= 2 => {
-                            said(short, multi, "cut", multi_token_runs(cut));
-                            offered = cut;
-                        }
-                        _ => {
-                            if short.is_some() {
-                                said(short, multi, "plain-round", 0);
-                                plain_round(&self.speculation);
-                            }
-                            return Ok(0);
-                        }
+                        .map(|fewer| lane_cut(&offered, fewer))
+                        .filter(|cut| multi_token_runs(cut) > 0 && multi_token_runs(cut) < multi);
+                    if let Some(cut) = cut {
+                        said(short, multi, "cut", multi_token_runs(&cut));
+                        offered = cut;
+                    } else {
+                        said(short, multi, "plain-round", 0);
+                        plain_round(&self.speculation);
+                        return Ok(0);
                     }
                 }
                 // a backend that sizes no lanes took no part of the round, its one call refused: where its record says
                 // how many runs the budget cannot back (AMD's `shadows_short=`), the round without them is offered,
                 // once; else the round is plain
                 Ok(0) if executor.verify_short().is_some() => {
-                    let multi = multi_token_runs(offered);
+                    let multi = multi_token_runs(&offered);
                     let cut = executor
                         .verify_short()
                         .and_then(|short| short.runs)
                         .filter(|_| records_cuts == 0)
-                        .map(|runs| lane_prefix(offered, multi.saturating_sub(runs)))
-                        .filter(|cut| {
-                            cut.len() < offered.len() && cut.len() >= 2 && multi_token_runs(cut) > 0
-                        });
-                    match cut {
-                        Some(cut) => {
-                            said(executor.verify_short(), multi, "cut", multi_token_runs(cut));
-                            records_cuts = RECORDS_CUTS_MOST;
-                            offered = cut;
-                        }
-                        None => {
-                            said(executor.verify_short(), multi, "plain-round", 0);
-                            plain_round(&self.speculation);
-                            return Ok(0);
-                        }
+                        .map(|runs| lane_cut(&offered, multi.saturating_sub(runs)))
+                        .filter(|cut| multi_token_runs(cut) > 0 && multi_token_runs(cut) < multi);
+                    if let Some(cut) = cut {
+                        said(
+                            executor.verify_short(),
+                            multi,
+                            "cut",
+                            multi_token_runs(&cut),
+                        );
+                        records_cuts = RECORDS_CUTS_MOST;
+                        offered = cut;
+                    } else {
+                        said(executor.verify_short(), multi, "plain-round", 0);
+                        plain_round(&self.speculation);
+                        return Ok(0);
                     }
                 }
                 answer => {
-                    // a cut for records ran: the runs past it draft nothing this round and ask no verify alone
-                    if records_cuts > 0
-                        && answer.is_ok()
+                    // a cut ran: the runs whose drafts it cut draft nothing more this round and step plain in its pass
+                    if answer.is_ok()
                         && let Some(tally) = &self.speculation
                     {
-                        tally.mark_plain(runs.get(offered.len()..).unwrap_or_default());
+                        let cut: Vec<DraftRun> = runs
+                            .iter()
+                            .zip(&offered)
+                            .filter(|(run, kept)| kept.tokens.len() < run.tokens.len())
+                            .map(|(run, _)| run.clone())
+                            .collect();
+                        if !cut.is_empty() {
+                            tally.mark_plain(&cut);
+                        }
                     }
                     return answer;
                 }
@@ -29944,17 +30044,31 @@ impl ExecutorFlowRuntime {
             }
             return None;
         }
-        if tally
-            .table_draft_length(tally.live.get().max(seats.len()))
-            .is_some()
-            && tally.prompts_waiting.get() == 0
-        {
+        // **A round the card's width table shapes is budgeted as every other round, once the executor prices it**
+        // (adaptive verification, 2026-12-09, vLLM's DSpark `adaptive_verification.py`): the table gives each seat's
+        // widest draft, and the round's draft budget is the one of the most expected tokens a second at the measured
+        // plain and verify prices, a budget of zero a plain round. Before a price at this seat count the table decides
+        // alone ([`SpeculationTally::table_cut`]), which measures it.
+        let table_width = if tally.prompts_waiting.get() == 0 {
+            tally.table_draft_length(tally.live.get().max(seats.len()))
+        } else {
+            None
+        };
+        if table_width.is_some() {
             tally
                 .gate_table
                 .set(tally.gate_table.get().saturating_add(1));
-            // the table decides the width of a seat that pays; a measured seat whose rows do not pay steps plain
-            tally.table_cut(seats, table_prices());
-            return None;
+            let priced = self.executor.try_borrow().is_ok_and(|executor| {
+                executor.verifies_rows()
+                    && executor
+                        .round_prices(seats.len())
+                        .is_some_and(|prices| !prices.verify.is_empty())
+            });
+            if !priced {
+                // the table decides the width of a seat that pays; a measured seat whose rows do not pay steps plain
+                tally.table_cut(seats, table_prices());
+                return None;
+            }
         }
         let (prices, next_dispatch, plain_stale) = {
             let executor = self.executor.try_borrow().ok()?;
@@ -30018,13 +30132,16 @@ impl ExecutorFlowRuntime {
         } else {
             SPECULATION_MAX_DRAFT
         };
-        let limit = round_share(
-            shaped_pass_rows(drafter, live, widest, calls),
-            live,
-            widest,
-            calls,
-        )
-        .min(most);
+        let limit = table_width
+            .unwrap_or_else(|| {
+                round_share(
+                    shaped_pass_rows(drafter, live, widest, calls),
+                    live,
+                    widest,
+                    calls,
+                )
+            })
+            .min(most);
         // A seat that holds no verify lane this round drafts nothing in it, so the gate prices it
         // as one whose drafts are never accepted.
         // **and each seat's drafts by how often it proposes any** ([`SpeculationTally::yield_of`]): a seat on prompt
@@ -30101,6 +30218,33 @@ impl ExecutorFlowRuntime {
                         (tally.gate_remeasure_backoff.get().max(1) * 2)
                             .min(GATE_REMEASURE_BACKOFF_MOST),
                     );
+                }
+            }
+        }
+        // **A seat the gate gives no draft even at uncalibrated prices, round after round, is let go**
+        // ([`SpeculationTally::note_budgets`]): its drafter stops being fed its rows.
+        let raw_lengths = if remeasure {
+            None
+        } else {
+            Some(
+                round_draft_choice(
+                    (&rates, &yields),
+                    limit,
+                    widest.saturating_mul(calls),
+                    &prices,
+                    (tally.gate_drafting.get(), tally.prompts_waiting.get()),
+                    1.0,
+                )
+                .0,
+            )
+        };
+        if !refreshing {
+            let let_go = tally.note_budgets(seats, raw_lengths.as_deref().unwrap_or(&lengths));
+            if !let_go.is_empty()
+                && let Ok(mut executor) = self.executor.try_borrow_mut()
+            {
+                for slot in let_go {
+                    executor.stop_drafting(slot);
                 }
             }
         }
@@ -30221,6 +30365,13 @@ impl ExecutorFlowRuntime {
             &tally.gate_plain
         };
         counter.set(counter.get().saturating_add(1));
+        // **A table round where the budget drafts every seat is left to the table**: each seat drafts its own priced
+        // width, as before the budget, and the budget's lengths stand only in a round where it holds some seats plain
+        // (one R9700, eight clients, DSpine: the budget's lengths in every round served 192 to 201 tok/s against the
+        // table's 216 to 218, 243 verify rounds against 212 for the same tokens).
+        if table_width.is_some() && lengths.iter().all(|length| *length > 0) {
+            return None;
+        }
         Some(seats.iter().copied().zip(lengths).collect())
     }
 }
@@ -30711,6 +30862,51 @@ mod adaptive_draft_tests {
     ///
     /// **Mutations.** Cut by the yield alone: the seat proposes, so it is never held plain. Cut before the trials.
     /// No probe.
+    /// **A drafting seat the gate's uncalibrated budget gives nothing for [`super::SEAT_LET_GO_ROUNDS`] rounds in a row
+    /// is let go, and only it** ([`super::SpeculationTally::note_budgets`]): a draft starts its count again, a seat that
+    /// does not speculate is never counted, and a let-go seat no longer speculates (the gate prices it as drafting
+    /// nothing) until its request ends.
+    ///
+    /// **Mutations.** Let go at the first plain round; a draft that does not reset the count; a non-drafting seat
+    /// counted; a let-go seat still in the drafting set.
+    #[test]
+    fn a_seat_given_no_draft_round_after_round_is_let_go() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        let seats = [
+            RequestSlotId::new(0),
+            RequestSlotId::new(1),
+            RequestSlotId::new(2),
+        ];
+        if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
+            drafting.insert(seats[0]);
+            drafting.insert(seats[1]);
+        }
+        // seat 0 is never given a draft; seat 1 is given one halfway; seat 2 does not speculate
+        for round in 1..super::SEAT_LET_GO_ROUNDS {
+            let one = usize::from(round == super::SEAT_LET_GO_ROUNDS / 2);
+            tally.note_budgets(&seats, &[0, one, 0]);
+            assert!(!tally.let_go(seats[0]), "let go after {round} rounds");
+        }
+        tally.note_budgets(&seats, &[0, 0, 0]);
+        assert!(tally.let_go(seats[0]), "held plain the whole count");
+        assert!(
+            !tally.let_go(seats[1]),
+            "a draft did not start the count again"
+        );
+        assert!(!tally.let_go(seats[2]), "a seat that does not speculate");
+        assert_eq!(tally.counts().gate_let_go, 1);
+        assert!(
+            !tally.draft_ready(&seats)[0].speculates,
+            "a let-go seat is priced as drafting"
+        );
+        for _ in 0..super::SEAT_LET_GO_ROUNDS {
+            tally.note_budgets(&seats, &[0, 0, 0]);
+        }
+        assert!(tally.let_go(seats[1]));
+        assert_eq!(tally.counts().gate_let_go, 2, "a seat let go twice");
+    }
+
     #[test]
     fn a_seat_whose_verify_rows_do_not_pay_steps_plain_on_the_table_road() {
         use tenta_executor::slot::RequestSlotId;

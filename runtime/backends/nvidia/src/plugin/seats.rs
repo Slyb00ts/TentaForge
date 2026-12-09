@@ -300,8 +300,7 @@ impl NvidiaSeatPool {
     }
 
     /// **The prompt words `seat` may be seated at now, widest first** (`SeatLanes::seating_words`): every offered word for
-    /// a seat with no promise and no block while no other seat holds a promise, the floor for one seated beside another
-    /// request and for a warm seat, none for a seat whose request holds a promise.
+    /// a seat with no promise and no block, the floor for a warm seat, none for a seat whose request holds a promise.
     ///
     /// # Errors
     /// A seat outside the workspace.
@@ -716,6 +715,20 @@ impl NvidiaSeatPool {
     /// The blocks `seat` was promised ([`Self::reserve`]), zero for none.
     pub(crate) fn promised_blocks(&self, seat: usize) -> usize {
         self.promised.get(seat).copied().unwrap_or(0)
+    }
+
+    /// **The positions each seat is promised** (its first lane's granted promise, zero for none), in seat order: what a
+    /// drafter's contexts are promised with.
+    pub(crate) fn promised_positions(&self) -> Vec<usize> {
+        (0..self.seats())
+            .map(|seat| {
+                self.pool
+                    .granted
+                    .get(self.pool.lanes.region(seat, 0))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .collect()
     }
 
     /// **One past the highest block any seat or prefix handle holds now**: the pool's live top.

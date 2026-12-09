@@ -34,6 +34,10 @@ pub const DRAFT_BLOCK: usize = 16;
 pub const GEMMA4_DRAFT_POSITIONS: usize = 65_536;
 /// Requests one draft pass carries at most.
 pub const DRAFT_REQUESTS: usize = 8;
+/// **The blocks one extent of the context pool holds where it is backed as records of `P`** (the coordinator's design of
+/// 2026-12-08, [`DraftContexts::back_in_extents`]): one 2 MiB allocation granule of a layer's keys, 64 blocks of 16 rows
+/// of 1,024 halves, so an extent over Gemma 4 31B's five layers' keys and values is 20 MiB, 1,024 positions.
+pub const CONTEXT_EXTENT_BLOCKS: usize = 64;
 
 /// **The steps since a seat's last draft ask, for a seat that never asked one** (a new seat, or one let go): a block, so it
 /// chains from its first step. It stood at zero, which read every new seat as one that had just drafted: on the 31B's pair
@@ -45,6 +49,54 @@ pub const NEVER_ASKED: usize = DRAFT_BLOCK;
 
 /// **Writes a row of the table to the device**: the byte offset of the row in the table, and its bytes.
 pub type RowWrite<'a> = dyn FnMut(usize, &[u8]) -> io::Result<()> + 'a;
+
+/// **Counted passes a seat may go without asking for a draft before it stops feeding its drafter** (TF-P02-021; shared by
+/// every drafter since 2026-12-09): a seat the host's gate holds plain asks nothing, and past this many counted passes
+/// its context is let go, so a pass carrying it appends nothing of it and a pass of such seats alone feeds the drafter
+/// nothing (the host lets a seat go after its own rounds, `tenta_serving`'s `SEAT_LET_GO_ROUNDS`, and asks it no more).
+///
+/// **What counts** ([`after_pass`]): +1 only for a pass that is not one seat's sequence and carries the seat as a one-row
+/// run, a decode step; prompt passes, single or packed, add nothing, nor does a pass the seat is not in.
+pub const DRAFTER_IDLE_PASSES: u32 = 32;
+
+/// **A seat's feed note**: whether it asked a draft since its last pass, whether it was drafting (it asked before the last
+/// pass), and the counted passes in a row it has not asked ([`after_pass`]).
+pub type FeedNote = (bool, bool, u32);
+
+/// **A seat's feed note after a pass carried `length` of its rows** (`sequence`: the pass is one seat's sequence): the ask
+/// cleared, drafting where it asked, and its idle passes counted again from zero where it asked, one more for a decode
+/// step, unchanged otherwise.
+#[must_use]
+pub const fn after_pass((asked, _, idle): FeedNote, length: usize, sequence: bool) -> FeedNote {
+    let idle = if asked {
+        0
+    } else if sequence || length != 1 {
+        idle
+    } else {
+        idle.saturating_add(1)
+    };
+    (false, asked, idle)
+}
+
+/// **Whether `seat` keeps feeding its drafter**: its context is known (`held`) and it has not gone
+/// [`DRAFTER_IDLE_PASSES`] counted passes without asking (`notes`); notes that name no seat yet count none idle.
+#[must_use]
+pub fn feeds_drafter(notes: &[FeedNote], seat: usize, held: Option<usize>) -> bool {
+    notes
+        .get(seat)
+        .is_none_or(|&(_, _, idle)| idle < DRAFTER_IDLE_PASSES)
+        && held.is_some()
+}
+
+/// **Notes in `notes` that `seat` asked a draft**, the notes cut for `seats` seats on the first.
+pub fn note_asked(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
+    if notes.len() != seats {
+        *notes = vec![(false, false, 0); seats];
+    }
+    if let Some((noted, _, _)) = notes.get_mut(seat) {
+        *noted = true;
+    }
+}
 
 /// **Whether a drafter shape is z-lab's Gemma 4 31B geometry the shared plan is cut for**: sixty-four heads of 128 over
 /// eight, a block of sixteen, sliding layers of radius 2,047 and full layers with no mask, no convolution and no selector.
@@ -242,6 +294,9 @@ pub struct DraftContexts {
     /// drafted within a block of steps takes no chained step.
     asking: Vec<bool>,
     since_ask: Vec<usize>,
+    /// **Each seat's feed note** ([`FeedNote`], [`Self::note_pass`]): a seat [`DRAFTER_IDLE_PASSES`] decode steps without
+    /// an ask is let go.
+    feed: Vec<FeedNote>,
     /// **The chained steps each seat took since its last ordinary step**: a seat whose context could draft breaks its chain
     /// once a block of them, so the host's gate may try its drafts again.
     chained: Vec<usize>,
@@ -280,6 +335,7 @@ impl DraftContexts {
             kept: vec![None; seats],
             asking: vec![false; seats],
             since_ask: vec![NEVER_ASKED; seats],
+            feed: vec![(false, false, 0); seats],
             chained: vec![0; seats],
             prefixes: HashMap::new(),
             published: 0,
@@ -446,6 +502,23 @@ impl DraftContexts {
         gone
     }
 
+    /// **A pass carried `runs`** (`(seat, rows)`, `sequence` one seat's sequence): each seat's feed note moves
+    /// ([`after_pass`]), and a seat that went [`DRAFTER_IDLE_PASSES`] decode steps without asking a draft is let go
+    /// ([`Self::let_go`]): the host's gate held it plain, so it appends nothing more and its blocks go back. Answers the
+    /// seats let go.
+    pub fn note_pass(&mut self, runs: &[(usize, usize)], sequence: bool) -> usize {
+        let mut idle = Vec::new();
+        for &(seat, rows) in runs {
+            if let Some(note) = self.feed.get_mut(seat) {
+                *note = after_pass(*note, rows, sequence);
+            }
+            if !feeds_drafter(&self.feed, seat, Some(0)) && !idle.contains(&seat) {
+                idle.push(seat);
+            }
+        }
+        self.let_go(&idle)
+    }
+
     /// The table's bytes, for the device's first copy.
     #[must_use]
     pub fn table_bytes(&self) -> Vec<u8> {
@@ -490,6 +563,7 @@ impl DraftContexts {
             put(&mut self.kept, seat, None);
             put(&mut self.asking, seat, false);
             put(&mut self.since_ask, seat, NEVER_ASKED);
+            put(&mut self.feed, seat, (false, false, 0));
             put(&mut self.chained, seat, 0);
             let _ = self.table.release(seat);
         }
@@ -775,6 +849,8 @@ impl DraftContexts {
             if let Some(asking) = self.asking.get_mut(seat) {
                 *asking = true;
             }
+            let seats = self.held.len();
+            note_asked(&mut self.feed, seats, seat);
             match self.kept.get_mut(seat).and_then(Option::take) {
                 Some(kept)
                     if kept.position == position
@@ -908,6 +984,35 @@ mod tests {
         contexts.expect_run(1, 23, &[9], None);
         let plan = contexts.plan_draft(&[(0, 23, 5)], 3, &mut write);
         assert_eq!(plan.drafting, vec![(0, 23, 5)]);
+    }
+
+    /// **A seat that goes [`DRAFTER_IDLE_PASSES`] decode steps without asking a draft is let go, and only it**: its prompt's
+    /// passes and multi-row runs count nothing, an ask starts its count again, and a seat that asks keeps its context.
+    ///
+    /// **Mutation caught:** prompt rows counted (a long prompt lets its seat go before its first draft), an ask that does
+    /// not reset the count, a let-go one pass early, or a seat that asked let go beside the idle one.
+    #[test]
+    fn a_seat_held_plain_past_the_idle_passes_is_let_go() {
+        let mut contexts = DraftContexts::new(2, 4096, 1024).unwrap();
+        let mut write = no_write();
+        for seat in 0..2 {
+            let runs = contexts.plan_append(&[(seat, 0, 23, 0)], &mut write);
+            contexts.appended(&runs);
+        }
+        for _ in 0..2 * DRAFTER_IDLE_PASSES {
+            assert_eq!(contexts.note_pass(&[(0, 64)], true), 0);
+            assert_eq!(contexts.note_pass(&[(0, 4), (1, 4)], false), 0);
+        }
+        for pass in 1..DRAFTER_IDLE_PASSES {
+            // seat 1 asks every other step
+            if pass % 2 == 0 {
+                let _ = contexts.plan_draft(&[(1, 23, 5)], 3, &mut write);
+            }
+            assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false), 0, "{pass}");
+        }
+        assert_eq!(contexts.note_pass(&[(0, 1), (1, 1)], false), 1);
+        assert_eq!(contexts.held(0), None, "the idle seat kept its context");
+        assert_eq!(contexts.held(1), Some(23), "the asking seat was let go");
     }
 
     /// **A pool backed in extents hands out no block past its backed extents, grows by whole extents and gives back only

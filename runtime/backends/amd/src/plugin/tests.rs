@@ -5369,9 +5369,9 @@ fn both_engines_are_handed_the_policys_weight_ask() {
     let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         flat.matches("self.weights_on_card()?").count(),
-        3,
-        "an engine is cut without the policy's weight ask, or with it twice (the dense, the mixed \
-         and the routed cut)"
+        4,
+        "an engine is cut without the policy's weight ask, or with it twice (the dense, the mixed, \
+         the routed and the routed-stream cut)"
     );
     assert!(
         flat.contains(
@@ -5408,7 +5408,7 @@ fn both_engines_are_handed_the_policys_weight_ask() {
     // pool could spend host memory, and a fixed `0` there would drop it again in silence.
     assert_eq!(
         flat.matches("self.policy.kv_in_host").count(),
-        3,
+        4,
         "an engine is cut without the policy's host allowance, or with it twice"
     );
     assert!(

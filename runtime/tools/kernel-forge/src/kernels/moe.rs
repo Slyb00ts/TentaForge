@@ -56,28 +56,65 @@ pub const COMBINE_THREADS: usize = 256;
 /// Rows of one expert tile: the sixteen-token product's tile.
 pub const EXPERT_TILE_ROWS: usize = 16;
 
-// The route program's local memory, in bytes.
-const LDS_PARTIALS: usize = 0;
-const LDS_LOGITS: usize = LDS_PARTIALS + ROUTE_EXPERTS * PARTIALS * 4;
-const LDS_KEYS: usize = LDS_LOGITS + ROUTE_EXPERTS * 4;
-const LDS_RANKS: usize = LDS_KEYS + ROUTE_EXPERTS * 8;
-const LDS_PEAK: usize = LDS_RANKS + ROUTE_EXPERTS * 4;
-const LDS_EXPONENTIALS: usize = LDS_PEAK + 64;
+/// **The route program's local memory for `scored` logits**, in bytes: every scored row's sixteen partials, the logits,
+/// the selection keys, the ranks, the peak and the exponentials.
+#[derive(Clone, Copy)]
+struct RouteLds {
+    partials: usize,
+    logits: usize,
+    keys: usize,
+    ranks: usize,
+    peak: usize,
+    exponentials: usize,
+    bytes: usize,
+}
+
+impl RouteLds {
+    const fn of(scored: usize) -> Self {
+        let partials = 0;
+        let logits = partials + scored * PARTIALS * 4;
+        let keys = (logits + scored * 4).next_multiple_of(16);
+        let ranks = (keys + scored * 8).next_multiple_of(16);
+        let peak = (ranks + scored * 4).next_multiple_of(16);
+        let exponentials = peak + 64;
+        Self {
+            partials,
+            logits,
+            keys,
+            ranks,
+            peak,
+            exponentials,
+            bytes: exponentials + scored * 4,
+        }
+    }
+}
+
 /// Local memory one [`route`] workgroup takes.
-pub const ROUTE_GROUP_SEGMENT: usize = LDS_EXPONENTIALS + ROUTE_EXPERTS * 4;
+pub const ROUTE_GROUP_SEGMENT: usize = RouteLds::of(ROUTE_EXPERTS).bytes;
+/// The qwen4exp router's experts (ADR-0068): 256, top eight renormalised, its shared expert's gate scored beside them.
+pub const QWEN4_ROUTE_EXPERTS: usize = 256;
+/// Local memory one [`route_for`] workgroup of the qwen4exp router takes.
+pub const QWEN4_ROUTE_GROUP_SEGMENT: usize = RouteLds::of(QWEN4_ROUTE_EXPERTS + 1).bytes;
+/// Threads and local memory of the qwen4exp counting sort: one lane an expert, every expert's tile count.
+pub const QWEN4_GROUP_THREADS: usize = QWEN4_ROUTE_EXPERTS;
+pub const QWEN4_GROUP_SEGMENT: usize = QWEN4_ROUTE_EXPERTS * 4;
 
 const _: () = assert!(ROUTE_THREADS / PARTIALS * 2 == ROUTE_EXPERTS);
-const _: () = assert!(
-    LDS_KEYS.is_multiple_of(16)
-        && LDS_RANKS.is_multiple_of(16)
-        && LDS_EXPONENTIALS.is_multiple_of(16)
-);
+const _: () = {
+    let lds = RouteLds::of(ROUTE_EXPERTS);
+    assert!(
+        lds.keys == 4352 && lds.ranks.is_multiple_of(16) && lds.exponentials.is_multiple_of(16)
+    );
+    let lds = RouteLds::of(QWEN4_ROUTE_EXPERTS + 1);
+    assert!(lds.ranks.is_multiple_of(16) && lds.exponentials.is_multiple_of(16));
+    assert!(QWEN4_ROUTE_EXPERTS < ROUTE_THREADS && QWEN4_ROUTE_GROUP_SEGMENT <= 65_536);
+};
 const _: () = assert!(EXPERT_TILE_ROWS == 16 && NARROW_WAVES == 2);
 
 /// Only the first [`ROUTE_EXPERTS`] lanes of the workgroup, the rest skipping to `label` (where
 /// the caller restores `exec` from `s30`).
-fn expert_lanes(out: &mut Source, label: &str) {
-    out.line(&format!("v_cmp_gt_u32 vcc_lo, {ROUTE_EXPERTS}, v0"));
+fn expert_lanes(out: &mut Source, experts: usize, label: &str) {
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {experts}, v0"));
     out.line("s_and_saveexec_b32 s30, vcc_lo");
     out.line(&format!("s_cbranch_execz {label}"));
 }
@@ -97,9 +134,29 @@ fn barrier(out: &mut Source) {
 /// logits out (sixty-four `f32` a row) or zero for none. The grid is one workgroup a row.
 #[must_use]
 pub fn route() -> String {
+    route_for(ROUTE_EXPERTS, false)
+}
+
+/// [`route`] over `experts` experts (a power of two of at most [`ROUTE_THREADS`]); with `shared_logit`, the row of
+/// the router past the last expert is scored too and its raw logit written to `0x30`'s address (one `f32` a row),
+/// the qwen4exp shared expert's gate (ADR-0068), which the selection never reads.
+#[must_use]
+pub fn route_for(experts: usize, shared_logit: bool) -> String {
+    let lds = RouteLds::of(experts + usize::from(shared_logit));
+    let scored = experts + usize::from(shared_logit);
+    let (file, description) = if experts == ROUTE_EXPERTS && !shared_logit {
+        ("moe_route_gfx1201_v1.s", "sixty-four logits")
+    } else {
+        (
+            "moe_route_e256_shared_gfx1201_v1.s",
+            "the qwen4exp router (ADR-0068): two hundred and fifty-six logits and the shared expert's gate logit beside them, each",
+        )
+    };
     let mut out = Source::new(
-        "moe_route_gfx1201_v1.s",
-        "Project-owned gfx1201 router of the routed feed-forward (ADR-0066), one workgroup a row: sixty-four logits as ADR-0066's product (each term a separate f32 multiply, sixteen interleaved partials from +0 in ascending order, the halving tree), the top eight by descending value with equal values by ascending index and NaN below every number, the chosen written in ascending expert index with p = f32(e / Z), e = f32(tenta-exp v1 (f64(logit - m))) in binary64 without fused multiply-add, Z the ascending sum of every expert's e or of the chosen ones' under the normalisation flag, then w = f32(p * scale); denormals kept.",
+        file,
+        &format!(
+            "Project-owned gfx1201 router of the routed feed-forward (ADR-0066), one workgroup a row: {description} as ADR-0066's product (each term a separate f32 multiply, sixteen interleaved partials from +0 in ascending order, the halving tree), the top eight by descending value with equal values by ascending index and NaN below every number, the chosen written in ascending expert index with p = f32(e / Z), e = f32(tenta-exp v1 (f64(logit - m))) in binary64 without fused multiply-add, Z the ascending sum of every expert's e or of the chosen ones' under the normalisation flag, then w = f32(p * scale); denormals kept."
+        ),
     );
     out.comment("s[4:5] routes, s[6:7] hidden rows, s[8:9] router, s10 n, s11 flags, s12 scale,");
     out.comment("s[14:15] logits or zero");
@@ -107,6 +164,10 @@ pub fn route() -> String {
     out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
     out.line("s_load_dword s12, s[0:1], 0x20");
     out.line("s_load_dwordx2 s[14:15], s[0:1], 0x28");
+    if shared_logit {
+        out.comment("s[26:27] the shared expert's gate logits (one f32 a row)");
+        out.line("s_load_dwordx2 s[26:27], s[0:1], 0x30");
+    }
     out.line("s_waitcnt lgkmcnt(0)");
     load_constants(&mut out);
     out.comment("s16 = the row; s[18:19] = its hidden values");
@@ -122,7 +183,14 @@ pub fn route() -> String {
         PARTIALS.trailing_zeros()
     ));
     let half = ROUTE_THREADS / PARTIALS;
-    for pass in 0..ROUTE_EXPERTS / half {
+    let passes = scored.div_ceil(half);
+    for pass in 0..passes {
+        // the shared gate's row is the one past the experts: its sixteen partials are lanes 0..16's alone
+        let shared_pass = pass * half >= experts;
+        if shared_pass {
+            out.line(&format!("v_cmp_gt_u32 vcc_lo, {PARTIALS}, v0"));
+            out.line("s_and_saveexec_b32 s30, vcc_lo");
+        }
         out.comment(&format!(
             "experts {}..{}: lane (i, l) sums t_j = Wr[i][j] * h[j] for j = l, l + 16, ...",
             pass * half,
@@ -169,12 +237,15 @@ pub fn route() -> String {
         ));
         out.line("v_add_nc_u32 v7, v7, v1");
         out.line("v_lshlrev_b32 v7, 2, v7");
-        out.line(&format!("ds_store_b32 v7, v6 offset:{LDS_PARTIALS}"));
+        out.line(&format!("ds_store_b32 v7, v6 offset:{}", lds.partials));
+        if shared_pass {
+            out.line("s_mov_b32 exec_lo, s30");
+        }
     }
     barrier(&mut out);
 
     out.comment("one lane an expert: the halving tree, the logit and its selection key");
-    expert_lanes(&mut out, ".Lkeys_done");
+    expert_lanes(&mut out, experts, ".Lkeys_done");
     out.line(&format!(
         "v_lshlrev_b32 v7, {}, v0",
         (PARTIALS * 4).trailing_zeros()
@@ -184,7 +255,7 @@ pub fn route() -> String {
             "ds_load_b128 v[{}:{}], v7 offset:{}",
             24 + 4 * quad,
             27 + 4 * quad,
-            LDS_PARTIALS + 16 * quad
+            lds.partials + 16 * quad
         ));
     }
     out.line("s_wait_dscnt 0x0");
@@ -200,12 +271,12 @@ pub fn route() -> String {
     out.line("v_add_f32 v53, v49, v51");
     out.line("v_add_f32 v5, v52, v53");
     out.line("v_lshlrev_b32 v7, 2, v0");
-    out.line(&format!("ds_store_b32 v7, v5 offset:{LDS_LOGITS}"));
+    out.line(&format!("ds_store_b32 v7, v5 offset:{}", lds.logits));
     out.line("s_cmp_eq_u64 s[14:15], 0");
     out.line("s_cbranch_scc1 .Lno_logits");
     out.line(&format!(
         "s_lshl_b32 s21, s16, {}",
-        (ROUTE_EXPERTS * 4).trailing_zeros()
+        (experts * 4).trailing_zeros()
     ));
     out.line("v_add_nc_u32 v8, s21, v7");
     out.line("global_store_dword v8, v5, s[14:15]");
@@ -225,31 +296,64 @@ pub fn route() -> String {
     out.line("v_cndmask_b32_e64 v6, v6, 0, s31");
     out.line(&format!(
         "v_lshrrev_b32 v9, {}, v6",
-        32 - ROUTE_EXPERTS.trailing_zeros()
+        32 - experts.trailing_zeros()
     ));
     out.line(&format!(
         "v_lshlrev_b32 v8, {}, v6",
-        ROUTE_EXPERTS.trailing_zeros()
+        experts.trailing_zeros()
     ));
-    out.line(&format!("v_sub_nc_u32 v10, {}, v0", ROUTE_EXPERTS - 1));
+    out.line(&format!("v_sub_nc_u32 v10, {}, v0", experts - 1));
     out.line("v_or_b32 v8, v8, v10");
     out.line("v_lshlrev_b32 v10, 3, v0");
-    out.line(&format!("ds_store_b64 v10, v[8:9] offset:{LDS_KEYS}"));
+    out.line(&format!("ds_store_b64 v10, v[8:9] offset:{}", lds.keys));
     out.label(".Lkeys_done");
     out.line("s_mov_b32 exec_lo, s30");
+    if shared_logit {
+        out.comment("the lane past the experts folds the shared gate's partials by the same tree, raw logit out");
+        out.line(&format!("v_cmp_eq_u32 vcc_lo, {experts}, v0"));
+        out.line("s_and_saveexec_b32 s30, vcc_lo");
+        out.line("s_cbranch_execz .Lshared_done");
+        out.line(&format!(
+            "v_lshlrev_b32 v7, {}, v0",
+            (PARTIALS * 4).trailing_zeros()
+        ));
+        for quad in 0..4 {
+            out.line(&format!(
+                "ds_load_b128 v[{}:{}], v7 offset:{}",
+                24 + 4 * quad,
+                27 + 4 * quad,
+                lds.partials + 16 * quad
+            ));
+        }
+        out.line("s_wait_dscnt 0x0");
+        for k in 0..8 {
+            out.line(&format!("v_add_f32 v{}, v{}, v{}", 40 + k, 24 + k, 32 + k));
+        }
+        for k in 0..4 {
+            out.line(&format!("v_add_f32 v{}, v{}, v{}", 48 + k, 40 + k, 44 + k));
+        }
+        out.line("v_add_f32 v52, v48, v50");
+        out.line("v_add_f32 v53, v49, v51");
+        out.line("v_add_f32 v5, v52, v53");
+        out.line("s_lshl_b32 s21, s16, 2");
+        out.line("v_mov_b32 v8, s21");
+        out.line("global_store_dword v8, v5, s[26:27]");
+        out.label(".Lshared_done");
+        out.line("s_mov_b32 exec_lo, s30");
+    }
     barrier(&mut out);
 
     out.comment("rank = how many keys are larger; the first-ranked expert's logit is m");
-    expert_lanes(&mut out, ".Lrank_done");
+    expert_lanes(&mut out, experts, ".Lrank_done");
     out.line("v_mov_b32 v12, 0");
     out.line("v_mov_b32 v11, 0");
-    for group in 0..ROUTE_EXPERTS / 8 {
+    for group in 0..experts / 8 {
         for quad in 0..4 {
             out.line(&format!(
                 "ds_load_b128 v[{}:{}], v12 offset:{}",
                 24 + 4 * quad,
                 27 + 4 * quad,
-                LDS_KEYS + 64 * group + 16 * quad
+                lds.keys + 64 * group + 16 * quad
             ));
         }
         out.line("s_wait_dscnt 0x0");
@@ -263,27 +367,27 @@ pub fn route() -> String {
             out.line("v_add_nc_u32 v11, v11, v10");
         }
     }
-    out.line(&format!("ds_store_b32 v7, v11 offset:{LDS_RANKS}"));
+    out.line(&format!("ds_store_b32 v7, v11 offset:{}", lds.ranks));
     out.line("v_cmp_eq_u32 vcc_lo, 0, v11");
     out.line("s_and_saveexec_b32 s31, vcc_lo");
-    out.line(&format!("ds_store_b32 v12, v5 offset:{LDS_PEAK}"));
+    out.line(&format!("ds_store_b32 v12, v5 offset:{}", lds.peak));
     out.line("s_mov_b32 exec_lo, s31");
     out.label(".Lrank_done");
     out.line("s_mov_b32 exec_lo, s30");
     barrier(&mut out);
 
     out.comment("e = f32(tenta-exp(f64(f32(logit - m)))) of every expert");
-    expert_lanes(&mut out, ".Lexp_done");
+    expert_lanes(&mut out, experts, ".Lexp_done");
     out.line("v_mov_b32 v23, v11");
     out.line("v_mov_b32 v12, 0");
-    out.line(&format!("ds_load_b32 v13, v12 offset:{LDS_PEAK}"));
+    out.line(&format!("ds_load_b32 v13, v12 offset:{}", lds.peak));
     out.line("s_wait_dscnt 0x0");
     out.line("v_sub_f32 v5, v5, v13");
     out.line("v_cvt_f64_f32 v[6:7], v5");
     tenta_exp(&mut out);
     out.line("v_cvt_f32_f64 v24, v[14:15]");
     out.line("v_lshlrev_b32 v7, 2, v0");
-    out.line(&format!("ds_store_b32 v7, v24 offset:{LDS_EXPONENTIALS}"));
+    out.line(&format!("ds_store_b32 v7, v24 offset:{}", lds.exponentials));
     out.label(".Lexp_done");
     out.line("s_mov_b32 exec_lo, s30");
     barrier(&mut out);
@@ -293,24 +397,24 @@ pub fn route() -> String {
         "expert (v25) and over the chosen (v26, a skipped term adds +0, exact on a sum that",
     );
     out.comment("is never -0); v27 = the chosen experts below this lane's, its slot.");
-    expert_lanes(&mut out, ".Lweights_done");
+    expert_lanes(&mut out, experts, ".Lweights_done");
     out.line("v_mov_b32 v12, 0");
     out.line("v_mov_b32 v25, 0");
     out.line("v_mov_b32 v26, 0");
     out.line("v_mov_b32 v27, 0");
-    for group in 0..ROUTE_EXPERTS / 16 {
+    for group in 0..experts / 16 {
         for quad in 0..4 {
             out.line(&format!(
                 "ds_load_b128 v[{}:{}], v12 offset:{}",
                 28 + 4 * quad,
                 31 + 4 * quad,
-                LDS_RANKS + 64 * group + 16 * quad
+                lds.ranks + 64 * group + 16 * quad
             ));
             out.line(&format!(
                 "ds_load_b128 v[{}:{}], v12 offset:{}",
                 44 + 4 * quad,
                 47 + 4 * quad,
-                LDS_EXPONENTIALS + 64 * group + 16 * quad
+                lds.exponentials + 64 * group + 16 * quad
             ));
         }
         out.line("s_wait_dscnt 0x0");
@@ -366,8 +470,18 @@ pub fn route() -> String {
 /// lanes ever write one word and no order depends on timing.
 #[must_use]
 pub fn group() -> String {
+    group_for(ROUTE_EXPERTS)
+}
+
+/// [`group`] over `experts` experts, one lane an expert.
+#[must_use]
+pub fn group_for(experts: usize) -> String {
     let mut out = Source::new(
-        "moe_group_gfx1201_v1.s",
+        if experts == ROUTE_EXPERTS {
+            "moe_group_gfx1201_v1.s"
+        } else {
+            "moe_group_e256_gfx1201_v1.s"
+        },
         "Project-owned gfx1201 counting sort of a pass's (row, slot) pairs by expert (ADR-0066): one workgroup, one lane an expert, each lane counting its pairs, the tiles of sixteen rows laid out by an ascending prefix over the experts, then each lane placing its pairs in ascending (row, slot) order, so the tile table, the sorted rows and every pair's place are a function of the routes alone; integers only, no atomics.",
     );
     out.comment("s[4:5] routes, s[6:7] tiles, s[8:9] slots, s[10:11] places, s12 rows, s13 tiles,");
@@ -384,8 +498,8 @@ pub fn group() -> String {
     out.line("s_mov_b32 s16, 0");
     out.label(".Lfill_tiles");
     out.line("global_store_dword v5, v1, s[6:7]");
-    out.line(&format!("v_add_nc_u32 v5, 0x{:x}, v5", 4 * GROUP_THREADS));
-    out.line(&format!("s_add_u32 s16, s16, {GROUP_THREADS}"));
+    out.line(&format!("v_add_nc_u32 v5, 0x{:x}, v5", 4 * experts));
+    out.line(&format!("s_add_u32 s16, s16, {experts}"));
     out.line("s_cmp_lt_u32 s16, s13");
     out.line("s_cbranch_scc1 .Lfill_tiles");
     out.line("v_lshlrev_b32 v5, 4, v0");
@@ -396,8 +510,8 @@ pub fn group() -> String {
     out.line("s_mov_b32 s16, 0");
     out.label(".Lfill_slots");
     out.line("global_store_dwordx4 v5, v[1:4], s[8:9]");
-    out.line(&format!("v_add_nc_u32 v5, 0x{:x}, v5", 16 * GROUP_THREADS));
-    out.line(&format!("s_add_u32 s16, s16, {}", 4 * GROUP_THREADS));
+    out.line(&format!("v_add_nc_u32 v5, 0x{:x}, v5", 16 * experts));
+    out.line(&format!("s_add_u32 s16, s16, {}", 4 * experts));
     out.line("s_cmp_lt_u32 s16, s17");
     out.line("s_cbranch_scc1 .Lfill_slots");
     out.line("s_wait_storecnt 0x0");
@@ -476,7 +590,7 @@ pub fn group() -> String {
     out.comment("v8 = its first tile: the tiles of every expert below it, in ascending order");
     out.line("v_mov_b32 v8, 0");
     out.line("v_mov_b32 v12, 0");
-    for group in 0..ROUTE_EXPERTS / 16 {
+    for group in 0..experts / 16 {
         for quad in 0..4 {
             out.line(&format!(
                 "ds_load_b128 v[{}:{}], v12 offset:{}",

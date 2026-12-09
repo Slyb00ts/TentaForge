@@ -12,8 +12,8 @@ use super::speculation_policy::{script, speculating_world};
 use super::{ScriptedSteps, credential};
 use crate::concurrent::Turn;
 use crate::execute::{
-    DraftRun, RoundPrices, SpeculationCounts, VerifyRoundPrice, answered_verify_lanes,
-    lane_holders, lane_prefix, multi_token_runs,
+    DraftRun, RoundPrices, SpeculationCounts, VerifyRoundPrice, answered_verify_lanes, lane_cut,
+    lane_holders, multi_token_runs,
 };
 use crate::fixture::MODEL;
 use crate::ports::PromptTurn;
@@ -406,10 +406,11 @@ fn zero_lanes_never_verify() {
 
 /// **A round the backend still refuses `VerifyLanesFull` is offered again with fewer runs, and no
 /// request fails.** Eight clients over eight lanes (no limit by count), the backend's own `BUSY`
-/// on the first drafted round: the runtime offers the round's prefix of seven drafts, which runs.
+/// on the first drafted round: the runtime offers the same seats with one draft fewer ([`lane_cut`]: the last drafted
+/// run cut to its first token), which runs as one pass.
 ///
 /// **Mutation.** Answer `Ok(0)` on `VerifyLanesFull` in the runtime's `prepare_verify_batch`
-/// instead of cutting: no pass is the refused round's prefix and this fails. Offer the same round
+/// instead of cutting: no pass is the refused round cut and this fails. Offer the same round
 /// again: the busy fixture refuses it too and the cut is not fewer, which this fails as well.
 #[test]
 fn a_busy_round_is_offered_again_with_fewer_runs() {
@@ -429,12 +430,13 @@ fn a_busy_round_is_offered_again_with_fewer_runs() {
     };
     let multi = drafting(refused).len();
     assert!(multi >= 2, "{refused:?}");
-    // The round's longest prefix with one draft fewer: offered and run as one pass.
+    // The round's seats with one draft fewer: offered and run as one pass.
+    let seats = |offer: &[(u32, usize)]| offer.iter().map(|(slot, _)| *slot).collect::<Vec<_>>();
     let cut = run
         .passes
         .iter()
-        .find(|pass| pass.len() >= 2 && pass.len() < refused.len() && refused.starts_with(pass))
-        .unwrap_or_else(|| panic!("no pass is the refused round's prefix: {:?}", run.passes));
+        .find(|pass| seats(pass) == seats(refused) && drafting(pass).len() < multi)
+        .unwrap_or_else(|| panic!("no pass is the refused round cut: {:?}", run.passes));
     assert_eq!(
         drafting(cut).len(),
         multi - 1,
@@ -444,12 +446,13 @@ fn a_busy_round_is_offered_again_with_fewer_runs() {
     assert_eq!(counts.lane_cuts, 1);
 }
 
-/// **A round the backend refuses whatever it is offered is cut until it holds no draft, then
-/// left to its steps, and never loops**: every offer of a round after the first is its prefix
-/// with fewer drafts, no request fails and every answer is still speculation off's.
+/// **A round the backend refuses whatever it is offered is cut while it holds a draft, then
+/// stepped as the plain round, and never loops**: every offer of a round after the first is the
+/// same seats with fewer drafts, no offer holds no draft, no request fails and every answer is
+/// still speculation off's.
 ///
-/// **Mutation.** Drop the guard that gives up when a cut is not shorter (`cut.len() ==
-/// offered.len()`): the round's prefix of plain runs, refused, is offered forever and this hangs.
+/// **Mutation.** Drop the guard that gives up when a cut keeps no draft (`multi_token_runs(cut) > 0`):
+/// the round's plain runs, refused, are offered forever and this hangs.
 #[test]
 fn a_round_refused_again_and_again_is_cut_each_time() {
     let scripts: Vec<Vec<u32>> = (0..8).map(|seat| script(seat, 40)).collect();
@@ -465,16 +468,13 @@ fn a_round_refused_again_and_again_is_cut_each_time() {
     let run = laned(&scripts, &wrong, &setup, true);
     assert_eq!(run.answers.len(), 8, "a request failed");
     assert_eq!(run.answers, plain.answers, "speculation changed an answer");
-    // Within one round: each refused offer is the last one's prefix with fewer drafts. A round
-    // starts again with an offer that is no prefix of the one before.
+    // Within one round: each refused offer is the last one's seats with fewer drafts. A round
+    // starts again with an offer that holds no fewer drafts.
+    let seats = |offer: &[(u32, usize)]| offer.iter().map(|(slot, _)| *slot).collect::<Vec<_>>();
     let mut cuts = 0;
     for pair in run.refusals.windows(2) {
         let [first, next] = pair else { continue };
-        if next.len() < first.len() && first.starts_with(next) {
-            assert!(
-                drafting(next).len() < drafting(first).len(),
-                "{first:?} then {next:?}"
-            );
+        if seats(next) == seats(first) && drafting(next).len() < drafting(first).len() {
             cuts += 1;
         }
     }
@@ -483,11 +483,9 @@ fn a_round_refused_again_and_again_is_cut_each_time() {
         "no round was cut again and again: {:?}",
         run.refusals
     );
-    // A round was cut to a prefix of plain runs, refused too, and then given up.
+    // A cut that keeps no draft is the plain round, never offered.
     assert!(
-        run.refusals
-            .iter()
-            .any(|offer| offer.len() >= 2 && drafting(offer).is_empty()),
+        run.refusals.iter().all(|offer| !drafting(offer).is_empty()),
         "{:?}",
         run.refusals
     );
@@ -727,17 +725,17 @@ fn the_runs_that_fit_are_read_off_the_bytes() {
     assert_eq!(runs_that_fit(Some((8, 300)), (8, 200)), None);
 }
 
-/// **The gate stops choosing verify rounds for seats that propose nothing** (the 3090's eight-client cell of
-/// 2026-11-19, through the runtime: the request's ask, the tally's yield and the gate's pricing together): eight
-/// seats, a round of eight drafting seats pays and a round of two does not. With a ring for every seat the gate
-/// verifies; with a ring for two of the eight it takes verify rounds only until the six seats' empty answers are
-/// counted, and plain steps for most of the run. Every answer is speculation off's.
+/// **The gate lets go of seats that propose nothing** (the 3090's eight-client cell of 2026-11-19, through the
+/// runtime: the request's ask, the tally's yield and the gate's budget together): eight seats. With a ring for every
+/// seat the gate verifies; with a ring for two of the eight, the six seats whose answers are empty are given no draft
+/// round after round and are let go (`SEAT_LET_GO_ROUNDS`), and the rounds after that are the two drafting seats'
+/// beside six plain rows; a seat any rounds leave plain eight times in a row is let go too. Every answer is speculation
+/// off's.
 ///
-/// **Mutation.** Price every seat at a yield of one in `round_gate`: the mixed run keeps choosing verify rounds, as
-/// many as the run with every ring, and the comparison fails. Take `fade_yields` out of `round_gate`: five verify rounds
-/// and the recovery assertion fails.
+/// **Mutation.** Price every seat at a yield of one in `round_gate`: the six seats are given drafts, none is let go,
+/// and the let-go assertion fails.
 #[test]
-fn the_gate_goes_plain_for_seats_that_propose_nothing() {
+fn the_gate_lets_go_of_seats_that_propose_nothing() {
     let scripts: Vec<Vec<u32>> = (0..8).map(|seat| script(seat, 120)).collect();
     let wrong = vec![999; 8];
     let whole = vec![(
@@ -775,21 +773,22 @@ fn the_gate_goes_plain_for_seats_that_propose_nothing() {
     };
     let (all_verify, all_plain) = rounds(&all);
     let (mixed_verify, mixed_plain) = rounds(&mixed);
-    eprintln!("all={all_verify}/{all_plain} mixed={mixed_verify}/{mixed_plain}");
+    let let_go = |run: &Laned| run.counts.expect("speculation is on").gate_let_go;
+    eprintln!(
+        "all={all_verify}/{all_plain} mixed={mixed_verify}/{mixed_plain} let_go={}/{}",
+        let_go(&all),
+        let_go(&mixed)
+    );
     assert!(
         all_verify > all_plain,
         "every ring: {all_verify} verify, {all_plain} plain"
     );
-    // the gate looks again: the six seats' yields come back over plain rounds and a verify round is tried, each time
-    // counting their empty answers anew (12 verify rounds; 5 with `fade_yields` taken out of `round_gate`, when the
-    // first rounds' misses stand for the rest of the run)
+    assert_eq!(let_go(&all), 0, "a seat that proposes was let go");
+    // the six seats that propose nothing, and the two ring seats too once the rounds left them plain eight times
     assert!(
-        mixed_verify > 8,
-        "the gate never tried a verify round again: {mixed_verify} verify rounds"
-    );
-    assert!(
-        mixed_plain > 2 * mixed_verify,
-        "two rings of eight: {mixed_verify} verify rounds, {mixed_plain} plain"
+        let_go(&mixed) >= 6,
+        "two rings of eight: {} seats let go",
+        let_go(&mixed)
     );
 }
 
@@ -892,18 +891,24 @@ fn lane_holders_are_the_most_accepted_seats() {
 
 /// **A cut keeps the longest prefix with at most the lanes' runs of more than one token.**
 #[test]
-fn a_lane_prefix_holds_no_more_drafts_than_lanes() {
+fn a_lane_cut_holds_no_more_drafts_than_lanes_and_keeps_every_run() {
     let run = |slot: u32, length: usize| DraftRun {
         slot: RequestSlotId::new(slot),
         position: 1,
         tokens: vec![1; length],
     };
     let runs = [run(0, 3), run(1, 1), run(2, 2), run(3, 1), run(4, 4)];
+    let lengths = |lanes| {
+        lane_cut(&runs, lanes)
+            .iter()
+            .map(|run| run.tokens.len())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(multi_token_runs(&runs), 3);
-    assert_eq!(lane_prefix(&runs, 3).len(), 5);
-    assert_eq!(lane_prefix(&runs, 2).len(), 4);
-    assert_eq!(lane_prefix(&runs, 1).len(), 2);
-    assert_eq!(lane_prefix(&runs, 0).len(), 0);
+    assert_eq!(lengths(3), vec![3, 1, 2, 1, 4]);
+    assert_eq!(lengths(2), vec![3, 1, 2, 1, 1]);
+    assert_eq!(lengths(1), vec![3, 1, 1, 1, 1]);
+    assert_eq!(lengths(0), vec![1; 5]);
 }
 
 /// **The lanes are read off the effective plan's `verify-lanes` entry**: its first parameter;
@@ -941,7 +946,7 @@ fn the_lanes_are_the_effective_plans_answer() {
 }
 
 /// **The words a laned round gate asks the device are today's** (ADR-0069 step 6, the review of S6-0: the pinned worlds
-/// never hold lanes, so `lane_holders` and `lane_prefix` and the round gate past its early return were not pinned). Twenty
+/// never hold lanes, so `lane_holders` and `lane_cut` and the round gate past its early return were not pinned). Twenty
 /// seats over eight lanes with the round gate priced (the world of
 /// [`eight_lanes_twenty_clients_with_the_round_gate`]): every verify pass, every refused round, every plain batch and every
 /// answer, pinned as one digest; the run verifies, within the lanes.
@@ -981,9 +986,10 @@ fn the_words_a_laned_round_gate_asks_are_todays() {
     let digest = words.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });
-    // pinned 2026-11-21 on main at ca0ca7f1b
+    // pinned 2026-11-21 on main at ca0ca7f1b; again 2026-12-09, when a seat given no draft for eight gate rounds in a
+    // row is let go (`SEAT_LET_GO_ROUNDS`)
     assert_eq!(
-        digest, 14_070_064_986_965_184_862,
+        digest, 13_855_321_823_603_136_164,
         "the words a laned round gate asks moved: {words}"
     );
 }

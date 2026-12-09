@@ -878,10 +878,11 @@ impl<E: StepEngine> RecordDemand for ServedModel<E> {
     }
 
     /// **The drafter's spare rings** (ruling 2's hysteresis, ADR-0069 step 4b's serving part): mapped, held by no seat,
-    /// given back by [`Self::give_back_spare_records`]. The spare state pages below the highest one held are not counted:
-    /// no give-back frees them (the frontier's trim gives back only the pages past the highest held).
+    /// given back by [`Self::give_back_spare_records`], and **Gemma 4's drafter's context extents no block holds**. The
+    /// spare state pages below the highest one held are not counted: no give-back frees them (the frontier's trim gives
+    /// back only the pages past the highest held).
     fn spare_record_bytes(&self, _granule: u64) -> u64 {
-        self.engine.dflash_spare_ring_bytes()
+        self.engine.dflash_spare_ring_bytes() + self.engine.drafter_spare_context_bytes()
     }
 
     /// **The state pages the promised seats (`region` among them) will still map**: the shared demand over the engine's
@@ -898,10 +899,14 @@ impl<E: StepEngine> RecordDemand for ServedModel<E> {
         let promised: Vec<usize> = (0..self.taken.len())
             .filter(|&seat| Some(seat) == region || self.seats.promised_blocks(seat) > 0)
             .collect();
+        // (Gemma 4's drafter's contexts of the promised seats, records of `P` by the one-pool rule of 2026-12-08)
         self.engine.state_records_still_wanted(&promised)
             + self
                 .rings_priced
                 .saturating_sub(self.engine.streamed_device_bytes())
+            + self
+                .engine
+                .drafter_contexts_wanted(&self.seats.promised_positions())
     }
 
     /// One seat's recurrent page and drafter ring as records of `P` (its verify lane is allocated beside the pool, not a
@@ -917,8 +922,12 @@ impl<E: StepEngine> RecordDemand for ServedModel<E> {
         }
     }
 
-    /// The recurrent pages above the highest held one given back, and the drafter's spare rings (`trim_state_pages`).
+    /// The recurrent pages above the highest held one given back, and the drafter's spare rings (`trim_state_pages`), and
+    /// Gemma 4's drafter's context extents no block holds.
     fn give_back_spare_records(&mut self) -> NvidiaResult<()> {
+        self.engine
+            .give_back_drafter_contexts()
+            .map_err(|error| NvidiaRefusal::NotComputed(error.0))?;
         self.engine.trim_state_pages().map(|_| ())
     }
 }

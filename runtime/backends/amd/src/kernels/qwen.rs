@@ -30,7 +30,20 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 187] = [
+pub const COMPARED_ELSEWHERE: [&str; 197] = [
+    // the backend's device test `kernels::qwen4_route_device_tests` (ADR-0068): the qwen4exp router bit for bit against
+    // `tenta_reference::olmoe::{router_logits, route}` and its sort against a host counting sort
+    "MoeRouteE256Shared",
+    "MoeGroupE256",
+    // the qwen4exp prompt attention: `AttentionFlashWide`'s body at eight query heads to a key head, held with the
+    // routed-stream layer's card test (ADR-0068)
+    "AttentionFlashWideQ16Kv2",
+    // the stream programs, held by `kernels::stream::device_tests` against the Flash-Next oracle where the class-5
+    // engine dispatches them (ADR-0068, TF-P02-138)
+    "StreamNorm",
+    "StreamOps",
+    "StreamPleGate",
+    "StreamPleConv",
     // the backend's device test `kernels::lone_row_device_tests` (plan role 23, ADR-0050 amendment of 2026-12-07):
     // the lone decode row's `Q4_K` products bit for bit against their host definition over Bielik's shapes
     "Q4LoneRow",
@@ -114,6 +127,12 @@ pub const COMPARED_ELSEWHERE: [&str; 187] = [
     // `kernels::delta_state_f16_device_tests` (the recurrent state in half precision): the same
     // walk as `DeltaRule`, held to its outputs bit for bit and to its state rounded to nearest even.
     "DeltaRuleF16",
+    // `kernels::qwen4_gate_device_tests` (ADR-0068): the recurrence's output gate through the logistic alone, each
+    // within a relative bound of the oracle's gated norm, the rows program the one-row program's bits, and the delta
+    // rule's state and unnormed output the hybrid rule's bits.
+    "RmsRowSigmoid",
+    "RmsRowsSigmoid",
+    "DeltaRuleSigmoid",
     // `examples/mxfp4-ops.rs` (TF-P02-095 S16), which holds every byte of its tile to what
     // `PrefillHalf` and then `MxQuantizeHalf` write from the same rows.
     "PrefillHalfMx",

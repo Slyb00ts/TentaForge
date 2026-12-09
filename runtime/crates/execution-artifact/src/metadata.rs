@@ -119,6 +119,11 @@ pub use moe::*;
 mod stream;
 pub use stream::*;
 
+/// The tensors a routed-stream engine reads from a llama.cpp `qwen4exp` GGUF (profile `qwen4-exp` version 2).
+#[path = "stream_tensors.rs"]
+mod stream_tensors;
+pub use stream_tensors::*;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedSourceDescriptor {
     pub identity: ContentHash,

@@ -459,6 +459,22 @@ impl StepEngine for DenseEngine {
         }
     }
 
+    fn drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
+        self.gemma4_drafter_contexts_wanted(promised)
+    }
+
+    fn back_drafter_contexts(&mut self, promised: &[usize]) -> bool {
+        self.back_gemma4_drafter_contexts(promised)
+    }
+
+    fn drafter_spare_context_bytes(&self) -> u64 {
+        self.gemma4_drafter_spare_bytes()
+    }
+
+    fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
+        self.give_back_gemma4_drafter_extents()
+    }
+
     /// Gemma 4's first ask of a round drafts every seat its last verify named, in passes of eight.
     fn dflash_drafts_one_seat_a_pass(&self) -> bool {
         false

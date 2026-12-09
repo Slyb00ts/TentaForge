@@ -3108,6 +3108,14 @@ impl Gemma4Engine {
             self.expect_drafts(runs, &seats, draws, picked);
             if let Some(drafter) = self.dflash.as_mut() {
                 drafter.note_steps(&seats, false);
+                if seats.len() == runs.len() {
+                    let rows: Vec<(usize, usize)> = seats
+                        .iter()
+                        .zip(runs)
+                        .map(|(seat, run)| (*seat, run.tokens.len()))
+                        .collect();
+                    drafter.note_pass(&rows);
+                }
             }
         }
         answered
@@ -3239,6 +3247,8 @@ impl Gemma4Engine {
         // each row's seat, where the drafter's capture of the pass is appended at its collect
         if let Some(drafter) = self.dflash.as_mut() {
             drafter.note_steps(&seats, true);
+            let rows: Vec<(usize, usize)> = seats.iter().map(|seat| (*seat, 1)).collect();
+            drafter.note_pass(&rows);
         }
         let rows = if self.dflash.is_some() && seats.len() == runs.len() {
             seats

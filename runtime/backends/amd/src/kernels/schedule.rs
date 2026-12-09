@@ -5067,6 +5067,9 @@ enum AttentionGeometry {
     Gated256Q8,
     /// **Qwen3.5 4B's full-attention layers**: sixteen heads over four key heads, four to a key head.
     Gated256Q16,
+    /// **Qwen4-35B-A3B's full-attention layers** (ADR-0068, schedule class 5): sixteen heads over two key heads,
+    /// eight to a key head, a cache row of 512. Its prompt reader exists over a half-precision cache only.
+    Gated256Q16Kv2,
     /// **Dense `qwen3`** (TF-P02-079): sixteen heads of one hundred and twenty-eight over eight key
     /// heads and no output gate. It has a prompt reader (`AttentionFlashH128`) over a half-precision
     /// cache and no continuation reader yet, so every pass it runs is a sequence of more than one
@@ -5106,6 +5109,7 @@ impl AttentionGeometry {
             (256, 24, 4) => Ok(Self::Gated256),
             (256, 8, 2) => Ok(Self::Gated256Q8),
             (256, 16, 4) => Ok(Self::Gated256Q16),
+            (256, 16, 2) => Ok(Self::Gated256Q16Kv2),
             (128, 16, 8) => Ok(Self::Plain128),
             (128, 32, 8) => Ok(Self::Plain128x32),
             (128, 16, 16) if shape.moe.is_some() => Ok(Self::Mha128x16),
@@ -5127,7 +5131,7 @@ impl AttentionGeometry {
                 io::ErrorKind::Unsupported,
                 format!(
                     "this engine's attention programs are written for {query} heads of {head} \
-                     over {key} key heads by no program: it has 24 of 256 over 4, 16 of 256 over 4, 8 of 256 \
+                     over {key} key heads by no program: it has 24 of 256 over 4, 16 of 256 over 4, 16 and 8 of 256 \
                      over 2, 16 and 32 of 128 over 8, 16 of 128 over 16 (a routed model's) and 32 of \
                      64 over 8 (bidirectional)"
                 ),
@@ -5137,7 +5141,10 @@ impl AttentionGeometry {
 
     /// Whether the query projection carries an output gate beside each head.
     const fn gated(self) -> bool {
-        matches!(self, Self::Gated256 | Self::Gated256Q8 | Self::Gated256Q16)
+        matches!(
+            self,
+            Self::Gated256 | Self::Gated256Q8 | Self::Gated256Q16 | Self::Gated256Q16Kv2
+        )
     }
 
     /// The prompt reader over `cache`.
@@ -5146,6 +5153,7 @@ impl AttentionGeometry {
             Self::Gated256 => cache.programs().prompt,
             Self::Gated256Q8 => Program::AttentionFlashWideQ8,
             Self::Gated256Q16 => Program::AttentionFlashWideQ16,
+            Self::Gated256Q16Kv2 => Program::AttentionFlashWideQ16Kv2,
             Self::Plain128 => Program::AttentionFlashH128,
             Self::Plain128x32 => Program::AttentionFlashH128x32,
             Self::Bidirectional64x32 => Program::AttentionFlashH64x32Bidirectional,
@@ -5168,7 +5176,11 @@ impl AttentionGeometry {
     const fn continues(self) -> bool {
         matches!(
             self,
-            Self::Gated256 | Self::Gated256Q8 | Self::Gated256Q16 | Self::Mha128x16
+            Self::Gated256
+                | Self::Gated256Q8
+                | Self::Gated256Q16
+                | Self::Gated256Q16Kv2
+                | Self::Mha128x16
         )
     }
 
@@ -6278,13 +6290,16 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::RotaryHalf
         | Program::RotaryInt4
         | Program::RmsRow
+        | Program::RmsRowSigmoid
         | Program::RmsRows
+        | Program::RmsRowsSigmoid
         | Program::L2Row
         | Program::Elementwise
         | Program::RotaryPartial
         | Program::RotaryImrope
         | Program::ConvCausal
         | Program::DeltaRule
+        | Program::DeltaRuleSigmoid
         | Program::DeltaRuleF16
         | Program::DeltaChunked
         | Program::DeltaWmma
@@ -6304,8 +6319,15 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionDecodeMha128
         | Program::AttentionDecodeRowsMha128
         | Program::MoeRoute
+        | Program::MoeRouteE256Shared
         | Program::MoeGroup
+        | Program::MoeGroupE256
         | Program::MoeGatherHalf
+        | Program::StreamNorm
+        | Program::StreamOps
+        | Program::StreamPleGate
+        | Program::StreamPleConv
+        | Program::AttentionFlashWideQ16Kv2
         | Program::MoeCombine
         | Program::AttentionFlashWideH12
         | Program::AttentionFlashWideQ8
@@ -8328,9 +8350,12 @@ pub(super) fn fold_norm_rows(plan: &mut [Dispatch]) {
             .map_or(0, |(_, value)| *value)
     };
     for dispatch in plan.iter_mut() {
-        if dispatch.program != Program::RmsRow {
-            continue;
-        }
+        // a recurrence's gate through the logistic alone keeps to its own rows program
+        let rows_program = match dispatch.program {
+            Program::RmsRow => Program::RmsRows,
+            Program::RmsRowSigmoid => Program::RmsRowsSigmoid,
+            _ => continue,
+        };
         let width = word(dispatch, 24) as usize;
         let rows_a_workgroup = match width {
             128 => 8,
@@ -8350,7 +8375,7 @@ pub(super) fn fold_norm_rows(plan: &mut [Dispatch]) {
         .iter()
         .all(|at| word(dispatch, *at) == 0);
         if plain && rows >= NORM_ROWS_FROM && rows.is_multiple_of(rows_a_workgroup) {
-            dispatch.program = Program::RmsRows;
+            dispatch.program = rows_program;
             dispatch.workgroups = (rows / rows_a_workgroup) as u32;
         }
     }
@@ -9127,26 +9152,6 @@ pub(super) fn gemm_into_mirrored(
     })
 }
 
-/// **A seat's draft-asking state after a pass appended `length` of its rows** (TF-P02-021): whether
-/// it asked since (cleared), whether it was drafting (it asked before this pass), and how many
-/// decode steps in a row it has not. Only a decode step — one row of the seat in a pass that is not
-/// one seat's sequence — counts: a prompt's passes and a verify run never do, so a long prompt
-/// does not stop the drafter before its first draft.
-const fn after_pass(
-    (asked, _, idle): (bool, bool, u32),
-    length: usize,
-    sequence: bool,
-) -> (bool, bool, u32) {
-    let idle = if asked {
-        0
-    } else if sequence || length != 1 {
-        idle
-    } else {
-        idle.saturating_add(1)
-    };
-    (false, asked, idle)
-}
-
 /// **The proposals a draft run ahead makes a seat**: the drafter's whole block less its anchor
 /// (`wanted`) for a drafter whose drafts are whole blocks ([`Drafter::drafts_whole_block`], a
 /// DSpine drafter), so the draft answers whatever width the seat asks next; otherwise as many as
@@ -9169,39 +9174,11 @@ const fn prefetch_serves(held: usize, want: usize, block: usize) -> bool {
     held >= if want < most { want } else { most }
 }
 
-/// **Counted passes a seat may go without asking for a draft before it stops feeding the drafter**
-/// (TF-P02-021): longer than the adaptive policy's first probes, shorter than its steady ones.
-///
-/// **What counts** ([`after_pass`]): +1 only for a pass that captured (appended to the drafter), is
-/// not one seat's sequence, and carries the seat as a one-row run. That is a captured `Pass::Steps`:
-/// a batched step, a verify pass where a seat that is not drafting rides as a one-row run, and a
-/// single step under the compressed exchange. A lone seat's single-row step is a `Pass::Sequence`
-/// (`decode_logits_dispatch`, and the chained step) and never counts; prompt passes, single or
-/// packed, add nothing; nor does a pass the seat is not in. A pass that feeds no seat forgets every
-/// seat in it at once (`drafter.forget`), not after 32.
-pub const DRAFTER_IDLE_PASSES: u32 = 32;
-
-/// **Whether `seat` keeps a pass feeding the drafter**: its drafter context is known (`held`) and it
-/// has not gone [`DRAFTER_IDLE_PASSES`] counted passes without asking for a draft (`asked`, the
-/// card's notes, [`after_pass`]); a card that has noted no ask yet counts no seat idle. A pass feeds the
-/// drafter when any of its seats does. The notes are the card's own, so every rank of a drafter split
-/// over a tensor group takes the same ones (`ScheduleEngine::note_draft_asked`).
-fn feeds_drafter(asked: &[(bool, bool, u32)], seat: usize, held: Option<usize>) -> bool {
-    asked
-        .get(seat)
-        .is_none_or(|&(_, _, idle)| idle < DRAFTER_IDLE_PASSES)
-        && held.is_some()
-}
-
-/// **Notes in `asked` that `seat` asked for a draft**, the notes cut for `seats` seats on the first.
-fn note_asked(asked: &mut Vec<(bool, bool, u32)>, seats: usize, seat: usize) {
-    if asked.len() != seats {
-        *asked = vec![(false, false, 0); seats];
-    }
-    if let Some((noted, _, _)) = asked.get_mut(seat) {
-        *noted = true;
-    }
-}
+/// **The feed rule every drafter shares** (`tenta_pool_runtime::draft_contexts`, 2026-12-09): a seat that went
+/// [`DRAFTER_IDLE_PASSES`] decode steps without asking a draft stops feeding the drafter, and a pass appends only the
+/// seats that still feed it.
+pub use tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES;
+use tenta_pool_runtime::draft_contexts::{FeedNote, after_pass, feeds_drafter, note_asked};
 
 /// **The seats one draft pass of an attached DFlash drafter carries at most** (TF-P02-021; sixteen
 /// since TF-P02-026's 128-client work, it was eight). Measured on the pair, exact, DFlash 2, with
@@ -9298,6 +9275,10 @@ fn image_rows_road_refusal(
 pub struct ScheduleEngine {
     /// This engine's entry on the process's precision report (TF-P02-095 S21).
     precision: crate::kernels::precision::EngineRecord,
+    /// **The routed stream's part of the plan** (schedule class 5, a `qwen4exp` GGUF, ADR-0068): its gated residual
+    /// reads, shared expert and n-gram layer, and a recurrence whose output gate is the logistic alone
+    /// ([`Self::gate_program`]). `None` for every other model.
+    stream: Option<Box<tenta_schedule::stream::StreamParts>>,
     runner: DispatchRunner,
     shape: ModelShape,
     /// The recurrence widths, resolved once at open: this schedule has recurrent blocks by
@@ -9613,7 +9594,7 @@ pub struct ScheduleEngine {
     /// and how many passes in a row it has not** (TF-P02-021): a seat drafts ahead beside another
     /// only while it is drafting itself, and a seat that has not asked for
     /// [`DRAFTER_IDLE_PASSES`] passes stops feeding the drafter.
-    asked: Vec<(bool, bool, u32)>,
+    asked: Vec<FeedNote>,
     /// **Where the prompt of each seat of the `prefill_rows` call now running ends** (ABI 48), as
     /// `(seat, prompt_end)`: a prompt pass all of whose runs end before what the drafter's window
     /// will hold at their prompts' ends passes them over
@@ -9685,6 +9666,8 @@ pub struct ScheduleCut {
     record_layout: RecordLayout,
     /// The pipeline stage this cut is, or `None` for a whole model (ADR-0034 group 23).
     stage_port: Option<crate::kernels::stage::StagePort>,
+    /// The routed stream's part of the plan ([`ScheduleEngine::stream`]).
+    stream: Option<Box<tenta_schedule::stream::StreamParts>>,
     /// Whether this card of a tensor-parallel pair caches its key heads alone (TF-P02-095 S13).
     cache_split: bool,
     /// **This card's attention place** when it splits (ADR-0049 slices S24-7, S24-8): its key-head
@@ -9850,6 +9833,16 @@ impl ScheduleCut {
     #[must_use]
     pub const fn arena_bytes(&self) -> u64 {
         self.arena_bytes
+    }
+
+    /// **Writes `values` into the vector arena from value `offset`**: a routed-stream plan's vectors, which land with
+    /// the weights (`tenta_schedule::stream::StreamLanding`) and are reserved as zeros at the cut.
+    pub fn write_vectors(&mut self, offset: u64, values: &[f32]) -> io::Result<()> {
+        let at = offset
+            .checked_mul(4)
+            .and_then(|at| usize::try_from(at).ok())
+            .ok_or_else(|| refused(io::ErrorKind::InvalidInput, "a vector offset past a usize"))?;
+        self.vectors.write_f32(at, values)
     }
 
     /// **The part of the arena this cut holds**: its stage's window, narrowed to its shards on a
@@ -10066,6 +10059,7 @@ impl ScheduleEngine {
             // ... on the selected card, every state record backed at the cut.
             None,
             PoolMode::Seats,
+            None,
         )?;
         fill(&mut |offset, bytes| cut.write_weights(offset, bytes))?;
         Self::finish(cut)
@@ -10125,6 +10119,8 @@ impl ScheduleEngine {
         // slot at the cut, as every pool kind on the wire today; `OneBudget` maps a seat's record
         // and a verify shadow from the device's one byte budget when they are taken.
         pool_mode: PoolMode,
+        // **The routed stream's part of the plan** (schedule class 5, ADR-0068): `None` for every other model.
+        stream: Option<Box<tenta_schedule::stream::StreamParts>>,
     ) -> io::Result<ScheduleCut> {
         // **The vector table is the shape's, or the load is refused before anything is opened.**
         admit_vector_table(&shape, &recurrence, form, vector_values.len())?;
@@ -10142,6 +10138,7 @@ impl ScheduleEngine {
                 | AttentionGeometry::Plain128x32
                 | AttentionGeometry::Gated256Q8
                 | AttentionGeometry::Gated256Q16
+                | AttentionGeometry::Gated256Q16Kv2
                 | AttentionGeometry::Bidirectional64x32
                 | AttentionGeometry::Gemma512
                 | AttentionGeometry::Mha128x16
@@ -10670,6 +10667,7 @@ impl ScheduleEngine {
             None => None,
         };
         Ok(ScheduleCut {
+            stream,
             zero_seed,
             state_pool: bytes.state_pool,
             pool_mode,
@@ -10732,6 +10730,7 @@ impl ScheduleEngine {
     /// first point at which anything can read the arena.
     pub fn finish(cut: ScheduleCut) -> io::Result<Self> {
         let ScheduleCut {
+            stream,
             zero_seed,
             state_pool,
             pool_mode,
@@ -11411,6 +11410,7 @@ impl ScheduleEngine {
             drafter_slots: None,
             draft_head: None,
             precision,
+            stream,
             runner,
             shape,
             layers,
@@ -12614,6 +12614,17 @@ impl ScheduleEngine {
             started.elapsed().as_secs_f64() * 1e3
         );
         drafted
+    }
+
+    /// **The program a recurrence's gated output runs**: `program` (`DeltaRule` or `RmsRow`), or its twin whose gate is
+    /// the logistic alone for a routed-stream model (Qwen4-35B-A3B's `output_gate_type` sigmoid, ADR-0068), where the
+    /// hybrid's gate is `g * sigmoid(g)`.
+    fn gate_program(&self, program: Program) -> Program {
+        match (program, self.stream.is_some()) {
+            (Program::DeltaRule, true) => Program::DeltaRuleSigmoid,
+            (Program::RmsRow, true) => Program::RmsRowSigmoid,
+            (program, _) => program,
+        }
     }
 
     fn draft_on_untraced(
@@ -15443,8 +15454,16 @@ impl ScheduleEngine {
         {
             return Some("a step over the host store's blocks streams them through the KV ring");
         }
-        if self.drafter.is_some() {
-            return Some("a drafter is attached: its tail rides every pass");
+        // **Only a step that feeds the drafter carries its tail** (2026-12-09): a step whose every seat stopped feeding
+        // (held plain past the idle passes, or never followed) appends nothing, so it chains as a step with no drafter
+        // does.
+        if let Some(drafter) = self.drafter.as_deref()
+            && streams.iter().any(|stream| {
+                let seat = stream.region as usize;
+                feeds_drafter(&self.asked, seat, drafter.held(seat))
+            })
+        {
+            return Some("a drafter is attached: its tail rides every pass that feeds it");
         }
         if self.timing.is_some() {
             return Some("a priced timing waits inside every pass");
@@ -17115,7 +17134,7 @@ impl ScheduleEngine {
                 let coefficients = (row * GEMM_Q8_ROWS_PER_GROUP * 4) as u64;
                 let query = base + (row * channels * 4) as u64;
                 let mut dispatch = Dispatch {
-                    program: Program::DeltaRule,
+                    program: self.gate_program(Program::DeltaRule),
                     // The first rule waits for every convolution; the rest run beside it.
                     barrier: rules.is_empty(),
                     workgroups: self.recurrence.value_heads as u32,
@@ -18541,7 +18560,24 @@ impl ScheduleEngine {
         // ends, so it is passed over — the ring bookkeeping moves as an append moves it, and
         // nothing is captured or appended (`Drafter::pass_over`). The window the prompt's end
         // leaves is then bit for bit the one following every pass leaves.
-        let followed = drafter_runs(pass, real);
+        // **Only the seats that still feed are followed** (2026-12-09): a seat held plain past the idle passes is
+        // forgotten here, so a pass that feeds others appends nothing of it.
+        let (followed, unfed): (Vec<_>, Vec<_>) =
+            drafter_runs(pass, real).into_iter().partition(|run| {
+                feeds_drafter(
+                    &self.asked,
+                    run.seat,
+                    self.drafter
+                        .as_deref()
+                        .and_then(|drafter| drafter.held(run.seat)),
+                )
+            });
+        if encode.is_none()
+            && !unfed.is_empty()
+            && let Some(drafter) = self.drafter.as_deref_mut()
+        {
+            drafter.forget(&unfed);
+        }
         let passing_over = encode.is_none()
             && verify.is_none()
             && pass.is_prompt()
@@ -20061,7 +20097,7 @@ impl ScheduleEngine {
                     program: if walks_a_sequence {
                         Program::DeltaChunked
                     } else {
-                        Program::DeltaRule
+                        self.gate_program(Program::DeltaRule)
                     },
                     // the chunked form cuts each head into four, so its dispatch is four times
                     // the heads; the per-token form is one workgroup a head
@@ -20288,7 +20324,7 @@ impl ScheduleEngine {
                         gate_out,
                     );
                     plan.push(Dispatch {
-                        program: Program::RmsRow,
+                        program: self.gate_program(Program::RmsRow),
                         barrier: true,
                         workgroups: (count * mine_heads) as u32,
                         arguments: if tiles_norm {
@@ -25147,7 +25183,7 @@ pub(crate) mod tests {
     /// target pass moves them by (`feeds_drafter`, `RingPool::take`/`reclaim`/`appended`,
     /// `after_pass`, the drafter's append).
     struct Rank {
-        asked: Vec<(bool, bool, u32)>,
+        asked: Vec<super::FeedNote>,
         pool: crate::kernels::dflash::RingPool,
         held: Vec<Option<usize>>,
     }
@@ -25169,13 +25205,16 @@ pub(crate) mod tests {
         /// A target pass of `runs` (seat, rows), `prompt` for a prompt pass, as `run_chunk_ending`
         /// feeds the drafter.
         fn pass(&mut self, runs: &[(usize, usize)], prompt: bool) {
-            let feeding = runs
+            // only the seats that still feed are followed; the others are forgotten
+            type Runs = Vec<(usize, usize)>;
+            let (runs, unfed): (Runs, Runs) = runs
                 .iter()
-                .any(|&(seat, _)| super::feeds_drafter(&self.asked, seat, self.held[seat]));
-            if !feeding {
-                for &(seat, _) in runs {
-                    self.forget(seat);
-                }
+                .partition(|&&(seat, _)| super::feeds_drafter(&self.asked, seat, self.held[seat]));
+            for &(seat, _) in &unfed {
+                self.forget(seat);
+            }
+            let runs = &runs[..];
+            if runs.is_empty() {
                 self.pool.appended(std::iter::empty());
                 return;
             }
