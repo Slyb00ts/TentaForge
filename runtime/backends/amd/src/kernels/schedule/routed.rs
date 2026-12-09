@@ -227,6 +227,13 @@ pub(super) fn admit_routed_layer(
     planes: [&Plane; 3],
 ) -> io::Result<()> {
     let refuse = |why: String| io::Error::new(io::ErrorKind::Unsupported, why);
+    // the router and sort are written for OLMoE's 64 experts and a routed-stream model's 256
+    if !matches!(layer.experts, 64 | 256) {
+        return Err(refuse(format!(
+            "the routed programs route 64 or 256 experts; this layer routes {}",
+            layer.experts
+        )));
+    }
     if !layer.top_k.is_power_of_two()
         || layer.top_k > layer.experts
         || !layer.width.is_multiple_of(256)
@@ -268,6 +275,9 @@ pub(super) struct RoutedAddresses {
     /// amendment of 2026-12-07): a tensor group's rows of zeros, so the combine writes a card's
     /// experts alone into its partial. `None` adds into `hidden` in place.
     pub(super) residual: Option<u64>,
+    /// **Row zero of the shared expert's gate logit** (`f32`, one a row), where the router scores it (a routed-stream
+    /// model's router of 256 experts, its row past the last expert the shared gate, ADR-0068); `None` scores none.
+    pub(super) shared_logit: Option<u64>,
     /// The layer's router in the vector table.
     pub(super) router: u64,
     /// The addresses of the three expert tensors' first planes (gate, up, down): expert `e`'s plane
@@ -355,23 +365,33 @@ pub(super) fn routed_block(
         // ends there), so the rows past it are neither gathered nor activated (no bit moves).
         let sorted = filled * TILE_ROWS;
         let row_at = |base: u64| base + (first * hidden * 4) as u64;
+        // **Two router shapes**: OLMoE's 64 experts, and a routed-stream model's 256 with the shared expert's gate
+        // logit scored from the router row past the last (`MoeRouteE256Shared`, its sort `MoeGroupE256`)
+        let mut route = vec![
+            (0, buffers.routes),
+            (8, row_at(at.normed)),
+            (16, at.router),
+            (24, hidden as u64),
+            (28, u64::from(layer.normalise)),
+            (32, u64::from(layer.scale.to_bits())),
+            // no logits read back
+            (40, 0),
+        ];
+        let (route_program, group_program) = match at.shared_logit {
+            Some(logit) => {
+                route.push((48, logit + (first * 4) as u64));
+                (Program::MoeRouteE256Shared, Program::MoeGroupE256)
+            }
+            None => (Program::MoeRoute, Program::MoeGroup),
+        };
         plan.push(Dispatch {
-            program: Program::MoeRoute,
+            program: route_program,
             barrier: true,
             workgroups: rows as u32,
-            arguments: vec![
-                (0, buffers.routes),
-                (8, row_at(at.normed)),
-                (16, at.router),
-                (24, hidden as u64),
-                (28, u64::from(layer.normalise)),
-                (32, u64::from(layer.scale.to_bits())),
-                // no logits read back
-                (40, 0),
-            ],
+            arguments: route,
         });
         plan.push(Dispatch {
-            program: Program::MoeGroup,
+            program: group_program,
             barrier: true,
             workgroups: 1,
             arguments: vec![
@@ -644,6 +664,7 @@ mod tests {
         );
         admit_routed_layer(&shape, &layer, [&gate, &up, &down]).expect("OLMoE's layer");
         let runner_free = RoutedAddresses {
+            shared_logit: None,
             normed: 0x1_0000_0000,
             hidden: 0x2_0000_0000,
             residual: None,

@@ -3355,6 +3355,7 @@ impl TensorStep {
             [&shard.gate, &shard.up, &shard.down],
             buffers,
             super::routed::RoutedAddresses {
+                shared_logit: None,
                 normed,
                 hidden: self.partial,
                 residual: Some(self.zeros),

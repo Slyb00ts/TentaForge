@@ -106,6 +106,8 @@ mod fp8_quantize_device_tests;
 #[cfg(test)]
 mod lone_row_device_tests;
 #[cfg(all(test, feature = "amd"))]
+mod qwen4_attention_device_tests;
+#[cfg(all(test, feature = "amd"))]
 mod qwen4_gate_device_tests;
 #[cfg(all(test, feature = "amd"))]
 mod qwen4_route_device_tests;

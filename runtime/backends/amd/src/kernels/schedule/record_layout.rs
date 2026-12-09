@@ -34,6 +34,9 @@ pub(crate) struct RecordLayout {
     layers: usize,
     state_span: usize,
     window_span: usize,
+    /// Elements of the n-gram convolution's history a routed-stream record keeps past its windows (zero for any
+    /// other model): carried, cleared and copied with the windows.
+    history: usize,
     align: u64,
     stride: u64,
 }
@@ -56,9 +59,31 @@ impl RecordLayout {
             layers,
             state_span,
             window_span,
+            history: 0,
             align,
             stride: held.div_ceil(align) * align,
         }
+    }
+
+    /// **The layout with `history` elements of a routed stream's n-gram history past the windows** (ADR-0068): the
+    /// stride grows by them, and [`Self::windows_bytes`] carries them, so every clear, snapshot and image of the
+    /// windows carries the history too.
+    #[must_use]
+    pub(crate) const fn with_history(self, history: usize) -> Self {
+        let held = (self.layers as u64) * ((self.state_span + self.window_span) as u64) * 4
+            + (history as u64) * 4
+            + STATE_TAIL_BYTES;
+        Self {
+            history,
+            stride: held.div_ceil(self.align) * self.align,
+            ..self
+        }
+    }
+
+    /// Offset of slot `slot`'s n-gram history: right past its last layer's window.
+    #[must_use]
+    pub(crate) const fn history(&self, slot: usize) -> u64 {
+        self.window(slot, self.layers)
     }
 
     /// Records the layout holds.
@@ -117,7 +142,7 @@ impl RecordLayout {
     /// Bytes of one slot's windows, every layer's, contiguous from [`Self::window`] of layer zero.
     #[must_use]
     pub(crate) const fn windows_bytes(&self) -> usize {
-        self.layers * self.window_span * 4
+        self.layers * self.window_span * 4 + self.history * 4
     }
 
     /// **What a fold entry adds to its lead's state or window address** to reach slot `to`'s from
@@ -172,5 +197,37 @@ mod tests {
             assert_eq!(layout.delta(1, 3), 2 * layout.stride());
         }
         assert_eq!(RecordLayout::new(4, 0, 0, 0, 0).bytes(), 0);
+    }
+
+    /// **A routed stream's n-gram history sits past the windows, inside its own record**: Qwen4-35B-A3B's 30
+    /// recurrent layers (32 value heads of 128 x 128, a window of 3 x 8,192) and a history of 9 x 8,192; the windows'
+    /// bytes carry it (so every clear, snapshot and image of the windows carries it), and the tail stays the record's.
+    ///
+    /// **Mutation caught:** a history left out of the stride or of the windows' bytes, or one addressed over the last
+    /// window.
+    #[test]
+    fn a_stream_record_keeps_its_history_past_the_windows() {
+        let (layers, state_span, window_span, history) = (30, 32 * 128 * 128, 3 * 8_192, 9 * 8_192);
+        let plain = RecordLayout::new(3, layers, state_span, window_span, 2 << 20);
+        let layout = plain.with_history(history);
+        assert_eq!(layout.windows_bytes(), plain.windows_bytes() + history * 4);
+        for slot in 0..3 {
+            let at = layout.history(slot);
+            assert_eq!(
+                at,
+                layout.window(slot, layers - 1) + (window_span * 4) as u64
+            );
+            assert!(
+                at + (history * 4) as u64 + STATE_TAIL_BYTES <= layout.slot(slot) + layout.stride()
+            );
+            assert_eq!(
+                layout.window(slot, 0) + layout.windows_bytes() as u64,
+                at + (history * 4) as u64
+            );
+        }
+        assert_eq!(
+            RecordLayout::new(3, layers, state_span, window_span, 2 << 20).with_history(0),
+            plain
+        );
     }
 }

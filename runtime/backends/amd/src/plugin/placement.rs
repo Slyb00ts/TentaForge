@@ -164,11 +164,6 @@ pub(crate) fn shape_of(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
 
 /// The shape's figures as the wire states them, its layout block read back ([`shape_of`]'s).
 fn shape_figures(repr: &ModelShapeRepr) -> AmdPluginResult<ModelShape> {
-    // **A routed-stream shape has no engine here yet** (ADR-0068): no figure of this backend's
-    // describes it, so a placement word answers none rather than the figures of another engine.
-    if repr.stream.stream_present != 0 {
-        return Err(unanswered(stream_refusal()));
-    }
     let word = |value: u64| {
         usize::try_from(value).map_err(|_| unanswered("a shape figure past this platform's word"))
     };
@@ -263,10 +258,10 @@ pub(crate) fn admit_shape(schedule_class: u32, shape: &ModelShape) -> AmdPluginR
              shape: {why}"
         ))
     };
-    // **The routed-stream profile is refused by name** (ADR-0068): neither its class nor its shape
-    // has an engine here, whichever of the two a manifest names.
+    // **A routed-stream shape is schedule class 5's, and class 5 a routed-stream shape's** (ADR-0068): the mixed
+    // engine runs it with the stream's reads and writes; no other class's engine reads its stream.
     if shape.stream.is_some()
-        || schedule_class == tenta_device::plugin::repr::stream_profile::SCHEDULE_CLASS
+        != (schedule_class == tenta_device::plugin::repr::stream_profile::SCHEDULE_CLASS)
     {
         return Err(AmdPluginRefusal::ModelManifest(stream_refusal()));
     }
@@ -324,14 +319,14 @@ pub(crate) fn admit_shape(schedule_class: u32, shape: &ModelShape) -> AmdPluginR
     }
 }
 
-/// **Why the AMD backend refuses the routed-stream profile, by name** (ADR-0068 section 13.4):
-/// profile `qwen4-exp` (kind 14), schedule class 5 and a shape with a stream block have no engine
-/// here until TF-P02-138 slice F3 lifts the refusal.
+/// **Why the AMD backend refuses a routed-stream load, by name** (ADR-0068 section 13.4): the
+/// profile `qwen4-exp` (kind 14), schedule class 5 and a shape with a stream block go together, and
+/// only the mixed engine runs them.
 pub(crate) fn stream_refusal() -> String {
     use tenta_device::plugin::repr::stream_profile;
     format!(
         "the {} profile (resident profile kind {}, schedule class {}, a shape with a residual-stream \
-         block; ADR-0068) has no engine in the AMD backend yet",
+         block; ADR-0068) is the AMD mixed engine's only where the class and the stream block go together",
         stream_profile::NAME,
         stream_profile::KIND,
         stream_profile::SCHEDULE_CLASS
@@ -500,6 +495,11 @@ pub(crate) fn dense_fp8_cache_runs(shape: &ModelShape) -> bool {
 }
 
 fn engine_of(shape: &ModelShape) -> AmdPluginResult<ShapeEngine> {
+    // **A routed-stream shape is the mixed engine's** (ADR-0068, schedule class 5): the hybrid's layers, its routed
+    // block and its stream priced beside them
+    if let (Some(_), Some(recurrence)) = (&shape.stream, &shape.recurrence) {
+        return Ok(ShapeEngine::Mixed(*recurrence));
+    }
     if let Some(moe) = &shape.moe {
         routed_runs(shape, moe)?;
         return Ok(ShapeEngine::Routed(*moe));
@@ -1210,6 +1210,10 @@ fn card_working_parts(
     // the ids the schedule's step buffers are cut for
     let row_seats = crate::kernels::schedule::step_seats(mode, seats);
     let kind = engine_of(&shape)?;
+    // **A routed-stream model is whole on one card** (ADR-0068): no stage or rank of it is priced
+    if shape.stream.is_some() && (group.is_some() || stage.is_some()) {
+        return Err(unanswered(STREAM_SPAN_REFUSAL));
+    }
     // **A stage's own recurrent layers** (ABI 56): the per-layer state, window and saved-input
     // buffers it cuts for them alone
     let recurrent_here = stage.map(|ask| {
@@ -1269,6 +1273,15 @@ fn card_working_parts(
                     recurrent_here,
                 )
             };
+            // **A routed-stream model's routed block and stream** (ADR-0068), cut after every other buffer
+            if let (Some(moe), Some(_)) = (&shape.moe, &shape.stream) {
+                let rows = routed_rows(pass, row_seats);
+                engine.extend(routed_working_bytes(moe, shape.hidden, rows));
+                engine.extend(crate::kernels::schedule::stream_working_bytes(
+                    &shape,
+                    crate::kernels::schedule::stream_rows(pass, row_seats),
+                ));
+            }
             // **A grid card's records and gate rows** (ADR-0049 S24-8), cut once by the engine's
             // `finish` at these figures, where the group's size is known: the busiest rank's
             if let Some(ranks) = ranks {
@@ -3364,15 +3377,15 @@ mod tests {
     /// **Mutation caught:** a routed shape let through to the dense or the mixed engine (which
     /// would read its expert tensors as one dense feed-forward), class 4 refused for OLMoE, the
     /// refusal crossed as a device error, a span answered, or an odd routed shape placed.
-    /// **The routed-stream profile is refused by name, its class and its shape alike** (ADR-0068
-    /// section 13.4): a load naming schedule class 5, a load of any class whose shape carries a
-    /// stream block, and a placement word asked about such a shape each answer a refusal that
-    /// names the profile, its kind and its class, `INVALID` as a load's manifest refusal is.
+    /// **The routed-stream profile goes with its class alone** (ADR-0068 section 13.4): a load naming
+    /// schedule class 5 of a shape without a stream block, and a load of another class whose shape
+    /// carries one, each answer a refusal that names the profile, its kind and its class, `INVALID`
+    /// as a load's manifest refusal is; a placement word reads the stream block back.
     ///
     /// **Mutation caught:** the class let through to the `other` arm's generic refusal, a stream
-    /// shape run by the routed or the mixed engine, or a placement figure answered for it.
+    /// shape run by the routed or the plain mixed engine, or the stream block lost by a placement word.
     #[test]
-    fn the_routed_stream_profile_is_refused_by_name() {
+    fn the_routed_stream_profile_goes_with_its_class_alone() {
         use tenta_device::plugin::repr::StreamShapeRepr;
         let named = |detail: &str| {
             detail.contains("qwen4-exp")
@@ -3413,10 +3426,13 @@ mod tests {
             StreamShapeRepr::of(Some(&stream)),
             "the shape crosses with its stream block"
         );
-        match shape_of(&repr(&streamed)) {
-            Err(refusal) => assert!(named(&refusal.to_string()), "{refusal}"),
-            Ok(shape) => panic!("a stream shape was read as {shape:?}"),
-        }
+        // the placement words read the stream block back: the mixed engine prices it
+        assert_eq!(
+            shape_of(&repr(&streamed))
+                .expect("a stream shape is read")
+                .stream,
+            Some(stream)
+        );
     }
 
     #[test]

@@ -84,6 +84,8 @@ pub(crate) struct PageShape {
     pub(crate) head_elements: usize,
     /// Elements of one layer's window of one seat.
     pub(crate) window_span: usize,
+    /// Elements of a routed stream's n-gram history past the windows (zero for any other model).
+    pub(crate) history: usize,
     /// The value heads this card owns, `(first, count)`, or `None` for all of them.
     pub(crate) owned: Option<(usize, usize)>,
     /// The drafter section's bytes ([`crate::kernels::dflash::DFlashDrafter::ring_snapshot_bytes`]),
@@ -111,7 +113,8 @@ pub(crate) fn page_layout(shape: PageShape) -> Result<PageLayout, String> {
         shape.state_span,
         shape.window_span,
         shape.record_align,
-    );
+    )
+    .with_history(shape.history);
     let offset = |at: u64| usize::try_from(at).map_err(|_| "a state slot too far to address");
     let seat_states = offset(records.state(shape.slot, 0))?;
     let states = match shape.owned {
@@ -130,7 +133,7 @@ pub(crate) fn page_layout(shape: PageShape) -> Result<PageLayout, String> {
     };
     let window = PageRun {
         offset: offset(records.window(shape.slot, 0))?,
-        bytes: shape.recurrent_layers * shape.window_span * element,
+        bytes: records.windows_bytes(),
     };
     if shape.recurrent_layers == 0
         || !states.iter().all(|run| whole(run.bytes))
@@ -548,6 +551,7 @@ impl ScheduleEngine {
             state_span: self.state_span(),
             head_elements: state * state,
             window_span: (self.recurrence.conv_kernel - 1) * self.recurrence.conv_channels(),
+            history: super::stream_layer::shape_history_elements(&self.shape),
             // a card that holds its own heads' state alone (TF-P02-099) holds nothing else: its
             // page is the whole held state, one run, the same bytes in the same order
             owned: if self.state_heads.is_some() {
@@ -1960,6 +1964,7 @@ mod tests {
             state_span: 48 * 128 * 128,
             head_elements: 128 * 128,
             window_span: 3 * 10_240,
+            history: 0,
             owned,
             ring: 0,
             record_align: 0,
@@ -2056,6 +2061,7 @@ mod tests {
             state_span: span,
             head_elements: element,
             window_span: element,
+            history: 0,
             owned: owned_heads,
             ring: 0,
             record_align: 0,

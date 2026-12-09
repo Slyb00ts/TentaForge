@@ -525,6 +525,13 @@ impl DraftContexts {
         self.table.to_le_bytes()
     }
 
+    /// **Whether `seat` still feeds its drafter** ([`feeds_drafter`] over its own note and context): a pass none of whose
+    /// seats feeds it, and that starts no context, captures nothing for the drafter.
+    #[must_use]
+    pub fn feeds(&self, seat: usize) -> bool {
+        feeds_drafter(&self.feed, seat, self.held(seat))
+    }
+
     /// The seats.
     #[must_use]
     pub fn seats(&self) -> usize {

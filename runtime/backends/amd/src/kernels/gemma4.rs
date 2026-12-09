@@ -69,15 +69,14 @@ pub(crate) mod dflash;
 /// layers' matrices and the cards of its group: a measured row (2026-12-08,
 /// `evidence/TF-P02-104/gemma4-31b-amd-drafter-cells-20261208.md`, R9700s, HTTP, speculation on against off, tokens a
 /// second). On the pair both releases gain at 8 clients and lost at 32 while the round gate chose (`Q4_0` 325 against 337,
-/// MXFP4 341 against 357); held plain past eight seats they stand at 336 and 361. One card draws no line: there the 32
-/// clients are bound by the pool the drafter's holding leaves (its requests wait for room with the drafter on and off,
-/// and at most nine seats run a step at once), so a plain step serves no more than a verify round: held plain past eight
-/// live seats with every context let go, 154 to 155 against 154 to 176 drawing none, 176 to 182 off
-/// (`evidence/TF-P02-104/gemma4-31b-amd-drafter-pool-records-20261208.md`). Every other encoding draws none until measured.
-pub(crate) const fn gemma4_draft_seats_at_most(kind: Kind, ranks: usize) -> Option<usize> {
-    match (kind, ranks) {
-        (_, 0 | 1) => None,
-        (Kind::Q40 | Kind::Mxfp4, _) => Some(8),
+/// MXFP4 341 against 357); held plain past eight seats they stand at 336 and 361. One card draws the same line since
+/// 2026-12-09, now that its pool seats all 32 clients at once: under the round gate the 32 clients stood at 594 to 602
+/// against 625 off, the contexts it kept fed for the gate's probes costing every step (the 8 clients 216 either way, one
+/// client 43 against 31; `evidence/TF-P02-104/adaptive-verification-amd-20261209.md`). Every other encoding draws none
+/// until measured.
+pub(crate) const fn gemma4_draft_seats_at_most(kind: Kind, _ranks: usize) -> Option<usize> {
+    match kind {
+        Kind::Q40 | Kind::Mxfp4 => Some(8),
         _ => None,
     }
 }
@@ -3076,6 +3075,8 @@ impl Gemma4Engine {
     ) -> io::Result<StepAnswers> {
         // the drafter's seats of this step, taken whatever it answers
         let seats = self.take_run_seats();
+        let firsts: Vec<usize> = runs.iter().map(|run| run.first).collect();
+        self.capture_for(&seats, &firsts);
         let read: usize = runs
             .iter()
             .map(|run| match run.logits {
@@ -3142,6 +3143,8 @@ impl Gemma4Engine {
     ) -> Result<(), ChainRefused> {
         // the drafter's seats of this pass, taken whatever it answers
         let seats = self.take_run_seats();
+        let firsts: Vec<usize> = runs.iter().map(|run| run.first).collect();
+        self.capture_for(&seats, &firsts);
         let refuse = |kind: io::ErrorKind, reason: &str| {
             ChainRefused::Refused(io::Error::new(kind, reason.to_owned()))
         };

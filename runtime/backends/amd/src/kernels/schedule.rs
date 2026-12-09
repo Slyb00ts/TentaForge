@@ -1207,6 +1207,9 @@ pub fn one_budget_seat_record_bytes(
     let conv_kernel = size(shape.recurrence_conv_kernel)?;
     let recurrent = layers.checked_sub(layers / interval)?;
     let channels = (2 * key_heads + value_heads).checked_mul(state)?;
+    let history = shape.stream.shape().map_or(0, |stream| {
+        stream_layer::history_elements(&stream, size(shape.hidden).unwrap_or(0))
+    });
     let record = RecordLayout::new(
         1,
         recurrent,
@@ -1214,6 +1217,7 @@ pub fn one_budget_seat_record_bytes(
         conv_kernel.saturating_sub(1).checked_mul(channels)?,
         crate::kernels::chunk::DEVICE_ALLOCATION_GRANULE_BYTES,
     )
+    .with_history(history)
     .stride();
     Some(if verifies {
         record.checked_mul(2)?
@@ -1491,6 +1495,9 @@ struct Scratch {
     /// decode attention folds through `slice_rows` and reads its records from `slice_pairs`, which
     /// the mixed engine's own sliced decode would use and a routed model never runs.
     routed: Option<routed::RoutedBuffers>,
+    /// **The routed stream's buffers** (schedule class 5, ADR-0068), on a routed-stream model alone
+    /// ([`stream_layer::StreamLayout`]).
+    stream: Option<stream_layer::StreamScratch>,
 }
 
 /// **The bytes every buffer of [`Scratch`] and the vector table is cut at, from the shape and the
@@ -1650,6 +1657,7 @@ impl ScratchBytes {
                     window_span,
                     0,
                 )
+                .with_history(stream_layer::shape_history_elements(shape))
                 .bytes() as usize,
             ),
             // the published rows' words, then the folded gated activation's two (TF-P02-104, S2-2)
@@ -1742,6 +1750,14 @@ impl ScratchBytes {
 /// whose table is any other length, which is what keeps a working-set prediction (ADR-0039) the
 /// figure the engine allocates.
 pub(crate) fn mixed_vector_elements(shape: &ModelShape, recurrence: &RecurrenceShape) -> usize {
+    // **A routed-stream shape's table is its tensor list's vectors** (ADR-0068): the shared count, which the plan
+    // that fills it is held to; a shape the list refuses holds none, and its plan is refused on its own
+    if shape.stream.is_some() {
+        return tenta_execution_artifact::StreamTensors::of(shape, false).map_or(0, |tensors| {
+            usize::try_from(tenta_schedule::stream::stream_vector_values(&tensors))
+                .unwrap_or(usize::MAX)
+        });
+    }
     if let Some(moe) = &shape.moe {
         return routed_vector_elements(shape, moe);
     }
@@ -5460,6 +5476,14 @@ use tenta_schedule::pass::{
     run_base,
 };
 
+/// **Where a routed stream's feed-forward reads its planes** ([`ScheduleEngine::stream_feed_plan`]): the routed
+/// experts' three stacks, their bases with each stack's offset, and the shared expert's three planes' bases.
+struct StreamFeedPlanes<'a> {
+    layer: [&'a Plane; 3],
+    experts: [u64; 3],
+    shared: [u64; 3],
+}
+
 /// **What [`ScheduleEngine::take_state_page`] answered**: the seat holds its slot, or why it was
 /// given none (nothing taken in either case).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5485,9 +5509,11 @@ impl StatePageTake {
 }
 
 mod routed;
+mod stream_layer;
 pub(crate) use routed::{routed_rows, routed_vector_elements, routed_working_bytes};
 pub(crate) use state_pages::SharedRecords;
 pub(crate) use state_records::{ZERO_SEED_BYTES, zero_fill};
+pub(crate) use stream_layer::{stream_rows, stream_working_bytes};
 pub(crate) use tensor::draft_split_fits;
 pub(crate) use tensor::{exchange_device_bytes, exchange_slot_bytes};
 mod export_phases;
@@ -9279,6 +9305,8 @@ pub struct ScheduleEngine {
     /// reads, shared expert and n-gram layer, and a recurrence whose output gate is the logistic alone
     /// ([`Self::gate_program`]). `None` for every other model.
     stream: Option<Box<tenta_schedule::stream::StreamParts>>,
+    /// **The side rows the host staged for the next steps** (ABI 78, group 50), a routed stream's alone.
+    side_rows: Option<tenta_device::plugin::repr::StepSideRows>,
     runner: DispatchRunner,
     shape: ModelShape,
     /// The recurrence widths, resolved once at open: this schedule has recurrent blocks by
@@ -9842,7 +9870,23 @@ impl ScheduleCut {
             .checked_mul(4)
             .and_then(|at| usize::try_from(at).ok())
             .ok_or_else(|| refused(io::ErrorKind::InvalidInput, "a vector offset past a usize"))?;
-        self.vectors.write_f32(at, values)
+        self.vectors.write_f32(at, values)?;
+        // **A gated read's norm lands a second time, times a quarter** (`stream_layer`): the weight the stream's
+        // products are normalised against
+        if let (Some(parts), Some(scratch)) = (self.stream.as_deref(), self.working.stream.as_mut())
+        {
+            let reads = parts
+                .layers
+                .iter()
+                .flat_map(|layer| [layer.attn.norm, layer.ffn.norm])
+                .chain([parts.final_mix.norm]);
+            for (read, norm) in reads.enumerate() {
+                if norm == offset {
+                    scratch.write_quarter_weights(read, values)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// **The part of the arena this cut holds**: its stage's window, narrowed to its shards on a
@@ -10212,8 +10256,31 @@ impl ScheduleEngine {
         // **A routed model's every layer is routed, and only a routed model's** (ADR-0066): its
         // attention takes no per-head norm, no rotary table and no bidirectional reader, it is
         // never a pipeline stage, and each layer's expert planes are the ones its programs read.
-        if attention.routed()
-            != (!layers.is_empty() && layers.iter().all(|layer| layer.routed.is_some()))
+        // **A routed-stream model's every layer is routed too** (ADR-0068), beside the hybrid's gated attention
+        let all_routed = !layers.is_empty() && layers.iter().all(|layer| layer.routed.is_some());
+        if stream.is_some() {
+            // the shared expert runs in the hybrid's feed-forward rows, and the router scores its gate as the row
+            // past the last expert's
+            let shared_fits = shape
+                .moe
+                .is_some_and(|moe| moe.shared_width == shape.feed_forward);
+            let gates_follow = stream.as_deref().is_some_and(|parts| {
+                parts.layers.len() == layers.len()
+                    && parts.layers.iter().zip(&layers).all(|(part, layer)| {
+                        layer.routed.as_ref().is_some_and(|routed| {
+                            routed.router + (routed.experts * shape.hidden) as u64
+                                == part.shared_gate
+                        })
+                    })
+            });
+            if !all_routed || attention.routed() || stage.is_some() || !shared_fits || !gates_follow
+            {
+                return Err(refused(
+                    io::ErrorKind::InvalidData,
+                    "a routed-stream model's layers are all routed, beside the hybrid's attention, on one card",
+                ));
+            }
+        } else if attention.routed() != all_routed
             || (!attention.routed() && layers.iter().any(|layer| layer.routed.is_some()))
             || (attention.routed()
                 && (form.head_norms
@@ -10440,7 +10507,8 @@ impl ScheduleEngine {
                 PoolMode::Seats => 0,
                 PoolMode::OneBudget => crate::kernels::chunk::DEVICE_ALLOCATION_GRANULE_BYTES,
             },
-        );
+        )
+        .with_history(stream_layer::shape_history_elements(&shape));
         let mut working = Scratch {
             core: Working::allocate(runner.context(), Widths::of(&shape, pass))?,
             mixed: runner.allocate_device(bytes.mixed)?,
@@ -10492,6 +10560,15 @@ impl ScheduleEngine {
                     shape.hidden,
                     routed_rows(pass, row_seats),
                 )?),
+                None => None,
+            },
+            // the routed stream's one allocation, after the routed block's (the placement words count it beside
+            // them: `stream_working_bytes`)
+            stream: match stream_layer::StreamLayout::of(
+                &shape,
+                stream_layer::stream_rows(pass, row_seats),
+            ) {
+                Some(layout) => Some(stream_layer::StreamScratch::allocate(&runner, layout)?),
                 None => None,
             },
         };
@@ -11411,6 +11488,7 @@ impl ScheduleEngine {
             draft_head: None,
             precision,
             stream,
+            side_rows: None,
             runner,
             shape,
             layers,
@@ -12619,6 +12697,334 @@ impl ScheduleEngine {
     /// **The program a recurrence's gated output runs**: `program` (`DeltaRule` or `RmsRow`), or its twin whose gate is
     /// the logistic alone for a routed-stream model (Qwen4-35B-A3B's `output_gate_type` sigmoid, ADR-0068), where the
     /// hybrid's gate is `g * sigmoid(g)`.
+    /// **The gated read `read` of the routed stream over `count` rows into `x`** (`stream_layer::read`), its products
+    /// the engine's own over the read's planes.
+    fn stream_read_plan(
+        &self,
+        read: usize,
+        at: &tenta_schedule::stream::StreamRead,
+        count: usize,
+        x: u64,
+    ) -> io::Result<Vec<Dispatch>> {
+        let scratch = self.working.stream.as_ref().ok_or_else(|| {
+            refused(
+                io::ErrorKind::InvalidInput,
+                "a stream read on an engine cut without the stream's buffers",
+            )
+        })?;
+        let (down_plane, up_plane) = (at.down_inject, at.up);
+        let down_base = self
+            .weights
+            .plane_base(down_plane.offset, down_plane.bytes as u64)?;
+        let up_base = self
+            .weights
+            .plane_base(up_plane.offset, up_plane.bytes as u64)?;
+        let down = move |activation: u64, output: u64| {
+            vec![gemm(&down_plane, output, activation, down_base, count)]
+        };
+        let up = move |activation: u64, output: u64| {
+            vec![gemm(&up_plane, output, activation, up_base, count)]
+        };
+        let to_half =
+            move |output: u64, input: u64, width: usize| half(output, input, width, count);
+        let mut plan = stream_layer::read(
+            scratch,
+            &stream_layer::ReadAt {
+                read,
+                norm: self.vector_va + at.norm * 4,
+                mix_columns: down_plane.rows,
+                down: &down,
+                up: &up,
+                half: &to_half,
+            },
+            count,
+            self.shape.epsilon,
+            x,
+        )?;
+        // the block's products read the row's half form
+        if x == self.working.core.normed.va() {
+            plan.push(half(
+                self.working.core.half_hidden.va(),
+                x,
+                self.shape.hidden,
+                count,
+            ));
+        }
+        Ok(plan)
+    }
+
+    /// **The n-gram layer of the routed stream over `count` rows** (`stream_layer::ngram`), its products the engine's
+    /// own over the layer's planes and each of `runs` walking its seat's history.
+    fn stream_ngram_plan(
+        &self,
+        at: &tenta_schedule::stream::StreamNgram,
+        count: usize,
+        runs: &[stream_layer::NgramRun],
+    ) -> io::Result<Vec<Dispatch>> {
+        let scratch = self.working.stream.as_ref().ok_or_else(|| {
+            refused(
+                io::ErrorKind::InvalidInput,
+                "an n-gram layer on an engine cut without the stream's buffers",
+            )
+        })?;
+        let (key_plane, value_plane) = (at.key, at.value);
+        let key_at = self
+            .weights
+            .plane_base(key_plane.offset, key_plane.bytes as u64)?;
+        let value_at = self
+            .weights
+            .plane_base(value_plane.offset, value_plane.bytes as u64)?;
+        let key = move |activation: u64, output: u64| {
+            vec![gemm(&key_plane, output, activation, key_at, count)]
+        };
+        let value = move |activation: u64, output: u64| {
+            let mut product = gemm(&value_plane, output, activation, value_at, count);
+            // `V` reads the half rows `K` reads and writes rows of its own
+            product.barrier = false;
+            vec![product]
+        };
+        let to_half =
+            move |output: u64, input: u64, width: usize| half(output, input, width, count);
+        stream_layer::ngram(
+            scratch,
+            &stream_layer::NgramAt {
+                norm_key: self.vector_va + at.norm_key * 4,
+                norm_query: self.vector_va + at.norm_query * 4,
+                norm_conv: self.vector_va + at.norm_conv * 4,
+                conv: self.vector_va + at.conv * 4,
+                key: &key,
+                value: &value,
+                half: &to_half,
+            },
+            count,
+            runs,
+            self.shape.epsilon,
+        )
+    }
+
+    /// **The side rows of the next steps** (ABI 78, group 50): the n-gram table rows the host read for each row it
+    /// will step, keyed by seat, token and position, replacing any staged before. A routed-stream engine only.
+    ///
+    /// # Errors
+    ///
+    /// An engine without a routed stream, or rows of another count or size than the table's.
+    pub fn stage_side_rows(
+        &mut self,
+        rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> io::Result<()> {
+        let Some(stream) = self.stream.as_deref() else {
+            return Err(refused(
+                io::ErrorKind::Unsupported,
+                "side rows staged on a model whose step reads none",
+            ));
+        };
+        let f = &stream.figures;
+        let expected = tenta_ngram::RowEncoding::Iq4Nl
+            .row_bytes(f.table_width as usize)
+            .unwrap_or(0);
+        if u64::from(rows.heads()) != f.table_heads || rows.row_bytes() as usize != expected {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "side rows of {} heads of {} bytes; the n-gram table's are {} of {expected} (IQ4_NL)",
+                    rows.heads(),
+                    rows.row_bytes(),
+                    f.table_heads
+                ),
+            ));
+        }
+        self.side_rows = Some(rows);
+        Ok(())
+    }
+
+    /// **The n-gram rows of a pass, decoded into the stream's buffers, and the pass's seat runs** (a routed stream
+    /// only; nothing for any other model): each real row's staged side rows looked up by its seat, token and position
+    /// and decoded from `IQ4_NL`, every row before the pass's first upload; a row the host staged nothing for is
+    /// refused by name.
+    fn stage_ngram_rows(
+        &mut self,
+        tokens: &[usize],
+        pass: Pass<'_>,
+        real: usize,
+    ) -> io::Result<Vec<stream_layer::NgramRun>> {
+        let Some(stream) = self.stream.as_deref() else {
+            return Ok(Vec::new());
+        };
+        let width = stream.figures.table_width as usize;
+        // a seat's consecutive rows: one run a sequence, a row a step, a run a packed chunk
+        let spans: Vec<(usize, usize, usize)> = match (pass.runs(), pass.steps()) {
+            (Some(runs), _) => runs
+                .iter()
+                .map(|run| (run.start, run.real, run.seat))
+                .collect(),
+            (None, Some(steps)) => (0..steps).map(|row| (row, 1, pass.seat(row))).collect(),
+            (None, None) => vec![(0, real, pass.seat(0))],
+        };
+        let rows: usize = spans
+            .iter()
+            .map(|(first, rows, _)| first + rows)
+            .max()
+            .unwrap_or(0);
+        let Some(staged) = self.side_rows.as_ref() else {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                "a routed-stream pass with no side rows staged",
+            ));
+        };
+        let heads = staged.heads() as usize;
+        let values = heads * width;
+        let mut decoded = vec![0.0_f32; rows * values];
+        for &(first, count, seat) in &spans {
+            for row in first..first + count {
+                let key = tenta_device::plugin::repr::SideRowKey {
+                    slot: seat as u32,
+                    token: *tokens.get(row).ok_or_else(|| {
+                        refused(io::ErrorKind::InvalidInput, "a pass row past its tokens")
+                    })? as u32,
+                    position: pass.position(row) as u64,
+                };
+                let bytes = staged.row_of(key).ok_or_else(|| {
+                    refused(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "no side rows staged for seat {}, token {}, position {}",
+                            key.slot, key.token, key.position
+                        ),
+                    )
+                })?;
+                let out = &mut decoded[row * values..(row + 1) * values];
+                for (head, part) in bytes.chunks_exact(staged.row_bytes() as usize).enumerate() {
+                    tenta_ngram::RowEncoding::Iq4Nl
+                        .decode(part, &mut out[head * width..(head + 1) * width])
+                        .map_err(|error| refused(io::ErrorKind::InvalidData, error.to_string()))?;
+                }
+            }
+        }
+        let base = self.working.state_records.va();
+        let runs = spans
+            .iter()
+            .map(|&(first, rows, seat)| stream_layer::NgramRun {
+                first,
+                rows,
+                history: base
+                    + self
+                        .record_layout()
+                        .history(self.recurrence_slot(seat, false)),
+            })
+            .collect();
+        self.working
+            .stream
+            .as_mut()
+            .ok_or_else(|| {
+                refused(
+                    io::ErrorKind::InvalidInput,
+                    "a routed-stream pass on an engine cut without the stream's buffers",
+                )
+            })?
+            .write_ngram_rows(&decoded)?;
+        Ok(runs)
+    }
+
+    /// **A routed stream's feed-forward of layer `index` over `count` rows** (ADR-0068): the mixer's output written into
+    /// the stream, the stream read into the block's input, the shared expert gated beside the routed block and the sum
+    /// written back.
+    fn stream_feed_plan(
+        &self,
+        index: usize,
+        parts: &tenta_schedule::stream::StreamLayerParts,
+        routed: &tenta_schedule::mixed::RoutedLayer,
+        buffers: routed::RoutedBufferAddresses,
+        at: StreamFeedPlanes<'_>,
+        count: usize,
+    ) -> io::Result<Vec<Dispatch>> {
+        let scratch = self.working.stream.as_ref().ok_or_else(|| {
+            refused(
+                io::ErrorKind::InvalidInput,
+                "a stream feed-forward on an engine cut without the stream's buffers",
+            )
+        })?;
+        let mut feed = vec![stream_layer::write(
+            scratch,
+            count,
+            parts.attn.down_inject.rows,
+            self.working.core.hidden.va(),
+        )?];
+        feed.extend(self.stream_read_plan(
+            2 * index + 1,
+            &parts.ffn,
+            count,
+            self.working.core.normed.va(),
+        )?);
+        feed.push(stream_layer::clear(
+            scratch,
+            count,
+            self.working.core.hidden.va(),
+        )?);
+        // the shared expert from the input's half form, into `projected`
+        let [gate, up, down] = parts.shared;
+        let bases = at.shared;
+        feed.push(gemm(
+            &gate,
+            self.working.core.feed_a.va(),
+            self.working.core.half_hidden.va(),
+            bases[0],
+            count,
+        ));
+        let mut up_product = gemm(
+            &up,
+            self.working.core.feed_b.va(),
+            self.working.core.half_hidden.va(),
+            bases[1],
+            count,
+        );
+        up_product.barrier = false;
+        feed.push(up_product);
+        feed.push(silu_rows(
+            self.working.core.half_feed.va(),
+            self.working.core.feed_a.va(),
+            self.working.core.feed_b.va(),
+            gate.rows,
+            count,
+            false,
+        ));
+        feed.push(gemm(
+            &down,
+            self.working.core.projected.va(),
+            self.working.core.half_feed.va(),
+            bases[2],
+            count,
+        ));
+        // the routed experts' sum into the cleared rows, the router scoring the shared gate beside them
+        feed.extend(routed::routed_block(
+            &self.shape,
+            routed,
+            at.layer,
+            buffers,
+            routed::RoutedAddresses {
+                shared_logit: Some(scratch.at(scratch.layout.shared_logit)),
+                normed: self.working.core.normed.va(),
+                hidden: self.working.core.hidden.va(),
+                residual: None,
+                router: self.vector_va + routed.router * 4,
+                planes: at.experts,
+            },
+            count,
+        ));
+        feed.extend(stream_layer::shared_gate(
+            scratch,
+            count,
+            self.working.core.projected.va(),
+            self.working.core.hidden.va(),
+        )?);
+        feed.push(stream_layer::write(
+            scratch,
+            count,
+            parts.ffn.down_inject.rows,
+            self.working.core.hidden.va(),
+        )?);
+        Ok(feed)
+    }
+
     fn gate_program(&self, program: Program) -> Program {
         match (program, self.stream.is_some()) {
             (Program::DeltaRule, true) => Program::DeltaRuleSigmoid,
@@ -16332,6 +16738,8 @@ impl ScheduleEngine {
     #[must_use]
     pub fn state_page_supply(&self) -> (usize, u64) {
         let span = (self.state_span() + self.window_span()) as u64;
+        let history = self.record_layout.windows_bytes() as u64
+            - (self.recurrent_layers * self.window_span() * 4) as u64;
         let spare = self.state_pages.own_spare();
         if let Some((_, _, free)) = self.record_budget() {
             let (state, _, _) = self.seat_record_charges();
@@ -16360,7 +16768,8 @@ impl ScheduleEngine {
             spare,
             (self.recurrent_layers as u64)
                 .saturating_mul(span)
-                .saturating_mul(4),
+                .saturating_mul(4)
+                .saturating_add(history),
         )
     }
 
@@ -17434,7 +17843,15 @@ impl ScheduleEngine {
         if !staged {
             let mut plan = Vec::with_capacity(3);
             let row = rows[0];
-            if !published {
+            if self.stream.is_some() {
+                // a routed stream's head reads the final mixer's row as it stands (ADR-0068)
+                plan.push(half(
+                    self.working.core.half_hidden.va(),
+                    self.working.core.hidden.va() + (row * shape.hidden * 4) as u64,
+                    shape.hidden,
+                    1,
+                ));
+            } else if !published {
                 plan.push(Dispatch {
                     program: Program::RmsRow,
                     barrier: true,
@@ -17512,6 +17929,12 @@ impl ScheduleEngine {
         // in this engine takes.
         // a flat pass normalizes and converts its rows alone (TF-P02-104): the head reads no other
         let normed_rows = if flat { rows.len() } else { width };
+        // a routed stream's head reads the final mixer's rows as they stand (ADR-0068)
+        let head_rows = if self.stream.is_some() {
+            self.working.core.hidden.va()
+        } else {
+            self.working.core.normed.va()
+        };
         plan.push(Dispatch {
             program: Program::RmsRow,
             barrier: true,
@@ -17531,9 +17954,12 @@ impl ScheduleEngine {
                 0,
             ),
         });
+        if self.stream.is_some() {
+            plan.pop();
+        }
         plan.push(half_rows(
             self.working.core.half_hidden.va(),
-            self.working.core.normed.va(),
+            head_rows,
             shape.hidden,
             normed_rows,
             flat,
@@ -17946,6 +18372,8 @@ impl ScheduleEngine {
                  tensor-parallel",
             ));
         }
+        // the routed stream's n-gram rows, before any of the pass reaches the card
+        let ngram_runs = self.stage_ngram_rows(tokens, pass, real)?;
         let mut ids = Vec::with_capacity(count * 4);
         for token in tokens.iter().take(count) {
             ids.extend_from_slice(&(*token as u32).to_le_bytes());
@@ -18525,6 +18953,14 @@ impl ScheduleEngine {
                 ElementwiseOp::Scale,
             ));
         }
+        // **A routed stream starts as the embedding in each of its branches** (ADR-0068)
+        if let Some(scratch) = work.stream.as_ref() {
+            plan.push(stream_layer::broadcast(
+                scratch,
+                count,
+                work.core.hidden.va(),
+            )?);
+        }
         // **A disk tier cuts the pass at its staging slots** (ADR-0040). With no layer streamed
         // nothing below submits early and the pass is the one submission it always was; with
         // one, the plan so far is submitted and waited on whenever the next streamed layer's slot
@@ -18633,6 +19069,8 @@ impl ScheduleEngine {
             && real <= count
             && !self.pipeline_stage()
             && self.flat_rows_planes()
+            // a routed stream's rows convert in the tile alone
+            && self.stream.is_none()
             && tensor.as_ref().is_none_or(|step| step.takes_flat_rows()))
         .then_some(real);
         let tiles_norm = tiles_norm && flat.is_none();
@@ -18768,11 +19206,14 @@ impl ScheduleEngine {
             // product that writes the row finishes it, so its last workgroup normalizes it — see
             // `normalize_row` in the emitter's `gemv` source. The first block has no product before
             // it, and a prompt writes a tile of tokens no single workgroup owns.
-            let attn_norm_published =
-                index > 0 && publishes(&self.layers[index - 1].ffn_down, count);
+            // **A routed stream's layer reads its input from the stream**, so no product publishes a normalized row
+            let streamed = self.stream.as_deref().map(|parts| &parts.layers[index]);
+            let attn_norm_published = streamed.is_none()
+                && index > 0
+                && publishes(&self.layers[index - 1].ffn_down, count);
             let output_projection = if full { layer.output } else { layer.ssm_out };
-            let post_norm_published =
-                output_projection.is_some_and(|plane| publishes(&plane, count));
+            let post_norm_published = streamed.is_none()
+                && output_projection.is_some_and(|plane| publishes(&plane, count));
             let published_post = post_norm_published.then(|| Published {
                 weights: self.vector_va + layer.post_norm * 4,
                 half_output: work.core.half_hidden.va(),
@@ -18782,7 +19223,7 @@ impl ScheduleEngine {
             });
             // What the feed-forward's own product hands the block after it, or the head when this is
             // the last block.
-            let publishes_feed = publishes(&layer.ffn_down, count);
+            let publishes_feed = streamed.is_none() && publishes(&layer.ffn_down, count);
             if index + 1 == shape.layers {
                 published_head = publishes_feed;
             }
@@ -18798,7 +19239,39 @@ impl ScheduleEngine {
                 epsilon,
                 inverse_width: inverse_hidden,
             });
-            if !attn_norm_published {
+            if let (Some(parts), Some(scratch)) = (streamed, work.stream.as_ref()) {
+                // the mixer's input `x` in the rows the hybrid's norm writes, and the residual row cleared: after the
+                // mixer `hidden` holds its output alone
+                // the n-gram layer adds itself into the stream before its layer reads it
+                let ngram = match self.stream.as_deref() {
+                    Some(stream) if stream.ngram.layer == index => {
+                        self.stream_ngram_plan(&stream.ngram, count, &ngram_runs)
+                    }
+                    _ => Ok(Vec::new()),
+                };
+                let read = ngram.and_then(|mut ngram| {
+                    self.stream_read_plan(2 * index, &parts.attn, count, work.core.normed.va())
+                        .map(|read| {
+                            ngram.extend(read);
+                            ngram
+                        })
+                });
+                match read.and_then(|read| {
+                    stream_layer::clear(scratch, count, work.core.hidden.va())
+                        .map(|clear| (read, clear))
+                }) {
+                    Ok((read, clear)) => {
+                        plan.extend(read);
+                        plan.push(clear);
+                    }
+                    Err(error) => {
+                        if reached_card {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                        }
+                        return Err(error);
+                    }
+                }
+            } else if !attn_norm_published {
                 let mut norm = hidden_norm(
                     work,
                     self.vector_va + layer.attn_norm * 4,
@@ -20430,6 +20903,47 @@ impl ScheduleEngine {
             // norm writes the single-precision rows the router and the gather read, and the block's
             // combine adds each row's experts into the residual in place. A routed model has no
             // drafter and no stage, so nothing after the feed-forward is left to plan.
+            // **A routed stream's feed-forward** (ADR-0068): the mixer's output written into the stream, the stream
+            // read into the block's input, the shared expert gated beside the routed block and the sum written back
+            if let (Some(parts), Some(_), Some(routed), Some(buffers)) = (
+                streamed,
+                work.stream.as_ref(),
+                layer.routed.as_ref(),
+                work.routed.as_ref(),
+            ) {
+                let shared_planes = parts.shared;
+                let mut bases = [0_u64; 3];
+                for (base, plane) in bases.iter_mut().zip(&shared_planes) {
+                    *base = base_of!(plane);
+                }
+                let planes = [
+                    base_of!(&layer.ffn_gate) + layer.ffn_gate.offset,
+                    base_of!(&layer.ffn_up) + layer.ffn_up.offset,
+                    base_of!(&layer.ffn_down) + layer.ffn_down.offset,
+                ];
+                let feed = self.stream_feed_plan(
+                    index,
+                    parts,
+                    routed,
+                    buffers.addresses(),
+                    StreamFeedPlanes {
+                        layer: [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down],
+                        experts: planes,
+                        shared: bases,
+                    },
+                    count,
+                );
+                match feed {
+                    Ok(feed) => plan.extend(feed),
+                    Err(error) => {
+                        if reached_card {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                        }
+                        return Err(error);
+                    }
+                }
+                continue;
+            }
             if let (Some(routed), Some(buffers)) = (layer.routed.as_ref(), work.routed.as_ref()) {
                 plan.push(Dispatch {
                     program: Program::RmsRow,
@@ -20495,6 +21009,7 @@ impl ScheduleEngine {
                     [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down],
                     buffers.addresses(),
                     routed::RoutedAddresses {
+                        shared_logit: None,
                         normed: work.core.normed.va(),
                         hidden: work.core.hidden.va(),
                         residual: None,
@@ -20701,6 +21216,23 @@ impl ScheduleEngine {
                         }
                         return Err(error);
                     }
+                }
+            }
+        }
+        // **A routed stream's final mixer reads the stream into the rows the head reads** (ADR-0068): no norm after
+        if let Some(parts) = self.stream.as_deref() {
+            match self.stream_read_plan(
+                2 * shape.layers,
+                &parts.final_mix,
+                count,
+                work.core.hidden.va(),
+            ) {
+                Ok(read) => plan.extend(read),
+                Err(error) => {
+                    if reached_card {
+                        settle_folds(&mut self.state_positions, &folds, false);
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -25453,9 +25985,10 @@ pub(crate) mod tests {
         // (TF-P02-026), a split attention's share no prompt program is emitted for (S24-7), the
         // three products one card cuts into their canonical pieces (S24-3), a packed prompt
         // pass's attention road (TF-P02-100), a routed decode attention's plan (ADR-0066), an FP8
-        // product no scratch region holds (TF-P02-139), and the zeroing of the drafter rings an
-        // append or a pass-over took (TF-P02-104).
-        assert_eq!(squeezed.matches(&guarded).count(), 18, "{squeezed}");
+        // product no scratch region holds (TF-P02-139), the zeroing of the drafter rings an
+        // append or a pass-over took (TF-P02-104), and a routed stream's layer read (the n-gram
+        // layer before it), its feed-forward and its final read (ADR-0068).
+        assert_eq!(squeezed.matches(&guarded).count(), 21, "{squeezed}");
         // The failed flush, and the tensor-parallel exchanges of a layer (the attention's gather or
         // output projection, a grid's merge (S24-8), the mixer's output projection, the
         // feed-forward) whose segments have reached the card, and a member's record of the two
@@ -25476,14 +26009,14 @@ pub(crate) mod tests {
         // rewrites' refusals (TF-P02-139), and the two zeroings of the drafter rings (TF-P02-104),
         // and a staged seat's pass on a road that cannot take the stage window (ADR-0069's
         // amendment of 2026-11-23, decision 8), and a routed group's layer with no routed share (ADR-0049
-        // amendment of 2026-12-07)
-        assert_eq!(squeezed.matches(settle).count(), 36);
+        // amendment of 2026-12-07), and a routed stream's three guarded refusals above (ADR-0068)
+        assert_eq!(squeezed.matches(settle).count(), 39);
         // And the flag the guarded refusals read is raised before the flush is handed to the queue.
         assert!(
             squeezed.contains("ifself.weights.needs_flush(index){reached_card=true;"),
             "a flush reaches the card without raising `reached_card`"
         );
-        assert_eq!(squeezed.matches("returnErr(").count(), 36);
+        assert_eq!(squeezed.matches("returnErr(").count(), 39);
     }
 
     /// **The folded figures move at the submission and nowhere before it.**

@@ -1625,6 +1625,36 @@ extern "C" fn truncate_seat(seat: *const SeatContextRepr, positions: u64, out: *
     })
 }
 
+extern "C" fn stage_side_rows(
+    seat: *const SeatContextRepr,
+    rows: *const tenta_device::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    core_ffi::guard(|| {
+        let seat = match model_in(seat) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        // SAFETY: reachable only inside the `stage_side_rows` call the pointer arrived in; the reader checks the
+        // pointer, the word's own admission and every slice before it reads one
+        let Ok(rows) = (unsafe { tenta_device::plugin::ffi::read_step_side_rows(rows) }) else {
+            return Status::INVALID;
+        };
+        finish_unit(on_model(seat.model.0.raw, |backend| {
+            backend.stage_side_rows(&seat, rows)
+        }))
+    })
+}
+
+/// The step side rows group (ABI 78 group 50): a routed-stream model's n-gram rows of the next steps, read by the mixed
+/// engine's n-gram layer.
+#[must_use]
+pub fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsApi {
+    tenta_device::plugin::api::StepSideRowsApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
+        stage_side_rows: Some(stage_side_rows),
+    }
+}
+
 extern "C" fn get_seat_capacity(
     seat: *const SeatContextRepr,
     capacity_out: *mut SeatCapacityRepr,
@@ -4897,6 +4927,8 @@ pub fn tables() -> PluginTables {
         batched_prefill: OptionalApiTable::present(batched_prefill_table()),
         // ABI 72 group 48: one seat's prompt chunks in one word (a lone prompt, no decode waiting).
         prompt_chunk_run: OptionalApiTable::present(prompt_chunk_run_table()),
+        // ABI 78 group 50: a routed-stream model's n-gram rows of the next steps.
+        step_side_rows: OptionalApiTable::present(step_side_rows_table()),
         // ABI 31 group 32 (ADR-0060, TF-P02-129): the Whisper encoder's product kept in the seat.
         speech_window: OptionalApiTable::present(speech_window_table()),
         // ABI 32/33 group 33 (ADR-0063): a greedy step, chunk or verify run answers its pick.

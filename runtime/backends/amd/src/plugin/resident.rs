@@ -2625,6 +2625,22 @@ impl LoadedModel {
         .map_err(|error| device_refusal(&error))
     }
 
+    /// **`stage_side_rows`** (ABI 78, group 50): the n-gram table rows of the next steps, on a routed-stream model's
+    /// engine (its seats are the slots the keys name). Any other model's step reads none and is refused by name.
+    pub fn stage_side_rows(
+        &mut self,
+        rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> AmdPluginResult<()> {
+        let ResidentEngine::Mixed(engine) = &mut self.engine else {
+            return Err(AmdPluginRefusal::StepRefused(
+                "side rows staged on a model whose step reads none".to_owned(),
+            ));
+        };
+        engine
+            .stage_side_rows(rows)
+            .map_err(|error| device_refusal(&error))
+    }
+
     /// Gives back what `slot` holds above `positions`, answering the blocks recovered.
     ///
     /// **A recurrent seat is truncated to zero or to what it holds, and to nothing between.** See

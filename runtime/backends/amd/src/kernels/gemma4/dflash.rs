@@ -239,6 +239,11 @@ pub(crate) struct Gemma4Drafter {
     /// **Whether the step about to run is past the drafter's line** (set as its seats are named): its seats let their
     /// contexts go and no seat starts one.
     past_line: bool,
+    /// **Whether the step about to run captures its rows for the drafter** ([`Gemma4Engine::capture_for`]): one of its
+    /// seats feeds the drafter or one of its runs starts a context. A step of seats the gate let go captures nothing, so
+    /// it is the step with no drafter (2026-12-09: the capture copies of every 32-row step cost 4 % of the 32-client rate
+    /// on one R9700).
+    captures: bool,
 }
 
 /// The steps over which the live seats are the most any of them ran (one block of decode rows).
@@ -363,6 +368,7 @@ impl Gemma4Drafter {
             picks: host(context, DRAFT_REQUESTS * BLOCK * SELECTION_RECORD_BYTES)?,
             contexts,
             run_seats: Vec::new(),
+            captures: true,
             stepped: std::collections::VecDeque::with_capacity(LIVE_STEPS),
             past_line: false,
             layers,
@@ -1044,6 +1050,19 @@ impl Gemma4Engine {
             .unwrap_or(0)
     }
 
+    /// **Decides whether the step about to run captures for the drafter** (`seats` its runs' seats, `firsts` its runs'
+    /// first positions): where a seat feeds the drafter (`DraftContexts::feeds`) or a run starts at position zero (a context
+    /// may start there), or where the seats do not name every run.
+    pub(super) fn capture_for(&mut self, seats: &[usize], firsts: &[usize]) {
+        if let Some(drafter) = self.dflash.as_mut() {
+            drafter.captures = seats.len() != firsts.len()
+                || seats
+                    .iter()
+                    .zip(firsts)
+                    .any(|(seat, first)| *first == 0 || drafter.contexts.feeds(*seat));
+        }
+    }
+
     /// The seats the step about to run named, taken.
     pub(super) fn take_run_seats(&mut self) -> Vec<usize> {
         self.dflash
@@ -1102,6 +1121,7 @@ impl Gemma4Engine {
         let Some((slot, holds)) = self
             .dflash
             .as_ref()
+            .filter(|drafter| drafter.captures)
             .and_then(|drafter| drafter.tap(ordinal, lane))
         else {
             return Ok(());

@@ -1,0 +1,638 @@
+// =============================================================================
+// File: stream_layer.rs
+// Description: The routed stream of a qwen4exp model in the mixed engine (ADR-0068, schedule class 5): the buffers of
+//              the four-branch residual and its gated reads and writes, and the dispatches that read the stream into a
+//              block's input, write a block's output back into it, broadcast the embedding into it and gate the shared
+//              expert beside the routed block.
+// Example: let bytes = stream_working_bytes(&shape, stream_rows(pass, seats));
+// =============================================================================
+
+//! **The mixer and the feed-forward are the hybrid's; only their input and output move.** A layer of the routed stream
+//! reads its four branches (`R`, `branches · hidden` a row) into one block input `x` — the grouped zero-centred norm,
+//! the `down`-and-inject product, `silu` of its rank columns over the branches' count, the `up` product, and the mean
+//! of each branch's sigmoid gate times its normed branch — which the engine leaves in the rows the hybrid's own norm
+//! wrote (`normed` and its half form), and clears the residual row the block adds itself into, so that after the block
+//! `hidden` holds the block's output `y` alone. The write then adds `2 σ(v_b / branches) · y` into each branch.
+//!
+//! **The division by the branches' count is a weight here.** The oracle (`tenta_reference::qwen4_exp`) divides the
+//! `down`-and-inject product by the branches' count before the `silu` and inside the write's sigmoid; the product is
+//! linear and the count is four, so the engine normalises the stream a second time against the norm's weight times a
+//! quarter (exact in `f32`, written when the norm lands) and feeds the products from that: the same rows to the last
+//! bit of every rounding but the half-precision operand's, which a power of two does not move either.
+
+use std::io;
+
+use tenta_core_types::ModelShape;
+
+use crate::kernels::program::Dispatch;
+use crate::kernels::qwen::{DispatchRunner, allocation_bytes};
+use crate::kernels::stream::{
+    NormStrides, Operand, STREAM_OP_ADD, STREAM_OP_BROADCAST, STREAM_OP_COPY, STREAM_OP_MIX,
+    STREAM_OP_SIGMOID_GATE, STREAM_OP_SILU, STREAM_OP_WRITE, norm, ops, ple_conv, ple_gate,
+};
+use crate::memory::MemoryBuffer;
+
+/// **The rows the stream's products write a padded row of**: a `down`-and-inject plane's rows are padded to the
+/// engine's row groups, so its output row is this many columns at most.
+const MIX_ROWS_MULTIPLE: usize = 128;
+
+/// **The rows the stream's buffers are cut for**: every row a pass of the engine can carry (its prompt pass, a batched
+/// step of the seats, a verify pass).
+#[must_use]
+pub(crate) fn stream_rows(pass: usize, seats: usize) -> usize {
+    pass.max(seats.min(super::BATCH_TILE))
+        .max(super::VERIFY_PASS_ROWS)
+}
+
+/// **Where each of the stream's buffers stands in its one allocation**, in bytes from its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamLayout {
+    /// The rows every row-wide buffer holds.
+    pub(crate) rows: usize,
+    pub(crate) hidden: usize,
+    pub(crate) branches: usize,
+    /// `branches · hidden`, a stream row.
+    pub(crate) width: usize,
+    /// The read's low rank (the `up` product's columns).
+    pub(crate) rank: usize,
+    /// The most columns a `down`-and-inject product writes a row.
+    pub(crate) mix_columns: usize,
+    /// The gated reads a model makes: two a layer and the final mixer's.
+    pub(crate) reads: usize,
+    /// The four branches (`f32`, `width` a row).
+    pub(crate) stream: u64,
+    /// The stream normalised against the norm's weight (`f32`, `width` a row): the mean's branches.
+    pub(crate) normed: u64,
+    /// The stream normalised against a quarter of the weight (`f32`, `width` a row), the products' operand before its
+    /// half form; then the `up` product's output.
+    pub(crate) quarter: u64,
+    /// The products' half-precision operand (`width` halves a row).
+    pub(crate) half: u64,
+    /// The `down`-and-inject product's output (`f32`, `mix_columns` a row).
+    pub(crate) mix: u64,
+    /// `silu` of the rank columns (`f32`, `rank` a row), then its half form (`rank` halves a row).
+    pub(crate) low: u64,
+    pub(crate) low_half: u64,
+    /// Rows of zeros (`f32`, `hidden` a row): what a block's residual row is cleared from.
+    pub(crate) zeros: u64,
+    /// The shared expert's gate logit (`f32`, one a row), written by the router.
+    pub(crate) shared_logit: u64,
+    /// Each read's norm weight times a quarter (`f32`, `width` a read).
+    pub(crate) quarter_weights: u64,
+    /// Values of a row's n-gram table rows (`table_heads · table_width`).
+    pub(crate) values: usize,
+    /// The pass's table rows decoded (`f32`, `values` a row), written by the host before the pass.
+    pub(crate) ngram_in: u64,
+    /// The n-gram layer's `V` (`f32`, `hidden` a row).
+    pub(crate) ple_values: u64,
+    /// The stream normalised against the n-gram layer's query norm (`f32`, `width` a row).
+    pub(crate) ple_queries: u64,
+    /// The gated values, each branch's (`f32`, `width` a row).
+    pub(crate) ple_gated: u64,
+    /// The allocation's bytes.
+    pub(crate) bytes: u64,
+}
+
+impl StreamLayout {
+    /// The layout of `shape`'s stream for `rows` rows, `None` for a shape without one.
+    #[must_use]
+    pub(crate) fn of(shape: &ModelShape, rows: usize) -> Option<Self> {
+        let stream = shape.stream.as_ref()?;
+        let (hidden, branches, rank) = (shape.hidden, stream.branches, stream.branch_rank);
+        let width = branches * hidden;
+        let mix_columns = (rank + branches).next_multiple_of(MIX_ROWS_MULTIPLE);
+        let reads = 2 * shape.layers + 1;
+        let mut at = 0_u64;
+        let mut take = |bytes: usize| {
+            let start = at;
+            at = (at + bytes as u64).next_multiple_of(256);
+            start
+        };
+        let stream_at = take(rows * width * 4);
+        let normed = take(rows * width * 4);
+        let quarter = take(rows * width * 4);
+        let half = take(rows * width * 2);
+        let mix = take(rows * mix_columns * 4);
+        let low = take(rows * rank * 4);
+        let low_half = take(rows * rank * 2);
+        let zeros = take(rows * hidden * 4);
+        let shared_logit = take(rows * 4);
+        let quarter_weights = take(reads * width * 4);
+        let values = stream.table_heads * stream.table_width;
+        let ngram_in = take(rows * values * 4);
+        let ple_values = take(rows * hidden * 4);
+        let ple_queries = take(rows * width * 4);
+        let ple_gated = take(rows * width * 4);
+        Some(Self {
+            rows,
+            hidden,
+            branches,
+            width,
+            rank,
+            mix_columns,
+            reads,
+            stream: stream_at,
+            normed,
+            quarter,
+            half,
+            mix,
+            low,
+            low_half,
+            zeros,
+            shared_logit,
+            quarter_weights,
+            values,
+            ngram_in,
+            ple_values,
+            ple_queries,
+            ple_gated,
+            bytes: at,
+        })
+    }
+}
+
+/// **Elements of one seat's n-gram convolution history** (ADR-0068): the last `(kernel - 1) · dilation` normed rows
+/// of the stream, `branches · hidden` each, which a seat's record keeps past its windows.
+#[must_use]
+pub(crate) fn history_elements(stream: &tenta_core_types::StreamShape, hidden: usize) -> usize {
+    stream.table_conv_kernel.saturating_sub(1)
+        * stream.table_conv_dilation
+        * stream.branches
+        * hidden
+}
+
+/// [`history_elements`] of `shape`, zero for a shape without a stream.
+#[must_use]
+pub(crate) fn shape_history_elements(shape: &ModelShape) -> usize {
+    shape
+        .stream
+        .as_ref()
+        .map_or(0, |stream| history_elements(stream, shape.hidden))
+}
+
+/// **The stream's buffers as a working set prices them**: one allocation, or none for a shape without a stream.
+#[must_use]
+pub(crate) fn stream_working_bytes(shape: &ModelShape, rows: usize) -> Vec<u64> {
+    StreamLayout::of(shape, rows)
+        .map(|layout| vec![allocation_bytes(layout.bytes)])
+        .unwrap_or_default()
+}
+
+/// The stream's buffers, cut and cleared.
+pub(super) struct StreamScratch {
+    pub(super) layout: StreamLayout,
+    buffer: MemoryBuffer,
+}
+
+impl StreamScratch {
+    /// Cuts `layout`'s one allocation, cleared (its zeros are read as zeros).
+    pub(super) fn allocate(runner: &DispatchRunner, layout: StreamLayout) -> io::Result<Self> {
+        let mut buffer = runner.allocate_device(layout.bytes)?;
+        buffer.zero()?;
+        Ok(Self { layout, buffer })
+    }
+
+    /// The device address of a buffer at `offset` of the allocation.
+    pub(super) fn at(&self, offset: u64) -> u64 {
+        self.buffer.va() + offset
+    }
+
+    /// **Writes read `read`'s norm weight times a quarter** (the division by the branches' count the products take).
+    pub(super) fn write_quarter_weights(&mut self, read: usize, weight: &[f32]) -> io::Result<()> {
+        let layout = self.layout;
+        if read >= layout.reads || weight.len() != layout.width {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a stream read's norm of another width, or past the model's reads",
+            ));
+        }
+        let quarter: Vec<f32> = weight.iter().map(|value| value * 0.25).collect();
+        let at = layout.quarter_weights as usize + read * layout.width * 4;
+        self.buffer.write_f32(at, &quarter)
+    }
+
+    /// **Writes a pass's decoded n-gram table rows** (`values` a row, row after row from the pass's first).
+    pub(super) fn write_ngram_rows(&mut self, values: &[f32]) -> io::Result<()> {
+        let layout = self.layout;
+        if !values.len().is_multiple_of(layout.values) || values.len() / layout.values > layout.rows
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "n-gram rows of another width, or past the rows the stream was cut for",
+            ));
+        }
+        self.buffer.write_f32(layout.ngram_in as usize, values)
+    }
+}
+
+/// **One seat's consecutive rows of a pass**, as the n-gram convolution walks them: the pass row it starts at, its
+/// rows, and where its history stands (the record's address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NgramRun {
+    pub(super) first: usize,
+    pub(super) rows: usize,
+    pub(super) history: u64,
+}
+
+/// **The n-gram layer's places, for the dispatches that compute it.**
+pub(super) struct NgramAt<'a> {
+    /// The three norms' weights and the convolution's taps (`[channel][tap]`) in the vector table.
+    pub(super) norm_key: u64,
+    pub(super) norm_query: u64,
+    pub(super) norm_conv: u64,
+    pub(super) conv: u64,
+    /// `(activation, output) -> dispatches` of `K = ple_key e` (`width` a row) and `V = ple_value e` (`hidden`).
+    pub(super) key: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
+    pub(super) value: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
+    /// `(output, input, width) -> dispatch`: the half form of `width`-wide rows in the pass's layout.
+    pub(super) half: &'a dyn Fn(u64, u64, usize) -> Dispatch,
+}
+
+/// **The n-gram layer over `count` rows** (`tenta_reference::qwen4_exp`'s `Ple::step`): `K` and `V` from the decoded
+/// table rows, each branch's gate of `V` by its normed key against its normed stream, the gated rows' norm, and each
+/// run's dilated convolution over its seat's history added with the gated rows into the stream. The keys land in the
+/// quarter rows and the convolution's normed rows in the normed rows, both of which the next read writes first.
+pub(super) fn ngram(
+    scratch: &StreamScratch,
+    at: &NgramAt<'_>,
+    count: usize,
+    runs: &[NgramRun],
+    epsilon: f32,
+) -> io::Result<Vec<Dispatch>> {
+    let l = scratch.layout;
+    if count > l.rows
+        || runs
+            .iter()
+            .any(|run| run.rows == 0 || run.first + run.rows > count)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an n-gram pass past the rows its buffers were cut for",
+        ));
+    }
+    let strides = NormStrides {
+        row: l.width,
+        group: l.hidden,
+    };
+    let grouped = |out: u64, input: u64, weight: u64| {
+        norm(
+            out, input, weight, l.hidden, l.branches, count, strides, strides, l.branches, epsilon,
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .map_err(refused)
+    };
+    let keys = scratch.at(l.quarter);
+    let mut plan = Vec::with_capacity(8 + runs.len());
+    plan.push((at.half)(
+        scratch.at(l.half),
+        scratch.at(l.ngram_in),
+        l.values,
+    ));
+    plan.extend((at.key)(scratch.at(l.half), keys));
+    plan.extend((at.value)(scratch.at(l.half), scratch.at(l.ple_values)));
+    plan.push(grouped(keys, keys, at.norm_key)?);
+    plan.push(grouped(
+        scratch.at(l.ple_queries),
+        scratch.at(l.stream),
+        at.norm_query,
+    )?);
+    plan.push(
+        ple_gate(
+            scratch.at(l.ple_gated),
+            keys,
+            scratch.at(l.ple_queries),
+            scratch.at(l.ple_values),
+            l.hidden,
+            l.branches,
+            count,
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .map_err(refused)?,
+    );
+    plan.push(grouped(
+        scratch.at(l.normed),
+        scratch.at(l.ple_gated),
+        at.norm_conv,
+    )?);
+    // a run a dispatch, its seat's history at the record's address: every row of a dispatch is seat zero's, the word
+    // read from the zero rows
+    let row = (l.width * 4) as u64;
+    for (index, run) in runs.iter().enumerate() {
+        let first = run.first as u64 * row;
+        let mut dispatch = ple_conv(
+            scratch.at(l.stream) + first,
+            scratch.at(l.ple_gated) + first,
+            scratch.at(l.normed) + first,
+            at.conv,
+            run.history,
+            scratch.at(l.zeros),
+            run.rows,
+            l.width,
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .map_err(refused)?;
+        // the runs' rows and histories are apart: only the first waits for the norm before it
+        dispatch.barrier = index == 0;
+        plan.push(dispatch);
+    }
+    Ok(plan)
+}
+
+/// **The read `read` of the stream, for the dispatches that compute it**: its norm's weight in the vector table, and
+/// the two products as the engine dispatches them (`down`-and-inject first, then `up`), each from the operand it is
+/// handed.
+pub(super) struct ReadAt<'a> {
+    /// The read's index (two a layer, then the final mixer's).
+    pub(super) read: usize,
+    /// The norm's weight in the vector table.
+    pub(super) norm: u64,
+    /// Rows the `down`-and-inject product writes a row (its plane's rows).
+    pub(super) mix_columns: usize,
+    /// `(activation, output) -> dispatches` of the `down`-and-inject product.
+    pub(super) down: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
+    /// The same of the `up` product.
+    pub(super) up: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
+    /// `(output, input, width) -> dispatch`: the half form of `width`-wide rows in the pass's layout.
+    pub(super) half: &'a dyn Fn(u64, u64, usize) -> Dispatch,
+}
+
+fn refused(error: io::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("a stream dispatch: {error}"),
+    )
+}
+
+/// **The gated read of `count` rows into `x`** (`hidden` `f32` a row): the two norms, `down`-and-inject, `silu`,
+/// `up` and the branches' mean. The write's sigmoid inputs stay in the mix rows for [`write`].
+pub(super) fn read(
+    scratch: &StreamScratch,
+    at: &ReadAt<'_>,
+    count: usize,
+    epsilon: f32,
+    x: u64,
+) -> io::Result<Vec<Dispatch>> {
+    let l = scratch.layout;
+    if count > l.rows || at.mix_columns > l.mix_columns || at.read >= l.reads {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a stream read of {count} rows and {} columns (read {}) past the {} rows and {} columns its buffers \
+                 were cut for",
+                at.mix_columns, at.read, l.rows, l.mix_columns
+            ),
+        ));
+    }
+    let strides = NormStrides {
+        row: l.width,
+        group: l.hidden,
+    };
+    let quarter_weight = scratch.at(l.quarter_weights) + (at.read * l.width * 4) as u64;
+    let mut plan = Vec::with_capacity(10);
+    for (out, weight) in [
+        (scratch.at(l.normed), at.norm),
+        (scratch.at(l.quarter), quarter_weight),
+    ] {
+        plan.push(
+            norm(
+                out,
+                scratch.at(l.stream),
+                weight,
+                l.hidden,
+                l.branches,
+                count,
+                strides,
+                strides,
+                l.branches,
+                epsilon,
+            )
+            .and_then(|dispatch| dispatch.mixed())
+            .map_err(refused)?,
+        );
+    }
+    plan.push((at.half)(
+        scratch.at(l.half),
+        scratch.at(l.quarter),
+        l.width,
+    ));
+    plan.extend((at.down)(scratch.at(l.half), scratch.at(l.mix)));
+    plan.push(
+        ops(
+            STREAM_OP_SILU,
+            l.rank,
+            count,
+            Operand::new(scratch.at(l.low), l.rank),
+            Operand::new(scratch.at(l.mix), at.mix_columns),
+            Operand::default(),
+            Operand::default(),
+            [0; 3],
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .map_err(refused)?,
+    );
+    plan.push((at.half)(scratch.at(l.low_half), scratch.at(l.low), l.rank));
+    // the `up` product's output lands over the quarter rows, which nothing reads past the half form above
+    plan.extend((at.up)(scratch.at(l.low_half), scratch.at(l.quarter)));
+    plan.push(
+        ops(
+            STREAM_OP_MIX,
+            l.hidden,
+            count,
+            Operand::new(x, l.hidden),
+            Operand::new(scratch.at(l.quarter), l.width),
+            Operand::default(),
+            Operand::new(scratch.at(l.normed), l.width),
+            [0; 3],
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .map_err(refused)?,
+    );
+    Ok(plan)
+}
+
+/// **The gated write of `count` rows of `y`** (`hidden` `f32` a row) into the stream, the sigmoid inputs the read
+/// `mix_columns` wide left in the mix rows past the rank columns.
+pub(super) fn write(
+    scratch: &StreamScratch,
+    count: usize,
+    mix_columns: usize,
+    y: u64,
+) -> io::Result<Dispatch> {
+    let l = scratch.layout;
+    ops(
+        STREAM_OP_WRITE,
+        l.hidden,
+        count,
+        Operand::new(scratch.at(l.stream), l.width),
+        Operand::new(y, l.hidden),
+        Operand::new(scratch.at(l.mix), mix_columns),
+        Operand::default(),
+        [l.rank as u32, 0, 0],
+    )
+    .and_then(|dispatch| dispatch.mixed())
+    .map_err(refused)
+}
+
+/// **Clears `count` rows of `hidden`** (`f32`, `hidden` a row) from the zeros, so a block adds itself into nothing.
+pub(super) fn clear(scratch: &StreamScratch, count: usize, rows: u64) -> io::Result<Dispatch> {
+    let l = scratch.layout;
+    ops(
+        STREAM_OP_COPY,
+        l.hidden,
+        count,
+        Operand::new(rows, l.hidden),
+        Operand::new(scratch.at(l.zeros), l.hidden),
+        Operand::default(),
+        Operand::default(),
+        [0; 3],
+    )
+    .and_then(|dispatch| dispatch.mixed())
+    .map_err(refused)
+}
+
+/// **The embedding's rows broadcast into the four branches.**
+pub(super) fn broadcast(scratch: &StreamScratch, count: usize, rows: u64) -> io::Result<Dispatch> {
+    let l = scratch.layout;
+    ops(
+        STREAM_OP_BROADCAST,
+        l.hidden,
+        count,
+        Operand::new(scratch.at(l.stream), l.width),
+        Operand::new(rows, l.hidden),
+        Operand::default(),
+        Operand::default(),
+        [0; 3],
+    )
+    .and_then(|dispatch| dispatch.mixed())
+    .map_err(refused)
+}
+
+/// **The shared expert's output gated and added**: `shared · σ(logit)` in place (one logit a row, the router's), then
+/// `hidden = hidden + shared` — the routed experts' sum first, as the oracle adds them.
+pub(super) fn shared_gate(
+    scratch: &StreamScratch,
+    count: usize,
+    shared: u64,
+    hidden: u64,
+) -> io::Result<[Dispatch; 2]> {
+    let l = scratch.layout;
+    let gate = ops(
+        STREAM_OP_SIGMOID_GATE,
+        l.hidden,
+        count,
+        Operand::new(shared, l.hidden),
+        Operand::new(shared, l.hidden),
+        Operand::new(scratch.at(l.shared_logit), 1),
+        Operand::default(),
+        // b[(j / 1) · 0 + j mod 1 + 0]: the row's one logit for every column
+        [1, 0, 0],
+    )
+    .and_then(|dispatch| dispatch.mixed())
+    .map_err(refused)?;
+    let add = ops(
+        STREAM_OP_ADD,
+        l.hidden,
+        count,
+        Operand::new(hidden, l.hidden),
+        Operand::new(hidden, l.hidden),
+        Operand::default(),
+        Operand::new(shared, l.hidden),
+        [0; 3],
+    )
+    .and_then(|dispatch| dispatch.mixed())
+    .map_err(refused)?;
+    Ok([gate, add])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tenta_core_types::{MoeShape, RecurrenceShape, StreamShape};
+
+    /// **Qwen4-35B-A3B's shape** as its GGUF states it: 40 layers of 2,048, four branches over a rank of 256.
+    pub(crate) fn qwen4_35b() -> ModelShape {
+        ModelShape {
+            kv_layout: None,
+            moe: Some(MoeShape {
+                expert_count: 256,
+                top_k: 8,
+                expert_width: 512,
+                shared_experts: 1,
+                shared_width: 512,
+                moe_layers: 40,
+                shared_gate: true,
+            }),
+            layers: 40,
+            hidden: 2_048,
+            feed_forward: 512,
+            query_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            kv_elements: 512,
+            rotary_dim: 64,
+            rope_base: 10_000_000.0,
+            epsilon: 1e-6,
+            context: 4_096,
+            vocabulary: 248_320,
+            recurrence: Some(RecurrenceShape {
+                state: 128,
+                key_heads: 16,
+                value_heads: 32,
+                conv_kernel: 4,
+                full_attention_interval: 4,
+            }),
+            stream: Some(StreamShape {
+                branches: 4,
+                branch_rank: 256,
+                index_heads: 4,
+                index_kv_heads: 1,
+                index_head_dim: 128,
+                index_budget: 2_048,
+                index_block: 4,
+                table_layer: 1,
+                table_rows: 160_003_584 / 128,
+                table_width: 128,
+                table_heads: 16,
+                table_conv_kernel: 4,
+                table_conv_dilation: 3,
+                draft_layers: 0,
+            }),
+        }
+    }
+
+    /// **The layout holds every buffer apart, each 256-byte aligned, inside the allocation.**
+    #[test]
+    fn the_layout_holds_every_buffer_apart() {
+        let shape = qwen4_35b();
+        let l = StreamLayout::of(&shape, 256).expect("a stream shape");
+        let spans = [
+            (l.stream, 256 * l.width * 4),
+            (l.normed, 256 * l.width * 4),
+            (l.quarter, 256 * l.width * 4),
+            (l.half, 256 * l.width * 2),
+            (l.mix, 256 * l.mix_columns * 4),
+            (l.low, 256 * l.rank * 4),
+            (l.low_half, 256 * l.rank * 2),
+            (l.zeros, 256 * l.hidden * 4),
+            (l.shared_logit, 256 * 4),
+            (l.quarter_weights, l.reads * l.width * 4),
+            (l.ngram_in, 256 * l.values * 4),
+            (l.ple_values, 256 * l.hidden * 4),
+            (l.ple_queries, 256 * l.width * 4),
+            (l.ple_gated, 256 * l.width * 4),
+        ];
+        for pair in spans.windows(2) {
+            assert!(pair[0].0 + pair[0].1 as u64 <= pair[1].0);
+        }
+        assert!(spans.iter().all(|(at, _)| at % 256 == 0));
+        let (last, length) = spans[spans.len() - 1];
+        assert!(last + length as u64 <= l.bytes);
+        assert_eq!(
+            (l.width, l.rank, l.mix_columns, l.reads),
+            (8_192, 256, 384, 81)
+        );
+        let mut plain = shape;
+        plain.stream = None;
+        assert!(stream_working_bytes(&plain, 256).is_empty());
+    }
+}

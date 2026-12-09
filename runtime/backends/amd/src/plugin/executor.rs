@@ -2502,7 +2502,8 @@ impl AmdBackend {
     /// encoder-decoder (class 2, TF-P02-129), whose class the vision tower shares (ADR-0065), and
     /// the voice schedule (class 3, a Piper voice through group 34, TF-P02-082), and the
     /// routed-experts schedule (class 4, ADR-0066: the mixed engine with the routed block).
-    pub const AMD_SUPPORTED_SCHEDULE_CLASSES: u64 = 0b1_1111;
+    /// The routed stream (class 5, ADR-0068: a `qwen4exp` GGUF in the mixed engine with its stream) since 2026-12-09.
+    pub const AMD_SUPPORTED_SCHEDULE_CLASSES: u64 = 0b11_1111;
 
     /// Reads a model-load context and checks it names this device's own envelope and incarnation.
     fn model_context(
@@ -2575,17 +2576,6 @@ impl AmdBackend {
         profile
             .admit()
             .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?;
-        // **The routed-stream profile is refused by name** (ADR-0068 section 13.4) until its engine
-        // lands: no capability row of this backend describes what it would compute.
-        if profile
-            .name()
-            .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
-            == tenta_device::plugin::repr::stream_profile::NAME
-        {
-            return Err(AmdPluginRefusal::ModelManifest(
-                crate::plugin::placement::stream_refusal(),
-            ));
-        }
         // **Gemma 4's text program** (profile kind 16, the dense engine's) reads every tensor in its file's
         // encoding: `F32` (0), `F16` (2), `Q6_K` (4) and, in the registry's words, `Q4_0` as stored (108), on its
         // schedule class 1; no other profile is offered `Q4_0`. AMD's Quark MXFP4 release (profile version 3, ADR-0012
@@ -2615,6 +2605,23 @@ impl AmdBackend {
                 registry[word] |= 1 << bit;
             }
             ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 4), registry)
+        } else if profile
+            .name()
+            .map_err(|_| AmdPluginRefusal::MalformedStruct("ProfileRefRepr"))?
+            == tenta_device::plugin::repr::stream_profile::NAME
+        {
+            // **A `qwen4exp` GGUF** (profile `qwen4-exp`, schedule class 5, ADR-0068): its sources as stored, `F32`,
+            // `BF16`, `Q4_K` and `Q8_0`, which the mixed engine re-lays into its own layouts as they land
+            use tenta_execution_artifact::{
+                STREAM_GGUF_BF16, STREAM_GGUF_F32, STREAM_GGUF_Q4_K, STREAM_GGUF_Q8_0,
+            };
+            (
+                (1 << STREAM_GGUF_F32)
+                    | (1 << STREAM_GGUF_BF16)
+                    | (1 << STREAM_GGUF_Q4_K)
+                    | (1 << STREAM_GGUF_Q8_0),
+                [0_u64; 8],
+            )
         } else {
             (
                 Self::AMD_SUPPORTED_ENCODINGS,
@@ -4206,6 +4213,16 @@ impl AmdBackend {
                 blocks_available: available as u64,
             },
         })
+    }
+
+    /// **`stage_side_rows`** (ABI 78, group 50) on the workspace's model.
+    pub fn stage_side_rows(
+        &mut self,
+        seat: &SeatContextRepr,
+        rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> AmdPluginResult<()> {
+        let raw = self.admit_seat(seat, GroupFunction::StageSideRows)?;
+        self.resident_model(raw)?.stage_side_rows(rows)
     }
 
     pub fn truncate_seat(

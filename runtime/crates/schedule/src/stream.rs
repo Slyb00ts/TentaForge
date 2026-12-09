@@ -247,6 +247,44 @@ impl<'a> Placer<'a> {
     }
 }
 
+/// **The values a routed-stream plan's vector arena holds**, from the tensor list alone: each layer's two read norms,
+/// its mixer's vectors (a GDN layer's convolution, `A`, time-step bias and norm; a QSA layer's query and key norms and
+/// its indexer's two), its router and shared gate, then the n-gram layer's convolution and three norms and the final
+/// mixer's norm — the vectors [`stream_plan`] places, in its order. A cut is sized by it before any file is read, and
+/// [`stream_plan`] refuses a plan whose arena it does not describe.
+#[must_use]
+pub fn stream_vector_values(tensors: &StreamTensors) -> u64 {
+    let layers: u64 = tensors
+        .layers
+        .iter()
+        .map(|layer| {
+            let mixer = match &layer.mixer {
+                StreamMixerTensors::Gdn(g) => {
+                    g.conv.values() + g.a.values() + g.dt_bias.values() + g.norm.values()
+                }
+                StreamMixerTensors::Qsa(q) => {
+                    q.q_norm.values()
+                        + q.k_norm.values()
+                        + q.index_q_norm.values()
+                        + q.index_k_norm.values()
+                }
+            };
+            layer.attn.norm.values()
+                + mixer
+                + layer.ffn.norm.values()
+                + layer.routed.router.values()
+                + layer.routed.shared_gate.values()
+        })
+        .sum();
+    let g = &tensors.ngram;
+    layers
+        + g.conv.values()
+        + g.norm_key.values()
+        + g.norm_query.values()
+        + g.norm_conv.values()
+        + tensors.final_mix.norm.values()
+}
+
 /// **The mixed plan of a `qwen4exp` GGUF**: the shared tensor list placed by the engine's `recipes` (one a source
 /// encoding the engine keeps a matrix in) at its `kernel_stride`.
 ///
@@ -429,6 +467,13 @@ pub fn stream_plan(
             length: source.destination_length,
         })
         .collect();
+    if placer.vectors != stream_vector_values(&tensors) {
+        return Err(invalid(format!(
+            "the plan's vector arena holds {} values and the tensor list's {}",
+            placer.vectors,
+            stream_vector_values(&tensors)
+        )));
+    }
     let vector_values = vec![
         0.0_f32;
         usize::try_from(placer.vectors)

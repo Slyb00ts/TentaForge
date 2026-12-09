@@ -262,13 +262,6 @@ impl StreamDispatch {
     /// # Errors
     ///
     /// A program the mixed code buffer does not carry.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the mixed engine's routed-stream layer (ADR-0068) dispatches it next"
-        )
-    )]
     pub(crate) fn mixed(&self) -> io::Result<super::program::Dispatch> {
         let program = match self.program {
             StreamProgram::Norm => Program::StreamNorm,
