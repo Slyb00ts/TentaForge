@@ -125,66 +125,24 @@ fn barrier(out: &mut Source) {
     out.line("s_barrier_wait 0xffff");
 }
 
-/// **The router, the top-eight selection and the weights of one row a workgroup.**
-///
-/// Kernarg block: `0x00` the routes out (a row's sixteen words: its eight experts in ascending
-/// index, then their eight `f32` weights), `0x08` the hidden rows (`f32`, `n` a row), `0x10` the
-/// router (`f32`, expert-major, `n` a row), `0x18` `n` (a multiple of 256), `0x1c` the flags (bit 0:
-/// normalise the chosen weights by their own sum), `0x20` the routed scale's `f32` bits, `0x28` the
-/// logits out (sixty-four `f32` a row) or zero for none. The grid is one workgroup a row.
-#[must_use]
-pub fn route() -> String {
-    route_for(ROUTE_EXPERTS, false)
-}
-
-/// [`route`] over `experts` experts (a power of two of at most [`ROUTE_THREADS`]); with `shared_logit`, the row of
-/// the router past the last expert is scored too and its raw logit written to `0x30`'s address (one `f32` a row),
-/// the qwen4exp shared expert's gate (ADR-0068), which the selection never reads.
-#[must_use]
-pub fn route_for(experts: usize, shared_logit: bool) -> String {
-    let lds = RouteLds::of(experts + usize::from(shared_logit));
-    let scored = experts + usize::from(shared_logit);
-    let (file, description) = if experts == ROUTE_EXPERTS && !shared_logit {
-        ("moe_route_gfx1201_v1.s", "sixty-four logits")
-    } else {
-        (
-            "moe_route_e256_shared_gfx1201_v1.s",
-            "the qwen4exp router (ADR-0068): two hundred and fifty-six logits and the shared expert's gate logit beside them, each",
-        )
-    };
-    let mut out = Source::new(
-        file,
-        &format!(
-            "Project-owned gfx1201 router of the routed feed-forward (ADR-0066), one workgroup a row: {description} as ADR-0066's product (each term a separate f32 multiply, sixteen interleaved partials from +0 in ascending order, the halving tree), the top eight by descending value with equal values by ascending index and NaN below every number, the chosen written in ascending expert index with p = f32(e / Z), e = f32(tenta-exp v1 (f64(logit - m))) in binary64 without fused multiply-add, Z the ascending sum of every expert's e or of the chosen ones' under the normalisation flag, then w = f32(p * scale); denormals kept."
-        ),
-    );
-    out.comment("s[4:5] routes, s[6:7] hidden rows, s[8:9] router, s10 n, s11 flags, s12 scale,");
-    out.comment("s[14:15] logits or zero");
-    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
-    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
-    out.line("s_load_dword s12, s[0:1], 0x20");
-    out.line("s_load_dwordx2 s[14:15], s[0:1], 0x28");
-    if shared_logit {
-        out.comment("s[26:27] the shared expert's gate logits (one f32 a row)");
-        out.line("s_load_dwordx2 s[26:27], s[0:1], 0x30");
-    }
-    out.line("s_waitcnt lgkmcnt(0)");
-    load_constants(&mut out);
-    out.comment("s16 = the row; s[18:19] = its hidden values");
-    out.line("s_mov_b32 s16, ttmp9");
-    out.line("s_mul_i32 s22, s16, s10");
-    out.line("s_lshl_b32 s22, s22, 2");
-    out.line("s_add_u32 s18, s6, s22");
-    out.line("s_addc_u32 s19, s7, 0");
+/// **The router's sixteen interleaved partials of every expert in `passes`** (thirty-two experts a pass, the shared
+/// gate's row past them alone in its lanes): lane `(i, l)` sums `t_j = Wr[i][j] * h[j]` for `j = l, l + 16, ...` from
+/// `+0`, each term rounded apart; `store` then writes `v6` at the partial's index `v7` (bytes, expert-major). Reads
+/// `s[8:9]` the router, `s10` `n`, `s[18:19]` the row's hidden values.
+fn score_passes(
+    out: &mut Source,
+    experts: usize,
+    passes: std::ops::Range<usize>,
+    store: impl Fn(&mut Source),
+) {
+    let half = ROUTE_THREADS / PARTIALS;
     out.comment("v1 = the partial l, v2 = the expert of the first half");
     out.line(&format!("v_and_b32 v1, {}, v0", PARTIALS - 1));
     out.line(&format!(
         "v_lshrrev_b32 v2, {}, v0",
         PARTIALS.trailing_zeros()
     ));
-    let half = ROUTE_THREADS / PARTIALS;
-    let passes = scored.div_ceil(half);
-    for pass in 0..passes {
+    for pass in passes {
         // the shared gate's row is the one past the experts: its sixteen partials are lanes 0..16's alone
         let shared_pass = pass * half >= experts;
         if shared_pass {
@@ -237,10 +195,175 @@ pub fn route_for(experts: usize, shared_logit: bool) -> String {
         ));
         out.line("v_add_nc_u32 v7, v7, v1");
         out.line("v_lshlrev_b32 v7, 2, v7");
-        out.line(&format!("ds_store_b32 v7, v6 offset:{}", lds.partials));
+        store(out);
         if shared_pass {
             out.line("s_mov_b32 exec_lo, s30");
         }
+    }
+}
+
+/// The passes of thirty-two experts the qwen4exp router's 257 scored rows take.
+pub const QWEN4_ROUTE_PASSES: usize = (QWEN4_ROUTE_EXPERTS + 1).div_ceil(ROUTE_THREADS / PARTIALS);
+/// Bytes of one row's partials in the buffer [`route_partials`] writes and [`route_for`] reads.
+pub const QWEN4_ROUTE_PARTIAL_BYTES: usize = (QWEN4_ROUTE_EXPERTS + 1) * PARTIALS * 4;
+
+/// **The qwen4exp router's partials, one workgroup a row and pass** (the decode's router was one workgroup a row,
+/// nine dependent passes over a 2 MB router, 38 us a layer): workgroup `w` scores pass `w mod 9` of row `w / 9`
+/// and stores its lanes' sixteen interleaved partials at the row's place, `(i * 16 + l) * 4` bytes in, the same
+/// partials, in the same order, that [`route_for`]'s pass loop kept in local memory, so the router's answer is
+/// unchanged bit for bit. Kernarg block: `0x00` the partials out, `0x08` the hidden rows (`f32`, `n` a row), `0x10`
+/// the router (`f32`, expert-major, `n` a row), `0x18` `n`.
+#[must_use]
+pub fn route_partials() -> String {
+    let experts = QWEN4_ROUTE_EXPERTS;
+    let passes = QWEN4_ROUTE_PASSES;
+    // `row = mulhi(w, magic) >> shift` for every workgroup index a dispatch can have
+    let (magic, shift) = (0..32_u32)
+        .find_map(|shift| {
+            let magic = (1_u64 << (32 + shift)).div_ceil(passes as u64);
+            (magic < (1 << 32)
+                && (0..1_u64 << 22)
+                    .step_by(7)
+                    .all(|w| (w * magic) >> (32 + shift) == w / passes as u64))
+            .then_some((magic, shift))
+        })
+        .expect("a magic for the passes");
+    let mut out = Source::new(
+        "moe_route_partials_e256_gfx1201_v1.s",
+        "Project-owned gfx1201 partials of the qwen4exp router (ADR-0068), one workgroup a row and pass of thirty-two experts: each lane's sixteen interleaved terms of ADR-0066's product from +0 in ascending order, each term a separate f32 multiply, stored for the router to fold.",
+    );
+    out.comment("s[4:5] partials out, s[6:7] hidden rows, s[8:9] router, s10 n");
+    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
+    out.line("s_wait_kmcnt 0x0");
+    out.comment("s16 = the row, s24 = the pass");
+    out.line(&format!("s_mul_hi_u32 s16, ttmp9, 0x{magic:x}"));
+    out.line(&format!("s_lshr_b32 s16, s16, {shift}"));
+    out.line(&format!("s_mul_i32 s24, s16, {passes}"));
+    out.line("s_sub_u32 s24, ttmp9, s24");
+    out.line("s_mul_i32 s22, s16, s10");
+    out.line("s_lshl_b32 s22, s22, 2");
+    out.line("s_add_u32 s18, s6, s22");
+    out.line("s_addc_u32 s19, s7, 0");
+    out.line(&format!("s_mul_i32 s22, s16, {QWEN4_ROUTE_PARTIAL_BYTES}"));
+    out.line("s_add_u32 s4, s4, s22");
+    out.line("s_addc_u32 s5, s5, 0");
+    for pass in 0..passes {
+        out.line(&format!("s_cmp_lg_u32 s24, {pass}"));
+        out.line(&format!("s_cbranch_scc1 .Lnot{pass}"));
+        score_passes(&mut out, experts, pass..pass + 1, |out| {
+            out.line("global_store_dword v7, v6, s[4:5]");
+        });
+        out.line("s_endpgm");
+        out.label(&format!(".Lnot{pass}"));
+    }
+    out.line("s_endpgm");
+    out.finish()
+}
+
+/// **The router, the top-eight selection and the weights of one row a workgroup.**
+///
+/// Kernarg block: `0x00` the routes out (a row's sixteen words: its eight experts in ascending
+/// index, then their eight `f32` weights), `0x08` the hidden rows (`f32`, `n` a row), `0x10` the
+/// router (`f32`, expert-major, `n` a row), `0x18` `n` (a multiple of 256), `0x1c` the flags (bit 0:
+/// normalise the chosen weights by their own sum), `0x20` the routed scale's `f32` bits, `0x28` the
+/// logits out (sixty-four `f32` a row) or zero for none. The grid is one workgroup a row.
+#[must_use]
+pub fn route() -> String {
+    route_for(ROUTE_EXPERTS, false)
+}
+
+/// [`route`] over `experts` experts (a power of two of at most [`ROUTE_THREADS`]); with `shared_logit`, the row of
+/// the router past the last expert is scored too and its raw logit written to `0x30`'s address (one `f32` a row),
+/// the qwen4exp shared expert's gate (ADR-0068), which the selection never reads.
+#[must_use]
+pub fn route_for(experts: usize, shared_logit: bool) -> String {
+    let lds = RouteLds::of(experts + usize::from(shared_logit));
+    let scored = experts + usize::from(shared_logit);
+    let (file, description) = if experts == ROUTE_EXPERTS && !shared_logit {
+        ("moe_route_gfx1201_v1.s", "sixty-four logits")
+    } else {
+        (
+            "moe_route_e256_shared_gfx1201_v1.s",
+            "the qwen4exp router (ADR-0068): two hundred and fifty-six logits and the shared expert's gate logit beside them, each",
+        )
+    };
+    let mut out = Source::new(
+        file,
+        &format!(
+            "Project-owned gfx1201 router of the routed feed-forward (ADR-0066), one workgroup a row: {description} as ADR-0066's product (each term a separate f32 multiply, sixteen interleaved partials from +0 in ascending order, the halving tree), the top eight by descending value with equal values by ascending index and NaN below every number, the chosen written in ascending expert index with p = f32(e / Z), e = f32(tenta-exp v1 (f64(logit - m))) in binary64 without fused multiply-add, Z the ascending sum of every expert's e or of the chosen ones' under the normalisation flag, then w = f32(p * scale); denormals kept."
+        ),
+    );
+    out.comment("s[4:5] routes, s[6:7] hidden rows, s[8:9] router, s10 n, s11 flags, s12 scale,");
+    out.comment("s[14:15] logits or zero");
+    out.line("s_load_dwordx4 s[4:7], s[0:1], 0x0");
+    out.line("s_load_dwordx4 s[8:11], s[0:1], 0x10");
+    out.line("s_load_dword s12, s[0:1], 0x20");
+    out.line("s_load_dwordx2 s[14:15], s[0:1], 0x28");
+    if shared_logit {
+        out.comment("s[26:27] the shared expert's gate logits (one f32 a row)");
+        out.line("s_load_dwordx2 s[26:27], s[0:1], 0x30");
+    }
+    out.line("s_waitcnt lgkmcnt(0)");
+    load_constants(&mut out);
+    out.comment("s16 = the row; s[18:19] = its hidden values");
+    out.line("s_mov_b32 s16, ttmp9");
+    out.line("s_mul_i32 s22, s16, s10");
+    out.line("s_lshl_b32 s22, s22, 2");
+    out.line("s_add_u32 s18, s6, s22");
+    out.line("s_addc_u32 s19, s7, 0");
+    let half = ROUTE_THREADS / PARTIALS;
+    let passes = scored.div_ceil(half);
+    if shared_logit {
+        out.comment("the sixteen partials of every scored row from `route_partials`, the row's in pass order, into the");
+        out.comment("local partials: s[28:29] = this row's");
+        out.line("s_load_dwordx2 s[28:29], s[0:1], 0x38");
+        out.line("s_wait_kmcnt 0x0");
+        out.line(&format!("s_mul_i32 s22, s16, {}", scored * PARTIALS * 4));
+        out.line("s_add_u32 s28, s28, s22");
+        out.line("s_addc_u32 s29, s29, 0");
+        let words = scored * PARTIALS;
+        let whole = words / ROUTE_THREADS;
+        out.comment(
+            "every whole chunk of the workgroup's width loaded before one wait, then stored",
+        );
+        out.line("v_lshlrev_b32 v3, 2, v0");
+        for chunk in 0..whole {
+            out.line(&format!(
+                "global_load_dword v{}, v3, s[28:29] offset:{}",
+                24 + chunk,
+                chunk * ROUTE_THREADS * 4
+            ));
+        }
+        out.line("s_wait_loadcnt 0x0");
+        for chunk in 0..whole {
+            out.line(&format!(
+                "ds_store_b32 v3, v{} offset:{}",
+                24 + chunk,
+                lds.partials + chunk * ROUTE_THREADS * 4
+            ));
+        }
+        if !words.is_multiple_of(ROUTE_THREADS) {
+            out.line(&format!(
+                "v_cmp_gt_u32 vcc_lo, {}, v0",
+                words % ROUTE_THREADS
+            ));
+            out.line("s_and_saveexec_b32 s30, vcc_lo");
+            out.line(&format!(
+                "global_load_dword v4, v3, s[28:29] offset:{}",
+                whole * ROUTE_THREADS * 4
+            ));
+            out.line("s_wait_loadcnt 0x0");
+            out.line(&format!(
+                "ds_store_b32 v3, v4 offset:{}",
+                lds.partials + whole * ROUTE_THREADS * 4
+            ));
+            out.line("s_mov_b32 exec_lo, s30");
+        }
+    } else {
+        score_passes(&mut out, experts, 0..passes, |out| {
+            out.line(&format!("ds_store_b32 v7, v6 offset:{}", lds.partials));
+        });
     }
     barrier(&mut out);
 

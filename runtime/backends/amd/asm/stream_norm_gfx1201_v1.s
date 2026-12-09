@@ -10,6 +10,8 @@
         // s17 eps, s18 1 / group, s19 the magic of groups
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx8 s[12:19], s[0:1], 0x20
+        // s[32:33] the quarter rows or zero, s[34:35] their half form or zero
+        s_load_dwordx4 s[32:35], s[0:1], 0x40
         s_wait_kmcnt 0x0
         s_mov_b32 s20, ttmp9
         s_mul_hi_u32 s21, s20, s19
@@ -148,6 +150,25 @@
         v_mul_f32 v5, v5, v8
         v_mul_f32 v5, v5, v21
         global_store_dword v22, v5, s[4:5]
+        // the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token
+        // products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)
+        s_cmp_eq_u64 s[32:33], 0
+        s_cbranch_scc1 .Ln_stored
+        v_mul_f32 v23, 0.25, v5
+        global_store_dword v22, v23, s[32:33]
+        v_lshrrev_b32 v28, 2, v22
+        s_cmp_eq_u64 s[34:35], 0
+        s_cbranch_scc1 .Ln_half_stored
+        v_cvt_f16_f32 v24, v23
+        v_and_b32 v25, 1, v28
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v28, 1, 1
+        v_and_b32 v27, -4, v28
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[34:35]
+.Ln_half_stored:
+.Ln_stored:
         s_mov_b32 exec_lo, s28
         v_add_u32 v3, 256, v3
         s_add_u32 s27, s27, 1

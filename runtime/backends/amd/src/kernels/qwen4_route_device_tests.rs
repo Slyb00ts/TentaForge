@@ -16,6 +16,11 @@ use super::program::{Dispatch, Program};
 use super::qwen::DispatchRunner;
 use crate::memory::MemoryBuffer;
 
+/// The router's passes of thirty-two experts and one row's partials (`schedule::routed`'s `ROUTE_E256_PASSES` and
+/// `ROUTE_E256_PARTIAL_BYTES`).
+const ROUTE_E256_PASSES: usize = 9;
+const ROUTE_E256_PARTIAL_BYTES: usize = 257 * 16 * 4;
+
 const HIDDEN: usize = 2_048;
 const EXPERTS: usize = 256;
 const TOP_K: usize = 8;
@@ -96,22 +101,37 @@ fn the_qwen4_router_answers_the_oracle_bit_for_bit() {
     let routes = upload(&runner, &vec![0xa5; rows * 2 * TOP_K * 4]);
     let logits = upload(&runner, &vec![0xa5; rows * EXPERTS * 4]);
     let shared = upload(&runner, &vec![0xa5; rows * 4]);
+    let partials = upload(&runner, &vec![0xa5; rows * ROUTE_E256_PARTIAL_BYTES]);
     runner
-        .submit(&[Dispatch {
-            program: Program::MoeRouteE256Shared,
-            barrier: true,
-            workgroups: rows as u32,
-            arguments: vec![
-                (0, routes.va()),
-                (8, input.va()),
-                (16, router_buffer.va()),
-                (24, HIDDEN as u64),
-                (28, 1),
-                (32, u64::from(1.0_f32.to_bits())),
-                (40, logits.va()),
-                (48, shared.va()),
-            ],
-        }])
+        .submit(&[
+            Dispatch {
+                program: Program::MoeRoutePartialsE256,
+                barrier: true,
+                workgroups: (rows * ROUTE_E256_PASSES) as u32,
+                arguments: vec![
+                    (0, partials.va()),
+                    (8, input.va()),
+                    (16, router_buffer.va()),
+                    (24, HIDDEN as u64),
+                ],
+            },
+            Dispatch {
+                program: Program::MoeRouteE256Shared,
+                barrier: true,
+                workgroups: rows as u32,
+                arguments: vec![
+                    (0, routes.va()),
+                    (8, input.va()),
+                    (16, router_buffer.va()),
+                    (24, HIDDEN as u64),
+                    (28, 1),
+                    (32, u64::from(1.0_f32.to_bits())),
+                    (40, logits.va()),
+                    (48, shared.va()),
+                    (56, partials.va()),
+                ],
+            },
+        ])
         .expect("the router runs");
     let got_routes = read_words(&routes, rows * 2 * TOP_K);
     let got_logits = logits.read_f32(0, rows * EXPERTS).expect("read");

@@ -772,6 +772,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::moe::group_for(kernels::moe::QWEN4_ROUTE_EXPERTS),
             "moe_group_e256_gfx1201_v1.s",
         ),
+        "moe-route-partials-e256" => (
+            kernels::moe::route_partials(),
+            "moe_route_partials_e256_gfx1201_v1.s",
+        ),
         "moe-gather-half" => (kernels::moe::gather_half(), "moe_gather_half_gfx1201_v1.s"),
         "moe-combine" => (kernels::moe::combine(), "moe_combine_gfx1201_v1.s"),
         "gemm-q4-t32" => (
@@ -1475,6 +1479,7 @@ const EVERY: &[(&str, &str)] = &[
     ("moe-group", "moe_group"),
     ("moe-route-e256-shared", "moe_route_e256_shared"),
     ("moe-group-e256", "moe_group_e256"),
+    ("moe-route-partials-e256", "moe_route_partials_e256"),
     ("moe-gather-half", "moe_gather_half"),
     ("moe-combine", "moe_combine"),
     ("gemm-q6-t32", "q6_gemm_f16_t32"),

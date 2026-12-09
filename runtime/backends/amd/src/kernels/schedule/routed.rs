@@ -197,6 +197,21 @@ impl RoutedBuffers {
 }
 
 /// The routed block's buffers as the card addresses them ([`RoutedBuffers::addresses`]).
+/// The passes of thirty-two experts a routed-stream model's router (256 experts and the shared gate's row) takes,
+/// one workgroup each of `MoeRoutePartialsE256` (`kernel-forge`'s `QWEN4_ROUTE_PASSES`).
+pub(crate) const ROUTE_E256_PASSES: usize = 9;
+/// Bytes of one row's router partials: 257 scored rows of sixteen `f32` (`kernel-forge`'s
+/// `QWEN4_ROUTE_PARTIAL_BYTES`).
+pub(crate) const ROUTE_E256_PARTIAL_BYTES: usize = 257 * 16 * 4;
+
+/// **Where a routed-stream model's router writes beside its routes** (ADR-0068): row zero of the shared gate's logit
+/// and of the router's partials.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SharedRouter {
+    pub(super) logit: u64,
+    pub(super) partials: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RoutedBufferAddresses {
     rows: usize,
@@ -275,9 +290,10 @@ pub(super) struct RoutedAddresses {
     /// amendment of 2026-12-07): a tensor group's rows of zeros, so the combine writes a card's
     /// experts alone into its partial. `None` adds into `hidden` in place.
     pub(super) residual: Option<u64>,
-    /// **Row zero of the shared expert's gate logit** (`f32`, one a row), where the router scores it (a routed-stream
-    /// model's router of 256 experts, its row past the last expert the shared gate, ADR-0068); `None` scores none.
-    pub(super) shared_logit: Option<u64>,
+    /// **Row zero of the shared expert's gate logit** (`f32`, one a row) and of the router's partials
+    /// ([`ROUTE_E256_PARTIAL_BYTES`] a row), where the router scores it (a routed-stream model's router of 256 experts,
+    /// its row past the last expert the shared gate, ADR-0068); `None` scores none.
+    pub(super) shared_logit: Option<SharedRouter>,
     /// The layer's router in the vector table.
     pub(super) router: u64,
     /// The addresses of the three expert tensors' first planes (gate, up, down): expert `e`'s plane
@@ -378,8 +394,24 @@ pub(super) fn routed_block(
             (40, 0),
         ];
         let (route_program, group_program) = match at.shared_logit {
-            Some(logit) => {
-                route.push((48, logit + (first * 4) as u64));
+            Some(router) => {
+                // **The router's logits are scored a pass of thirty-two experts a workgroup** (the decode's router
+                // was one workgroup walking nine dependent passes over a 2 MB router, 38 us a layer); the route then
+                // folds the same partials in the same order, bit for bit
+                let partials = router.partials + (first * ROUTE_E256_PARTIAL_BYTES) as u64;
+                plan.push(Dispatch {
+                    program: Program::MoeRoutePartialsE256,
+                    barrier: true,
+                    workgroups: (rows * ROUTE_E256_PASSES) as u32,
+                    arguments: vec![
+                        (0, partials),
+                        (8, row_at(at.normed)),
+                        (16, at.router),
+                        (24, hidden as u64),
+                    ],
+                });
+                route.push((48, router.logit + (first * 4) as u64));
+                route.push((56, partials));
                 (Program::MoeRouteE256Shared, Program::MoeGroupE256)
             }
             None => (Program::MoeRoute, Program::MoeGroup),

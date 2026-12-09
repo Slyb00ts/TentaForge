@@ -13,7 +13,7 @@
 use super::chunk::RowVa;
 use super::gemm::{half_bits, half_value};
 use super::program::{Dispatch, Program};
-use super::qwen::{DispatchRunner, attention_flash_wide_arguments};
+use super::qwen::{DispatchRunner, attention_arguments, attention_flash_wide_arguments};
 use crate::memory::MemoryBuffer;
 
 const HEADS: usize = 16;
@@ -240,5 +240,62 @@ fn the_qwen4_prompt_attention_answers_the_reference_and_a_rows_bits_are_its_own(
             "qwen4-attention prompt row={position} chunk={count} at={offset} differing={differing}"
         );
         assert_eq!(differing, 0, "a chunk of {count} with the row at {offset}");
+    }
+}
+
+/// **The decode reader at eight query heads to a key head answers the reference**: `AttentionWide` (the reader a
+/// one-row step of the gated geometry dispatches, one workgroup a query head) over 1, 38, 205 and 400 positions behind a
+/// reversed table, every head within `5e-3` of [`attend_on_host`] at the last position.
+///
+/// **Mutation caught:** a group of four (key head `h / 4`, past the two key heads of a 512-element cache row), the
+/// cache row of the 1,024-element geometry, or a reader that stops a position short.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_decode_reader_answers_the_reference() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let cache = cache(&runner, 400);
+    let mut worst = 0.0_f64;
+    for positions in [1, 38, 205, 400] {
+        let position = positions - 1;
+        let queries: Vec<f32> = (0..ROW).map(|element| query(position, element)).collect();
+        let input = upload(&runner, &floats(&queries));
+        let output = upload(&runner, &vec![0xff; ROW * 4]);
+        runner
+            .submit(&[Dispatch {
+                program: Program::AttentionWide,
+                barrier: true,
+                workgroups: HEADS as u32,
+                arguments: attention_arguments(
+                    output.va(),
+                    input.va(),
+                    cache.keys.va(),
+                    cache.values.va(),
+                    positions,
+                    HEADS,
+                    GROUP,
+                    KV_ROW,
+                    1.0 / (HEAD as f32).sqrt(),
+                    0,
+                    false,
+                    RowVa::flat(cache.table.va()),
+                ),
+            }])
+            .expect("the decode reader runs");
+        let got = output.read_f32(0, ROW).expect("read");
+        for head in 0..HEADS {
+            for (d, expected) in attend_on_host(position, head).iter().enumerate() {
+                let value = got[head * HEAD + d];
+                assert!(
+                    value.is_finite(),
+                    "positions {positions} head {head}: {value}"
+                );
+                worst = worst.max((f64::from(value) - expected).abs());
+            }
+        }
+        println!("qwen4-attention decode positions={positions} max_error={worst:.9}");
+        assert!(
+            worst <= ATTENTION_TOLERANCE,
+            "{positions} positions: {worst} past {ATTENTION_TOLERANCE}"
+        );
     }
 }

@@ -248,6 +248,7 @@ mod moe_group;
 mod moe_group_e256;
 mod moe_route;
 mod moe_route_e256_shared;
+mod moe_route_partials_e256;
 mod mx_activation_fp8;
 mod mx_activation_fp8_maximum;
 mod mx_quantize_half;
@@ -580,6 +581,7 @@ pub enum Instruction {
     AttentionDecodeRowsMha128Program,
     MoeRouteProgram,
     MoeRouteE256SharedProgram,
+    MoeRoutePartialsE256Program,
     MoeGroupProgram,
     MoeGroupE256Program,
     MoeGatherHalfProgram,
@@ -1974,6 +1976,12 @@ pub struct MoeRouteE256SharedKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
+/// Closed gfx1201 wave32 program of the qwen4exp router's partials (ADR-0068): one workgroup a row and pass of thirty-two experts, each lane's sixteen interleaved terms of ADR-0066's product stored for the router to fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeRoutePartialsE256KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
 
 /// The counting sort of a pass's (row, slot) pairs by expert into sixteen-row tiles (ADR-0066).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2753,8 +2761,8 @@ pub struct StreamKernelIr {
 
 impl StreamKernelIr {
     pub const PRODUCT_BF16: Self = Self::new(*b"tf.stream.prod.1", 64);
-    pub const NORM: Self = Self::new(*b"tf.stream.norm.1", 64);
-    pub const OPS: Self = Self::new(*b"tf.stream.ops.v1", 80);
+    pub const NORM: Self = Self::new(*b"tf.stream.norm.1", 80);
+    pub const OPS: Self = Self::new(*b"tf.stream.ops.v1", 88);
     pub const PLE_GATE: Self = Self::new(*b"tf.stream.pleg.1", 48);
     pub const PLE_CONV: Self = Self::new(*b"tf.stream.plec.1", 64);
     pub const ATTENTION: Self = Self::new(*b"tf.stream.attn.1", 64);
@@ -5042,12 +5050,26 @@ impl MoeRouteKernelIr {
 impl MoeRouteE256SharedKernelIr {
     pub const V1: Self = Self {
         workgroup_size: 512,
-        kernarg_bytes: 56,
+        kernarg_bytes: 64,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.moe.route256\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl MoeRoutePartialsE256KernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 512,
+        kernarg_bytes: 32,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"moe-rt-parts-256");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -7116,6 +7138,10 @@ impl Emitter {
                 output.extend_from_slice(&moe_route_e256_shared::program());
                 return Ok(());
             }
+            Instruction::MoeRoutePartialsE256Program => {
+                output.extend_from_slice(&moe_route_partials_e256::program());
+                return Ok(());
+            }
             Instruction::MoeGroupProgram => {
                 output.extend_from_slice(&moe_group::program());
                 return Ok(());
@@ -8691,6 +8717,9 @@ impl Emitter {
     }
     pub fn emit_moe_route_e256_shared(self) -> Result<NativeModule, EmitterError> {
         object::build_moe_route_e256_shared(self)
+    }
+    pub fn emit_moe_route_partials_e256(self) -> Result<NativeModule, EmitterError> {
+        object::build_moe_route_partials_e256(self)
     }
 
     pub fn emit_moe_group(self) -> Result<NativeModule, EmitterError> {
@@ -10342,6 +10371,9 @@ fn moe_route_program() -> [Instruction; 1] {
 }
 fn moe_route_e256_shared_program() -> [Instruction; 1] {
     [Instruction::MoeRouteE256SharedProgram]
+}
+fn moe_route_partials_e256_program() -> [Instruction; 1] {
+    [Instruction::MoeRoutePartialsE256Program]
 }
 
 fn moe_group_program() -> [Instruction; 1] {

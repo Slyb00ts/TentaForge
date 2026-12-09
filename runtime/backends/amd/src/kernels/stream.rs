@@ -212,6 +212,22 @@ pub struct StreamDispatch {
     pub stage: &'static str,
 }
 
+impl StreamDispatch {
+    /// **SiLU or the mix also writing its single row's half form at `at`** (`0x50`), the order the single-token
+    /// products read (`half_flat`'s), in place of a conversion of its own.
+    #[must_use]
+    pub fn with_flat_half(mut self, at: u64) -> Self {
+        for (offset, value) in &mut self.arguments {
+            match *offset {
+                0x50 => *value = at & 0xffff_ffff,
+                0x54 => *value = at >> 32,
+                _ => {}
+            }
+        }
+        self
+    }
+}
+
 /// **Names the stage of `plan`'s dispatches from `from` on** that have none yet (the device stamps'
 /// labels, `--diagnostics gpu-stamps`).
 pub fn stage(plan: &mut [StreamDispatch], from: usize, name: &'static str) {
@@ -399,6 +415,7 @@ pub fn norm(
     to: NormStrides,
     weight_groups: usize,
     epsilon: f32,
+    quarter: Option<Quartered>,
 ) -> io::Result<StreamDispatch> {
     if weight_groups != 1 && weight_groups != groups {
         return Err(invalid("a norm's weight is one group or one a group"));
@@ -421,8 +438,25 @@ pub fn norm(
             (0x34, Field::Float(epsilon)),
             (0x38, Field::Float(1.0 / group as f32)),
             (0x3c, Field::Word(magic(groups_word))),
+            (
+                0x40,
+                Field::Pointer(quarter.map_or(0, |quarter| quarter.rows)),
+            ),
+            (
+                0x48,
+                Field::Pointer(quarter.and_then(|quarter| quarter.half).unwrap_or(0)),
+            ),
         ]),
     ))
+}
+
+/// **Where a norm also writes its rows times a quarter** (the routed stream's read, ADR-0068: its products read
+/// the normed stream scaled by `1 / branches`), at `out`'s place, and the half form of one row the single-token
+/// products read (`half_flat`'s order), `None` for none.
+#[derive(Clone, Copy, Debug)]
+pub struct Quartered {
+    pub rows: u64,
+    pub half: Option<u64>,
 }
 
 /// One operand of the elementwise family: an address and its row stride in elements.
@@ -478,6 +512,7 @@ pub fn ops(
             (0x44, Field::Word(parameters[0])),
             (0x48, Field::Word(parameters[1])),
             (0x4c, Field::Word(parameters[2])),
+            (0x50, Field::Pointer(0)),
         ]),
     ))
 }
@@ -1144,7 +1179,7 @@ mod tests {
             group: 2_048,
         };
         let stream = norm(
-            0x1000, 0x2000, 0x3000, 2_048, 4, 3, strides, strides, 4, 1e-6,
+            0x1000, 0x2000, 0x3000, 2_048, 4, 3, strides, strides, 4, 1e-6, None,
         )
         .expect("a norm");
         let mixed = stream.mixed().expect("carried");

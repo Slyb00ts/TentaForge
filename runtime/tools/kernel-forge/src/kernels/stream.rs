@@ -379,13 +379,35 @@ pub fn product() -> String {
     out.finish()
 }
 
+/// **The half form of one row's element**, `v{value}` at element `v{index}` of the row, into `s[{base}:{base}+1]` where
+/// that is not zero, in the single-token products' order (`half_flat`'s pack: each eight's elements 1 and 2, 5 and 6
+/// swapped). Takes `v24..v27`.
+fn store_half_flat(out: &mut Source, value: u32, index: u32, base: u32, skip: &str) {
+    out.line(&format!("s_cmp_eq_u64 s[{base}:{}], 0", base + 1));
+    out.line(&format!("s_cbranch_scc1 {skip}"));
+    out.line(&format!("v_cvt_f16_f32 v24, v{value}"));
+    out.line(&format!("v_and_b32 v25, 1, v{index}"));
+    out.line("v_lshlrev_b32 v25, 1, v25");
+    out.line(&format!("v_bfe_u32 v26, v{index}, 1, 1"));
+    out.line(&format!("v_and_b32 v27, -4, v{index}"));
+    out.line("v_or3_b32 v27, v27, v25, v26");
+    out.line("v_lshlrev_b32 v27, 1, v27");
+    out.line(&format!(
+        "global_store_short v27, v24, s[{base}:{}]",
+        base + 1
+    ));
+    out.label(skip);
+}
+
 /// **A grouped root-mean-square norm**: for row `r` and group `g` of `group` elements,
 /// `out = x · (1 / sqrt(mean(x²) + eps)) · w`, the weight `w` indexed by the element within its
 /// group and, when `weight groups` is not one, by the group too (a four-branch stream's own gains).
 /// The weight is the effective one: a zero-centred norm's `1 + w` is formed at load. One workgroup a
 /// row and group. Kernel arguments: `out`, `in`, `w`, `group`, `groups`, `in`'s row and group
 /// strides, `out`'s row and group strides (elements), the weight groups (1 or `groups`), `eps`,
-/// `1 / group`, and the magic of `groups`.
+/// `1 / group`, the magic of `groups`, then at `0x40` the quarter rows (`out · 0.25` at `out`'s place, exact: the
+/// routed stream's read scales its products' input by a quarter) or zero, and at `0x48` their half form for a
+/// single-token product (one row, `half_flat`'s order) or zero.
 #[must_use]
 pub fn norm() -> String {
     let mut out = Source::new(
@@ -399,6 +421,8 @@ pub fn norm() -> String {
     out.comment("s17 eps, s18 1 / group, s19 the magic of groups");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
+    out.comment("s[32:33] the quarter rows or zero, s[34:35] their half form or zero");
+    out.line("s_load_dwordx4 s[32:35], s[0:1], 0x40");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s20, ttmp9");
     split(&mut out, ".Ln_split", 20, 21, 22, 11, 19);
@@ -454,6 +478,17 @@ pub fn norm() -> String {
     out.line("v_mul_f32 v5, v5, v8");
     out.line("v_mul_f32 v5, v5, v21");
     out.line("global_store_dword v22, v5, s[4:5]");
+    out.comment("the quarter rows, out * 0.25 exactly, at out's place; then their half form in the single-token");
+    out.comment(
+        "products' order (each eight's elements 1 and 2, 5 and 6 swapped: `half_flat`'s pack)",
+    );
+    out.line("s_cmp_eq_u64 s[32:33], 0");
+    out.line("s_cbranch_scc1 .Ln_stored");
+    out.line("v_mul_f32 v23, 0.25, v5");
+    out.line("global_store_dword v22, v23, s[32:33]");
+    out.line("v_lshrrev_b32 v28, 2, v22");
+    store_half_flat(&mut out, 23, 28, 34, ".Ln_half_stored");
+    out.label(".Ln_stored");
     out.line("s_mov_b32 exec_lo, s28");
     out.line("v_add_u32 v3, 256, v3");
     out.line("s_add_u32 s27, s27, 1");
@@ -497,7 +532,8 @@ fn round_bf16(out: &mut Source, result: u32, value: u32) {
 /// - [`OP_COPY`]: `out = a`, every bit as read.
 ///
 /// Kernel arguments: `out`, `a`, `b`, `c`, the operation, `width`, `rows`, `ceil(width / 256)`, its
-/// magic, the row strides of `a`, `b`, `out` and `c` (elements), `p0`, `p1`, `p2`.
+/// magic, the row strides of `a`, `b`, `out` and `c` (elements), `p0`, `p1`, `p2`, then at `0x50` where SiLU and the
+/// mix also write a single row's half form for the single-token products (`half_flat`'s order), or zero.
 #[must_use]
 pub fn ops() -> String {
     let mut out = Source::new(
@@ -510,6 +546,8 @@ pub fn ops() -> String {
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
     out.line("s_load_dwordx4 s[20:23], s[0:1], 0x40");
+    out.comment("s[44:45] the half form of a single row's output (SiLU and the mix) or zero");
+    out.line("s_load_dwordx2 s[44:45], s[0:1], 0x50");
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s26, ttmp9");
     split(&mut out, ".Lo_split", 26, 27, 28, 15, 16);
@@ -547,8 +585,9 @@ pub fn ops() -> String {
     out.line("s_wait_loadcnt 0x0");
     silu(&mut out, 4, 3, 5);
     out.line("v_add_u32 v2, s34, v1");
-    out.line("v_lshlrev_b32 v2, 2, v2");
-    out.line("global_store_dword v2, v4, s[4:5]");
+    out.line("v_lshlrev_b32 v9, 2, v2");
+    out.line("global_store_dword v9, v4, s[4:5]");
+    store_half_flat(&mut out, 4, 2, 44, ".Lo_silu_half");
     out.line("s_branch .Lo_end");
 
     out.label(".Lo_mix");
@@ -573,8 +612,9 @@ pub fn ops() -> String {
     }
     out.line("v_mul_f32 v7, 0x3e800000, v7");
     out.line("v_add_u32 v2, s34, v1");
-    out.line("v_lshlrev_b32 v2, 2, v2");
-    out.line("global_store_dword v2, v7, s[4:5]");
+    out.line("v_lshlrev_b32 v9, 2, v2");
+    out.line("global_store_dword v9, v7, s[4:5]");
+    store_half_flat(&mut out, 7, 2, 44, ".Lo_mix_half");
     out.line("s_branch .Lo_end");
 
     out.label(".Lo_write");

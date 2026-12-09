@@ -1792,6 +1792,7 @@ fn residual_read(
         },
         config.branches,
         config.epsilon,
+        None,
     )?);
     plan.push(product(
         s.mix.va(),
@@ -1940,6 +1941,7 @@ fn segment_a(
             grouped,
             config.branches,
             config.epsilon,
+            None,
         )?);
         plan.push(norm(
             s.ple_queries.va(),
@@ -1952,6 +1954,7 @@ fn segment_a(
             grouped,
             config.branches,
             config.epsilon,
+            None,
         )?);
         plan.push(ple_gate(
             s.wide.va(),
@@ -1973,6 +1976,7 @@ fn segment_a(
             grouped,
             config.branches,
             config.epsilon,
+            None,
         )?);
         plan.push(ple_conv(
             s.stream.va(),
@@ -2096,6 +2100,7 @@ fn segment_a(
                 heads,
                 1,
                 config.epsilon,
+                None,
             )?);
             plan.push(ops(
                 STREAM_OP_SIGMOID_GATE,
@@ -2158,6 +2163,7 @@ fn segment_a(
                 query_heads,
                 1,
                 config.epsilon,
+                None,
             )?);
             let key_heads = NormStrides {
                 row: kv_width,
@@ -2174,6 +2180,7 @@ fn segment_a(
                 key_heads,
                 1,
                 config.epsilon,
+                None,
             )?);
             let positions = rank.pages.inputs.va() + layout.positions as u64;
             plan.push(ops(

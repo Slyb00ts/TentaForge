@@ -867,6 +867,7 @@ pub enum Program {
     MoeRoute,
     /// **The qwen4exp router** (ADR-0068): `MoeRoute` over 256 experts with the shared expert's gate logit beside them.
     MoeRouteE256Shared,
+    MoeRoutePartialsE256,
     /// **The counting sort of a pass's pairs by expert**: one workgroup, the tile table, every
     /// expert-sorted row's pair and every pair's sorted row, a function of the routes alone.
     MoeGroup,
@@ -886,7 +887,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 265;
+    pub const COUNT: usize = 266;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1153,6 +1154,7 @@ impl Program {
         Self::AttentionDecodeRowsMha128,
         Self::MoeRoute,
         Self::MoeRouteE256Shared,
+        Self::MoeRoutePartialsE256,
         Self::MoeGroup,
         Self::MoeGroupE256,
         Self::MoeGatherHalf,
@@ -1363,6 +1365,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => "emit_attention_decode_rows_mha128",
             Self::MoeRoute => "emit_moe_route",
             Self::MoeRouteE256Shared => "emit_moe_route_e256_shared",
+            Self::MoeRoutePartialsE256 => "emit_moe_route_partials_e256",
             Self::MoeGroup => "emit_moe_group",
             Self::MoeGroupE256 => "emit_moe_group_e256",
             Self::MoeGatherHalf => "emit_moe_gather_half",
@@ -1664,6 +1667,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => emitter.emit_attention_decode_rows_mha128(),
             Self::MoeRoute => emitter.emit_moe_route(),
             Self::MoeRouteE256Shared => emitter.emit_moe_route_e256_shared(),
+            Self::MoeRoutePartialsE256 => emitter.emit_moe_route_partials_e256(),
             Self::MoeGroup => emitter.emit_moe_group(),
             Self::MoeGroupE256 => emitter.emit_moe_group_e256(),
             Self::MoeGatherHalf => emitter.emit_moe_gather_half(),
@@ -1969,6 +1973,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => Some("attention_decode_rows_mha128_gfx1201_v1.s"),
             Self::MoeRoute => Some("moe_route_gfx1201_v1.s"),
             Self::MoeRouteE256Shared => Some("moe_route_e256_shared_gfx1201_v1.s"),
+            Self::MoeRoutePartialsE256 => Some("moe_route_partials_e256_gfx1201_v1.s"),
             Self::MoeGroup => Some("moe_group_gfx1201_v1.s"),
             Self::MoeGroupE256 => Some("moe_group_e256_gfx1201_v1.s"),
             Self::MoeGatherHalf => Some("moe_gather_half_gfx1201_v1.s"),
@@ -2284,6 +2289,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_WAVES * 32,
             Self::MoeRoute => MOE_ROUTE_THREADS,
             Self::MoeRouteE256Shared => MOE_ROUTE_THREADS,
+            Self::MoeRoutePartialsE256 => MOE_ROUTE_THREADS,
             Self::MoeGroup => MOE_GROUP_THREADS,
             Self::MoeGroupE256 => MOE_GROUP_E256_THREADS,
             Self::MoeGatherHalf => MOE_GATHER_THREADS,
@@ -2569,6 +2575,7 @@ impl Program {
             Self::AttentionDecodeRowsMha128 => ATTENTION_DECODE_ROWS_SEGMENT,
             Self::MoeRoute => MOE_ROUTE_GROUP_SEGMENT,
             Self::MoeRouteE256Shared => MOE_ROUTE_E256_GROUP_SEGMENT,
+            Self::MoeRoutePartialsE256 => 0,
             Self::MoeGroup => MOE_GROUP_GROUP_SEGMENT,
             Self::MoeGroupE256 => MOE_GROUP_E256_GROUP_SEGMENT,
             Self::MoeGatherHalf => 0,

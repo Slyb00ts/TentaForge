@@ -135,6 +135,7 @@ fn the_stream_programs_answer_their_host_definitions_on_the_card() {
             strides,
             groups,
             1e-6,
+            None,
         )
         .expect("norm")])
         .expect("norm runs");

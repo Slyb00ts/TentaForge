@@ -11,6 +11,8 @@
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         s_load_dwordx4 s[20:23], s[0:1], 0x40
+        // s[44:45] the half form of a single row's output (SiLU and the mix) or zero
+        s_load_dwordx2 s[44:45], s[0:1], 0x50
         s_wait_kmcnt 0x0
         s_mov_b32 s26, ttmp9
         s_mul_hi_u32 s27, s26, s16
@@ -66,8 +68,19 @@
         s_nop 1
         v_mul_f32 v4, v3, v6
         v_add_u32 v2, s34, v1
-        v_lshlrev_b32 v2, 2, v2
-        global_store_dword v2, v4, s[4:5]
+        v_lshlrev_b32 v9, 2, v2
+        global_store_dword v9, v4, s[4:5]
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_silu_half
+        v_cvt_f16_f32 v24, v4
+        v_and_b32 v25, 1, v2
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v2, 1, 1
+        v_and_b32 v27, -4, v2
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[44:45]
+.Lo_silu_half:
         s_branch .Lo_end
 .Lo_mix:
         s_mul_i32 s36, s13, 0
@@ -143,8 +156,19 @@
         v_add_f32 v7, v7, v5
         v_mul_f32 v7, 0x3e800000, v7
         v_add_u32 v2, s34, v1
-        v_lshlrev_b32 v2, 2, v2
-        global_store_dword v2, v7, s[4:5]
+        v_lshlrev_b32 v9, 2, v2
+        global_store_dword v9, v7, s[4:5]
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_mix_half
+        v_cvt_f16_f32 v24, v7
+        v_and_b32 v25, 1, v2
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v2, 1, 1
+        v_and_b32 v27, -4, v2
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[44:45]
+.Lo_mix_half:
         s_branch .Lo_end
 .Lo_write:
         v_add_u32 v2, s31, v1

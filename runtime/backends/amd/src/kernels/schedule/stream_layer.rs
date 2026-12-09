@@ -27,7 +27,7 @@ use tenta_core_types::ModelShape;
 use crate::kernels::program::Dispatch;
 use crate::kernels::qwen::{DispatchRunner, allocation_bytes};
 use crate::kernels::stream::{
-    NormStrides, Operand, STREAM_OP_ADD, STREAM_OP_BROADCAST, STREAM_OP_COPY, STREAM_OP_MIX,
+    NormStrides, Operand, Quartered, STREAM_OP_ADD, STREAM_OP_BROADCAST, STREAM_OP_MIX,
     STREAM_OP_SIGMOID_GATE, STREAM_OP_SILU, STREAM_OP_WRITE, norm, ops, ple_conv, ple_gate,
 };
 use crate::memory::MemoryBuffer;
@@ -73,12 +73,13 @@ pub(crate) struct StreamLayout {
     /// `silu` of the rank columns (`f32`, `rank` a row), then its half form (`rank` halves a row).
     pub(crate) low: u64,
     pub(crate) low_half: u64,
-    /// Rows of zeros (`f32`, `hidden` a row): what a block's residual row is cleared from.
+    /// Rows of zeros (`f32`, `hidden` a row): the residual the routed block's combine adds into, and the n-gram
+    /// convolution's seats word.
     pub(crate) zeros: u64,
     /// The shared expert's gate logit (`f32`, one a row), written by the router.
     pub(crate) shared_logit: u64,
-    /// Each read's norm weight times a quarter (`f32`, `width` a read).
-    pub(crate) quarter_weights: u64,
+    /// The router's partials (`routed::ROUTE_E256_PARTIAL_BYTES` a row), written by `MoeRoutePartialsE256`.
+    pub(crate) route_partials: u64,
     /// Values of a row's n-gram table rows (`table_heads · table_width`).
     pub(crate) values: usize,
     /// The pass's table rows decoded (`f32`, `values` a row), written by the host before the pass.
@@ -117,7 +118,7 @@ impl StreamLayout {
         let low_half = take(rows * rank * 2);
         let zeros = take(rows * hidden * 4);
         let shared_logit = take(rows * 4);
-        let quarter_weights = take(reads * width * 4);
+        let route_partials = take(rows * super::routed::ROUTE_E256_PARTIAL_BYTES);
         let values = stream.table_heads * stream.table_width;
         let ngram_in = take(rows * values * 4);
         let ple_values = take(rows * hidden * 4);
@@ -140,7 +141,7 @@ impl StreamLayout {
             low_half,
             zeros,
             shared_logit,
-            quarter_weights,
+            route_partials,
             values,
             ngram_in,
             ple_values,
@@ -195,20 +196,6 @@ impl StreamScratch {
     /// The device address of a buffer at `offset` of the allocation.
     pub(super) fn at(&self, offset: u64) -> u64 {
         self.buffer.va() + offset
-    }
-
-    /// **Writes read `read`'s norm weight times a quarter** (the division by the branches' count the products take).
-    pub(super) fn write_quarter_weights(&mut self, read: usize, weight: &[f32]) -> io::Result<()> {
-        let layout = self.layout;
-        if read >= layout.reads || weight.len() != layout.width {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a stream read's norm of another width, or past the model's reads",
-            ));
-        }
-        let quarter: Vec<f32> = weight.iter().map(|value| value * 0.25).collect();
-        let at = layout.quarter_weights as usize + read * layout.width * 4;
-        self.buffer.write_f32(at, &quarter)
     }
 
     /// **Writes a pass's decoded n-gram table rows** (`values` a row, row after row from the pass's first).
@@ -277,6 +264,7 @@ pub(super) fn ngram(
     let grouped = |out: u64, input: u64, weight: u64| {
         norm(
             out, input, weight, l.hidden, l.branches, count, strides, strides, l.branches, epsilon,
+            None,
         )
         .and_then(|dispatch| dispatch.mixed())
         .map_err(refused)
@@ -371,6 +359,7 @@ pub(super) fn read(
     count: usize,
     epsilon: f32,
     x: u64,
+    x_half: Option<u64>,
 ) -> io::Result<Vec<Dispatch>> {
     let l = scratch.layout;
     if count > l.rows || at.mix_columns > l.mix_columns || at.read >= l.reads {
@@ -387,34 +376,38 @@ pub(super) fn read(
         row: l.width,
         group: l.hidden,
     };
-    let quarter_weight = scratch.at(l.quarter_weights) + (at.read * l.width * 4) as u64;
-    let mut plan = Vec::with_capacity(10);
-    for (out, weight) in [
-        (scratch.at(l.normed), at.norm),
-        (scratch.at(l.quarter), quarter_weight),
-    ] {
-        plan.push(
-            norm(
-                out,
-                scratch.at(l.stream),
-                weight,
-                l.hidden,
-                l.branches,
-                count,
-                strides,
-                strides,
-                l.branches,
-                epsilon,
-            )
-            .and_then(|dispatch| dispatch.mixed())
-            .map_err(refused)?,
-        );
+    let mut plan = Vec::with_capacity(9);
+    // **One norm writes the normed rows, their quarter and, for one row, the quarter's half form** (the read was two
+    // norms, the second over the gains times a quarter, and a conversion): `(x · r) · w · 0.25` is the second norm's
+    // `(x · r) · (w / 4)` bit for bit, a power of two's product being exact
+    let flat = count == 1;
+    plan.push(
+        norm(
+            scratch.at(l.normed),
+            scratch.at(l.stream),
+            at.norm,
+            l.hidden,
+            l.branches,
+            count,
+            strides,
+            strides,
+            l.branches,
+            epsilon,
+            Some(Quartered {
+                rows: scratch.at(l.quarter),
+                half: flat.then(|| scratch.at(l.half)),
+            }),
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .map_err(refused)?,
+    );
+    if !flat {
+        plan.push((at.half)(
+            scratch.at(l.half),
+            scratch.at(l.quarter),
+            l.width,
+        ));
     }
-    plan.push((at.half)(
-        scratch.at(l.half),
-        scratch.at(l.quarter),
-        l.width,
-    ));
     plan.extend((at.down)(scratch.at(l.half), scratch.at(l.mix)));
     plan.push(
         ops(
@@ -427,10 +420,19 @@ pub(super) fn read(
             Operand::default(),
             [0; 3],
         )
+        .map(|dispatch| {
+            if flat {
+                dispatch.with_flat_half(scratch.at(l.low_half))
+            } else {
+                dispatch
+            }
+        })
         .and_then(|dispatch| dispatch.mixed())
         .map_err(refused)?,
     );
-    plan.push((at.half)(scratch.at(l.low_half), scratch.at(l.low), l.rank));
+    if !flat {
+        plan.push((at.half)(scratch.at(l.low_half), scratch.at(l.low), l.rank));
+    }
     // the `up` product's output lands over the quarter rows, which nothing reads past the half form above
     plan.extend((at.up)(scratch.at(l.low_half), scratch.at(l.quarter)));
     plan.push(
@@ -444,9 +446,17 @@ pub(super) fn read(
             Operand::new(scratch.at(l.normed), l.width),
             [0; 3],
         )
+        .map(|dispatch| match x_half {
+            Some(half) if flat => dispatch.with_flat_half(half),
+            _ => dispatch,
+        })
         .and_then(|dispatch| dispatch.mixed())
         .map_err(refused)?,
     );
+    // `x`'s half form for the block's products: written by the mix for one row
+    if let Some(half) = x_half.filter(|_| !flat) {
+        plan.push((at.half)(half, x, l.hidden));
+    }
     Ok(plan)
 }
 
@@ -468,23 +478,6 @@ pub(super) fn write(
         Operand::new(scratch.at(l.mix), mix_columns),
         Operand::default(),
         [l.rank as u32, 0, 0],
-    )
-    .and_then(|dispatch| dispatch.mixed())
-    .map_err(refused)
-}
-
-/// **Clears `count` rows of `hidden`** (`f32`, `hidden` a row) from the zeros, so a block adds itself into nothing.
-pub(super) fn clear(scratch: &StreamScratch, count: usize, rows: u64) -> io::Result<Dispatch> {
-    let l = scratch.layout;
-    ops(
-        STREAM_OP_COPY,
-        l.hidden,
-        count,
-        Operand::new(rows, l.hidden),
-        Operand::new(scratch.at(l.zeros), l.hidden),
-        Operand::default(),
-        Operand::default(),
-        [0; 3],
     )
     .and_then(|dispatch| dispatch.mixed())
     .map_err(refused)
@@ -615,7 +608,10 @@ mod tests {
             (l.low_half, 256 * l.rank * 2),
             (l.zeros, 256 * l.hidden * 4),
             (l.shared_logit, 256 * 4),
-            (l.quarter_weights, l.reads * l.width * 4),
+            (
+                l.route_partials,
+                256 * super::super::routed::ROUTE_E256_PARTIAL_BYTES,
+            ),
             (l.ngram_in, 256 * l.values * 4),
             (l.ple_values, 256 * l.hidden * 4),
             (l.ple_queries, 256 * l.width * 4),

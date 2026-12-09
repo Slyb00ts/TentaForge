@@ -30,10 +30,11 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 197] = [
+pub const COMPARED_ELSEWHERE: [&str; 198] = [
     // the backend's device test `kernels::qwen4_route_device_tests` (ADR-0068): the qwen4exp router bit for bit against
     // `tenta_reference::olmoe::{router_logits, route}` and its sort against a host counting sort
     "MoeRouteE256Shared",
+    "MoeRoutePartialsE256",
     "MoeGroupE256",
     // the qwen4exp prompt attention: `AttentionFlashWide`'s body at eight query heads to a key head, held with the
     // routed-stream layer's card test (ADR-0068)

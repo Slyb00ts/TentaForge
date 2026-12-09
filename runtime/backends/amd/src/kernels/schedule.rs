@@ -6346,6 +6346,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::AttentionDecodeRowsMha128
         | Program::MoeRoute
         | Program::MoeRouteE256Shared
+        | Program::MoeRoutePartialsE256
         | Program::MoeGroup
         | Program::MoeGroupE256
         | Program::MoeGatherHalf
@@ -9871,21 +9872,6 @@ impl ScheduleCut {
             .and_then(|at| usize::try_from(at).ok())
             .ok_or_else(|| refused(io::ErrorKind::InvalidInput, "a vector offset past a usize"))?;
         self.vectors.write_f32(at, values)?;
-        // **A gated read's norm lands a second time, times a quarter** (`stream_layer`): the weight the stream's
-        // products are normalised against
-        if let (Some(parts), Some(scratch)) = (self.stream.as_deref(), self.working.stream.as_mut())
-        {
-            let reads = parts
-                .layers
-                .iter()
-                .flat_map(|layer| [layer.attn.norm, layer.ffn.norm])
-                .chain([parts.final_mix.norm]);
-            for (read, norm) in reads.enumerate() {
-                if norm == offset {
-                    scratch.write_quarter_weights(read, values)?;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -12727,7 +12713,7 @@ impl ScheduleEngine {
         };
         let to_half =
             move |output: u64, input: u64, width: usize| half(output, input, width, count);
-        let mut plan = stream_layer::read(
+        stream_layer::read(
             scratch,
             &stream_layer::ReadAt {
                 read,
@@ -12740,17 +12726,9 @@ impl ScheduleEngine {
             count,
             self.shape.epsilon,
             x,
-        )?;
-        // the block's products read the row's half form
-        if x == self.working.core.normed.va() {
-            plan.push(half(
-                self.working.core.half_hidden.va(),
-                x,
-                self.shape.hidden,
-                count,
-            ));
-        }
-        Ok(plan)
+            // the block's products read the row's half form
+            (x == self.working.core.normed.va()).then(|| self.working.core.half_hidden.va()),
+        )
     }
 
     /// **The n-gram layer of the routed stream over `count` rows** (`stream_layer::ngram`), its products the engine's
@@ -12955,11 +12933,6 @@ impl ScheduleEngine {
             count,
             self.working.core.normed.va(),
         )?);
-        feed.push(stream_layer::clear(
-            scratch,
-            count,
-            self.working.core.hidden.va(),
-        )?);
         // the shared expert from the input's half form, into `projected`
         let [gate, up, down] = parts.shared;
         let bases = at.shared;
@@ -12994,17 +12967,21 @@ impl ScheduleEngine {
             bases[2],
             count,
         ));
-        // the routed experts' sum into the cleared rows, the router scoring the shared gate beside them
+        // the routed experts' sum into `hidden` over the zero rows, the router scoring the shared gate beside them
         feed.extend(routed::routed_block(
             &self.shape,
             routed,
             at.layer,
             buffers,
             routed::RoutedAddresses {
-                shared_logit: Some(scratch.at(scratch.layout.shared_logit)),
+                shared_logit: Some(routed::SharedRouter {
+                    logit: scratch.at(scratch.layout.shared_logit),
+                    partials: scratch.at(scratch.layout.route_partials),
+                }),
                 normed: self.working.core.normed.va(),
                 hidden: self.working.core.hidden.va(),
-                residual: None,
+                // `+0 + routed` into `hidden`: the rows the clear wrote, read from the zero rows instead
+                residual: Some(scratch.at(scratch.layout.zeros)),
                 router: self.vector_va + routed.router * 4,
                 planes: at.experts,
             },
@@ -19239,9 +19216,9 @@ impl ScheduleEngine {
                 epsilon,
                 inverse_width: inverse_hidden,
             });
-            if let (Some(parts), Some(scratch)) = (streamed, work.stream.as_ref()) {
-                // the mixer's input `x` in the rows the hybrid's norm writes, and the residual row cleared: after the
-                // mixer `hidden` holds its output alone
+            if let (Some(parts), Some(_)) = (streamed, work.stream.as_ref()) {
+                // the mixer's input `x` in the rows the hybrid's norm writes; the mixer's output product then writes
+                // `hidden` without adding to it, so `hidden` holds its output alone
                 // the n-gram layer adds itself into the stream before its layer reads it
                 let ngram = match self.stream.as_deref() {
                     Some(stream) if stream.ngram.layer == index => {
@@ -19256,14 +19233,8 @@ impl ScheduleEngine {
                             ngram
                         })
                 });
-                match read.and_then(|read| {
-                    stream_layer::clear(scratch, count, work.core.hidden.va())
-                        .map(|clear| (read, clear))
-                }) {
-                    Ok((read, clear)) => {
-                        plan.extend(read);
-                        plan.push(clear);
-                    }
+                match read {
+                    Ok(read) => plan.extend(read),
                     Err(error) => {
                         if reached_card {
                             settle_folds(&mut self.state_positions, &folds, false);
@@ -20309,7 +20280,10 @@ impl ScheduleEngine {
                                 flat.is_some(),
                             );
                         }
-                        fused = fuses_residual(&plane, count);
+                        // **A stream layer's mixer writes its output alone into `hidden`** (no residual there to
+                        // add to: the stream write reads it), so neither a cleared row nor an addition runs
+                        let accumulate = fuses_residual(&plane, count) && streamed.is_none();
+                        fused = accumulate || streamed.is_some();
                         let output_base = base_of!(&plane);
                         let mut product = gemm_publishing(
                             &plane,
@@ -20321,7 +20295,7 @@ impl ScheduleEngine {
                             activation,
                             output_base,
                             count,
-                            fused,
+                            accumulate,
                             published_post,
                         );
                         // a group past a pair splits this projection by its contraction (its key
@@ -20852,6 +20826,9 @@ impl ScheduleEngine {
                     }
                     _ => {
                         let base = base_of!(&plane);
+                        // a stream layer's output alone into `hidden`, as the attention's above
+                        let accumulate = fused && streamed.is_none();
+                        fused = fused || streamed.is_some();
                         let mut product = gemm_publishing(
                             &plane,
                             if fused {
@@ -20862,7 +20839,7 @@ impl ScheduleEngine {
                             work.core.half_hidden.va(),
                             base,
                             count,
-                            fused,
+                            accumulate,
                             published_post,
                         );
                         // the sum a tensor-parallel group cuts between its cards' heads, cut here
