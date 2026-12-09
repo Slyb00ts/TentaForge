@@ -203,8 +203,8 @@ mod tests {
     ) -> u64 {
         let mut plain_rounds = 0;
         let mut length = start;
-        let mut dispatch = gate.seen.map_or(0, |seen| seen + 1);
-        for _ in 0..rounds {
+        let first = gate.seen.map_or(0, |seen| seen + 1);
+        for dispatch in first..first + rounds {
             let stepped_plain = gate.plain_now(length);
             // asked again at the same length: the same answer, nothing spent
             assert_eq!(gate.plain_now(length), stepped_plain);
@@ -216,7 +216,6 @@ mod tests {
                 gate.note(sample(dispatch, true, tokens, verify));
                 length += tokens;
             }
-            dispatch += 1;
         }
         plain_rounds
     }
