@@ -51,7 +51,7 @@ pub fn side_rows_of_document(
     bytes: impl PositionalRead + 'static,
 ) -> ServingResult<NgramSideRows> {
     let (_, block) = crate::qwen4exp_artifact::qwen4exp_block(document)?;
-    let StreamEncoding::Gguf { table: tensor } = &block.encoding else {
+    let StreamEncoding::Stored { table: tensor, .. } = &block.encoding else {
         return Err(refusal(
             "a qwen4exp file's stream block names no table tensor",
         ));
@@ -118,7 +118,7 @@ mod tests {
     /// Qwen4 MoE through the door, its side rows staged for three tokens of one seat, are the hash's rows of those tokens
     /// read from the release's shards, each its codes, scale and bias laid back to back (80 bytes a row of 32 at 4 bits
     /// a group of 32 under `BF16` parameters: 16 + 2 + 2), and decode to `scale · code + bias`; the producer records the
-    /// table's three spans and refuses the release's affine sources by name.
+    /// table's three spans and the checkpoint's form, and keeps the release's affine sources (version 3).
     ///
     /// **Mutation caught.** The scales and biases parts swapped in the reader; the table's row zero taken from the codes
     /// of the first shard alone (the second shard's rows wrong).
@@ -142,10 +142,17 @@ mod tests {
                 .expect("admitted");
         assert_eq!((table.encoding, table.stride), (encoding, 16));
         assert_eq!(table.spans().len(), 3);
-        let refused = crate::qwen4exp_artifact::qwen4exp_source_spans(&document)
-            .expect_err("no MLX affine source in version 2")
-            .to_string();
-        assert!(refused.contains("keeps no MLX affine source"), "{refused}");
+        assert_eq!(
+            block.form(),
+            Some(tenta_execution_artifact::StreamForm::Checkpoint)
+        );
+        let spans = crate::qwen4exp_artifact::qwen4exp_source_spans(&document)
+            .expect("version 3's sources");
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.encoding == tenta_execution_artifact::STREAM_MLX_AFFINE)
+        );
 
         let mut side = super::side_rows_of_document(&document, files).expect("the side rows");
         let tokens = [5_u32, 7, 9];

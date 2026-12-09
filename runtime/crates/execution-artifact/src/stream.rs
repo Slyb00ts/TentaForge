@@ -1,6 +1,6 @@
 // =============================================================================
 // File: stream.rs
-// Description: The routed-stream resident profile's metadata (`qwen4-exp`, kind 14, ADR-0016 amendment of 2026-11-12, ADR-0068): the stream block of metadata version 8 (the router record, the residual-stream and indexer constants, the expert unit's layout, the n-gram table's constants and every table shard record), the closed source table of Qwen3.8-Flash-Next, version 2's source table of a llama.cpp `qwen4exp` GGUF (every tensor as the file stores it, the n-gram table one GGUF tensor read in place), the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
+// Description: The routed-stream resident profile's metadata (`qwen4-exp`, kind 14, ADR-0016 amendment of 2026-11-12, ADR-0068): the stream block of metadata version 8 (the router record, the residual-stream and indexer constants, the expert unit's layout, the n-gram table's constants and every table shard record), the closed source table of Qwen3.8-Flash-Next, version 3's source table of a member kept as stored (a llama.cpp `qwen4exp` GGUF or an MLX release: every tensor as the file stores it, the source's form recorded, the n-gram table read in place), the structural validation that holds a manifest to them, and the builders of its metadata and manifest.
 // Example: let metadata = stream_resident_metadata(block, shape, snapshot, &identity, &spans)?;
 // =============================================================================
 
@@ -40,16 +40,19 @@
 //! each at the cursor rounded up to 4 KiB, so every expert unit starts and ends on a page in every
 //! home. The constants span holds the metadata section alone.
 //!
-//! **A llama.cpp `qwen4exp` GGUF is version 2 of the profile** (ADR-0068 amendment of 2026-12-08,
-//! decision 2; Qwen4-35B-A3B `Q4_K_M` first). Its rows keep every tensor row-major exactly as the file
-//! stores it: `F32` (0), `BF16` (1), `F16` (2), `Q4_K` (3), `Q6_K` (4) and raw `Q8_0` (9). Its sources
-//! are the file's own tensor names (no layer records, as Gemma 4's), the routed experts one 3-D tensor a
-//! plane or the merged `ffn_gate_up_exps`; llama.cpp's tensor grammar is `tenta-model-formats`'
-//! `read_qwen4exp`, and this module holds the structure (names within the shape's blocks, each payload
-//! its dimensions' bytes, the head, the final norm and the embedding by name). Its block carries no
-//! unit layout (six zero words where a converted block's stand) and, in place of the shard records,
-//! one [`StreamTableTensor`]: `per_layer_token_embd.weight` in its file's row encoding (`IQ4_NL`),
-//! read in place through the system's file cache and never a source.
+//! **A member kept as stored is version 3 of the profile** (ADR-0068 amendments of 2026-12-08, decision 2, and of
+//! 2026-12-09, profile version 3): a llama.cpp `qwen4exp` GGUF (Qwen4-35B-A3B `Q4_K_M` first) or an MLX release
+//! (`Qwen4-35B-A3B-oQ4e-mtp`) read by the release door. Its rows keep every tensor row-major exactly as the file stores
+//! it: `F32` (0), `BF16` (1), `F16` (2), `Q4_K` (3), `Q6_K` (4), raw `Q8_0` (9) and an MLX affine matrix's code words
+//! (184, a word a block), whose scales and biases are two more sources kept as stored. Its sources are the reader's
+//! tensor names (no layer records, as Gemma 4's), the routed experts one 3-D tensor a plane or the merged
+//! `ffn_gate_up_exps`; the family's grammar is `tenta-model-formats`' `read_qwen4exp`, and this module holds the
+//! structure (names within the shape's blocks, each payload its dimensions' bytes, each affine matrix's three records
+//! whole, the head, the final mixer's norm and the embedding by name). Its block carries no unit layout (six zero words
+//! where a converted block's stand), then its [`StreamForm`] (llama.cpp's converter's conventions, or the checkpoint's),
+//! then, in place of the shard records, one [`StreamTableTensor`]: `per_layer_token_embd.weight` in its file's row
+//! encoding (`IQ4_NL`, or MLX affine rows over the release's shards), read in place through the system's file cache and
+//! never a source.
 
 use super::{
     CONSTANTS_SPAN_KIND, ConstructorLayout, MAX_RESIDENT_LAYER_RECORDS, MAX_SOURCES,
@@ -669,6 +672,39 @@ const fn is_affine(encoding: tenta_ngram::RowEncoding) -> bool {
     matches!(encoding, tenta_ngram::RowEncoding::MlxAffine { .. })
 }
 
+/// **The conventions a stored member's tensors follow** (ADR-0068 amendment of 2026-12-09, profile `qwen4-exp` version
+/// 3), written in its stream block so a load turns each vector into what the kernels read (`StreamConvention`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamForm {
+    /// **llama.cpp's converter's** (a `qwen4exp` GGUF): every zero-centred RMS norm's gain stored as `1 + w`, `ssm_a` as
+    /// `−exp(A_log)`, the Gated DeltaNet's value heads tiled, a pair of matrices merged or split as the file chose.
+    LlamaCpp,
+    /// **The checkpoint's, as stored** (an MLX or Hugging Face release read by the release door): the gains `w`,
+    /// `ssm_a` as `A_log`, the value heads grouped by key head, the indexer's query and key joined.
+    Checkpoint,
+}
+
+impl StreamForm {
+    /// The form's word in the block.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::LlamaCpp => 0,
+            Self::Checkpoint => 1,
+        }
+    }
+
+    /// The form a block's word names.
+    #[must_use]
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::LlamaCpp),
+            1 => Some(Self::Checkpoint),
+            _ => None,
+        }
+    }
+}
+
 /// **What the block's sources are** (ADR-0068 amendment of 2026-12-08, decision 1: Flash-Next's units are one encoding of
 /// the family, not the family).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -680,20 +716,24 @@ pub enum StreamEncoding {
         unit: StreamUnitLayout,
         shards: Vec<StreamTableShard>,
     },
-    /// **A llama.cpp `qwen4exp` GGUF** (decision 2, profile `qwen4-exp` version 2): every tensor of the file but the
-    /// table a source under its own name, kept in the encoding the file stores it in, byte for byte (the routed experts
-    /// as the file's 3-D ggml planes, `ffn_{gate,up,down}_exps` or the merged `ffn_gate_up_exps`); the table one tensor
-    /// of the file, read in place.
-    Gguf { table: StreamTableTensor },
+    /// **A member kept as stored** (profile `qwen4-exp` version 3): a llama.cpp `qwen4exp` GGUF (decision 2 of the
+    /// amendment of 2026-12-08) or an MLX release (the amendment of 2026-12-09): every tensor of the file but the table a
+    /// source under the reader's name, kept in the encoding the file stores it in, byte for byte (an MLX affine matrix
+    /// as its code words, its scales and its biases, three sources); `form` the conventions they follow; the table one
+    /// tensor of the file (or the release's three), read in place.
+    Stored {
+        form: StreamForm,
+        table: StreamTableTensor,
+    },
 }
 
 /// **The stream block of metadata version 8**: the router record, the residual-stream and indexer
 /// constants (ABI 47's stream shape block, word for word), the n-gram table's constants, and what the sources are: the
-/// expert unit's layout and every table shard record of a converted artifact, or a GGUF member's table tensor.
+/// expert unit's layout and every table shard record of a converted artifact, or a stored member's form and table tensor.
 ///
-/// On the wire a converted artifact's block is the one version 8 always held (its golden is unchanged); a GGUF member's
-/// writes six zero words where the unit's layout stands (no layout has a zero unit) and its table tensor's record where
-/// the shard records' count and records stand.
+/// On the wire a converted artifact's block is the one version 8 always held (its golden is unchanged); a stored member's
+/// writes six zero words where the unit's layout stands (no layout has a zero unit), then its form's word, then its
+/// table tensor's record where the shard records' count and records stand.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamMetadata {
     pub router: MoeMetadata,
@@ -897,15 +937,16 @@ impl StreamMetadata {
         })
     }
 
-    /// **The block of a llama.cpp `qwen4exp` file of `shape`** with its table and the table's tensor `tensor`
-    /// ([`StreamEncoding::Gguf`]).
+    /// **The block of a member of `shape` kept as stored**, its tensors in `form`, with its table and the table's
+    /// tensor `tensor` ([`StreamEncoding::Stored`]).
     ///
     /// # Errors
     ///
     /// A shape without its routed and stream blocks.
-    pub fn of_gguf(
+    pub fn of_stored(
         shape: &ModelShape,
         table: StreamTable,
+        form: StreamForm,
         tensor: StreamTableTensor,
     ) -> ExecutionArtifactResult<Self> {
         let moe = shape
@@ -919,41 +960,53 @@ impl StreamMetadata {
             router: stream_router(moe),
             stream,
             table,
-            encoding: StreamEncoding::Gguf { table: tensor },
+            encoding: StreamEncoding::Stored {
+                form,
+                table: tensor,
+            },
         })
     }
 
-    /// The expert unit's layout of a converted artifact; `None` for a GGUF member, whose experts are the file's planes.
+    /// The expert unit's layout of a converted artifact; `None` for a stored member, whose experts are the file's planes.
     #[must_use]
     pub const fn unit(&self) -> Option<&StreamUnitLayout> {
         match &self.encoding {
             StreamEncoding::Converted { unit, .. } => Some(unit),
-            StreamEncoding::Gguf { .. } => None,
+            StreamEncoding::Stored { .. } => None,
         }
     }
 
-    /// The table shard records of a converted artifact; none for a GGUF member.
+    /// The table shard records of a converted artifact; none for a stored member.
     #[must_use]
     pub fn shards(&self) -> &[StreamTableShard] {
         match &self.encoding {
             StreamEncoding::Converted { shards, .. } => shards,
-            StreamEncoding::Gguf { .. } => &[],
+            StreamEncoding::Stored { .. } => &[],
         }
     }
 
-    /// The table's tensor of a GGUF member; `None` for a converted artifact.
+    /// The table's tensor of a stored member; `None` for a converted artifact.
     #[must_use]
     pub const fn table_tensor(&self) -> Option<&StreamTableTensor> {
         match &self.encoding {
             StreamEncoding::Converted { .. } => None,
-            StreamEncoding::Gguf { table } => Some(table),
+            StreamEncoding::Stored { table, .. } => Some(table),
         }
     }
 
-    /// Whether the block is a llama.cpp GGUF member's (profile `qwen4-exp` version 2).
+    /// The conventions a stored member's tensors follow; `None` for a converted artifact.
     #[must_use]
-    pub const fn is_gguf(&self) -> bool {
-        matches!(self.encoding, StreamEncoding::Gguf { .. })
+    pub const fn form(&self) -> Option<StreamForm> {
+        match &self.encoding {
+            StreamEncoding::Converted { .. } => None,
+            StreamEncoding::Stored { form, .. } => Some(*form),
+        }
+    }
+
+    /// Whether the block is a stored member's (profile `qwen4-exp` version 3).
+    #[must_use]
+    pub const fn is_stored(&self) -> bool {
+        matches!(self.encoding, StreamEncoding::Stored { .. })
     }
 
     /// **The block of Qwen3.8-Flash-Next** with the shard records `shards`.
@@ -970,16 +1023,16 @@ impl StreamMetadata {
     /// stream block, the unit layout its widths'; the table's buffers a table of the stream's heads and padded rows, its
     /// order the convolution's dilation, and held to their derivation where the block records one (`base` not zero);
     /// the shard records every shard of both table variants (BF16 then `Q4_0`), the `Q4_0` shards in one file, back to
-    /// back; a GGUF member's table one shard, its tensor's record that table's ([`StreamEncoding::Gguf`]).
+    /// back; a stored member's table one shard, its tensor's record that table's ([`StreamEncoding::Stored`]).
     pub fn admit(&self, shape: &ModelShape) -> ExecutionArtifactResult<()> {
         admit_stream_shape(shape)?;
-        // a converted block's unit is its widths' layout, which must exist; a GGUF member's experts are its file's planes
+        // a converted block's unit is its widths' layout, which must exist; a stored member's experts are its file's planes
         let closed = match &self.encoding {
             StreamEncoding::Converted { .. } => {
                 Self::of_shape(shape, self.table.clone(), Vec::new())?
             }
-            StreamEncoding::Gguf { table } => {
-                Self::of_gguf(shape, self.table.clone(), table.clone())?
+            StreamEncoding::Stored { form, table } => {
+                Self::of_stored(shape, self.table.clone(), *form, table.clone())?
             }
         };
         if self.router != closed.router
@@ -1031,9 +1084,9 @@ impl StreamMetadata {
             return Err(refusal("the table's rows are not its shards' rows"));
         }
         let width = self.stream.table_width as u64;
-        if let StreamEncoding::Gguf { table } = &self.encoding {
+        if let StreamEncoding::Stored { table, .. } = &self.encoding {
             if parts != 1 {
-                return Err(refusal("a GGUF member's table is one tensor, one shard"));
+                return Err(refusal("a stored member's table is one tensor, one shard"));
             }
             return table.admit(table_rows, width);
         }
@@ -1104,7 +1157,7 @@ impl StreamMetadata {
         for word in stream_words(&self.stream) {
             writer.u64(word);
         }
-        // a GGUF member has no unit: six zero words, which no layout is
+        // a stored member has no unit: six zero words, which no layout is
         for word in self.unit().map_or([0; UNIT_WORDS], StreamUnitLayout::words) {
             writer.u32(word);
         }
@@ -1138,7 +1191,11 @@ impl StreamMetadata {
                     shard.encode(writer)?;
                 }
             }
-            StreamEncoding::Gguf { table } => table.encode(writer)?,
+            // a stored member's form, then its table tensor's record
+            StreamEncoding::Stored { form, table } => {
+                writer.u32(form.code());
+                table.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -1219,7 +1276,10 @@ impl StreamMetadata {
         let offsets = values(stream.table_heads)?;
         let multipliers = values(order as usize)?;
         let encoding = if unit == [0; UNIT_WORDS] {
-            StreamEncoding::Gguf {
+            let form = StreamForm::of_code(reader.u32()?)
+                .ok_or_else(|| refusal("the stream block names no registered form"))?;
+            StreamEncoding::Stored {
+                form,
                 table: StreamTableTensor::decode(reader)?,
             }
         } else {
@@ -1280,7 +1340,7 @@ impl StreamMetadata {
                     checked_add(length, shard.encoded_len()?)?;
                 }
             }
-            StreamEncoding::Gguf { table } => checked_add(length, table.encoded_len()?)?,
+            StreamEncoding::Stored { table, .. } => checked_add(length, 4 + table.encoded_len()?)?,
         }
         Ok(())
     }
@@ -1789,8 +1849,8 @@ pub(super) fn validate_structure(
         || metadata.architecture_name != STREAM_ARCHITECTURE
         || metadata.schedule_class != STREAM_SCHEDULE_CLASS
         || formats
-            != if block.is_gguf() {
-                stream_gguf_format_recipes()
+            != if block.is_stored() {
+                stream_stored_format_recipes()
             } else {
                 stream_format_recipes()
             }
@@ -1813,8 +1873,8 @@ pub(super) fn validate_structure(
     {
         return Err(refusal("resident metadata identity is inconsistent"));
     }
-    if let StreamEncoding::Gguf { table } = &block.encoding {
-        return validate_gguf_sources(metadata, context, table);
+    if let StreamEncoding::Stored { form, table } = &block.encoding {
+        return validate_stored_sources(metadata, context, *form, table);
     }
     let names = stream_source_names(shape)?;
     if metadata.sources.len() != names.len() || metadata.sources.len() > MAX_SOURCES {
@@ -1884,11 +1944,12 @@ pub(super) fn validate_structure(
     Ok(layout)
 }
 
-// ---- a llama.cpp `qwen4exp` GGUF (profile `qwen4-exp` version 2) ---------------------------------
+// ---- a member kept as stored (profile `qwen4-exp` version 3) ----------------------------------------
 
-/// `F32`, kept as stored (the norms, the routers, `ssm_a`, `ssm_dt`).
+/// `F32`, kept as stored (a GGUF's norms, routers, `ssm_a`, `ssm_dt`).
 pub const STREAM_GGUF_F32: u32 = 0;
-/// `BF16`, kept as stored (the gated residual's maps, `ssm_beta_alpha`, the n-gram convolution).
+/// `BF16`, kept as stored (a GGUF's gated residual maps, `ssm_beta_alpha` and n-gram convolution; a release's vectors,
+/// its unquantized matrices and its affine matrices' scales and biases).
 pub const STREAM_GGUF_BF16: u32 = STREAM_BF16_ENCODING;
 /// `F16`, kept as stored.
 pub const STREAM_GGUF_F16: u32 = 2;
@@ -1899,19 +1960,28 @@ pub const STREAM_GGUF_Q6_K: u32 = 4;
 /// ggml `Q8_0` (32 values in 34 bytes), kept as stored: attention, the GDN projections, the shared expert, the
 /// embedding and the head.
 pub const STREAM_GGUF_Q8_0: u32 = 9;
+/// **An MLX affine matrix's code words** (code 184, ADR-0012's `mlx-affine` source), kept as stored, one 32-bit word a
+/// block: its dimensions the stored words' (`[columns · bits / 32, rows…]`), its scales and biases two more sources
+/// (`<base>.scales`, `<base>.biases`, `F32`, `BF16` or `F16`, `[columns / group, rows…]`) under the same rows. The
+/// setting (bits, group) is the three shapes' against the columns the tensor list gives the role
+/// (`StreamTensor::affine`); an engine re-lays the three into its own layout as they land.
+pub const STREAM_MLX_AFFINE: u32 = tenta_core_types::encoding_code::MLX_AFFINE_SOURCE;
 
-/// `(code, values a block, bytes a block)` of every encoding a GGUF member's source keeps as stored.
-const GGUF_KEPT: [(u32, u64, u64); 6] = [
+/// `(code, values a block, bytes a block)` of every encoding a stored member's source keeps as stored (an affine
+/// matrix's codes a word a block).
+const STORED_KEPT: [(u32, u64, u64); 7] = [
     (STREAM_GGUF_F32, 1, 4),
     (STREAM_GGUF_BF16, 1, 2),
     (STREAM_GGUF_F16, 1, 2),
     (STREAM_GGUF_Q4_K, 256, 144),
     (STREAM_GGUF_Q6_K, 256, 210),
     (STREAM_GGUF_Q8_0, 32, 34),
+    (STREAM_MLX_AFFINE, 1, 4),
 ];
 
-/// The tensors outside the blocks a GGUF member may carry as sources (the table's tensor is not a source).
-const GGUF_GLOBAL_SOURCES: [&str; 6] = [
+/// The tensors outside the blocks a stored member may carry as sources (the table's tensor is not a source); an affine
+/// one's `.scales` and `.biases` beside it.
+const STORED_GLOBAL_SOURCES: [&str; 6] = [
     "output.weight",
     "output_hc_down.weight",
     "output_hc_norm.weight",
@@ -1920,18 +1990,19 @@ const GGUF_GLOBAL_SOURCES: [&str; 6] = [
     "token_embd.weight",
 ];
 
-/// The head, the final mixer's norm (the output norm's place) and the embedding of a GGUF member.
-const GGUF_HEAD: &str = "output.weight";
-const GGUF_OUTPUT_NORM: &str = "output_hc_norm.weight";
-const GGUF_EMBEDDING: &str = "token_embd.weight";
+/// The head, the final mixer's norm (the output norm's place) and the embedding of a stored member.
+const STORED_HEAD: &str = "output.weight";
+const STORED_OUTPUT_NORM: &str = "output_hc_norm.weight";
+const STORED_EMBEDDING: &str = "token_embd.weight";
 
-/// **The rows of profile `qwen4-exp` version 2** (ADR-0068 amendment of 2026-12-08, decision 2): every encoding a
-/// llama.cpp `qwen4exp` file stores its tensors in kept row-major exactly as stored, byte for byte, one row an encoding
-/// (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `Q8_0`). The resident bytes are the file's; a backend reads each tensor in the
+/// **The rows of profile `qwen4-exp` version 3** (ADR-0068 amendments of 2026-12-08, decision 2, and of 2026-12-09,
+/// profile version 3): every encoding a llama.cpp `qwen4exp` file or an MLX release stores its tensors in, kept
+/// row-major exactly as stored, byte for byte, one row an encoding (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `Q8_0`, and an
+/// MLX affine matrix's code words a word a block). The resident bytes are the file's; a backend reads each tensor in the
 /// encoding the file chose, and refuses by name one whose product it does not compute.
 #[must_use]
-pub fn stream_gguf_format_recipes() -> Vec<ResidentFormatRecipe> {
-    GGUF_KEPT
+pub fn stream_stored_format_recipes() -> Vec<ResidentFormatRecipe> {
+    STORED_KEPT
         .iter()
         .map(|(code, elements, bytes)| ResidentFormatRecipe {
             source_encoding: *code,
@@ -1948,15 +2019,15 @@ pub fn stream_gguf_format_recipes() -> Vec<ResidentFormatRecipe> {
         .collect()
 }
 
-/// **Where a GGUF member's source lands**: a tensor `[c, r…]` of a kept encoding is `r…` rows of `c` values as stored
-/// (whole blocks a row), its bytes the file's.
-fn gguf_placement(dimensions: &[u64], encoding: u32) -> ExecutionArtifactResult<Placement> {
-    let (_, elements, bytes) = GGUF_KEPT
+/// **Where a stored member's source lands**: a tensor `[c, r…]` of a kept encoding is `r…` rows of `c` values as stored
+/// (whole blocks a row; an affine matrix's `c` its words a row), its bytes the file's.
+fn stored_placement(dimensions: &[u64], encoding: u32) -> ExecutionArtifactResult<Placement> {
+    let (_, elements, bytes) = STORED_KEPT
         .iter()
         .copied()
         .find(|(code, _, _)| *code == encoding)
         .ok_or_else(|| {
-            refusal("a qwen4-exp GGUF source is in an encoding profile version 2 does not keep")
+            refusal("a qwen4-exp stored source is in an encoding profile version 3 does not keep")
         })?;
     let narrow =
         |value: u64| u32::try_from(value).map_err(|_| refusal("a dimension exceeds limit"));
@@ -1970,7 +2041,7 @@ fn gguf_placement(dimensions: &[u64], encoding: u32) -> ExecutionArtifactResult<
     };
     if !columns.is_multiple_of(elements) {
         return Err(refusal(
-            "a qwen4-exp GGUF source's rows are not whole blocks of its encoding",
+            "a qwen4-exp stored source's rows are not whole blocks of its encoding",
         ));
     }
     let length = (product / elements)
@@ -1989,12 +2060,17 @@ fn gguf_placement(dimensions: &[u64], encoding: u32) -> ExecutionArtifactResult<
     })
 }
 
-/// **Whether `name` is a source a GGUF member of `shape` may carry**: one of the globals, or `blk.<n>.<suffix>` of a
-/// block the shape holds (a decoder layer or a prediction block). Which tensor each block holds, and its dimensions, is
-/// the format crate's one reading of llama.cpp's grammar (`tenta_model_formats::read_qwen4exp`), which recognised the
-/// file before its metadata was placed; the codec holds the structure that reading leaves.
-fn gguf_name_admitted(shape: &ModelShape, name: &str) -> bool {
-    if GGUF_GLOBAL_SOURCES.contains(&name) {
+/// **Whether `name` is a source a stored member of `shape` may carry**: one of the globals (or an affine global's
+/// `.scales` or `.biases`), or `blk.<n>.<suffix>` of a block the shape holds (a decoder layer or a prediction block).
+/// Which tensor each block holds, and its dimensions, is the format crate's one reading of the family's grammar
+/// (`tenta_model_formats::read_qwen4exp`), which recognised the file before its metadata was placed; the codec holds
+/// the structure that reading leaves.
+fn stored_name_admitted(shape: &ModelShape, name: &str) -> bool {
+    let global = name
+        .strip_suffix(".scales")
+        .or_else(|| name.strip_suffix(".biases"))
+        .map_or_else(|| name.to_owned(), |base| format!("{base}.weight"));
+    if STORED_GLOBAL_SOURCES.contains(&global.as_str()) {
         return true;
     }
     let blocks = shape.layers
@@ -2014,13 +2090,91 @@ fn gguf_name_admitted(shape: &ModelShape, name: &str) -> bool {
         })
 }
 
-/// **Holds a GGUF member's sources to profile version 2**: sources in byte order of their names, each a name the shape
-/// admits in a kept encoding with the file's bytes, placed at the weights cursor; none of them the table's tensor, whose
-/// rows lie inside the file and outside every source; no layer records (the sources are found by name, as Gemma 4's
-/// are); the head, the final mixer's norm and the embedding by their names; the two decoder regions.
-fn validate_gguf_sources(
+/// **Whether `words` code words a row over `groups` scales a row name an MLX setting** (bits and a group among MLX's
+/// own, `words · 32 = groups · group · bits`). Which one is the tensor list's to say, from the role's columns.
+fn names_an_affine_setting(words: u64, groups: u64) -> bool {
+    groups > 0
+        && (words * 32).is_multiple_of(groups)
+        && crate::AFFINE_BITS.iter().any(|bits| {
+            crate::AFFINE_GROUPS
+                .iter()
+                .any(|group| u64::from(*bits) * *group as u64 == words * 32 / groups)
+        })
+}
+
+/// **Holds a stored member's affine records to their structure**: under llama.cpp's form none; under the checkpoint's,
+/// every affine matrix's code words (`<base>.weight`, [`STREAM_MLX_AFFINE`]) have their `<base>.scales` and
+/// `<base>.biases`, of one float type (`F32`, `BF16` or `F16`) and one shape, the codes' rows, and as many scales a row
+/// as one MLX setting gives the words; and every `.scales` or `.biases` source is such a matrix's.
+fn admit_affine_records(
+    form: StreamForm,
+    sources: &[ResidentMetadataSource],
+) -> ExecutionArtifactResult<()> {
+    let find = |name: &str| sources.iter().find(|source| source.name == name);
+    for source in sources {
+        if let Some(base) = source
+            .name
+            .strip_suffix(".scales")
+            .or_else(|| source.name.strip_suffix(".biases"))
+            && find(&format!("{base}.weight"))
+                .is_none_or(|codes| codes.source_encoding != STREAM_MLX_AFFINE)
+        {
+            return Err(refusal(&format!(
+                "{} is no MLX affine matrix's scales or biases",
+                source.name
+            )));
+        }
+        if source.source_encoding != STREAM_MLX_AFFINE {
+            continue;
+        }
+        if form != StreamForm::Checkpoint {
+            return Err(refusal(&format!(
+                "{} is an MLX affine matrix's code words; a llama.cpp qwen4exp file keeps none",
+                source.name
+            )));
+        }
+        let (scales, biases) = super::affine_sidecar_names(&source.name)
+            .ok_or_else(|| refusal(&format!("{} is no affine matrix's codes", source.name)))?;
+        let whole = match (
+            find(&scales),
+            find(&biases),
+            source.source_dimensions.split_first(),
+        ) {
+            (Some(scales), Some(biases), Some((words, rows))) => {
+                scales.source_encoding == biases.source_encoding
+                    && matches!(
+                        scales.source_encoding,
+                        STREAM_GGUF_F32 | STREAM_GGUF_BF16 | STREAM_GGUF_F16
+                    )
+                    && scales.source_dimensions == biases.source_dimensions
+                    && scales
+                        .source_dimensions
+                        .split_first()
+                        .is_some_and(|(groups, scale_rows)| {
+                            scale_rows == rows && names_an_affine_setting(*words, *groups)
+                        })
+            }
+            _ => false,
+        };
+        if !whole {
+            return Err(refusal(&format!(
+                "{} lacks its scales and biases of one float type and one shape naming an MLX setting",
+                source.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// **Holds a stored member's sources to profile version 3**: sources in byte order of their names, each a name the shape
+/// admits in a kept encoding with the file's bytes, placed at the weights cursor; its affine records whole
+/// ([`admit_affine_records`]); none of them the table's tensor, whose rows lie inside the file and outside every source;
+/// no layer records (the sources are found by name, as Gemma 4's are); the head, the final mixer's norm and the
+/// embedding by their names; the two decoder regions.
+fn validate_stored_sources(
     metadata: &ResidentMetadata,
     context: &ResidentMetadataContext<'_>,
+    form: StreamForm,
     table: &StreamTableTensor,
 ) -> ExecutionArtifactResult<ConstructorLayout> {
     let shape = &metadata.shape;
@@ -2033,9 +2187,10 @@ fn validate_gguf_sources(
         .any(|pair| matches!(pair, [left, right] if left.name.as_bytes() >= right.name.as_bytes()))
     {
         return Err(refusal(
-            "the qwen4-exp GGUF sources are not in byte order of their names, once each",
+            "the qwen4-exp stored sources are not in byte order of their names, once each",
         ));
     }
+    admit_affine_records(form, &metadata.sources)?;
     let (offsets, layout) = constructor_offsets(&metadata.sources)?;
     let table_spans = table.spans();
     if table_spans
@@ -2047,9 +2202,9 @@ fn validate_gguf_sources(
     let mut ranges = Vec::with_capacity(metadata.sources.len() + table_spans.len());
     ranges.extend(table_spans);
     for (source, offset) in metadata.sources.iter().zip(offsets) {
-        if source.name == table.name || !gguf_name_admitted(shape, &source.name) {
+        if source.name == table.name || !stored_name_admitted(shape, &source.name) {
             return Err(refusal(&format!(
-                "{} is not a source a qwen4-exp GGUF member carries",
+                "{} is not a source a qwen4-exp stored member carries",
                 source.name
             )));
         }
@@ -2065,7 +2220,7 @@ fn validate_gguf_sources(
         {
             return Err(refusal("source identity or bounds are invalid"));
         }
-        let expected = gguf_placement(&source.source_dimensions, source.source_encoding)?;
+        let expected = stored_placement(&source.source_dimensions, source.source_encoding)?;
         if source.source_byte_length != expected.source_length
             || source.destination_encoding != expected.destination_encoding
             || source.destination_span != WEIGHTS_SPAN_KIND
@@ -2080,7 +2235,7 @@ fn validate_gguf_sources(
             || source.destination_offset != offset
         {
             return Err(refusal(&format!(
-                "the qwen4-exp GGUF source {} is not kept as stored",
+                "the qwen4-exp stored source {} is not kept as stored",
                 source.name
             )));
         }
@@ -2094,9 +2249,9 @@ fn validate_gguf_sources(
         return Err(refusal("source ranges overlap"));
     }
     if !metadata.layers.is_empty()
-        || metadata.head_source_index != index_of(&metadata.sources, GGUF_HEAD)?
-        || metadata.output_norm_source_index != index_of(&metadata.sources, GGUF_OUTPUT_NORM)?
-        || metadata.embedding_source_index != index_of(&metadata.sources, GGUF_EMBEDDING)?
+        || metadata.head_source_index != index_of(&metadata.sources, STORED_HEAD)?
+        || metadata.output_norm_source_index != index_of(&metadata.sources, STORED_OUTPUT_NORM)?
+        || metadata.embedding_source_index != index_of(&metadata.sources, STORED_EMBEDDING)?
         || metadata.regions != regions(shape)?
     {
         return Err(refusal("the qwen4-exp associations are not canonical"));
@@ -2104,16 +2259,16 @@ fn validate_gguf_sources(
     Ok(layout)
 }
 
-/// **The resident metadata of a llama.cpp `qwen4exp` file** (profile `qwen4-exp` version 2): `block` a GGUF member's
-/// ([`StreamMetadata::of_gguf`]), `spans` every tensor of the file but the table's, each kept in the encoding the file
+/// **The resident metadata of a member kept as stored** (profile `qwen4-exp` version 3): `block` a stored member's
+/// ([`StreamMetadata::of_stored`]), `spans` every tensor of the file but the table's, each kept in the encoding the file
 /// stores it in and placed in byte order of the names at the weights cursor. The result still passes through
 /// [`ResidentMetadata::encode`], which checks every rule again.
 ///
 /// # Errors
 ///
-/// A block that is not a GGUF member's of `shape`, the table among the spans, a name twice, or a span whose encoding
-/// the profile does not keep or whose bytes are not its dimensions'.
-pub fn stream_gguf_resident_metadata(
+/// A block that is not a stored member's of `shape`, the table among the spans, a name twice, a span whose encoding
+/// the profile does not keep or whose bytes are not its dimensions', or an affine record that is not whole.
+pub fn stream_stored_resident_metadata(
     block: StreamMetadata,
     shape: ModelShape,
     model_snapshot_hash: ContentHash,
@@ -2121,14 +2276,10 @@ pub fn stream_gguf_resident_metadata(
     spans: &[StreamSourceSpan],
 ) -> ExecutionArtifactResult<ResidentMetadata> {
     block.admit(&shape)?;
-    if !block.is_gguf()
-        || shape.moe != Some(block.moe_shape())
-        || shape.stream != Some(block.stream)
-    {
-        return Err(refusal(
-            "the block is not a qwen4-exp GGUF member's of the shape",
-        ));
-    }
+    let form = block
+        .form()
+        .filter(|_| shape.moe == Some(block.moe_shape()) && shape.stream == Some(block.stream))
+        .ok_or_else(|| refusal("the block is not a qwen4-exp stored member's of the shape"))?;
     let mut ordered: Vec<&StreamSourceSpan> = spans.iter().collect();
     ordered.sort_unstable_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
     let mut sources = Vec::with_capacity(ordered.len());
@@ -2143,14 +2294,14 @@ pub fn stream_gguf_resident_metadata(
         if block
             .table_tensor()
             .is_some_and(|table| table.name == span.name)
-            || !gguf_name_admitted(&shape, &span.name)
+            || !stored_name_admitted(&shape, &span.name)
         {
             return Err(refusal(&format!(
-                "{} is not a source a qwen4-exp GGUF member carries",
+                "{} is not a source a qwen4-exp stored member carries",
                 span.name
             )));
         }
-        let placed = gguf_placement(&span.dimensions, span.encoding)?;
+        let placed = stored_placement(&span.dimensions, span.encoding)?;
         if span.length != placed.source_length {
             return Err(refusal(&format!(
                 "{}'s payload is not its dimensions' bytes in its encoding",
@@ -2178,6 +2329,7 @@ pub fn stream_gguf_resident_metadata(
             destination_alignment: STREAM_WEIGHT_ALIGNMENT,
         });
     }
+    admit_affine_records(form, &sources)?;
     let (offsets, _) = constructor_offsets(&sources)?;
     for (source, offset) in sources.iter_mut().zip(offsets) {
         source.destination_offset = offset;
@@ -2197,9 +2349,9 @@ pub fn stream_gguf_resident_metadata(
         routed_stream: Some(block),
         post_norm: None,
         gemma4: None,
-        head_source_index: index_of(&sources, GGUF_HEAD)?,
-        output_norm_source_index: index_of(&sources, GGUF_OUTPUT_NORM)?,
-        embedding_source_index: index_of(&sources, GGUF_EMBEDDING)?,
+        head_source_index: index_of(&sources, STORED_HEAD)?,
+        output_norm_source_index: index_of(&sources, STORED_OUTPUT_NORM)?,
+        embedding_source_index: index_of(&sources, STORED_EMBEDDING)?,
         regions: regions(&shape)?,
         shape,
         sources,
@@ -2363,6 +2515,15 @@ pub fn stream_manifest(
             hash: derived("tentaforge-model-span", 2)?,
         },
     ];
+    // a release's tensors come from its safetensors shards, a GGUF member's and a converted artifact's from a GGUF
+    let provenance = match metadata
+        .routed_stream
+        .as_ref()
+        .and_then(StreamMetadata::form)
+    {
+        Some(StreamForm::Checkpoint) => "safetensors",
+        _ => "gguf",
+    };
     let mut tensors = Vec::with_capacity(metadata.sources.len());
     for (source, chunks) in metadata.sources.iter().zip(leaves) {
         tensors.push(ManifestTensorDescriptor {
@@ -2377,7 +2538,7 @@ pub fn stream_manifest(
             alignment: source.destination_alignment,
             chunks,
             hash: derived("tentaforge-model-tensor", 2)?,
-            provenance: "gguf".to_owned(),
+            provenance: provenance.to_owned(),
         });
     }
     let metadata_hash = ContentHash::new(

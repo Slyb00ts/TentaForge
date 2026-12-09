@@ -83,7 +83,10 @@ pub(crate) const ENCODER_PROFILE_NAMES: [&str; 3] = [
 /// cut by name). Their row advertises what this backend computes, and a manifest that stores another is refused at
 /// admission.
 fn lists_more_than_computed(name: &str) -> bool {
-    ENCODER_PROFILE_NAMES.contains(&name) || name == NVIDIA_GEMMA4_PROFILE
+    // (`qwen4-exp` version 3 lists an MLX release's affine codes too, which the Stream engine refuses by tensor)
+    ENCODER_PROFILE_NAMES.contains(&name)
+        || name == NVIDIA_GEMMA4_PROFILE
+        || name == NVIDIA_STREAM_PROFILE
 }
 
 /// The resident profile of the Whisper engine (ADR-0016 amendment of 2026-10-27): half-precision planes (destination code 2)
@@ -109,13 +112,13 @@ pub(crate) const NVIDIA_VOICE_PROFILE: &str = "piper-vits";
 /// word and per-layer tables and the `F16` per-layer projection as stored, `F32` constants, run as a program of the dense
 /// engine (`dense::DenseEngine::from_gemma4`) under the mixed schedule's class 1.
 pub(crate) const NVIDIA_GEMMA4_PROFILE: &str = tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME;
-/// The resident profile of the gated-residual routed family (ADR-0068, kind 14 `qwen4-exp`): version 2 alone, a llama.cpp
+/// The resident profile of the gated-residual routed family (ADR-0068, kind 14 `qwen4-exp`): version 3 alone in llama.cpp's form, a llama.cpp
 /// `qwen4exp` GGUF kept in its file's encodings (`F32`, `BF16`, `F16`, `Q4_K`, `Q8_0`), run by `crate::stream`'s engine
 /// under the routed stream's schedule class 5. Version 1 (the converted Flash-Next artifact) is refused by name.
 pub(crate) const NVIDIA_STREAM_PROFILE: &str = tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME;
 
 /// The one version of [`NVIDIA_STREAM_PROFILE`] the stream engine runs.
-pub(crate) const NVIDIA_STREAM_PROFILE_VERSION: u32 = 2;
+pub(crate) const NVIDIA_STREAM_PROFILE_VERSION: u32 = 3;
 
 /// The resident profile of the small hybrid Qwen 3.5 models (ADR-0016 amendment of 2026-10-06): the mixed profile's rows and Q5_K (121).
 pub(crate) const HYBRID_PROFILE_NAME: &str = "qwen35-hybrid";

@@ -804,7 +804,7 @@ fn the_vision_tower_version_2_is_computed_with_f16_and_raw_q8_planes() {
     assert!(!v1.advertises(9));
 }
 
-/// **The `qwen4-exp` version 2 profile's row is answered and admitted** (TF-P02-140): the stream engine's load asks it
+/// **The `qwen4-exp` version 3 profile's row is answered and admitted** (TF-P02-140): the stream engine's load asks it
 /// first, and a row the host cannot admit fences the load before anything is read.
 #[test]
 fn the_qwen4_exp_gguf_profile_row_is_admitted() {

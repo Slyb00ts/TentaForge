@@ -300,7 +300,7 @@ fn shard_records() -> Vec<StreamTableShard> {
 fn unit_mut(block: &mut StreamMetadata) -> &mut StreamUnitLayout {
     match &mut block.encoding {
         StreamEncoding::Converted { unit, .. } => unit,
-        StreamEncoding::Gguf { .. } => panic!("a converted block"),
+        StreamEncoding::Stored { .. } => panic!("a converted block"),
     }
 }
 
@@ -308,7 +308,7 @@ fn unit_mut(block: &mut StreamMetadata) -> &mut StreamUnitLayout {
 fn shards_mut(block: &mut StreamMetadata) -> &mut Vec<StreamTableShard> {
     match &mut block.encoding {
         StreamEncoding::Converted { shards, .. } => shards,
-        StreamEncoding::Gguf { .. } => panic!("a converted block"),
+        StreamEncoding::Stored { .. } => panic!("a converted block"),
     }
 }
 
@@ -908,17 +908,17 @@ fn a_second_member_of_the_family_is_admitted_at_its_own_shape() {
     assert!(admit_stream_shape(&unshared).is_err());
 }
 
-// ---- a llama.cpp `qwen4exp` GGUF (profile version 2) ----------------------------------------------
+// ---- a member kept as stored: a llama.cpp `qwen4exp` GGUF or an MLX release (profile version 3) ----------------------------------------------
 
-const PROFILE_V2_GOLDEN: &[u8] = include_bytes!("../goldens/qwen4-exp-v2.bin");
+const PROFILE_V3_GOLDEN: &[u8] = include_bytes!("../goldens/qwen4-exp-v3.bin");
 
-/// The profile version 2 a GGUF member's metadata is encoded under.
+/// The profile version 3 a member kept as stored is encoded under.
 fn gguf_profile() -> &'static ResidentProfile {
     resident_profiles()
         .expect("profiles")
         .iter()
-        .find(|profile| profile.name == "qwen4-exp" && profile.version == 2)
-        .expect("qwen4-exp version 2 is registered")
+        .find(|profile| profile.name == "qwen4-exp" && profile.version == 3)
+        .expect("qwen4-exp version 3 is registered")
 }
 
 /// Qwen4-35B-A3B as the published `Q4_K_M` file states it: the prediction block is the sidecar's, so none here.
@@ -966,9 +966,10 @@ fn release_table_tensor() -> StreamTableTensor {
 fn gguf_block(shape: &ModelShape) -> StreamMetadata {
     let config = tenta_ngram::NgramConfig::qwen4_35b_a3b();
     let hash = tenta_ngram::NgramHash::derive(&config, 248_044).expect("derive");
-    StreamMetadata::of_gguf(
+    StreamMetadata::of_stored(
         shape,
         StreamTable::of_hash(&hash, 0, 0, 0, 1),
+        StreamForm::LlamaCpp,
         gguf_table_tensor(),
     )
     .expect("the block")
@@ -1079,7 +1080,7 @@ fn qwen4_35b_a3b_gguf_spans() -> Vec<StreamSourceSpan> {
 
 fn gguf_metadata(spans: &[StreamSourceSpan]) -> ResidentMetadata {
     let shape = qwen4_35b_a3b_gguf_shape();
-    stream_gguf_resident_metadata(
+    stream_stored_resident_metadata(
         gguf_block(&shape),
         shape,
         hash("model-snapshot", 9),
@@ -1100,19 +1101,19 @@ fn gguf_context<'a>(
     }
 }
 
-/// **`qwen4-exp` version 2 is kind 14 with the GGUF member's kept rows, the independent golden byte for byte**
+/// **`qwen4-exp` version 3 is kind 14 with a stored member's kept rows (version 2's six and the MLX affine code words), the independent golden byte for byte**
 /// (`pack_profile_bodies.py`), registered beside version 1, whose body is unchanged.
 ///
 /// **Mutation caught.** A row added, dropped or re-laid; version 1's body moved.
 #[test]
-fn the_gguf_profile_is_version_two_of_kind_fourteen() {
+fn the_stored_profile_is_version_three_of_kind_fourteen() {
     let profile = gguf_profile();
-    assert_eq!(profile.body, PROFILE_V2_GOLDEN);
-    assert_eq!(profile.body.len(), 316);
+    assert_eq!(profile.body, PROFILE_V3_GOLDEN);
+    assert_eq!(profile.body.len(), 353);
     let body = profile.decode_body().expect("profile body");
     assert_eq!(body.profile_kind, ResidentProfileKind::RoutedStream);
     assert_eq!(body.recipes[0].recipe_kind, 14);
-    assert_eq!(body.recipes[0].formats, stream_gguf_format_recipes());
+    assert_eq!(body.recipes[0].formats, stream_stored_format_recipes());
     let rows: Vec<(u32, u32, u32, u32)> = body.recipes[0]
         .formats
         .iter()
@@ -1143,7 +1144,8 @@ fn the_gguf_profile_is_version_two_of_kind_fourteen() {
             (2, 2, 1, 2),
             (3, 3, 256, 144),
             (4, 4, 256, 210),
-            (9, 9, 32, 34)
+            (9, 9, 32, 34),
+            (184, 184, 1, 4)
         ]
     );
     assert_eq!(self::profile().version, 1);
@@ -1158,7 +1160,7 @@ fn a_gguf_block_round_trips_and_leaves_the_converted_bytes_alone() {
     let shape = qwen4_35b_a3b_gguf_shape();
     let block = gguf_block(&shape);
     block.admit(&shape).expect("the GGUF member's block");
-    assert!(block.is_gguf() && block.unit().is_none() && block.shards().is_empty());
+    assert!(block.is_stored() && block.unit().is_none() && block.shards().is_empty());
     assert_eq!(block.table_tensor(), Some(&gguf_table_tensor()));
     let bytes = block.to_bytes().expect("bytes");
     let mut reader = crate::Reader {
@@ -1180,6 +1182,160 @@ fn a_gguf_block_round_trips_and_leaves_the_converted_bytes_alone() {
     assert_eq!(self::block().fixed_bytes(), BLOCK_GOLDEN);
 }
 
+/// **The source's form rides the block** (ADR-0068 amendment of 2026-12-09): a llama.cpp file's and a release's blocks
+/// round-trip with their form, differ in that one word alone, and a form word past the two is refused.
+///
+/// **Mutation caught.** The form dropped from the bytes or decoded as llama.cpp's whatever it says.
+#[test]
+fn the_stored_form_round_trips_in_the_block() {
+    let shape = qwen4_35b_a3b_gguf_shape();
+    let llama = gguf_block(&shape);
+    assert_eq!(llama.form(), Some(StreamForm::LlamaCpp));
+    let checkpoint = StreamMetadata::of_stored(
+        &shape,
+        llama.table.clone(),
+        StreamForm::Checkpoint,
+        gguf_table_tensor(),
+    )
+    .expect("the block");
+    assert_eq!(checkpoint.form(), Some(StreamForm::Checkpoint));
+    assert_eq!(
+        self::block().form(),
+        None,
+        "a converted block names no form"
+    );
+    let (left, right) = (
+        llama.to_bytes().expect("bytes"),
+        checkpoint.to_bytes().expect("bytes"),
+    );
+    assert_eq!(left.len(), right.len());
+    let differ: Vec<usize> = (0..left.len())
+        .filter(|at| left[*at] != right[*at])
+        .collect();
+    assert_eq!(differ.len(), 1, "one form word");
+    let mut reader = crate::Reader {
+        bytes: &right,
+        pos: 0,
+    };
+    assert_eq!(
+        StreamMetadata::decode(&mut reader).expect("decoded"),
+        checkpoint
+    );
+    let mut hostile = right.clone();
+    hostile[differ[0]] = 7;
+    let mut reader = crate::Reader {
+        bytes: &hostile,
+        pos: 0,
+    };
+    assert!(StreamMetadata::decode(&mut reader).is_err());
+}
+
+/// **An MLX affine matrix is three sources under the checkpoint's form alone** (ADR-0068 amendment of 2026-12-09,
+/// decision 1): `blk.3.attn_q.weight` as 4-bit code words a group of 64 beside its `BF16` scales and biases is admitted
+/// in a release, its setting read by the shared list; the same sources in a llama.cpp file, codes without their biases,
+/// a scales record of other rows and scales with no codes are refused by name.
+///
+/// **Mutation caught.** Affine codes admitted under llama.cpp's form; a missing or mis-shaped sidecar admitted; an
+/// orphan scales record admitted; the setting read from the wrong widths.
+#[test]
+fn mlx_affine_sources_are_admitted_whole_in_a_release_alone() {
+    use crate::{StreamMixerTensors, StreamTensors};
+    let shape = qwen4_35b_a3b_gguf_shape();
+    let base = qwen4_35b_a3b_gguf_spans();
+    let name = "blk.3.attn_q.weight";
+    let at = base.iter().position(|span| span.name == name).expect(name);
+    let (hidden, rows) = (2_048_u64, base[at].dimensions[1]);
+    let mut affine = base.clone();
+    let codes = &mut affine[at];
+    codes.encoding = STREAM_MLX_AFFINE;
+    codes.dimensions = vec![hidden * 4 / 32, rows];
+    codes.length = hidden * 4 / 32 * rows * 4;
+    let sidecar = |part: &str, value: u8, offset: u64| StreamSourceSpan {
+        name: format!("blk.3.attn_q.{part}"),
+        offset,
+        length: hidden / 64 * rows * 2,
+        dimensions: vec![hidden / 64, rows],
+        encoding: STREAM_GGUF_BF16,
+        content_hash: hash("tentaforge-model-source", value),
+    };
+    let end = affine
+        .iter()
+        .map(|span| span.offset + span.length)
+        .max()
+        .expect("spans")
+        .div_ceil(32)
+        * 32;
+    affine.push(sidecar("scales", 251, end));
+    affine.push(sidecar("biases", 252, end + hidden / 64 * rows * 2));
+    affine.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    let build = |form: StreamForm, spans: &[StreamSourceSpan]| {
+        let block =
+            StreamMetadata::of_stored(&shape, gguf_block(&shape).table, form, gguf_table_tensor())
+                .expect("block");
+        stream_stored_resident_metadata(
+            block,
+            shape,
+            hash("model-snapshot", 9),
+            &admitted(spans).identity,
+            spans,
+        )
+    };
+    let metadata = build(StreamForm::Checkpoint, &affine).expect("a release's affine matrix");
+    let tensors = StreamTensors::of_sources(&shape, StreamForm::Checkpoint, &metadata.sources)
+        .expect("the tensors");
+    let StreamMixerTensors::Qsa(qsa) = &tensors.layers[3].mixer else {
+        panic!("layer 3 attends");
+    };
+    let setting = qsa
+        .q
+        .affine(&metadata.sources)
+        .expect("whole")
+        .expect("affine");
+    assert_eq!(
+        (setting.bits, setting.group, setting.parameter),
+        (4, 64, STREAM_GGUF_BF16)
+    );
+    qsa.q
+        .source(&metadata.sources)
+        .expect("the logical dimensions");
+    assert!(
+        build(StreamForm::LlamaCpp, &affine)
+            .expect_err("a llama.cpp file keeps no affine codes")
+            .to_string()
+            .contains(name)
+    );
+    let without = |suffix: &str| -> Vec<StreamSourceSpan> {
+        affine
+            .iter()
+            .filter(|span| !span.name.ends_with(suffix))
+            .cloned()
+            .collect()
+    };
+    assert!(
+        build(StreamForm::Checkpoint, &without(".biases"))
+            .expect_err("no biases")
+            .to_string()
+            .contains(name)
+    );
+    let mut other_rows = affine.clone();
+    let scales = other_rows
+        .iter()
+        .position(|span| span.name == "blk.3.attn_q.scales")
+        .expect("scales");
+    other_rows[scales].dimensions[1] -= 1;
+    other_rows[scales].length -= hidden / 64 * 2;
+    assert!(build(StreamForm::Checkpoint, &other_rows).is_err());
+    let mut orphan = base.clone();
+    orphan.push(sidecar("scales", 251, end));
+    orphan.sort_by(|left, right| left.name.as_bytes().cmp(right.name.as_bytes()));
+    assert!(
+        build(StreamForm::Checkpoint, &orphan)
+            .expect_err("scales of no codes")
+            .to_string()
+            .contains("blk.3.attn_q.scales")
+    );
+}
+
 /// **An MLX release's table record** (ADR-0068 amendment of 2026-12-09) is a GGUF record and, after it, its scales'
 /// and biases' row zero (sixteen bytes, little-endian): admitted at the shape, round-tripped, its three spans the
 /// codes', scales' and biases' (8 bytes a row each of the parameters); without its parameters, or with them beside an
@@ -1192,8 +1348,13 @@ fn a_release_table_record_carries_its_scales_and_biases() {
     let config = tenta_ngram::NgramConfig::qwen4_35b_a3b();
     let hash = tenta_ngram::NgramHash::derive(&config, 248_044).expect("derive");
     let table = StreamTable::of_hash(&hash, 0, 0, 0, 1);
-    let block =
-        StreamMetadata::of_gguf(&shape, table.clone(), release_table_tensor()).expect("block");
+    let block = StreamMetadata::of_stored(
+        &shape,
+        table.clone(),
+        StreamForm::Checkpoint,
+        release_table_tensor(),
+    )
+    .expect("block");
     block.admit(&shape).expect("the release's block");
     let bytes = block.to_bytes().expect("bytes");
     let mut reader = crate::Reader {
@@ -1223,12 +1384,14 @@ fn a_release_table_record_carries_its_scales_and_biases() {
     );
     let mut bare = release_table_tensor();
     bare.parameter_offsets = None;
-    let bare = StreamMetadata::of_gguf(&shape, table.clone(), bare).expect("block");
+    let bare = StreamMetadata::of_stored(&shape, table.clone(), StreamForm::Checkpoint, bare)
+        .expect("block");
     assert!(bare.admit(&shape).is_err());
     assert!(bare.to_bytes().is_err());
     let mut stray = gguf_table_tensor();
     stray.parameter_offsets = Some([0, 0]);
-    let stray = StreamMetadata::of_gguf(&shape, table, stray).expect("block");
+    let stray =
+        StreamMetadata::of_stored(&shape, table, StreamForm::Checkpoint, stray).expect("block");
     assert!(stray.admit(&shape).is_err());
 }
 
@@ -1239,7 +1402,7 @@ fn hostile_gguf_blocks_are_refused() {
     let shape = qwen4_35b_a3b_gguf_shape();
     fn table(block: &mut StreamMetadata) -> &mut StreamTableTensor {
         match &mut block.encoding {
-            StreamEncoding::Gguf { table } => table,
+            StreamEncoding::Stored { table, .. } => table,
             StreamEncoding::Converted { .. } => panic!("a GGUF block"),
         }
     }
@@ -1266,7 +1429,7 @@ fn hostile_gguf_blocks_are_refused() {
 
 /// **Qwen4-35B-A3B's `Q4_K_M` file becomes kind-14 metadata with every tensor in its file's encoding**: the sources in
 /// byte order of their names, each kept as stored on a page of the weights span (the routed experts 17,280 MiB of
-/// `Q4_K`), no layer records, the head, the final mixer's norm and the embedding by name; it encodes under version 2,
+/// `Q4_K`), no layer records, the head, the final mixer's norm and the embedding by name; it encodes under version 3,
 /// finalizes into a class-5 manifest and decodes back.
 #[test]
 fn qwen4_35b_a3b_gguf_metadata_round_trips_through_a_manifest() {
@@ -1322,7 +1485,7 @@ fn qwen4_35b_a3b_gguf_metadata_round_trips_through_a_manifest() {
     .expect("decoded");
     assert_eq!(decoded, metadata);
     assert_eq!(decoded.shape, qwen4_35b_a3b_gguf_shape());
-    // the converted profile does not read a GGUF member's metadata, nor version 2 a converted artifact's
+    // the converted profile does not read a GGUF member's metadata, nor version 3 a converted artifact's
     assert!(
         metadata
             .encode(&encode_context(&admitted, &snapshot, &binding))
@@ -1346,7 +1509,7 @@ fn gguf_sources_are_refused_by_name() {
     let shape = qwen4_35b_a3b_gguf_shape();
     let spans = qwen4_35b_a3b_gguf_spans();
     let build = |spans: &[StreamSourceSpan]| {
-        stream_gguf_resident_metadata(
+        stream_stored_resident_metadata(
             gguf_block(&shape),
             shape,
             hash("model-snapshot", 9),
@@ -1425,7 +1588,8 @@ fn qwen4_35b_a3b_stream_tensors_hold_to_the_published_sources() {
     use crate::{StreamGateUp, StreamMixerTensors, StreamTensors};
     let shape = qwen4_35b_a3b_gguf_shape();
     let mut metadata = gguf_metadata(&qwen4_35b_a3b_gguf_spans());
-    let tensors = StreamTensors::of_sources(&shape, &metadata.sources).expect("the tensors");
+    let tensors = StreamTensors::of_sources(&shape, StreamForm::LlamaCpp, &metadata.sources)
+        .expect("the tensors");
     assert!(matches!(
         tensors.layers[0].routed.gate_up,
         StreamGateUp::Split { .. }

@@ -1,36 +1,42 @@
 // =============================================================================
 // File: qwen4exp_artifact/mod.rs
-// Description: A llama.cpp `qwen4exp` GGUF's resident metadata (profile `qwen4-exp` version 2, kind 14, ADR-0068 amendment of 2026-12-08): the shape and the n-gram hash read by the format crate's `read_qwen4exp`, every tensor but the n-gram table a source in the encoding the file stores it in, the table one GGUF tensor read in place, placed by `tenta-execution-artifact`.
+// Description: A `qwen4exp` member's resident metadata kept as stored (profile `qwen4-exp` version 3, kind 14, ADR-0068 amendments of 2026-12-08 and 2026-12-09): a llama.cpp GGUF or an MLX release read by the release door, the shape and the n-gram hash read by the format crate's `read_qwen4exp`, the source's form recorded in the stream block, every tensor but the n-gram table a source in the encoding the file stores it in (an MLX affine matrix's codes, scales and biases three sources), the table read in place, placed by `tenta-execution-artifact`.
 // Example: let resident = qwen4exp_resident(document, &binding)?;
 // =============================================================================
 
-//! **What this is.** The host half of producing a plain llama.cpp `qwen4exp` file's resident layout through the one
-//! path (Qwen4-35B-A3B's `Q4_K_M` first). The workspace's GGUF reader admits the file (its metadata, every tensor's span
-//! and SHA-256) and recognises it by its own metadata (`general.architecture = qwen4exp`, ADR-0070). This module reads the
-//! shape and the n-gram hash with `tenta_model_formats::read_qwen4exp` (the hash from the file's own buffers, never
-//! recomputed), names every tensor but the table as a source in its own encoding (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`,
-//! `Q8_0`; any other refused by name), records the table (`per_layer_token_embd.weight`, `IQ4_NL` in the published files)
-//! as one [`StreamTableTensor`] in its file's row encoding, and lets `tenta-execution-artifact` place the sources and
-//! encode the metadata under `decode-routed-stream`. `ManifestProducer::produce_qwen4exp` cuts the leaves of the
-//! payloads, which the profile keeps unchanged, and finalizes the manifest.
+//! **What this is.** The host half of producing a `qwen4exp` member's resident layout through the one path: a plain
+//! llama.cpp file (Qwen4-35B-A3B's `Q4_K_M` first) or an MLX release (`Qwen4-35B-A3B-oQ4e-mtp`) read as one document by
+//! the release door. The workspace's reader admits the file (its metadata, every tensor's span and SHA-256) and
+//! recognises it by its own metadata (`general.architecture = qwen4exp`, ADR-0070). This module reads the shape, the
+//! n-gram hash and the tensors' form with `tenta_model_formats::read_qwen4exp` (the hash from the file's own buffers,
+//! never recomputed), records the form in the stream block ([`StreamForm`]: llama.cpp's converter's conventions, or the
+//! checkpoint's), names every tensor but the table as a source in its own encoding (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`,
+//! `Q8_0`, an MLX affine matrix's `I32` code words beside its scales and biases; any other refused by name), records the
+//! table (`per_layer_token_embd.weight`, `IQ4_NL` in the published files, MLX affine rows in a release) as one
+//! [`StreamTableTensor`] in its file's row encoding, and lets `tenta-execution-artifact` place the sources and encode the
+//! metadata under `decode-routed-stream`. `ManifestProducer::produce_qwen4exp` cuts the leaves of the payloads, which the
+//! profile keeps unchanged, and finalizes the manifest.
 //!
-//! **No backend admits it yet**: AMD, the CPU and the Apple GPU refuse the profile `qwen4-exp` by name at their load,
-//! whatever its version, and NVIDIA has no engine for schedule class 5.
+//! **Who reads it.** AMD's and NVIDIA's engines read the llama.cpp form; a release's checkpoint form (MLX affine planes,
+//! value heads grouped by key head) is refused by name by every engine whose recipes or kernels do not read it yet.
 //!
-//! **What is not read here.** The prediction block of the published release is a sidecar file
+//! **What is not read here.** The prediction block of the published GGUF is a sidecar file
 //! (`mtp-Qwen4-35B-A3B-Q8_0.gguf`); a sidecar is no model of its own (recognition refuses it), and no drafter catalogue
-//! entry names it yet. The vision tower is out of this profile.
+//! entry names it yet. A release's prediction block (`mtp.`) is a source of its image, set aside by the shared plan. The
+//! vision tower is out of this profile.
 
 use sha2::{Digest, Sha256};
 use tenta_core_types::{ContentHash, ModelShape, SchemaId};
 use tenta_execution_artifact::{
     AdmittedSourceDescriptor, BindingSchemaExpectation, ROUTED_STREAM_PROFILE_NAME,
     ResidentMetadata, ResidentMetadataContext, ResidentProfile, STREAM_GGUF_BF16, STREAM_GGUF_F16,
-    STREAM_GGUF_F32, STREAM_GGUF_Q4_K, STREAM_GGUF_Q6_K, STREAM_GGUF_Q8_0, STREAM_TABLE_TENSOR,
-    StreamMetadata, StreamSourceSpan, StreamTable, StreamTableTensor, resident_profiles,
-    stream_gguf_resident_metadata,
+    STREAM_GGUF_F32, STREAM_GGUF_Q4_K, STREAM_GGUF_Q6_K, STREAM_GGUF_Q8_0, STREAM_MLX_AFFINE,
+    STREAM_TABLE_TENSOR, StreamForm, StreamMetadata, StreamSourceSpan, StreamTable,
+    StreamTableTensor, resident_profiles, stream_stored_resident_metadata,
 };
-use tenta_model_formats::{GgufByteOrder, GgufDocument, QuantizationType, Qwen4ExpRole};
+use tenta_model_formats::{
+    GgufByteOrder, GgufDocument, QuantizationType, Qwen4ExpForm, Qwen4ExpRole,
+};
 use tenta_ngram::RowEncoding;
 
 use crate::error::{ServingRefusal, ServingResult};
@@ -38,8 +44,9 @@ use crate::error::{ServingRefusal, ServingResult};
 /// The subject a `qwen4exp` artifact's refusals name.
 const SUBJECT: &str = "qwen4exp artifact";
 
-/// The profile version a llama.cpp `qwen4exp` file loads under (version 1 is Flash-Next's converted artifact).
-pub const QWEN4EXP_GGUF_PROFILE_VERSION: u32 = 2;
+/// The profile version a `qwen4exp` member kept as stored loads under, a llama.cpp file or an MLX release (version 1 is
+/// Flash-Next's converted artifact; version 3 replaced version 2, ADR-0068 amendment of 2026-12-09).
+pub const QWEN4EXP_PROFILE_VERSION: u32 = 3;
 
 fn refusal(reason: impl Into<String>) -> ServingRefusal {
     ServingRefusal::ModelAdmissionRefused {
@@ -55,7 +62,7 @@ fn content_hash(domain: &str, digest: [u8; 32]) -> ServingResult<ContentHash> {
     ))
 }
 
-/// The registered `qwen4-exp` profile, version 2.
+/// The registered `qwen4-exp` profile, version 3.
 ///
 /// # Errors
 ///
@@ -66,14 +73,16 @@ pub fn qwen4exp_profile() -> ServingResult<&'static ResidentProfile> {
         .iter()
         .find(|profile| {
             profile.name == ROUTED_STREAM_PROFILE_NAME
-                && profile.version == QWEN4EXP_GGUF_PROFILE_VERSION
+                && profile.version == QWEN4EXP_PROFILE_VERSION
         })
-        .ok_or_else(|| refusal("the qwen4-exp profile version 2 is not registered"))
+        .ok_or_else(|| refusal("the qwen4-exp profile version 3 is not registered"))
 }
 
-/// The profile's code of a tensor type the file stores, where version 2 keeps it.
+/// The profile's code of a tensor type the file stores, where version 3 keeps it (an `I32` tensor an MLX affine matrix's
+/// code words, which the codec holds to its scales and biases and to the checkpoint's form).
 const fn encoding_of(quantization: QuantizationType) -> Option<u32> {
     match quantization {
+        QuantizationType::I32 => Some(STREAM_MLX_AFFINE),
         QuantizationType::F32 => Some(STREAM_GGUF_F32),
         QuantizationType::Bf16 => Some(STREAM_GGUF_BF16),
         QuantizationType::F16 => Some(STREAM_GGUF_F16),
@@ -99,8 +108,8 @@ const fn row_encoding_of(quantization: QuantizationType) -> Option<RowEncoding> 
 }
 
 /// **A `qwen4exp` file's shape and stream block**: the reader's shape and hash, the table's buffers the file's own
-/// (`StreamTable::of_hash` with no recorded derivation, one part), and the table tensor where it lies in the file, its
-/// rows, its row bytes and the reader's SHA-256 of it.
+/// (`StreamTable::of_hash` with no recorded derivation, one part), the tensors' form, and the table tensor where it lies
+/// in the file, its rows, its row bytes and the reader's SHA-256 of it.
 ///
 /// # Errors
 ///
@@ -184,15 +193,23 @@ pub fn qwen4exp_block(document: &GgufDocument) -> ServingResult<(ModelShape, Str
         content_sha256: digest,
         parameter_offsets,
     };
-    let block =
-        StreamMetadata::of_gguf(&model.shape, StreamTable::of_hash(hash, 0, 0, 0, 1), tensor)
-            .map_err(|error| refusal(error.to_string()))?;
+    let form = match model.form {
+        Qwen4ExpForm::LlamaCpp => StreamForm::LlamaCpp,
+        Qwen4ExpForm::HuggingFace => StreamForm::Checkpoint,
+    };
+    let block = StreamMetadata::of_stored(
+        &model.shape,
+        StreamTable::of_hash(hash, 0, 0, 0, 1),
+        form,
+        tensor,
+    )
+    .map_err(|error| refusal(error.to_string()))?;
     Ok((model.shape, block))
 }
 
 /// **Every tensor the file holds but the n-gram table**, as the profile names them: its own name, its span, its
-/// dimensions (GGUF order), its encoding and the reader's SHA-256 of its payload. A tensor in a type version 2 does not
-/// keep is refused by name.
+/// dimensions (GGUF order; an MLX affine matrix's its stored code words'), its encoding and the reader's SHA-256 of its
+/// payload. A tensor in a type version 3 does not keep is refused by name.
 ///
 /// # Errors
 ///
@@ -210,18 +227,11 @@ pub fn qwen4exp_source_spans(document: &GgufDocument) -> ServingResult<Vec<Strea
             continue;
         }
         let encoding = encoding_of(tensor.quantization).ok_or_else(|| {
-            if tensor.quantization == QuantizationType::I32 {
-                refusal(format!(
-                    "{} is an MLX affine matrix's code words; qwen4-exp version 2 keeps no MLX affine source (a \
-                     release's resident sources wait for their profile row, ADR-0068 amendment of 2026-12-09)",
-                    tensor.name
-                ))
-            } else {
-                refusal(format!(
-                    "{} is stored as {:?}; qwen4-exp version 2 keeps F32, BF16, F16, Q4_K, Q6_K and Q8_0 as stored",
-                    tensor.name, tensor.quantization
-                ))
-            }
+            refusal(format!(
+                "{} is stored as {:?}; qwen4-exp version 3 keeps F32, BF16, F16, Q4_K, Q6_K, Q8_0 and MLX affine code \
+                 words as stored",
+                tensor.name, tensor.quantization
+            ))
         })?;
         let digest = document
             .tensor_sha256(index)
@@ -249,7 +259,7 @@ fn snapshot_hash(
     block: &StreamMetadata,
 ) -> ServingResult<ContentHash> {
     let mut hasher = Sha256::new();
-    hasher.update(b"tentaforge/qwen4exp-gguf-model-snapshot/1\0");
+    hasher.update(b"tentaforge/qwen4exp-model-snapshot/1\0");
     hasher.update(admitted.identity.digest());
     hasher.update(admitted.length.to_le_bytes());
     hasher.update(profile.name.as_bytes());
@@ -278,7 +288,7 @@ pub struct Qwen4ExpResident {
 ///
 /// # Errors
 ///
-/// A document that is not a `qwen4exp` file version 2 admits.
+/// A document that is not a `qwen4exp` member version 3 admits.
 pub fn qwen4exp_resident(
     document: &GgufDocument,
     binding: &BindingSchemaExpectation,
@@ -295,7 +305,7 @@ pub fn qwen4exp_resident(
     };
     let snapshot = snapshot_hash(&admitted, profile, &block)?;
     let metadata =
-        stream_gguf_resident_metadata(block, shape, snapshot.clone(), &admitted.identity, &spans)
+        stream_stored_resident_metadata(block, shape, snapshot.clone(), &admitted.identity, &spans)
             .map_err(|error| refusal(error.to_string()))?;
     let metadata_bytes = metadata
         .encode(&ResidentMetadataContext {
@@ -314,7 +324,7 @@ pub fn qwen4exp_resident(
 }
 
 impl Qwen4ExpResident {
-    /// **The snapshot a load of this artifact begins with**: the admitted source, the `qwen4-exp` profile version 2,
+    /// **The snapshot a load of this artifact begins with**: the admitted source, the `qwen4-exp` profile version 3,
     /// the shape the metadata carries and the metadata's own snapshot hash.
     ///
     /// # Errors

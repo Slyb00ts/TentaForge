@@ -1,6 +1,6 @@
 // =============================================================================
 // File: qwen4exp_artifact/tests.rs
-// Description: A llama.cpp `qwen4exp` file's resident metadata: the format crate's small synthetic member read into kind-14 metadata under profile version 2 (every tensor in its file's encoding, the n-gram table one tensor read in place), finalized into a class-5 manifest; the refusals by name; and, ignored, the published Qwen4-35B-A3B `Q4_K_M` file admitted and produced on the host.
+// Description: A `qwen4exp` member's resident metadata kept as stored: the format crate's small synthetic GGUF member and small MLX release read into kind-14 metadata under profile version 3 (every tensor in its file's encoding, an affine matrix three sources, the n-gram table one tensor read in place, the form in the block), finalized into a class-5 manifest; the refusals by name; and, ignored, the published Qwen4-35B-A3B `Q4_K_M` file and the MLX release produced on the host.
 // Example: cargo test -p tenta-serving --lib qwen4exp_artifact
 // =============================================================================
 
@@ -10,6 +10,15 @@ use tenta_execution_artifact::{
     stream_manifest,
 };
 use tenta_model_formats::qwen4exp_fixture::{document, family};
+
+/// The form a produced member's block records.
+fn metadata_form(resident: &Qwen4ExpResident) -> Option<tenta_execution_artifact::StreamForm> {
+    resident
+        .metadata
+        .routed_stream
+        .as_ref()
+        .and_then(StreamMetadata::form)
+}
 
 fn binding() -> BindingSchemaExpectation {
     stream_binding().expect("the routed-stream binding")
@@ -24,7 +33,7 @@ fn leaves(metadata: &ResidentMetadata) -> Vec<Vec<ChunkDigest>> {
         .collect()
 }
 
-/// **A `qwen4exp` file becomes kind-14 metadata under version 2**: the reader's shape, the table tensor recorded where
+/// **A `qwen4exp` file becomes kind-14 metadata under version 3**: the reader's shape, the table tensor recorded where
 /// the file holds it (its rows, its row bytes, the reader's digest) and never a source, every other tensor a source
 /// kept as stored, encoded under `decode-routed-stream`, finalized into a class-5 manifest whose decoded metadata is the
 /// produced one; the merged and split forms alike.
@@ -36,8 +45,12 @@ fn a_qwen4exp_file_produces_kind_fourteen_metadata() {
         let binding = binding();
         assert_eq!(binding.id, STREAM_BINDING_SCHEMA_ID);
         let resident = qwen4exp_resident(&document, &binding).expect("the resident metadata");
-        let profile = qwen4exp_profile().expect("version 2");
-        assert_eq!(profile.version, 2);
+        let profile = qwen4exp_profile().expect("version 3");
+        assert_eq!(profile.version, 3);
+        assert_eq!(
+            metadata_form(&qwen4exp_resident(&document, &binding).expect("resident")),
+            Some(tenta_execution_artifact::StreamForm::LlamaCpp)
+        );
         assert_eq!(
             profile.decode_body().expect("body").profile_kind,
             ResidentProfileKind::RoutedStream
@@ -47,7 +60,7 @@ fn a_qwen4exp_file_produces_kind_fourteen_metadata() {
         assert!(metadata.layers.is_empty());
         assert_eq!(metadata.sources.len(), tensors.len() - 1);
         let block = metadata.routed_stream.as_ref().expect("the stream block");
-        assert!(block.is_gguf());
+        assert!(block.is_stored());
         let table = block.table_tensor().expect("the table tensor");
         let read = tenta_model_formats::read_qwen4exp(&document).expect("read");
         let at = read
@@ -122,8 +135,8 @@ fn a_qwen4exp_file_produces_kind_fourteen_metadata() {
     }
 }
 
-/// **The kind and its encodings**: only the `qwen4exp` family loads as the routed stream, version 2 keeps `F32`,
-/// `BF16`, `F16`, `Q4_K`, `Q6_K` and `Q8_0` and nothing else, and the table's row encodings are `tenta-ngram`'s.
+/// **The kind and its encodings**: only the `qwen4exp` family loads as the routed stream, version 3 keeps `F32`,
+/// `BF16`, `F16`, `Q4_K`, `Q6_K`, `Q8_0` and an MLX affine matrix's `I32` code words and nothing else, and the table's row encodings are `tenta-ngram`'s.
 #[test]
 fn only_the_qwen4exp_family_loads_as_the_routed_stream() {
     for family in tenta_core_types::ModelFamily::ALL {
@@ -140,6 +153,7 @@ fn only_the_qwen4exp_family_loads_as_the_routed_stream() {
         (QuantizationType::Q4K, 3),
         (QuantizationType::Q6K, 4),
         (QuantizationType::Q8_0, 9),
+        (QuantizationType::I32, 184),
     ];
     for (quantization, code) in kept {
         assert_eq!(encoding_of(quantization), Some(code), "{quantization:?}");
@@ -148,7 +162,6 @@ fn only_the_qwen4exp_family_loads_as_the_routed_stream() {
         QuantizationType::Iq4Nl,
         QuantizationType::Q4_0,
         QuantizationType::Mxfp4,
-        QuantizationType::I32,
     ] {
         assert_eq!(encoding_of(refused), None, "{refused:?}");
     }
@@ -159,7 +172,7 @@ fn only_the_qwen4exp_family_loads_as_the_routed_stream() {
     assert_eq!(row_encoding_of(QuantizationType::Q4K), None);
 }
 
-/// **What is refused, by name**: a tensor in an encoding version 2 does not keep (named with its type), a table in a
+/// **What is refused, by name**: affine code words in a llama.cpp file (named), a table in a
 /// row encoding no reader takes, a prediction sidecar, and another architecture.
 #[test]
 fn qwen4exp_files_are_refused_by_name() {
@@ -204,7 +217,7 @@ fn qwen4exp_files_are_refused_by_name() {
 
 /// **The published Qwen4-35B-A3B `Q4_K_M` file is admitted and produced on the host** (ignored: it reads and hashes the
 /// 32.9 GB file twice, at admission and at the leaves; no device is opened). Recognised by its own metadata as
-/// `qwen4exp`, its tokenizer `gpt2`/`qwen4`, it produces a kind-14 manifest under version 2: the routed experts `Q4_K`,
+/// `qwen4exp`, its tokenizer `gpt2`/`qwen4`, it produces a kind-14 manifest under version 3: the routed experts `Q4_K`,
 /// the table `IQ4_NL` of 160,003,584 rows of 72 bytes outside the sources, the load snapshot the manifest's.
 #[test]
 #[ignore = "reads the 32.9 GB Qwen4-35B-A3B file under the test-models directory"]
@@ -270,4 +283,216 @@ fn the_published_qwen4_35b_a3b_file_produces_its_manifest() {
         manifest.spans[0].length,
         produced.metadata().len()
     );
+}
+
+/// **A small MLX release becomes kind-14 metadata in the checkpoint's form** (ADR-0068 amendment of 2026-12-09): read
+/// through the door, its block names the checkpoint's form, its affine matrices are three sources each (code words,
+/// scales, biases) kept as stored, its prediction block's sources are kept, and the shared tensor list holds every tensor
+/// an engine reads to them, the checkpoint's pairs split and its indexer joined.
+///
+/// **Mutation caught.** The form recorded as llama.cpp's; an affine matrix's sidecars dropped; the pairs read merged.
+#[cfg(feature = "fixture")]
+#[test]
+fn a_small_release_produces_checkpoint_form_metadata() {
+    use tenta_execution_artifact::{
+        STREAM_MLX_AFFINE, StreamForm, StreamGateUp, StreamMixerTensors, StreamPair, StreamTensors,
+    };
+    use tenta_model_formats::qwen4exp_fixture::{ReleaseFixture, write_release};
+    let directory =
+        std::env::temp_dir().join(format!("tenta-qwen4exp-release-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&directory);
+    write_release(&directory, ReleaseFixture::default());
+    let (document, _files) = tenta_model_formats::read_release(&directory).expect("the release");
+    let resident = qwen4exp_resident(&document, &binding()).expect("the resident metadata");
+    let metadata = &resident.metadata;
+    let block = metadata.routed_stream.as_ref().expect("the stream block");
+    assert_eq!(block.form(), Some(StreamForm::Checkpoint));
+    let affine: Vec<&str> = metadata
+        .sources
+        .iter()
+        .filter(|source| source.source_encoding == STREAM_MLX_AFFINE)
+        .map(|source| source.name.as_str())
+        .collect();
+    assert!(affine.contains(&"blk.3.attn_q.weight"), "{affine:?}");
+    for codes in &affine {
+        let base = codes.strip_suffix(".weight").expect("a weight");
+        for part in ["scales", "biases"] {
+            let name = format!("{base}.{part}");
+            assert!(
+                metadata.sources.iter().any(|source| source.name == name),
+                "{name}"
+            );
+        }
+    }
+    let tensors =
+        StreamTensors::of_sources(&metadata.shape, StreamForm::Checkpoint, &metadata.sources)
+            .expect("the tensors");
+    tensors.admit(&metadata.sources).expect("every tensor held");
+    // an engine whose kernels read llama.cpp's form alone (AMD's, the Apple GPU's) refuses the checkpoint by name
+    let refusal = tenta_schedule::stream::stream_plan(
+        metadata,
+        &tenta_execution_artifact::interleaved_format_recipes(),
+        release_stride,
+        &[StreamForm::LlamaCpp],
+    )
+    .expect_err("the checkpoint form refused");
+    assert!(refusal.to_string().contains("do not read"), "{refusal}");
+    assert!(matches!(
+        tensors.layers[0].routed.gate_up,
+        StreamGateUp::Split { .. }
+    ));
+    assert!(matches!(
+        tensors.layers[0].attn.down_inject,
+        StreamPair::Split { .. }
+    ));
+    let StreamMixerTensors::Gdn(gdn) = &tensors.layers[0].mixer else {
+        panic!("layer 0 is recurrent");
+    };
+    assert!(matches!(gdn.qkv_gate, StreamPair::Split { .. }));
+    assert!(matches!(gdn.beta_alpha, StreamPair::Split { .. }));
+    let StreamMixerTensors::Qsa(qsa) = &tensors.layers[3].mixer else {
+        panic!("layer 3 attends");
+    };
+    assert!(matches!(qsa.index_qk, StreamPair::Merged(_)));
+    let layers = metadata.shape.layers;
+    assert!(
+        metadata
+            .sources
+            .iter()
+            .any(|source| source.name.starts_with(&format!("blk.{layers}.")))
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// The stride the host test's products read: an MLX affine step's bytes, the interleaved `BF16` and `Q8_0` steps'.
+fn release_stride(kind: tenta_schedule::plane::Kind) -> usize {
+    use tenta_schedule::plane::Kind;
+    match kind {
+        Kind::Affine(layout) => layout.step_bytes(),
+        Kind::Q8 => 272,
+        Kind::Q4 => 144,
+        Kind::Q6 => 210,
+        _ => 512,
+    }
+}
+
+/// **The MLX release `Qwen4-35B-A3B-oQ4e-mtp` produces its version-3 metadata and plan on the host** (ignored: it reads
+/// and hashes the 33 GB release; no device is opened, no image is written). Read through the door in the checkpoint's
+/// form, every tensor of the shared list is held to its sources, the shared plan places every one of them by the
+/// interleaved and MLX affine recipes and sets the prediction block aside, and the vectors land as a kernel reads them:
+/// each zero-centred norm's stored gain `w` as `1 + w`, `A_log` as `−exp(A_log)` (every decay negative). The stored mean
+/// of every norm kind is printed for the amendment's record.
+#[test]
+#[ignore = "reads and hashes the 33 GB Qwen4-35B-A3B MLX release under the test-models directory"]
+fn the_qwen4_35b_a3b_release_produces_its_version_three_plan() {
+    use std::collections::BTreeMap;
+    use tenta_execution_artifact::{
+        STREAM_MLX_AFFINE, StreamConvention, StreamForm, StreamTensors, affine_format_recipes,
+        interleaved_format_recipes,
+    };
+    use tenta_schedule::stream::{StreamLanded, StreamLanding, StreamTarget, stream_plan};
+    let directory = tenta_test_models::path("mlx/Qwen4-35B-A3B-oQ4e-mtp");
+    let (document, files) =
+        tenta_model_formats::read_release(std::path::Path::new(&directory)).expect("the release");
+    let resident = qwen4exp_resident(&document, &binding()).expect("the resident metadata");
+    let metadata = &resident.metadata;
+    let block = metadata.routed_stream.as_ref().expect("the stream block");
+    assert_eq!(block.form(), Some(StreamForm::Checkpoint));
+    let shape = &metadata.shape;
+    assert_eq!(
+        (shape.layers, shape.hidden, shape.vocabulary),
+        (40, 2_048, 248_320)
+    );
+    let tensors = StreamTensors::of_sources(shape, StreamForm::Checkpoint, &metadata.sources)
+        .expect("the tensors");
+    tensors.admit(&metadata.sources).expect("every tensor held");
+    let affine = metadata
+        .sources
+        .iter()
+        .filter(|source| source.source_encoding == STREAM_MLX_AFFINE)
+        .count();
+    let mut recipes = interleaved_format_recipes();
+    recipes.extend(affine_format_recipes());
+    let plan = stream_plan(
+        metadata,
+        &recipes,
+        release_stride,
+        &[
+            tenta_execution_artifact::StreamForm::LlamaCpp,
+            tenta_execution_artifact::StreamForm::Checkpoint,
+        ],
+    )
+    .expect("the plan");
+    let parts = plan.stream.as_ref().expect("the stream parts");
+    assert_eq!(parts.form, StreamForm::Checkpoint);
+    for aside in &parts.aside {
+        let name = &metadata.sources[*aside as usize].name;
+        assert!(name.starts_with("blk.40."), "{name} set aside");
+    }
+    eprintln!(
+        "sources {} (affine matrices {affine}), destinations {}, set aside {}, arena {} bytes, vectors {}",
+        metadata.sources.len(),
+        parts.destinations.len(),
+        parts.aside.len(),
+        plan.arena_bytes,
+        plan.vector_values.len()
+    );
+    // land every vector, and layer 3's query product, from the release's own bytes
+    let mut landing = StreamLanding::new(parts, metadata).expect("the landing");
+    let mut names = BTreeMap::new();
+    for destination in &parts.destinations {
+        let vector = matches!(destination.target, StreamTarget::Vector { .. });
+        if !vector && destination.record.name != "blk.3.attn_q.weight" {
+            continue;
+        }
+        if let StreamTarget::Vector { offset, .. } = destination.target {
+            names.insert(offset, destination.record.name.clone());
+        }
+        for (source, (first, length)) in destination.parts() {
+            let record = &metadata.sources[source as usize];
+            let mut bytes = vec![0_u8; length as usize];
+            files
+                .read_exact_at(&mut bytes, record.source_byte_offset + first)
+                .expect("the release's bytes");
+            for landed in landing
+                .land(record.destination_offset + first, &bytes)
+                .expect("landed")
+            {
+                match landed {
+                    StreamLanded::Vector { offset, values } => {
+                        let name = &names[&offset];
+                        let kind = name
+                            .split('.')
+                            .skip_while(|part| part.parse::<u64>().is_ok() || *part == "blk")
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        let convention = tensors
+                            .all()
+                            .find(|tensor| &tensor.name == name)
+                            .map(|tensor| tensor.convention)
+                            .expect("a listed vector");
+                        let mean = values.iter().map(|value| f64::from(*value)).sum::<f64>()
+                            / values.len() as f64;
+                        let stored = match convention {
+                            StreamConvention::ZeroCentred => mean - 1.0,
+                            _ => mean,
+                        };
+                        if convention == StreamConvention::LogDecay {
+                            assert!(values.iter().all(|value| *value < 0.0), "{name}");
+                        }
+                        let table = format!("blk.{}.", parts.figures.table_layer);
+                        let printed = ["blk.0.", "blk.3.", table.as_str()]
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix));
+                        if printed || !name.starts_with("blk.") {
+                            eprintln!(
+                                "{kind:<28} {convention:?}: landed mean {mean:+.4}, stored mean {stored:+.4}"
+                            );
+                        }
+                    }
+                    StreamLanded::Arena { bytes, .. } => assert!(!bytes.is_empty()),
+                }
+            }
+        }
+    }
 }

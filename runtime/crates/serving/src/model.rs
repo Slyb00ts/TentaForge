@@ -1175,7 +1175,8 @@ pub fn resident_profile_kind(
         ModelFamily::OlmoeRouted => ResidentProfileKind::RoutedExperts,
         ModelFamily::RobertaPostNorm => ResidentProfileKind::PostNormEncoder,
         ModelFamily::Gemma4Text => ResidentProfileKind::Gemma4Text,
-        // a llama.cpp `qwen4exp` file: the routed-stream kind's version 2 (ADR-0068 amendment of 2026-12-08)
+        // a `qwen4exp` member kept as stored (a llama.cpp file or an MLX release): the routed-stream kind's version 3
+        // (ADR-0068 amendments of 2026-12-08 and 2026-12-09)
         ModelFamily::Qwen4Exp => ResidentProfileKind::RoutedStream,
         ModelFamily::Qwen35Hybrid => hybrid_kind(tensors),
     }

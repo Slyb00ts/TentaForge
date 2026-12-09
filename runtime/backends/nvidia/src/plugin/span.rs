@@ -340,7 +340,7 @@ pub(crate) enum NvidiaResidentEngine {
     PostNorm(Box<crate::post_norm::NvidiaPostNormEngine>),
     /// The Whisper engine (`whisper-encoder-decoder`): an encoder into a seat's cross region and a cross-attention decoder.
     Whisper(Box<crate::whisper::NvidiaWhisperEngine>),
-    /// The gated-residual routed engine (`qwen4-exp` version 2, a llama.cpp `qwen4exp` GGUF): one card.
+    /// The gated-residual routed engine (`qwen4-exp` version 3 in llama.cpp's form, a `qwen4exp` GGUF): one card.
     Stream(Box<crate::stream::NvidiaStreamEngine>),
     /// The Qwen3-VL vision tower (`qwen3vl-vision-tower`): image windows into a seat's region of rows, no decoder.
     Vision(Box<crate::vision::NvidiaVisionEngine>),

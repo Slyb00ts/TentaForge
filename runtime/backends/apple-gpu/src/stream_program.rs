@@ -22,9 +22,9 @@
 //! pass, the landing into the device's arena) is the next slices', so the profile stays refused by name
 //! ([`STREAM_PROGRAM_NOT_RUN`]) and a cut is refused by name after the plan is admitted ([`STREAM_PASS_NOT_WRITTEN`]).
 //!
-//! **An MLX release is not placed yet**: profile `qwen4-exp` version 2 keeps no MLX affine source (ADR-0068 amendment of
-//! 2026-12-09, open), so an affine record is refused by name here too ([`STREAM_RELEASE_WAITS`]) before the shared plan
-//! would refuse it for want of a recipe.
+//! **An MLX release is not placed yet**: profile `qwen4-exp` version 3 keeps a release's MLX affine sources as stored
+//! (ADR-0068 amendment of 2026-12-09, version 3), and the Metal Stream program has no affine recipe for class 5 yet, so an
+//! affine record is refused by name here ([`STREAM_RELEASE_WAITS`]) before the shared plan would refuse it for want of one.
 
 use crate::placement::{HybridWidths, METAL_BLOCK_POSITIONS, hybrid_seat_state_buffers};
 use crate::refusal::{AppleRefusal, AppleResult};
@@ -43,10 +43,9 @@ pub(crate) const STREAM_PROGRAM_NOT_RUN: &str = "profile qwen4-exp runs schedule
 /// A class-5 image whose plan is admitted, cut before the pass exists.
 pub(crate) const STREAM_PASS_NOT_WRITTEN: &str = "the Metal Stream program admits this routed-stream image's plan, \
      and its pass (the routed block, the gated residual, the n-gram layer and the indexer's selection) is not written yet";
-/// An MLX release's affine record: no profile row places it yet.
-pub(crate) const STREAM_RELEASE_WAITS: &str = "is an MLX affine record; profile qwen4-exp version 2 places no MLX \
-     affine source, so the Metal Stream program reads a release once its profile rows exist (ADR-0068 amendment of \
-     2026-12-09, open)";
+/// An MLX release's affine record: the program has no class-5 affine recipe yet.
+pub(crate) const STREAM_RELEASE_WAITS: &str = "is an MLX affine record; the Metal Stream program has no class-5 \
+     affine recipe yet (profile qwen4-exp version 3 keeps the record as stored)";
 /// The program holds every layer in memory: no part of its pass reads a staging slot ([`AppleRefusal::StreamedEngine`]).
 pub(crate) const STREAMED_STREAM_PROGRAM: &str =
     "the Metal Stream program holds every layer in memory";
@@ -132,8 +131,13 @@ pub(crate) fn stream_program_plan(
     }) {
         return Err(refused(format!("{} {STREAM_RELEASE_WAITS}", source.name)));
     }
-    let plan = tenta_schedule::stream::stream_plan(metadata, &stream_recipes(), products.stride)
-        .map_err(|error| refused(error.to_string()))?;
+    let plan = tenta_schedule::stream::stream_plan(
+        metadata,
+        &stream_recipes(),
+        products.stride,
+        &[tenta_execution_artifact::StreamForm::LlamaCpp],
+    )
+    .map_err(|error| refused(error.to_string()))?;
     let parts = plan
         .stream
         .as_deref()

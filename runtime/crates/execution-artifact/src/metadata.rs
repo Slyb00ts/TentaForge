@@ -119,7 +119,7 @@ pub use moe::*;
 mod stream;
 pub use stream::*;
 
-/// The tensors a routed-stream engine reads from a llama.cpp `qwen4exp` GGUF (profile `qwen4-exp` version 2).
+/// The tensors a routed-stream engine reads from a member kept as stored (profile `qwen4-exp` version 3).
 #[path = "stream_tensors.rs"]
 mod stream_tensors;
 pub use stream_tensors::*;

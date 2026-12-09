@@ -90,6 +90,7 @@ pub fn stream_plan(metadata: &ResidentMetadata) -> io::Result<MixedPlan> {
         metadata,
         &tenta_execution_artifact::interleaved_format_recipes(),
         kernel_block_bytes,
+        &[tenta_execution_artifact::StreamForm::LlamaCpp],
     )
 }
 

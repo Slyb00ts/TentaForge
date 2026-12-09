@@ -25,6 +25,9 @@ tenta-execution-artifact = { path = "../execution-artifact" }
 tenta-core-types = { path = "../core-types" }
 # The rotary's cosine and sine (`tenta-cos`, `tenta-sin` v1), a leaf with no dependency.
 tenta-numerics = { path = "../numerics" }
+# The one decoding of a stored row (`RowEncoding`): an MLX release's affine vectors land as the values a kernel reads. A
+# leaf, already in the codec's closure.
+tenta-ngram = { path = "../ngram" }
 
 [dev-dependencies]
 # Control C2 of TF-P02-080 S3: the schema digest constants equal the IR's schema table.

@@ -1,37 +1,47 @@
 // =============================================================================
 // File: stream.rs
-// Description: The mixed plan of a llama.cpp `qwen4exp` GGUF (profile `qwen4-exp` version 2, schedule class 5,
-//              ADR-0068 amendment of 2026-12-08) for an engine that keeps its matrices in its own resident layout: every
-//              tensor of the shared list (`tenta_execution_artifact::StreamTensors`) given its place in the engine's
-//              arena by the engine's format recipes, or its place in the vector arena, the merged GDN matrices cut into
-//              the planes the mixed layer names, and the stream's gated residual reads, the shared expert and the
-//              n-gram layer beside them.
-// Example: let plan = stream_plan(&metadata, &recipes, kernel_block_bytes)?;
+// Description: The mixed plan of a routed-stream member kept as stored (profile `qwen4-exp` version 3, schedule class 5,
+//              ADR-0068 amendments of 2026-12-08 and 2026-12-09) for an engine that keeps its matrices in its own
+//              resident layout: every tensor of the shared list (`tenta_execution_artifact::StreamTensors`), a llama.cpp
+//              `qwen4exp` GGUF's or an MLX release's, given its place in the engine's arena by the engine's format
+//              recipes, or its place in the vector arena as the value a kernel reads, a merged pair cut into the planes
+//              the mixed layer names and a split pair joined where the engine reads one plane, and the stream's gated
+//              residual reads, the shared expert and the n-gram layer beside them.
+// Example: let plan = stream_plan(&metadata, &recipes, kernel_block_bytes, &[StreamForm::LlamaCpp])?;
 // =============================================================================
 
 //! **The file's bytes arrive as the metadata places them** (row-major, as stored) and an engine whose products read
 //! another layout re-lays each tensor as it lands: [`StreamDestination`] names, for every source (or rows of one),
 //! where its bytes go and in which layout, as a [`ResidentMetadataSource`] whose `source_*` fields are the part of the
 //! file it reads and whose `destination_*` fields are the engine's (`transcode::write_resident_tensor` reads exactly
-//! that record). Vectors (`F32`, and a `BF16` record narrower than a 256-column step: the n-gram convolution's taps)
-//! go to the vector arena as `f32`, whose values the plan cannot know before the weights land: it reserves them as
-//! zeros and the engine writes them at the place each destination names.
+//! that record; an MLX affine matrix's codes, scales and biases land together and are written by
+//! `write_affine_resident`). Vectors go to the vector arena as `f32`, whose values the plan cannot know before the
+//! weights land: it reserves them as zeros and the engine writes them at the place each destination names, each the
+//! value a kernel reads (llama.cpp's convention: a release's zero-centred gain `w` lands as `1 + w`, its `A_log` as
+//! `−exp(A_log)`, `StreamConvention`).
 //!
 //! **The mixed layer's planes stay the Qwen hybrid's**: a GDN layer's `qkv` and `gate` are the two row ranges of
-//! `attn_qkv_gate` (`[q k v | z]`), its `beta` and `alpha` the two of `ssm_beta_alpha` (`[beta | alpha]`); a QSA
-//! layer's `query` is `attn_q` (each head's query, then its gate), and every layer's feed-forward is the routed block
-//! (the experts' three stacks, the router in the vector arena, renormalised top-k) with the shared expert beside it.
+//! `attn_qkv_gate` (`[q k v | z]`) or its two records, its `beta` and `alpha` the two of `ssm_beta_alpha`
+//! (`[beta | alpha]`) or its two records; a gated residual's `down` and `inject` are one plane (`[down | inject]`, a
+//! split pair's two records one after the other in it); a QSA layer's `query` is `attn_q` (each head's query, then its
+//! gate), its indexer's query and key `q_proj` and `k_proj` or the two row ranges of the joined `qk_proj`; and every
+//! layer's feed-forward is the routed block (the experts' three stacks, the router in the vector arena, renormalised
+//! top-k) with the shared expert beside it. The prediction block's sources are set aside: no pass reads them yet.
 
 use std::io;
 
 use tenta_core_types::ModelShape;
+use tenta_core_types::encoding_code::{MLX_AFFINE_RESIDENT, MLX_AFFINE_SOURCE};
 use tenta_execution_artifact::{
-    ResidentFormatRecipe, ResidentMetadata, ResidentMetadataSource, STREAM_GGUF_BF16,
-    STREAM_GGUF_F32, STREAM_SCHEDULE_CLASS, STREAM_WEIGHT_ALIGNMENT, StreamFigures, StreamGateUp,
-    StreamMixerTensors, StreamResidualTensors, StreamTensor, StreamTensors,
+    AffineResident, AffineScaleEncoding, AffineSource, ResidentFormatRecipe, ResidentMetadata,
+    ResidentMetadataSource, STREAM_GGUF_BF16, STREAM_GGUF_F16, STREAM_GGUF_F32,
+    STREAM_SCHEDULE_CLASS, STREAM_WEIGHT_ALIGNMENT, StreamAffine, StreamFigures, StreamForm,
+    StreamGateUp, StreamMetadata, StreamMixerTensors, StreamPair, StreamResidualTensors,
+    StreamTensor, StreamTensors, StreamVectorRead,
 };
+use tenta_ngram::{AffineParameter, RowEncoding};
 
-use crate::dense::plane_of;
+use crate::dense::{affine_of, plane_of};
 use crate::manifest::ArenaSource;
 use crate::mixed::{Layer, MixedPlan, RoutedLayer};
 use crate::plane::{Kind, Plane};
@@ -41,12 +51,27 @@ fn invalid(message: String) -> io::Error {
 }
 
 /// Where a destination's bytes land.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StreamTarget {
     /// The weights arena, at the record's `destination_offset`, in its layout.
     Arena,
-    /// The vector arena, as `f32` values from `offset` (an index of values); `bf16` when the source stores `BF16`.
-    Vector { offset: u64, bf16: bool },
+    /// The vector arena, as `f32` values from `offset` (an index of values): the source's rows of `width` values in
+    /// `encoding`, each value as `read` turns it into what a kernel reads.
+    Vector {
+        offset: u64,
+        encoding: RowEncoding,
+        width: u64,
+        read: StreamVectorRead,
+    },
+}
+
+/// **An MLX affine matrix's scales and biases** beside its codes: each `(source, (first byte, bytes))` of the rows the
+/// destination reads, and their encoding (`F32`, `BF16` or `F16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamParameters {
+    pub scales: (u32, (u64, u64)),
+    pub biases: (u32, (u64, u64)),
+    pub encoding: u32,
 }
 
 /// **One destination**: a source (or rows of one) and where it lands.
@@ -56,10 +81,25 @@ pub struct StreamDestination {
     pub source: u32,
     /// The bytes of the source this destination reads: `(first byte, bytes)` relative to the source's start.
     pub bytes: (u64, u64),
+    /// An MLX affine matrix's scales and biases, read with its codes; `None` for every other encoding.
+    pub parameters: Option<StreamParameters>,
     pub target: StreamTarget,
     /// The record `transcode::write_resident_tensor` reads: the source's fields narrowed to [`Self::bytes`], the
     /// destination the engine's (for [`StreamTarget::Arena`]).
     pub record: ResidentMetadataSource,
+}
+
+impl StreamDestination {
+    /// `(source, (first byte, bytes))` of each part the destination reads: its codes or its one record, then an affine
+    /// matrix's scales and biases.
+    #[must_use]
+    pub fn parts(&self) -> Vec<(u32, (u64, u64))> {
+        let mut parts = vec![(self.source, self.bytes)];
+        if let Some(parameters) = &self.parameters {
+            parts.extend([parameters.scales, parameters.biases]);
+        }
+        parts
+    }
 }
 
 /// A gated residual read's arena places.
@@ -85,7 +125,7 @@ pub struct StreamLayerParts {
 }
 
 /// **A sparse-attention layer's indexer places** (ADR-0068 §9, [`crate::qsa`]): its query heads' and its raw key's
-/// products and the two norms' gains (the file's stored `1 + w`, `index_head_dim` values each in the vector arena).
+/// products and the two norms' gains (`1 + w` as a kernel reads them, `index_head_dim` values each in the vector arena).
 #[derive(Clone, Copy, Debug)]
 pub struct StreamIndex {
     pub query: Plane,
@@ -100,7 +140,8 @@ pub struct StreamNgram {
     pub layer: usize,
     pub key: Plane,
     pub value: Plane,
-    /// The convolution's taps (`table_conv_kernel x stream_width` values, tap-major as the file stores them).
+    /// The convolution's taps (`table_conv_kernel x stream_width` values, a channel's taps together, as the file stores
+    /// them).
     pub conv: u64,
     pub norm_key: u64,
     pub norm_query: u64,
@@ -111,16 +152,29 @@ pub struct StreamNgram {
 #[derive(Clone, Debug)]
 pub struct StreamParts {
     pub figures: StreamFigures,
+    /// The conventions the file's tensors follow: a kernel parameter where the two differ beyond a vector's values (the
+    /// Gated DeltaNet's value heads, tiled by llama.cpp's converter and grouped by key head in the checkpoint).
+    pub form: StreamForm,
     pub layers: Vec<StreamLayerParts>,
     pub ngram: StreamNgram,
     pub final_mix: StreamRead,
-    /// Every destination, in the metadata's source order (a source cut in parts once a part).
+    /// Every destination, in the order the plan names them (a source cut in parts once a part).
     pub destinations: Vec<StreamDestination>,
+    /// The sources no part of the plan reads, set aside as they land: the prediction block's (no pass reads it yet).
+    pub aside: Vec<u32>,
+}
+
+/// A tensor's source as the plan reads it: its index, its record and, for an MLX affine matrix, its setting.
+struct Resolved<'a> {
+    index: u32,
+    source: &'a ResidentMetadataSource,
+    affine: Option<StreamAffine>,
 }
 
 /// Builds the plan's arena as destinations are named.
 struct Placer<'a> {
     metadata: &'a ResidentMetadata,
+    form: StreamForm,
     recipes: &'a [ResidentFormatRecipe],
     kernel_stride: fn(Kind) -> usize,
     arena: u64,
@@ -128,8 +182,17 @@ struct Placer<'a> {
     destinations: Vec<StreamDestination>,
 }
 
+/// The `(first byte, bytes)` of rows `first .. last` of a source whose `rows` rows are `bytes` long together.
+fn rows_of(name: &str, bytes: u64, rows: u64, (first, last): (u64, u64)) -> io::Result<(u64, u64)> {
+    let row = bytes / rows.max(1);
+    if rows == 0 || row * rows != bytes {
+        return Err(invalid(format!("{name}'s bytes are not whole rows")));
+    }
+    Ok((first * row, (last - first) * row))
+}
+
 impl<'a> Placer<'a> {
-    fn index_of(&self, tensor: &StreamTensor) -> io::Result<(u32, &'a ResidentMetadataSource)> {
+    fn resolve(&self, tensor: &StreamTensor) -> io::Result<Resolved<'a>> {
         let metadata: &'a ResidentMetadata = self.metadata;
         let source = tensor
             .source(&metadata.sources)
@@ -140,122 +203,292 @@ impl<'a> Placer<'a> {
             .position(|candidate| std::ptr::eq(candidate, source))
             .and_then(|at| u32::try_from(at).ok())
             .ok_or_else(|| invalid(format!("{} has no index", tensor.name)))?;
-        Ok((index, source))
+        let affine = tensor
+            .affine(&metadata.sources)
+            .map_err(|refusal| invalid(refusal.to_string()))?;
+        Ok(Resolved {
+            index,
+            source,
+            affine,
+        })
     }
 
-    /// A vector's place: its values in the vector arena.
+    /// **An affine matrix's scales and biases for rows `range` of its `rows`**.
+    fn parameters(
+        &self,
+        tensor: &StreamTensor,
+        affine: &StreamAffine,
+        rows: u64,
+        range: (u64, u64),
+    ) -> io::Result<StreamParameters> {
+        let part = |at: usize| -> io::Result<(u32, (u64, u64))> {
+            let source =
+                self.metadata.sources.get(at).ok_or_else(|| {
+                    invalid(format!("{}'s parameters have no source", tensor.name))
+                })?;
+            let index =
+                u32::try_from(at).map_err(|_| invalid("a source index past 32 bits".to_owned()))?;
+            Ok((
+                index,
+                rows_of(&source.name, source.source_byte_length, rows, range)?,
+            ))
+        };
+        Ok(StreamParameters {
+            scales: part(affine.scales)?,
+            biases: part(affine.biases)?,
+            encoding: affine.parameter,
+        })
+    }
+
+    /// A vector's place: its values in the vector arena, as a kernel reads them.
     fn vector(&mut self, tensor: &StreamTensor) -> io::Result<u64> {
-        let (index, source) = self.index_of(tensor)?;
-        let bf16 = match source.source_encoding {
-            STREAM_GGUF_F32 => false,
-            STREAM_GGUF_BF16 => true,
-            other => {
-                return Err(invalid(format!(
-                    "{} is a vector stored in encoding {other}, neither F32 nor BF16",
-                    tensor.name
-                )));
+        let resolved = self.resolve(tensor)?;
+        let source = resolved.source;
+        let rows = tensor.n * tensor.outer;
+        let (encoding, width, parameters) = match &resolved.affine {
+            Some(affine) => {
+                let parameter = match affine.parameter {
+                    STREAM_GGUF_F32 => AffineParameter::F32,
+                    STREAM_GGUF_BF16 => AffineParameter::Bf16,
+                    _ => AffineParameter::F16,
+                };
+                let encoding = u8::try_from(affine.bits)
+                    .ok()
+                    .zip(u16::try_from(affine.group).ok())
+                    .and_then(|(bits, group)| RowEncoding::mlx_affine(bits, group, parameter))
+                    .ok_or_else(|| invalid(format!("{} names no MLX row", tensor.name)))?;
+                let parameters = self.parameters(tensor, affine, rows, (0, rows))?;
+                (encoding, tensor.k, Some(parameters))
+            }
+            None => {
+                let encoding = match source.source_encoding {
+                    STREAM_GGUF_F32 => RowEncoding::F32,
+                    STREAM_GGUF_BF16 => RowEncoding::Bf16,
+                    STREAM_GGUF_F16 => RowEncoding::F16,
+                    other => {
+                        return Err(invalid(format!(
+                            "{} is a vector stored in encoding {other}, none of F32, BF16, F16 or MLX affine",
+                            tensor.name
+                        )));
+                    }
+                };
+                (encoding, tensor.values(), None)
             }
         };
         let offset = self.vectors;
         self.vectors += tensor.values();
         self.destinations.push(StreamDestination {
-            source: index,
+            source: resolved.index,
             bytes: (0, source.source_byte_length),
-            target: StreamTarget::Vector { offset, bf16 },
+            parameters,
+            target: StreamTarget::Vector {
+                offset,
+                encoding,
+                width,
+                read: tensor.convention.read_under(self.form),
+            },
             record: source.clone(),
         });
         Ok(offset)
     }
 
+    /// The engine's recipe for a resolved source: its encoding's, an affine matrix's the row of its setting.
+    fn recipe(
+        &self,
+        tensor: &StreamTensor,
+        resolved: &Resolved<'_>,
+    ) -> io::Result<ResidentFormatRecipe> {
+        let encoding = resolved.source.source_encoding;
+        let found = match &resolved.affine {
+            None => self
+                .recipes
+                .iter()
+                .find(|recipe| recipe.source_encoding == encoding),
+            Some(affine) => {
+                let layout = usize::try_from(affine.group)
+                    .ok()
+                    .and_then(|group| AffineResident::new(affine.bits, group).ok())
+                    .ok_or_else(|| invalid(format!("{} names no MLX setting", tensor.name)))?;
+                self.recipes.iter().find(|recipe| {
+                    recipe.source_encoding == MLX_AFFINE_SOURCE
+                        && recipe.destination_encoding == MLX_AFFINE_RESIDENT
+                        && recipe.scale_prefix_bytes as usize == layout.header_bytes()
+                        && recipe.value_bytes as usize == layout.code_bytes()
+                })
+            }
+        };
+        found.cloned().ok_or_else(|| {
+            invalid(format!(
+                "{} is stored in encoding {encoding}{}, which this engine lays out by no recipe",
+                tensor.name,
+                resolved
+                    .affine
+                    .map(|affine| format!(" ({} bits, group {})", affine.bits, affine.group))
+                    .unwrap_or_default()
+            ))
+        })
+    }
+
     /// A matrix's rows `rows` (all of them where `None`), laid out by the engine's recipe for its encoding, as a plane.
     fn plane(&mut self, tensor: &StreamTensor, rows: Option<(u64, u64)>) -> io::Result<Plane> {
-        let (index, source) = self.index_of(tensor)?;
-        let recipe = self
-            .recipes
-            .iter()
-            .find(|recipe| recipe.source_encoding == source.source_encoding)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "{} is stored in encoding {}, which this engine lays out by no recipe",
-                    tensor.name, source.source_encoding
-                ))
-            })?;
-        let (first, last) = rows.unwrap_or((0, tensor.n * tensor.outer));
-        let (k, real) = (tensor.k, last - first);
-        let elements = u64::from(recipe.block_elements);
-        if k == 0 || !k.is_multiple_of(elements) || real == 0 {
-            return Err(invalid(format!(
-                "{}'s rows of {k} are not whole {elements}-element blocks",
-                tensor.name
-            )));
-        }
-        // a source row's bytes, from the source's own length (its encoding's blocks)
-        let all_rows = tensor.n * tensor.outer;
-        let row_bytes = source.source_byte_length / all_rows;
-        if row_bytes * all_rows != source.source_byte_length {
-            return Err(invalid(format!(
-                "{}'s bytes are not whole rows",
-                tensor.name
-            )));
-        }
-        let multiple = u64::from(recipe.row_padding_multiple.max(1));
-        // a stack of experts pads each expert's rows (each expert one plane); a matrix its rows
-        let (planes, rows_each) = if tensor.outer > 1 && rows.is_none() {
-            (tensor.outer, tensor.n)
-        } else {
-            (1, real)
-        };
-        let stored_each = rows_each.next_multiple_of(multiple);
-        if planes > 1 && stored_each != rows_each {
-            return Err(invalid(format!(
-                "{}'s experts of {rows_each} rows are not whole groups of {multiple}",
-                tensor.name
-            )));
-        }
-        let stored = stored_each * planes;
-        let steps = k / elements;
-        let length = stored * steps * u64::from(recipe.block_bytes);
+        self.stacked(&[(tensor, rows)])
+    }
+
+    /// **Records laid one after another as one plane** (a split pair the engine reads as one product: `[down | inject]`):
+    /// every part in one recipe, of one contraction, each but the last whole groups of the recipe's row padding, so the
+    /// next part's rows begin where the plane's resident layout begins a group.
+    fn stacked(&mut self, parts: &[(&StreamTensor, Option<(u64, u64)>)]) -> io::Result<Plane> {
         let offset = self.arena.next_multiple_of(STREAM_WEIGHT_ALIGNMENT);
-        self.arena = offset + length;
-        let mut record = source.clone();
-        record.source_byte_offset = source.source_byte_offset + first * row_bytes;
-        record.source_byte_length = real * row_bytes;
-        record.source_dimensions = vec![k, real];
-        record.destination_offset = offset;
-        record.destination_length = length;
-        let narrow = |value: u64| {
-            u32::try_from(value)
-                .map_err(|_| invalid(format!("{}: a width past 32 bits", tensor.name)))
+        let narrow = |name: &str, value: u64| {
+            u32::try_from(value).map_err(|_| invalid(format!("{name}: a width past 32 bits")))
         };
-        record.destination_rows = narrow(stored)?;
-        record.destination_columns = narrow(k)?;
-        // the groups a one-row product answers: the real rows' (the padding a tile pass covers is no weight a step
-        // streams; a 260-row stream read stored as 384 reads nine groups, not twelve)
-        record.destination_groups = narrow(real.div_ceil(32))?;
-        record.destination_encoding = recipe.destination_encoding;
-        record.destination_group_shift = recipe.group_shift;
-        record.destination_row_padding = narrow(stored - real)?;
-        record.destination_block_bytes = recipe.block_bytes;
-        let mut plane = plane_of(&record, self.kernel_stride)?;
-        if planes > 1 {
+        let mut cursor = offset;
+        let mut shared: Option<(ResidentFormatRecipe, u64)> = None;
+        let mut whole: Option<ResidentMetadataSource> = None;
+        let (mut stored_total, mut real_total) = (0_u64, 0_u64);
+        let mut experts = None;
+        for (at, (tensor, rows)) in parts.iter().enumerate() {
+            let resolved = self.resolve(tensor)?;
+            let recipe = self.recipe(tensor, &resolved)?;
+            match &shared {
+                Some((first, k)) if *first != recipe || *k != tensor.k => {
+                    return Err(invalid(format!(
+                        "{} is not in the layout and width of the record before it; the plan reads them as one plane",
+                        tensor.name
+                    )));
+                }
+                Some(_) => {}
+                None => shared = Some((recipe.clone(), tensor.k)),
+            }
+            let all_rows = tensor.n * tensor.outer;
+            let (first, last) = rows.unwrap_or((0, all_rows));
+            let (k, real) = (tensor.k, last - first);
+            let elements = u64::from(recipe.block_elements);
+            if k == 0 || !k.is_multiple_of(elements) || real == 0 {
+                return Err(invalid(format!(
+                    "{}'s rows of {k} are not whole {elements}-element blocks",
+                    tensor.name
+                )));
+            }
+            let source = resolved.source;
+            let bytes = rows_of(
+                &tensor.name,
+                source.source_byte_length,
+                all_rows,
+                (first, last),
+            )?;
+            let multiple = u64::from(recipe.row_padding_multiple.max(1));
+            // a stack of experts pads each expert's rows (each expert one plane); a matrix its rows
+            let (planes, rows_each) = if parts.len() == 1 && tensor.outer > 1 && rows.is_none() {
+                (tensor.outer, tensor.n)
+            } else {
+                (1, real)
+            };
+            let stored_each = rows_each.next_multiple_of(multiple);
+            if planes > 1 && stored_each != rows_each {
+                return Err(invalid(format!(
+                    "{}'s experts of {rows_each} rows are not whole groups of {multiple}",
+                    tensor.name
+                )));
+            }
+            if at + 1 < parts.len() && stored_each != rows_each {
+                return Err(invalid(format!(
+                    "{}'s {rows_each} rows are not whole groups of {multiple}; the record after it cannot begin a \
+                     group of the plane",
+                    tensor.name
+                )));
+            }
+            if planes > 1 {
+                experts = Some(rows_each);
+            }
+            let stored = stored_each * planes;
+            let length = stored * (k / elements) * u64::from(recipe.block_bytes);
+            let mut record = source.clone();
+            record.source_byte_offset = source.source_byte_offset + bytes.0;
+            record.source_byte_length = bytes.1;
+            // an affine matrix's record keeps its code words a row (what the affine setting is read from)
+            let columns = if resolved.affine.is_some() {
+                bytes.1 / real / 4
+            } else {
+                k
+            };
+            record.source_dimensions = vec![columns, real];
+            record.destination_offset = cursor;
+            record.destination_length = length;
+            record.destination_rows = narrow(&tensor.name, stored)?;
+            record.destination_columns = narrow(&tensor.name, k)?;
+            // the groups a one-row product answers: the real rows' (the padding a tile pass covers is no weight a step
+            // streams; a 260-row stream read stored as 384 reads nine groups, not twelve)
+            record.destination_groups = narrow(&tensor.name, real.div_ceil(32))?;
+            record.destination_encoding = recipe.destination_encoding;
+            record.destination_group_shift = recipe.group_shift;
+            record.destination_row_padding = narrow(&tensor.name, stored - real)?;
+            record.destination_block_bytes = recipe.block_bytes;
+            let parameters = match &resolved.affine {
+                Some(affine) => Some(self.parameters(tensor, affine, all_rows, (first, last))?),
+                None => None,
+            };
+            if whole.is_none() {
+                whole = Some(record.clone());
+            }
+            self.destinations.push(StreamDestination {
+                source: resolved.index,
+                bytes,
+                parameters,
+                target: StreamTarget::Arena,
+                record,
+            });
+            cursor += length;
+            stored_total += stored;
+            real_total += real;
+        }
+        let mut whole = whole.ok_or_else(|| invalid("a plane of no record".to_owned()))?;
+        let name = whole.name.clone();
+        self.arena = cursor;
+        whole.destination_offset = offset;
+        whole.destination_length = cursor - offset;
+        whole.destination_rows = narrow(&name, stored_total)?;
+        whole.destination_groups = narrow(&name, real_total.div_ceil(32))?;
+        whole.destination_row_padding = narrow(&name, stored_total - real_total)?;
+        let mut plane = plane_of(&whole, self.kernel_stride)?;
+        if let Some(rows_each) = experts {
             // one expert's plane; `bytes` the whole stack (the routed block reads expert `e` at `e` planes past it)
             plane.rows =
                 usize::try_from(rows_each).map_err(|_| invalid("rows past a usize".to_owned()))?;
             plane.groups = plane.rows.div_ceil(32);
         }
-        self.destinations.push(StreamDestination {
-            source: index,
-            bytes: (first * row_bytes, real * row_bytes),
-            target: StreamTarget::Arena,
-            record,
-        });
         Ok(plane)
+    }
+
+    /// **A pair the engine reads as one product**: the merged record, or the two laid one after the other.
+    fn joined(&mut self, pair: &StreamPair) -> io::Result<Plane> {
+        match pair {
+            StreamPair::Merged(merged) => self.plane(merged, None),
+            StreamPair::Split { first, second } => self.stacked(&[(first, None), (second, None)]),
+        }
+    }
+
+    /// **A pair the engine reads as two products**: the merged record's two row ranges (the first's `rows` rows, then
+    /// the rest), or the two records.
+    fn apart(&mut self, pair: &StreamPair, rows: u64) -> io::Result<(Plane, Plane)> {
+        match pair {
+            StreamPair::Merged(merged) => {
+                let all = merged.n * merged.outer;
+                Ok((
+                    self.plane(merged, Some((0, rows)))?,
+                    self.plane(merged, Some((rows, all)))?,
+                ))
+            }
+            StreamPair::Split { first, second } => {
+                Ok((self.plane(first, None)?, self.plane(second, None)?))
+            }
+        }
     }
 
     fn read(&mut self, tensors: &StreamResidualTensors) -> io::Result<StreamRead> {
         Ok(StreamRead {
             norm: self.vector(&tensors.norm)?,
-            down_inject: self.plane(&tensors.down_inject, None)?,
+            down_inject: self.joined(&tensors.down_inject)?,
             up: self.plane(&tensors.up, None)?,
         })
     }
@@ -299,17 +532,29 @@ pub fn stream_vector_values(tensors: &StreamTensors) -> u64 {
         + tensors.final_mix.norm.values()
 }
 
-/// **The mixed plan of a `qwen4exp` GGUF**: the shared tensor list placed by the engine's `recipes` (one a source
-/// encoding the engine keeps a matrix in) at its `kernel_stride`.
+/// Whether `name` is a source of a block past the decoder's `layers` (the prediction block).
+fn in_prediction_block(name: &str, layers: usize) -> bool {
+    name.strip_prefix("blk.")
+        .and_then(|rest| rest.split_once('.'))
+        .and_then(|(digits, _)| digits.parse::<usize>().ok())
+        .is_some_and(|block| block >= layers)
+}
+
+/// **The mixed plan of a routed-stream member kept as stored**: the shared tensor list, in the form the stream block
+/// records (llama.cpp's where the metadata carries no block), placed by the engine's `recipes` (one a source encoding,
+/// or an MLX affine setting, the engine keeps a matrix in) at its `kernel_stride`.
 ///
 /// # Errors
 ///
-/// `InvalidData` for metadata that is not schedule class 5's GGUF member, a tensor the list refuses (missing, in an
-/// encoding outside its own, of other dimensions), or a matrix whose encoding has no recipe here.
+/// `InvalidData` for metadata that is not schedule class 5's stored member, a tensor the list refuses (missing, in an
+/// encoding outside its own, of other dimensions), a matrix whose encoding has no recipe here, or a split pair the engine
+/// reads as one plane whose records do not stack.
+#[allow(clippy::too_many_lines)]
 pub fn stream_plan(
     metadata: &ResidentMetadata,
     recipes: &[ResidentFormatRecipe],
     kernel_stride: fn(Kind) -> usize,
+    reads: &[StreamForm],
 ) -> io::Result<MixedPlan> {
     if metadata.schedule_class != STREAM_SCHEDULE_CLASS {
         return Err(invalid(format!(
@@ -321,12 +566,24 @@ pub fn stream_plan(
     let recurrence = shape
         .recurrence
         .ok_or_else(|| invalid("a routed-stream shape names its recurrence".to_owned()))?;
-    let tensors = StreamTensors::of_sources(&shape, &metadata.sources)
+    let form = metadata
+        .routed_stream
+        .as_ref()
+        .and_then(StreamMetadata::form)
+        .unwrap_or(StreamForm::LlamaCpp);
+    if !reads.contains(&form) {
+        return Err(invalid(format!(
+            "the image stores {form:?}'s form, which this engine's kernels do not read (they read {reads:?}): the \
+             checkpoint's value heads are grouped by key head where llama.cpp's are tiled"
+        )));
+    }
+    let tensors = StreamTensors::of_sources(&shape, form, &metadata.sources)
         .and_then(|tensors| tensors.admit(&metadata.sources).map(|()| tensors))
         .map_err(|refusal| invalid(refusal.to_string()))?;
     let f = tensors.figures;
     let mut placer = Placer {
         metadata,
+        form,
         recipes,
         kernel_stride,
         arena: 0,
@@ -364,11 +621,12 @@ pub fn stream_plan(
         let mut index = None;
         match &named.mixer {
             StreamMixerTensors::Gdn(g) => {
-                let (channels, inner, heads) = (f.channels(), f.inner(), f.value_heads);
-                layer.qkv = Some(placer.plane(&g.qkv_gate, Some((0, channels)))?);
-                layer.gate = Some(placer.plane(&g.qkv_gate, Some((channels, channels + inner)))?);
-                layer.beta = Some(placer.plane(&g.beta_alpha, Some((0, heads)))?);
-                layer.alpha = Some(placer.plane(&g.beta_alpha, Some((heads, 2 * heads)))?);
+                let (qkv, gate) = placer.apart(&g.qkv_gate, f.channels())?;
+                let (beta, alpha) = placer.apart(&g.beta_alpha, f.value_heads)?;
+                layer.qkv = Some(qkv);
+                layer.gate = Some(gate);
+                layer.beta = Some(beta);
+                layer.alpha = Some(alpha);
                 layer.conv = placer.vector(&g.conv)?;
                 layer.ssm_a = placer.vector(&g.a)?;
                 layer.dt_bias = placer.vector(&g.dt_bias)?;
@@ -383,9 +641,10 @@ pub fn stream_plan(
                 layer.k_norm = placer.vector(&q.k_norm)?;
                 layer.output = Some(placer.plane(&q.out, None)?);
                 // the indexer's weights, read by the sparse attention's selection
+                let (query, key) = placer.apart(&q.index_qk, f.index_heads * f.index_width)?;
                 index = Some(StreamIndex {
-                    query: placer.plane(&q.index_q, None)?,
-                    key: placer.plane(&q.index_k, None)?,
+                    query,
+                    key,
                     query_norm: placer.vector(&q.index_q_norm)?,
                     key_norm: placer.vector(&q.index_k_norm)?,
                 });
@@ -457,22 +716,29 @@ pub fn stream_plan(
         .last()
         .map(|destination| destination.record.clone())
         .ok_or_else(|| invalid("the embedding has no destination".to_owned()))?;
-    // every source of the file is read (the table's tensor is no source)
+    // every source of the file is read (the table's tensor is no source), but the prediction block's, set aside
     let mut read = vec![false; metadata.sources.len()];
     for destination in &placer.destinations {
-        if let Some(slot) = read.get_mut(destination.source as usize) {
-            *slot = true;
+        for (source, _) in destination.parts() {
+            if let Some(slot) = read.get_mut(source as usize) {
+                *slot = true;
+            }
         }
     }
-    if let Some(unread) = metadata
-        .sources
-        .iter()
-        .zip(&read)
-        .find_map(|(source, read)| (!read).then_some(&source.name))
-    {
-        return Err(invalid(format!(
-            "{unread} is a source no part of the plan reads"
-        )));
+    let mut aside = Vec::new();
+    for (at, (source, read)) in metadata.sources.iter().zip(&read).enumerate() {
+        if *read {
+            continue;
+        }
+        if !in_prediction_block(&source.name, f.layers) {
+            return Err(invalid(format!(
+                "{} is a source no part of the plan reads",
+                source.name
+            )));
+        }
+        aside.push(
+            u32::try_from(at).map_err(|_| invalid("a source index past 32 bits".to_owned()))?,
+        );
     }
     // the arena's sources stay the metadata's (where the host writes them); the engine re-lays each as it lands
     let arena_sources: Vec<ArenaSource> = metadata
@@ -517,10 +783,12 @@ pub fn stream_plan(
         arena_sources,
         stream: Some(Box::new(StreamParts {
             figures: f,
+            form,
             layers: stream_layers,
             ngram,
             final_mix,
             destinations: placer.destinations,
+            aside,
         })),
     })
 }
@@ -532,15 +800,26 @@ pub enum StreamLanded {
     Vector { offset: u64, values: Vec<f32> },
 }
 
+/// One part a write may cover: its first byte and length in the host's arena, its destination (`None` for a source set
+/// aside) and the part's place in that destination's [`StreamDestination::parts`].
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    start: u64,
+    length: u64,
+    destination: Option<usize>,
+    part: usize,
+}
+
 /// **The file's bytes re-laid as they land**: each write the host makes at the metadata's arena offsets is copied
-/// into the destinations it covers, and a destination whose bytes are all in answers its re-laid form at once (its
-/// buffer then dropped, so a load holds at most the destinations still being written).
+/// into the destination parts it covers, and a destination whose parts are all in answers its re-laid form at once (its
+/// buffers then dropped, so a load holds at most the destinations still being written). A write to a source set aside
+/// is taken and dropped.
 #[derive(Debug)]
 pub struct StreamLanding {
     destinations: Vec<StreamDestination>,
-    /// Each destination's first byte in the host's arena, ascending; the index into `destinations`.
-    starts: Vec<(u64, usize)>,
-    buffers: Vec<Option<Vec<u8>>>,
+    /// Every part, by its first byte in the host's arena, ascending.
+    parts: Vec<Part>,
+    buffers: Vec<Vec<Option<Vec<u8>>>>,
     filled: Vec<u64>,
     landed: usize,
 }
@@ -550,30 +829,54 @@ impl StreamLanding {
     ///
     /// # Errors
     ///
-    /// `InvalidData` when a destination names a source the metadata lacks, or two destinations read one byte.
+    /// `InvalidData` when a destination names a source the metadata lacks, or two parts read one byte.
     pub fn new(parts: &StreamParts, metadata: &ResidentMetadata) -> io::Result<Self> {
-        let mut starts = Vec::with_capacity(parts.destinations.len());
-        for (at, destination) in parts.destinations.iter().enumerate() {
-            let source = metadata
+        let start_of = |source: u32, first: u64| {
+            metadata
                 .sources
-                .get(destination.source as usize)
-                .ok_or_else(|| invalid("a destination names no source".to_owned()))?;
-            starts.push((source.destination_offset + destination.bytes.0, at));
-        }
-        starts.sort_unstable();
-        for pair in starts.windows(2) {
-            if let [(start, at), (next, _)] = pair {
-                let length = parts.destinations.get(*at).map_or(0, |d| d.bytes.1);
-                if start + length > *next {
-                    return Err(invalid("two destinations read one byte".to_owned()));
-                }
+                .get(source as usize)
+                .map(|record| record.destination_offset + first)
+                .ok_or_else(|| invalid("a destination names no source".to_owned()))
+        };
+        let mut all = Vec::new();
+        let mut buffers = Vec::with_capacity(parts.destinations.len());
+        for (at, destination) in parts.destinations.iter().enumerate() {
+            let named = destination.parts();
+            for (part, (source, (first, length))) in named.iter().enumerate() {
+                all.push(Part {
+                    start: start_of(*source, *first)?,
+                    length: *length,
+                    destination: Some(at),
+                    part,
+                });
             }
+            buffers.push(vec![None; named.len()]);
+        }
+        for source in &parts.aside {
+            let length = metadata
+                .sources
+                .get(*source as usize)
+                .map(|record| record.destination_length)
+                .ok_or_else(|| invalid("a source set aside is not the metadata's".to_owned()))?;
+            all.push(Part {
+                start: start_of(*source, 0)?,
+                length,
+                destination: None,
+                part: 0,
+            });
+        }
+        all.sort_unstable_by_key(|part| part.start);
+        if all
+            .windows(2)
+            .any(|pair| matches!(pair, [left, right] if left.start + left.length > right.start))
+        {
+            return Err(invalid("two destinations read one byte".to_owned()));
         }
         let count = parts.destinations.len();
         Ok(Self {
             destinations: parts.destinations.clone(),
-            starts,
-            buffers: vec![None; count],
+            parts: all,
+            buffers,
             filled: vec![0; count],
             landed: 0,
         })
@@ -596,45 +899,62 @@ impl StreamLanding {
         let mut answered = Vec::new();
         let mut covered = 0_u64;
         let first = self
-            .starts
-            .partition_point(|(start, _)| *start <= offset)
+            .parts
+            .partition_point(|part| part.start <= offset)
             .saturating_sub(1);
-        for &(start, at) in self.starts.get(first..).unwrap_or_default() {
-            if start >= end {
+        for at in first..self.parts.len() {
+            let Some(part) = self.parts.get(at).copied() else {
+                break;
+            };
+            if part.start >= end {
                 break;
             }
-            let Some(destination) = self.destinations.get(at) else {
-                continue;
-            };
-            let length = destination.bytes.1;
-            let (from, to) = (offset.max(start), end.min(start + length));
+            let (from, to) = (offset.max(part.start), end.min(part.start + part.length));
             if from >= to {
                 continue;
             }
             covered += to - from;
+            let Some(destination) = part.destination else {
+                continue;
+            };
             let slot = self
                 .buffers
-                .get_mut(at)
+                .get_mut(destination)
+                .and_then(|parts| parts.get_mut(part.part))
                 .ok_or_else(|| invalid("a destination has no buffer".to_owned()))?;
-            let buffer = slot.get_or_insert_with(|| vec![0; length as usize]);
-            let (into, out) = ((from - start) as usize, (from - offset) as usize);
+            let buffer = slot.get_or_insert_with(|| vec![0; part.length as usize]);
+            let (into, out) = ((from - part.start) as usize, (from - offset) as usize);
             let span = (to - from) as usize;
             buffer
                 .get_mut(into..into + span)
                 .zip(bytes.get(out..out + span))
                 .map(|(into, from)| into.copy_from_slice(from))
                 .ok_or_else(|| invalid("a write lies past its destination".to_owned()))?;
+            let record = self
+                .destinations
+                .get(destination)
+                .ok_or_else(|| invalid("a part names no destination".to_owned()))?;
+            let total: u64 = record.parts().iter().map(|(_, (_, length))| length).sum();
             let filled = self
                 .filled
-                .get_mut(at)
+                .get_mut(destination)
                 .ok_or_else(|| invalid("a destination has no count".to_owned()))?;
             *filled += to - from;
-            if *filled > length {
+            if *filled > total {
                 return Err(invalid("a destination was written twice".to_owned()));
             }
-            if *filled == length {
-                let buffer = slot.take().unwrap_or_default();
-                answered.push(relay(destination, &buffer)?);
+            if *filled == total {
+                let parts: Vec<Vec<u8>> = self
+                    .buffers
+                    .get_mut(destination)
+                    .map(|parts| {
+                        parts
+                            .iter_mut()
+                            .map(|part| part.take().unwrap_or_default())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                answered.push(relay(record, &parts)?);
                 self.landed += 1;
             }
         }
@@ -648,47 +968,231 @@ impl StreamLanding {
     }
 }
 
-/// One whole destination's bytes, re-laid.
-fn relay(destination: &StreamDestination, bytes: &[u8]) -> io::Result<StreamLanded> {
+/// The affine scale encoding of a parameter source's code.
+fn scale_encoding(code: u32) -> AffineScaleEncoding {
+    match code {
+        STREAM_GGUF_F32 => AffineScaleEncoding::F32,
+        STREAM_GGUF_BF16 => AffineScaleEncoding::Bf16,
+        _ => AffineScaleEncoding::F16,
+    }
+}
+
+/// One whole destination's parts (its codes or its one record, then an affine matrix's scales and biases), re-laid.
+fn relay(destination: &StreamDestination, parts: &[Vec<u8>]) -> io::Result<StreamLanded> {
+    let record = &destination.record;
+    let part = |at: usize| {
+        parts
+            .get(at)
+            .map(Vec::as_slice)
+            .ok_or_else(|| invalid(format!("{} landed without its parts", record.name)))
+    };
     match destination.target {
         StreamTarget::Arena => {
-            let length = usize::try_from(destination.record.destination_length)
+            let length = usize::try_from(record.destination_length)
                 .map_err(|_| invalid("a destination past a usize".to_owned()))?;
             let mut out = vec![0_u8; length];
-            let written = tenta_execution_artifact::write_resident_tensor(
-                &destination.record,
-                bytes,
-                &mut out,
-            )
+            let written = match &destination.parameters {
+                Some(parameters) => {
+                    let narrow = |value: u32| {
+                        usize::try_from(value)
+                            .map_err(|_| invalid("a width past a usize".to_owned()))
+                    };
+                    tenta_execution_artifact::write_affine_resident(
+                        &AffineSource {
+                            layout: affine_of(record)?,
+                            rows: narrow(record.destination_rows)?
+                                - narrow(record.destination_row_padding)?,
+                            columns: narrow(record.destination_columns)?,
+                            words: part(0)?,
+                            scales: part(1)?,
+                            biases: part(2)?,
+                            encoding: scale_encoding(parameters.encoding),
+                        },
+                        &mut out,
+                    )
+                }
+                None => tenta_execution_artifact::write_resident_tensor(record, part(0)?, &mut out),
+            }
             .map_err(|refusal| invalid(refusal.to_string()))?;
             if written != length {
                 return Err(invalid(format!(
                     "{} re-laid {written} of {length} bytes",
-                    destination.record.name
+                    record.name
                 )));
             }
             Ok(StreamLanded::Arena {
-                offset: destination.record.destination_offset,
+                offset: record.destination_offset,
                 bytes: out,
             })
         }
-        StreamTarget::Vector { offset, bf16 } => {
-            let values = if bf16 {
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16))
-                    .collect()
-            } else {
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|word| f32::from_le_bytes(*word))
-                    .collect()
-            };
+        StreamTarget::Vector {
+            offset,
+            encoding,
+            width,
+            read,
+        } => {
+            let width =
+                usize::try_from(width).map_err(|_| invalid("a vector past a usize".to_owned()))?;
+            let row_parts = encoding
+                .row_parts(width)
+                .map_err(|error| invalid(format!("{}: {error}", record.name)))?;
+            let stored: Vec<&[u8]> = (0..row_parts.len()).map(part).collect::<io::Result<_>>()?;
+            let rows = stored
+                .first()
+                .zip(row_parts.first())
+                .map_or(0, |(bytes, row)| bytes.len() / (*row).max(1));
+            let mut values = vec![0.0_f32; rows * width];
+            let mut row = Vec::with_capacity(row_parts.iter().sum());
+            for (at, out) in values.chunks_mut(width.max(1)).enumerate() {
+                row.clear();
+                for (bytes, size) in stored.iter().zip(&row_parts) {
+                    row.extend_from_slice(bytes.get(at * size..(at + 1) * size).ok_or_else(
+                        || invalid(format!("{}'s parts are not {rows} rows", record.name)),
+                    )?);
+                }
+                encoding
+                    .decode(&row, out)
+                    .map_err(|error| invalid(format!("{}: {error}", record.name)))?;
+            }
+            for value in &mut values {
+                *value = read.apply(*value);
+            }
             Ok(StreamLanded::Vector { offset, values })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(name: &str, encoding: u32) -> ResidentMetadataSource {
+        ResidentMetadataSource {
+            name: name.to_owned(),
+            source_artifact_hash: tenta_core_types::ContentHash::new(
+                tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+                [1; 32],
+            ),
+            source_byte_offset: 0,
+            source_byte_length: 0,
+            source_dimensions: Vec::new(),
+            source_encoding: encoding,
+            source_content_hash: tenta_core_types::ContentHash::new(
+                tenta_core_types::SchemaId::new("tentaforge-model-source", 1).expect("a schema"),
+                [2; 32],
+            ),
+            destination_span: 0,
+            destination_offset: 0,
+            destination_length: 0,
+            destination_rows: 0,
+            destination_columns: 0,
+            destination_groups: 0,
+            destination_encoding: encoding,
+            destination_group_shift: 0,
+            destination_row_padding: 0,
+            destination_block_bytes: 0,
+            destination_alignment: 4_096,
+        }
+    }
+
+    fn vector(
+        encoding: RowEncoding,
+        width: u64,
+        read: StreamVectorRead,
+        parameters: Option<StreamParameters>,
+    ) -> StreamDestination {
+        StreamDestination {
+            source: 0,
+            bytes: (0, 0),
+            parameters,
+            target: StreamTarget::Vector {
+                offset: 7,
+                encoding,
+                width,
+                read,
+            },
+            record: record("v", STREAM_GGUF_F32),
+        }
+    }
+
+    fn landed(destination: &StreamDestination, parts: &[Vec<u8>]) -> Vec<f32> {
+        match relay(destination, parts).expect("relaid") {
+            StreamLanded::Vector { offset, values } => {
+                assert_eq!(offset, 7);
+                values
+            }
+            StreamLanded::Arena { .. } => panic!("a vector"),
+        }
+    }
+
+    /// **A vector lands as a kernel reads it** (ADR-0068 amendment of 2026-12-09, decision 4): a release's zero-centred
+    /// `BF16` gain `w` as `1 + w`, its `F32` `A_log` as `−exp(A_log)`, a llama.cpp file's values as stored, and a
+    /// release's one-row MLX affine gate (8 bits a group of 64, `BF16` parameters) decoded `scale · code + bias` a group.
+    ///
+    /// **Mutation caught.** The convention applied under llama.cpp's form or skipped under the checkpoint's; the scales
+    /// and biases parts swapped; a group's parameters read from the other group.
+    #[test]
+    fn vectors_land_as_a_kernel_reads_them() {
+        use tenta_execution_artifact::{StreamConvention, StreamForm};
+        let bf16 = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| ((value.to_bits() >> 16) as u16).to_le_bytes())
+                .collect()
+        };
+        let f32s = |values: &[f32]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let centred = StreamConvention::ZeroCentred.read_under(StreamForm::Checkpoint);
+        assert_eq!(centred, StreamVectorRead::PlusOne);
+        assert_eq!(
+            StreamConvention::ZeroCentred.read_under(StreamForm::LlamaCpp),
+            StreamVectorRead::AsStored
+        );
+        assert_eq!(
+            landed(
+                &vector(RowEncoding::Bf16, 3, centred, None),
+                &[bf16(&[0.5, -0.25, 0.0])]
+            ),
+            [1.5, 0.75, 1.0]
+        );
+        let decay = StreamConvention::LogDecay.read_under(StreamForm::Checkpoint);
+        let values = landed(
+            &vector(RowEncoding::F32, 2, decay, None),
+            &[f32s(&[0.0, std::f32::consts::LN_2])],
+        );
+        assert_eq!(values[0], -1.0);
+        assert!((values[1] + 2.0).abs() < 1e-6, "{values:?}");
+        assert_eq!(
+            landed(
+                &vector(RowEncoding::F32, 2, StreamVectorRead::AsStored, None),
+                &[f32s(&[-3.0, 0.5])]
+            ),
+            [-3.0, 0.5]
+        );
+        let encoding = RowEncoding::mlx_affine(8, 64, AffineParameter::Bf16).expect("a setting");
+        let codes: Vec<u8> = (0..128_u32).map(|at| (at % 251) as u8).collect();
+        let parameters = StreamParameters {
+            scales: (1, (0, 4)),
+            biases: (2, (0, 4)),
+            encoding: STREAM_GGUF_BF16,
+        };
+        let values = landed(
+            &vector(encoding, 128, StreamVectorRead::AsStored, Some(parameters)),
+            &[codes, bf16(&[0.5, 0.25]), bf16(&[-1.0, 2.0])],
+        );
+        assert_eq!(values[3], 0.5 * 3.0 - 1.0);
+        assert_eq!(values[64 + 5], 0.25 * 69.0 + 2.0);
+    }
+
+    /// **A source of the prediction block is told by its block number** past the decoder's layers.
+    #[test]
+    fn the_prediction_block_is_told_by_its_number() {
+        assert!(in_prediction_block("blk.40.nextn.eh_proj.weight", 40));
+        assert!(!in_prediction_block("blk.39.attn_q.weight", 40));
+        assert!(!in_prediction_block("output.weight", 40));
     }
 }

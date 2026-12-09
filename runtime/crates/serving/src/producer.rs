@@ -695,8 +695,8 @@ impl ManifestProducer {
         })
     }
 
-    /// **The routed-stream manifest of a llama.cpp `qwen4exp` file** (`qwen4-exp` version 2, kind 14, schedule class 5,
-    /// ADR-0068 amendment of 2026-12-08): [`crate::qwen4exp_artifact::qwen4exp_resident`]'s metadata of the admitted
+    /// **The routed-stream manifest of a `qwen4exp` member kept as stored**, a llama.cpp file or an MLX release
+    /// (`qwen4-exp` version 3, kind 14, schedule class 5, ADR-0068 amendments of 2026-12-08 and 2026-12-09): [`crate::qwen4exp_artifact::qwen4exp_resident`]'s metadata of the admitted
     /// document under `decode-routed-stream` (the binding `binding_schema` names is not the class's and is not read),
     /// every source copied as the file stores it (`Q4_K`, `Q8_0`, `BF16`, `F32`, ...), cut into leaves through the same
     /// pass every other manifest's leaves come from, then the manifest [`tenta_execution_artifact::stream_manifest`]
@@ -704,7 +704,7 @@ impl ManifestProducer {
     ///
     /// # Errors
     ///
-    /// A document that is not a `qwen4exp` file version 2 admits, or a tensor whose bytes are not the ones admission
+    /// A document that is not a `qwen4exp` member version 3 admits, or a tensor whose bytes are not the ones admission
     /// hashed.
     pub fn produce_qwen4exp(model: &AdmittedModel) -> ServingResult<ProducedManifest> {
         let schema = Self::stream_decoder_binding_schema()?;

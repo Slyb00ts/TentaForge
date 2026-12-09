@@ -53,8 +53,8 @@ use crate::kernel::Target;
 use crate::weight_fill::{EngineCut, Pull, WeightFill, WeightForm};
 use tenta_device::plugin::repr::StepSideRows;
 use tenta_execution_artifact::{
-    ResidentMetadata, ResidentMetadataSource, StreamEncoding, StreamGateUp, StreamMixerTensors,
-    StreamResidualTensors, StreamTensors,
+    ResidentMetadata, ResidentMetadataSource, StreamEncoding, StreamForm, StreamGateUp,
+    StreamMixerTensors, StreamPair, StreamResidualTensors, StreamTensor, StreamTensors,
 };
 use tenta_ngram::{NgramHash, RowEncoding};
 
@@ -945,6 +945,18 @@ fn dims(source: &ResidentMetadataSource) -> R<(u32, u32, u32)> {
     }
 }
 
+/// **The one record of a pair the engine reads merged** (llama.cpp's `hc_*_down_inject`, `attn_qkv_gate`,
+/// `ssm_beta_alpha`), or the refusal by name of a file that stores the two apart.
+fn merged(pair: &StreamPair) -> R<&StreamTensor> {
+    pair.merged().ok_or_else(|| {
+        EngineError(format!(
+            "{} and {} are two records; the stream engine reads the pair merged, as llama.cpp's converter writes it",
+            pair.tensors().first().map_or("", |tensor| tensor.name.as_str()),
+            pair.tensors().last().map_or("", |tensor| tensor.name.as_str())
+        ))
+    })
+}
+
 /// The encodings the stream profile keeps (`tenta_execution_artifact::STREAM_GGUF_*`).
 const F32: u32 = tenta_execution_artifact::STREAM_GGUF_F32;
 const BF16: u32 = tenta_execution_artifact::STREAM_GGUF_BF16;
@@ -1227,12 +1239,15 @@ impl NvidiaStreamEngine {
                 "a qwen4-exp model without its stream block".into(),
             ));
         };
-        let StreamEncoding::Gguf {
+        let StreamEncoding::Stored {
+            form: StreamForm::LlamaCpp,
             table: table_tensor,
         } = &stream_block.encoding
         else {
             return Err(EngineError(
-                "the stream engine runs a llama.cpp qwen4exp GGUF (profile version 2) only".into(),
+                "the stream engine runs a llama.cpp qwen4exp GGUF (profile version 3 in llama.cpp's form) only; an MLX \
+                 release's checkpoint form is not read here"
+                    .into(),
             ));
         };
         if table_tensor.encoding != RowEncoding::Iq4Nl {
@@ -1292,16 +1307,17 @@ impl NvidiaStreamEngine {
         };
         let (mut kv_maps, mut lane_maps, mut page_maps) = (Vec::new(), Vec::new(), Vec::new());
         // the tensors every backend reads, by name, encodings and dimensions (`tenta_execution_artifact::StreamTensors`)
-        let tensors = StreamTensors::of_sources(&metadata.shape, &metadata.sources)
-            .and_then(|tensors| tensors.admit(&metadata.sources).map(|()| tensors))
-            .map_err(|refusal| EngineError(refusal.to_string()))?;
+        let tensors =
+            StreamTensors::of_sources(&metadata.shape, StreamForm::LlamaCpp, &metadata.sources)
+                .and_then(|tensors| tensors.admit(&metadata.sources).map(|()| tensors))
+                .map_err(|refusal| EngineError(refusal.to_string()))?;
         let mut layers = Vec::with_capacity(e.layers);
         for (l, named) in tensors.layers.iter().enumerate() {
             let residual = |namer: &mut Namer<'_>, r: &StreamResidualTensors| -> R<Residual> {
                 Ok(Residual {
                     norm: namer.vector(&r.norm.name, r.norm.values())?,
                     down_inject: namer.product(
-                        &r.down_inject.name,
+                        &merged(&r.down_inject)?.name,
                         stream_width,
                         rank + branches,
                     )?,
@@ -1311,6 +1327,16 @@ impl NvidiaStreamEngine {
             let attn = residual(&mut namer, &named.attn)?;
             let mixer = match &named.mixer {
                 StreamMixerTensors::Qsa(t) if shape.is_attention(l) => {
+                    let StreamPair::Split {
+                        first: index_q,
+                        second: index_k,
+                    } = &t.index_qk
+                    else {
+                        return Err(EngineError(format!(
+                            "layer {l}'s indexer joins its query and key in one record; the stream engine reads \
+                             llama.cpp's indexer.q_proj and indexer.k_proj"
+                        )));
+                    };
                     StreamMixer::Qsa(Box::new(Qsa {
                         q: namer.q8(&t.q.name, hidden, 2 * qd)?,
                         k: namer.q8(&t.k.name, hidden, kv)?,
@@ -1321,11 +1347,11 @@ impl NvidiaStreamEngine {
                         k_pool: pool::pool_arena(card, pool[0], extent_blocks, &mut kv_maps)?,
                         v_pool: pool::pool_arena(card, pool[1], extent_blocks, &mut kv_maps)?,
                         index_q: namer.bf16(
-                            &t.index_q.name,
+                            &index_q.name,
                             hidden,
                             shape.index_heads * shape.index_width,
                         )?,
-                        index_k: namer.bf16(&t.index_k.name, hidden, shape.index_width)?,
+                        index_k: namer.bf16(&index_k.name, hidden, shape.index_width)?,
                         index_q_norm: namer
                             .vector(&t.index_q_norm.name, u64::from(shape.index_width))?,
                         index_k_norm: namer
@@ -1346,8 +1372,12 @@ impl NvidiaStreamEngine {
                 }
                 StreamMixerTensors::Gdn(t) if !shape.is_attention(l) => {
                     StreamMixer::Gdn(Box::new(Gdn {
-                        qkv_gate: namer.q8(&t.qkv_gate.name, hidden, channels + inner)?,
-                        beta_alpha: namer.bf16(&t.beta_alpha.name, hidden, 2 * e.value_heads)?,
+                        qkv_gate: namer.q8(&merged(&t.qkv_gate)?.name, hidden, channels + inner)?,
+                        beta_alpha: namer.bf16(
+                            &merged(&t.beta_alpha)?.name,
+                            hidden,
+                            2 * e.value_heads,
+                        )?,
                         conv: namer.vector(&t.conv.name, u64::from(e.taps * channels))?,
                         a: namer.vector(&t.a.name, u64::from(e.value_heads))?,
                         dt_bias: namer.vector(&t.dt_bias.name, u64::from(e.value_heads))?,
@@ -1424,7 +1454,7 @@ impl NvidiaStreamEngine {
         let m = &tensors.final_mix;
         let final_mix = Residual {
             norm: namer.vector(&m.norm.name, u64::from(stream_width))?,
-            down_inject: namer.product(&m.down_inject.name, stream_width, rank)?,
+            down_inject: namer.product(&merged(&m.down_inject)?.name, stream_width, rank)?,
             up: namer.product(&m.up.name, rank, stream_width)?,
         };
         let head = namer.q8(&tensors.head.name, hidden, e.vocabulary)?;

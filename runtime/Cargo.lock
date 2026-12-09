@@ -1013,6 +1013,7 @@ dependencies = [
  "tenta-execution-artifact",
  "tenta-ir",
  "tenta-model-runtime",
+ "tenta-ngram",
  "tenta-numerics",
  "tenta-test-models",
 ]
