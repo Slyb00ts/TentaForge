@@ -10,19 +10,18 @@
 
 use crate::driver::{Arg, DeviceBuffer};
 use crate::emitter::kernels::{
-    attention_prep, bf16_gemm, greedy_pick, kquant_gemm, q8_gemm, recurrence, stream_ngram,
-    stream_qsa, stream_residual, stream_routed,
+    attention_prep, bf16_gemm, greedy_pick, k_slices, kquant_gemm, q8_gemm, recurrence,
+    stream_ngram, stream_qsa, stream_residual, stream_routed,
 };
 use crate::engine::pass_attention::PassAttention;
 use crate::engine::{
     CUDA_POOL_BLOCK_POSITIONS, DeltaChunkInputs, EngineError, StepRow, f, fail, launch_delta_group,
 };
 
-use super::{Bf16, NvidiaStreamEngine, Q8, R, ROUTED_TILINGS, Residual, StreamMatrix, StreamMixer};
-
-/// The rows past which a pass's `BF16` products take the tiled product over rows rounded once (a prompt chunk); a
-/// decode pass's take `bf16_gemm`, which rounds in the warp. Both answer the same bits (`bf16_gemm`'s card tests).
-const TILED_BF16_FROM: u32 = 8;
+use super::{
+    Bf16, NvidiaStreamEngine, Q8, R, ROUTED_TILINGS, Residual, SLICED_DECODE_ROWS, StreamMatrix,
+    StreamMixer,
+};
 
 /// The refusal of a step row the host staged no side rows for (ABI 78).
 pub(crate) const NO_SIDE_ROWS: &str =
@@ -303,12 +302,21 @@ impl NvidiaStreamEngine {
         // the stride it is given, a row reading no block past its own position. A wide pass's rows are one seat's, so its
         // table holds one piece's rows, every piece reading it from its first row.
         let max_blocks = self.limits.max_blocks;
-        let table_blocks = rows
+        let reached = rows
             .iter()
             .map(|row| (row.position / CUDA_POOL_BLOCK_POSITIONS) as usize + 1)
             .max()
             .unwrap_or(1)
             .min(max_blocks);
+        // a decode pass reads the table at its reach (a power of two of the furthest row's blocks, at least one chunk of
+        // the indexer's row scores), the figure its graph is recorded at, so a replay and a plain step launch the same
+        // arguments and the graph is retargeted only where the reach moves (`stream::graph`)
+        let decode = pieces.is_none() && !prompt;
+        let table_blocks = if decode {
+            super::graph::decode_reach(reached, max_blocks)
+        } else {
+            reached
+        };
         let table_rows = cut
             .iter()
             .map(|piece| (piece.seats * piece.per) as usize)
@@ -322,34 +330,58 @@ impl NvidiaStreamEngine {
             }
         }
         put(&b.table, &table)?;
-        let shape = Shape {
+        let shape = PassShape {
             m: m as u32,
             seats: seats as u32,
             per: per_seat as u32,
             prompt,
             table_blocks: table_blocks as u32,
+            index_reach: decode
+                .then(|| table_blocks as u32 * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK),
             pieces: cut,
         };
-        for (index, layer) in self.layers.iter().enumerate() {
-            if index == self.shape.table_layer {
-                self.ngram(&shape)?;
-            }
-            self.read(&layer.attn, shape.m, true)?;
-            match &layer.mixer {
-                StreamMixer::Gdn(gdn) => self.gdn(gdn, &shape)?,
-                StreamMixer::Qsa(qsa) => self.qsa(qsa, &shape)?,
-            }
-            self.write(shape.m)?;
-            self.read(&layer.ffn, shape.m, true)?;
-            self.routed(&layer.routed, shape.m)?;
-            self.write(shape.m)?;
-        }
-        if how.head {
-            self.head(&shape)?;
+        // a decode pass with its head replays its recorded graph (`stream::graph`), every other pass launches directly
+        if decode && how.head {
+            self.launch_decode(&shape)?;
+        } else {
+            self.launches(&shape, how.head)?;
         }
         self.stream.synchronize().map_err(fail)?;
         self.last_per_seat = if how.head { per_seat } else { 0 };
         self.last_seats = if how.head { seats } else { 0 };
+        Ok(())
+    }
+
+    /// **A pass's launches**: every layer (the n-gram layer at the table's), then the head where `head`. Every argument is
+    /// a function of `s` and of buffers whose addresses the engine keeps for its life (the step buffers, the weights, the
+    /// pool's and the pages' reservations), and nothing is read back from the card, so a decode pass's launches are
+    /// recorded as its graph (`stream::graph`) and replayed while `s` is the same.
+    ///
+    /// **A block's write is its next read's first launch** (`stream_write_norm`: the write, then the norm of the written
+    /// stream), the mixer's output read as its product's slice planes: the same bits as the write and the norm launched
+    /// in turn. Only the write before the n-gram layer (whose gate reads the stream) runs on its own.
+    pub(super) fn launches(&self, s: &PassShape, head: bool) -> R<()> {
+        let mut written: Option<Planes<'_>> = None;
+        for (index, layer) in self.layers.iter().enumerate() {
+            if index == self.shape.table_layer {
+                if let Some(y) = written.take() {
+                    self.write(y, s.m)?;
+                }
+                self.ngram(s)?;
+            }
+            self.read(&layer.attn, s.m, true, written.take())?;
+            let y = match &layer.mixer {
+                StreamMixer::Gdn(gdn) => self.gdn(gdn, s)?,
+                StreamMixer::Qsa(qsa) => self.qsa(qsa, s)?,
+            };
+            self.read(&layer.ffn, s.m, true, Some(y))?;
+            written = Some(self.routed(&layer.routed, s.m)?);
+        }
+        if head {
+            self.head(s, written)?;
+        } else if let Some(y) = written {
+            self.write(y, s.m)?;
+        }
         Ok(())
     }
 
@@ -382,15 +414,33 @@ impl NvidiaStreamEngine {
             })
     }
 
-    /// `out = w x` over `m` rows of `Q8_0` activations.
+    /// `out = w x` over `m` rows of `Q8_0` activations, the contraction in the slices of [`k_slices::k_slices`] (the
+    /// matrix's, never the pass's): a decode pass's rows one slice a block-plane, summed in order by [`Self::sum_slices`]
+    /// (`q8_gemm_s8_g1` where the matrix takes one slice); a wider pass's the tiled product, which sums the same slices in
+    /// the block. The same bits at every row count (`k_slices`' card tests).
     fn q8(&self, w: &Q8Rows<'_>, x: [Arg<'_>; 2], out: Arg<'_>, m: u32) -> R<()> {
-        // more than one group of tokens: the tiled product, the same bits as the grouped one's (`q8_gemm`'s tests), as
-        // the main engine takes it
-        if let Some(c) = (m > 8)
-            .then(|| q8_gemm::tiled_stages_launch_config(w.k, w.n, m, self.kernels.q8_tiled_stages))
-            .flatten()
+        let planes = self.q8_planes(w, x, out, 0, m)?;
+        self.sum_slices(planes, out, w.n * m)
+    }
+
+    /// **[`Self::q8`] with its slices left in planes** for a consumer that sums them itself: a decode pass's sliced
+    /// product writes the planes to slice region `region`, every other road `out` (one slice). Answers where the
+    /// output lies.
+    fn q8_planes<'a>(
+        &'a self,
+        w: &Q8Rows<'_>,
+        x: [Arg<'_>; 2],
+        out: Arg<'a>,
+        region: usize,
+        m: u32,
+    ) -> R<Planes<'a>> {
+        let slices = k_slices::k_slices(self.target, w.k, w.n);
+        let whole = Planes::whole(out, w.n, m);
+        let [codes, scale] = x;
+        if m > SLICED_DECODE_ROWS
+            && let Some(c) =
+                q8_gemm::tiled_stages_launch_config(w.k, w.n, m, self.kernels.q8_tiled_stages)
         {
-            let [codes, scale] = x;
             self.kernels.q8_tiled.launch(
                 c.grid,
                 c.block,
@@ -404,14 +454,39 @@ impl NvidiaStreamEngine {
                     Arg::U32(w.k),
                     Arg::U32(w.n),
                     Arg::U32(m),
+                    Arg::U32(w.k / 64 / slices),
                 ],
                 Some(&self.stream),
             )?;
-            return Ok(());
+            return Ok(whole);
         }
+        if m <= SLICED_DECODE_ROWS
+            && slices > 1
+            && let Some(c) = q8_gemm::sliced_launch_config(w.k, w.n, m, 1, slices)
+        {
+            let planes = self.slice_parts(w.n, m, slices, region)?.unwrap_or(whole);
+            self.kernels.q8_sliced.launch(
+                c.grid,
+                c.block,
+                0,
+                &[
+                    w.codes,
+                    w.scales,
+                    codes,
+                    scale,
+                    planes.at,
+                    Arg::U32(w.k),
+                    Arg::U32(w.n),
+                    Arg::U32(m),
+                ],
+                Some(&self.stream),
+            )?;
+            return Ok(planes);
+        }
+        // one slice (`k_slices`: a wide product, or a contraction of no whole chunks of 64): the grouped product, the
+        // sliced one's chain whole (a decode row 4.1 against 5.4 us at 256 x 8,192 on the GB10, `k_slices`' diagnostic)
         let groups = q8_gemm::token_groups(m);
         let c = q8_gemm::gemm_launch_config(w.k, w.n, m, groups).ok_or("q8 product launch")?;
-        let [codes, scale] = x;
         self.kernels.q8_gemm[groups as usize - 1].launch(
             c.grid,
             c.block,
@@ -428,6 +503,94 @@ impl NvidiaStreamEngine {
             ],
             Some(&self.stream),
         )?;
+        Ok(whole)
+    }
+
+    /// **Where a decode product of `slices` slices writes**: the planes of slice region `region` for more than one slice
+    /// (checked against the region), `None` (the output itself) for one.
+    fn slice_parts(&self, n: u32, m: u32, slices: u32, region: usize) -> R<Option<Planes<'_>>> {
+        if slices == 1 {
+            return Ok(None);
+        }
+        let at = self
+            .buffers
+            .slice_regions
+            .get(region)
+            .ok_or("a slice region past the engine's")?;
+        let bytes = u64::from(slices) * u64::from(n) * u64::from(m) * 4;
+        if m > SLICED_DECODE_ROWS || bytes > at.len() as u64 {
+            return Err(EngineError(format!(
+                "a product's {slices} slices of {m} rows of {n} pass the slices' buffer"
+            )));
+        }
+        Ok(Some(Planes {
+            at: Arg::Ptr(at),
+            slices,
+            plane: n * m,
+        }))
+    }
+
+    /// **A decode product's slices summed** into `out` in ascending order (`sum_slices`), where it has more than one
+    /// (`count` its outputs).
+    fn sum_slices(&self, planes: Planes<'_>, out: Arg<'_>, count: u32) -> R<()> {
+        if planes.slices == 1 {
+            return Ok(());
+        }
+        let c = k_slices::sum_launch_config(count).ok_or("slices' sum launch")?;
+        self.kernels.sum_slices.launch(
+            c.grid,
+            c.block,
+            0,
+            &[planes.at, out, Arg::U32(count), Arg::U32(planes.slices)],
+            Some(&self.stream),
+        )?;
+        Ok(())
+    }
+
+    /// **Several decode products' slices summed in one launch** (`sum_slice_sets`): each set `(planes, out, cols,
+    /// stride)` of `m` rows, its planes' rows `stride` values apart; a set of one slice is the product's own output and
+    /// is left out. No launch where none is left.
+    fn sum_sets(&self, sets: &[(Planes<'_>, Arg<'_>, u32, u32)], m: u32) -> R<()> {
+        let sliced: Vec<_> = sets.iter().filter(|(p, ..)| p.slices > 1).collect();
+        if sliced.is_empty() {
+            return Ok(());
+        }
+        if sliced.len() > k_slices::SLICE_SETS {
+            return Err(EngineError(format!(
+                "{} sets of slices past one launch's {}",
+                sliced.len(),
+                k_slices::SLICE_SETS
+            )));
+        }
+        let mut args = vec![Arg::U32(m)];
+        let mut outputs = 0;
+        for at in 0..k_slices::SLICE_SETS {
+            match sliced.get(at) {
+                Some((planes, out, cols, stride)) => {
+                    outputs += m * cols;
+                    args.extend([
+                        planes.at,
+                        *out,
+                        Arg::U32(*cols),
+                        Arg::U32(*stride),
+                        Arg::U32(planes.slices),
+                        Arg::U32(planes.plane),
+                    ]);
+                }
+                None => args.extend([
+                    sliced[0].0.at,
+                    sliced[0].1,
+                    Arg::U32(0),
+                    Arg::U32(0),
+                    Arg::U32(1),
+                    Arg::U32(0),
+                ]),
+            }
+        }
+        let c = k_slices::sum_sets_launch_config(outputs).ok_or("slices' sets launch")?;
+        self.kernels
+            .sum_sets
+            .launch(c.grid, c.block, 0, &args, Some(&self.stream))?;
         Ok(())
     }
 
@@ -458,9 +621,9 @@ impl NvidiaStreamEngine {
     }
 
     /// **`x`'s rows rounded to `BF16` once for the tiled products that read them** (`round_rows_bf16` into `x_bf16`):
-    /// a pass of more than [`TILED_BF16_FROM`] rows; `None` for a decode pass, whose products round in the warp.
+    /// a pass of more than [`SLICED_DECODE_ROWS`] rows; `None` for a decode pass, whose products round in the warp.
     fn rounded(&self, x: &DeviceBuffer, k: u32, m: u32) -> R<Option<&DeviceBuffer>> {
-        if m <= TILED_BF16_FROM {
+        if m <= SLICED_DECODE_ROWS {
             return Ok(None);
         }
         let pairs = k * m / 2;
@@ -476,9 +639,11 @@ impl NvidiaStreamEngine {
         Ok(Some(out))
     }
 
-    /// `out = w x` over `m` rows of `f32` activations (`BF16` weights), or a run of its rows. `rounded`, `x`'s rows
-    /// rounded by [`Self::rounded`], takes the tiled product (`bf16_gemm_tiled`, the block the weight's rows choose):
-    /// the same bits as `bf16_gemm`'s at every row count (`bf16_gemm`'s card tests).
+    /// `out = w x` over `m` rows of `f32` activations (`BF16` weights), or a run of its rows, the contraction in the
+    /// slices of [`k_slices::k_slices`]. `rounded`, `x`'s rows rounded by [`Self::rounded`], takes the tiled product
+    /// (`bf16_gemm_tiled`, the block the weight's rows choose), which sums the slices in the block; a decode pass
+    /// `bf16_gemm_sliced`, one slice a block-plane, summed in order by [`Self::sum_slices`]: the same bits at every row
+    /// count (`k_slices`' card tests).
     fn bf16(
         &self,
         w: Arg<'_>,
@@ -488,6 +653,25 @@ impl NvidiaStreamEngine {
         out: Arg<'_>,
         m: u32,
     ) -> R<()> {
+        let planes = self.bf16_planes(w, (k, n), x, rounded, out, 0, m)?;
+        self.sum_slices(planes, out, n * m)
+    }
+
+    /// **[`Self::bf16`] with its slices left in planes** (slice region `region`) for a consumer that sums them itself;
+    /// as [`Self::q8_planes`].
+    #[allow(clippy::too_many_arguments)]
+    fn bf16_planes<'a>(
+        &'a self,
+        w: Arg<'_>,
+        (k, n): (u32, u32),
+        x: Arg<'_>,
+        rounded: Option<&DeviceBuffer>,
+        out: Arg<'a>,
+        region: usize,
+        m: u32,
+    ) -> R<Planes<'a>> {
+        let slices = k_slices::k_slices(self.target, k, n);
+        let whole = Planes::whole(out, n, m);
         if let Some(rounded) = rounded {
             let block = bf16_gemm::TiledBlock::of_rows(n);
             let c = bf16_gemm::launch_config_tiled(k, n, m, block)
@@ -507,20 +691,23 @@ impl NvidiaStreamEngine {
                     Arg::U32(k),
                     Arg::U32(n),
                     Arg::U32(m),
+                    Arg::U32(k / 64 / slices),
                 ],
                 Some(&self.stream),
             )?;
-            return Ok(());
+            return Ok(whole);
         }
-        let c = bf16_gemm::launch_config(k, n, m).map_err(|e| EngineError(format!("{e:?}")))?;
-        self.kernels.bf16_gemm.launch(
+        let c = bf16_gemm::launch_config_sliced(k, n, m, slices)
+            .map_err(|e| EngineError(format!("{e:?}")))?;
+        let planes = self.slice_parts(n, m, slices, region)?.unwrap_or(whole);
+        self.kernels.bf16_sliced.launch(
             c.grid,
             c.block,
             c.dynamic_shared_bytes,
-            &[w, x, out, Arg::U32(k), Arg::U32(n), Arg::U32(m)],
+            &[w, x, planes.at, Arg::U32(k), Arg::U32(n), Arg::U32(m)],
             Some(&self.stream),
         )?;
-        Ok(())
+        Ok(planes)
     }
 
     /// A residual product of `n`'s normed stream or the low-rank values (`x` `f32`, `codes` its `Q8_0` form).
@@ -532,21 +719,36 @@ impl NvidiaStreamEngine {
         out: &DeviceBuffer,
         m: u32,
     ) -> R<()> {
+        let planes = self.product_planes(w, x, codes, out, m)?;
+        self.sum_slices(planes, Arg::Ptr(out), w.n() * m)
+    }
+
+    /// [`Self::product`] with its slices left in slice region 0's planes for a consumer that sums them itself.
+    fn product_planes<'a>(
+        &'a self,
+        w: &StreamMatrix,
+        x: &DeviceBuffer,
+        codes: [&DeviceBuffer; 2],
+        out: &'a DeviceBuffer,
+        m: u32,
+    ) -> R<Planes<'a>> {
         match w {
-            StreamMatrix::Q8(w) => self.q8(
+            StreamMatrix::Q8(w) => self.q8_planes(
                 &w.whole(),
                 [Arg::Ptr(codes[0]), Arg::Ptr(codes[1])],
                 Arg::Ptr(out),
+                0,
                 m,
             ),
             StreamMatrix::Bf16(Bf16 { w, k, n }) => {
                 let rounded = self.rounded(x, *k, m)?;
-                self.bf16(
+                self.bf16_planes(
                     Arg::Ptr(w),
                     (*k, *n),
                     Arg::Ptr(x),
                     rounded,
                     Arg::Ptr(out),
+                    0,
                     m,
                 )
             }
@@ -555,8 +757,10 @@ impl NvidiaStreamEngine {
 
     /// **The gated residual's read** of `res` over `m` rows: the grouped norm, `[down | inject]`, the mix's
     /// activations and the write scalars (`injects`: the branches, none for the final mixer), `up`, and the block
-    /// input `x` with its `Q8_0` activations.
-    fn read(&self, res: &Residual, m: u32, injects: bool) -> R<()> {
+    /// input `x` with its `Q8_0` activations. `written`, the block before's output where its write is still to run: the
+    /// write and the norm in one launch (`stream_write_norm`). `[down | inject]`'s slices are summed by the mix's own
+    /// launch.
+    fn read(&self, res: &Residual, m: u32, injects: bool, written: Option<Planes<'_>>) -> R<()> {
         let b = &self.buffers;
         let (hidden, branches, rank) = (
             self.shape.engine.hidden,
@@ -567,17 +771,48 @@ impl NvidiaStreamEngine {
         let q8 = res.down_inject.q8();
         let c =
             stream_residual::norm_launch_config(m, branches, hidden).ok_or("stream norm launch")?;
-        let mut args = vec![Arg::Ptr(&b.stream), Arg::Ptr(&res.norm), Arg::Ptr(&b.n)];
-        if q8 {
-            args.extend([Arg::Ptr(&b.n_codes), Arg::Ptr(&b.n_scale)]);
+        let codes = [Arg::Ptr(&b.n_codes), Arg::Ptr(&b.n_scale)];
+        let codes = if q8 { &codes[..] } else { &[] };
+        match (written, &self.kernels.write_norm) {
+            (Some(y), Some(write_norm)) => {
+                let mut args = vec![
+                    Arg::Ptr(&b.stream),
+                    y.at,
+                    Arg::Ptr(&b.scalars),
+                    Arg::Ptr(&res.norm),
+                    Arg::Ptr(&b.n),
+                ];
+                args.extend_from_slice(codes);
+                args.extend([f(eps), Arg::U32(y.slices), Arg::U32(y.plane)]);
+                write_norm[usize::from(q8)].launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &args,
+                    Some(&self.stream),
+                )?;
+            }
+            (written, _) => {
+                if let Some(y) = written {
+                    self.write(y, m)?;
+                }
+                let mut args = vec![Arg::Ptr(&b.stream), Arg::Ptr(&res.norm), Arg::Ptr(&b.n)];
+                args.extend_from_slice(codes);
+                args.extend([Arg::U32(hidden), f(eps)]);
+                self.kernels.norm[usize::from(q8)].launch(
+                    c.grid,
+                    c.block,
+                    0,
+                    &args,
+                    Some(&self.stream),
+                )?;
+            }
         }
-        args.extend([Arg::U32(hidden), f(eps)]);
-        self.kernels.norm[usize::from(q8)].launch(c.grid, c.block, 0, &args, Some(&self.stream))?;
-        self.product(&res.down_inject, &b.n, [&b.n_codes, &b.n_scale], &b.di, m)?;
+        let di = self.product_planes(&res.down_inject, &b.n, [&b.n_codes, &b.n_scale], &b.di, m)?;
         let up_q8 = res.up.q8();
         let c = stream_residual::row_launch_config(m, rank, if injects { branches } else { 0 })
             .ok_or("stream mix launch")?;
-        let mut args = vec![Arg::Ptr(&b.di), Arg::Ptr(&b.low)];
+        let mut args = vec![di.at, Arg::Ptr(&b.low)];
         if up_q8 {
             args.extend([Arg::Ptr(&b.low_codes), Arg::Ptr(&b.low_scale)]);
         }
@@ -587,6 +822,8 @@ impl NvidiaStreamEngine {
             Arg::U32(if injects { branches } else { 0 }),
             Arg::U32(branches),
             Arg::U32(res.down_inject.n()),
+            Arg::U32(di.slices),
+            Arg::U32(di.plane),
         ]);
         self.kernels.mix_scalars[usize::from(up_q8)].launch(
             c.grid,
@@ -616,9 +853,11 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
-    /// **The gated residual's write**: `R_b += y s_b`.
-    fn write(&self, m: u32) -> R<()> {
+    /// **The gated residual's write on its own**: `R_b += y s_b`, `y` the block's output (its slices summed into `y`
+    /// first where it has several).
+    fn write(&self, y: Planes<'_>, m: u32) -> R<()> {
         let b = &self.buffers;
+        self.sum_slices(y, Arg::Ptr(&b.y), self.shape.engine.hidden * m)?;
         let (hidden, branches) = (self.shape.engine.hidden, self.shape.branches);
         let c = stream_residual::element_launch_config(m, hidden, branches)
             .ok_or("stream write launch")?;
@@ -640,7 +879,7 @@ impl NvidiaStreamEngine {
 
     /// **The n-gram layer**: the table rows decoded with their `Q8_0` form, `K` and `V`, the gate and its norm, and
     /// the convolution over each seat's history added to the stream.
-    fn ngram(&self, s: &Shape) -> R<()> {
+    fn ngram(&self, s: &PassShape) -> R<()> {
         let b = &self.buffers;
         let g = &self.ngram;
         let (hidden, branches) = (self.shape.engine.hidden, self.shape.branches);
@@ -725,8 +964,11 @@ impl NvidiaStreamEngine {
     }
 
     /// **A GDN mixer**: `[q k v | z]` and `[beta | alpha]`, the causal convolution, the delta rule with its sigmoid
-    /// output gate (the prompt rule over a prompt pass), and `ssm_out` into `y`.
-    fn gdn(&self, gdn: &super::Gdn, s: &Shape) -> R<()> {
+    /// output gate (the prompt rule over a prompt pass), and `ssm_out`, whose output (its slices' planes on the decode
+    /// road) the next read's write takes. A decode pass's `[beta | alpha]` is one sliced product of both halves where
+    /// the halves' slices are the whole's (each output's chain is its own 16-row tile's, so a half's bits are its own
+    /// product's), the two halves summed apart in one launch.
+    fn gdn<'a>(&'a self, gdn: &super::Gdn, s: &PassShape) -> R<Planes<'a>> {
         let b = &self.buffers;
         let e = &self.shape.engine;
         let channels = crate::engine::channels(e);
@@ -762,34 +1004,66 @@ impl NvidiaStreamEngine {
             s.m,
         )?;
         let heads = e.value_heads;
-        let beta_w = view(&gdn.beta_alpha.w, 0, heads, hidden as usize * 2)?;
-        let alpha_w = view(&gdn.beta_alpha.w, heads, heads, hidden as usize * 2)?;
-        let rounded = self.rounded(&b.x, hidden, s.m)?;
-        self.bf16(
-            Arg::View(&beta_w),
-            (hidden, heads),
-            Arg::Ptr(&b.x),
-            rounded,
-            Arg::Ptr(&b.beta),
-            s.m,
-        )?;
-        self.bf16(
-            Arg::View(&alpha_w),
-            (hidden, heads),
-            Arg::Ptr(&b.x),
-            rounded,
-            Arg::Ptr(&b.alpha),
-            s.m,
-        )?;
+        let halves = k_slices::k_slices(self.target, hidden, heads);
+        if s.m <= SLICED_DECODE_ROWS
+            && halves > 1
+            && halves == k_slices::k_slices(self.target, hidden, 2 * heads)
+        {
+            let both = self.bf16_planes(
+                Arg::Ptr(&gdn.beta_alpha.w),
+                (hidden, 2 * heads),
+                Arg::Ptr(&b.x),
+                None,
+                Arg::Ptr(&b.beta),
+                0,
+                s.m,
+            )?;
+            let region = &b.slice_regions[0];
+            let alpha_parts = region
+                .view(heads as usize * 4, region.len() - heads as usize * 4)
+                .map_err(fail)?;
+            let alpha = Planes {
+                at: Arg::View(&alpha_parts),
+                ..both
+            };
+            self.sum_sets(
+                &[
+                    (both, Arg::Ptr(&b.beta), heads, 2 * heads),
+                    (alpha, Arg::Ptr(&b.alpha), heads, 2 * heads),
+                ],
+                s.m,
+            )?;
+        } else {
+            let beta_w = view(&gdn.beta_alpha.w, 0, heads, hidden as usize * 2)?;
+            let alpha_w = view(&gdn.beta_alpha.w, heads, heads, hidden as usize * 2)?;
+            let rounded = self.rounded(&b.x, hidden, s.m)?;
+            self.bf16(
+                Arg::View(&beta_w),
+                (hidden, heads),
+                Arg::Ptr(&b.x),
+                rounded,
+                Arg::Ptr(&b.beta),
+                s.m,
+            )?;
+            self.bf16(
+                Arg::View(&alpha_w),
+                (hidden, heads),
+                Arg::Ptr(&b.x),
+                rounded,
+                Arg::Ptr(&b.alpha),
+                s.m,
+            )?;
+        }
         // the convolution and the delta rule a piece at a time, each seat's state carried from the piece before
         for piece in &s.pieces {
             self.gdn_piece(gdn, piece, s.prompt)?;
         }
         self.quantise(Arg::Ptr(&b.attended), &b.a_codes, &b.a_scale, inner, s.m)?;
-        self.q8(
+        self.q8_planes(
             &gdn.out.whole(),
             [Arg::Ptr(&b.a_codes), Arg::Ptr(&b.a_scale)],
             Arg::Ptr(&b.y),
+            0,
             s.m,
         )
     }
@@ -910,24 +1184,57 @@ impl NvidiaStreamEngine {
 
     /// **A dense QSA mixer**: the query with its gate, the key and the value; the head norms and the partial rotary
     /// with the keys and values written to the pool; the paged attention with the sigmoid gate; `attn_output` into `y`.
-    /// The products run over the whole pass; the write, the indexer and the attention a piece at a time.
-    fn qsa(&self, qsa: &super::Qsa, s: &Shape) -> R<()> {
+    /// The products run over the whole pass; the write, the indexer and the attention a piece at a time. On the decode
+    /// road the key, the value and the indexer's two products leave their slices in four regions, summed in one launch;
+    /// `attn_output`'s the next read's write takes.
+    fn qsa<'a>(&'a self, qsa: &super::Qsa, s: &PassShape) -> R<Planes<'a>> {
         let b = &self.buffers;
         let e = &self.shape.engine;
         let x = || [Arg::Ptr(&b.x_codes), Arg::Ptr(&b.x_scale)];
         self.q8(&qsa.q.whole(), x(), Arg::Ptr(&b.qfull), s.m)?;
-        self.q8(&qsa.k.whole(), x(), Arg::Ptr(&b.kproj), s.m)?;
-        self.q8(&qsa.v.whole(), x(), Arg::Ptr(&b.vproj), s.m)?;
-        self.index_products(qsa, s.m)?;
+        let k = self.q8_planes(&qsa.k.whole(), x(), Arg::Ptr(&b.kproj), 0, s.m)?;
+        let v = self.q8_planes(&qsa.v.whole(), x(), Arg::Ptr(&b.vproj), 1, s.m)?;
+        // the indexer's query heads and its one raw key
+        let rounded = self.rounded(&b.x, qsa.index_q.k, s.m)?;
+        let index_q = self.bf16_planes(
+            Arg::Ptr(&qsa.index_q.w),
+            (qsa.index_q.k, qsa.index_q.n),
+            Arg::Ptr(&b.x),
+            rounded,
+            Arg::Ptr(&b.index_q),
+            2,
+            s.m,
+        )?;
+        let index_k = self.bf16_planes(
+            Arg::Ptr(&qsa.index_k.w),
+            (qsa.index_k.k, qsa.index_k.n),
+            Arg::Ptr(&b.x),
+            rounded,
+            Arg::Ptr(&b.index_k),
+            3,
+            s.m,
+        )?;
+        let (kn, vn) = (qsa.k.n, qsa.v.n);
+        let (qn, ikn) = (qsa.index_q.n, qsa.index_k.n);
+        self.sum_sets(
+            &[
+                (k, Arg::Ptr(&b.kproj), kn, kn),
+                (v, Arg::Ptr(&b.vproj), vn, vn),
+                (index_q, Arg::Ptr(&b.index_q), qn, qn),
+                (index_k, Arg::Ptr(&b.index_k), ikn, ikn),
+            ],
+            s.m,
+        )?;
         for piece in &s.pieces {
             self.qsa_piece(qsa, s, piece)?;
         }
         let qd = e.q_heads * e.head_dim;
         self.quantise(Arg::Ptr(&b.attn_gated), &b.a_codes, &b.a_scale, qd, s.m)?;
-        self.q8(
+        self.q8_planes(
             &qsa.out.whole(),
             [Arg::Ptr(&b.a_codes), Arg::Ptr(&b.a_scale)],
             Arg::Ptr(&b.y),
+            0,
             s.m,
         )
     }
@@ -936,7 +1243,7 @@ impl NvidiaStreamEngine {
     /// selection of its rows and their attention, each the launch its own pass makes (the seat table's rows from the
     /// table's first, every row of a piece reading its own seat's).
     #[allow(clippy::too_many_lines)]
-    fn qsa_piece(&self, qsa: &super::Qsa, s: &Shape, piece: &Piece) -> R<()> {
+    fn qsa_piece(&self, qsa: &super::Qsa, s: &PassShape, piece: &Piece) -> R<()> {
         let b = &self.buffers;
         let e = &self.shape.engine;
         let rows = piece.rows();
@@ -1019,34 +1326,12 @@ impl NvidiaStreamEngine {
         Ok(())
     }
 
-    /// **The QSA indexer's products of a layer's input** over the pass's `m` rows: its query heads and its one raw key.
-    fn index_products(&self, qsa: &super::Qsa, m: u32) -> R<()> {
-        let b = &self.buffers;
-        let rounded = self.rounded(&b.x, qsa.index_q.k, m)?;
-        self.bf16(
-            Arg::Ptr(&qsa.index_q.w),
-            (qsa.index_q.k, qsa.index_q.n),
-            Arg::Ptr(&b.x),
-            rounded,
-            Arg::Ptr(&b.index_q),
-            m,
-        )?;
-        self.bf16(
-            Arg::Ptr(&qsa.index_k.w),
-            (qsa.index_k.k, qsa.index_k.n),
-            Arg::Ptr(&b.x),
-            rounded,
-            Arg::Ptr(&b.index_k),
-            m,
-        )
-    }
-
     /// **The QSA indexer of a layer over one piece of a pass** (`stream_qsa`, ADR-0068 §9): its rotated queries and the
     /// pooled keys of the blocks the piece closes, the seats' open blocks kept in their rings, every visible block's score
     /// and each row's selection in `select`, whose words a row it answers. At every length: below 2,051 positions every
     /// block is selected, so the attention is the dense one's, and a row's selection is its own alone or in a batch.
     #[allow(clippy::too_many_lines)]
-    fn index(&self, qsa: &super::Qsa, s: &Shape, piece: &Piece) -> R<u32> {
+    fn index(&self, qsa: &super::Qsa, s: &PassShape, piece: &Piece) -> R<u32> {
         let b = &self.buffers;
         let st = Some(&self.stream);
         let shape = &self.shape;
@@ -1068,13 +1353,16 @@ impl NvidiaStreamEngine {
         };
         let score_stride = narrow(shape.index_blocks(self.limits.max_blocks))?;
         let select_words = narrow(shape.select_words(self.limits.max_blocks))?;
-        // the most indexer blocks a row of the piece sees: its furthest row's
-        let most_blocks = piece
-            .firsts
-            .iter()
-            .map(|first| (first + per) / shape.index_block)
-            .max()
-            .unwrap_or(0);
+        // the most indexer blocks a row of the piece sees: its furthest row's, or a decode pass's reach (the chunks of a
+        // row's scores past its own blocks return at once, so the bits are the same)
+        let most_blocks = s.index_reach.unwrap_or_else(|| {
+            piece
+                .firsts
+                .iter()
+                .map(|first| (first + per) / shape.index_block)
+                .max()
+                .unwrap_or(0)
+        });
         let c = stream_qsa::prep_launch_config(rows).ok_or("indexer prep launch")?;
         self.kernels.index_prep.launch(
             c.grid,
@@ -1171,9 +1459,12 @@ impl NvidiaStreamEngine {
         Ok(select_words)
     }
 
-    /// **The routed feed-forward and the shared expert** over `m` rows, into `y`.
+    /// **The routed feed-forward and the shared expert** over `m` rows, into `y` (answered for the next read's write).
+    /// The shared expert's gate and up leave their slices in two regions, summed by its activations' launch
+    /// (`stream_shared_act_q8`: the sums, `silu_gate_f32` and `q8_quantize_f32` in one), and its down product's by the
+    /// combine.
     #[allow(clippy::too_many_lines)]
-    fn routed(&self, r: &super::Routed, m: u32) -> R<()> {
+    fn routed<'a>(&'a self, r: &super::Routed, m: u32) -> R<Planes<'a>> {
         let b = &self.buffers;
         let st = &self.stream;
         let hidden = self.shape.engine.hidden;
@@ -1183,9 +1474,23 @@ impl NvidiaStreamEngine {
             self.shape.expert_width,
         );
         let refusal = |e: stream_routed::RoutedShapeRefusal| EngineError(format!("{e:?}"));
-        // the router's logits over a tile of rows, then each row's rule: one answer at every row count
-        let c = stream_routed::route_logits_launch_config(m, hidden, experts).map_err(refusal)?;
-        self.kernels.route_logits.launch(
+        // the router's logits over a tile of rows (a decode pass's over the narrow blocks, the same chains), then each
+        // row's rule: one answer at every row count
+        let (c, logits) = if m <= stream_routed::LOGIT_ROW_ROWS
+            && hidden.is_multiple_of(stream_routed::LOGIT_ROW_CHUNK)
+        {
+            (
+                stream_routed::route_logits_rows_launch_config(m, hidden, experts)
+                    .map_err(refusal)?,
+                &self.kernels.route_logits_rows,
+            )
+        } else {
+            (
+                stream_routed::route_logits_launch_config(m, hidden, experts).map_err(refusal)?,
+                &self.kernels.route_logits,
+            )
+        };
+        logits.launch(
             c.grid,
             c.block,
             c.dynamic_shared_bytes,
@@ -1326,26 +1631,36 @@ impl NvidiaStreamEngine {
         let shared = self.shape.shared_width;
         let [gate_w, up_w, down_w] = &r.shared;
         let x = || [Arg::Ptr(&b.x_codes), Arg::Ptr(&b.x_scale)];
-        self.q8(&gate_w.whole(), x(), Arg::Ptr(&b.shared_gate_out), m)?;
-        self.q8(&up_w.whole(), x(), Arg::Ptr(&b.shared_up_out), m)?;
-        let n = m * shared;
-        self.kernels.silu.launch(
-            elements(n),
-            [256, 1, 1],
+        let mut gate = self.q8_planes(&gate_w.whole(), x(), Arg::Ptr(&b.shared_gate_out), 0, m)?;
+        let mut up = self.q8_planes(&up_w.whole(), x(), Arg::Ptr(&b.shared_up_out), 1, m)?;
+        if gate.slices != up.slices {
+            // the two products of one shape cut alike but where one launch was refused: each summed on its own
+            self.sum_slices(gate, Arg::Ptr(&b.shared_gate_out), m * shared)?;
+            self.sum_slices(up, Arg::Ptr(&b.shared_up_out), m * shared)?;
+            gate = Planes::whole(Arg::Ptr(&b.shared_gate_out), shared, m);
+            up = Planes::whole(Arg::Ptr(&b.shared_up_out), shared, m);
+        }
+        let c = stream_routed::shared_act_launch_config(m, shared).map_err(refusal)?;
+        self.kernels.shared_act.launch(
+            c.grid,
+            c.block,
             0,
             &[
-                Arg::Ptr(&b.shared_gate_out),
-                Arg::Ptr(&b.shared_up_out),
-                Arg::Ptr(&b.shared_act),
-                Arg::U32(n),
+                gate.at,
+                up.at,
+                Arg::Ptr(&b.a_codes),
+                Arg::Ptr(&b.a_scale),
+                Arg::U32(m * shared),
+                Arg::U32(gate.slices),
+                Arg::U32(gate.plane),
             ],
             Some(st),
         )?;
-        self.quantise(Arg::Ptr(&b.shared_act), &b.a_codes, &b.a_scale, shared, m)?;
-        self.q8(
+        let down = self.q8_planes(
             &down_w.whole(),
             [Arg::Ptr(&b.a_codes), Arg::Ptr(&b.a_scale)],
             Arg::Ptr(&b.shared_out),
+            0,
             m,
         )?;
         let c = stream_routed::combine_launch_config(m, hidden, top_k).map_err(refusal)?;
@@ -1357,22 +1672,25 @@ impl NvidiaStreamEngine {
                 Arg::Ptr(&b.expert_out),
                 Arg::Ptr(&b.slot_of),
                 Arg::Ptr(&b.route_weights),
-                Arg::Ptr(&b.shared_out),
+                down.at,
                 Arg::Ptr(&b.gate_logits),
                 Arg::Ptr(&b.y),
                 Arg::U32(hidden),
                 Arg::U32(top_k),
+                Arg::U32(down.slices),
+                Arg::U32(down.plane),
             ],
             Some(st),
         )?;
-        Ok(())
+        Ok(Planes::whole(Arg::Ptr(&b.y), hidden, m))
     }
 
     /// **The final mixer and the head** on each seat's last row: the logits of seat `s` are row `s` of `logits`.
-    fn head(&self, s: &Shape) -> R<()> {
+    /// `written`, the last block's output, written by the final read's first launch.
+    fn head(&self, s: &PassShape, written: Option<Planes<'_>>) -> R<()> {
         let b = &self.buffers;
         let hidden = self.shape.engine.hidden;
-        self.read(&self.final_mix, s.m, false)?;
+        self.read(&self.final_mix, s.m, false, written)?;
         let last = if s.per > 1 {
             let n = s.seats * hidden;
             self.kernels.gather_last.launch(
@@ -1507,6 +1825,26 @@ impl NvidiaStreamEngine {
     }
 }
 
+/// **Where a product's output lies for the launch that reads it**: `slices` planes of `plane` values from `at` (a
+/// decode product's slices, `[slices][m][n]`, summed in ascending order by their reader), one slice the output itself.
+#[derive(Clone, Copy)]
+pub(super) struct Planes<'a> {
+    at: Arg<'a>,
+    slices: u32,
+    plane: u32,
+}
+
+impl<'a> Planes<'a> {
+    /// A product's output itself, `m` rows of `n`.
+    const fn whole(at: Arg<'a>, n: u32, m: u32) -> Self {
+        Self {
+            at,
+            slices: 1,
+            plane: n * m,
+        }
+    }
+}
+
 /// Rows `[first, first + rows)` of `buffer`, `bytes_a_row` bytes a row.
 fn view(
     buffer: &DeviceBuffer,
@@ -1521,16 +1859,43 @@ fn view(
 
 /// A pass's figures.
 #[derive(Clone, Debug)]
-struct Shape {
-    m: u32,
+pub(super) struct PassShape {
+    pub(super) m: u32,
     seats: u32,
     per: u32,
     prompt: bool,
-    /// The pass's table stride: the blocks its furthest row reaches (`b.table` holds each row's seat table cut to it).
-    table_blocks: u32,
+    /// The pass's table stride: the blocks its furthest row reaches (`b.table` holds each row's seat table cut to it), a
+    /// decode pass's reach ([`super::graph::decode_reach`]).
+    pub(super) table_blocks: u32,
+    /// **A decode pass's indexer blocks a row's scores launch over**: its reach's (`table_blocks` pool blocks of four
+    /// indexer blocks each); `None` for every other pass, whose scores launch over its furthest row's.
+    index_reach: Option<u32>,
     /// The pieces the per-seat stages run a launch each over: the whole pass for a pass of whole seats, a wide pass's
     /// cut otherwise.
     pieces: Vec<Piece>,
+}
+
+impl PassShape {
+    /// **A decode pass of `m` seats of one row at reach `reach`**: what [`NvidiaStreamEngine::pass`] builds for such a
+    /// pass, a function of `m` and the reach alone (the seats' first positions are read by no decode launch), so a graph
+    /// is recorded of it ahead of any step.
+    pub(super) fn decode(m: u32, reach: u32) -> Self {
+        Self {
+            m,
+            seats: m,
+            per: 1,
+            prompt: false,
+            table_blocks: reach,
+            index_reach: Some(reach * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK),
+            pieces: vec![Piece {
+                at: 0,
+                seats: m,
+                per: 1,
+                entry: 0,
+                firsts: vec![0; m as usize],
+            }],
+        }
+    }
 }
 
 /// **One piece of a pass**: `seats` seats of `per` rows from row `at`, the seat arrays (`pages`, `starts`, `counts`)

@@ -304,6 +304,11 @@ impl StepEngine for NvidiaStreamEngine {
         self.logits_of(row)
     }
 
+    /// The decode graphs of 1 to `rows` rows recorded at the seal (`graph.rs`), at most `SLICED_DECODE_ROWS`.
+    fn record_decode_graphs(&mut self, rows: usize) -> Result<usize, EngineError> {
+        NvidiaStreamEngine::record_decode_graphs(self, rows)
+    }
+
     fn greedy_picks(&mut self, rows: usize) -> Result<Option<Vec<[u32; 4]>>, EngineError> {
         self.greedy(rows).map(Some)
     }

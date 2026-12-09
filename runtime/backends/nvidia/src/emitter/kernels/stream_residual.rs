@@ -164,6 +164,37 @@ pub(super) fn emit_q8_block(
     k.line(format!("@{first} st.global.f32 [{address}], {d};"));
 }
 
+/// Emits **the sum of a decode product's slice planes** at element `at` of `parts` (`[slices][plane]` `f32`): plane 0's
+/// value, then each later plane's added in ascending order (`add.rn`), `k_slices::sum_slices`' chain, so a kernel that
+/// reads a product's planes itself answers the bits of the summed product's (one slice: the value itself). `label` names
+/// the loop, unique in the kernel. Returns the sum's register.
+pub(super) fn emit_planes_sum(
+    k: &mut KernelBuilder,
+    parts: Reg,
+    at: Reg,
+    [slices, plane]: [Reg; 2],
+    label: &str,
+) -> Result<Reg, EmitError> {
+    let (addr, step) = (k.reg(RegClass::B64), k.reg(RegClass::B64));
+    let (acc, v) = (k.reg(RegClass::F32), k.reg(RegClass::F32));
+    let left = k.reg(RegClass::B32);
+    let last = k.reg(RegClass::Pred);
+    k.line(format!("mad.wide.u32 {addr}, {at}, 4, {parts};"));
+    k.line(format!("mul.wide.u32 {step}, {plane}, 4;"));
+    k.line(format!("ld.global.f32 {acc}, [{addr}];"));
+    k.line(format!("sub.u32 {left}, {slices}, 1;"));
+    k.label(label)?;
+    k.line(format!("setp.eq.u32 {last}, {left}, 0;"));
+    k.line(format!("@{last} bra {label}_done;"));
+    k.line(format!("add.u64 {addr}, {addr}, {step};"));
+    k.line(format!("ld.global.f32 {v}, [{addr}];"));
+    k.line(format!("add.rn.f32 {acc}, {acc}, {v};"));
+    k.line(format!("sub.u32 {left}, {left}, 1;"));
+    k.line(format!("bra {label};"));
+    k.label(&format!("{label}_done"))?;
+    Ok(acc)
+}
+
 /// The common prologue: `%tid.x`, its lane and warp.
 fn thread_ids(k: &mut KernelBuilder) -> [Reg; 3] {
     let (tid, lane, wid) = (
@@ -278,11 +309,181 @@ pub fn stream_norm_f32(target: Target, q8: bool) -> Result<PtxKernel, EmitError>
     k.finish()
 }
 
+/// The most elements a thread of [`stream_write_norm_f32`] holds (`group / 256`).
+pub const WRITE_NORM_MOST_PER_THREAD: u32 = 16;
+
+/// Builds `stream_write_norm_f32_g{group}` (`q8` false) or `stream_write_norm_q8_f32_g{group}` (true): **the gated
+/// residual's write, then the grouped norm of the written stream**, one block a (branch, row), for a `group` (the hidden
+/// width) of whole 256-element strides, at most [`WRITE_NORM_MOST_PER_THREAD`] a thread. Thread `t` holds the elements
+/// `t, t + 256, ...` of the block's branch: it writes each ([`stream_write_f32`]'s `add.rn(R, mul.rn(y, s))`, `y` the
+/// sum of the block output's `slices` planes of `plane` values in ascending order, `k_slices::sum_slices`' chain), keeps
+/// the written values and norms them in [`stream_norm_f32`]'s order (its own squares ascending from `+0`, the block's
+/// total, `(x * inverse) * w`), so every value is the bits of `sum_slices`, `stream_write_f32` and `stream_norm_f32`
+/// launched in turn. A thread's loads are issued together (one round a plane), where the plain norm walks its elements
+/// one load at a time. Parameters `stream` (read and written), `y` (`[slices][m][group]`), `scalars` (`[m][branches]`),
+/// `gain`, `n` and with `q8` `n_codes` and `n_scale` (as [`stream_norm_f32`]'s), then `eps`, `slices` and `plane`.
+/// Launch [`norm_launch_config`].
+///
+/// # Errors
+/// A `group` that is not a whole number of 256-element strides up to the bound, or a builder error.
+#[allow(clippy::too_many_lines)]
+pub fn stream_write_norm_f32(target: Target, q8: bool, group: u32) -> Result<PtxKernel, EmitError> {
+    let per = group / RESIDUAL_THREADS;
+    if group == 0 || !group.is_multiple_of(RESIDUAL_THREADS) || per > WRITE_NORM_MOST_PER_THREAD {
+        return Err(EmitError::BadOperand(
+            "stream_write_norm: a group of whole 256-element strides, at most 16",
+        ));
+    }
+    let base_name = named("stream_write_norm", q8);
+    let mut k = KernelBuilder::new(target, &format!("{base_name}_g{group}"))?;
+    k.exact_block([RESIDUAL_THREADS, 1, 1])?;
+    k.shared(32, 0);
+    for name in ["stream", "y", "scalars", "gain", "n"] {
+        k.param(name, ArgKind::Ptr)?;
+    }
+    if q8 {
+        k.param("n_codes", ArgKind::Ptr)?;
+        k.param("n_scale", ArgKind::Ptr)?;
+    }
+    k.param("eps", ArgKind::F32)?;
+    k.param("slices", ArgKind::U32)?;
+    k.param("plane", ArgKind::U32)?;
+    let (stream, y, scalars) = (
+        k.ld_param("stream")?,
+        k.ld_param("y")?,
+        k.ld_param("scalars")?,
+    );
+    let (gain, n) = (k.ld_param("gain")?, k.ld_param("n")?);
+    let codes = if q8 {
+        Some([k.ld_param("n_codes")?, k.ld_param("n_scale")?])
+    } else {
+        None
+    };
+    let (eps, slices, plane) = (
+        k.ld_param("eps")?,
+        k.ld_param("slices")?,
+        k.ld_param("plane")?,
+    );
+    let [tid, lane, wid] = thread_ids(&mut k);
+    let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
+    let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
+    let f = |k: &mut KernelBuilder| k.reg(RegClass::F32);
+    let (branch, row, branches, base, at, left, count) = (
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+        r(&mut k),
+    );
+    let (xbase, ybase, gbase, nbase, address, step) = (
+        rd(&mut k),
+        rd(&mut k),
+        rd(&mut k),
+        rd(&mut k),
+        rd(&mut k),
+        rd(&mut k),
+    );
+    let last = k.reg(RegClass::Pred);
+    k.line(format!("mov.u32 {branch}, %ctaid.x;"));
+    k.line(format!("mov.u32 {row}, %ctaid.y;"));
+    k.line(format!("mov.u32 {branches}, %nctaid.x;"));
+    k.line(format!("mov.u32 {count}, {group};"));
+    // the group's first element (row * branches + branch) * group, this thread's first `t`
+    k.line(format!("mad.lo.u32 {base}, {row}, {branches}, {branch};"));
+    k.line(format!("mul.lo.u32 {base}, {base}, {group};"));
+    k.line(format!("add.u32 {at}, {base}, {tid};"));
+    k.line(format!("mad.wide.u32 {xbase}, {at}, 4, {stream};"));
+    k.line(format!("mad.wide.u32 {nbase}, {at}, 4, {n};"));
+    k.line(format!("mad.lo.u32 {at}, {row}, {group}, {tid};"));
+    k.line(format!("mad.wide.u32 {ybase}, {at}, 4, {y};"));
+    k.line(format!("mad.lo.u32 {at}, {branch}, {group}, {tid};"));
+    k.line(format!("mad.wide.u32 {gbase}, {at}, 4, {gain};"));
+    let stride = RESIDUAL_THREADS * 4;
+    let (s, product) = (f(&mut k), f(&mut k));
+    let xs: Vec<Reg> = (0..per).map(|_| f(&mut k)).collect();
+    let ys: Vec<Reg> = (0..per).map(|_| f(&mut k)).collect();
+    let parts: Vec<Reg> = (0..per).map(|_| f(&mut k)).collect();
+    // the write's scalar, the stream's elements and the output's plane 0, all issued at once
+    k.line(format!("mad.lo.u32 {at}, {row}, {branches}, {branch};"));
+    k.line(format!("mad.wide.u32 {address}, {at}, 4, {scalars};"));
+    k.line(format!("ld.global.f32 {s}, [{address}];"));
+    for (e, (x, yv)) in xs.iter().zip(&ys).enumerate() {
+        let off = e as u32 * stride;
+        k.line(format!("ld.global.f32 {x}, [{xbase}+{off}];"));
+        k.line(format!("ld.global.f32 {yv}, [{ybase}+{off}];"));
+    }
+    // each later plane's values added in ascending order, a plane's loads issued together
+    k.line(format!("mul.wide.u32 {step}, {plane}, 4;"));
+    k.line(format!("sub.u32 {left}, {slices}, 1;"));
+    k.label("planes")?;
+    k.line(format!("setp.eq.u32 {last}, {left}, 0;"));
+    k.line(format!("@{last} bra planes_done;"));
+    k.line(format!("add.u64 {ybase}, {ybase}, {step};"));
+    for (e, p) in parts.iter().enumerate() {
+        k.line(format!(
+            "ld.global.f32 {p}, [{ybase}+{}];",
+            e as u32 * stride
+        ));
+    }
+    for (yv, p) in ys.iter().zip(&parts) {
+        k.line(format!("add.rn.f32 {yv}, {yv}, {p};"));
+    }
+    k.line(format!("sub.u32 {left}, {left}, 1;"));
+    k.line("bra planes;");
+    k.label("planes_done")?;
+    // the write, `R += y * s`
+    for (e, (x, yv)) in xs.iter().zip(&ys).enumerate() {
+        k.line(format!("mul.rn.f32 {product}, {yv}, {s};"));
+        k.line(format!("add.rn.f32 {x}, {x}, {product};"));
+        k.line(format!(
+            "st.global.f32 [{xbase}+{}], {x};",
+            e as u32 * stride
+        ));
+    }
+    // the norm of the written values, the plain norm's order
+    let (acc, sq) = (f(&mut k), f(&mut k));
+    k.line(format!("mov.b32 {acc}, 0f00000000;"));
+    for x in &xs {
+        k.line(format!("mul.rn.f32 {sq}, {x}, {x};"));
+        k.line(format!("add.rn.f32 {acc}, {acc}, {sq};"));
+    }
+    let total = emit_block_total(&mut k, acc, [lane, wid], 0);
+    let inverse = emit_inverse_rms(&mut k, total, count, eps);
+    let ws: Vec<Reg> = (0..per).map(|_| f(&mut k)).collect();
+    for (e, w) in ws.iter().enumerate() {
+        k.line(format!(
+            "ld.global.f32 {w}, [{gbase}+{}];",
+            e as u32 * stride
+        ));
+    }
+    let (normed, element) = (f(&mut k), r(&mut k));
+    for (e, (x, w)) in xs.iter().zip(&ws).enumerate() {
+        let off = e as u32 * stride;
+        k.line(format!("mul.rn.f32 {normed}, {x}, {inverse};"));
+        k.line(format!("mul.rn.f32 {normed}, {normed}, {w};"));
+        k.line(format!("st.global.f32 [{nbase}+{off}], {normed};"));
+        if let Some(codes) = codes {
+            k.line(format!("add.u32 {element}, {base}, {tid};"));
+            k.line(format!(
+                "add.u32 {element}, {element}, {};",
+                e as u32 * RESIDUAL_THREADS
+            ));
+            emit_q8_block(&mut k, normed, lane, element, codes);
+        }
+    }
+    k.line("ret;");
+    k.finish()
+}
+
 /// Builds `stream_mix_scalars_f32` (`q8` false) or `stream_mix_scalars_q8_f32` (true): **the low-rank mix's activations
 /// and the write scalars** from `[down | inject]`'s outputs, one block a row. Parameters `di` (`[m][stride]` `f32`: the
 /// `rank` down outputs, then the `injects` inject outputs), `low` (out, `[m][rank]`), with `q8` `low_codes` and
 /// `low_scale` (`up`'s `Q8_0` activations), `scalars` (out, `[m][injects]`), then `rank`, `injects` (the branches, or
-/// zero for the final mixer, which has no inject), `branches` and `stride`. `low = silu(d / branches)`,
+/// zero for the final mixer, which has no inject), `branches`, `stride`, `slices` and `plane`: `di` is the product's
+/// `slices` planes of `plane` values (a decode product's slices, `[slices][m][stride]`), each value read as their
+/// ascending sum (`k_slices::sum_slices`' chain; one slice the output itself). `low = silu(d / branches)`,
 /// `scalar = 2 sigmoid(i / branches)`. `rank` a multiple of 32, `injects` at most 256. Launch [`row_launch_config`].
 ///
 /// # Errors
@@ -298,7 +499,7 @@ pub fn stream_mix_scalars_f32(target: Target, q8: bool) -> Result<PtxKernel, Emi
         k.param("low_scale", ArgKind::Ptr)?;
     }
     k.param("scalars", ArgKind::Ptr)?;
-    for name in ["rank", "injects", "branches", "stride"] {
+    for name in ["rank", "injects", "branches", "stride", "slices", "plane"] {
         k.param(name, ArgKind::U32)?;
     }
     let (di, low) = (k.ld_param("di")?, k.ld_param("low")?);
@@ -314,6 +515,7 @@ pub fn stream_mix_scalars_f32(target: Target, q8: bool) -> Result<PtxKernel, Emi
         k.ld_param("branches")?,
         k.ld_param("stride")?,
     );
+    let planes = [k.ld_param("slices")?, k.ld_param("plane")?];
     let [tid, lane, _] = thread_ids(&mut k);
     let r = |k: &mut KernelBuilder| k.reg(RegClass::B32);
     let rd = |k: &mut KernelBuilder| k.reg(RegClass::B64);
@@ -329,9 +531,8 @@ pub fn stream_mix_scalars_f32(target: Target, q8: bool) -> Result<PtxKernel, Emi
     k.line(format!("setp.ge.u32 {more}, {i}, {rank};"));
     k.line(format!("@{more} bra low_done;"));
     k.line(format!("mad.lo.u32 {at}, {row}, {stride}, {i};"));
-    k.line(format!("mad.wide.u32 {address}, {at}, 4, {di};"));
-    k.line(format!("ld.global.f32 {v}, [{address}];"));
-    k.line(format!("div.rn.f32 {v}, {v}, {bf};"));
+    let d = emit_planes_sum(&mut k, di, at, planes, "low_planes")?;
+    k.line(format!("div.rn.f32 {v}, {d}, {bf};"));
     let s = emit_sigmoid(&mut k, v);
     k.line(format!("mul.rn.f32 {y}, {v}, {s};"));
     k.line(format!("mad.lo.u32 {element}, {row}, {rank}, {i};"));
@@ -348,9 +549,8 @@ pub fn stream_mix_scalars_f32(target: Target, q8: bool) -> Result<PtxKernel, Emi
     k.line(format!("@{more} bra done;"));
     k.line(format!("mad.lo.u32 {at}, {row}, {stride}, {rank};"));
     k.line(format!("add.u32 {at}, {at}, {tid};"));
-    k.line(format!("mad.wide.u32 {address}, {at}, 4, {di};"));
-    k.line(format!("ld.global.f32 {v}, [{address}];"));
-    k.line(format!("div.rn.f32 {v}, {v}, {bf};"));
+    let inject = emit_planes_sum(&mut k, di, at, planes, "inject_planes")?;
+    k.line(format!("div.rn.f32 {v}, {inject}, {bf};"));
     let s = emit_sigmoid(&mut k, v);
     k.line(format!("mul.rn.f32 {y}, {s}, 0f40000000;"));
     k.line(format!("mad.lo.u32 {element}, {row}, {injects}, {tid};"));
@@ -725,6 +925,7 @@ mod tests {
                     stream_norm_f32(target, q8).unwrap(),
                     stream_mix_scalars_f32(target, q8).unwrap(),
                     stream_mix_read_f32(target, q8).unwrap(),
+                    stream_write_norm_f32(target, q8, 2048).unwrap(),
                 ] {
                     assert_eq!(kernel.descriptor.bounds.exact_block, Some([256, 1, 1]));
                     assert_eq!(kernel.descriptor.name.contains("_q8_"), q8);
@@ -734,6 +935,28 @@ mod tests {
             let write = stream_write_f32(target).unwrap();
             assert_eq!(write.descriptor.args.len(), 5);
             assert!(!write.image.text().contains("fma"));
+            // the fused write's multiply and add stay apart, as the write's
+            let fused = stream_write_norm_f32(target, false, 2048).unwrap();
+            assert!(!fused.image.text().contains("fma"));
+            let names: Vec<&str> = fused
+                .descriptor
+                .args
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "stream", "y", "scalars", "gain", "n", "eps", "slices", "plane"
+                ]
+            );
+            assert_eq!(fused.descriptor.name, "stream_write_norm_f32_g2048");
+            for group in [0, 100, 2080, 4352] {
+                assert!(
+                    stream_write_norm_f32(target, true, group).is_err(),
+                    "{group}"
+                );
+            }
         }
         assert_eq!(
             stream_norm_f32(Target::Sm89, true)
@@ -749,7 +972,7 @@ mod tests {
                 .descriptor
                 .args
                 .len(),
-            7
+            9
         );
     }
 

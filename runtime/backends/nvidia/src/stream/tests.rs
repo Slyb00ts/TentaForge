@@ -472,3 +472,28 @@ fn a_wide_pass_is_no_wider_than_the_group_kernel_orders() {
     s.top_k = 8;
     assert_eq!(widest_pass_rows(&s), 512);
 }
+
+/// **A decode graph's nodes are counted as the pass launches them**: Qwen4-35B-A3B's graph of 1 to 8 rows on the GB10 is
+/// 1,284 nodes since the decode pass's readers sum their products' slices and a block's write is its next read's norm
+/// (1,734 before, the count `cuGraphGetNodes` read of each graph the card test recorded on 2026-12-09; the card test
+/// holds every recorded graph to this count): a GDN layer 30 launches (41 before), a QSA layer 37 (49), the n-gram layer
+/// 7, the final read and the head 7. A pass wider than an attention launch's rows adds a split and a combine a QSA layer.
+///
+/// **Mutation caught:** a launch dropped from or added to the count (a product's slice sum, the indexer's four launches,
+/// the write on its own before the n-gram layer, the merged `[beta | alpha]`).
+#[test]
+fn a_decode_graphs_nodes_are_what_its_capture_counted() {
+    let s = shape();
+    for m in 1..=SLICED_DECODE_ROWS {
+        assert_eq!(graph::decode_graph_nodes(&s, Target::Sm121a, m, 8), 1_284);
+    }
+    assert_eq!(
+        graph::decode_graph_nodes(&s, Target::Sm121a, 8, 4),
+        1_284 + 20
+    );
+    // the 3090's rule cuts `z` (2,048 x 4,096) in two as well, its sum one launch more a GDN layer
+    assert_eq!(
+        graph::decode_graph_nodes(&s, Target::Sm86, 1, 8),
+        1_284 + 30
+    );
+}

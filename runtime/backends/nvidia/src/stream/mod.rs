@@ -25,8 +25,12 @@
 //! manager maps in extents whole granules in every arena, and the seats' recurrent pages are records of `P` mapped as
 //! seats take them, every map a grant of the card's ledger; outside it both are allocated whole at the cut.
 //!
+//! **A decode pass replays a recorded graph** of its launches (`graph.rs`), one a row count of 1 to [`SLICED_DECODE_ROWS`],
+//! retargeted where the pass's reach moves: the same launches as the plain pass, the same bits.
+//!
 //! **What it does not do yet**: the MTP drafter and verification (F4).
 
+mod graph;
 mod pool;
 mod serve;
 pub(crate) mod step;
@@ -37,8 +41,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::driver::{Card, DeviceBuffer, Function, LoadedModule, Stream};
 use crate::emitter::kernels::{
-    attention_prep, bf16_gemm, delta_group, elementwise, greedy_pick, kquant_gemm, q8_gemm,
-    recurrence, rotary, stream_ngram, stream_qsa, stream_residual, stream_routed,
+    attention_prep, bf16_gemm, delta_group, elementwise, greedy_pick, k_slices, kquant_gemm,
+    q8_gemm, recurrence, rotary, stream_ngram, stream_qsa, stream_residual, stream_routed,
 };
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{
@@ -55,6 +59,8 @@ use tenta_execution_artifact::{
 use tenta_ngram::{NgramHash, RowEncoding};
 
 type R<T> = Result<T, EngineError>;
+
+pub(crate) use graph::graph_parts;
 
 /// The indexer's block of positions (`indexer_compress_ratio`), its query heads and their width, as its kernels
 /// (`stream_qsa`) are written for.
@@ -463,14 +469,23 @@ pub(crate) struct Kernels {
     pub(crate) q8_quant: Function,
     /// `q8_gemm_s8` for one to eight token groups (index `groups - 1`).
     pub(crate) q8_gemm: Vec<Function>,
-    /// The prompt rows' `Q8` product (`q8_gemm_s8_tiled`, staged through shared memory), the same bits as
-    /// [`Self::q8_gemm`]'s at every row count, and its ring's stages (the main engine's: four on sm_121a).
+    /// A decode pass's `Q8` product (`q8_gemm_s8_sliced_g1`), its contraction cut into the slices of
+    /// [`k_slices::k_slices`], one a block-plane, summed by [`Self::sum_slices`].
+    pub(crate) q8_sliced: Function,
+    /// The prompt rows' `Q8` product (`q8_gemm_s8_tiled_sliced`, staged through shared memory, the same slices summed in
+    /// the block), the same bits as [`Self::q8_sliced`]'s at every row count, and its ring's stages (the main engine's:
+    /// four on sm_121a).
     pub(crate) q8_tiled: Function,
     pub(crate) q8_tiled_stages: u32,
-    pub(crate) bf16_gemm: Function,
-    /// The prompt rows' `BF16` products (`bf16_gemm_tiled`, one a [`bf16_gemm::TiledBlock::ALL`] block) over rows rounded
-    /// once by `round_bf16`: the same bits as [`Self::bf16_gemm`]'s.
+    /// A decode pass's `BF16` product (`bf16_gemm_sliced`), the slices of [`k_slices::k_slices`].
+    pub(crate) bf16_sliced: Function,
+    /// The prompt rows' `BF16` products (`bf16_gemm_tiled`, one a [`bf16_gemm::TiledBlock::ALL`] block) over rows
+    /// rounded once by `round_bf16`: the same bits as [`Self::bf16_sliced`]'s.
     pub(crate) bf16_tiled: Vec<Function>,
+    /// The decode road's sum of a product's slices in ascending order (`sum_slices`).
+    pub(crate) sum_slices: Function,
+    /// The decode road's sums of up to [`k_slices::SLICE_SETS`] products' slices in one launch (`sum_slice_sets`).
+    pub(crate) sum_sets: Function,
     pub(crate) round_bf16: Function,
     /// The grouped norm, plain and with `Q8_0` codes.
     pub(crate) norm: [Function; 2],
@@ -478,6 +493,9 @@ pub(crate) struct Kernels {
     pub(crate) mix_scalars: [Function; 2],
     pub(crate) mix_read: Function,
     pub(crate) write: Function,
+    /// A block's write and its next read's norm in one launch (`stream_write_norm`), plain and with `Q8_0` codes,
+    /// where the hidden width is one the kernel holds ([`fused_write`]).
+    pub(crate) write_norm: Option<[Function; 2]>,
     pub(crate) ngram_decode: Function,
     pub(crate) ngram_gate: Function,
     pub(crate) ngram_conv: Function,
@@ -495,8 +513,10 @@ pub(crate) struct Kernels {
     pub(crate) index_scores: Function,
     pub(crate) index_scores_row: Function,
     pub(crate) index_select: Function,
-    /// The router: its logits over a tile of rows, then each row's rule (`stream_routed`).
+    /// The router: its logits over a tile of rows (a decode pass's over a warp of four columns, `route_logits_rows`: the
+    /// same bits), then each row's rule (`stream_routed`).
     pub(crate) route_logits: Function,
+    pub(crate) route_logits_rows: Function,
     pub(crate) route_rule: Function,
     pub(crate) group: Function,
     /// `stream_gate_up` and `stream_down` for each tiling of [`ROUTED_TILINGS`].
@@ -505,9 +525,33 @@ pub(crate) struct Kernels {
     pub(crate) combine: Function,
     pub(crate) kq_quant: Function,
     pub(crate) kq_silu_quant: Function,
-    pub(crate) silu: Function,
+    /// The shared expert's activations and their codes from its gate's and up's slices (`stream_shared_act_q8`).
+    pub(crate) shared_act: Function,
     pub(crate) gather_last: Function,
     pub(crate) greedy: Function,
+}
+
+/// **The most rows of a decode pass's products**: a pass of up to this many rows takes the sliced decode products
+/// (`q8_gemm_s8_sliced`, `bf16_gemm_sliced`, their slices summed by `sum_slices`), a wider one the tiled products, which sum
+/// the same slices in the block: the same bits at every row count.
+pub(crate) const SLICED_DECODE_ROWS: u32 = 8;
+
+/// **The regions of a decode pass's slice planes**: the QSA layer's key, value and the indexer's two products leave their
+/// planes at once for one sum (`sum_slice_sets`), the shared expert's gate and up for its activations' launch.
+pub(crate) const SLICE_REGIONS: usize = k_slices::SLICE_SETS;
+
+/// **Whether a block's write is its next read's norm** (`stream_write_norm`, one launch): a hidden width of whole
+/// 256-element strides, at most [`stream_residual::WRITE_NORM_MOST_PER_THREAD`] a thread; else the write launches on
+/// its own.
+pub(crate) const fn fused_write(hidden: u32) -> bool {
+    hidden > 0
+        && hidden.is_multiple_of(stream_residual::RESIDUAL_THREADS)
+        && hidden / stream_residual::RESIDUAL_THREADS <= stream_residual::WRITE_NORM_MOST_PER_THREAD
+}
+
+/// The bytes of one slice region: a decode pass's rows of [`k_slices::SLICE_PARTS_WIDTH`] partial sums.
+const fn slice_region_bytes() -> u64 {
+    SLICED_DECODE_ROWS as u64 * k_slices::SLICE_PARTS_WIDTH as u64 * 4
 }
 
 /// The tilings `stream_routed::grouped_tiling` answers, each loaded once.
@@ -559,6 +603,12 @@ pub(crate) struct Buffers {
     pub(crate) sin: DeviceBuffer,
     pub(crate) route_logits: DeviceBuffer,
     pub(crate) x_bf16: DeviceBuffer,
+    /// A decode pass's products' partial sums, one plane a slice (`[slices][m][n]`, at most [`SLICED_DECODE_ROWS`] rows
+    /// of [`k_slices::SLICE_PARTS_WIDTH`]), in [`SLICE_REGIONS`] regions so several products' planes stand until one
+    /// launch reads them all; held for [`Self::slice_regions`], which alias it.
+    pub(crate) _slice_parts: DeviceBuffer,
+    /// [`Self::slice_parts`]' regions, one a product whose planes wait for their reader.
+    pub(crate) slice_regions: Vec<DeviceBuffer>,
     pub(crate) route_ids: DeviceBuffer,
     pub(crate) route_weights: DeviceBuffer,
     pub(crate) gate_logits: DeviceBuffer,
@@ -578,7 +628,6 @@ pub(crate) struct Buffers {
     pub(crate) expert_out: DeviceBuffer,
     pub(crate) shared_gate_out: DeviceBuffer,
     pub(crate) shared_up_out: DeviceBuffer,
-    pub(crate) shared_act: DeviceBuffer,
     pub(crate) shared_out: DeviceBuffer,
     pub(crate) e: DeviceBuffer,
     pub(crate) e_codes: DeviceBuffer,
@@ -670,6 +719,8 @@ pub(crate) fn step_sizes(
         ("x", rows * hidden * 4),
         // a prompt pass's BF16 products' input rounded once, as wide as the widest (the stream's `down_inject`)
         ("x_bf16", rows * u64::from(shape.stream_width()) * 2),
+        // a decode pass's products' slices (`k_slices`), the same at every pass width, a region a product read later
+        ("slice_parts", SLICE_REGIONS as u64 * slice_region_bytes()),
         ("x_codes", rows * hidden),
         ("x_scale", rows * hidden / 32 * 4),
         ("y", rows * hidden * 4),
@@ -714,7 +765,6 @@ pub(crate) fn step_sizes(
         ("expert_out", slots * hidden * 4),
         ("shared_gate_out", rows * shared * 4),
         ("shared_up_out", rows * shared * 4),
-        ("shared_act", rows * shared * 4),
         ("shared_out", rows * hidden * 4),
         ("e", rows * table * 4),
         ("e_codes", rows * table),
@@ -1126,6 +1176,10 @@ pub struct NvidiaStreamEngine {
     pub(crate) launched_grid: std::cell::Cell<u32>,
     /// The sampled pick kernel over the logits.
     pub(crate) sampler: crate::sampled_picker::SampledPicker,
+    /// **The recorded graphs of a decode pass's launches** by its rows (`graph.rs`), each at the reach it was recorded at.
+    pub(crate) graph_set: crate::engine::graphs::DecodeGraphSet,
+    /// The most rows of a decode pass that records a graph ([`graph::decode_graph_rows`]; zero with graphs off).
+    pub(crate) graph_rows: u32,
     pub(crate) weights_held: u64,
     pub(crate) steps_held: u64,
     pub(crate) _class_accounts: Vec<tenta_cache::device_ledger::Account>,
@@ -1453,6 +1507,8 @@ impl NvidiaStreamEngine {
                 decode_grid: std::cell::Cell::new(0),
                 launched_grid: std::cell::Cell::new(0),
                 sampler,
+                graph_set: graph::decode_graph_set(graph::decode_graph_rows(&limits)),
+                graph_rows: graph::decode_graph_rows(&limits),
                 weights_held,
                 steps_held,
                 _class_accounts: class_accounts,
@@ -1515,23 +1571,22 @@ impl NvidiaStreamEngine {
         Ok(Kernels {
             q8_quant: load_kernel(card, e_(q8_gemm::q8_quantize_f32(t))?, &mut keep)?,
             q8_gemm: q8_gemm_kernels,
-            q8_tiled: if q8_tiled_stages == crate::emitter::kernels::mxfp4_gemm::TILED_STAGES {
-                load_kernel(card, e_(q8_gemm::q8_gemm_s8_tiled(t))?, &mut keep)?
-            } else {
-                load_kernel(
-                    card,
-                    e_(q8_gemm::q8_gemm_s8_tiled_stages(t, q8_tiled_stages))?,
-                    &mut keep,
-                )?
-            },
+            q8_sliced: load_kernel(card, e_(q8_gemm::q8_gemm_s8_sliced(t, 1))?, &mut keep)?,
+            q8_tiled: load_kernel(
+                card,
+                e_(q8_gemm::q8_gemm_s8_tiled_sliced(t, q8_tiled_stages))?,
+                &mut keep,
+            )?,
             q8_tiled_stages,
-            bf16_gemm: load_kernel(card, e_(bf16_gemm::bf16_gemm(t))?, &mut keep)?,
+            bf16_sliced: load_kernel(card, e_(bf16_gemm::bf16_gemm_sliced(t))?, &mut keep)?,
             bf16_tiled: bf16_gemm::TiledBlock::ALL
                 .iter()
                 .map(|block| {
                     load_kernel(card, e_(bf16_gemm::bf16_gemm_tiled(t, *block))?, &mut keep)
                 })
                 .collect::<R<Vec<_>>>()?,
+            sum_slices: load_kernel(card, e_(k_slices::sum_slices(t))?, &mut keep)?,
+            sum_sets: load_kernel(card, e_(k_slices::sum_slice_sets(t))?, &mut keep)?,
             round_bf16: load_kernel(card, e_(bf16_gemm::round_rows_bf16(t))?, &mut keep)?,
             norm: [
                 load_kernel(
@@ -1563,6 +1618,22 @@ impl NvidiaStreamEngine {
                 &mut keep,
             )?,
             write: load_kernel(card, e_(stream_residual::stream_write_f32(t))?, &mut keep)?,
+            write_norm: if fused_write(e.hidden) {
+                Some([
+                    load_kernel(
+                        card,
+                        e_(stream_residual::stream_write_norm_f32(t, false, e.hidden))?,
+                        &mut keep,
+                    )?,
+                    load_kernel(
+                        card,
+                        e_(stream_residual::stream_write_norm_f32(t, true, e.hidden))?,
+                        &mut keep,
+                    )?,
+                ])
+            } else {
+                None
+            },
             ngram_decode: load_kernel(
                 card,
                 e_(stream_ngram::ngram_iq4nl_decode_f32(t, true))?,
@@ -1638,6 +1709,11 @@ impl NvidiaStreamEngine {
                 e_(stream_routed::stream_route_logits(t, shape.experts))?,
                 &mut keep,
             )?,
+            route_logits_rows: load_kernel(
+                card,
+                e_(stream_routed::stream_route_logits_rows(t, shape.experts))?,
+                &mut keep,
+            )?,
             route_rule: load_kernel(
                 card,
                 e_(stream_routed::stream_route_rule(t, shape.experts))?,
@@ -1657,7 +1733,7 @@ impl NvidiaStreamEngine {
                 e_(kquant_gemm::kquant_silu_quantize_activations(t))?,
                 &mut keep,
             )?,
-            silu: load_kernel(card, e_(elementwise::silu_gate_f32(t))?, &mut keep)?,
+            shared_act: load_kernel(card, e_(stream_routed::stream_shared_act_q8(t))?, &mut keep)?,
             gather_last: load_kernel(card, e_(elementwise::gather_last_rows_f32(t))?, &mut keep)?,
             greedy: load_kernel(card, e_(greedy_pick::greedy_pick_f32(t))?, &mut keep)?,
             _modules: keep,
@@ -1686,6 +1762,11 @@ impl NvidiaStreamEngine {
         let positions = limits.max_blocks * CUDA_POOL_BLOCK_POSITIONS as usize;
         let (cos, sin) = rotary::rotary_table(e.rope_base, e.rotary_dim, positions);
         let words = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let slice_parts = take("slice_parts")?;
+        let region = slice_region_bytes() as usize;
+        let slice_regions = (0..SLICE_REGIONS)
+            .map(|at| slice_parts.alias(at * region, region).map_err(fail))
+            .collect::<R<Vec<_>>>()?;
         let buffers = Buffers {
             ids: take("ids")?,
             pos: take("pos")?,
@@ -1729,6 +1810,8 @@ impl NvidiaStreamEngine {
             sin: take("sin")?,
             route_logits: take("route_logits")?,
             x_bf16: take("x_bf16")?,
+            _slice_parts: slice_parts,
+            slice_regions,
             route_ids: take("route_ids")?,
             route_weights: take("route_weights")?,
             gate_logits: take("gate_logits")?,
@@ -1748,7 +1831,6 @@ impl NvidiaStreamEngine {
             expert_out: take("expert_out")?,
             shared_gate_out: take("shared_gate_out")?,
             shared_up_out: take("shared_up_out")?,
-            shared_act: take("shared_act")?,
             shared_out: take("shared_out")?,
             e: take("e")?,
             e_codes: take("e_codes")?,

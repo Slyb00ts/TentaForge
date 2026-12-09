@@ -1871,6 +1871,11 @@ fn stream_working_parts(
         ))
         .filter(|bytes| *bytes > 0),
     );
+    // the decode graphs the seal records, one a row count (`stream::graph`)
+    let target = query
+        .compute_capability
+        .and_then(|capability| crate::engine::target_of_capability(capability).ok());
+    parts.graphs = crate::stream::graph_parts(&stream, &limits, target);
     if let Some(beside) = &query.beside {
         parts.device_weights = crate::engine::weights_on_card_bytes(
             &beside.manifest.profile.name,

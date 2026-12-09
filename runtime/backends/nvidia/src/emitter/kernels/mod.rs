@@ -44,6 +44,7 @@ pub mod graph_conv_mma;
 pub mod graph_program;
 pub mod greedy_pick;
 pub mod imrope;
+pub mod k_slices;
 pub mod kquant_gemm;
 pub mod kv_e4m3;
 pub mod mxfp4_gemm;

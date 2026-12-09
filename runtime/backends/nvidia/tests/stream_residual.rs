@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use tenta_backend_nvidia::driver::{Arg, Card, DeviceBuffer, Driver, Function};
 use tenta_backend_nvidia::emitter::PtxKernel;
+use tenta_backend_nvidia::emitter::kernels::k_slices::{sum_launch_config, sum_slices};
 use tenta_backend_nvidia::emitter::kernels::recurrence::NO_SEAT;
 use tenta_backend_nvidia::emitter::kernels::stream_ngram::{
     conv_launch_config, decode_launch_config, gate_launch_config, iq4nl_decode_reference,
@@ -23,7 +24,8 @@ use tenta_backend_nvidia::emitter::kernels::stream_ngram::{
 use tenta_backend_nvidia::emitter::kernels::stream_residual::{
     element_launch_config, mix_read_reference, mix_scalars_reference, norm_launch_config,
     q8_block_reference, row_launch_config, stream_mix_read_f32, stream_mix_scalars_f32,
-    stream_norm_f32, stream_norm_reference, stream_write_f32, stream_write_reference,
+    stream_norm_f32, stream_norm_reference, stream_write_f32, stream_write_norm_f32,
+    stream_write_reference,
 };
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 
@@ -212,6 +214,8 @@ fn run_residual(
             Arg::U32(BRANCHES as u32),
             Arg::U32(BRANCHES as u32),
             Arg::U32(DI_STRIDE as u32),
+            Arg::U32(1),
+            Arg::U32((rows * DI_STRIDE) as u32),
         ],
     );
     let upb = up_f32(card, up);
@@ -575,5 +579,263 @@ fn the_ngram_kernels_answer_their_definitions_and_a_row_alone() {
     same_bits(&history_rows, &got_history, "the histories, row by row");
     println!(
         "{target:?}: the IQ4_NL decode is tenta_ngram's, the gate and the convolution their definitions'; rows alone and runs cut into rows are the batch's bits"
+    );
+}
+
+/// The fused road's inputs and outputs of one case: the stream after the write, `n`, its codes and scales, `low`, its
+/// codes and the scalars.
+struct Fused {
+    written: Vec<f32>,
+    n: Vec<f32>,
+    n_codes: Vec<u8>,
+    n_scales: Vec<f32>,
+    low: Vec<f32>,
+    low_codes: Vec<u8>,
+    scalars: Vec<f32>,
+}
+
+/// The rows `rows` of `planes` (`slices` planes of `rows_all` rows of `width`) as planes of those rows alone.
+fn planes_of_rows(
+    planes: &[f32],
+    slices: usize,
+    rows_all: usize,
+    width: usize,
+    rows: std::ops::Range<usize>,
+) -> Vec<f32> {
+    let mut out = Vec::new();
+    for s in 0..slices {
+        let plane = &planes[s * rows_all * width..(s + 1) * rows_all * width];
+        out.extend_from_slice(&plane[rows.start * width..rows.end * width]);
+    }
+    out
+}
+
+/// **The write and the norm, or the mix over a product's slices**, on `rows` rows: `fused` the decode road's launches
+/// (`stream_write_norm` over `y`'s planes, the mix reading `[down | inject]`'s planes), else the launches they replace
+/// (`sum_slices` of each product's planes, `stream_write_f32`, `stream_norm_f32`, the mix over the summed output).
+#[allow(clippy::too_many_arguments)]
+fn run_fused(
+    card: &Arc<Card>,
+    target: Target,
+    q8: bool,
+    fused: bool,
+    (stream, gain, scalars): (&[f32], &[f32], &[f32]),
+    (y_planes, di_planes): (&[f32], &[f32]),
+    slices: usize,
+    rows: usize,
+) -> Fused {
+    let m = rows as u32;
+    let sum = function(card, &sum_slices(target).unwrap());
+    let summed = |planes: &DeviceBuffer, count: usize| -> DeviceBuffer {
+        let out = card.alloc(4 * count).expect("sum");
+        let c = sum_launch_config(count as u32).unwrap();
+        launch(
+            &sum,
+            c,
+            &[
+                Arg::Ptr(planes),
+                Arg::Ptr(&out),
+                Arg::U32(count as u32),
+                Arg::U32(slices as u32),
+            ],
+        );
+        out
+    };
+    let (sb, gb, scb) = (
+        up_f32(card, stream),
+        up_f32(card, gain),
+        up_f32(card, scalars),
+    );
+    let nb = card.alloc(4 * rows * WIDTH).expect("n");
+    let ncb = card.alloc(rows * WIDTH).expect("n codes");
+    let nsb = card.alloc(4 * rows * WIDTH / 32).expect("n scales");
+    let yp = up_f32(card, y_planes);
+    let norm_config = norm_launch_config(m, BRANCHES as u32, HIDDEN as u32).unwrap();
+    let code_args: Vec<Arg<'_>> = if q8 {
+        vec![Arg::Ptr(&ncb), Arg::Ptr(&nsb)]
+    } else {
+        Vec::new()
+    };
+    if fused {
+        let f = function(
+            card,
+            &stream_write_norm_f32(target, q8, HIDDEN as u32).unwrap(),
+        );
+        let mut args = vec![
+            Arg::Ptr(&sb),
+            Arg::Ptr(&yp),
+            Arg::Ptr(&scb),
+            Arg::Ptr(&gb),
+            Arg::Ptr(&nb),
+        ];
+        args.extend(code_args.iter().copied());
+        args.extend([
+            Arg::U32(EPS.to_bits()),
+            Arg::U32(slices as u32),
+            Arg::U32((rows * HIDDEN) as u32),
+        ]);
+        launch(&f, norm_config, &args);
+    } else {
+        let y = if slices > 1 {
+            summed(&yp, rows * HIDDEN)
+        } else {
+            up_f32(card, y_planes)
+        };
+        let write = function(card, &stream_write_f32(target).unwrap());
+        launch(
+            &write,
+            element_launch_config(m, HIDDEN as u32, BRANCHES as u32).unwrap(),
+            &[
+                Arg::Ptr(&sb),
+                Arg::Ptr(&y),
+                Arg::Ptr(&scb),
+                Arg::U32(HIDDEN as u32),
+                Arg::U32(BRANCHES as u32),
+            ],
+        );
+        let norm = function(card, &stream_norm_f32(target, q8).unwrap());
+        let mut args = vec![Arg::Ptr(&sb), Arg::Ptr(&gb), Arg::Ptr(&nb)];
+        args.extend(code_args.iter().copied());
+        args.extend([Arg::U32(HIDDEN as u32), Arg::U32(EPS.to_bits())]);
+        launch(&norm, norm_config, &args);
+    }
+    let dp = up_f32(card, di_planes);
+    let di = if !fused && slices > 1 {
+        summed(&dp, rows * DI_STRIDE)
+    } else {
+        up_f32(card, di_planes)
+    };
+    let (di_slices, di_plane) = if fused {
+        (slices as u32, (rows * DI_STRIDE) as u32)
+    } else {
+        (1, (rows * DI_STRIDE) as u32)
+    };
+    let lowb = card.alloc(4 * rows * RANK).expect("low");
+    let lcb = card.alloc(rows * RANK).expect("low codes");
+    let lsb = card.alloc(4 * rows * RANK / 32).expect("low scales");
+    let outs = card.alloc(4 * rows * BRANCHES).expect("scalars");
+    let mix = function(card, &stream_mix_scalars_f32(target, true).unwrap());
+    launch(
+        &mix,
+        row_launch_config(m, RANK as u32, BRANCHES as u32).unwrap(),
+        &[
+            Arg::Ptr(if fused { &dp } else { &di }),
+            Arg::Ptr(&lowb),
+            Arg::Ptr(&lcb),
+            Arg::Ptr(&lsb),
+            Arg::Ptr(&outs),
+            Arg::U32(RANK as u32),
+            Arg::U32(BRANCHES as u32),
+            Arg::U32(BRANCHES as u32),
+            Arg::U32(DI_STRIDE as u32),
+            Arg::U32(di_slices),
+            Arg::U32(di_plane),
+        ],
+    );
+    Fused {
+        written: down_f32(card, &sb, rows * WIDTH),
+        n: down_f32(card, &nb, rows * WIDTH),
+        n_codes: if q8 {
+            down_bytes(card, &ncb, rows * WIDTH)
+        } else {
+            Vec::new()
+        },
+        n_scales: if q8 {
+            down_f32(card, &nsb, rows * WIDTH / 32)
+        } else {
+            Vec::new()
+        },
+        low: down_f32(card, &lowb, rows * RANK),
+        low_codes: down_bytes(card, &lcb, rows * RANK),
+        scalars: down_f32(card, &outs, rows * BRANCHES),
+    }
+}
+
+fn same_fused(got: &Fused, want: &Fused, what: &str) {
+    same_bits(
+        &got.written,
+        &want.written,
+        &format!("{what}: the written stream"),
+    );
+    same_bits(&got.n, &want.n, &format!("{what}: n"));
+    assert_eq!(got.n_codes, want.n_codes, "{what}: n codes");
+    same_scales(&got.n_scales, &want.n_scales, &format!("{what}: n"));
+    same_bits(&got.low, &want.low, &format!("{what}: low"));
+    assert_eq!(got.low_codes, want.low_codes, "{what}: low codes");
+    same_bits(&got.scalars, &want.scalars, &format!("{what}: scalars"));
+}
+
+/// **The decode road's fused residual launches are the unfused chain's bits, alone and in a batch** (ignored: a card;
+/// TF-P02-140, the Stream engine's decode fusion).
+///
+/// `stream_write_norm` (plain and with `Q8_0` codes) over a block output given as 1, 2 and 16 slice planes against
+/// `sum_slices`, `stream_write_f32` and `stream_norm_f32` launched in turn; the mix reading `[down | inject]`'s 1, 2 and
+/// 16 planes (272 values a row) against `sum_slices` and the mix over the sum: every written stream value, `n`, code,
+/// scale, `low` and scalar the same bits, over five rows, and each of rows 0, 2 and 4 alone the batch's bits.
+///
+/// **Mutation caught.** The fused write's multiply and add fused into one `fma`, the planes summed from the last or
+/// with another plane stride, the write's scalar read from another branch or row, the norm reading the stream before the
+/// write lands, the mix's inject read from plane 0 only.
+#[test]
+#[ignore = "a card"]
+fn the_fused_residual_launches_are_the_unfused_chains_bits() {
+    let (card, target) = open();
+    let stream = values(ROWS * WIDTH, 31, 8.0);
+    let gain: Vec<f32> = values(WIDTH, 37, 0.3).iter().map(|w| 1.0 + w).collect();
+    let scalars = values(ROWS * BRANCHES, 41, 3.0);
+    for slices in [1_usize, 2, 16] {
+        let y_planes = values(slices * ROWS * HIDDEN, 43 + slices as u32, 4.0);
+        let di_planes = values(slices * ROWS * DI_STRIDE, 47 + slices as u32, 12.0);
+        for q8 in [false, true] {
+            let inputs = (&stream[..], &gain[..], &scalars[..]);
+            let planes = (&y_planes[..], &di_planes[..]);
+            let fused = run_fused(&card, target, q8, true, inputs, planes, slices, ROWS);
+            let chain = run_fused(&card, target, q8, false, inputs, planes, slices, ROWS);
+            same_fused(&fused, &chain, &format!("{slices} slices, q8 {q8}"));
+            for row in [0, 2, ROWS - 1] {
+                let r = |v: &[f32], w: usize| v[row * w..(row + 1) * w].to_vec();
+                let y_row = planes_of_rows(&y_planes, slices, ROWS, HIDDEN, row..row + 1);
+                let di_row = planes_of_rows(&di_planes, slices, ROWS, DI_STRIDE, row..row + 1);
+                let alone = run_fused(
+                    &card,
+                    target,
+                    q8,
+                    true,
+                    (&r(&stream, WIDTH), &gain, &r(&scalars, BRANCHES)),
+                    (&y_row, &di_row),
+                    slices,
+                    1,
+                );
+                let rows_of = |v: &[f32], w: usize| v[row * w..(row + 1) * w].to_vec();
+                let codes_of = |v: &[u8], w: usize| {
+                    if v.is_empty() {
+                        Vec::new()
+                    } else {
+                        v[row * w..(row + 1) * w].to_vec()
+                    }
+                };
+                let batch_row = Fused {
+                    written: rows_of(&fused.written, WIDTH),
+                    n: rows_of(&fused.n, WIDTH),
+                    n_codes: codes_of(&fused.n_codes, WIDTH),
+                    n_scales: if q8 {
+                        rows_of(&fused.n_scales, WIDTH / 32)
+                    } else {
+                        Vec::new()
+                    },
+                    low: rows_of(&fused.low, RANK),
+                    low_codes: codes_of(&fused.low_codes, RANK),
+                    scalars: rows_of(&fused.scalars, BRANCHES),
+                };
+                same_fused(
+                    &alone,
+                    &batch_row,
+                    &format!("{slices} slices, q8 {q8}, row {row} alone"),
+                );
+            }
+        }
+    }
+    println!(
+        "{target:?}: the fused write and norm and the mix over planes are the unfused launches' bits; rows alone the batch's"
     );
 }

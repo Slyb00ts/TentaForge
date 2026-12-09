@@ -270,10 +270,54 @@ const fn q8_narrow_loads(target: Target) -> u32 {
 /// # Errors
 /// A group count outside `1..=8` or a builder error.
 pub fn q8_gemm_s8(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
+    q8_gemm_s8_build(target, groups, false)
+}
+
+/// Builds `q8_gemm_s8_sliced_g<groups>`: [`q8_gemm_s8`] over **one slice of the contraction a block-plane**
+/// (`%ctaid.z` of `%nctaid.z` equal slices, [`super::k_slices::k_slices`]): plane `z` walks the blocks of 32 of its slice
+/// in ascending order from zero, the same chain of `fma` as [`q8_gemm_s8`]'s restricted to the slice, and writes its
+/// partial sums to plane `z` of `out` (`[slices][M][N]` `f32`); [`super::k_slices::sum_slices`] adds the planes in
+/// ascending order. One slice writes `out` itself. The prompt form is [`q8_gemm_s8_tiled_sliced`], the same bits.
+/// Launch [`sliced_launch_config`].
+///
+/// # Errors
+/// A group count outside `1..=8` or a builder error.
+pub fn q8_gemm_s8_sliced(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
+    q8_gemm_s8_build(target, groups, true)
+}
+
+/// The launch of [`q8_gemm_s8_sliced`] of `groups` groups for `n` rows of `k` elements, `m` tokens and `slices` slices:
+/// [`gemm_launch_config`] with `slices` block-planes; `None` where `slices` does not divide `k / 64` or the planes'
+/// outputs pass 32 bits.
+#[must_use]
+pub fn sliced_launch_config(
+    k: u32,
+    n: u32,
+    m: u32,
+    groups: u32,
+    slices: u32,
+) -> Option<LaunchConfig> {
+    let mut config = gemm_launch_config(k, n, m, groups)?;
+    (slices > 0
+        && k.is_multiple_of(64)
+        && (k / 64).is_multiple_of(slices)
+        && u64::from(m) * u64::from(n) * u64::from(slices) <= 1 << 32)
+        .then(|| {
+            config.grid[2] = slices;
+            config
+        })
+}
+
+fn q8_gemm_s8_build(target: Target, groups: u32, sliced: bool) -> Result<PtxKernel, EmitError> {
     if !(1..=8).contains(&groups) {
         return Err(EmitError::BadOperand("groups must be 1..=8"));
     }
-    let mut k = KernelBuilder::new(target, &format!("q8_gemm_s8_g{groups}"))?;
+    let name = if sliced {
+        format!("q8_gemm_s8_sliced_g{groups}")
+    } else {
+        format!("q8_gemm_s8_g{groups}")
+    };
+    let mut k = KernelBuilder::new(target, &name)?;
     k.exact_block([32, 1, 1])?;
     for name in ["w_codes", "w_scale", "x_codes", "x_scale", "out"] {
         k.param(name, ArgKind::Ptr)?;
@@ -381,6 +425,35 @@ pub fn q8_gemm_s8(target: Target, groups: u32) -> Result<PtxKernel, EmitError> {
             acc,
         });
     }
+    let out = if sliced {
+        // this plane's slice: `steps / slices` blocks of 32 from `z * steps / slices`, its sums to plane `z`
+        let (slices, z, at, plane) = (r(&mut k), r(&mut k), r(&mut k), rd(&mut k));
+        let (wide, out_plane) = (rd(&mut k), rd(&mut k));
+        k.line(format!("mov.u32 {slices}, %nctaid.z;"));
+        k.line(format!("mov.u32 {z}, %ctaid.z;"));
+        k.line(format!("div.u32 {steps}, {steps}, {slices};"));
+        k.line(format!("mul.lo.u32 {at}, {z}, {steps};"));
+        k.line(format!("mul.wide.u32 {wide}, {at}, 512;"));
+        k.line(format!("add.u64 {wp}, {wp}, {wide};"));
+        k.line(format!("mul.wide.u32 {wide}, {at}, 4;"));
+        k.line(format!("add.u64 {sw0}, {sw0}, {wide};"));
+        k.line(format!("add.u64 {sw1}, {sw1}, {wide};"));
+        for state in &group_state {
+            k.line(format!("add.u64 {}, {}, {wide};", state.xs0, state.xs0));
+            k.line(format!("add.u64 {}, {}, {wide};", state.xs1, state.xs1));
+        }
+        k.line(format!("mul.wide.u32 {wide}, {at}, 32;"));
+        for state in &group_state {
+            k.line(format!("add.u64 {}, {}, {wide};", state.xp, state.xp));
+        }
+        k.line(format!("mul.wide.u32 {plane}, {m}, {n};"));
+        k.line(format!("shl.b64 {plane}, {plane}, 2;"));
+        k.line(format!("cvt.u64.u32 {wide}, {z};"));
+        k.line(format!("mad.lo.u64 {out_plane}, {wide}, {plane}, {out};"));
+        out_plane
+    } else {
+        out
+    };
     let zero = [r(&mut k), r(&mut k), r(&mut k), r(&mut k)];
     for reg in zero {
         k.line(format!("mov.b32 {reg}, 0;"));
@@ -543,6 +616,7 @@ pub fn q8_gemm_s8_tiled(target: Target) -> Result<PtxKernel, EmitError> {
         S8_LARGE,
         Product::Q8,
         "q8_gemm_s8_tiled",
+        false,
     )
 }
 
@@ -591,6 +665,7 @@ pub fn q8_gemm_s8_small(target: Target) -> Result<PtxKernel, EmitError> {
         S8_SMALL,
         Product::Q8,
         "q8_gemm_s8_small",
+        false,
     )
 }
 
@@ -623,6 +698,7 @@ pub fn q8_gemm_s8_encoder(target: Target, tokens: u32) -> Result<PtxKernel, Emit
         },
         Product::Q8,
         &format!("q8_gemm_s8_encoder_t{tokens}"),
+        false,
     )
 }
 
@@ -646,6 +722,28 @@ pub fn q8_gemm_s8_tiled_stages(target: Target, stages: u32) -> Result<PtxKernel,
         S8_LARGE,
         Product::Q8,
         "q8_gemm_s8_tiled_stages",
+        false,
+    )
+}
+
+/// Builds `q8_gemm_s8_tiled_sliced` with `stages` stages: [`q8_gemm_s8_tiled_stages`] **over the contraction cut into
+/// slices** of `slice` chunks of 64 (a parameter after `m`, [`super::k_slices::k_slices`]): each slice's chain of `fma`
+/// starts at zero, and at the slice's end it is added to the output's running total, which starts at `-0` (the identity
+/// of the addition) and takes the slices in ascending order. So every output is [`q8_gemm_s8_sliced`]'s planes summed by
+/// [`super::k_slices::sum_slices`], bit for bit, at every row count. Launch [`tiled_stages_launch_config`]; `slice`
+/// divides `k / 64`.
+///
+/// # Errors
+/// Only a builder error, or [`EmitError::BadOperand`] for a tile of more tokens than two activation pieces a thread
+/// cover (no tile built here has them).
+pub fn q8_gemm_s8_tiled_sliced(target: Target, stages: u32) -> Result<PtxKernel, EmitError> {
+    q8_tiled(
+        target,
+        stages,
+        S8_LARGE,
+        Product::Q8,
+        "q8_gemm_s8_tiled_sliced",
+        true,
     )
 }
 
@@ -674,6 +772,7 @@ pub fn fp8_gemm_tiled_stages(target: Target, stages: u32) -> Result<PtxKernel, E
         S8_LARGE,
         Product::Fp8,
         "fp8_gemm_tiled_stages",
+        false,
     )
 }
 
@@ -713,6 +812,7 @@ pub fn fp8_gemm_tiled_wide(target: Target, stages: u32) -> Result<PtxKernel, Emi
         },
         Product::Fp8,
         "fp8_gemm_tiled_wide",
+        false,
     )
 }
 
@@ -741,8 +841,12 @@ fn q8_tiled(
     shape: S8Shape,
     product: Product,
     name: &str,
+    sliced: bool,
 ) -> Result<PtxKernel, EmitError> {
     let fp8 = product == Product::Fp8;
+    if sliced && fp8 {
+        return Err(EmitError::BadOperand("the FP8 product is not sliced"));
+    }
     let S8Shape { rows, tokens } = shape;
     let threads = rows * 2;
     let a_bytes = rows / 16 * 2 * 512;
@@ -770,6 +874,9 @@ fn q8_tiled(
     }
     for name in ["k", "n", "m"] {
         k.param(name, ArgKind::U32)?;
+    }
+    if sliced {
+        k.param("slice", ArgKind::U32)?;
     }
     let (w_data, w_scale) = (k.ld_param("w_codes")?, k.ld_param("w_scale")?);
     let (x_data, x_scale, out) = (
@@ -1022,6 +1129,28 @@ fn q8_tiled(
     k.line(format!("mov.u32 {cnt}, 0;"));
     let wrap = pr(&mut k);
     let again = pr(&mut k);
+    // sliced: each output's running total over the slices (from `-0`), the chunks left in the slice
+    let sliced_state = if sliced {
+        let slice = k.ld_param("slice")?;
+        let totals: Vec<[crate::emitter::Reg; 4]> = (0..tiles)
+            .map(|_| {
+                [
+                    k.reg(RegClass::F32),
+                    k.reg(RegClass::F32),
+                    k.reg(RegClass::F32),
+                    k.reg(RegClass::F32),
+                ]
+            })
+            .collect();
+        for reg in totals.iter().flatten() {
+            k.line(format!("mov.b32 {reg}, 0f80000000;"));
+        }
+        let left = r(&mut k);
+        k.line(format!("mov.u32 {left}, {slice};"));
+        Some((slice, totals, left))
+    } else {
+        None
+    };
     k.label("LOOP")?;
     k.line(format!("cp.async.wait_group {};", stages - 2));
     k.line("bar.sync 0;");
@@ -1095,6 +1224,20 @@ fn q8_tiled(
             }
         }
     }
+    if let Some((slice, totals, left)) = &sliced_state {
+        // the slice's last chunk: its chains join the totals in order and start again from zero
+        k.line(format!("sub.u32 {left}, {left}, 1;"));
+        k.line(format!("setp.ne.u32 {wrap}, {left}, 0;"));
+        k.line(format!("@{wrap} bra SLICED;"));
+        for (total, c) in totals.iter().zip(&acc) {
+            for (t_reg, a_reg) in total.iter().zip(c) {
+                k.line(format!("add.rn.f32 {t_reg}, {t_reg}, {a_reg};"));
+                k.line(format!("mov.b32 {a_reg}, 0f00000000;"));
+            }
+        }
+        k.line(format!("mov.u32 {left}, {slice};"));
+        k.label("SLICED")?;
+    }
     k.line(format!("add.u32 {read_off}, {read_off}, {stage_bytes};"));
     k.line(format!("setp.eq.u32 {wrap}, {read_off}, {ring};"));
     k.line(format!("@{wrap} mov.u32 {read_off}, 0;"));
@@ -1130,7 +1273,8 @@ fn q8_tiled(
             k.line(format!("ld.global.nc.f32 {reg}, [{addr}];"));
         }
     }
-    for (j, c) in acc.iter().enumerate() {
+    let outputs = sliced_state.as_ref().map_or(&acc, |(_, totals, _)| totals);
+    for (j, c) in outputs.iter().enumerate() {
         k.line(format!("add.u32 {tok0}, {tmp}, {};", 8 * j));
         k.line(format!("add.u32 {tok1}, {tok0}, 1;"));
         k.line(format!("setp.lt.u32 {okt0}, {tok0}, {m};"));

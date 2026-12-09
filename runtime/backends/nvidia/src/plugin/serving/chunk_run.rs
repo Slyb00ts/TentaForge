@@ -288,6 +288,14 @@ impl ServedModel<crate::plugin::span::NvidiaResidentEngine> {
         held.push(StepEngine::snapshot_slot(&**engine, seat).expect("the page"));
         held
     }
+
+    /// **The Stream engine itself** (the decode graph card test's switch and figures).
+    pub(crate) fn stream_engine(&mut self) -> &mut crate::stream::NvidiaStreamEngine {
+        let crate::plugin::span::NvidiaResidentEngine::Stream(engine) = &mut self.engine else {
+            panic!("a Stream model");
+        };
+        engine
+    }
 }
 
 #[cfg(test)]

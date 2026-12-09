@@ -18,12 +18,14 @@ use tenta_backend_nvidia::emitter::kernels::kquant_gemm::{
     quantize_launch_config, repack_q4k,
 };
 use tenta_backend_nvidia::emitter::kernels::stream_routed::{
-    QuantisedRow, combine_launch_config, combine_reference, group_launch_config,
+    LOGIT_ROW_ROWS, QuantisedRow, combine_launch_config, combine_reference, group_launch_config,
     grouped_launch_config, grouped_tiling, q4k_row_product, quantise_row, route_logits_bytes,
-    route_logits_launch_config, route_reference, route_rule_launch_config, stream_combine,
-    stream_down, stream_gate_up, stream_group, stream_route_logits, stream_route_rule,
-    work_list_bytes, work_words,
+    route_logits_launch_config, route_logits_rows_launch_config, route_reference,
+    route_rule_launch_config, shared_act_launch_config, stream_combine, stream_down,
+    stream_gate_up, stream_group, stream_route_logits, stream_route_logits_rows, stream_route_rule,
+    stream_shared_act_q8, work_list_bytes, work_words,
 };
+use tenta_backend_nvidia::emitter::kernels::{elementwise, k_slices, q8_gemm};
 use tenta_backend_nvidia::kernel::{LaunchConfig, Target};
 use tenta_schedule::routed::{RoutedOrder, routed_order};
 
@@ -243,7 +245,22 @@ fn route_on_card(
     m: usize,
 ) -> (DeviceBuffer, DeviceBuffer, DeviceBuffer) {
     let experts = layer.experts as u32;
-    let logits_kernel = load(map, card, &stream_route_logits(target(), experts).unwrap());
+    // the engine's choice: a decode pass's narrow blocks, a wider pass's tiles (the same chains)
+    let (logits_kernel, config) = if m as u32 <= LOGIT_ROW_ROWS {
+        (
+            load(
+                map,
+                card,
+                &stream_route_logits_rows(target(), experts).unwrap(),
+            ),
+            route_logits_rows_launch_config(m as u32, HIDDEN as u32, experts).unwrap(),
+        )
+    } else {
+        (
+            load(map, card, &stream_route_logits(target(), experts).unwrap()),
+            route_logits_launch_config(m as u32, HIDDEN as u32, experts).unwrap(),
+        )
+    };
     let rule_kernel = load(map, card, &stream_route_rule(target(), experts).unwrap());
     let (ids, weights, gates) = (
         zeros(card, m * TOP_K * 4),
@@ -253,7 +270,7 @@ fn route_on_card(
     let logits = zeros(card, route_logits_bytes(m as u32, experts) as usize);
     logits_kernel
         .launch(
-            &route_logits_launch_config(m as u32, HIDDEN as u32, experts).unwrap(),
+            &config,
             &[
                 Arg::Ptr(x),
                 Arg::Ptr(&layer.router_card),
@@ -536,6 +553,8 @@ fn combine_on_card(
                 Arg::Ptr(&out),
                 Arg::U32(HIDDEN as u32),
                 Arg::U32(TOP_K as u32),
+                Arg::U32(1),
+                Arg::U32((m * HIDDEN) as u32),
             ],
             None,
         )
@@ -546,9 +565,10 @@ fn combine_on_card(
 
 // ---- the tests -------------------------------------------------------------------------------------------------
 
-/// `stream_route_logits` then `stream_route_rule` is `tenta_schedule::routed::route_row` of the ascending logits, and the gate logit the ascending
+/// `stream_route_logits` (`stream_route_logits_rows` up to its eight rows, as the engine chooses) then `stream_route_rule`
+/// is `tenta_schedule::routed::route_row` of the ascending logits, and the gate logit the ascending
 /// product, bit for bit: ordinary rows, a zero row (every logit equal, the lowest experts chosen), a row with a
-/// NaN (every weight NaN), at 1, 7 and 128 rows; `stream_group` of the card's ids is `routed_order`'s order,
+/// NaN (every weight NaN), at 1 to 9, 128, 129 and 2,048 rows; `stream_group` of the card's ids is `routed_order`'s order,
 /// positions, offsets and work list at every token tile, and of host ids over 1,024 experts.
 #[test]
 #[ignore = "opens card 0"]
@@ -556,7 +576,7 @@ fn the_route_and_the_group_are_the_schedules_bits() {
     let (card, map) = open_card();
     for experts in [64usize, 256] {
         let layer = Layer::new(&card, experts, 0x7e57 ^ experts as u64);
-        for m in [1usize, 7, 128, 129, 2048] {
+        for m in [1usize, 3, 7, 8, 9, 128, 129, 2048] {
             let mut rng = Rng(0xa11ce ^ (m * 131 + experts) as u64);
             let mut x = random_rows(m, HIDDEN, 1.0, &mut rng);
             if m > 2 {
@@ -864,4 +884,219 @@ fn a_rows_routed_output_is_its_own_alone_and_in_a_batch() {
         }
         eprintln!("the routed road: a row's output its own alone, in a batch of {m} and reversed");
     }
+}
+
+/// `planes` (`slices` planes of `count` values) summed by `sum_slices` into a new buffer.
+fn summed_on_card(
+    card: &Arc<Card>,
+    map: &ModuleMap,
+    planes: &DeviceBuffer,
+    count: usize,
+    slices: usize,
+) -> DeviceBuffer {
+    let sum = load(map, card, &k_slices::sum_slices(target()).unwrap());
+    let out = zeros(card, count * 4);
+    sum.launch(
+        &k_slices::sum_launch_config(count as u32).unwrap(),
+        &[
+            Arg::Ptr(planes),
+            Arg::Ptr(&out),
+            Arg::U32(count as u32),
+            Arg::U32(slices as u32),
+        ],
+        None,
+    )
+    .unwrap();
+    out
+}
+
+/// **The shared expert's fused launches are the unfused chain's bits, alone and in a batch** (TF-P02-140, the Stream
+/// engine's decode fusion): `stream_shared_act_q8` over the gate's and up's 1 and 8 slice planes (512 wide) against
+/// `sum_slices` of each, `silu_gate_f32` and `q8_quantize_f32` launched in turn, every code and scale the same bits; and
+/// `stream_combine` reading the down product's 1 and 2 planes against `sum_slices` and the combine over the sum, every
+/// output the same bits; at one, three and eight rows, each row of the batch of eight its own alone.
+///
+/// **Mutation caught.** The planes summed in another order or at another plane stride, the silu's operands swapped, a
+/// code block quantised across two warps' elements, the combine's shared term read from plane 0 only.
+#[test]
+#[ignore = "opens card 0"]
+fn the_shared_experts_fused_launches_are_the_unfused_chains_bits() {
+    let (card, map) = open_card();
+    let t = target();
+    let mut rng = Rng(0x5a17_ed00_0000_0001);
+    let act = load(&map, &card, &stream_shared_act_q8(t).unwrap());
+    let silu = load(&map, &card, &elementwise::silu_gate_f32(t).unwrap());
+    let quant = load(&map, &card, &q8_gemm::q8_quantize_f32(t).unwrap());
+    let combine = load(&map, &card, &stream_combine(t).unwrap());
+    let read_bytes = |buffer: &DeviceBuffer, count: usize| {
+        let mut bytes = vec![0u8; count];
+        buffer.read(&mut bytes).unwrap();
+        bytes
+    };
+    // the fused activations' codes and scales of `m` rows from `gate` and `up` planes
+    let fused_act = |gate: &[f32], up: &[f32], m: usize, slices: usize| {
+        let (g, u) = (
+            upload(&card, &f32_bytes(gate)),
+            upload(&card, &f32_bytes(up)),
+        );
+        let (codes, scales) = (zeros(&card, m * WIDTH), zeros(&card, m * WIDTH / 32 * 4));
+        act.launch(
+            &shared_act_launch_config(m as u32, WIDTH as u32).unwrap(),
+            &[
+                Arg::Ptr(&g),
+                Arg::Ptr(&u),
+                Arg::Ptr(&codes),
+                Arg::Ptr(&scales),
+                Arg::U32((m * WIDTH) as u32),
+                Arg::U32(slices as u32),
+                Arg::U32((m * WIDTH) as u32),
+            ],
+            None,
+        )
+        .unwrap();
+        card.synchronize().unwrap();
+        (
+            read_bytes(&codes, m * WIDTH),
+            read_words(&scales, m * WIDTH / 32),
+        )
+    };
+    for slices in [1usize, 8] {
+        let m = 8usize;
+        let gate = random_rows(slices * m, WIDTH, 6.0, &mut rng);
+        let up = random_rows(slices * m, WIDTH, 6.0, &mut rng);
+        // the unfused chain
+        let (g, u) = (
+            upload(&card, &f32_bytes(&gate)),
+            upload(&card, &f32_bytes(&up)),
+        );
+        let count = m * WIDTH;
+        let (g, u) = if slices > 1 {
+            (
+                summed_on_card(&card, &map, &g, count, slices),
+                summed_on_card(&card, &map, &u, count, slices),
+            )
+        } else {
+            (g, u)
+        };
+        let a = zeros(&card, count * 4);
+        silu.launch(
+            &LaunchConfig {
+                grid: [(count as u32).div_ceil(256), 1, 1],
+                block: [256, 1, 1],
+                dynamic_shared_bytes: 0,
+            },
+            &[
+                Arg::Ptr(&g),
+                Arg::Ptr(&u),
+                Arg::Ptr(&a),
+                Arg::U32(count as u32),
+            ],
+            None,
+        )
+        .unwrap();
+        let (codes, scales) = (zeros(&card, count), zeros(&card, count / 32 * 4));
+        quant
+            .launch(
+                &q8_gemm::quantize_launch_config(WIDTH as u32, m as u32).unwrap(),
+                &[
+                    Arg::Ptr(&a),
+                    Arg::Ptr(&codes),
+                    Arg::Ptr(&scales),
+                    Arg::U32(WIDTH as u32),
+                    Arg::U32(m as u32),
+                ],
+                None,
+            )
+            .unwrap();
+        card.synchronize().unwrap();
+        let (want_codes, want_scales) =
+            (read_bytes(&codes, count), read_words(&scales, count / 32));
+        let (got_codes, got_scales) = fused_act(&gate, &up, m, slices);
+        assert_eq!(got_codes, want_codes, "{slices} slices: the codes");
+        assert!(
+            got_scales
+                .iter()
+                .zip(&want_scales)
+                .all(|(a, b)| same(*a, *b)),
+            "{slices} slices: the scales"
+        );
+        // a batch's rows: the first one, three and each row alone
+        for rows in [(0usize, 1usize), (2, 3), (5, 1), (7, 1)] {
+            let cut = |planes: &[f32]| -> Vec<f32> {
+                (0..slices)
+                    .flat_map(|s| {
+                        planes[(s * m + rows.0) * WIDTH..(s * m + rows.0 + rows.1) * WIDTH].to_vec()
+                    })
+                    .collect()
+            };
+            let (c, sc) = fused_act(&cut(&gate), &cut(&up), rows.1, slices);
+            assert_eq!(
+                c,
+                want_codes[rows.0 * WIDTH..(rows.0 + rows.1) * WIDTH],
+                "{slices} slices: rows {rows:?}' codes"
+            );
+            assert!(
+                sc.iter()
+                    .zip(&want_scales[rows.0 * WIDTH / 32..])
+                    .all(|(a, b)| same(*a, *b)),
+                "{slices} slices: rows {rows:?}' scales"
+            );
+        }
+    }
+    // the combine over the down product's planes
+    for slices in [1usize, 2] {
+        for m in [1usize, 3, 8] {
+            let positions = m * TOP_K;
+            let o = upload(
+                &card,
+                &f32_bytes(&random_rows(positions, HIDDEN, 3.0, &mut rng)),
+            );
+            let slot_of: Vec<u32> = (0..positions as u32).rev().collect();
+            let slot_of = upload(&card, &u32_bytes(&slot_of));
+            let weights = upload(&card, &f32_bytes(&random_rows(m, TOP_K, 1.0, &mut rng)));
+            let gates = upload(&card, &f32_bytes(&random_rows(m, 1, 4.0, &mut rng)));
+            let planes = upload(
+                &card,
+                &f32_bytes(&random_rows(slices * m, HIDDEN, 5.0, &mut rng)),
+            );
+            let shared = if slices > 1 {
+                summed_on_card(&card, &map, &planes, m * HIDDEN, slices)
+            } else {
+                upload(&card, &[])
+            };
+            let run = |shared: &DeviceBuffer, slices: usize| {
+                let out = zeros(&card, m * HIDDEN * 4);
+                combine
+                    .launch(
+                        &combine_launch_config(m as u32, HIDDEN as u32, TOP_K as u32).unwrap(),
+                        &[
+                            Arg::Ptr(&o),
+                            Arg::Ptr(&slot_of),
+                            Arg::Ptr(&weights),
+                            Arg::Ptr(shared),
+                            Arg::Ptr(&gates),
+                            Arg::Ptr(&out),
+                            Arg::U32(HIDDEN as u32),
+                            Arg::U32(TOP_K as u32),
+                            Arg::U32(slices as u32),
+                            Arg::U32((m * HIDDEN) as u32),
+                        ],
+                        None,
+                    )
+                    .unwrap();
+                card.synchronize().unwrap();
+                read_words(&out, m * HIDDEN)
+            };
+            let fused = run(&planes, slices);
+            let chain = if slices > 1 {
+                run(&shared, 1)
+            } else {
+                fused.clone()
+            };
+            assert_eq!(fused, chain, "the combine over {slices} planes, {m} rows");
+        }
+    }
+    eprintln!(
+        "{t:?}: the shared expert's fused launches are the unfused chain's bits, rows alone the batch's"
+    );
 }

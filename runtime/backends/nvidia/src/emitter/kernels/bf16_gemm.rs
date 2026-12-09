@@ -3,7 +3,9 @@
 // Description: The BF16 matrix product of the vocabulary head and the BF16 projections: weights are BF16 rows
 //              `[N, K]`, activations are `f32` rows `[M, K]` rounded to BF16 (to nearest even) as they are
 //              loaded, the product is the BF16 `mma` with `f32` accumulation. One warp a 16-weight-row x
-//              8-token tile, `k` ascending in steps of 16 through one accumulator: no split-K, no atomics.
+//              8-token tile, `k` ascending in steps of 16 through one accumulator, no atomics; the split forms cut
+//              the contraction into fixed runs summed in order (`bf16_gemm_split`, and the Stream engine's
+//              `bf16_gemm_sliced` and `bf16_gemm_tiled` over the slices of `k_slices`).
 // Example: bf16_gemm(Target::Sm121a)?
 // =============================================================================
 
@@ -80,6 +82,42 @@ pub fn bf16_gemm_split(target: Target) -> Result<PtxKernel, EmitError> {
         true,
         SPLITS,
     )
+}
+
+/// Builds `bf16_gemm_sliced` for `target`: [`bf16_gemm`] (activations `f32`, rounded in the warp) of one tile of 16 weight
+/// rows a warp over **one slice of the contraction a block-plane** (`%ctaid.z` of `%nctaid.z` equal slices of
+/// `K / 64 / slices` chunks, [`super::k_slices::k_slices`]): plane `z`'s chain of `mma` steps is [`bf16_gemm`]'s over its
+/// slice from zero, written to plane `z` of `out` (`[slices][M][N]` `f32`); [`super::k_slices::sum_slices`] adds the
+/// planes in ascending order. One slice writes `out` itself. A tile a warp gives a narrow product four times the warps of
+/// [`bf16_gemm`]; the prompt form is [`bf16_gemm_tiled`], the same bits. Launch [`launch_config_sliced`].
+///
+/// # Errors
+/// Only a builder error.
+pub fn bf16_gemm_sliced(target: Target) -> Result<PtxKernel, EmitError> {
+    build(target, "bf16_gemm_sliced", 1, 1, false, 0)
+}
+
+/// The launch of [`bf16_gemm_sliced`] for `K`, `N`, `M` and `slices`: block `(128, 1, 1)`, grid `(ceil(M / 8),
+/// ceil(N / 64), slices)`.
+///
+/// # Errors
+/// [`Bf16GemmShapeRefusal`] for the shapes of [`launch_config`], and a `slices` that does not divide `K / 64` or whose
+/// planes' outputs pass 32 bits.
+pub fn launch_config_sliced(
+    k: u32,
+    n: u32,
+    m: u32,
+    slices: u32,
+) -> Result<LaunchConfig, Bf16GemmShapeRefusal> {
+    let mut config = launch_config(k, n, m)?;
+    if slices == 0
+        || !(k / 64).is_multiple_of(slices)
+        || u64::from(m) * u64::from(n) * u64::from(slices) > 1 << 32
+    {
+        return Err(Bf16GemmShapeRefusal::KNotAMultipleOf64(k));
+    }
+    config.grid = [m.div_ceil(8), (n / 16).div_ceil(4), slices];
+    Ok(config)
 }
 
 /// Builds `bf16_sum_splits(parts, out, count, stride)`: `out[i] = (((parts[i] + parts[stride + i]) + ...)` over the
@@ -368,10 +406,16 @@ fn build(
     let out_base = rd(&mut k);
     k.line(format!("mov.b64 {out_base}, {out};"));
     k.line(format!("shr.u32 {steps}, {kk}, 6;"));
-    if splits > 1 {
+    if splits != 1 {
         // a split is a contiguous run of `steps / splits` chunks of 64; its pointers start there and its partial sum goes
-        // to its own plane of the output
-        k.line(format!("div.u32 {steps}, {steps}, {splits};"));
+        // to its own plane of the output (splits 0: as many as the grid's planes)
+        if splits == 0 {
+            let planes = r(&mut k);
+            k.line(format!("mov.u32 {planes}, %nctaid.z;"));
+            k.line(format!("div.u32 {steps}, {steps}, {planes};"));
+        } else {
+            k.line(format!("div.u32 {steps}, {steps}, {splits};"));
+        }
         let (z, off, off_x, plane) = (r(&mut k), rd(&mut k), rd(&mut k), rd(&mut k));
         k.line(format!("mov.u32 {z}, %ctaid.z;"));
         k.line(format!("mul.lo.u32 {tmp_split}, {z}, {steps};"));
@@ -623,17 +667,21 @@ pub(crate) fn launch_config_tiled(
     Ok(config)
 }
 
-/// Builds `bf16_gemm_tiled_r{rows}_t{tokens}` for `target` and `block`: **the prompt form of [`bf16_gemm`], the same
-/// bits for every row**, over activations already rounded to BF16 (`x` BF16 rows `[M, K]`, [`round_rows_bf16`] of the
-/// `f32` rows, as for [`bf16_gemm_grouped`]); parameters `w`, `x`, `out`, `k`, `n`, `m` and the shape contract are
-/// [`bf16_gemm`]'s. A block of four warps, each `wt` tiles of 16 weight rows by `wg` groups of 8 tokens
-/// ([`TiledBlock`]), copies its weight rows and its tokens' rows 64 `k` at a time into a ring of [`TILED_STAGES`] chunks
-/// of shared memory (`cp.async`, three chunks in flight ahead of the products). Each thread then reads from shared
-/// memory what [`bf16_gemm`] reads from memory (its 32 bytes `16 t .. 16 t + 15` of each weight row and of each token of
-/// the chunk) and runs the same four `mma.m16n8k16` steps over them, so every output's accumulator is the same chain
-/// over the same operands in the same order: a weight row is still row `g` or `g + 8` of a tile that starts at a
-/// multiple of 16, a token column `g` of a group that starts at a multiple of 8, and the activations are rounded by the
-/// same `cvt.rn.bf16x2.f32`. Launch [`launch_config_tiled`].
+/// Builds `bf16_gemm_tiled_r{rows}_t{tokens}` for `target` and `block`: **the prompt form of [`bf16_gemm_sliced`], the
+/// same bits for every row**, over activations already rounded to BF16 (`x` BF16 rows `[M, K]`, [`round_rows_bf16`] of
+/// the `f32` rows, as for [`bf16_gemm_grouped`]); parameters `w`, `x`, `out`, `k`, `n`, `m` and the shape contract are
+/// [`bf16_gemm`]'s, then `slice`, the chunks of 64 of a slice of the contraction ([`super::k_slices::k_slices`]; `k / 64`
+/// is one slice, [`bf16_gemm`]'s product). A block of four warps, each `wt` tiles of 16 weight rows by `wg` groups of 8
+/// tokens ([`TiledBlock`]), copies its weight rows and its tokens' rows 64 `k` at a time into a ring of
+/// [`TILED_STAGES`] chunks of shared memory (`cp.async`, three chunks in flight ahead of the products). Each thread then
+/// reads from shared memory what [`bf16_gemm`] reads from memory (its 32 bytes `16 t .. 16 t + 15` of each weight row
+/// and of each token of the chunk) and runs the same four `mma.m16n8k16` steps over them, so every slice's accumulator
+/// is the same chain over the same operands in the same order: a weight row is still row `g` or `g + 8` of a tile that
+/// starts at a multiple of 16, a token column `g` of a group that starts at a multiple of 8, and the activations are
+/// rounded by the same `cvt.rn.bf16x2.f32`. At a slice's end its chain is added to the output's running total, which
+/// starts at `-0` (the identity of the addition) and takes the slices in ascending order, and starts again from zero:
+/// every output is [`bf16_gemm_sliced`]'s planes summed by [`super::k_slices::sum_slices`], bit for bit. Launch
+/// [`launch_config_tiled`]; `slice` divides `k / 64`.
 ///
 /// # Errors
 /// Only a builder error.
@@ -652,7 +700,7 @@ pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKe
     for name in ["w", "x", "out"] {
         k.param(name, ArgKind::Ptr)?;
     }
-    for name in ["k", "n", "m"] {
+    for name in ["k", "n", "m", "slice"] {
         k.param(name, ArgKind::U32)?;
     }
     let (w, x, out) = (k.ld_param("w")?, k.ld_param("x")?, k.ld_param("out")?);
@@ -785,6 +833,20 @@ pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKe
         .map(|_| std::array::from_fn(|_| r(&mut k)))
         .collect();
     let (a_cur, b_cur) = (r(&mut k), r(&mut k));
+    // each output's running total over the slices (from `-0`), the chunks left in the slice
+    let slice = k.ld_param("slice")?;
+    let totals: Vec<Vec<[Reg; 4]>> = (0..wg)
+        .map(|_| {
+            (0..wt)
+                .map(|_| [fr(&mut k), fr(&mut k), fr(&mut k), fr(&mut k)])
+                .collect()
+        })
+        .collect();
+    for reg in totals.iter().flatten().flatten() {
+        k.line(format!("mov.b32 {reg}, 0f80000000;"));
+    }
+    let left = r(&mut k);
+    k.line(format!("mov.u32 {left}, {slice};"));
 
     k.line(format!("mov.u32 {issued}, 0;"));
     k.line(format!("mov.u32 {put}, 0;"));
@@ -831,6 +893,18 @@ pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKe
             }
         }
     }
+    // the slice's last chunk: its chains join the totals in order and start again from zero
+    k.line(format!("sub.u32 {left}, {left}, 1;"));
+    k.line(format!("setp.ne.u32 {wrap}, {left}, 0;"));
+    k.line(format!("@{wrap} bra SLICED;"));
+    for (total, accs) in totals.iter().flatten().zip(c.iter().flatten()) {
+        for (t_reg, a_reg) in total.iter().zip(accs) {
+            k.line(format!("add.rn.f32 {t_reg}, {t_reg}, {a_reg};"));
+            k.line(format!("mov.b32 {a_reg}, 0f00000000;"));
+        }
+    }
+    k.line(format!("mov.u32 {left}, {slice};"));
+    k.label("SLICED")?;
     k.line(format!("add.u32 {cur}, {cur}, {stage};"));
     k.line(format!("setp.eq.u32 {wrap}, {cur}, {};", stages * stage));
     k.line(format!("@{wrap} mov.u32 {cur}, 0;"));
@@ -844,7 +918,7 @@ pub(crate) fn bf16_gemm_tiled(target: Target, block: TiledBlock) -> Result<PtxKe
     let (ok0, ok1, row_ok, store0, store1) =
         (p(&mut k), p(&mut k), p(&mut k), p(&mut k), p(&mut k));
     let addr = rd(&mut k);
-    for (q, accs) in c.iter().enumerate() {
+    for (q, accs) in totals.iter().enumerate() {
         k.line(format!("mad.lo.u32 {tk0}, {wci}, {}, {tok0};", 8 * wg));
         k.line(format!("add.u32 {tk0}, {tk0}, {};", 8 * q));
         k.line(format!("mad.lo.u32 {tk0}, {t}, 2, {tk0};"));
@@ -1001,7 +1075,7 @@ mod tests {
                     .iter()
                     .map(|a| a.name.as_str())
                     .collect();
-                assert_eq!(names, ["w", "x", "out", "k", "n", "m"]);
+                assert_eq!(names, ["w", "x", "out", "k", "n", "m", "slice"]);
                 assert_eq!(kernel.descriptor.bounds.exact_block, Some([128, 1, 1]));
                 assert_eq!(
                     kernel.descriptor.bounds.max_dynamic_shared_bytes,
@@ -1057,8 +1131,8 @@ mod tests {
     }
 }
 
-/// **Card tests**: [`bf16_gemm_tiled`] of every block over [`round_rows_bf16`]'s activations against [`bf16_gemm`] bit
-/// for bit. Run: `cargo test --release -p tenta-backend-nvidia --features nvidia --lib bf16_gemm::card -- --ignored
+/// **Card tests**: [`bf16_gemm_tiled`] of every block over [`round_rows_bf16`]'s activations, the contraction one slice,
+/// against [`bf16_gemm`] bit for bit (the slices of `k_slices` are held by its own card tests). Run: `cargo test --release -p tenta-backend-nvidia --features nvidia --lib bf16_gemm::card -- --ignored
 /// --nocapture --test-threads=1`.
 #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 mod card {
@@ -1208,6 +1282,8 @@ mod card {
                     Arg::U32(k),
                     Arg::U32(n),
                     Arg::U32(m),
+                    // one slice: `bf16_gemm`'s product
+                    Arg::U32(k / 64),
                 ],
                 None,
             )

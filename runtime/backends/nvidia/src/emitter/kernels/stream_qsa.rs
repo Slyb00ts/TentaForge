@@ -947,8 +947,10 @@ fn emit_ordered(k: &mut KernelBuilder, key: Reg, bits: Reg) {
 /// on the ordered score (digits of 11, 11 and 10 bits, high to low, a histogram of shared integer adds each) finds the
 /// 512th key's score `T` and how many blocks scoring `T` it takes; the blocks above `T` are taken, and those at `T` in
 /// ascending `j` up to that count. The first `SELECT_CACHE` ordered scores stay in shared memory, so a row reads its
-/// scores once (a row past 8,192 blocks reads the rest at each of its four passes). Block `(512, 1, 1)`, grid
-/// [`select_launch_config`].
+/// scores once (a row past 8,192 blocks reads the rest at each of its four passes). The words are a warp's ballot each
+/// up to the row's last block, and past it zero, a thread a word: a decode row of a short context writes the engine's
+/// whole selection width (2,048 words at 256K positions) without a ballot and two barriers every 512 blocks it does not
+/// see. Block `(512, 1, 1)`, grid [`select_launch_config`].
 ///
 /// # Errors
 /// Only a builder error.
@@ -1161,6 +1163,9 @@ pub fn qsa_index_select(target: Target) -> Result<PtxKernel, EmitError> {
     k.label("word_loop")?;
     k.line(format!("setp.ge.u32 {end}, {base}, {elements};"));
     k.line(format!("@{end} bra done;"));
+    // past the blocks the row sees every word is zero: no more ballots
+    k.line(format!("setp.ge.u32 {end}, {base}, {nb};"));
+    k.line(format!("@{end} bra zeros;"));
     k.line(format!("add.u32 {j}, {base}, {tid};"));
     k.line(format!("setp.lt.u32 {inside}, {j}, {nb};"));
     k.line(format!("not.pred {ranked}, {all};"));
@@ -1215,6 +1220,19 @@ pub fn qsa_index_select(target: Target) -> Result<PtxKernel, EmitError> {
     k.line("bar.sync 0;");
     k.line(format!("add.u32 {base}, {base}, {SELECT_THREADS};"));
     k.line("bra word_loop;");
+    // the words past the row's blocks, a thread a word
+    k.label("zeros")?;
+    k.line(format!("mov.u32 {key}, 0;"));
+    k.line(format!("shr.u32 {word}, {base}, 5;"));
+    k.line(format!("add.u32 {word}, {word}, {tid};"));
+    k.label("zero_loop")?;
+    k.line(format!("setp.ge.u32 {end}, {word}, {select_words};"));
+    k.line(format!("@{end} bra done;"));
+    k.line(format!("mad.lo.u32 {tmp}, {row}, {select_words}, {word};"));
+    k.line(format!("mad.wide.u32 {a}, {tmp}, 4, {select};"));
+    k.line(format!("st.global.b32 [{a}], {key};"));
+    k.line(format!("add.u32 {word}, {word}, {SELECT_THREADS};"));
+    k.line("bra zero_loop;");
     k.label("done")?;
     k.line("ret;");
     k.finish()
@@ -2184,6 +2202,19 @@ mod card {
                 .collect(),
         );
         check_select(&rows, 2048);
+    }
+
+    /// A short row of an engine's wide selection (2,048 words, a 256K-position window): every word past its blocks is
+    /// written zero (the buffer starts as `0x5a` bytes), the words up to them the host's.
+    #[test]
+    #[ignore = "opens card 0"]
+    fn a_short_row_of_a_wide_selection_zeroes_every_word_past_its_blocks() {
+        let mut rng = Rng(0x2e40_5000_0000_0007);
+        let rows: Vec<Vec<f32>> = [0usize, 3, 511, 512, 600, 2000, 2047]
+            .iter()
+            .map(|&nb| (0..nb).map(|_| rng.unit()).collect())
+            .collect();
+        check_select(&rows, 65_536);
     }
 
     #[test]

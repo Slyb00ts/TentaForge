@@ -1,0 +1,389 @@
+// =============================================================================
+// File: stream/graph.rs
+// Description: The `Stream` engine's decode step replayed as a recorded CUDA graph: a decode pass of 1 to
+//              `SLICED_DECODE_ROWS` rows with its head is captured once a row count (the hybrid and dense engines'
+//              `DecodeGraphSet`, capture gate and exec update), replayed while its reach is the one it was recorded at
+//              and retargeted in place where the reach moves; the reach rule both the replay and the plain step read;
+//              the graph's nodes and the working set's graphs part.
+// Example: let reach = decode_reach(reached_blocks, limits.max_blocks);
+// =============================================================================
+
+//! **What a replay launches.** Exactly the kernels, in the same order and with the same arguments, that the plain pass of
+//! the same rows and reach launches ([`NvidiaStreamEngine::launches`] over the same [`PassShape`]): the capture records that
+//! very call. Every argument of a decode pass is one of
+//!
+//! - a step buffer, a weight or an arena of the pool or the pages: addresses the engine keeps for its life (the step
+//!   buffers' tails and the one budget's arenas are reservations mapped in place, never moved), whose contents the host
+//!   writes before the launch (the stream's rows, the staged n-gram side rows, ids, positions, lengths, the seats' pages,
+//!   starts and counts, the seat tables);
+//! - a figure of the row count `m` (grids, the products' slices and tilings, the router's road, the head's rows);
+//! - a figure of the shape or the engine's limits (the indexer's score stride and selection words, the attention plan,
+//!   whose decode grid the stream engine never narrows);
+//! - **the reach** ([`decode_reach`]): the seat table's stride and the indexer's row-score chunks, the only figure of a
+//!   decode pass that follows the rows' positions. It is the graph's key beside `m`: a step whose reach differs from the
+//!   graph's retargets it (one capture and one `cuGraphExecUpdate`, the same nodes with their new arguments) before the
+//!   replay, both ways, so a replay never launches a figure the plain step would not.
+//!
+//! Nothing between the launches reads the card (the pass's one wait is after its head, outside the graph), so the whole
+//! pass is captured. A prompt pass, a wide pass, a headless pass and a pass of more than [`SLICED_DECODE_ROWS`] rows are
+//! never captured; a step whose capture is skipped (the card's gate not free in time) or declined (no room beside the
+//! margin) launches its kernels directly, the same bits.
+//!
+//! **Unlike vLLM's full graphs** a step is never padded to a captured batch size: a row count's order is its own (the
+//! products' tilings change with it), so each count of 1 to [`SLICED_DECODE_ROWS`] has its own graph and a padded row would
+//! change no bit only by a proof this engine does not have. There is no piecewise mode: the whole decode pass is one graph.
+
+use super::step::PassShape;
+use super::{NvidiaStreamEngine, R, SLICED_DECODE_ROWS, StreamEngineShape};
+use crate::emitter::kernels::{k_slices, stream_qsa};
+use crate::engine::graphs::{
+    DecodeGraphSet, GraphWeights, graph_bytes_of_nodes, graphs_enabled, sm86_graph_bytes,
+    sm121a_graph_bytes, warm_rows_of,
+};
+use crate::engine::{EngineLimits, fail};
+use crate::kernel::Target;
+
+/// **The least reach of a decode pass, in pool blocks**: one chunk of the indexer's row scores
+/// ([`stream_qsa::SCORE_ROW_BLOCKS`] indexer blocks, 1,024 positions), so a request's first thousand positions retarget
+/// nothing.
+pub(crate) const DECODE_REACH_FLOOR: usize =
+    (stream_qsa::SCORE_ROW_BLOCKS / stream_qsa::INDEX_KEYS_PER_POOL_BLOCK) as usize;
+
+/// **A decode pass's reach**: the pool blocks its furthest row reaches (`reached`) rounded up to a power of two, at least
+/// [`DECODE_REACH_FLOOR`], at most the seat table's `max_blocks`. The seat table's stride and the indexer's row-score
+/// chunks are launched at it; a row reads no block past its own position and a score chunk past a row's blocks returns
+/// at once, so the bits are those of any reach that holds the row. A power of two keeps the retargets of a growing request
+/// to one a doubling.
+#[must_use]
+pub(crate) fn decode_reach(reached: usize, max_blocks: usize) -> usize {
+    reached
+        .next_power_of_two()
+        .max(DECODE_REACH_FLOOR)
+        .min(max_blocks)
+}
+
+/// **The decode row counts the engine records a graph of**: 1 to [`SLICED_DECODE_ROWS`], capped at the seats, the pass's
+/// rows and its logit rows ([`warm_rows_of`]); none with graphs off ([`graphs_enabled`]).
+#[must_use]
+pub(crate) fn decode_graph_rows(limits: &EngineLimits) -> u32 {
+    if !graphs_enabled() {
+        return 0;
+    }
+    warm_rows_of(SLICED_DECODE_ROWS as usize, limits) as u32
+}
+
+/// The nodes of a decode product of `k x n` (`n` as the engine pads it): the sliced product and the sum of its slices
+/// where [`k_slices::k_slices`] cuts it, else one launch. A `Q8_0` and a `BF16` product of a shape take the same.
+fn product_nodes(target: Target, k: u32, n: u32) -> u64 {
+    if sliced(target, k, n) { 2 } else { 1 }
+}
+
+/// Whether [`k_slices::k_slices`] cuts a decode product of `k x n`.
+const fn sliced(target: Target, k: u32, n: u32) -> bool {
+    k_slices::k_slices(target, k, n) > 1
+}
+
+/// **The nodes of the decode graph of `m` rows of an engine of `shape` on `target`**, `plan_rows` the rows a decode
+/// attention launch carries (`FlashDecodePlan::rows`): every launch of [`NvidiaStreamEngine::launches`] over a decode
+/// [`PassShape`], counted as it makes them (a `Q8_0` product whose sliced launch the kernel would refuse runs as one, so this
+/// is at most one a product over the count). A product whose reader sums its slices (the mix, the write, the shared
+/// expert's activations and the combine) is one launch; the QSA layer's key, value and indexer products are summed by
+/// one launch together, a decode pass's `[beta | alpha]` is one product and one sum of its halves. The card test holds
+/// a captured graph to it.
+#[must_use]
+pub(crate) fn decode_graph_nodes(
+    shape: &StreamEngineShape,
+    target: Target,
+    m: u32,
+    plan_rows: u32,
+) -> u64 {
+    let e = &shape.engine;
+    let p = |k: u32, n: u32| product_nodes(target, k, n.next_multiple_of(16));
+    let cut = |k: u32, n: u32| sliced(target, k, n.next_multiple_of(16));
+    let (hidden, stream) = (e.hidden, shape.stream_width());
+    let channels = crate::engine::channels(e);
+    let inner = e.value_heads * e.width;
+    let qd = e.q_heads * e.head_dim;
+    let kv = e.kv_heads * e.head_dim;
+    // a gated residual's read: the norm (the block before's write in it where `fused_write`), `[down | inject]` (its
+    // slices the mix's), the mix, `up` and the read; a write on its own adds itself and the sum of its output's slices
+    let read = 4 + p(shape.rank, stream);
+    let fused = super::fused_write(hidden);
+    let write = |y_sliced: bool| if fused { 0 } else { 1 + u64::from(y_sliced) };
+    // the block before's write on its own (where a layer precedes it), the n-gram decode, its key and value, the gate and
+    // the convolution
+    let ngram = u64::from(shape.table_layer > 0)
+        + 3
+        + p(shape.table_values(), stream)
+        + p(shape.table_values(), hidden);
+    // `[q k v]` and `z`, `[beta | alpha]` (one product of both halves and one sum where the halves cut alike, as
+    // `NvidiaStreamEngine::gdn` runs it), the convolution, the delta rule, the output's activations and `ssm_out` (its
+    // slices the next read's)
+    let heads = e.value_heads;
+    let halves = k_slices::k_slices(target, hidden, heads);
+    let beta_alpha = if m <= SLICED_DECODE_ROWS
+        && halves > 1
+        && halves == k_slices::k_slices(target, hidden, 2 * heads)
+    {
+        2
+    } else {
+        2 * p(hidden, heads)
+    };
+    let gdn =
+        p(hidden, channels) + p(hidden, inner) + beta_alpha + 3 + 1 + write(cut(inner, hidden));
+    // q, k and v and the indexer's two products (the four's slices summed in one launch), the prep, the indexer's prep,
+    // ring, row scores and selection, the attention's split and combine a launch of rows, the output's activations and
+    // `attn_output` (its slices the next read's)
+    let attention = 2 * u64::from(m.div_ceil(plan_rows.max(1)));
+    let index = shape.index_heads * shape.index_width;
+    let four_cut = cut(hidden, kv) || cut(hidden, index) || cut(hidden, shape.index_width);
+    let qsa = p(hidden, 2 * qd)
+        + 4
+        + u64::from(four_cut)
+        + 5
+        + attention
+        + 1
+        + 1
+        + write(cut(qd, hidden));
+    // the router's logits and rule, the grouping, the activations, gate-up, SiLU, down, the shared expert's gate, up,
+    // activations (their slices summed in it) and down, and the combine (the down's slices summed in it)
+    let routed = 7 + 4 + 1;
+    // a mixer's write is its ffn read's (counted with the mixer); a routed block's the next read's, but before the n-gram
+    // layer (counted there) and the first layer's, which has none
+    let mut nodes = ngram;
+    for layer in 0..e.layers {
+        let mixer = if shape.is_attention(layer) { qsa } else { gdn };
+        let routed_write = if layer + 1 == shape.table_layer {
+            0
+        } else {
+            write(false)
+        };
+        nodes += 2 * read + mixer + routed + routed_write;
+    }
+    // the final read (the last block's write in it), the head's activations and the head
+    nodes + read + 1 + p(hidden, e.vocabulary)
+}
+
+/// **The working set's graphs part of an engine of `shape` over `limits` on `target`**: one graph a recorded row count
+/// ([`decode_graph_rows`]), each priced at the widest count's nodes by the target's row (sm_121a's own row of the stream
+/// graph, [`GraphWeights::Stream`]; sm_86's Q4_K_M row, which no 3090 has measured against a stream graph;
+/// [`graph_bytes_of_nodes`] elsewhere), the hybrid engine's rule; empty with graphs off.
+#[must_use]
+pub(crate) fn graph_parts(
+    shape: &StreamEngineShape,
+    limits: &EngineLimits,
+    target: Option<Target>,
+) -> Vec<u64> {
+    let rows = decode_graph_rows(limits);
+    if rows == 0 {
+        return Vec::new();
+    }
+    let e = &shape.engine;
+    let counted = target.unwrap_or(Target::Sm86);
+    let plan_rows =
+        crate::engine::flash_decode_plan(counted, e.head_dim, e.q_heads, e.kv_heads, limits)
+            .map_or(1, |plan| plan.rows);
+    let nodes = decode_graph_nodes(shape, counted, rows, plan_rows);
+    let bytes = match target {
+        Some(Target::Sm86) => sm86_graph_bytes(nodes),
+        Some(Target::Sm121a) => sm121a_graph_bytes(nodes, GraphWeights::Stream),
+        _ => graph_bytes_of_nodes(nodes),
+    };
+    vec![bytes; rows as usize]
+}
+
+/// The engine's decode graph set: every recorded count pinned, none spare (`rows` counts, all priced).
+pub(crate) fn decode_graph_set(rows: u32) -> DecodeGraphSet {
+    let mut set = DecodeGraphSet::priced(0);
+    set.set_budget(&(1..=rows).collect::<Vec<u32>>(), 0);
+    set
+}
+
+impl NvidiaStreamEngine {
+    /// **Queues a decode pass `s` with its head**: its recorded graph replayed, retargeted first where it was recorded at
+    /// another reach, recorded at this step where it has none; its kernels directly where the count records none (graphs
+    /// off, past [`decode_graph_rows`]) or the capture is skipped or declined.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn launch_decode(&mut self, s: &PassShape) -> R<()> {
+        let m = s.m;
+        if !self.graph_set.enabled() || m > self.graph_rows {
+            return self.launches(s, true);
+        }
+        let reach = s.table_blocks;
+        if self
+            .graph_set
+            .recorded_grid(m)
+            .is_some_and(|recorded| recorded != reach)
+        {
+            let Some(template) = self.capture_decode(s)? else {
+                // the capture was skipped: the graph keeps a reach this step must not replay
+                self.graph_set.note_eager_step();
+                return self.launches(s, true);
+            };
+            // no replay is in flight (every pass waits for its card), and the update is not made under one
+            self.stream.synchronize().map_err(fail)?;
+            // a refused update drops the graph, which records afresh below
+            let _ = self.graph_set.retarget(m, &template, reach);
+        }
+        if !(self.graph_set.contains(m) || self.record_decode_graph(s)?)
+            || !self.graph_set.launch(m, &self.stream)?
+        {
+            self.graph_set.note_eager_step();
+            self.launches(s, true)?;
+        }
+        Ok(())
+    }
+
+    /// Records the decode graph of pass `s` where the card has room for it beside the margin; answers whether it is
+    /// recorded (a declined or skipped count steps directly).
+    ///
+    /// # Errors
+    /// A driver refusal other than the card running out of memory.
+    fn record_decode_graph(&mut self, s: &PassShape) -> R<bool> {
+        if !self.graph_set.worth_capturing(&self._card, s.m)? {
+            return Ok(false);
+        }
+        match self.capture_decode(s)? {
+            Some(template) => self
+                .graph_set
+                .admit(&self._card, s.m, s.table_blocks, template),
+            None => Ok(false),
+        }
+    }
+
+    /// Captures the launches of decode pass `s` (nothing runs); `None` where the capture was skipped.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn capture_decode(&self, s: &PassShape) -> R<Option<crate::driver::ffi::GraphTemplate>> {
+        let Some(capture) = self.stream.begin_capture()? else {
+            return Ok(None);
+        };
+        let launched = self.launches(s, true);
+        let template = capture.end();
+        launched?;
+        Ok(Some(template?))
+    }
+
+    /// **Records the decode graphs of 1 to `rows` rows ahead of any step** (the seal's warm counts, capped at
+    /// [`decode_graph_rows`]) at the least reach, so no served step pays a capture until its reach first moves; stops at
+    /// the first count the card has no room for. Answers the counts recorded.
+    ///
+    /// # Errors
+    /// A driver refusal while recording.
+    pub(crate) fn record_decode_graphs(&mut self, rows: usize) -> R<usize> {
+        if !self.graph_set.enabled() {
+            return Ok(0);
+        }
+        let top = rows.min(self.graph_rows as usize) as u32;
+        let reach = decode_reach(1, self.limits.max_blocks) as u32;
+        let mut recorded = 0;
+        for m in 1..=top {
+            if self.graph_set.contains(m) {
+                continue;
+            }
+            if !self.record_decode_graph(&PassShape::decode(m, reach))? {
+                break;
+            }
+            recorded += 1;
+        }
+        if recorded > 0 {
+            eprintln!(
+                "tenta nvidia stream decode_graphs recorded_ahead={recorded} rows=1..={top} reach={reach} nodes={} \
+                 last_card_bytes={} longest_capture_us={}",
+                self.graph_set.nodes(top).unwrap_or(0),
+                self.graph_set.last_bytes(),
+                crate::driver::ffi::longest_capture_us(),
+            );
+        }
+        Ok(recorded)
+    }
+}
+
+/// What the card test reads of the engine's graphs.
+#[cfg(test)]
+impl NvidiaStreamEngine {
+    /// Turns the decode graphs off (every decode step its kernels directly) or back on.
+    pub(crate) const fn set_decode_graphs(&mut self, on: bool) {
+        self.graph_set.set_enabled(on);
+    }
+
+    /// `(nodes, card bytes)` of every graph instantiated so far.
+    pub(crate) const fn decode_graphs_measured(&self) -> (u64, u64) {
+        self.graph_set.measured()
+    }
+
+    /// `(recorded graphs, decode steps launched directly, the reach the graph of `m` rows holds, its nodes, the nodes
+    /// priced for it, the card bytes the last graph instantiated took)`.
+    pub(crate) fn decode_graph_figures(
+        &self,
+        m: u32,
+    ) -> (usize, u64, Option<u32>, usize, u64, u64) {
+        let plan_rows = self.kernels.flash.plan.rows;
+        (
+            self.graph_set.recorded(),
+            self.graph_set.eager_steps(),
+            self.graph_set.recorded_grid(m),
+            self.graph_set.nodes(m).unwrap_or(0),
+            decode_graph_nodes(&self.shape, self.target, m, plan_rows),
+            self.graph_set.last_bytes(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **A decode pass's reach is a power of two of its blocks between one score chunk and the table**, and holds every
+    /// block its furthest row reaches.
+    ///
+    /// **Mutation caught:** the floor dropped (a request's first positions retarget at every doubling), the cap dropped (a
+    /// stride past the seat table), the rounding dropped (a retarget every 16 positions).
+    #[test]
+    fn a_decode_passs_reach_is_a_power_of_two_between_a_score_chunk_and_the_table() {
+        assert_eq!(DECODE_REACH_FLOOR, 64);
+        assert_eq!(decode_reach(1, 2_048), 64);
+        assert_eq!(decode_reach(64, 2_048), 64);
+        assert_eq!(decode_reach(65, 2_048), 128);
+        assert_eq!(decode_reach(1_500, 2_048), 2_048);
+        assert_eq!(decode_reach(1_500, 1_600), 1_600);
+        assert_eq!(decode_reach(10, 32), 32);
+        for reached in 1..3_000 {
+            let reach = decode_reach(reached, 2_049);
+            assert!(reach >= reached.min(2_049));
+            // the indexer's chunks at the reach hold the furthest row's blocks: `(position + 1) / 4` at most four a block
+            assert!(
+                reach * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK as usize >= reached.min(2_049) * 4
+            );
+        }
+    }
+
+    /// **A graph set records every count it pins and nothing past it**, and the working set prices one graph a count.
+    #[test]
+    fn the_graphs_part_prices_one_graph_a_recorded_count() {
+        let set = decode_graph_set(8);
+        assert_eq!(set.budget(), 8);
+        assert!(set.is_priced());
+        let limits = EngineLimits {
+            seats: 4,
+            pool_blocks: 256,
+            max_blocks: 128,
+            max_rows: 128,
+            verify_lanes: 0,
+            state_pages: 0,
+            attention_accumulate: None,
+        };
+        if graphs_enabled() {
+            assert_eq!(decode_graph_rows(&limits), 4, "capped at the seats");
+        }
+        // sm_121a's row: the 1,734-node graph of Qwen4-35B-A3B at 4 MiB, six of them past the 25,137,152 B six took; the
+        // fused pass's 1,284 nodes keep the row a node (the graph's bytes follow its nodes' parameter blocks, fewer of
+        // them) and still round to the same two chunks, so its price stays at what the larger graph was measured to take
+        assert_eq!(sm121a_graph_bytes(1_734, GraphWeights::Stream), 4 << 20);
+        assert!(6 * sm121a_graph_bytes(1_734, GraphWeights::Stream) >= 25_137_152);
+        assert_eq!(sm121a_graph_bytes(1_284, GraphWeights::Stream), 4 << 20);
+    }
+}

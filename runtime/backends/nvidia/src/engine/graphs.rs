@@ -46,6 +46,9 @@ pub(crate) enum GraphWeights {
     KQuant,
     /// The MXFP4 profile's matrices.
     Mxfp4,
+    /// **The `Stream` engine's decode graph** (`qwen4-exp`, `stream::graph`): its own kernels and launches, whatever its
+    /// matrices' encodings.
+    Stream,
 }
 
 impl GraphWeights {
@@ -73,8 +76,17 @@ impl GraphWeights {
 /// (`evidence/TF-P02-104/gb10-graph-row-by-encoding-20261124.md`), so the row priced at the 1,428 nodes of the budget's
 /// graph is 6,291,456 B, past every graph measured. A graph recorded first took a multiple of 2 MiB; one recorded after
 /// a dropped graph reuses part of what that one gave back.
-pub(crate) const SM121A_GRAPH_NODE_BYTES: [(GraphWeights, u64); 2] =
-    [(GraphWeights::KQuant, 12_600), (GraphWeights::Mxfp4, 4_276)];
+///
+/// **Stream, 2,418 B**: Qwen4-35B-A3B Q4_K_M's six decode graphs of 1 to 6 rows recorded at a seal (1,734 counted nodes
+/// each) took 25,137,152 B together through NVML's count (the card test `a_replayed_stream_decode_step_answers_the_plain_
+/// steps_bits`, 2026-12-09; the last 3,670,016 B, the others 4,293,427 B on average): each priced at 4,194,304 B, six of
+/// them 25,165,824 B, past what the six took. The figure of each graph alone was not read, so the row holds the set's sum,
+/// not a peak.
+pub(crate) const SM121A_GRAPH_NODE_BYTES: [(GraphWeights, u64); 3] = [
+    (GraphWeights::KQuant, 12_600),
+    (GraphWeights::Mxfp4, 4_276),
+    (GraphWeights::Stream, 2_418),
+];
 /// What an sm_121a graph's price is rounded up to: every graph recorded on fresh memory there took a multiple of it.
 pub const SM121A_GRAPH_CHUNK_BYTES: u64 = 2 << 20;
 
@@ -97,6 +109,7 @@ pub(crate) const fn sm121a_graph_bytes(nodes: u64, weights: GraphWeights) -> u64
     let per_node = match weights {
         GraphWeights::KQuant => SM121A_GRAPH_NODE_BYTES[0].1,
         GraphWeights::Mxfp4 => SM121A_GRAPH_NODE_BYTES[1].1,
+        GraphWeights::Stream => SM121A_GRAPH_NODE_BYTES[2].1,
     };
     (nodes * per_node).div_ceil(SM121A_GRAPH_CHUNK_BYTES) * SM121A_GRAPH_CHUNK_BYTES
 }
@@ -422,6 +435,27 @@ impl<G> DecodeGraphSet<G> {
 
     pub(crate) fn contains(&self, m: u32) -> bool {
         self.recorded.contains_key(&m)
+    }
+
+    /// **The figure the recorded graph of `m` rows was captured with** ([`Self::admit`]'s and [`Self::retarget`]'s
+    /// `grid`): an engine whose graph must launch exactly what its plain step would (the stream engine's reach) compares
+    /// it with the step's own and retargets on any difference. `None` with no graph of `m` rows.
+    pub(crate) fn recorded_grid(&self, m: u32) -> Option<u32> {
+        self.recorded
+            .contains_key(&m)
+            .then(|| self.grids.get(&m).copied().unwrap_or(0))
+    }
+
+    /// `(nodes, card bytes)` of every graph instantiated so far (the free figure before and after each).
+    #[cfg(test)]
+    pub(crate) const fn measured(&self) -> (u64, u64) {
+        (self.measured_nodes, self.measured_bytes)
+    }
+
+    /// Turns the replay off or back on (a card test's plain road beside its replayed one).
+    #[cfg(test)]
+    pub(crate) const fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
     }
 
     /// Forgets every recorded graph (a drafter attached or detached changes the launches); what they measured stays.
