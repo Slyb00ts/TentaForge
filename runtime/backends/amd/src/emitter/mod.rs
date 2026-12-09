@@ -82,6 +82,7 @@ mod attention_grid_merge;
 mod attention_prefill;
 mod attention_wide;
 mod attention_wide_grid;
+mod attention_wide_indexed;
 mod attention_wide_int4_keys_fp8_values;
 mod attention_wide_rows;
 mod attention_wide_tiled;
@@ -204,6 +205,7 @@ mod kv_append_batched_2048;
 mod kv_append_batched_256;
 mod kv_append_batched_384;
 mod kv_append_batched_512;
+mod kv_append_batched_512_indexed;
 mod kv_append_batched_int4_keys;
 mod kv_append_batched_int4_keys_fp8_values;
 mod kv_append_fp8_h128;
@@ -573,6 +575,7 @@ pub enum Instruction {
     Q6GemmF16T32Program,
     AttentionWideInt4KeysFp8ValuesProgram,
     AttentionWideProgram,
+    AttentionWideIndexedProgram,
     AttentionWideTiledProgram,
     AttentionFlashWideInt4KeysFp8ValuesProgram,
     AttentionFlashWideProgram,
@@ -684,6 +687,7 @@ pub enum Instruction {
     RotaryPairsTableProgram,
     RowMeanProgram,
     KvAppendBatched512Program,
+    KvAppendBatched512IndexedProgram,
     KvAppendBatched256Program,
     AttentionFlashGemmaSlidingProgram,
     AttentionFlashGemmaFullProgram,
@@ -1905,6 +1909,12 @@ pub struct AttentionWideInt4KeysFp8ValuesKernelIr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionWideKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The wide decode attention over the qwen4exp sparse attention's cache (ADR-0068 §9): key blocks of seventeen rows, a row's mask of selected blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttentionWideIndexedKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -4277,6 +4287,12 @@ pub struct KvAppendBatched512KernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
+/// The batched cache append of a row of 512 into the qwen4exp sparse attention's cache (ADR-0068 §9): key blocks of seventeen rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvAppendBatched512IndexedKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
 /// The batched cache append over a row of 256 elements: one card's key head of a tensor-parallel
 /// group (ADR-0049 S24-7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4294,6 +4310,20 @@ impl KvAppendBatched512KernelIr {
     fn canonical_bytes(self) -> [u8; 24] {
         let mut bytes = [0; 24];
         bytes[0..16].copy_from_slice(b"tf.kv.append.512");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl KvAppendBatched512IndexedKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 64,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.kv.app512idx\0");
         bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
         bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
         bytes
@@ -4932,6 +4962,21 @@ impl AttentionWideKernelIr {
         bytes
     }
 }
+impl AttentionWideIndexedKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        // the wide attention's hundred and twenty, then the mask at 0x80 and a row's words at 0x88
+        kernarg_bytes: 144,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.attn.wideidx\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 
 impl AttentionWideTiledKernelIr {
     pub const V1: Self = Self {
@@ -5364,7 +5409,7 @@ impl AttentionFlashWideQ16KernelIr {
 impl AttentionFlashWideQ16Kv2KernelIr {
     pub const V1: Self = Self {
         workgroup_size: 32,
-        kernarg_bytes: 64,
+        kernarg_bytes: 80,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {
@@ -7640,6 +7685,10 @@ impl Emitter {
                 output.extend_from_slice(&kv_append_batched_512::program());
                 return Ok(());
             }
+            Instruction::KvAppendBatched512IndexedProgram => {
+                output.extend_from_slice(&kv_append_batched_512_indexed::program());
+                return Ok(());
+            }
             Instruction::KvAppendBatched256Program => {
                 output.extend_from_slice(&kv_append_batched_256::program());
                 return Ok(());
@@ -8152,6 +8201,10 @@ impl Emitter {
             }
             Instruction::AttentionWideProgram => {
                 output.extend_from_slice(&attention_wide::program());
+                return Ok(());
+            }
+            Instruction::AttentionWideIndexedProgram => {
+                output.extend_from_slice(&attention_wide_indexed::program());
                 return Ok(());
             }
             Instruction::AttentionWideInt4KeysFp8ValuesProgram => {
@@ -9236,6 +9289,9 @@ impl Emitter {
     pub fn emit_kv_append_batched512(self) -> Result<NativeModule, EmitterError> {
         object::build_kv_append_batched_512(self)
     }
+    pub fn emit_kv_append_batched512_indexed(self) -> Result<NativeModule, EmitterError> {
+        object::build_kv_append_batched_512_indexed(self)
+    }
     /// The batched cache append over a row of 256 (ADR-0049 S24-7).
     pub fn emit_kv_append_batched256(self) -> Result<NativeModule, EmitterError> {
         object::build_kv_append_batched_256(self)
@@ -9849,6 +9905,9 @@ impl Emitter {
 
     pub fn emit_attention_wide(self) -> Result<NativeModule, EmitterError> {
         object::build_attention_wide(self)
+    }
+    pub fn emit_attention_wide_indexed(self) -> Result<NativeModule, EmitterError> {
+        object::build_attention_wide_indexed(self)
     }
 
     pub fn emit_attention_wide_int4_keys_fp8_values(self) -> Result<NativeModule, EmitterError> {
@@ -10851,6 +10910,9 @@ fn row_mean_program() -> [Instruction; 1] {
 fn kv_append_batched_512_program() -> [Instruction; 1] {
     [Instruction::KvAppendBatched512Program]
 }
+fn kv_append_batched_512_indexed_program() -> [Instruction; 1] {
+    [Instruction::KvAppendBatched512IndexedProgram]
+}
 fn kv_append_batched_256_program() -> [Instruction; 1] {
     [Instruction::KvAppendBatched256Program]
 }
@@ -11346,6 +11408,9 @@ fn delta_rule_f16_program() -> [Instruction; 1] {
 
 fn attention_wide_program() -> [Instruction; 1] {
     [Instruction::AttentionWideProgram]
+}
+fn attention_wide_indexed_program() -> [Instruction; 1] {
+    [Instruction::AttentionWideIndexedProgram]
 }
 
 fn attention_wide_int4_keys_fp8_values_program() -> [Instruction; 1] {

@@ -10,6 +10,9 @@
         s_load_dword s18, s[0:1], 0x34
         s_load_dword s16, s[0:1], 0x38
         s_load_dwordx2 s[40:41], s[0:1], 0x20
+        // the chunk's mask, a row a token, and a row's words (a null mask selects every block)
+        s_load_dwordx2 s[56:57], s[0:1], 0x40
+        s_load_dword s58, s[0:1], 0x48
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_and_b32 v2, 15, v1
@@ -61,6 +64,11 @@
         s_sub_u32 s17, s16, 1
         v_add_u32 v248, s21, v2
         v_min_u32 v249, s17, v248
+        // v4 this lane's row of the mask (its token's, held to the last), v5 a tile's word of it: every
+        // block selected until a tile loads it
+        v_mul_lo_u32 v4, s58, v249
+        v_lshlrev_b32 v4, 2, v4
+        v_mov_b32 v5, -1
         // query operand: loaded as single precision, converted once
         v_mul_u32_u24 v244, 4096, v249
         v_add_u32 v244, s23, v244
@@ -472,9 +480,19 @@
         s_load_dword s43, s[40:41], s42
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
+        // the key block is its sixteen rows and its block keys' row; the value block its sixteen
+        s_mul_i32 s45, s43, 17408
         s_lshl_b32 s43, s43, 14
-        v_add_u32 v242, s43, v254
+        v_add_u32 v242, s45, v254
         v_add_u32 v243, s43, v255
+        // the tile's word of this lane's mask row, landed with the tile's operands
+        s_cmp_eq_u64 s[56:57], 0
+        s_cbranch_scc1 .Lmasked
+        s_lshr_b32 s44, s26, 7
+        s_lshl_b32 s44, s44, 2
+        v_add_u32 v6, s44, v4
+        global_load_dword v5, v6, s[56:57]
+.Lmasked:
         // **The tile, staged once for the group**: this wave's three key and three value
         // operands from memory, each into its slot of the tile's buffer, which every wave
         // then reads as it read the memory
@@ -559,27 +577,67 @@
         v_add_u32 v248, s26, v245
         v_add_u32 v249, 0, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v200, v247, v200, vcc_lo
         v_add_u32 v249, 1, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v201, v247, v201, vcc_lo
         v_add_u32 v249, 2, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v202, v247, v202, vcc_lo
         v_add_u32 v249, 3, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v203, v247, v203, vcc_lo
         v_add_u32 v249, 4, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v204, v247, v204, vcc_lo
         v_add_u32 v249, 5, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v205, v247, v205, vcc_lo
         v_add_u32 v249, 6, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v206, v247, v206, vcc_lo
         v_add_u32 v249, 7, v248
         v_cmp_le_u32_e32 vcc_lo, v249, v246
+        // and only where the row's mask selects the key's block of four
+        v_lshrrev_b32 v6, 2, v249
+        v_bfe_u32 v6, v5, v6, 1
+        v_cmp_ne_u32_e64 s44, 0, v6
+        s_and_b32 vcc_lo, vcc_lo, s44
         v_cndmask_b32_e32 v207, v247, v207, vcc_lo
         // row maximum: eight registers of this lane, then the other half of the wave
         v_max3_f32 v248, v200, v201, v202

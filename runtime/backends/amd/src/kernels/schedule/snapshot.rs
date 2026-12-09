@@ -914,7 +914,7 @@ impl ScheduleEngine {
             .block_run_elements(1)
             .map_err(io::Error::other)?;
         Ok((
-            self.cache.key_row().bytes(elements),
+            self.key_row().bytes(elements),
             self.cache.value_row().bytes(elements),
             self.working.keys.len(),
             self.snapshot_layout(0)?.bytes,
@@ -1152,7 +1152,7 @@ impl ScheduleEngine {
             .block_run_elements(1)
             .map_or((0, 0), |elements| {
                 (
-                    self.cache.key_row().bytes(elements),
+                    self.key_row().bytes(elements),
                     self.cache.value_row().bytes(elements),
                 )
             });

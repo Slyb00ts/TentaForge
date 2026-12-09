@@ -156,7 +156,7 @@ impl ScheduleEngine {
             .block_run_elements(1)
             .map_err(io::Error::other)?;
         Ok((
-            self.cache.key_row().bytes(block),
+            self.key_row().bytes(block),
             self.cache.value_row().bytes(block),
         ))
     }

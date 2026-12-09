@@ -7,7 +7,7 @@
         .text
         // s[4:5] queries, s[6:7] raw keys, s[8:9] turned queries, s[10:11] query gain, s[12:13] key gain,
         // s[14:15] index layer, s[16:17] the table row, s[18:19] the ring, s20 first position, s21 seated,
-        // s22 eps, s23 the layer's offset, s[24:25] the turn table, s26 the mode, s27 the block shift
+        // s22 eps, s23 the layer's offset, s[24:25] the turn table, s26 the mode, s27 a block's bytes
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         s_load_dwordx8 s[20:27], s[0:1], 0x40
@@ -379,7 +379,8 @@
         s_mov_b32 s41, 0
         s_wait_dscnt 0x0
         s_wait_kmcnt 0x0
-        s_lshl_b64 s[40:41], s[40:41], s27
+        s_mul_hi_u32 s41, s40, s27
+        s_mul_i32 s40, s40, s27
         s_add_u32 s40, s40, s14
         s_addc_u32 s41, s41, s15
         s_and_b32 s38, s37, 3

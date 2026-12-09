@@ -281,6 +281,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::small::kv_append_batched_512(),
             "kv_append_batched_512_gfx1201_v1.s",
         ),
+        "kv-append-batched-512-indexed" => (
+            kernels::small::kv_append_batched_512_indexed(),
+            "kv_append_batched_512_indexed_gfx1201_v1.s",
+        ),
         // **A card of a tensor-parallel group that caches one key head of 256** (ADR-0049 S24-7).
         "kv-append-batched-256" => (
             kernels::small::kv_append_batched_256(),
@@ -1178,6 +1182,10 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::recurrence::attention_wide(),
             "attention_wide_gfx1201_v1.s",
         ),
+        "attention-wide-indexed" => (
+            kernels::recurrence::attention_wide_indexed(),
+            "attention_wide_indexed_gfx1201_v1.s",
+        ),
         // **One sequence slice of a tensor-parallel grid** (ADR-0049 slice S24-8): the decode and
         // verify scan, the prompt attention at a key-head group of four, two or one key heads, and
         // the merge of the slices' records.
@@ -1252,6 +1260,10 @@ const EVERY: &[(&str, &str)] = &[
     ("rotary-pairs-table", "rotary_pairs_table"),
     ("row-mean", "row_mean"),
     ("kv-append-batched-512", "kv_append_batched_512"),
+    (
+        "kv-append-batched-512-indexed",
+        "kv_append_batched_512_indexed",
+    ),
     ("kv-append-batched-2048", "kv_append_batched_2048"),
     ("kv-append-batched-256", "kv_append_batched_256"),
     (
@@ -1298,6 +1310,7 @@ const EVERY: &[(&str, &str)] = &[
     ("delta-rule-sigmoid", "delta_rule_sigmoid"),
     ("delta-rule-f16", "delta_rule_f16"),
     ("attention-wide", "attention_wide"),
+    ("attention-wide-indexed", "attention_wide_indexed"),
     ("attention-wide-grid", "attention_wide_grid"),
     ("attention-flash-wide-grid", "attention_flash_wide_grid"),
     (

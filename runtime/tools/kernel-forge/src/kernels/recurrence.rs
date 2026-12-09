@@ -1093,7 +1093,15 @@ const WIDE: usize = 6;
 const POSITION_BANK: u32 = 40;
 
 pub fn attention_wide() -> String {
-    emit_wide(false, false)
+    emit_wide(false, false, false)
+}
+
+/// **The wide attention over the qwen4exp sparse attention's cache** (ADR-0068 §9): a pool block's key rows are its
+/// sixteen positions' then one row of its four block keys (so a key's row is `p + p / 16` of the block-table position
+/// `p`), and a row reads only the blocks of four its mask selects (`0x80` the step's first mask row, `0x88` a row's
+/// words, the fold's slot 11 a row's own); a null mask reads every position, the wide attention's bits.
+pub fn attention_wide_indexed() -> String {
+    emit_wide(false, false, true)
 }
 
 /// **One sequence slice of a tensor-parallel grid's decode and verify attention** (ADR-0049 slice
@@ -1102,20 +1110,29 @@ pub fn attention_wide() -> String {
 /// scan folds them — and nothing normalized: each row and head's record is its accumulator, then its
 /// maximum and total, head-major (`[head][row][260]`, the head stride the argument at 0x78).
 pub fn attention_wide_grid() -> String {
-    emit_wide(false, true)
+    emit_wide(false, true, false)
 }
 
 /// The same scan over a four-bit key cache and an eight-bit float value cache.
 pub fn attention_wide_narrow() -> String {
-    emit_wide(true, false)
+    emit_wide(true, false, false)
 }
 
-fn emit_wide(narrow: bool, grid: bool) -> String {
+fn emit_wide(narrow: bool, grid: bool, indexed: bool) -> String {
     assert!(
         !(narrow && grid),
         "a grid slice reads the half-precision cache"
     );
-    let mut out = if grid {
+    assert!(
+        !(indexed && (narrow || grid)),
+        "the indexed cache is the half-precision one of a whole card"
+    );
+    let mut out = if indexed {
+        Source::new(
+            "attention_wide_indexed_gfx1201_v1.s",
+            "Project-owned gfx1201 attention over a head of two hundred and fifty-six elements with grouped keys over the qwen4exp sparse attention's cache (ADR-0068): the wide attention's scan, a pool block's key rows its sixteen positions' and then its block keys' row, and a position read only where the row's mask selects its block of four; a null mask reads every position.",
+        )
+    } else if grid {
         Source::new(
             "attention_wide_grid_gfx1201_v1.s",
             "Project-owned gfx1201 attention over a head of two hundred and fifty-six elements with grouped keys over one sequence slice of a tensor-parallel grid (ADR-0049 S24-8): the wide attention's scan and fold over the slice's compacted cache, each row its own reach of the slice, and a record of the unnormalized accumulator, the running maximum and the total of every row and head, head-major, in place of the attended row.",
@@ -1164,6 +1181,13 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
         out.comment("a grid slice's records: the elements between two heads' first records");
         out.line("s_load_dword s98, s[0:1], 0x78");
     }
+    if indexed {
+        out.comment(
+            "the step's first mask row and a row's words (a null mask reads every position)",
+        );
+        out.line("s_load_dwordx2 s[28:29], s[0:1], 0x80");
+        out.line("s_load_dword s27, s[0:1], 0x88");
+    }
     out.row_fold_load(0x60);
     out.line("s_waitcnt lgkmcnt(0)");
     out.row_fold(
@@ -1174,7 +1198,17 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
         // slot ten, the row of the block table, and moving the pointers as well would count it
         // twice. Slots two and three are dead: every attention dispatch has crossed, the host stopped
         // writing them, and the tiled branch never read them — it carries no fold at all.
-        &[(0, 4), (1, 6), (4, 36), (5, 38), (6, 40), (10, 54)],
+        // **Slot eleven moves a row's mask**, the indexed scan's s28 and s29 (ADR-0068 §9): the other scans never
+        // read the pair, so one declaration serves every scan.
+        &[
+            (0, 4),
+            (1, 6),
+            (4, 36),
+            (5, 38),
+            (6, 40),
+            (10, 54),
+            (11, 28),
+        ],
         &[(7, 12), (8, 43), (9, 42)],
     );
     out.line("s_add_u32 s26, s17, s26");
@@ -1244,6 +1278,18 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
     out.line("s_cmp_lg_u32 s18, 0");
     out.line("s_cselect_b32 s25, 1, 0");
     out.line("s_add_u32 s12, s12, s25");
+    if indexed {
+        out.comment("a causal chunk's token reads its own mask row: words · token past the first");
+        out.line("s_cmp_eq_u64 s[28:29], 0");
+        out.line("s_cbranch_scc1 .Lmaskrow");
+        out.line("s_cmp_lg_u32 s18, 0");
+        out.line("s_cselect_b32 s34, s23, 0");
+        out.line("s_mul_i32 s34, s34, s27");
+        out.line("s_lshl_b32 s34, s34, 2");
+        out.line("s_add_u32 s28, s28, s34");
+        out.line("s_addc_u32 s29, s29, 0");
+        out.label(".Lmaskrow");
+    }
     out.comment("where this slice of the cache begins and ends; one slice is the whole of it");
     out.line("s_mul_i32 s47, s23, s43");
     out.line("s_add_u32 s48, s47, s43");
@@ -1294,7 +1340,11 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
     // effective `55 GB/s` where the reference manages `298`. Three whole positions are in flight
     // here, in the register banks the merge below uses after the loop, so this needs no allocation it
     // did not already have.
-    let body = |out: &mut Source, bank: u32, tag: &str| {
+    let body = |out: &mut Source, bank: u32, tag: &str, step: usize| {
+        if indexed {
+            out.line(&format!("s_bitcmp1_b32 s56, {step}"));
+            out.line(&format!("s_cbranch_scc1 .Lskipped{tag}"));
+        }
         if narrow {
             // **The score is an integer dot product and the widening feeds it.** A lane holds eight
             // elements of the head, which is one dword of nibbles; flipping each nibble's top bit
@@ -1381,6 +1431,9 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
                 ));
             }
         }
+        if indexed {
+            out.label(&format!(".Lskipped{tag}"));
+        }
     };
     // **The address is rebuilt for every read, because a block table is not a stride.** A wave
     // answers every eighth position and a block holds sixteen, so two reads of one wave are in
@@ -1400,8 +1453,24 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
     // in flight" argument below was written against. **No decode timing has been taken since this
     // changed**, on a branch named for decode throughput; the correctness is measured and the cost
     // is not.
-    let issue = |out: &mut Source, bank: u32, step: usize| {
+    let issue = |out: &mut Source, bank: u32, step: usize, tag: &str| {
         out.line(&format!("s_add_u32 s50, s30, {}", 8 * step));
+        if indexed {
+            out.comment("whether the row's mask selects this position's block of four (s56's bit: it does not)");
+            out.line(&format!("s_bitset0_b32 s56, {step}"));
+            out.line("s_cmp_eq_u64 s[28:29], 0");
+            out.line(&format!("s_cbranch_scc1 .Lselected{tag}"));
+            out.line("s_lshr_b32 s44, s50, 7");
+            out.line("s_lshl_b32 s44, s44, 2");
+            out.line("s_load_dword s44, s[28:29], s44");
+            out.line("s_lshr_b32 s45, s50, 2");
+            out.line("s_waitcnt lgkmcnt(0)");
+            out.line("s_bitcmp1_b32 s44, s45");
+            out.line(&format!("s_cbranch_scc1 .Lselected{tag}"));
+            out.line(&format!("s_bitset1_b32 s56, {step}"));
+            out.line(&format!("s_branch .Lissued{tag}"));
+            out.label(&format!(".Lselected{tag}"));
+        }
         out.line(&format!(
             "s_lshr_b32 s51, s50, {}",
             super::BLOCK_POSITIONS.trailing_zeros()
@@ -1439,6 +1508,30 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
                 bank + 2,
                 bank + 3
             ));
+        } else if indexed {
+            out.comment(
+                "the key's row past the block keys' rows of the blocks before it: p + p / 16",
+            );
+            out.line("s_lshr_b32 s22, s52, 4");
+            out.line("s_add_u32 s22, s52, s22");
+            out.line("v_mov_b32 v23, s22");
+            out.line("v_mul_lo_u32 v22, s15, v23");
+            out.line("v_add_u32 v22, v20, v22");
+            out.line("v_lshlrev_b32 v22, 1, v22");
+            out.line("v_mul_lo_u32 v18, s15, v21");
+            out.line("v_add_u32 v18, v20, v18");
+            out.line("v_lshlrev_b32 v18, 1, v18");
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v22, s[8:9]",
+                bank,
+                bank + 3
+            ));
+            out.line(&format!(
+                "global_load_dwordx4 v[{}:{}], v18, s[10:11]",
+                bank + 4,
+                bank + 7
+            ));
+            out.label(&format!(".Lissued{tag}"));
         } else {
             out.line("v_mul_lo_u32 v22, s15, v21");
             out.line("v_add_u32 v22, v20, v22");
@@ -1461,7 +1554,12 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
     out.line("s_cbranch_scc1 .Lposition");
     let turn = if narrow { 4 } else { 8 };
     for step in 0..WIDE {
-        issue(&mut out, POSITION_BANK + step as u32 * turn, step);
+        issue(
+            &mut out,
+            POSITION_BANK + step as u32 * turn,
+            step,
+            &format!("turn{step}"),
+        );
     }
     out.line("s_waitcnt vmcnt(0)");
     for step in 0..WIDE {
@@ -1469,6 +1567,7 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
             &mut out,
             POSITION_BANK + step as u32 * turn,
             &format!("turn{step}"),
+            step,
         );
     }
     out.line(&format!("s_add_u32 s30, s30, {}", 8 * WIDE));
@@ -1477,9 +1576,9 @@ fn emit_wide(narrow: bool, grid: bool) -> String {
     out.label(".Lposition");
     out.line("s_cmp_ge_u32 s30, s12");
     out.line("s_cbranch_scc1 .Lmerge");
-    issue(&mut out, POSITION_BANK, 0);
+    issue(&mut out, POSITION_BANK, 0, "tail");
     out.line("s_waitcnt vmcnt(0)");
-    body(&mut out, POSITION_BANK, "tail");
+    body(&mut out, POSITION_BANK, "tail", 0);
     out.line("s_add_u32 s30, s30, 8");
     out.line("s_cmp_lt_u32 s30, s12");
     out.line("s_cbranch_scc1 .Lposition");

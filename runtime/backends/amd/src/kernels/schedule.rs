@@ -766,11 +766,17 @@ const fn encode_max_positions(pass: usize) -> usize {
     2 * pass
 }
 
-/// **The most inputs one folded append carries**: the entries of the smallest row-table buffer a
-/// cut makes — [`FOLD_STAGES`] tables of the sixteen rows one seat's batched step is cut for — so
-/// a packed pass's segment table always fits it, however wide the pass. A set of more inputs is
-/// laid out tight, each appending on its own.
-const FOLDED_INPUTS: usize = FOLD_STAGES * crate::kernels::qwen::GEMM_MICRO_TOKENS_PER_TILE;
+/// **The most inputs one folded append carries**: within the entries of the smallest row-table
+/// buffer a cut makes — [`FOLD_STAGES`] tables of the sixteen rows one seat's batched step is cut
+/// for — so a packed pass's segment table always fits it, however wide the pass. A set of more
+/// inputs is laid out tight, each appending on its own. Six tables' worth, as before the sparse
+/// attention's seventh table (ADR-0068 §9), so an encoder packs as it did.
+const FOLDED_INPUTS: usize = 6 * crate::kernels::qwen::GEMM_MICRO_TOKENS_PER_TILE;
+
+const _: () = assert!(
+    FOLDED_INPUTS <= FOLD_STAGES * crate::kernels::qwen::GEMM_MICRO_TOKENS_PER_TILE,
+    "a folded append's segment table fits the smallest row-table buffer"
+);
 
 /// **Whether these inputs pack into one encode pass of `pass` rows** of a model with this
 /// vocabulary and hidden width, on a seat that can take `positions` positions: their rows fit the
@@ -1208,7 +1214,7 @@ pub fn one_budget_seat_record_bytes(
     let recurrent = layers.checked_sub(layers / interval)?;
     let channels = (2 * key_heads + value_heads).checked_mul(state)?;
     let history = shape.stream.shape().map_or(0, |stream| {
-        stream_layer::history_elements(&stream, size(shape.hidden).unwrap_or(0))
+        stream_layer::history_elements(&stream, size(shape.hidden).unwrap_or(0), layers / interval)
     });
     let record = RecordLayout::new(
         1,
@@ -1843,9 +1849,12 @@ enum FoldStage {
     Attention,
     Conv,
     Delta,
+    /// **The sparse attention's indexer** (ADR-0068 §9, `qsa_index_prep`, `_scores`, `_select`): slot 0 the row's
+    /// position, 1 its block-table row, 2 its seat's record (the ring), 3 the row.
+    Index,
 }
 
-const FOLD_STAGES: usize = 6;
+const FOLD_STAGES: usize = 7;
 
 const _: () = assert!(
     CHAIN_ROWS <= PICK_RECORDS,
@@ -2292,6 +2301,13 @@ enum PackedRoad {
     Fp8Flash(Fp8Partials),
 }
 
+/// **Where the masked prompt reader takes a mask** (ADR-0068 §9, `AttentionFlashWideQ16Kv2`): its first row's words
+/// and, eight bytes on, the words a row.
+const FLASH_MASK_ARGUMENT: usize = 0x40;
+
+/// **Where the masked decode reader takes a mask** (`AttentionWideIndexed`), likewise.
+const WIDE_MASK_ARGUMENT: usize = 0x80;
+
 /// What [`packed_attention`] reads: the stages' programs and the buffers they read and write.
 #[derive(Clone, Copy, Debug)]
 struct PackedAttention {
@@ -2308,6 +2324,9 @@ struct PackedAttention {
     values: u64,
     /// Bytes one row of the query projection's output takes (its plane's rows).
     mixed_stride: u64,
+    /// **The sparse attention's masks** (ADR-0068 §9): pass row zero's and the words a row, which a run's flash
+    /// reader reads from its own first row; `None` reads every block.
+    masks: Option<(u64, usize)>,
 }
 
 /// **The per-run attention stages of a packed prompt pass** (TF-P02-100, ADR-0058): for each run,
@@ -2382,12 +2401,8 @@ fn packed_attention(
         let query = addresses.query;
         let attended = packed.attended + start * query_stride;
         match packed.road {
-            PackedRoad::Flash(program) => plan.push(Dispatch {
-                program,
-                barrier: true,
-                workgroups: (run.width.div_ceil(16) * heads_q / program.heads_per_workgroup())
-                    as u32,
-                arguments: attention_flash_wide_arguments(
+            PackedRoad::Flash(program) => {
+                let mut arguments = attention_flash_wide_arguments(
                     attended,
                     query,
                     packed.keys,
@@ -2396,8 +2411,19 @@ fn packed_attention(
                     0,
                     run.width,
                     mapped.attend,
-                ),
-            }),
+                );
+                if let Some((masks, words)) = packed.masks {
+                    arguments.push((FLASH_MASK_ARGUMENT, masks + start * (words * 4) as u64));
+                    arguments.push((FLASH_MASK_ARGUMENT + 8, words as u64));
+                }
+                plan.push(Dispatch {
+                    program,
+                    barrier: true,
+                    workgroups: (run.width.div_ceil(16) * heads_q / program.heads_per_workgroup())
+                        as u32,
+                    arguments,
+                });
+            }
             PackedRoad::Tiled => plan.push(Dispatch {
                 program: Program::AttentionWideTiled,
                 barrier: true,
@@ -5444,6 +5470,22 @@ impl RecurrentCache {
     }
 }
 
+/// **Whether a routed stream's attention layers carry the sparse attention's indexer** (ADR-0068 §9): their key
+/// blocks then hold a row of block keys past their sixteen positions ([`CacheRow::HalfIndexed`]), which the append,
+/// the readers and every copy of a block take with them.
+fn indexed_keys(stream: Option<&tenta_schedule::stream::StreamParts>) -> bool {
+    stream.is_some_and(|stream| stream.layers.iter().any(|layer| layer.index.is_some()))
+}
+
+/// The key pool's row of `cache`, the indexed row where the layers carry an indexer.
+const fn key_row_of(cache: RecurrentCache, indexed: bool) -> CacheRow {
+    if indexed {
+        CacheRow::HalfIndexed
+    } else {
+        cache.key_row()
+    }
+}
+
 /// **What one folded row carries, as constants rather than as `self`.**
 ///
 /// Split out so the loop below can be driven by a test with made-up seats, positions and row
@@ -5463,6 +5505,10 @@ struct FoldShape {
     /// every row and head, head-major, so a row's output moves by one record; `None` moves it by a
     /// row of attended heads.
     record_bytes: Option<usize>,
+    /// **The sparse attention's mask row** (ADR-0068 §9): the bytes one row's mask moves by, slot eleven of
+    /// the attention's entry, where the cache is indexed (zero: the pass reads no mask, and a null mask must
+    /// stay null on every folded row); `None` leaves slot eleven the FP8 attention's first query.
+    mask_row_bytes: Option<u64>,
 }
 
 // **`Pass`, `RowPlan` and the row projections live in `tenta-schedule`** (TF-P02-077, B1 slice
@@ -5509,6 +5555,7 @@ impl StatePageTake {
 }
 
 mod routed;
+mod sparse_index;
 mod stream_layer;
 pub(crate) use routed::{routed_rows, routed_vector_elements, routed_working_bytes};
 pub(crate) use state_pages::SharedRecords;
@@ -5703,9 +5750,19 @@ fn fold_rows_raw(
         attention.set(9, slices_of(plan).wrapping_sub(slices_of(base)));
         // the FP8 attention's first query in the partials (TF-P02-104): a row's queries stand
         // `heads` after the row before
-        attention.set(11, (row * shape.query_heads) as u64);
+        attention.set(
+            11,
+            shape
+                .mask_row_bytes
+                .map_or((row * shape.query_heads) as u64, |bytes| row as u64 * bytes),
+        );
         // and its slice shift, as a delta against row zero's (a seat cut by its own length)
         attention.set(12, fp8_shift(plan).wrapping_sub(first_shift));
+        let mut index = Entry::new(&mut raw, at(FoldStage::Index));
+        index.set(0, position);
+        index.set(1, block_row);
+        index.set(2, seat);
+        index.set(3, row as u64);
         let channel_row = (row * channels * 4) as u64;
         let mut conv = Entry::new(&mut raw, at(FoldStage::Conv));
         conv.set(0, channel_row);
@@ -6350,6 +6407,8 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::MoeGroup
         | Program::MoeGroupE256
         | Program::QsaIndexPrep
+        | Program::AttentionWideIndexed
+        | Program::KvAppendBatched512Indexed
         | Program::QsaIndexScores
         | Program::QsaIndexSelect
         | Program::MoeGatherHalf
@@ -10183,6 +10242,25 @@ impl ScheduleEngine {
         let cache = narrow_cache_requested(cache_row, vector_attention, precision.cache)?;
         let chunk = precision.pass;
         let attention = AttentionGeometry::of(&shape)?;
+        // **The sparse attention's key row** (ADR-0068 §9): half precision, its blocks a row longer for the block keys
+        let indexed = indexed_keys(stream.as_deref());
+        if indexed && (cache != RecurrentCache::Half || vector_attention) {
+            return Err(refused(
+                io::ErrorKind::Unsupported,
+                "the sparse attention's cache is half precision, its keys' blocks a row of block keys longer",
+            ));
+        }
+        let key_row = key_row_of(cache, indexed);
+        if indexed && stream_layer::IndexLayout::words(context).is_none() {
+            return Err(refused(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "the sparse attention selects among at most {} blocks of four: a window of {context} positions \
+                     is past them",
+                    stream_layer::IndexLayout::MOST_WORDS * 32
+                ),
+            ));
+        }
         // **Dense `qwen3` has one reader, over a half-precision cache.** The narrow cache and the
         // vector attention reach programs written at the hybrid's geometry, so both are refused
         // rather than addressed wrongly.
@@ -10577,8 +10655,13 @@ impl ScheduleEngine {
             stream: match stream_layer::StreamLayout::of(
                 &shape,
                 stream_layer::stream_rows(pass, row_seats),
+                context,
             ) {
-                Some(layout) => Some(stream_layer::StreamScratch::allocate(&runner, layout)?),
+                Some(layout) => Some(stream_layer::StreamScratch::allocate(
+                    &runner,
+                    layout,
+                    shape.rope_base,
+                )?),
                 None => None,
             },
         };
@@ -10681,7 +10764,7 @@ impl ScheduleEngine {
                 geometry,
                 crate::kernels::chunk::FLOOR_SEATS,
                 attention_layers,
-                cache.key_row(),
+                key_row,
                 cache.value_row(),
                 CACHE_SLACK_ROWS,
             )?,
@@ -10738,7 +10821,11 @@ impl ScheduleEngine {
                     "a cache row of 512 has one append, over half precision",
                 ));
             }
-            Program::KvAppendBatched512
+            if indexed {
+                Program::KvAppendBatched512Indexed
+            } else {
+                Program::KvAppendBatched512
+            }
         } else {
             cache.programs().append
         };
@@ -10951,12 +11038,13 @@ impl ScheduleEngine {
                     budget,
                     range_layers(attention_layers, budget_range_layers),
                     [
-                        cache.key_row().bytes(a_block) as u64,
+                        key_row_of(cache, indexed_keys(stream.as_deref())).bytes(a_block) as u64,
                         cache.value_row().bytes(a_block) as u64,
                     ],
                     whole_blocks.min(tenta_pool_runtime::BlockOffset::Bits32.addressable_blocks(
                         &[
-                            cache.key_row().bytes(a_block) as u64,
+                            key_row_of(cache, indexed_keys(stream.as_deref())).bytes(a_block)
+                                as u64,
                             cache.value_row().bytes(a_block) as u64,
                         ],
                     )),
@@ -10986,7 +11074,10 @@ impl ScheduleEngine {
         // the seam has to land on a page in both, and a four-bit key block is 9 216 bytes where an
         // eight-bit value block is 16 384. These were spelled inline at the two `allocate_cache`
         // calls and nowhere else, so the split had no way to know the pair it was splitting.
-        let (key_row, value_row) = (cache.key_row(), cache.value_row());
+        let (key_row, value_row) = (
+            key_row_of(cache, indexed_keys(stream.as_deref())),
+            cache.value_row(),
+        );
         // **A grid card cuts its own slice's pool** (ADR-0049 S24-8): it holds every `s`-th block of
         // every seat, compacted, so its pool, its arenas and its own table are its slice's — the
         // positions it was asked for over its slices, the geometry of a slice
@@ -11200,6 +11291,7 @@ impl ScheduleEngine {
                 .as_ref()
                 .is_some_and(|table| table.store_slots() > 0)
                 && matches!(cache, RecurrentCache::Fp8 | RecurrentCache::Half)
+                && !indexed_keys(stream.as_deref())
                 && !vector_attention
                 && !attention.routed()
                 && !attention.gemma()
@@ -14069,6 +14161,103 @@ impl ScheduleEngine {
         )
     }
 
+    /// **The sparse attention's rows of `pass`** (ADR-0068 §9): its `real` rows cut into runs of one seat's
+    /// consecutive positions, each with its seat's row of the block table and its record's history; a folded step of
+    /// one row a seat keeps its fold.
+    fn index_pass(
+        &mut self,
+        pass: Pass<'_>,
+        real: usize,
+        fold: Option<&Fold>,
+        block_row: RowVa,
+        run_rows: &[SeatRows],
+    ) -> io::Result<sparse_index::IndexPass> {
+        let records = self.working.state_records.va();
+        let history = |engine: &Self, seat: usize| {
+            records
+                + engine
+                    .record_layout()
+                    .history(engine.recurrence_slot(seat, false))
+        };
+        let mut runs = Vec::new();
+        match (pass.runs(), pass.steps()) {
+            // a packed prompt pass's runs, each through the row that mapped it
+            (Some(prompts), _) => {
+                for (run, mapped) in prompts.iter().zip(run_rows) {
+                    runs.push(sparse_index::IndexRun {
+                        first_row: run.start,
+                        rows: run.real,
+                        first_position: run.first,
+                        table_row: mapped.attend.argument(0).1,
+                        history: history(self, run.seat),
+                    });
+                }
+            }
+            // a step's rows, cut into runs of one seat's consecutive positions
+            (None, Some(_)) => {
+                let plans = pass_rows(pass);
+                // (first row, rows, first position)
+                let mut cut: Vec<(usize, usize, usize)> = Vec::new();
+                for row in 0..real {
+                    let (seat, position) = (pass.seat(row), pass.position(row));
+                    match cut.last_mut() {
+                        Some((first, rows, start))
+                            if pass.seat(*first) == seat && *start + *rows == position =>
+                        {
+                            *rows += 1;
+                        }
+                        _ => cut.push((row, 1, position)),
+                    }
+                }
+                for (first_row, rows, first_position) in cut {
+                    let last = plans
+                        .get(first_row + rows - 1)
+                        .copied()
+                        .ok_or_else(|| io::Error::other("a run past the pass's rows"))?;
+                    let table_row = self.block_row_va(last, &[])?.attend.argument(0).1;
+                    runs.push(sparse_index::IndexRun {
+                        first_row,
+                        rows,
+                        first_position,
+                        table_row,
+                        history: history(self, last.seat()),
+                    });
+                }
+            }
+            // a sequence: one seat's rows from the pass's base, through the row that mapped it
+            (None, None) => runs.push(sparse_index::IndexRun {
+                first_row: 0,
+                rows: real,
+                first_position: pass.position(0),
+                table_row: block_row.argument(0).1,
+                history: history(self, pass.seat(0)),
+            }),
+        }
+        // every row the fold names counts, as `write_fold` counts them for the masks' deltas
+        let named = fold.map_or(real, |fold| fold.rows.max(real));
+        let selects = (0..named).any(|row| tenta_schedule::qsa::selects(pass.position(row)));
+        // a folded step of one row a seat folds the indexer too; a verify pass's runs go one by one
+        let fold = fold
+            .filter(|fold| {
+                runs.len() == real && fold.rows == real && runs.iter().all(|run| run.rows == 1)
+            })
+            .map(|fold| sparse_index::IndexFold {
+                tables: fold.tables + FoldStage::Index as u64 * fold.stride,
+                shift: fold.shift,
+                rows: fold.rows,
+            });
+        Ok(sparse_index::IndexPass {
+            runs,
+            fold,
+            selects,
+        })
+    }
+
+    /// **The key pool's row**: the cache's, or the sparse attention's indexed row (ADR-0068 §9).
+    fn key_row(&self) -> CacheRow {
+        key_row_of(self.cache, indexed_keys(self.stream.as_deref()))
+    }
+
     /// How many seats this session's cache was cut for.
     #[must_use]
     pub fn seats(&self) -> usize {
@@ -14171,6 +14360,22 @@ impl ScheduleEngine {
                     .map_or(recurrence.value_heads, |split| split.heads),
                 state: recurrence.state,
                 record_bytes,
+                // the indexer reads no mask yet: every row of an indexed cache reads every block
+                // a row's mask moves by a row's words where a row of the pass selects, and stays null where none
+                // does (`index_pass` reads the same rows)
+                mask_row_bytes: self
+                    .working
+                    .stream
+                    .as_ref()
+                    .and_then(|scratch| scratch.layout.index)
+                    .filter(|_| indexed_keys(self.stream.as_deref()))
+                    .map(|layout| {
+                        if (0..rows).any(|row| tenta_schedule::qsa::selects(pass.position(row))) {
+                            (layout.words * 4) as u64
+                        } else {
+                            0
+                        }
+                    }),
             },
             &pass_rows(pass),
             |plan| carried(plan.seat()),
@@ -18501,6 +18706,13 @@ impl ScheduleEngine {
         if rehearsal {
             return Err(io::Error::other(Rehearsed));
         }
+        // **The sparse attention's rows of this pass** (ADR-0068 §9): its runs of one seat's consecutive positions, or a
+        // folded step of one row a seat, and whether any row sees more complete blocks than the budget
+        let index_pass = if indexed_keys(self.stream.as_deref()) {
+            Some(self.index_pass(pass, real, fold, block_row, &run_rows)?)
+        } else {
+            None
+        };
         // **The FP8 cache prototype attends every pass through one program** (TF-P02-095 S14): a
         // prompt as one run of its rows, a step or a verify pass as runs of one seat's consecutive
         // positions, each with its seat's row of the block table, and the partials they fold
@@ -19350,6 +19562,9 @@ impl ScheduleEngine {
                 // from it linearly, exactly as they did when the region was a layer.
                 let key_layer = work.keys[attention_index].va();
                 let value_layer = work.values[attention_index].va();
+                // **The sparse attention's layer** (ADR-0068 §9): its key blocks carry a row of block keys, and its
+                // readers take each row's mask of the blocks it selects (none: every block)
+                let indexed = streamed.is_some_and(|parts| parts.index.is_some());
                 let key_stage = work.core.key_stage.va();
                 let value_stage = work.core.value_stage.va();
                 // **A pair that splits attention by key heads** (TF-P02-095 S13) projects, turns,
@@ -19411,6 +19626,86 @@ impl ScheduleEngine {
                         gemm(&plane, target, work.core.half_hidden.va(), base, count);
                     dispatch.barrier = index == 0;
                     plan.push(dispatch);
+                }
+                // **The sparse attention's indexer** (ADR-0068 §9): its index queries and raw keys from the same
+                // input, then the turned queries, the closed blocks' keys in the key blocks' last row, and every
+                // row's mask where a row selects
+                if let (Some(index_pass), Some(parts), Some(stream_shape)) = (
+                    index_pass.as_ref(),
+                    streamed.and_then(|parts| parts.index),
+                    shape.stream.as_ref(),
+                ) {
+                    let Some((scratch, layout)) = work
+                        .stream
+                        .as_ref()
+                        .and_then(|scratch| scratch.layout.index.map(|layout| (scratch, layout)))
+                    else {
+                        if reached_card {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                        }
+                        return Err(refused(
+                            io::ErrorKind::InvalidInput,
+                            "a sparse attention layer on an engine cut without the indexer's buffers",
+                        ));
+                    };
+                    let at = sparse_index::IndexAddresses::of(layout, scratch.at(0));
+                    for (plane, output) in [(&parts.query, at.queries), (&parts.key, at.keys)] {
+                        let mut product = gemm(
+                            plane,
+                            output,
+                            work.core.half_hidden.va(),
+                            base_of!(plane),
+                            count,
+                        );
+                        product.barrier = false;
+                        plan.push(product);
+                    }
+                    plan.extend(sparse_index::index_dispatches(
+                        at,
+                        layout,
+                        index_pass,
+                        sparse_index::IndexLayer {
+                            keys: key_layer,
+                            query_norm: self.vector_va + parts.query_norm * 4,
+                            key_norm: self.vector_va + parts.key_norm * 4,
+                            epsilon: shape.epsilon,
+                            ring: stream_layer::ring_at(
+                                stream_shape,
+                                shape.hidden,
+                                attention_index,
+                            ),
+                            block_bytes: CacheRow::HalfIndexed.bytes(KV_BLOCK_POSITIONS * cache_row)
+                                as u32,
+                            block_keys_at: (KV_BLOCK_POSITIONS * cache_row * 2) as u32,
+                        },
+                    ));
+                }
+                // the readers' masks, every row's (ADR-0068 §9): none where no row selects, every block then read
+                let masks = index_pass
+                    .as_ref()
+                    .filter(|index_pass| index_pass.selects)
+                    .and(work.stream.as_ref())
+                    .and_then(|scratch| {
+                        scratch
+                            .layout
+                            .index
+                            .map(|layout| (scratch.at(layout.masks), layout.words))
+                    })
+                    .filter(|_| indexed);
+                // the masks are read by the whole card's half-precision readers alone
+                if masks.is_some()
+                    && (split_attention.is_some()
+                        || self.vector_attention
+                        || self.attention.prompt(self.cache) != Program::AttentionFlashWideQ16Kv2)
+                {
+                    if reached_card {
+                        settle_folds(&mut self.state_positions, &folds, false);
+                    }
+                    return Err(refused(
+                        io::ErrorKind::Unsupported,
+                        "the sparse attention's masks are read by one card's half-precision readers of 16 query \
+                         heads over 2 key heads alone",
+                    ));
                 }
                 // **A routed layer normalizes its whole query and its whole key** (ADR-0066 §1),
                 // each row over the projection's 2,048 values in place, before any head is turned:
@@ -19555,6 +19850,7 @@ impl ScheduleEngine {
                             keys: key_layer,
                             values: value_layer,
                             mixed_stride: (query_plane.rows * 4) as u64,
+                            masks,
                         },
                         runs,
                         &run_rows,
@@ -19616,6 +19912,15 @@ impl ScheduleEngine {
                     } else if self.form.head_norms && !heads_prepared {
                         plan.push(query_norm);
                         plan.push(key_norm);
+                    }
+                    if let (Some(_), Some(_)) = (packed_turns, masks) {
+                        if reached_card {
+                            settle_folds(&mut self.state_positions, &folds, false);
+                        }
+                        return Err(refused(
+                            io::ErrorKind::Unsupported,
+                            "an image's packed inputs past the sparse attention's dense rows",
+                        ));
                     }
                     if let Some((segments, turns)) = packed_turns {
                         // **Each packed input turns, appends and attends on its own**, from position
@@ -19835,6 +20140,11 @@ impl ScheduleEngine {
                                 arguments.push((GRID_SLICE_ARGUMENT, heads.slice as u64));
                                 arguments.push((GRID_SLICE_ARGUMENT + 4, heads.slices as u64));
                             }
+                            // a token of the chunk reads its own row's mask (the chunk is the pass's rows)
+                            if let Some((masks, words)) = masks {
+                                arguments.push((FLASH_MASK_ARGUMENT, masks));
+                                arguments.push((FLASH_MASK_ARGUMENT + 8, words as u64));
+                            }
                             Some(Dispatch {
                                 program,
                                 barrier: true,
@@ -19933,6 +20243,8 @@ impl ScheduleEngine {
                             let mut attention = Dispatch {
                                 program: if grid_heads.is_some() {
                                     Program::AttentionWideGrid
+                                } else if indexed {
+                                    Program::AttentionWideIndexed
                                 } else {
                                     self.cache.programs().decode
                                 },
@@ -19969,6 +20281,13 @@ impl ScheduleEngine {
                                     block_row,
                                 ),
                             };
+                            // row zero's mask, every other row's moved by its fold entry (`write_fold`)
+                            if let Some((masks, words)) = masks {
+                                attention.arguments.push((WIDE_MASK_ARGUMENT, masks));
+                                attention
+                                    .arguments
+                                    .push((WIDE_MASK_ARGUMENT + 8, words as u64));
+                            }
                             // a grid slice's records, head-major over the pass's rows
                             if grid_heads.is_some() {
                                 attention.arguments.push((
@@ -19985,6 +20304,7 @@ impl ScheduleEngine {
                             let rows_road = match (fold, verify) {
                                 (Some(fold), Some(_))
                                     if self.cache == RecurrentCache::Half
+                                        && !indexed
                                         && grid_heads.is_none()
                                         && shape.head_dim == ATTENTION_WIDE_ROWS_HEAD
                                         && cache_row == heads_kv * ATTENTION_WIDE_ROWS_HEAD
@@ -21590,6 +21910,21 @@ impl ScheduleEngine {
             .kv_stage
             .as_mut()
             .and_then(kv_stage::KvStage::take_pass);
+        // the sparse attention's selection reads block keys the stage window does not carry in order: a staged pass
+        // stays within the dense rows (ADR-0068 §9)
+        if staged.is_some()
+            && index_pass
+                .as_ref()
+                .is_some_and(|index_pass| index_pass.selects)
+        {
+            if reached_card {
+                settle_folds(&mut self.state_positions, &folds, false);
+            }
+            return Err(io::Error::other(
+                "a staged seat's rows past the sparse attention's dense rows (2,050 positions): the staged road \
+                 reads no block keys",
+            ));
+        }
         if staged.is_some()
             && (tensor.is_some()
                 || chain.is_some()
@@ -23285,6 +23620,7 @@ pub(crate) mod tests {
             value_heads: 2,
             state: 4,
             record_bytes: None,
+            mask_row_bytes: None,
         };
         // **Three rows, not two.** With only rows zero and one asserted, every `row *` factor in
         // the loop is arithmetically invisible — `row * x` and `x` agree at row one. A critic
@@ -23682,6 +24018,7 @@ pub(crate) mod tests {
             value_heads: 2,
             state: 4,
             record_bytes: None,
+            mask_row_bytes: None,
         };
         let positions = [10usize, 20, 30];
         let rows = pass_rows(Pass::Steps {
@@ -23894,6 +24231,7 @@ pub(crate) mod tests {
             value_heads: 2,
             state: 4,
             record_bytes: Some(GRID_RECORD_BYTES),
+            mask_row_bytes: None,
         };
         let positions = [10usize, 20, 30];
         let attend = [RowVa::flat(1000), RowVa::flat(1128), RowVa::flat(1256)];
@@ -24046,9 +24384,11 @@ pub(crate) mod tests {
                 && fp8_code.contains("(FOLD_QUERIES_SLOT,13),(FOLD_SHIFT_SLOT,25),"),
             "the FP8 attention and its fold must declare slot twelve into s51 and s25"
         );
+        // (the indexed wide scan declares slot eleven too, its row's mask: ADR-0068 §9)
         declared.push(11);
         declared.push(12);
         declared.sort_unstable();
+        declared.dedup();
         assert_eq!(
             written, declared,
             "the slots this host writes are not the slots its kernel declares — one side moved and \
@@ -24434,14 +24774,14 @@ pub(crate) mod tests {
             ),
             (
                 "block_row_va(",
-                8,
+                9,
                 "the definition, the hoist in `run_chunk` and its packed-encode arm (TF-P02-079 \
                  step 5, reaching its inputs' keys), the fold's per-row closure, the FP8 cache \
                  prototype's runs (TF-P02-095 S14), one row a run, a packed prompt pass's runs \
-                 (TF-P02-100), a routed model's per-row records (ADR-0066), and a streamed half-cache \
-                 pass's rows (the KV ring, `kv_stream::wide_stream_dispatches`), each its own seat's \
-                 row from the pass's own rows. A ninth is a dispatch taking a row by a route no rule \
-                 here names",
+                 (TF-P02-100), a routed model's per-row records (ADR-0066), a streamed half-cache \
+                 pass's rows (the KV ring, `kv_stream::wide_stream_dispatches`), and the sparse \
+                 attention's runs (`index_pass`, ADR-0068 §9), each its own seat's row from the \
+                 pass's own rows. A tenth is a dispatch taking a row by a route no rule here names",
             ),
         ] {
             let found = source.matches(road).count();
@@ -24607,7 +24947,7 @@ pub(crate) mod tests {
             flat.contains(
                 "&crate::kernels::chunk::CardReading::of(runner.context())?, started_with, pool, \
                  crate::kernels::chunk::CHARGE, crate::kernels::chunk::smallest_useful_cache_rows( \
-                 geometry, crate::kernels::chunk::FLOOR_SEATS, attention_layers, cache.key_row(), \
+                 geometry, crate::kernels::chunk::FLOOR_SEATS, attention_layers, key_row, \
                  cache.value_row(), CACHE_SLACK_ROWS, )?, streaming_ask.as_ref(), )?;"
             ),
             "the weight fit is handed a charge rule other than this card's"
@@ -26080,14 +26420,16 @@ pub(crate) mod tests {
         // rewrites' refusals (TF-P02-139), and the two zeroings of the drafter rings (TF-P02-104),
         // and a staged seat's pass on a road that cannot take the stage window (ADR-0069's
         // amendment of 2026-11-23, decision 8), and a routed group's layer with no routed share (ADR-0049
-        // amendment of 2026-12-07), and a routed stream's three guarded refusals above (ADR-0068)
-        assert_eq!(squeezed.matches(settle).count(), 39);
+        // amendment of 2026-12-07), and a routed stream's three guarded refusals above (ADR-0068), and the
+        // sparse attention's four (no indexer buffers, masks off the whole card's readers, an image's packed
+        // inputs under masks, a staged seat past the dense rows; ADR-0068 §9)
+        assert_eq!(squeezed.matches(settle).count(), 43);
         // And the flag the guarded refusals read is raised before the flush is handed to the queue.
         assert!(
             squeezed.contains("ifself.weights.needs_flush(index){reached_card=true;"),
             "a flush reaches the card without raising `reached_card`"
         );
-        assert_eq!(squeezed.matches("returnErr(").count(), 39);
+        assert_eq!(squeezed.matches("returnErr(").count(), 43);
     }
 
     /// **The folded figures move at the submission and nowhere before it.**
@@ -29946,6 +30288,7 @@ mod s18_rewrite_tests {
                 value_heads: 2,
                 state: 4,
                 record_bytes: None,
+                mask_row_bytes: None,
             },
             &pass_rows(Pass::Steps {
                 positions: &positions,
@@ -32238,6 +32581,7 @@ mod packed_prompt_tests {
                 keys: 0x60_0000,
                 values: 0x70_0000,
                 mixed_stride,
+                masks: None,
             }
         };
         let runs = runs();
@@ -32369,6 +32713,7 @@ mod packed_prompt_tests {
             keys: 0x60_0000,
             values: 0x70_0000,
             mixed_stride: 0x2800,
+            masks: None,
         };
         let runs = runs();
         let firsts: Vec<usize> = runs.iter().map(|run| run.first).collect();
@@ -32748,6 +33093,7 @@ mod fp8_fold_device_tests {
                     value_heads: 2,
                     state: 4,
                     record_bytes: None,
+                    mask_row_bytes: None,
                 },
                 &pass_rows(Pass::Steps {
                     positions,

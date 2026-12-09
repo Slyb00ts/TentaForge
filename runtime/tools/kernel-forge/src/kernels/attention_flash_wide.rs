@@ -79,6 +79,11 @@ struct Geometry {
     /// seat's first row's token of the tile at `0x3c`; a null tile stores none. The output projection
     /// then reads the tile without a `PrefillHalf` pass of its own, bit for bit.
     tile_out: bool,
+    /// **The qwen4exp sparse attention's cache** (ADR-0068 §9): a pool block's key rows are its sixteen positions' and
+    /// then one row of its block keys (the key block `17 · KV_ROW` halves, the value block `16 · KV_ROW`), and a query
+    /// sees a key only where its row of the mask (`0x40`, a row's words at `0x48`; one row a token of the chunk) selects
+    /// the key's block of four. A null mask selects every block: the program's bits are then the dense walk's.
+    indexed: bool,
 }
 
 /// **A key walk shared by pairs of waves over fixed absolute ranges** (Gemma 4's full layers; the
@@ -184,6 +189,7 @@ const QWEN35: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **One card's share of `qwen35`'s heads on a tensor-parallel group** (TF-P02-095 S13 for the
@@ -209,6 +215,7 @@ const fn qwen35_share(key_heads: usize) -> Geometry {
         seat_tiles: 1,
         walk: None,
         tile_out: false,
+        indexed: false,
     }
 }
 
@@ -233,6 +240,7 @@ const fn qwen35_small(key_heads: usize) -> Geometry {
         seat_tiles: 1,
         walk: None,
         tile_out: false,
+        indexed: false,
     }
 }
 
@@ -255,6 +263,7 @@ const QWEN4_Q16_KV2: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: true,
 };
 
 /// **One sequence slice of a tensor-parallel grid over `qwen35`'s heads** (ADR-0049 slice S24-8):
@@ -267,6 +276,7 @@ const fn qwen35_grid(key_heads: usize) -> Geometry {
         seat_tiles: 1,
         walk: None,
         tile_out: false,
+        indexed: false,
         ..qwen35_share(key_heads)
     }
 }
@@ -290,6 +300,7 @@ const QWEN3: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **The routed engine's layers** (OLMoE-1B-7B, ADR-0066 amendment of 2026-11-05): sixteen heads of
@@ -312,6 +323,7 @@ const MHA128: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **Qwen3-Reranker 4B's layers** (TF-P02-079 slice 4): thirty-two heads of one hundred and
@@ -332,6 +344,7 @@ const QWEN3_32: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **The Llama 3.2 1B encoders' layers, bidirectional** (TF-P02-079, Nemotron): thirty-two heads
@@ -353,6 +366,7 @@ const LLAMA_BIDIRECTIONAL: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **The DFlash drafter's attention** (TF-P02-021): thirty-two heads of one hundred and
@@ -376,6 +390,7 @@ const DFLASH: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **Workgroups the DSpine drafter's attention cuts each head's key walk into** (TF-P02-104 S3): its
@@ -411,6 +426,7 @@ const DSPINE: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **One rank's share of the DSpine drafter's heads over a tensor pair** (TF-P02-104 S4, the drafter
@@ -465,6 +481,7 @@ const GEMMA4_DFLASH_SLIDING: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 /// **The same drafter's full attention** (layer 4): no causal mask and no window, every query of the
@@ -508,6 +525,7 @@ const GEMMA_SLIDING: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 const GEMMA_FULL: Geometry = Geometry {
@@ -526,6 +544,7 @@ const GEMMA_FULL: Geometry = Geometry {
     seat_tiles: 1,
     walk: None,
     tile_out: false,
+    indexed: false,
 };
 
 pub fn write_gemma_sliding() -> String {
@@ -626,6 +645,7 @@ impl Gemma4Attention {
             seat_tiles: GEMMA4_SEAT_TILES,
             walk: Some(walk),
             tile_out: true,
+            indexed: false,
         }
     }
 }
@@ -1323,6 +1343,7 @@ fn emit_body(
         seat_tiles,
         walk,
         tile_out,
+        indexed,
     } = geometry;
     assert!(
         !tile_out || (seats && !narrow && !grid && geometry.key_splits == 1),
@@ -1410,6 +1431,22 @@ fn emit_body(
         "a grid slice's walk is the causal half-precision walk's"
     );
     let grouped = grouped && !narrow;
+    assert!(
+        !indexed
+            || (grouped
+                && CAUSAL
+                && !narrow
+                && !shared
+                && !seats
+                && !grid
+                && !codes
+                && !tile_out
+                && walk.is_none()
+                && radius.is_none()
+                && !split_head
+                && geometry.key_splits == 1),
+        "the indexed cache is read by the grouped causal walk of one chunk"
+    );
     /// Bytes one staged operand of a key tile occupies in the group segment: a lane's sixteen.
     const SLOT: usize = 512;
     let DIM_TILES = geometry.dim_tiles();
@@ -1701,6 +1738,13 @@ fn emit_body(
     // itself never reaches this kernel, which is what lets the table be a pool rather than the
     // identity (`TF-P02-068` step two, the shape `attention_decode_fused` already has).
     out.line("s_load_dwordx2 s[40:41], s[0:1], 0x20");
+    if indexed {
+        out.comment(
+            "the chunk's mask, a row a token, and a row's words (a null mask selects every block)",
+        );
+        out.line("s_load_dwordx2 s[56:57], s[0:1], 0x40");
+        out.line("s_load_dword s58, s[0:1], 0x48");
+    }
     if grid {
         out.comment("the card's slice and the slices of its key-head group");
         out.line("s_load_dwordx2 s[60:61], s[0:1], 0x40");
@@ -1925,6 +1969,13 @@ fn emit_body(
     out.line("s_sub_u32 s17, s16, 1");
     row_token(&mut out, tmp, head_rows.then_some(GROUP));
     out.line(&format!("v_min_u32 v{}, s17, v{tmp}", tmp + 1));
+    if indexed {
+        out.comment("v4 this lane's row of the mask (its token's, held to the last), v5 a tile's word of it: every");
+        out.comment("block selected until a tile loads it");
+        out.line(&format!("v_mul_lo_u32 v4, s58, v{}", tmp + 1));
+        out.line("v_lshlrev_b32 v4, 2, v4");
+        out.line("v_mov_b32 v5, -1");
+    }
     out.comment("query operand: loaded as single precision, converted once");
     out.line(&format!(
         "v_mul_u32_u24 v{qaddr}, {QUERY_STRIDE}, v{}",
@@ -2435,6 +2486,23 @@ fn emit_body(
             out.line("s_addc_u32 s39, s11, s39");
             out.line(&format!("v_mov_b32 v{kaddr}, v{kbase}"));
             out.line(&format!("v_mov_b32 v{vaddr}, v{vbase}"));
+        } else if indexed {
+            out.comment("the key block is its sixteen rows and its block keys' row; the value block its sixteen");
+            out.line(&format!(
+                "s_mul_i32 s45, s43, {}",
+                (BLOCK_POSITIONS as usize + 1) * KV_ROW * 2
+            ));
+            out.line(&format!("s_lshl_b32 s43, s43, {shift}"));
+            out.line(&format!("v_add_u32 v{kaddr}, s45, v{kbase}"));
+            out.line(&format!("v_add_u32 v{vaddr}, s43, v{vbase}"));
+            out.comment("the tile's word of this lane's mask row, landed with the tile's operands");
+            out.line("s_cmp_eq_u64 s[56:57], 0");
+            out.line("s_cbranch_scc1 .Lmasked");
+            out.line("s_lshr_b32 s44, s26, 7");
+            out.line("s_lshl_b32 s44, s44, 2");
+            out.line("v_add_u32 v6, s44, v4");
+            out.line("global_load_dword v5, v6, s[56:57]");
+            out.label(".Lmasked");
         } else {
             out.line(&format!("s_lshl_b32 s43, s43, {shift}"));
             out.line(&format!("v_add_u32 v{kaddr}, s43, v{kbase}"));
@@ -2714,6 +2782,13 @@ fn emit_body(
             out.line(&format!("v_cmp_le_u32_e32 vcc_lo, v{}, v{qidx}", tmp + 1));
         } else {
             out.line(&format!("v_cmp_gt_u32_e32 vcc_lo, s46, v{}", tmp + 1));
+        }
+        if indexed {
+            out.comment("and only where the row's mask selects the key's block of four");
+            out.line(&format!("v_lshrrev_b32 v6, 2, v{}", tmp + 1));
+            out.line("v_bfe_u32 v6, v5, v6, 1");
+            out.line("v_cmp_ne_u32_e64 s44, 0, v6");
+            out.line("s_and_b32 vcc_lo, vcc_lo, s44");
         }
         hide(&mut out, s + index);
         if let Some(radius) = radius {

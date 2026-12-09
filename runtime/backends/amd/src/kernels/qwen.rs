@@ -30,7 +30,10 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 201] = [
+pub const COMPARED_ELSEWHERE: [&str; 203] = [
+    // the qwen4exp cache's decode reader and append (ADR-0068 §9), held by `kernels::qwen4_attention_device_tests`
+    "AttentionWideIndexed",
+    "KvAppendBatched512Indexed",
     // the qwen4exp sparse attention's indexer (ADR-0068 §9), held by `kernels::qwen4_qsa_device_tests` against
     // `tenta_schedule::qsa`'s host reference
     "QsaIndexPrep",

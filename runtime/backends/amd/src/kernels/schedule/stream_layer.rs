@@ -4,7 +4,7 @@
 //              the four-branch residual and its gated reads and writes, and the dispatches that read the stream into a
 //              block's input, write a block's output back into it, broadcast the embedding into it and gate the shared
 //              expert beside the routed block.
-// Example: let bytes = stream_working_bytes(&shape, stream_rows(pass, seats));
+// Example: let bytes = stream_working_bytes(&shape, stream_rows(pass, seats), window);
 // =============================================================================
 
 //! **The mixer and the feed-forward are the hybrid's; only their input and output move.** A layer of the routed stream
@@ -103,14 +103,55 @@ pub(crate) struct StreamLayout {
     pub(crate) ple_queries: u64,
     /// The gated values, each branch's (`f32`, `width` a row).
     pub(crate) ple_gated: u64,
+    /// **The sparse attention's indexer** (ADR-0068 §9), `None` for a stream without one.
+    pub(crate) index: Option<IndexLayout>,
     /// The allocation's bytes.
     pub(crate) bytes: u64,
+}
+
+/// **The rows the indexer scores at once**: a pass's rows are scored and selected in runs of this many, so the score
+/// rows are this many whatever the pass.
+pub(crate) const SCORE_ROWS: usize = 256;
+
+/// **Where the indexer's buffers stand in the stream's allocation** (ADR-0068 §9, `tenta_schedule::qsa`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexLayout {
+    /// The index queries' product (`f32`, 512 a row) and the raw keys' (`f32`, 128 a row).
+    pub(crate) queries: u64,
+    pub(crate) keys: u64,
+    /// The turned queries (`f32`, 512 a row).
+    pub(crate) turned: u64,
+    /// [`SCORE_ROWS`] rows of scores, `stride` `f32` a row.
+    pub(crate) scores: u64,
+    pub(crate) stride: usize,
+    /// Every row's mask (`u32`, `words` a row).
+    pub(crate) masks: u64,
+    pub(crate) words: usize,
+    /// The rotary's turn table (32 pairs of `f32`), written at the allocation.
+    pub(crate) turns: u64,
+}
+
+impl IndexLayout {
+    /// **The most blocks a row may select among**: one workgroup's words of `qsa_index_select` (1,024 threads, a
+    /// word each).
+    pub(crate) const MOST_WORDS: usize = 1_024;
+
+    /// The words a row of a window of `window` positions takes, `None` past [`Self::MOST_WORDS`].
+    #[must_use]
+    pub(crate) const fn words(window: usize) -> Option<usize> {
+        let words = tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(window));
+        if words > Self::MOST_WORDS {
+            None
+        } else {
+            Some(words)
+        }
+    }
 }
 
 impl StreamLayout {
     /// The layout of `shape`'s stream for `rows` rows, `None` for a shape without one.
     #[must_use]
-    pub(crate) fn of(shape: &ModelShape, rows: usize) -> Option<Self> {
+    pub(crate) fn of(shape: &ModelShape, rows: usize, window: usize) -> Option<Self> {
         let stream = shape.stream.as_ref()?;
         let (hidden, branches, rank) = (shape.hidden, stream.branches, stream.branch_rank);
         let width = branches * hidden;
@@ -141,6 +182,21 @@ impl StreamLayout {
         let ple_values = take(rows * hidden * 4);
         let ple_queries = take(rows * width * 4);
         let ple_gated = take(rows * width * 4);
+        // a window past the selection's words is refused at the admission (`IndexLayout::words`); cut it whole here
+        let index = (stream.index_heads > 0).then(|| {
+            let words = IndexLayout::words(window).unwrap_or(IndexLayout::MOST_WORDS);
+            let (heads, width) = (stream.index_heads, stream.index_head_dim);
+            IndexLayout {
+                queries: take(rows * heads * width * 4),
+                keys: take(rows * width * 4),
+                turned: take(rows * heads * width * 4),
+                scores: take(SCORE_ROWS * words * 32 * 4),
+                stride: words * 32,
+                masks: take(rows * words * 4),
+                words,
+                turns: take(8 * tenta_schedule::qsa::INDEX_ROTARY_HALF),
+            }
+        });
         Some(Self {
             rows,
             hidden,
@@ -168,34 +224,79 @@ impl StreamLayout {
             ple_values,
             ple_queries,
             ple_gated,
+            index,
             bytes: at,
         })
     }
 }
 
 /// **Elements of one seat's n-gram convolution history** (ADR-0068): the last `(kernel - 1) · dilation` normed rows
-/// of the stream, `branches · hidden` each, which a seat's record keeps past its windows.
+/// of the stream, `branches · hidden` each.
 #[must_use]
-pub(crate) fn history_elements(stream: &tenta_core_types::StreamShape, hidden: usize) -> usize {
+pub(crate) fn ngram_history_elements(
+    stream: &tenta_core_types::StreamShape,
+    hidden: usize,
+) -> usize {
     stream.table_conv_kernel.saturating_sub(1)
         * stream.table_conv_dilation
         * stream.branches
         * hidden
 }
 
+/// **Elements of one seat's sparse-attention rings** (ADR-0068 §9, `qsa_index_prep`): a sparse layer's raw index
+/// keys of the seat's open block, one slot a position of the block; zero for a stream without an indexer.
+#[must_use]
+pub(crate) fn ring_elements(
+    stream: &tenta_core_types::StreamShape,
+    attention_layers: usize,
+) -> usize {
+    if stream.index_heads == 0 {
+        return 0;
+    }
+    attention_layers * stream.index_block * stream.index_head_dim
+}
+
+/// **Elements a seat's record keeps past its windows** (ADR-0068): the n-gram history, then the sparse layers' rings
+/// ([`ring_at`]); both move with the record, so a copy, a snapshot or an image carries them.
+#[must_use]
+pub(crate) fn history_elements(
+    stream: &tenta_core_types::StreamShape,
+    hidden: usize,
+    attention_layers: usize,
+) -> usize {
+    ngram_history_elements(stream, hidden) + ring_elements(stream, attention_layers)
+}
+
+/// **Bytes from a record's history to sparse layer `attention_index`'s ring** (four slots of `index_head_dim` `f32`).
+#[must_use]
+pub(crate) fn ring_at(
+    stream: &tenta_core_types::StreamShape,
+    hidden: usize,
+    attention_index: usize,
+) -> u64 {
+    ((ngram_history_elements(stream, hidden)
+        + attention_index * stream.index_block * stream.index_head_dim)
+        * 4) as u64
+}
+
 /// [`history_elements`] of `shape`, zero for a shape without a stream.
 #[must_use]
 pub(crate) fn shape_history_elements(shape: &ModelShape) -> usize {
-    shape
-        .stream
-        .as_ref()
-        .map_or(0, |stream| history_elements(stream, shape.hidden))
+    shape.stream.as_ref().map_or(0, |stream| {
+        let attention_layers = shape
+            .recurrence
+            .as_ref()
+            .map_or(shape.layers, |recurrence| {
+                recurrence.attention_layers(shape.layers)
+            });
+        history_elements(stream, shape.hidden, attention_layers)
+    })
 }
 
 /// **The stream's buffers as a working set prices them**: one allocation, or none for a shape without a stream.
 #[must_use]
-pub(crate) fn stream_working_bytes(shape: &ModelShape, rows: usize) -> Vec<u64> {
-    StreamLayout::of(shape, rows)
+pub(crate) fn stream_working_bytes(shape: &ModelShape, rows: usize, window: usize) -> Vec<u64> {
+    StreamLayout::of(shape, rows, window)
         .map(|layout| vec![allocation_bytes(layout.bytes)])
         .unwrap_or_default()
 }
@@ -208,9 +309,22 @@ pub(super) struct StreamScratch {
 
 impl StreamScratch {
     /// Cuts `layout`'s one allocation, cleared (its zeros are read as zeros).
-    pub(super) fn allocate(runner: &DispatchRunner, layout: StreamLayout) -> io::Result<Self> {
+    /// Cuts `layout`'s one allocation, cleared (its zeros are read as zeros), with the indexer's turn table of a
+    /// rotary base of `theta` written where it has one.
+    pub(super) fn allocate(
+        runner: &DispatchRunner,
+        layout: StreamLayout,
+        theta: f32,
+    ) -> io::Result<Self> {
         let mut buffer = runner.allocate_device(layout.bytes)?;
         buffer.zero()?;
+        if let Some(index) = layout.index {
+            let turns: Vec<f32> = tenta_schedule::qsa::turn_table(theta)
+                .iter()
+                .flat_map(|&(high, low)| [high, low])
+                .collect();
+            buffer.write_f32(index.turns as usize, &turns)?;
+        }
         Ok(Self { layout, buffer })
     }
 
@@ -706,7 +820,7 @@ mod tests {
     #[test]
     fn the_layout_holds_every_buffer_apart() {
         let shape = qwen4_35b();
-        let l = StreamLayout::of(&shape, 256).expect("a stream shape");
+        let l = StreamLayout::of(&shape, 256, 32_768).expect("a stream shape");
         let spans = [
             (l.stream, 256 * l.width * 4),
             (l.normed, 256 * l.width * 4),
@@ -738,6 +852,6 @@ mod tests {
         );
         let mut plain = shape;
         plain.stream = None;
-        assert!(stream_working_bytes(&plain, 256).is_empty());
+        assert!(stream_working_bytes(&plain, 256, 32_768).is_empty());
     }
 }

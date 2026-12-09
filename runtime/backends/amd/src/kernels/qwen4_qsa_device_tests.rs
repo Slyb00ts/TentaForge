@@ -15,12 +15,11 @@ use crate::memory::MemoryBuffer;
 
 const WIDTH: usize = qsa::INDEX_WIDTH;
 const QUERY: usize = qsa::INDEX_HEADS * WIDTH;
-/// A pool block's bytes (sixteen positions of a row of 512 halves) and its shift.
-const BLOCK_SHIFT: u32 = 14;
+/// A pool block's key bytes: sixteen positions of a row of 512 halves, then the row of its four block keys.
+const BLOCK_BYTES: usize = 17 * 1_024;
 const POOL_BLOCKS: usize = 96;
-/// The sparse layer this test writes, and its bytes in a pool block.
-const LAYER: usize = 3;
-const LAYER_OFFSET: usize = LAYER * 1_024;
+/// Where a pool block's block keys stand in its key bytes: past its sixteen positions.
+const LAYER_OFFSET: usize = 16 * 1_024;
 const THETA: f32 = 1.0e7;
 const EPSILON: f32 = 1.0e-6;
 
@@ -92,7 +91,7 @@ fn close(got: f32, want: f32, bound: f32) -> bool {
 
 /// The half-precision block key of block `block` in pool `layer`'s bytes.
 fn stored_key(index: &[u8], table: &[u32], block: usize) -> Vec<f32> {
-    let at = ((table[block / 4] as usize) << BLOCK_SHIFT) + LAYER_OFFSET + (block % 4) * 256;
+    let at = ((table[block / 4] as usize) * BLOCK_BYTES) + LAYER_OFFSET + (block % 4) * 256;
     index[at..at + 256]
         .chunks(2)
         .map(|pair| half_value(u16::from_le_bytes([pair[0], pair[1]])))
@@ -134,7 +133,7 @@ fn prep(
             u64::from(EPSILON.to_bits()) | (LAYER_OFFSET as u64) << 32,
         ),
         (0x50, p.turns.va()),
-        (0x58, mode | u64::from(BLOCK_SHIFT) << 32),
+        (0x58, mode | (BLOCK_BYTES as u64) << 32),
     ];
     let mut workgroups = rows as u32;
     if let Some((tables, shift)) = fold {
@@ -182,7 +181,7 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
         upload(&runner, &vec![0xa5; rows * QUERY * 4]),
         upload(&runner, &floats(&q_gain)),
         upload(&runner, &floats(&k_gain)),
-        upload(&runner, &vec![0; POOL_BLOCKS << BLOCK_SHIFT]),
+        upload(&runner, &vec![0; POOL_BLOCKS * BLOCK_BYTES]),
         upload(&runner, &words(&table)),
         upload(&runner, &floats(&ring)),
         upload(&runner, &turn_bytes()),
@@ -216,7 +215,7 @@ fn qwen4_the_prep_turns_queries_and_closes_blocks() {
             );
         }
     }
-    let index = read_bytes(p.index, POOL_BLOCKS << BLOCK_SHIFT);
+    let index = read_bytes(p.index, POOL_BLOCKS * BLOCK_BYTES);
     let raw = |position: usize| -> &[f32] {
         if position >= first {
             &ik[(position - first) * WIDTH..(position - first + 1) * WIDTH]
@@ -298,7 +297,7 @@ fn qwen4_a_folded_step_preps_each_seat() {
         upload(&runner, &vec![0xa5; rows * QUERY * 4]),
         upload(&runner, &floats(&q_gain)),
         upload(&runner, &floats(&k_gain)),
-        upload(&runner, &vec![0; POOL_BLOCKS << BLOCK_SHIFT]),
+        upload(&runner, &vec![0; POOL_BLOCKS * BLOCK_BYTES]),
         upload(&runner, &words(&tables)),
         upload(&runner, &floats(&rings)),
         upload(&runner, &turn_bytes()),
@@ -332,7 +331,7 @@ fn qwen4_a_folded_step_preps_each_seat() {
             assert!(close(*g, *w, 2e-5), "row {row}: {g} against {w}");
         }
     }
-    let index = read_bytes(p.index, POOL_BLOCKS << BLOCK_SHIFT);
+    let index = read_bytes(p.index, POOL_BLOCKS * BLOCK_BYTES);
     let ring =
         |row: usize, slot: usize| &rings[(row * 4 + slot) * WIDTH..(row * 4 + slot + 1) * WIDTH];
     // row 0 at 3,003 closes block 750 from its ring's three slots and its own key
@@ -371,10 +370,10 @@ fn qwen4_the_scores_answer_the_host_bit_for_bit() {
     let (first, rows, stride) = (2_700_usize, 40_usize, 800_usize);
     let queries: Vec<f32> = (0..rows * QUERY).map(|i| value(31, i) / 8.0).collect();
     let table = table(1);
-    let mut index = vec![0_u8; POOL_BLOCKS << BLOCK_SHIFT];
+    let mut index = vec![0_u8; POOL_BLOCKS * BLOCK_BYTES];
     let blocks = (first + rows) / 4;
     for block in 0..blocks {
-        let at = ((table[block / 4] as usize) << BLOCK_SHIFT) + LAYER_OFFSET + (block % 4) * 256;
+        let at = ((table[block / 4] as usize) * BLOCK_BYTES) + LAYER_OFFSET + (block % 4) * 256;
         for element in 0..WIDTH {
             let bits = half_bits(value(32 + block as u64, element) / 4.0);
             index[at + 2 * element..at + 2 * element + 2].copy_from_slice(&bits.to_le_bytes());
@@ -398,7 +397,7 @@ fn qwen4_the_scores_answer_the_host_bit_for_bit() {
                 (0x18, scores.va()),
                 (0x20, first as u64 | (rows as u64) << 32),
                 (0x28, stride as u64 | (LAYER_OFFSET as u64) << 32),
-                (0x30, chunks as u64 | u64::from(BLOCK_SHIFT) << 32),
+                (0x30, chunks as u64 | (BLOCK_BYTES as u64) << 32),
             ],
         }])
         .expect("the scores run");

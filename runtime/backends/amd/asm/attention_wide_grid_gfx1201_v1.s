@@ -47,6 +47,8 @@
         s_addc_u32 s41, s41, s77
         s_add_u32 s54, s54, s84
         s_addc_u32 s55, s55, s85
+        s_add_u32 s28, s28, s86
+        s_addc_u32 s29, s29, s87
         s_add_u32 s12, s12, s78
         s_add_u32 s43, s43, s80
         s_add_u32 s42, s42, s82

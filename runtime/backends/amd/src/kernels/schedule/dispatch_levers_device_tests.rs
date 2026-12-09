@@ -556,6 +556,7 @@ fn the_folded_head_preparation_writes_what_the_batched_norms_rotaries_and_append
                 value_heads: 2,
                 state: 4,
                 record_bytes: None,
+                mask_row_bytes: None,
             },
             &positions,
             &seats,

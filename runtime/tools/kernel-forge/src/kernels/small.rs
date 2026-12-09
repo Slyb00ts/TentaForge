@@ -1343,6 +1343,7 @@ const LOG_KV_BLOCK: u32 = 4;
 pub fn kv_append_batched() -> String {
     append_batched(
         POSITION_ELEMENTS,
+        false,
         Source::new(
             "kv_append_batched_gfx1201_v1.s",
             "Project-owned gfx1201 batched key and value cache append. A token holds exactly the cache stride of one position, so the flat identifier is already the offset from the first position of the chunk. The layer's first element is passed in, not derived from a fixed stride, so the cache is sized by the context a run needs.",
@@ -1356,6 +1357,7 @@ pub fn kv_append_batched() -> String {
 pub fn kv_append_batched_2048() -> String {
     append_batched(
         2048,
+        false,
         Source::new(
             "kv_append_batched_2048_gfx1201_v1.s",
             "Project-owned gfx1201 batched key and value cache append over a cache row of two thousand and forty-eight elements (sixteen key heads of one hundred and twenty-eight, the routed engine). The thousand-and-twenty-four-element program's body with this row's shifts: a workgroup writes an eighth of a position, so the block it lives in is still a scalar.",
@@ -1369,9 +1371,24 @@ pub fn kv_append_batched_2048() -> String {
 pub fn kv_append_batched_512() -> String {
     append_batched(
         512,
+        false,
         Source::new(
             "kv_append_batched_512_gfx1201_v1.s",
             "Project-owned gfx1201 batched key and value cache append over a cache row of five hundred and twelve elements. The thousand-and-twenty-four-element program's body with this row's shifts: a workgroup writes half a position, so the block it lives in is still a scalar.",
+        ),
+    )
+}
+
+/// **The same append into the qwen4exp sparse attention's cache** (ADR-0068 §9): a row of five hundred and twelve,
+/// a pool block's key rows its sixteen positions' then one row of its block keys, so a key lands at row `p + p / 16`
+/// of its block-table position `p`; the value as the row of five hundred and twelve's.
+pub fn kv_append_batched_512_indexed() -> String {
+    append_batched(
+        512,
+        true,
+        Source::new(
+            "kv_append_batched_512_indexed_gfx1201_v1.s",
+            "Project-owned gfx1201 batched key and value cache append over a cache row of five hundred and twelve elements into the qwen4exp sparse attention's cache: a pool block's key rows are its sixteen positions' and then one row of its block keys, so a key lands one row further a block before it; the value is the row of five hundred and twelve's.",
         ),
     )
 }
@@ -1383,6 +1400,7 @@ pub fn kv_append_batched_512() -> String {
 pub fn kv_append_batched_256() -> String {
     append_batched(
         256,
+        false,
         Source::new(
             "kv_append_batched_256_gfx1201_v1.s",
             "Project-owned gfx1201 batched key and value cache append over a cache row of two hundred and fifty-six elements (one key head of a tensor-parallel group's card). The thousand-and-twenty-four-element program's body with this row's shifts: a workgroup writes a whole position, so the block it lives in is still a scalar.",
@@ -1524,7 +1542,7 @@ pub fn rotary_batched_heads() -> String {
     out.finish()
 }
 
-fn append_batched(position_elements: u32, mut out: Source) -> String {
+fn append_batched(position_elements: u32, indexed: bool, mut out: Source) -> String {
     assert_eq!(
         position_elements % APPEND_THREADS,
         0,
@@ -1570,6 +1588,13 @@ fn append_batched(position_elements: u32, mut out: Source) -> String {
         position_elements.trailing_zeros()
     ));
     out.line("s_waitcnt lgkmcnt(0)");
+    if indexed {
+        out.comment("the block keys' rows of the blocks before this one, one a block, in the key's elements");
+        out.line(&format!(
+            "s_lshl_b32 s23, s18, {}",
+            position_elements.trailing_zeros()
+        ));
+    }
     out.line(&format!(
         "s_lshl_b32 s18, s18, {}",
         LOG_KV_BLOCK + position_elements.trailing_zeros()
@@ -1578,11 +1603,18 @@ fn append_batched(position_elements: u32, mut out: Source) -> String {
     out.line("s_add_u32 s18, s13, s18");
     out.line(&format!("v_and_b32 v5, {}, v1", position_elements - 1));
     out.line("v_add_u32 v5, s18, v5");
+    let key = if indexed {
+        out.line("v_add_u32 v6, s23, v5");
+        out.line("v_lshlrev_b32 v6, 1, v6");
+        "v6"
+    } else {
+        "v5"
+    };
     out.line("v_lshlrev_b32 v5, 1, v5");
     out.line("s_waitcnt vmcnt(0)");
     out.line("v_cvt_f16_f32 v3, v3");
     out.line("v_cvt_f16_f32 v4, v4");
-    out.line("global_store_short v5, v3, s[4:5]");
+    out.line(&format!("global_store_short {key}, v3, s[4:5]"));
     out.line("global_store_short v5, v4, s[6:7]");
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");

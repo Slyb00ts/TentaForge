@@ -1,6 +1,10 @@
 // =============================================================================
 // File: qwen4_attention_device_tests.rs
-// Description: Qwen4-35B-A3B's prompt attention on the card (ADR-0068, the mixed engine's `AttentionFlashWideQ16Kv2`): sixteen gated query heads of 256 over two key heads, eight to a key head, at a compact cache row of 512, against a binary64 host softmax over random data, and each row's bits alone against the same row inside a pass of 2, 8 and 32 rows.
+// Description: Qwen4-35B-A3B's attention on the card (ADR-0068, the mixed engine's `AttentionFlashWideQ16Kv2` and
+//              `AttentionWideIndexed`): sixteen gated query heads of 256 over two key heads, eight to a key head, at a
+//              compact cache row of 512 whose key blocks carry a row of block keys, dense and under the sparse
+//              attention's masks, against a binary64 host softmax over random data, and each row's bits alone against the
+//              same row inside a pass of 2, 8 and 32 rows.
 // Example: cargo test -p tenta-backend-amd --features amd --lib qwen4_attention -- --ignored --nocapture
 // =============================================================================
 
@@ -25,6 +29,10 @@ const ROW: usize = HEADS * HEAD;
 /// The cache row: the two key heads of a position.
 const KV_ROW: usize = KV_HEADS * HEAD;
 const BLOCK: usize = 16;
+/// A pool block's key rows: its sixteen positions' and the row of its block keys (ADR-0068 §9).
+const KEY_BLOCK_ROWS: usize = 17;
+/// The half the block keys' row holds here: a NaN, which a reader that took it for a key would carry into its answer.
+const BLOCK_KEY_ROW_BITS: u16 = 0x7e00;
 /// The tolerance `AttentionFlashH128` is held to (`examples/qwen3-ops.rs`).
 const ATTENTION_TOLERANCE: f64 = 5e-3;
 
@@ -53,13 +61,6 @@ fn floats(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn halves(values: &[f32]) -> Vec<u8> {
-    values
-        .iter()
-        .flat_map(|value| half_bits(*value).to_le_bytes())
-        .collect()
-}
-
 /// A block table that is not the identity: entry `i` of `blocks` names block `blocks - 1 - i`.
 fn reversed_table(blocks: usize) -> Vec<u32> {
     (0..blocks)
@@ -71,17 +72,48 @@ fn table_bytes(table: &[u32]) -> Vec<u8> {
     table.iter().flat_map(|entry| entry.to_le_bytes()).collect()
 }
 
+fn words_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
 /// The paged cache of `positions` positions, as the block table places them: position `p` at
 /// slot `p % 16` of block `table[p / 16]`. Every element is `value(position, element)`.
-fn paged(table: &[u32], positions: usize, value: impl Fn(usize, usize) -> f32) -> Vec<f32> {
-    let mut cache = vec![0.0_f32; table.len() * BLOCK * KV_ROW];
-    for position in 0..positions {
-        let at = (table[position / BLOCK] as usize * BLOCK + position % BLOCK) * KV_ROW;
-        for element in 0..KV_ROW {
-            cache[at + element] = value(position, element);
+fn paged(
+    table: &[u32],
+    positions: usize,
+    rows: usize,
+    value: impl Fn(usize, usize) -> f32,
+) -> Vec<u8> {
+    let mut cache = vec![0_u16; table.len() * rows * KV_ROW];
+    for block in 0..table.len() {
+        for row in BLOCK..rows {
+            let at = (block * rows + row) * KV_ROW;
+            cache[at..at + KV_ROW].fill(BLOCK_KEY_ROW_BITS);
         }
     }
-    cache
+    for position in 0..positions {
+        let at = (table[position / BLOCK] as usize * rows + position % BLOCK) * KV_ROW;
+        for element in 0..KV_ROW {
+            cache[at + element] = half_bits(value(position, element));
+        }
+    }
+    cache.iter().flat_map(|half| half.to_le_bytes()).collect()
+}
+
+/// A row's mask words: a function of its position alone, its own block always selected, about half the others.
+fn mask_row(position: usize, words: usize) -> Vec<u32> {
+    let mut mask: Vec<u32> = (0..words)
+        .map(|word| {
+            let bits = pseudo_random(0x5e4, position * words + word).to_bits();
+            bits ^ bits.rotate_left(13)
+        })
+        .collect();
+    mask[position / 4 / 32] |= 1 << (position / 4 % 32);
+    mask
+}
+
+fn selected(mask: Option<&[u32]>, step: usize) -> bool {
+    mask.is_none_or(|mask| mask[step / 4 / 32] >> (step / 4 % 32) & 1 == 1)
 }
 
 fn key(position: usize, element: usize) -> f32 {
@@ -111,11 +143,14 @@ fn cache(runner: &DispatchRunner, positions: usize) -> Cache {
     let blocks = positions.div_ceil(BLOCK) + 1;
     let table = reversed_table(blocks);
     Cache {
-        keys: upload(runner, &halves(&paged(&table, positions, key))),
-        values: upload(runner, &halves(&paged(&table, positions, value))),
+        keys: upload(runner, &paged(&table, positions, KEY_BLOCK_ROWS, key)),
+        values: upload(runner, &paged(&table, positions, BLOCK, value)),
         table: upload(runner, &table_bytes(&table)),
     }
 }
+
+/// A mask's words a row and the rows' words by position and word count.
+type MaskRows = (usize, fn(usize, usize) -> Vec<u32>);
 
 /// `AttentionFlashWideQ16Kv2` over the chunk of `count` queries from `first`, its answer row-major
 /// (`count x 4,096`).
@@ -124,28 +159,40 @@ fn attend_on_card(
     cache: &Cache,
     first: usize,
     count: usize,
+    mask: Option<MaskRows>,
 ) -> Vec<f32> {
     let queries: Vec<f32> = (0..count * ROW)
         .map(|index| query(first + index / ROW, index % ROW))
         .collect();
     let input = upload(runner, &floats(&queries));
     let output = upload(runner, &vec![0xff; count * ROW * 4]);
+    let masks: Vec<u32> = mask.map_or_else(Vec::new, |(words, row_of)| {
+        (0..count)
+            .flat_map(|row| row_of(first + row, words))
+            .collect()
+    });
+    let masks_buffer = upload(runner, &words_bytes(&masks));
+    let mut arguments = attention_flash_wide_arguments(
+        output.va(),
+        input.va(),
+        cache.keys.va(),
+        cache.values.va(),
+        first,
+        0,
+        count,
+        RowVa::flat(cache.table.va()),
+    );
+    if let Some((words, _)) = mask {
+        arguments.push((0x40, masks_buffer.va()));
+        arguments.push((0x48, words as u64));
+    }
     runner
         .submit(&[Dispatch {
             program: Program::AttentionFlashWideQ16Kv2,
             barrier: true,
             // a workgroup a 16-token tile and key head, its eight query heads one wave each
             workgroups: (count.div_ceil(16) * KV_HEADS) as u32,
-            arguments: attention_flash_wide_arguments(
-                output.va(),
-                input.va(),
-                cache.keys.va(),
-                cache.values.va(),
-                first,
-                0,
-                count,
-                RowVa::flat(cache.table.va()),
-            ),
+            arguments,
         }])
         .expect("the prompt attention runs");
     output.read_f32(0, count * ROW).expect("read")
@@ -153,7 +200,7 @@ fn attend_on_card(
 
 /// A binary64 causal softmax of head `head` of the query at `position`, over the half-precision
 /// keys and values of positions `0..=position`, key head `head / 8`.
-fn attend_on_host(position: usize, head: usize) -> Vec<f64> {
+fn attend_on_host(position: usize, head: usize, mask: Option<&[u32]>) -> Vec<f64> {
     let scale = 1.0 / (HEAD as f64).sqrt();
     let kv = head / GROUP;
     let q: Vec<f64> = (0..HEAD)
@@ -161,6 +208,9 @@ fn attend_on_host(position: usize, head: usize) -> Vec<f64> {
         .collect();
     let scores: Vec<f64> = (0..=position)
         .map(|step| {
+            if !selected(mask, step) {
+                return f64::NEG_INFINITY;
+            }
             (0..HEAD)
                 .map(|d| q[d] * f64::from(key(step, kv * HEAD + d)))
                 .sum::<f64>()
@@ -196,12 +246,23 @@ fn attend_on_host(position: usize, head: usize) -> Vec<f64> {
 fn the_qwen4_prompt_attention_answers_the_reference_and_a_rows_bits_are_its_own() {
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     let cache = cache(&runner, 400);
+    let words = 4;
     let mut worst = 0.0_f64;
-    for (first, count) in [(21, 37), (0, 1), (0, 64), (300, 100)] {
-        let got = attend_on_card(&mut runner, &cache, first, count);
+    for ((first, count), masked) in [(21, 37), (0, 1), (0, 64), (300, 100)]
+        .into_iter()
+        .flat_map(|chunk| [(chunk, false), (chunk, true)])
+    {
+        let got = attend_on_card(
+            &mut runner,
+            &cache,
+            first,
+            count,
+            masked.then_some((words, mask_row as fn(usize, usize) -> Vec<u32>)),
+        );
         for row in 0..count {
+            let mask = masked.then(|| mask_row(first + row, words));
             for head in 0..HEADS {
-                let want = attend_on_host(first + row, head);
+                let want = attend_on_host(first + row, head, mask.as_deref());
                 for (d, expected) in want.iter().enumerate() {
                     let value = got[row * ROW + head * HEAD + d];
                     assert!(value.is_finite(), "row {row} head {head}: {value}");
@@ -209,14 +270,26 @@ fn the_qwen4_prompt_attention_answers_the_reference_and_a_rows_bits_are_its_own(
                 }
             }
         }
-        println!("qwen4-attention prompt first={first} count={count} max_error={worst:.9}");
+        println!(
+            "qwen4-attention prompt first={first} count={count} masked={masked} max_error={worst:.9}"
+        );
         assert!(
             worst <= ATTENTION_TOLERANCE,
             "chunk {first}+{count}: {worst} past {ATTENTION_TOLERANCE}"
         );
     }
     let position = 205;
-    let alone = attend_on_card(&mut runner, &cache, position, 1);
+    let alone = attend_on_card(&mut runner, &cache, position, 1, None);
+    let every: fn(usize, usize) -> Vec<u32> = |_, words| vec![u32::MAX; words];
+    let random: fn(usize, usize) -> Vec<u32> = mask_row;
+    let all = attend_on_card(&mut runner, &cache, position, 1, Some((words, every)));
+    assert!(
+        all.iter()
+            .zip(&alone)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "a mask of every block differs from no mask"
+    );
+    let masked_alone = attend_on_card(&mut runner, &cache, position, 1, Some((words, random)));
     for (count, offset) in [
         (2, 0),
         (2, 1),
@@ -229,11 +302,14 @@ fn the_qwen4_prompt_attention_answers_the_reference_and_a_rows_bits_are_its_own(
         (32, 21),
     ] {
         let first = position - offset;
-        let chunk = attend_on_card(&mut runner, &cache, first, count);
+        let chunk = attend_on_card(&mut runner, &cache, first, count, None);
         let row = &chunk[offset * ROW..(offset + 1) * ROW];
+        let masked_chunk = attend_on_card(&mut runner, &cache, first, count, Some((words, random)));
+        let masked_row = &masked_chunk[offset * ROW..(offset + 1) * ROW];
         let differing = row
             .iter()
             .zip(&alone)
+            .chain(masked_row.iter().zip(&masked_alone))
             .filter(|(a, b)| a.to_bits() != b.to_bits())
             .count();
         println!(
@@ -243,47 +319,78 @@ fn the_qwen4_prompt_attention_answers_the_reference_and_a_rows_bits_are_its_own(
     }
 }
 
-/// **The decode reader at eight query heads to a key head answers the reference**: `AttentionWide` (the reader a
-/// one-row step of the gated geometry dispatches, one workgroup a query head) over 1, 38, 205 and 400 positions behind a
-/// reversed table, every head within `5e-3` of [`attend_on_host`] at the last position.
+/// **The decode reader at eight query heads to a key head answers the reference**: `AttentionWideIndexed` (the reader a
+/// one-row step of Qwen4's geometry dispatches, one workgroup a query head) over 1, 38, 205 and 400 positions behind a
+/// reversed table, dense and under a mask, every head within `5e-3` of [`attend_on_host`] at the last position; a
+/// mask of every block answers the dense reader's bits.
 ///
 /// **Mutation caught:** a group of four (key head `h / 4`, past the two key heads of a 512-element cache row), the
-/// cache row of the 1,024-element geometry, or a reader that stops a position short.
+/// cache row of the 1,024-element geometry, a reader that stops a position short, a key read at its block-table row
+/// (the block keys' row is NaN here), or a position read whose block the mask leaves out.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn the_qwen4_decode_reader_answers_the_reference() {
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
     let cache = cache(&runner, 400);
+    let words = 4;
     let mut worst = 0.0_f64;
-    for positions in [1, 38, 205, 400] {
+    let decode = |runner: &mut DispatchRunner, positions: usize, mask: Option<&[u32]>| {
         let position = positions - 1;
         let queries: Vec<f32> = (0..ROW).map(|element| query(position, element)).collect();
-        let input = upload(&runner, &floats(&queries));
-        let output = upload(&runner, &vec![0xff; ROW * 4]);
+        let input = upload(runner, &floats(&queries));
+        let output = upload(runner, &vec![0xff; ROW * 4]);
+        let mask_buffer = upload(runner, &words_bytes(mask.unwrap_or(&[])));
+        let mut arguments = attention_arguments(
+            output.va(),
+            input.va(),
+            cache.keys.va(),
+            cache.values.va(),
+            positions,
+            HEADS,
+            GROUP,
+            KV_ROW,
+            1.0 / (HEAD as f32).sqrt(),
+            0,
+            false,
+            RowVa::flat(cache.table.va()),
+        );
+        if mask.is_some() {
+            arguments.push((0x80, mask_buffer.va()));
+            arguments.push((0x88, words as u64));
+        }
         runner
             .submit(&[Dispatch {
-                program: Program::AttentionWide,
+                program: Program::AttentionWideIndexed,
                 barrier: true,
                 workgroups: HEADS as u32,
-                arguments: attention_arguments(
-                    output.va(),
-                    input.va(),
-                    cache.keys.va(),
-                    cache.values.va(),
-                    positions,
-                    HEADS,
-                    GROUP,
-                    KV_ROW,
-                    1.0 / (HEAD as f32).sqrt(),
-                    0,
-                    false,
-                    RowVa::flat(cache.table.va()),
-                ),
+                arguments,
             }])
             .expect("the decode reader runs");
-        let got = output.read_f32(0, ROW).expect("read");
+        output.read_f32(0, ROW).expect("read")
+    };
+    for (positions, masked) in [1, 38, 205, 400]
+        .into_iter()
+        .flat_map(|positions| [(positions, false), (positions, true)])
+    {
+        let position = positions - 1;
+        let mask = masked.then(|| mask_row(position, words));
+        let got = decode(&mut runner, positions, mask.as_deref());
+        if masked {
+            let every = decode(&mut runner, positions, Some(&[u32::MAX; 4]));
+            let dense = decode(&mut runner, positions, None);
+            assert!(
+                every
+                    .iter()
+                    .zip(&dense)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "a mask of every block differs from the dense reader at {positions} positions"
+            );
+        }
         for head in 0..HEADS {
-            for (d, expected) in attend_on_host(position, head).iter().enumerate() {
+            for (d, expected) in attend_on_host(position, head, mask.as_deref())
+                .iter()
+                .enumerate()
+            {
                 let value = got[head * HEAD + d];
                 assert!(
                     value.is_finite(),
@@ -292,7 +399,9 @@ fn the_qwen4_decode_reader_answers_the_reference() {
                 worst = worst.max((f64::from(value) - expected).abs());
             }
         }
-        println!("qwen4-attention decode positions={positions} max_error={worst:.9}");
+        println!(
+            "qwen4-attention decode positions={positions} masked={masked} max_error={worst:.9}"
+        );
         assert!(
             worst <= ATTENTION_TOLERANCE,
             "{positions} positions: {worst} past {ATTENTION_TOLERANCE}"

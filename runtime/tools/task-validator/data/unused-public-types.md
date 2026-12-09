@@ -21,6 +21,10 @@ grow without somebody saying so.
 
 ## Deliberate steps
 
+- **2026-12-09, ADR-0068 §9, the sparse attention's indexed cache in AMD's Mixed engine.** `tenta-backend-amd` 451 ->
+  **453**: `emitter::AttentionWideIndexedKernelIr` and `KvAppendBatched512IndexedKernelIr`, the kernel records of the
+  masked decode reader and the append into key blocks of seventeen rows, named only by their own module specs as every
+  kernel record is. The scanner is unchanged.
 - **2026-12-09, ADR-0068, the routed stream's read and write in AMD's Mixed engine.** `tenta-schedule` 13 -> **12**:
   `stream::StreamRead` is named by AMD's stream layer (`ScheduleEngine::stream_read_plan`). The scanner is unchanged.
 - **2026-12-09, ADR-0068, Qwen4-35B-A3B in AMD's Mixed engine (schedule class 5).** `tenta-backend-amd` 442 -> **445**:
@@ -1234,7 +1238,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
-- `tenta-backend-amd` — 451
+- `tenta-backend-amd` — 453
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
 - `tenta-backend-cpu` — 18

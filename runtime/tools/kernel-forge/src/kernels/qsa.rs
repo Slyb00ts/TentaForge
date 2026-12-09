@@ -24,9 +24,9 @@
 //! - The selection's threshold is found bit by bit from the top (the largest `T` with at least 512 keys at or above
 //!   it), the ties at `T` taken from the lowest block; integers only.
 //!
-//! **Where a block key stands**: the pool's index layer (one more cache layer of the seat's blocks), pool block
-//! `table[q / 16]` holding the keys of its sixteen positions' four blocks for every sparse layer: byte
-//! `(entry << shift) + layer · 1024 + ((q / 4) % 4) · 256`, 128 halves.
+//! **Where a block key stands**: in its sparse layer's key cache, past the sixteen key rows of pool block
+//! `table[q / 16]`: one more row a pool block (the key block is `17 · 1024` bytes) holding its four blocks' keys, byte
+//! `entry · block bytes + 16 · 1024 + ((q / 4) % 4) · 256`, 128 halves.
 //!
 //! **The rows a dispatch answers**: unfolded, one seat's `seated` consecutive rows from the first position (`seated`
 //! one, a single row); folded (a batched step), one row a seat, each moved by its own entry of the step's index table:
@@ -167,7 +167,7 @@ fn turn(out: &mut Source, first: u32, count: u32, rows: usize, sin: u32, cos: u3
 /// layer, `0x30` the seat's row of the block table (`u32` entries), `0x38` the seat's ring (`f32`, four slots of 128),
 /// `0x40` the first row's position, `0x44` the rows of one seat in the dispatch (`seated`), `0x48` eps, `0x4c` the
 /// layer's byte offset in a pool block, `0x50` the turn table (32 pairs of `f32`), `0x58` the mode (bit 0: queries and
-/// block keys; bit 1: the ring), `0x5c` the shift of a pool block's bytes, `0x60` the fold. One workgroup a row.
+/// block keys; bit 1: the ring), `0x5c` a pool block's bytes, `0x60` the fold. One workgroup a row.
 ///
 /// **The ring** keeps the raw keys of a seat's open block, slot `q % 4` for position `q`: a row whose position is in the
 /// open block its seat's last row of the dispatch stands in writes its own key there. A closing block reads the keys
@@ -181,7 +181,7 @@ pub fn index_prep() -> String {
     );
     out.comment("s[4:5] queries, s[6:7] raw keys, s[8:9] turned queries, s[10:11] query gain, s[12:13] key gain,");
     out.comment("s[14:15] index layer, s[16:17] the table row, s[18:19] the ring, s20 first position, s21 seated,");
-    out.comment("s22 eps, s23 the layer's offset, s[24:25] the turn table, s26 the mode, s27 the block shift");
+    out.comment("s22 eps, s23 the layer's offset, s[24:25] the turn table, s26 the mode, s27 a block's bytes");
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
     out.line("s_load_dwordx8 s[20:27], s[0:1], 0x40");
@@ -279,7 +279,8 @@ pub fn index_prep() -> String {
     out.line("s_load_dword s40, s[16:17], s38");
     out.line("s_mov_b32 s41, 0");
     out.line("s_waitcnt lgkmcnt(0)");
-    out.line("s_lshl_b64 s[40:41], s[40:41], s27");
+    out.line("s_mul_hi_u32 s41, s40, s27");
+    out.line("s_mul_i32 s40, s40, s27");
     out.line("s_add_u32 s40, s40, s14");
     out.line("s_addc_u32 s41, s41, s15");
     out.line("s_and_b32 s38, s37, 3");
@@ -320,7 +321,7 @@ pub fn index_prep() -> String {
 /// Kernarg block: `0x00` the turned queries (`f32`, 512 a row, row 0 the dispatch's), `0x08` the index layer, `0x10` the
 /// seat's row of the block table, `0x18` the scores out (`f32`, `stride` a row), `0x20` the first row's position,
 /// `0x24` `seated`, `0x28` the scores' stride, `0x2c` the layer's byte offset in a pool block, `0x30` the workgroups a
-/// tile's blocks take (`chunks`, 256 blocks each), `0x34` the shift of a pool block's bytes, `0x40` the fold. A
+/// tile's blocks take (`chunks`, 256 blocks each), `0x34` a pool block's bytes, `0x40` the fold. A
 /// workgroup is a tile of up to sixteen rows of one seat (one row when folded) and 256 blocks: identifier
 /// `tile · chunks + chunk`. A thread holds one block's key and scores it for every row of the tile that sees it.
 #[must_use]
@@ -331,7 +332,7 @@ pub fn index_scores() -> String {
     );
     out.comment("s[4:5] turned queries, s[6:7] index layer, s[8:9] the table row, s[10:11] scores, s12 first");
     out.comment(
-        "position, s13 seated, s14 stride, s15 the layer's offset, s16 chunks, s17 the block shift",
+        "position, s13 seated, s14 stride, s15 the layer's offset, s16 chunks, s17 a block's bytes",
     );
     out.line("s_load_dwordx8 s[4:11], s[0:1], 0x0");
     out.line("s_load_dwordx8 s[12:19], s[0:1], 0x20");
@@ -391,7 +392,7 @@ pub fn index_scores() -> String {
     out.line("v_lshlrev_b32 v3, 2, v3");
     out.line("global_load_dword v4, v3, s[8:9]");
     out.line("s_waitcnt vmcnt(0)");
-    out.line("v_lshlrev_b32 v4, s17, v4");
+    out.line("v_mul_lo_u32 v4, s17, v4");
     out.line("v_and_b32 v5, 3, v1");
     out.line("v_lshlrev_b32 v5, 8, v5");
     out.line("v_add3_u32 v4, v4, v5, s15");

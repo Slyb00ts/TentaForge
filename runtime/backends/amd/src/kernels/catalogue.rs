@@ -98,6 +98,10 @@ pub enum CacheRow {
     /// scale a position and key head of 128 elements, a block's scales after its sixteen
     /// positions of codes (ADR-0050 amendment of 2026-11-27).
     Fp8Keys128,
+    /// **The qwen4exp sparse attention's key row** (ADR-0068 §9): half precision, a pool block's sixteen positions
+    /// and then one more row holding its four blocks' keys of the indexer (128 halves each), so the block is
+    /// seventeen rows: `elements / 16` more halves.
+    HalfIndexed,
 }
 
 impl CacheRow {
@@ -110,6 +114,7 @@ impl CacheRow {
             Self::Fp8Values => elements,
             Self::Fp8Scaled => elements + elements / 64,
             Self::Fp8Keys128 => elements + elements / 32,
+            Self::HalfIndexed => elements * 2 + elements / 8,
         }
     }
 }

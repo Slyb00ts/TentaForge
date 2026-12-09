@@ -6,7 +6,7 @@
 
         .text
         // s[4:5] turned queries, s[6:7] index layer, s[8:9] the table row, s[10:11] scores, s12 first
-        // position, s13 seated, s14 stride, s15 the layer's offset, s16 chunks, s17 the block shift
+        // position, s13 seated, s14 stride, s15 the layer's offset, s16 chunks, s17 a block's bytes
         s_load_dwordx8 s[4:11], s[0:1], 0x0
         s_load_dwordx8 s[12:19], s[0:1], 0x20
         s_load_dwordx4 s[60:63], s[0:1], 0x40
@@ -163,7 +163,7 @@
         v_lshlrev_b32 v3, 2, v3
         global_load_dword v4, v3, s[8:9]
         s_wait_loadcnt 0x0
-        v_lshlrev_b32 v4, s17, v4
+        v_mul_lo_u32 v4, s17, v4
         v_and_b32 v5, 3, v1
         v_lshlrev_b32 v5, 8, v5
         v_add3_u32 v4, v4, v5, s15
