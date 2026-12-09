@@ -2358,12 +2358,18 @@ pub(crate) fn dflash_verify_rows(
     }
 }
 
-/// Whether `backend` is NVIDIA, whose dense engine hosts Gemma 4's DFlash drafter (ADR-0016 amendment of 2026-12-07).
-const fn nvidia_hosts_gemma4_drafter(backend: Backend) -> bool {
+/// **Whether `backend` is NVIDIA and the model is whole on one card**: NVIDIA's dense engine hosts Gemma 4's DFlash drafter
+/// (ADR-0016 amendment of 2026-12-07) on one card alone; a tensor group of it refuses the attach ("a tensor group of the
+/// dense engine carries no drafter"), so a composition across cards is offered none and plans no room for it
+/// (`evidence/TF-P02-104/nvidia-gemma4-dflash-sm86-20261209.md`, section 3).
+const fn nvidia_hosts_gemma4_drafter(backend: Backend, one_card: bool) -> bool {
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia => true,
-        _ => false,
+        Backend::Nvidia => one_card,
+        _ => {
+            let _ = one_card;
+            false
+        }
     }
 }
 
@@ -3303,10 +3309,12 @@ pub(crate) fn drafter_device_bytes(
 /// it (none: a command of several models or a file whose header does not read): where the backend's DSpine drafter
 /// cannot draft for it
 /// ([`drafts_for_target`], AMD and the frozen Q4_K_M's `Q6_K` head) the list is DFlash 2 alone, so the plan, the slot count
-/// and the start line count the drafter that attaches.
+/// and the start line count the drafter that attaches. `one_card` says the model is whole on one card (no span by layers
+/// and no tensor group): NVIDIA lists Gemma 4's drafter only there ([`nvidia_hosts_gemma4_drafter`]).
 pub(crate) fn serving_drafters(
     backend: Backend,
     targets: &[tenta_serving::dflash::DraftTarget],
+    one_card: bool,
 ) -> &'static [&'static str] {
     use tenta_serving::dflash::{DrafterKind, SERVING_DEFAULT, SERVING_DSPINE};
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -3332,10 +3340,10 @@ pub(crate) fn serving_drafters(
             .all(|target| drafts_for_target(backend, DrafterKind::DSpine, target.class.kind))
     {
         &[SERVING_DSPINE, SERVING_DEFAULT]
-    } else if backend == Backend::Amd || nvidia_hosts_gemma4_drafter(backend) {
-        // **Gemma 4 31B drafts by default on AMD and NVIDIA** (ADR-0016 amendment of 2026-12-07): its DFlash drafter inside
-        // Gemma's program of the dense engine; the catalogue matches it to the 31B's classes alone, and the serving default
-        // stays last, where its stock twin is found
+    } else if backend == Backend::Amd || nvidia_hosts_gemma4_drafter(backend, one_card) {
+        // **Gemma 4 31B drafts by default on AMD and on one NVIDIA card** (ADR-0016 amendment of 2026-12-07): its DFlash
+        // drafter inside Gemma's program of the dense engine; the catalogue matches it to the 31B's classes alone, and the
+        // serving default stays last, where its stock twin is found
         &[
             tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
             SERVING_DEFAULT,
@@ -7585,10 +7593,11 @@ mod pass_rules_tests {
     }
 
     /// **NVIDIA states the same plain DFlash table beside Gemma 4 alone** (its dense engine hosts Gemma 4's drafter) and
-    /// lists the 31B's drafter first among its serving drafters.
+    /// lists the 31B's drafter first among its serving drafters of a model whole on one card, and for no model across
+    /// cards.
     ///
-    /// **Mutation caught:** NVIDIA's arm dropped, the table stated beside a target of one width, or the drafter left out of
-    /// NVIDIA's list.
+    /// **Mutation caught:** NVIDIA's arm dropped, the table stated beside a target of one width, the drafter left out of
+    /// NVIDIA's one-card list, or listed for a model across cards.
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn nvidia_states_a_plain_dflash_table_beside_gemma4_only() {
@@ -7607,9 +7616,19 @@ mod pass_rules_tests {
             Some(tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS)
         );
         assert!(
-            serving_drafters(Backend::Nvidia, &[])
+            serving_drafters(Backend::Nvidia, &[], true)
                 .first()
                 .is_some_and(|id| *id == tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
+        );
+        // a tensor group of the dense engine refuses the attach, so a model across cards is offered none
+        assert!(
+            !serving_drafters(Backend::Nvidia, &[], false)
+                .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
+        );
+        // AMD's row stays whatever the composition
+        assert_eq!(
+            serving_drafters(Backend::Amd, &[], false),
+            serving_drafters(Backend::Amd, &[], true)
         );
     }
 

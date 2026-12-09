@@ -11733,14 +11733,35 @@ fn served_file_targets(arguments: &Arguments) -> Vec<tenta_serving::dflash::Draf
     }
 }
 
+/// **Whether a pinned drafter may attach to the served model**: speculation and the drafter on, and, for one served file
+/// whose header reads, a catalogue entry that drafts for it under this composition's preference
+/// ([`serving_preference`]); a server of several models or a file whose header does not read is answered yes. A start
+/// whose drafter can never attach (Gemma 4 on an NVIDIA tensor group) then plans as `--drafter off` does.
+fn a_drafter_may_attach(arguments: &Arguments) -> bool {
+    if !(arguments.speculation && arguments.drafter) {
+        return false;
+    }
+    match served_file_targets(arguments).as_slice() {
+        [target] => plugin_session::a_drafter_is_catalogued(
+            target,
+            arguments.drafter_id,
+            serving_preference(arguments),
+        ),
+        _ => true,
+    }
+}
+
 /// **The drafters a request-answering command prefers for its served file**, best first; `None` for a command that
 /// answers no requests, which plans no drafter at all ([`wants_pinned_drafter`]). The pinned drafter's prefetch and
 /// its plan read this one list.
 fn serving_preference(arguments: &Arguments) -> Option<&'static [&'static str]> {
-    arguments
-        .command
-        .answers_requests()
-        .then(|| backend::serving_drafters(arguments.backend, &served_file_targets(arguments)))
+    arguments.command.answers_requests().then(|| {
+        backend::serving_drafters(
+            arguments.backend,
+            &served_file_targets(arguments),
+            !spans_cards(arguments),
+        )
+    })
 }
 
 /// **Which pinned drafter loads, and where**: the operator's `--drafter-id`, if any (TF-P02-095),
@@ -21481,10 +21502,7 @@ fn precision_of(
             arguments.member.is_none()
                 && arguments.devices.len() <= 1
                 && backend::single_wide_hybrid(arguments.backend, &classes),
-            backend::group_interior_snapshots(
-                arguments.backend,
-                arguments.speculation && arguments.drafter,
-            ),
+            backend::group_interior_snapshots(arguments.backend, a_drafter_may_attach(arguments)),
         ) {
             (Some(rows), "wide-exact-pass")
         } else if let Some(rows) = backend::wide_encoder_pass(arguments.backend, &classes) {

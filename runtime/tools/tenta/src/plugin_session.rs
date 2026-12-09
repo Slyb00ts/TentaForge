@@ -13037,6 +13037,17 @@ mod tests {
 ))]
 mod metal_lifecycle_tests;
 
+/// **Whether a catalogue entry drafts for the model file `target` describes** under the operator's `choice` and the
+/// command's `preference` ([`drafter_candidates`]): where none does, no pinned drafter loads
+/// ("no pinned drafter is catalogued for this model file").
+pub(crate) fn a_drafter_is_catalogued(
+    target: &tenta_serving::dflash::DraftTarget,
+    choice: Option<&'static str>,
+    preference: Option<&'static [&'static str]>,
+) -> bool {
+    !drafter_candidates(Some(target), choice, preference).is_empty()
+}
+
 /// **The catalogue entries that may draft for the model file `target` describes, best first** (ADR-0070, the entry's
 /// [`tenta_serving::dflash::DrafterEntry::drafts_for`]). An
 /// explicit `--drafter-id` is the only candidate. With a command preference (`serve`'s, best first:
@@ -13201,7 +13212,11 @@ mod drafter_candidate_tests {
             drafter_candidates(
                 Some(target),
                 None,
-                Some(serving_drafters(backend, std::slice::from_ref(target))),
+                Some(serving_drafters(
+                    backend,
+                    std::slice::from_ref(target),
+                    true,
+                )),
             )
             .first()
             .map(|entry| entry.id)
@@ -13236,7 +13251,8 @@ mod drafter_candidate_tests {
                 None,
                 Some(serving_drafters(
                     Backend::AppleGpu,
-                    std::slice::from_ref(&stock)
+                    std::slice::from_ref(&stock),
+                    true
                 ))
             )),
             ["tencent-qwen3.8-27b-dspine-b16-stock", "mtp-qwen38-27b"]
@@ -13263,7 +13279,8 @@ mod drafter_candidate_tests {
                     None,
                     Some(serving_drafters(
                         Backend::AppleGpu,
-                        std::slice::from_ref(&target)
+                        std::slice::from_ref(&target),
+                        true
                     ))
                 ))
                 .first()
@@ -13282,7 +13299,8 @@ mod drafter_candidate_tests {
                     None,
                     Some(serving_drafters(
                         Backend::Amd,
-                        std::slice::from_ref(&target)
+                        std::slice::from_ref(&target),
+                        true
                     ))
                 ))
                 .contains(&id),
@@ -13293,7 +13311,11 @@ mod drafter_candidate_tests {
             ids(drafter_candidates(
                 Some(&stock),
                 None,
-                Some(serving_drafters(Backend::Amd, std::slice::from_ref(&stock)))
+                Some(serving_drafters(
+                    Backend::Amd,
+                    std::slice::from_ref(&stock),
+                    true
+                ))
             )),
             ["incoai-qwen3.8-27b-dflash2-fp8-stock", "mtp-qwen38-27b"]
         );
@@ -13304,7 +13326,7 @@ mod drafter_candidate_tests {
             super::drafter_choice_reason(
                 dspine,
                 None,
-                Some(serving_drafters(Backend::Amd, &[mxfp4_target()]))
+                Some(serving_drafters(Backend::Amd, &[mxfp4_target()], true))
             ),
             "best-for-backend"
         );
@@ -13319,7 +13341,7 @@ mod drafter_candidate_tests {
             super::drafter_choice_reason(
                 dflash,
                 None,
-                Some(serving_drafters(Backend::Cpu, &[mixed_target()]))
+                Some(serving_drafters(Backend::Cpu, &[mixed_target()], true))
             ),
             "serving-default"
         );
@@ -13349,19 +13371,19 @@ mod drafter_candidate_tests {
             let ids = ids(drafter_candidates(
                 Some(&target),
                 None,
-                Some(serving_drafters(Backend::Amd, targets)),
+                Some(serving_drafters(Backend::Amd, targets, true)),
             ));
             assert_eq!(ids.first().copied(), Some(SERVING_DSPINE), "{target:?}");
             // DFlash 2 stays the preference behind DSpine
             assert_eq!(
-                serving_drafters(Backend::Amd, targets),
+                serving_drafters(Backend::Amd, targets, true),
                 &[SERVING_DSPINE, SERVING_DEFAULT],
                 "{target:?}: {ids:?}"
             );
             assert!(dspine_passed_over(Backend::Amd, targets).is_none());
         }
         assert_eq!(
-            serving_drafters(Backend::Amd, &[]),
+            serving_drafters(Backend::Amd, &[], true),
             &[SERVING_DSPINE, SERVING_DEFAULT]
         );
         // a file DSpine does not name is not "passed over": it never was DSpine's
@@ -13406,6 +13428,54 @@ mod drafter_candidate_tests {
     #[test]
     fn the_logits_allocation_is_one_row_where_the_row_words_read_no_window() {
         assert_eq!(super::executor_output_bytes(248_320), 248_320 * 4);
+    }
+
+    /// **Gemma 4 31B is catalogued a drafter on one NVIDIA card and none on an NVIDIA tensor group**, whose dense engine
+    /// refuses the attach: the group's start then plans as `--drafter off` does (its wide prompt pass, no drafter room;
+    /// `evidence/TF-P02-104/nvidia-gemma4-dflash-sm86-20261209.md`, section 3). AMD's list keeps it either way.
+    ///
+    /// **Mutation caught:** NVIDIA's list naming the drafter across cards, or the catalogue word answering a list's
+    /// presence instead of an entry that drafts for the file.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn an_nvidia_group_is_catalogued_no_gemma4_drafter() {
+        use crate::backend::{Backend, release_classes::GEMMA4_31B_Q40, serving_drafters};
+        // the 31B's header: its vocabulary's digest and its base named by its card
+        let gemma = DraftTarget {
+            vocabulary: crate::backend::layout(
+                "9067c3e15a9261c57a0eb753ed7829fccfe9bf36d00c77b59fabfc0ed3c569e2",
+            ),
+            lineage: tenta_serving::Lineage {
+                base_models: vec!["google/gemma-4-31B-it".to_owned()],
+                names: Vec::new(),
+            },
+            ..draft_target(GEMMA4_31B_Q40, &[])
+        };
+        let catalogued = |backend: Backend, one_card: bool| {
+            super::a_drafter_is_catalogued(
+                &gemma,
+                None,
+                Some(serving_drafters(
+                    backend,
+                    std::slice::from_ref(&gemma),
+                    one_card,
+                )),
+            )
+        };
+        assert!(catalogued(Backend::Nvidia, true));
+        assert!(!catalogued(Backend::Nvidia, false));
+        assert!(catalogued(Backend::Amd, false));
+        // a file no entry drafts for is catalogued none under any list
+        let bielik = bielik_7b_target();
+        assert!(!super::a_drafter_is_catalogued(
+            &bielik,
+            None,
+            Some(serving_drafters(
+                Backend::Nvidia,
+                std::slice::from_ref(&bielik),
+                true
+            )),
+        ));
     }
 }
 
