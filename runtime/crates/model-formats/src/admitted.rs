@@ -75,6 +75,22 @@ use std::os::unix::fs::FileExt;
 
 pub const MAX_PAYLOAD_READ_BYTES: usize = 16 * 1024 * 1024;
 
+/// **An admitted model's bytes, read at the document's offsets** ([`FrozenGguf::admitted_bytes`]): its GGUF file, or a
+/// release directory's virtual stream.
+pub enum AdmittedBytes {
+    File(File),
+    Release(crate::ReleaseFiles),
+}
+
+impl tenta_ngram::PositionalRead for AdmittedBytes {
+    fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        match self {
+            Self::File(file) => tenta_ngram::PositionalRead::read_exact_at(file, into, at),
+            Self::Release(files) => files.read_exact_at(into, at),
+        }
+    }
+}
+
 pub struct FrozenGguf {
     original: FrozenCompleted,
 }
@@ -606,17 +622,17 @@ pub mod test_support {
 }
 
 impl FrozenGguf {
-    /// **A descriptor of its own on the admitted GGUF file** (the one admission retained, cloned), for a reader that
-    /// reads a region of it in place on threads of its own (a routed-stream model's n-gram table, ABI 78); `None` for a
-    /// release directory, whose bytes are its shards'.
+    /// **A reader of its own on the admitted bytes**, for a reader that reads a region of them in place on threads of
+    /// its own (a routed-stream model's n-gram table, ABI 78): the admitted GGUF file's descriptor cloned, or a release
+    /// directory's virtual stream over its shards opened anew, read at the document's offsets either way.
     ///
     /// # Errors
     ///
-    /// The system's refusal to duplicate the descriptor.
-    pub fn admitted_file(&self) -> Option<io::Result<File>> {
+    /// The system's refusal to duplicate a descriptor.
+    pub fn admitted_bytes(&self) -> io::Result<AdmittedBytes> {
         match &self.original.read {
-            FrozenRead::Path(read) => Some(read.file().try_clone()),
-            FrozenRead::Release { .. } => None,
+            FrozenRead::Path(read) => read.file().try_clone().map(AdmittedBytes::File),
+            FrozenRead::Release { files, .. } => files.try_clone().map(AdmittedBytes::Release),
         }
     }
 

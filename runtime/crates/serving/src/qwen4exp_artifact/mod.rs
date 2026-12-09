@@ -124,10 +124,15 @@ pub fn qwen4exp_block(document: &GgufDocument) -> ServingResult<(ModelShape, Str
         .tensors()
         .get(table.index)
         .ok_or_else(|| refusal(format!("{STREAM_TABLE_TENSOR} is outside the directory")))?;
-    let encoding = row_encoding_of(table.quantization).ok_or_else(|| {
+    // an MLX release's table is affine rows over three tensors; a GGUF file's one tensor in a ggml row encoding
+    let encoding = match table.affine {
+        Some(affine) => affine.row_encoding(),
+        None => row_encoding_of(table.quantization),
+    }
+    .ok_or_else(|| {
         refusal(format!(
-            "{STREAM_TABLE_TENSOR} is stored as {:?}; the n-gram table is read in BF16, F16, F32, Q4_0, Q5_1, Q8_0 or \
-             IQ4_NL rows",
+            "{STREAM_TABLE_TENSOR} is stored as {:?}; the n-gram table is read in BF16, F16, F32, Q4_0, Q5_1, Q8_0, \
+             IQ4_NL or MLX affine rows",
             table.quantization
         ))
     })?;
@@ -141,19 +146,43 @@ pub fn qwen4exp_block(document: &GgufDocument) -> ServingResult<(ModelShape, Str
             descriptor.byte_len
         )));
     }
-    let digest = document
-        .tensor_sha256(table.index)
-        .ok_or_else(|| refusal(format!("the reader has no digest of {STREAM_TABLE_TENSOR}")))?;
+    let at = |index: usize| -> ServingResult<u64> {
+        let descriptor = document
+            .tensors()
+            .get(index)
+            .ok_or_else(|| refusal(format!("{STREAM_TABLE_TENSOR} is outside the directory")))?;
+        document
+            .data_offset()
+            .checked_add(descriptor.relative_offset)
+            .ok_or_else(|| refusal(format!("{STREAM_TABLE_TENSOR} lies past the file")))
+    };
+    let digest_of = |index: usize| {
+        document
+            .tensor_sha256(index)
+            .ok_or_else(|| refusal(format!("the reader has no digest of {STREAM_TABLE_TENSOR}")))
+    };
+    let (parameter_offsets, digest) = match table.affine {
+        // the three tensors' digests, codes then scales then biases
+        Some(affine) => {
+            let mut hasher = Sha256::new();
+            for index in [table.index, affine.scales, affine.biases] {
+                hasher.update(digest_of(index)?);
+            }
+            (
+                Some([at(affine.scales)?, at(affine.biases)?]),
+                hasher.finalize().into(),
+            )
+        }
+        None => (None, digest_of(table.index)?),
+    };
     let tensor = StreamTableTensor {
         name: STREAM_TABLE_TENSOR.to_owned(),
         encoding,
-        offset: document
-            .data_offset()
-            .checked_add(descriptor.relative_offset)
-            .ok_or_else(|| refusal(format!("{STREAM_TABLE_TENSOR} lies past the file")))?,
+        offset: at(table.index)?,
         rows,
         stride: descriptor.byte_len / rows,
         content_sha256: digest,
+        parameter_offsets,
     };
     let block =
         StreamMetadata::of_gguf(&model.shape, StreamTable::of_hash(hash, 0, 0, 0, 1), tensor)
@@ -170,15 +199,29 @@ pub fn qwen4exp_block(document: &GgufDocument) -> ServingResult<(ModelShape, Str
 /// A tensor of another type, or a span past the file.
 pub fn qwen4exp_source_spans(document: &GgufDocument) -> ServingResult<Vec<StreamSourceSpan>> {
     let mut spans = Vec::with_capacity(document.tensors().len());
+    // the table's tensor and, in an MLX release, its scales and biases
+    let table = [
+        STREAM_TABLE_TENSOR.to_owned(),
+        STREAM_TABLE_TENSOR.replace(".weight", ".scales"),
+        STREAM_TABLE_TENSOR.replace(".weight", ".biases"),
+    ];
     for (index, tensor) in document.tensors().iter().enumerate() {
-        if tensor.name == STREAM_TABLE_TENSOR {
+        if table.contains(&tensor.name) {
             continue;
         }
         let encoding = encoding_of(tensor.quantization).ok_or_else(|| {
-            refusal(format!(
-                "{} is stored as {:?}; qwen4-exp version 2 keeps F32, BF16, F16, Q4_K, Q6_K and Q8_0 as stored",
-                tensor.name, tensor.quantization
-            ))
+            if tensor.quantization == QuantizationType::I32 {
+                refusal(format!(
+                    "{} is an MLX affine matrix's code words; qwen4-exp version 2 keeps no MLX affine source (a \
+                     release's resident sources wait for their profile row, ADR-0068 amendment of 2026-12-09)",
+                    tensor.name
+                ))
+            } else {
+                refusal(format!(
+                    "{} is stored as {:?}; qwen4-exp version 2 keeps F32, BF16, F16, Q4_K, Q6_K and Q8_0 as stored",
+                    tensor.name, tensor.quantization
+                ))
+            }
         })?;
         let digest = document
             .tensor_sha256(index)

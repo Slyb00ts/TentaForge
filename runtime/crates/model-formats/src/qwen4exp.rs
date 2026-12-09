@@ -41,6 +41,16 @@
 //! - the n-gram table is one tensor `per_layer_token_embd` of `width × rows`, in any row encoding (the published
 //!   `Q4_K_M` and `Q8_0` files: `IQ4_NL`), an FP8 table carrying its `per_layer_token_embd.scale`.
 //!
+//! **A release read as one document** (`crate::read_release` over a `qwen4_moe` release directory, ADR-0068
+//! amendment of 2026-12-09) names its keys and tensors as above and states `qwen4exp.tensor_form = hugging-face`
+//! ([`Qwen4ExpForm::HuggingFace`]): none of the converter's transformations is applied, so its zero-centred norms are
+//! the checkpoint's `w`, `ssm_a` is `A_log`, the value heads stay grouped by key head and no matrix is merged; the
+//! indexer's `index_qk_proj` stays joined (`indexer.qk_proj`, [`Qwen4ExpRole::IndexerQkJoined`]) and the prediction
+//! block's `fc_embedding` and `fc_hidden` stay apart (`nextn.eh_proj_embedding`, `nextn.eh_proj_hidden`). An MLX affine
+//! matrix is three tensors: `<name>.weight` (`I32` code words, `[columns · bits / 32, rows…]`), `<name>.scales` and
+//! `<name>.biases` (`[columns / group, rows…]`, `BF16`, `F16` or `F32`); its width and group are read from those shapes
+//! against the shape's columns ([`Qwen4ExpAffine`]). The n-gram table so stored is one such matrix.
+//!
 //! A prediction-block sidecar (`mtp-*.gguf`: `nextn_predict_layers` blocks and the embedding and head, no decoder
 //! block and no table) is read too: its shape's stream block then states no table, and [`Qwen4ExpGguf::ngram`] is none.
 
@@ -113,6 +123,7 @@ pub enum Qwen4ExpRole {
     AttnKNorm,
     IndexerQ,
     IndexerK,
+    IndexerQkJoined,
     IndexerQNorm,
     IndexerKNorm,
     SsmQkvGate,
@@ -142,6 +153,8 @@ pub enum Qwen4ExpRole {
     SharedUp,
     SharedDown,
     NextnEhProj,
+    NextnEhEmbedding,
+    NextnEhHidden,
     NextnEnorm,
     NextnHnorm,
     NextnHcHeadNorm,
@@ -180,6 +193,7 @@ impl Qwen4ExpRole {
             Self::AttnKNorm => "attn_k_norm.weight",
             Self::IndexerQ => "indexer.q_proj.weight",
             Self::IndexerK => "indexer.k_proj.weight",
+            Self::IndexerQkJoined => "indexer.qk_proj.weight",
             Self::IndexerQNorm => "indexer.q_norm.weight",
             Self::IndexerKNorm => "indexer.k_norm.weight",
             Self::SsmQkvGate => "attn_qkv_gate.weight",
@@ -209,6 +223,8 @@ impl Qwen4ExpRole {
             Self::SharedUp => "ffn_up_shexp.weight",
             Self::SharedDown => "ffn_down_shexp.weight",
             Self::NextnEhProj => "nextn.eh_proj.weight",
+            Self::NextnEhEmbedding => "nextn.eh_proj_embedding.weight",
+            Self::NextnEhHidden => "nextn.eh_proj_hidden.weight",
             Self::NextnEnorm => "nextn.enorm.weight",
             Self::NextnHnorm => "nextn.hnorm.weight",
             Self::NextnHcHeadNorm => "nextn.hc_head_norm.weight",
@@ -218,8 +234,34 @@ impl Qwen4ExpRole {
     }
 }
 
+/// **An MLX affine matrix's setting, read from its three tensors' shapes** against the columns its role gives: the code
+/// width, the group, the scales' and biases' type, and where the two sidecars stand in the document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4ExpAffine {
+    pub bits: u8,
+    pub group: u16,
+    pub parameter: QuantizationType,
+    pub scales: usize,
+    pub biases: usize,
+}
+
+impl Qwen4ExpAffine {
+    /// The n-gram row encoding of a table so stored.
+    #[must_use]
+    pub fn row_encoding(&self) -> Option<tenta_ngram::RowEncoding> {
+        let parameter = match self.parameter {
+            QuantizationType::Bf16 => tenta_ngram::AffineParameter::Bf16,
+            QuantizationType::F16 => tenta_ngram::AffineParameter::F16,
+            QuantizationType::F32 => tenta_ngram::AffineParameter::F32,
+            _ => return None,
+        };
+        tenta_ngram::RowEncoding::mlx_affine(self.bits, self.group, parameter)
+    }
+}
+
 /// **One tensor of the file as the grammar read it**: its role, its block (`None` for a global), its dimensions (GGUF
-/// order) and its encoding, the file's.
+/// order: an MLX affine matrix's logical ones, `[columns, rows…]`, not its code words') and its encoding, the file's
+/// (an MLX affine matrix `I32` with its setting in `affine`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen4ExpTensor {
     pub index: usize,
@@ -227,7 +269,22 @@ pub struct Qwen4ExpTensor {
     pub block: Option<usize>,
     pub dimensions: Vec<u64>,
     pub quantization: QuantizationType,
+    pub affine: Option<Qwen4ExpAffine>,
 }
+
+/// **Which conventions a document's tensors follow.**
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4ExpForm {
+    /// llama.cpp's converter's (the module documentation's list): a `qwen4exp` GGUF file.
+    LlamaCpp,
+    /// The Hugging Face checkpoint's, as stored: a release directory read by `crate::read_release`.
+    HuggingFace,
+}
+
+/// The key a release's document states its form under, and the form's spelling there.
+pub const QWEN4EXP_TENSOR_FORM_KEY: &str = "qwen4exp.tensor_form";
+/// [`Qwen4ExpForm::HuggingFace`]'s spelling under [`QWEN4EXP_TENSOR_FORM_KEY`].
+pub const QWEN4EXP_HUGGING_FACE_FORM: &str = "hugging-face";
 
 /// **A `qwen4exp` file read from its own metadata.**
 #[derive(Clone, Debug, PartialEq)]
@@ -244,6 +301,8 @@ pub struct Qwen4ExpGguf {
     pub image_token: Option<u32>,
     /// Whether the file carries the decoder's blocks (a sidecar carries the prediction blocks alone).
     pub has_decoder: bool,
+    /// The conventions its tensors follow: llama.cpp's for a GGUF file, the checkpoint's for a release.
+    pub form: Qwen4ExpForm,
     /// Every tensor, in the file's order.
     pub tensors: Vec<Qwen4ExpTensor>,
 }
@@ -430,6 +489,9 @@ fn dimensions(
         R::AttnQNorm | R::AttnKNorm if attention => one(vec![g.head]),
         R::IndexerQ if attention => one(vec![g.hidden, g.index_heads * g.index_dim]),
         R::IndexerK if attention => one(vec![g.hidden, g.index_dim]),
+        R::IndexerQkJoined if attention => {
+            one(vec![g.hidden, g.index_heads * g.index_dim + g.index_dim])
+        }
         R::IndexerQNorm | R::IndexerKNorm if attention => one(vec![g.index_dim]),
         R::SsmQkvGate if !attention => one(vec![g.hidden, g.channels + g.inner]),
         R::SsmQkv if !attention => one(vec![g.hidden, g.channels]),
@@ -455,6 +517,7 @@ fn dimensions(
         R::SharedGateProj | R::SharedUp => one(vec![g.hidden, g.shared_width]),
         R::SharedDown => one(vec![g.shared_width, g.hidden]),
         R::NextnEhProj if place.prediction => one(vec![2 * g.hidden, g.hidden]),
+        R::NextnEhEmbedding | R::NextnEhHidden if place.prediction => one(vec![g.hidden, g.hidden]),
         R::NextnEnorm if place.prediction => one(vec![g.hidden]),
         R::NextnHnorm if place.prediction => one(vec![width]),
         R::NextnHcHeadNorm if place.prediction => Some(stream_norm),
@@ -465,7 +528,7 @@ fn dimensions(
 }
 
 /// Every role, for the name lookup.
-const ROLES: [Qwen4ExpRole; 60] = {
+const ROLES: [Qwen4ExpRole; 63] = {
     use Qwen4ExpRole as R;
     [
         R::TokenEmbedding,
@@ -494,6 +557,7 @@ const ROLES: [Qwen4ExpRole; 60] = {
         R::AttnKNorm,
         R::IndexerQ,
         R::IndexerK,
+        R::IndexerQkJoined,
         R::IndexerQNorm,
         R::IndexerKNorm,
         R::SsmQkvGate,
@@ -523,6 +587,8 @@ const ROLES: [Qwen4ExpRole; 60] = {
         R::SharedUp,
         R::SharedDown,
         R::NextnEhProj,
+        R::NextnEhEmbedding,
+        R::NextnEhHidden,
         R::NextnEnorm,
         R::NextnHnorm,
         R::NextnHcHeadNorm,
@@ -575,8 +641,7 @@ fn required(place: Place, has_table: bool) -> Vec<Vec<Vec<Qwen4ExpRole>>> {
             vec![vec![R::AttnOutput]],
             vec![vec![R::AttnQNorm]],
             vec![vec![R::AttnKNorm]],
-            vec![vec![R::IndexerQ]],
-            vec![vec![R::IndexerK]],
+            vec![vec![R::IndexerQ, R::IndexerK], vec![R::IndexerQkJoined]],
             vec![vec![R::IndexerQNorm]],
             vec![vec![R::IndexerKNorm]],
         ]);
@@ -604,8 +669,11 @@ fn required(place: Place, has_table: bool) -> Vec<Vec<Vec<Qwen4ExpRole>>> {
         }
     }
     if place.prediction {
+        forms.push(vec![
+            vec![R::NextnEhProj],
+            vec![R::NextnEhEmbedding, R::NextnEhHidden],
+        ]);
         for role in [
-            R::NextnEhProj,
             R::NextnEnorm,
             R::NextnHnorm,
             R::NextnHcHeadNorm,
@@ -906,12 +974,37 @@ pub fn read_qwen4exp(document: &dyn GgufMetadata) -> Result<Qwen4ExpGguf, Qwen4E
         table: table.is_some() && block == table_layer,
         prediction: block >= layers,
     };
+    let form = match document.metadata(QWEN4EXP_TENSOR_FORM_KEY) {
+        None => Qwen4ExpForm::LlamaCpp,
+        Some(MetadataValue::String(form)) if form == QWEN4EXP_HUGGING_FACE_FORM => {
+            Qwen4ExpForm::HuggingFace
+        }
+        Some(_) => {
+            return Err(key_error(
+                QWEN4EXP_TENSOR_FORM_KEY,
+                "names a form other than hugging-face",
+            ));
+        }
+    };
+    let index_of: std::collections::HashMap<&str, usize> = document
+        .tensors()
+        .iter()
+        .enumerate()
+        .map(|(index, tensor)| (tensor.name.as_str(), index))
+        .collect();
     let mut tensors = Vec::with_capacity(document.tensors().len());
     for (index, tensor) in document.tensors().iter().enumerate() {
         let refuse = |reason: &str| Qwen4ExpGgufError::Tensor {
             name: tensor.name.clone(),
             reason: reason.to_owned(),
         };
+        // an MLX affine matrix's scales and biases are read with its code words
+        if let Some(base) = sidecar_base(&tensor.name) {
+            if !index_of.contains_key(format!("{base}.weight").as_str()) {
+                return Err(refuse("is the scales or biases of no matrix"));
+            }
+            continue;
+        }
         let (block, suffix) = split_name(&tensor.name)?;
         if block.is_some_and(|block| block >= blocks) {
             return Err(refuse("names a block past the file's"));
@@ -920,12 +1013,31 @@ pub fn read_qwen4exp(document: &dyn GgufMetadata) -> Result<Qwen4ExpGguf, Qwen4E
         let role = role_of(suffix, place).ok_or_else(|| refuse("is no tensor of the family"))?;
         let forms = dimensions(&geometry, role, place)
             .ok_or_else(|| refuse("is no tensor of its block"))?;
-        if !forms.contains(&tensor.dimensions) {
+        let (logical, affine) = if tensor.quantization == QuantizationType::I32 {
+            let (logical, affine) = affine_of(document, &index_of, tensor, &forms)?;
+            (logical, Some(affine))
+        } else {
+            let base = tensor.name.strip_suffix(".weight").unwrap_or(&tensor.name);
+            if index_of.contains_key(format!("{base}.scales").as_str())
+                || index_of.contains_key(format!("{base}.biases").as_str())
+            {
+                return Err(refuse(
+                    "has scales or biases beside codes that are not MLX's words",
+                ));
+            }
+            (tensor.dimensions.clone(), None)
+        };
+        // a form matched with its extents of one set aside (a release's `[1, kernel, channels]` convolution)
+        let Some(logical) = forms
+            .iter()
+            .find(|form| squeezed(form) == squeezed(&logical))
+            .cloned()
+        else {
             return Err(refuse(&format!(
                 "has dimensions {:?} where the shape gives {forms:?}",
                 tensor.dimensions
             )));
-        }
+        };
         if tensors
             .iter()
             .any(|seen: &Qwen4ExpTensor| seen.role == role && seen.block == block)
@@ -936,8 +1048,9 @@ pub fn read_qwen4exp(document: &dyn GgufMetadata) -> Result<Qwen4ExpGguf, Qwen4E
             index,
             role,
             block,
-            dimensions: tensor.dimensions.clone(),
+            dimensions: logical,
             quantization: tensor.quantization,
+            affine,
         });
     }
     let present = |role: Qwen4ExpRole, block: Option<usize>| {
@@ -1004,8 +1117,107 @@ pub fn read_qwen4exp(document: &dyn GgufMetadata) -> Result<Qwen4ExpGguf, Qwen4E
         ngram,
         image_token,
         has_decoder,
+        form,
         tensors,
     })
+}
+
+/// Dimensions with their extents of one set aside (the bytes of a row-major tensor are the same either way).
+fn squeezed(dimensions: &[u64]) -> Vec<u64> {
+    dimensions
+        .iter()
+        .copied()
+        .filter(|extent| *extent != 1)
+        .collect()
+}
+
+/// The matrix a `.scales` or `.biases` tensor belongs to (its name before the suffix), `None` for any other name.
+fn sidecar_base(name: &str) -> Option<&str> {
+    name.strip_suffix(".scales")
+        .or_else(|| name.strip_suffix(".biases"))
+}
+
+/// **An MLX affine matrix's logical dimensions and setting**: `tensor` its `I32` code words `[words, rows…]`, beside
+/// `<base>.scales` and `<base>.biases` of one type (`BF16`, `F16` or `F32`) and one shape `[groups, rows…]`; the form of
+/// `forms` whose rows are `rows…` gives the columns, `words · 32 / columns` the width (one of MLX's) and
+/// `columns / groups` the group (one of MLX's).
+fn affine_of(
+    document: &dyn GgufMetadata,
+    index_of: &std::collections::HashMap<&str, usize>,
+    tensor: &crate::gguf::TensorDescriptor,
+    forms: &[Vec<u64>],
+) -> Result<(Vec<u64>, Qwen4ExpAffine), Qwen4ExpGgufError> {
+    let refuse = |reason: String| Qwen4ExpGgufError::Tensor {
+        name: tensor.name.clone(),
+        reason,
+    };
+    let base = tensor
+        .name
+        .strip_suffix(".weight")
+        .ok_or_else(|| refuse("is stored as I32 and is no matrix's code words".to_owned()))?;
+    let sidecar = |part: &str| {
+        let name = format!("{base}.{part}");
+        index_of
+            .get(name.as_str())
+            .map(|index| (*index, &document.tensors()[*index]))
+            .ok_or_else(|| refuse(format!("is MLX affine code words without {name}")))
+    };
+    let (scales, scale_tensor) = sidecar("scales")?;
+    let (biases, bias_tensor) = sidecar("biases")?;
+    let parameter = scale_tensor.quantization;
+    if !matches!(
+        parameter,
+        QuantizationType::Bf16 | QuantizationType::F16 | QuantizationType::F32
+    ) || bias_tensor.quantization != parameter
+        || bias_tensor.dimensions != scale_tensor.dimensions
+    {
+        return Err(refuse(
+            "has scales and biases that are not one shape of one BF16, F16 or F32 type".to_owned(),
+        ));
+    }
+    let (Some((&words, rows)), Some((&groups, scale_rows))) = (
+        tensor.dimensions.split_first(),
+        scale_tensor.dimensions.split_first(),
+    ) else {
+        return Err(refuse("has no dimensions".to_owned()));
+    };
+    for form in forms {
+        let Some((&columns, form_rows)) = form.split_first() else {
+            continue;
+        };
+        if squeezed(form_rows) != squeezed(rows)
+            || rows != scale_rows
+            || columns == 0
+            || groups == 0
+        {
+            continue;
+        }
+        let bits = words
+            .checked_mul(32)
+            .filter(|bits| bits % columns == 0)
+            .map(|bits| bits / columns);
+        let group = columns.is_multiple_of(groups).then(|| columns / groups);
+        if let (Some(bits), Some(group)) = (bits, group)
+            && let (Ok(bits), Ok(group)) = (u8::try_from(bits), u16::try_from(group))
+            && tenta_ngram::AFFINE_BITS.contains(&bits)
+            && tenta_ngram::AFFINE_GROUPS.contains(&group)
+        {
+            return Ok((
+                form.clone(),
+                Qwen4ExpAffine {
+                    bits,
+                    group,
+                    parameter,
+                    scales,
+                    biases,
+                },
+            ));
+        }
+    }
+    Err(refuse(format!(
+        "has code words {:?} and scales {:?} that are no MLX affine form of {forms:?}",
+        tensor.dimensions, scale_tensor.dimensions
+    )))
 }
 
 #[cfg(test)]

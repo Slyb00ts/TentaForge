@@ -942,6 +942,23 @@ fn gguf_table_tensor() -> StreamTableTensor {
         rows: 160_003_584,
         stride: 72,
         content_sha256: [0x51; 32],
+        parameter_offsets: None,
+    }
+}
+
+/// The table of the MLX release `Qwen4-35B-A3B-oQ4e-mtp` over its virtual stream: affine 4 bits a group of 32 with
+/// `BF16` scales and biases, 64 code bytes a row of 128, its scales and biases after its codes.
+fn release_table_tensor() -> StreamTableTensor {
+    let rows = 160_003_584_u64;
+    StreamTableTensor {
+        name: STREAM_TABLE_TENSOR.to_owned(),
+        encoding: tenta_ngram::RowEncoding::mlx_affine(4, 32, tenta_ngram::AffineParameter::Bf16)
+            .expect("an admitted setting"),
+        offset: GGUF_TABLE_OFFSET,
+        rows,
+        stride: 64,
+        content_sha256: [0x52; 32],
+        parameter_offsets: Some([GGUF_TABLE_OFFSET + 64 * rows, GGUF_TABLE_OFFSET + 72 * rows]),
     }
 }
 
@@ -1039,7 +1056,7 @@ fn qwen4_35b_a3b_gguf_spans() -> Vec<StreamSourceSpan> {
         push("ffn_down_shexp.weight", vec![expert, hidden], Q8_0);
     }
     let table = gguf_table_tensor();
-    let mut cursor = table.span().1.div_ceil(32) * 32;
+    let mut cursor = table.spans()[0].1.div_ceil(32) * 32;
     tensors
         .into_iter()
         .enumerate()
@@ -1161,6 +1178,58 @@ fn a_gguf_block_round_trips_and_leaves_the_converted_bytes_alone() {
     assert_ne!(unit[at..at + 24], [0; 24]);
     assert_eq!(gguf[at + 24..], unit[at + 24..]);
     assert_eq!(self::block().fixed_bytes(), BLOCK_GOLDEN);
+}
+
+/// **An MLX release's table record** (ADR-0068 amendment of 2026-12-09) is a GGUF record and, after it, its scales'
+/// and biases' row zero (sixteen bytes, little-endian): admitted at the shape, round-tripped, its three spans the
+/// codes', scales' and biases' (8 bytes a row each of the parameters); without its parameters, or with them beside an
+/// `IQ4_NL` table, it is refused.
+///
+/// **Mutation caught.** The parameters written for every encoding (the GGUF record's bytes grow); their order swapped.
+#[test]
+fn a_release_table_record_carries_its_scales_and_biases() {
+    let shape = qwen4_35b_a3b_gguf_shape();
+    let config = tenta_ngram::NgramConfig::qwen4_35b_a3b();
+    let hash = tenta_ngram::NgramHash::derive(&config, 248_044).expect("derive");
+    let table = StreamTable::of_hash(&hash, 0, 0, 0, 1);
+    let block =
+        StreamMetadata::of_gguf(&shape, table.clone(), release_table_tensor()).expect("block");
+    block.admit(&shape).expect("the release's block");
+    let bytes = block.to_bytes().expect("bytes");
+    let mut reader = crate::Reader {
+        bytes: &bytes,
+        pos: 0,
+    };
+    assert_eq!(StreamMetadata::decode(&mut reader).expect("decoded"), block);
+    assert_eq!(reader.pos, bytes.len());
+    let gguf = gguf_block(&shape).to_bytes().expect("bytes");
+    let rows = 160_003_584_u64;
+    let tail: Vec<u8> = [GGUF_TABLE_OFFSET + 64 * rows, GGUF_TABLE_OFFSET + 72 * rows]
+        .iter()
+        .flat_map(|offset| offset.to_le_bytes())
+        .collect();
+    assert_eq!(bytes[bytes.len() - 16..], tail);
+    // the encoding's name is longer than `iq4_nl` by 16 bytes; the record is the GGUF one's and the tail
+    let name = "mlx_affine_q4_g32_bf16".len() - "iq4_nl".len();
+    assert_eq!(bytes.len(), gguf.len() + name + 16);
+    let record = release_table_tensor();
+    assert_eq!(
+        record.spans(),
+        [
+            (GGUF_TABLE_OFFSET, GGUF_TABLE_OFFSET + 64 * rows),
+            (GGUF_TABLE_OFFSET + 64 * rows, GGUF_TABLE_OFFSET + 72 * rows),
+            (GGUF_TABLE_OFFSET + 72 * rows, GGUF_TABLE_OFFSET + 80 * rows),
+        ]
+    );
+    let mut bare = release_table_tensor();
+    bare.parameter_offsets = None;
+    let bare = StreamMetadata::of_gguf(&shape, table.clone(), bare).expect("block");
+    assert!(bare.admit(&shape).is_err());
+    assert!(bare.to_bytes().is_err());
+    let mut stray = gguf_table_tensor();
+    stray.parameter_offsets = Some([0, 0]);
+    let stray = StreamMetadata::of_gguf(&shape, table, stray).expect("block");
+    assert!(stray.admit(&shape).is_err());
 }
 
 /// **The hostile GGUF blocks**: another tensor named, a stride not its encoding's, rows not the stream's, no digest, a

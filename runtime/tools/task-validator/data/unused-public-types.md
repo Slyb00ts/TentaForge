@@ -1256,7 +1256,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 75 (76 until TF-P02-140's producer road, 2026-12-08: `recognise` hands a `qwen4exp` file to `read_qwen4exp`, whose types the serving crate now names)
+- `tenta-model-formats` — 77 (75 until TF-P02-140's MLX release door, 2026-12-09: `Qwen4ExpForm` and `AdmittedBytes`, read through a field and a method; 76 until its producer road, 2026-12-08: `recognise` hands a `qwen4exp` file to `read_qwen4exp`, whose types the serving crate now names)
 - `tenta-model-runtime` — 147
 - `tenta-ngram` — 1 (2 until TF-P02-140's producer road, 2026-12-08: the execution artifact's table tensor record names its row encoding)
 - `tenta-placement` — 1

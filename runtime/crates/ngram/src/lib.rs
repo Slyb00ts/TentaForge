@@ -22,8 +22,8 @@ mod rows;
 mod table;
 
 pub use hash::{MAX_HEADS, MAX_ORDER, NgramConfig, NgramHash, NgramSeat, PleConvolution};
-pub use rows::{IQ4_NL_VALUES, RowEncoding};
-pub use table::{NgramGather, TableFile, TableRows};
+pub use rows::{AFFINE_BITS, AFFINE_GROUPS, AffineParameter, IQ4_NL_VALUES, RowEncoding};
+pub use table::{NgramGather, PositionalRead, TableFile, TableRows};
 
 /// **Why a table, a row or a read was refused**, each naming what it found.
 #[derive(Clone, Debug, PartialEq, Eq)]

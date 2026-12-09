@@ -517,6 +517,11 @@ pub const STREAM_TABLE_TENSOR: &str = "per_layer_token_embd.weight";
 /// tensor's `tentaforge-model-source`/1 hash, which admission took from the stream that hashed the whole file). The
 /// table is never a source and never copied into the arena: it stays on the host and is read in place through the
 /// system's file cache (`tenta_ngram::TableFile::whole`), as the converted artifact's shards are.
+///
+/// **An MLX release's table** (ADR-0068 amendment of 2026-12-09) is the same record over the release's virtual stream:
+/// its rows in MLX's affine encoding, `offset` and `stride` its codes' (row zero and bytes a row),
+/// `parameter_offsets` the row zero of its scales and of its biases (each a row of `width / group` scalars), and the
+/// digest the SHA-256 of the three tensors' digests, codes then scales then biases. Every other encoding states none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamTableTensor {
     pub name: String,
@@ -525,16 +530,30 @@ pub struct StreamTableTensor {
     pub rows: u64,
     pub stride: u64,
     pub content_sha256: [u8; 32],
+    pub parameter_offsets: Option<[u64; 2]>,
 }
 
 impl StreamTableTensor {
     fn encode(&self, writer: &mut Writer) -> ExecutionArtifactResult<()> {
         writer.string_u16(&self.name)?;
-        writer.string_u16(self.encoding.name())?;
+        writer.string_u16(&self.encoding.name())?;
         writer.u64(self.offset);
         writer.u64(self.rows);
         writer.u64(self.stride);
         writer.bytes(&self.content_sha256);
+        // an affine table's scales and biases follow its record; no other encoding writes a byte more
+        match (is_affine(self.encoding), self.parameter_offsets) {
+            (true, Some([scales, biases])) => {
+                writer.u64(scales);
+                writer.u64(biases);
+            }
+            (false, None) => {}
+            _ => {
+                return Err(refusal(
+                    "a table tensor states its scales and biases exactly when its rows are MLX affine",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -549,6 +568,11 @@ impl StreamTableTensor {
             .take(32)?
             .try_into()
             .map_err(|_| refusal("the table tensor's digest is truncated"))?;
+        let parameter_offsets = if is_affine(encoding) {
+            Some([reader.u64()?, reader.u64()?])
+        } else {
+            None
+        };
         Ok(Self {
             name,
             encoding,
@@ -556,33 +580,52 @@ impl StreamTableTensor {
             rows,
             stride,
             content_sha256,
+            parameter_offsets,
         })
     }
 
     fn encoded_len(&self) -> ExecutionArtifactResult<usize> {
         let mut length = 0;
         checked_string_len(&mut length, &self.name)?;
-        checked_string_len(&mut length, self.encoding.name())?;
+        checked_string_len(&mut length, &self.encoding.name())?;
         checked_add(&mut length, 3 * 8 + 32)?;
+        if self.parameter_offsets.is_some() {
+            checked_add(&mut length, 2 * 8)?;
+        }
         Ok(length)
+    }
+
+    /// **`(row zero, bytes a row)` of each part of a row** ([`tenta_ngram::RowEncoding::row_parts`]): the one tensor of a
+    /// GGUF file, or an MLX release's codes, scales and biases. `None` where the record is not whole (an affine record
+    /// without its parameters, a width that is not whole blocks).
+    #[must_use]
+    pub fn parts(&self, width: usize) -> Option<Vec<(u64, usize)>> {
+        let parts = self.encoding.row_parts(width).ok()?;
+        let offsets: Vec<u64> = match (parts.len(), self.parameter_offsets) {
+            (1, None) => vec![self.offset],
+            (3, Some([scales, biases])) => vec![self.offset, scales, biases],
+            _ => return None,
+        };
+        (parts.first().map(|bytes| *bytes as u64) == Some(self.stride))
+            .then(|| offsets.into_iter().zip(parts).collect())
     }
 
     /// **Admits the record as the table of `rows` rows of `width` values**: the one tensor's name, its rows, the stride
     /// its encoding gives a row, a digest and a span inside the address space.
     fn admit(&self, rows: u64, width: u64) -> ExecutionArtifactResult<()> {
-        let stride = usize::try_from(width)
+        let parts = usize::try_from(width)
             .ok()
-            .and_then(|width| self.encoding.row_bytes(width).ok())
-            .map(|stride| stride as u64);
+            .and_then(|width| self.parts(width));
         if self.name != STREAM_TABLE_TENSOR
             || self.rows != rows
-            || Some(self.stride) != stride
+            || parts.is_none()
             || is_zero(&self.content_sha256)
-            || self
-                .rows
-                .checked_mul(self.stride)
-                .and_then(|length| length.checked_add(self.offset))
-                .is_none()
+            || parts.iter().flatten().any(|(offset, bytes)| {
+                self.rows
+                    .checked_mul(*bytes as u64)
+                    .and_then(|length| length.checked_add(*offset))
+                    .is_none()
+            })
         {
             return Err(refusal(
                 "the table tensor record is not the table the stream block places",
@@ -591,15 +634,39 @@ impl StreamTableTensor {
         Ok(())
     }
 
-    /// The byte range the table's rows take in the file.
+    /// **The byte ranges the table's rows take in the file**: its one tensor's, or an MLX release's codes', scales' and
+    /// biases' (the parameters' rows `(row bytes − stride) / 2` each).
     #[must_use]
-    pub fn span(&self) -> (u64, u64) {
-        (
-            self.offset,
-            self.offset
-                .saturating_add(self.rows.saturating_mul(self.stride)),
-        )
+    pub fn spans(&self) -> Vec<(u64, u64)> {
+        let range = |offset: u64, bytes: u64| {
+            (
+                offset,
+                offset.saturating_add(self.rows.saturating_mul(bytes)),
+            )
+        };
+        let mut spans = vec![range(self.offset, self.stride)];
+        if let (
+            Some(offsets),
+            tenta_ngram::RowEncoding::MlxAffine {
+                bits,
+                group,
+                parameter,
+            },
+        ) = (self.parameter_offsets, self.encoding)
+        {
+            // a row of `stride` code bytes holds `stride · 8 / bits` values, a scale and a bias a group of them
+            let groups = self.stride * 8 / u64::from(bits) / u64::from(group);
+            for offset in offsets {
+                spans.push(range(offset, groups * parameter.bytes() as u64));
+            }
+        }
+        spans
     }
+}
+
+/// Whether a table's rows are MLX affine (three parts a row).
+const fn is_affine(encoding: tenta_ngram::RowEncoding) -> bool {
+    matches!(encoding, tenta_ngram::RowEncoding::MlxAffine { .. })
 }
 
 /// **What the block's sources are** (ADR-0068 amendment of 2026-12-08, decision 1: Flash-Next's units are one encoding of
@@ -1970,12 +2037,15 @@ fn validate_gguf_sources(
         ));
     }
     let (offsets, layout) = constructor_offsets(&metadata.sources)?;
-    let (table_start, table_end) = table.span();
-    if table_end > context.admitted_source.length {
+    let table_spans = table.spans();
+    if table_spans
+        .iter()
+        .any(|(_, end)| *end > context.admitted_source.length)
+    {
         return Err(refusal("the n-gram table lies past the admitted file"));
     }
-    let mut ranges = Vec::with_capacity(metadata.sources.len() + 1);
-    ranges.push((table_start, table_end));
+    let mut ranges = Vec::with_capacity(metadata.sources.len() + table_spans.len());
+    ranges.extend(table_spans);
     for (source, offset) in metadata.sources.iter().zip(offsets) {
         if source.name == table.name || !gguf_name_admitted(shape, &source.name) {
             return Err(refusal(&format!(

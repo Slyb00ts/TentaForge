@@ -45,64 +45,6 @@ const fn readers_of(rows: usize, threads: usize) -> usize {
     }
 }
 
-/// **The table read in place from its file** (ADR-0068 §4.4's disk home, §12's positional reader before `io_uring`):
-/// each shard's row zero at a known byte offset (one shard for a GGUF tensor, the converter's shards for its own table
-/// file), a pass's rows read by up to `threads` threads at once ([`readers_of`]: a few rows on the calling thread). The
-/// reads go through the system's file cache.
-pub struct TableFile {
-    file: std::fs::File,
-    shards: Vec<u64>,
-    rows_per_shard: u64,
-    row_bytes: u64,
-    threads: usize,
-}
-
-impl TableFile {
-    /// The table of `shards` (each shard's row-zero offset in `file`), `rows_per_shard` rows a shard of `row_bytes`
-    /// bytes, read by up to `threads` threads a pass.
-    #[must_use]
-    pub fn new(
-        file: std::fs::File,
-        shards: Vec<u64>,
-        rows_per_shard: u64,
-        row_bytes: usize,
-        threads: usize,
-    ) -> Self {
-        Self {
-            file,
-            shards,
-            rows_per_shard: rows_per_shard.max(1),
-            row_bytes: row_bytes as u64,
-            threads: threads.max(1),
-        }
-    }
-
-    /// The table of one region: `rows` rows of `row_bytes` from byte `offset` (a GGUF file's `per_layer_token_embd`).
-    #[must_use]
-    pub fn whole(
-        file: std::fs::File,
-        offset: u64,
-        rows: u64,
-        row_bytes: usize,
-        threads: usize,
-    ) -> Self {
-        Self::new(file, vec![offset], rows, row_bytes, threads)
-    }
-
-    fn offset(&self, index: u64) -> io::Result<u64> {
-        let shard = usize::try_from(index / self.rows_per_shard)
-            .map_err(|_| invalid("a table row past the shards"))?;
-        let first = self
-            .shards
-            .get(shard)
-            .ok_or_else(|| invalid("a table row past the shards"))?;
-        (index % self.rows_per_shard)
-            .checked_mul(self.row_bytes)
-            .and_then(|at| at.checked_add(*first))
-            .ok_or_else(|| invalid("a table row past the address space"))
-    }
-}
-
 /// A positional read of exactly `into.len()` bytes (`seek_read` in a loop on Windows).
 fn read_exact_at(file: &std::fs::File, into: &mut [u8], at: u64) -> io::Result<()> {
     #[cfg(unix)]
@@ -127,6 +69,117 @@ fn read_exact_at(file: &std::fs::File, into: &mut [u8], at: u64) -> io::Result<(
     }
 }
 
+/// **Bytes read at a position, from any thread**: a file, or a release's virtual stream over its shards
+/// (`tenta_model_formats::AdmittedBytes`).
+pub trait PositionalRead: Send + Sync {
+    /// Exactly `into.len()` bytes from byte `at`.
+    ///
+    /// # Errors
+    ///
+    /// A read past the end, or the read's own error.
+    fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()>;
+}
+
+impl PositionalRead for std::fs::File {
+    fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        read_exact_at(self, into, at)
+    }
+}
+
+/// **One part of every row**: where each shard's row zero of the part lies and the bytes the part takes a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowPart {
+    shards: Vec<u64>,
+    bytes: u64,
+}
+
+/// **The table read in place from its file** (ADR-0068 §4.4's disk home, §12's positional reader before `io_uring`):
+/// each shard's row zero at a known byte offset (one shard for a GGUF tensor, the converter's shards for its own table
+/// file), a pass's rows read by up to `threads` threads at once. The reads go through the system's file cache. A row
+/// stored in several parts (an MLX release's codes, scales and biases, [`RowEncoding::row_parts`]) is read part by
+/// part and laid back to back.
+pub struct TableFile {
+    file: Box<dyn PositionalRead>,
+    parts: Vec<RowPart>,
+    rows_per_shard: u64,
+    row_bytes: u64,
+    threads: usize,
+}
+
+impl TableFile {
+    /// The table of `shards` (each shard's row-zero offset in `file`), `rows_per_shard` rows a shard of `row_bytes`
+    /// bytes, read by up to `threads` threads a pass.
+    #[must_use]
+    pub fn new(
+        file: impl PositionalRead + 'static,
+        shards: Vec<u64>,
+        rows_per_shard: u64,
+        row_bytes: usize,
+        threads: usize,
+    ) -> Self {
+        Self {
+            file: Box::new(file),
+            parts: vec![RowPart {
+                shards,
+                bytes: row_bytes as u64,
+            }],
+            rows_per_shard: rows_per_shard.max(1),
+            row_bytes: row_bytes as u64,
+            threads: threads.max(1),
+        }
+    }
+
+    /// The table of one region: `rows` rows of `row_bytes` from byte `offset` (a GGUF file's `per_layer_token_embd`).
+    #[must_use]
+    pub fn whole(
+        file: impl PositionalRead + 'static,
+        offset: u64,
+        rows: u64,
+        row_bytes: usize,
+        threads: usize,
+    ) -> Self {
+        Self::new(file, vec![offset], rows, row_bytes, threads)
+    }
+
+    /// **The table of one region a part**: `rows` rows, part `p` of each row `parts[p].1` bytes from row zero at
+    /// `parts[p].0` (an MLX release's codes, scales and biases), a row the parts back to back.
+    #[must_use]
+    pub fn in_parts(
+        file: impl PositionalRead + 'static,
+        parts: &[(u64, usize)],
+        rows: u64,
+        threads: usize,
+    ) -> Self {
+        Self {
+            file: Box::new(file),
+            parts: parts
+                .iter()
+                .map(|(offset, bytes)| RowPart {
+                    shards: vec![*offset],
+                    bytes: *bytes as u64,
+                })
+                .collect(),
+            rows_per_shard: rows.max(1),
+            row_bytes: parts.iter().map(|(_, bytes)| *bytes as u64).sum(),
+            threads: threads.max(1),
+        }
+    }
+
+    /// Where part `part` of row `index` lies.
+    fn offset(&self, part: &RowPart, index: u64) -> io::Result<u64> {
+        let shard = usize::try_from(index / self.rows_per_shard)
+            .map_err(|_| invalid("a table row past the shards"))?;
+        let first = part
+            .shards
+            .get(shard)
+            .ok_or_else(|| invalid("a table row past the shards"))?;
+        (index % self.rows_per_shard)
+            .checked_mul(part.bytes)
+            .and_then(|at| at.checked_add(*first))
+            .ok_or_else(|| invalid("a table row past the address space"))
+    }
+}
+
 impl TableRows for TableFile {
     fn read_rows(&mut self, indices: &[u64], row_bytes: usize, into: &mut [u8]) -> io::Result<()> {
         if row_bytes as u64 != self.row_bytes
@@ -137,27 +190,45 @@ impl TableRows for TableFile {
         if indices.is_empty() {
             return Ok(());
         }
-        let offsets = indices
-            .iter()
-            .map(|index| self.offset(*index))
-            .collect::<io::Result<Vec<u64>>>()?;
-        let file = &self.file;
-        let readers = readers_of(offsets.len(), self.threads);
+        // every part of every row: (where it lies, where it lands in its row, its length)
+        let mut pieces = Vec::with_capacity(indices.len() * self.parts.len());
+        for index in indices {
+            let mut within = 0_u64;
+            for part in &self.parts {
+                pieces.push((self.offset(part, *index)?, within, part.bytes));
+                within += part.bytes;
+            }
+        }
+        let pieces_a_row = self.parts.len();
+        let file = &*self.file;
+        let readers = readers_of(indices.len(), self.threads);
         if readers == 1 {
-            for (slot, at) in into.chunks_mut(row_bytes).zip(&offsets) {
-                read_exact_at(file, slot, *at)?;
+            for (slot, pieces) in into.chunks_mut(row_bytes).zip(pieces.chunks(pieces_a_row)) {
+                for (at, within, length) in pieces {
+                    let target = slot
+                        .get_mut(*within as usize..(*within + *length) as usize)
+                        .ok_or_else(|| invalid("a row part past its row"))?;
+                    file.read_exact_at(target, *at)?;
+                }
             }
             return Ok(());
         }
-        let per = offsets.len().div_ceil(readers).max(1);
+        let per = indices.len().div_ceil(readers).max(1);
         std::thread::scope(|scope| {
             let handles: Vec<_> = into
                 .chunks_mut(per * row_bytes)
-                .zip(offsets.chunks(per))
-                .map(|(slots, offsets)| {
+                .zip(pieces.chunks(per * pieces_a_row))
+                .map(|(slots, pieces)| {
                     scope.spawn(move || -> io::Result<()> {
-                        for (slot, at) in slots.chunks_mut(row_bytes).zip(offsets) {
-                            read_exact_at(file, slot, *at)?;
+                        for (slot, pieces) in
+                            slots.chunks_mut(row_bytes).zip(pieces.chunks(pieces_a_row))
+                        {
+                            for (at, within, length) in pieces {
+                                let target = slot
+                                    .get_mut(*within as usize..(*within + *length) as usize)
+                                    .ok_or_else(|| invalid("a row part past its row"))?;
+                                file.read_exact_at(target, *at)?;
+                            }
                         }
                         Ok(())
                     })
@@ -357,6 +428,11 @@ mod tests {
         assert_eq!(into[..8], [4, 4, 4, 4, 1, 1, 1, 1]);
         assert!(sharded.read_rows(&[6], 4, &mut into[..4]).is_err());
         assert!(whole.read_rows(&[0], 3, &mut into[..3]).is_err());
+        // a row in two parts: 2 bytes from 7 and 1 byte from 19 (the file's bytes 13, 14, 22 for row 3; 9, 10, 20 for row 1)
+        let mut parted = TableFile::in_parts(open(), &[(7, 2), (19, 1)], 4, 2);
+        let mut three = [0_u8; 6];
+        parted.read_rows(&[3, 1], 3, &mut three).expect("read");
+        assert_eq!(three, [1, 1, 3, 0, 0, 3]);
         // a pass past one reader's rows reads on several threads, each row where the calling thread would read it
         let rows = 4 * ROWS_A_READER as u64 + 3;
         let mut wide = vec![0_u8; 7];

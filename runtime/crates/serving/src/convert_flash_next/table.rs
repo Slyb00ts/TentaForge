@@ -332,7 +332,7 @@ mod tests {
         .collect();
         assert_eq!(bytes, vec![320, 90, 170, 120, 90]);
         for encoding in RowEncoding::ALL {
-            assert_eq!(RowEncoding::from_name(encoding.name()), Some(encoding));
+            assert_eq!(RowEncoding::from_name(&encoding.name()), Some(encoding));
         }
         let mut out = vec![0.0_f32; 160];
         let q4 = [

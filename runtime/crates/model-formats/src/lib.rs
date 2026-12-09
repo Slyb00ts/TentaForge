@@ -28,7 +28,8 @@ mod whisper_ggml;
 #[cfg(feature = "fixture")]
 pub use admitted::test_support;
 pub use admitted::{
-    FrozenGguf, FrozenPayloadSource, MAX_PAYLOAD_READ_BYTES, PayloadError, TensorPayload,
+    AdmittedBytes, FrozenGguf, FrozenPayloadSource, MAX_PAYLOAD_READ_BYTES, PayloadError,
+    TensorPayload,
 };
 pub use dflash::{
     DFLASH_GROUP, DFLASH_HADAMARD_BLOCK, DFlashConfig, DFlashError, DFlashSource, HybridMatrix,
@@ -74,8 +75,8 @@ pub use mlx::{
     read_mlx_quantization,
 };
 pub use qwen4exp::{
-    QWEN4EXP_ARCHITECTURE, Qwen4ExpGguf, Qwen4ExpGgufError, Qwen4ExpRole, Qwen4ExpTensor,
-    read_qwen4exp,
+    QWEN4EXP_ARCHITECTURE, QWEN4EXP_HUGGING_FACE_FORM, QWEN4EXP_TENSOR_FORM_KEY, Qwen4ExpAffine,
+    Qwen4ExpForm, Qwen4ExpGguf, Qwen4ExpGgufError, Qwen4ExpRole, Qwen4ExpTensor, read_qwen4exp,
 };
 pub use recognise::{
     Lineage, MAX_BLOCKS, MAX_CONTEXT, MAX_WIDTH, RecognisedModel, RecognisedTensor,

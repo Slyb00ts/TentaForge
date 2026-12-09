@@ -42,7 +42,8 @@
 //! **Towers.** A release of a model with towers (Gemma 4's vision and audio encoders) is served as its text model:
 //! the towers' tensors are named and set aside, never read.
 //!
-//! **Families.** Gemma 4 (`gemma4_text`), as released in 16 bits, by MLX or by Quark. Another family's configuration is
+//! **Families.** Gemma 4 (`gemma4_text`), as released in 16 bits, by MLX or by Quark; Qwen4 MoE (`qwen4_moe_text`,
+//! profile kind 14), as released in 16 bits or by MLX ([`qwen4`]'s documentation). Another family's configuration is
 //! refused by name.
 
 use std::fs::File;
@@ -215,6 +216,9 @@ enum Backing {
         codes: (usize, u64),
         scales: (usize, u64),
     },
+    /// **Ranges of shards read back to back as one tensor**: each piece's shard, first byte and length (a release's
+    /// n-gram table stored as row shards, read as the one table it is; no byte moved or changed).
+    Joined(Vec<(usize, u64, u64)>),
 }
 
 /// Bytes of one ggml `MXFP4` block: an E8M0 scale and sixteen bytes of codes.
@@ -317,6 +321,7 @@ impl ReleaseFiles {
                         Backing::Mxfp4 { codes, scales } => {
                             self.mxfp4_read(*codes, *scales, target, within)?;
                         }
+                        Backing::Joined(pieces) => self.joined_read(pieces, target, within)?,
                         Backing::Bytes(bytes) => {
                             let from = usize::try_from(within)
                                 .map_err(|_| io::Error::other("a derived segment too long"))?;
@@ -344,6 +349,12 @@ impl ReleaseFiles {
     }
 }
 
+impl tenta_ngram::PositionalRead for ReleaseFiles {
+    fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        Self::read_exact_at(self, into, at)
+    }
+}
+
 impl ReleaseFiles {
     /// `destination.len()` bytes of shard `shard` from `offset`, the shard's length held to the one it had when read.
     fn shard_read(&self, shard: usize, destination: &mut [u8], offset: u64) -> io::Result<()> {
@@ -360,6 +371,83 @@ impl ReleaseFiles {
             )));
         }
         shard.file.read_exact_at(destination, offset)
+    }
+
+    /// **Bytes `within ..` of a joined tensor** ([`Backing::Joined`]): each piece the read reaches, read where it lies.
+    fn joined_read(
+        &self,
+        pieces: &[(usize, u64, u64)],
+        destination: &mut [u8],
+        within: u64,
+    ) -> io::Result<()> {
+        let (mut start, mut written) = (0_u64, 0_usize);
+        for (shard, offset, length) in pieces {
+            let at = within + written as u64;
+            if written == destination.len() {
+                break;
+            }
+            if at < start + length {
+                let skip = at - start;
+                let count =
+                    usize::try_from((length - skip).min((destination.len() - written) as u64))
+                        .map_err(|_| io::Error::other("a joined read past the address space"))?;
+                self.shard_read(
+                    *shard,
+                    &mut destination[written..written + count],
+                    offset + skip,
+                )?;
+                written += count;
+            }
+            start += length;
+        }
+        if written == destination.len() {
+            Ok(())
+        } else {
+            Err(io::Error::other("a joined read past its pieces"))
+        }
+    }
+
+    /// **An independent reader of the same stream**: each shard opened anew from its descriptor, its admitted length
+    /// still held at every read (a reader on threads of its own: a routed-stream model's n-gram table, ABI 78).
+    ///
+    /// # Errors
+    ///
+    /// The system's refusal to duplicate a descriptor.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            shards: self
+                .shards
+                .iter()
+                .map(|shard| {
+                    Ok(Shard {
+                        path: shard.path.clone(),
+                        file: shard.file.try_clone()?,
+                        length: shard.length,
+                    })
+                })
+                .collect::<io::Result<_>>()?,
+            segments: self
+                .segments
+                .iter()
+                .map(|segment| Segment {
+                    start: segment.start,
+                    length: segment.length,
+                    backing: match &segment.backing {
+                        Backing::Shard { shard, offset } => Backing::Shard {
+                            shard: *shard,
+                            offset: *offset,
+                        },
+                        Backing::Bytes(bytes) => Backing::Bytes(bytes.clone()),
+                        Backing::Mxfp4 { codes, scales } => Backing::Mxfp4 {
+                            codes: *codes,
+                            scales: *scales,
+                        },
+                        Backing::Joined(pieces) => Backing::Joined(pieces.clone()),
+                    },
+                })
+                .collect(),
+            total: self.total,
+        })
     }
 
     /// **Bytes `within ..` of a Quark MXFP4 matrix's ggml blocks** ([`Backing::Mxfp4`]): the blocks they fall in read
@@ -1119,10 +1207,18 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
         None => config,
     };
     let model_type = text_of(text, "model_type").unwrap_or_default();
-    if model_type != "gemma4_text" {
-        return Err(refused(format!(
-            "config.json's text model is `{model_type}`; a release directory is read for Gemma 4 (`gemma4_text`)"
-        )));
+    match model_type {
+        "gemma4_text" => {}
+        qwen4::TEXT_MODEL_TYPE => {
+            return qwen4::release_parts(directory, config_bytes, config, text);
+        }
+        _ => {
+            return Err(refused(format!(
+                "config.json's text model is `{model_type}`; a release directory is read for Gemma 4 \
+                 (`gemma4_text`) and Qwen4 MoE (`{}`)",
+                qwen4::TEXT_MODEL_TYPE
+            )));
+        }
     }
     if let Some(quantization) = member(config, "quantization").and_then(JsonValue::as_object)
         && let Some(mode) = text_of(quantization, "mode")
@@ -1276,9 +1372,27 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
             backing: Backing::Bytes(bytes.into_boxed_slice()),
         });
     }
-    // globals first, then the blocks in order, each by name: one order for every release of a layout
-    placed.sort_by_key(|tensor| order_key(&tensor.name));
+    let (tensors, files) = lay_out(placed, shards);
+    let mut sources = vec![
+        ("config.json", config_bytes),
+        ("tokenizer.json", tokenizer_bytes),
+        ("tokenizer_config.json", tokenizer_config_bytes),
+    ];
+    if let Some(bytes) = template_bytes {
+        sources.push(("chat_template.jinja", bytes));
+    }
+    Ok(ReleaseParts {
+        sources,
+        metadata,
+        tensors,
+        files,
+    })
+}
 
+/// **The document's tensors and the virtual stream they lie in**: globals first, then the blocks in order, each by name
+/// (one order for every release of a layout), each at a 32-byte boundary.
+fn lay_out(mut placed: Vec<Placed>, shards: Vec<Shard>) -> (Vec<TensorDescriptor>, ReleaseFiles) {
+    placed.sort_by_key(|tensor| order_key(&tensor.name));
     let mut tensors = Vec::with_capacity(placed.len());
     let mut segments = Vec::with_capacity(placed.len());
     let mut at = 0_u64;
@@ -1298,25 +1412,14 @@ fn release_parts(directory: &Path) -> Result<ReleaseParts, ReleaseError> {
         });
         at += tensor.length;
     }
-    let files = ReleaseFiles {
-        shards,
-        segments,
-        total: at,
-    };
-    let mut sources = vec![
-        ("config.json", config_bytes),
-        ("tokenizer.json", tokenizer_bytes),
-        ("tokenizer_config.json", tokenizer_config_bytes),
-    ];
-    if let Some(bytes) = template_bytes {
-        sources.push(("chat_template.jinja", bytes));
-    }
-    Ok(ReleaseParts {
-        sources,
-        metadata,
+    (
         tensors,
-        files,
-    })
+        ReleaseFiles {
+            shards,
+            segments,
+            total: at,
+        },
+    )
 }
 
 /// One tensor of a Quark matrix's pair: where it lies, its shape and length, and its published name.
@@ -1568,6 +1671,9 @@ fn hash_tensors(
         })
         .collect()
 }
+
+#[path = "release_qwen4.rs"]
+mod qwen4;
 
 #[cfg(test)]
 mod quark_tests {
