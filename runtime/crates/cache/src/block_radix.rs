@@ -502,6 +502,55 @@ impl<S: Ord + Clone> BlockRadix<S> {
         })
     }
 
+    /// **The blocks no handle but `handles` holds, and which of `handles` hold them**: every node on
+    /// a path of `handles` whose holders are all among them, less the nodes on the paths of `mapped`
+    /// (each a scope and its tokens: what a seat still maps). A host weighs a chain of handles by it:
+    /// a conversation's turns published at their own ends share every block of the turn before
+    /// ([`Self::insert_ending`] subsumes none of them), so no one of them is the last holder of
+    /// those blocks and only giving them back together frees them.
+    #[must_use]
+    pub fn held_only_by(
+        &self,
+        handles: &BTreeSet<u64>,
+        mapped: &[(&S, &[u32])],
+    ) -> (usize, BTreeSet<u64>) {
+        let mut reached = BTreeSet::new();
+        for (scope, tokens) in mapped {
+            let Some(mut at) = self.roots.get(*scope).copied() else {
+                continue;
+            };
+            for block in tokens.chunks_exact(self.block_tokens) {
+                let Some(child) = self
+                    .node(at)
+                    .and_then(|node| node.children.get(block).copied())
+                else {
+                    break;
+                };
+                reached.insert(child);
+                at = child;
+            }
+        }
+        let (mut walked, mut blocks, mut holders) = (BTreeSet::new(), 0, BTreeSet::new());
+        for handle in handles {
+            let mut at = self.handles.get(handle).map(|entry| entry.node);
+            // (a node walked before had its parents walked with it)
+            while let Some(index) = at.filter(|index| walked.insert(*index)) {
+                let Some(node) = self.node(index) else {
+                    break;
+                };
+                if !node.holders.is_empty()
+                    && !reached.contains(&index)
+                    && node.holders.is_subset(handles)
+                {
+                    blocks += 1;
+                    holders.extend(node.holders.iter().copied());
+                }
+                at = node.parent;
+            }
+        }
+        (blocks, holders)
+    }
+
     /// **Every handle no live request has pinned, used longest ago first**: the order a host weighs
     /// them in when it needs room.
     #[must_use]
@@ -644,6 +693,36 @@ mod tests {
         assert_eq!(tree.longest(&1, &blocks(&[2])), None);
         // A partial block is never matched.
         assert_eq!(tree.longest(&1, &[1, 1, 1]), None);
+    }
+
+    #[test]
+    fn a_chain_of_turns_frees_its_blocks_only_together() {
+        let mut tree = BlockRadix::<u64>::new(4).unwrap();
+        // two turns of one conversation at their own ends, and another conversation sharing its first block
+        tree.insert_ending(&1, &blocks(&[1, 2, 3]), &[], 10)
+            .unwrap();
+        tree.insert_ending(&1, &blocks(&[1, 2, 3, 4]), &[], 11)
+            .unwrap();
+        tree.insert_ending(&1, &blocks(&[1, 7]), &[], 12).unwrap();
+        let set = |handles: &[u64]| handles.iter().copied().collect::<BTreeSet<u64>>();
+        // the older turn alone frees nothing, the newer its last block, both their own three
+        assert_eq!(tree.held_only_by(&set(&[10]), &[]), (0, set(&[])));
+        assert_eq!(tree.held_only_by(&set(&[11]), &[]), (1, set(&[11])));
+        assert_eq!(tree.held_only_by(&set(&[10, 11]), &[]), (3, set(&[10, 11])));
+        // the first block goes only with the other conversation's handle too
+        assert_eq!(tree.held_only_by(&set(&[10, 11, 12]), &[]).0, 5);
+        // a seat that still maps the first two blocks keeps them
+        let seat = blocks(&[1, 2, 9]);
+        assert_eq!(
+            tree.held_only_by(&set(&[10, 11]), &[(&1, seat.as_slice())]),
+            (2, set(&[10, 11]))
+        );
+        // another scope's seat maps nothing of this one
+        assert_eq!(
+            tree.held_only_by(&set(&[10, 11]), &[(&2, seat.as_slice())])
+                .0,
+            3
+        );
     }
 
     #[test]

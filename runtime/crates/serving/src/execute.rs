@@ -18477,6 +18477,10 @@ pub struct ExecutorFlowRuntime {
     /// seat matches before it seats, and records what a seat holds after it closes, and neither of
     /// those is a `&mut` borrow of the runtime the driver could give.
     residency: RefCell<Vec<Option<SeatResidency>>>,
+    /// **The seats whose open request kept blocks the seat held** (`reusable` past zero at its open, no prefix attached):
+    /// their residency is forgotten while they are written, so a cached prefix's blocks they may still map are known by
+    /// this mark alone, and [`Self::cached_room`] weighs no chain of handles while one of them is live.
+    warm_opens: RefCell<std::collections::BTreeSet<u32>>,
     /// The use counter the residency stamps are drawn from.
     uses: Cell<u64>,
     /// **This model's seat in its device's room road** ([`crate::device_room`]), where several models share one byte
@@ -19306,6 +19310,7 @@ impl ExecutorFlowRuntime {
                 to_disk: None,
             }),
             residency: RefCell::new(Vec::new()),
+            warm_opens: RefCell::new(std::collections::BTreeSet::new()),
             uses: Cell::new(0),
             device_room: None,
             records_wanted: std::cell::Cell::new(false),
@@ -21173,6 +21178,37 @@ impl ExecutorFlowRuntime {
             return Vec::new();
         };
         let staged_open = self.a_staged_request_is_open();
+        // **a spill is weighed only within the store's room for it** (the 106K Qwen 3.8 27B turn of 2026-12-09: a store of
+        // one window has none past a live request's window, so [`Self::spill_cached_prefixes`] spilled nothing, while a
+        // 59,904-position handle was weighed at every block a spill moves; its export freed none of them, a later turn of
+        // its conversation holding them all, and the request wrote 3,262 of its own blocks into the store and decoded
+        // over the link, 19.6 s against 11.4 s with the cache off)
+        let mut store_left = if executor.spills_prefixes() && room_for.spills() && !staged_open {
+            let padding = opening_padding(&*executor, self.opened_chunk.get());
+            executor.prefix_store_room(window_reach(executor.versions().context_window(), padding))
+        } else {
+            0
+        };
+        // **a chain of handles is weighed together where they are dropped or exported** (that turn again: a
+        // conversation's turns published at their own ends share every block of the turn before, so neither is the last
+        // holder of them, and only both given back free them): what the handles weighed on that road hold alone, past the
+        // blocks an idle seat's tokens still reach; none while a live request kept its seat's blocks, whose tokens no
+        // record names
+        let chains = self.warm_opens.try_borrow().is_ok_and(|warm| {
+            warm.iter()
+                .all(|seat| !self.is_active(RequestSlotId::new(*seat)))
+        });
+        let paths = if chains {
+            self.idle_seat_paths()
+        } else {
+            Vec::new()
+        };
+        let mapped: Vec<_> = paths
+            .iter()
+            .map(|(key, tokens)| (*key, tokens.as_slice()))
+            .collect();
+        let mut weighed = std::collections::BTreeSet::new();
+        let mut held_before = 0_usize;
         let mut chosen = Vec::new();
         let mut closed = 0_usize;
         for handle in candidates {
@@ -21204,25 +21240,82 @@ impl ExecutorFlowRuntime {
             // request's publication (a ring's or a recurrent snapshot's, published mid-prompt), so moving it frees
             // nothing; one an earlier request of the seat published is weighed as any
             let written_live = self.published_by_an_open_request(handle);
-            let freed =
-                if executor.spills_prefixes() && room_for.spills() && !staged_open && !written_live
-                {
-                    let positions = self
-                        .shared
-                        .try_borrow()
-                        .ok()
-                        .and_then(|shared| shared.positions_of(handle))
-                        .unwrap_or(0);
-                    freed.max(executor.prefix_spill_room(handle, positions))
-                } else {
-                    freed
-                };
+            if store_left > 0 && !written_live {
+                let positions = self
+                    .shared
+                    .try_borrow()
+                    .ok()
+                    .and_then(|shared| shared.positions_of(handle))
+                    .unwrap_or(0);
+                let spilled = executor
+                    .prefix_spill_room(handle, positions)
+                    .min(store_left);
+                if spilled > freed {
+                    store_left -= spilled;
+                    closed = closed.saturating_add(spilled);
+                    chosen.push((handle, spilled));
+                    continue;
+                }
+            }
+            let mut freed = freed;
+            if chains && !written_live {
+                weighed.insert(handle);
+                let held = self
+                    .shared
+                    .try_borrow()
+                    .map_or(0, |shared| shared.held_only_by(&weighed, &mapped).0);
+                // (in the card's blocks, the whole held positions against those before, so a block cut twice is not)
+                let added = executor
+                    .prefix_spill_room(handle, held)
+                    .saturating_sub(executor.prefix_spill_room(handle, held_before));
+                held_before = held;
+                freed = freed.max(added);
+            }
             if freed > 0 {
                 closed = closed.saturating_add(freed);
                 chosen.push((handle, freed));
             }
         }
+        // **the earlier turns a chain's room needs go with it**, weighed at nothing: their blocks are counted once, on the
+        // handle whose weighing found them
+        if chains && !weighed.is_empty() {
+            let holders = self.shared.try_borrow().map_or_else(
+                |_| std::collections::BTreeSet::new(),
+                |shared| shared.held_only_by(&weighed, &mapped).1,
+            );
+            for handle in holders {
+                if !chosen.iter().any(|(chosen, _)| *chosen == handle) {
+                    chosen.push((handle, 0));
+                }
+            }
+        }
         chosen
+    }
+
+    /// **What each idle seat still maps, in its tree's key**: the tokens its residency names, which a cached handle on the
+    /// same path shares its blocks with ([`Self::cached_room`]'s chain weighing).
+    fn idle_seat_paths(
+        &self,
+    ) -> Vec<(
+        (
+            crate::prefix_cache::PrefixScope,
+            crate::prefix_cache::BlockKey,
+        ),
+        Vec<u32>,
+    )> {
+        let (Ok(residency), Ok(active)) = (self.residency.try_borrow(), self.active.try_borrow())
+        else {
+            return Vec::new();
+        };
+        residency
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !active.get(*index).copied().unwrap_or(false))
+            .filter_map(|(_, held)| {
+                let held = held.as_ref()?;
+                Some((self.prefix_key(held.wrote)?, held.tokens.clone()))
+            })
+            .collect()
     }
 
     /// **Moves the tiers without the loop waiting** (H1 of AMD's tier-move note of 2026-11-17, ABI 54): collects every
@@ -25400,6 +25493,19 @@ impl ExecutorFlowRuntime {
         // flow closes cleanly the region is being written, and a run that stops part-way leaves it
         // in a state nothing can describe. `ADR-0009` point 2.
         self.forget_residency(plan.slot);
+        // (a prefix attached is pinned, and what its blocks hold stays out of every weighing by its pin)
+        let attached = self.attached.try_borrow().is_ok_and(|cells| {
+            cells
+                .get(plan.slot.get() as usize)
+                .is_some_and(Option::is_some)
+        });
+        if let Ok(mut warm) = self.warm_opens.try_borrow_mut() {
+            if reusable > 0 && !attached {
+                warm.insert(plan.slot.get());
+            } else {
+                warm.remove(&plan.slot.get());
+            }
+        }
         // **And the device half of the same fact.** The residency record is the host's description
         // of what the region holds; the blocks are the region itself. Everything above `reusable`
         // is about to be prefilled again, so it goes back to the pool here — after any park, restore

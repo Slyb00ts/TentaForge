@@ -2074,6 +2074,21 @@ impl SharedPrefixes {
         self.tree.unpinned_by_age()
     }
 
+    /// **The positions no handle but `handles` holds, and which of `handles` hold them**, less what the seats' paths in
+    /// `mapped` reach ([`BlockRadix::held_only_by`]): what giving them back together frees,
+    /// where no one of them is the last holder of a conversation's earlier turns.
+    #[must_use]
+    pub fn held_only_by(
+        &self,
+        handles: &std::collections::BTreeSet<u64>,
+        mapped: &[((PrefixScope, BlockKey), &[u32])],
+    ) -> (usize, std::collections::BTreeSet<u64>) {
+        let mapped: Vec<(&(PrefixScope, BlockKey), &[u32])> =
+            mapped.iter().map(|(key, tokens)| (key, *tokens)).collect();
+        let (blocks, holders) = self.tree.held_only_by(handles, &mapped);
+        (blocks.saturating_mul(self.tree.block_tokens()), holders)
+    }
+
     /// **`handle` was published from the seat `slot`** (TF-P02-120b): the seat shares the handle's
     /// blocks until it is cut back or reused.
     pub fn wrote(&mut self, handle: u64, slot: u32) {
