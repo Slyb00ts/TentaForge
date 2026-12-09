@@ -214,8 +214,8 @@ fn qwen4_a_cut_contraction_answers_a_row_alone_and_in_every_batch() {
         for row in 0..REAL_ROWS {
             let mut sum = 0.0_f64;
             let mut magnitude = 0.0_f64;
-            for column in 0..COLUMNS {
-                let product = weights.values[row * COLUMNS + column] * f64::from(rows[column]);
+            for (column, value) in rows.iter().enumerate().take(COLUMNS) {
+                let product = weights.values[row * COLUMNS + column] * f64::from(*value);
                 sum += product;
                 magnitude += product.abs();
             }
@@ -642,8 +642,10 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
         let mut bytes = vec![0_u8; rows * width * 2];
         out.read(0, &mut bytes).expect("read");
         bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect::<Vec<u16>>()
     };
     let batched = run(&mut runner, None);

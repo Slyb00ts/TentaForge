@@ -322,6 +322,9 @@ mod q8_gemm_f16_t16;
 mod q8_gemm_f16_t32;
 mod q8_gemv_f16;
 mod q8_quantize;
+mod qsa_index_prep;
+mod qsa_index_scores;
+mod qsa_index_select;
 mod rms_batched;
 mod rms_fp8;
 mod rms_row;
@@ -584,6 +587,9 @@ pub enum Instruction {
     MoeRoutePartialsE256Program,
     MoeGroupProgram,
     MoeGroupE256Program,
+    QsaIndexSelectProgram,
+    QsaIndexScoresProgram,
+    QsaIndexPrepProgram,
     MoeGatherHalfProgram,
     Q4GemmF16ExpertsProgram,
     Q6GemmF16ExpertsProgram,
@@ -1992,6 +1998,24 @@ pub struct MoeGroupKernelIr {
 /// The qwen4exp counting sort of a pass's pairs over 256 experts (ADR-0068), one lane an expert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeGroupE256KernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The qwen4exp sparse attention's block selection (ADR-0068): each row's top 512 blocks as a bit mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaIndexSelectKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The qwen4exp sparse attention's block scores (ADR-0068): a tile of a seat's rows against 256 block keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaIndexScoresKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The qwen4exp sparse attention's indexer prep (ADR-0068): turned index queries, closing blocks' keys into the pool's index layer, the open block's ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaIndexPrepKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -5104,6 +5128,48 @@ impl MoeGroupE256KernelIr {
         bytes
     }
 }
+impl QsaIndexSelectKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 1024,
+        kernarg_bytes: 48,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.qsa.select\0\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl QsaIndexScoresKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 80,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.qsa.scores\0\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
+impl QsaIndexPrepKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 128,
+        kernarg_bytes: 112,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"tf.qsa.prep\0\0\0\0\0");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 
 impl MoeGatherHalfKernelIr {
     pub const V1: Self = Self {
@@ -7150,6 +7216,18 @@ impl Emitter {
                 output.extend_from_slice(&moe_group_e256::program());
                 return Ok(());
             }
+            Instruction::QsaIndexSelectProgram => {
+                output.extend_from_slice(&qsa_index_select::program());
+                return Ok(());
+            }
+            Instruction::QsaIndexScoresProgram => {
+                output.extend_from_slice(&qsa_index_scores::program());
+                return Ok(());
+            }
+            Instruction::QsaIndexPrepProgram => {
+                output.extend_from_slice(&qsa_index_prep::program());
+                return Ok(());
+            }
             Instruction::MoeGatherHalfProgram => {
                 output.extend_from_slice(&moe_gather_half::program());
                 return Ok(());
@@ -8727,6 +8805,15 @@ impl Emitter {
     }
     pub fn emit_moe_group_e256(self) -> Result<NativeModule, EmitterError> {
         object::build_moe_group_e256(self)
+    }
+    pub fn emit_qsa_index_select(self) -> Result<NativeModule, EmitterError> {
+        object::build_qsa_index_select(self)
+    }
+    pub fn emit_qsa_index_scores(self) -> Result<NativeModule, EmitterError> {
+        object::build_qsa_index_scores(self)
+    }
+    pub fn emit_qsa_index_prep(self) -> Result<NativeModule, EmitterError> {
+        object::build_qsa_index_prep(self)
     }
 
     pub fn emit_moe_gather_half(self) -> Result<NativeModule, EmitterError> {
@@ -10381,6 +10468,15 @@ fn moe_group_program() -> [Instruction; 1] {
 }
 fn moe_group_e256_program() -> [Instruction; 1] {
     [Instruction::MoeGroupE256Program]
+}
+fn qsa_index_select_program() -> [Instruction; 1] {
+    [Instruction::QsaIndexSelectProgram]
+}
+fn qsa_index_scores_program() -> [Instruction; 1] {
+    [Instruction::QsaIndexScoresProgram]
+}
+fn qsa_index_prep_program() -> [Instruction; 1] {
+    [Instruction::QsaIndexPrepProgram]
 }
 
 fn moe_gather_half_program() -> [Instruction; 1] {

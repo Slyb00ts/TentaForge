@@ -2763,8 +2763,8 @@ mod tests {
         // (256 KiB more each since the code buffer holds Gemma 4's `Q4_0` and `F16` products, and 64 KiB more for the
         // lone decode row's two `Q4_K` products, and 64 KiB more for Gemma 4's DFlash drafter attentions, and 256 KiB more
         // for the qwen4exp programs, ADR-0068, and 128 KiB more for its sigmoid output gate's three)
-        assert_eq!((card.bytes, card.allocations), (1_883_021_312, 50));
-        assert_eq!((rank.bytes, rank.allocations), (1_895_686_144, 54));
+        assert_eq!((card.bytes, card.allocations), (1_883_152_384, 50));
+        assert_eq!((rank.bytes, rank.allocations), (1_895_817_216, 54));
         for answer in [card, rank] {
             assert_eq!(answer.attributed_bytes(), answer.budgeted);
             // within a granule an allocation of the ledger's bytes
@@ -3976,7 +3976,7 @@ mod tests {
         // forty-two since the lone decode row's two `Q4_K` products, a hundred and forty-three since Gemma 4's DFlash
         // drafter attentions, a hundred and forty-eight since the qwen4exp programs (ADR-0068), a hundred and fifty since its sigmoid
         // output gate's three.
-        assert_eq!(qwen.bytes, 991_703_040);
+        assert_eq!(qwen.bytes, 991_834_112);
         assert_eq!(qwen.allocations, 38);
         // **One seat** (S27): its verify pass is cut for one whole 32-token run, as two seats'
         // is, rather than one sixteen-token block: 579 207 168 before, 93 270 016 more.
@@ -3991,7 +3991,7 @@ mod tests {
         .expect("the mixed engine is sized at one seat");
         // (256 KiB more since the code buffer holds Gemma 4's `Q4_0` and `F16` products)
         // (and 64 KiB more for the lone decode row's two `Q4_K` products)
-        assert_eq!(one.bytes, 677_908_480);
+        assert_eq!(one.bytes, 678_039_552);
         // The thirty-two after the budget's baseline, each rounded up to two mebibytes: what a
         // budget loses to it. Before speculation phase 2 this was 513 802 240, and the card agreed:
         // `qwen38-27b` at `@8GiB` placed `weights_on_card=7472152576` out of 8 589 934 592, which
@@ -4039,7 +4039,7 @@ mod tests {
         // (Gemma 4's `Q4_0` and `F16` products), and 64 KiB more for the lone decode row's two `Q4_K` products, and
         // 768 KiB more in an allocation of its own for the second argument lane a chained step publishes into (ABI 44
         // group 41).
-        assert_eq!(bielik.bytes, 155_037_696);
+        assert_eq!(bielik.bytes, 155_168_768);
         assert_eq!(bielik.allocations, 25);
         assert_eq!(bielik.admit(), Ok(()));
         assert_eq!(qwen.admit(), Ok(()));
@@ -4173,7 +4173,7 @@ mod tests {
         // , and 64 KiB more for the lone decode row's two `Q4_K` products (plan role 23, 2026-12-06)
         // , and 64 KiB more for Gemma 4 31B's DFlash drafter attentions (2026-12-07)
         // , and 256 KiB more for the qwen4exp programs (ADR-0068, 2026-12-09), and 128 KiB for its sigmoid output gate
-        assert_eq!(one_chunk, 85_032_960);
+        assert_eq!(one_chunk, 85_164_032);
         // 128 KiB of working buffers a row, and a packed pass's three row tables (TF-P02-079
         // review MEDIUM-3), one entry a row each
         let per_row = (128_u64 << 10) + 3 * crate::kernels::qwen::ROW_ENTRY_BYTES as u64;
@@ -4228,7 +4228,7 @@ mod tests {
         }
         // The window the eval server is started at: a pass of 4096, about 481 MiB more than one
         // chunk.
-        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 589_824_000);
+        assert_eq!(at(4_096, R9700_VRAM_TOTAL), 589_955_072);
         // A card's eighth: a 2 GiB card cuts 2048 rows whatever the window past them.
         assert_eq!(
             at(8_192, Some(2 << 30)),

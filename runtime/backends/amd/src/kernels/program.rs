@@ -42,6 +42,15 @@ pub const MOE_ROUTE_E256_GROUP_SEGMENT: u32 = 21_684;
 /// The qwen4exp counting sort: one lane and one tile count an expert of 256.
 pub const MOE_GROUP_E256_THREADS: u16 = 256;
 pub const MOE_GROUP_E256_GROUP_SEGMENT: u32 = 1_024;
+/// The qwen4exp indexer's programs (ADR-0068 §9): threads and local memory (`kernel-forge`'s `qsa` constants).
+pub const QSA_INDEX_PREP_THREADS: u16 = 128;
+pub const QSA_INDEX_PREP_GROUP_SEGMENT: u32 = 2_688;
+pub const QSA_INDEX_SCORES_THREADS: u16 = 256;
+pub const QSA_INDEX_SCORES_GROUP_SEGMENT: u32 = 32_768;
+pub const QSA_INDEX_SELECT_THREADS: u16 = 1_024;
+pub const QSA_INDEX_SELECT_GROUP_SEGMENT: u32 = 384;
+/// The most complete blocks a row's selection ranks (a word of 32 a thread): a window of 131,072 positions.
+pub const QSA_SELECT_MOST_BLOCKS: u32 = 32_768;
 /// **The gather into the half-precision tile and the combine**: `PrefillHalf`'s workgroup, and two
 /// hundred and fifty-six columns of one row. Bound to `moe::GATHER_HALF_THREADS` and
 /// `moe::COMBINE_THREADS`.
@@ -123,11 +132,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// hundred and forty-three, and the `Q4_0` prompt product on the eight-bit matrix instruction (Gemma 4 31B's FP8
 /// prompt mode, ADR-0016 amendment of 2026-12-07) 255 in a hundred and forty-four, and the qwen4exp model's prompt
 /// attention, router, sort and four stream programs (ADR-0068, schedule class 5) 262 in a hundred and forty-eight, and
-/// its recurrence's sigmoid output gate (two norms and the delta rule) 265 in a hundred and fifty.
+/// its recurrence's sigmoid output gate (two norms and the delta rule) 265 in a hundred and fifty, and its sparse
+/// attention's indexer (prep, scores and selection) 268 in a hundred and fifty-two.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 150 * 65_536;
+pub const CODE_BYTES: u64 = 152 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -873,6 +883,9 @@ pub enum Program {
     MoeGroup,
     /// **The qwen4exp counting sort**: `MoeGroup` over 256 experts.
     MoeGroupE256,
+    QsaIndexSelect,
+    QsaIndexScores,
+    QsaIndexPrep,
     /// **`PrefillHalf` over the rows a pass's expert tiles name**, a padding slot a zero row.
     MoeGatherHalf,
     /// **The routed experts' `Q4_K` product**: `Q4GemmF16T16`'s program over one expert-sorted tile,
@@ -887,7 +900,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 266;
+    pub const COUNT: usize = 269;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1157,6 +1170,9 @@ impl Program {
         Self::MoeRoutePartialsE256,
         Self::MoeGroup,
         Self::MoeGroupE256,
+        Self::QsaIndexSelect,
+        Self::QsaIndexScores,
+        Self::QsaIndexPrep,
         Self::MoeGatherHalf,
         Self::Q4GemmF16Experts,
         Self::Q6GemmF16Experts,
@@ -1368,6 +1384,9 @@ impl Program {
             Self::MoeRoutePartialsE256 => "emit_moe_route_partials_e256",
             Self::MoeGroup => "emit_moe_group",
             Self::MoeGroupE256 => "emit_moe_group_e256",
+            Self::QsaIndexSelect => "emit_qsa_index_select",
+            Self::QsaIndexScores => "emit_qsa_index_scores",
+            Self::QsaIndexPrep => "emit_qsa_index_prep",
             Self::MoeGatherHalf => "emit_moe_gather_half",
             Self::Q4GemmF16Experts => "emit_q4_gemm_f16_experts",
             Self::Q6GemmF16Experts => "emit_q6_gemm_f16_experts",
@@ -1670,6 +1689,9 @@ impl Program {
             Self::MoeRoutePartialsE256 => emitter.emit_moe_route_partials_e256(),
             Self::MoeGroup => emitter.emit_moe_group(),
             Self::MoeGroupE256 => emitter.emit_moe_group_e256(),
+            Self::QsaIndexSelect => emitter.emit_qsa_index_select(),
+            Self::QsaIndexScores => emitter.emit_qsa_index_scores(),
+            Self::QsaIndexPrep => emitter.emit_qsa_index_prep(),
             Self::MoeGatherHalf => emitter.emit_moe_gather_half(),
             Self::Q4GemmF16Experts => emitter.emit_q4_gemm_f16_experts(),
             Self::Q6GemmF16Experts => emitter.emit_q6_gemm_f16_experts(),
@@ -1976,6 +1998,9 @@ impl Program {
             Self::MoeRoutePartialsE256 => Some("moe_route_partials_e256_gfx1201_v1.s"),
             Self::MoeGroup => Some("moe_group_gfx1201_v1.s"),
             Self::MoeGroupE256 => Some("moe_group_e256_gfx1201_v1.s"),
+            Self::QsaIndexSelect => Some("qsa_index_select_gfx1201_v1.s"),
+            Self::QsaIndexScores => Some("qsa_index_scores_gfx1201_v1.s"),
+            Self::QsaIndexPrep => Some("qsa_index_prep_gfx1201_v1.s"),
             Self::MoeGatherHalf => Some("moe_gather_half_gfx1201_v1.s"),
             Self::Q4GemmF16Experts => Some("q4_gemm_f16_experts_gfx1201_v1.s"),
             Self::Q6GemmF16Experts => Some("q6_gemm_f16_experts_gfx1201_v1.s"),
@@ -2292,6 +2317,9 @@ impl Program {
             Self::MoeRoutePartialsE256 => MOE_ROUTE_THREADS,
             Self::MoeGroup => MOE_GROUP_THREADS,
             Self::MoeGroupE256 => MOE_GROUP_E256_THREADS,
+            Self::QsaIndexSelect => QSA_INDEX_SELECT_THREADS,
+            Self::QsaIndexScores => QSA_INDEX_SCORES_THREADS,
+            Self::QsaIndexPrep => QSA_INDEX_PREP_THREADS,
             Self::MoeGatherHalf => MOE_GATHER_THREADS,
             Self::Q4GemmF16Experts => GEMM_Q4_NARROW_WORKGROUP_THREADS,
             Self::Q6GemmF16Experts => GEMM_Q6_NARROW_WORKGROUP_THREADS,
@@ -2578,6 +2606,9 @@ impl Program {
             Self::MoeRoutePartialsE256 => 0,
             Self::MoeGroup => MOE_GROUP_GROUP_SEGMENT,
             Self::MoeGroupE256 => MOE_GROUP_E256_GROUP_SEGMENT,
+            Self::QsaIndexSelect => QSA_INDEX_SELECT_GROUP_SEGMENT,
+            Self::QsaIndexScores => QSA_INDEX_SCORES_GROUP_SEGMENT,
+            Self::QsaIndexPrep => QSA_INDEX_PREP_GROUP_SEGMENT,
             Self::MoeGatherHalf => 0,
             Self::Q4GemmF16Experts => 0,
             Self::Q6GemmF16Experts => 0,

@@ -80,6 +80,18 @@ pub struct StreamLayerParts {
     pub shared_gate: u64,
     /// The shared expert's `gate`, `up` and `down`.
     pub shared: [Plane; 3],
+    /// A sparse-attention layer's indexer, `None` on a recurrent layer.
+    pub index: Option<StreamIndex>,
+}
+
+/// **A sparse-attention layer's indexer places** (ADR-0068 §9, [`crate::qsa`]): its query heads' and its raw key's
+/// products and the two norms' gains (the file's stored `1 + w`, `index_head_dim` values each in the vector arena).
+#[derive(Clone, Copy, Debug)]
+pub struct StreamIndex {
+    pub query: Plane,
+    pub key: Plane,
+    pub query_norm: u64,
+    pub key_norm: u64,
 }
 
 /// The n-gram layer's places.
@@ -347,6 +359,7 @@ pub fn stream_plan(
             gemma: None,
             routed: None,
         };
+        let mut index = None;
         match &named.mixer {
             StreamMixerTensors::Gdn(g) => {
                 let (channels, inner, heads) = (f.channels(), f.inner(), f.value_heads);
@@ -367,11 +380,13 @@ pub fn stream_plan(
                 layer.q_norm = placer.vector(&q.q_norm)?;
                 layer.k_norm = placer.vector(&q.k_norm)?;
                 layer.output = Some(placer.plane(&q.out, None)?);
-                // the indexer's weights, placed for the sparse attention past its threshold
-                placer.plane(&q.index_q, None)?;
-                placer.plane(&q.index_k, None)?;
-                placer.vector(&q.index_q_norm)?;
-                placer.vector(&q.index_k_norm)?;
+                // the indexer's weights, read by the sparse attention's selection
+                index = Some(StreamIndex {
+                    query: placer.plane(&q.index_q, None)?,
+                    key: placer.plane(&q.index_k, None)?,
+                    query_norm: placer.vector(&q.index_q_norm)?,
+                    key_norm: placer.vector(&q.index_k_norm)?,
+                });
             }
         }
         let ffn = placer.read(&named.ffn)?;
@@ -419,6 +434,7 @@ pub fn stream_plan(
             ffn,
             shared_gate,
             shared,
+            index,
         });
     }
     let g = &tensors.ngram;

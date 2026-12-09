@@ -78,11 +78,12 @@ use super::{
     Q6GemvKernelIr, Q6RerankKernelIr, Q8GemmF16KernelIr, Q8GemmF16T1KernelIr, Q8GemmF16T16KernelIr,
     Q8GemmF16T32KernelIr, Q8GemvF16KernelIr, Q8QuantizeKernelIr, Q40GemmF16KernelIr,
     Q40GemmF16T1cKernelIr, Q40GemmF16T16KernelIr, Q40GemmF16T32KernelIr, Q40W4a8T256KernelIr,
-    RmsApplyKernelIr, RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr,
-    RmsRowsKernelIr, RmsRowsSigmoidKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr,
-    RotaryBatchedKernelIr, RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr,
-    RotaryPairKernelIr, RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr,
-    SampledPickKernelIr, SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
+    QsaIndexPrepKernelIr, QsaIndexScoresKernelIr, QsaIndexSelectKernelIr, RmsApplyKernelIr,
+    RmsBatchedKernelIr, RmsFp8KernelIr, RmsRowKernelIr, RmsRowSigmoidKernelIr, RmsRowsKernelIr,
+    RmsRowsSigmoidKernelIr, RmsSumKernelIr, RotaryBatchedHeadsKernelIr, RotaryBatchedKernelIr,
+    RotaryHalfKernelIr, RotaryImropeKernelIr, RotaryInt4KernelIr, RotaryPairKernelIr,
+    RotaryPairsTableKernelIr, RotaryPartialKernelIr, RowMeanKernelIr, SampledPickKernelIr,
+    SigmoidGateHalfMxKernelIr, SiluHalfFlatFp8KernelIr, SiluHalfFlatKernelIr,
     SiluHalfFlatMxKernelIr, SiluHalfKernelIr, SiluHalfMxKernelIr, SpeculativePickKernelIr,
     StampKernelIr, StreamKernelIr, TrProbeKernelIr, W4a8KernelIr, WmmaProbeF16KernelIr,
     WmmaProbeFp8KernelIr, WmmaProbeIu4KernelIr, WmmaProbeKernelIr, argmax_pick_program,
@@ -178,9 +179,10 @@ use super::{
     q6_gemm_f16_t1_program, q6_gemm_f16_t1c_program, q6_gemm_f16_t16_program,
     q6_gemm_f16_t32_program, q6_gemm_wmma_program, q6_gemv_program, q6_rerank_program,
     q8_gemm_f16_program, q8_gemm_f16_t1_program, q8_gemm_f16_t16_program, q8_gemm_f16_t32_program,
-    q8_gemv_f16_program, q8_quantize_program, rms_apply_program, rms_batched_program,
-    rms_fp8_program, rms_row_program, rms_row_sigmoid_program, rms_row_wide_program,
-    rms_rows_program, rms_rows_sigmoid_program, rms_sum_program, rotary_batched_heads_program,
+    q8_gemv_f16_program, q8_quantize_program, qsa_index_prep_program, qsa_index_scores_program,
+    qsa_index_select_program, rms_apply_program, rms_batched_program, rms_fp8_program,
+    rms_row_program, rms_row_sigmoid_program, rms_row_wide_program, rms_rows_program,
+    rms_rows_sigmoid_program, rms_sum_program, rotary_batched_heads_program,
     rotary_batched_program, rotary_half_program, rotary_imrope_program, rotary_int4_program,
     rotary_pair_program, rotary_pairs_table_program, rotary_partial_program, row_mean_program,
     sampled_pick_program, sigmoid_gate_half_mx_program, silu_half_flat_fp8_program,
@@ -851,6 +853,15 @@ pub(super) fn build_moe_group(emitter: Emitter) -> Result<NativeModule, EmitterE
 }
 pub(super) fn build_moe_group_e256(emitter: Emitter) -> Result<NativeModule, EmitterError> {
     build(emitter, moe_group_e256_spec())
+}
+pub(super) fn build_qsa_index_select(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, qsa_index_select_spec())
+}
+pub(super) fn build_qsa_index_scores(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, qsa_index_scores_spec())
+}
+pub(super) fn build_qsa_index_prep(emitter: Emitter) -> Result<NativeModule, EmitterError> {
+    build(emitter, qsa_index_prep_spec())
 }
 
 pub(super) fn build_moe_gather_half(emitter: Emitter) -> Result<NativeModule, EmitterError> {
@@ -3867,6 +3878,39 @@ fn moe_group_e256_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00c_0004,
         source_bytes: MoeGroupE256KernelIr::V1.canonical_bytes(),
         program: moe_group_e256_program().to_vec(),
+    }
+}
+/// The qwen4exp sparse attention's block selection (ADR-0068): each row's top 512 blocks as a bit mask.
+fn qsa_index_select_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-qsa-index-select-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: QsaIndexSelectKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_000b,
+        source_bytes: QsaIndexSelectKernelIr::V1.canonical_bytes(),
+        program: qsa_index_select_program().to_vec(),
+    }
+}
+/// The qwen4exp sparse attention's block scores (ADR-0068): a tile of a seat's rows against 256 block keys.
+fn qsa_index_scores_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-qsa-index-scores-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: QsaIndexScoresKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_000f,
+        source_bytes: QsaIndexScoresKernelIr::V1.canonical_bytes(),
+        program: qsa_index_scores_program().to_vec(),
+    }
+}
+/// The qwen4exp sparse attention's indexer prep (ADR-0068): turned index queries, closing blocks' keys into the pool's index layer, the open block's ring.
+fn qsa_index_prep_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-qsa-index-prep-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: QsaIndexPrepKernelIr::V1.kernarg_bytes,
+        compute_pgm_rsrc1: 0xe00c_0006,
+        source_bytes: QsaIndexPrepKernelIr::V1.canonical_bytes(),
+        program: qsa_index_prep_program().to_vec(),
     }
 }
 
@@ -7169,6 +7213,9 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-moe-route-partials-e256-v1" => Ok(moe_route_partials_e256_spec()),
         "gfx1201-moe-group-v1" => Ok(moe_group_spec()),
         "gfx1201-moe-group-e256-v1" => Ok(moe_group_e256_spec()),
+        "gfx1201-qsa-index-select-v1" => Ok(qsa_index_select_spec()),
+        "gfx1201-qsa-index-scores-v1" => Ok(qsa_index_scores_spec()),
+        "gfx1201-qsa-index-prep-v1" => Ok(qsa_index_prep_spec()),
         "gfx1201-moe-gather-half-v1" => Ok(moe_gather_half_spec()),
         "gfx1201-q4-gemm-f16-experts-v1" => Ok(q4_gemm_f16_experts_spec()),
         "gfx1201-q6-gemm-f16-experts-v1" => Ok(q6_gemm_f16_experts_spec()),

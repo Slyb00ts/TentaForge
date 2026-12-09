@@ -1234,7 +1234,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-architectures` — 9
 - `tenta-audio` — 1
 - `tenta-autotune` — 16
-- `tenta-backend-amd` — 448
+- `tenta-backend-amd` — 451
 - `tenta-backend-apple-ane` — 7
 - `tenta-backend-apple-gpu` — 53
 - `tenta-backend-cpu` — 18
@@ -1268,7 +1268,7 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-reference` — 63 (64 until TF-P02-104, 2026-12-07: NVIDIA's dense tensor group names, inside its own crate, a name one of these types also carries, and the scan compares names)
 - `tenta-request-runtime` — 56
 - `tenta-rng` — 1
-- `tenta-schedule` — 10 (12 until 2026-12-09's n-gram layer and feed-forward naming `stream::StreamNgram` and `stream::StreamLayerParts`; 13 until 2026-12-09's stream layer naming `stream::StreamRead`; 14 until 2026-12-09's Mixed engine naming `stream::StreamParts`; 8 until 2026-12-09: the routed-stream part of a mixed plan, `stream::StreamParts` and its records, which AMD's Mixed engine will name; 6 until TF-P02-140's F1, 2026-12-08: the class-5 routed record's types, which the NVIDIA `Stream` engine and AMD's class-5 engine are to name)
+- `tenta-schedule` — 11 (10 until 2026-12-09's sparse attention, whose `stream::StreamIndex` AMD's Mixed engine is to name; 12 until 2026-12-09's n-gram layer and feed-forward naming `stream::StreamNgram` and `stream::StreamLayerParts`; 13 until 2026-12-09's stream layer naming `stream::StreamRead`; 14 until 2026-12-09's Mixed engine naming `stream::StreamParts`; 8 until 2026-12-09: the routed-stream part of a mixed plan, `stream::StreamParts` and its records, which AMD's Mixed engine will name; 6 until TF-P02-140's F1, 2026-12-08: the class-5 routed record's types, which the NVIDIA `Stream` engine and AMD's class-5 engine are to name)
 - `tenta-scheduler` — 49
 - `tenta-security` — 25
 - `tenta-serving` — 152 (151 until TF-P02-104, 2026-12-08: `slots::RingWord`, the prompt word a ring pool's start chose and whether it holds the window, is read by the host through its fields; 152 until TF-P02-140, 2026-12-08: the converter's `RowDecodeRefusal` gave way to `tenta-ngram`'s row encodings; 152 since TF-P02-140's producer road, 2026-12-08: the `qwen4exp_artifact` module's types)

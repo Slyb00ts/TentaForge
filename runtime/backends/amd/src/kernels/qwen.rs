@@ -30,7 +30,12 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 198] = [
+pub const COMPARED_ELSEWHERE: [&str; 201] = [
+    // the qwen4exp sparse attention's indexer (ADR-0068 §9), held by `kernels::qwen4_qsa_device_tests` against
+    // `tenta_schedule::qsa`'s host reference
+    "QsaIndexPrep",
+    "QsaIndexScores",
+    "QsaIndexSelect",
     // the backend's device test `kernels::qwen4_route_device_tests` (ADR-0068): the qwen4exp router bit for bit against
     // `tenta_reference::olmoe::{router_logits, route}` and its sort against a host counting sort
     "MoeRouteE256Shared",

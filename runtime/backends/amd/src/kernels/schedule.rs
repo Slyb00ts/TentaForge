@@ -6349,6 +6349,9 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::MoeRoutePartialsE256
         | Program::MoeGroup
         | Program::MoeGroupE256
+        | Program::QsaIndexPrep
+        | Program::QsaIndexScores
+        | Program::QsaIndexSelect
         | Program::MoeGatherHalf
         | Program::StreamNorm
         | Program::StreamOps

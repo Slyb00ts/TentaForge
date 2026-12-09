@@ -777,6 +777,16 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "moe_route_partials_e256_gfx1201_v1.s",
         ),
         "moe-gather-half" => (kernels::moe::gather_half(), "moe_gather_half_gfx1201_v1.s"),
+        // **The qwen4exp sparse attention's indexer** (ADR-0068 §9): prep, scores and selection.
+        "qsa-index-prep" => (kernels::qsa::index_prep(), "qsa_index_prep_gfx1201_v1.s"),
+        "qsa-index-scores" => (
+            kernels::qsa::index_scores(),
+            "qsa_index_scores_gfx1201_v1.s",
+        ),
+        "qsa-index-select" => (
+            kernels::qsa::index_select(),
+            "qsa_index_select_gfx1201_v1.s",
+        ),
         "moe-combine" => (kernels::moe::combine(), "moe_combine_gfx1201_v1.s"),
         "gemm-q4-t32" => (
             kernels::gemm_q4::write_pipelined(2, 1, false, kernels::gemm_q4::NARROW_WAVES, true),
@@ -1481,6 +1491,9 @@ const EVERY: &[(&str, &str)] = &[
     ("moe-group-e256", "moe_group_e256"),
     ("moe-route-partials-e256", "moe_route_partials_e256"),
     ("moe-gather-half", "moe_gather_half"),
+    ("qsa-index-prep", "qsa_index_prep"),
+    ("qsa-index-scores", "qsa_index_scores"),
+    ("qsa-index-select", "qsa_index_select"),
     ("moe-combine", "moe_combine"),
     ("gemm-q6-t32", "q6_gemm_f16_t32"),
     ("gemm-q6-t1", "q6_gemm_f16_t1"),
@@ -4083,6 +4096,41 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::moe::QWEN4_GROUP_THREADS as u64,
             host: "backends/amd/src/kernels/program.rs",
             constant: "MOE_GROUP_E256_THREADS",
+        },
+        HostConstant {
+            generated: kernels::qsa::SELECT_MOST_BLOCKS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "QSA_SELECT_MOST_BLOCKS",
+        },
+        HostConstant {
+            generated: kernels::qsa::PREP_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "QSA_INDEX_PREP_THREADS",
+        },
+        HostConstant {
+            generated: kernels::qsa::PREP_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "QSA_INDEX_PREP_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::qsa::SCORE_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "QSA_INDEX_SCORES_THREADS",
+        },
+        HostConstant {
+            generated: kernels::qsa::SCORE_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "QSA_INDEX_SCORES_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::qsa::SELECT_THREADS as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "QSA_INDEX_SELECT_THREADS",
+        },
+        HostConstant {
+            generated: kernels::qsa::SELECT_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/kernels/program.rs",
+            constant: "QSA_INDEX_SELECT_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::moe::QWEN4_GROUP_SEGMENT as u64,
