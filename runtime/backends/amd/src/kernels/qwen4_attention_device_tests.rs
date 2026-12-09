@@ -112,6 +112,22 @@ fn mask_row(position: usize, words: usize) -> Vec<u32> {
     mask
 }
 
+/// **A sparse row's mask, as the indexer's selections fall**: whole tiles of four blocks chosen by the tile and the
+/// row's run of 32 positions (neighbouring rows choose alike, so many tiles are hidden from a whole wave), about one
+/// tile in five, tile 0 left out for half the runs (their rows see no key until a later tile), and the row's own block.
+fn sparse_row(position: usize, words: usize) -> Vec<u32> {
+    let mut mask = vec![0_u32; words];
+    for tile in 0..words * 8 {
+        let draw = pseudo_random(0x5e5, (position / 32) * 4_096 + tile);
+        let leaves_tile_zero = tile == 0 && (position / 32) % 2 == 1;
+        if draw > 1.2 && !leaves_tile_zero {
+            mask[tile / 8] |= 0xf << (tile % 8 * 4);
+        }
+    }
+    mask[position / 4 / 32] |= 1 << (position / 4 % 32);
+    mask
+}
+
 fn selected(mask: Option<&[u32]>, step: usize) -> bool {
     mask.is_none_or(|mask| mask[step / 4 / 32] >> (step / 4 % 32) & 1 == 1)
 }
@@ -161,6 +177,19 @@ fn attend_on_card(
     count: usize,
     mask: Option<MaskRows>,
 ) -> Vec<f32> {
+    attend_walking(runner, cache, first, count, mask, false)
+}
+
+/// [`attend_on_card`], every key tile walked where `every_tile` (`0x4c`): no tile the mask hides from the whole wave is
+/// skipped.
+fn attend_walking(
+    runner: &mut DispatchRunner,
+    cache: &Cache,
+    first: usize,
+    count: usize,
+    mask: Option<MaskRows>,
+    every_tile: bool,
+) -> Vec<f32> {
     let queries: Vec<f32> = (0..count * ROW)
         .map(|index| query(first + index / ROW, index % ROW))
         .collect();
@@ -185,6 +214,9 @@ fn attend_on_card(
     if let Some((words, _)) = mask {
         arguments.push((0x40, masks_buffer.va()));
         arguments.push((0x48, words as u64));
+        if every_tile {
+            arguments.push((0x4c, 1));
+        }
     }
     runner
         .submit(&[Dispatch {
@@ -406,5 +438,67 @@ fn the_qwen4_decode_reader_answers_the_reference() {
             worst <= ATTENTION_TOLERANCE,
             "{positions} positions: {worst} past {ATTENTION_TOLERANCE}"
         );
+    }
+}
+
+/// **A key tile the mask hides from every row of a wave is skipped, and the skip changes no bit.** Over 1,200 positions
+/// behind a reversed table, chunks of 100 from 1,000, of 64 from 0 and of 37 from 700 under [`sparse_row`]'s masks
+/// (whole tiles chosen alike by neighbouring rows, tile 0 hidden from half the runs) and under the random masks of
+/// [`mask_row`]: the program that skips answers the bits of the one told to walk every tile (`0x4c`), and every head of
+/// every row is within `5e-3` of [`attend_on_host`].
+///
+/// **Mutation caught:** a skip decided by one lane's row rather than the wave's sixteen, a word read for the wrong tile
+/// (the next word's bits, or a block's bit past the tile's four), a skipped tile that still moves a row's maximum or
+/// its total, or a row with no key seen yet whose sums the skip leaves different from the walk's.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn the_qwen4_prompt_attention_skips_hidden_tiles_bit_for_bit() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let positions = 1_200;
+    let cache = cache(&runner, positions);
+    let words = (positions / 4).div_ceil(32);
+    let sparse: fn(usize, usize) -> Vec<u32> = sparse_row;
+    let random: fn(usize, usize) -> Vec<u32> = mask_row;
+    for (first, count) in [(1_000, 100), (0, 64), (700, 37)] {
+        for (name, rows) in [("sparse", sparse), ("random", random)] {
+            let skipping = attend_walking(
+                &mut runner,
+                &cache,
+                first,
+                count,
+                Some((words, rows)),
+                false,
+            );
+            let walking =
+                attend_walking(&mut runner, &cache, first, count, Some((words, rows)), true);
+            let differing = skipping
+                .iter()
+                .zip(&walking)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let mut worst = 0.0_f64;
+            for row in 0..count {
+                let mask = rows(first + row, words);
+                for head in 0..HEADS {
+                    let want = attend_on_host(first + row, head, Some(&mask));
+                    for (d, expected) in want.iter().enumerate() {
+                        let value = skipping[row * ROW + head * HEAD + d];
+                        assert!(value.is_finite(), "row {row} head {head}: {value}");
+                        worst = worst.max((f64::from(value) - expected).abs());
+                    }
+                }
+            }
+            println!(
+                "qwen4-attention skip first={first} count={count} mask={name} differing={differing} max_error={worst:.9}"
+            );
+            assert_eq!(
+                differing, 0,
+                "{name} masks, chunk {first}+{count}: the skip moved bits"
+            );
+            assert!(
+                worst <= ATTENTION_TOLERANCE,
+                "{name} masks, chunk {first}+{count}: {worst}"
+            );
+        }
     }
 }

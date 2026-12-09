@@ -83,6 +83,9 @@ struct Geometry {
     /// then one row of its block keys (the key block `17 · KV_ROW` halves, the value block `16 · KV_ROW`), and a query
     /// sees a key only where its row of the mask (`0x40`, a row's words at `0x48`; one row a token of the chunk) selects
     /// the key's block of four. A null mask selects every block: the program's bits are then the dense walk's.
+    /// **A tile no row of the wave's sixteen sees is skipped whole** (its loads, products and softmax update): each
+    /// row's mask word is read a word of tiles ahead, and a skipped tile is the identity on every row's running sums
+    /// (see the skip's comment). A nonzero word at `0x4c` walks every tile (the card test's comparison).
     indexed: bool,
 }
 
@@ -1744,6 +1747,8 @@ fn emit_body(
         );
         out.line("s_load_dwordx2 s[56:57], s[0:1], 0x40");
         out.line("s_load_dword s58, s[0:1], 0x48");
+        out.comment("nonzero: every tile walked, none skipped (the card test's comparison)");
+        out.line("s_load_dword s62, s[0:1], 0x4c");
     }
     if grid {
         out.comment("the card's slice and the slices of its key-head group");
@@ -1970,8 +1975,8 @@ fn emit_body(
     row_token(&mut out, tmp, head_rows.then_some(GROUP));
     out.line(&format!("v_min_u32 v{}, s17, v{tmp}", tmp + 1));
     if indexed {
-        out.comment("v4 this lane's row of the mask (its token's, held to the last), v5 a tile's word of it: every");
-        out.comment("block selected until a tile loads it");
+        out.comment("v4 this lane's row of the mask (its token's, held to the last), v5 the walked tile's word of it:");
+        out.comment("every block selected under a null mask");
         out.line(&format!("v_mul_lo_u32 v4, s58, v{}", tmp + 1));
         out.line("v_lshlrev_b32 v4, 2, v4");
         out.line("v_mov_b32 v5, -1");
@@ -2392,7 +2397,54 @@ fn emit_body(
         out.line("s_load_dword s99, s[40:41], s42");
         out.label(".Lentry_first");
     }
+    if indexed {
+        out.comment("**The mask a word of tiles ahead**: v5 holds the word of the tile being walked (s59 its index, none");
+        out.comment(
+            "yet), v7 the next word in flight (s61 a row's last word, which the next is held to)",
+        );
+        out.line("s_mov_b32 s59, -1");
+        out.line("s_sub_u32 s61, s58, 1");
+        out.line("s_cmp_eq_u64 s[56:57], 0");
+        out.line("s_cbranch_scc1 .Lmask_first");
+        out.line("global_load_dword v7, v4, s[56:57]");
+        out.label(".Lmask_first");
+    }
     out.label(".Lkeytile");
+    if indexed {
+        // **A tile every row of the wave hides is the identity on its sums, so it is skipped.** A row's hidden score
+        // is the finite `negbig` its maximum starts at, so a hidden tile leaves the row's maximum where it is and the
+        // rescale factor `exp(0)` is exactly one. A row that has seen a key weighs each hidden one `exp(negbig - max)`,
+        // exactly zero, and adds zero to its total and its sums. A row that has seen none weighs each hidden key one,
+        // and the first key it sees multiplies everything it gathered by `exp(negbig - max)`, exactly zero: walked or
+        // skipped, its sums are zero when its first key arrives. The waves of a workgroup are its key head's query
+        // heads over the same sixteen tokens, so they read the same words and skip the same tiles together, past the
+        // tile's barrier as one.
+        out.comment(
+            "the tile's four blocks in every row of the wave: a tile no row sees is skipped whole",
+        );
+        out.line("s_cmp_eq_u64 s[56:57], 0");
+        out.line("s_cbranch_scc1 .Lmask_ready");
+        out.line("s_lshr_b32 s44, s26, 7");
+        out.line("s_cmp_eq_u32 s44, s59");
+        out.line("s_cbranch_scc1 .Lmask_held");
+        out.comment("a new word: the one in flight lands, and the next is asked for");
+        out.line("s_waitcnt vmcnt(0)");
+        out.line("v_mov_b32 v5, v7");
+        out.line("s_mov_b32 s59, s44");
+        out.line("s_add_u32 s60, s44, 1");
+        out.line("s_min_u32 s60, s60, s61");
+        out.line("s_lshl_b32 s60, s60, 2");
+        out.line("v_add_u32 v6, s60, v4");
+        out.line("global_load_dword v7, v6, s[56:57]");
+        out.label(".Lmask_held");
+        out.line("s_lshr_b32 s60, s26, 2");
+        out.line("v_lshrrev_b32 v6, s60, v5");
+        out.line("v_and_b32 v6, 15, v6");
+        out.line("v_cmp_ne_u32_e32 vcc_lo, 0, v6");
+        out.line("s_or_b32 s60, vcc_lo, s62");
+        out.line("s_cbranch_scc0 .Lskipped");
+        out.label(".Lmask_ready");
+    }
     if walk.is_some() && !units_of_one && !shared {
         out.comment("a pair past its last range steps through the exchange's barriers alone");
         out.line("s_cmp_ge_u32 s27, s25");
@@ -2495,14 +2547,6 @@ fn emit_body(
             out.line(&format!("s_lshl_b32 s43, s43, {shift}"));
             out.line(&format!("v_add_u32 v{kaddr}, s45, v{kbase}"));
             out.line(&format!("v_add_u32 v{vaddr}, s43, v{vbase}"));
-            out.comment("the tile's word of this lane's mask row, landed with the tile's operands");
-            out.line("s_cmp_eq_u64 s[56:57], 0");
-            out.line("s_cbranch_scc1 .Lmasked");
-            out.line("s_lshr_b32 s44, s26, 7");
-            out.line("s_lshl_b32 s44, s44, 2");
-            out.line("v_add_u32 v6, s44, v4");
-            out.line("global_load_dword v5, v6, s[56:57]");
-            out.label(".Lmasked");
         } else {
             out.line(&format!("s_lshl_b32 s43, s43, {shift}"));
             out.line(&format!("v_add_u32 v{kaddr}, s43, v{kbase}"));
@@ -3142,6 +3186,9 @@ fn emit_body(
             out.line("s_cmp_lt_u32 s57, s56");
         }
     } else {
+        if indexed {
+            out.label(".Lskipped");
+        }
         out.line(&format!("s_add_u32 s26, s26, {TILE}"));
         out.line("s_add_u32 s27, s27, 1");
         out.line("s_cmp_lt_u32 s27, s25");

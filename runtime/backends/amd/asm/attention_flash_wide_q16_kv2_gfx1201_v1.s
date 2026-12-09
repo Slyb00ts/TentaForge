@@ -13,6 +13,8 @@
         // the chunk's mask, a row a token, and a row's words (a null mask selects every block)
         s_load_dwordx2 s[56:57], s[0:1], 0x40
         s_load_dword s58, s[0:1], 0x48
+        // nonzero: every tile walked, none skipped (the card test's comparison)
+        s_load_dword s62, s[0:1], 0x4c
         s_wait_kmcnt 0x0
         v_and_b32 v1, 31, v0
         v_and_b32 v2, 15, v1
@@ -64,8 +66,8 @@
         s_sub_u32 s17, s16, 1
         v_add_u32 v248, s21, v2
         v_min_u32 v249, s17, v248
-        // v4 this lane's row of the mask (its token's, held to the last), v5 a tile's word of it: every
-        // block selected until a tile loads it
+        // v4 this lane's row of the mask (its token's, held to the last), v5 the walked tile's word of it:
+        // every block selected under a null mask
         v_mul_lo_u32 v4, s58, v249
         v_lshlrev_b32 v4, 2, v4
         v_mov_b32 v5, -1
@@ -470,7 +472,39 @@
         s_mov_b32 s50, 0
         // this wave's share of a tile: key and value operands w, w + group, w + 2 group, ... clamped to the last
         s_add_u32 s52, s48, 8
+        // **The mask a word of tiles ahead**: v5 holds the word of the tile being walked (s59 its index, none
+        // yet), v7 the next word in flight (s61 a row's last word, which the next is held to)
+        s_mov_b32 s59, -1
+        s_sub_u32 s61, s58, 1
+        s_cmp_eq_u64 s[56:57], 0
+        s_cbranch_scc1 .Lmask_first
+        global_load_dword v7, v4, s[56:57]
+.Lmask_first:
 .Lkeytile:
+        // the tile's four blocks in every row of the wave: a tile no row sees is skipped whole
+        s_cmp_eq_u64 s[56:57], 0
+        s_cbranch_scc1 .Lmask_ready
+        s_lshr_b32 s44, s26, 7
+        s_cmp_eq_u32 s44, s59
+        s_cbranch_scc1 .Lmask_held
+        // a new word: the one in flight lands, and the next is asked for
+        s_wait_loadcnt 0x0
+        s_wait_storecnt 0x0
+        v_mov_b32 v5, v7
+        s_mov_b32 s59, s44
+        s_add_u32 s60, s44, 1
+        s_min_u32 s60, s60, s61
+        s_lshl_b32 s60, s60, 2
+        v_add_u32 v6, s60, v4
+        global_load_dword v7, v6, s[56:57]
+.Lmask_held:
+        s_lshr_b32 s60, s26, 2
+        v_lshrrev_b32 v6, s60, v5
+        v_and_b32 v6, 15, v6
+        v_cmp_ne_u32_e32 vcc_lo, 0, v6
+        s_or_b32 s60, vcc_lo, s62
+        s_cbranch_scc0 .Lskipped
+.Lmask_ready:
         // **Where this tile is, from the block table.** A tile is sixteen positions and a block
         // is sixteen positions, and the walk starts at zero, so a tile is exactly one block and
         // one entry places it; the lane's own part is added to it and nothing is
@@ -485,14 +519,6 @@
         s_lshl_b32 s43, s43, 14
         v_add_u32 v242, s45, v254
         v_add_u32 v243, s43, v255
-        // the tile's word of this lane's mask row, landed with the tile's operands
-        s_cmp_eq_u64 s[56:57], 0
-        s_cbranch_scc1 .Lmasked
-        s_lshr_b32 s44, s26, 7
-        s_lshl_b32 s44, s44, 2
-        v_add_u32 v6, s44, v4
-        global_load_dword v5, v6, s[56:57]
-.Lmasked:
         // **The tile, staged once for the group**: this wave's three key and three value
         // operands from memory, each into its slot of the tile's buffer, which every wave
         // then reads as it read the memory
@@ -870,6 +896,7 @@
         v_wmma_f32_16x16x16_f16 v[184:191], v[232:235], v[200:203], v[184:191]
         v_wmma_f32_16x16x16_f16 v[192:199], v[236:239], v[200:203], v[192:199]
         s_xor_b32 s50, s50, 16384
+.Lskipped:
         s_add_u32 s26, s26, 16
         s_add_u32 s27, s27, 1
         s_cmp_lt_u32 s27, s25
