@@ -248,7 +248,35 @@ fn shape_of(pool: &Pool, reading: Reading, first: usize, tokens: usize) -> Gemma
     .expect("a shape")
 }
 
-/// **The prompt walk** over the rows `first ..= last` of `seat` (their queries `queries`).
+/// **The queries' half copy the prompt walk reads**: `f32_to_f16` of them on the device, the rounding the query's norm
+/// writes its copy with (`gemma4_head_norm_answers_the_kernels_it_replaces`).
+fn half_queries(opened: &Opened, queries: &[f32]) -> MetalBuffer {
+    let Opened {
+        device, kernels, ..
+    } = opened;
+    let floats = filled(device, &f32_bytes(queries));
+    let mut copy = filled(device, &vec![0_u8; queries.len() * 2]);
+    device
+        .run(&[kernels
+            .convert_f16(queries.len() as u32, &floats, &mut copy)
+            .expect("a conversion")])
+        .expect("it runs");
+    copy
+}
+
+/// **The row groups a threadgroup the prompt walk runs at on this device**: one, and two under the hand layout
+/// (`gemma4_attention_prompt`'s `ROW_GROUPS`).
+fn row_forms(opened: &Opened) -> Vec<usize> {
+    if opened.kernels.hand_layout() {
+        vec![1, 2]
+    } else {
+        vec![1]
+    }
+}
+
+/// **The prompt walk** over the rows `first ..= last` of `seat` (their queries `queries`), at every row form of
+/// [`row_forms`], each with and without the output's half copy: every form answers the same bits, and the copy is
+/// `f32_to_f16` of them.
 fn prompt_rows(
     opened: &Opened,
     (pool, buffers): (&Pool, &PoolBuffers),
@@ -260,47 +288,78 @@ fn prompt_rows(
         device, kernels, ..
     } = opened;
     let shape = shape_of(pool, reading, first, last - first + 1);
-    let query = filled(device, &f32_bytes(queries));
-    let mut output = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
-    device
-        .run(&[kernels
-            .gemma4_attention_prompt(
-                shape,
-                (&query, &buffers.tables[seat]),
-                (&buffers.keys, &buffers.values),
-                &mut output,
-                None::<&mut MetalBuffer>,
-            )
-            .expect("a dispatch")])
-        .expect("it runs");
-    // the variant that also writes the half copy the output product reads: the same floats, and the copy
-    // `f32_to_f16` of them
-    let mut copied = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
-    let mut copy = filled(device, &vec![0xff_u8; queries.len() * 2]);
-    device
-        .run(&[kernels
-            .gemma4_attention_prompt(
-                shape,
-                (&query, &buffers.tables[seat]),
-                (&buffers.keys, &buffers.values),
-                &mut copied,
-                Some(&mut copy),
-            )
-            .expect("a dispatch")])
-        .expect("it runs");
-    assert_eq!(
-        output.as_bytes(),
-        copied.as_bytes(),
-        "the floats with the copy"
-    );
-    let mut converted = filled(device, &vec![0_u8; queries.len() * 2]);
-    device
-        .run(&[kernels
-            .convert_f16(queries.len() as u32, &output, &mut converted)
-            .expect("a conversion")])
-        .expect("it runs");
-    assert_eq!(copy.as_bytes(), converted.as_bytes(), "the half copy");
-    read_f32s(&output)
+    let query = half_queries(opened, queries);
+    let whole = crate::kernels::PromptPart::whole(shape.tokens());
+    let mut answer: Option<Vec<u8>> = None;
+    for row_groups in row_forms(opened) {
+        let mut output = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
+        device
+            .run(&[kernels
+                .gemma4_attention_prompt_walk(
+                    shape,
+                    row_groups,
+                    (&query, &buffers.tables[seat]),
+                    (&buffers.keys, &buffers.values),
+                    (&mut output, None::<&mut MetalBuffer>),
+                    (whole, None),
+                )
+                .expect("a dispatch")])
+            .expect("it runs");
+        // the variant that also writes the half copy the output product reads: the same floats, and the copy
+        // `f32_to_f16` of them
+        let mut copied = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
+        let mut copy = filled(device, &vec![0xff_u8; queries.len() * 2]);
+        device
+            .run(&[kernels
+                .gemma4_attention_prompt_walk(
+                    shape,
+                    row_groups,
+                    (&query, &buffers.tables[seat]),
+                    (&buffers.keys, &buffers.values),
+                    (&mut copied, Some(&mut copy)),
+                    (whole, None),
+                )
+                .expect("a dispatch")])
+            .expect("it runs");
+        assert_eq!(
+            output.as_bytes(),
+            copied.as_bytes(),
+            "the floats with the copy, {row_groups} row groups"
+        );
+        let mut converted = filled(device, &vec![0_u8; queries.len() * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(queries.len() as u32, &output, &mut converted)
+                .expect("a conversion")])
+            .expect("it runs");
+        assert_eq!(
+            copy.as_bytes(),
+            converted.as_bytes(),
+            "the half copy, {row_groups} row groups"
+        );
+        match &answer {
+            None => answer = Some(output.as_bytes().to_vec()),
+            Some(bytes) => {
+                let (want, got) = (f32s_of(bytes), read_f32s(&output));
+                assert_eq!(
+                    differing(&got, &want),
+                    0,
+                    "{row_groups} row groups against one"
+                );
+            }
+        }
+    }
+    f32s_of(&answer.expect("a form"))
+}
+
+/// The `f32`s of `bytes`.
+fn f32s_of(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
 }
 
 /// **The decode partials and their combine** over the rows `first ..= last` of `seat` in one dispatch.
@@ -509,6 +568,58 @@ fn the_gemma4_attention_answers_the_reference_alone_and_in_a_batch() {
             "layer {layer}: worst {worst_relative:e}"
         );
         assert_eq!(moved, 0, "layer {layer}");
+    }
+}
+
+/// **A pass whose rows are not a multiple of a threadgroup's thirty-two answers every row the bits it answers alone**
+/// (the prompt walk's two row groups of sixteen, 2026-12-09; [`prompt_rows`] runs one row group a threadgroup and two,
+/// and holds them to the same bits): 37 rows (a last threadgroup of five rows, its second row group past the pass) across
+/// a sliding window's first edge, where the second row group of the first threadgroup starts a chunk later than its first
+/// (under E2B's window of 512, rows 576 on see from 65, rows 560 to 575 from 49; under the 31B's 1,024, rows 1,088 on and
+/// 1,072 to 1,087 alike), and 517 rows (512 and 5), on E2B's sliding and full layers and the 31B's sliding and full
+/// layers (widths 256 and 512): within 2^-7 of the reference, and each row the bits of the decode road, alone and in one
+/// run.
+///
+/// **Mutation.** A second row group that takes the first row group's first chunk merges a chunk below its window
+/// (moves rows 576 on); a row group past the pass that stores its carry or reads its rows answers past its buffer.
+#[test]
+#[ignore = "opens the Metal device"]
+fn a_pass_of_any_row_count_answers_each_row_its_own_bits() {
+    let opened = &open!();
+    let (shape, rows) = layout(35, 15, 1);
+    let (largest, largest_rows) = layout_31b(12);
+    for (shape, rows, layer) in [0_usize, 4]
+        .map(|layer| (&shape, &rows, layer))
+        .into_iter()
+        .chain([0_usize, 5].map(|layer| (&largest, &largest_rows, layer)))
+    {
+        let reading = reading(shape, rows, layer);
+        let pool = Pool::new(rows.row_elements(), 128, &[8, 50, 70], 0x6e4a_a400);
+        let buffers = PoolBuffers::new(&opened.device, &pool);
+        for (index, run) in [
+            (2_usize, 560_usize, 596_usize),
+            (2, 1072, 1108),
+            (2, 100, 616),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let q = queries(run.2 - run.1 + 1, reading, (layer * 10 + index) as u64 + 7);
+            let (got, moved) = three_roads(opened, (&pool, &buffers), reading, run, &q);
+            let worst_relative = worst(&got, &reference(&pool, reading, run, &q));
+            println!(
+                "gemma4_attention_rows heads={} head={} window={:?} rows={} worst_relative={worst_relative:.3e} roads_differing={moved}",
+                reading.heads,
+                reading.head,
+                reading.window,
+                run.2 - run.1 + 1
+            );
+            assert!(
+                worst_relative <= TOLERANCE,
+                "layer {layer} {run:?}: worst {worst_relative:e}"
+            );
+            assert_eq!(moved, 0, "layer {layer} {run:?}");
+        }
     }
 }
 
@@ -985,13 +1096,15 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
     assert_eq!(checked, 16);
 }
 
-/// **The prompt walk's speed on a full layer of E2B** (diagnostic, prints `PROMPTWALK`; never a gate): one seat of 32,768
-/// positions, one key head of 512, eight query heads; a pass of 512 rows at the window's start, at the end of 2K, 8K,
-/// the middle and the end, a sliding layer's pass at the end of 2K, 8K and the window, a full layer's at 120K, and the
-/// end's pass of one query head alone (32 threadgroups, fewer than the device's cores: the walk's own latency). Best of
-/// the second half of 12 runs, with the FLOPs of the scores
-/// and the values the causal rows read (`4 · heads · head · seen`), and a digest of the output bits, so a walk's rewrite
-/// is held to its bits as it is timed.
+/// **The prompt walk's speed at every served Gemma 4 head layout** (diagnostic, prints `PROMPTWALK`; never a gate): E2B
+/// (eight query heads over one key head), E4B (eight over two), the 12B (sixteen over eight sliding, over one full) and the
+/// 31B (thirty-two over sixteen sliding, over four full; its GGUF and MLX releases alike), one seat of 32,768 positions,
+/// a piece of 256 rows (the engine's `GEMMA4_PROMPT_ATTENTION_ROWS`) at the end of 2K, 8K, the middle and the end on the
+/// full layer (width 512) and at the end of 8K and the end on the sliding layer (width 256). Each case runs at every row
+/// form of [`row_forms`], the forms alternated run by run (sustained: no rest), best of the second half of 12 runs a
+/// form, with the FLOPs of the scores and the values the causal rows read (`4 · heads · head · seen`), the ratio of two
+/// row groups to one, and a digest of the output bits, so a walk's rewrite is held to its bits as it is timed (every
+/// form's digest the same).
 ///
 /// Each case runs on the kernel and on probe libraries that take a part of the walk away
 /// (`KernelSet::compile_probing`, `ATTENTION_PROBE_*`): what the walk costs without that part. The probes' answers are
@@ -999,17 +1112,16 @@ fn the_gemma4_head_norm_into_the_pool_answers_the_kernels_it_replaces() {
 #[test]
 #[ignore = "a timing diagnostic"]
 fn gemma4_prompt_walk_speed() {
-    const POSITIONS: usize = 131_072;
-    const WINDOW_32K: usize = 32_768;
-    const PASS: usize = 512;
+    const POSITIONS: usize = 32_768;
+    const PASS: usize = 256;
     let opened = open!();
-    let (shape, rows) = layout(5, 5, 1);
-    let full = reading(&shape, &rows, 4);
-    let sliding = reading(&shape, &rows, 0);
-    let blocks = POSITIONS / BLOCK + 3;
-    let pool = Pool::new(rows.row_elements(), blocks, &[POSITIONS / BLOCK], 0x5157);
-    let buffers = PoolBuffers::new(&opened.device, &pool);
-    for (probe, defines) in [
+    let layouts = [
+        ("E2B", layout(5, 5, 1), 0_usize, 4_usize),
+        ("E4B", layout(5, 5, 2), 0, 4),
+        ("12B", layout_12b(6), 0, 5),
+        ("31B", layout_31b(6), 0, 5),
+    ];
+    let probes: [(&str, Option<&str>); 10] = [
         ("kernel", None),
         (
             "no score ops",
@@ -1049,74 +1161,97 @@ fn gemma4_prompt_walk_speed() {
             "one row a sub-block",
             Some("#define ATTENTION_PROBE_ONE_ROW 1\n"),
         ),
-    ] {
-        let probing;
-        let kernels = match defines {
-            None => &opened.kernels,
-            Some(text) => {
-                probing = crate::kernels::KernelSet::compile_probing(&opened.device, Some(text))
-                    .expect("a probe library");
-                &probing
-            }
-        };
-        for (label, layer, first, heads) in [
-            ("full, start", full, 0, HEADS),
-            ("full, 2K end", full, 2048 - PASS, HEADS),
-            ("full, 8K end", full, 8192 - PASS, HEADS),
-            ("full, middle", full, WINDOW_32K / 2 - PASS, HEADS),
-            ("full, end", full, WINDOW_32K - PASS, HEADS),
-            ("sliding, 2K end", sliding, 2048 - PASS, HEADS),
-            ("sliding, 8K end", sliding, 8192 - PASS, HEADS),
-            ("sliding, end", sliding, WINDOW_32K - PASS, HEADS),
-            ("full, 120K", full, 122_880 - PASS, HEADS),
-            ("full, end, one head", full, WINDOW_32K - PASS, 1),
-        ] {
-            let queries = queries(PASS, layer, 0x77);
-            let walk = Gemma4AttentionShape::new(
-                pool.paging(),
-                (heads as u32, layer.key_heads as u32, layer.head as u32),
-                PASS as u32,
-                first as u32,
-                layer.place.offset as u32,
-                layer.window.map(|window| window as u32),
-            )
-            .expect("a shape");
-            let query = filled(&opened.device, &f32_bytes(&queries));
-            let mut output = filled(&opened.device, &f32_bytes(&vec![0.0; queries.len()]));
-            let mut best = f64::MAX;
-            for run in 0..12 {
-                let report = opened
-                    .device
-                    .run(&[kernels
-                        .gemma4_attention_prompt(
-                            walk,
-                            (&query, &buffers.tables[0]),
-                            (&buffers.keys, &buffers.values),
-                            &mut output,
-                            None::<&mut MetalBuffer>,
-                        )
-                        .expect("a dispatch")])
-                    .expect("it runs");
-                if run >= 6 {
-                    best = best.min(report.gpu_seconds);
+    ];
+    let forms = row_forms(&opened);
+    for (name, (shape, rows), sliding_layer, full_layer) in layouts {
+        let full = reading(&shape, &rows, full_layer);
+        let sliding = reading(&shape, &rows, sliding_layer);
+        let blocks = POSITIONS / BLOCK + 3;
+        let pool = Pool::new(rows.row_elements(), blocks, &[POSITIONS / BLOCK], 0x5157);
+        let buffers = PoolBuffers::new(&opened.device, &pool);
+        for (probe, defines) in probes {
+            let probing;
+            let kernels = match defines {
+                None => &opened.kernels,
+                Some(text) => {
+                    probing =
+                        crate::kernels::KernelSet::compile_probing(&opened.device, Some(text))
+                            .expect("a probe library");
+                    &probing
+                }
+            };
+            for (label, layer, first) in [
+                ("full, 2K end", full, 2048 - PASS),
+                ("full, 8K end", full, 8192 - PASS),
+                ("full, middle", full, POSITIONS / 2 - PASS),
+                ("full, end", full, POSITIONS - PASS),
+                ("sliding, 8K end", sliding, 8192 - PASS),
+                ("sliding, end", sliding, POSITIONS - PASS),
+            ] {
+                let queries = queries(PASS, layer, 0x77);
+                let walk = Gemma4AttentionShape::new(
+                    pool.paging(),
+                    (
+                        layer.heads as u32,
+                        layer.key_heads as u32,
+                        layer.head as u32,
+                    ),
+                    PASS as u32,
+                    first as u32,
+                    layer.place.offset as u32,
+                    layer.window.map(|window| window as u32),
+                )
+                .expect("a shape");
+                let query = half_queries(&opened, &queries);
+                let mut outputs: Vec<MetalBuffer> = forms
+                    .iter()
+                    .map(|_| filled(&opened.device, &f32_bytes(&vec![0.0; queries.len()])))
+                    .collect();
+                let mut best = vec![f64::MAX; forms.len()];
+                for run in 0..12 {
+                    for (at, &row_groups) in forms.iter().enumerate() {
+                        let report = opened
+                            .device
+                            .run(&[kernels
+                                .gemma4_attention_prompt_walk(
+                                    walk,
+                                    row_groups,
+                                    (&query, &buffers.tables[0]),
+                                    (&buffers.keys, &buffers.values),
+                                    (&mut outputs[at], None::<&mut MetalBuffer>),
+                                    (crate::kernels::PromptPart::whole(walk.tokens()), None),
+                                )
+                                .expect("a dispatch")])
+                            .expect("it runs");
+                        if run >= 6 {
+                            best[at] = best[at].min(report.gpu_seconds);
+                        }
+                    }
+                }
+                let seen: f64 = (first..first + PASS)
+                    .map(|position| match layer.window {
+                        Some(window) => (position + 1).min(window) as f64,
+                        None => (position + 1) as f64,
+                    })
+                    .sum();
+                let flops = 4.0 * layer.heads as f64 * layer.head as f64 * seen;
+                for (at, &row_groups) in forms.iter().enumerate() {
+                    let bits = read_f32s(&outputs[at]);
+                    let digest = bits.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
+                        (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
+                    });
+                    println!(
+                        "PROMPTWALK [{probe}] {name} {}/{}x{} {label} rows={}: {:.3} ms, {:.1} TFLOPS, ratio {:.3}, digest {digest:016x}",
+                        layer.heads,
+                        layer.key_heads,
+                        layer.head,
+                        16 * row_groups,
+                        best[at] * 1e3,
+                        flops / best[at] / 1e12,
+                        best[at] / best[0]
+                    );
                 }
             }
-            let seen: f64 = (first..first + PASS)
-                .map(|position| match layer.window {
-                    Some(window) => (position + 1).min(window) as f64,
-                    None => (position + 1) as f64,
-                })
-                .sum();
-            let flops = 4.0 * heads as f64 * layer.head as f64 * seen;
-            let bits = read_f32s(&output);
-            let digest = bits.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, value| {
-                (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0100_0000_01b3)
-            });
-            println!(
-                "PROMPTWALK [{probe}] {label}: {:.3} ms, {:.1} TFLOPS, digest {digest:016x}",
-                best * 1e3,
-                flops / best / 1e12
-            );
         }
     }
 }
@@ -1155,7 +1290,7 @@ fn part_table(
 }
 
 /// **The prompt walk over `run` in the parts of [`PART_CUTS`]**, a carry between them, the half copy written by the
-/// last.
+/// last, at every row form of [`row_forms`] (each form's bits the same).
 fn prompt_rows_in_parts(
     opened: &Opened,
     (pool, buffers, poison): (&Pool, &PoolBuffers, u32),
@@ -1167,42 +1302,60 @@ fn prompt_rows_in_parts(
         device, kernels, ..
     } = opened;
     let shape = shape_of(pool, reading, first, last - first + 1);
-    let query = filled(device, &f32_bytes(queries));
-    let mut output = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
-    let mut copy = filled(device, &vec![0xff_u8; queries.len() * 2]);
-    let carry_bytes = crate::kernels::gemma4_prompt_carry_bytes(shape);
-    let mut carry = filled(device, &f32_bytes(&vec![f32::NAN; carry_bytes / 4]));
-    for index in 0..PART_CUTS.len() {
-        let (begin, end) = part_of(index);
-        let table = part_table(device, pool, seat, (begin, end), poison);
-        let part =
-            crate::kernels::PromptPart::of(begin, end, index == 0, end == u32::MAX, shape.tokens());
-        let carry_view =
-            crate::device::MetalViewMut::new(&mut carry, 0, carry_bytes).expect("the carry");
+    let query = half_queries(opened, queries);
+    let mut answer: Option<Vec<f32>> = None;
+    for row_groups in row_forms(opened) {
+        let mut output = filled(device, &f32_bytes(&vec![f32::NAN; queries.len()]));
+        let mut copy = filled(device, &vec![0xff_u8; queries.len() * 2]);
+        let carry_bytes = crate::kernels::gemma4_prompt_carry_bytes(shape);
+        let mut carry = filled(device, &f32_bytes(&vec![f32::NAN; carry_bytes / 4]));
+        for index in 0..PART_CUTS.len() {
+            let (begin, end) = part_of(index);
+            let table = part_table(device, pool, seat, (begin, end), poison);
+            let part = crate::kernels::PromptPart::of(
+                begin,
+                end,
+                index == 0,
+                end == u32::MAX,
+                shape.tokens(),
+            );
+            let carry_view =
+                crate::device::MetalViewMut::new(&mut carry, 0, carry_bytes).expect("the carry");
+            device
+                .run(&[kernels
+                    .gemma4_attention_prompt_walk(
+                        shape,
+                        row_groups,
+                        (&query, &table),
+                        (&buffers.keys, &buffers.values),
+                        (&mut output, Some(&mut copy)),
+                        (part, Some(carry_view)),
+                    )
+                    .expect("a dispatch")])
+                .expect("it runs");
+        }
+        let mut converted = filled(device, &vec![0_u8; queries.len() * 2]);
         device
             .run(&[kernels
-                .gemma4_attention_prompt_in_part(
-                    shape,
-                    (&query, &table),
-                    (&buffers.keys, &buffers.values),
-                    (&mut output, Some(&mut copy)),
-                    (part, Some(carry_view)),
-                )
-                .expect("a dispatch")])
+                .convert_f16(queries.len() as u32, &output, &mut converted)
+                .expect("a conversion")])
             .expect("it runs");
+        assert_eq!(
+            copy.as_bytes(),
+            converted.as_bytes(),
+            "the half copy of the parts, {row_groups} row groups"
+        );
+        let got = read_f32s(&output);
+        match &answer {
+            None => answer = Some(got),
+            Some(want) => assert_eq!(
+                differing(&got, want),
+                0,
+                "{row_groups} row groups in parts against one"
+            ),
+        }
     }
-    let mut converted = filled(device, &vec![0_u8; queries.len() * 2]);
-    device
-        .run(&[kernels
-            .convert_f16(queries.len() as u32, &output, &mut converted)
-            .expect("a conversion")])
-        .expect("it runs");
-    assert_eq!(
-        copy.as_bytes(),
-        converted.as_bytes(),
-        "the half copy of the parts"
-    );
-    read_f32s(&output)
+    answer.expect("a form")
 }
 
 /// **The decode partials over `run` in the parts of [`PART_CUTS`]**, one partials buffer, then the one combine.

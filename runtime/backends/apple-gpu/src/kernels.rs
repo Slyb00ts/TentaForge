@@ -364,9 +364,10 @@ struct ChunkPipelines {
 /// Gemma 4's attention pipelines of one head width (`GEMMA4_ATTENTION_INSTANCES`).
 struct Gemma4AttentionPipelines {
     width: u32,
-    prompt: MetalPipeline,
-    /// [`Self::prompt`] that also writes the half copy of its output.
-    prompt_half: MetalPipeline,
+    /// The prompt walk of one row group a threadgroup, and the one that also writes the half copy of its output.
+    prompt: [MetalPipeline; 2],
+    /// [`Self::prompt`] at two row groups a threadgroup: the hand layout's alone.
+    prompt_two_row_groups: Option<[MetalPipeline; 2]>,
     partials: MetalPipeline,
     /// The decode partials of a pass of at most [`GEMMA4_SPREAD_ROWS_MOST`] rows: a threadgroup a KV head, its SIMD
     /// groups the chunk's value columns (the same bits as [`Self::partials`]).
@@ -381,6 +382,38 @@ struct Gemma4AttentionPipelines {
 /// either kernel answers every column's bits (`the_gemma4_attention_answers_the_reference_alone_and_in_a_batch` holds a
 /// row alone, spread, to the same row in a run and in a prompt).
 pub(crate) const GEMMA4_SPREAD_ROWS_MOST: u32 = 1;
+
+/// **The Gemma 4 head layouts whose prompt walk runs two row groups of sixteen rows a threadgroup** (32 rows, eight SIMD
+/// groups; `gemma4_attention_prompt`'s `ROW_GROUPS`), each `(query heads, key heads, head width)`; every other layout,
+/// and every layout outside the hand layout, runs one. A property of the model's heads alone, never of a row count, a
+/// batch or a caller, and either form answers every row the same bits
+/// (`a_pass_of_any_row_count_answers_each_row_its_own_bits` runs both). A row holds where two row groups are faster at
+/// both the 8K and the 32K end. Measured on the M5 Max, 2026-12-09, `gemma4_prompt_walk_speed` (diagnostic: a piece of
+/// 256 rows, the engine's, over one seat of 32,768 positions; the two forms alternated run by run, sustained; the median
+/// of three processes' best of six, ms at the 8K end and at the 32K end, one row group then two; both read the query's
+/// half copy):
+/// - E2B full, 8 over 1 of 512: 1.024 against 0.986, 4.237 against 4.044.
+/// - E4B full, 8 over 2 of 512: 1.098 against 1.036, 4.502 against 4.116.
+/// - 31B sliding, 32 over 16 of 256: 0.331 against 0.316, 0.330 against 0.316.
+///
+/// Left at one: E2B and E4B sliding, 8 over 1 and over 2 of 256 (0.051 against 0.051 to 0.052 at both ends, two
+/// slower by 1 to 3 % in five more processes); the 12B full, 16 over 1 of 512 (1.946 against 2.121, 8.611 against
+/// 8.969); the 12B sliding, 16 over 8 of 256 (0.160 against 0.170 and 0.171); the 31B full, 32 over 4 of 512 (4.317
+/// against 4.334, 17.992 against 18.101; the 32-row probe at passes of 512 had found it 14 % faster, the engine's
+/// pieces of 256 do not).
+pub(crate) const GEMMA4_PROMPT_TWO_ROW_GROUPS: [(u32, u32, u32); 3] =
+    [(8, 1, 512), (8, 2, 512), (32, 16, 256)];
+
+/// **The row groups a threadgroup of Gemma 4's prompt walk runs for `shape`'s head layout**: two where
+/// [`GEMMA4_PROMPT_TWO_ROW_GROUPS`] lists it and the device takes the hand layout (`hand_layout`), else one.
+pub(crate) fn gemma4_prompt_row_groups(shape: Gemma4AttentionShape, hand_layout: bool) -> usize {
+    let layout = (shape.query_heads(), shape.kv_heads(), shape.width());
+    if hand_layout && GEMMA4_PROMPT_TWO_ROW_GROUPS.contains(&layout) {
+        2
+    } else {
+        1
+    }
+}
 
 /// `CHUNK_POSITIONS` in the source: the positions of one attention chunk, cut from position 0.
 pub const ATTENTION_CHUNK_POSITIONS: usize = 64;
@@ -662,7 +695,7 @@ pub struct KernelSet {
     /// the wide one (24).
     gemma4_post_norm: [MetalPipeline; 16],
     /// `gemma4_head_norm_f32`: the rotary into rows, the rotary into the pool, the pool alone.
-    gemma4_head_norm: [MetalPipeline; 3],
+    gemma4_head_norm: [MetalPipeline; 4],
     residual_rms_norm_f16_f32: MetalPipeline,
     rms_norm_f16_f32: MetalPipeline,
     norm_add_norm_f32: MetalPipeline,
@@ -1016,10 +1049,20 @@ impl KernelSet {
                         .map(|&width| {
                             Ok(Gemma4AttentionPipelines {
                                 width,
-                                prompt: pipeline(&format!("gemma4_attention_prompt_{width}"))?,
-                                prompt_half: pipeline(&format!(
-                                    "gemma4_attention_prompt_f16_{width}"
-                                ))?,
+                                prompt: [
+                                    pipeline(&format!("gemma4_attention_prompt_{width}"))?,
+                                    pipeline(&format!("gemma4_attention_prompt_f16_{width}"))?,
+                                ],
+                                prompt_two_row_groups: if hand_layout {
+                                    Some([
+                                        pipeline(&format!("gemma4_attention_prompt_32_{width}"))?,
+                                        pipeline(&format!(
+                                            "gemma4_attention_prompt_32_f16_{width}"
+                                        ))?,
+                                    ])
+                                } else {
+                                    None
+                                },
                                 partials: pipeline(&format!("gemma4_attention_partials_{width}"))?,
                                 partials_spread: pipeline(&format!(
                                     "gemma4_attention_partials_spread_{width}"
@@ -1215,6 +1258,7 @@ impl KernelSet {
                 pipeline("gemma4_head_norm_rotary_f32")?,
                 pipeline("gemma4_head_norm_rotary_pool_f32")?,
                 pipeline("gemma4_head_norm_pool_f32")?,
+                pipeline("gemma4_head_norm_rotary_half_f32")?,
             ],
             gemma4_post_norm: [
                 pipeline("gemma4_post_norm_f32")?,
@@ -1755,7 +1799,11 @@ impl KernelSet {
     /// [`Self::rms_norm_f32`] of each head of `input` by `weight` (`norm.rows()` heads of `norm.columns()`), then
     /// `gemma4_rotary_f32` of it by `angles` (`rotary`'s rows, heads and pairs), every value the bits the two
     /// give in turn: the norm's threadgroup width (a pipeline that cannot hold it is refused), order of squares and
-    /// reduction, and the rotary's rounded products (`gemma4_head_norm_answers_the_kernels_it_replaces`).
+    /// reduction, and the rotary's rounded products (`gemma4_head_norm_answers_the_kernels_it_replaces`). With
+    /// `half_at` (`gemma4_head_norm_rotary_half_f32`) each value is also written rounded to half at its element of the
+    /// halves `half_at` bytes into `output` (past the `float`s): the half copy of the queries Gemma 4's prompt walk reads
+    /// ([`Self::gemma4_attention_prompt`]), in the queries' one buffer.
+    #[allow(clippy::too_many_arguments)]
     pub fn gemma4_head_norm_rotary_f32<'a>(
         &'a self,
         norm: RmsNormShape,
@@ -1764,14 +1812,39 @@ impl KernelSet {
         weight: impl KernelInput<'a>,
         angles: impl KernelInput<'a>,
         output: impl KernelOutput<'a>,
+        half_at: Option<usize>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         Self::admit_head_rotary(norm, rotary)?;
         at_least("angles", angles.byte_len(), rotary.table_bytes())?;
         at_least("output", output.byte_len(), norm.matrix_bytes())?;
+        let (variant, half_offset) = match half_at {
+            Some(at) => {
+                if at < norm.matrix_bytes() || !at.is_multiple_of(crate::device::VIEW_ALIGNMENT) {
+                    return Err(MetalError::InvalidShape {
+                        kernel: "gemma4_head_norm_rotary_half_f32",
+                        reason: format!(
+                            "a half copy at byte {at}, within the {} bytes of floats or off a word",
+                            norm.matrix_bytes()
+                        ),
+                    });
+                }
+                at_least(
+                    "output with its half copy",
+                    output.byte_len(),
+                    at + norm.matrix_bytes() / 2,
+                )?;
+                let halves = u32::try_from(at / 2).map_err(|_| MetalError::InvalidShape {
+                    kernel: "gemma4_head_norm_rotary_half_f32",
+                    reason: format!("a half copy at byte {at}, past a word of halves"),
+                })?;
+                (3, halves)
+            }
+            None => (0, 0),
+        };
         self.head_norm_dispatch(
-            0,
+            variant,
             norm,
-            [rotary.heads(), rotary.pairs(), 0, 0, 0, 0],
+            [rotary.heads(), rotary.pairs(), 0, half_offset, 0, 0],
             input,
             weight,
             [
@@ -4293,26 +4366,29 @@ impl KernelSet {
         ])
     }
 
-    /// What every Gemma 4 attention dispatch reads: the table's entries for the seat's positions, the queries and the
-    /// pool's two planes whole.
+    /// What every Gemma 4 attention dispatch reads: the table's entries for the seat's positions, the queries (`query`
+    /// bytes of at least `query_need`: the `float`s, or the prompt walk's half copy) and the pool's two planes whole.
     fn admit_gemma4_reads(
         shape: Gemma4AttentionShape,
-        query: usize,
+        (query, query_need): (usize, usize),
         table: &[u8],
         (keys, values): (usize, usize),
     ) -> Result<(), MetalError> {
         let paging = shape.paging();
         paging.admit_table_from(table, shape.first_read(), shape.positions())?;
-        at_least("query", query, shape.query_bytes())?;
+        at_least("query", query, query_need)?;
         at_least("keys", keys, paging.key_cache_bytes())?;
         at_least("values", values, paging.value_cache_bytes())
     }
 
     /// **Gemma 4's prompt attention** (ADR-0016 amendment of 2026-12-02, slice 7): the rows of one seat at positions
-    /// `history ..`, a threadgroup walking sixteen rows of one head over the chunks from the one that holds its first
-    /// row's lowest visible position, reading the layer's place in the pool's rows: its four SIMD groups compute a chunk
-    /// pair's scores a sub-block each and accumulate a quarter of the columns each. A row has the bits
-    /// [`Self::gemma4_attention_partials`] and [`Self::gemma4_attention_combine`] give it.
+    /// `history ..`, a row group of sixteen rows of one head walking the chunks from the one that holds its first row's
+    /// lowest visible position, reading the layer's place in the pool's rows: its four SIMD groups compute a chunk
+    /// pair's scores a sub-block each and accumulate a quarter of the columns each. A threadgroup holds the row groups
+    /// [`gemma4_prompt_row_groups`] names for the head layout, walking one grid of chunks so each chunk's keys and values
+    /// are read by all of them while cached; each row group's work and bits are its own. `query` is the half copy of the
+    /// queries ([`Self::gemma4_head_norm_rotary_f32`]'s, [`Gemma4AttentionShape::half_query_bytes`]). A row has the bits
+    /// [`Self::gemma4_attention_partials`] and [`Self::gemma4_attention_combine`] give it over the `float` queries.
     ///
     /// # Errors
     /// [`MetalError::InvalidShape`] without the matrix-unit kernels, for a table entry past the pool, and for a buffer
@@ -4352,6 +4428,29 @@ impl KernelSet {
         (output, half): (impl KernelOutput<'a>, Option<impl KernelOutput<'a>>),
         (part, carry): (PromptPart, Option<crate::device::MetalViewMut<'a>>),
     ) -> Result<MetalDispatch<'a>, MetalError> {
+        let row_groups = gemma4_prompt_row_groups(shape, self.hand_layout());
+        self.gemma4_attention_prompt_walk(
+            shape,
+            row_groups,
+            (query, table),
+            (keys, values),
+            (output, half),
+            (part, carry),
+        )
+    }
+
+    /// **The prompt walk at `row_groups` row groups a threadgroup** (one or two, two under the hand layout alone): the
+    /// rule's choice ([`gemma4_prompt_row_groups`]) for the kernels, either one for a test or a timing; every row's bits
+    /// are the same at both.
+    pub(crate) fn gemma4_attention_prompt_walk<'a>(
+        &'a self,
+        shape: Gemma4AttentionShape,
+        row_groups: usize,
+        (query, table): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        (output, half): (impl KernelOutput<'a>, Option<impl KernelOutput<'a>>),
+        (part, carry): (PromptPart, Option<crate::device::MetalViewMut<'a>>),
+    ) -> Result<MetalDispatch<'a>, MetalError> {
         let (entry, _) = self.gemma4_attention_pipelines(shape, "gemma4_attention_prompt")?;
         part.admit_rows(shape.tokens(), "gemma4_attention_prompt")?;
         let carry = match carry {
@@ -4373,16 +4472,28 @@ impl KernelSet {
         };
         Self::admit_gemma4_reads(
             shape,
-            query.byte_len(),
+            (query.byte_len(), shape.half_query_bytes()),
             table.host_bytes(),
             (keys.byte_len(), values.byte_len()),
         )?;
         at_least("output", output.byte_len(), shape.query_bytes())?;
-        let pipeline = if half.is_some() {
-            &entry.prompt_half
-        } else {
-            &entry.prompt
+        let pipelines = match row_groups {
+            1 => &entry.prompt,
+            2 => entry
+                .prompt_two_row_groups
+                .as_ref()
+                .ok_or_else(|| MetalError::InvalidShape {
+                    kernel: "gemma4_attention_prompt",
+                    reason: "two row groups a threadgroup outside the hand layout".to_owned(),
+                })?,
+            _ => {
+                return Err(MetalError::InvalidShape {
+                    kernel: "gemma4_attention_prompt",
+                    reason: format!("{row_groups} row groups a threadgroup (one or two)"),
+                });
+            }
         };
+        let pipeline = &pipelines[usize::from(half.is_some())];
         let half = match half {
             Some(half) => {
                 at_least("half copy", half.byte_len(), shape.query_bytes() / 2)?;
@@ -4418,13 +4529,13 @@ impl KernelSet {
                 ])),
                 carry,
             ],
-            // a threadgroup a head's sixteen rows, its four SIMD groups sharing them
+            // a threadgroup a head's row groups of sixteen rows, each row group's four SIMD groups sharing them
             [
                 shape.query_heads() as usize,
-                (shape.tokens() as usize).div_ceil(16),
+                (shape.tokens() as usize).div_ceil(16 * row_groups),
                 1,
             ],
-            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
+            [fixed_threads(pipeline, 4 * row_groups * SIMD_WIDTH)?, 1, 1],
         ))
     }
 
@@ -4470,7 +4581,7 @@ impl KernelSet {
         let (entry, _) = self.gemma4_attention_pipelines(shape, "gemma4_attention_partials")?;
         Self::admit_gemma4_reads(
             shape,
-            query.byte_len(),
+            (query.byte_len(), shape.query_bytes()),
             table.host_bytes(),
             (keys.byte_len(), values.byte_len()),
         )?;

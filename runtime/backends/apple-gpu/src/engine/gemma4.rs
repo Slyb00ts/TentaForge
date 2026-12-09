@@ -1014,6 +1014,8 @@ impl DenseEngine {
         let sliding_width = self.gemma4()?.sliding_frequencies.len() * 2;
         let full_width = self.gemma4()?.full_frequencies.len() * 2;
         let queries = query_heads as usize * widest_head as usize;
+        // where the queries' half copy starts in their role: past the pass's floats
+        let query_half_at = queries * count * 4;
         let pick_list = stage_picks(picked)?;
         let held_picks = match chain {
             Some(round) => self.lanes_of(round).lane(round.lane)?.picks.take(),
@@ -1067,7 +1069,8 @@ impl DenseEngine {
                 (0, rows_of(hidden)),
                 (1, rows_of(hidden)),
                 (2, rows_of(hidden)),
-                (3, rows_of(queries)),
+                // the queries' floats, then their half copy the prompt walk reads (`query_half_at`)
+                (3, (queries * count * 6).max(4)),
                 (4, rows_of(queries)),
                 (5, rows_of(hidden)),
                 (6, rows_of(widest_ff.max(key_values).max(per_layer))),
@@ -1391,11 +1394,15 @@ impl DenseEngine {
                         )?;
                     }
                 }
-                // the query's head norm and rotary in one dispatch
+                // the query's head norm and rotary in one dispatch, and the queries' half copy where a run of the layer
+                // walks its prompt rows (the walk reads the copy)
                 let query_heads_norm = RmsNormShape::new(n_rows * query_heads, head, epsilon)?;
                 let query_norm = &layer.query_norm;
                 let query_rotary =
                     RotaryShape::new(n_rows, query_heads, head, head, RotaryPairing::Split)?;
+                let walks = plan
+                    .iter()
+                    .any(|attention| matches!(attention, RunAttention::Piece { .. }));
                 batch.encode(move |set| {
                     let ([input, table], [output]) = set.slots([attended, angles], [query])?;
                     kernels.gemma4_head_norm_rotary_f32(
@@ -1405,6 +1412,7 @@ impl DenseEngine {
                         query_norm,
                         MetalView::new(table, angles_at, angles_length)?,
                         output,
+                        walks.then_some(query_half_at),
                     )
                 })?;
                 if let Some((_, value_plane, key_norm)) = &layer.key_value {
@@ -1496,6 +1504,7 @@ impl DenseEngine {
                             keys,
                             values,
                             query,
+                            query_half_at,
                             attended,
                             partials: partials_slot,
                             half: given.then_some(half_slot),
@@ -1538,7 +1547,14 @@ impl DenseEngine {
                                             };
                                             kernels.gemma4_attention_prompt(
                                                 shape,
-                                                (MetalView::new(query, at, length)?, table),
+                                                (
+                                                    MetalView::new(
+                                                        query,
+                                                        query_half_at + at / 2,
+                                                        length / 2,
+                                                    )?,
+                                                    table,
+                                                ),
                                                 (keys, values),
                                                 MetalViewMut::new(output, at, length)?,
                                                 copy,

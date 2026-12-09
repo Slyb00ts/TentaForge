@@ -880,7 +880,9 @@ fn gemma4_post_norm_answers_the_kernels_it_replaces() {
 
 /// **Gemma 4's head norm and rotary answer the two kernels they replace, bit for bit**
 /// (`gemma4_head_norm_rotary_f32`, the pool's variants by the engine's tests): the query's eight heads and a key's one, of the sliding width (256) and the full
-/// (512), at 1, 3 and 17 rows of positions far apart, against `rms_norm_f32` and then `gemma4_rotary_f32`.
+/// (512), at 1, 3 and 17 rows of positions far apart, against `rms_norm_f32` and then `gemma4_rotary_f32`; the variant
+/// that also writes the queries' half copy past the floats (`gemma4_head_norm_rotary_half_f32`) writes the same floats
+/// and `f32_to_f16` of them.
 ///
 /// **Mutation.** Fuse the rotary's products into its sums (`fma(low, cosine, -high * sine)`), or read the pairs of
 /// another row of the table: a bit differs and this fails.
@@ -933,7 +935,7 @@ fn gemma4_head_norm_answers_the_kernels_it_replaces() {
                 device
                     .run(&[kernels
                         .gemma4_head_norm_rotary_f32(
-                            norm, rotary, &input, &weight, &table, &mut fused,
+                            norm, rotary, &input, &weight, &table, &mut fused, None,
                         )
                         .expect("the one dispatch")])
                     .expect("it runs");
@@ -946,6 +948,37 @@ fn gemma4_head_norm_answers_the_kernels_it_replaces() {
                         "{rows} rows of {heads} heads of {width}: element {index}"
                     );
                 }
+                // with the half copy past the floats: the same floats, and the copy `f32_to_f16` of them
+                let mut both = filled(device, &vec![0xff_u8; count * 6]);
+                device
+                    .run(&[kernels
+                        .gemma4_head_norm_rotary_f32(
+                            norm,
+                            rotary,
+                            &input,
+                            &weight,
+                            &table,
+                            &mut both,
+                            Some(count * 4),
+                        )
+                        .expect("the one dispatch with its copy")])
+                    .expect("it runs");
+                assert_eq!(
+                    &both.as_bytes()[..count * 4],
+                    fused.as_bytes(),
+                    "{rows} rows of {heads} heads of {width}: the floats with the copy"
+                );
+                let mut converted = filled(device, &vec![0_u8; count * 2]);
+                device
+                    .run(&[kernels
+                        .convert_f16(count as u32, &fused, &mut converted)
+                        .expect("a conversion")])
+                    .expect("it runs");
+                assert_eq!(
+                    &both.as_bytes()[count * 4..],
+                    converted.as_bytes(),
+                    "{rows} rows of {heads} heads of {width}: the half copy"
+                );
                 checked += 1;
             }
         }

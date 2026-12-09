@@ -2692,6 +2692,8 @@ fn a_31b_4bit_release_long_prompt_by_family() {
             &[
                 "gemma4_attention_prompt_f16_512",
                 "gemma4_attention_prompt_512",
+                "gemma4_attention_prompt_32_f16_512",
+                "gemma4_attention_prompt_32_512",
             ],
         ),
         (
@@ -2699,6 +2701,8 @@ fn a_31b_4bit_release_long_prompt_by_family() {
             &[
                 "gemma4_attention_prompt_f16_256",
                 "gemma4_attention_prompt_256",
+                "gemma4_attention_prompt_32_f16_256",
+                "gemma4_attention_prompt_32_256",
             ],
         ),
         (

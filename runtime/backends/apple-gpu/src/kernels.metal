@@ -2905,8 +2905,11 @@ kernel void gemma4_kv_append_f16(device const float *source [[buffer(0)]],
 // `rms_norm_f32` of the head by `weight` (its threadgroup width, order of squares and reduction), under ROTATE then
 // `gemma4_rotary_f32` by the row's `(cos, sin)` pairs (each product rounded before the sum, `gemma4_turned`), and the
 // result written to `output` as rows of `heads` heads, or under POOL as `gemma4_kv_append_f16` writes it: rounded to half
-// at the row of the paged `cache` its position names, at the layer's `offset`. Every value is the bits the kernels give
-// in turn: the query's norm and rotary, the key's norm, rotary and append, the value's norm and append.
+// at the row of the paged `cache` its position names, at the layer's `offset`. Under HALF_COPY (not POOL) each value is
+// also written rounded to half at its element of the halves that start `offset` halves past `output`'s first: the
+// query's half copy the prompt walk reads (`gemma4_attention_prompt`, 2026-12-09), the rounding its fragments made of the
+// same floats, in the one buffer of the queries. Every value is the bits the kernels give in turn: the query's norm and
+// rotary, the key's norm, rotary and append, the value's norm and append.
 inline float2 gemma4_turned(float low, float high, float cosine, float sine) {
 #pragma METAL fp contract(off)
     return float2(low * cosine - high * sine, high * cosine + low * sine);
@@ -2923,7 +2926,7 @@ struct Gemma4HeadNormParams {
     uint block_positions;
 };
 
-template <bool ROTATE, bool POOL>
+template <bool ROTATE, bool POOL, bool HALF_COPY>
 kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
                                  device const float *weight [[buffer(1)]],
                                  device const float *angles [[buffer(2)]],
@@ -2973,12 +2976,15 @@ kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
     } else {
         for (uint column = thread_index; column < width; column += threads) {
             output[base + column] = normed[column];
+            if (HALF_COPY) {
+                ((device half *)output)[params.offset + base + column] = half(normed[column]);
+            }
         }
     }
 }
 
-#define GEMMA4_HEAD_NORM(name, rotate, pool)                                                                       \
-    template [[host_name(name)]] kernel void gemma4_head_norm_f32<rotate, pool>(                                  \
+#define GEMMA4_HEAD_NORM(name, rotate, pool, half_copy)                                                            \
+    template [[host_name(name)]] kernel void gemma4_head_norm_f32<rotate, pool, half_copy>(                       \
         device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]],                        \
         device const float *angles [[buffer(2)]], device float *output [[buffer(3)]],                             \
         device const uint *table [[buffer(4)]], device half *cache [[buffer(5)]],                                 \
@@ -2986,9 +2992,10 @@ kernel void gemma4_head_norm_f32(device const float *input [[buffer(0)]],
         uint thread_index [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],               \
         uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]],              \
         uint simd_groups [[simdgroups_per_threadgroup]]);
-GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_f32", true, false)
-GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_pool_f32", true, true)
-GEMMA4_HEAD_NORM("gemma4_head_norm_pool_f32", false, true)
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_f32", true, false, false)
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_pool_f32", true, true, false)
+GEMMA4_HEAD_NORM("gemma4_head_norm_pool_f32", false, true, false)
+GEMMA4_HEAD_NORM("gemma4_head_norm_rotary_half_f32", true, false, true)
 
 // ---------------------------------------------------------------------------------------------
 // kv_append_paged_fp8:`positions` rows of `row_elements` from `source` as E4M3 codes into a paged

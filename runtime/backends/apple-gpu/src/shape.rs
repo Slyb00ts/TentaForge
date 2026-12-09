@@ -1337,6 +1337,11 @@ impl Gemma4AttentionShape {
         self.tokens as usize * self.query_heads as usize * self.width as usize * ELEMENT_BYTES
     }
 
+    /// Bytes of the queries' half copy the prompt walk reads: the rows of [`Self::query_bytes`] in half precision.
+    pub const fn half_query_bytes(self) -> usize {
+        self.query_bytes() / 2
+    }
+
     /// Positions of the seat the dispatch reads: its history and its rows.
     pub const fn positions(self) -> u32 {
         self.history + self.tokens

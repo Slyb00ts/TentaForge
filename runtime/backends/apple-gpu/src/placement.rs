@@ -277,7 +277,8 @@ impl Gemma4PassWidths {
 /// **The dense engine's Gemma 4 pass scratch, kept from pass to pass** (the memory contract's C1.3), each role at the
 /// widest pass an engine of prompt passes of at most `chunk` rows runs ([`pass_rows`]), in bytes before page rounding,
 /// in role order ([`GEMMA4_PASS_SCRATCH_ROLES`]): the hidden row, its spare and the normed rows; the queries (the
-/// widest layer's; the keys and values are normed into the pool from the raw rows); the attended heads (the raw queries
+/// widest layer's; the keys and values are normed into the pool from the raw rows) and, past them, their half copy the
+/// prompt walk reads; the attended heads (the raw queries
 /// first); the projected row; the gate (the raw keys and the per-layer gate too), the up (the raw values too) and the
 /// activated feed-forward (the gated per-layer input too); the last normed rows and the logits at the widest answer
 /// ([`PASS_ANSWER_ROWS`]); the tokens; the sliding layers' angle table; the decode attention's partials at their kept
@@ -295,7 +296,8 @@ pub(crate) fn gemma4_pass_scratch_buffers(
         rows(widths.hidden)?,
         rows(widths.hidden)?,
         rows(widths.hidden)?,
-        rows(widths.queries)?,
+        // the queries' floats and their half copy the prompt walk reads
+        widths.queries.checked_mul(pass)?.checked_mul(6)?,
         rows(widths.queries)?,
         rows(widths.hidden)?,
         rows(

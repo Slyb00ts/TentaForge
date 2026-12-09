@@ -1410,6 +1410,8 @@ pub(crate) struct Gemma4Slots {
     pub(crate) keys: usize,
     pub(crate) values: usize,
     pub(crate) query: usize,
+    /// Where the queries' half copy the prompt walk reads starts in `query`'s buffer, in bytes.
+    pub(crate) query_half_at: usize,
     pub(crate) attended: usize,
     pub(crate) partials: usize,
     /// The half copy the output product reads, where the pass writes it.
@@ -1456,6 +1458,7 @@ pub(crate) fn encode_gemma4_attention<'s>(
         keys,
         values,
         query,
+        query_half_at,
         attended,
         partials: partials_slot,
         half,
@@ -1507,7 +1510,10 @@ pub(crate) fn encode_gemma4_attention<'s>(
                             )?;
                             kernels.gemma4_attention_prompt_in_part(
                                 shape,
-                                (MetalView::new(query, at, length)?, table),
+                                (
+                                    MetalView::new(query, query_half_at + at / 2, length / 2)?,
+                                    table,
+                                ),
                                 (keys, values),
                                 (
                                     MetalViewMut::new(output, at, length)?,
@@ -1521,7 +1527,10 @@ pub(crate) fn encode_gemma4_attention<'s>(
                                 set.slots([query, $keys, $values], [attended, carry_slot])?;
                             kernels.gemma4_attention_prompt_in_part(
                                 shape,
-                                (MetalView::new(query, at, length)?, table),
+                                (
+                                    MetalView::new(query, query_half_at + at / 2, length / 2)?,
+                                    table,
+                                ),
                                 (keys, values),
                                 (
                                     MetalViewMut::new(output, at, length)?,
@@ -1565,7 +1574,10 @@ pub(crate) fn encode_gemma4_attention<'s>(
                                 set.slots([query, keys, values], [attended, half_slot])?;
                             kernels.gemma4_attention_prompt(
                                 shape,
-                                (MetalView::new(query, at, length)?, table),
+                                (
+                                    MetalView::new(query, query_half_at + at / 2, length / 2)?,
+                                    table,
+                                ),
                                 (keys, values),
                                 MetalViewMut::new(output, at, length)?,
                                 Some(MetalViewMut::new(copy, at / 2, length / 2)?),
@@ -1576,7 +1588,10 @@ pub(crate) fn encode_gemma4_attention<'s>(
                                 set.slots([query, keys, values], [attended])?;
                             kernels.gemma4_attention_prompt(
                                 shape,
-                                (MetalView::new(query, at, length)?, table),
+                                (
+                                    MetalView::new(query, query_half_at + at / 2, length / 2)?,
+                                    table,
+                                ),
                                 (keys, values),
                                 MetalViewMut::new(output, at, length)?,
                                 None::<MetalViewMut<'_>>,
@@ -1760,7 +1775,10 @@ pub(crate) fn encode_gemma4_attention<'s>(
                                 set.slots([query], [attended, carry_slot, half_slot])?;
                             kernels.gemma4_attention_prompt_in_part(
                                 shape,
-                                (MetalView::new(query, at, length)?, table),
+                                (
+                                    MetalView::new(query, query_half_at + at / 2, length / 2)?,
+                                    table,
+                                ),
                                 (window_keys, window_values),
                                 (
                                     MetalViewMut::new(output, at, length)?,
@@ -1774,7 +1792,10 @@ pub(crate) fn encode_gemma4_attention<'s>(
                                 set.slots([query], [attended, carry_slot])?;
                             kernels.gemma4_attention_prompt_in_part(
                                 shape,
-                                (MetalView::new(query, at, length)?, table),
+                                (
+                                    MetalView::new(query, query_half_at + at / 2, length / 2)?,
+                                    table,
+                                ),
                                 (window_keys, window_values),
                                 (
                                     MetalViewMut::new(output, at, length)?,

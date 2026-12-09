@@ -951,20 +951,20 @@ inline void chunk_scores_within(thread const half (&q_frag)[D / 16][8], thread c
 // keeps its own body, since `chunk_scores_within` written over these two moved the bits of other kernels' decode partials
 // (the compiler fuses a product into the sum after it in one shape of the code and not in the other, 2026-12-04). The
 // Gemma 4 goldens hold the walk to the bits the whole-width walk over `chunk_scores_within` gave.
-// A lane's query fragment: in its registers (`half[D / 16][8]`) or read where the query lies (`DeviceQuery`), each
-// lane's eight halves of a sixteen-wide step (the same halves, so the same scores).
+// A lane's query fragment: in its registers (`half[D / 16][8]`) or read where the query's half copy lies
+// (`DeviceQuery`), each lane's eight halves of a sixteen-wide step (the same halves, so the same scores).
 template <uint N>
 inline half query_at(thread const half (&q)[N][8], uint step, uint e) {
     return q[step][e];
 }
-// **A lane's query fragments read where the query lies** (`chunk_query`'s halves of the same floats, converted at use):
-// rows `fm` and `fm + 8`, columns `16 step + fn ..+ 4`.
+// **A lane's query fragments read where the query's half copy lies** (`chunk_query`'s halves of the same floats, written
+// once by the query's norm and rotary): rows `fm` and `fm + 8`, columns `16 step + fn ..+ 4`.
 struct DeviceQuery {
-    device const float *rows[2];
+    device const half *rows[2];
     uint fn;
 };
 inline half query_at(thread const DeviceQuery &q, uint step, uint e) {
-    return half(q.rows[e >> 2][step * 16 + q.fn + (e & 3)]);
+    return q.rows[e >> 2][step * 16 + q.fn + (e & 3)];
 }
 
 template <uint D, typename Rows, bool Windowed, bool KeysAhead = false, typename Stage = NoStage,
@@ -1430,15 +1430,16 @@ inline void chunk_values_sub_op(thread const half (&p)[2][16], thread const half
 }
 
 // The query fragment of a lane's two rows: row r of the fragment is the query `row_query(r)`
-// points at (a token of a head for the prompt, a head of a KV head for a decode row).
-template <uint D>
-inline void chunk_query(device const float *const (&row_pointer)[2], uint fn,
+// points at (a token of a head for the prompt, a head of a KV head for a decode row), `float`s rounded to half or the
+// half copy of the same floats.
+template <uint D, typename T>
+inline void chunk_query(device const T *const (&row_pointer)[2], uint fn,
                         thread half (&q_frag)[D / 16][8]) {
     #pragma unroll
     for (uint id = 0; id < D / 16; ++id) {
         #pragma unroll
         for (uint ri = 0; ri < 2; ++ri) {
-            float4 v = *(device const float4 *)(row_pointer[ri] + id * 16 + fn);
+            vec<T, 4> v = *(device const vec<T, 4> *)(row_pointer[ri] + id * 16 + fn);
             q_frag[id][ri * 4 + 0] = half(v.x);
             q_frag[id][ri * 4 + 1] = half(v.y);
             q_frag[id][ri * 4 + 2] = half(v.z);
@@ -2267,7 +2268,7 @@ inline ElementRows<half, PagedCache> gemma4_rows(device const uchar *keys, devic
 
 // **The carry of one lane of one SIMD group of Gemma 4's prompt walk between two parts of a span** (ADR-0069 B3; the
 // host's `gemma4_prompt_carry_bytes`): row_max[2], row_sum[2], then the group's share of the accumulation,
-// accumulated[OWN_GROUPS][16] (OWN_GROUPS = D / 32 / NAX_SIMD_GROUPS): a threadgroup's sixteen rows of a head, its
+// accumulated[OWN_GROUPS][16] (OWN_GROUPS = D / 32 / NAX_SIMD_GROUPS): a row group's sixteen rows of a head, its
 // NAX_SIMD_GROUPS SIMD groups of 32 lanes.
 template <uint D>
 inline device float *gemma4_prompt_carry(device float *carry, constant PromptPart &part, uint head, uint first_token,
@@ -2277,23 +2278,33 @@ inline device float *gemma4_prompt_carry(device float *carry, constant PromptPar
     return carry + record * (4 + D / 32 / NAX_SIMD_GROUPS * 16);
 }
 
-// **The prompt: sixteen query rows (consecutive positions of one seat) of one head a threadgroup, its four SIMD groups
-// sharing them** (2026-12-04). The walk takes the chunks two at a time: each SIMD group computes the scores of one
-// 32-position sub-block of the pair (`chunk_score_block`) into threadgroup memory, then every group reads all four and
-// takes each chunk's probabilities, maximum and denominator (`chunk_probabilities`), merges the chunk and accumulates the
-// values of its own quarter of the columns. A score is the ops of its own row and position wherever it is computed, every
-// group reduces the same scores in the same order, and a column group's values are independent of every other's, so
-// each element has the bits a SIMD group walking all the columns gave it, and a row's prompt bits stay its decode's.
+// **The prompt: row groups of sixteen query rows (consecutive positions of one seat) of one head a threadgroup, each
+// row group's four SIMD groups sharing its rows** (2026-12-04; `ROW_GROUPS` 2026-12-09). The walk takes the chunks two at
+// a time: each SIMD group computes the scores of one 32-position sub-block of the pair (`chunk_score_block`) into
+// threadgroup memory, then every group of its row group reads all four and takes each chunk's probabilities, maximum and
+// denominator (`chunk_probabilities`), merges the chunk and accumulates the values of its own quarter of the columns. A
+// score is the ops of its own row and position wherever it is computed, every group reduces the same scores in the same
+// order, and a column group's values are independent of every other's, so each element has the bits a SIMD group
+// walking all the columns gave it, and a row's prompt bits stay its decode's.
 // A lane holds a quarter of the accumulators (64 floats at width 512, where the whole width held 256 and spilled).
-// Under the hand layout each lane reads its query fragments where the query lies, converting each float to half as it
-// scores (`DeviceQuery`, the halves `chunk_query` makes): held in every lane's registers they took 128 of them, and the
+// **The query is read as its half copy** (2026-12-09): the query's norm and rotary write it beside the `float`s
+// (`gemma4_head_norm_rotary_half_f32`, the same rounding of the same floats `chunk_query` made), and each lane reads its
+// fragments where the copy lies (`DeviceQuery`) instead of reading `float`s and converting them at every score op: the
+// same halves, so the same scores, at half the bytes read. Held in every lane's registers they took 128 of them, and the
 // walk at 32K positions ran 2.2 times slower; held once in threadgroup memory (16 KB at width 512) they cost the core
-// threadgroups, and the walk at the 32K end ran 6 % slower (`gemma4_prompt_walk_speed`). The same halves, so the same
-// scores.
+// threadgroups, and the walk at the 32K end ran 6 % slower (`gemma4_prompt_walk_speed`).
+// **`ROW_GROUPS` row groups a threadgroup** (two where the head layout's row of `GEMMA4_PROMPT_TWO_ROW_GROUPS` says, as
+// mlx's 32-row tile at width 512; hand layout alone, since eight groups' exchange scratch passes the threadgroup memory):
+// each row group runs exactly the work of a threadgroup of sixteen rows (its own scores, probabilities, merges and
+// quarter columns, its own carry record), and the row groups walk one grid of chunk pairs from the first row group's
+// first chunk, so a chunk's keys and values are read by all of them while they are in the cache. A row group takes a
+// chunk only between its own first chunk and its own end, as it did alone (a chunk before its first is wholly below
+// every row's window and was never merged), and a row group past the pass's last row takes none and stores nothing, so
+// every row keeps its bits.
 // Under HALF each output value is also written as the half copy the output product reads (`f32_to_f16`'s rounding of
 // the same float), at the same element of `half_output`.
-template <uint D, bool HALF>
-kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
+template <uint D, bool HALF, uint ROW_GROUPS>
+kernel void gemma4_attention_prompt(device const half *query [[buffer(0)]],
                                     device const uchar *keys [[buffer(1)]],
                                     device const uchar *values [[buffer(2)]],
                                     device float *output [[buffer(3)]],
@@ -2305,17 +2316,23 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
                                     device float *carry [[buffer(9)]],
                                     uint2 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]],
-                                    uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
-    threadgroup float shared_scores[NAX_SIMD_GROUPS][32][16];
+                                    uint threadgroup_simd [[simdgroup_index_in_threadgroup]]) {
+    EXCHANGE_DECLARE(NAX_SIMD_GROUPS * ROW_GROUPS)
+    threadgroup float shared_scores[ROW_GROUPS][NAX_SIMD_GROUPS][32][16];
     // a threadgroup's tile: uniform over its groups, so every barrier below is reached by all of them
-    const uint first_token = group.y * 16;
-    if (first_token >= params.tokens) {
+    const uint tile_first = group.y * 16 * ROW_GROUPS;
+    if (tile_first >= params.tokens) {
         return;
     }
+    const uint row_group = threadgroup_simd / NAX_SIMD_GROUPS;
+    const uint first_token = tile_first + 16 * row_group;
+    // a row group past the pass's last row walks the barriers alone
+    const bool rows_here = first_token < params.tokens;
+    const Exchange exchange = EXCHANGE_FOR(threadgroup_simd);
+    // the SIMD group's place within its row group
+    const uint simd_group = threadgroup_simd % NAX_SIMD_GROUPS;
     constexpr uint OWN_GROUPS = D / 32 / NAX_SIMD_GROUPS;
     const uint own_first = simd_group * OWN_GROUPS;
-    const Exchange exchange = EXCHANGE_FOR(simd_group);
     const uint head = group.x;
     const uint qid = lane >> 2;
     const uint fm = (qid & 4) | ((lane >> 1) & 3);
@@ -2329,7 +2346,7 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     uint row_token[2];
     uint visible[2];
     uint low[2];
-    device const float *row_pointer[2];
+    device const half *row_pointer[2];
     #pragma unroll
     for (uint ri = 0; ri < 2; ++ri) {
         row_token[ri] = first_token + fm + 8 * ri;
@@ -2357,7 +2374,7 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
     float row_sum[2] = {0.0f, 0.0f};
     // **a part after the first resumes** what this lane stored at the part before it (`gemma4_prompt_carry`)
-    if (!(part.flags & PART_FIRST)) {
+    if (rows_here && !(part.flags & PART_FIRST)) {
         device const float *from = gemma4_prompt_carry<D>(carry, part, head, first_token, simd_group, lane);
         #pragma unroll
         for (uint ri = 0; ri < 2; ++ri) {
@@ -2378,18 +2395,23 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     const uint walk_first = max(
         gemma4_low(params.history + first_token + 1, reading.window) / CHUNK_POSITIONS * CHUNK_POSITIONS,
         part.chunk_begin);
-    const uint part_limit = min(own_limit, part.chunk_end);
-    for (uint pair_first = walk_first; pair_first < part_limit; pair_first += 2 * CHUNK_POSITIONS) {
+    const uint part_limit = rows_here ? min(own_limit, part.chunk_end) : 0;
+    // the threadgroup's walk: from its first row group's first chunk to its last row's end
+    const uint tile_walk_first = max(
+        gemma4_low(params.history + tile_first + 1, reading.window) / CHUNK_POSITIONS * CHUNK_POSITIONS,
+        part.chunk_begin);
+    const uint tile_limit = min(params.history + min(tile_first + 16 * ROW_GROUPS, params.tokens), part.chunk_end);
+    for (uint pair_first = tile_walk_first; pair_first < tile_limit; pair_first += 2 * CHUNK_POSITIONS) {
         // this group's sub-block of the pair: chunk simd_group / 2, sub-block simd_group % 2
         const uint job_chunk = pair_first + (simd_group >> 1) * CHUNK_POSITIONS;
-        if (job_chunk < part_limit) {
+        if (job_chunk >= walk_first && job_chunk < part_limit) {
             float s[16];
             chunk_score_block<D, decltype(rows), true, false, NoStage, true, PromptQuery>(
                 q_frag, rows, kv_head, job_chunk + 32 * (simd_group & 1), total_positions, low, visible, scale2, fm,
                 fn, exchange, s);
             #pragma unroll
             for (uint e = 0; e < 16; ++e) {
-                shared_scores[simd_group][lane][e] = s[e];
+                shared_scores[row_group][simd_group][lane][e] = s[e];
             }
         }
 #ifndef ATTENTION_PROBE_NO_BARRIERS
@@ -2400,12 +2422,15 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
             if (chunk_first >= part_limit) {
                 break;
             }
+            if (chunk_first < walk_first) {
+                continue;
+            }
             float s[2][16];
             #pragma unroll
             for (uint sb = 0; sb < 2; ++sb) {
                 #pragma unroll
                 for (uint e = 0; e < 16; ++e) {
-                    s[sb][e] = shared_scores[taken * 2 + sb][lane][e];
+                    s[sb][e] = shared_scores[row_group][taken * 2 + sb][lane][e];
                 }
             }
             half p[2][16];
@@ -2482,6 +2507,9 @@ kernel void gemma4_attention_prompt(device const float *query [[buffer(0)]],
     }
     // **a part before the last stores** its running maximum, sum and accumulation in place of the output
     if (!(part.flags & PART_LAST)) {
+        if (!rows_here) {
+            return;
+        }
         device float *to = gemma4_prompt_carry<D>(carry, part, head, first_token, simd_group, lane);
         #pragma unroll
         for (uint ri = 0; ri < 2; ++ri) {
@@ -2712,9 +2740,9 @@ kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
         device const uint *table [[buffer(4)]], constant ChunkParams &params [[buffer(5)]],          \
         constant Gemma4Reading &reading [[buffer(6)]], uint3 group [[threadgroup_position_in_grid]], \
         uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
-#define GEMMA4_ATTENTION_PROMPT(name, width, halves)                                                 \
-    template [[host_name(name)]] kernel void gemma4_attention_prompt<width, halves>(                 \
-        device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],             \
+#define GEMMA4_ATTENTION_PROMPT(name, width, halves, row_groups)                                     \
+    template [[host_name(name)]] kernel void gemma4_attention_prompt<width, halves, row_groups>(     \
+        device const half *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],              \
         device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]],                \
         device const uint *table [[buffer(4)]], constant PagedAttentionParams &params [[buffer(5)]], \
         constant Gemma4Reading &reading [[buffer(6)]], device half *half_output [[buffer(7)]],       \
@@ -2722,12 +2750,20 @@ kernel void gemma4_attention_combine(device const float *partials [[buffer(0)]],
         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],       \
         uint simd_group [[simdgroup_index_in_threadgroup]]);
 #define GEMMA4_ATTENTION_INSTANCES(width)                                                            \
-    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_" #width, width, false)                        \
-    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_f16_" #width, width, true)                     \
+    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_" #width, width, false, 1)                     \
+    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_f16_" #width, width, true, 1)                  \
     GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_" #width, width, false)                    \
     GEMMA4_ATTENTION_PARTIALS("gemma4_attention_partials_spread_" #width, width, true)
 GEMMA4_ATTENTION_INSTANCES(256)
 GEMMA4_ATTENTION_INSTANCES(512)
+// the walks of two row groups a threadgroup: the hand layout's alone (`ROW_GROUPS`)
+#if MATRIX_HAND_LAYOUT
+#define GEMMA4_ATTENTION_TWO_ROW_GROUPS(width)                                                       \
+    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_32_" #width, width, false, 2)                  \
+    GEMMA4_ATTENTION_PROMPT("gemma4_attention_prompt_32_f16_" #width, width, true, 2)
+GEMMA4_ATTENTION_TWO_ROW_GROUPS(256)
+GEMMA4_ATTENTION_TWO_ROW_GROUPS(512)
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // The DSpine drafter's block attention (TF-P02-104; `tenta_reference::dspine::block_attention` is
