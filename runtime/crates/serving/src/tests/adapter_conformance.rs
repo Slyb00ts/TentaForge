@@ -10131,6 +10131,9 @@ fn words_on_a_seat_of_a_ticketed_round_collect_it_first() {
 /// ABI 44 chained greedy steps on seats that cannot rewind: the host adopts the step in flight.
 mod chained_non_rewinding;
 
+/// ABI 44 chained greedy steps of a model whose steps read side rows (ABI 78): every call given its tokens.
+mod chained_side_rows;
+
 /// ABI 49 group 43 seat images through the adapter: export, import, a miss and a dry pool.
 mod seat_images;
 

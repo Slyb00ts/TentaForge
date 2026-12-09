@@ -32,24 +32,61 @@ pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option
     if model.recognised().family != tenta_core_types::ModelFamily::Qwen4Exp {
         return Ok(None);
     }
-    let bytes = model
-        .source()
-        .admitted_bytes()
-        .map_err(|error| refusal(format!("the admitted bytes' descriptor: {error}")))?;
-    side_rows_of_document(model.source().document(), bytes).map(Some)
+    let descriptor = || {
+        model
+            .source()
+            .admitted_bytes()
+            .map_err(|error| refusal(format!("the admitted bytes' descriptor: {error}")))
+    };
+    let document = model.source().document();
+    let side = side_rows_of_document(document, descriptor()?)?;
+    let (_, parts, rows) = table_of(document)?;
+    let spans: Vec<(u64, u64)> = parts
+        .iter()
+        .map(|(offset, bytes)| (*offset, *bytes as u64 * rows))
+        .collect();
+    let warm = descriptor()?;
+    // a thread the system will not start leaves the table cold: its rows are read as they are asked for, nothing else
+    let _ = std::thread::Builder::new()
+        .name("side-rows-warm".to_owned())
+        .spawn(move || warm_spans(&warm, &spans));
+    Ok(Some(side))
 }
 
-/// **The side rows of a `qwen4exp` document read from `bytes`**: the document's own hash buffers (`StreamTable`), the
-/// table's row encoding, width and parts (one tensor of a GGUF file; an MLX release's codes, scales and biases, a staged
-/// side row the three laid back to back), read in place by [`SIDE_ROW_READ_THREADS`] threads.
-///
-/// # Errors
-///
-/// A document whose table the reader or the hash refuses, or a table stored past the encoding's row size.
-pub fn side_rows_of_document(
-    document: &tenta_model_formats::GgufDocument,
-    bytes: impl PositionalRead + 'static,
-) -> ServingResult<NgramSideRows> {
+/// **The bytes a table warm-up reads at once**: large enough for the device's own read-ahead, small enough that a step's
+/// rows read beside it wait behind one read at most.
+pub const WARM_READ_BYTES: usize = 8 << 20;
+
+/// **Reads `spans` (offset, bytes) of `bytes` once, front to back**, so the system's file cache holds the n-gram table
+/// before steps ask for its rows (ADR-0013 amendment of 2026-12-09, a side-reading model's chain): a step's rows are a
+/// hash of its tokens, spread over the whole table, and each one the cache does not hold is a read of the disk on the
+/// step's critical path (Qwen4-35B-A3B on one AMD card, eight clients: 332 against 421 tokens a second in aggregate
+/// with the table evicted). Stops at the first read that fails; answers the bytes read.
+pub fn warm_spans(bytes: &dyn PositionalRead, spans: &[(u64, u64)]) -> u64 {
+    let mut buffer = vec![0_u8; WARM_READ_BYTES];
+    let mut read = 0_u64;
+    for &(offset, length) in spans {
+        let mut at = 0_u64;
+        while at < length {
+            let take = (length - at).min(WARM_READ_BYTES as u64) as usize;
+            let Some(window) = buffer.get_mut(..take) else {
+                return read;
+            };
+            if bytes.read_exact_at(window, offset + at).is_err() {
+                return read;
+            }
+            at += take as u64;
+            read += take as u64;
+        }
+    }
+    read
+}
+
+/// A table's gather, its parts (row-zero offset, bytes a row) and its rows.
+type TableOf = (NgramGather, Vec<(u64, usize)>, u64);
+
+/// The table's gather, its parts (row-zero offset, bytes a row) and its rows, of a `qwen4exp` document.
+fn table_of(document: &tenta_model_formats::GgufDocument) -> ServingResult<TableOf> {
     let (_, block) = crate::qwen4exp_artifact::qwen4exp_block(document)?;
     let StreamEncoding::Stored { table: tensor, .. } = &block.encoding else {
         return Err(refusal(
@@ -81,7 +118,22 @@ pub fn side_rows_of_document(
                 gather.row_bytes()
             ))
         })?;
-    let table = TableFile::in_parts(bytes, &parts, tensor.rows, SIDE_ROW_READ_THREADS);
+    Ok((gather, parts, tensor.rows))
+}
+
+/// **The side rows of a `qwen4exp` document read from `bytes`**: the document's own hash buffers (`StreamTable`), the
+/// table's row encoding, width and parts (one tensor of a GGUF file; an MLX release's codes, scales and biases, a staged
+/// side row the three laid back to back), read in place by [`SIDE_ROW_READ_THREADS`] threads.
+///
+/// # Errors
+///
+/// A document whose table the reader or the hash refuses, or a table stored past the encoding's row size.
+pub fn side_rows_of_document(
+    document: &tenta_model_formats::GgufDocument,
+    bytes: impl PositionalRead + 'static,
+) -> ServingResult<NgramSideRows> {
+    let (gather, parts, rows) = table_of(document)?;
+    let table = TableFile::in_parts(bytes, &parts, rows, SIDE_ROW_READ_THREADS);
     Ok(NgramSideRows::new(gather, Box::new(table)))
 }
 
@@ -89,6 +141,37 @@ pub fn side_rows_of_document(
 mod tests {
     use crate::execute::side_rows_offered;
     use tenta_device::plugin::groups::CapabilityPredicate;
+
+    /// **A table's warm-up reads every byte of its spans once, front to back** (the system's file cache then holds the
+    /// table), in reads no larger than [`super::WARM_READ_BYTES`].
+    ///
+    /// **Mutation caught.** A span's last partial read skipped; a read of the whole span at once.
+    #[test]
+    fn a_warm_up_reads_every_span_once() {
+        use std::sync::Mutex;
+        struct Recorded(Mutex<Vec<(u64, usize)>>);
+        impl tenta_ngram::PositionalRead for Recorded {
+            fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+                self.0.lock().expect("the record").push((at, into.len()));
+                Ok(())
+            }
+        }
+        let recorded = Recorded(Mutex::new(Vec::new()));
+        let chunk = super::WARM_READ_BYTES as u64;
+        let spans = [(100, 2 * chunk + 7), (10 * chunk, 5)];
+        assert_eq!(super::warm_spans(&recorded, &spans), 2 * chunk + 12);
+        let reads = recorded.0.into_inner().expect("the record");
+        let chunk = chunk as usize;
+        assert_eq!(
+            reads,
+            vec![
+                (100, chunk),
+                (100 + chunk as u64, chunk),
+                (100 + 2 * chunk as u64, 7),
+                (10 * chunk as u64, 5)
+            ]
+        );
+    }
 
     /// **A model whose device does not declare `step-side-rows` gets no payload** (ABI 78): no predicate, no bound
     /// model, or no admitted model, and the executor stages nothing before its step words.

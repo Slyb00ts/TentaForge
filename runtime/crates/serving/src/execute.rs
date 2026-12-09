@@ -4359,10 +4359,10 @@ impl AdapterModelStepExecutor {
             })
         });
         if built.side_rows.is_some() {
-            // **The host knows every token it stages**: no chained round (the device picks a step's token the host has
-            // not seen) and no speculation for such a model; a chunk run stages its chunks' rows as one payload and
+            // **The host knows every token it stages**: a chained round is given its tokens, each the pick the host has
+            // just collected ([`Self::side_chain_round`]), never one the device reads from the pass before; no sampled
+            // chain and no speculation for such a model; a chunk run stages its chunks' rows as one payload and
             // commits each seat's record through the chunks it wrote (`stage_run_side_rows`)
-            built.chained_offered = Some(false);
             built.chained_sampled_offered = Some(false);
             built.verify_offered = false;
         }
@@ -5604,6 +5604,265 @@ impl AdapterModelStepExecutor {
         }
     }
 
+    /// **One greedy round through the chain of a model whose steps read side rows** (ABI 44 beside ABI 78): every
+    /// call is given its tokens, since the host stages each row's side rows by its token. The live round (enqueued
+    /// by the word before, given the picks that word collected) is this round's steps: it is collected first; a seat
+    /// with no step in flight (one that has just left its prompt) is staged, enqueued and collected next, alone and
+    /// only with no live round (beside one the round is settled and runs the ordinary road); then the round after is
+    /// staged, every seat at its next position given the pick just collected, and enqueued before this returns, so
+    /// the device runs it while the host emits, streams and commits this one. Each stage's records are committed once
+    /// its call was enqueued: the device folds every step it was handed (a seat of such a model cannot rewind, and a
+    /// settled step is adopted, [`Self::settle_chain`]).
+    ///
+    /// The card idles between the live round's end and the next enqueue for the collect, the stage and the enqueue
+    /// alone; on the ordinary road it idled for the whole of the host's work between two words.
+    ///
+    /// `Ok(None)` is "not chained, nothing moved", as [`Self::chain_round`] answers it.
+    fn side_chain_round(&mut self, steps: &[BatchedStep]) -> ServingResult<Option<Vec<ChainPick>>> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Source {
+            Live(usize),
+            Adopted(RowPick),
+            Fresh,
+        }
+        let Some(first) = steps.first() else {
+            return Ok(None);
+        };
+        let seat = self.seat_context(first.slot)?;
+        let started = std::time::Instant::now();
+        let live = self.chained.take();
+        let mut taken: Vec<Source> = Vec::with_capacity(steps.len());
+        for step in steps {
+            let found = live.as_ref().and_then(|live| {
+                live.entries
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| entry.slot == step.slot)
+            });
+            let source = match found {
+                Some((index, entry))
+                    if entry.token == step.token
+                        && entry.position == step.position
+                        && entry.token != GreedyPickRepr::NONE_TOKEN
+                        && !entry.sampled =>
+                {
+                    Some(Source::Live(index))
+                }
+                Some(_) => None,
+                None => match self.prepared.adopted_for(step) {
+                    Some(pick) if pick.token != GreedyPickRepr::NONE_TOKEN => {
+                        Some(Source::Adopted(pick))
+                    }
+                    Some(_) => None,
+                    None => Some(Source::Fresh),
+                },
+            };
+            // a seat the live round ran elsewhere, or a fresh seat beside a live round: settled, the ordinary road
+            let Some(source) = source.filter(|source| *source != Source::Fresh || live.is_none())
+            else {
+                self.chained = live;
+                self.settle_chain(RewindingSettle::CutBack);
+                return Ok(None);
+            };
+            taken.push(source);
+        }
+        let subject = "dispatching a batched decode";
+        // the live round: this round's steps, in flight since the word before
+        let live_picks = match &live {
+            Some(live) => {
+                let collected = self.collect_chained(
+                    live.ticket,
+                    &Self::entry_draws(&live.entries),
+                    &|index: usize| {
+                        live.entries
+                            .get(index)
+                            .map_or((u32::MAX, u64::MAX), |entry| {
+                                (entry.slot.get(), entry.position)
+                            })
+                    },
+                );
+                match collected {
+                    Ok(picks) if picks.len() == live.entries.len() => picks,
+                    answered => {
+                        let refused = match answered {
+                            Err(refusal) => self.plugin_step_refusal(subject, &refusal),
+                            Ok(_) => self.step_refusal(
+                                subject,
+                                "answered no pick for a step it was given".to_owned(),
+                            ),
+                        };
+                        let seats: Vec<RequestSlotId> = steps
+                            .iter()
+                            .map(|step| step.slot)
+                            .chain(live.entries.iter().map(|entry| entry.slot))
+                            .collect();
+                        self.poison_entries(
+                            seats.iter().copied(),
+                            "a chained round the backend refused part-way",
+                        );
+                        for slot in &seats {
+                            self.forget_slot(*slot);
+                        }
+                        self.give_up_a_cut_words_seats(seats, &refused);
+                        return Err(refused);
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        // the fresh seats (no live round): staged, enqueued given their tokens and collected now
+        let fresh: Vec<&BatchedStep> = steps
+            .iter()
+            .zip(&taken)
+            .filter(|(_, source)| **source == Source::Fresh)
+            .map(|(step, _)| step)
+            .collect();
+        let fresh_picks = if fresh.is_empty() {
+            Vec::new()
+        } else {
+            let keys: Vec<tenta_device::plugin::repr::SideRowKey> = fresh
+                .iter()
+                .map(|step| tenta_device::plugin::repr::SideRowKey {
+                    slot: step.slot.get(),
+                    token: step.token,
+                    position: step.position,
+                })
+                .collect();
+            let side = self.stage_side_keys(&keys)?;
+            let calls: Vec<ChainedStepRepr> = fresh
+                .iter()
+                .map(|step| chained_step(step, CHAINED_TOKEN_GIVEN, step.token, 0))
+                .collect();
+            let no_draws = vec![false; calls.len()];
+            // declined with no effect: nothing is in flight and the adopted picks are still held
+            let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &no_draws)? else {
+                return Ok(None);
+            };
+            self.commit_side_rows(side);
+            match self.collect_chained(ticket, &no_draws, &|index: usize| {
+                fresh.get(index).map_or((u32::MAX, u64::MAX), |step| {
+                    (step.slot.get(), step.position)
+                })
+            }) {
+                Ok(picks) if picks.len() == fresh.len() => picks,
+                answered => {
+                    let refused = match answered {
+                        Err(refusal) => self.plugin_step_refusal(subject, &refusal),
+                        Ok(_) => self.step_refusal(
+                            subject,
+                            "answered no pick for a step it was given".to_owned(),
+                        ),
+                    };
+                    self.poison_entries(
+                        steps.iter().map(|step| step.slot),
+                        "a chained round the backend refused part-way",
+                    );
+                    for step in steps {
+                        self.forget_slot(step.slot);
+                    }
+                    self.give_up_a_cut_words_seats(steps.iter().map(|step| step.slot), &refused);
+                    return Err(refused);
+                }
+            }
+        };
+        let mut picks: Vec<ChainPick> = Vec::with_capacity(steps.len());
+        let mut next_fresh = fresh_picks.iter();
+        for source in &taken {
+            let pick = match source {
+                Source::Live(index) => live_picks.get(*index).copied(),
+                Source::Adopted(pick) => Some(ChainPick::Greedy(*pick)),
+                Source::Fresh => next_fresh.next().copied(),
+            };
+            let Some(pick) = pick else {
+                self.poison_entries(
+                    steps.iter().map(|step| step.slot),
+                    "a chained round the backend refused part-way",
+                );
+                return Err(self.step_refusal(
+                    subject,
+                    "answered no pick for a step it was given".to_owned(),
+                ));
+            };
+            picks.push(pick);
+        }
+        for (step, source) in steps.iter().zip(&taken) {
+            if matches!(source, Source::Adopted(_)) {
+                self.prepared.consume_adopted(step);
+            }
+        }
+        // the live round's seats this round does not offer: adopted where they cannot rewind, cut back otherwise
+        if let Some(live) = &live {
+            let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<RowPick>) = live
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !taken.contains(&Source::Live(*index)))
+                .map(|(index, entry)| {
+                    (
+                        *entry,
+                        live_picks.get(index).map_or(
+                            RowPick {
+                                token: GreedyPickRepr::NONE_TOKEN,
+                                candidates: 0,
+                                value: f32::NAN,
+                            },
+                            adopted_pick,
+                        ),
+                    )
+                })
+                .unzip();
+            if self.rewinds {
+                self.rewind_entries(&orphans);
+            } else {
+                self.adopt_entries(&orphans, &orphan_picks);
+            }
+        }
+        // the round after: each seat whose pick is a token, at its next position, given that pick
+        let after: Vec<(&BatchedStep, u32)> = steps
+            .iter()
+            .zip(&picks)
+            .map(|(step, pick)| (step, pick.token()))
+            .filter(|(_, token)| *token != GreedyPickRepr::NONE_TOKEN)
+            .collect();
+        if !after.is_empty() {
+            let keys: Vec<tenta_device::plugin::repr::SideRowKey> = after
+                .iter()
+                .map(|(step, token)| tenta_device::plugin::repr::SideRowKey {
+                    slot: step.slot.get(),
+                    token: *token,
+                    position: step.position + 1,
+                })
+                .collect();
+            let side = self.stage_side_keys(&keys)?;
+            let calls: Vec<ChainedStepRepr> = after
+                .iter()
+                .map(|(step, token)| chained_step(step, CHAINED_TOKEN_GIVEN, *token, 1))
+                .collect();
+            let no_draws = vec![false; calls.len()];
+            // declined: nothing is in flight, and the next round runs its steps as fresh ones
+            if let Some(ticket) = self.enqueue_chained_call(&seat, &calls, &no_draws)? {
+                self.commit_side_rows(side);
+                self.chained = Some(ChainLive {
+                    ticket,
+                    entries: after
+                        .iter()
+                        .map(|(step, token)| ChainEntry {
+                            slot: step.slot,
+                            position: step.position + 1,
+                            token: *token,
+                            sampled: false,
+                        })
+                        .collect(),
+                });
+            }
+        }
+        self.record_cost(false, steps.len(), steps.len(), started);
+        for step in steps {
+            self.forget_slot(step.slot);
+        }
+        Ok(Some(picks))
+    }
+
     /// **One greedy round through the chain** (ABI 44): the seats the live round already runs for
     /// (same seat, token and position) are taken from it, the seats whose step a settled round
     /// adopted (a seat that cannot rewind, [`Self::settle_chain`]) are answered by the adopted pick,
@@ -5627,6 +5886,9 @@ impl AdapterModelStepExecutor {
             Adopted(RowPick),
             /// A ticket of its own, given the step's token.
             Fresh,
+        }
+        if self.side_rows.is_some() {
+            return self.side_chain_round(steps);
         }
         let Some(first) = steps.first() else {
             return Ok(None);
@@ -6459,6 +6721,33 @@ impl AdapterModelStepExecutor {
     #[cfg(test)]
     pub(crate) fn set_chained_greedy(&mut self, on: bool) {
         self.chained_greedy = on;
+    }
+
+    /// Hands the executor side rows to stage (ABI 78), which an executor built without an admitted model cannot read
+    /// from a file: the rules the bind applies to such a model follow (no sampled chain, no speculation).
+    #[cfg(test)]
+    pub(crate) fn set_side_rows_for_test(
+        &mut self,
+        side: tenta_pool_runtime::side_rows::NgramSideRows,
+    ) {
+        self.side_rows = Some(Ok(side));
+        self.chained_sampled_offered = Some(false);
+        self.verify_offered = false;
+    }
+
+    /// The model handle of the workspace the executor stages side rows on.
+    #[cfg(test)]
+    pub(crate) fn workspace_model_for_test(&self) -> ModelHandle {
+        self.workspace_seat_context().expect("the workspace").model
+    }
+
+    /// Where the host's n-gram record of `slot` stands (ABI 78): the next position it stages.
+    #[cfg(test)]
+    pub(crate) fn side_record_next(&self, slot: RequestSlotId) -> Option<u64> {
+        match self.side_rows.as_ref() {
+            Some(Ok(side)) => side.history(slot.get()).map(|history| history.next),
+            _ => None,
+        }
     }
 
     /// [`ModelStepExecutor::verify_run`] and [`ModelStepExecutor::verify_run_greedy`]: `picks`
@@ -7735,6 +8024,22 @@ impl AdapterModelStepExecutor {
         &mut self,
         steps: &[BatchedStepRepr],
     ) -> ServingResult<Option<tenta_pool_runtime::side_rows::PendingHistories>> {
+        let keys: Vec<tenta_device::plugin::repr::SideRowKey> = steps
+            .iter()
+            .map(|step| tenta_device::plugin::repr::SideRowKey {
+                slot: step.slot,
+                token: step.token,
+                position: step.position,
+            })
+            .collect();
+        self.stage_side_keys(&keys)
+    }
+
+    /// [`Self::stage_side_rows`] of rows named by their keys: a chained call's steps ([`Self::side_chain_round`]).
+    fn stage_side_keys(
+        &mut self,
+        keys: &[tenta_device::plugin::repr::SideRowKey],
+    ) -> ServingResult<Option<tenta_pool_runtime::side_rows::PendingHistories>> {
         const SUBJECT: &str = "staging a step's side rows";
         let staged = match self.side_rows.as_mut() {
             None => return Ok(None),
@@ -7745,15 +8050,7 @@ impl AdapterModelStepExecutor {
                 });
             }
             Some(Ok(side)) => {
-                let keys: Vec<tenta_device::plugin::repr::SideRowKey> = steps
-                    .iter()
-                    .map(|step| tenta_device::plugin::repr::SideRowKey {
-                        slot: step.slot,
-                        token: step.token,
-                        position: step.position,
-                    })
-                    .collect();
-                side.stage(&keys)
+                side.stage(keys)
                     .map_err(|refusal| ServingRefusal::ExecutorRefused {
                         subject: SUBJECT,
                         reason: refusal.to_string(),
