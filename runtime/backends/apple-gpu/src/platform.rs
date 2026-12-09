@@ -932,6 +932,30 @@ mod imp {
                     streaming,
                 )
                 .map(|engine| Self::Hybrid(Box::new(engine))),
+                // **the routed-stream image's plan is admitted, its pass not yet written** (TF-P02-140 phase 3,
+                // slice 1): what the program refuses is refused by name before anything is allocated, then the cut
+                tenta_execution_artifact::STREAM_SCHEDULE_CLASS => {
+                    if streaming.is_some_and(tenta_pool_runtime::weights::WeightPlan::streams) {
+                        return Err(crate::refusal::AppleRefusal::StreamedEngine(
+                            crate::stream_program::STREAMED_STREAM_PROGRAM,
+                        ));
+                    }
+                    if seats.cache != crate::placement::CacheKind::Half {
+                        return Err(crate::refusal::AppleRefusal::PrecisionRefused(
+                            crate::stream_program::STREAM_FP8_CACHE_REFUSED.to_owned(),
+                        ));
+                    }
+                    crate::stream_program::stream_program_plan(
+                        metadata,
+                        &crate::stream_program::MetalProducts {
+                            stride: crate::engine::kernel_block_bytes,
+                            format: crate::engine::format_of,
+                        },
+                    )?;
+                    Err(crate::refusal::AppleRefusal::NotComputed(
+                        crate::stream_program::STREAM_PASS_NOT_WRITTEN.to_owned(),
+                    ))
+                }
                 other => Err(crate::refusal::AppleRefusal::NotComputed(format!(
                     "no Metal engine runs schedule class {other}"
                 ))),

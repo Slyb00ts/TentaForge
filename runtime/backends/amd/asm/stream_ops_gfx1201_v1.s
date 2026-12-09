@@ -16,6 +16,8 @@
         // s46 the slices SiLU's `a` and the write's `b` are summed over (zero or one: none), s47 the
         // elements between two slices
         s_load_dwordx2 s[46:47], s[0:1], 0x58
+        // s50: the half form is the products' tile (several rows) rather than one row's flat half
+        s_load_dword s50, s[0:1], 0x60
         s_wait_kmcnt 0x0
         s_mov_b32 s26, ttmp9
         s_mul_hi_u32 s27, s26, s16
@@ -92,6 +94,34 @@
         global_store_dword v9, v4, s[4:5]
         s_cmp_eq_u64 s[44:45], 0
         s_cbranch_scc1 .Lo_silu_half
+        s_cmp_eq_u32 s50, 0
+        s_cbranch_scc1 .Lo_silu_half_flat
+        s_lshr_b32 s52, s27, 4
+        s_mul_i32 s52, s52, s13
+        s_lshl_b32 s52, s52, 5
+        s_and_b32 s53, s27, 15
+        s_lshl_b32 s53, s53, 4
+        s_add_u32 s52, s52, s53
+        v_cvt_f16_f32 v24, v4
+        v_lshrrev_b32 v25, 7, v1
+        v_lshlrev_b32 v25, 12, v25
+        v_bfe_u32 v26, v1, 4, 3
+        v_lshl_add_u32 v25, v26, 9, v25
+        v_bfe_u32 v26, v1, 3, 1
+        v_lshl_add_u32 v25, v26, 8, v25
+        v_and_b32 v26, 1, v1
+        v_lshlrev_b32 v26, 1, v26
+        v_bfe_u32 v27, v1, 1, 1
+        v_and_b32 v28, 4, v1
+        v_or_b32 v26, v26, v27
+        v_or_b32 v26, v26, v28
+        v_lshl_add_u32 v25, v26, 1, v25
+        v_add_u32 v25, s52, v25
+        global_store_short v25, v24, s[44:45]
+        s_branch .Lo_silu_half
+.Lo_silu_half_flat:
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_silu_half_flat_done
         v_cvt_f16_f32 v24, v4
         v_and_b32 v25, 1, v2
         v_lshlrev_b32 v25, 1, v25
@@ -100,6 +130,7 @@
         v_or3_b32 v27, v27, v25, v26
         v_lshlrev_b32 v27, 1, v27
         global_store_short v27, v24, s[44:45]
+.Lo_silu_half_flat_done:
 .Lo_silu_half:
         s_branch .Lo_end
 .Lo_mix:
@@ -180,6 +211,34 @@
         global_store_dword v9, v7, s[4:5]
         s_cmp_eq_u64 s[44:45], 0
         s_cbranch_scc1 .Lo_mix_half
+        s_cmp_eq_u32 s50, 0
+        s_cbranch_scc1 .Lo_mix_half_flat
+        s_lshr_b32 s52, s27, 4
+        s_mul_i32 s52, s52, s13
+        s_lshl_b32 s52, s52, 5
+        s_and_b32 s53, s27, 15
+        s_lshl_b32 s53, s53, 4
+        s_add_u32 s52, s52, s53
+        v_cvt_f16_f32 v24, v7
+        v_lshrrev_b32 v25, 7, v1
+        v_lshlrev_b32 v25, 12, v25
+        v_bfe_u32 v26, v1, 4, 3
+        v_lshl_add_u32 v25, v26, 9, v25
+        v_bfe_u32 v26, v1, 3, 1
+        v_lshl_add_u32 v25, v26, 8, v25
+        v_and_b32 v26, 1, v1
+        v_lshlrev_b32 v26, 1, v26
+        v_bfe_u32 v27, v1, 1, 1
+        v_and_b32 v28, 4, v1
+        v_or_b32 v26, v26, v27
+        v_or_b32 v26, v26, v28
+        v_lshl_add_u32 v25, v26, 1, v25
+        v_add_u32 v25, s52, v25
+        global_store_short v25, v24, s[44:45]
+        s_branch .Lo_mix_half
+.Lo_mix_half_flat:
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_mix_half_flat_done
         v_cvt_f16_f32 v24, v7
         v_and_b32 v25, 1, v2
         v_lshlrev_b32 v25, 1, v25
@@ -188,6 +247,7 @@
         v_or3_b32 v27, v27, v25, v26
         v_lshlrev_b32 v27, 1, v27
         global_store_short v27, v24, s[44:45]
+.Lo_mix_half_flat_done:
 .Lo_mix_half:
         s_branch .Lo_end
 .Lo_write:
@@ -467,14 +527,42 @@
         v_mul_f32 v4, v4, v11
         v_add_u32 v2, s34, v1
         s_cmp_eq_u64 s[44:45], 0
-        s_cbranch_scc0 .Lo_silu_mul_flat
-        // several rows: the f32 rows, which the pass's own conversion turns into the tile its products read
+        s_cbranch_scc0 .Lo_silu_mul_half_form
+        // no half form named: the f32 rows, which the pass's own conversion turns into the tile its products read
         v_lshlrev_b32 v9, 2, v2
         global_store_dword v9, v4, s[4:5]
         s_branch .Lo_end
-.Lo_silu_mul_flat:
+.Lo_silu_mul_half_form:
         s_cmp_eq_u64 s[44:45], 0
         s_cbranch_scc1 .Lo_silu_mul_half
+        s_cmp_eq_u32 s50, 0
+        s_cbranch_scc1 .Lo_silu_mul_half_flat
+        s_lshr_b32 s52, s27, 4
+        s_mul_i32 s52, s52, s13
+        s_lshl_b32 s52, s52, 5
+        s_and_b32 s53, s27, 15
+        s_lshl_b32 s53, s53, 4
+        s_add_u32 s52, s52, s53
+        v_cvt_f16_f32 v24, v4
+        v_lshrrev_b32 v25, 7, v1
+        v_lshlrev_b32 v25, 12, v25
+        v_bfe_u32 v26, v1, 4, 3
+        v_lshl_add_u32 v25, v26, 9, v25
+        v_bfe_u32 v26, v1, 3, 1
+        v_lshl_add_u32 v25, v26, 8, v25
+        v_and_b32 v26, 1, v1
+        v_lshlrev_b32 v26, 1, v26
+        v_bfe_u32 v27, v1, 1, 1
+        v_and_b32 v28, 4, v1
+        v_or_b32 v26, v26, v27
+        v_or_b32 v26, v26, v28
+        v_lshl_add_u32 v25, v26, 1, v25
+        v_add_u32 v25, s52, v25
+        global_store_short v25, v24, s[44:45]
+        s_branch .Lo_silu_mul_half
+.Lo_silu_mul_half_flat:
+        s_cmp_eq_u64 s[44:45], 0
+        s_cbranch_scc1 .Lo_silu_mul_half_flat_done
         v_cvt_f16_f32 v24, v4
         v_and_b32 v25, 1, v2
         v_lshlrev_b32 v25, 1, v25
@@ -483,6 +571,7 @@
         v_or3_b32 v27, v27, v25, v26
         v_lshlrev_b32 v27, 1, v27
         global_store_short v27, v24, s[44:45]
+.Lo_silu_mul_half_flat_done:
 .Lo_silu_mul_half:
         s_branch .Lo_end
 .Lo_add:

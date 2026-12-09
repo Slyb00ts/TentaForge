@@ -493,8 +493,6 @@ pub(super) struct ReadAt<'a> {
     pub(super) down: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
     /// The same of the `up` product.
     pub(super) up: &'a dyn Fn(u64, u64) -> Vec<Dispatch>,
-    /// `(output, input, width) -> dispatch`: the half form of `width`-wide rows in the pass's layout.
-    pub(super) half: &'a dyn Fn(u64, u64, usize) -> Dispatch,
 }
 
 fn refused(error: io::Error) -> io::Error {
@@ -612,9 +610,10 @@ fn read_folding(
         group: l.hidden,
     };
     let mut plan = Vec::with_capacity(9);
-    // **One norm writes the normed rows, their quarter and, for one row, the quarter's half form** (the read was two
-    // norms, the second over the gains times a quarter, and a conversion): `(x · r) · w · 0.25` is the second norm's
-    // `(x · r) · (w / 4)` bit for bit, a power of two's product being exact
+    // **One norm writes the normed rows, their quarter and the quarter's half form** (the read was two norms, the
+    // second over the gains times a quarter, and a conversion): `(x · r) · w · 0.25` is the second norm's
+    // `(x · r) · (w / 4)` bit for bit, a power of two's product being exact. One row's half form is the single-token
+    // products' flat order, several rows' the products' tile (`PrefillHalf`'s layout, its conversion gone)
     let flat = count == 1;
     plan.push(
         norm(
@@ -630,7 +629,8 @@ fn read_folding(
             epsilon,
             Some(Quartered {
                 rows: scratch.at(l.quarter),
-                half: flat.then(|| scratch.at(l.half)),
+                half: Some(scratch.at(l.half)),
+                tile: !flat,
             }),
         )
         .and_then(|dispatch| match before {
@@ -648,13 +648,6 @@ fn read_folding(
         .and_then(|dispatch| dispatch.mixed())
         .map_err(refused)?,
     );
-    if !flat {
-        plan.push((at.half)(
-            scratch.at(l.half),
-            scratch.at(l.quarter),
-            l.width,
-        ));
-    }
     let counters = scratch.at(l.fold) + (at.read * l.fold_words * 4) as u64;
     let up_counters = counters + (l.rank.div_ceil(FOLD_GROUP_ROWS) * 4) as u64;
     let mut down = (at.down)(scratch.at(l.half), scratch.at(l.mix));
@@ -691,15 +684,12 @@ fn read_folding(
                 if flat {
                     dispatch.with_flat_half(scratch.at(l.low_half))
                 } else {
-                    dispatch
+                    dispatch.with_tile_half(scratch.at(l.low_half))
                 }
             })
             .and_then(|dispatch| dispatch.mixed())
             .map_err(refused)?,
         );
-    }
-    if !flat {
-        plan.push((at.half)(scratch.at(l.low_half), scratch.at(l.low), l.rank));
     }
     // the `up` product's output lands over the quarter rows, which nothing reads past the half form above
     let mut up = (at.up)(scratch.at(l.low_half), scratch.at(l.quarter));
@@ -743,15 +733,13 @@ fn read_folding(
         )
         .map(|dispatch| match x_half {
             Some(half) if flat => dispatch.with_flat_half(half),
-            _ => dispatch,
+            Some(half) => dispatch.with_tile_half(half),
+            None => dispatch,
         })
         .and_then(|dispatch| dispatch.mixed())
         .map_err(refused)?,
     );
-    // `x`'s half form for the block's products: written by the mix for one row
-    if let Some(half) = x_half.filter(|_| !flat) {
-        plan.push((at.half)(half, x, l.hidden));
-    }
+    // `x`'s half form for the block's products: written by the mix, one row's flat or several rows' tile
     Ok(plan)
 }
 
@@ -816,8 +804,8 @@ pub(super) fn broadcast(scratch: &StreamScratch, count: usize, rows: u64) -> io:
 }
 
 /// **The shared expert's gated activation**: `silu(gate) · up` of `count` rows `width` wide, each operand summed over its
-/// `slices` planes `slice` elements apart, into `out`'s `f32` rows, which the pass converts into the tile its products
-/// read, or a single row's half form in the order the single-token product reads.
+/// `slices` planes `slice` elements apart, as the half form at `out` its product reads: a single row's in the
+/// single-token product's order, several rows' in the products' sixteen-token tile (`PrefillHalf`'s layout).
 pub(super) fn silu_mul(
     count: usize,
     width: usize,
@@ -842,7 +830,7 @@ pub(super) fn silu_mul(
         let dispatch = if count == 1 {
             dispatch.with_flat_half(out)
         } else {
-            dispatch
+            dispatch.with_tile_half(out)
         };
         dispatch.mixed()
     })

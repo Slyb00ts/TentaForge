@@ -63,8 +63,8 @@ pub const OP_WRITE_EXCHANGE_F32: u32 = 9;
 /// addition after it in one launch, the same bits.
 pub const OP_GATE_ADD: u32 = 11;
 /// The gated activation, `silu(a) · c`, `a` and `c` each summed over the slices of their cut contractions in ascending
-/// order: a single row's half form in `half_flat`'s order where `0x50` names it, else `out`'s `f32` rows, which the
-/// pass converts into the tile its products read (a batched step's products read no half rows).
+/// order: its half form where `0x50` names it (one row's in `half_flat`'s order, or several rows' in the products' tile
+/// under [`TILE_HALF_ARGUMENT`]), else `out`'s `f32` rows, which the pass converts into the tile its products read.
 pub const OP_SILU_MUL: u32 = 12;
 /// The copy, `out = a`: a pass's rows staged between host pages and the card's memory in whole
 /// coalesced rows (the n-gram rows read once, a partial written once).
@@ -422,6 +422,75 @@ pub(crate) fn store_half_flat(out: &mut Source, value: u32, index: u32, base: u3
     out.label(skip);
 }
 
+/// **Where the elementwise family reads whether its half form is the products' tile** (`0x60`, nonzero: a pass of
+/// several rows, the half written into `PrefillHalf`'s sixteen-token tile at `0x50`, its conversion gone; zero: one
+/// row's flat half).
+pub const TILE_HALF_ARGUMENT: usize = 0x60;
+
+/// **Where the norm reads whether its quarter's half form is the products' tile** (`0x80`), as
+/// [`TILE_HALF_ARGUMENT`].
+pub const NORM_TILE_HALF_ARGUMENT: usize = 0x80;
+
+/// **The half form of one element in the products' sixteen-token tile**, `PrefillHalf`'s layout bit for bit: `v{value}`
+/// of row `s{row}` at column `v{column}` of rows `s{width}` wide, into `s[{base}:{base}+1]`. Token group `g = row / 16`
+/// takes `32 · width` bytes; inside it, a contraction step of 128 columns 4096 bytes, its eight runs of sixteen columns
+/// 512 bytes each, a lane `token + 16 · (which eight)` sixteen bytes, and the eight halves of a lane in
+/// `0, 2, 1, 3, 4, 6, 5, 7` order (the flat pack's swaps). Takes `v{v}..v{v}+4` and `s{s}`, `s{s}+1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_half_tile(
+    out: &mut Source,
+    value: u32,
+    column: u32,
+    row: u32,
+    width: u32,
+    base: u32,
+    v: u32,
+    s: u32,
+) {
+    let (s0, s1) = (s, s + 1);
+    let [h, a, b, c, d] = [v, v + 1, v + 2, v + 3, v + 4];
+    out.line(&format!("s_lshr_b32 s{s0}, s{row}, 4"));
+    out.line(&format!("s_mul_i32 s{s0}, s{s0}, s{width}"));
+    out.line(&format!("s_lshl_b32 s{s0}, s{s0}, 5"));
+    out.line(&format!("s_and_b32 s{s1}, s{row}, 15"));
+    out.line(&format!("s_lshl_b32 s{s1}, s{s1}, 4"));
+    out.line(&format!("s_add_u32 s{s0}, s{s0}, s{s1}"));
+    out.line(&format!("v_cvt_f16_f32 v{h}, v{value}"));
+    out.line(&format!("v_lshrrev_b32 v{a}, 7, v{column}"));
+    out.line(&format!("v_lshlrev_b32 v{a}, 12, v{a}"));
+    out.line(&format!("v_bfe_u32 v{b}, v{column}, 4, 3"));
+    out.line(&format!("v_lshl_add_u32 v{a}, v{b}, 9, v{a}"));
+    out.line(&format!("v_bfe_u32 v{b}, v{column}, 3, 1"));
+    out.line(&format!("v_lshl_add_u32 v{a}, v{b}, 8, v{a}"));
+    out.line(&format!("v_and_b32 v{b}, 1, v{column}"));
+    out.line(&format!("v_lshlrev_b32 v{b}, 1, v{b}"));
+    out.line(&format!("v_bfe_u32 v{c}, v{column}, 1, 1"));
+    out.line(&format!("v_and_b32 v{d}, 4, v{column}"));
+    out.line(&format!("v_or_b32 v{b}, v{b}, v{c}"));
+    out.line(&format!("v_or_b32 v{b}, v{b}, v{d}"));
+    out.line(&format!("v_lshl_add_u32 v{a}, v{b}, 1, v{a}"));
+    out.line(&format!("v_add_u32 v{a}, s{s0}, v{a}"));
+    out.line(&format!(
+        "global_store_short v{a}, v{h}, s[{base}:{}]",
+        base + 1
+    ));
+}
+
+/// **The elementwise family's half form of `v{value}`** where `0x50` names one: the tile ([`store_half_tile`], row
+/// `s27`, column `v1`, width `s13`) where [`TILE_HALF_ARGUMENT`] is set, else one row's flat half at element `v2`.
+fn store_ops_half(out: &mut Source, value: u32, skip: &str) {
+    out.line("s_cmp_eq_u64 s[44:45], 0");
+    out.line(&format!("s_cbranch_scc1 {skip}"));
+    out.line("s_cmp_eq_u32 s50, 0");
+    out.line(&format!("s_cbranch_scc1 {skip}_flat"));
+    // the flat form's temporaries and v28: the program's thirty-two registers
+    store_half_tile(out, value, 1, 27, 13, 44, 24, 52);
+    out.line(&format!("s_branch {skip}"));
+    out.label(&format!("{skip}_flat"));
+    store_half_flat(out, value, 2, 44, &format!("{skip}_flat_done"));
+    out.label(skip);
+}
+
 /// **A grouped root-mean-square norm**: for row `r` and group `g` of `group` elements,
 /// `out = x · (1 / sqrt(mean(x²) + eps)) · w`, the weight `w` indexed by the element within its
 /// group and, when `weight groups` is not one, by the group too (a four-branch stream's own gains).
@@ -430,7 +499,8 @@ pub(crate) fn store_half_flat(out: &mut Source, value: u32, index: u32, base: u3
 /// strides, `out`'s row and group strides (elements), the weight groups (1 or `groups`), `eps`,
 /// `1 / group`, the magic of `groups`, then at `0x40` the quarter rows (`out · 0.25` at `out`'s place, exact: the
 /// routed stream's read scales its products' input by a quarter) or zero, and at `0x48` their half form for a
-/// single-token product (one row, `half_flat`'s order) or zero. A group is at most [`NORM_MOST_GROUP`] elements.
+/// single-token product (one row, `half_flat`'s order; under [`NORM_TILE_HALF_ARGUMENT`] several rows' in the products'
+/// sixteen-token tile) or zero. A group is at most [`NORM_MOST_GROUP`] elements.
 #[must_use]
 pub fn norm() -> String {
     let mut out = Source::new(
@@ -461,6 +531,10 @@ pub fn norm() -> String {
     out.line(&format!(
         "s_load_dwordx2 s[50:51], s[0:1], {:#x}",
         NORM_WRITE_ARGUMENT + 0x24
+    ));
+    out.comment("s56: the quarter's half form is the products' tile (several rows) rather than one row's flat half");
+    out.line(&format!(
+        "s_load_dword s56, s[0:1], {NORM_TILE_HALF_ARGUMENT:#x}"
     ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s20, ttmp9");
@@ -614,6 +688,16 @@ pub fn norm() -> String {
         out.line("v_mul_f32 v23, 0.25, v5");
         out.line("global_store_dword v22, v23, s[32:33]");
         out.line("v_lshrrev_b32 v28, 2, v22");
+        out.line("s_cmp_eq_u64 s[34:35], 0");
+        out.line(&format!("s_cbranch_scc1 .Ln_stored{i}"));
+        out.line("s_cmp_eq_u32 s56, 0");
+        out.line(&format!("s_cbranch_scc1 .Ln_flat{i}"));
+        out.comment("the tile: row s21, its column the element less the row's start (s21 * s14), rows s14 wide");
+        out.line("s_mul_i32 s57, s21, s14");
+        out.line("v_subrev_nc_u32 v29, s57, v28");
+        store_half_tile(out, 23, 29, 21, 14, 34, 30, 58);
+        out.line(&format!("s_branch .Ln_stored{i}"));
+        out.label(&format!(".Ln_flat{i}"));
         store_half_flat(out, 23, 28, 34, &format!(".Ln_half_stored{i}"));
         out.label(&format!(".Ln_stored{i}"));
     });
@@ -658,7 +742,8 @@ fn round_bf16(out: &mut Source, result: u32, value: u32) {
 ///
 /// Kernel arguments: `out`, `a`, `b`, `c`, the operation, `width`, `rows`, `ceil(width / 256)`, its
 /// magic, the row strides of `a`, `b`, `out` and `c` (elements), `p0`, `p1`, `p2`, then at `0x50` where SiLU and the
-/// mix also write a single row's half form for the single-token products (`half_flat`'s order), or zero.
+/// mix also write their half form, or zero: one row's for the single-token products (`half_flat`'s order), or under
+/// [`TILE_HALF_ARGUMENT`] several rows' in the products' sixteen-token tile ([`store_half_tile`]).
 #[must_use]
 pub fn ops() -> String {
     let mut out = Source::new(
@@ -677,6 +762,12 @@ pub fn ops() -> String {
     out.comment("elements between two slices");
     out.line(&format!(
         "s_load_dwordx2 s[46:47], s[0:1], {SLICES_ARGUMENT:#x}"
+    ));
+    out.comment(
+        "s50: the half form is the products' tile (several rows) rather than one row's flat half",
+    );
+    out.line(&format!(
+        "s_load_dword s50, s[0:1], {TILE_HALF_ARGUMENT:#x}"
     ));
     out.line("s_wait_kmcnt 0x0");
     out.line("s_mov_b32 s26, ttmp9");
@@ -732,7 +823,7 @@ pub fn ops() -> String {
     out.line("v_add_u32 v2, s34, v1");
     out.line("v_lshlrev_b32 v9, 2, v2");
     out.line("global_store_dword v9, v4, s[4:5]");
-    store_half_flat(&mut out, 4, 2, 44, ".Lo_silu_half");
+    store_ops_half(&mut out, 4, ".Lo_silu_half");
     out.line("s_branch .Lo_end");
 
     out.label(".Lo_mix");
@@ -759,7 +850,7 @@ pub fn ops() -> String {
     out.line("v_add_u32 v2, s34, v1");
     out.line("v_lshlrev_b32 v9, 2, v2");
     out.line("global_store_dword v9, v7, s[4:5]");
-    store_half_flat(&mut out, 7, 2, 44, ".Lo_mix_half");
+    store_ops_half(&mut out, 7, ".Lo_mix_half");
     out.line("s_branch .Lo_end");
 
     out.label(".Lo_write");
@@ -943,13 +1034,13 @@ pub fn ops() -> String {
     out.line("v_mul_f32 v4, v4, v11");
     out.line("v_add_u32 v2, s34, v1");
     out.line("s_cmp_eq_u64 s[44:45], 0");
-    out.line("s_cbranch_scc0 .Lo_silu_mul_flat");
-    out.comment("several rows: the f32 rows, which the pass's own conversion turns into the tile its products read");
+    out.line("s_cbranch_scc0 .Lo_silu_mul_half_form");
+    out.comment("no half form named: the f32 rows, which the pass's own conversion turns into the tile its products read");
     out.line("v_lshlrev_b32 v9, 2, v2");
     out.line("global_store_dword v9, v4, s[4:5]");
     out.line("s_branch .Lo_end");
-    out.label(".Lo_silu_mul_flat");
-    store_half_flat(&mut out, 4, 2, 44, ".Lo_silu_mul_half");
+    out.label(".Lo_silu_mul_half_form");
+    store_ops_half(&mut out, 4, ".Lo_silu_mul_half");
     out.line("s_branch .Lo_end");
 
     out.label(".Lo_add");

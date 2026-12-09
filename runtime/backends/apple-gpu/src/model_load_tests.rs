@@ -290,7 +290,7 @@ fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
         ("qwen3-asr", "no Metal engine for the Qwen3-ASR audio tower"),
         (
             "qwen4-exp",
-            "no Metal engine for the routed-stream schedule class",
+            "the Metal Stream program's plan is admitted, its pass not written (TF-P02-140 phase 3)",
         ),
     ];
     for profile in resident_profiles().expect("the registry") {
@@ -313,6 +313,16 @@ fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
             );
         }
     }
+    // the routed-stream profile is refused by the Stream program's own sentence
+    let stream = capability_row(&reference(
+        tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME,
+    ));
+    assert!(
+        matches!(&stream, Err(AppleRefusal::NotComputed(reason))
+            if reason == crate::stream_program::STREAM_PROGRAM_NOT_RUN),
+        "{:?}",
+        stream.err()
+    );
     let mut unknown = reference("amd-qwen38-mixed");
     unknown.name = ProfileRefRepr::new(
         "amd-qwen38-future",

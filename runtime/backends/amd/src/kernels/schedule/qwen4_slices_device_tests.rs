@@ -54,47 +54,6 @@ fn f16_to_f64(bits: u16) -> f64 {
     }
 }
 
-/// `x` rounded to half precision to nearest, ties to even (`v_cvt_f16_f32` under the default mode), subnormals kept.
-fn f32_to_f16(x: f32) -> u16 {
-    let bits = x.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = bits & 0x007f_ffff;
-    if exponent == 0xff {
-        return sign
-            | 0x7c00
-            | if mantissa == 0 {
-                0
-            } else {
-                0x0200 | (mantissa >> 13) as u16
-            };
-    }
-    let half_exponent = exponent - 127 + 15;
-    if half_exponent >= 0x1f {
-        return sign | 0x7c00;
-    }
-    let (value, shift) = if half_exponent <= 0 {
-        if half_exponent < -10 {
-            return sign;
-        }
-        (mantissa | 0x0080_0000, (14 - half_exponent) as u32)
-    } else {
-        (mantissa, 13)
-    };
-    let mut rounded = value >> shift;
-    let rest = value & ((1 << shift) - 1);
-    let halfway = 1 << (shift - 1);
-    if rest > halfway || (rest == halfway && rounded & 1 == 1) {
-        rounded += 1;
-    }
-    let field = if half_exponent <= 0 {
-        rounded
-    } else {
-        ((half_exponent as u32) << 10) + rounded
-    };
-    sign | field as u16
-}
-
 /// **A plane's resident bytes and its dequantized weights** (`[row][column]`, zero past the real rows).
 struct Weights {
     plane: Plane,
@@ -531,6 +490,7 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
                 Some(Quartered {
                     rows: quarter.va(),
                     half: (count == 1).then(|| half.va()),
+                    tile: false,
                 }),
             )
             .expect("the norm");
@@ -652,10 +612,24 @@ fn qwen4_the_fused_write_and_gated_addition_answer_the_unfused_bits() {
     println!("qwen4-fused gate_add rows={count} differing=0");
 }
 
-/// **The shared expert's gated activation sums its operands' slices and answers a row alone as inside a batch**:
-/// `silu(Σ gate) · Σ up` over four slices of sixteen rows 512 wide, each row's `f32` rows (rounded to half as the pass's
-/// conversion rounds them, to nearest even) against the same row run alone (its flat half form, unpermuted) bit for
-/// bit, and every value within half precision of the host's.
+/// **The products' tile of `width`-wide rows**: where row `row`'s column `column` sits, in halves (`PrefillHalf`'s
+/// layout: a group of sixteen rows `16 · width` halves, a contraction step of 128 columns 2048, a run of sixteen
+/// columns 256, a lane `row % 16 + 16 · (which eight)` eight, and its eight in `0, 2, 1, 3, 4, 6, 5, 7` order).
+fn tile_at(row: usize, column: usize, width: usize) -> usize {
+    let eight = column & 7;
+    let within = (eight & !3) | ((eight & 1) << 1) | ((eight >> 1) & 1);
+    (row / 16) * 16 * width
+        + (column / 128) * 2048
+        + ((column >> 4) & 7) * 256
+        + ((row & 15) + 16 * ((column >> 3) & 1)) * 8
+        + within
+}
+
+/// **The shared expert's gated activation sums its operands' slices, writes several rows' tile as the pass's
+/// conversion does, and answers a row alone as inside a batch**: `silu(Σ gate) · Σ up` over four slices of sixteen rows
+/// 512 wide; the batch's tile written by the activation itself is the bytes `PrefillHalf` makes of its `f32` rows, each
+/// row's place in it the same row run alone (its flat half form, unpermuted) bit for bit, and every value within half
+/// precision of the host's.
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
@@ -673,12 +647,28 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
         device(&mut runner, &floats(&gate)),
         device(&mut runner, &floats(&up)),
     );
-    let run = |runner: &mut DispatchRunner, row: Option<usize>| {
+    let halves = |buffer: &MemoryBuffer, length: usize| {
+        let mut bytes = vec![0_u8; length * 2];
+        buffer.read(0, &mut bytes).expect("read");
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect::<Vec<u16>>()
+    };
+    // `None` the batch's `f32` rows then `PrefillHalf`, `Some(None)` the batch's own tile, `Some(Some(row))` one row's
+    // flat half form
+    let run = |runner: &mut DispatchRunner, form: Option<Option<usize>>| {
+        let row = form.flatten();
         let rows = if row.is_some() { 1 } else { count };
         let skip = (row.unwrap_or(0) * width * 4) as u64;
         let out = runner
             .allocate_device((count * width * 4) as u64)
             .expect("out");
+        let tile = runner
+            .allocate_device((count * width * 2) as u64)
+            .expect("tile");
         let mut dispatch = ops(
             STREAM_OP_SILU_MUL,
             width,
@@ -691,40 +681,37 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
         )
         .expect("the activation")
         .with_slices(slices as u32, slice as u32);
-        if rows == 1 {
-            dispatch = dispatch.with_flat_half(out.va());
+        dispatch = match form {
+            Some(Some(_)) => dispatch.with_flat_half(out.va()),
+            Some(None) => dispatch.with_tile_half(tile.va()),
+            None => dispatch,
+        };
+        let mut plan = vec![dispatch.mixed().expect("mixed")];
+        if form.is_none() {
+            plan.push(half(tile.va(), out.va(), width, count));
         }
-        runner
-            .submit(&[dispatch.mixed().expect("mixed")])
-            .expect("runs");
-        // one row's flat half form, several rows' `f32` rows rounded to half as the conversion after them rounds
+        runner.submit(&plan).expect("runs");
         if rows == 1 {
-            let mut bytes = vec![0_u8; width * 2];
-            out.read(0, &mut bytes).expect("read");
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_le_bytes(*pair))
-                .collect::<Vec<u16>>()
+            halves(&out, width)
         } else {
-            out.read_f32(0, rows * width)
-                .expect("read")
-                .into_iter()
-                .map(f32_to_f16)
-                .collect::<Vec<u16>>()
+            halves(&tile, count * width)
         }
     };
-    let batched = run(&mut runner, None);
+    let converted = run(&mut runner, None);
+    let batched = run(&mut runner, Some(None));
+    assert!(
+        converted == batched,
+        "the activation's tile differs from PrefillHalf's of its f32 rows"
+    );
     let mut worst = 0.0_f64;
     for row in 0..count {
-        let flat = run(&mut runner, Some(row));
+        let flat = run(&mut runner, Some(Some(row)));
         for column in 0..width {
             // half_flat's order: within each four, the pairs' two halves swapped
             let at = (column & !3) | ((column & 1) << 1) | ((column >> 1) & 1);
+            let in_tile = batched[tile_at(row, column, width)];
             assert_eq!(
-                flat[at],
-                batched[row * width + column],
+                flat[at], in_tile,
                 "row {row} column {column}: alone and batched differ"
             );
             let sum = |values: &[f32]| {
@@ -734,7 +721,7 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
             };
             let (g, u) = (sum(&gate), sum(&up));
             let host = g / (1.0 + (-g).exp()) * u;
-            let device = f16_to_f64(batched[row * width + column]);
+            let device = f16_to_f64(in_tile);
             worst = worst.max((device - host).abs() / host.abs().max(1.0));
         }
     }
@@ -743,7 +730,7 @@ fn qwen4_the_shared_activation_sums_its_slices_alone_and_batched() {
         "the activation strays {worst:.3e} from the host"
     );
     println!(
-        "qwen4-shared activation rows={count} slices={slices} worst={worst:.3e} alone_equal=true"
+        "qwen4-shared activation rows={count} slices={slices} worst={worst:.3e} tile_equal=true alone_equal=true"
     );
 }
 

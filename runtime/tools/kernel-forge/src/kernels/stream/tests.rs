@@ -846,3 +846,70 @@ fn attention_case(heads: usize, group: usize, rows: &[(u32, u32)]) {
         }
     }
 }
+
+/// **Where the products' sixteen-token tile holds row `row`'s column `column`** of `width`-wide rows, in halves:
+/// `PrefillHalf`'s layout as its program reads and stores (a group of sixteen rows, a step of 128 columns, a run of
+/// sixteen, a lane `row % 16 + 16 · (which eight)`, its eight in `0, 2, 1, 3, 4, 6, 5, 7` order).
+fn tile_at(row: usize, column: usize, width: usize) -> usize {
+    let eight = column & 7;
+    let within = (eight & !3) | ((eight & 1) << 1) | ((eight >> 1) & 1);
+    (row / 16) * 16 * width
+        + (column / 128) * 2048
+        + ((column >> 4) & 7) * 256
+        + ((row & 15) + 16 * ((column >> 3) & 1)) * 8
+        + within
+}
+
+/// **Several rows' half form in the products' tile** (`TILE_HALF_ARGUMENT`): SiLU, the mix and the gated activation
+/// each write row `r`'s column `j` at the tile's place, its value the `f32` row's rounded to half, every place written.
+#[test]
+fn several_rows_write_their_half_form_into_the_products_tile() {
+    let mut values = Values(0x7117);
+    let (width, rows) = (256_usize, 18_usize);
+    for op in [OP_SILU, OP_SILU_MUL] {
+        let a = values.many(rows * width, 3.0);
+        let c = values.many(rows * width, 3.0);
+        let mut memory = Memory::new();
+        let out = memory.zeros(rows * width * 4);
+        let aa = memory.floats(&a);
+        let cc = memory.floats(&c);
+        let groups = rows.div_ceil(16);
+        let tile = memory.zeros(groups * 16 * width * 2);
+        let chunks = width.div_ceil(256) as u32;
+        let mut words = vec![
+            (0, out.to_le_bytes().to_vec()),
+            (8, aa.to_le_bytes().to_vec()),
+            (24, cc.to_le_bytes().to_vec()),
+            (32, op.to_le_bytes().to_vec()),
+            (36, (width as u32).to_le_bytes().to_vec()),
+            (40, (rows as u32).to_le_bytes().to_vec()),
+            (44, chunks.to_le_bytes().to_vec()),
+            (48, magic(chunks).to_le_bytes().to_vec()),
+            (52, (width as u32).to_le_bytes().to_vec()),
+            (60, (width as u32).to_le_bytes().to_vec()),
+            (64, (width as u32).to_le_bytes().to_vec()),
+            (0x50, tile.to_le_bytes().to_vec()),
+        ];
+        words.push((TILE_HALF_ARGUMENT, 1_u32.to_le_bytes().to_vec()));
+        kernarg(&mut memory.bytes, &words);
+        let mut grid = Grid::new(memory.bytes);
+        grid.dispatch(&ops(), THREADS, rows as u32 * chunks, 0);
+        for row in 0..rows {
+            for column in 0..width {
+                let x = a[row * width + column];
+                let want = if op == OP_SILU {
+                    silu(x)
+                } else {
+                    silu(x) * c[row * width + column]
+                };
+                let at = tile as usize + tile_at(row, column, width) * 2;
+                let half = u16::from_le_bytes([grid.memory[at], grid.memory[at + 1]]);
+                assert_eq!(
+                    half,
+                    super::super::lane::f64_to_f16(f64::from(want)),
+                    "op {op} row {row} column {column}"
+                );
+            }
+        }
+    }
+}

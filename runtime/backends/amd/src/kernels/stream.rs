@@ -281,6 +281,17 @@ impl StreamDispatch {
         }
         self
     }
+
+    /// **SiLU, the mix or the gated activation writing several rows' half form at `at`** (`0x50`) in the products'
+    /// sixteen-token tile (`kernel-forge`'s `stream::TILE_HALF_ARGUMENT`, `0x60`), `PrefillHalf`'s layout bit for bit,
+    /// in place of the pass's conversion.
+    #[must_use]
+    pub fn with_tile_half(self, at: u64) -> Self {
+        let mut dispatch = self.with_flat_half(at);
+        dispatch.arguments.push((0x60, 1));
+        dispatch.arguments.sort_by_key(|&(offset, _)| offset);
+        dispatch
+    }
 }
 
 /// **Names the stage of `plan`'s dispatches from `from` on** that have none yet (the device stamps'
@@ -506,17 +517,23 @@ pub fn norm(
                 0x48,
                 Field::Pointer(quarter.and_then(|quarter| quarter.half).unwrap_or(0)),
             ),
+            (
+                0x80,
+                Field::Word(u32::from(quarter.is_some_and(|quarter| quarter.tile))),
+            ),
         ]),
     ))
 }
 
 /// **Where a norm also writes its rows times a quarter** (the routed stream's read, ADR-0068: its products read
-/// the normed stream scaled by `1 / branches`), at `out`'s place, and the half form of one row the single-token
-/// products read (`half_flat`'s order), `None` for none.
+/// the normed stream scaled by `1 / branches`), at `out`'s place, and their half form, `None` for none: one row's in
+/// the single-token products' order (`half_flat`'s), or under `tile` several rows' in the products' sixteen-token tile
+/// (`kernel-forge`'s `stream::NORM_TILE_HALF_ARGUMENT`, `0x80`).
 #[derive(Clone, Copy, Debug)]
 pub struct Quartered {
     pub rows: u64,
     pub half: Option<u64>,
+    pub tile: bool,
 }
 
 /// One operand of the elementwise family: an address and its row stride in elements.

@@ -352,6 +352,13 @@ pub(crate) fn computed_profile(
                 "the profile reference names no registered profile".to_owned(),
             )
         })?;
+    // **the routed-stream profile lays its file out by the Stream program's own recipes** (`crate::stream_program`),
+    // not by its body's kept rows, and has no Metal run yet: refused by its own sentence before its rows are read
+    if profile.name == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME {
+        return Err(AppleRefusal::NotComputed(
+            crate::stream_program::STREAM_PROGRAM_NOT_RUN.to_owned(),
+        ));
+    }
     let body = profile
         .decode_body()
         .map_err(|error| AppleRefusal::NotComputed(error.to_string()))?;

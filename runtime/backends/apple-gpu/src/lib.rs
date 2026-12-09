@@ -53,6 +53,9 @@ pub mod refusal;
 ))]
 mod selftest;
 pub mod shape;
+// the Stream program's host half is read by the Metal platform's cut, which a non-Apple build does not compile
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+mod stream_program;
 mod tiers;
 mod transfer_image;
 

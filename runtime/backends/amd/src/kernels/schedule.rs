@@ -12923,8 +12923,6 @@ impl ScheduleEngine {
         let up = move |activation: u64, output: u64| {
             vec![gemm(&up_plane, output, activation, up_base, count)]
         };
-        let to_half =
-            move |output: u64, input: u64, width: usize| half(output, input, width, count);
         stream_layer::read(
             scratch,
             &stream_layer::ReadAt {
@@ -12934,7 +12932,6 @@ impl ScheduleEngine {
                 slices: 1 << shift,
                 down: &down,
                 up: &up,
-                half: &to_half,
             },
             count,
             self.shape.epsilon,
@@ -13193,35 +13190,16 @@ impl ScheduleEngine {
         crate::kernels::product::slice_contraction(&mut up_product, shift, (slice * 4) as u32);
         up_product.barrier = false;
         shared.push(up_product);
-        // one row's flat half form written by the activation itself; several rows' `f32` rows converted into the tile
-        // the down product reads, by the conversion every other activation of the pass takes
-        if count == 1 {
-            shared.push(stream_layer::silu_mul(
-                count,
-                gate.rows,
-                1 << shift,
-                slice,
-                gate_at,
-                up_at,
-                self.working.core.half_feed.va(),
-            )?);
-        } else {
-            shared.push(stream_layer::silu_mul(
-                count,
-                gate.rows,
-                1 << shift,
-                slice,
-                gate_at,
-                up_at,
-                self.working.core.feed_a.va(),
-            )?);
-            shared.push(half(
-                self.working.core.half_feed.va(),
-                self.working.core.feed_a.va(),
-                gate.rows,
-                count,
-            ));
-        }
+        // the half form the down product reads written by the activation itself: one row's flat, several rows' tile
+        shared.push(stream_layer::silu_mul(
+            count,
+            gate.rows,
+            1 << shift,
+            slice,
+            gate_at,
+            up_at,
+            self.working.core.half_feed.va(),
+        )?);
         shared.push(gemm(
             &down,
             self.working.core.projected.va(),
