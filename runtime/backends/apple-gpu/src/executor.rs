@@ -1158,6 +1158,23 @@ impl AppleBackend {
                 .checked_add(window)
                 .ok_or(AppleRefusal::OutOfRange)?;
         }
+        // **A routed-stream model's weights are the Metal Stream program's own arena** (schedule class 5,
+        // `crate::stream_program`): the buffer its load reserves at the first weights write, the plan's arena and its
+        // vector arena (ABI 57 `device_weight_bytes`), not the manifest's arena of the file's tensors as stored
+        if let Some((manifest, metadata)) = model
+            && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
+            && manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+        {
+            let program =
+                tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
+                    .and_then(|metadata| crate::stream_program::stream_program_plan(&metadata))
+                    .and_then(|program| program.weights_bytes());
+            match program {
+                Ok(bytes) => working.device_weight_bytes = bytes,
+                Err(refusal) => return Ok(Err(refusal.to_string())),
+            }
+        }
         Ok(Ok(working))
     }
 
@@ -1593,6 +1610,15 @@ impl AppleBackend {
         // here; elsewhere it is refused as before.
         let streams = record.facts.unified_memory;
         let whole = model_load::whole_on_device(policy, admitted.arena_bytes);
+        // **A routed-stream load holds nothing yet** (schedule class 5, `crate::stream_program`): its arena is the Metal
+        // Stream program's own layout, reserved at its first weights write; it never streams.
+        let program =
+            admitted.manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS;
+        if program && !whole {
+            return Err(AppleRefusal::StreamedEngine(
+                crate::stream_program::STREAMED_STREAM_PROGRAM,
+            ));
+        }
         if !whole && !streams {
             return Err(AppleRefusal::NotComputed(format!(
                 "the policy holds {} of the arena's {} bytes on the device, and this device \
@@ -1600,7 +1626,7 @@ impl AppleBackend {
                 policy.weights_on_card_value, admitted.arena_bytes
             )));
         }
-        let arena = if whole {
+        let arena = if whole && !program {
             match placement::admit_allocation(
                 admitted.arena_bytes,
                 record.facts.max_buffer_bytes,
@@ -1772,9 +1798,20 @@ impl AppleBackend {
         bytes: &[u8],
         chunk_hash: ContentHashRepr,
     ) -> AppleResult<()> {
-        let result = self
-            .load_mut(load, context, GroupFunction::WriteModelChunk)?
-            .write_chunk(component, offset, bytes, chunk_hash);
+        // the word's admission (a refused context poisons nothing), then the reservation and the write, either of
+        // whose refusals poisons the load
+        self.load_mut(load, context, GroupFunction::WriteModelChunk)?;
+        let result = if component == tenta_execution_artifact::COMPONENT_WEIGHTS {
+            self.reserve_program(load.0.raw)
+        } else {
+            Ok(())
+        }
+        .and_then(|()| {
+            self.loads
+                .get_mut(&load.0.raw)
+                .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?
+                .write_chunk(component, offset, bytes, chunk_hash)
+        });
         if result.is_err() {
             self.loads.remove(&load.0.raw);
             if let Some(ack) = self.load_acks.get_mut(&load.0.raw) {
@@ -1782,6 +1819,42 @@ impl AppleBackend {
             }
         }
         result
+    }
+
+    /// **Reserves a routed-stream load's arena at its first weights write** (the coordinator, 2026-12-09): the image
+    /// planned for the Metal Stream program (`ModelLoad::program_due`), its bytes admitted against the device's room and
+    /// allocated as weights, then placed; nothing for any other load or once placed. A refusal is the device's, by name,
+    /// and the caller poisons the load. `load` is the raw handle of a load the word has admitted.
+    fn reserve_program(&mut self, load: u64) -> AppleResult<()> {
+        let session = self
+            .loads
+            .get_mut(&load)
+            .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?;
+        let Some(bytes) = session.program_due()? else {
+            return Ok(());
+        };
+        let raw = session.device;
+        let record = self
+            .devices
+            .get(&raw)
+            .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Device))?;
+        let buffer = placement::admit_allocation(
+            bytes,
+            record.facts.max_buffer_bytes,
+            &self.figures(record),
+            record.device.room_now(),
+        )
+        .and_then(|length| {
+            record
+                .device
+                .allocate_as(platform::HeldAs::Weights, length)
+                .map_err(Into::into)
+        })
+        .map_err(|refusal| record.device.named(refusal))?;
+        self.loads
+            .get_mut(&load)
+            .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?
+            .place_program(buffer)
     }
 
     /// Finishes a load: the model becomes resident in its workspace, or the refusal says why not.

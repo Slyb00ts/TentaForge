@@ -1,40 +1,52 @@
 // =============================================================================
 // File: stream_program.rs
 // Description: The host half of the Apple GPU's Stream program for schedule class 5 (profile `qwen4-exp`, kind 14,
-//              Qwen4-35B-A3B; TF-P02-140 phase 3, slice 1): the shared routed-stream plan read at this backend's
-//              strides, every plane held to a product this backend computes, the shape held to its kernels, a seat's
-//              recurrent page and a position's pool bytes, and the refusals by name of what the program does not run.
-// Example: let program = stream_program_plan(&metadata, &METAL_PRODUCTS)?; let page = program.seat.total();
+//              Qwen4-35B-A3B; TF-P02-140 phase 3, slices 1 to 3): the shared routed-stream plan read at this backend's
+//              strides and recipes (a llama.cpp GGUF's and an MLX release's), every plane held to a product this
+//              backend computes, the shape held to its kernels, a seat's recurrent page and a position's pool bytes, the
+//              landing of the file's bytes into the program's own arena, and the refusals by name of what it does not run.
+// Example: let program = stream_program_plan(&metadata)?; let weights = StreamWeights::new(&program, &metadata, arena)?;
 // =============================================================================
 
 //! **One plan, AMD's** (CLAUDE.md, "One path": a mechanism of this model is written once). The image's tensors are
 //! placed by `tenta_schedule::stream::stream_plan` over the shared tensor list (`tenta_execution_artifact::StreamTensors`)
 //! with the interleaved recipes AMD's mixed engine lays a `qwen4exp` file out by (`Q8_0` into ADR-0016's step, code 6;
-//! `Q4_K` and `Q6_K` interleaved by 32, codes 7 and 8; `BF16` into its resident step, code 71). Every one of those
-//! layouts is read by a product this backend already computes for the hybrid engine, so the routed-stream image needs no
-//! new product, only the program's own kernels (the routed block, the gated residual, the n-gram layer, the indexer).
-//! The file's bytes land through `tenta_schedule::stream::StreamLanding` as they arrive, as AMD's do.
+//! `Q4_K` and `Q6_K` interleaved by 32, codes 7 and 8; `BF16` into its resident step, code 71) and the MLX affine rows
+//! (`184 -> 185`, one a setting, `affine_format_recipes`) the Gemma 4 and Qwen3 MLX roads already read. Every one of those
+//! layouts is read by a product this backend already computes, so the routed-stream image needs no new product, only the
+//! program's own kernels (the routed block, the gated residual, the n-gram layer, the indexer).
 //!
-//! **What this slice states and what it does not run.** It admits an image's plan, its figures, the bytes of a seat's
-//! recurrent page (each Gated DeltaNet layer's state and convolution window as the hybrid engine keeps them, the n-gram
-//! history and each sparse-attention layer's ring of its open block's raw indexer keys) and of a pool position (each
-//! sparse-attention layer's `f16` key and value and its share of the indexer's pooled key). The engine itself (the
-//! pass, the landing into the device's arena) is the next slices', so the profile stays refused by name
+//! **Both sources land** (ADR-0068 amendment of 2026-12-09, profile `qwen4-exp` version 3): a llama.cpp GGUF in its
+//! form, an MLX release in the checkpoint's, each tensor in its own encoding (an affine plane at its own bits and
+//! group). The landing (`tenta_schedule::stream::StreamLanding`) writes every vector as a kernel reads it, llama.cpp's
+//! convention (`1 + w`, `-exp(A_log)` under the checkpoint's form), once: nothing on this side touches a value again.
+//!
+//! **The kernels' contract on the form** ([`STREAM_FORMS`]): the program reads both, and the one place they differ beyond
+//! a landed value is the Gated DeltaNet's value-head order (tiled by llama.cpp's converter, grouped by key head in the
+//! checkpoint). That order is a parameter of the Gated DeltaNet kernels (`DeltaShape::with_order`), read from
+//! `tenta_schedule::stream::StreamParts::form` through [`value_head_order`] (slice 3), so both forms reach the same cut.
+//!
+//! **The program's arena is its own layout, reserved at the first weights write** (the coordinator, 2026-12-09): the
+//! manifest's arena is the file's tensors as stored, which no kernel reads, so a class-5 load holds nothing at
+//! `begin_model_load`, and at its first weights write (the metadata whole by then) plans the image and reserves one buffer
+//! of [`StreamProgramPlan::weights_bytes`]: the plan's arena, then its vector arena of `f32` values
+//! ([`StreamWeights`]). A refusal there is by name and poisons the load; the pricing word answers the same figure
+//! (`device_weight_bytes`), so the one budget charges what the load reserves.
+//!
+//! **What it does not run yet.** The pass is the next slices', so the profile stays refused by name
 //! ([`STREAM_PROGRAM_NOT_RUN`]) and a cut is refused by name after the plan is admitted ([`STREAM_PASS_NOT_WRITTEN`]).
-//!
-//! **An MLX release is not placed yet**: profile `qwen4-exp` version 3 keeps a release's MLX affine sources as stored
-//! (ADR-0068 amendment of 2026-12-09, version 3), and the Metal Stream program has no affine recipe for class 5 yet, so an
-//! affine record is refused by name here ([`STREAM_RELEASE_WAITS`]) before the shared plan would refuse it for want of one.
 
 use crate::placement::{HybridWidths, METAL_BLOCK_POSITIONS, hybrid_seat_state_buffers};
 use crate::refusal::{AppleRefusal, AppleResult};
-use crate::shape::{BlockFormat, MAX_ATTENTION_WIDTH};
+use crate::shape::{BlockFormat, MAX_ATTENTION_WIDTH, ValueHeadOrder};
 use tenta_execution_artifact::{
-    ResidentFormatRecipe, ResidentMetadata, STREAM_SCHEDULE_CLASS, StreamFigures,
-    interleaved_format_recipes,
+    ResidentFormatRecipe, ResidentMetadata, STREAM_SCHEDULE_CLASS, StreamFigures, StreamForm,
+    affine_format_recipes, interleaved_format_recipes,
 };
+use tenta_pool_runtime::weights::ArenaBuffer;
 use tenta_schedule::mixed::MixedPlan;
 use tenta_schedule::plane::{Kind, Plane};
+use tenta_schedule::stream::{StreamLanded, StreamLanding};
 
 /// The profile is admitted by no capability row until the program has run a real model on Metal (`RUN_PROFILES`).
 pub(crate) const STREAM_PROGRAM_NOT_RUN: &str = "profile qwen4-exp runs schedule class 5 on the Metal Stream program, \
@@ -43,9 +55,6 @@ pub(crate) const STREAM_PROGRAM_NOT_RUN: &str = "profile qwen4-exp runs schedule
 /// A class-5 image whose plan is admitted, cut before the pass exists.
 pub(crate) const STREAM_PASS_NOT_WRITTEN: &str = "the Metal Stream program admits this routed-stream image's plan, \
      and its pass (the routed block, the gated residual, the n-gram layer and the indexer's selection) is not written yet";
-/// An MLX release's affine record: the program has no class-5 affine recipe yet.
-pub(crate) const STREAM_RELEASE_WAITS: &str = "is an MLX affine record; the Metal Stream program has no class-5 \
-     affine recipe yet (profile qwen4-exp version 3 keeps the record as stored)";
 /// The program holds every layer in memory: no part of its pass reads a staging slot ([`AppleRefusal::StreamedEngine`]).
 pub(crate) const STREAMED_STREAM_PROGRAM: &str =
     "the Metal Stream program holds every layer in memory";
@@ -53,11 +62,58 @@ pub(crate) const STREAMED_STREAM_PROGRAM: &str =
 pub(crate) const STREAM_FP8_CACHE_REFUSED: &str =
     "the Metal Stream program reads a half-precision key/value cache alone";
 
-/// **The recipes the program's planes are laid out by**: AMD's mixed engine's (`interleaved_format_recipes`), every
+/// **The forms the program's kernels read** (`tenta_schedule::stream::stream_plan`'s `reads`): llama.cpp's and the
+/// checkpoint's. **Contract**: every kernel whose numbers depend on the form beyond a landed vector reads it from the
+/// plan (`StreamParts::form`); today that is the Gated DeltaNet's value-head order alone ([`value_head_order`]: head `v`
+/// reads key head `v % key_heads` under llama.cpp's tiling, `v / (value_heads / key_heads)` under the checkpoint's
+/// grouping).
+pub(crate) const STREAM_FORMS: [StreamForm; 2] = [StreamForm::LlamaCpp, StreamForm::Checkpoint];
+
+/// **The Gated DeltaNet's value-head order of a form**: tiled where llama.cpp's converter reordered the heads, grouped
+/// by key head where the checkpoint's are kept as stored. Read by the engine of slice 5, by the tests until then.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) const fn value_head_order(form: StreamForm) -> ValueHeadOrder {
+    match form {
+        StreamForm::LlamaCpp => ValueHeadOrder::Tiled,
+        StreamForm::Checkpoint => ValueHeadOrder::Grouped,
+    }
+}
+
+/// **The recipes the program's planes are laid out by**: AMD's mixed engine's (`interleaved_format_recipes`) and the MLX
+/// affine rows (`affine_format_recipes`, code 185, one a setting: an affine plane keeps its own bits and group), every
 /// destination of which a Metal product reads.
 #[must_use]
 pub(crate) fn stream_recipes() -> Vec<ResidentFormatRecipe> {
-    interleaved_format_recipes()
+    let mut recipes = interleaved_format_recipes();
+    recipes.extend(affine_format_recipes());
+    recipes
+}
+
+/// **The block format of the Metal product that reads a plane of `kind`**: the kinds the program's recipes lay a plane
+/// in (the interleaved `Q4_K`, `Q6_K` and `Q8_0` steps, resident `BF16`, MLX affine), as the dense engine's `format_of`
+/// answers them; any other kind is refused by name.
+///
+/// # Errors
+///
+/// [`AppleRefusal::NotComputed`] for a kind no recipe of the program lays a plane in.
+pub(crate) fn program_format(kind: Kind) -> AppleResult<BlockFormat> {
+    match kind {
+        Kind::Q4 => Ok(BlockFormat::Q4K),
+        Kind::Q6 => Ok(BlockFormat::Q6K),
+        Kind::Q8 => Ok(BlockFormat::Q8Step),
+        Kind::Bf16 => Ok(BlockFormat::Bf16),
+        Kind::Affine(setting) => Ok(BlockFormat::Affine(setting)),
+        other => Err(AppleRefusal::NotComputed(format!(
+            "a {other:?} plane, which no recipe of the Metal Stream program lays out"
+        ))),
+    }
+}
+
+/// The stride the products read one super-block of `kind` at ([`program_format`]'s block bytes; zero for a kind refused).
+#[must_use]
+pub(crate) fn program_stride(kind: Kind) -> usize {
+    program_format(kind).map_or(0, BlockFormat::block_bytes)
 }
 
 /// **A seat's recurrent page**, in bytes: what a seat owns outside the pool, taken at `acquire_seat` as a State record
@@ -82,60 +138,78 @@ impl StreamSeatBytes {
     }
 }
 
-/// **An admitted routed-stream image, as the program reads it.** The cut admits it and refuses until the engine reads it
-/// (slice 2), so its fields are read by the tests alone until then.
-#[allow(dead_code)]
+/// **An admitted routed-stream image, as the program reads it.** The load reserves and lands it; the cut admits it and
+/// refuses until the engine reads it (slice 5), so the seat and position figures are read by the tests alone until then.
 #[derive(Debug)]
 pub(crate) struct StreamProgramPlan {
     /// The shared plan at this backend's strides, its stream part included.
     pub(crate) plan: MixedPlan,
+    #[allow(dead_code)]
     pub(crate) figures: StreamFigures,
+    #[allow(dead_code)]
     pub(crate) seat: StreamSeatBytes,
     /// The pool's bytes a position: every sparse-attention layer's key and value in `f16` and its share of the
     /// indexer's pooled key (one `f16` key of the indexer's width a block of `index_block` positions).
+    #[allow(dead_code)]
     pub(crate) position_bytes: u64,
 }
 
-/// **The products this backend computes**, as the cut reads them: the stride its kernels read a super-block of each
-/// kind at, and the block format of the product that reads a plane of it (a refusal by name where none does). The
-/// device's cut passes the dense engine's own (`crate::engine::kernel_block_bytes`, `crate::engine::format_of`).
-pub(crate) struct MetalProducts {
-    pub(crate) stride: fn(Kind) -> usize,
-    pub(crate) format: fn(Kind) -> AppleResult<BlockFormat>,
+impl StreamProgramPlan {
+    /// **The bytes the load reserves** (one device buffer): the plan's arena, then its vector arena, `f32` values from
+    /// [`Self::vectors_at`].
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::ModelManifest`] for figures past `u64`.
+    pub(crate) fn weights_bytes(&self) -> AppleResult<u64> {
+        (self.plan.vector_values.len() as u64)
+            .checked_mul(4)
+            .and_then(|vectors| vectors.checked_add(self.vectors_at()))
+            .ok_or_else(|| refused("the Stream program's arena overflows"))
+    }
+
+    /// Where the vector arena begins in the reserved buffer: past the plan's arena (whole 4 KiB pages).
+    #[must_use]
+    pub(crate) const fn vectors_at(&self) -> u64 {
+        self.plan.arena_bytes
+    }
+
+    /// The form the image's tensors are stored in, which the program's kernels read ([`STREAM_FORMS`]); the engine of
+    /// slice 5 hands its [`value_head_order`] to the Gated DeltaNet kernels.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn form(&self) -> StreamForm {
+        self.plan
+            .stream
+            .as_deref()
+            .map_or(StreamForm::LlamaCpp, |parts| parts.form)
+    }
 }
 
 fn refused(reason: impl Into<String>) -> AppleRefusal {
     AppleRefusal::ModelManifest(reason.into())
 }
 
-/// **The image's plan**, admitted for the program: a class-5 image, no MLX affine record, the shared plan at this
-/// backend's strides, every plane in a layout a Metal product reads, and a shape the program's kernels hold.
+/// **The image's plan**, admitted for the program: a class-5 image of a form the kernels read ([`STREAM_FORMS`]), the
+/// shared plan at this backend's strides and recipes, every plane in a layout a Metal product reads, and a shape the
+/// program's kernels hold.
 ///
 /// # Errors
 ///
-/// [`AppleRefusal::ModelManifest`] naming the record, plane or figure; [`AppleRefusal::NotComputed`] for a plane no
-/// Metal product reads.
-pub(crate) fn stream_program_plan(
-    metadata: &ResidentMetadata,
-    products: &MetalProducts,
-) -> AppleResult<StreamProgramPlan> {
+/// [`AppleRefusal::ModelManifest`] naming the record, plane or figure (an affine setting no recipe lays out among
+/// them); [`AppleRefusal::NotComputed`] for a plane no Metal product reads.
+pub(crate) fn stream_program_plan(metadata: &ResidentMetadata) -> AppleResult<StreamProgramPlan> {
     if metadata.schedule_class != STREAM_SCHEDULE_CLASS {
         return Err(refused(format!(
             "the Metal Stream program runs schedule class {STREAM_SCHEDULE_CLASS}, not {}",
             metadata.schedule_class
         )));
     }
-    if let Some(source) = metadata.sources.iter().find(|source| {
-        source.source_encoding == tenta_core_types::encoding_code::MLX_AFFINE_SOURCE
-            || source.destination_encoding == tenta_core_types::encoding_code::MLX_AFFINE_RESIDENT
-    }) {
-        return Err(refused(format!("{} {STREAM_RELEASE_WAITS}", source.name)));
-    }
     let plan = tenta_schedule::stream::stream_plan(
         metadata,
         &stream_recipes(),
-        products.stride,
-        &[tenta_execution_artifact::StreamForm::LlamaCpp],
+        program_stride,
+        &STREAM_FORMS,
     )
     .map_err(|error| refused(error.to_string()))?;
     let parts = plan
@@ -144,14 +218,14 @@ pub(crate) fn stream_program_plan(
         .ok_or_else(|| refused("the routed-stream plan carries no stream part"))?;
     let figures = parts.figures;
     for (what, plane) in program_planes(&plan) {
-        (products.format)(plane.kind).map_err(|refusal| match refusal {
+        program_format(plane.kind).map_err(|refusal| match refusal {
             AppleRefusal::NotComputed(reason) => {
                 AppleRefusal::NotComputed(format!("the Stream program's {what}: {reason}"))
             }
             other => other,
         })?;
     }
-    (products.format)(plan.embedding_kind).map_err(|refusal| match refusal {
+    program_format(plan.embedding_kind).map_err(|refusal| match refusal {
         AppleRefusal::NotComputed(reason) => {
             AppleRefusal::NotComputed(format!("the Stream program's embedding plane: {reason}"))
         }
@@ -321,6 +395,132 @@ pub(crate) fn stream_position_bytes(f: &StreamFigures) -> AppleResult<u64> {
     (f.attention_layers() as u64)
         .checked_mul(4 * f.kv_width() + pooled_key / f.index_block)
         .ok_or_else(|| refused("a position's pool bytes overflow"))
+}
+
+/// **The program's weights as they land** (slice 2): the file's bytes, written at the metadata's arena offsets as the
+/// host's verified weights writes bring them, re-laid by the shared landing (`StreamLanding`) into one buffer of
+/// [`StreamProgramPlan::weights_bytes`]: a plane at its plan offset, a vector's `f32` values (each as a kernel reads it,
+/// the landing's convention applied there and nowhere else) at [`StreamProgramPlan::vectors_at`] plus four bytes a value.
+pub(crate) struct StreamWeights<A: ArenaBuffer> {
+    landing: StreamLanding,
+    arena: A,
+    vectors_at: u64,
+    vector_values: u64,
+}
+
+impl<A: ArenaBuffer> StreamWeights<A> {
+    /// The landing of `program`'s destinations into `arena`, a buffer at least [`StreamProgramPlan::weights_bytes`] long.
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::ModelManifest`] for a buffer shorter than the program's bytes, or a plan whose destinations the
+    /// landing refuses.
+    pub(crate) fn new(
+        program: &StreamProgramPlan,
+        metadata: &ResidentMetadata,
+        arena: A,
+    ) -> AppleResult<Self> {
+        let need = program.weights_bytes()?;
+        if arena.length() < need {
+            return Err(refused(format!(
+                "the Metal Stream program's arena of {} bytes is shorter than its plan's {need}",
+                arena.length()
+            )));
+        }
+        let parts = program
+            .plan
+            .stream
+            .as_deref()
+            .ok_or_else(|| refused("the routed-stream plan carries no stream part"))?;
+        let landing =
+            StreamLanding::new(parts, metadata).map_err(|error| refused(error.to_string()))?;
+        Ok(Self {
+            landing,
+            arena,
+            vectors_at: program.vectors_at(),
+            vector_values: program.plan.vector_values.len() as u64,
+        })
+    }
+
+    /// **Lands one verified weights write** of `bytes` at the weights span's `offset` (the metadata's arena offsets):
+    /// every destination it completes is written into the buffer at once.
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::ModelManifest`] for a write the landing refuses (past every destination, a destination written
+    /// twice, a re-lay refused) or a destination past its part of the buffer.
+    pub(crate) fn land(&mut self, offset: u64, bytes: &[u8]) -> AppleResult<()> {
+        let landed = self
+            .landing
+            .land(offset, bytes)
+            .map_err(|error| refused(error.to_string()))?;
+        for destination in landed {
+            let (at, bytes) = match destination {
+                StreamLanded::Arena { offset, bytes } => {
+                    if offset
+                        .checked_add(bytes.len() as u64)
+                        .is_none_or(|end| end > self.vectors_at)
+                    {
+                        return Err(refused(format!(
+                            "a plane landed at {offset} lies past the program's arena of {} bytes",
+                            self.vectors_at
+                        )));
+                    }
+                    (offset, bytes)
+                }
+                StreamLanded::Vector { offset, values } => {
+                    if offset
+                        .checked_add(values.len() as u64)
+                        .is_none_or(|end| end > self.vector_values)
+                    {
+                        return Err(refused(format!(
+                            "a vector landed at value {offset} lies past the program's {} values",
+                            self.vector_values
+                        )));
+                    }
+                    let bytes = values
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect();
+                    (self.vectors_at + offset * 4, bytes)
+                }
+            };
+            let at = usize::try_from(at).map_err(|_| refused("a landing past a usize"))?;
+            self.arena
+                .write(at, &bytes)
+                .map_err(|error| refused(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Whether every destination has landed.
+    #[must_use]
+    pub(crate) fn whole(&self) -> bool {
+        self.landing.whole()
+    }
+
+    /// The buffer, once every destination landed.
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::ModelManifest`] while a destination has not landed.
+    pub(crate) fn into_arena(self) -> AppleResult<A> {
+        if !self.whole() {
+            return Err(refused(
+                "a routed-stream load sealed before every tensor landed",
+            ));
+        }
+        Ok(self.arena)
+    }
+
+    /// `(offset, length)` of the plan's arena and of its vector arena in the buffer.
+    #[must_use]
+    pub(crate) const fn spans(&self) -> ((u64, u64), (u64, u64)) {
+        (
+            (0, self.vectors_at),
+            (self.vectors_at, self.vector_values * 4),
+        )
+    }
 }
 
 #[cfg(test)]

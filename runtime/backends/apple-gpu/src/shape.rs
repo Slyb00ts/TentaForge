@@ -1661,8 +1661,20 @@ impl ConvShape {
 /// heads are refused rather than run slowly.
 pub const MAX_DELTA_WIDTH: u32 = 128;
 
+/// **Which key head a Gated DeltaNet value head reads**: the one place the two forms of a recurrent model's tensors
+/// differ beyond a landed value (`tenta_execution_artifact::StreamForm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueHeadOrder {
+    /// llama.cpp's converter's: the key heads tile across the value heads, value head `v` reading key head
+    /// `v % key_heads`.
+    Tiled,
+    /// The checkpoint's: the value heads grouped by key head, value head `v` reading key head
+    /// `v / (value_heads / key_heads)`.
+    Grouped,
+}
+
 /// The gated delta rule over `tokens` steps: `value_heads` heads of state `width x width`, whose
-/// queries and keys come from `key_heads` heads tiled across them (`value head % key_heads`).
+/// queries and keys come from `key_heads` heads in the shape's [`ValueHeadOrder`] (tiled unless named).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaShape {
     tokens: u32,
@@ -1670,6 +1682,7 @@ pub struct DeltaShape {
     value_heads: u32,
     width: u32,
     query_scale: f32,
+    order: ValueHeadOrder,
 }
 
 impl DeltaShape {
@@ -1709,7 +1722,27 @@ impl DeltaShape {
             value_heads,
             width,
             query_scale,
+            order: ValueHeadOrder::Tiled,
         })
+    }
+
+    /// The same shape with its value heads in `order`; the grouped order needs whole groups of value heads a key head.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::InvalidShape`] for value heads that are not whole groups of the key heads.
+    pub fn with_order(self, order: ValueHeadOrder) -> Result<Self, MetalError> {
+        if order == ValueHeadOrder::Grouped && !self.value_heads.is_multiple_of(self.key_heads) {
+            return Err(invalid("gated_delta_f32")(format!(
+                "{} value heads are not whole groups of {} key heads",
+                self.value_heads, self.key_heads
+            )));
+        }
+        Ok(Self { order, ..self })
+    }
+
+    pub const fn order(self) -> ValueHeadOrder {
+        self.order
     }
 
     pub const fn tokens(self) -> u32 {

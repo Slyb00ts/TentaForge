@@ -30,7 +30,7 @@ use crate::shape::{
     AppendShape, AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape,
     GatherShape, GemmShape, GemvShape, KvCacheFormat, KvPaging, KvPlane, L2NormShape,
     PagedAppendShape, PickShape, RmsNormShape, RotaryPairing, RotaryShape, SampleShape,
-    fill_elements,
+    ValueHeadOrder, fill_elements,
 };
 use crate::shape::{
     ENCODER_TILE_ROWS, EncoderAttentionShape, GEMMA4_ATTENTION_WIDTHS, Gemma4AttentionShape,
@@ -5482,6 +5482,7 @@ impl KernelSet {
                     shape.width(),
                     shape.query_scale().to_bits(),
                     blocks as u32,
+                    u32::from(shape.order() == ValueHeadOrder::Grouped),
                 ])),
             ],
             [shape.value_heads() as usize, blocks, 1],

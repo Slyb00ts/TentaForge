@@ -1,0 +1,1023 @@
+// =============================================================================
+// File: stream_kernels_device_tests.rs
+// Description: The Metal Stream program's kernels on the device (TF-P02-140 phase 3, slice 3): the gated residual, the
+//              routed block, the Gated DeltaNet's sigmoid gate and its value-head order, each against the CPU oracle
+//              (`tenta_reference::qwen4_exp`) at a small fixture shape, and each row's bits alone equal to its bits in a
+//              batch.
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu stream_kernels -- --ignored --test-threads=1
+// =============================================================================
+//! Every card test is `#[ignore]`d (one GPU process a card at a time). The oracle sums in its own order and uses the
+//! correctly rounded `exp`, so a kernel is held to it within a bound taken against the operands' magnitudes; where a
+//! kernel writes the shared host definition's operations (the slot order, the combine, the write), it is held bit for
+//! bit.
+
+use tenta_reference::qwen4_exp::{
+    Qwen4ExpConfig, delta_gated_output, gated_residual_read, gated_residual_write, routed_block,
+};
+use tenta_reference::safetensors::Json;
+use tenta_schedule::routed::{combine, routed_order};
+
+use super::StreamKernels;
+use crate::device::{MetalBuffer, MetalDevice};
+use crate::device_tests::{Opened, open};
+use crate::shape::{BlockFormat, DeltaShape, GateShape, RmsNormShape, ValueHeadOrder};
+use crate::stream_shape::{EXPERT_TOKENS, ExpertStack, RoutedShape, StreamReadShape};
+use tenta_execution_artifact::{AffineResident, INTERLEAVE_ROWS};
+use tenta_schedule::plane::{Kind, Plane};
+
+/// The fixture: a stream of four branches of 256, a low rank of 32, eight experts of 256 (two a row) and a shared
+/// expert of 256, a Gated DeltaNet of two key and four value heads of 32 under the sigmoid gate.
+const FIXTURE: &str = r#"{
+  "model_type": "qwen4_exp_text", "vocab_size": 64, "hidden_size": 256, "num_hidden_layers": 4,
+  "full_attention_interval": 4, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 256,
+  "hidden_act": "silu", "output_gate_type": "sigmoid",
+  "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+                      "partial_rotary_factor": 0.25, "rope_theta": 10000000, "rope_type": "default"},
+  "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 32,
+  "linear_value_head_dim": 32, "linear_conv_kernel_dim": 4,
+  "num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 256,
+  "shared_expert_intermediate_size": 256, "hc_count": 4, "hc_lowrank": 32,
+  "indexer_n_heads": 2, "indexer_kv_heads": 1, "indexer_head_dim": 64, "indexer_budget": 16,
+  "indexer_compress_ratio": 4, "ple_layer_ids": [2], "ple_embed_dim": 256,
+  "ple_conv_kernel_size": 4, "ngram_size": 3, "heads_per_ngram": 2,
+  "ngram_vocab_size_base": 1000, "make_ngram_vocab_size_divisible_by": 8,
+  "split_ngram_parts": 1, "eos_token_id": 1, "rms_norm_eps": 1e-06, "mtp_num_hidden_layers": 0
+}"#;
+
+/// Rows of a batch.
+const FIXTURE_ROWS: usize = 5;
+
+fn fixture() -> Qwen4ExpConfig {
+    Qwen4ExpConfig::from_json(&Json::parse(FIXTURE).expect("the fixture parses"))
+        .expect("the oracle admits the fixture")
+}
+
+/// xorshift64*: deterministic values with no dependency.
+struct Numbers(u64);
+
+impl Numbers {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// A value in `(-scale, scale)`.
+    fn value(&mut self, scale: f32) -> f32 {
+        ((self.next() >> 40) as f32 / (1_u64 << 24) as f32 * 2.0 - 1.0) * scale
+    }
+
+    fn values(&mut self, count: usize, scale: f32) -> Vec<f32> {
+        (0..count).map(|_| self.value(scale)).collect()
+    }
+}
+
+fn bytes(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn floats(buffer: &MetalBuffer, count: usize) -> Vec<f32> {
+    buffer.as_bytes()[..count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+fn words(buffer: &MetalBuffer, count: usize) -> Vec<u32> {
+    buffer.as_bytes()[..count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .collect()
+}
+
+fn upload(device: &MetalDevice, data: &[u8]) -> MetalBuffer {
+    let mut buffer = device.allocate(data.len().max(4)).expect("a buffer");
+    buffer.write(data).expect("written");
+    buffer
+}
+
+fn zeroed(device: &MetalDevice, bytes: usize) -> MetalBuffer {
+    upload(device, &vec![0_u8; bytes.max(4)])
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+/// `|got - want| <= bound · (1 + max |want|)` element by element.
+fn near(what: &str, got: &[f32], want: &[f32], bound: f32) {
+    assert_eq!(got.len(), want.len(), "{what}: lengths");
+    let scale = 1.0
+        + want
+            .iter()
+            .fold(0.0_f32, |held, value| held.max(value.abs()));
+    for (index, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            (g - w).abs() <= bound * scale,
+            "{what}[{index}]: {g} against the oracle's {w} (bound {} of a scale {scale})",
+            bound * scale
+        );
+    }
+}
+
+/// `rows × columns` row-major times `input` (`columns` a row), each sum ascending from +0: the host's products between
+/// the kernels (the engine runs the kernel set's there).
+fn product(matrix: &[f32], columns: usize, input: &[f32]) -> Vec<f32> {
+    input
+        .chunks(columns)
+        .flat_map(|x| {
+            matrix
+                .chunks(columns)
+                .map(|row| row.iter().zip(x).fold(0.0_f32, |sum, (w, v)| sum + w * v))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn compile(opened: &Opened) -> StreamKernels {
+    StreamKernels::compile(&opened.device).expect("the Stream program's source compiles")
+}
+
+#[test]
+fn the_fixture_is_the_oracles() {
+    let config = fixture();
+    assert_eq!(config.stream_width(), 1024);
+    assert!(config.sigmoid_output_gate);
+    assert_eq!((config.experts, config.top_k), (8, 2));
+}
+
+// ---- the gated residual ----
+
+/// What the device answers for a read of `rows` rows: the normed stream, the low-rank activations, the write scalars and
+/// the block input.
+struct ReadAnswer {
+    normed: Vec<f32>,
+    low: Vec<f32>,
+    scalars: Vec<f32>,
+    mixed: Vec<f32>,
+}
+
+/// One read through the kernels, the products between them on the host; the `[down | inject]` rows padded to `pad`.
+#[allow(clippy::too_many_arguments)]
+fn read_on_device(
+    opened: &Opened,
+    stream_kernels: &StreamKernels,
+    config: &Qwen4ExpConfig,
+    gain: &[f32],
+    down_inject: &[f32],
+    up: &[f32],
+    injects: usize,
+    stream: &[f32],
+    pad: usize,
+) -> ReadAnswer {
+    let device = &opened.device;
+    let (hidden, branches, rank) = (config.hidden, config.branches, config.branch_rank);
+    let width = branches * hidden;
+    let rows = stream.len() / width;
+    let shape = StreamReadShape::new(rows, hidden, branches, rank, injects, config.epsilon)
+        .expect("a read")
+        .with_strides(rank + injects + pad, width)
+        .expect("strides");
+    let stream_buffer = upload(device, &bytes(stream));
+    let gain_buffer = upload(device, &bytes(gain));
+    let mut normed = zeroed(device, shape.stream_bytes());
+    device
+        .run(&[stream_kernels
+            .stream_norm(shape, &stream_buffer, &gain_buffer, &mut normed)
+            .expect("a norm")])
+        .expect("ran");
+    let normed_values = floats(&normed, rows * width);
+    let di: Vec<f32> = product(down_inject, width, &normed_values)
+        .chunks(rank + injects)
+        .flat_map(|row| {
+            let mut padded = row.to_vec();
+            padded.resize(rank + injects + pad, f32::NAN);
+            padded
+        })
+        .collect();
+    let di_buffer = upload(device, &bytes(&di));
+    let mut low = zeroed(device, shape.low_bytes());
+    let mut scalars = zeroed(device, shape.scalar_bytes());
+    device
+        .run(&[stream_kernels
+            .stream_mix_scalars(shape, &di_buffer, &mut low, &mut scalars)
+            .expect("the mix scalars")])
+        .expect("ran");
+    let low_values = floats(&low, rows * rank);
+    let u = product(up, rank, &low_values);
+    let up_buffer = upload(device, &bytes(&u));
+    let mut mixed = zeroed(device, shape.hidden_bytes());
+    device
+        .run(&[stream_kernels
+            .stream_mix_read(shape, &up_buffer, &normed, &mut mixed)
+            .expect("the mixed read")])
+        .expect("ran");
+    ReadAnswer {
+        normed: normed_values,
+        low: low_values,
+        scalars: floats(&scalars, rows * injects),
+        mixed: floats(&mixed, rows * hidden),
+    }
+}
+
+/// **The gated residual's read** against `gated_residual_read`, a layer's (with its write scalars) and the final
+/// mixer's (without), and each row alone the bits it has in the batch.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_gated_residual_read_answers_the_oracle_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream_kernels = compile(&opened);
+    let config = fixture();
+    let (hidden, branches, rank) = (config.hidden, config.branches, config.branch_rank);
+    let width = branches * hidden;
+    let mut numbers = Numbers(0x5eed_0003);
+    let stored: Vec<f32> = numbers.values(width, 0.3);
+    // the landing's gain: `1 + w` in f32, the value the oracle multiplies by
+    let gain: Vec<f32> = stored.iter().map(|w| 1.0 + w).collect();
+    let down = numbers.values(rank * width, 0.05);
+    let inject = numbers.values(branches * width, 0.05);
+    let up = numbers.values(width * rank, 0.3);
+    let stream = numbers.values(FIXTURE_ROWS * width, 2.0);
+    for injects in [branches, 0] {
+        let down_inject: Vec<f32> = if injects == 0 {
+            down.clone()
+        } else {
+            [down.as_slice(), inject.as_slice()].concat()
+        };
+        let batch = read_on_device(
+            &opened,
+            &stream_kernels,
+            &config,
+            &gain,
+            &down_inject,
+            &up,
+            injects,
+            &stream,
+            7,
+        );
+        for (row, values) in stream.chunks(width).enumerate() {
+            let (mixed, scalars) = gated_residual_read(
+                &config,
+                &stored,
+                &down,
+                &up,
+                (injects != 0).then_some(inject.as_slice()),
+                values,
+            );
+            near(
+                "the block input",
+                &batch.mixed[row * hidden..(row + 1) * hidden],
+                &mixed,
+                2e-5,
+            );
+            near(
+                "the write scalars",
+                &batch.scalars[row * injects..(row + 1) * injects],
+                &scalars,
+                2e-6,
+            );
+            let alone = read_on_device(
+                &opened,
+                &stream_kernels,
+                &config,
+                &gain,
+                &down_inject,
+                &up,
+                injects,
+                values,
+                7,
+            );
+            assert_eq!(
+                bits(&alone.normed),
+                bits(&batch.normed[row * width..(row + 1) * width]),
+                "row {row}'s norm alone"
+            );
+            assert_eq!(
+                bits(&alone.low),
+                bits(&batch.low[row * rank..(row + 1) * rank]),
+                "row {row}'s mix alone"
+            );
+            assert_eq!(
+                bits(&alone.scalars),
+                bits(&batch.scalars[row * injects..(row + 1) * injects]),
+                "row {row}'s scalars alone"
+            );
+            assert_eq!(
+                bits(&alone.mixed),
+                bits(&batch.mixed[row * hidden..(row + 1) * hidden]),
+                "row {row}'s block input alone"
+            );
+        }
+    }
+}
+
+/// **The write inside the next read's norm**: the written stream is `gated_residual_write`'s bit for bit, its norm the
+/// plain norm's of that stream bit for bit, and a row alone its bits in the batch.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_write_is_the_oracles_and_its_norm_the_plain_norms() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let stream_kernels = compile(&opened);
+    let config = fixture();
+    let (hidden, branches, rank) = (config.hidden, config.branches, config.branch_rank);
+    let width = branches * hidden;
+    let mut numbers = Numbers(0x5eed_0004);
+    let gain: Vec<f32> = numbers.values(width, 0.3).iter().map(|w| 1.0 + w).collect();
+    let stream = numbers.values(FIXTURE_ROWS * width, 2.0);
+    let output = numbers.values(FIXTURE_ROWS * hidden, 1.0);
+    let scalars: Vec<f32> = numbers
+        .values(FIXTURE_ROWS * branches, 1.0)
+        .iter()
+        .map(|s| 1.0 + s)
+        .collect();
+    let written = |rows: std::ops::Range<usize>| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let count = rows.len();
+        let shape = StreamReadShape::new(count, hidden, branches, rank, branches, config.epsilon)
+            .expect("a read");
+        let mut stream_buffer = upload(
+            device,
+            &bytes(&stream[rows.start * width..rows.end * width]),
+        );
+        let output_buffer = upload(
+            device,
+            &bytes(&output[rows.start * hidden..rows.end * hidden]),
+        );
+        let scalar_buffer = upload(
+            device,
+            &bytes(&scalars[rows.start * branches..rows.end * branches]),
+        );
+        let gain_buffer = upload(device, &bytes(&gain));
+        let mut normed = zeroed(device, shape.stream_bytes());
+        device
+            .run(&[stream_kernels
+                .stream_write_norm(
+                    shape,
+                    &mut stream_buffer,
+                    &output_buffer,
+                    &scalar_buffer,
+                    &gain_buffer,
+                    &mut normed,
+                )
+                .expect("a write")])
+            .expect("ran");
+        let mut plain = zeroed(device, shape.stream_bytes());
+        device
+            .run(&[stream_kernels
+                .stream_norm(shape, &stream_buffer, &gain_buffer, &mut plain)
+                .expect("a norm")])
+            .expect("ran");
+        (
+            floats(&stream_buffer, count * width),
+            floats(&normed, count * width),
+            floats(&plain, count * width),
+        )
+    };
+    let (batch_stream, batch_normed, plain) = written(0..FIXTURE_ROWS);
+    assert_eq!(
+        bits(&batch_normed),
+        bits(&plain),
+        "the fused norm is the plain norm"
+    );
+    for row in 0..FIXTURE_ROWS {
+        let mut want = stream[row * width..(row + 1) * width].to_vec();
+        gated_residual_write(
+            &mut want,
+            &scalars[row * branches..(row + 1) * branches],
+            &output[row * hidden..(row + 1) * hidden],
+        );
+        assert_eq!(
+            bits(&batch_stream[row * width..(row + 1) * width]),
+            bits(&want),
+            "row {row}'s write is the oracle's"
+        );
+        let (alone_stream, alone_normed, _) = written(row..row + 1);
+        assert_eq!(bits(&alone_stream), bits(&want), "row {row}'s write alone");
+        assert_eq!(
+            bits(&alone_normed),
+            bits(&batch_normed[row * width..(row + 1) * width]),
+            "row {row}'s norm alone"
+        );
+    }
+}
+
+// ---- the routed block ----
+
+/// The interleave of ADR-0016's layout: groups of `INTERLEAVE_ROWS` (32) rows, a shift of five.
+const INTERLEAVE_SHIFT: u32 = INTERLEAVE_ROWS.trailing_zeros();
+
+/// The byte where block `step` of `row` starts in an interleaved plane (`block_offset` of kernels.metal).
+fn block_at(row: usize, step: usize, steps: usize, block_bytes: usize) -> usize {
+    (((row >> INTERLEAVE_SHIFT) * steps + step) * INTERLEAVE_ROWS + (row % INTERLEAVE_ROWS))
+        * block_bytes
+}
+
+/// **One expert stack in `format`** of `experts` planes of `rows × columns`: its resident bytes and its values as the
+/// oracle reads them (each expert's rows one after another). `Q4_K` blocks are random within finite scales and decoded
+/// by the reference crate's own decoder; an affine plane's values are `fma(scale, code, bias)`, its layout's definition.
+fn expert_stack(
+    numbers: &mut Numbers,
+    format: BlockFormat,
+    experts: usize,
+    rows: usize,
+    columns: usize,
+) -> (Vec<u8>, Vec<f32>) {
+    let mut values = vec![0.0_f32; experts * rows * columns];
+    match format {
+        BlockFormat::Q4K => {
+            let steps = columns / 256;
+            let plane = rows * steps * 144;
+            let mut resident = vec![0_u8; experts * plane];
+            for expert in 0..experts {
+                for row in 0..rows {
+                    let mut source = Vec::with_capacity(steps * 144);
+                    for _ in 0..steps {
+                        let d = tenta_quant::f32_to_fp16(0.002 + numbers.value(0.001).abs());
+                        let dmin = tenta_quant::f32_to_fp16(0.004 + numbers.value(0.002).abs());
+                        source.extend(d.to_le_bytes());
+                        source.extend(dmin.to_le_bytes());
+                        source.extend((0..140).map(|_| (numbers.next() >> 56) as u8));
+                    }
+                    let at = (expert * rows + row) * columns;
+                    for (step, block) in source.chunks(144).enumerate() {
+                        let decoded = crate::device_tests::decoded(BlockFormat::Q4K, block);
+                        values[at + step * 256..at + (step + 1) * 256].copy_from_slice(&decoded);
+                    }
+                    for (step, block) in source.chunks(144).enumerate() {
+                        let to = expert * plane + block_at(row, step, steps, 144);
+                        resident[to..to + 144].copy_from_slice(block);
+                    }
+                }
+            }
+            (resident, values)
+        }
+        BlockFormat::Affine(setting) => {
+            let (bits, group) = (setting.bits() as usize, setting.group());
+            let steps = columns / 128;
+            let groups = 128 / group;
+            let step_bytes = setting.step_bytes();
+            let plane = rows * steps * step_bytes;
+            let mut resident = vec![0_u8; experts * plane];
+            for expert in 0..experts {
+                for row in 0..rows {
+                    for step in 0..steps {
+                        let at = expert * plane + block_at(row, step, steps, step_bytes);
+                        let header: Vec<(f32, f32)> = (0..groups)
+                            .map(|_| (0.004 + numbers.value(0.002).abs(), numbers.value(0.03)))
+                            .collect();
+                        for (g, (scale, bias)) in header.iter().enumerate() {
+                            resident[at + 8 * g..at + 8 * g + 4]
+                                .copy_from_slice(&scale.to_le_bytes());
+                            resident[at + 8 * g + 4..at + 8 * g + 8]
+                                .copy_from_slice(&bias.to_le_bytes());
+                        }
+                        for chunk in 0..16 {
+                            let codes: Vec<u64> =
+                                (0..8).map(|_| numbers.next() >> (64 - bits)).collect();
+                            let packed = codes
+                                .iter()
+                                .enumerate()
+                                .fold(0_u64, |word, (j, code)| word | code << (j * bits));
+                            let stored = (chunk % 2) * 8 + chunk / 2;
+                            let from = at + 8 * groups + stored * bits;
+                            resident[from..from + bits]
+                                .copy_from_slice(&packed.to_le_bytes()[..bits]);
+                            for (j, code) in codes.iter().enumerate() {
+                                let column = step * 128 + chunk * 8 + j;
+                                let (scale, bias) = header[(chunk * 8 + j) / group];
+                                values[(expert * rows + row) * columns + column] =
+                                    scale.mul_add(*code as f32, bias);
+                            }
+                        }
+                    }
+                }
+            }
+            (resident, values)
+        }
+        other => panic!("no fixture stack of {other:?}"),
+    }
+}
+
+/// The plan's plane of one expert of a stack in `format`.
+fn expert_plane(format: BlockFormat, rows: usize, columns: usize) -> Plane {
+    let (kind, block) = match format {
+        BlockFormat::Q4K => (Kind::Q4, 144),
+        BlockFormat::Affine(setting) => (Kind::Affine(setting), setting.step_bytes()),
+        other => panic!("no fixture plane of {other:?}"),
+    };
+    let mut plane = Plane::row_major(0, rows, columns, kind, block);
+    plane.group_shift = INTERLEAVE_SHIFT;
+    plane
+}
+
+/// What the device answers for a routed block of some rows.
+struct RoutedAnswer {
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+    gates: Vec<f32>,
+    order: Vec<u32>,
+    slot_of: Vec<u32>,
+    offsets: Vec<u32>,
+    work: Vec<u32>,
+    outputs: Vec<f32>,
+    combined: Vec<f32>,
+}
+
+/// The routed block's weights: the router, the three stacks (resident and as values), the shared expert and its gate.
+struct RoutedWeights {
+    format: BlockFormat,
+    router: Vec<f32>,
+    gate: (Vec<u8>, Vec<f32>),
+    up: (Vec<u8>, Vec<f32>),
+    down: (Vec<u8>, Vec<f32>),
+    shared: [Vec<f32>; 3],
+    shared_scale: Vec<f32>,
+}
+
+impl RoutedWeights {
+    fn new(numbers: &mut Numbers, config: &Qwen4ExpConfig, format: BlockFormat) -> Self {
+        let (hidden, experts, width) = (config.hidden, config.experts, config.expert_width);
+        let shared = config.shared_width;
+        Self {
+            format,
+            router: numbers.values(experts * hidden, 0.25),
+            gate: expert_stack(numbers, format, experts, width, hidden),
+            up: expert_stack(numbers, format, experts, width, hidden),
+            down: expert_stack(numbers, format, experts, hidden, width),
+            shared: [
+                numbers.values(shared * hidden, 0.06),
+                numbers.values(shared * hidden, 0.06),
+                numbers.values(hidden * shared, 0.06),
+            ],
+            shared_scale: numbers.values(hidden, 0.1),
+        }
+    }
+
+    /// `[expert][2 · width][hidden]`: each expert's gate rows, then its up rows.
+    fn gate_up(&self, config: &Qwen4ExpConfig) -> Vec<f32> {
+        let plane = config.expert_width * config.hidden;
+        (0..config.experts)
+            .flat_map(|e| {
+                [
+                    &self.gate.1[e * plane..(e + 1) * plane],
+                    &self.up.1[e * plane..(e + 1) * plane],
+                ]
+                .concat()
+            })
+            .collect()
+    }
+
+    /// The shared expert's output of each row, as the host's products give it (the engine runs the kernel set's).
+    fn shared_output(&self, config: &Qwen4ExpConfig, input: &[f32]) -> Vec<f32> {
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        let gate = product(&self.shared[0], config.hidden, input);
+        let up = product(&self.shared[1], config.hidden, input);
+        let activated: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();
+        product(&self.shared[2], config.shared_width, &activated)
+    }
+}
+
+fn routed_on_device(
+    opened: &Opened,
+    stream_kernels: &StreamKernels,
+    config: &Qwen4ExpConfig,
+    weights: &RoutedWeights,
+    input: &[f32],
+) -> RoutedAnswer {
+    let device = &opened.device;
+    let (hidden, experts, top_k, width) = (
+        config.hidden,
+        config.experts,
+        config.top_k,
+        config.expert_width,
+    );
+    let rows = input.len() / hidden;
+    let shape = RoutedShape::new(rows, hidden, experts, top_k, width).expect("a routed block");
+    let stacks = [
+        ExpertStack::of(&expert_plane(weights.format, width, hidden), weights.format)
+            .expect("gate"),
+        ExpertStack::of(&expert_plane(weights.format, width, hidden), weights.format).expect("up"),
+        ExpertStack::of(&expert_plane(weights.format, hidden, width), weights.format)
+            .expect("down"),
+    ];
+    let x = upload(device, &bytes(input));
+    let router = upload(device, &bytes(&weights.router));
+    let shared_gate = upload(device, &bytes(&weights.shared_scale));
+    let mut ids = zeroed(device, shape.slot_bytes());
+    let mut chosen = zeroed(device, shape.slot_bytes());
+    let mut gates = zeroed(device, shape.gate_bytes());
+    device
+        .run(&[stream_kernels
+            .route(
+                shape,
+                &x,
+                &router,
+                &shared_gate,
+                &mut ids,
+                &mut chosen,
+                &mut gates,
+            )
+            .expect("a route")])
+        .expect("ran");
+    let mut order = zeroed(device, shape.slot_bytes());
+    let mut slot_of = zeroed(device, shape.slot_bytes());
+    let mut offsets = zeroed(device, shape.offset_bytes());
+    let mut work = zeroed(device, shape.work_bytes());
+    let mut items = zeroed(device, 4);
+    device
+        .run(&[stream_kernels
+            .order(
+                shape,
+                &ids,
+                &mut order,
+                &mut slot_of,
+                &mut offsets,
+                &mut work,
+                &mut items,
+            )
+            .expect("an order")])
+        .expect("ran");
+    let gate_planes = upload(device, &weights.gate.0);
+    let up_planes = upload(device, &weights.up.0);
+    let down_planes = upload(device, &weights.down.0);
+    let mut activated = zeroed(device, shape.activated_bytes());
+    device
+        .run(&[stream_kernels
+            .gate_up(
+                shape,
+                stacks[0],
+                stacks[1],
+                &gate_planes,
+                &up_planes,
+                &x,
+                &order,
+                &work,
+                &items,
+                &mut activated,
+            )
+            .expect("the gate and up products")])
+        .expect("ran");
+    let mut outputs = zeroed(device, shape.output_bytes());
+    device
+        .run(&[stream_kernels
+            .down(
+                shape,
+                stacks[2],
+                &down_planes,
+                &activated,
+                &work,
+                &items,
+                &mut outputs,
+            )
+            .expect("the down product")])
+        .expect("ran");
+    let shared = upload(device, &bytes(&weights.shared_output(config, input)));
+    let mut combined = zeroed(device, shape.hidden_bytes());
+    device
+        .run(&[stream_kernels
+            .combine(
+                shape,
+                &outputs,
+                &slot_of,
+                &chosen,
+                &shared,
+                &gates,
+                &mut combined,
+            )
+            .expect("the combine")])
+        .expect("ran");
+    let item_count = words(&items, 1)[0] as usize;
+    RoutedAnswer {
+        ids: words(&ids, shape.slots()),
+        weights: floats(&chosen, shape.slots()),
+        gates: floats(&gates, rows),
+        order: words(&order, shape.slots()),
+        slot_of: words(&slot_of, shape.slots()),
+        offsets: words(&offsets, experts + 1),
+        work: words(&work, 3 * item_count),
+        outputs: floats(&outputs, shape.slots() * hidden),
+        combined: floats(&combined, rows * hidden),
+    }
+}
+
+/// **The routed block** in `Q4_K` and in MLX affine 4/64 against `routed_block`: the chosen experts are the oracle's,
+/// the output within its bound; the slot order and work list are `routed_order`'s and the combine `combine`'s bit for
+/// bit (over the device's own weights, outputs and gates); and a row alone answers its bits in the batch.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream_kernels = compile(&opened);
+    let config = fixture();
+    let (hidden, top_k) = (config.hidden, config.top_k);
+    let setting = AffineResident::new(4, 64).expect("affine 4/64");
+    for (seed, format) in [
+        (11_u64, BlockFormat::Q4K),
+        (12, BlockFormat::Affine(setting)),
+    ] {
+        let mut numbers = Numbers(0x5eed_0100 + seed);
+        let weights = RoutedWeights::new(&mut numbers, &config, format);
+        let gate_up = weights.gate_up(&config);
+        let input = numbers.values(FIXTURE_ROWS * hidden, 1.0);
+        let batch = routed_on_device(&opened, &stream_kernels, &config, &weights, &input);
+        // the order and the work list are the shared host definition's
+        let order = routed_order(&batch.ids, top_k, config.experts, EXPERT_TOKENS)
+            .expect("the device's ids are a route");
+        assert_eq!(batch.order, order.order, "{format:?}: the slot order");
+        assert_eq!(
+            batch.slot_of, order.slot_of,
+            "{format:?}: each slot's position"
+        );
+        assert_eq!(batch.offsets, order.offsets, "{format:?}: the offsets");
+        let work: Vec<u32> = order
+            .work
+            .iter()
+            .flat_map(|item| [item.expert, item.first, item.count])
+            .collect();
+        assert_eq!(batch.work, work, "{format:?}: the work list");
+        // the combine is the shared host definition's over the device's own operands
+        let shared = weights.shared_output(&config, &input);
+        let combined = combine(
+            &order,
+            &batch.weights,
+            &batch.outputs,
+            hidden,
+            &shared,
+            &batch.gates,
+        )
+        .expect("a combine");
+        assert_eq!(
+            bits(&batch.combined),
+            bits(&combined),
+            "{format:?}: the combine"
+        );
+        for (row, x) in input.chunks(hidden).enumerate() {
+            let (want, experts) = routed_block(
+                &config,
+                &weights.router,
+                &gate_up,
+                &weights.down.1,
+                [&weights.shared[0], &weights.shared[1], &weights.shared[2]],
+                &weights.shared_scale,
+                x,
+            )
+            .expect("the oracle's block");
+            assert_eq!(
+                &batch.ids[row * top_k..(row + 1) * top_k],
+                experts.as_slice(),
+                "{format:?}: row {row}'s experts"
+            );
+            near(
+                &format!("{format:?}: row {row}'s block output"),
+                &batch.combined[row * hidden..(row + 1) * hidden],
+                &want,
+                2e-4,
+            );
+            let alone = routed_on_device(&opened, &stream_kernels, &config, &weights, x);
+            assert_eq!(
+                alone.ids,
+                batch.ids[row * top_k..(row + 1) * top_k],
+                "row {row}"
+            );
+            assert_eq!(
+                bits(&alone.weights),
+                bits(&batch.weights[row * top_k..(row + 1) * top_k]),
+                "{format:?}: row {row}'s weights alone"
+            );
+            assert_eq!(
+                alone.gates[0].to_bits(),
+                batch.gates[row].to_bits(),
+                "{format:?}: row {row}'s shared gate alone"
+            );
+            assert_eq!(
+                bits(&alone.combined),
+                bits(&batch.combined[row * hidden..(row + 1) * hidden]),
+                "{format:?}: row {row}'s block output alone"
+            );
+        }
+    }
+}
+
+// ---- the Gated DeltaNet ----
+
+/// **The sigmoid output gate** (`rms_norm_f32` over each value head, then `sigmoid_gate_f32` of `z`) against
+/// `delta_gated_output`, and a row alone its bits in the batch.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_sigmoid_gate_answers_the_oracle_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let (device, kernels) = (&opened.device, &opened.kernels);
+    let config = fixture();
+    let (heads, width) = (config.value_heads, config.value_dim);
+    let inner = heads * width;
+    let mut numbers = Numbers(0x5eed_0200);
+    let norm = numbers.values(width, 1.0);
+    let attended = numbers.values(FIXTURE_ROWS * inner, 1.5);
+    let z = numbers.values(FIXTURE_ROWS * inner, 4.0);
+    let gated = |rows: std::ops::Range<usize>| -> Vec<f32> {
+        let count = rows.len();
+        let input = upload(
+            device,
+            &bytes(&attended[rows.start * inner..rows.end * inner]),
+        );
+        let gate = upload(device, &bytes(&z[rows.start * inner..rows.end * inner]));
+        let weight = upload(device, &bytes(&norm));
+        let mut output = zeroed(device, count * inner * 4);
+        let norm_shape = RmsNormShape::new((count * heads) as u32, width as u32, config.epsilon)
+            .expect("a head norm");
+        device
+            .run(&[kernels
+                .rms_norm_f32(norm_shape, &input, &weight, &mut output)
+                .expect("a norm")])
+            .expect("ran");
+        let gate_shape = GateShape::new(count as u32, inner as u32, inner as u32).expect("a gate");
+        device
+            .run(&[kernels
+                .sigmoid_gate_f32(gate_shape, &gate, &mut output)
+                .expect("a gate")])
+            .expect("ran");
+        floats(&output, count * inner)
+    };
+    let batch = gated(0..FIXTURE_ROWS);
+    for row in 0..FIXTURE_ROWS {
+        let mut want = attended[row * inner..(row + 1) * inner].to_vec();
+        delta_gated_output(
+            &config,
+            &norm,
+            &z[row * inner..(row + 1) * inner],
+            &mut want,
+        );
+        near(
+            &format!("row {row}'s gated output"),
+            &batch[row * inner..(row + 1) * inner],
+            &want,
+            2e-6,
+        );
+        assert_eq!(
+            bits(&gated(row..row + 1)),
+            bits(&batch[row * inner..(row + 1) * inner]),
+            "row {row} alone"
+        );
+    }
+}
+
+/// **The value-head order**: the recurrence of the checkpoint's grouping is, head for head, the bits of llama.cpp's
+/// tiling over the same heads moved to their tiled places, at width 32 and at 128 with the state in `f32` and in half.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_grouped_value_heads_are_the_tiled_heads_moved() {
+    let mut opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let (key_heads, value_heads, tokens) = (2_usize, 4_usize, 3_usize);
+    let ratio = value_heads / key_heads;
+    // grouped head h (key head h / ratio) sits at tiled place (h % ratio) · key_heads + h / ratio
+    let place = |h: usize| (h % ratio) * key_heads + h / ratio;
+    for (width, half) in [(32_usize, false), (128, false), (128, true)] {
+        opened.kernels.set_recurrent_state_half(half);
+        let (device, kernels) = (&opened.device, &opened.kernels);
+        let mut numbers = Numbers(0x5eed_0300 + width as u64);
+        let key_span = key_heads * width;
+        let channels = 2 * key_span + value_heads * width;
+        let mixed = numbers.values(tokens * channels, 0.2);
+        let alpha = numbers.values(tokens * value_heads, 2.0);
+        let beta = numbers.values(tokens * value_heads, 2.0);
+        let dt_bias = numbers.values(value_heads, 0.5);
+        let decay: Vec<f32> = numbers
+            .values(value_heads, 0.5)
+            .iter()
+            .map(|v| -0.5 - v.abs())
+            .collect();
+        let state: Vec<f32> = numbers
+            .values(value_heads * width * width, 0.3)
+            .iter()
+            .map(|v| {
+                if half {
+                    tenta_quant::fp16_to_f32(tenta_quant::f32_to_fp16(*v))
+                } else {
+                    *v
+                }
+            })
+            .collect();
+        // the tiled operands: every per-head block moved to its tiled place
+        let mut tiled_mixed = mixed.clone();
+        let (mut tiled_alpha, mut tiled_beta) = (alpha.clone(), beta.clone());
+        let (mut tiled_bias, mut tiled_decay) = (dt_bias.clone(), decay.clone());
+        let mut tiled_state = state.clone();
+        for h in 0..value_heads {
+            let p = place(h);
+            for token in 0..tokens {
+                let from = token * channels + 2 * key_span + h * width;
+                let to = token * channels + 2 * key_span + p * width;
+                tiled_mixed[to..to + width].copy_from_slice(&mixed[from..from + width]);
+                tiled_alpha[token * value_heads + p] = alpha[token * value_heads + h];
+                tiled_beta[token * value_heads + p] = beta[token * value_heads + h];
+            }
+            tiled_bias[p] = dt_bias[h];
+            tiled_decay[p] = decay[h];
+            let square = width * width;
+            tiled_state[p * square..(p + 1) * square]
+                .copy_from_slice(&state[h * square..(h + 1) * square]);
+        }
+        let state_bytes = |values: &[f32]| -> Vec<u8> {
+            if half {
+                values
+                    .iter()
+                    .flat_map(|v| tenta_quant::f32_to_fp16(*v).to_le_bytes())
+                    .collect()
+            } else {
+                bytes(values)
+            }
+        };
+        let run = |order: ValueHeadOrder,
+                   mixed: &[f32],
+                   alpha: &[f32],
+                   beta: &[f32],
+                   bias: &[f32],
+                   decay: &[f32],
+                   state: &[f32]|
+         -> Vec<f32> {
+            let shape = DeltaShape::new(
+                tokens as u32,
+                key_heads as u32,
+                value_heads as u32,
+                width as u32,
+                1.0 / (width as f32).sqrt(),
+            )
+            .and_then(|shape| shape.with_order(order))
+            .expect("a recurrence");
+            let mixed = upload(device, &bytes(mixed));
+            let alpha = upload(device, &bytes(alpha));
+            let beta = upload(device, &bytes(beta));
+            let bias = upload(device, &bytes(bias));
+            let decay = upload(device, &bytes(decay));
+            let mut state = upload(device, &state_bytes(state));
+            let mut output = zeroed(device, shape.output_bytes());
+            device
+                .run(&[kernels
+                    .gated_delta_f32(
+                        shape,
+                        &mixed,
+                        &alpha,
+                        &beta,
+                        &bias,
+                        &decay,
+                        &mut state,
+                        &mut output,
+                    )
+                    .expect("a recurrence")])
+                .expect("ran");
+            floats(&output, tokens * value_heads * width)
+        };
+        // the queries and keys stay where they are: only the value heads move
+        let grouped = run(
+            ValueHeadOrder::Grouped,
+            &mixed,
+            &alpha,
+            &beta,
+            &dt_bias,
+            &decay,
+            &state,
+        );
+        let tiled = run(
+            ValueHeadOrder::Tiled,
+            &tiled_mixed,
+            &tiled_alpha,
+            &tiled_beta,
+            &tiled_bias,
+            &tiled_decay,
+            &tiled_state,
+        );
+        for token in 0..tokens {
+            for h in 0..value_heads {
+                let at = |head: usize| (token * value_heads + head) * width;
+                assert_eq!(
+                    bits(&grouped[at(h)..at(h) + width]),
+                    bits(&tiled[at(place(h))..at(place(h)) + width]),
+                    "width {width}, half {half}: token {token}, grouped head {h}"
+                );
+            }
+        }
+    }
+}

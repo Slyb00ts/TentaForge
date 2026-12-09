@@ -2,7 +2,10 @@
 // File: stream_program_tests.rs
 // Description: The Stream program's host half: a small routed-stream image planned at this backend's strides through the
 //              shared plan, every plane read by a Metal product; Qwen4-35B-A3B's seat page and position bytes; the
-//              refusals by name of an MLX affine record, another schedule class and a shape outside the kernels.
+//              refusals by name of an affine record in llama.cpp's form, another schedule class and a shape outside the
+//              kernels; and the landing (slice 2): a small image of each form, a llama.cpp GGUF's and an MLX release's,
+//              landed into the program's arena directly and through a `ModelLoad` that reserves it at the first weights
+//              write, held to the shared landing plane by plane and to the conventions vector by vector.
 // Example: cargo test -p tenta-backend-apple-gpu --lib stream_program
 // =============================================================================
 
@@ -12,25 +15,6 @@ use tenta_execution_artifact::{
     ResidentMetadataSource, STREAM_GGUF_BF16, STREAM_GGUF_F32, STREAM_GGUF_Q4_K, STREAM_GGUF_Q8_0,
     StreamTensors,
 };
-
-/// **The kinds this slice's plans hold, read as the dense engine's `kernel_block_bytes` and `format_of` read them**
-/// (that module is built only beside the device): the interleaved `Q4_K`, `Q6_K` and `Q8_0` steps and resident `BF16`.
-fn format(kind: Kind) -> AppleResult<BlockFormat> {
-    match kind {
-        Kind::Q4 => Ok(BlockFormat::Q4K),
-        Kind::Q6 => Ok(BlockFormat::Q6K),
-        Kind::Q8 => Ok(BlockFormat::Q8Step),
-        Kind::Bf16 => Ok(BlockFormat::Bf16),
-        Kind::Affine(setting) => Ok(BlockFormat::Affine(setting)),
-        other => Err(AppleRefusal::NotComputed(format!("{other:?}"))),
-    }
-}
-
-fn stride(kind: Kind) -> usize {
-    format(kind).map_or(0, BlockFormat::block_bytes)
-}
-
-const PRODUCTS: MetalProducts = MetalProducts { stride, format };
 
 fn hash(byte: u8) -> ContentHash {
     ContentHash::new(
@@ -235,7 +219,7 @@ fn image_of(shape: ModelShape) -> ResidentMetadata {
 #[test]
 fn a_routed_stream_image_is_planned_at_this_backends_strides() {
     let image = image_of(small_shape());
-    let program = stream_program_plan(&image, &PRODUCTS).expect("the plan");
+    let program = stream_program_plan(&image).expect("the plan");
     let f = program.figures;
     assert_eq!(
         (f.layers, f.attention_layers(), f.stream_width()),
@@ -245,7 +229,11 @@ fn a_routed_stream_image_is_planned_at_this_backends_strides() {
     // attention layer's seven, each layer's seven stream planes, the indexer's two, the n-gram, final mixer and head
     let planes = program_planes(&program.plan);
     assert_eq!(planes.len(), 3 * 8 + 7 + 4 * 7 + 2 + 4 + 1);
-    assert!(planes.iter().all(|(_, plane)| format(plane.kind).is_ok()));
+    assert!(
+        planes
+            .iter()
+            .all(|(_, plane)| program_format(plane.kind).is_ok())
+    );
     let layer = &program.plan.layers[0];
     assert_eq!(layer.ffn_gate.kind, tenta_schedule::plane::Kind::Q4);
     assert_eq!(layer.ffn_gate.rows, 256, "one expert's plane");
@@ -277,25 +265,25 @@ fn qwen4_35b_a3b_s_seat_page_and_position_are_its_shapes() {
     admit_figures(&f).expect("the kernels hold it");
 }
 
-/// **What the program does not read is refused by name**: an MLX release's affine record (no profile row places it),
-/// another schedule class, an attention head past the Metal attention, an indexer block that does not divide the
-/// pool's.
+/// **What the program does not read is refused by name**: an MLX affine record in a llama.cpp file (the shared list
+/// keeps none in that form), another schedule class, an attention head past the Metal attention, an indexer block that
+/// does not divide the pool's.
 #[test]
 fn what_the_program_does_not_read_is_refused_by_name() {
     let mut image = image_of(small_shape());
     let name = image.sources[3].name.clone();
     image.sources[3].source_encoding = tenta_core_types::encoding_code::MLX_AFFINE_SOURCE;
-    let refusal = stream_program_plan(&image, &PRODUCTS)
+    let refusal = stream_program_plan(&image)
         .expect_err("an affine record")
         .to_string();
     assert!(
-        refusal.contains(&name) && refusal.contains(STREAM_RELEASE_WAITS),
+        refusal.contains(&name) && refusal.contains("encoding 184"),
         "{refusal}"
     );
 
     let mut image = image_of(small_shape());
     image.schedule_class = 1;
-    let refusal = stream_program_plan(&image, &PRODUCTS)
+    let refusal = stream_program_plan(&image)
         .expect_err("class 1")
         .to_string();
     assert!(refusal.contains("schedule class 5, not 1"), "{refusal}");
@@ -314,4 +302,705 @@ fn what_the_program_does_not_read_is_refused_by_name() {
         refusal.contains("does not divide the pool's block of 16"),
         "{refusal}"
     );
+}
+
+// ---- slice 2: the landing of a small image of each form ------------------------------------------------------------
+
+use crate::model_load::{AdmittedManifest, ModelLoad};
+use tenta_device::plugin::repr::{
+    ContentHashRepr, ModelSnapshotRepr, ProfileRefRepr, SecurityEnvelope,
+};
+use tenta_execution_artifact::{
+    AdmittedSourceDescriptor, BindingSchemaExpectation, COMPONENT_CONSTANTS, COMPONENT_METADATA,
+    COMPONENT_WEIGHTS, ExecutionManifest, ROUTED_STREAM_PROFILE_NAME, ResidentMetadataContext,
+    ResidentProfile, STREAM_BINDING_SCHEMA_DIGEST, STREAM_BINDING_SCHEMA_ID,
+    STREAM_BINDING_SCHEMA_VERSION, STREAM_MLX_AFFINE, STREAM_TABLE_TENSOR, StreamConvention,
+    StreamJoins, StreamMetadata, StreamSourceSpan, StreamTable, StreamTableTensor, chunk_hash,
+    chunk_leaves, resident_profiles, stream_manifest, stream_stored_resident_metadata,
+    write_tree_hash,
+};
+use tenta_model_formats::qwen4exp_fixture::{EOS, table_config};
+use tenta_schedule::stream::{StreamLanded, StreamTarget};
+
+/// A zero-centred gain as both forms store it here: `w` in the release, already `1 + w` in a llama.cpp file.
+const STORED_GAIN: f32 = 0.5;
+/// `A_log` as the release stores it, and `ssm_a` as this llama.cpp file stores it (no kernel reads it as stored).
+const STORED_DECAY: f32 = 1.0;
+/// Every other vector's value, and every `BF16` matrix's.
+const STORED_PLAIN: f32 = 0.25;
+/// Every MLX affine matrix's scale and bias.
+const AFFINE_SCALE: f32 = 0.25;
+const AFFINE_BIAS: f32 = -0.5;
+
+/// The small member's n-gram table hash (the format crate's fixture table, `table_config` and its end-of-text id).
+fn table_hash() -> tenta_ngram::NgramHash {
+    tenta_ngram::NgramHash::derive(&table_config(), EOS).expect("the fixture's table")
+}
+
+/// **The small shape at the program's widths**, its n-gram table the fixture's: [`small_shape`] with the table's rows,
+/// heads and order, and a table width that makes its heads the hidden width.
+fn landing_shape() -> ModelShape {
+    let hash = table_hash();
+    let mut shape = small_shape();
+    let hidden = shape.hidden;
+    let stream = shape.stream.as_mut().expect("a stream");
+    stream.table_rows = usize::try_from(hash.table_rows()).expect("rows");
+    stream.table_heads = hash.heads();
+    stream.table_width = hidden / hash.heads();
+    stream.table_conv_dilation = hash.order();
+    shape
+}
+
+/// The MLX affine setting `(bits, group)` the release stores `name` in, `None` for `BF16`: the experts' gate and up at
+/// 4 bits a group of 64, their down at 4 bits a group of 128, the attention's query at 8 bits a group of 64 and the
+/// shared expert's gate (a one-row matrix the landing decodes into the vector arena) at 8 bits a group of 64.
+fn release_affine(name: &str) -> Option<(u64, u64)> {
+    if name.ends_with("ffn_gate_exps.weight") || name.ends_with("ffn_up_exps.weight") {
+        Some((4, 64))
+    } else if name.ends_with("ffn_down_exps.weight") {
+        Some((4, 128))
+    } else if name.ends_with("attn_q.weight") || name.ends_with("ffn_gate_inp_shexp.weight") {
+        Some((8, 64))
+    } else {
+        None
+    }
+}
+
+/// `count` bytes of a pattern seeded by `seed`.
+fn pattern(count: u64, seed: u64) -> Vec<u8> {
+    (0..count)
+        .map(|at| ((at.wrapping_mul(131) + seed.wrapping_mul(17)) % 251) as u8)
+        .collect()
+}
+
+fn bf16_of(value: f32, count: u64) -> Vec<u8> {
+    ((value.to_bits() >> 16) as u16)
+        .to_le_bytes()
+        .repeat(usize::try_from(count).expect("small"))
+}
+
+fn f32_of(value: f32, count: u64) -> Vec<u8> {
+    value
+        .to_le_bytes()
+        .repeat(usize::try_from(count).expect("small"))
+}
+
+/// The value a vector of `convention` stores.
+fn stored_value(convention: StreamConvention) -> f32 {
+    match convention {
+        StreamConvention::ZeroCentred => STORED_GAIN,
+        StreamConvention::LogDecay => STORED_DECAY,
+        StreamConvention::Plain => STORED_PLAIN,
+    }
+}
+
+/// **The value a kernel reads** of a vector of `convention` in `form`, written out: a llama.cpp file's as stored, the
+/// release's gain `1 + w` and decay `−exp(A_log)` (in `f64`, rounded once).
+fn landed_value(form: StreamForm, convention: StreamConvention) -> f32 {
+    match (form, convention) {
+        (StreamForm::Checkpoint, StreamConvention::ZeroCentred) => 1.0 + STORED_GAIN,
+        (StreamForm::Checkpoint, StreamConvention::LogDecay) => {
+            -(f64::from(STORED_DECAY).exp()) as f32
+        }
+        _ => stored_value(convention),
+    }
+}
+
+/// **A small routed-stream image**: its resident metadata (through the shared codec, profile `qwen4-exp` version 3),
+/// every source's bytes in the metadata's order, its encoded metadata, its admitted source and binding.
+struct Image {
+    metadata: ResidentMetadata,
+    bytes: Vec<Vec<u8>>,
+    metadata_bytes: Vec<u8>,
+    admitted: AdmittedSourceDescriptor,
+    binding: BindingSchemaExpectation,
+    profile: &'static ResidentProfile,
+}
+
+fn content(schema: &str, byte: u8) -> ContentHash {
+    ContentHash::new(SchemaId::new(schema, 1).expect("a schema"), [byte; 32])
+}
+
+/// **A small image of `form`** over [`landing_shape`]: the shared tensor list in the form's pairs (llama.cpp's merged
+/// residual, `qkv`/`gate` and `beta`/`alpha` pairs and split experts; the checkpoint's every pair split and its indexer
+/// joined), each tensor a source as that form stores it. A llama.cpp file: the experts `Q4_K`, the products `Q8_0`, the
+/// vectors `F32` (`BF16` where the list keeps no other). A release: [`release_affine`]'s tensors MLX affine (codes,
+/// `BF16` scales and biases), every other tensor `BF16`. Vectors hold [`stored_value`], matrices a pattern; the table one
+/// `F16` tensor of the file past every source.
+#[allow(clippy::too_many_lines)]
+fn small_image(form: StreamForm) -> Image {
+    let shape = landing_shape();
+    let joins = match form {
+        StreamForm::LlamaCpp => StreamJoins::llama_cpp(false),
+        StreamForm::Checkpoint => StreamJoins {
+            gate_up: false,
+            down_inject: false,
+            qkv_gate: false,
+            beta_alpha: false,
+            index_qk: true,
+        },
+    };
+    let tensors =
+        tenta_execution_artifact::StreamTensors::of_layout(&shape, form, joins).expect("the list");
+    let identity = content("gguf-artifact", 9);
+    let mut spans = Vec::new();
+    let mut payloads: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut offset = 0_u64;
+    let mut push = |name: String, dimensions: Vec<u64>, encoding: u32, bytes: Vec<u8>| {
+        spans.push(StreamSourceSpan {
+            name: name.clone(),
+            offset,
+            length: bytes.len() as u64,
+            dimensions,
+            encoding,
+            content_hash: content("tentaforge-model-source", 2),
+        });
+        offset += bytes.len() as u64;
+        payloads.push((name, bytes));
+    };
+    for (seed, tensor) in (1_u64..).zip(tensors.all()) {
+        let rows: Vec<u64> = [tensor.n, tensor.outer]
+            .into_iter()
+            .filter(|extent| *extent != 1)
+            .collect();
+        let dimensions = |columns: u64| {
+            let mut dimensions = vec![columns];
+            dimensions.extend(&rows);
+            dimensions
+        };
+        let values = tensor.values();
+        let vector = tensor.n == 1 && tensor.outer == 1;
+        match form {
+            StreamForm::LlamaCpp => {
+                let encoding = [
+                    STREAM_GGUF_Q4_K,
+                    STREAM_GGUF_Q8_0,
+                    STREAM_GGUF_F32,
+                    STREAM_GGUF_BF16,
+                ]
+                .into_iter()
+                .find(|code| tensor.encodings.contains(code))
+                .expect("a llama.cpp encoding");
+                let value = stored_value(tensor.convention);
+                let bytes = match encoding {
+                    STREAM_GGUF_F32 => f32_of(value, values),
+                    STREAM_GGUF_BF16 => bf16_of(value, values),
+                    other => pattern(stored_bytes(other, values), seed),
+                };
+                let dimensions = if vector {
+                    vec![tensor.k]
+                } else {
+                    dimensions(tensor.k)
+                };
+                push(tensor.name.clone(), dimensions, encoding, bytes);
+            }
+            StreamForm::Checkpoint => match release_affine(&tensor.name) {
+                Some((bits, group)) => {
+                    let base = tensor.name.strip_suffix(".weight").expect("a weight");
+                    let (words, groups) = (tensor.k * bits / 32, tensor.k / group);
+                    let rows = values / tensor.k;
+                    push(
+                        tensor.name.clone(),
+                        dimensions(words),
+                        STREAM_MLX_AFFINE,
+                        pattern(words * 4 * rows, seed),
+                    );
+                    push(
+                        format!("{base}.scales"),
+                        dimensions(groups),
+                        STREAM_GGUF_BF16,
+                        bf16_of(AFFINE_SCALE, groups * rows),
+                    );
+                    push(
+                        format!("{base}.biases"),
+                        dimensions(groups),
+                        STREAM_GGUF_BF16,
+                        bf16_of(AFFINE_BIAS, groups * rows),
+                    );
+                }
+                None => {
+                    let dimensions = if vector {
+                        vec![tensor.k]
+                    } else {
+                        dimensions(tensor.k)
+                    };
+                    push(
+                        tensor.name.clone(),
+                        dimensions,
+                        STREAM_GGUF_BF16,
+                        bf16_of(stored_value(tensor.convention), values),
+                    );
+                }
+            },
+        }
+    }
+    let hash = table_hash();
+    let width = shape.stream.expect("a stream").table_width as u64;
+    let table = StreamTableTensor {
+        name: STREAM_TABLE_TENSOR.to_owned(),
+        encoding: tenta_ngram::RowEncoding::F16,
+        offset,
+        rows: hash.table_rows(),
+        stride: width * 2,
+        content_sha256: [7; 32],
+        parameter_offsets: None,
+    };
+    let admitted = AdmittedSourceDescriptor {
+        identity: identity.clone(),
+        length: offset + hash.table_rows() * width * 2,
+    };
+    let block =
+        StreamMetadata::of_stored(&shape, StreamTable::of_hash(&hash, 0, 0, 0, 1), form, table)
+            .expect("the block");
+    let snapshot = content("model-snapshot", 3);
+    let metadata =
+        stream_stored_resident_metadata(block, shape, snapshot.clone(), &identity, &spans)
+            .expect("the resident metadata");
+    let profile = resident_profiles()
+        .expect("the registry")
+        .iter()
+        .find(|profile| profile.name == ROUTED_STREAM_PROFILE_NAME && profile.version == 3)
+        .expect("qwen4-exp version 3");
+    let binding = BindingSchemaExpectation {
+        id: STREAM_BINDING_SCHEMA_ID.to_owned(),
+        version: STREAM_BINDING_SCHEMA_VERSION,
+        hash: ContentHash::new(
+            SchemaId::new("binding-schema", 1).expect("a schema"),
+            STREAM_BINDING_SCHEMA_DIGEST,
+        ),
+    };
+    let metadata_bytes = metadata
+        .encode(&ResidentMetadataContext {
+            profile,
+            manifest: None,
+            admitted_source: &admitted,
+            expected_model_snapshot: &snapshot,
+            expected_binding_schema: &binding,
+        })
+        .expect("encoded");
+    let bytes = metadata
+        .sources
+        .iter()
+        .map(|source| {
+            payloads
+                .iter()
+                .find(|(name, _)| *name == source.name)
+                .map(|(_, bytes)| bytes.clone())
+                .expect("a payload a source")
+        })
+        .collect();
+    Image {
+        metadata,
+        bytes,
+        metadata_bytes,
+        admitted,
+        binding,
+        profile,
+    }
+}
+
+/// **The shared landing's answer** for `image`: every source written whole, in the metadata's order.
+fn reference(image: &Image) -> Vec<StreamLanded> {
+    let program = stream_program_plan(&image.metadata).expect("the plan");
+    let parts = program.plan.stream.as_deref().expect("parts");
+    let mut landing = StreamLanding::new(parts, &image.metadata).expect("the landing");
+    let mut landed = Vec::new();
+    for (source, bytes) in image.metadata.sources.iter().zip(&image.bytes) {
+        landed.extend(
+            landing
+                .land(source.destination_offset, bytes)
+                .expect("landed"),
+        );
+    }
+    assert!(landing.whole());
+    landed
+}
+
+/// **The buffer holds what the shared landing answered**, plane by plane at its plan offset and vector by vector at the
+/// vector arena's: the bytes of `arena` against [`reference`].
+fn assert_holds(arena: &[u8], program: &StreamProgramPlan, reference: &[StreamLanded]) {
+    for landed in reference {
+        let (at, bytes) = match landed {
+            StreamLanded::Arena { offset, bytes } => (*offset, bytes.clone()),
+            StreamLanded::Vector { offset, values } => (
+                program.vectors_at() + offset * 4,
+                values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+            ),
+        };
+        let at = usize::try_from(at).expect("small");
+        assert_eq!(&arena[at..at + bytes.len()], &bytes[..], "at {at}");
+    }
+}
+
+/// **A small image of each form lands through the Apple landing with no device**: its plan places every plane inside
+/// the program's arena, none over another, and every vector inside the vector arena past it; the image written in
+/// pieces (each source cut in three at odd bytes, the sources in reverse) leaves the buffer what the shared landing
+/// answers for the image written whole; and every vector holds what a kernel reads, written out per convention (a
+/// llama.cpp file's as stored; the release's gains `1 + w`, its decays `−exp(A_log)`, its affine shared gate
+/// `scale · code + bias`). A release's planes keep their own settings (4 bits a group of 64 and of 128, 8 bits a group
+/// of 64), a GGUF's the interleaved steps.
+///
+/// **Mutation caught.** A vector written at its index instead of four bytes a value, or not past the planes; a
+/// convention applied a second time on this side (`1 + (1 + w)`); a plane written at the source's offset instead of the
+/// plan's; the affine recipes left out (the release refused).
+#[test]
+fn a_small_image_of_each_form_lands_in_the_programs_arena() {
+    for form in STREAM_FORMS {
+        let image = small_image(form);
+        let program = stream_program_plan(&image.metadata).expect("the plan");
+        assert_eq!(program.form(), form);
+        let parts = program.plan.stream.as_deref().expect("parts");
+        let values = program.plan.vector_values.len() as u64;
+        assert_eq!(
+            program.weights_bytes().expect("bytes"),
+            program.plan.arena_bytes + values * 4
+        );
+        let mut planes: Vec<(u64, u64)> = parts
+            .destinations
+            .iter()
+            .filter(|destination| destination.target == StreamTarget::Arena)
+            .map(|destination| {
+                (
+                    destination.record.destination_offset,
+                    destination.record.destination_length,
+                )
+            })
+            .collect();
+        planes.sort_unstable();
+        assert!(
+            planes
+                .windows(2)
+                .all(|pair| pair[0].0 + pair[0].1 <= pair[1].0)
+        );
+        assert!(
+            planes
+                .last()
+                .is_some_and(|(at, length)| at + length <= program.vectors_at())
+        );
+        let layer = &program.plan.layers[0];
+        let kinds = (layer.ffn_gate.kind, layer.ffn_down.kind);
+        match form {
+            StreamForm::LlamaCpp => assert_eq!(kinds, (Kind::Q4, Kind::Q4)),
+            StreamForm::Checkpoint => {
+                let setting = |bits, group| {
+                    Kind::Affine(
+                        tenta_execution_artifact::AffineResident::new(bits, group)
+                            .expect("a setting"),
+                    )
+                };
+                assert_eq!(kinds, (setting(4, 64), setting(4, 128)));
+                assert_eq!(
+                    program.plan.layers[3].query.expect("a query").kind,
+                    setting(8, 64)
+                );
+                assert_eq!(layer.qkv.expect("qkv").kind, Kind::Bf16);
+            }
+        }
+        // the image in pieces, the sources in reverse
+        let bytes = usize::try_from(program.weights_bytes().expect("bytes")).expect("small");
+        let mut weights =
+            StreamWeights::new(&program, &image.metadata, vec![0_u8; bytes]).expect("the landing");
+        assert_eq!(
+            weights.spans(),
+            (
+                (0, program.vectors_at()),
+                (program.vectors_at(), values * 4)
+            )
+        );
+        for (source, payload) in image.metadata.sources.iter().zip(&image.bytes).rev() {
+            let cuts = [
+                0,
+                payload.len() / 3 + 1,
+                2 * payload.len() / 3 + 3,
+                payload.len(),
+            ];
+            for pair in cuts.windows(2) {
+                let (from, to) = (pair[0].min(payload.len()), pair[1].min(payload.len()));
+                if from < to {
+                    weights
+                        .land(source.destination_offset + from as u64, &payload[from..to])
+                        .expect("landed");
+                }
+            }
+        }
+        assert!(weights.whole());
+        let arena = weights.into_arena().expect("whole");
+        assert_holds(&arena, &program, &reference(&image));
+        // every vector as a kernel reads it
+        let tensors = tenta_execution_artifact::StreamTensors::of_sources(
+            &image.metadata.shape,
+            form,
+            &image.metadata.sources,
+        )
+        .expect("the list");
+        let mut checked = 0;
+        for destination in &parts.destinations {
+            let StreamTarget::Vector { offset, width, .. } = destination.target else {
+                continue;
+            };
+            let tensor = tensors
+                .all()
+                .find(|tensor| tensor.name == destination.record.name)
+                .expect("a listed vector");
+            let at = usize::try_from(program.vectors_at() + offset * 4).expect("small");
+            let read = |index: usize| {
+                f32::from_le_bytes(
+                    arena[at + index * 4..at + index * 4 + 4]
+                        .try_into()
+                        .expect("four bytes"),
+                )
+            };
+            if destination.parameters.is_some() {
+                // the release's shared gate: 8-bit codes, one a byte
+                let source = image
+                    .metadata
+                    .sources
+                    .iter()
+                    .position(|source| source.name == destination.record.name)
+                    .expect("its codes");
+                for (index, code) in image.bytes[source].iter().take(4).enumerate() {
+                    let code = f32::from(*code);
+                    assert_eq!(
+                        read(index),
+                        AFFINE_SCALE * code + AFFINE_BIAS,
+                        "{}",
+                        tensor.name
+                    );
+                }
+            } else {
+                let expected = landed_value(form, tensor.convention);
+                let count = usize::try_from(tensor.values()).expect("small");
+                assert!(
+                    (0..count).all(|index| read(index) == expected),
+                    "{} lands {} where a kernel reads {expected} ({form:?}, width {width})",
+                    tensor.name,
+                    read(0)
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(
+            checked,
+            parts
+                .destinations
+                .iter()
+                .filter(|destination| matches!(destination.target, StreamTarget::Vector { .. }))
+                .count()
+        );
+        assert!(checked > 0);
+    }
+}
+
+/// The snapshot a load of `image` begins with: its admitted source, profile `qwen4-exp` version 3, its shape and
+/// snapshot.
+fn image_snapshot(image: &Image) -> ModelSnapshotRepr {
+    let repr = |hash: &ContentHash| ContentHashRepr::of(hash).expect("a hash");
+    ModelSnapshotRepr {
+        struct_size: std::mem::size_of::<ModelSnapshotRepr>(),
+        source_artifact_hash: repr(&image.admitted.identity),
+        source_artifact_length: image.admitted.length,
+        profile: ProfileRefRepr::new(
+            image.profile.name,
+            image.profile.version,
+            repr(&image.profile.body_hash),
+            repr(&image.profile.schema_ref),
+        )
+        .expect("a reference"),
+        shape_hash: repr(&content("tentaforge-model-source", 4)),
+        shape: crate::placement::shape_repr(&image.metadata.shape),
+        pinned_model_hash: repr(&content("tentaforge-model-source", 5)),
+        pinned_processors_hash: repr(&content("tentaforge-model-source", 6)),
+        pinned_configuration_hash: repr(&content("tentaforge-model-source", 7)),
+        snapshot_hash: repr(&image.metadata.model_snapshot_hash),
+    }
+}
+
+/// **A load of `image` over buffers of type `A`**, begun over its class-5 manifest (every source's leaves its bytes'),
+/// its metadata and constants written: nothing is held yet.
+fn begun<A: tenta_pool_runtime::weights::ArenaBuffer>(image: &Image) -> ModelLoad<A> {
+    let leaves = image
+        .bytes
+        .iter()
+        .map(|bytes| chunk_leaves(bytes))
+        .collect();
+    let manifest: ExecutionManifest = stream_manifest(
+        &image.metadata,
+        &image.metadata_bytes,
+        image.profile,
+        &image.binding,
+        leaves,
+    )
+    .expect("the manifest");
+    let arena_bytes = manifest
+        .spans
+        .iter()
+        .map(|span| span.arena_offset + span.length)
+        .max()
+        .expect("spans");
+    let constants = manifest
+        .spans
+        .iter()
+        .find(|span| span.ordinal == 1)
+        .expect("a constants span")
+        .length;
+    let snapshot = image_snapshot(image);
+    let mut load = ModelLoad::begin(
+        1,
+        SecurityEnvelope {
+            security_context: 1,
+            tenant: 1,
+        },
+        1,
+        2,
+        &snapshot,
+        AdmittedManifest {
+            manifest,
+            profile: Some(image.profile),
+            arena_bytes,
+        },
+        None,
+    );
+    assert!(load.is_program());
+    let flat =
+        |bytes: &[u8]| ContentHashRepr::of(&chunk_hash(bytes).expect("a hash")).expect("a repr");
+    load.write_chunk(
+        COMPONENT_METADATA,
+        0,
+        &image.metadata_bytes,
+        flat(&image.metadata_bytes),
+    )
+    .expect("the metadata");
+    let zeros = vec![0_u8; usize::try_from(constants).expect("small")];
+    load.write_chunk(COMPONENT_CONSTANTS, 0, &zeros, flat(&zeros))
+        .expect("the constants, never placed");
+    load
+}
+
+/// One verified weights write of a whole source: its tree node.
+fn node(bytes: &[u8]) -> ContentHashRepr {
+    ContentHashRepr::of(&write_tree_hash(bytes.len() as u64, &chunk_leaves(bytes)).expect("a node"))
+        .expect("a repr")
+}
+
+/// **A class-5 load reserves the program's arena at its first weights write and seals it landed**, for each form: at
+/// `begin` nothing is held and the constants are checked and never placed; before the first weights write the load
+/// answers the program's bytes (the figure the pricing word answers as `device_weight_bytes`), once; every verified
+/// write lands; the sealed arena is the program's buffer, its weights span the plan's arena and its constants span the
+/// vector arena, holding what the shared landing answers.
+///
+/// **Mutation caught.** The arena allocated at `begin` (or the manifest's arena reserved); a write landed before its
+/// leaves are compared; the spans left the manifest's.
+#[test]
+fn a_class_five_load_reserves_its_arena_at_the_first_weights_write() {
+    for form in STREAM_FORMS {
+        let image = small_image(form);
+        let program = stream_program_plan(&image.metadata).expect("the plan");
+        let mut load: ModelLoad<Vec<u8>> = begun(&image);
+        assert_eq!(load.placed_bytes(), 0, "nothing is held before the weights");
+        let mut reserved = 0;
+        for (source, bytes) in image.metadata.sources.iter().zip(&image.bytes) {
+            if let Some(due) = load.program_due().expect("the plan") {
+                assert_eq!(due, program.weights_bytes().expect("bytes"));
+                reserved += 1;
+                load.place_program(vec![0_u8; usize::try_from(due).expect("small")])
+                    .expect("placed");
+            }
+            load.write_chunk(
+                COMPONENT_WEIGHTS,
+                source.destination_offset,
+                bytes,
+                node(bytes),
+            )
+            .expect("a verified write");
+        }
+        assert_eq!(reserved, 1, "reserved once, at the first weights write");
+        let sealed = load.seal().expect("sealed");
+        let vectors = program.plan.vector_values.len() as u64 * 4;
+        assert_eq!(sealed.weights_span, (0, program.vectors_at()));
+        assert_eq!(sealed.constants_span, (program.vectors_at(), vectors));
+        let whole = sealed
+            .arena
+            .bytes(0, program.weights_bytes().expect("bytes"))
+            .expect("the buffer");
+        assert_holds(whole, &program, &reference(&image));
+    }
+}
+
+/// **The reservation's refusals are by name and poison the load**: a weights write with no buffer placed, a buffer
+/// shorter than the plan, and a disk tier asked of a load that never streams.
+#[test]
+fn the_reservation_refuses_by_name() {
+    let image = small_image(StreamForm::LlamaCpp);
+    let (source, bytes) = (&image.metadata.sources[0], &image.bytes[0]);
+
+    let mut load: ModelLoad<Vec<u8>> = begun(&image);
+    let refusal = load
+        .write_chunk(
+            COMPONENT_WEIGHTS,
+            source.destination_offset,
+            bytes,
+            node(bytes),
+        )
+        .expect_err("no buffer")
+        .to_string();
+    assert!(
+        refusal.contains("reserved before its first weights write"),
+        "{refusal}"
+    );
+    assert!(load.poisoned());
+
+    let mut load: ModelLoad<Vec<u8>> = begun(&image);
+    let due = load.program_due().expect("the plan").expect("due");
+    let refusal = load
+        .place_program(vec![0_u8; usize::try_from(due).expect("small") - 1])
+        .expect_err("short")
+        .to_string();
+    assert!(refusal.contains("shorter than its plan's"), "{refusal}");
+    assert!(load.poisoned() && load.arena_released());
+
+    let mut load: ModelLoad<Vec<u8>> = begun(&image);
+    let refusal = load
+        .set_tiers_pending()
+        .expect_err("never streams")
+        .to_string();
+    assert!(refusal.contains(STREAMED_STREAM_PROGRAM), "{refusal}");
+}
+
+/// **The small llama.cpp image lands into a real Metal buffer** reserved as weights at the first weights write, and
+/// reads back plane by plane and vector by vector as the shared landing answers (ignored: it opens the Metal device).
+#[cfg(all(feature = "apple-gpu", target_os = "macos"))]
+#[test]
+#[ignore = "opens the Metal device and allocates its buffer"]
+fn the_small_image_lands_into_a_metal_buffer() {
+    use crate::platform::{HeldAs, PlatformBuffer, PlatformDevice};
+    let device = PlatformDevice::open_default().expect("a Metal device");
+    for form in STREAM_FORMS {
+        let image = small_image(form);
+        let program = stream_program_plan(&image.metadata).expect("the plan");
+        let mut load: ModelLoad<PlatformBuffer> = begun(&image);
+        for (source, bytes) in image.metadata.sources.iter().zip(&image.bytes) {
+            if let Some(due) = load.program_due().expect("the plan") {
+                let buffer = device
+                    .allocate_as(HeldAs::Weights, usize::try_from(due).expect("small"))
+                    .expect("a weights buffer");
+                load.place_program(buffer).expect("placed");
+            }
+            load.write_chunk(
+                COMPONENT_WEIGHTS,
+                source.destination_offset,
+                bytes,
+                node(bytes),
+            )
+            .expect("a verified write");
+        }
+        let sealed = load.seal().expect("sealed");
+        let whole = sealed
+            .arena
+            .bytes(0, program.weights_bytes().expect("bytes"))
+            .expect("the buffer, read in place");
+        assert_holds(whole, &program, &reference(&image));
+    }
 }

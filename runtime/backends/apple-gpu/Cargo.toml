@@ -65,7 +65,10 @@ tenta-model-runtime = { path = "../../crates/model-runtime" }
 # The CPU plugin, the oracle of the operations the reference crate does not implement (version 2 and
 # after): its world is the matrix fixture's, so the feature that builds it is on.
 tenta-backend-cpu = { path = "../cpu", features = ["matrix", "drift-control"] }
-tenta-model-formats = { path = "../../crates/model-formats" }
+# its `fixture` feature: the small `qwen4exp` member's n-gram table, which the Stream program's landing tests place
+tenta-model-formats = { path = "../../crates/model-formats", features = ["fixture"] }
+# the n-gram table's hash and row encodings, for the Stream program's small images
+tenta-ngram = { path = "../../crates/ngram" }
 tenta-plan = { path = "../../crates/plan" }
 # The model's own tokenizer, for the example's real prompt and its answer's text.
 tenta-tokenizer = { path = "../../crates/tokenizer" }

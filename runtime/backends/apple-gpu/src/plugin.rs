@@ -675,7 +675,8 @@ extern "C" fn get_precision_capabilities(
 /// A shape's working set under a plan; a required entry this backend does not compute is
 /// `UNSUPPORTED`. The manifest and the resident metadata it is asked beside (ABI 57 and 58) are verified against their
 /// addresses, the metadata against the manifest's section too, and read only where the plan asks of the manifest (the FP8
-/// cache's schedule class). `device_weight_bytes` is zero (the manifest's arena).
+/// cache's schedule class) or the model's weights are not the manifest's arena: `device_weight_bytes` is a routed-stream
+/// model's program arena (`crate::stream_program`), zero (the manifest's arena) for every other.
 extern "C" fn plan_working_set_bytes(
     device: DeviceHandle,
     shape: *const ModelShapeRepr,

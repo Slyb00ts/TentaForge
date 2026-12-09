@@ -826,19 +826,28 @@ impl DeltaNet {
                     *slot += cell * scale;
                 }
             }
-            // the gated norm multiplies by its weight (not 1 + w), then by the output gate
-            let inverse = inverse_rms(output, config.epsilon);
-            let gates = &z[head * value_dim..(head + 1) * value_dim];
-            for ((slot, weight), gate) in output.iter_mut().zip(&self.norm).zip(gates) {
-                let gated = if config.sigmoid_output_gate {
-                    sigmoid(*gate)
-                } else {
-                    silu(*gate)
-                };
-                *slot = weight * (*slot * inverse) * gated;
-            }
+            gate_head(
+                config,
+                &self.norm,
+                &z[head * value_dim..(head + 1) * value_dim],
+                output,
+            );
         }
         self.out.apply(&attended)
+    }
+}
+
+/// **The gated norm of one value head's output**, in place: the norm multiplies by its weight (not `1 + w`), then by
+/// the output gate (`sigmoid(z)` where the configuration names it, else `silu(z)`).
+fn gate_head(config: &Qwen4ExpConfig, norm: &[f32], gates: &[f32], output: &mut [f32]) {
+    let inverse = inverse_rms(output, config.epsilon);
+    for ((slot, weight), gate) in output.iter_mut().zip(norm).zip(gates) {
+        let gated = if config.sigmoid_output_gate {
+            sigmoid(*gate)
+        } else {
+            silu(*gate)
+        };
+        *slot = weight * (*slot * inverse) * gated;
     }
 }
 
@@ -1294,6 +1303,88 @@ struct Mtp {
     fc_hidden: Linear,
     layers: Vec<Layer>,
     mixer: GatedResidual,
+}
+
+// ------------------------------------------------------------------------------------------------
+// One block at a time (a backend's kernel tests at a small fixture shape)
+// ------------------------------------------------------------------------------------------------
+
+/// **The gated residual's read of one row's stream** (`GatedResidual::read`, the oracle's own code): `norm` the
+/// stream's zero-centred gain `w` as the checkpoint stores it (`branches · hidden`), `down` `[rank][stream]`, `up`
+/// `[stream][rank]` and `inject` `[branches][stream]` row-major as PyTorch stores them, `inject` absent for the final
+/// mixer. Answers the block input (`hidden`) and the write scalars (`branches`, empty without `inject`).
+#[must_use]
+pub fn gated_residual_read(
+    config: &Qwen4ExpConfig,
+    norm: &[f32],
+    down: &[f32],
+    up: &[f32],
+    inject: Option<&[f32]>,
+    stream: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let width = config.stream_width();
+    let linear = |values: &[f32], columns: usize| Linear {
+        columns,
+        values: values.to_vec(),
+    };
+    GatedResidual {
+        norm: norm.to_vec(),
+        down: linear(down, width),
+        up: linear(up, config.branch_rank),
+        inject: inject.map(|values| linear(values, width)),
+    }
+    .read(config, stream)
+}
+
+/// **The gated residual's write** (`write_branches`): `R_b += y · s_b` for every branch, in place.
+pub fn gated_residual_write(stream: &mut [f32], inject: &[f32], output: &[f32]) {
+    write_branches(stream, inject, output);
+}
+
+/// **One row through the routed block** (`Moe::step`, the oracle's own code): `router` `[experts][hidden]`, `gate_up`
+/// `[experts][2 · width][hidden]` (each expert's gate rows, then its up rows), `down` `[experts][hidden][width]`, the
+/// shared expert's `gate` and `up` `[shared width][hidden]` and `down` `[hidden][shared width]`, its scalar gate
+/// `shared_scale` `[hidden]`. Answers the block's output and the chosen experts, ascending.
+///
+/// # Errors
+///
+/// The router's refusal of a configuration it does not admit.
+#[allow(clippy::too_many_arguments)]
+pub fn routed_block(
+    config: &Qwen4ExpConfig,
+    router: &[f32],
+    gate_up: &[f32],
+    down: &[f32],
+    shared: [&[f32]; 3],
+    shared_scale: &[f32],
+    input: &[f32],
+) -> Result<(Vec<f32>, Vec<u32>), Qwen4ExpError> {
+    let linear = |values: &[f32], columns: usize| Linear {
+        columns,
+        values: values.to_vec(),
+    };
+    Moe {
+        router: router.to_vec(),
+        experts: std::sync::Arc::new(Experts::Whole {
+            gate_up: gate_up.to_vec(),
+            down: down.to_vec(),
+        }),
+        shared_gate: linear(shared[0], config.hidden),
+        shared_up: linear(shared[1], config.hidden),
+        shared_down: linear(shared[2], config.shared_width),
+        shared_scale: shared_scale.to_vec(),
+    }
+    .step(config, input)
+}
+
+/// **The Gated DeltaNet's gated norm of one row's recurrence output** (`attended`, `value_heads · value_dim`, in place):
+/// each value head normed by its own inverse and multiplied by `norm` (its weight as stored, `value_dim` values), then
+/// by the output gate of `z` (the configuration's `sigmoid` or `silu`).
+pub fn delta_gated_output(config: &Qwen4ExpConfig, norm: &[f32], z: &[f32], attended: &mut [f32]) {
+    let width = config.value_dim;
+    for (output, gates) in attended.chunks_mut(width).zip(z.chunks(width)) {
+        gate_head(config, norm, gates, output);
+    }
 }
 
 /// **The model**: every weight as `f32`.

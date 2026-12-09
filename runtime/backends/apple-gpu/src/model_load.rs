@@ -603,7 +603,10 @@ pub(crate) fn admit_manifest(
     }
     // **Every tensor is in a layout a Metal kernel reads.** Whether it is the layout its profile
     // stores for that tensor is the metadata's to say, checked against the manifest at seal.
-    if let Some(tensor) = manifest.tensors.iter().find(|tensor| {
+    // (a routed-stream manifest's tensors are the file's as stored: the Metal Stream program holds the planes it lays
+    // out to a product at its first weights write, `crate::stream_program`)
+    let program = manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS;
+    if let Some(tensor) = manifest.tensors.iter().filter(|_| !program).find(|tensor| {
         !kernel_for_profile(profile.name, tensor.encoding)
             || (encoder.is_some_and(|family| !family.is_qwen3())
                 && !matches!(tensor.encoding, 0 | 3 | 4 | 6 | 7 | 8 | 121))
@@ -855,12 +858,20 @@ pub(crate) fn probe_disk_directory(directory: &std::path::Path) -> AppleResult<(
 }
 
 /// Where a load's arena is.
-enum ArenaState<A> {
+enum ArenaState<A: tenta_pool_runtime::weights::ArenaBuffer> {
     /// Not placed yet: the arena is past what the device's memory holds whole, and is placed when
     /// the host sets its disk tier (ADR-0040), before the first write.
     Pending,
     /// Placed, whole or tiered.
     Ready(StreamArena<A>),
+    /// **A routed-stream load (schedule class 5) before its first weights write**: its arena is the Metal Stream
+    /// program's own layout (`crate::stream_program`), which only the whole metadata sizes, so nothing is held yet.
+    Unreserved,
+    /// The routed-stream image planned at its first weights write ([`ModelLoad::program_due`]), its buffer not yet
+    /// placed.
+    Planned(Box<(crate::stream_program::StreamProgramPlan, ResidentMetadata)>),
+    /// The routed-stream program's buffer, every verified weights write landing into it.
+    Program(Box<crate::stream_program::StreamWeights<A>>),
     /// Released by a refusal that poisoned the load.
     Released,
 }
@@ -877,7 +888,8 @@ pub(crate) struct SealedModel<A: tenta_pool_runtime::weights::ArenaBuffer> {
     #[allow(dead_code)]
     pub(crate) metadata: ResidentMetadata,
     /// `(arena offset, length)` of the weights span and of the constants span: where the planes'
-    /// offsets start, and the norms the engine reads.
+    /// offsets start, and the norms the engine reads. A routed-stream model's are its program's buffer: the plan's
+    /// arena and the vector arena after it (`ModelLoad::seal_program`).
     #[allow(dead_code)]
     pub(crate) weights_span: (u64, u64),
     #[allow(dead_code)]
@@ -986,6 +998,9 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                 }
             })
             .collect();
+        // a routed-stream load reserves its program's own arena at its first weights write, never the manifest's
+        let program = profile.is_some()
+            && manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS;
         Self {
             device,
             security,
@@ -997,9 +1012,11 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             metadata: Vec::new(),
             metadata_written: Written::default(),
             constants_written: Written::default(),
-            arena: arena.map_or(ArenaState::Pending, |arena| {
-                ArenaState::Ready(StreamArena::whole(arena))
-            }),
+            arena: match arena {
+                _ if program => ArenaState::Unreserved,
+                Some(arena) => ArenaState::Ready(StreamArena::whole(arena)),
+                None => ArenaState::Pending,
+            },
             arena_bytes,
             written: false,
             precision: None,
@@ -1068,12 +1085,91 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         self.span(WEIGHTS_SPAN)
     }
 
+    /// Whether the load is a routed-stream one, whose arena is the Metal Stream program's own.
+    pub(crate) const fn is_program(&self) -> bool {
+        matches!(
+            self.arena,
+            ArenaState::Unreserved | ArenaState::Planned(_) | ArenaState::Program(_)
+        )
+    }
+
+    /// **The bytes a routed-stream load reserves before this weights write**, `None` where nothing is due (any other
+    /// load, or the buffer already placed). At the first weights write the metadata, written before any weights, is
+    /// decoded and the image planned for the program (`crate::stream_program::stream_program_plan`); the caller
+    /// reserves that many bytes and places them ([`Self::place_program`]) before the write. A refusal poisons the load.
+    ///
+    /// # Errors
+    ///
+    /// The metadata's or the plan's refusal, by name; [`AppleRefusal::ModelLoadPoisoned`] on a poisoned load.
+    pub(crate) fn program_due(&mut self) -> AppleResult<Option<u64>> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        let planned = match &self.arena {
+            ArenaState::Unreserved => self.decode_metadata().and_then(|metadata| {
+                crate::stream_program::stream_program_plan(&metadata)
+                    .map(|program| Box::new((program, metadata)))
+            }),
+            ArenaState::Planned(planned) => return planned.0.weights_bytes().map(Some),
+            _ => return Ok(None),
+        };
+        let outcome = planned.and_then(|planned| {
+            let bytes = planned.0.weights_bytes()?;
+            self.arena = ArenaState::Planned(planned);
+            Ok(bytes)
+        });
+        if outcome.is_err() {
+            self.poison();
+        }
+        outcome.map(Some)
+    }
+
+    /// **Places the routed-stream program's buffer** the caller reserved for [`Self::program_due`]'s bytes: every later
+    /// verified weights write lands into it. A refusal poisons the load (the buffer is dropped with it).
+    ///
+    /// # Errors
+    ///
+    /// [`AppleRefusal::ModelManifest`] where no plan waits for a buffer or the buffer is shorter than it.
+    pub(crate) fn place_program(&mut self, arena: A) -> AppleResult<()> {
+        if self.poisoned {
+            return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        let outcome = match std::mem::replace(&mut self.arena, ArenaState::Released) {
+            ArenaState::Planned(planned) => {
+                let (program, metadata) = *planned;
+                crate::stream_program::StreamWeights::new(&program, &metadata, arena)
+                    .map(|weights| ArenaState::Program(Box::new(weights)))
+            }
+            other => {
+                self.arena = other;
+                return Err(AppleRefusal::ModelManifest(
+                    "no routed-stream plan waits for its arena".to_owned(),
+                ));
+            }
+        };
+        match outcome {
+            Ok(state) => {
+                self.arena = state;
+                Ok(())
+            }
+            Err(refusal) => {
+                self.poison();
+                Err(refusal)
+            }
+        }
+    }
+
     /// **Places the arena the host's disk tier decided** (ADR-0040): before the first write and only
     /// once — whatever was placed whole before is released with it. Refused after a write, on a
     /// poisoned load, or a second time.
     pub(crate) fn set_tiers(&mut self, arena: StreamArena<A>) -> AppleResult<()> {
         if self.poisoned {
             return Err(AppleRefusal::ModelLoadPoisoned);
+        }
+        if self.is_program() {
+            return Err(AppleRefusal::StreamedEngine(
+                crate::stream_program::STREAMED_STREAM_PROGRAM,
+            ));
         }
         if self.written {
             return Err(AppleRefusal::WeightTiers(
@@ -1157,6 +1253,11 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         if self.poisoned {
             return Err(AppleRefusal::ModelLoadPoisoned);
         }
+        if self.is_program() {
+            return Err(AppleRefusal::StreamedEngine(
+                crate::stream_program::STREAMED_STREAM_PROGRAM,
+            ));
+        }
         if self.written {
             return Err(AppleRefusal::WeightTiers(
                 "the tiers are set before the first write, and a chunk was already written"
@@ -1188,6 +1289,13 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                  set before its first write"
                     .to_owned(),
             )),
+            ArenaState::Unreserved | ArenaState::Planned(_) | ArenaState::Program(_) => {
+                Err(AppleRefusal::ModelManifest(
+                    "a routed-stream load's bytes land through the Metal Stream program, never at the \
+                     manifest's arena offsets"
+                        .to_owned(),
+                ))
+            }
             ArenaState::Released => Err(AppleRefusal::ModelLoadPoisoned),
         }
     }
@@ -1269,7 +1377,11 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                         "a constants write ends at {end}, past the span's {length} bytes"
                     )));
                 }
-                self.place(base + offset, bytes)?;
+                // a routed-stream manifest's constants span holds no tensor (`stream_manifest`): its bytes are checked
+                // and counted, and never placed into the program's arena, whose layout is not the manifest's
+                if !self.is_program() {
+                    self.place(base + offset, bytes)?;
+                }
                 self.constants_written.add(offset, end);
                 Ok(())
             }
@@ -1358,9 +1470,21 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
         let threads = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .min(LEAF_HASH_THREADS);
+        // **a routed-stream write lands only once verified**: its re-laid destinations go straight into the program's
+        // arena, so it is hashed and compared first and landed after (below)
+        let program = self.is_program();
+        if program && !matches!(self.arena, ArenaState::Program(_)) {
+            return Err(AppleRefusal::ModelManifest(
+                "a routed-stream load's arena is reserved before its first weights write, and none was".to_owned(),
+            ));
+        }
         let (leaves, placed) = std::thread::scope(|scope| {
             let hashing = scope.spawn(|| chunk_leaves_parallel(bytes, threads));
-            let placed = self.place(base + offset, bytes);
+            let placed = if program {
+                Ok(())
+            } else {
+                self.place(base + offset, bytes)
+            };
             (hashing.join(), placed)
         });
         let leaves = leaves.map_err(|_| {
@@ -1380,6 +1504,9 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                 tensor: tensor.name.clone(),
                 leaf: (first + at) as u64,
             });
+        }
+        if let ArenaState::Program(weights) = &mut self.arena {
+            weights.land(offset, bytes)?;
         }
         if let Some(flags) = self
             .verified
@@ -1434,12 +1561,16 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
                 "the decoded resident metadata shape differs from the load snapshot".to_owned(),
             ));
         }
-        if let Some(source) = metadata.sources.iter().find(|source| {
-            !kernel_for_profile(
-                self.profile.map_or("", |p| p.name),
-                source.destination_encoding,
-            )
-        }) {
+        // a routed-stream image's sources are the file's tensors as stored: the Metal Stream program holds each plane it
+        // lays out to a product at its plan (`crate::stream_program::stream_program_plan`), not the stored encodings here
+        if metadata.schedule_class != tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+            && let Some(source) = metadata.sources.iter().find(|source| {
+                !kernel_for_profile(
+                    self.profile.map_or("", |p| p.name),
+                    source.destination_encoding,
+                )
+            })
+        {
             return Err(AppleRefusal::NotComputed(format!(
                 "source {} names destination encoding {}",
                 source.name, source.destination_encoding
@@ -1506,6 +1637,9 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
             )));
         }
         let metadata = self.decode_metadata()?;
+        if self.is_program() {
+            return self.seal_program(metadata);
+        }
         let weights_span = self.span(WEIGHTS_SPAN)?;
         let constants_span = self.span(CONSTANTS_SPAN)?;
         let ArenaState::Ready(arena) = &self.arena else {
@@ -1537,6 +1671,49 @@ impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
 }
 
 impl<A: tenta_pool_runtime::weights::ArenaBuffer> ModelLoad<A> {
+    /// **Seals a routed-stream load** (every weights leaf verified, its metadata decoded): every destination landed, the
+    /// manifest's constants span holding no tensor (its bytes were never placed). The sealed arena is the program's
+    /// buffer: its **weights span** `(0, the plan's arena)` and its **constants span** the vector arena after it, the
+    /// `f32` values the program's kernels read.
+    fn seal_program(self, metadata: ResidentMetadata) -> AppleResult<SealedModel<A>> {
+        if let Some(tensor) = self
+            .manifest
+            .tensors
+            .iter()
+            .find(|tensor| tensor.span == CONSTANTS_SPAN)
+        {
+            return Err(AppleRefusal::ModelManifest(format!(
+                "a routed-stream manifest holds its tensors in its weights span, and {} lies in its constants span",
+                tensor.name
+            )));
+        }
+        let Self {
+            device,
+            security,
+            arena,
+            precision,
+            disk_directory,
+            ..
+        } = self;
+        let ArenaState::Program(weights) = arena else {
+            return Err(AppleRefusal::ModelManifest(
+                "a routed-stream load sealed before its arena was reserved".to_owned(),
+            ));
+        };
+        let (weights_span, constants_span) = weights.spans();
+        let arena = weights.into_arena()?;
+        Ok(SealedModel {
+            device,
+            security,
+            arena: StreamArena::whole(arena),
+            metadata,
+            weights_span,
+            constants_span,
+            precision: precision.unwrap_or_default(),
+            disk_directory,
+        })
+    }
+
     /// **Finishes the load whatever it is**: a resident model is sealed as [`Self::seal`] seals it;
     /// a drafter image has every weights leaf verified and its shape decoded from the metadata
     /// section, and its arena is kept as it is.

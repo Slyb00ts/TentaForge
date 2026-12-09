@@ -932,8 +932,8 @@ mod imp {
                     streaming,
                 )
                 .map(|engine| Self::Hybrid(Box::new(engine))),
-                // **the routed-stream image's plan is admitted, its pass not yet written** (TF-P02-140 phase 3,
-                // slice 1): what the program refuses is refused by name before anything is allocated, then the cut
+                // **the routed-stream image's plan is admitted, its weights landed and its kernels written, its pass not
+                // yet** (TF-P02-140 phase 3, slices 1 to 3): what the program refuses is refused by name, then the cut
                 tenta_execution_artifact::STREAM_SCHEDULE_CLASS => {
                     if streaming.is_some_and(tenta_pool_runtime::weights::WeightPlan::streams) {
                         return Err(crate::refusal::AppleRefusal::StreamedEngine(
@@ -945,13 +945,9 @@ mod imp {
                             crate::stream_program::STREAM_FP8_CACHE_REFUSED.to_owned(),
                         ));
                     }
-                    crate::stream_program::stream_program_plan(
-                        metadata,
-                        &crate::stream_program::MetalProducts {
-                            stride: crate::engine::kernel_block_bytes,
-                            format: crate::engine::format_of,
-                        },
-                    )?;
+                    // the sealed arena is the program's (its planes, then its vector arena as `constants`)
+                    // both forms reach the cut: the Gated DeltaNet kernels read the form's value-head order (slice 3)
+                    crate::stream_program::stream_program_plan(metadata)?;
                     Err(crate::refusal::AppleRefusal::NotComputed(
                         crate::stream_program::STREAM_PASS_NOT_WRITTEN.to_owned(),
                     ))

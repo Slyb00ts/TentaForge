@@ -1755,6 +1755,47 @@ kernel void soft_cap_rows_f32(device float *values [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------------------------
+// One element of a resident row: element `column` of row `row` in the Q8 step, Q4_K or Q6_K layout,
+// `steps` blocks a row, rows interleaved by `shift` (`block_offset`). The gathers below and the Stream
+// program's expert products (stream.metal) read a weight through these alone, so they agree bit for bit.
+// ---------------------------------------------------------------------------------------------
+
+inline float q8_step_weight(device const uchar *weights, uint row, uint column, uint steps, uint shift) {
+    uint inside = column % 256;
+    device const uchar *block = weights + block_offset(row, column / 256, steps, Q8_STEP_BYTES, shift);
+    float scale = q4k_half(block + 2 * (inside / 32));
+    return scale * float(int(block[16 + inside]) - 128);
+}
+
+inline float q4k_weight(device const uchar *weights, uint row, uint column, uint steps, uint shift) {
+    uint element = column % 256;
+    uint quant_group = element / 64;
+    uint half_index = (element / 32) % 2;
+    uint index = element % 32;
+    device const uchar *block = weights + block_offset(row, column / 256, steps, Q4K_BLOCK_BYTES, shift);
+    uchar2 scale_min = q4k_scale_min(block + 4, 2 * quant_group + half_index);
+    float scale = q4k_half(block) * float(scale_min.x);
+    float minimum = q4k_half(block + 2) * float(scale_min.y);
+    uint byte = block[16 + 32 * quant_group + index];
+    uint quant = half_index == 0 ? (byte & 15) : (byte >> 4);
+    return scale * float(quant) - minimum;
+}
+
+inline float q6k_weight(device const uchar *weights, uint row, uint column, uint steps, uint shift) {
+    uint element = column % 256;
+    uint h = element / 128;
+    uint quarter = (element % 128) / 32;
+    uint i = element % 32;
+    device const uchar *block = weights + block_offset(row, column / 256, steps, Q6K_BLOCK_BYTES, shift);
+    uint low = block[64 * h + i + (quarter % 2) * 32];
+    uint high = block[128 + 32 * h + i];
+    uint quant = (quarter < 2 ? (low & 15) : (low >> 4)) | (((high >> (2 * quarter)) & 3) << 4);
+    device const char *scales = (device const char *)(block + 192);
+    float scale = q4k_half(block + 208) * float(scales[8 * h + i / 16 + 2 * quarter]);
+    return scale * float(int(quant) - 32);
+}
+
+// ---------------------------------------------------------------------------------------------
 // q4_k_rows_f32 / q6_k_rows_f32: dequantise the rows named by `tokens` into f32 rows (the
 // embedding gather). One threadgroup of 256 threads per token; thread t writes element t of
 // every block of the row.
@@ -1780,12 +1821,8 @@ kernel void q8_step_rows_f32(device const uchar *weights [[buffer(0)]],
     }
     uint columns = params.blocks_per_row * 256;
     for (uint column = thread_index; column < columns; column += 256) {
-        uint step = column / 256;
-        uint inside = column % 256;
-        device const uchar *block = weights + block_offset(row, step, params.blocks_per_row,
-            Q8_STEP_BYTES, params.group_shift);
-        float scale = q4k_half(block + 2 * (inside / 32));
-        output[ulong(group) * columns + column] = scale * float(int(block[16 + inside]) - 128);
+        output[ulong(group) * columns + column] =
+            q8_step_weight(weights, row, column, params.blocks_per_row, params.group_shift);
     }
 }
 
@@ -1799,19 +1836,10 @@ kernel void q4_k_rows_f32(device const uchar *weights [[buffer(0)]],
     if (row >= params.vocabulary) {
         return;
     }
-    uint quant_group = element / 64;
-    uint half_index = (element / 32) % 2;
-    uint index = element % 32;
     device float *destination = output + ulong(token) * params.blocks_per_row * 256;
     for (uint b = 0; b < params.blocks_per_row; ++b) {
-        device const uchar *block = weights + block_offset(row, b, params.blocks_per_row,
-                                                           Q4K_BLOCK_BYTES, params.group_shift);
-        uchar2 scale_min = q4k_scale_min(block + 4, 2 * quant_group + half_index);
-        float scale = q4k_half(block) * float(scale_min.x);
-        float minimum = q4k_half(block + 2) * float(scale_min.y);
-        uint byte = block[16 + 32 * quant_group + index];
-        uint quant = half_index == 0 ? (byte & 15) : (byte >> 4);
-        destination[256 * b + element] = scale * float(quant) - minimum;
+        destination[256 * b + element] =
+            q4k_weight(weights, row, 256 * b + element, params.blocks_per_row, params.group_shift);
     }
 }
 
@@ -1852,19 +1880,10 @@ kernel void q6_k_rows_f32(device const uchar *weights [[buffer(0)]],
     if (row >= params.vocabulary) {
         return;
     }
-    uint h = element / 128;
-    uint quarter = (element % 128) / 32;
-    uint i = element % 32;
     device float *destination = output + ulong(token) * params.blocks_per_row * 256;
     for (uint b = 0; b < params.blocks_per_row; ++b) {
-        device const uchar *block = weights + block_offset(row, b, params.blocks_per_row,
-                                                           Q6K_BLOCK_BYTES, params.group_shift);
-        uint low = block[64 * h + i + (quarter % 2) * 32];
-        uint high = block[128 + 32 * h + i];
-        uint quant = (quarter < 2 ? (low & 15) : (low >> 4)) | (((high >> (2 * quarter)) & 3) << 4);
-        device const char *scales = (device const char *)(block + 192);
-        float scale = q4k_half(block + 208) * float(scales[8 * h + i / 16 + 2 * quarter]);
-        destination[256 * b + element] = scale * float(int(quant) - 32);
+        destination[256 * b + element] =
+            q6k_weight(weights, row, 256 * b + element, params.blocks_per_row, params.group_shift);
     }
 }
 
@@ -3162,7 +3181,8 @@ kernel void causal_conv_silu_f32(device const float *input [[buffer(0)]],
 // mixed [token][channels] holds, per token, the query block (key_heads x width), the key block
 // (key_heads x width) and the value block (value_heads x width), already convolved, passed through
 // SiLU and, for query and key, L2-normalised. alpha and beta_raw are [token][value_heads].
-// Value head h reads key head h % key_heads: the key heads tile across the value heads.
+// Value head h reads key head h % key_heads (llama.cpp's tiling), or h / (value_heads / key_heads)
+// under the checkpoint's grouping (`delta_key_head`, the parameters' `grouped`).
 // Per token and head:
 //   q = query * query_scale;  gate = softplus(alpha + dt_bias) * a;  beta = sigmoid(beta_raw)
 //   S <- S exp(gate);  u = S^T k;  d = beta (v - u);  S <- S + k d^T;  o = S^T q
@@ -3180,7 +3200,15 @@ struct DeltaParams {
     // The threadgroups a head's columns are cut over (width 128, half state): a column's sums touch no other
     // column, so the cut moves no bit. One for every other kernel.
     uint column_blocks;
+    // The value heads' order (`ValueHeadOrder`): zero is llama.cpp's tiling, value head h reading key head
+    // h % key_heads; one is the checkpoint's grouping, h reading key head h / (value_heads / key_heads).
+    uint grouped;
 };
+
+// The key head value head `head` reads, in the parameters' order.
+inline uint delta_key_head(uint head, constant DeltaParams &params) {
+    return params.grouped != 0 ? head / (params.value_heads / params.key_heads) : head % params.key_heads;
+}
 
 inline float delta_softplus(float value) {
     return value > 20.0f ? value : log(1.0f + exp(value));
@@ -3213,7 +3241,7 @@ kernel void gated_delta_f32(device const float *mixed [[buffer(0)]],
     bool active = column < width;
     uint rows_per_part = (width + DELTA_SPLIT - 1) / DELTA_SPLIT;
     uint first_row = part * rows_per_part;
-    uint key_head = head % params.key_heads;
+    uint key_head = delta_key_head(head, params);
     ulong key_span = ulong(params.key_heads) * width;
     ulong channels = 2 * key_span + ulong(params.value_heads) * width;
     device float *s = state + ulong(head) * width * width;
@@ -3290,7 +3318,7 @@ kernel void gated_delta_w128_f32(device const float *mixed [[buffer(0)]],
     bool active = column < width;
     constexpr uint rows_per_part = 32;
     uint first_row = part * rows_per_part;
-    uint key_head = head % params.key_heads;
+    uint key_head = delta_key_head(head, params);
     ulong key_span = ulong(params.key_heads) * width;
     ulong channels = 2 * key_span + ulong(params.value_heads) * width;
     device float *s = state + ulong(head) * width * width;
@@ -3370,7 +3398,7 @@ kernel void gated_delta_w128_h16(device const float *mixed [[buffer(0)]],
     bool active = thread_index / DELTA_SPLIT < columns_here && column < width;
     constexpr uint rows_per_part = 32;
     uint first_row = part * rows_per_part;
-    uint key_head = head % params.key_heads;
+    uint key_head = delta_key_head(head, params);
     ulong key_span = ulong(params.key_heads) * width;
     ulong channels = 2 * key_span + ulong(params.value_heads) * width;
     device half *s = state + ulong(head) * width * width;

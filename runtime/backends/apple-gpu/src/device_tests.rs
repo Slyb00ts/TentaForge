@@ -961,7 +961,7 @@ fn block_matrix(numbers: &mut Numbers, format: BlockFormat, rows: u32, columns: 
     matrix
 }
 
-fn decoded(format: BlockFormat, block: &[u8]) -> Vec<f32> {
+pub(crate) fn decoded(format: BlockFormat, block: &[u8]) -> Vec<f32> {
     BLOCK_REFERENCE.with(|reference| {
         // The registry decodes into exactly one block's elements: 32 for Q8_0, 256 for the K
         // formats.
