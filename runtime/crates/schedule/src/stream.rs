@@ -229,7 +229,9 @@ impl<'a> Placer<'a> {
         };
         record.destination_rows = narrow(stored)?;
         record.destination_columns = narrow(k)?;
-        record.destination_groups = narrow(stored.div_ceil(32))?;
+        // the groups a one-row product answers: the real rows' (the padding a tile pass covers is no weight a step
+        // streams; a 260-row stream read stored as 384 reads nine groups, not twelve)
+        record.destination_groups = narrow(real.div_ceil(32))?;
         record.destination_encoding = recipe.destination_encoding;
         record.destination_group_shift = recipe.group_shift;
         record.destination_row_padding = narrow(stored - real)?;
