@@ -120,7 +120,8 @@ pub(crate) fn routed_working_bytes(moe: &MoeShape, hidden: usize, rows: usize) -
         tiles * 4,
         sorted * 4,
         rows * k * 4,
-        experts * 4,
+        // an expert's count, then the one-row down product's combine counters (a word a row group, [`combine_counters`])
+        (experts + hidden / Q4_ONE_ROW_PRODUCT_ROWS) * 4,
         sorted * hidden * 2,
         sorted * width * 4,
         sorted * width * 4,
@@ -399,9 +400,13 @@ fn one_row_experts(
     at: &RoutedAddresses,
     flat_half: u64,
     filled: usize,
+    // the row the combine writes and the residual it adds to, and the model's width
+    combine: (u64, u64),
+    hidden: usize,
 ) -> Option<[Dispatch; 2]> {
     let [gate, up, down] = planes;
     if [gate, up, down].iter().any(|plane| plane.kind != Kind::Q4)
+        || layer.top_k != 8
         || gate.rows != up.rows
         || gate.columns != up.columns
         || layer.gate_plane_bytes != layer.up_plane_bytes
@@ -434,10 +439,29 @@ fn one_row_experts(
         true,
     );
     product.program = Program::Q4GemmF16ExpertsT1;
+    // **The combine rides the down product** (`kernel-forge`'s `gemm_q4::combine_after_down`): the last wave to store
+    // a row group adds the row's eight experts in the places' order into the residual, `MoeCombine`'s arithmetic
     product
         .arguments
-        .extend([(144, 0), (152, half_row), (156, 0)]);
+        .retain(|(offset, _)| !(0x38..0x68).contains(offset));
+    product.arguments.extend([
+        (144, 0),
+        (152, half_row),
+        (156, 0),
+        (0x38, combine.0),
+        (0x40, combine.1),
+        (0x48, buffers.routes),
+        (0x50, buffers.places),
+        (0x58, combine_counters(buffers, layer)),
+        (0x60, (hidden as u64) | ((layer.top_k as u64) << 32)),
+    ]);
     Some([fused, product])
+}
+
+/// **The one-row down product's combine counters**: a word a row group past the experts' counts in the counts
+/// buffer ([`routed_working_bytes`]), zero between steps (the wave that combines a group sets its word back).
+const fn combine_counters(buffers: &RoutedBufferAddresses, layer: &RoutedLayer) -> u64 {
+    buffers.counts + (layer.experts * 4) as u64
 }
 
 /// **The routed block over `count` rows**, in sub-passes of the buffers' rows: route, sort, gather,
@@ -513,30 +537,58 @@ pub(super) fn routed_block(
             }
             None => (Program::MoeRoute, Program::MoeGroup, 1),
         };
+        // **A one-row pass's route writes its sort** (`kernel-forge`'s `moe::one_row_sort_chosen`): its slots are its
+        // experts in ascending index, so the tiles, the places and the padding are the sort's words without it
+        let sorts_itself = route_program == Program::MoeRouteE256Shared
+            && rows == 1
+            && first == 0
+            && layer.normalise;
+        if sorts_itself {
+            route.extend([
+                (0x40, buffers.tiles),
+                (0x48, buffers.slots),
+                (0x50, buffers.places),
+                (0x58, buffers.counts),
+                (0x60, tiles as u64),
+            ]);
+        }
         plan.push(Dispatch {
             program: route_program,
             barrier: true,
             workgroups: rows as u32,
             arguments: route,
         });
-        plan.push(Dispatch {
-            program: group_program,
-            barrier: true,
-            workgroups: group_workgroups,
-            arguments: vec![
-                (0, buffers.routes),
-                (8, buffers.tiles),
-                (16, buffers.slots),
-                (24, buffers.places),
-                (32, rows as u64),
-                (36, tiles as u64),
-                (40, buffers.counts),
-            ],
-        });
+        if !sorts_itself {
+            plan.push(Dispatch {
+                program: group_program,
+                barrier: true,
+                workgroups: group_workgroups,
+                arguments: vec![
+                    (0, buffers.routes),
+                    (8, buffers.tiles),
+                    (16, buffers.slots),
+                    (24, buffers.places),
+                    (32, rows as u64),
+                    (36, tiles as u64),
+                    (40, buffers.counts),
+                ],
+            });
+        }
         let one_row = at
             .flat_half
             .filter(|_| rows == 1 && first == 0)
-            .and_then(|flat_half| one_row_experts(layer, planes, &buffers, &at, flat_half, filled));
+            .and_then(|flat_half| {
+                one_row_experts(
+                    layer,
+                    planes,
+                    &buffers,
+                    &at,
+                    flat_half,
+                    filled,
+                    (row_at(at.hidden), row_at(at.residual.unwrap_or(at.hidden))),
+                    hidden,
+                )
+            });
         let gathers = one_row.is_none();
         plan.extend(one_row.into_iter().flatten());
         if gathers {
@@ -591,21 +643,21 @@ pub(super) fn routed_block(
                 true,
                 false,
             ));
+            plan.push(Dispatch {
+                program: Program::MoeCombine,
+                barrier: true,
+                workgroups: (rows * hidden / 256) as u32,
+                arguments: vec![
+                    (0, row_at(at.hidden)),
+                    (8, row_at(at.residual.unwrap_or(at.hidden))),
+                    (16, buffers.experts),
+                    (24, buffers.routes),
+                    (32, buffers.places),
+                    (40, hidden as u64),
+                    (44, u64::from((hidden / 256).trailing_zeros())),
+                ],
+            });
         }
-        plan.push(Dispatch {
-            program: Program::MoeCombine,
-            barrier: true,
-            workgroups: (rows * hidden / 256) as u32,
-            arguments: vec![
-                (0, row_at(at.hidden)),
-                (8, row_at(at.residual.unwrap_or(at.hidden))),
-                (16, buffers.experts),
-                (24, buffers.routes),
-                (32, buffers.places),
-                (40, hidden as u64),
-                (44, u64::from((hidden / 256).trailing_zeros())),
-            ],
-        });
         first += rows;
     }
     plan

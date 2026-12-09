@@ -87,7 +87,9 @@ fn expert_plane(rows: usize, columns: usize) -> Plane {
 /// **Qwen4's routed block at one row answers the gather road's bits with the one-row products.**
 ///
 /// Three rows of input (one block each, each its own seeds, one with entries of `2^6` and `-0`): the combined row and
-/// every chosen expert's down row, word for word, and the one-row plan carries neither the gather nor `SiluHalf`.
+/// every chosen expert's down row, word for word, and the one-row plan carries neither the gather, `SiluHalf` nor
+/// `MoeCombine` (the down product's last wave a row group combines it; one counter buffer serves every case, so a
+/// counter left anywhere but zero fails the next).
 ///
 /// **Mutation caught:** the gate and up sums swapped in the activation (every word of every case differs). Multiplying
 /// `silu`'s reciprocal before the up sum moves single `f32` roundings that the half conversion then hides, and this
@@ -190,7 +192,9 @@ fn qwen4_one_row_experts_answer_the_gather_roads_bits() {
                 "{programs:?}"
             );
             assert_eq!(
-                programs.contains(&Program::MoeGatherHalf) || programs.contains(&Program::SiluHalf),
+                programs.contains(&Program::MoeGatherHalf)
+                    || programs.contains(&Program::SiluHalf)
+                    || programs.contains(&Program::MoeCombine),
                 !fused,
                 "{programs:?}"
             );

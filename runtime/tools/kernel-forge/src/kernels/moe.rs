@@ -611,7 +611,7 @@ pub fn route_for(experts: usize, shared_logit: bool) -> String {
     barrier(&mut out);
 
     if shared_logit {
-        chosen_tail(&mut out, experts, lds);
+        chosen_tail(&mut out, experts, lds, shared_logit);
     }
     out.comment("e = f32(tenta-exp(f64(f32(logit - m)))) of every expert");
     expert_lanes(&mut out, experts, ".Lexp_done");
@@ -700,7 +700,7 @@ pub fn route_for(experts: usize, shared_logit: bool) -> String {
 /// exponential there, so `Z` is the chosen ones' sum in ascending expert index from `+0` — the full fold's `Z`, whose
 /// every skipped term added `+0` to a sum that is never `-0` — and each weight the full tail's, bit for bit. Without the
 /// flag the program falls through to the full tail. Reads `v5` the lane's logit, `v11` its rank; ends the program.
-fn chosen_tail(out: &mut Source, experts: usize, lds: RouteLds) {
+fn chosen_tail(out: &mut Source, experts: usize, lds: RouteLds, sort: bool) {
     let (indices, sorted) = (lds.logits, lds.logits + 4 * ROUTE_TOP_K);
     out.comment("the flag's tail over the chosen experts alone; without it the full tail below");
     out.line("s_bitcmp1_b32 s11, 0");
@@ -778,9 +778,87 @@ fn chosen_tail(out: &mut Source, experts: usize, lds: RouteLds) {
         "global_store_dword v63, v62, s[4:5] offset:{}",
         4 * ROUTE_TOP_K
     ));
+    if sort {
+        one_row_sort_chosen(out);
+    }
     out.label(".Lchosen_done");
+    if sort {
+        one_row_sort_rest(out, experts);
+    }
     out.line("s_endpgm");
     out.label(".Lchosen_skipped");
+}
+
+/// **The sort of a one-row pass, written by its route** (the decode fusion series; `0x40` nonzero, the host's word
+/// that the pass is one row): a row's slots are its chosen experts in ascending index, so slot `s` is tile `s`, the
+/// pair `s` lands on sorted row `16 s` and every other word is [`group_e256`]'s at one row: the tile table's `s`-th
+/// word the expert and the rest empty up to its length, each tile's fifteen rows past its pair and every row past the
+/// eighth tile padding, an expert's count one where chosen and zero elsewhere. `MoeGroupE256`'s words, so its dispatch
+/// is gone. Kernarg: `0x40` the tile table, `0x48` the slots, `0x50` the places, `0x58` the counts, `0x60` the table's
+/// length. Each chosen lane (`v27` its slot, `v0` its expert) writes its own words here.
+fn one_row_sort_chosen(out: &mut Source) {
+    out.comment(
+        "a one-row pass's sort: this slot's tile, its pair's sorted row and the row's pair",
+    );
+    out.line("s_load_dwordx8 s[80:87], s[0:1], 0x40");
+    out.line("s_load_dword s88, s[0:1], 0x60");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_cmp_eq_u64 s[80:81], 0");
+    out.line("s_cbranch_scc1 .Lchosen_done");
+    out.line("v_lshlrev_b32 v63, 2, v27");
+    out.line("global_store_dword v63, v0, s[80:81]");
+    out.line(&format!(
+        "v_lshlrev_b32 v64, {}, v27",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
+    out.line("global_store_dword v63, v64, s[84:85]");
+    out.line("v_lshlrev_b32 v65, 2, v64");
+    out.line("global_store_dword v65, v27, s[82:83]");
+}
+
+/// [`one_row_sort_chosen`]'s other words, by every lane: the counts, the table past the chosen and the padding rows.
+fn one_row_sort_rest(out: &mut Source, experts: usize) {
+    out.line("s_mov_b32 exec_lo, s30");
+    out.line("s_load_dwordx8 s[80:87], s[0:1], 0x40");
+    out.line("s_load_dword s88, s[0:1], 0x60");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_cmp_eq_u64 s[80:81], 0");
+    out.line("s_cbranch_scc1 .Lsorted");
+    out.comment("an expert's count: one where chosen (its rank below eight), zero elsewhere");
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {experts}, v0"));
+    out.line("s_and_saveexec_b32 s31, vcc_lo");
+    out.line(&format!("v_cmp_gt_u32 vcc_lo, {ROUTE_TOP_K}, v23"));
+    out.line("v_cndmask_b32_e64 v60, 0, 1, vcc_lo");
+    out.line("v_lshlrev_b32 v61, 2, v0");
+    out.line("global_store_dword v61, v60, s[86:87]");
+    out.line("s_mov_b32 exec_lo, s31");
+    out.comment("the table past the eight chosen tiles empty, to its length");
+    out.line("v_mov_b32 v62, -1");
+    out.line(&format!("v_cmp_le_u32 vcc_lo, {ROUTE_TOP_K}, v0"));
+    out.line("v_cmp_gt_u32_e64 s32, s88, v0");
+    out.line("s_and_b32 s32, s32, vcc_lo");
+    out.line("s_and_saveexec_b32 s31, s32");
+    out.line("global_store_dword v61, v62, s[80:81]");
+    out.line("s_mov_b32 exec_lo, s31");
+    out.comment("every sorted row but the chosen tiles' first a padding row, to the table's rows");
+    out.line(&format!(
+        "s_lshl_b32 s33, s88, {}",
+        EXPERT_TILE_ROWS.trailing_zeros()
+    ));
+    out.line("v_cmp_gt_u32_e64 s32, s33, v0");
+    out.line(&format!("v_and_b32 v60, {}, v0", EXPERT_TILE_ROWS - 1));
+    out.line("v_cmp_ne_u32 vcc_lo, 0, v60");
+    out.line("s_mov_b32 s34, vcc_lo");
+    out.line(&format!(
+        "v_cmp_le_u32 vcc_lo, {}, v0",
+        ROUTE_TOP_K * EXPERT_TILE_ROWS
+    ));
+    out.line("s_or_b32 s34, s34, vcc_lo");
+    out.line("s_and_b32 s32, s32, s34");
+    out.line("s_and_saveexec_b32 s31, s32");
+    out.line("global_store_dword v61, v62, s[82:83]");
+    out.line("s_mov_b32 exec_lo, s31");
+    out.label(".Lsorted");
 }
 
 /// **The counting sort of a pass's pairs by expert, one workgroup a pass.**

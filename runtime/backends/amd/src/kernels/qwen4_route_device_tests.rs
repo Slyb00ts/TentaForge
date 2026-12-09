@@ -296,3 +296,108 @@ fn the_qwen4_sort_places_every_pair_as_a_host_counting_sort() {
         println!("qwen4 sort rows={rows} matches");
     }
 }
+
+/// **A one-row pass's route writes the sort's words itself** (the decode fusion series): over eight inputs, the route
+/// given the tile table, the slots, the places and the counts writes them word for word as `MoeGroupE256` does after
+/// the plain route, buffers armed with a pattern neither writes, and the routes themselves unchanged.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_a_one_row_route_writes_the_sorts_words() {
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let router: Vec<f32> = (0..(EXPERTS + 1) * HIDDEN)
+        .map(|index| pseudo_random(0x4e2, index) / 32.0)
+        .collect();
+    let router_buffer = upload(&runner, &floats(&router));
+    let capacity = capacity(1);
+    let mut differing = Vec::new();
+    for case in 0..8_u64 {
+        let hidden: Vec<f32> = (0..HIDDEN)
+            .map(|index| pseudo_random(0x900 + case, index))
+            .collect();
+        let input = upload(&runner, &floats(&hidden));
+        let mut words = Vec::new();
+        for fused in [false, true] {
+            let routes = upload(&runner, &vec![0xa5; 2 * TOP_K * 4]);
+            let shared = upload(&runner, &vec![0xa5; 4]);
+            let partials = upload(&runner, &vec![0xa5; ROUTE_E256_PARTIAL_BYTES]);
+            let tiles = upload(&runner, &vec![0x5a; capacity * 4]);
+            let slots = upload(&runner, &vec![0x5a; capacity * TILE * 4]);
+            let places = upload(&runner, &vec![0x5a; TOP_K * 4]);
+            let counts = upload(&runner, &vec![0x5a; EXPERTS * 4]);
+            let mut route = vec![
+                (0, routes.va()),
+                (8, input.va()),
+                (16, router_buffer.va()),
+                (24, HIDDEN as u64),
+                (28, 1),
+                (32, u64::from(1.0_f32.to_bits())),
+                (40, 0),
+                (48, shared.va()),
+                (56, partials.va()),
+            ];
+            if fused {
+                route.extend([
+                    (0x40, tiles.va()),
+                    (0x48, slots.va()),
+                    (0x50, places.va()),
+                    (0x58, counts.va()),
+                    (0x60, capacity as u64),
+                ]);
+            }
+            let mut plan = vec![
+                Dispatch {
+                    program: Program::MoeRoutePartialsE256,
+                    barrier: true,
+                    workgroups: route_partials_workgroups(1),
+                    arguments: vec![
+                        (0, partials.va()),
+                        (8, input.va()),
+                        (16, router_buffer.va()),
+                        (24, HIDDEN as u64),
+                        (28, 1),
+                    ],
+                },
+                Dispatch {
+                    program: Program::MoeRouteE256Shared,
+                    barrier: true,
+                    workgroups: 1,
+                    arguments: route,
+                },
+            ];
+            if !fused {
+                plan.push(Dispatch {
+                    program: Program::MoeGroupE256,
+                    barrier: true,
+                    workgroups: super::program::moe_group_e256_workgroups(1),
+                    arguments: vec![
+                        (0, routes.va()),
+                        (8, tiles.va()),
+                        (16, slots.va()),
+                        (24, places.va()),
+                        (32, 1),
+                        (36, capacity as u64),
+                        (40, counts.va()),
+                    ],
+                });
+            }
+            runner.submit(&plan).expect("the route runs");
+            words.push([
+                read_words(&routes, 2 * TOP_K),
+                read_words(&tiles, capacity),
+                read_words(&slots, capacity * TILE),
+                read_words(&places, TOP_K),
+                read_words(&counts, EXPERTS),
+            ]);
+        }
+        for (name, (want, got)) in ["routes", "tiles", "slots", "places", "counts"]
+            .iter()
+            .zip(words[0].iter().zip(&words[1]))
+        {
+            if want != got {
+                differing.push(format!("case {case} {name}: {want:?} against {got:?}"));
+            }
+        }
+    }
+    println!("qwen4 one-row route sort differing={}", differing.len());
+    assert!(differing.is_empty(), "{differing:#?}");
+}

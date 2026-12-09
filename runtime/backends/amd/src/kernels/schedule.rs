@@ -6531,13 +6531,20 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
 /// the input and the tables; the shared expert reads the input's half form and writes its own rows, its gate the
 /// logit the route wrote a group before), and each step still waits for everything before its group; the combine,
 /// which adds into the gated rows, waits for both. Any other shape is the two chains one after the other.
+///
+/// A one-row pass's route writes its sort (no `MoeGroupE256`): the shared down product then has nothing beside it, and
+/// the shared gate still takes the routed block's first step past the route. The shared gate reads the logit the route
+/// writes, so the two chains one after the other would gate with the previous layer's logit: only this shape and the
+/// one with the sort are the shapes a routed-stream model plans.
 fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispatch> {
-    let opens = routed.len() > 3
+    let routes = routed.len() > 3
         && routed[0].program == Program::MoeRoutePartialsE256
-        && routed[1].program == Program::MoeRouteE256Shared
-        && routed[2].program == Program::MoeGroupE256
-        && routed[3].barrier
-        && routed[3..]
+        && routed[1].program == Program::MoeRouteE256Shared;
+    let sorts = routes && routed[2].program == Program::MoeGroupE256;
+    let opening = if sorts { 3 } else { 2 };
+    let opens = routes
+        && routed[opening].barrier
+        && routed[2..]
             .iter()
             .all(|dispatch| dispatch.program != Program::MoeRoutePartialsE256);
     let steps = shared.len() == 5 && shared[0].barrier && !shared[1].barrier;
@@ -6548,12 +6555,16 @@ fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispat
     let mut shared = shared.into_iter();
     let mut plan = Vec::with_capacity(shared.len() + routed.len());
     // the gate and up products, the router's partials beside them; the activation, the route beside it; the down
-    // product, the sort beside it; the shared gate, the routed block's first step (its gather) beside it
+    // product, the sort beside it (where the pass has one); the shared gate, the routed block's first step past the
+    // route and the sort beside it
     plan.extend(shared.by_ref().take(2));
-    for step in std::iter::once(None).chain(shared.map(Some)) {
+    for (index, step) in std::iter::once(None).chain(shared.map(Some)).enumerate() {
         if let Some(mut step) = step {
             step.barrier = true;
             plan.push(step);
+        }
+        if index == 2 && !sorts {
+            continue;
         }
         if let Some(mut beside) = routed.next() {
             beside.barrier = false;
@@ -33374,6 +33385,9 @@ mod qwen4_slices_device_tests;
 
 #[cfg(test)]
 mod qwen4_experts_device_tests;
+
+#[cfg(test)]
+mod beside_the_router_tests;
 
 /// **The chained greedy step never arms a selection page on the host** (ABI 44 group 41, the
 /// design's risk 2): two pages are enough only because a chained pass's page is armed on the card by

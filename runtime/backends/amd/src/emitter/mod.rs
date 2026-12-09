@@ -5136,7 +5136,7 @@ impl MoeRouteKernelIr {
 impl MoeRouteE256SharedKernelIr {
     pub const V1: Self = Self {
         workgroup_size: 512,
-        kernarg_bytes: 64,
+        kernarg_bytes: 104,
     };
 
     fn canonical_bytes(self) -> [u8; 24] {

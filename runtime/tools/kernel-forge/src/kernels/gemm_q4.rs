@@ -1563,9 +1563,81 @@ fn write_format_columned(
             ));
         }
     }
+    if flat_experts == Some(FlatExperts::Down) {
+        combine_after_down(&mut out);
+    }
     out.line("s_wait_loadcnt 0x0");
     out.line("s_endpgm");
     out.finish()
+}
+
+/// **The combine, run by the last wave to store a row group of the one-row down product** (the decode fusion
+/// series): `MoeCombine`'s arithmetic over the group's thirty-two elements, so the combine's own dispatch is gone.
+///
+/// Kernarg (zero at `0x38`: no combine): `0x38` the row out, `0x40` the residual row, `0x48` the routes, `0x50` the
+/// places, `0x58` a counter a row group (zero between steps, set back by the wave that combines), `0x60` the width
+/// `n`, `0x64` the tiles that store (the row's experts). Every wave of every tile stores its sixteen rows, waits for
+/// them and announces itself through the group's device-scope counter; the one that finds it was the last of
+/// `tiles · waves` reads the eight experts' rows back from the level-two cache and writes, an element a lane,
+/// `x + ((((+0 + f32(w0 · y0)) + f32(w1 · y1)) + …)` over the row's slots in their order (ascending expert, the
+/// places' order), each product and each sum rounded apart and single-precision denormals kept, as `MoeCombine` does.
+/// No wave waits on another.
+fn combine_after_down(out: &mut Source) {
+    out.comment("the combine of the row's experts, by the last wave to store this row group");
+    out.line("s_load_dwordx8 s[48:55], s[0:1], 0x38");
+    out.line("s_load_dwordx4 s[56:59], s[0:1], 0x58");
+    out.line("s_load_dwordx2 s[78:79], s[0:1], 0x0");
+    out.line("s_wait_kmcnt 0x0");
+    out.line("s_cmp_eq_u64 s[48:49], 0");
+    out.line("s_cbranch_scc1 .Lcombined");
+    out.comment("this wave's rows are in the level-two cache before it announces itself");
+    out.line("s_wait_storecnt 0x0");
+    out.line("s_mov_b32 exec_lo, 1");
+    out.line("s_lshl_b32 s76, s16, 2");
+    out.line("v_mov_b32 v1, s76");
+    out.line("v_mov_b32 v3, 1");
+    out.line("global_atomic_add_u32 v2, v1, v3, s[56:57] th:TH_ATOMIC_RETURN scope:SCOPE_DEV");
+    out.line("s_wait_loadcnt 0x0");
+    out.line("v_readfirstlane_b32 s76, v2");
+    out.line("s_add_u32 s76, s76, 1");
+    out.line(&format!("s_mul_i32 s77, s59, {FLAT_WAVES}"));
+    out.line("s_cmp_lg_u32 s76, s77");
+    out.line("s_cbranch_scc1 .Lcombined");
+    out.comment(
+        "the last: the counter back to zero for the next step, every other wave is past it",
+    );
+    out.line("v_mov_b32 v3, 0");
+    out.line("global_store_dword v1, v3, s[56:57] scope:SCOPE_DEV");
+    out.line("s_mov_b32 exec_lo, -1");
+    out.comment("the row's eight weights (past its eight ids) and the eight sorted rows its slots landed on");
+    out.line("s_load_dwordx8 s[60:67], s[52:53], 0x20");
+    out.line("s_load_dwordx8 s[68:75], s[54:55], 0x0");
+    out.line("v_and_b32 v5, 31, v0");
+    out.line("v_add_u32 v5, s17, v5");
+    out.line("s_wait_kmcnt 0x0");
+    for slot in 0..8 {
+        out.line(&format!("s_mul_i32 s76, s{}, s58", 68 + slot));
+        out.line("v_add_u32 v7, s76, v5");
+        out.line("v_lshlrev_b32 v7, 2, v7");
+        out.line(&format!(
+            "global_load_dword v{}, v7, s[78:79] scope:SCOPE_DEV",
+            10 + slot
+        ));
+    }
+    out.line("v_lshlrev_b32 v6, 2, v5");
+    out.line("global_load_dword v4, v6, s[50:51] scope:SCOPE_DEV");
+    out.line("s_wait_loadcnt 0x0");
+    out.comment("MoeCombine keeps single-precision denormals; this product flushes them");
+    out.line("s_denorm_mode 0xf");
+    out.comment("from +0, the slots in ascending expert order, each product rounded then added");
+    out.line("v_mov_b32 v2, 0");
+    for slot in 0..8 {
+        out.line(&format!("v_mul_f32 v{0}, s{1}, v{0}", 10 + slot, 60 + slot));
+        out.line(&format!("v_add_f32 v2, v2, v{}", 10 + slot));
+    }
+    out.line("v_add_f32 v4, v4, v2");
+    out.line("global_store_dword v6, v4, s[48:49]");
+    out.label(".Lcombined");
 }
 
 #[cfg(test)]

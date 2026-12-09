@@ -1044,5 +1044,93 @@
 .Lstore_0_0:
         global_store_dwordx4 v128, v[96:99], s[4:5]
         global_store_dwordx4 v128, v[100:103], s[4:5] offset:16
+        // the combine of the row's experts, by the last wave to store this row group
+        s_load_dwordx8 s[48:55], s[0:1], 0x38
+        s_load_dwordx4 s[56:59], s[0:1], 0x58
+        s_load_dwordx2 s[78:79], s[0:1], 0x0
+        s_wait_kmcnt 0x0
+        s_cmp_eq_u64 s[48:49], 0
+        s_cbranch_scc1 .Lcombined
+        // this wave's rows are in the level-two cache before it announces itself
+        s_wait_storecnt 0x0
+        s_mov_b32 exec_lo, 1
+        s_lshl_b32 s76, s16, 2
+        v_mov_b32 v1, s76
+        v_mov_b32 v3, 1
+        global_atomic_add_u32 v2, v1, v3, s[56:57] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_readfirstlane_b32 s76, v2
+        s_add_u32 s76, s76, 1
+        s_mul_i32 s77, s59, 2
+        s_cmp_lg_u32 s76, s77
+        s_cbranch_scc1 .Lcombined
+        // the last: the counter back to zero for the next step, every other wave is past it
+        v_mov_b32 v3, 0
+        global_store_dword v1, v3, s[56:57] scope:SCOPE_DEV
+        s_mov_b32 exec_lo, -1
+        // the row's eight weights (past its eight ids) and the eight sorted rows its slots landed on
+        s_load_dwordx8 s[60:67], s[52:53], 0x20
+        s_load_dwordx8 s[68:75], s[54:55], 0x0
+        v_and_b32 v5, 31, v0
+        v_add_u32 v5, s17, v5
+        s_wait_kmcnt 0x0
+        s_mul_i32 s76, s68, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v10, v7, s[78:79] scope:SCOPE_DEV
+        s_mul_i32 s76, s69, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v11, v7, s[78:79] scope:SCOPE_DEV
+        s_mul_i32 s76, s70, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v12, v7, s[78:79] scope:SCOPE_DEV
+        s_mul_i32 s76, s71, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v13, v7, s[78:79] scope:SCOPE_DEV
+        s_mul_i32 s76, s72, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v14, v7, s[78:79] scope:SCOPE_DEV
+        s_mul_i32 s76, s73, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v15, v7, s[78:79] scope:SCOPE_DEV
+        s_mul_i32 s76, s74, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v16, v7, s[78:79] scope:SCOPE_DEV
+        s_mul_i32 s76, s75, s58
+        v_add_u32 v7, s76, v5
+        v_lshlrev_b32 v7, 2, v7
+        global_load_dword v17, v7, s[78:79] scope:SCOPE_DEV
+        v_lshlrev_b32 v6, 2, v5
+        global_load_dword v4, v6, s[50:51] scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        // MoeCombine keeps single-precision denormals; this product flushes them
+        s_denorm_mode 0xf
+        // from +0, the slots in ascending expert order, each product rounded then added
+        v_mov_b32 v2, 0
+        v_mul_f32 v10, s60, v10
+        v_add_f32 v2, v2, v10
+        v_mul_f32 v11, s61, v11
+        v_add_f32 v2, v2, v11
+        v_mul_f32 v12, s62, v12
+        v_add_f32 v2, v2, v12
+        v_mul_f32 v13, s63, v13
+        v_add_f32 v2, v2, v13
+        v_mul_f32 v14, s64, v14
+        v_add_f32 v2, v2, v14
+        v_mul_f32 v15, s65, v15
+        v_add_f32 v2, v2, v15
+        v_mul_f32 v16, s66, v16
+        v_add_f32 v2, v2, v16
+        v_mul_f32 v17, s67, v17
+        v_add_f32 v2, v2, v17
+        v_add_f32 v4, v4, v2
+        global_store_dword v6, v4, s[48:49]
+.Lcombined:
         s_wait_loadcnt 0x0
         s_endpgm
