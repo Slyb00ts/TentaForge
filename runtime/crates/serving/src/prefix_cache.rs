@@ -915,11 +915,13 @@ fn prompt_fingerprint(root: &BlockKey, keys: &[BlockKey], prompt: usize) -> (Blo
     (*keys.last().unwrap_or(root), prompt)
 }
 
-/// **How long a request waits on one in-flight leader at most** (TF-P02-120): a leader seated
-/// longer ago than this holds no newcomer back, so a follower's wait on it is bounded by this
-/// whatever the leader's prompt and the slice policy do, and the server bounds a follower's whole
-/// wait by the same figure (the binary's seating loop). Well below the queue's own patience
-/// (`crate::drain::DRAIN_STALL_LIMIT`, 120 s), so a held request is never answered `429` for it.
+/// **How long a leader may write nothing and still hold its followers** (TF-P02-120): a leader whose prompt has not
+/// advanced for this long holds no newcomer back (it is dropped as a leader, which moves the epoch, so its followers are
+/// asked again and seated). **Counted from its last progress, not from its seating** (2026-12-09: eight questions on one
+/// 64K document on Gemma 4 31B, whose prompt takes 54 s on one R9700: two followers were let go 30 s after the leader was
+/// seated, wrote the whole document again beside it and answered at 124 and 187 s where the others attached at 55 s). A
+/// follower holds while its leader writes, and its leader lands no later than its own prefill would end
+/// ([`worth_waiting`]). Well below the queue's own patience (`crate::drain::DRAIN_STALL_LIMIT`, 120 s).
 pub const PREFIX_LEADER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// **The share of its own remaining prefill a newcomer must save before it waits for a leader**,
@@ -974,7 +976,8 @@ struct PrefixLeader {
     lands_at: Option<usize>,
     /// The positions of its prompt written so far.
     written: usize,
-    since: std::time::Instant,
+    /// **When its prompt last advanced** (its seating, then every position it writes): [`PREFIX_LEADER_PATIENCE`]'s clock.
+    progressed: std::time::Instant,
     /// **The owed points a newcomer was put off for** (TF-P02-133): published when they land,
     /// whatever the tree has seen of prompts, because a request is waiting for them.
     wanted: Vec<usize>,
@@ -1246,6 +1249,11 @@ pub struct SharedPrefixes {
     /// over ([`Self::returned`]); or published over a chain that carries the mark (the holder of its deepest shared
     /// node, or a handle it subsumed).
     reattached: std::collections::BTreeSet<u64>,
+    /// **Handles requests were put off for, and when one last came for them** (a published handle a queued request will
+    /// attach is held as if attached): [`Self::room_candidates`] leaves them out until [`PREFIX_LEADER_PATIENCE`] passes
+    /// with no attach (2026-12-09: a 64K document published for eight questions on Gemma 4 31B was demoted at the
+    /// watermark while its followers were still queued behind the pool, and two of them wrote it again).
+    awaited_handles: std::collections::BTreeMap<u64, std::time::Instant>,
     /// **When each handle was last published or attached**, the clock idle demotion counts from.
     used_at: std::collections::BTreeMap<u64, std::time::Instant>,
     /// **What this tree has seen of prompts** (TF-P02-133): a tree of snapshots publishes a point
@@ -1281,6 +1289,7 @@ impl SharedPrefixes {
             departed: std::rc::Rc::default(),
             writers: std::collections::BTreeMap::new(),
             reattached: std::collections::BTreeSet::new(),
+            awaited_handles: std::collections::BTreeMap::new(),
             used_at: std::collections::BTreeMap::new(),
             seen: SeenPrompts::default(),
             used: None,
@@ -1361,7 +1370,7 @@ impl SharedPrefixes {
         // A leader past its patience holds nobody, and its going moves the epoch as any going does.
         let before = self.leaders.len();
         self.leaders.retain(|leader| {
-            since.saturating_duration_since(leader.since) < PREFIX_LEADER_PATIENCE
+            since.saturating_duration_since(leader.progressed) < PREFIX_LEADER_PATIENCE
         });
         if self.leaders.len() != before {
             self.leader_epoch = self.leader_epoch.wrapping_add(1);
@@ -1374,17 +1383,32 @@ impl SharedPrefixes {
                 owed: plan.owed.to_vec(),
                 lands_at: plan.lands_at,
                 written: plan.written,
-                since,
+                progressed: since,
                 wanted: Vec::new(),
             });
         }
         id
     }
 
-    /// Leader `id`'s prompt is written through `through`.
-    pub fn leader_wrote(&mut self, id: u64, through: usize) {
-        if let Some(leader) = self.leaders.iter_mut().find(|leader| leader.id == id) {
-            leader.written = leader.written.max(through);
+    /// Leader `id`'s prompt is written through `through` at `now`: a position past what it held is progress.
+    pub fn leader_wrote(&mut self, id: u64, through: usize, now: std::time::Instant) {
+        if let Some(leader) = self.leaders.iter_mut().find(|leader| leader.id == id)
+            && through > leader.written
+        {
+            leader.written = through;
+            leader.progressed = leader.progressed.max(now);
+        }
+    }
+
+    /// **Drops the leaders that wrote nothing for [`PREFIX_LEADER_PATIENCE`] by `now`**, moving the epoch where one went,
+    /// so the requests put off for them are asked again (and seated: no stalled leader holds them).
+    pub fn reap_stalled(&mut self, now: std::time::Instant) {
+        let before = self.leaders.len();
+        self.leaders.retain(|leader| {
+            now.saturating_duration_since(leader.progressed) < PREFIX_LEADER_PATIENCE
+        });
+        if self.leaders.len() != before {
+            self.leader_epoch = self.leader_epoch.wrapping_add(1);
         }
     }
 
@@ -1459,7 +1483,7 @@ impl SharedPrefixes {
     ///
     /// A point is worth waiting for under [`worth_waiting`]: what it gains over `have` (what the
     /// prompt gets now) against the prompt's remaining prefill past `have`, and what the leader has
-    /// left to write before it publishes it. Only leaders seated within [`PREFIX_LEADER_PATIENCE`]
+    /// left to write before it publishes it. Only leaders that progressed within [`PREFIX_LEADER_PATIENCE`]
     /// of `now` count, and none while the last publication missed.
     #[must_use]
     pub fn awaited(
@@ -1477,7 +1501,7 @@ impl SharedPrefixes {
         let mut best = 0;
         for leader in &self.leaders {
             if leader.key != (scope, root)
-                || now.saturating_duration_since(leader.since) >= PREFIX_LEADER_PATIENCE
+                || now.saturating_duration_since(leader.progressed) >= PREFIX_LEADER_PATIENCE
             {
                 continue;
             }
@@ -1939,6 +1963,9 @@ impl SharedPrefixes {
     /// prefilled.
     pub fn attached(&mut self, handle: u64, positions: usize) {
         self.reattached.insert(handle);
+        if let Some(came) = self.awaited_handles.get_mut(&handle) {
+            *came = std::time::Instant::now();
+        }
         self.tree.pin(handle);
         self.tree.touch(handle);
         self.stamp(handle);
@@ -2041,6 +2068,16 @@ impl SharedPrefixes {
         let Ok(mut gone) = inserted else {
             return vec![handle];
         };
+        // a point a request was put off for: held for it until it comes ([`Self::awaited_handles`])
+        let point = tokens.len();
+        if self.leaders.iter().any(|leader| {
+            leader.key == (scope, root)
+                && leader.wanted.contains(&point)
+                && leader.tokens.get(..point) == Some(tokens)
+        }) {
+            self.awaited_handles
+                .insert(handle, std::time::Instant::now());
+        }
         if came_back || gone.iter().any(|old| self.reattached.contains(old)) {
             self.reattached.insert(handle);
         }
@@ -2071,7 +2108,20 @@ impl SharedPrefixes {
     /// (`get_prefix_holding`), asked by the caller.
     #[must_use]
     pub fn room_candidates(&self) -> Vec<u64> {
-        self.tree.unpinned_by_age()
+        self.room_candidates_at(std::time::Instant::now())
+    }
+
+    /// [`Self::room_candidates`] at `now`: a handle requests were put off for stays out of them until
+    /// [`PREFIX_LEADER_PATIENCE`] passed since one last came for it.
+    #[must_use]
+    pub fn room_candidates_at(&self, now: std::time::Instant) -> Vec<u64> {
+        let mut candidates = self.tree.unpinned_by_age();
+        candidates.retain(|handle| {
+            self.awaited_handles
+                .get(handle)
+                .is_none_or(|came| now.saturating_duration_since(*came) >= PREFIX_LEADER_PATIENCE)
+        });
+        candidates
     }
 
     /// **The positions no handle but `handles` holds, and which of `handles` hold them**, less what the seats' paths in
@@ -2130,6 +2180,7 @@ impl SharedPrefixes {
         let _forgotten = self.tree.remove(handle);
         self.writers.remove(&handle);
         self.reattached.remove(&handle);
+        self.awaited_handles.remove(&handle);
         self.used_at.remove(&handle);
         if let Some((_, used)) = &mut self.used {
             used.remove(&handle);
@@ -2991,7 +3042,7 @@ mod tests {
         // 256 the wait is worth it.
         let partial: Vec<u32> = (0..300).chain(1_000..1_200).collect();
         assert_eq!(blocks.awaited(key, &partial, 128, 0, since), 0);
-        blocks.leader_wrote(id, 256);
+        blocks.leader_wrote(id, 256, since);
         assert_eq!(blocks.awaited(key, &partial, 128, 0, since), 256);
         // Another scope's leader is nobody's to wait for.
         let other = keyed(PrefixScope::Tenant { tenant: 3 });
@@ -3001,6 +3052,19 @@ mod tests {
         assert_eq!(blocks.awaited(key, &longer, 128, 0, late), 0);
         let early = since + PREFIX_LEADER_PATIENCE - std::time::Duration::from_millis(1);
         assert_eq!(blocks.awaited(key, &longer, 128, 0, early), 512);
+        // **A leader that writes holds on**: its patience counts from its last position written, not its seating, and
+        // one that stops is dropped by the reap, which moves the epoch (a 64K document's leader writes for 54 s)
+        blocks.leader_wrote(id, 320, early);
+        let writing = early + PREFIX_LEADER_PATIENCE - std::time::Duration::from_millis(1);
+        assert_eq!(blocks.awaited(key, &longer, 128, 0, writing), 512);
+        blocks.reap_stalled(writing);
+        assert_eq!(blocks.leaders(), 1);
+        let epoch = blocks.leader_epoch();
+        blocks.reap_stalled(early + PREFIX_LEADER_PATIENCE);
+        assert_eq!(blocks.leaders(), 0);
+        assert_ne!(blocks.leader_epoch(), epoch);
+        let id = blocks.lead(key, plan, since);
+        blocks.leader_wrote(id, 256, since);
         // A missed publication holds nobody until one lands; each moves the epoch.
         let epoch = blocks.leader_epoch();
         blocks.publication_missed();
@@ -3070,6 +3134,43 @@ mod tests {
         let _next = tree.lead(key, plan, since + PREFIX_LEADER_PATIENCE);
         assert_ne!(tree.leader_epoch(), epoch);
         assert_eq!(tree.leaders(), 1);
+    }
+
+    /// **A handle requests were put off for is held for them** (2026-12-09: a 64K document's handle demoted at the
+    /// watermark while its eight questions still queued): out of the room candidates from its publication until
+    /// [`PREFIX_LEADER_PATIENCE`] passes with nobody coming; an attach renews it, and a handle nobody waited for is a
+    /// candidate at once.
+    ///
+    /// **Mutation caught:** a published handle not held for the point wanted, or the hold never ending.
+    #[test]
+    fn a_handle_requests_wait_for_is_held_for_them() {
+        let key = keyed(PrefixScope::All);
+        let document: Vec<u32> = (0..512).collect();
+        let mut tree = SharedPrefixes::new();
+        let plan = LeaderPlan {
+            tokens: &document,
+            owed: &[512],
+            lands_at: Some(512),
+            written: 0,
+        };
+        let start = std::time::Instant::now();
+        let _leader = tree.lead(key, plan, start);
+        let question: Vec<u32> = (0..512).chain(9_000..9_040).collect();
+        tree.want_from_leaders(key, &question, 512);
+        let held = tree.mint();
+        let gone = tree.published(key, &document, held);
+        assert!(gone.is_empty());
+        let other = tree.mint();
+        let elsewhere: Vec<u32> = (20_000..20_256).collect();
+        let _gone = tree.published(key, &elsewhere, other);
+        let now = std::time::Instant::now();
+        assert_eq!(tree.room_candidates_at(now), vec![other]);
+        assert_eq!(
+            tree.room_candidates_at(now + PREFIX_LEADER_PATIENCE),
+            vec![held, other]
+        );
+        tree.forget(held);
+        assert_eq!(tree.room_candidates_at(now), vec![other]);
     }
 
     /// **Only the seats that wrote a handle no live request holds are joint candidates**

@@ -17,7 +17,9 @@
 //!   over, keeping its place;
 //! - a waiter that waited past the bound leaves ([`Departed::Expired`]), by the rule of
 //!   [`crate::drain`]: never before the stall limit, then while the expected wait still fits the
-//!   hard limit, the expected wait being measured from the releases the loop has seen.
+//!   hard limit, the expected wait being measured from the releases the loop has seen. The hard
+//!   limit counts only the queue's quiet time, since its last release: a queue that keeps releasing
+//!   keeps its waiters however long the queue is.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -73,6 +75,8 @@ struct Waiter<E> {
 pub(crate) struct GrantQueue<E> {
     waiters: VecDeque<Waiter<E>>,
     releases: VecDeque<Instant>,
+    /// The last release: where the hard limit's quiet time starts.
+    last_release: Option<Instant>,
 }
 
 impl<E> GrantQueue<E> {
@@ -80,6 +84,7 @@ impl<E> GrantQueue<E> {
         Self {
             waiters: VecDeque::new(),
             releases: VecDeque::new(),
+            last_release: None,
         }
     }
 
@@ -107,6 +112,7 @@ impl<E> GrantQueue<E> {
             self.releases.pop_front();
         }
         self.releases.push_back(now);
+        self.last_release = Some(self.last_release.map_or(now, |last| last.max(now)));
     }
 
     /// Calls `tell(payload, since)` once for every waiter not yet told that it waits.
@@ -165,9 +171,14 @@ impl<E> GrantQueue<E> {
             let waited = now.saturating_duration_since(waiter.since);
             if waited >= bounds.stall {
                 let expected = self.expected(now, kept.len());
-                let keeps = waited < bounds.hard
+                // (the hard limit over the queue's quiet part of the wait, as the text server's)
+                let quiet = self
+                    .last_release
+                    .map_or(waited, |at| now.saturating_duration_since(at))
+                    .min(waited);
+                let keeps = quiet < bounds.hard
                     && expected
-                        .is_some_and(|expected| waited.saturating_add(expected) <= bounds.hard);
+                        .is_some_and(|expected| quiet.saturating_add(expected) <= bounds.hard);
                 if !keeps {
                     departed.push(Departed::Expired {
                         waiter: waiter.payload,
@@ -324,8 +335,10 @@ mod tests {
         }
     }
 
-    /// A queue that keeps releasing keeps its waiters past the stall limit while the expected wait
-    /// fits the hard limit, and ends them past it.
+    /// A queue that keeps releasing keeps its waiters past the stall limit and past the hard limit,
+    /// and ends them once the releases stop.
+    ///
+    /// **Mutation caught:** the hard limit over the whole wait (expired at 901 s).
     #[test]
     fn a_draining_queue_keeps_waiters_past_the_stall_limit_until_the_hard_limit() {
         let base = Instant::now();
@@ -342,7 +355,15 @@ mod tests {
         }
         assert_eq!(run(&mut queue, base + secs(899), &[], 0), []);
         queue.released(base + secs(900));
-        assert_eq!(run(&mut queue, base + secs(901), &[], 0), [(0, "expired")]);
+        assert_eq!(run(&mut queue, base + secs(901), &[], 0), []);
+        for second in 901..1_500 {
+            queue.released(base + secs(second));
+        }
+        assert_eq!(run(&mut queue, base + secs(1_500), &[], 0), []);
+        assert_eq!(
+            run(&mut queue, base + secs(1_500 + 61), &[], 0),
+            [(0, "expired")]
+        );
     }
 
     /// A slow rate (one release in the window) puts the expected wait past the hard limit.

@@ -4582,10 +4582,9 @@ fn serve_pass(
     // **A seat put off for a prefix leader waits for it, as `serve`'s queue does** (TF-P02-120; Spark's `bench
     // --clients 8` at 512 tokens with prefix reuse on exited on the hold's sentence): identical prompts meet the
     // first one's publication, which is a wait by design. The put-off request is seated again once the leader epoch
-    // moves (the driver advancing meanwhile), or at once without the hold where nobody is in flight to wait on or
-    // it has waited `PREFIX_LEADER_PATIENCE`, as `serve` does.
+    // moves (the driver advancing meanwhile; a leader that writes nothing for `PREFIX_LEADER_PATIENCE` is dropped,
+    // which moves it), or at once without the hold where nobody is in flight to wait on, as `serve` does.
     let mut collected = Vec::with_capacity(clients);
-    let since = std::time::Instant::now();
     for _ in 0..clients {
         loop {
             let transport = tenta_serving::SharedCollectingTransport::new();
@@ -4602,15 +4601,12 @@ fn serve_pass(
                     break;
                 }
                 Err(ServingRefusal::PrefixLeaderPrefilling { .. }) => {
-                    let patience = tenta_serving::prefix_cache::PREFIX_LEADER_PATIENCE;
-                    if serving.in_flight() == 0 || since.elapsed() >= patience {
+                    if serving.in_flight() == 0 {
                         assembly.runtime.waive_next_leader_hold();
                         continue;
                     }
                     let epoch = assembly.runtime.prefix_leader_epoch();
-                    while assembly.runtime.prefix_leader_epoch() == epoch
-                        && serving.in_flight() > 0
-                        && since.elapsed() < patience
+                    while assembly.runtime.prefix_leader_epoch() == epoch && serving.in_flight() > 0
                     {
                         let turn = serving
                             .advance(&assembly.runtime, &ports_bag.clock, &mut assembly.audit)
@@ -7652,10 +7648,10 @@ impl ServingHost {
                 // do not take the seats it will be seated in once its leader published.
                 while open[index].len() + put_off.len() < room[index] {
                     let epoch = assemblies[index].runtime.prefix_leader_epoch();
+                    // (a leader that stops writing for its patience is dropped, which moves the epoch: the head is
+                    // asked again then, however long it has waited)
                     if let Some(head) = waiting[index].front()
                         && !open[index].is_empty()
-                        && head.since.elapsed()
-                            < tenta_serving::prefix_cache::PREFIX_LEADER_PATIENCE
                         && held_epochs[index].get(&head.ticket) == Some(&epoch)
                         && let Some(client) = waiting[index].pop_front()
                     {
@@ -7985,9 +7981,9 @@ impl ServingHost {
                         // for it to be published and attaches it instead of writing it beside the
                         // leader. Unlike a wait for blocks it holds nobody behind it: the pass
                         // goes on seating, and the put-off requests go back to the head of the
-                        // queue in their order. A request that has waited
-                        // `PREFIX_LEADER_PATIENCE` in all, or has nobody in flight to wait on, is
-                        // seated again at once without the wait.
+                        // queue in their order. A request with nobody in flight to wait on is seated
+                        // again at once without the wait; one whose leader stops writing is let go by
+                        // the leader's own patience (`PREFIX_LEADER_PATIENCE`, from its last progress).
                         Err(tenta_serving::SeatRefused {
                             refusal: ServingRefusal::PrefixLeaderPrefilling { .. },
                             transport,
@@ -8001,10 +7997,7 @@ impl ServingHost {
                                 seated,
                                 routing,
                             };
-                            if open[index].is_empty()
-                                || since.elapsed()
-                                    >= tenta_serving::prefix_cache::PREFIX_LEADER_PATIENCE
-                            {
+                            if open[index].is_empty() {
                                 runtime.waive_next_leader_hold();
                                 waiting[index].push_front(client);
                             } else {

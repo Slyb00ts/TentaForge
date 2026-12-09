@@ -22,7 +22,11 @@
 //! rate is no estimate of the drain (one such request made the bound expect 52,783 s). Requests
 //! queued behind such prompts were refused as behind a pool with "no progress", or behind one too
 //! slow. A pool that writes no prompt position is judged by its rate, and one that commits no token
-//! either is not draining: its wait ends at the stall limit, as before. Nothing here is an operator
+//! either is not draining: its wait ends at the stall limit, as before. **The hard limit counts only the time the pool
+//! has not moved** (a seat taken, a prompt position written, a request ended): a queue that keeps
+//! serving keeps its requests waiting however long the queue is (eight requests of 129,812 tokens one after another on
+//! one R9700, 2026-12-09: the seventh and eighth were refused at 900 s while the sixth decoded, though no request ever
+//! waited on a pool that stood still). Nothing here is an operator
 //! setting; a test shortens the two limits by handing [`DrainWatch::verdict_under`] its own
 //! [`DrainLimits`].
 
@@ -33,8 +37,9 @@ use std::time::{Duration, Instant};
 /// rate on, or no request decoding. The old fixed bound, kept for the case it was written for.
 pub const DRAIN_STALL_LIMIT: Duration = Duration::from_secs(120);
 
-/// The longest a request is held for blocks however well the pool drains, so a connection is never
-/// held for ever. Measured from when the request was read.
+/// **The longest a request is held while the pool does not move**, so a connection is never held for ever behind a pool
+/// that gives nothing back: measured over the part of the request's wait since the queue last moved (a seat taken, a
+/// prompt position written, a request ended).
 pub const DRAIN_HARD_LIMIT: Duration = Duration::from_secs(900);
 
 /// **The two limits in force** (ADR-0067, the wait for a seat or a block): [`DRAIN_STALL_LIMIT`] and
@@ -98,6 +103,11 @@ pub struct DrainWatch {
     prompts: Option<(Instant, u64)>,
     /// Whether a seat was prefilling when the seats were last seen ([`Self::observe`]).
     was_prefilling: bool,
+    /// **When the queue last moved** ([`DRAIN_HARD_LIMIT`]'s clock): a seat taken, a prompt position written, a request
+    /// ended. A token committed is no move of its own: a decode's rate is judged by its estimate.
+    moved: Option<Instant>,
+    /// A request ended since the seats were last seen ([`Self::finished`] has no clock: the next sight dates it).
+    ended: bool,
     /// `(when the last prefilling seat was seen done, the tokens committed then)`: the decode's own window. The rate
     /// is taken from here once it holds one ([`Self::expected_release`]), so the time the prompts took is no part of
     /// it (one seat past the card at a time, 2026-12-09: a 154 s prompt and one token made the bound expect 39,451 s
@@ -121,6 +131,8 @@ impl DrainWatch {
             prompts: None,
             was_prefilling: false,
             decode_from: None,
+            moved: None,
+            ended: false,
         }
     }
 
@@ -137,11 +149,13 @@ impl DrainWatch {
         self.started.get_or_insert(now);
         self.anchor.get_or_insert((now, 0));
         self.prompts = Some((now, self.prompts.map_or(0, |(_, written)| written)));
+        self.moved = Some(now);
     }
 
     /// A request ended having committed `tokens`; they stay counted after its seat is gone.
     pub fn finished(&mut self, tokens: u64) {
         self.finished_tokens = self.finished_tokens.saturating_add(tokens);
+        self.ended = true;
     }
 
     /// **Notes the prompt positions the seated requests have written by `now`**, summed
@@ -152,7 +166,11 @@ impl DrainWatch {
     pub fn prompts_written(&mut self, now: Instant, written: u64) {
         self.prompts = match self.prompts {
             Some((at, then)) if written <= then => Some((at, written)),
-            _ => Some((now, written)),
+            Some(_) => {
+                self.moved = Some(now);
+                Some((now, written))
+            }
+            None => Some((now, written)),
         };
     }
 
@@ -198,10 +216,17 @@ impl DrainWatch {
         let settling = self
             .decode_from
             .is_some_and(|(at, _)| now.saturating_duration_since(at) < MIN_RATE_WINDOW);
-        let keep = waited < hard
+        // **The pool's quiet part of this wait**: since it last moved, never more than the wait itself
+        let quiet = self
+            .moved
+            .map_or(waited, |at| now.saturating_duration_since(at))
+            .min(waited);
+        // (the rule as it was, over the quiet part of the wait: prompts being written, a decode settling, or a release
+        // expected within the hard limit of the queue's last move)
+        let keep = quiet < hard
             && (writing
                 || settling
-                || expected.is_some_and(|expected| waited.saturating_add(expected) <= hard));
+                || expected.is_some_and(|expected| quiet.saturating_add(expected) <= hard));
         if keep {
             DrainVerdict::Wait
         } else {
@@ -270,6 +295,10 @@ impl DrainWatch {
     /// **Notes whether a seat is prefilling**: the first time none is after one was, the decode's own window starts
     /// ([`Self::decode_from`]); a seat prefilling again ends it.
     fn observe(&mut self, now: Instant, seats: &[SeatProgress]) {
+        if self.ended {
+            self.moved = Some(now);
+            self.ended = false;
+        }
         let prefilling = seats.iter().any(|seat| seat.prefilling && !seat.swapped);
         if prefilling {
             self.was_prefilling = true;
@@ -411,7 +440,64 @@ mod tests {
         assert_eq!(watch.verdict(now, secs(2), &seats), DrainVerdict::Wait);
     }
 
-    /// The hard limit holds however near the release is.
+    /// **A queue that keeps serving keeps its requests waiting past the hard limit** (eight requests of 129,812 tokens on
+    /// one R9700, 2026-12-09: each prompt took about 154 s and its answer 11 s, one at a time, and the seventh and eighth
+    /// were refused at 900 s while the sixth decoded). A request queued behind such a queue waits 1,300 s and is still
+    /// waiting; once nothing moves for the hard limit it is refused.
+    ///
+    /// **Mutation caught:** the hard limit over the request's whole wait (refused at 900 s), or a move that does not
+    /// reset its clock (a prompt position written, a seat taken, a request ended).
+    #[test]
+    fn a_queue_that_keeps_serving_keeps_its_requests_waiting() {
+        let base = Instant::now();
+        let mut watch = DrainWatch::new();
+        let mut at = base;
+        let mut written = 0;
+        // seven requests one after another: a seat, its prompt written over 154 s, its answer over 11 s, its end
+        for request in 1..=7_u64 {
+            watch.seated(at);
+            let prompt = |generated| {
+                let mut seat = seat(request, generated, 256, false);
+                seat.prefilling = generated == 0;
+                vec![seat]
+            };
+            for step in 1..=14 {
+                at += secs(11);
+                written += 9_272;
+                watch.prompts_written(at, written);
+                let waited = at.saturating_duration_since(base);
+                assert_eq!(
+                    watch.verdict(at, waited, &prompt(0)),
+                    DrainVerdict::Wait,
+                    "request {request}'s prompt, step {step}, the queued request at {waited:?}"
+                );
+            }
+            for generated in [64, 128, 192, 256] {
+                at += secs(3);
+                let waited = at.saturating_duration_since(base);
+                assert_eq!(
+                    watch.verdict(at, waited, &prompt(generated)),
+                    DrainVerdict::Wait,
+                    "request {request}'s answer at {generated}, the queued request at {waited:?}"
+                );
+            }
+            watch.finished(256);
+        }
+        let waited = at.saturating_duration_since(base);
+        assert!(waited > DRAIN_HARD_LIMIT + secs(250), "{waited:?}");
+        // the pool stops moving: a seat that never writes or commits
+        let stuck = vec![seat(8, 0, 256, false)];
+        assert_eq!(
+            watch.verdict(at + secs(60), waited + secs(60), &stuck),
+            DrainVerdict::Wait
+        );
+        assert!(matches!(
+            watch.verdict(at + DRAIN_HARD_LIMIT, waited + DRAIN_HARD_LIMIT, &stuck),
+            DrainVerdict::Refuse { .. }
+        ));
+    }
+
+    /// The hard limit holds however near the release is, where the pool has not moved for it.
     #[test]
     fn the_hard_limit_bounds_a_draining_pool() {
         let base = Instant::now();
@@ -527,8 +613,8 @@ mod tests {
     /// (AMD, 2026-11-23: two requests answered `429` at 120 s while seven seated requests of 131K
     /// tokens were prefilling, none past its first token): no token is committed and nobody
     /// decodes, so no rate exists, but a prompt position was written within the last stall limit.
-    /// The wait ends at the stall limit after the last position written, at the hard limit however
-    /// the prompts advance, at once where the only prefilling seat is swapped out, and as before
+    /// The wait ends at the stall limit after the last position written, never while the prompts
+    /// advance (the hard limit counts the pool's quiet time alone), at once where the only prefilling seat is swapped out, and as before
     /// where the watch was told of no prompt at all. **A request decoding beside the prompts does
     /// not end it either** (the same night: one request past its first token at two tokens a
     /// minute while eight prompts were written, "expected in 52783 s more"); once the prompts are
@@ -536,7 +622,7 @@ mod tests {
     ///
     /// **Mutation.** Leave the prompts out of the verdict, let a slow rate beside prompts being
     /// written end the wait, keep waiting with no prefilling seat, count a sum that fell as
-    /// growth, or let the prompts pass the hard limit: this fails.
+    /// growth, or end a wait at the hard limit while the prompts advance: this fails.
     #[test]
     fn a_request_behind_prompts_being_written_waits_past_the_stall_limit() {
         let base = Instant::now();
@@ -548,7 +634,7 @@ mod tests {
         let mut untold = DrainWatch::new();
         untold.seated(base);
         assert!(refused(untold.verdict(base + secs(121), secs(121), &seats)));
-        // a position written every ten seconds: the wait goes on to the hard limit
+        // a position written every ten seconds: the wait goes on, past the hard limit
         let mut watch = DrainWatch::new();
         watch.seated(base);
         for tick in 0..=89 {
@@ -562,7 +648,10 @@ mod tests {
             }
         }
         watch.prompts_written(base + secs(900), 2048 * 91);
-        assert!(refused(watch.verdict(base + secs(900), secs(900), &seats)));
+        assert_eq!(
+            watch.verdict(base + secs(900), secs(900), &seats),
+            DrainVerdict::Wait
+        );
         // the prompts stop: 119 s after the last position the wait holds, at 120 s it ends
         let mut stopped = DrainWatch::new();
         stopped.seated(base);

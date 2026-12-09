@@ -16433,7 +16433,7 @@ impl ExecutorBackend {
             return;
         };
         if let Ok(mut shared) = publisher.shared.try_borrow_mut() {
-            shared.leader_wrote(publisher.leader, through);
+            shared.leader_wrote(publisher.leader, through, std::time::Instant::now());
         }
         let due: Vec<(usize, bool)> = if publisher.snapshots {
             publisher
@@ -19496,9 +19496,11 @@ impl ExecutorFlowRuntime {
     /// request is not prepared again every pass for nothing.
     #[must_use]
     pub fn prefix_leader_epoch(&self) -> u64 {
-        // a leader whose publisher went while the tree was borrowed goes now (TF-P02-132b)
+        // a leader whose publisher went while the tree was borrowed goes now (TF-P02-132b), and one that wrote nothing for
+        // its patience goes too, so its followers are asked again
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
             shared.reap_departed();
+            shared.reap_stalled(std::time::Instant::now());
         }
         self.shared
             .try_borrow()
