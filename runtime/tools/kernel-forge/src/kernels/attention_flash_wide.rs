@@ -959,15 +959,63 @@ fn widen_value_run(out: &mut Source, slot: usize, temporary: usize) {
 /// **Gemma 4 31B's sliding layers' attention over its FP8 cache** (ADR-0050 amendment of 2026-12-07): the program of
 /// [`write_gemma4_attention`] at [`GEMMA4_SLIDING_FP8_SHAPE`], a pool row of 4,096 bytes.
 pub fn write_gemma4_attention_fp8(shape: Gemma4Attention) -> String {
-    emit_body(shape.geometry(), false, true, false, true, false)
+    emit_body(shape.geometry(), false, true, false, true, false, false)
 }
 
 /// **Gemma 4 31B's full layers' shared walk over its FP8 cache**: the program of [`write_gemma4_shared_attention`]
 /// reading the FP8 cache, each tile widened as it is staged through local memory, so the staged operands and every
 /// read of them are that program's.
 pub fn write_gemma4_shared_attention_fp8(shape: Gemma4Attention) -> String {
-    emit_body(shape.geometry(), false, true, true, true, false)
+    emit_body(shape.geometry(), false, true, true, true, false, false)
 }
+
+/// **Gemma 4 31B's full layers' shared walk on the eight-bit matrix instruction** (the model's FP8 prompt mode, the
+/// owner's word of 2026-12-07 "like Qwen"; ADR-0016 amendment of 2026-12-10): [`write_gemma4_shared_attention_fp8`]'s
+/// workgroups, walk, units and fold, its products after Qwen's FP8 flash attention
+/// (`attention_flash_fp8`): the query narrowed to E4M3 once with the key codes' scale and `log2(e)` folded in, as two
+/// terms (its codes and the codes of the residual they leave: Gemma's scores are unscaled, so one term's three bits of
+/// mantissa moved the 31B's scores by whole units), the
+/// cache's key and value codes staged through local memory as they lie (no widening: a value run's two operands are one
+/// permute of its transposed load), both products on `v_wmma_f32_16x16x16_fp8_fp8`, the running maximum moved only when
+/// a row's tile maximum passes it by more than eight binades so a weight lies in `(0, 2^8]` and narrows to E4M3. Two
+/// staged tiles and two exchanges of the split head's partial scores, so a tile takes one barrier: the next tile's keys
+/// are staged before it and its values after it. Lossy, a prompt wave of the FP8 prompt mode only; the exact prompt
+/// keeps [`write_gemma4_shared_attention_fp8`].
+pub fn write_gemma4_shared_attention_fp8_products(shape: Gemma4Attention) -> String {
+    assert!(
+        shape == GEMMA4_SHARED_SHAPE,
+        "the eight-bit shared walk is written for the 31B's full layers"
+    );
+    emit_body(shape.geometry(), false, true, true, true, false, true)
+}
+
+/// The kernel-forge name and source file of [`write_gemma4_shared_attention_fp8_products`].
+pub const GEMMA4_SHARED_ATTENTION_FP8_PRODUCTS: (&str, &str) = (
+    "gemma4-attention-shared-full-q32-kv4-fp8-products",
+    "gemma4_attention_shared_full_q32_kv4_fp8_products_gfx1201_v1.s",
+);
+
+/// Bytes of local memory the eight-bit shared walk takes: two exchanges of partial scores (16 KiB each, at 0 and
+/// [`PRODUCTS_SECOND_EXCHANGE_AT`]) and two staged tiles of E4M3 keys and values (8 KiB each, from [`SHARED_KEYS_AT`]
+/// and [`SHARED_VALUES_AT`]).
+pub const GEMMA4_PRODUCTS_GROUP_SEGMENT: usize = PRODUCTS_SECOND_EXCHANGE_AT + 16 * 1024;
+/// Where the eight-bit shared walk's second exchange lies.
+const PRODUCTS_SECOND_EXCHANGE_AT: usize = SHARED_VALUES_AT + 2 * PRODUCTS_TILE_BYTES;
+/// Bytes of one staged tile's E4M3 keys (or values): thirty-two operands of 256 bytes.
+const PRODUCTS_TILE_BYTES: usize = 32 * 256;
+const _: () = assert!(
+    SHARED_KEYS_AT + 2 * PRODUCTS_TILE_BYTES <= SHARED_VALUES_AT
+        && GEMMA4_PRODUCTS_GROUP_SEGMENT <= 64 * 1024
+);
+/// **The power of two the eight-bit walk's query is lifted by** before it narrows, and its scores taken back by: at the
+/// key codes' scale the 31B's query elements lie near 2^-4, where the residual term's codes are E4M3's subnormals; lifted
+/// by 2^5 an element of up to 155 (past which it is clamped) stays inside E4M3's range and the residual inside its normal
+/// range down to an element of 2^-2.
+const PRODUCTS_QUERY_LIFT: f32 = 32.0;
+/// Binades a row's tile maximum may pass the running maximum by before it moves (Qwen's `GROWTH`).
+const PRODUCTS_GROWTH: f32 = 8.0;
+/// E4M3's largest finite value: the query is clamped to it before it narrows.
+const PRODUCTS_E4M3_MAX: f32 = 448.0;
 
 /// **Gemma 4 31B's full layers' decode attention over its FP8 cache, a tile's rows a key head's query heads**
 /// (2026-12-07): the per-head program of the full layers' spread walk ([`write_gemma4_attention`]'s, over the FP8 cache
@@ -976,7 +1024,7 @@ pub fn write_gemma4_shared_attention_fp8(shape: Gemma4Attention) -> String {
 /// walk's four pairs, where the shared walk's sixteen waves used one row of sixteen. Every row's products, softmax and
 /// folds are the shared walk's, so a row answers its bits (the AMD backend's permanent test holds both programs to it).
 pub fn write_gemma4_head_rows_attention_fp8(shape: Gemma4Attention) -> String {
-    emit_body(shape.geometry(), false, true, false, true, true)
+    emit_body(shape.geometry(), false, true, false, true, true, false)
 }
 
 /// The kernel-forge name and source file of [`write_gemma4_head_rows_attention_fp8`].
@@ -1000,6 +1048,7 @@ pub fn write_gemma4_head_rows_spread_attention_fp8(shape: Gemma4Attention) -> St
         false,
         true,
         true,
+        false,
     )
 }
 
@@ -1305,7 +1354,7 @@ fn emit_with(geometry: Geometry, narrow: bool, seats: bool) -> String {
 }
 
 fn emit_mode(geometry: Geometry, narrow: bool, seats: bool, shared: bool) -> String {
-    emit_body(geometry, narrow, seats, shared, false, false)
+    emit_body(geometry, narrow, seats, shared, false, false, false)
 }
 
 /// **The body of every program of this module**; `codes` reads Gemma 4's FP8 cache (ADR-0050 amendment of
@@ -1329,6 +1378,7 @@ fn emit_body(
     shared: bool,
     codes: bool,
     head_rows: bool,
+    products: bool,
 ) -> String {
     let Geometry {
         head_dim: HEAD_DIM,
@@ -1376,6 +1426,10 @@ fn emit_body(
                 && walk.is_some_and(|walk| walk.groups == 2)
                 && tile_out),
         "a walk whose key tiles a key head's query heads share is the full layers' split-head walk"
+    );
+    assert!(
+        !products || (shared && codes),
+        "the eight-bit products are the shared walk's over the FP8 cache"
     );
     assert!(
         !head_rows
@@ -1530,7 +1584,15 @@ fn emit_body(
         .to_bits()
     );
 
-    let mut out = if codes {
+    let mut out = if products {
+        Source::new(
+            GEMMA4_SHARED_ATTENTION_FP8_PRODUCTS.1,
+            &format!(
+                "Project-owned gfx1201 lossy causal prompt attention of Gemma 4 31B's full layers under the model's FP8 prompt mode, over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key heads, a pool row of {KV_ROW} bytes of E4M3 codes through the seat's block table, both products on v_wmma_f32_16x16x16_fp8_fp8. The shared walk's workgroups, units and fold; the query narrowed to E4M3 once with the key codes' scale and log2(e) folded in, as two terms (its codes and its residual's) whose products sum to the score, each key and value tile staged once through local memory as the codes lie (a value run's two operands one permute of its transposed load), two staged tiles and two exchanges of the split head's partial scores so a tile takes one barrier, the running maximum moved only when a row passes it by more than eight binades so the softmax weights narrow to E4M3 below 2^8.",
+                HEADS / GROUP
+            ),
+        )
+    } else if codes {
         Source::new(
             if shared {
                 gemma4_shared_attention_file(geometry, true)
@@ -2015,7 +2077,75 @@ fn emit_body(
             }
         }
         out.line("s_waitcnt vmcnt(0)");
-        for dimension in 0..DIM_TILES {
+        if products {
+            out.comment("**the query narrowed once, as two terms**: times log2(e) over the key codes' scale, so a score is a");
+            out.comment("base-two exponent; clamped to E4M3's range (the conversion answers NaN past it); its E4M3 codes and");
+            out.comment("the codes of what they leave, two registers of each a dimension tile, element order kept. Gemma's");
+            out.comment("scores are unscaled, so one term's three bits of mantissa move a score by units the exponential");
+            out.comment("amplifies; the second term takes the query's error to about eight bits, the keys being exact codes");
+            out.line(&format!(
+                "s_mov_b32 s101, {:#010x}",
+                PRODUCTS_E4M3_MAX.to_bits()
+            ));
+            out.line(&format!(
+                "s_mov_b32 s102, {:#010x}",
+                (-PRODUCTS_E4M3_MAX).to_bits()
+            ));
+            let fold = format!(
+                "{:#010x}",
+                (std::f32::consts::LOG2_E * PRODUCTS_QUERY_LIFT
+                    / super::gemma4::GEMMA4_FP8_KEY_SCALE)
+                    .to_bits()
+            );
+            for dimension in 0..DIM_TILES {
+                let first = o + 8 * dimension;
+                for index in 0..8 {
+                    out.line(&format!("v_mul_f32 v{0}, {fold}, v{0}", first + index));
+                    out.line(&format!(
+                        "v_med3_num_f32 v{0}, v{0}, s102, s101",
+                        first + index
+                    ));
+                }
+                for word in 0..2 {
+                    let destination = qf + 2 * dimension + word;
+                    out.line(&format!(
+                        "v_cvt_pk_fp8_f32 v{destination}, v{}, v{}",
+                        first + 4 * word,
+                        first + 4 * word + 1
+                    ));
+                    out.line(&format!(
+                        "v_cvt_pk_fp8_f32 v{destination}, v{}, v{} op_sel:[0,0,1]",
+                        first + 4 * word + 2,
+                        first + 4 * word + 3
+                    ));
+                    // the codes' values back (exact), and the residual each leaves, in the scores' registers
+                    out.line(&format!(
+                        "v_cvt_pk_f32_fp8 v[{s}:{}], v{destination}",
+                        s + 1
+                    ));
+                    out.line(&format!(
+                        "v_cvt_pk_f32_fp8 v[{}:{}], v{destination} op_sel:[1,0]",
+                        s + 2,
+                        s + 3
+                    ));
+                    for index in 0..4 {
+                        out.line(&format!(
+                            "v_sub_f32 v{0}, v{1}, v{0}",
+                            s + index,
+                            first + 4 * word + index
+                        ));
+                    }
+                    let residual = qf + 2 * DIM_TILES + 2 * dimension + word;
+                    out.line(&format!("v_cvt_pk_fp8_f32 v{residual}, v{s}, v{}", s + 1));
+                    out.line(&format!(
+                        "v_cvt_pk_fp8_f32 v{residual}, v{}, v{} op_sel:[0,0,1]",
+                        s + 2,
+                        s + 3
+                    ));
+                }
+            }
+        }
+        for dimension in 0..if products { 0 } else { DIM_TILES } {
             for index in 0..8 {
                 out.line(&format!(
                     "v_cvt_f16_f32 v{0}, v{0}",
@@ -2148,15 +2278,27 @@ fn emit_body(
             "v{vaddr} where the wave stores them: operand 2w at 512 · 2w, the lane's sixteen bytes",
         );
         out.line(&format!("v_lshlrev_b32 v{vaddr}, 4, v1"));
+        if products {
+            out.comment("(the eight-bit tile: a wave's two operands of E4M3 codes at 512 · w, a lane's eight bytes of each");
+            out.comment("side by side; a half reads its sixteen at 4,096 · half)");
+        }
         out.line(&format!(
             "s_lshl_b32 s54, s54, {}",
-            if codes { 5 } else { 4 }
+            if codes && !products { 5 } else { 4 }
         ));
         out.line(&format!("v_add_u32 v{vaddr}, s54, v{vaddr}"));
         out.comment("v{kaddr} where it reads its half's sixteen: operand 16 · half + j at 512 · (16 · half + j)");
         out.line(&format!("v_lshlrev_b32 v{kaddr}, 4, v1"));
-        out.line("s_lshl_b32 s54, s45, 13");
+        out.line(&format!(
+            "s_lshl_b32 s54, s45, {}",
+            if products { 12 } else { 13 }
+        ));
         out.line(&format!("v_add_u32 v{kaddr}, s54, v{kaddr}"));
+        if products {
+            out.comment("v{qaddr} the staged tile this wave reads (the first of the two), s100 the exchange's");
+            out.line(&format!("v_mov_b32 v{qaddr}, v{kaddr}"));
+            out.line("s_mov_b32 s100, 0");
+        }
     }
     if narrow {
         out.comment(
@@ -2278,12 +2420,24 @@ fn emit_body(
             "the next tile's operands lie past the bases"
         );
         out.comment("the first tile staged before the walk; every later one is loaded behind the tile before it");
-        shared_fetch(&mut out, "s26", pre, kbase, vbase, block_shift, codes);
-        shared_put_keys(&mut out, pre, vaddr, codes.then_some(tmp + 4));
-        shared_put_values(&mut out, "s26", pre, vaddr, tmp, keyidx, "first", codes);
+        if products {
+            products_fetch(&mut out, "s26", pre, (kbase, vbase), block_shift);
+            products_put_keys(&mut out, pre, vaddr);
+            products_put_values(&mut out, "s26", pre, vaddr, tmp, keyidx, "first");
+        } else {
+            shared_fetch(&mut out, "s26", pre, kbase, vbase, block_shift, codes);
+            shared_put_keys(&mut out, pre, vaddr, codes.then_some(tmp + 4));
+            shared_put_values(&mut out, "s26", pre, vaddr, tmp, keyidx, "first", codes);
+        }
         out.line("s_wait_dscnt 0x0");
         out.line("s_barrier_signal -1");
         out.line("s_barrier_wait -1");
+        if products {
+            out.comment("every later tile is staged into the other of the two");
+            out.line(&format!(
+                "v_xor_b32 v{vaddr}, {PRODUCTS_TILE_BYTES}, v{vaddr}"
+            ));
+        }
     } else if let Some(walk) = walk {
         let (pairs, range_tiles) = (walk.units(), walk.range_tiles);
         let cycle = pairs * range_tiles;
@@ -2460,7 +2614,11 @@ fn emit_body(
         out.line(&format!("s_lshl_b32 s83, s82, {tile_shift}"));
         out.line("s_cmp_lt_u32 s82, s25");
         out.line("s_cbranch_scc0 .Lno_next");
-        shared_fetch(&mut out, "s83", vbase + 1, kbase, vbase, block_shift, codes);
+        if products {
+            products_fetch(&mut out, "s83", vbase + 1, (kbase, vbase), block_shift);
+        } else {
+            shared_fetch(&mut out, "s83", vbase + 1, kbase, vbase, block_shift, codes);
+        }
         out.label(".Lno_next");
     }
     if narrow {
@@ -2603,7 +2761,49 @@ fn emit_body(
         out.line(&format!("v_mov_b32 v{}, 0", s + index));
     }
     let stages = DIM_TILES / stage;
-    if shared {
+    // the second accumulator of the eight-bit products: the query's registers past its codes
+    // (the fetch registers between the keys' and the values' landing places, idle until the next tile's values are put)
+    let second = vbase + 1 + 4;
+    if products {
+        out.comment("**the eight-bit score**: a lane's pair of key operands a load, four pairs in flight, the even");
+        out.comment("dimension tiles into one accumulator and the odd into another, so no product waits for the one");
+        out.comment("before it; their sum after");
+        for index in 0..8 {
+            out.line(&format!("v_mov_b32 v{}, 0", second + index));
+        }
+        products_ring(&mut out, &|pair, slot| {
+            let bank = kv + 4 * slot;
+            (
+                format!(
+                    "ds_load_b128 v[{bank}:{}], v{qaddr} offset:{}",
+                    bank + 3,
+                    SHARED_KEYS_AT + 512 * pair
+                ),
+                [(s, 0usize, 0usize), (second, 1, 0), (s, 0, 1), (second, 1, 1)].map(
+                    |(accumulator, odd, term)| {
+                        let dimension = 2 * pair + odd;
+                        let query = qf + 2 * DIM_TILES * term + 2 * dimension;
+                        format!(
+                            "v_wmma_f32_16x16x16_fp8_fp8 v[{accumulator}:{}], v[{}:{}], v[{query}:{}], v[{accumulator}:{}]",
+                            accumulator + 7,
+                            bank + 2 * odd,
+                            bank + 2 * odd + 1,
+                            query + 1,
+                            accumulator + 7
+                        )
+                    },
+                ),
+            )
+        });
+        for index in 0..8 {
+            out.line(&format!(
+                "v_add_f32 v{0}, v{0}, v{1}",
+                s + index,
+                second + index
+            ));
+        }
+    }
+    if shared && !products {
         shared_ring(&mut out, DIM_TILES, stage, |dimension, slot| {
             (
                 format!(
@@ -2745,7 +2945,48 @@ fn emit_body(
             ));
         }
     }
-    if split_head {
+    if products {
+        out.comment("**one barrier a tile**: the partial scores into this tile's exchange (s100, two alternate), the");
+        out.comment("next tile's keys into the other staged tile (every wave read it before the last tile's barrier),");
+        out.comment("then the barrier; the next tile's values after it (every wave has then read the other tile's)");
+        out.line(&format!("v_lshlrev_b32 v{tmp}, 5, v0"));
+        out.line(&format!("v_add_u32 v{tmp}, s100, v{tmp}"));
+        out.line(&format!("ds_store_b128 v{tmp}, v[{s}:{}]", s + 3));
+        out.line(&format!(
+            "ds_store_b128 v{tmp}, v[{}:{}] offset:16",
+            s + 4,
+            s + 7
+        ));
+        out.line("s_cmp_lt_u32 s82, s25");
+        out.line("s_cbranch_scc0 .Lkeys_put");
+        products_put_keys(&mut out, vbase + 1, vaddr);
+        out.label(".Lkeys_put");
+        out.line("s_wait_dscnt 0x0");
+        out.line("s_barrier_signal -1");
+        out.line("s_barrier_wait -1");
+        out.line(&format!("v_xor_b32 v{tmp}, 1024, v{tmp}"));
+        out.line(&format!("ds_load_b128 v[{kv}:{}], v{tmp}", kv + 3));
+        out.line(&format!(
+            "ds_load_b128 v[{}:{}], v{tmp} offset:16",
+            kv + 4,
+            kv + 7
+        ));
+        out.line("s_cmp_lt_u32 s82, s25");
+        out.line("s_cbranch_scc0 .Lvalues_put");
+        products_put_values(&mut out, "s83", vbase + 1, vaddr, tmp, keyidx, "next");
+        out.label(".Lvalues_put");
+        out.line("s_wait_dscnt 0x0");
+        out.line(&format!(
+            "v_xor_b32 v{vaddr}, {PRODUCTS_TILE_BYTES}, v{vaddr}"
+        ));
+        for index in 0..8 {
+            out.line(&format!(
+                "v_add_f32 v{0}, v{0}, v{1}",
+                s + index,
+                kv + index
+            ));
+        }
+    } else if split_head {
         out.line(&format!("v_lshlrev_b32 v{tmp}, 5, v0"));
         out.line(&format!("ds_store_b128 v{tmp}, v[{s}:{}]", s + 3));
         out.line(&format!(
@@ -2777,6 +3018,12 @@ fn emit_body(
             ));
         }
     }
+    // (the eight-bit products' query carries the scale and its lift, which this takes back exactly)
+    let scale = if products {
+        format!("{:#010x}", (1.0 / PRODUCTS_QUERY_LIFT).to_bits())
+    } else {
+        scale
+    };
     for index in 0..8 {
         out.line(&format!("v_mul_f32 v{0}, {scale}, v{0}", s + index));
     }
@@ -2863,11 +3110,30 @@ fn emit_body(
     out.line(&format!("v_max_f32 v{tmp}, v{tmp}, v{}", s + 7));
     out.line(&format!("v_permlanex16_b32 v{}, v{tmp}, s28, s29", tmp + 1));
     out.line(&format!("v_max_f32 v{tmp}, v{tmp}, v{}", tmp + 1));
-    out.line(&format!("v_max_f32 v{}, v{maxv}, v{tmp}", tmp + 2));
-    out.line(&format!("v_sub_f32 v{}, v{maxv}, v{}", tmp + 3, tmp + 2));
-    out.line(&format!("v_mul_f32 v{0}, 0x3fb8aa3b, v{0}", tmp + 3));
-    out.line(&format!("v_exp_f32 v{0}, v{0}", tmp + 3));
-    out.line(&format!("v_mov_b32 v{maxv}, v{}", tmp + 2));
+    if products {
+        out.comment("**the running maximum moves only past eight binades**, to the row's tile maximum, so a weight");
+        out.comment("2^(s - m) lies in (0, 2^8]; a row that saw no key keeps the walk's start (a hidden score is -inf),");
+        out.comment("and the first key a row sees moves it (its factor 2^(start - max) is zero)");
+        out.line(&format!("v_sub_f32 v{}, v{tmp}, v{maxv}", tmp + 2));
+        out.line(&format!(
+            "v_cmp_lt_f32_e32 vcc_lo, {:#010x}, v{}",
+            PRODUCTS_GROWTH.to_bits(),
+            tmp + 2
+        ));
+        out.line(&format!(
+            "v_cndmask_b32_e32 v{}, v{maxv}, v{tmp}, vcc_lo",
+            tmp + 2
+        ));
+        out.line(&format!("v_sub_f32 v{}, v{maxv}, v{}", tmp + 3, tmp + 2));
+        out.line(&format!("v_exp_f32 v{0}, v{0}", tmp + 3));
+        out.line(&format!("v_mov_b32 v{maxv}, v{}", tmp + 2));
+    } else {
+        out.line(&format!("v_max_f32 v{}, v{maxv}, v{tmp}", tmp + 2));
+        out.line(&format!("v_sub_f32 v{}, v{maxv}, v{}", tmp + 3, tmp + 2));
+        out.line(&format!("v_mul_f32 v{0}, 0x3fb8aa3b, v{0}", tmp + 3));
+        out.line(&format!("v_exp_f32 v{0}, v{0}", tmp + 3));
+        out.line(&format!("v_mov_b32 v{maxv}, v{}", tmp + 2));
+    }
     out.comment("every exponential in one run: it pairs with vector arithmetic but not with a");
     out.comment("matrix instruction");
     let subtracted = if narrow {
@@ -2883,7 +3149,8 @@ fn emit_body(
             subtracted
         ));
     }
-    for index in 0..8 {
+    // (the eight-bit products' scores are base-two exponents already)
+    for index in 0..if products { 0 } else { 8 } {
         out.line(&format!("v_mul_f32 v{0}, 0x3fb8aa3b, v{0}", s + index));
     }
     for index in 0..8 {
@@ -2905,7 +3172,25 @@ fn emit_body(
         "the weights become the second product's operand where they already sit; the scratch",
     );
     out.comment("the key staged through is free by now and holds the conversion");
-    if narrow {
+    if products {
+        out.comment(
+            "the weights narrow to E4M3 where they sit: keys 8h.. of the lane's query, in order",
+        );
+        for pair in 0..2 {
+            out.line(&format!(
+                "v_cvt_pk_fp8_f32 v{}, v{}, v{}",
+                s + pair,
+                s + 4 * pair,
+                s + 4 * pair + 1
+            ));
+            out.line(&format!(
+                "v_cvt_pk_fp8_f32 v{}, v{}, v{} op_sel:[0,0,1]",
+                s + pair,
+                s + 4 * pair + 2,
+                s + 4 * pair + 3
+            ));
+        }
+    } else if narrow {
         out.comment(
             "**Eight bits on both sides, because the instruction takes no other pairing.** A weight",
         );
@@ -2990,7 +3275,31 @@ fn emit_body(
         }
         out.label(".Lvalues_whole");
     }
-    if shared {
+    if products {
+        out.comment("**the eight-bit weighted sum**: a lane's pair of value operands a load, four pairs in flight");
+        products_ring(&mut out, &|pair, slot| {
+            let bank = kv + 4 * slot;
+            (
+                format!(
+                    "ds_load_b128 v[{bank}:{}], v{qaddr} offset:{}",
+                    bank + 3,
+                    SHARED_VALUES_AT + 512 * pair
+                ),
+                [0usize, 1].map(|odd| {
+                    let accumulator = o + 8 * (2 * pair + odd);
+                    format!(
+                        "v_wmma_f32_16x16x16_fp8_fp8 v[{accumulator}:{}], v[{}:{}], v[{s}:{}], v[{accumulator}:{}]",
+                        accumulator + 7,
+                        bank + 2 * odd,
+                        bank + 2 * odd + 1,
+                        s + 1,
+                        accumulator + 7
+                    )
+                }),
+            )
+        });
+    }
+    if shared && !products {
         shared_ring(&mut out, DIM_TILES, stage, |dimension, slot| {
             (
                 format!(
@@ -3138,6 +3447,17 @@ fn emit_body(
         out.line("s_add_u32 s26, s26, s62");
         out.line("s_add_u32 s27, s27, 1");
         out.line("s_cmp_lt_u32 s26, s25");
+    } else if products {
+        out.comment("the next tile: the other staged tile and exchange");
+        out.line(&format!(
+            "v_xor_b32 v{qaddr}, {PRODUCTS_TILE_BYTES}, v{qaddr}"
+        ));
+        out.line(&format!(
+            "s_xor_b32 s100, s100, {PRODUCTS_SECOND_EXCHANGE_AT}"
+        ));
+        out.line("s_mov_b32 s27, s82");
+        out.line("s_mov_b32 s26, s83");
+        out.line("s_cmp_lt_u32 s27, s25");
     } else if walk.is_some() && shared {
         out.comment("every wave has read this tile's keys (it is past the exchange): the next tile's are staged over");
         out.comment(
@@ -3198,6 +3518,15 @@ fn emit_body(
         && shared
     {
         out.label(".Lwalk_done");
+        if products {
+            out.comment("the eight-bit walk's maximum is a base-two exponent: the fold's is natural (a row that saw no");
+            out.comment("key keeps the walk's start, which the fold reads as such)");
+            out.line(&format!("v_mul_f32 v{tmp}, 0x3f317218, v{maxv}"));
+            out.line(&format!("v_cmp_eq_u32_e32 vcc_lo, v{maxv}, v{negbig}"));
+            out.line(&format!(
+                "v_cndmask_b32_e32 v{maxv}, v{tmp}, v{maxv}, vcc_lo"
+            ));
+        }
         shared_fold(
             &mut out,
             geometry,
@@ -3682,6 +4011,30 @@ fn shared_ring(
     }
 }
 
+/// **The eight-bit shared walk's products over its staged tile as a ring**: eight pairs of operands (a lane's sixteen
+/// bytes of two dimension tiles), four in flight from local memory in four slots, each pair's products waiting for its
+/// own load alone and its slot loaded again with the pair four ahead.
+fn products_ring<const N: usize>(
+    out: &mut Source,
+    step: &dyn Fn(usize, usize) -> (String, [String; N]),
+) {
+    const PAIRS: usize = 8;
+    const SLOTS: usize = 4;
+    for pair in 0..SLOTS {
+        out.line(&step(pair, pair).0);
+    }
+    for pair in 0..PAIRS {
+        let in_flight = PAIRS.min(pair + SLOTS) - pair;
+        out.line(&format!("s_wait_dscnt 0x{:x}", in_flight - 1));
+        for product in step(pair, pair % SLOTS).1 {
+            out.line(&product);
+        }
+        if pair + SLOTS < PAIRS {
+            out.line(&step(pair + SLOTS, pair % SLOTS).0);
+        }
+    }
+}
+
 /// **A shared walk's fetch of one tile** at the position `position` names: its block from the table, placed at
 /// `s[36:37]` and `s[38:39]`, then the wave's two key operands and two value operands loaded into the sixteen registers
 /// from `pre`, read as the per-head program reads them. Nothing waits for them here.
@@ -3823,6 +4176,119 @@ fn shared_put_values(
             SHARED_VALUES_AT + 512 * operand
         ));
     }
+}
+
+/// **The eight-bit shared walk's fetch of one tile** ([`write_gemma4_shared_attention_fp8_products`]): the block of
+/// [`shared_fetch`]'s, the wave's two key operands' eight codes a lane side by side in `pre .. pre + 4` and its value
+/// run's transposed load in `pre + 12 .. pre + 16`. Nothing waits for them here.
+fn products_fetch(
+    out: &mut Source,
+    position: &str,
+    pre: usize,
+    (kbase, vbase): (usize, usize),
+    shift: u32,
+) {
+    out.line(&format!(
+        "s_lshr_b32 s42, {position}, {}",
+        BLOCK_POSITIONS.ilog2()
+    ));
+    out.line("s_lshl_b32 s42, s42, 2");
+    out.line("s_load_dword s43, s[40:41], s42");
+    out.line("s_wait_kmcnt 0x0");
+    out.line(&format!("s_lshr_b32 s39, s43, {}", 32 - shift));
+    out.line(&format!("s_lshl_b32 s38, s43, {shift}"));
+    out.line("s_add_u32 s36, s8, s38");
+    out.line("s_addc_u32 s37, s9, s39");
+    out.line("s_add_u32 s38, s10, s38");
+    out.line("s_addc_u32 s39, s11, s39");
+    for operand in 0..2 {
+        out.line(&format!(
+            "global_load_dwordx2 v[{}:{}], v{kbase}, s[36:37] offset:{}",
+            pre + 2 * operand,
+            pre + 2 * operand + 1,
+            16 * operand
+        ));
+    }
+    out.line(&format!(
+        "global_load_tr_b128 v[{}:{}], v{vbase}, s[38:39]",
+        pre + 12,
+        pre + 15
+    ));
+}
+
+/// The fetched tile's key codes at the wave's place of the staged tile `store` names, as they lie.
+fn products_put_keys(out: &mut Source, pre: usize, store: usize) {
+    out.line("s_wait_loadcnt 0x0");
+    out.line(&format!(
+        "ds_store_b128 v{store}, v[{pre}:{}] offset:{SHARED_KEYS_AT}",
+        pre + 3
+    ));
+}
+
+/// **The fetched tile's value run as its two E4M3 operands** at the wave's place of the staged tile `store` names: the
+/// positions past the seat's last token cleared first ([`shared_put_values`]' masks, over the codes as the transposed
+/// load leaves them: register `j` holds keys `2j` and `2j + 1` in its low and high halves), then one permute a register
+/// takes each dimension's four keys of two registers (dimension `m` the even bytes, `m + 16` the odd), the first
+/// operand's two registers and the second's.
+#[allow(clippy::too_many_arguments)]
+fn products_put_values(
+    out: &mut Source,
+    position: &str,
+    pre: usize,
+    store: usize,
+    tmp: usize,
+    keyidx: usize,
+    label: &str,
+) {
+    let value_masks = tmp;
+    let raw = pre + 12;
+    out.line("s_wait_loadcnt 0x0");
+    out.line(&format!("s_add_u32 s47, {position}, {}", TILE - 1));
+    out.line("s_cmp_gt_u32 s47, s46");
+    out.line(&format!("s_cbranch_scc0 .Lmasked_{label}"));
+    out.line(&format!("v_add_u32 v{}, {position}, v{keyidx}", tmp + 4));
+    for register in 0..4 {
+        for (half, bits) in [(0usize, "0xffff"), (1, "0xffff0000")] {
+            let target = if half == 0 {
+                value_masks + register
+            } else {
+                tmp + 5
+            };
+            out.line(&format!(
+                "v_add_u32 v{target}, {}, v{}",
+                2 * register + half,
+                tmp + 4
+            ));
+            out.line(&format!("v_cmp_ge_u32_e32 vcc_lo, s46, v{target}"));
+            out.line(&format!("v_cndmask_b32_e64 v{target}, 0, {bits}, vcc_lo"));
+        }
+        out.line(&format!(
+            "v_or_b32 v{0}, v{0}, v{1}",
+            value_masks + register,
+            tmp + 5
+        ));
+        out.line(&format!(
+            "v_and_b32 v{0}, v{1}, v{0}",
+            raw + register,
+            value_masks + register
+        ));
+    }
+    out.label(&format!(".Lmasked_{label}"));
+    for (operand, mask) in [(0usize, "0x06040200"), (1, "0x07050301")] {
+        for word in 0..2 {
+            out.line(&format!(
+                "v_perm_b32 v{}, v{}, v{}, {mask}",
+                pre + 8 + 2 * operand + word,
+                raw + 2 * word + 1,
+                raw + 2 * word
+            ));
+        }
+    }
+    out.line(&format!(
+        "ds_store_b128 v{store}, v[{}:{}] offset:{SHARED_VALUES_AT}",
+        pre + 8,
+        pre + 11
+    ));
 }
 
 /// **The shared walk's fold**: each unit publishes its rows' unnormalized sums, maxima and totals at its slot of the

@@ -216,10 +216,16 @@ pub(crate) enum Gemma4Kernel {
     /// order: every row the shared walk's bits, which the backend's permanent test holds. A wave runs it by
     /// [`attention_for_rows`].
     AttentionHeadRowsSpreadFullQ32Kv4Fp8,
+    /// **The 31B's full layers' shared walk on the eight-bit matrix instruction** (ADR-0016 amendment of 2026-12-10, the
+    /// model's FP8 prompt mode "like Qwen"): [`Self::AttentionSharedFullQ32Kv4Fp8`]'s workgroups, walk and fold over
+    /// the same cache, the query narrowed to E4M3, both products on `v_wmma_f32_16x16x16_fp8_fp8`, a running maximum
+    /// that moves only past eight binades, two staged tiles and one barrier a tile. Lossy: a prompt wave of the FP8
+    /// prompt mode runs it ([`attention_for_wave`]); the exact prompt keeps the shared walk.
+    AttentionSharedFullQ32Kv4Fp8Products,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 61] = [
+    pub(crate) const ALL: [Self; 62] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -281,6 +287,7 @@ impl Gemma4Kernel {
         Self::HalfFp8,
         Self::Mxfp4W4a8Rows,
         Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8,
+        Self::AttentionSharedFullQ32Kv4Fp8Products,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -369,6 +376,7 @@ impl Gemma4Kernel {
             // a wave each of a key head's query heads' halves
             Self::AttentionSharedFullQ32Kv4
             | Self::AttentionSharedFullQ32Kv4Fp8
+            | Self::AttentionSharedFullQ32Kv4Fp8Products
             | Self::AttentionSharedFullQ16Kv2
             | Self::AttentionSharedFullQ16Kv2Fp8 => 512,
             // the dense engine's, answered above
@@ -436,7 +444,8 @@ impl Gemma4Kernel {
             | Self::AttentionTiledSlidingQ16Kv8Fp8
             | Self::AttentionSharedFullQ16Kv2Fp8
             | Self::AttentionHeadRowsFullQ16Kv2Fp8
-            | Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => TILED_KERNARG_BYTES,
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8
+            | Self::AttentionSharedFullQ32Kv4Fp8Products => TILED_KERNARG_BYTES,
         }
     }
 
@@ -469,6 +478,8 @@ impl Gemma4Kernel {
             | Self::AttentionSharedFullQ32Kv4Fp8
             | Self::AttentionSharedFullQ16Kv2
             | Self::AttentionSharedFullQ16Kv2Fp8 => GEMMA4_SHARED_GROUP_SEGMENT,
+            // two exchanges of partial scores and two staged tiles of E4M3 keys and values
+            Self::AttentionSharedFullQ32Kv4Fp8Products => GEMMA4_PRODUCTS_GROUP_SEGMENT,
             // the sliding walk's fold
             Self::AttentionTiledSliding
             | Self::AttentionTiledSlidingKv2
@@ -509,6 +520,7 @@ impl Gemma4Kernel {
             Self::AttentionSharedFullQ32Kv4 => b"tf.gemma4.att_sf32k4",
             Self::AttentionTiledSlidingQ32Kv16Fp8 => b"tf.gemma4.as32k16e4",
             Self::AttentionSharedFullQ32Kv4Fp8 => b"tf.gemma4.asf32k4e4",
+            Self::AttentionSharedFullQ32Kv4Fp8Products => b"tf.gemma4.asf32k4p8",
             Self::AttentionHeadRowsFullQ32Kv4Fp8 => b"tf.gemma4.ahr32k4e4",
             Self::AttentionTiledSlidingQ16Kv8Fp8 => b"tf.gemma4.as16k8e4",
             Self::AttentionSharedFullQ16Kv2Fp8 => b"tf.gemma4.asf16k2e4",
@@ -569,6 +581,9 @@ impl Gemma4Kernel {
             }
             Self::AttentionSharedFullQ32Kv4Fp8 => {
                 emitter.emit_gemma4_attention_shared_full_q32_kv4_fp8()
+            }
+            Self::AttentionSharedFullQ32Kv4Fp8Products => {
+                emitter.emit_gemma4_attention_shared_full_q32_kv4_fp8_products()
             }
             Self::AttentionHeadRowsFullQ32Kv4Fp8 => {
                 emitter.emit_gemma4_attention_head_rows_full_q32_kv4_fp8()
@@ -1618,6 +1633,10 @@ pub(crate) const GEMMA4_SPREAD_REGION_BYTES_A_HEAD: u64 = 1058816;
 /// Local memory of the shared full walk (kernel-forge's `GEMMA4_SHARED_GROUP_SEGMENT`): the exchange of partial scores
 /// (16 KiB), then one staged tile of keys and of values (16 KiB each).
 pub(crate) const GEMMA4_SHARED_GROUP_SEGMENT: u32 = 49152;
+/// Local memory of the shared full walk on the eight-bit matrix instruction (kernel-forge's
+/// `GEMMA4_PRODUCTS_GROUP_SEGMENT`): two exchanges of partial scores (16 KiB each) and two staged tiles of E4M3 keys and
+/// values (8 KiB each).
+pub(crate) const GEMMA4_PRODUCTS_GROUP_SEGMENT: u32 = 65536;
 /// **Bytes of the shared full walk's region** (kernel-forge's `gemma4_shared_layout(32, 512, 16)`'s end, the deep walk's units): the counters,
 /// then every unit's maxima and totals and its sums at a wave's rows.
 pub(crate) const GEMMA4_SHARED_REGION_BYTES: u64 = 270_598_144;
@@ -1757,7 +1776,9 @@ impl Gemma4Kernel {
     pub(crate) const fn over_half(self) -> Self {
         match self {
             Self::AttentionTiledSlidingQ32Kv16Fp8 => Self::AttentionTiledSlidingQ32Kv16,
-            Self::AttentionSharedFullQ32Kv4Fp8 => Self::AttentionSharedFullQ32Kv4,
+            Self::AttentionSharedFullQ32Kv4Fp8 | Self::AttentionSharedFullQ32Kv4Fp8Products => {
+                Self::AttentionSharedFullQ32Kv4
+            }
             Self::AttentionTiledSlidingQ16Kv8Fp8 => Self::AttentionTiledSlidingQ16Kv8,
             Self::AttentionSharedFullQ16Kv2Fp8 => Self::AttentionSharedFullQ16Kv2,
             other => other,
@@ -1860,6 +1881,24 @@ pub(crate) const fn attention_for_rows(
         Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8 => Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8,
         // (a pair's rank: its head-rows program, the rank's shared walk's bits)
         Gemma4Kernel::AttentionSharedFullQ16Kv2Fp8 => Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8,
+        other => other,
+    }
+}
+
+/// **The 31B's full layers' program for a wave of the engine**: [`attention_for_rows`]'s choice, and where that is the
+/// shared walk over the FP8 cache on a prompt wave of the FP8 prompt mode (`fp8_prompt`, the wave's products on the
+/// eight-bit matrix instruction), the same walk on it ([`Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8Products`], ADR-0016
+/// amendment of 2026-12-10). The exact prompt (`--prompt-precision exact`) and every other wave keep their programs.
+pub(crate) const fn attention_for_wave(
+    kernel: Gemma4Kernel,
+    widest_rows: usize,
+    (seats, deepest): (usize, usize),
+    fp8_prompt: bool,
+) -> Gemma4Kernel {
+    match attention_for_rows(kernel, widest_rows, (seats, deepest)) {
+        Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8 if fp8_prompt => {
+            Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8Products
+        }
         other => other,
     }
 }

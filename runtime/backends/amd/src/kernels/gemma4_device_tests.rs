@@ -2257,6 +2257,136 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
     }
 }
 
+/// **The 31B's full layers' shared walk on the eight-bit products answers the reference within the FP8 prompt mode's
+/// bound, alone as in a batch** (ADR-0016 amendment of 2026-12-10): the pool and rows of
+/// [`the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chunks`] coded as the 31B's FP8 cache
+/// holds them, the `f64` reference over the numbers the codes hold. Every row finite; each sampled row's largest
+/// distance, over the outputs' scale, within `PRODUCTS_BOUND` (2.0; measured 1.58 on 2026-12-10 against the exact
+/// program's 4.6e-3): the softmax weights narrowed to E4M3, three bits of mantissa, move a row this pool's keys make
+/// peaked (one key near all of its weight, values up to 27) by up to a twentieth of its values, which is the rounding
+/// Qwen's FP8 attention's weights carry; the query's two E4M3 terms leave its error near eight bits (one term moved
+/// these rows by 17.8);
+/// each lone row alone the bits it has in the batch (a row's maximum moves by its own scores alone), and the 200 rows
+/// cut into two chunks the bits they have as one wave.
+///
+/// **Mutation caught.** The running maximum moved by the wave's largest row (a row's weights past 2^8 overflow E4M3 to
+/// NaN or its bits follow its neighbours), a fold reading the base-two maximum as natural (rows past one unit off by a
+/// factor), the next tile's values staged before the barrier (a wave still reading them), or one exchange for every tile.
+#[test]
+#[ignore = "opens /dev/kfd"]
+fn the_full_layers_eight_bit_walk_answers_the_reference_within_its_bound() {
+    const PRODUCTS_BOUND: f64 = 2.0;
+    let context = attention_card();
+    let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
+    let mut pool = Pool::of_arenas(1, 4096, 3100, &[130, 316, 2600], 2600);
+    let codes = pool.coded();
+    let coded = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
+    let reading = Reading {
+        place: RowPlace {
+            row: 0,
+            offset: 2048,
+            width: 2048,
+        },
+        heads: 32,
+        key_heads: 4,
+        head: 512,
+        window: None,
+    };
+    let width = 32 * 512;
+    let mut rows: Vec<(usize, usize)> =
+        [(0, 0), (0, 15), (0, 1023), (0, 1024), (0, 1100), (0, 2047)]
+            .into_iter()
+            .chain([(1, 4095), (1, 4096), (1, 5000)])
+            .chain([8192, 9216, 9728, 20_000, 41_599].map(|position| (2, position)))
+            .collect();
+    let lone = rows.len();
+    rows.extend((8100..8300).map(|position| (2, position)));
+    let queries = attention_queries(rows.len(), width, 61);
+    let sampled: Vec<usize> = (0..lone).chain((lone..rows.len()).step_by(20)).collect();
+    let sampled_rows: Vec<(usize, usize)> = sampled.iter().map(|&row| rows[row]).collect();
+    let sampled_queries: Vec<f32> = sampled
+        .iter()
+        .flat_map(|&row| queries[row * width..(row + 1) * width].iter().copied())
+        .collect();
+    let want = attention_reference(&pool, &sampled_queries, &sampled_rows, reading);
+    let by = |program: Gemma4Kernel,
+              rows: &[(usize, usize)],
+              queries: &[f32],
+              runner: &mut WhisperRunner<Gemma4Kernel>| {
+        attention_on_card_by(
+            &context,
+            runner,
+            (&pool, &coded),
+            queries,
+            rows,
+            reading,
+            Some(program),
+        )
+    };
+    let worst_of = |batch: &[f32]| {
+        sampled
+            .iter()
+            .enumerate()
+            .map(|(at, &row)| {
+                batch[row * width..(row + 1) * width]
+                    .iter()
+                    .zip(&want[at * width..(at + 1) * width])
+                    .map(|(got, want)| (f64::from(*got) - want).abs())
+                    .fold(0.0_f64, f64::max)
+                    / 0.8
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let exact = by(
+        Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8,
+        &rows,
+        &queries,
+        &mut runner,
+    );
+    let program = Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8Products;
+    let batch = by(program, &rows, &queries, &mut runner);
+    let finite = batch.iter().filter(|value| value.is_finite()).count();
+    let (worst, worst_exact) = (worst_of(&batch), worst_of(&exact));
+    let alone: usize = (0..lone)
+        .map(|row| {
+            by(
+                program,
+                &rows[row..=row],
+                &queries[row * width..(row + 1) * width],
+                &mut runner,
+            )
+            .iter()
+            .zip(&batch[row * width..(row + 1) * width])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count()
+        })
+        .sum();
+    let chunked: usize = [(lone, lone + 100), (lone + 100, rows.len())]
+        .into_iter()
+        .map(|(from, to)| {
+            by(
+                program,
+                &rows[from..to],
+                &queries[from * width..to * width],
+                &mut runner,
+            )
+            .iter()
+            .zip(&batch[from * width..to * width])
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count()
+        })
+        .sum();
+    println!(
+        "gemma4_eight_bit_walk rows={} finite={finite}/{} worst_relative={worst:.3e} exact_worst_relative={worst_exact:.3e} alone_against_batch={alone} chunks_against_wave={chunked}",
+        rows.len(),
+        batch.len()
+    );
+    assert_eq!(finite, batch.len());
+    assert!(worst <= PRODUCTS_BOUND, "worst {worst:e}");
+    assert_eq!(alone, 0);
+    assert_eq!(chunked, 0);
+}
+
 /// **A rank's share of a pair's attention**: `shape` with its query heads halved and each kind's key heads its card's
 /// (half of them, a lone key head replicated on both cards, `residency::AttentionSplit::query_heads`), the rank's pool
 /// rows `tenta_pool_runtime::KvRows` packs of it.

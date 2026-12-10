@@ -360,7 +360,8 @@ const MXFP4_ACTIVATION_PRECISION: PrecisionLineage = PrecisionLineage {
 /// own weights (`Q4_0` codes `q - 8` exact in E4M3, its `f16` block scale applied a 32-block in `f32`; MXFP4 codes with
 /// their E8M0 scales folded in, Qwen's W4A8 product) — **and the E4M3 key and value cache with it**, as Qwen's default
 /// carries its own (ADR-0050 amendment of 2026-12-07: a key stored as the code of `16 · k`, a value as its own code, a
-/// byte an element). The attention's order, the decode products and the head stay the exact road's. Declared by the
+/// byte an element); a prompt wave's full layers' attention on the eight-bit matrix instruction too, as Qwen's mode
+/// runs its own (ADR-0016 amendment of 2026-12-10). The decode products and the head stay the exact road's. Declared by the
 /// class (the architecture and its shape, ADR-0070), so every fine-tune and quantization of the 31B whose products the
 /// backend computes inherits it; `--prompt-precision exact` keeps the exact road, the cache included
 /// (`cache_with_prompt`), and `--kv-cache f16` the exact cache alone.

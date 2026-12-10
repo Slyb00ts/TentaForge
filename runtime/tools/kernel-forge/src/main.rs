@@ -199,6 +199,14 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION_FP8.1,
         ));
     }
+    if kernel == kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION_FP8_PRODUCTS.0 {
+        return Some((
+            kernels::attention_flash_wide::write_gemma4_shared_attention_fp8_products(
+                kernels::attention_flash_wide::GEMMA4_SHARED_SHAPE,
+            ),
+            kernels::attention_flash_wide::GEMMA4_SHARED_ATTENTION_FP8_PRODUCTS.1,
+        ));
+    }
     Some(match kernel {
         // **The dense engine's share programs** (ADR-0049 S24-7b): one card of a tensor-parallel
         // group holding one to four of its eight key heads and the four query heads each.
@@ -1623,6 +1631,10 @@ const EVERY: &[(&str, &str)] = &[
     (
         "gemma4-attention-shared-full-q32-kv4-fp8",
         "gemma4_attention_shared_full_q32_kv4_fp8",
+    ),
+    (
+        "gemma4-attention-shared-full-q32-kv4-fp8-products",
+        "gemma4_attention_shared_full_q32_kv4_fp8_products",
     ),
     (
         "gemma4-attention-head-rows-full-q32-kv4-fp8",
@@ -3473,6 +3485,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::attention_flash_wide::GEMMA4_SHARED_GROUP_SEGMENT as u64,
             host: "backends/amd/src/emitter/gemma4_program.rs",
             constant: "GEMMA4_SHARED_GROUP_SEGMENT",
+        },
+        HostConstant {
+            generated: kernels::attention_flash_wide::GEMMA4_PRODUCTS_GROUP_SEGMENT as u64,
+            host: "backends/amd/src/emitter/gemma4_program.rs",
+            constant: "GEMMA4_PRODUCTS_GROUP_SEGMENT",
         },
         HostConstant {
             generated: kernels::attention_flash_wide::gemma4_shared_layout(

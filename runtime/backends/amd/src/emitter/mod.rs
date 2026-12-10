@@ -136,6 +136,7 @@ mod gemma4_attention_shared_full_q16_kv2;
 mod gemma4_attention_shared_full_q16_kv2_fp8;
 mod gemma4_attention_shared_full_q32_kv4;
 mod gemma4_attention_shared_full_q32_kv4_fp8;
+mod gemma4_attention_shared_full_q32_kv4_fp8_products;
 mod gemma4_attention_tiled_full;
 mod gemma4_attention_tiled_full_kv2;
 mod gemma4_attention_tiled_full_q16_kv1;
@@ -754,6 +755,7 @@ pub enum Instruction {
     // Gemma 4 31B's attention over its FP8 cache (ADR-0050 amendment of 2026-12-07).
     Gemma4AttentionTiledSlidingQ32Kv16Fp8Program,
     Gemma4AttentionSharedFullQ32Kv4Fp8Program,
+    Gemma4AttentionSharedFullQ32Kv4Fp8ProductsProgram,
     Gemma4AttentionHeadRowsFullQ32Kv4Fp8Program,
     Gemma4AttentionHeadRowsSpreadFullQ32Kv4Fp8Program,
     Gemma4AttentionTiledSlidingQ16Kv8Fp8Program,
@@ -8122,6 +8124,12 @@ impl Emitter {
                 output.extend_from_slice(&gemma4_attention_shared_full_q32_kv4_fp8::program());
                 return Ok(());
             }
+            Instruction::Gemma4AttentionSharedFullQ32Kv4Fp8ProductsProgram => {
+                output.extend_from_slice(
+                    &gemma4_attention_shared_full_q32_kv4_fp8_products::program(),
+                );
+                return Ok(());
+            }
             Instruction::Gemma4AttentionHeadRowsFullQ32Kv4Fp8Program => {
                 output.extend_from_slice(&gemma4_attention_head_rows_full_q32_kv4_fp8::program());
                 return Ok(());
@@ -9775,6 +9783,17 @@ impl Emitter {
         )
     }
 
+    /// **Gemma 4: the 31B's full layers' shared walk on the eight-bit matrix instruction** (ADR-0016 amendment of
+    /// 2026-12-10): a prompt wave of the FP8 prompt mode.
+    pub fn emit_gemma4_attention_shared_full_q32_kv4_fp8_products(
+        self,
+    ) -> Result<NativeModule, EmitterError> {
+        object::build_gemma4(
+            self,
+            gemma4_program::Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8Products,
+        )
+    }
+
     /// **Gemma 4: the 31B's full layers' decode attention over its FP8 cache, a tile's rows a key head's query heads**
     /// (2026-12-07): every row the shared walk's bits.
     pub fn emit_gemma4_attention_head_rows_full_q32_kv4_fp8(
@@ -11342,6 +11361,10 @@ fn gemma4_attention_tiled_sliding_q32_kv16_fp8_program() -> [Instruction; 1] {
 
 fn gemma4_attention_shared_full_q32_kv4_fp8_program() -> [Instruction; 1] {
     [Instruction::Gemma4AttentionSharedFullQ32Kv4Fp8Program]
+}
+
+fn gemma4_attention_shared_full_q32_kv4_fp8_products_program() -> [Instruction; 1] {
+    [Instruction::Gemma4AttentionSharedFullQ32Kv4Fp8ProductsProgram]
 }
 
 fn gemma4_attention_head_rows_full_q32_kv4_fp8_program() -> [Instruction; 1] {

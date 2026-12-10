@@ -272,14 +272,6 @@ pub(crate) fn resolve_plan(
     } else {
         Role::NATIVE
     };
-    // **The attention a prompt pass computes**: the prompt mode's, except over a shape of two layer kinds (Gemma 4,
-    // ABI 75 `kv_layout`), whose engine runs its own attention exact and narrows the weights' products alone under
-    // the FP8 prompt (ADR-0016 amendment of 2026-12-07)
-    let attention_code = if shape.is_some_and(|shape| shape.kv_layout.is_some()) {
-        Role::NATIVE
-    } else {
-        prompt_code
-    };
     // **The decode passes' activations** (TF-P02-104): E4M3 under a token's scale, or the native
     // MXFP4 blocks.
     let decode_activation = match named(role::DECODE_ACTIVATION) {
@@ -392,6 +384,16 @@ pub(crate) fn resolve_plan(
     } else {
         cache
     };
+    // **The attention a prompt pass computes**: the prompt mode's, except over a shape of two layer kinds (Gemma 4,
+    // ABI 75 `kv_layout`) on a half-precision cache, whose engine runs its attention exact and narrows the weights'
+    // products alone under the FP8 prompt (ADR-0016 amendment of 2026-12-07); over the FP8 cache (the 31B's) its full
+    // layers' walk runs on the eight-bit products (ADR-0016 amendment of 2026-12-10)
+    let attention_code =
+        if shape.is_some_and(|shape| shape.kv_layout.is_some()) && cache != CacheStreams::FP8 {
+            Role::NATIVE
+        } else {
+            prompt_code
+        };
     // the group size the exchange row names (ADR-0049 S24-9): zero for any, the pair's profile
     let exchange_participants = named(role::TENSOR_PARALLEL_EXCHANGE)
         .filter(|_| exchange_fp8)
@@ -471,6 +473,45 @@ pub(crate) fn resolve_plan(
         answers.push(answer);
     }
     Ok((planned, answers))
+}
+
+/// **A Gemma 4 tensor group's attention answers** (ADR-0016 amendment of 2026-12-10): [`resolve_plan`] reads the shape
+/// alone and answers a two-kind shape's attention over the FP8 cache as the eight-bit walk, which only one card runs; a
+/// group of `ranks` past one keeps the exact shared walk on every rank, so its `attention-qk` and `attention-pv`
+/// answers are made native here (coupled where FP8 was asked), and a required FP8 attention row is refused, with no
+/// effect.
+pub(crate) fn group_attention_answers(
+    plan: &[Role],
+    shape: &tenta_core_types::ModelShape,
+    ranks: usize,
+    answers: &mut [Role],
+) -> Result<(), String> {
+    if ranks <= 1 || shape.kv_layout.is_none() {
+        return Ok(());
+    }
+    if let Some(entry) = plan.iter().find(|entry| {
+        matches!(entry.role, role::ATTENTION_QK | role::ATTENTION_PV)
+            && entry.requirement == Role::REQUIRED
+            && entry.encoding == FP8_E4M3
+    }) {
+        return Err(format!(
+            "the plan requires {} in encoding {} on a tensor group of {ranks} cards, whose ranks run this \
+             model's attention exact",
+            role::name(entry.role).unwrap_or("an attention role"),
+            entry.encoding
+        ));
+    }
+    for answer in answers
+        .iter_mut()
+        .filter(|answer| matches!(answer.role, role::ATTENTION_QK | role::ATTENTION_PV))
+    {
+        if answer.encoding == FP8_E4M3 {
+            answer.encoding = Role::NATIVE;
+            answer.parameters = [0; 4];
+            answer.reason = Role::REASON_COUPLED;
+        }
+    }
+    Ok(())
 }
 
 /// **Why a plan cannot be set on a load of a tensor group of `ranks`** (ADR-0049 S24-9 review L3):
@@ -697,8 +738,8 @@ pub(crate) struct ModelReport {
     pub cache: CacheStreams,
     /// The rows a prompt pass is cut for.
     pub pass: usize,
-    /// **Whether the prompt's attention is exact whatever the prompt part** (Gemma 4's engine, whose FP8 prompt
-    /// narrows the weights' products alone): set by the model.
+    /// **Whether the prompt's attention is exact whatever the prompt part** (Gemma 4's engine where its FP8 prompt
+    /// narrows the weights' products alone: a half-precision cache, or a tensor group's rank): set by the model.
     pub attention_exact: bool,
 }
 
@@ -1039,6 +1080,49 @@ mod tests {
 
     fn request(id: u32, requirement: u32, encoding: u32) -> Role {
         Role::request(id, requirement, encoding, [0; 4])
+    }
+
+    /// **A Gemma 4 tensor group answers its attention exact** (ADR-0016 amendment of 2026-12-10, review H1): the 31B's
+    /// FP8 prompt over the FP8 cache answers the eight-bit walk on one card, and native, coupled, on a group whose
+    /// ranks run the exact shared walk; a required FP8 attention row is refused on the group alone.
+    #[test]
+    fn a_gemma4_group_answers_its_attention_exact() {
+        let (shape, _) = tenta_execution_artifact::gemma4_text_shapes()
+            .expect("the closed shapes")
+            .into_iter()
+            .find(|(shape, _)| crate::kernels::gemma4::gemma4_fp8_cache_runs(shape))
+            .expect("a shape with the FP8 cache");
+        let plan = |attention: u32| {
+            vec![
+                request(role::PROMPT_ACTIVATION, Role::PREFERRED, FP8_E4M3),
+                request(role::KV_CACHE_KEY, Role::PREFERRED, FP8_E4M3),
+                request(role::KV_CACHE_VALUE, Role::PREFERRED, FP8_E4M3),
+                request(role::ATTENTION_QK, attention, FP8_E4M3),
+                request(role::ATTENTION_PV, attention, FP8_E4M3),
+            ]
+        };
+        let attention = |answers: &[Role]| {
+            answers
+                .iter()
+                .filter(|answer| matches!(answer.role, role::ATTENTION_QK | role::ATTENTION_PV))
+                .map(|answer| (answer.encoding, answer.reason))
+                .collect::<Vec<_>>()
+        };
+        for ranks in [1, 2] {
+            let plan = plan(Role::PREFERRED);
+            let (_, mut answers) = resolve_plan(&plan, Some(&shape)).expect("resolved");
+            group_attention_answers(&plan, &shape, ranks, &mut answers).expect("preferred");
+            let want = if ranks == 1 {
+                (FP8_E4M3, Role::REASON_HONOURED)
+            } else {
+                (Role::NATIVE, Role::REASON_COUPLED)
+            };
+            assert_eq!(attention(&answers), vec![want; 2], "{ranks} ranks");
+        }
+        let required = plan(Role::REQUIRED);
+        let (_, mut answers) = resolve_plan(&required, Some(&shape)).expect("one card computes it");
+        group_attention_answers(&required, &shape, 1, &mut answers).expect("one card");
+        assert!(group_attention_answers(&required, &shape, 2, &mut answers).is_err());
     }
 
     /// The host refuses a composed exchange the exchange row does not advertise: the three wires the AMD group composes

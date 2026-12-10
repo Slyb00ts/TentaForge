@@ -45,7 +45,7 @@ use crate::emitter::gemma4_program::{
     Addresses, GEMMA4_INTERLEAVE_GROUP_ROWS, GEMMA4_INTERLEAVE_STEP_BYTES, GEMMA4_ROW_ENTRY_BYTES,
     GEMMA4_SEAT_RECORD_BYTES, GatherArguments, GeluArguments, Gemma4Kernel, InterleaveArguments,
     NormArguments, PoolPlace, ScaleAddArguments, SoftCapArguments, TiledAttentionRecord,
-    TiledShape, attention_for_rows, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
+    TiledShape, attention_for_wave, gemma4_row_entry, gemma4_spread_region_bytes, tiled_attention,
     tiled_attention_arguments, tiled_attention_workgroups, tiled_slot_tiles,
 };
 use crate::memory::{MemoryBuffer, MemoryKind};
@@ -3966,6 +3966,20 @@ impl Gemma4Engine {
         }
     }
 
+    /// **Whether a prompt wave's full layers walk on the eight-bit products** (ADR-0016 amendment of 2026-12-10): the FP8
+    /// prompt mode over the FP8 cache (`codes`, the pool's) and a layer whose program over it is the 31B's shared walk
+    /// ([`attention_for_wave`]).
+    pub(crate) fn eight_bit_attention(&self, codes: bool) -> bool {
+        self.fp8_prompt.is_some()
+            && codes
+            && self.layers.iter().any(|layer| {
+                matches!(
+                    layer.attention.over_codes(),
+                    Some(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8)
+                )
+            })
+    }
+
     /// One of the dense engine's dispatches on Gemma's runner ([`dense_entry`]).
     fn dense(&mut self, dispatch: &Dispatch) -> io::Result<()> {
         let (kernel, block) = dense_entry(dispatch)?;
@@ -4737,7 +4751,13 @@ impl Gemma4Engine {
                 .map(|segment| segment.first + segment.rows)
                 .max()
                 .unwrap_or(0);
-            let attention = attention_for_rows(attention, widest, (segments.len(), deepest));
+            // (a prompt wave of the FP8 prompt mode: the shared walk on the eight-bit products, as its products)
+            let attention = attention_for_wave(
+                attention,
+                widest,
+                (segments.len(), deepest),
+                self.fp8_tokens(rows).is_some(),
+            );
             let slot_tiles = tiled_slot_tiles(attention, widest as u32);
             let records = self.records.va() + records_at as u64;
             // (it reads its records, the normed queries (and the normed keys and values beside them), the row tables and

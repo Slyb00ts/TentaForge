@@ -1136,6 +1136,18 @@ impl NativePrefillEngine {
         }
     }
 
+    /// **Whether Gemma 4's prompt waves walk their full layers on the eight-bit products** (ADR-0016 amendment of
+    /// 2026-12-10) over a pool of the FP8 cache (`codes`): `false` for an engine that runs no resident Gemma 4 program.
+    pub(crate) fn gemma4_eight_bit_attention(&self, codes: bool) -> bool {
+        match &self.program {
+            ProgramPart::Gemma4(part) => part
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.eight_bit_attention(codes)),
+            _ => false,
+        }
+    }
+
     /// **Whether this engine runs Gemma 4's program**: the dense entry points the plugin steps through answer by it.
     pub(crate) const fn runs_gemma4(&self) -> bool {
         matches!(self.program, ProgramPart::Gemma4(_))

@@ -1848,10 +1848,12 @@ impl LoadedModel {
             self.precision.pass,
         );
         report.tensor_group = self.tensor;
-        // Gemma 4's engine runs its own attention exact under either prompt part
+        // Gemma 4's engine runs its own attention exact under either prompt part, but where its full layers walk the
+        // FP8 cache on the eight-bit products (the 31B on one card, ADR-0016 amendment of 2026-12-10)
         report.attention_exact = matches!(
             &self.engine,
-            ResidentEngine::Dense(engine) if engine.gemma4_prompt_outcome().is_some()
+            ResidentEngine::Dense(engine)
+                if engine.gemma4_prompt_outcome().is_some() && !engine.gemma4_eight_bit_attention(cache.fp8_keys)
         );
         report.bf16_exchange = self.tensor && self.engine.tensor_exchange_bf16();
         report.drafter_split = matches!(
@@ -9391,10 +9393,18 @@ impl PendingLoad {
             return Err(AmdPluginRefusal::MalformedStruct("PrecisionRoleRepr"));
         }
         let shape = super::placement::plan_shape(&self.snapshot.shape)?;
-        let (planned, answers) = match super::precision::resolve_plan(plan, Some(&shape)) {
+        let (planned, mut answers) = match super::precision::resolve_plan(plan, Some(&shape)) {
             Ok(value) => value,
             Err(why) => return Ok(Err(why)),
         };
+        if let Err(why) = super::precision::group_attention_answers(
+            plan,
+            &shape,
+            self.tensor_ranks(),
+            &mut answers,
+        ) {
+            return Ok(Err(why));
+        }
         // **A required exchange row for another group than this load's** (ADR-0049 S24-9 review
         // L3) is refused here, with no effect, rather than answered `NOT_COMPUTED` after the load
         if let Some(why) = super::precision::exchange_group_refusal(plan, self.tensor_ranks()) {
