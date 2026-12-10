@@ -104,6 +104,8 @@ impl HybridEngine {
         seat: usize,
         end: usize,
     ) -> AppleResult<Result<Vec<u32>, u32>> {
+        // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+        self.drop_cut_of(seat);
         let owned = self.owned[seat];
         if self.own_state(device, seat).is_err() {
             return Ok(Err(SeatAcquireRepr::EXHAUSTED_STATE_PAGES));

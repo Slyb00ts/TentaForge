@@ -2923,6 +2923,14 @@ struct AffineInputs<'a> {
     read_biases: &'a dyn Fn(u64, &mut [u8]) -> ServingResult<()>,
 }
 
+/// **Whether a record is affine codes laid out in D3**, converted with its two sidecars. Codes a profile keeps as stored
+/// (`qwen4-exp` version 3, an MLX release's code words) are copied as every other stored record is, and their scales and
+/// biases are sources of their own.
+fn converts_affine(source: &ResidentMetadataSource) -> bool {
+    source.source_encoding == MLX_AFFINE_SOURCE
+        && source.destination_encoding == MLX_AFFINE_RESIDENT
+}
+
 /// The records of an affine codes record's two sidecars, in `sources`.
 fn sidecars_of<'a>(
     sources: &'a [ResidentMetadataSource],
@@ -3088,7 +3096,7 @@ fn convert_tensor(
             source.name
         )));
     }
-    if source.source_encoding == MLX_AFFINE_SOURCE || is_affine_sidecar(source) {
+    if converts_affine(source) || is_affine_sidecar(source) {
         return Err(refusal(format!(
             "tensor {} is an affine record, converted with its sidecars",
             source.name
@@ -3335,7 +3343,7 @@ fn tensor_leaves(
 ) -> ServingResult<Vec<ChunkDigest>> {
     let tensor = AdmittedTensor::of(original_source, &source.name)?;
     let read = |offset, target: &mut [u8]| tensor.read_into(offset, target);
-    let (digests, leaves) = if source.source_encoding == MLX_AFFINE_SOURCE {
+    let (digests, leaves) = if converts_affine(source) {
         let (scales, biases) = sidecars_of(sources, source)?;
         let scales_tensor = AdmittedTensor::of(original_source, &scales.name)?;
         let biases_tensor = AdmittedTensor::of(original_source, &biases.name)?;
@@ -3667,7 +3675,7 @@ fn early_pass(
             }
         };
         let read = reader(source);
-        if source.source_encoding == MLX_AFFINE_SOURCE {
+        if converts_affine(source) {
             let (scales, biases) = sidecars_of(&sources, source)?;
             let (read_scales, read_biases) = (reader(scales), reader(biases));
             let affine = AffineInputs {
@@ -4075,7 +4083,7 @@ fn upload_worker(
         let mut filled = 0_usize;
         let mut offset = 0_u64;
         let read = |offset, target: &mut [u8]| tensor.read_into(offset, target);
-        let sidecars = if source.source_encoding == MLX_AFFINE_SOURCE {
+        let sidecars = if converts_affine(source) {
             let (scales, biases) = sidecars_of(sources, source)?;
             Some((
                 scales,
@@ -6414,6 +6422,28 @@ mod tests {
         );
         // The converter of every other record refuses an affine one rather than copying it.
         assert!(convert_tensor(&read, &codes, None, &mut scratch, None, &mut |_| Ok(())).is_err());
+        // **Codes a profile keeps as stored** (`qwen4-exp` version 3, an MLX release's code words) are no D3 record: they
+        // are copied byte for byte as every stored record is (the served door refused the MLX release before).
+        let stored = ResidentMetadataSource {
+            destination_encoding: MLX_AFFINE_SOURCE,
+            destination_length: words.len() as u64,
+            destination_rows: rows as u32,
+            destination_columns: (columns * bits as usize / 32) as u32,
+            destination_groups: 0,
+            destination_group_shift: 0,
+            destination_row_padding: 0,
+            destination_block_bytes: 4,
+            ..codes.clone()
+        };
+        assert!(!converts_affine(&stored) && converts_affine(&codes));
+        let mut copied = Vec::new();
+        let emitted = convert_tensor(&read, &stored, None, &mut scratch, None, &mut |bytes| {
+            copied.extend_from_slice(bytes);
+            Ok(())
+        })
+        .expect("the stored codes copied");
+        assert_eq!(emitted, words.len() as u64);
+        assert_eq!(copied, words);
     }
 
     /// **The score row is left out under this profile only, and nothing else is**: the qwen3 and

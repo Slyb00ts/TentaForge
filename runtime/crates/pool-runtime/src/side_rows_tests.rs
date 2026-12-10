@@ -372,3 +372,169 @@ fn a_read_ahead_is_the_next_words_payload_and_spares_its_reads() {
         std::process::id()
     )));
 }
+
+/// **A table whose read ahead blocks inside its first piece until told to go**, counting the read ahead's pieces: a test
+/// holds a read ahead in flight while the serving loop's words act.
+struct Gated {
+    table: TableFile,
+    entered: std::sync::mpsc::Sender<()>,
+    go: std::sync::mpsc::Receiver<()>,
+    pieces: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl TableRows for Gated {
+    fn read_rows(
+        &mut self,
+        indices: &[u64],
+        row_bytes: usize,
+        into: &mut [u8],
+    ) -> std::io::Result<()> {
+        if std::thread::current().name() == Some("side-rows-ahead") {
+            let earlier = self
+                .pieces
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if earlier == 0 {
+                let _ = self.entered.send(());
+                let _ = self.go.recv();
+            }
+        }
+        self.table.read_rows(indices, row_bytes, into)
+    }
+}
+
+/// **A read ahead nobody will take is stopped, never waited for** (the review's Medium of 047e21dbb): a read ahead whose
+/// seat is released goes at the release, and one a read names none of the keys of goes at that read, each while its
+/// thread is still inside its first piece (a wait on it would never end here: the piece goes on only once the test says
+/// so). Each stopped thread ends after the piece it was reading, and the reads beside it answer the plain stage's rows.
+///
+/// **Mutation.** Join the read ahead at the release or at a read of other keys (the test hangs), or read the whole read
+/// ahead in one hold of the table (more than one piece is read after the stop).
+#[test]
+fn a_read_ahead_nobody_takes_is_stopped_unwaited() {
+    let keys: Vec<SideRowKey> = [1_u32, 7, 2, 9, 3, 3, 6, 5]
+        .iter()
+        .zip(0_u64..)
+        .map(|(token, position)| key(2, *token, position))
+        .collect();
+    for (name, released) in [("stale-release", true), ("stale-read", false)] {
+        let (directory, table) = table_file(name);
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let pieces = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut side = NgramSideRows::new(
+            gather(),
+            Box::new(Gated {
+                table,
+                entered: entered_tx,
+                go: go_rx,
+                pieces: std::sync::Arc::clone(&pieces),
+            }),
+        );
+        // two rows a piece: the five keys' ten rows are five pieces
+        side.piece_rows = 2;
+        let first = side.stage(&keys[..3]).expect("the first chunk");
+        side.read_ahead(&keys[3..8], &first.histories);
+        side.commit(first.histories);
+        entered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the read ahead is inside its first piece");
+        let other = if released {
+            side.release(2);
+            assert!(side.ahead.is_none(), "{name}: the stale read ahead went");
+            go.send(()).expect("go");
+            side.stage(&[key(3, 4, 0)]).expect("another seat's word")
+        } else {
+            // another seat's word plans none of the keys read ahead: the read ahead is stopped before the table is
+            // read, and the word waits for the table's one piece in flight alone (let go from beside)
+            let letting_go = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                go.send(()).expect("go");
+            });
+            let other = side.stage(&[key(3, 4, 0)]).expect("another seat's word");
+            letting_go.join().expect("let go");
+            assert!(side.ahead.is_none(), "{name}: the stale read ahead went");
+            other
+        };
+        let (plain_directory, plain_table) = table_file(&format!("{name}-plain"));
+        let mut plain = NgramSideRows::new(gather(), Box::new(plain_table));
+        assert_eq!(
+            other.rows.bytes(),
+            plain.stage(&[key(3, 4, 0)]).expect("plain").rows.bytes()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            pieces.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{name}: the stopped read ahead ended after its piece"
+        );
+        for made in [plain_directory, directory] {
+            std::fs::remove_dir_all(made).expect("clean");
+        }
+    }
+}
+
+/// **A table whose read ahead panics on its first read**, every later read answered.
+struct PanicsAhead {
+    table: TableFile,
+    panicked: bool,
+}
+
+impl TableRows for PanicsAhead {
+    fn read_rows(
+        &mut self,
+        indices: &[u64],
+        row_bytes: usize,
+        into: &mut [u8],
+    ) -> std::io::Result<()> {
+        if !self.panicked && std::thread::current().name() == Some("side-rows-ahead") {
+            self.panicked = true;
+            panic!("a reader that panics holding the table");
+        }
+        self.table.read_rows(indices, row_bytes, into)
+    }
+}
+
+/// **A read ahead that panicked holding the table leaves the table readable** (the review's Medium of 047e21dbb): the
+/// stage that would have taken its rows reads them itself and answers the plain stage's payload, the panic is named
+/// once, and every later read of the table goes on (its lock is taken back, never refused as poisoned).
+///
+/// **Mutation.** Refuse a poisoned lock: the stage after the panic fails.
+#[test]
+fn a_read_ahead_that_panicked_leaves_the_table_readable() {
+    let keys: Vec<SideRowKey> = [1_u32, 7, 2, 9, 3, 3]
+        .iter()
+        .zip(0_u64..)
+        .map(|(token, position)| key(2, *token, position))
+        .collect();
+    let (directory, table) = table_file("panics");
+    let mut side = NgramSideRows::new(
+        gather(),
+        Box::new(PanicsAhead {
+            table,
+            panicked: false,
+        }),
+    );
+    let (plain_directory, plain_table) = table_file("panics-plain");
+    let mut plain = NgramSideRows::new(gather(), Box::new(plain_table));
+    let first = side.stage(&keys[..3]).expect("the first chunk");
+    side.read_ahead(&keys[3..6], &first.histories);
+    side.commit(first.histories);
+    let own = plain.stage(&keys[..3]).expect("plain");
+    plain.commit(own.histories);
+    let second = side
+        .stage(&keys[3..6])
+        .expect("the chunk whose read ahead panicked");
+    assert!(side.panic_named, "the panic is named");
+    assert_eq!(
+        second.rows.bytes(),
+        plain.stage(&keys[3..6]).expect("plain").rows.bytes()
+    );
+    side.commit(second.histories);
+    assert!(
+        side.stage(&[key(3, 4, 0)]).is_ok(),
+        "a later read of the table goes on"
+    );
+    for made in [plain_directory, directory] {
+        std::fs::remove_dir_all(made).expect("clean");
+    }
+}

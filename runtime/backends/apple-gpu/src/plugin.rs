@@ -1922,8 +1922,13 @@ extern "C" fn prefill_rows(
         // **a batch whose chunks decide no row lends no row** (the contract's `rows.len == 0`, as the reference fixture
         // runs it): `with_out_rows` refuses an empty list, which turned every such batch `INVALID` and sent the host
         // back to one `execute` a chunk
+        // (ABI 80) the call's cut budget: every prompt chunk carries the same, a decode row none
+        let cut_ms = chunks
+            .iter()
+            .find(|chunk| !chunk.decode_row())
+            .map_or(0, PrefillChunkRepr::cut_ms);
         match with_rows_or_none(&destinations, |words| {
-            executor::backend().prefill_rows(executable, &seat, &planned, words)
+            executor::backend().prefill_rows(executable, &seat, &planned, words, cut_ms)
         }) {
             Some(Ok(written)) => answer(out, written),
             Some(Err(failure)) => failure.refused(),

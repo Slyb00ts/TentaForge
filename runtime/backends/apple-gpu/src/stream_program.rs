@@ -736,11 +736,25 @@ pub(crate) fn stream_held(
         rotary_dim,
         StreamPassNeed::widest(chunk, window)?,
     )?;
+    // (ABI 80) what a prompt pass cut at a layer's end keeps beside the scratch (`hybrid::stream::MetalStream`): the two
+    // spare rows its kept `STREAM` and `NORMED` trade places with, and the record it walks, a buffer a recurrent place of
+    // the seat (each Gated DeltaNet layer's state and window, the n-gram history, each sparse-attention layer's ring)
+    let attention = program.figures.attention_layers() as u64;
+    let ring = program.seat.rings.checked_div(attention).unwrap_or(0);
+    let cut = [
+        sizes[pass_role::STREAM] as u64,
+        sizes[pass_role::NORMED] as u64,
+    ]
+    .into_iter()
+    .chain(program.seat.recurrent.iter().copied())
+    .chain([program.seat.history])
+    .chain(std::iter::repeat_n(ring, attention as usize))
+    .map(|bytes| bytes.max(4));
     Ok(crate::placement::StreamHeld {
         vector_bytes: (program.plan.vector_values.len() as u64)
             .checked_mul(4)
             .ok_or(AppleRefusal::OutOfRange)?,
         kernel_code_bytes: STREAM_KERNEL_CODE_BYTES,
-        pass_scratch: sizes.iter().map(|bytes| *bytes as u64).collect(),
+        pass_scratch: sizes.iter().map(|bytes| *bytes as u64).chain(cut).collect(),
     })
 }

@@ -88,6 +88,8 @@ impl HybridEngine {
         blocks: &[u32],
         page: &[u8],
     ) -> AppleResult<()> {
+        // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+        self.drop_cut_of(seat);
         if page.len() != self.snapshot_page_bytes() {
             return Err(AppleRefusal::NotComputed(
                 "a snapshot page of another size than this model's recurrent state".to_owned(),

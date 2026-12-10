@@ -1276,3 +1276,218 @@ fn qwen4_35b_a3b_stream_profile_by_kernel() {
     );
     crate::device::profile_report(&format!("Qwen4-35B-A3B {RATE_DECODES} decode steps"));
 }
+
+/// **A prompt pass cut at its layers' ends answers the uncut bits** (ABI 80, ADR-0013 amendment of 2026-12-10 on a
+/// prompt pass cut by its layers; AMD's twin is `plugin::qwen4_card_tests::qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`).
+/// A 200-row prompt chunk after a 128-row prefix runs whole on seat a and cut on seat d under a budget of one
+/// millisecond, another seat's (c's) decode row stepped between every two segments. The cut chunk's row is a's bit for
+/// bit, c's decode rows are b's (the same prompt and tokens, no cut beside them), and d's first decode row after the
+/// chunk is a's (the walked record copied back whole). Then a cut of the chunk on a fresh seat is given up after three
+/// segments by the same chunk run whole (the road a lone prompt takes once its decoders are gone): its row is a's too,
+/// and its seat's record was never touched by the segments before.
+///
+/// **Mutation.** Copy the walked record back before the last layer, skip the copy in, or keep `STREAM` alone between the
+/// segments (not `NORMED`): a row's bits differ.
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_35b_a3b_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    const PREFIX: usize = 128;
+    const CHUNK: usize = 200;
+    const DECODE_TOKEN: u32 = 279;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let mut prompt = Vec::new();
+    while prompt.len() < PREFIX + CHUNK {
+        prompt.extend(tokenizer.encode(TEXT));
+    }
+    prompt.truncate(PREFIX + CHUNK);
+    let landed = land(device, &directory);
+    let mut engine = HybridEngine::new(
+        device,
+        &landed.metadata,
+        &landed.constants,
+        0,
+        SeatPlan {
+            seats: 5,
+            window: SEAT_WINDOW,
+            pool_blocks: 5 * SEAT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            cache: CacheKind::Half,
+            budget: None,
+            account_cap: 0,
+            owner: 0,
+        },
+        None,
+    )
+    .expect("the engine");
+    engine.set_lone_decode_row(true);
+    engine
+        .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+        .expect("the cut");
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let mut seats = Vec::new();
+    for _ in 0..5 {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, PREFIX + CHUNK + 64)
+            .expect("the promise");
+        seats.push(seat);
+    }
+    let (a, b, c, d, e) = (seats[0], seats[1], seats[2], seats[3], seats[4]);
+    let keys = |seat: usize, from: usize, tokens: &[u32]| -> Vec<_> {
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(offset, token)| key(seat, *token, from + offset))
+            .collect()
+    };
+    let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    // one prompt pass run whole (no budget)
+    let whole = |engine: &mut HybridEngine,
+                 side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                 seat: usize,
+                 from: usize,
+                 tokens: &[u32]| {
+        let histories = staged(side, engine, &keys(seat, from, tokens));
+        engine.set_prompt_rows(true);
+        let answer = engine
+            .step_from(
+                device,
+                &arena,
+                seat,
+                from,
+                tokens,
+                tokens.len(),
+                Pick::Logits,
+            )
+            .expect("a prompt pass");
+        engine.set_prompt_rows(false);
+        side.commit(histories);
+        answer.rows
+    };
+    let decode = |engine: &mut HybridEngine,
+                  side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                  seat: usize,
+                  at: usize| {
+        let histories = staged(side, engine, &[key(seat, DECODE_TOKEN, at)]);
+        let rows = engine
+            .step_batch(device, &arena, &[(seat, at, DECODE_TOKEN)], &[Pick::Logits])
+            .expect("a decode step")
+            .rows;
+        side.commit(histories);
+        rows
+    };
+    let (prefix, chunk) = prompt.split_at(PREFIX);
+    // the references: a's chunk whole and its next decode row; b's decode rows with no cut beside them
+    whole(&mut engine, &mut side, a, 0, prefix);
+    let reference = whole(&mut engine, &mut side, a, PREFIX, chunk);
+    let reference_next = decode(&mut engine, &mut side, a, PREFIX + CHUNK);
+    for seat in [b, c] {
+        whole(&mut engine, &mut side, seat, 0, prefix);
+    }
+    let mut decodes_b = Vec::new();
+    for step in 0..48 {
+        decodes_b.push(decode(&mut engine, &mut side, b, PREFIX + step));
+    }
+    // d's chunk cut at every layer's end it can be, c's decode row between every two segments
+    whole(&mut engine, &mut side, d, 0, prefix);
+    let mut decodes_c = Vec::new();
+    let began = engine.cut_segments_run();
+    let cut_row = loop {
+        let histories = staged(&mut side, &mut engine, &keys(d, PREFIX, chunk));
+        engine.set_prompt_rows(true);
+        engine.set_prompt_cut(Some(std::time::Duration::from_millis(1)));
+        let answer = engine.step_from(device, &arena, d, PREFIX, chunk, chunk.len(), Pick::Logits);
+        engine.set_prompt_cut(None);
+        engine.set_prompt_rows(false);
+        match answer {
+            Ok(answer) => {
+                side.commit(histories);
+                break answer.rows;
+            }
+            Err(crate::refusal::AppleRefusal::PromptPassCut) => {
+                assert!(engine.holds_a_cut(), "a cut is held between two segments");
+                assert_eq!(
+                    engine.seat_figures(d).expect("figures").held_positions,
+                    PREFIX as u64,
+                    "a cut committed nothing"
+                );
+                assert!(
+                    decodes_c.len() < decodes_b.len(),
+                    "more segments than decodes"
+                );
+                decodes_c.push(decode(&mut engine, &mut side, c, PREFIX + decodes_c.len()));
+            }
+            Err(refusal) => panic!("a cut pass refused: {refusal}"),
+        }
+    };
+    let segments = engine.cut_segments_run() - began;
+    eprintln!(
+        "the cut pass ran {segments} segments, {} decode rows between them",
+        decodes_c.len()
+    );
+    assert!(segments > 2, "the pass was cut ({segments} segments)");
+    assert!(!engine.holds_a_cut(), "the last segment ends the cut");
+    assert_eq!(
+        bits(&cut_row),
+        bits(&reference),
+        "the cut prompt row is the uncut one"
+    );
+    for (step, (cut_beside, alone)) in decodes_c.iter().zip(&decodes_b).enumerate() {
+        assert_eq!(
+            bits(cut_beside),
+            bits(alone),
+            "decode row {step} beside the cut is its own"
+        );
+    }
+    assert_eq!(
+        bits(&decode(&mut engine, &mut side, d, PREFIX + CHUNK)),
+        bits(&reference_next),
+        "the record the cut walked is the seat's after its last segment"
+    );
+    // a cut given up after three segments: the same chunk run whole from its first layer answers the uncut row
+    whole(&mut engine, &mut side, e, 0, prefix);
+    for _ in 0..3 {
+        let _histories = staged(&mut side, &mut engine, &keys(e, PREFIX, chunk));
+        engine.set_prompt_rows(true);
+        engine.set_prompt_cut(Some(std::time::Duration::from_millis(1)));
+        let answer = engine.step_from(device, &arena, e, PREFIX, chunk, chunk.len(), Pick::Logits);
+        engine.set_prompt_cut(None);
+        engine.set_prompt_rows(false);
+        assert!(
+            matches!(answer, Err(crate::refusal::AppleRefusal::PromptPassCut)),
+            "a segment cut"
+        );
+    }
+    assert!(engine.holds_a_cut());
+    let again = whole(&mut engine, &mut side, e, PREFIX, chunk);
+    assert!(!engine.holds_a_cut(), "a pass run whole gave the cut up");
+    assert_eq!(
+        bits(&again),
+        bits(&reference),
+        "the chunk again from its first layer"
+    );
+    assert_eq!(
+        bits(&decode(&mut engine, &mut side, e, PREFIX + CHUNK)),
+        bits(&reference_next),
+        "the given-up segments never touched the seat's record"
+    );
+}

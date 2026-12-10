@@ -97,6 +97,8 @@ impl HybridEngine {
         seat: usize,
         positions: usize,
     ) -> AppleResult<Option<(ImageBytes, ImageBytes)>> {
+        // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+        self.drop_cut_of(seat);
         self.pool.admit(seat)?;
         // a Stream program's seat gives no image (`stream::STREAM_IMAGES_NOT_CARRIED`): a park is a miss
         if self.runs_stream_program() {
@@ -142,6 +144,8 @@ impl HybridEngine {
         kv: &[u8],
         page: &[u8],
     ) -> AppleResult<()> {
+        // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+        self.drop_cut_of(seat);
         if page.len() != self.snapshot_page_bytes() {
             return Err(AppleRefusal::NotComputed(
                 "a snapshot page of another size than this model's recurrent state".to_owned(),

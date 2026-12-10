@@ -2089,6 +2089,8 @@ impl HybridEngine {
         seat: usize,
         positions: usize,
     ) -> AppleResult<usize> {
+        // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+        self.drop_cut_of(seat);
         self.pool.admit(seat)?;
         let held = self.pool.held(seat);
         tenta_schedule::seat::admit_truncation(false, seat, positions, held)
@@ -2103,6 +2105,8 @@ impl HybridEngine {
 
     /// **Gives `seat` back whole**: its state cleared, its blocks and its promise returned.
     pub(crate) fn release(&mut self, device: &MetalDevice, seat: usize) -> AppleResult<()> {
+        // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+        self.drop_cut_of(seat);
         self.pool.admit(seat)?;
         self.clear(device, seat)?;
         self.pool.release(seat)
@@ -2259,6 +2263,8 @@ impl HybridEngine {
     /// **`retire_seat`**: the seat's recurrent buffers and id go back. `INVALID` for a seat nobody
     /// took, `BUSY` with no effect while it holds blocks or positions or has a verify to commit.
     pub(crate) fn retire(&mut self, device: &MetalDevice, seat: usize) -> AppleResult<()> {
+        // (ABI 80) a word that moves the seat gives up a prompt pass a cut left on it
+        self.drop_cut_of(seat);
         self.pool.admit(seat)?;
         if self.verify_pending(seat) {
             return Err(AppleRefusal::StillHeld(AppleHandleKind::Model));
@@ -2737,6 +2743,15 @@ impl HybridEngine {
                 self.widths.vocabulary
             )));
         }
+        // **A lone prompt pass cut at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by
+        // its layers): the layers it runs within the word's budget, from where a cut of the same call left it, read
+        // before anything of the seat moves; a pass that goes on clears nothing (its first segment did)
+        let segment = if images.is_none() {
+            self.cut_segment_of(seat, first, tokens, chunk, pick)
+        } else {
+            None
+        };
+        let goes_on = segment.is_some_and(|segment| segment.from > 0);
         // **The seat's blocks are mapped through every position this step writes**, before any
         // state moves: refused, with nothing mapped and nothing cleared, when the pool cannot hold
         // them.
@@ -2746,7 +2761,7 @@ impl HybridEngine {
         self.restart_lets_the_tier_go(&[(seat, first, first + tokens.len())])?;
         self.map_seat(device, seat, first, first + tokens.len())?;
         self.bring(seat)?;
-        if first == 0 {
+        if first == 0 && !goes_on {
             self.clear(device, seat)?;
         }
         if let Some(call) = images {
@@ -2770,6 +2785,7 @@ impl HybridEngine {
             let over = prompt_end
                 .is_some_and(|end| self.drafter_passes_over(seat, chunk_first, pass.len(), end));
             self.pass_over = over;
+            self.set_segment_next(segment);
             let outcome = self.pass(
                 device,
                 arena,
@@ -2800,6 +2816,11 @@ impl HybridEngine {
                         self.follow_drafter(device, &[(seat, chunk_first, pass.len(), 0)]);
                     }
                     chunk_first += pass.len();
+                }
+                // (ABI 80) **a pass cut at a layer's end committed nothing**: the seat stands where it stood, its blocks
+                // mapped for the call that goes on with it
+                Err(AppleRefusal::PromptPassCut) if segment.is_some() => {
+                    return Err(AppleRefusal::PromptPassCut);
                 }
                 Err(refusal) if !self.pass_encoded && index == 0 && images.is_none() => {
                     // the call's first pass ran nothing: the seat stands where it stood (cleared, from
@@ -3674,12 +3695,19 @@ impl HybridEngine {
         // set prices for class 5): the hybrid's roles are never cut beside it
         if let Some(program) = self.program.as_deref_mut() {
             self.pass_chunk = chunk;
-            return program.cut_scratch(
+            program.cut_scratch(
                 device,
                 self.widths.rotary_dim,
                 chunk,
                 self.pool.window() as u64,
-            );
+            )?;
+            // (ABI 80) the record a cut prompt pass walks, one buffer as wide as each of the seat's recurrent places
+            let places: Vec<usize> = self
+                .recurrent
+                .iter()
+                .map(|place| self.seat.get(*place).map_or(0, MetalBuffer::byte_len))
+                .collect();
+            return program.cut_walked_record(device, places);
         }
         let priced = crate::placement::hybrid_pass_scratch_buffers(&self.widths, chunk)
             .ok_or(AppleRefusal::OutOfRange)?;

@@ -2902,6 +2902,14 @@ mod imp {
             }
         }
 
+        /// **The cut budget of the prompt word about to run** (ABI 80), `None` after it: the hybrid engine's Stream program
+        /// may stop a lone prompt pass at a layer's end; every other engine runs its passes whole.
+        pub(crate) fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
+            if let Self::Hybrid(engine) = self {
+                engine.set_prompt_cut(budget);
+            }
+        }
+
         /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48, `prompt_end`): a
         /// hybrid engine's drafter passes over the passes its window will not hold by then.
         pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
@@ -4289,6 +4297,10 @@ mod imp {
         }
 
         pub(crate) fn set_prompt_rows(&mut self, _prompt: bool) {
+            match *self {}
+        }
+
+        pub(crate) fn set_prompt_cut(&mut self, _budget: Option<std::time::Duration>) {
             match *self {}
         }
 

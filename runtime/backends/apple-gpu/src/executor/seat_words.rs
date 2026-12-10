@@ -1238,14 +1238,27 @@ impl AppleBackend {
     /// product's order). Everything a chunk can be refused for is decided before the first seat
     /// moves, so a refusal has no effect and answers its own code; a device fault after a chunk
     /// began answers [`PrefillRowsFailure::Partial`], which the host reads as "abandon every seat".
+    ///
+    /// **The call's cut budget** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers; zero for
+    /// none): a lone prompt chunk's pass may stop at a layer's end after about `cut_ms` milliseconds (the Stream
+    /// program's, `hybrid::stream`), answering the ordinary `BUSY` recorded
+    /// [`tenta_device::plugin::repr::PROMPT_PASS_CUT`] with nothing committed; every other call and engine runs its
+    /// passes whole.
     pub(crate) fn prefill_rows(
         &mut self,
         executable: ExecutableHandle,
         seat: &SeatContextRepr,
         chunks: &[PlannedChunk],
         rows: &mut [&mut [f32]],
+        cut_ms: u16,
     ) -> Result<u64, PrefillRowsFailure> {
-        self.prefill_answers(executable, seat, chunks, &mut row_answers(rows))
+        let cut = match chunks {
+            [chunk] if cut_ms > 0 && !chunk.decode_row => {
+                Some(std::time::Duration::from_millis(u64::from(cut_ms)))
+            }
+            _ => None,
+        };
+        self.prefill_answers(executable, seat, chunks, &mut row_answers(rows), cut)
     }
 
     /// **One seat's consecutive prompt chunks in one word** (ABI 72 group 48 `PromptChunkRun`, the ADR-0013 amendment
@@ -1294,6 +1307,7 @@ impl AppleBackend {
                 seat,
                 std::slice::from_ref(&joined),
                 &mut row_answers(rows),
+                None,
             ) {
                 Ok(_) => (chunks.len() as u64, Ok(())),
                 Err(failure) => (0, Err(failure)),
@@ -1314,9 +1328,10 @@ impl AppleBackend {
                     seat,
                     one,
                     &mut row_answers(std::slice::from_mut(row)),
+                    None,
                 )
             } else {
-                self.prefill_answers(executable, seat, one, &mut [])
+                self.prefill_answers(executable, seat, one, &mut [], None)
             };
             if let Err(failure) = answer {
                 return (written as u64, Err(failure));
@@ -1383,7 +1398,7 @@ impl AppleBackend {
         }
         let mut answers =
             greedy_answers(&deciding, rows, picks).map_err(PrefillRowsFailure::Refused)?;
-        self.prefill_answers(executable, seat, chunks, &mut answers)
+        self.prefill_answers(executable, seat, chunks, &mut answers, None)
     }
 
     fn prefill_answers(
@@ -1392,6 +1407,7 @@ impl AppleBackend {
         seat: &SeatContextRepr,
         chunks: &[PlannedChunk],
         rows: &mut [SeatAnswer<'_>],
+        cut: Option<std::time::Duration>,
     ) -> Result<u64, PrefillRowsFailure> {
         let refused = PrefillRowsFailure::Refused;
         let model = self
@@ -1560,6 +1576,8 @@ impl AppleBackend {
             // take the prompt product at any row count where a plan makes the two differ (W8A8); the mark is set for this
             // chunk's passes alone and cleared whatever they answer
             engine.engine.set_prompt_rows(!*decode_row);
+            // (ABI 80) a lone prompt chunk's cut budget, for its passes alone
+            engine.engine.set_prompt_cut(cut);
             let answers = match image {
                 Some((plan, image_rows)) => engine.engine.step_from_images(
                     &device_record.device,
@@ -1585,6 +1603,7 @@ impl AppleBackend {
                 ),
             };
             engine.engine.set_prompt_rows(false);
+            engine.engine.set_prompt_cut(None);
             let answers = answers.map_err(|refusal| {
                 if !moved
                     && refusal.refusal_class() == tenta_device::plugin::refusal::RefusalClass::Busy

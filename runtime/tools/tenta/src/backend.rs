@@ -2584,9 +2584,16 @@ fn draft_break_even(
 /// Gemma 4 engine and whose mixed engine's routed stream (Qwen4-35B-A3B) cut a lone seat's pass at a layer's end for a
 /// decode round and run every other pass whole (Gemma 4 31B on one R9700, eight own 64K prompts:
 /// `evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`; Qwen4-35B-A3B:
-/// `evidence/TF-P02-140/amd-qwen4-prompt-pass-cut-20261210.md`). Elsewhere every pass runs whole, as before.
+/// `evidence/TF-P02-140/amd-qwen4-prompt-pass-cut-20261210.md`); and the Apple GPU, whose Stream program (Qwen4-35B-A3B)
+/// cuts a lone prompt pass the same way and whose every other engine runs the pass whole
+/// (`evidence/TF-P02-140/apple-prompt-pass-cut-20261210.md`). Elsewhere every pass runs whole, as before.
 pub(crate) const fn prompt_cut(backend: Backend) -> bool {
-    matches!(backend, Backend::Amd)
+    match backend {
+        Backend::Amd => true,
+        #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+        Backend::AppleGpu => true,
+        _ => false,
+    }
 }
 
 /// **The longest a decode round waits behind prompt calls while decoders wait, by backend** (ADR-0062 amendment of

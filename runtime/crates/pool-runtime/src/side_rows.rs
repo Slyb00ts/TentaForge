@@ -31,7 +31,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tenta_device::plugin::repr::{SideRowKey, StepSideRows};
 use tenta_ngram::{NgramGather, NgramSeat, TableRows};
@@ -155,10 +156,26 @@ impl StagedRun {
     }
 }
 
-/// **A read ahead in flight**: the rows planned (keys and table rows) and the thread reading them.
+/// **The most table rows a read ahead reads under one hold of the table** ([`NgramSideRows::read_ahead`]): it reads in
+/// pieces of this many, letting the table go and asking whether it was stopped between two, so a read ahead nobody will
+/// take holds the serving loop's own read back by one piece at most (about 45 ms of Qwen4-35B-A3B's positional reads
+/// through the file cache, `evidence/TF-P02-140/apple-stream-side-rows-overlap-20261210.md`'s rate), never by the
+/// whole of it.
+const AHEAD_PIECE_ROWS: usize = 16_384;
+
+/// **The table, its lock taken back from a reader that panicked holding it**: a read writes nothing of the reader that
+/// a later read depends on, so the next read goes on (the panic is named where its thread is joined,
+/// [`NgramSideRows::landed`]).
+fn hold(table: &Mutex<Box<dyn TableRows>>) -> MutexGuard<'_, Box<dyn TableRows>> {
+    table.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// **A read ahead in flight**: the rows planned (keys and table rows), the thread reading them, and the word that stops
+/// it between two pieces.
 struct ReadAhead {
     keys: Vec<SideRowKey>,
     indices: Vec<u64>,
+    stop: Arc<AtomicBool>,
     reading: std::thread::JoinHandle<io::Result<Vec<u8>>>,
 }
 
@@ -170,14 +187,16 @@ struct Landed {
 }
 
 impl ReadAhead {
-    /// Waits for the read; `None` where it failed (every row is then read again, and that read names its error).
-    fn landed(self) -> Option<Landed> {
-        let bytes = self.reading.join().ok()?.ok()?;
-        Some(Landed {
-            keys: self.keys,
-            indices: self.indices,
-            bytes,
-        })
+    /// **Stops the read and lets its thread go, unwaited**: it ends after the piece it is reading, and its rows are
+    /// never taken.
+    fn stop(self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `planned` names any key this read ahead read: the only read that may take its rows.
+    fn overlaps(&self, planned: &[SideRowKey]) -> bool {
+        let keys: std::collections::HashSet<&SideRowKey> = self.keys.iter().collect();
+        planned.iter().any(|key| keys.contains(key))
     }
 }
 
@@ -187,6 +206,10 @@ pub struct NgramSideRows {
     gather: NgramGather,
     table: Arc<Mutex<Box<dyn TableRows>>>,
     ahead: Option<ReadAhead>,
+    /// The rows a read ahead reads under one hold of the table ([`AHEAD_PIECE_ROWS`]).
+    piece_rows: usize,
+    /// Whether a read ahead's thread was found panicked, named on stderr once.
+    panic_named: bool,
     seats: BTreeMap<u32, SeatHistory>,
     handles: BTreeMap<u64, SeatHistory>,
 }
@@ -214,6 +237,8 @@ impl NgramSideRows {
             gather,
             table: Arc::new(Mutex::new(table)),
             ahead: None,
+            piece_rows: AHEAD_PIECE_ROWS,
+            panic_named: false,
             seats: BTreeMap::new(),
             handles: BTreeMap::new(),
         }
@@ -324,14 +349,25 @@ impl NgramSideRows {
     }
 
     /// **The planned rows read from the table** (the overlap's second half): the payload and the records to commit. A
-    /// read ahead in flight is waited for first, and each of its rows whose key and table rows are the planned ones is
-    /// taken; every other planned row is read here, and the rest of the read ahead goes.
+    /// read ahead in flight that read any of the planned keys is waited for first, and each of its rows whose key and
+    /// table rows are the planned ones is taken; every other planned row is read here, and the rest of the read ahead
+    /// goes. A read ahead that read none of them is one nobody will take (its run refused, stopped, cancelled or
+    /// preempted, another seat stepping): it is stopped unwaited, so the serving loop never waits out a read it does not
+    /// use.
     ///
     /// # Errors
     ///
     /// A failed read, or a payload past the word's bounds.
     pub fn read(&mut self, planned: PlannedRows) -> Result<StagedRows, SideRowRefusal> {
-        let bytes = match self.ahead.take().and_then(ReadAhead::landed) {
+        let ahead = match self.ahead.take() {
+            Some(ahead) if ahead.overlaps(&planned.keys) => Some(ahead),
+            Some(stale) => {
+                stale.stop();
+                None
+            }
+            None => None,
+        };
+        let bytes = match ahead.and_then(|ahead| self.landed(ahead)) {
             Some(landed) => self.read_beside(&planned, landed)?,
             None => {
                 let mut bytes = vec![0_u8; planned.indices.len() * self.gather.row_bytes()];
@@ -347,15 +383,37 @@ impl NgramSideRows {
         })
     }
 
+    /// **Waits for a read ahead's rows**; `None` where it failed (every row is then read again, and that read names its
+    /// error) or its thread panicked, which is named on stderr the first time.
+    fn landed(&mut self, ahead: ReadAhead) -> Option<Landed> {
+        let bytes = match ahead.reading.join() {
+            Ok(read) => read.ok()?,
+            Err(panic) => {
+                if !self.panic_named {
+                    self.panic_named = true;
+                    let why = panic
+                        .downcast_ref::<&str>()
+                        .map(|why| (*why).to_owned())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "no message".to_owned());
+                    eprintln!(
+                        "tenta side-rows: a read ahead of the n-gram table panicked ({why}); its rows are read again \
+                         on the serving loop and the table's later reads go on"
+                    );
+                }
+                return None;
+            }
+        };
+        Some(Landed {
+            keys: ahead.keys,
+            indices: ahead.indices,
+            bytes,
+        })
+    }
+
     /// Rows `indices` from the table, back to back into `into`.
     fn read_table(&self, indices: &[u64], into: &mut [u8]) -> Result<(), SideRowRefusal> {
-        self.table
-            .lock()
-            .map_err(|_| {
-                SideRowRefusal::Read(io::Error::other(
-                    "a side-row reader panicked holding the table",
-                ))
-            })?
+        hold(&self.table)
             .read_rows(indices, self.gather.row_bytes(), into)
             .map_err(SideRowRefusal::Read)
     }
@@ -416,11 +474,12 @@ impl NgramSideRows {
     /// **Reads the rows of `keys` ahead, on a thread** (a prompt's next word, its tokens known before the word before it
     /// runs): planned over the records as `after` (the stage of the word before, not yet committed) leaves them, read
     /// while the caller runs that word, and taken by the next [`Self::read`] where they are the rows it plans. A read
-    /// ahead in flight is waited for and dropped first. Keys the records refuse, or a thread the system will not
-    /// start, read nothing ahead: the next stage reads (and refuses) as it would have.
+    /// ahead in flight is stopped first, unwaited. Keys the records refuse, or a thread the system will not start, read
+    /// nothing ahead: the next stage reads (and refuses) as it would have. The thread reads in pieces of
+    /// [`AHEAD_PIECE_ROWS`] rows and lets the table go between two, so a stopped one ends after its piece.
     pub fn read_ahead(&mut self, keys: &[SideRowKey], after: &PendingHistories) {
         if let Some(earlier) = self.ahead.take() {
-            let _ = earlier.reading.join();
+            earlier.stop();
         }
         if keys.is_empty() {
             return;
@@ -431,20 +490,29 @@ impl NgramSideRows {
         let table = Arc::clone(&self.table);
         let indices = planned.indices.clone();
         let row_bytes = self.gather.row_bytes();
+        let piece = self.piece_rows.max(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
         let reading = std::thread::Builder::new()
             .name("side-rows-ahead".to_owned())
             .spawn(move || -> io::Result<Vec<u8>> {
                 let mut bytes = vec![0_u8; indices.len() * row_bytes];
-                table
-                    .lock()
-                    .map_err(|_| io::Error::other("a side-row reader panicked holding the table"))?
-                    .read_rows(&indices, row_bytes, &mut bytes)?;
+                for (rows, into) in indices
+                    .chunks(piece)
+                    .zip(bytes.chunks_mut(piece * row_bytes))
+                {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Err(io::Error::other("a read ahead nobody takes"));
+                    }
+                    hold(&table).read_rows(rows, row_bytes, into)?;
+                }
                 Ok(bytes)
             });
         if let Ok(reading) = reading {
             self.ahead = Some(ReadAhead {
                 keys: planned.keys,
                 indices: planned.indices,
+                stop,
                 reading,
             });
         }
@@ -495,9 +563,18 @@ impl NgramSideRows {
         }
     }
 
-    /// **Seat `slot` was released**: its record goes (a seat steps again from position zero).
+    /// **Seat `slot` was released**: its record goes (a seat steps again from position zero), and so does a read ahead
+    /// of its rows, stopped unwaited (no later read can take rows planned over the record that went).
     pub fn release(&mut self, slot: u32) {
         self.seats.remove(&slot);
+        if self
+            .ahead
+            .as_ref()
+            .is_some_and(|ahead| ahead.keys.iter().any(|key| key.slot == slot))
+            && let Some(stale) = self.ahead.take()
+        {
+            stale.stop();
+        }
     }
 
     /// **Seat `slot`'s state was kept under `handle` at `positions`** (a published prefix, a parked one): the handle
