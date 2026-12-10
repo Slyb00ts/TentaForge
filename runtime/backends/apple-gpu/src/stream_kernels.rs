@@ -25,13 +25,15 @@ use crate::device::{
     KernelInput, KernelOutput, MetalBinding, MetalDevice, MetalDispatch, MetalPipeline,
 };
 use crate::error::MetalError;
+use crate::shape::BlockFormat;
 use crate::stream_pass_shape::{
     MASKED_ATTENTION_THREADS, MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES,
     QSA_PREP_THREADS, QSA_SCORE_THREADS, QSA_SELECT_THREADS, QSA_TURNS, QsaShape, StreamRows,
 };
 use crate::stream_shape::{
-    EXPERT_FORMATS, EXPERT_SIMD_GROUPS, ExpertStack, ROUTE_THREADS, RoutedShape,
-    STREAM_ELEMENT_THREADS, STREAM_NORM_THREADS, StreamReadShape, expert_format_index,
+    EXPERT_FORMATS, EXPERT_SIMD_GROUPS, ExpertStack, PROMPT_EXPERT_THREADS, ROUTE_THREADS,
+    RoutedShape, STREAM_ELEMENT_THREADS, STREAM_NORM_THREADS, StreamReadShape, affine_expert_index,
+    expert_format_index,
 };
 use tenta_schedule::qsa::{INDEX_HEADS, INDEX_WIDTH};
 
@@ -46,12 +48,18 @@ pub(crate) struct StreamKernels {
     write_norm: MetalPipeline,
     mix_scalars: MetalPipeline,
     mix_read: MetalPipeline,
+    route_logits: MetalPipeline,
     route: MetalPipeline,
     order: MetalPipeline,
     combine: MetalPipeline,
     /// One a format of [`EXPERT_FORMATS`], in its order.
     gate_up: Vec<MetalPipeline>,
     down: Vec<MetalPipeline>,
+    /// One an MLX affine width and group, in [`affine_expert_index`]'s order: a decode row's, then a prompt chunk's.
+    affine_gate_up: Vec<MetalPipeline>,
+    affine_down: Vec<MetalPipeline>,
+    affine_gate_up_prompt: Vec<MetalPipeline>,
+    affine_down_prompt: Vec<MetalPipeline>,
     qsa_prep: MetalPipeline,
     qsa_ring: MetalPipeline,
     qsa_scores: MetalPipeline,
@@ -103,16 +111,43 @@ fn element_groups(pipeline: &MetalPipeline, elements: usize) -> ([usize; 3], [us
     ([elements.div_ceil(threads).max(1), 1, 1], [threads, 1, 1])
 }
 
-fn stack_pipeline(
-    pipelines: &[MetalPipeline],
+/// **The pipeline of an expert product over `stack`** and its threads: a block format's four SIMD groups, an MLX affine
+/// width and group's `min(8, steps)` over `columns`, or a prompt chunk's ([`PROMPT_EXPERT_THREADS`]).
+fn stack_pipeline<'a>(
+    (blocks, affine, affine_prompt): (
+        &'a [MetalPipeline],
+        &'a [MetalPipeline],
+        &'a [MetalPipeline],
+    ),
     stack: ExpertStack,
-) -> Result<&MetalPipeline, MetalError> {
-    expert_format_index(stack.format)
-        .and_then(|index| pipelines.get(index))
-        .ok_or_else(|| MetalError::InvalidShape {
-            kernel: "stream_expert_gate_up",
-            reason: format!("no expert product reads {:?}", stack.format),
-        })
+    columns: usize,
+    prompt: bool,
+) -> Result<(&'a MetalPipeline, usize), MetalError> {
+    let refused = || MetalError::InvalidShape {
+        kernel: "stream_expert_gate_up",
+        reason: format!("no expert product reads {:?}", stack.format),
+    };
+    let pipeline = match stack.format {
+        BlockFormat::Affine(setting) => {
+            let pipelines = if prompt { affine_prompt } else { affine };
+            let pipeline = affine_expert_index(setting.bits(), setting.group())
+                .and_then(|index| pipelines.get(index))
+                .ok_or_else(refused)?;
+            let threads = if prompt {
+                PROMPT_EXPERT_THREADS
+            } else {
+                ExpertStack::affine_split(columns) * SIMD_WIDTH
+            };
+            return Ok((pipeline, fixed_threads(pipeline, threads)?));
+        }
+        format => expert_format_index(format)
+            .and_then(|index| blocks.get(index))
+            .ok_or_else(refused)?,
+    };
+    Ok((
+        pipeline,
+        fixed_threads(pipeline, EXPERT_SIMD_GROUPS * SIMD_WIDTH)?,
+    ))
 }
 
 impl StreamKernels {
@@ -133,16 +168,38 @@ impl StreamKernels {
             gate_up.push(pipeline(&format!("stream_expert_gate_up_{name}"))?);
             down.push(pipeline(&format!("stream_expert_down_{name}"))?);
         }
+        let (mut affine_gate_up, mut affine_down) = (Vec::new(), Vec::new());
+        let (mut affine_gate_up_prompt, mut affine_down_prompt) = (Vec::new(), Vec::new());
+        for bits in tenta_execution_artifact::AFFINE_BITS {
+            for group in tenta_execution_artifact::AFFINE_GROUPS {
+                let setting = format!("b{bits}_g{group}");
+                affine_gate_up.push(pipeline(&format!(
+                    "stream_expert_gate_up_affine_{setting}"
+                ))?);
+                affine_down.push(pipeline(&format!("stream_expert_down_affine_{setting}"))?);
+                affine_gate_up_prompt.push(pipeline(&format!(
+                    "stream_expert_gate_up_affine_prompt_{setting}"
+                ))?);
+                affine_down_prompt.push(pipeline(&format!(
+                    "stream_expert_down_affine_prompt_{setting}"
+                ))?);
+            }
+        }
         Ok(Self {
             norm: pipeline("stream_norm_f32")?,
             write_norm: pipeline("stream_write_norm_f32")?,
             mix_scalars: pipeline("stream_mix_scalars_f32")?,
             mix_read: pipeline("stream_mix_read_f32")?,
+            route_logits: pipeline("stream_route_logits_f32")?,
             route: pipeline("stream_route_f32")?,
             order: pipeline("stream_route_order")?,
             combine: pipeline("stream_combine_f32")?,
             gate_up,
             down,
+            affine_gate_up,
+            affine_down,
+            affine_gate_up_prompt,
+            affine_down_prompt,
             qsa_prep: pipeline("stream_qsa_prep_f32")?,
             qsa_ring: pipeline("stream_qsa_ring_f32")?,
             qsa_scores: pipeline("stream_qsa_scores_f32")?,
@@ -265,21 +322,45 @@ impl StreamKernels {
         ))
     }
 
-    /// **Every row's route**: its `top_k` experts ascending and their weights, and the shared expert's gate.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn route<'a>(
+    /// **Every row's router logits**: each expert's, then the shared expert's gate logit, `experts + 1` a row.
+    pub(crate) fn route_logits<'a>(
         &'a self,
         shape: RoutedShape,
         input: impl KernelInput<'a>,
         router: impl KernelInput<'a>,
         shared_gate: impl KernelInput<'a>,
-        ids: impl KernelOutput<'a>,
-        weights: impl KernelOutput<'a>,
-        gates: impl KernelOutput<'a>,
+        logits: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
         at_least("input", input.byte_len(), shape.hidden_bytes())?;
         at_least("router", router.byte_len(), shape.router_bytes())?;
         at_least("shared_gate", shared_gate.byte_len(), shape.hidden() * 4)?;
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
+        let threads = fixed_threads(&self.route_logits, ROUTE_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.route_logits,
+            vec![
+                input.bind(),
+                router.bind(),
+                shared_gate.bind(),
+                logits.bind(),
+                MetalBinding::Inline(shape.route_words()),
+            ],
+            shape.route_logit_groups(),
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Every row's route** from its logits ([`Self::route_logits`]): its `top_k` experts ascending and their weights,
+    /// and the shared expert's gate.
+    pub(crate) fn route<'a>(
+        &'a self,
+        shape: RoutedShape,
+        logits: impl KernelInput<'a>,
+        ids: impl KernelOutput<'a>,
+        weights: impl KernelOutput<'a>,
+        gates: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        at_least("logits", logits.byte_len(), shape.logits_bytes())?;
         at_least("ids", ids.byte_len(), shape.slot_bytes())?;
         at_least("weights", weights.byte_len(), shape.slot_bytes())?;
         at_least("gates", gates.byte_len(), shape.gate_bytes())?;
@@ -287,9 +368,7 @@ impl StreamKernels {
         Ok(MetalDispatch::checked(
             &self.route,
             vec![
-                input.bind(),
-                router.bind(),
-                shared_gate.bind(),
+                logits.bind(),
                 ids.bind(),
                 weights.bind(),
                 gates.bind(),
@@ -336,11 +415,13 @@ impl StreamKernels {
     }
 
     /// **The grouped gate and up products with their activation**: each sorted position's `width` activated values
-    /// from its row of `input` and its expert's planes in the two stacks.
+    /// from its row of `input` and its expert's planes in the two stacks. `prompt` is a prompt chunk's pass (the delta
+    /// rule): an MLX affine stack then runs on the matrix units, every other pass in a decode row's own order.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn gate_up<'a>(
         &'a self,
         shape: RoutedShape,
+        prompt: bool,
         gate: ExpertStack,
         up: ExpertStack,
         gate_planes: impl KernelInput<'a>,
@@ -360,7 +441,16 @@ impl StreamKernels {
                 ),
             });
         }
-        let pipeline = stack_pipeline(&self.gate_up, gate)?;
+        let (pipeline, threads) = stack_pipeline(
+            (
+                &self.gate_up,
+                &self.affine_gate_up,
+                &self.affine_gate_up_prompt,
+            ),
+            gate,
+            shape.hidden(),
+            prompt,
+        )?;
         let words = gate.words(shape.width(), shape.hidden(), up, shape.top_k())?;
         at_least(
             "gate_planes",
@@ -377,7 +467,6 @@ impl StreamKernels {
         at_least("work", work.byte_len(), shape.work_bytes())?;
         at_least("items", items.byte_len(), 4)?;
         at_least("activated", activated.byte_len(), shape.activated_bytes())?;
-        let threads = fixed_threads(pipeline, EXPERT_SIMD_GROUPS * SIMD_WIDTH)?;
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -390,17 +479,18 @@ impl StreamKernels {
                 activated.bind(),
                 MetalBinding::Inline(words),
             ],
-            shape.expert_groups(shape.width()),
+            shape.expert_groups(gate, shape.width(), prompt),
             [threads, 1, 1],
         ))
     }
 
     /// **The grouped down product**: each sorted position's `hidden` outputs from its activated row and its expert's
-    /// plane.
+    /// plane; `prompt` as [`Self::gate_up`]'s.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn down<'a>(
         &'a self,
         shape: RoutedShape,
+        prompt: bool,
         down: ExpertStack,
         planes: impl KernelInput<'a>,
         activated: impl KernelInput<'a>,
@@ -408,7 +498,12 @@ impl StreamKernels {
         items: impl KernelInput<'a>,
         outputs: impl KernelOutput<'a>,
     ) -> Result<MetalDispatch<'a>, MetalError> {
-        let pipeline = stack_pipeline(&self.down, down)?;
+        let (pipeline, threads) = stack_pipeline(
+            (&self.down, &self.affine_down, &self.affine_down_prompt),
+            down,
+            shape.width(),
+            prompt,
+        )?;
         let words = down.words(shape.hidden(), shape.width(), down, shape.top_k())?;
         at_least(
             "planes",
@@ -419,7 +514,6 @@ impl StreamKernels {
         at_least("work", work.byte_len(), shape.work_bytes())?;
         at_least("items", items.byte_len(), 4)?;
         at_least("outputs", outputs.byte_len(), shape.output_bytes())?;
-        let threads = fixed_threads(pipeline, EXPERT_SIMD_GROUPS * SIMD_WIDTH)?;
         Ok(MetalDispatch::checked(
             pipeline,
             vec![
@@ -430,7 +524,7 @@ impl StreamKernels {
                 outputs.bind(),
                 MetalBinding::Inline(words),
             ],
-            shape.expert_groups(shape.hidden()),
+            shape.expert_groups(down, shape.hidden(), prompt),
             [threads, 1, 1],
         ))
     }

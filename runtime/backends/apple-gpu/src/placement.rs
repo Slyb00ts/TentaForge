@@ -1694,11 +1694,13 @@ pub fn post_norm_working_set(
 }
 
 /// **What the Metal Stream program holds in place of the hybrid list's vector arena and pass scratch** (schedule class 5,
-/// `crate::hybrid::stream`): its landed vector arena (the plan's values, `f32`) and its pass's kept scratch, each role a
-/// buffer ([`crate::stream_program::stream_pass_scratch_buffers`]). The engine cuts no hybrid pass scratch beside it.
+/// `crate::hybrid::stream`): its landed vector arena (the plan's values, `f32`), its kernels' code
+/// ([`crate::stream_program::STREAM_KERNEL_CODE_BYTES`]) and its pass's kept scratch, each role a buffer
+/// ([`crate::stream_program::stream_pass_scratch_buffers`]). The engine cuts no hybrid pass scratch beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StreamHeld {
     pub(crate) vector_bytes: u64,
+    pub(crate) kernel_code_bytes: u64,
     pub(crate) pass_scratch: Vec<u64>,
 }
 
@@ -1795,6 +1797,8 @@ fn working_set_and_parts_of(
             .ok_or_else(past_sixty_four)?;
         buffers.truncate(scratch_at);
         buffers[vector_at] = held.vector_bytes;
+        // the kernels' code is code, the last entry before the pass's kept scratch
+        buffers.push(held.kernel_code_bytes);
         buffers.extend(held.pass_scratch.iter().copied());
     }
     let working: Vec<u64> = buffers

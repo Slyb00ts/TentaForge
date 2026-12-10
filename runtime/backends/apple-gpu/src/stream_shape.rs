@@ -26,8 +26,17 @@ pub(crate) const ROUTE_MOST_EXPERTS: usize = 512;
 pub(crate) const ROUTE_MOST_TOP_K: usize = 16;
 /// The sorted positions one work item holds at most (`EXPERT_TOKENS`), the token tile the order cuts by.
 pub(crate) const EXPERT_TOKENS: usize = 8;
-/// Output rows of an expert product's threadgroup, a SIMD group each (`EXPERT_SIMD_GROUPS`).
+/// Output rows of a block-format expert product's threadgroup, a SIMD group each (`EXPERT_SIMD_GROUPS`).
 pub(crate) const EXPERT_SIMD_GROUPS: usize = 4;
+/// **The SIMD groups an MLX affine expert product's sums meet over** (`EXPERT_AFFINE_SPLIT`, the lone decode row's
+/// `LONE_AFFINE_SPLIT`): a threadgroup runs `min(split, steps)` of them, a lane a weight row of a 32-row group.
+pub(crate) const EXPERT_AFFINE_SPLIT: usize = 8;
+/// The rows of an MLX affine expert plane's group (its interleave, `shift` 5): a threadgroup answers one.
+pub(crate) const EXPERT_AFFINE_ROWS: usize = 32;
+/// **The output rows of a prompt chunk's MLX affine expert product's threadgroup** (`PROMPT_EXPERT_ROWS`, on the matrix
+/// units), and its threads (`PROMPT_EXPERT_THREADS`).
+pub(crate) const PROMPT_EXPERT_ROWS: usize = 64;
+pub(crate) const PROMPT_EXPERT_THREADS: usize = 128;
 /// Threads of an element-wise threadgroup.
 pub(crate) const STREAM_ELEMENT_THREADS: usize = 256;
 
@@ -341,6 +350,20 @@ impl RoutedShape {
         self.rows() * self.hidden() * 4
     }
 
+    /// Bytes of the router's logits (`experts + 1` a row: the shared expert's gate logit after the experts').
+    pub(crate) const fn logits_bytes(self) -> usize {
+        self.rows() * (self.experts() + 1) * 4
+    }
+
+    /// Threadgroups of the router's logits: eight experts (a SIMD group each) of a row.
+    pub(crate) const fn route_logit_groups(self) -> [usize; 3] {
+        [
+            (self.experts() + 1).div_ceil(ROUTE_THREADS / 32),
+            self.rows(),
+            1,
+        ]
+    }
+
     /// Bytes of the router (`experts · hidden` values).
     pub(crate) const fn router_bytes(self) -> usize {
         self.experts() * self.hidden() * 4
@@ -391,17 +414,24 @@ impl RoutedShape {
         words(&[self.rows, self.hidden, self.top_k])
     }
 
-    /// Threadgroups of an expert product of `rows` output rows.
-    pub(crate) const fn expert_groups(self, rows: usize) -> [usize; 3] {
-        [self.work_items(), rows.div_ceil(EXPERT_SIMD_GROUPS), 1]
+    /// Threadgroups of an expert product of `rows` output rows over `stack`: a block format's four rows a threadgroup,
+    /// an MLX affine plane's 32-row group, a prompt chunk's MLX affine product's [`PROMPT_EXPERT_ROWS`].
+    pub(crate) fn expert_groups(self, stack: ExpertStack, rows: usize, prompt: bool) -> [usize; 3] {
+        let per_group = match (stack.is_affine(), prompt) {
+            (true, true) => PROMPT_EXPERT_ROWS,
+            (true, false) => EXPERT_AFFINE_ROWS,
+            (false, _) => EXPERT_SIMD_GROUPS,
+        };
+        [self.work_items(), rows.div_ceil(per_group), 1]
     }
 }
 
-/// **The encoding an expert product reads**, as `stream.metal`'s `EXPERT_FORMAT_*` and its pipelines' order: the kinds
-/// the program's recipes lay an expert stack in.
-pub(crate) const EXPERT_FORMATS: [&str; 5] = ["q4k", "q6k", "q8step", "bf16", "affine"];
+/// **The block encodings an expert product reads**, as `stream.metal`'s `EXPERT_FORMAT_*` and its pipelines' order: the
+/// kinds the program's recipes lay an expert stack in. An MLX affine stack has its own products, one a width and group
+/// (`stream_expert_*_affine_b<bits>_g<group>`, [`affine_expert_index`]).
+pub(crate) const EXPERT_FORMATS: [&str; 4] = ["q4k", "q6k", "q8step", "bf16"];
 
-/// The index of `format` in [`EXPERT_FORMATS`], or `None` for an encoding no expert product reads.
+/// The index of `format` in [`EXPERT_FORMATS`], or `None` for an encoding no block-format expert product reads.
 #[must_use]
 pub(crate) const fn expert_format_index(format: BlockFormat) -> Option<usize> {
     match format {
@@ -409,9 +439,21 @@ pub(crate) const fn expert_format_index(format: BlockFormat) -> Option<usize> {
         BlockFormat::Q6K => Some(1),
         BlockFormat::Q8Step => Some(2),
         BlockFormat::Bf16 => Some(3),
-        BlockFormat::Affine(_) => Some(4),
         _ => None,
     }
+}
+
+/// **The index of an MLX affine expert product** of `bits` in groups of `group`, in `AFFINE_BITS` then `AFFINE_GROUPS`
+/// order (the pipelines' order), or `None` for a setting no product reads.
+#[must_use]
+pub(crate) fn affine_expert_index(bits: u32, group: usize) -> Option<usize> {
+    let width = tenta_execution_artifact::AFFINE_BITS
+        .iter()
+        .position(|candidate| *candidate == bits)?;
+    let at = tenta_execution_artifact::AFFINE_GROUPS
+        .iter()
+        .position(|candidate| *candidate == group)?;
+    Some(width * tenta_execution_artifact::AFFINE_GROUPS.len() + at)
 }
 
 /// **One product's expert stack**: its encoding, an expert's plane bytes, the plane's interleave and, for an affine
@@ -433,7 +475,13 @@ impl ExpertStack {
     /// [`MetalError::InvalidShape`] for an encoding no expert product reads, or a plane past 32 bits.
     pub(crate) fn of(plane: &Plane, format: BlockFormat) -> Result<Self, MetalError> {
         let k = Self::KERNEL;
-        if expert_format_index(format).is_none() {
+        let affine = match format {
+            BlockFormat::Affine(setting) => {
+                affine_expert_index(setting.bits(), setting.group()).is_some()
+            }
+            _ => false,
+        };
+        if expert_format_index(format).is_none() && !affine {
             return Err(refused(
                 k,
                 format!("an expert stack in {format:?}, which no expert product reads"),
@@ -446,6 +494,21 @@ impl ExpertStack {
             plane_bytes,
             shift: plane.group_shift,
         })
+    }
+
+    /// Whether the stack is an MLX affine one (its own products, a 32-row group a threadgroup).
+    pub(crate) const fn is_affine(self) -> bool {
+        matches!(self.format, BlockFormat::Affine(_))
+    }
+
+    /// The SIMD groups of an MLX affine product over `columns`: one a 128-wide step, [`EXPERT_AFFINE_SPLIT`] at most.
+    pub(crate) const fn affine_split(columns: usize) -> usize {
+        let steps = columns / 128;
+        if steps < EXPERT_AFFINE_SPLIT {
+            steps
+        } else {
+            EXPERT_AFFINE_SPLIT
+        }
     }
 
     /// `(bits, group)` of an affine stack, zero for every other.
@@ -503,6 +566,20 @@ impl ExpertStack {
                 format!("an affine stack of {bits} bits in groups of {group}"),
             ));
         }
+        // an affine product's lane is a weight row of a 32-row group, a prompt chunk's threadgroup 64 rows: whole
+        // blocks of 64, in the interleave of five
+        if self.is_affine()
+            && (self.shift != EXPERT_AFFINE_ROWS.trailing_zeros()
+                || !rows.is_multiple_of(PROMPT_EXPERT_ROWS))
+        {
+            return Err(refused(
+                k,
+                format!(
+                    "an affine stack of {rows} rows at interleave shift {}: its products read whole 64-row blocks",
+                    self.shift
+                ),
+            ));
+        }
         Ok(words(&[
             narrow(k, rows, "rows")?,
             narrow(k, columns, "columns")?,
@@ -558,7 +635,15 @@ mod tests {
         let block = RoutedShape::new(5, 2048, 256, 8, 512).expect("Qwen4-35B-A3B's block");
         assert_eq!(block.slots(), 40);
         assert_eq!(block.work_items(), max_work_items(40, 256, EXPERT_TOKENS));
-        assert_eq!(block.expert_groups(512), [block.work_items(), 128, 1]);
+        let q4 = ExpertStack::of(
+            &Plane::row_major(0, 512, 2048, tenta_schedule::plane::Kind::Q4, 144),
+            BlockFormat::Q4K,
+        )
+        .expect("a Q4_K stack");
+        assert_eq!(
+            block.expert_groups(q4, 512, false),
+            [block.work_items(), 128, 1]
+        );
         assert_eq!(block.order_words().len(), 12);
         for refused in [
             RoutedShape::new(5, 2048, 1024, 8, 512),
@@ -586,9 +671,25 @@ mod tests {
         let affine = Plane::row_major(0, 512, 2048, Kind::Affine(setting), setting.step_bytes());
         let stack =
             ExpertStack::of(&affine, BlockFormat::Affine(setting)).expect("an affine stack");
-        assert!(stack.words(512, 2048, stack, 8).is_ok());
-        assert!(stack.words(512, 2000, stack, 8).is_err());
-        assert_eq!(expert_format_index(BlockFormat::Affine(setting)), Some(4));
-        assert_eq!(EXPERT_FORMATS.len(), 5);
+        // a row-major plane is not the interleave its products read
+        assert!(stack.words(512, 2048, stack, 8).is_err());
+        assert!(stack.is_affine());
+        assert_eq!(expert_format_index(BlockFormat::Affine(setting)), None);
+        assert_eq!(affine_expert_index(4, 64), Some(2 * 3 + 1));
+        assert_eq!(affine_expert_index(7, 64), None);
+        assert_eq!(EXPERT_FORMATS.len(), 4);
+        // its products read whole 64-row blocks of the interleave of five, `min(8, steps)` SIMD groups
+        let mut grouped = affine;
+        grouped.group_shift = 5;
+        let grouped = ExpertStack::of(&grouped, BlockFormat::Affine(setting)).expect("grouped");
+        assert!(grouped.words(512, 2048, grouped, 8).is_ok());
+        assert!(grouped.words(500, 2048, grouped, 8).is_err());
+        assert!(grouped.words(96, 2048, grouped, 8).is_err());
+        assert!(grouped.words(512, 2000, grouped, 8).is_err());
+        assert_eq!(ExpertStack::affine_split(2048), 8);
+        assert_eq!(ExpertStack::affine_split(512), 4);
+        let block = RoutedShape::new(1, 2048, 256, 8, 512).expect("one row");
+        assert_eq!(block.expert_groups(grouped, 2048, false), [8, 64, 1]);
+        assert_eq!(block.expert_groups(grouped, 2048, true), [8, 32, 1]);
     }
 }

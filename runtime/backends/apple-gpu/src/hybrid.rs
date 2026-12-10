@@ -482,6 +482,11 @@ pub(crate) struct HybridEngine {
     /// so a prompt's tail under the prompt product's floor is a prompt token's bits, never the decode tile's. Every other
     /// call (a step word, a batch of seats, a verify) is a decode road and leaves it off.
     prompt_rows: bool,
+    /// **Whether a pass of one decode row runs its own order** (`lone-decode-row`, role 23; ADR-0050 amendments of
+    /// 2026-12-05 and 2026-12-07, and of 2026-12-10 for the Stream program): read by the Stream program alone, whose lone
+    /// decode row runs its MLX affine products as `vec_decode_affine_lone_row` (`stream::MetalStream`'s
+    /// `lone_row_pass`). Every other pass of this engine runs no product it would change.
+    lone_decode_row: bool,
     /// Whether the half copy of the current group's shared input has been made: the products of
     /// a group share one conversion, but only if an earlier product of the group made it.
     half_ready: std::cell::Cell<bool>,
@@ -1364,6 +1369,7 @@ impl HybridEngine {
             keep_spare_states: 0,
             rows_mode: false,
             prompt_rows: false,
+            lone_decode_row: false,
             half_ready: std::cell::Cell::new(false),
             half_given: std::cell::Cell::new(false),
             qdq_pending: std::cell::Cell::new(false),
@@ -2608,6 +2614,11 @@ impl HybridEngine {
     /// Marks the passes that follow as a prompt chunk's or not ([`Self::prompt_rows`]).
     pub(crate) fn set_prompt_rows(&mut self, prompt: bool) {
         self.prompt_rows = prompt;
+    }
+
+    /// Sets [`Self::lone_decode_row`] from the load's plan.
+    pub(crate) fn set_lone_decode_row(&mut self, on: bool) {
+        self.lone_decode_row = on;
     }
 
     /// **Runs `tokens` from position `first` in passes of at most `chunk` tokens and answers the

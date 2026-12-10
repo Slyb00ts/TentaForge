@@ -533,6 +533,7 @@ struct RoutedAnswer {
     slot_of: Vec<u32>,
     offsets: Vec<u32>,
     work: Vec<u32>,
+    activated: Vec<f32>,
     outputs: Vec<f32>,
     combined: Vec<f32>,
 }
@@ -597,6 +598,7 @@ fn routed_on_device(
     config: &Qwen4ExpConfig,
     weights: &RoutedWeights,
     input: &[f32],
+    prompt: bool,
 ) -> RoutedAnswer {
     let device = &opened.device;
     let (hidden, experts, top_k, width) = (
@@ -620,17 +622,15 @@ fn routed_on_device(
     let mut ids = zeroed(device, shape.slot_bytes());
     let mut chosen = zeroed(device, shape.slot_bytes());
     let mut gates = zeroed(device, shape.gate_bytes());
+    let mut logits = zeroed(device, shape.logits_bytes());
     device
         .run(&[stream_kernels
-            .route(
-                shape,
-                &x,
-                &router,
-                &shared_gate,
-                &mut ids,
-                &mut chosen,
-                &mut gates,
-            )
+            .route_logits(shape, &x, &router, &shared_gate, &mut logits)
+            .expect("the router's logits")])
+        .expect("ran");
+    device
+        .run(&[stream_kernels
+            .route(shape, &logits, &mut ids, &mut chosen, &mut gates)
             .expect("a route")])
         .expect("ran");
     let mut order = zeroed(device, shape.slot_bytes());
@@ -659,6 +659,7 @@ fn routed_on_device(
         .run(&[stream_kernels
             .gate_up(
                 shape,
+                prompt,
                 stacks[0],
                 stacks[1],
                 &gate_planes,
@@ -676,6 +677,7 @@ fn routed_on_device(
         .run(&[stream_kernels
             .down(
                 shape,
+                prompt,
                 stacks[2],
                 &down_planes,
                 &activated,
@@ -709,6 +711,7 @@ fn routed_on_device(
         slot_of: words(&slot_of, shape.slots()),
         offsets: words(&offsets, experts + 1),
         work: words(&work, 3 * item_count),
+        activated: floats(&activated, shape.slots() * width),
         outputs: floats(&outputs, shape.slots() * hidden),
         combined: floats(&combined, rows * hidden),
     }
@@ -728,15 +731,24 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
     let config = fixture();
     let (hidden, top_k) = (config.hidden, config.top_k);
     let setting = AffineResident::new(4, 64).expect("affine 4/64");
-    for (seed, format) in [
-        (11_u64, BlockFormat::Q4K),
-        (12, BlockFormat::Affine(setting)),
+    assert_eq!(
+        crate::stream_shape::EXPERT_AFFINE_SPLIT,
+        crate::kernels::LONE_AFFINE_SPLIT as usize,
+        "an affine expert product's sums meet as a lone decode row's do"
+    );
+    // a decode pass's products, and a prompt chunk's (an MLX affine stack's on the matrix units), the last over forty
+    // rows: ten positions an expert, so a threadgroup answers two items of one expert
+    for (seed, format, prompt, rows) in [
+        (11_u64, BlockFormat::Q4K, false, FIXTURE_ROWS),
+        (12, BlockFormat::Affine(setting), false, FIXTURE_ROWS),
+        (12, BlockFormat::Affine(setting), true, FIXTURE_ROWS),
+        (13, BlockFormat::Affine(setting), true, 40),
     ] {
         let mut numbers = Numbers(0x5eed_0100 + seed);
         let weights = RoutedWeights::new(&mut numbers, &config, format);
         let gate_up = weights.gate_up(&config);
-        let input = numbers.values(FIXTURE_ROWS * hidden, 1.0);
-        let batch = routed_on_device(&opened, &stream_kernels, &config, &weights, &input);
+        let input = numbers.values(rows * hidden, 1.0);
+        let batch = routed_on_device(&opened, &stream_kernels, &config, &weights, &input, prompt);
         // the order and the work list are the shared host definition's
         let order = routed_order(&batch.ids, top_k, config.experts, EXPERT_TOKENS)
             .expect("the device's ids are a route");
@@ -768,6 +780,30 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
             bits(&combined),
             "{format:?}: the combine"
         );
+        // an MLX affine slot's down product is a lone decode row's affine product of its expert's plane over its own
+        // activated row, bit for bit, whatever item carries it
+        if let (BlockFormat::Affine(setting), false) = (format, prompt) {
+            let width = config.expert_width;
+            let plane = weights.down.0.len() / config.experts;
+            for item in &order.work {
+                let expert = item.expert as usize;
+                for position in item.first as usize..(item.first + item.count) as usize {
+                    let want = crate::test_support::lone_row_affine_oracle(
+                        &weights.down.0[expert * plane..(expert + 1) * plane],
+                        hidden,
+                        width,
+                        setting.bits(),
+                        setting.group(),
+                        &batch.activated[position * width..(position + 1) * width],
+                    );
+                    assert_eq!(
+                        bits(&batch.outputs[position * hidden..(position + 1) * hidden]),
+                        bits(&want),
+                        "the down product of sorted position {position} (expert {expert})"
+                    );
+                }
+            }
+        }
         for (row, x) in input.chunks(hidden).enumerate() {
             let (want, experts) = routed_block(
                 &config,
@@ -790,7 +826,7 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
                 &want,
                 2e-4,
             );
-            let alone = routed_on_device(&opened, &stream_kernels, &config, &weights, x);
+            let alone = routed_on_device(&opened, &stream_kernels, &config, &weights, x, prompt);
             assert_eq!(
                 alone.ids,
                 batch.ids[row * top_k..(row + 1) * top_k],

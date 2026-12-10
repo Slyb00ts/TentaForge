@@ -576,7 +576,8 @@ pub(crate) mod pass_role {
     pub(crate) const TOKENS: usize = 47;
     pub(crate) const LAST: usize = 48;
     pub(crate) const LOGITS: usize = 49;
-    pub(crate) const ROLES: usize = 50;
+    pub(crate) const ROUTE_LOGITS: usize = 50;
+    pub(crate) const ROLES: usize = 51;
 }
 
 /// **What one pass asks of the program's scratch**: its rows, the rows it answers, and its runs' QSA score and mask
@@ -709,14 +710,20 @@ pub(crate) fn stream_pass_scratch(
         (TOKENS, count * branches * 4),
         (LAST, need.answer_rows * hidden * 4),
         (LOGITS, need.answer_rows * vocabulary * 4),
+        (ROUTE_LOGITS, routed.logits_bytes()),
     ] {
         sizes[role] = bytes.max(4);
     }
     Ok(sizes)
 }
 
+/// **The code the Stream program's kernels take on the device** when the engine compiles them (`StreamKernels::compile`):
+/// one of Metal's 8 MiB code chunks, measured on the M5 Max (2026-12-10: the compile took 8,388,608 bytes in a process
+/// that had landed Qwen4-35B-A3B, `evidence/TF-P02-140/apple-stream-decode-speed-20261210.md`).
+pub(crate) const STREAM_KERNEL_CODE_BYTES: u64 = 8 << 20;
+
 /// **What the working set prices for an admitted program** (passes of at most `chunk` rows over a window of `window`
-/// positions): its landed vector arena, and its pass scratch, [`stream_pass_scratch`] at [`StreamPassNeed::widest`], each
+/// positions): its landed vector arena, its kernels' code ([`STREAM_KERNEL_CODE_BYTES`]), and its pass scratch, [`stream_pass_scratch`] at [`StreamPassNeed::widest`], each
 /// role a buffer, in bytes before page rounding.
 pub(crate) fn stream_held(
     program: &StreamProgramPlan,
@@ -733,6 +740,7 @@ pub(crate) fn stream_held(
         vector_bytes: (program.plan.vector_values.len() as u64)
             .checked_mul(4)
             .ok_or(AppleRefusal::OutOfRange)?,
+        kernel_code_bytes: STREAM_KERNEL_CODE_BYTES,
         pass_scratch: sizes.iter().map(|bytes| *bytes as u64).collect(),
     })
 }

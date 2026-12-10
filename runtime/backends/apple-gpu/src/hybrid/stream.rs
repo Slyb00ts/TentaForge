@@ -20,7 +20,7 @@
 //! `recurrent`, so a seat's record, its clear and its swap carry them as they carry the delta rule's state.
 
 use super::{FLUSH_LAYERS, FLUSH_MAX_ROWS, HybridEngine, Seat, malformed, vector_view};
-use crate::device::{MetalBuffer, MetalDevice, MetalView, MetalViewMut};
+use crate::device::{MetalBatch, MetalBuffer, MetalDevice, MetalView, MetalViewMut};
 use crate::engine::{
     ArenaView, LayerSource, PassAnswers, PickBuffers, encode_picks, format_of, narrow,
     read_answers, stage_picks,
@@ -28,8 +28,8 @@ use crate::engine::{
 use crate::platform::Pick;
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::{
-    ConvShape, DeltaShape, ElementwiseShape, GateShape, GatherShape, KvPaging, KvPlane,
-    L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
+    BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape, GatherShape, GemvShape,
+    KvPaging, KvPlane, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
 };
 use crate::stream_kernels::StreamKernels;
 use crate::stream_pass_shape::{
@@ -355,6 +355,21 @@ impl HybridEngine {
             return Err(not_run("a seat whose blocks stand on the disk tier"));
         }
         let all_rows = all_rows || runs.len() > 1;
+        // **A lone decode row** (`lone-decode-row`, role 23): a pass of one row in all, not a verify, not a prompt chunk;
+        // its MLX affine products run in the row's own order (`stream_product`), every larger pass the tile
+        let lone = self.lone_decode_row
+            && !self.prompt_rows
+            && runs.len() == 1
+            && runs.iter().all(|run| run.tokens.len() == 1);
+        // **A prompt chunk's pass** (the delta rule, as the products choose the prefill product): one seat's chunk
+        // marked a prompt's, or of the prefill product's rows at least; its MLX affine expert products run on the
+        // matrix units, every other pass's in a decode row's own order
+        let prompt_pass = !verify
+            && runs.len() == 1
+            && (self.prompt_rows
+                || runs
+                    .iter()
+                    .all(|run| run.tokens.len() >= crate::kernels::MPP_MIN_TOKENS as usize));
         let active = self.active;
         let program = self
             .program
@@ -613,9 +628,10 @@ impl HybridEngine {
                 ($read:expr, $shape:expr, $injects:expr) => {{
                     let read: StreamRead = $read;
                     let shape: StreamReadShape = $shape;
-                    this.encode_product(
+                    this.stream_product(
                         &mut batch,
-                        (arena, LayerSource::Arena),
+                        lone,
+                        arena,
                         read.down_inject,
                         rank + $injects,
                         rows,
@@ -629,9 +645,10 @@ impl HybridEngine {
                         let ([di], [low, scalars]) = set.slots([di], [low, scalars])?;
                         sk.stream_mix_scalars(shape, di, low, scalars)
                     })?;
-                    this.encode_product(
+                    this.stream_product(
                         &mut batch,
-                        (arena, LayerSource::Arena),
+                        lone,
+                        arena,
                         read.up,
                         width,
                         rows,
@@ -692,9 +709,10 @@ impl HybridEngine {
                         .places
                         .history
                         .ok_or_else(|| malformed("no n-gram history place".to_owned()))?;
-                    this.encode_product(
+                    this.stream_product(
                         &mut batch,
-                        (arena, LayerSource::Arena),
+                        lone,
+                        arena,
                         ngram.key,
                         width,
                         rows,
@@ -703,9 +721,10 @@ impl HybridEngine {
                         slot(HALF),
                         true,
                     )?;
-                    this.encode_product(
+                    this.stream_product(
                         &mut batch,
-                        (arena, LayerSource::Arena),
+                        lone,
+                        arena,
                         ngram.value,
                         hidden,
                         rows,
@@ -810,9 +829,10 @@ impl HybridEngine {
                         .into_iter()
                         .enumerate()
                         {
-                            this.encode_product(
+                            this.stream_product(
                                 &mut batch,
-                                (arena, LayerSource::Arena),
+                                lone,
+                                arena,
                                 plane,
                                 rows_read,
                                 rows,
@@ -917,9 +937,10 @@ impl HybridEngine {
                             let ([gate], [values]) = set.slots([z], [attended])?;
                             kernels.sigmoid_gate_f32(delta_gate, gate, values)
                         })?;
-                        this.encode_product(
+                        this.stream_product(
                             &mut batch,
-                            (arena, LayerSource::Arena),
+                            lone,
+                            arena,
                             out_plane,
                             hidden,
                             rows,
@@ -966,9 +987,10 @@ impl HybridEngine {
                         .into_iter()
                         .enumerate()
                         {
-                            this.encode_product(
+                            this.stream_product(
                                 &mut batch,
-                                (arena, LayerSource::Arena),
+                                lone,
+                                arena,
                                 plane,
                                 rows_read,
                                 rows,
@@ -1147,9 +1169,10 @@ impl HybridEngine {
                             )?;
                             kernels.sigmoid_gate_f32(attention_gate, gates, values)
                         })?;
-                        this.encode_product(
+                        this.stream_product(
                             &mut batch,
-                            (arena, LayerSource::Arena),
+                            lone,
+                            arena,
                             output_plane,
                             hidden,
                             rows,
@@ -1183,31 +1206,80 @@ impl HybridEngine {
                 );
                 let (activated, outputs) = (slot(ACTIVATED), slot(OUTPUTS));
                 let (router, shared_gate) = (routed.router, stream_layer.shared_gate);
-                batch.encode(move |set| {
-                    let ([input], [ids, weights, gates]) = set.slots([x], [ids, weights, gates])?;
-                    sk.route(
+                let route_logits = slot(ROUTE_LOGITS);
+                let (gate_stack, gate_view) = this.expert_stack(arena, layer.ffn_gate, experts)?;
+                let (up_stack, up_view) = this.expert_stack(arena, layer.ffn_up, experts)?;
+                let (down_stack, down_view) = this.expert_stack(arena, layer.ffn_down, experts)?;
+                let [shared_gate_plane, shared_up_plane, shared_down_plane] = stream_layer.shared;
+                let (sgate, sup, sact, shared) = (
+                    slot(SHARED_GATE),
+                    slot(SHARED_UP),
+                    slot(SHARED_ACT),
+                    slot(SHARED),
+                );
+                // **Two chains side by side**: the shared expert (gate and up, the activation, down) and the route
+                // (logits, rule, order), each step of one beside the same step of the other, so neither waits behind
+                // the other's barriers; then the routed products and the combine. No dispatch of one chain reads or
+                // writes what the other's write.
+                for (index, (plane, output)) in [(shared_gate_plane, sgate), (shared_up_plane, sup)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    this.stream_product(
+                        &mut batch,
+                        lone,
+                        arena,
+                        plane,
+                        shared_width,
+                        rows,
+                        x,
+                        output,
+                        slot(HALF),
+                        index == 0,
+                    )?;
+                }
+                batch.encode_unordered(move |set| {
+                    let ([input], [logits]) = set.slots([x], [route_logits])?;
+                    sk.route_logits(
                         routed_shape,
                         input,
                         vector_view(vectors, router, experts * hidden)?,
                         vector_view(vectors, shared_gate, hidden)?,
-                        ids,
-                        weights,
-                        gates,
+                        logits,
                     )
                 })?;
                 batch.encode(move |set| {
+                    let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
+                    kernels.gated_silu_f32(shared_activation, gate, up, output)
+                })?;
+                batch.encode_unordered(move |set| {
+                    let ([logits], [ids, weights, gates]) =
+                        set.slots([route_logits], [ids, weights, gates])?;
+                    sk.route(routed_shape, logits, ids, weights, gates)
+                })?;
+                this.stream_product(
+                    &mut batch,
+                    lone,
+                    arena,
+                    shared_down_plane,
+                    hidden,
+                    rows,
+                    sact,
+                    shared,
+                    slot(HALF),
+                    true,
+                )?;
+                batch.encode_unordered(move |set| {
                     let ([ids], [order, slot_of, offsets, work, items]) =
                         set.slots([ids], [order_slot, slot_of, offsets, work, items])?;
                     sk.order(routed_shape, ids, order, slot_of, offsets, work, items)
                 })?;
-                let (gate_stack, gate_view) = this.expert_stack(arena, layer.ffn_gate, experts)?;
-                let (up_stack, up_view) = this.expert_stack(arena, layer.ffn_up, experts)?;
-                let (down_stack, down_view) = this.expert_stack(arena, layer.ffn_down, experts)?;
                 batch.encode(move |set| {
                     let ([input, order, work, items], [activated]) =
                         set.slots([x, order_slot, work, items], [activated])?;
                     sk.gate_up(
                         routed_shape,
+                        prompt_pass,
                         gate_stack,
                         up_stack,
                         gate_view,
@@ -1224,6 +1296,7 @@ impl HybridEngine {
                         set.slots([activated, work, items], [outputs])?;
                     sk.down(
                         routed_shape,
+                        prompt_pass,
                         down_stack,
                         down_view,
                         activated,
@@ -1232,44 +1305,6 @@ impl HybridEngine {
                         outputs,
                     )
                 })?;
-                let [shared_gate_plane, shared_up_plane, shared_down_plane] = stream_layer.shared;
-                let (sgate, sup, sact, shared) = (
-                    slot(SHARED_GATE),
-                    slot(SHARED_UP),
-                    slot(SHARED_ACT),
-                    slot(SHARED),
-                );
-                for (index, (plane, output)) in [(shared_gate_plane, sgate), (shared_up_plane, sup)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    this.encode_product(
-                        &mut batch,
-                        (arena, LayerSource::Arena),
-                        plane,
-                        shared_width,
-                        rows,
-                        x,
-                        output,
-                        slot(HALF),
-                        index == 0,
-                    )?;
-                }
-                batch.encode(move |set| {
-                    let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
-                    kernels.gated_silu_f32(shared_activation, gate, up, output)
-                })?;
-                this.encode_product(
-                    &mut batch,
-                    (arena, LayerSource::Arena),
-                    shared_down_plane,
-                    hidden,
-                    rows,
-                    sact,
-                    shared,
-                    slot(HALF),
-                    true,
-                )?;
                 let y = slot(Y);
                 batch.encode(move |set| {
                     let ([outputs, slot_of, weights, shared, gates], [combined]) =
@@ -1306,9 +1341,10 @@ impl HybridEngine {
                     })?;
                     last
                 };
-                this.encode_product(
+                this.stream_product(
                     &mut batch,
-                    (arena, LayerSource::Arena),
+                    lone,
+                    arena,
                     this.plan.head,
                     vocabulary,
                     narrow(answer_rows, "answered rows")?,
@@ -1383,6 +1419,70 @@ impl HybridEngine {
             self.pool.set_held(info.seat, info.first + info.count);
         }
         Ok(answer)
+    }
+
+    /// **A product of the Stream pass**: in a lone decode row's pass (`lone`) an MLX affine plane of 32-row groups runs
+    /// `vec_decode_affine_lone_row` over the row's floats, the row's own `f32` order and no half copy (the exception of
+    /// ADR-0050's amendments of 2026-12-07 and 2026-12-10, its bits `test_support::lone_row_affine_oracle`'s); every other
+    /// product is the hybrid's `encode_product`. A later product of the group then makes its own half copy. A product
+    /// that shares its group's input (`convert` false) is encoded unordered, as the hybrid's are.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_product<'s>(
+        &'s self,
+        batch: &mut MetalBatch<'s>,
+        lone: bool,
+        arena: &ArenaView<'s>,
+        plane: Plane,
+        rows: usize,
+        tokens: u32,
+        input: usize,
+        output: usize,
+        half: usize,
+        convert: bool,
+    ) -> AppleResult<()> {
+        let format = format_of(plane.kind)?;
+        let columns = narrow(plane.columns, "plane columns")?;
+        if lone
+            && tokens == 1
+            && matches!(format, BlockFormat::Affine(_))
+            && plane.group_shift == 5
+            && plane.tensor_scale.to_bits() == 1.0_f32.to_bits()
+            && self.kernels.lone_row_serves(format, columns)
+        {
+            let shape = GemvShape::new(format, narrow(rows, "plane rows")?, columns)?
+                .with_group_shift(plane.group_shift)?;
+            let weights = self.weights(arena, plane)?;
+            let kernels = &self.kernels;
+            // a product that shares its group's input reads nothing the group's earlier products write
+            if convert {
+                batch.encode(move |set| {
+                    let ([source], [target]) = set.slots([input], [output])?;
+                    kernels.gemv_lone_row(shape, weights, source, target)
+                })?;
+            } else {
+                batch.encode_unordered(move |set| {
+                    let ([source], [target]) = set.slots([input], [output])?;
+                    kernels.gemv_lone_row(shape, weights, source, target)
+                })?;
+            }
+            // the lone product reads the `f32` row and quantizes nothing: no half copy stands for the next product, and no
+            // quantization is left pending for it (as `fresh_product_group` clears them)
+            self.half_ready.set(false);
+            self.half_given.set(false);
+            self.qdq_pending.set(false);
+            return Ok(());
+        }
+        self.encode_product(
+            batch,
+            (arena, LayerSource::Arena),
+            plane,
+            rows,
+            tokens,
+            input,
+            output,
+            half,
+            convert,
+        )
     }
 
     /// **An expert tensor's stack and its planes in the arena**: every expert's plane of the tensor, from its offset.

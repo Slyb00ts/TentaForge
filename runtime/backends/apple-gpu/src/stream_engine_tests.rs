@@ -380,7 +380,9 @@ fn key(seat: usize, token: u32, position: usize) -> tenta_device::plugin::repr::
 }
 
 /// **Qwen4-35B-A3B on the Metal Stream program answers the oracle's greedy tokens, a decode row's bits alone and in a
-/// batch of seats, and a coherent continuation.**
+/// batch of seats, and a coherent continuation.** Its rule is AMD's for the model
+/// (`tenta-backend-amd`'s `plugin::qwen4_card_tests::qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight`:
+/// rows of numbers, a row's bits its own alone and in a batch), and every pick the oracle's argmax.
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
 #[allow(clippy::too_many_lines)]
@@ -406,9 +408,9 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
         &landed.constants,
         0,
         SeatPlan {
-            seats: 3,
+            seats: 4,
             window: SEAT_WINDOW,
-            pool_blocks: 3 * SEAT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            pool_blocks: 4 * SEAT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
             cache: CacheKind::Half,
             budget: None,
             account_cap: 0,
@@ -434,7 +436,7 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     let priced = crate::placement::stream_working_set(
         crate::placement::PoolMode::OneBudget,
         &shape,
-        3,
+        4,
         SEAT_WINDOW as u64,
         chunk,
         page,
@@ -472,7 +474,7 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
         tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
             .expect("the side rows");
     let mut seats = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let seat = engine
             .acquire(device)
             .expect("acquired")
@@ -482,7 +484,9 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
             .expect("the promise");
         seats.push(seat);
     }
-    let (a, b, c) = (seats[0], seats[1], seats[2]);
+    let (a, b, c, d) = (seats[0], seats[1], seats[2], seats[3]);
+    // the served default (plan role 23): a pass of one decode row runs its MLX affine products in its own order
+    engine.set_lone_decode_row(true);
     // seat a: the prompt in passes of PROMPT_PASS, then DECODES greedy steps, each its own pass
     let started = std::time::Instant::now();
     let mut held = 0_usize;
@@ -562,9 +566,10 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
         DECODES - 1,
         (DECODES - 1) as f64 / decode_seconds,
     );
-    // **A decode row alone and in a batch**: seats b and c take the prompt alone (the same passes as a), then c's
-    // first decode row runs alone and b's beside another seat's row; the two rows' bits are equal.
-    for &seat in &[b, c] {
+    // **A decode row alone and in a batch**: seats b, c and d take the prompt alone (the same passes as a); c's first
+    // decode row runs alone in its own order, as a's did (role 23); d's runs alone under `--decode-precision exact` and
+    // b's beside another seat's row, and those two rows' bits are equal.
+    for &seat in &[b, c, d] {
         let mut at = 0_usize;
         for pass in prompt.chunks(PROMPT_PASS) {
             let keys: Vec<_> = pass
@@ -586,6 +591,13 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     let alone = engine
         .step_batch(device, &arena, &[(c, at, token)], &[Pick::Logits])
         .expect("c alone")
+        .rows;
+    side.commit(histories);
+    engine.set_lone_decode_row(false);
+    let histories = staged(&mut side, &mut engine, &[key(d, token, at)]);
+    let exact_alone = engine
+        .step_batch(device, &arena, &[(d, at, token)], &[Pick::Logits])
+        .expect("d alone")
         .rows;
     side.commit(histories);
     let histories = staged(
@@ -610,16 +622,25 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     );
     let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
     assert_eq!(batch.len(), 2 * vocabulary);
+    assert!(
+        engine_rows
+            .iter()
+            .chain([&alone, &exact_alone, &batch])
+            .all(|row| row.iter().all(|value| value.is_finite())),
+        "a row of numbers"
+    );
     assert_eq!(
-        bits(&alone),
+        bits(&exact_alone),
         bits(&batch[vocabulary..]),
-        "a decode row's bits alone and in a batch"
+        "a decode row's bits alone (exact) and in a batch"
     );
     assert_eq!(
         bits(&alone),
         bits(&engine_rows[1]),
-        "seat c's first decode row and seat a's"
+        "seat c's first decode row and seat a's, each in its own order"
     );
+    // the lone order is lossy to the batch's, never equal by accident of a road not taken
+    assert_ne!(bits(&alone), bits(&exact_alone), "the lone order ran");
     // **The oracle**, teacher-forced on the engine's own tokens
     let store = release_store(&landed, &directory);
     let config = Qwen4ExpConfig::from_json(store.file.config()).expect("the configuration");
@@ -634,11 +655,9 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
     })
     .expect("the oracle")
     .remove(0);
-    // **The rule**: every pick is the oracle's argmax, or a near tie of it: the oracle's own margin between its pick
-    // and the engine's is within twice the row's largest logit difference. A routed model's rows move by a router's near
-    // tie (an expert of the eight swapped where the oracle's two candidates are within the rounding: layer 2 of the
-    // 49-token prompt's row 36, `qwen4_35b_a3b_stream_follows_the_oracle_layer_by_layer`), so its logits are held to a
-    // bound and its picks to the margin, as AMD's teacher-forced check holds its card (KL and top-1).
+    // **The rule**, AMD's for this model (`plugin::qwen4_card_tests::qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight`):
+    // every row is a row of numbers and a row's bits are its own alone and in a batch (both held above); and, against the
+    // oracle, every greedy pick is the oracle's argmax, no tie allowed. The KL is printed, never a bar.
     let log_softmax = |row: &[f32]| -> Vec<f64> {
         let peak = row
             .iter()
@@ -651,7 +670,6 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
             .map(|value| f64::from(*value) - peak - sum.ln())
             .collect()
     };
-    let (mut agree, mut kl_sum) = (0, 0.0_f64);
     for (step, (row, picked)) in engine_rows.iter().zip(&generated).enumerate() {
         let want = &oracle[prompt.len() - 1 + step];
         let peak = want
@@ -662,39 +680,20 @@ fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
             .zip(want)
             .fold(0.0_f32, |worst, (got, want)| worst.max((got - want).abs()));
         let oracle_pick = argmax(want);
-        let margin = want[oracle_pick] - want[*picked as usize];
         let (own, theirs) = (log_softmax(row), log_softmax(want));
         let kl: f64 = theirs
             .iter()
             .zip(&own)
             .map(|(o, c)| o.exp() * (o - c))
             .sum();
-        kl_sum += kl;
         eprintln!(
-            "step {step}: engine {picked} oracle {oracle_pick} (the oracle's margin over the engine's pick {margin:.4}), \
-             worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
+            "step {step}: engine {picked} oracle {oracle_pick}, worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
         );
-        if oracle_pick as u32 == *picked {
-            agree += 1;
-        } else {
-            assert!(
-                margin <= 2.0 * worst,
-                "step {step}: the engine's pick {picked} is no near tie of the oracle's {oracle_pick}"
-            );
-        }
+        assert_eq!(
+            *picked, oracle_pick as u32,
+            "step {step}: the engine's pick is the oracle's"
+        );
     }
-    let mean_kl = kl_sum / DECODES as f64;
-    eprintln!("{agree} of {DECODES} picks the oracle's, mean KL {mean_kl:.5}");
-    assert_eq!(
-        generated[0],
-        argmax(&oracle[prompt.len() - 1]) as u32,
-        "the first token is the oracle's"
-    );
-    assert!(
-        agree + 1 >= DECODES,
-        "at most one near tie in {DECODES} picks"
-    );
-    assert!(mean_kl < 0.05, "mean KL {mean_kl}");
 }
 
 /// **The oracle's store over the landed release** (the test's two checks share it).
@@ -855,4 +854,295 @@ fn qwen4_35b_a3b_stream_follows_the_oracle_layer_by_layer() {
             worst_row.2
         );
     }
+}
+
+/// The decode steps a rate or a profile reads, after its prompt.
+const RATE_DECODES: usize = 64;
+
+/// **One seat of the release's engine for a rate** (diagnostic): a seat cut for `window` positions, its pass scratch at
+/// the load's prompt pass, the prompt run in passes of that width. Answers the engine, the seat, where it stands and the
+/// first greedy token, and prints the prompt's rate.
+fn rate_seat(
+    device: &MetalDevice,
+    landed: &Landed,
+    arena: &ArenaView<'_>,
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    prompt: &[u32],
+    window: usize,
+) -> (HybridEngine, usize, usize, u32) {
+    let mut engine = HybridEngine::new(
+        device,
+        &landed.metadata,
+        &landed.constants,
+        0,
+        SeatPlan {
+            seats: 1,
+            window,
+            pool_blocks: window / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            cache: CacheKind::Half,
+            budget: None,
+            account_cap: 0,
+            owner: 0,
+        },
+        None,
+    )
+    .expect("the engine");
+    // the served default: a lone decode row in its own order (`lone-decode-row`, role 23)
+    engine.set_lone_decode_row(true);
+    engine
+        .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+        .expect("the cut");
+    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    let seat = engine
+        .acquire(device)
+        .expect("acquired")
+        .expect("a free seat");
+    engine
+        .reserve(device, seat, window - 8)
+        .expect("the promise");
+    let started = std::time::Instant::now();
+    let mut held = 0_usize;
+    let mut answers = None;
+    for pass in prompt.chunks(chunk) {
+        let keys: Vec<_> = pass
+            .iter()
+            .enumerate()
+            .map(|(offset, token)| key(seat, *token, held + offset))
+            .collect();
+        let histories = staged(side, &mut engine, &keys);
+        answers = Some(
+            engine
+                .step_from(device, arena, seat, held, pass, pass.len(), Pick::Greedy)
+                .expect("a prompt pass"),
+        );
+        side.commit(histories);
+        held += pass.len();
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    let first = answers.expect("answers").picks[0].token;
+    eprintln!(
+        "STREAMRATE prompt of {} tokens: {seconds:.3} s, {:.1} tokens/s (rested, diagnostic, not HTTP)",
+        prompt.len(),
+        prompt.len() as f64 / seconds
+    );
+    (engine, seat, held, first)
+}
+
+/// `count` greedy decode steps of `seat` from `token` at `held`: each step's wall and device milliseconds, and the
+/// tokens picked.
+fn rate_decode(
+    device: &MetalDevice,
+    engine: &mut HybridEngine,
+    arena: &ArenaView<'_>,
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    (seat, held, token): (usize, &mut usize, &mut u32),
+    count: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<u32>) {
+    let (mut walls, mut devices, mut tokens) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..count {
+        let started = std::time::Instant::now();
+        let histories = staged(side, engine, &[key(seat, *token, *held)]);
+        let answer = engine
+            .step_batch(device, arena, &[(seat, *held, *token)], &[Pick::Greedy])
+            .expect("a decode step");
+        side.commit(histories);
+        walls.push(started.elapsed().as_secs_f64() * 1e3);
+        devices.push(crate::pool_view::ArenaHost::pool(&*engine).occupancy(seat) as f64 / 1e6);
+        *held += 1;
+        *token = answer.picks[0].token;
+        tokens.push(*token);
+    }
+    (walls, devices, tokens)
+}
+
+fn median(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted[sorted.len() / 2]
+}
+
+/// **Qwen4-35B-A3B's rates on the Stream program, and a decode step's families in place** (diagnostic, never a gate,
+/// not HTTP): the 49-token prompt and a 1,024-token prompt (the text repeated) at the load's prompt pass, then
+/// [`RATE_DECODES`] greedy decode steps (wall and device time a step, the tokens printed so two builds' texts compare),
+/// then the same steps with each family of kernels left out ([`crate::device::ABLATED`]), every family twice in
+/// alternation: the difference from the whole step's device time is what the family costs in place.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_stream_rates -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_35b_a3b_stream_rates() {
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let prompt = tokenizer.encode(TEXT);
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    // the long prompt first (a warm-up of every pipeline), then the short one whose decode is read
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(1_024).collect();
+    let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &long, 2_048);
+    drop(engine);
+    let (mut engine, seat, mut held, mut token) =
+        rate_seat(device, &landed, &arena, &mut side, &prompt, 2_048);
+    let first = token;
+    let (walls, devices, tokens) = rate_decode(
+        device,
+        &mut engine,
+        &arena,
+        &mut side,
+        (seat, &mut held, &mut token),
+        RATE_DECODES,
+    );
+    let mut text = vec![first];
+    text.extend(&tokens);
+    eprintln!(
+        "STREAMRATE decode of {RATE_DECODES} steps: wall median {:.3} ms ({:.1} tokens/s), device median {:.3} ms, \
+         wall mean {:.1} tokens/s (rested, diagnostic, not HTTP)\ntokens: {text:?}\ntext: {:?}",
+        median(&walls),
+        1e3 / median(&walls),
+        median(&devices),
+        RATE_DECODES as f64 * 1e3 / walls.iter().sum::<f64>(),
+        tokenizer.decode(&text)
+    );
+    // each family left out, in place
+    let families: [(&str, &[&str]); 10] = [
+        ("whole step", &[]),
+        (
+            "expert products",
+            &[
+                "stream_expert_gate_up_affine_b4_g64",
+                "stream_expert_down_affine_b4_g64",
+            ],
+        ),
+        (
+            "lone-row products",
+            &[
+                "vec_decode_affine_lone_row_b8_g64",
+                "vec_decode_affine_lone_row_b8_g128",
+                "vec_decode_affine_lone_row_b6_g64",
+            ],
+        ),
+        ("route", &["stream_route_logits_f32", "stream_route_f32"]),
+        ("order", &["stream_route_order"]),
+        (
+            "QSA indexer",
+            &[
+                "stream_qsa_prep_f32",
+                "stream_qsa_ring_f32",
+                "stream_qsa_scores_f32",
+                "stream_qsa_select_u32",
+            ],
+        ),
+        ("masked attention", &["stream_masked_attention_f16"]),
+        (
+            "stream residual",
+            &[
+                "stream_norm_f32",
+                "stream_write_norm_f32",
+                "stream_mix_scalars_f32",
+                "stream_mix_read_f32",
+                "stream_combine_f32",
+            ],
+        ),
+        (
+            "n-gram layer",
+            &[
+                "stream_ngram_gate_f32",
+                "stream_ngram_conv_f32",
+                "stream_ngram_keep_f32",
+            ],
+        ),
+        ("the pick", &["pick_rows_f32"]),
+    ];
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); families.len()];
+    for _ in 0..2 {
+        for (at, (_, names)) in families.iter().enumerate() {
+            crate::device::ABLATED.with(|ablated| {
+                *ablated.borrow_mut() = names.iter().map(|name| (*name).to_owned()).collect();
+            });
+            let (_, devices, _) = rate_decode(
+                device,
+                &mut engine,
+                &arena,
+                &mut side,
+                (seat, &mut held, &mut token),
+                12,
+            );
+            times[at].extend(devices);
+        }
+    }
+    crate::device::ABLATED.with(|ablated| ablated.borrow_mut().clear());
+    let whole = median(&times[0]);
+    for (at, (family, _)) in families.iter().enumerate() {
+        let here = median(&times[at]);
+        eprintln!(
+            "STREAMABLATION {family}: device median {here:.3} ms, the family in place {:.3} ms",
+            whole - here
+        );
+    }
+}
+
+/// **Where a Qwen4-35B-A3B decode step spends its device time, by kernel** (`--diagnostics apple-profile`, diagnostic,
+/// never a gate): the 49-token prompt, then [`RATE_DECODES`] greedy decode steps, the table printed after each. Every
+/// dispatch is its own command buffer under the instrument, so the sum is not a served time. Run it alone.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_stream_profile_by_kernel -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_stream_profile_by_kernel() {
+    if let Err(fixed) = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+        profile: Some(None),
+        ..crate::diagnostics::AppleDiagnostics::default()
+    }) {
+        eprintln!("SKIPPED: run alone: the process's diagnostics are fixed ({fixed})");
+        return;
+    }
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let prompt = tokenizer.encode(TEXT);
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(1_024).collect();
+    let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &long, 2_048);
+    drop(engine);
+    crate::device::profile_report("Qwen4-35B-A3B prompt of 1,024 tokens in passes of 512");
+    let (mut engine, seat, mut held, mut token) =
+        rate_seat(device, &landed, &arena, &mut side, &prompt, 2_048);
+    crate::device::profile_report("Qwen4-35B-A3B prompt of 49 tokens");
+    rate_decode(
+        device,
+        &mut engine,
+        &arena,
+        &mut side,
+        (seat, &mut held, &mut token),
+        RATE_DECODES,
+    );
+    crate::device::profile_report(&format!("Qwen4-35B-A3B {RATE_DECODES} decode steps"));
 }
