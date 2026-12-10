@@ -1376,7 +1376,8 @@ impl HybridEngine {
                         }
                         let (index_slot, queries_slot, scores_slot, mask_slot) =
                             (slot(INDEX), slot(INDEX_QUERIES), slot(SCORES), slot(MASK));
-                        let (rows_slot, turns_slot) = (slot(RUN_ROWS), slot(TURNS));
+                        let (rows_slot, turns_slot, partials_slot) =
+                            (slot(RUN_ROWS), slot(TURNS), slot(PARTIALS));
                         let (query_gain, key_gain) = (index.query_norm, index.key_norm);
                         for (run, info) in infos.iter().enumerate() {
                             let table = tables[run];
@@ -1494,13 +1495,17 @@ impl HybridEngine {
                                 continue;
                             }
                             let run_rows = info.rows.clone();
+                            let parts = (
+                                attention.partial_bytes(info.offset),
+                                attention.partial_bytes(n),
+                            );
                             batch.encode(move |set| {
                                 let (
                                     [rows_buffer, query_buffer, keys, values, mask_buffer],
-                                    [output],
+                                    [output, partials],
                                 ) = set.slots(
                                     [rows_slot, query, keys, values, mask_slot],
-                                    [attended],
+                                    [attended, partials_slot],
                                 )?;
                                 sk.masked_attention(
                                     attention,
@@ -1510,6 +1515,21 @@ impl HybridEngine {
                                     [keys, values],
                                     table,
                                     MetalView::new(mask_buffer, mask.0, mask.1)?,
+                                    (
+                                        MetalViewMut::new(output, main.0, main.1)?,
+                                        MetalViewMut::new(partials, parts.0, parts.1)?,
+                                    ),
+                                )
+                            })?;
+                            let run_rows = info.rows.clone();
+                            batch.encode(move |set| {
+                                let ([rows_buffer, partials], [output]) =
+                                    set.slots([rows_slot, partials_slot], [attended])?;
+                                sk.masked_combine(
+                                    attention,
+                                    &run_rows,
+                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                    MetalView::new(partials, parts.0, parts.1)?,
                                     MetalViewMut::new(output, main.0, main.1)?,
                                 )
                             })?;

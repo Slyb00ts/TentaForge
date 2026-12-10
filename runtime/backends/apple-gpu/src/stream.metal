@@ -1324,11 +1324,18 @@ kernel void stream_qsa_select_u32(device const float *scores [[buffer(0)]],
 
 // ---------------------------------------------------------------------------------------------
 // The attention over the selected blocks (the oracle's `attend`, before the output gate, which `sigmoid_gate_f32` of
-// the kernel set multiplies after): threadgroup (query head, row) of 32 SIMD groups; SIMD group `g` walks the
-// blocks `g, g + 32, ...` up to the row's open block whose bit of the row's mask is set, each block's positions up to
-// the row's own in ascending order, with a running maximum and sum; the 32 are combined by the SIMD reductions
-// (`simd_max`, `simd_sum`), a column's 32 parts in one SIMD group's lanes. A decode row's walk is 2,052 positions at
-// most (the indexer's budget and the open block): 32 walkers each take a sixteenth of what eight took one after another.
+// the kernel set multiplies after): a (query head, row) is walked by `S` threadgroups of 32 SIMD groups each; SIMD group
+// `g` of split `z` walks the blocks `g + 32 k`, `k` of `z, z + S, ...`, up to the row's open block whose bit of the row's
+// mask is set, each block's positions up to the row's own in ascending order, with a running maximum and sum. Lane `l`
+// reads mask word `k` of the 32 next of the split's, and the ballot of their bits `g` names the blocks the SIMD group
+// walks; a block's four keys and values are read before its first position is weighed. Lane `l` holds columns
+// `l * per_lane + e` (a head of 256: eight halves in two loads of four), and every array is indexed by constants, so it
+// stays in registers. A threadgroup's 32 are combined by the SIMD reductions (`simd_max`, `simd_sum`), a column's 32
+// parts in one SIMD group's lanes. One split writes the row's output; several write their maxima, sums and unscaled
+// columns to `partials`, and `stream_masked_combine_f32` adds them in split order. `S` (`masked_splits`) is a function
+// of the row's attended blocks and the query heads alone, never of the pass: a split per 64 attended blocks, at most
+// `32 / query heads` (clamped to 1..8), so a decode row past the indexer's budget (513 blocks walked at most) of 16 heads
+// is 32 threadgroups whose walkers each take eight blocks or nine.
 // The keys and values are the paged half cache of `kv_append_paged_f16` (position `q` at row `table[q / 16] * 16 +
 // q % 16` of `kv_heads * width` halves). A row's order is a function of its position and its mask alone; an
 // every-ones mask is the dense attention.
@@ -1336,6 +1343,19 @@ kernel void stream_qsa_select_u32(device const float *scores [[buffer(0)]],
 
 constant uint MASKED_SIMD_GROUPS = 32;
 constant uint MASKED_MOST_WIDTH = 256;
+// Attended blocks a split stands for, the threadgroups a long row's heads fill, and the most splits a (head, row) takes
+// (the host's `MASKED_SPLIT_THREADGROUPS` and `MASKED_MOST_SPLITS`).
+constant uint MASKED_SPLIT_BLOCKS = 64;
+constant uint MASKED_SPLIT_THREADGROUPS = 32;
+constant uint MASKED_MOST_SPLITS = 8;
+
+inline uint masked_most_splits(uint query_heads) {
+    return clamp(MASKED_SPLIT_THREADGROUPS / query_heads, 1u, MASKED_MOST_SPLITS);
+}
+
+inline uint masked_splits(uint attended, uint query_heads) {
+    return min(masked_most_splits(query_heads), max(1u, (attended + MASKED_SPLIT_BLOCKS - 1) / MASKED_SPLIT_BLOCKS));
+}
 
 struct MaskedAttentionParams {
     uint rows;
@@ -1354,7 +1374,8 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
                                         device const uint *rows [[buffer(5)]],
                                         device const uint *mask [[buffer(6)]],
                                         constant MaskedAttentionParams &params [[buffer(7)]],
-                                        uint2 group [[threadgroup_position_in_grid]],
+                                        device float *partials [[buffer(8)]],
+                                        uint3 group [[threadgroup_position_in_grid]],
                                         uint lane [[thread_index_in_simdgroup]],
                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
     #pragma clang fp contract(off)
@@ -1363,7 +1384,13 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
     threadgroup float partial_denominators[MASKED_SIMD_GROUPS];
     uint head = group.x;
     uint row = group.y;
+    uint split = group.z;
     StreamRow r = stream_row(rows, row);
+    uint attended = r.position / QSA_BLOCK + 1;
+    uint splits = masked_splits(attended, params.query_heads);
+    if (split >= splits) {
+        return;
+    }
     uint width = params.width;
     uint per_lane = (width + 31) / 32;
     uint kv_head = head / (params.query_heads / params.kv_heads);
@@ -1373,42 +1400,88 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
     float q_lane[MASKED_MOST_WIDTH / 32];
     float accumulated[MASKED_MOST_WIDTH / 32];
     for (uint e = 0; e < MASKED_MOST_WIDTH / 32; ++e) {
-        uint column = lane + 32 * e;
+        uint column = lane * per_lane + e;
         q_lane[e] = (e < per_lane && column < width) ? q[column] : 0.0f;
         accumulated[e] = 0.0f;
     }
     float maximum = -INFINITY;
     float denominator = 0.0f;
-    uint attended = r.position / QSA_BLOCK + 1;
-    for (uint block = simd_group; block < attended; block += MASKED_SIMD_GROUPS) {
-        if (((row_mask[block / 32] >> (block % 32)) & 1u) == 0u) {
-            continue;
-        }
-        uint end = min(block * QSA_BLOCK + QSA_BLOCK, r.position + 1);
-        for (uint position = block * QSA_BLOCK; position < end; ++position) {
-            ulong at = (ulong(table[r.table + position / STREAM_POOL_POSITIONS]) * STREAM_POOL_POSITIONS
-                        + position % STREAM_POOL_POSITIONS) * row_elements + ulong(kv_head) * width;
-            float dot = 0.0f;
-            for (uint e = 0; e < per_lane; ++e) {
-                uint column = lane + 32 * e;
-                if (column < width) {
-                    float term = q_lane[e] * float(keys[at + column]);
-                    dot += term;
+    uint mask_words = (attended + 31) / 32;
+    // the split's words `z + S i`, 32 at a time: lane `l` reads word `z + S (c + l)`, and the ballot of their bits `g`
+    // names the SIMD group's selected blocks among them, walked in ascending order
+    uint split_words = mask_words > split ? (mask_words - split + splits - 1) / splits : 0u;
+    for (uint chunk = 0; chunk < split_words; chunk += 32) {
+        uint word = split + (chunk + lane) * splits;
+        bool selected = chunk + lane < split_words && ((row_mask[word] >> simd_group) & 1u) != 0u;
+        uint chosen = uint(static_cast<simd_vote::vote_t>(simd_ballot(selected)));
+        while (chosen != 0u) {
+            uint k = split + (chunk + ctz(chosen)) * splits;
+            chosen &= chosen - 1u;
+            uint block = k * 32 + simd_group;
+            if (block >= attended) {
+                break;
+            }
+            uint first = block * QSA_BLOCK;
+            uint count = min(first + QSA_BLOCK, r.position + 1) - first;
+            // a block of four lies inside one pool block of sixteen: one table word, and its keys and values read
+            // before the first of its positions is weighed
+            ulong at = (ulong(table[r.table + first / STREAM_POOL_POSITIONS]) * STREAM_POOL_POSITIONS
+                        + first % STREAM_POOL_POSITIONS) * row_elements + ulong(kv_head) * width;
+            half key_lane[QSA_BLOCK][MASKED_MOST_WIDTH / 32];
+            half value_lane[QSA_BLOCK][MASKED_MOST_WIDTH / 32];
+            if (width == MASKED_MOST_WIDTH) {
+                // the widest head: a lane's eight halves in two loads of four
+                for (uint j = 0; j < QSA_BLOCK; ++j) {
+                    ulong from = at + j * row_elements + lane * 8;
+                    half4 k0 = j < count ? *(device const half4 *)(keys + from) : half4(0.0h);
+                    half4 k1 = j < count ? *(device const half4 *)(keys + from + 4) : half4(0.0h);
+                    half4 v0 = j < count ? *(device const half4 *)(values + from) : half4(0.0h);
+                    half4 v1 = j < count ? *(device const half4 *)(values + from + 4) : half4(0.0h);
+                    for (uint e = 0; e < 4; ++e) {
+                        key_lane[j][e] = k0[e];
+                        key_lane[j][4 + e] = k1[e];
+                        value_lane[j][e] = v0[e];
+                        value_lane[j][4 + e] = v1[e];
+                    }
+                }
+            } else {
+                for (uint j = 0; j < QSA_BLOCK; ++j) {
+                    for (uint e = 0; e < MASKED_MOST_WIDTH / 32; ++e) {
+                        uint column = lane * per_lane + e;
+                        bool held = j < count && e < per_lane && column < width;
+                        key_lane[j][e] = held ? keys[at + j * row_elements + column] : half(0.0h);
+                        value_lane[j][e] = held ? values[at + j * row_elements + column] : half(0.0h);
+                    }
                 }
             }
-            float score = simd_sum(dot) * params.scale;
-            float next_maximum = max(maximum, score);
-            float rescale = exp(maximum - next_maximum);
-            float weight = exp(score - next_maximum);
-            denominator = denominator * rescale + weight;
-            for (uint e = 0; e < per_lane; ++e) {
-                uint column = lane + 32 * e;
-                float value = column < width ? float(values[at + column]) : 0.0f;
-                float kept = accumulated[e] * rescale;
-                float term = weight * value;
-                accumulated[e] = kept + term;
+            // every index below a constant, so the arrays stay in registers
+            for (uint j = 0; j < QSA_BLOCK; ++j) {
+                if (j >= count) {
+                    break;
+                }
+                float dot = 0.0f;
+                for (uint e = 0; e < MASKED_MOST_WIDTH / 32; ++e) {
+                    uint column = lane * per_lane + e;
+                    if (e < per_lane && column < width) {
+                        float term = q_lane[e] * float(key_lane[j][e]);
+                        dot += term;
+                    }
+                }
+                float score = simd_sum(dot) * params.scale;
+                float next_maximum = max(maximum, score);
+                float rescale = exp(maximum - next_maximum);
+                float weight = exp(score - next_maximum);
+                denominator = denominator * rescale + weight;
+                for (uint e = 0; e < MASKED_MOST_WIDTH / 32; ++e) {
+                    if (e < per_lane) {
+                        float value = float(value_lane[j][e]);
+                        float kept = accumulated[e] * rescale;
+                        float term = weight * value;
+                        accumulated[e] = kept + term;
+                    }
+                }
+                maximum = next_maximum;
             }
-            maximum = next_maximum;
         }
     }
     if (lane == 0) {
@@ -1417,23 +1490,77 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // lane `s` of every SIMD group holds SIMD group `s`'s maximum and its factor; a SIMD group that saw no position has
-    // maximum -inf, and exp(-inf) is zero
+    // maximum -inf, and exp(-inf) is zero; a split none of whose SIMD groups saw a position (the row's open block is
+    // always another split's) weighs nothing
     float overall = simd_max(partial_maxima[lane]);
-    float factor = exp(partial_maxima[lane] - overall);
+    float factor = overall == -INFINITY ? 0.0f : exp(partial_maxima[lane] - overall);
     float total = simd_sum(partial_denominators[lane] * factor);
-    device float *destination = output + (ulong(row) * params.query_heads + head) * width;
+    // one split writes the row's columns; several write their maximum, sum and unscaled columns at
+    // `((row * query_heads + head) * most + z) * (width + 2)`
+    bool whole = splits == 1u;
+    device float *destination = whole
+        ? output + (ulong(row) * params.query_heads + head) * width
+        : partials + ((ulong(row) * params.query_heads + head) * masked_most_splits(params.query_heads) + split)
+              * (width + 2);
+    if (!whole && simd_group == 0 && lane == 0) {
+        destination[0] = overall;
+        destination[1] = total;
+    }
     // column `g + 32 e`: SIMD group `g`'s lanes read the 32 groups' parts of it, lane `s` group `s`'s
-    for (uint e = 0; e < per_lane; ++e) {
+    for (uint e = 0; e < MASKED_MOST_WIDTH / 32; ++e) {
+        if (e >= per_lane) {
+            break;
+        }
         exchange[lane * MASKED_SIMD_GROUPS + simd_group] = accumulated[e];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float term = exchange[simd_group * MASKED_SIMD_GROUPS + lane] * factor;
         float sum = simd_sum(term);
-        uint column = simd_group + 32 * e;
+        uint column = simd_group * per_lane + e;
         if (lane == 0 && column < width) {
-            destination[column] = sum / total;
+            if (whole) {
+                destination[column] = sum / total;
+            } else {
+                destination[2 + column] = sum;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+// The splits of a (query head, row) that took several (`stream_masked_attention_f16`), a column a thread: the maximum
+// of their maxima, then the sum and each column's in split order, each part scaled by `exp(m_z - m)`.
+kernel void stream_masked_combine_f32(device const float *partials [[buffer(0)]],
+                                      device float *output [[buffer(1)]],
+                                      device const uint *rows [[buffer(2)]],
+                                      constant MaskedAttentionParams &params [[buffer(3)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint column [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    uint head = group.x;
+    uint row = group.y;
+    StreamRow r = stream_row(rows, row);
+    uint splits = masked_splits(r.position / QSA_BLOCK + 1, params.query_heads);
+    uint width = params.width;
+    if (splits == 1u || column >= width) {
+        return;
+    }
+    device const float *part = partials
+        + (ulong(row) * params.query_heads + head) * masked_most_splits(params.query_heads) * (width + 2);
+    float overall = -INFINITY;
+    for (uint z = 0; z < splits; ++z) {
+        overall = max(overall, part[z * (width + 2)]);
+    }
+    float total = 0.0f;
+    float sum = 0.0f;
+    for (uint z = 0; z < splits; ++z) {
+        device const float *p = part + z * (width + 2);
+        float factor = exp(p[0] - overall);
+        float weighed = p[1] * factor;
+        total = total + weighed;
+        float term = p[2 + column] * factor;
+        sum = sum + term;
+    }
+    output[(ulong(row) * params.query_heads + head) * width + column] = sum / total;
 }
 
 // ---------------------------------------------------------------------------------------------

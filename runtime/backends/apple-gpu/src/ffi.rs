@@ -1319,6 +1319,7 @@ mod metal {
                         first_start: first_start.unwrap_or(end),
                         end,
                         buffers: spans.len(),
+                        busy: spans.iter().sum(),
                         encode: committed
                             .saturating_duration_since(self.opened)
                             .as_secs_f64(),

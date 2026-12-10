@@ -1325,7 +1325,10 @@ fn ablate(
                 "stream_qsa_select_u32",
             ],
         ),
-        ("masked attention", &["stream_masked_attention_f16"]),
+        (
+            "masked attention",
+            &["stream_masked_attention_f16", "stream_masked_combine_f32"],
+        ),
         (
             "stream residual",
             &[
@@ -1375,7 +1378,8 @@ fn ablate(
 }
 
 /// **Where a Qwen4-35B-A3B decode step spends its device time, by kernel** (`--diagnostics apple-profile`, diagnostic,
-/// never a gate): the 49-token prompt, then [`RATE_DECODES`] greedy decode steps, the table printed after each. Every
+/// never a gate): the 49-token prompt, then [`RATE_DECODES`] greedy decode steps, and a 32,768-token prompt and as many
+/// decode steps after it, the table printed after each. Every
 /// dispatch is its own command buffer under the instrument, so the sum is not a served time. Run it alone.
 /// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_stream_profile_by_kernel -- --ignored --nocapture`
 #[test]
@@ -1428,6 +1432,78 @@ fn qwen4_35b_a3b_stream_profile_by_kernel() {
         RATE_DECODES,
     );
     crate::device::profile_report(&format!("Qwen4-35B-A3B {RATE_DECODES} decode steps"));
+    drop(engine);
+    // past the indexer's budget: every decode row attends its selection of 2,048 positions
+    let longest: Vec<u32> = prompt.iter().copied().cycle().take(32_768).collect();
+    let (mut engine, seat, mut held, mut token) =
+        rate_seat(device, &landed, &arena, &mut side, &longest, 33_792);
+    crate::device::profile_report("Qwen4-35B-A3B prompt of 32,768 tokens in passes of 512");
+    rate_decode(
+        device,
+        &mut engine,
+        &arena,
+        &mut side,
+        (seat, &mut held, &mut token),
+        RATE_DECODES,
+    );
+    crate::device::profile_report(&format!(
+        "Qwen4-35B-A3B {RATE_DECODES} decode steps after 32,768"
+    ));
+}
+
+/// **Where a Qwen4-35B-A3B decode step's time goes, after 1K and after 32K** (`--diagnostics step-clock`, diagnostic,
+/// never a gate): 128 greedy decode steps after each prompt, the step clock's means printed after each set (device span,
+/// the command buffers' own spans, the device's idle time before a step, the host's encode and wait). Run it alone.
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_stream_step_clock() {
+    if let Err(fixed) = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+        step_clock: true,
+        ..crate::diagnostics::AppleDiagnostics::default()
+    }) {
+        eprintln!("SKIPPED: run alone: the process's diagnostics are fixed ({fixed})");
+        return;
+    }
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let prompt = tokenizer.encode(TEXT);
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    for (label, length) in [("1K", 1_024_usize), ("32K", 32_768)] {
+        let tokens: Vec<u32> = prompt.iter().copied().cycle().take(length).collect();
+        let (mut engine, seat, mut held, mut token) =
+            rate_seat(device, &landed, &arena, &mut side, &tokens, length + 1_024);
+        // the prompt's own commands first: 128 decode steps make the clock's next print theirs alone
+        let (walls, devices, _) = rate_decode(
+            device,
+            &mut engine,
+            &arena,
+            &mut side,
+            (seat, &mut held, &mut token),
+            256,
+        );
+        eprintln!(
+            "STREAMCLOCK decode after {label}: wall median {:.3} ms, device median {:.3} ms (diagnostic, not HTTP)",
+            median(&walls[128..]),
+            median(&devices[128..]),
+        );
+        drop(engine);
+    }
 }
 
 /// **A prompt pass cut at its layers' ends answers the uncut bits** (ABI 80, ADR-0013 amendment of 2026-12-10 on a

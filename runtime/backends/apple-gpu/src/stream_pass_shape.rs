@@ -43,6 +43,14 @@ pub(crate) const QSA_RING_VALUES: usize = BLOCK_POSITIONS * INDEX_WIDTH;
 pub(crate) const MASKED_ATTENTION_THREADS: usize = 1_024;
 /// The widest head that attention holds (`MASKED_MOST_WIDTH`).
 pub(crate) const MASKED_MOST_WIDTH: usize = 256;
+/// The threadgroups a long row's query heads fill (`MASKED_SPLIT_THREADGROUPS`): a (head, row) takes at most this over
+/// the heads splits (clamped to 1..[`MASKED_MOST_SPLITS`]), one a 64 attended blocks. Two for Qwen4's 16 heads: of one,
+/// two, four and eight, two walked a decode row's selection after 32K the fastest (`the_masked_attention_rate_after_32k`, 2026-12-10).
+pub(crate) const MASKED_SPLIT_THREADGROUPS: usize = 32;
+/// The most splits a (head, row) takes (`MASKED_MOST_SPLITS`).
+pub(crate) const MASKED_MOST_SPLITS: usize = 8;
+/// Threads of the combine of a (head, row)'s splits: a column each (`stream_masked_combine_f32`).
+pub(crate) const MASKED_COMBINE_THREADS: usize = MASKED_MOST_WIDTH;
 
 // The kernels' constants are the shared rule's (`QSA_HEADS`, `QSA_WIDTH`, `QSA_PAIRS`, `QSA_BLOCK`, `QSA_BUDGET`).
 const _: () = assert!(
@@ -496,6 +504,25 @@ impl MaskedAttentionShape {
     /// Values a row's queries and outputs take.
     pub(crate) const fn row_values(&self) -> usize {
         self.query_heads as usize * self.width as usize
+    }
+
+    /// **The most splits a (head, row) takes** (`masked_most_splits`): [`MASKED_SPLIT_THREADGROUPS`] over the query
+    /// heads, clamped to 1..[`MASKED_MOST_SPLITS`]. A row's own count is the kernel's, of its attended blocks and the
+    /// heads alone.
+    pub(crate) const fn most_splits(&self) -> usize {
+        let splits = MASKED_SPLIT_THREADGROUPS / self.query_heads as usize;
+        if splits < 1 {
+            1
+        } else if splits > MASKED_MOST_SPLITS {
+            MASKED_MOST_SPLITS
+        } else {
+            splits
+        }
+    }
+
+    /// Bytes of `rows` rows' split parts: each (head, row, split) its maximum, its sum and its unscaled columns.
+    pub(crate) const fn partial_bytes(&self, rows: usize) -> usize {
+        rows * self.query_heads as usize * self.most_splits() * (self.width as usize + 2) * 4
     }
 
     /// Bytes of one pool block of the half key (or value) cache.

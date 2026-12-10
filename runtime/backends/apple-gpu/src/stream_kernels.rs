@@ -27,8 +27,9 @@ use crate::device::{
 use crate::error::MetalError;
 use crate::shape::BlockFormat;
 use crate::stream_pass_shape::{
-    MASKED_ATTENTION_THREADS, MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES,
-    QSA_PREP_THREADS, QSA_SCORE_THREADS, QSA_SELECT_THREADS, QSA_TURNS, QsaShape, StreamRows,
+    MASKED_ATTENTION_THREADS, MASKED_COMBINE_THREADS, MaskedAttentionShape, NgramShape,
+    QSA_LANE_BLOCK_BYTES, QSA_PREP_THREADS, QSA_SCORE_THREADS, QSA_SELECT_THREADS, QSA_TURNS,
+    QsaShape, StreamRows,
 };
 use crate::stream_shape::{
     EXPERT_FORMATS, EXPERT_SIMD_GROUPS, ExpertStack, ROUTE_THREADS, ROUTE_TILE, ROUTE_TILE_THREADS,
@@ -66,6 +67,7 @@ pub(crate) struct StreamKernels {
     qsa_scores: MetalPipeline,
     qsa_select: MetalPipeline,
     masked_attention: MetalPipeline,
+    masked_combine: MetalPipeline,
     ngram_gate: MetalPipeline,
     ngram_conv: MetalPipeline,
     ngram_keep: MetalPipeline,
@@ -188,6 +190,7 @@ impl StreamKernels {
             qsa_scores: pipeline("stream_qsa_scores_f32")?,
             qsa_select: pipeline("stream_qsa_select_u32")?,
             masked_attention: pipeline("stream_masked_attention_f16")?,
+            masked_combine: pipeline("stream_masked_combine_f32")?,
             ngram_gate: pipeline("stream_ngram_gate_f32")?,
             ngram_conv: pipeline("stream_ngram_conv_f32")?,
             ngram_keep: pipeline("stream_ngram_keep_f32")?,
@@ -748,7 +751,8 @@ impl StreamKernels {
         ))
     }
 
-    /// **The attention over each row's selected blocks** (ungated) from the paged half cache.
+    /// **The attention over each row's selected blocks** (ungated) from the paged half cache: a row whose walk is long
+    /// writes its splits' parts to `partials`, and [`Self::masked_combine`] then writes its output.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn masked_attention<'a>(
         &'a self,
@@ -759,7 +763,7 @@ impl StreamKernels {
         cache: [impl KernelInput<'a>; 2],
         table: impl KernelInput<'a>,
         mask: impl KernelInput<'a>,
-        output: impl KernelOutput<'a>,
+        (output, partials): (impl KernelOutput<'a>, impl KernelOutput<'a>),
     ) -> Result<MetalDispatch<'a>, MetalError> {
         let k = "stream_masked_attention_f16";
         held_rows(k, rows, rows_buffer.host_bytes())?;
@@ -769,6 +773,7 @@ impl StreamKernels {
         at_least("query", query.byte_len(), count * shape.row_values() * 4)?;
         at_least("mask", mask.byte_len(), count * shape.mask_stride() * 4)?;
         at_least("output", output.byte_len(), count * shape.row_values() * 4)?;
+        at_least("partials", partials.byte_len(), shape.partial_bytes(count))?;
         let pool_blocks = keys.byte_len().min(values.byte_len()) / shape.pool_block_bytes();
         rows.hold_table(k, table.host_bytes(), pool_blocks)?;
         let threads = fixed_threads(&self.masked_attention, MASKED_ATTENTION_THREADS)?;
@@ -782,6 +787,36 @@ impl StreamKernels {
                 table.bind(),
                 rows_buffer.bind(),
                 mask.bind(),
+                MetalBinding::Inline(shape.words(rows)),
+                partials.bind(),
+            ],
+            [shape.query_heads(), count, shape.most_splits()],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The output of each (head, row) that [`Self::masked_attention`] walked in several splits**, from their parts
+    /// in split order; every other row's output is left as that kernel wrote it.
+    pub(crate) fn masked_combine<'a>(
+        &'a self,
+        shape: MaskedAttentionShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        partials: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_masked_combine_f32";
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        let count = rows.rows();
+        at_least("partials", partials.byte_len(), shape.partial_bytes(count))?;
+        at_least("output", output.byte_len(), count * shape.row_values() * 4)?;
+        let threads = fixed_threads(&self.masked_combine, MASKED_COMBINE_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.masked_combine,
+            vec![
+                partials.bind(),
+                output.bind(),
+                rows_buffer.bind(),
                 MetalBinding::Inline(shape.words(rows)),
             ],
             [shape.query_heads(), count, 1],

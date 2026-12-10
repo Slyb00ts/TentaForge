@@ -40,7 +40,8 @@ pub struct AppleDiagnostics {
     /// the dump format of the CPU DSpine oracle (`tenta-reference --example dspine-acceptance`).
     pub dump_features: Option<PathBuf>,
     /// **`step-clock`**: every completed command buffer is clocked (its device span, the device's idle time since the
-    /// one before, the host time from opening it to its commit and from the previous one's return to opening it), and
+    /// one before, the sum of its command buffers' own spans, the host time from opening it to its commit and from the
+    /// previous one's return to opening it), and
     /// the means of every 128 are printed (`tenta apple step-clock ...`): the split of a decode step between the device,
     /// the gaps and the host.
     pub step_clock: bool,
@@ -56,6 +57,8 @@ pub(crate) struct CommandClock {
     pub(crate) first_start: f64,
     pub(crate) end: f64,
     pub(crate) buffers: usize,
+    /// The sum of its command buffers' own device spans (the span less the gaps between them).
+    pub(crate) busy: f64,
     pub(crate) encode: f64,
     pub(crate) wait: f64,
     pub(crate) opened: std::time::Instant,
@@ -78,6 +81,7 @@ struct ClockSums {
     wait: f64,
     host_between: f64,
     buffers: usize,
+    busy: f64,
 }
 
 #[cfg(all(
@@ -117,12 +121,14 @@ pub(crate) fn clock_command(clock: &CommandClock) {
     sums.wait += clock.wait;
     sums.host_between += between;
     sums.buffers += clock.buffers;
+    sums.busy += clock.busy;
     if sums.count == 128 {
         let n = sums.count as f64;
         eprintln!(
-            "tenta apple step-clock commands={} device_span_ms={:.3} device_idle_before_ms={:.3} host_open_to_commit_ms={:.3} commit_to_return_ms={:.3} host_return_to_next_open_ms={:.3} buffers_a_command={:.2}",
+            "tenta apple step-clock commands={} device_span_ms={:.3} buffers_busy_ms={:.3} device_idle_before_ms={:.3} host_open_to_commit_ms={:.3} commit_to_return_ms={:.3} host_return_to_next_open_ms={:.3} buffers_a_command={:.2}",
             sums.count,
             sums.span / n * 1e3,
+            sums.busy / n * 1e3,
             sums.device_idle / n * 1e3,
             sums.encode / n * 1e3,
             sums.wait / n * 1e3,

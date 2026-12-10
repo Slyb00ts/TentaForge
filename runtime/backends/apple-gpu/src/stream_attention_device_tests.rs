@@ -535,6 +535,36 @@ fn half_of(value: f32) -> u16 {
     sign | ((exponent as u16) << 10) | (mantissa >> 13) as u16
 }
 
+/// `stream_masked_attention_f16` then `stream_masked_combine_f32` over `rows`, into `output`.
+fn masked_attention(
+    device: &MetalDevice,
+    stream_kernels: &StreamKernels,
+    (shape, passed, rows_buffer): (MaskedAttentionShape, &StreamRows, &MetalBuffer),
+    (query, cache, table, mask): (&MetalBuffer, [&MetalBuffer; 2], &MetalBuffer, &MetalBuffer),
+    output: &mut MetalBuffer,
+) {
+    let mut partials = zeroed(device, shape.partial_bytes(passed.rows()).max(4));
+    device
+        .run(&[stream_kernels
+            .masked_attention(
+                shape,
+                passed,
+                rows_buffer,
+                query,
+                cache,
+                table,
+                mask,
+                (&mut *output, &mut partials),
+            )
+            .expect("an attention")])
+        .expect("ran");
+    device
+        .run(&[stream_kernels
+            .masked_combine(shape, passed, rows_buffer, &partials, output)
+            .expect("a combine")])
+        .expect("ran");
+}
+
 /// **The attention over a row's selected blocks** (then the kernel set's `sigmoid_gate_f32`) against the oracle's
 /// `attend` over the positions of the same blocks, for rows of two seats under random masks and one every-ones mask
 /// (the dense attention); and every row alone its bits in the batch.
@@ -551,8 +581,9 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
     let (heads, width) = (config.query_heads, config.head_dim);
     let kv_width = config.kv_heads * width;
     let row_values = heads * width;
-    let lengths = [300_usize, 150];
-    let tables = [0_usize, 32];
+    // the first seat's rows walk their blocks in the most splits, the second's in one
+    let lengths = [2_600_usize, 150];
+    let tables = [0_usize, 200];
     let mut numbers = Numbers(0x5eed_0402);
     // the pool blocks dealt by a stride coprime to their count
     let entries: Vec<usize> = lengths.iter().map(|length| length.div_ceil(POOL)).collect();
@@ -589,7 +620,7 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
     let keys = upload(device, &cache_bytes(&cache[0]));
     let values = upload(device, &cache_bytes(&cache[1]));
     let table_buffer = upload(device, &word_bytes(&table));
-    let mask_stride = 3;
+    let mask_stride = 21;
     let shape =
         MaskedAttentionShape::new(heads, config.kv_heads, width, mask_stride).expect("a shape");
     // ten rows of each seat at its end, the first under an every-ones mask
@@ -625,20 +656,13 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
             &word_bytes(&masks[span.start * mask_stride..span.end * mask_stride]),
         );
         let mut output = zeroed(device, count * row_values * 4);
-        device
-            .run(&[stream_kernels
-                .masked_attention(
-                    shape,
-                    &passed,
-                    &rows_buffer,
-                    &query,
-                    [&keys, &values],
-                    &table_buffer,
-                    &mask,
-                    &mut output,
-                )
-                .expect("an attention")])
-            .expect("ran");
+        masked_attention(
+            device,
+            &stream_kernels,
+            (shape, &passed, &rows_buffer),
+            (&query, [&keys, &values], &table_buffer, &mask),
+            &mut output,
+        );
         let gate_shape =
             GateShape::new(count as u32, row_values as u32, row_values as u32).expect("a gate");
         device
@@ -814,20 +838,13 @@ fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own
         let query = upload(device, &bytes(&queries));
         let mask = upload(device, &word_bytes(&masks));
         let mut output = zeroed(device, prompt * row_values * 4);
-        device
-            .run(&[stream_kernels
-                .masked_attention(
-                    shape,
-                    &passed,
-                    &rows_buffer,
-                    &query,
-                    [&keys, &values],
-                    &table_buffer,
-                    &mask,
-                    &mut output,
-                )
-                .expect("an attention")])
-            .expect("ran");
+        masked_attention(
+            device,
+            &stream_kernels,
+            (shape, &passed, &rows_buffer),
+            (&query, [&keys, &values], &table_buffer, &mask),
+            &mut output,
+        );
         gated(&mut output, 0..prompt)
     };
     let batch = selected(0..prompt);
@@ -1097,4 +1114,108 @@ fn the_ngram_layer_answers_the_oracle_and_a_row_its_own_bits() {
             );
         }
     }
+}
+
+/// **The selected attention's device time after 32K** (diagnostic, never a gate): one decode row of Qwen4's shape (16
+/// query heads over 2 key heads of 256) at position 32,768, 512 random blocks and the open block selected over a dealt
+/// pool, 32 dispatches a command buffer; then the combine of its splits the same way.
+#[test]
+#[ignore = "runs on the Metal device; a diagnostic rate"]
+fn the_masked_attention_rate_after_32k() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let stream_kernels = compile(&opened);
+    let (heads, kv_heads, width) = (16_usize, 2_usize, 256_usize);
+    let position = 32_768_usize;
+    let pool_blocks = position / POOL + 1;
+    let kv_width = kv_heads * width;
+    let mut numbers = Numbers(0x5eed_0777);
+    let table: Vec<u32> = (0..pool_blocks)
+        .map(|i| ((i * 7) % pool_blocks) as u32)
+        .collect();
+    let cache: Vec<u8> = (0..pool_blocks * POOL * kv_width)
+        .flat_map(|_| half_of(((numbers.next() % 1025) as f32 - 512.0) / 256.0).to_le_bytes())
+        .collect();
+    let keys = upload(device, &cache);
+    let values = upload(device, &cache);
+    let table_buffer = upload(device, &word_bytes(&table));
+    let attended = qsa::attended_blocks(position);
+    let mask_stride = qsa::mask_words(attended);
+    let mut mask = vec![0_u32; mask_stride];
+    let mut chosen = 0;
+    while chosen < 512 {
+        let block = (numbers.next() as usize) % (attended - 1);
+        if mask[block / 32] >> (block % 32) & 1 == 0 {
+            mask[block / 32] |= 1 << (block % 32);
+            chosen += 1;
+        }
+    }
+    mask[(attended - 1) / 32] |= 1 << ((attended - 1) % 32);
+    let shape = MaskedAttentionShape::new(heads, kv_heads, width, mask_stride).expect("a shape");
+    let passed = StreamRows::new(&[run(position, 1, 0, 0)]).expect("a pass");
+    let rows_buffer = upload(device, &passed.bytes());
+    let query = upload(device, &bytes(&numbers.values(heads * width, 1.0)));
+    let mask_buffer = upload(device, &word_bytes(&mask));
+    let copies = 32;
+    let mut outputs: Vec<MetalBuffer> = (0..copies)
+        .map(|_| zeroed(device, heads * width * 4))
+        .collect();
+    let mut partials: Vec<MetalBuffer> = (0..copies)
+        .map(|_| zeroed(device, shape.partial_bytes(1).max(4)))
+        .collect();
+    let mut times = Vec::new();
+    for round in 0..20 {
+        let dispatches: Vec<_> = outputs
+            .iter_mut()
+            .zip(partials.iter_mut())
+            .map(|(output, part)| {
+                stream_kernels
+                    .masked_attention(
+                        shape,
+                        &passed,
+                        &rows_buffer,
+                        &query,
+                        [&keys, &values],
+                        &table_buffer,
+                        &mask_buffer,
+                        (output, part),
+                    )
+                    .expect("an attention")
+            })
+            .collect();
+        let report = device.run(&dispatches).expect("ran");
+        if round >= 4 {
+            times.push(report.gpu_seconds * 1e6 / copies as f64);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "MASKEDRATE attention after {position}: {:.1} us a dispatch, median of {} (diagnostic)",
+        times[times.len() / 2],
+        times.len()
+    );
+    let mut times = Vec::new();
+    for round in 0..20 {
+        let dispatches: Vec<_> = outputs
+            .iter_mut()
+            .zip(partials.iter())
+            .map(|(output, part)| {
+                stream_kernels
+                    .masked_combine(shape, &passed, &rows_buffer, part, output)
+                    .expect("a combine")
+            })
+            .collect();
+        let report = device.run(&dispatches).expect("ran");
+        if round >= 4 {
+            times.push(report.gpu_seconds * 1e6 / copies as f64);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "MASKEDRATE combine: {:.1} us a dispatch (diagnostic)",
+        times[times.len() / 2]
+    );
 }
