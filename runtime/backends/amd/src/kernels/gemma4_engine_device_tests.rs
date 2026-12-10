@@ -2194,6 +2194,60 @@ fn one_seat_step_stamped(model: &str) {
     }
 }
 
+/// **Gemma 4 31B's one-seat decode step priced by the device's stamps past a 1K, an 8K and a 32K prompt**, on the
+/// machine's second card (`--diagnostics gpu-stamps`; a diagnostic, never a gate): each prompt written in chunks of
+/// 2,048 to a fresh engine, then 2 settling and 32 timed decode steps, each dispatch priced by its label.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 31B file; a diagnostic"]
+fn gemma4_31b_one_seat_step_stamped_by_context_on_the_second_card() {
+    crate::diagnostics::gpu_stamps();
+    let context = NativeContext::open(crate::discovery::Device::Second).expect("card 1");
+    let image = Image::read(THIRTY_ONE);
+    for length in [1_024_usize, 8_192, 32_768] {
+        let positions = (length + 1_024).next_multiple_of(4_096);
+        let mut engine = image.engine(
+            &context,
+            PoolSize {
+                blocks: positions / 16 + 64,
+                seats: 2,
+                positions,
+            },
+        );
+        let seat = engine.open_seat().expect("a seat");
+        let prompt = tokens(length, 7);
+        for first in (0..length).step_by(2_048) {
+            let end = (first + 2_048).min(length);
+            engine
+                .step(&[Ask {
+                    seat,
+                    tokens: &prompt[first..end],
+                    first,
+                    logits: end == length,
+                }])
+                .expect("a prompt chunk");
+        }
+        let mut at = length;
+        for (name, steps) in [("settle", 2), ("decode-1", 32)] {
+            engine.engine.report_profile("setup");
+            for _ in 0..steps {
+                let token = [tokens(1, at as u64)[0]];
+                engine
+                    .step(&[Ask {
+                        seat,
+                        tokens: &token,
+                        first: at,
+                        logits: true,
+                    }])
+                    .expect("a decode step");
+                at += 1;
+            }
+            engine
+                .engine
+                .report_profile(&format!("{name}-after-{length}"));
+        }
+    }
+}
+
 /// **The packets of a one-seat decode step that acquire nothing** (`kernels::fences`, a diagnostic): eight decode steps
 /// past a 2,048-token prompt on the first card, the packets published and those that skipped their acquire.
 #[test]

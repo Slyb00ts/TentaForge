@@ -15143,9 +15143,10 @@ impl SpeculationTally {
         plain
     }
 
-    /// **What the gate's uncalibrated budget gave each seat of a round** (`raw[i]` for `seats[i]`): a drafting seat
-    /// given nothing for [`SEAT_LET_GO_ROUNDS`] gate rounds in a row is let go ([`Self::let_go`]); a seat given a draft
-    /// starts the count again.
+    /// **What the let-go reading of the gate gave each seat of a round** (`raw[i]` for `seats[i]`, the kindest prices
+    /// ([`let_go_budget`]) at or below the break-even row's first point and the gate's own above it, asked
+    /// only of a round with no prompt waiting): a drafting seat given nothing for [`SEAT_LET_GO_ROUNDS`] such rounds in a
+    /// row is let go ([`Self::let_go`]); a seat given a draft starts the count again.
     fn note_budgets(&self, seats: &[RequestSlotId], raw: &[usize]) -> Vec<RequestSlotId> {
         let mut let_go = Vec::new();
         let (Ok(mut rounds), Ok(mut gone), Ok(mut drafting)) = (
@@ -15177,11 +15178,42 @@ impl SpeculationTally {
         let_go
     }
 
+    /// **The let-go count of one gate round** ([`Self::note_budgets`] over `budget`), **left as it stands while prompts
+    /// wait for a round read kindly** (`kindly`, [`Self::let_go_reads_kindly`]: at or below the break-even row's first
+    /// point): the round is then priced for their delay, and plain rounds a burst's prefill brings about say nothing of
+    /// whether a seat pays at its load (the burst's first seats were let go at its prefill, and once most seats of a
+    /// round draft nothing the rest cannot carry a verify round either: a whole cell let go). Above the row's first point
+    /// every round counts, as before: there a seat the prefill lets go pays (Gemma 4 31B's `Q4_0` drafter proposes
+    /// nothing past eight seats on one R9700, and feeding it through a 24-client burst's prefill cost one cell in two 11
+    /// %). Returns the seats let go.
+    fn count_let_go(
+        &self,
+        seats: &[RequestSlotId],
+        kindly: bool,
+        budget: impl FnOnce() -> Vec<usize>,
+    ) -> Vec<RequestSlotId> {
+        if kindly && self.prompts_waiting.get() > 0 {
+            return Vec::new();
+        }
+        self.note_budgets(seats, &budget())
+    }
+
     /// **Whether `slot` was let go** ([`Self::note_budgets`]): it drafts nothing more in its request.
     fn let_go(&self, slot: RequestSlotId) -> bool {
         self.seats_let_go
             .try_borrow()
             .is_ok_and(|gone| gone.contains(&slot))
+    }
+
+    /// **Whether this round's let-go count reads the gate's kindest prices** ([`let_go_budget`]): its live seats are at
+    /// or below the first point of the backend's break-even row ([`DraftBreakEven`], read from the row, never a figure
+    /// of its own). Above it, and where the backend states no row, the count reads the gate's own uncalibrated prices.
+    fn let_go_reads_kindly(&self, seats: &[RequestSlotId]) -> bool {
+        let live = self.live.get().max(seats.len());
+        self.break_even
+            .get()
+            .and_then(|row| row.points.first().copied())
+            .is_some_and(|(first, _)| live <= first)
     }
 
     /// **The break-even rule over a round of `seats`** (2026-12-10, vLLM 0.34's batch-size schedule,
@@ -15448,7 +15480,9 @@ const TABLE_UNPRICED_PLAIN_MOST: u32 = 2;
 /// driver). A starting figure.
 const TABLE_PROBE_ROUNDS: u32 = 16;
 
-/// **Gate rounds in a row with no draft at uncalibrated prices after which a seat is let go**
+/// **Gate rounds in a row with no draft at the let-go reading's prices ([`SpeculationTally::let_go_reads_kindly`]) and no
+/// prompt waiting after which a seat
+/// is let go**
 /// ([`SpeculationTally::note_budgets`], 2026-12-09): it drafts nothing more in its request, no probe asks its drafter, and
 /// the backend stops feeding the drafter its rows after its own idle passes
 /// (`tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES`). vLLM's DSpark runs its drafter every step whatever the
@@ -15456,6 +15490,36 @@ const TABLE_PROBE_ROUNDS: u32 = 16;
 /// of the gate's own rounds at uncalibrated prices (a chained round is not one, so at 32 clients on one R9700 32 of them
 /// were about 75 steps, and the drafter was fed for a third of a 256-token answer before it let the seats go).
 const SEAT_LET_GO_ROUNDS: u32 = 8;
+
+/// **What the let-go count reads of a round** ([`SpeculationTally::note_budgets`]): the round gate's budget at the
+/// kindest of its prices, the margin of a gate on plain left out and the calibration only where it raises the verify
+/// round's worth (`calibration.max(1.0)`), so a seat is let go only where no reading of the measured prices would draft
+/// it. The caller asks it only of a round with no prompt waiting and at most the break-even row's first point of live
+/// seats (`round_gate`, [`SpeculationTally::let_go_reads_kindly`]), so no waiting prompt is counted here.
+/// Measured on Gemma 4 31B with its DFlash drafter on one R9700 (2026-12-10): eight seats verified at a calibration of
+/// 1.0 to 1.2, and the plain budget at a calibration of one let a whole cell's seats go in some starts.
+pub(crate) fn let_go_budget(
+    (rates, yields): (&[f64], &[f64]),
+    limit: usize,
+    most_rows: usize,
+    prices: &RoundPrices,
+    calibration: f64,
+) -> Vec<usize> {
+    let calibration = if calibration.is_finite() {
+        calibration.max(1.0)
+    } else {
+        1.0
+    };
+    round_draft_choice(
+        (rates, yields),
+        limit,
+        most_rows,
+        prices,
+        (true, 0),
+        calibration,
+    )
+    .0
+}
 
 /// **The decayed trials a measured acceptance has behind it before it can release a seat past the break-even**
 /// ([`SpeculationTally::hold_past_break_even`]): a seat's own and the pool's verifies (each accepted token one, each
@@ -31435,30 +31499,52 @@ impl ExecutorFlowRuntime {
                 }
             }
         }
-        // **A seat the gate gives no draft even at uncalibrated prices, round after round, is let go**
-        // ([`SpeculationTally::note_budgets`]): its drafter stops being fed its rows.
-        let raw_lengths = if remeasure {
-            None
-        } else {
-            Some(
-                round_draft_choice(
-                    (&rates, &yields),
-                    limit,
-                    widest.saturating_mul(calls),
-                    &prices,
-                    (tally.gate_drafting.get(), tally.prompts_waiting.get()),
-                    1.0,
-                )
-                .0,
-            )
-        };
+        // **A seat the gate gives no draft, round after round, is let go** ([`SpeculationTally::note_budgets`]): its
+        // drafter stops being fed its rows. **Never on a round with prompts waiting for it**: such a round is priced for
+        // the prompts' delay, which says nothing of whether a seat's drafts pay at its load (the 8-client cell of Gemma 4
+        // 31B on one R9700, 2026-12-10: the burst's first seats were let go during its prefill and a cell in three
+        // decoded at drafter off's level). **Both only at or below the break-even row's first point**
+        // ([`SpeculationTally::let_go_reads_kindly`]): there waiting rounds are not counted and the count reads the
+        // gate's kindest prices ([`let_go_budget`]); above it, and where no row is stated, every round counts at the
+        // gate's own uncalibrated prices, as before (the kind reading kept seats whose drafter proposes nothing fed: 32
+        // clients 4 to 12 % under, 24 clients one cell in two 11 % under).
         if !refreshing {
-            let let_go = tally.note_budgets(seats, raw_lengths.as_deref().unwrap_or(&lengths));
-            if !let_go.is_empty()
-                && let Ok(mut executor) = self.executor.try_borrow_mut()
-            {
-                for slot in let_go {
-                    executor.stop_drafting(slot);
+            let kindly = tally.let_go_reads_kindly(seats);
+            let let_go = tally.count_let_go(seats, kindly, || {
+                if remeasure {
+                    lengths.clone()
+                } else if !kindly {
+                    round_draft_choice(
+                        (&rates, &yields),
+                        limit,
+                        widest.saturating_mul(calls),
+                        &prices,
+                        (tally.gate_drafting.get(), tally.prompts_waiting.get()),
+                        1.0,
+                    )
+                    .0
+                } else {
+                    let_go_budget(
+                        (&rates, &yields),
+                        limit,
+                        widest.saturating_mul(calls),
+                        &prices,
+                        calibration,
+                    )
+                }
+            });
+            if !let_go.is_empty() {
+                if gate_trace() {
+                    eprintln!(
+                        "tenta gate let_go seats={} live={live} slots={:?}",
+                        seats.len(),
+                        let_go
+                    );
+                }
+                if let Ok(mut executor) = self.executor.try_borrow_mut() {
+                    for slot in let_go {
+                        executor.stop_drafting(slot);
+                    }
                 }
             }
         }
@@ -32119,6 +32205,128 @@ mod adaptive_draft_tests {
         }
         assert!(tally.let_go(seats[1]));
         assert_eq!(tally.counts().gate_let_go, 2, "a seat let go twice");
+    }
+
+    /// **No round with prompts waiting counts towards letting a seat go at or below the break-even row's first point**
+    /// ([`super::SpeculationTally::count_let_go`], read kindly), and above it every round counts, as before: two drafting
+    /// seats given nothing for three times the let-go count while six prompts wait are still drafting, and
+    /// are let go after [`super::SEAT_LET_GO_ROUNDS`] such rounds once nothing waits. Gemma 4 31B with its DFlash drafter
+    /// on one R9700 (2026-12-10): the 8-client burst's first seats were let go during its prefill, where the gate priced
+    /// the round for the waiting prompts' delay, and one cell in three decoded at drafter off's level.
+    ///
+    /// **Mutations.** Count every round (drop the `prompts_waiting` test in `count_let_go`): both seats are let go during
+    /// the prefill. Skip waiting rounds whatever `kindly` says: the seats above the row are never let go.
+    #[test]
+    fn a_round_with_prompts_waiting_lets_no_seat_go() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        let seats = [RequestSlotId::new(0), RequestSlotId::new(1)];
+        if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
+            drafting.extend(seats);
+        }
+        tally.prompts_waiting.set(6);
+        for _ in 0..3 * super::SEAT_LET_GO_ROUNDS {
+            assert!(tally.count_let_go(&seats, true, || vec![0, 0]).is_empty());
+        }
+        assert!(seats.iter().all(|slot| !tally.let_go(*slot)));
+        tally.prompts_waiting.set(0);
+        for _ in 1..super::SEAT_LET_GO_ROUNDS {
+            assert!(tally.count_let_go(&seats, true, || vec![0, 0]).is_empty());
+        }
+        assert_eq!(
+            tally.count_let_go(&seats, true, || vec![0, 0]),
+            seats.to_vec()
+        );
+        // above the break-even row's first point a waiting round counts, as it always did
+        let tally = super::SpeculationTally::default();
+        if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
+            drafting.extend(seats);
+        }
+        tally.prompts_waiting.set(6);
+        for _ in 1..super::SEAT_LET_GO_ROUNDS {
+            assert!(tally.count_let_go(&seats, false, || vec![0, 0]).is_empty());
+        }
+        assert_eq!(
+            tally.count_let_go(&seats, false, || vec![0, 0]),
+            seats.to_vec()
+        );
+    }
+
+    /// **The let-go count reads kindly only up to the break-even row's first point** (the row's, never a figure of its
+    /// own): with no row it never does; with AMD's one-card Gemma 4 row it does at the first point's live seats and not
+    /// one seat past it, and a round wider than the live count counts its own seats.
+    ///
+    /// **Mutations.** Compare with `<` (the first point's own load reads the gate's prices); read the last point.
+    #[test]
+    fn the_let_go_reads_kindly_only_up_to_the_break_even() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        let seats: Vec<RequestSlotId> = (0..12).map(RequestSlotId::new).collect();
+        tally.live.set(4);
+        assert!(!tally.let_go_reads_kindly(&seats[..4]), "no row");
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(8, 0.49), (12, 0.78)],
+        }));
+        assert!(tally.let_go_reads_kindly(&seats[..4]));
+        tally.live.set(8);
+        assert!(tally.let_go_reads_kindly(&seats[..8]));
+        tally.live.set(9);
+        assert!(!tally.let_go_reads_kindly(&seats[..8]));
+        tally.live.set(2);
+        assert!(!tally.let_go_reads_kindly(&seats[..12]));
+        assert!(tally.let_go_reads_kindly(&seats[..2]));
+    }
+
+    /// **The let-go budget drafts wherever any reading of the measured prices would** ([`super::let_go_budget`]), at the
+    /// prices the R9700's 8-client trace read:
+    /// - two seats at 0.36 behind six waiting prompts, a plain step of 37.55 ms and a verify round of 48.4 ms over 19.5
+    ///   drafted rows: the round gate steps plain (the prompts' delay, and the margin of a gate on plain), the let-go
+    ///   budget drafts;
+    /// - eight seats at 0.17, three drafts a seat at most, a plain step of 49.58 ms and a verify round of 60.5 ms: at a
+    ///   calibration of one the round steps plain, and the verify rounds measured 1.2 of what they were expected to
+    ///   serve, so the let-go budget drafts. A calibration under one leaves it at one.
+    ///
+    /// **Mutations.** The gate's own reading (its waiting prompts, its margin): the first case is plain. The calibration
+    /// left out: the second case is plain.
+    #[test]
+    fn the_let_go_budget_reads_the_kindest_prices() {
+        use tenta_schedule::planner::{RoundPrices, VerifyRoundPrice, round_draft_choice};
+        let burst = RoundPrices {
+            plain: 0.037_55,
+            verify: vec![VerifyRoundPrice {
+                calls: 1,
+                extra_rows: 19.5,
+                seconds: 0.048_4,
+                slope: Some(0.000_424),
+            }],
+        };
+        let rates = [0.36, 0.36];
+        let gate = round_draft_choice((&rates, &[]), 15, 64, &burst, (false, 6), 0.918).0;
+        assert_eq!(gate, vec![0, 0], "the burst's round no longer steps plain");
+        let budget = super::let_go_budget((&rates, &[]), 15, 64, &burst, 0.918);
+        assert!(budget.iter().all(|length| *length > 0), "{budget:?}");
+        let eight = RoundPrices {
+            plain: 0.049_58,
+            verify: vec![VerifyRoundPrice {
+                calls: 1,
+                extra_rows: 24.0,
+                seconds: 0.060_5,
+                slope: None,
+            }],
+        };
+        let rates = [0.17; 8];
+        let plain = round_draft_choice((&rates, &[]), 3, 64, &eight, (true, 0), 1.0).0;
+        assert_eq!(
+            plain,
+            vec![0; 8],
+            "the eight seats no longer step plain at one"
+        );
+        assert_eq!(
+            super::let_go_budget((&rates, &[]), 3, 64, &eight, 0.8),
+            plain
+        );
+        let budget = super::let_go_budget((&rates, &[]), 3, 64, &eight, 1.2);
+        assert!(budget.iter().all(|length| *length > 0), "{budget:?}");
     }
 
     /// **A seat held past the break-even is released once the measured acceptance pays at the live seats, and only
