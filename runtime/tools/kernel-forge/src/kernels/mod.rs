@@ -20,6 +20,7 @@ pub mod attention_wide_rows;
 pub mod chain_ids;
 pub mod copy_flat;
 pub mod delta_chunked;
+pub mod delta_split;
 pub mod delta_wmma;
 pub mod dense_fp8;
 pub mod dflash_conv;

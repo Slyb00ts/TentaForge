@@ -4135,8 +4135,10 @@ fn read_before_written(later: &[Dispatch], rows: u64, tile: u64) -> bool {
                 .any(|(_, value)| *value == address)
         };
         if rows_open && names(rows) {
-            let writes = matches!(dispatch.program, Program::DeltaWmma | Program::DeltaChunked)
-                && word(dispatch, 0) == rows
+            let writes = matches!(
+                dispatch.program,
+                Program::DeltaWmma | Program::DeltaChunked | Program::DeltaSplit
+            ) && word(dispatch, 0) == rows
                 && dispatch
                     .arguments
                     .iter()
@@ -6391,6 +6393,7 @@ fn weight_bytes(dispatch: &Dispatch) -> u64 {
         | Program::DeltaRuleF16
         | Program::DeltaChunked
         | Program::DeltaWmma
+        | Program::DeltaSplit
         | Program::AttentionWide
         | Program::AttentionWideInt4KeysFp8Values
         | Program::AttentionWideTiled
@@ -13493,6 +13496,17 @@ impl ScheduleEngine {
                 y_slice: 0,
             },
         ))
+    }
+
+    /// **The program a prompt's delta rule walks its chunks with**: the exact chunked form, or the one over split
+    /// bfloat16 halves where the model's plan names `delta-rule-product` (role 25, ADR-0050 amendment of 2026-12-10).
+    /// Both take the same arguments and grid, so a head split or a verify pass cuts either alike.
+    const fn chunked_delta_program(&self) -> Program {
+        if self.precision.config().delta_split {
+            Program::DeltaSplit
+        } else {
+            Program::DeltaChunked
+        }
     }
 
     fn gate_program(&self, program: Program) -> Program {
@@ -21537,7 +21551,7 @@ impl ScheduleEngine {
                     // a prompt goes through the chunked form, which touches the state once for a
                     // group of tokens; a continuation is one token and has nothing to group
                     program: if walks_a_sequence {
-                        Program::DeltaChunked
+                        self.chunked_delta_program()
                     } else {
                         self.gate_program(Program::DeltaRule)
                     },
@@ -21691,7 +21705,7 @@ impl ScheduleEngine {
                             let coefficients = (run.start * recurrence.value_heads * 4) as u64;
                             let own = Dispatch {
                                 barrier: true,
-                                program: Program::DeltaChunked,
+                                program: self.chunked_delta_program(),
                                 workgroups: (recurrence.value_heads * DELTA_CHUNKED_SPLIT) as u32,
                                 arguments: delta_arguments(
                                     work.recurrent_out.va() + (run.start * mine_width * 4) as u64,

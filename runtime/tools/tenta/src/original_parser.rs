@@ -285,6 +285,7 @@ where
                 drafter_split: None,
                 decode_activation: None,
                 activation_storage: None,
+                delta: None,
             },
             blend_recompute: 0.0f32,
             corpus: None,

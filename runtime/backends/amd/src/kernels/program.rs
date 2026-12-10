@@ -150,11 +150,12 @@ pub const MODULE_BYTES: u64 = 36_864;
 /// attention, router, sort and four stream programs (ADR-0068, schedule class 5) 262 in a hundred and forty-eight, and
 /// its recurrence's sigmoid output gate (two norms and the delta rule) 265 in a hundred and fifty, and its sparse
 /// attention's indexer (prep, scores and selection) 268 in a hundred and fifty-two, and the decode reader and the append
-/// of its cache (key blocks of seventeen rows) 271 in a hundred and fifty-four.
+/// of its cache (key blocks of seventeen rows) 271 in a hundred and fifty-four, and the prompt's delta rule over split
+/// bfloat16 halves (ADR-0050 amendment of 2026-12-10) 274 in a hundred and fifty-five.
 /// Allocation and
 /// placement both read this constant; [`load_every_program`] refuses a list that outgrows it rather
 /// than writing past its end.
-pub const CODE_BYTES: u64 = 154 * 65_536;
+pub const CODE_BYTES: u64 = 155 * 65_536;
 
 const _: () = assert!(
     MODULE_BYTES * Program::COUNT as u64 <= CODE_BYTES,
@@ -507,6 +508,9 @@ pub enum Program {
     /// The lossy W4A8 mode's gated delta rule of a prompt on the matrix unit (TF-P02-095 S17,
     /// default off).
     DeltaWmma,
+    /// The gated delta rule of a prompt on the matrix unit near single precision (ADR-0050 amendment of 2026-12-10,
+    /// plan role `delta-rule-product`, lossy): every product three bfloat16 products of its operands' two halves.
+    DeltaSplit,
     /// The attention of a model whose head is twice the width the narrow programs are built for.
     AttentionWide,
     AttentionWideIndexed,
@@ -921,7 +925,7 @@ pub enum Program {
 
 impl Program {
     /// How many programs there are. A forty-seventh joins [`Self::ALL`] or the count refuses to match.
-    pub const COUNT: usize = 273;
+    pub const COUNT: usize = 274;
 
     /// Every program, in the order their code objects sit in the shared buffer.
     ///
@@ -1025,6 +1029,7 @@ impl Program {
         Self::DeltaRuleF16,
         Self::DeltaChunked,
         Self::DeltaWmma,
+        Self::DeltaSplit,
         Self::AttentionWide,
         Self::AttentionWideIndexed,
         Self::AttentionWideInt4KeysFp8Values,
@@ -1341,6 +1346,7 @@ impl Program {
             Self::DeltaRuleF16 => "emit_delta_rule_f16",
             Self::DeltaChunked => "emit_delta_chunked",
             Self::DeltaWmma => "emit_delta_wmma",
+            Self::DeltaSplit => "emit_delta_split",
             Self::AttentionWide => "emit_attention_wide",
             Self::AttentionWideIndexed => "emit_attention_wide_indexed",
             Self::AttentionWideInt4KeysFp8Values => "emit_attention_wide_int4_keys_fp8_values",
@@ -1648,6 +1654,7 @@ impl Program {
             Self::DeltaRuleF16 => emitter.emit_delta_rule_f16(),
             Self::DeltaChunked => emitter.emit_delta_chunked(),
             Self::DeltaWmma => emitter.emit_delta_wmma(),
+            Self::DeltaSplit => emitter.emit_delta_split(),
             Self::AttentionWide => emitter.emit_attention_wide(),
             Self::AttentionWideIndexed => emitter.emit_attention_wide_indexed(),
             Self::AttentionWideInt4KeysFp8Values => {
@@ -1963,6 +1970,7 @@ impl Program {
             Self::DeltaRuleF16 => Some("delta_rule_f16_gfx1201_v1.s"),
             Self::DeltaChunked => Some("delta_chunked_gfx1201_v1.s"),
             Self::DeltaWmma => Some("delta_wmma_gfx1201_v1.s"),
+            Self::DeltaSplit => Some("delta_split_gfx1201_v1.s"),
             Self::AttentionWide => Some("attention_wide_gfx1201_v1.s"),
             Self::AttentionWideIndexed => Some("attention_wide_indexed_gfx1201_v1.s"),
             Self::AttentionWideInt4KeysFp8Values => Some("attention_wide_int4k_fp8v_gfx1201_v1.s"),
@@ -2287,6 +2295,7 @@ impl Program {
             Self::DeltaRuleF16 => 128,
             Self::DeltaChunked => 128,
             Self::DeltaWmma => 128,
+            Self::DeltaSplit => 256,
             Self::AttentionWide => 256,
             Self::AttentionWideIndexed => 256,
             Self::AttentionWideInt4KeysFp8Values => 256,
@@ -2577,6 +2586,8 @@ impl Program {
             Self::DeltaChunked => 18_560,
             // kernel-forge's delta_wmma::GROUP_SEGMENT
             Self::DeltaWmma => 50_432,
+            // kernel-forge's delta_split::GROUP_SEGMENT
+            Self::DeltaSplit => 65_280,
             Self::AttentionWide => 8_320,
             Self::AttentionWideIndexed => 8_320,
             Self::AttentionWideInt4KeysFp8Values => 8_320,
@@ -3124,7 +3135,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 94] = [
+        const MIXED_ONLY: [(&str, &str); 95] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -3446,6 +3457,10 @@ mod tests {
             (
                 "DeltaWmma",
                 "the lossy W4A8 mode's delta rule on the matrix unit (TF-P02-095 S17, default off)",
+            ),
+            (
+                "DeltaSplit",
+                "the prompt's delta rule on the matrix unit over split bfloat16 halves (plan role delta-rule-product)",
             ),
             ("DeltaRule", "the single-step delta rule"),
             (

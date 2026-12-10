@@ -21,6 +21,7 @@ pub mod qwen;
 pub mod qwen3;
 pub mod qwen35;
 pub mod qwen4_exp;
+pub mod qwen4_exp_gguf;
 pub mod qwen4_exp_stream;
 pub mod safetensors;
 pub mod vits;

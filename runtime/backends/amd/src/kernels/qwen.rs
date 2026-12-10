@@ -30,7 +30,10 @@ use super::program::{Dispatch, KERNARG_BLOCK, MAX_DISPATCHES, Program};
 ///
 /// **This list is a debt, not a design.** That a dedicated example exists for each of these is
 /// a claim nobody has checked program by program; `TF-P02-055` carries it as a question.
-pub const COMPARED_ELSEWHERE: [&str; 205] = [
+pub const COMPARED_ELSEWHERE: [&str; 206] = [
+    // the prompt's delta rule over split bfloat16 halves (ADR-0050 amendment of 2026-12-10), held by
+    // `kernels::delta_split_device_tests` against a binary64 walk of the recurrence
+    "DeltaSplit",
     // the qwen4exp cache's decode reader and append (ADR-0068 §9), held by `kernels::qwen4_attention_device_tests`
     "AttentionWideIndexed",
     "KvAppendBatched512Indexed",
@@ -696,6 +699,11 @@ pub const DELTA_CHUNKED_SPLIT: usize = 2;
 /// Workgroups the W4A8 mode's delta rule on the matrix unit cuts a value head into (TF-P02-095
 /// S17), `kernel-forge`'s `delta_wmma::SLICES`.
 pub const DELTA_WMMA_SLICES: usize = 4;
+/// Workgroups the delta rule over split bfloat16 halves cuts a value head into (ADR-0050 amendment
+/// of 2026-12-10), `kernel-forge`'s `delta_split::SLICES`: the chunked form's, so either program
+/// takes the other's dispatch.
+pub const DELTA_SPLIT_SLICES: usize = 2;
+const _: () = assert!(DELTA_SPLIT_SLICES == DELTA_CHUNKED_SPLIT);
 
 /// **The row fold: one dispatch of a per-row stage over every row of a batched step.**
 ///

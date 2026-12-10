@@ -90,6 +90,9 @@ pub(crate) fn capability_rows() -> Vec<Row> {
         // runs its own product on the dense engine of a model whole on its card, and only that load answers it
         // (`answer_lone_decode_row`); its one spelling, `NATIVE` with no parameter, is the crate's admission rule
         Row::native(role::LONE_DECODE_ROW),
+        // `delta-rule-product` (role 25, ADR-0050 amendment of 2026-12-10): a prompt's delta rule over split bfloat16
+        // halves, answered by the loads whose engine walks a recurrence (`answer_delta_split`)
+        Row::native(role::DELTA_RULE_PRODUCT),
     ]
 }
 
@@ -439,6 +442,7 @@ pub(crate) fn resolve_plan(
         exchange,
         // naming the role is asking it: its one spelling is `tenta-device`'s admission rule
         lone_decode_row: named(role::LONE_DECODE_ROW).is_some(),
+        delta_split: named(role::DELTA_RULE_PRODUCT).is_some(),
     };
     // **The answer to each entry**: what this backend will compute, before the engines decide the
     // parts they decide (the weights streaming, a drafter attaching).
@@ -830,6 +834,39 @@ pub(crate) fn answer_lone_decode_row(
     Ok(())
 }
 
+/// **Whether a load runs a prompt's delta rule over split bfloat16 halves** (role 25, ADR-0050 amendment of 2026-12-10):
+/// the mixed engine (schedule classes 1 and 5) of a model whose shape declares a recurrence, on any placement, since the
+/// program takes the exact form's arguments and grid.
+pub(crate) const fn delta_split_runs(schedule_class: u32, recurrent: bool) -> bool {
+    matches!(schedule_class, 1 | 5) && recurrent
+}
+
+/// **The answer to role 25 of a load that does not run it** ([`delta_split_runs`]): a REQUIRED entry is refused by name;
+/// a PREFERRED one is dropped from the model's precision, unechoed. A load that runs it keeps what the plan named.
+///
+/// # Errors
+///
+/// The plan requires the role of a load that does not run it.
+pub(crate) fn answer_delta_split(
+    plan: &[Role],
+    runs: bool,
+    precision: &mut ModelPrecision,
+) -> Result<(), String> {
+    if runs {
+        return Ok(());
+    }
+    if plan
+        .iter()
+        .any(|entry| entry.role == role::DELTA_RULE_PRODUCT && entry.requirement == Role::REQUIRED)
+    {
+        return Err("the plan requires delta-rule-product, which only a model whose layers walk a recurrence runs \
+                    (ADR-0050 amendment of 2026-12-10)"
+            .to_owned());
+    }
+    precision.delta_split = false;
+    Ok(())
+}
+
 /// **A sealed model's effective plan** (ADR-0050, `get_precision_plan`): one entry per capability
 /// row, in order, each with the requirement `plan` asked (zero for a role it did not name), the
 /// encoding and parameters the model's engines compute, and the reason where they differ from the
@@ -851,6 +888,8 @@ pub(crate) fn effective_plan(report: &ModelReport, plan: &[Role]) -> Vec<Role> {
         .filter(|row| row.role != role::KV_DISK_STORE || report.kv_disk_store.is_some())
         // a lone decode row's order is answered only where the plan named it (role 23)
         .filter(|row| row.role != role::LONE_DECODE_ROW || precision.lone_decode_row)
+        // the split delta rule is answered only where the plan named it and the load runs it (role 25)
+        .filter(|row| row.role != role::DELTA_RULE_PRODUCT || precision.delta_split)
         .map(|row| {
             let asked = plan.iter().find(|entry| entry.role == row.role).copied();
             let base = asked.unwrap_or(Role {
@@ -1422,6 +1461,57 @@ mod tests {
             Ok(())
         );
         assert!(!dropped.lone_decode_row);
+        assert!(entry(dropped, &[preferred]).is_none());
+    }
+
+    /// **The split delta rule is listed, honoured and echoed where named and run** (role 25, ADR-0050 amendment of
+    /// 2026-12-10): the plan's entry reaches the model's precision, which the mixed engine reads at its cut; a load whose
+    /// engine walks no recurrence refuses a REQUIRED entry and drops a PREFERRED one, unechoed.
+    ///
+    /// **Mutation caught:** the row left out, the flag not set from the entry, the class rule widened to the dense or the
+    /// routed engine.
+    #[test]
+    fn the_split_delta_rule_is_listed_honoured_and_echoed_where_run() {
+        let split = request(role::DELTA_RULE_PRODUCT, Role::REQUIRED, Role::NATIVE);
+        let (planned, answers) = resolve_plan(&[split], None).expect("resolved");
+        assert!(planned.delta_split);
+        assert!(answers[0].honoured());
+        assert!(!resolve_plan(&[], None).expect("resolved").0.delta_split);
+        let precision = ModelPrecision::resolve(planned).expect("the precision");
+        assert!(precision.delta_split);
+        let entry = |precision: ModelPrecision, plan: &[Role]| {
+            let report = ModelReport::of(precision, &[(None, None)], CacheStreams::HALF, 256);
+            effective_plan(&report, plan)
+                .into_iter()
+                .find(|entry| entry.role == role::DELTA_RULE_PRODUCT)
+        };
+        assert!(entry(ModelPrecision::EXACT, &[]).is_none());
+        assert_eq!(
+            entry(precision, &[split]).expect("the entry").reason,
+            Role::REASON_HONOURED
+        );
+        assert!(delta_split_runs(1, true) && delta_split_runs(5, true));
+        // Gemma 4 is the mixed engine's too, and walks no recurrence
+        assert!(!delta_split_runs(
+            tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS,
+            false
+        ));
+        for class in [0, 2, 3, 4] {
+            assert!(!delta_split_runs(class, true), "class {class}");
+        }
+        let mut kept = precision;
+        assert_eq!(answer_delta_split(&[split], true, &mut kept), Ok(()));
+        assert!(kept.delta_split);
+        assert!(answer_delta_split(&[split], false, &mut precision.clone()).is_err());
+        let preferred = request(role::DELTA_RULE_PRODUCT, Role::PREFERRED, Role::NATIVE);
+        let mut dropped =
+            ModelPrecision::resolve(resolve_plan(&[preferred], None).expect("resolved").0)
+                .expect("the precision");
+        assert_eq!(
+            answer_delta_split(&[preferred], false, &mut dropped),
+            Ok(())
+        );
+        assert!(!dropped.delta_split);
         assert!(entry(dropped, &[preferred]).is_none());
     }
 

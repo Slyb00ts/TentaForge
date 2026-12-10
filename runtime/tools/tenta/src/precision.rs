@@ -172,6 +172,8 @@ pub(crate) struct Options {
     pub(crate) decode_activation: Option<DecodeActivationFormat>,
     /// `--activation-storage`: a graph model's alone ([`graph_plan`]); no decoder reads it.
     pub(crate) activation_storage: Option<ActivationStorage>,
+    /// `--delta-precision`: `Some(true)` is written `bf16x3`, `Some(false)` `exact`.
+    pub(crate) delta: Option<bool>,
 }
 
 impl Options {
@@ -189,6 +191,7 @@ impl Options {
             || self.drafter_split.is_some()
             || self.decode_activation.is_some()
             || self.activation_storage.is_some()
+            || self.delta.is_some()
     }
 
     /// Reads one option's value into this set, refusing a value it does not know and an option
@@ -283,6 +286,16 @@ impl Options {
                     _ => return Err(unknown("exact, f16, f32")),
                 });
             }
+            "--delta-precision" => {
+                if self.delta.is_some() {
+                    return Err(twice());
+                }
+                self.delta = Some(match value {
+                    "exact" => false,
+                    "bf16x3" => true,
+                    _ => return Err(unknown("exact, bf16x3")),
+                });
+            }
             "--drafter-split" => {
                 if self.drafter_split.is_some() {
                     return Err(twice());
@@ -372,6 +385,10 @@ pub(crate) struct Resolved {
     /// Where a tensor group's drafter computes when an option named it (`--drafter-split`): `Some(true)` split over the
     /// group's cards, `Some(false)` on its one card; `None` is the backend's own (AMD: the split where it applies).
     pub(crate) drafter_split: Option<bool>,
+    /// **The prompt's delta rule an option named** (`--delta-precision`, role 25 `delta-rule-product`, ADR-0050
+    /// amendment of 2026-12-10): `Some(true)` the split bfloat16 halves on the matrix unit (`bf16x3`, a REQUIRED entry),
+    /// `Some(false)` the exact chunked form (`exact`, no entry); `None` is the backend's own ([`delta_split_entry`]).
+    pub(crate) delta_split: Option<bool>,
     /// A step or verify pass's MXFP4 products' activations when an option named them; `None` is the backend's own.
     pub(crate) decode_activation: Option<DecodeActivationFormat>,
     /// **Whether an FP8 prompt narrows the weights' products alone** (a model class's own lineage, Gemma 4 31B on AMD,
@@ -391,6 +408,7 @@ impl Resolved {
         exchange: None,
         accumulate: None,
         drafter_split: None,
+        delta_split: None,
         decode_activation: None,
         prompt_products_only: false,
     };
@@ -547,6 +565,39 @@ pub(crate) fn integer_decode_entry(resolved: &Resolved, plan: &[Role]) -> Option
 pub(crate) fn lone_decode_row_entry(resolved: &Resolved) -> Option<Role> {
     (resolved.decode != (Decode::Exact, Chooser::Option))
         .then(|| Role::request(role::LONE_DECODE_ROW, Role::PREFERRED, Role::NATIVE, [0; 4]))
+}
+
+/// **The default `delta-rule-product` entry** (role 25, ADR-0050 amendment of 2026-12-10): PREFERRED and `NATIVE`, so a
+/// recurrent model's prompt walks its delta rule over split bfloat16 halves on the matrix unit, unless the operator
+/// wrote a delta rule (`--delta-precision`: `bf16x3` is already a REQUIRED entry of the plan, `exact` asks none) or the
+/// exact prompt (`--prompt-precision exact` or `--precision exact`). The caller asks it only for a backend that runs the
+/// split rule by default, and inserts the answer in role order; a load whose engine walks no recurrence drops it unechoed.
+#[must_use]
+pub(crate) fn delta_split_entry(resolved: &Resolved) -> Option<Role> {
+    (resolved.delta_split.is_none() && resolved.prompt != (Prompt::Exact, Chooser::Option)).then(
+        || {
+            Role::request(
+                role::DELTA_RULE_PRODUCT,
+                Role::PREFERRED,
+                Role::NATIVE,
+                [0; 4],
+            )
+        },
+    )
+}
+
+/// **The `delta_rule=` word of a run's precision line**: `bf16x3` where the plan asks the split delta rule, `exact`
+/// where it does not.
+#[must_use]
+pub(crate) fn delta_rule_word(plan: &[Role]) -> &'static str {
+    if plan
+        .iter()
+        .any(|entry| entry.role == role::DELTA_RULE_PRODUCT)
+    {
+        "bf16x3"
+    } else {
+        "exact"
+    }
 }
 
 /// **The `lone_decode_row=` word of a run's precision line**: `vector` where the plan asks a lone decode row in the
@@ -727,6 +778,16 @@ pub(crate) fn plan_of(
             Role::PREFERRED,
             Role::NATIVE,
             [u64::from(split), 0, 0, 0],
+        ));
+    }
+    // **The prompt's delta rule over split bfloat16 halves** (ADR-0050 amendment of 2026-12-10): the operator's word,
+    // required, so a backend or a model that does not compute it refuses it by name
+    if resolved.delta_split == Some(true) {
+        plan.push(Role::request(
+            role::DELTA_RULE_PRODUCT,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [0; 4],
         ));
     }
     plan
@@ -1494,6 +1555,7 @@ fn declared_of(lineage: &PrecisionLineage) -> Resolved {
         exchange: None,
         accumulate: None,
         drafter_split: None,
+        delta_split: None,
         decode_activation: None,
         prompt_products_only: false,
     }
@@ -1626,6 +1688,7 @@ pub(crate) fn resolve(
             exchange: None,
             accumulate: None,
             drafter_split: None,
+            delta_split: None,
             decode_activation: None,
             prompt_products_only: false,
         },
@@ -1641,6 +1704,7 @@ pub(crate) fn resolve(
             exchange: None,
             accumulate: None,
             drafter_split: None,
+            delta_split: None,
             decode_activation: None,
             prompt_products_only: false,
         },
@@ -1653,6 +1717,7 @@ pub(crate) fn resolve(
             exchange: None,
             accumulate: None,
             drafter_split: None,
+            delta_split: None,
             decode_activation: None,
             prompt_products_only: false,
         },
@@ -1690,6 +1755,7 @@ pub(crate) fn resolve(
     if options.drafter_split.is_some() {
         resolved.drafter_split = options.drafter_split;
     }
+    resolved.delta_split = options.delta;
     resolved.decode_activation = options.decode_activation;
     if resolved.exchange.is_some() && resolved.decode.0 == Decode::Fp8Exchange {
         return Err(
@@ -4198,6 +4264,7 @@ mod tests {
                 drafter_split: None,
                 decode_activation: None,
                 activation_storage: None,
+                delta: None,
             }
         );
         assert!(all.any());
@@ -4623,6 +4690,60 @@ mod tests {
         }
         assert!(options(&[("--drafter-split", "both")]).is_err());
         assert!(options(&[("--drafter-split", "group"), ("--drafter-split", "group")]).is_err());
+    }
+
+    /// **`--delta-precision bf16x3` is a required `delta-rule-product` entry** (ADR-0050 amendment of 2026-12-10): the
+    /// operator's word, last in role order; `exact` and nothing written name no entry, and a third word is refused.
+    #[test]
+    fn the_split_delta_rule_is_a_required_entry() {
+        let of = |words: &[(&str, &str)]| {
+            plan_of(
+                &resolve(&options(words).expect("parsed"), &[], true, false).expect("resolved"),
+                EXACT_PASS,
+                false,
+                false,
+            )
+        };
+        let named = |plan: &[Role]| {
+            plan.iter()
+                .find(|entry| entry.role == role::DELTA_RULE_PRODUCT)
+                .map(|entry| (entry.requirement, entry.encoding, entry.parameters))
+        };
+        assert_eq!(named(&of(&[])), None);
+        assert_eq!(named(&of(&[("--delta-precision", "exact")])), None);
+        let plan = of(&[("--delta-precision", "bf16x3")]);
+        assert_eq!(named(&plan), Some((Role::REQUIRED, Role::NATIVE, [0; 4])));
+        assert!(plan.windows(2).all(|pair| pair[0].role < pair[1].role));
+        assert!(options(&[("--delta-precision", "bf16")]).is_err());
+        // **the default** (the coordinator's word on the owner's bars, 2026-12-10): PREFERRED where nothing is written,
+        // none under a written delta rule or the exact prompt
+        let entry = |words: &[(&str, &str)]| {
+            delta_split_entry(
+                &resolve(&options(words).expect("parsed"), &[], true, false).expect("resolved"),
+            )
+            .map(|entry| (entry.role, entry.requirement, entry.encoding))
+        };
+        assert_eq!(
+            entry(&[]),
+            Some((role::DELTA_RULE_PRODUCT, Role::PREFERRED, Role::NATIVE))
+        );
+        for words in [
+            &[("--delta-precision", "exact")][..],
+            &[("--delta-precision", "bf16x3")],
+            &[("--prompt-precision", "exact")],
+            &[("--precision", "exact")],
+        ] {
+            assert_eq!(entry(words), None, "{words:?}");
+        }
+        assert!(
+            resolve(
+                &options(&[("--delta-precision", "bf16x3")]).expect("parsed"),
+                &[],
+                false,
+                false
+            )
+            .is_err()
+        );
     }
 
     /// **The effective prompt names the integer product** (owner decision of 2026-11-06, the CPU hybrid decoder): a backend that answers the prompt activation in `Q8` blocks is reported as `q8`,

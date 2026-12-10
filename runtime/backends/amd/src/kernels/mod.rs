@@ -85,6 +85,8 @@ mod argmax_pick_device_tests;
 #[cfg(test)]
 mod attention_spread_device_tests;
 pub(crate) mod deep_store;
+#[cfg(all(test, feature = "amd"))]
+mod delta_split_device_tests;
 #[cfg(test)]
 mod delta_state_f16_device_tests;
 #[cfg(test)]

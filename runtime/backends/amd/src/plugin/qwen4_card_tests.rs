@@ -11,7 +11,9 @@ use std::rc::Rc;
 use super::executor;
 use super::vision_card_tests::{Host, Resident, argmax};
 use tenta_device::plugin::hosting::TrustedModelTransport;
-use tenta_device::plugin::repr::{BatchedStepRepr, PrefillChunkInput, SideRowKey};
+use tenta_device::plugin::repr::{
+    BatchedStepRepr, PrecisionRoleRepr, PrefillChunkInput, SideRowKey, precision_role,
+};
 use tenta_pool_runtime::side_rows::NgramSideRows;
 use tenta_serving::model::{AdmittedModel, ModelAdmissionBody};
 use tenta_serving::ports::{PromptEncoder, PromptText};
@@ -57,7 +59,8 @@ struct Loaded {
     prompts: Vec<Vec<u32>>,
 }
 
-fn load() -> Option<Loaded> {
+/// The model loaded under `plan` (`None` loads with no plan: the exact delta rule).
+fn load(plan: Option<Vec<PrecisionRoleRepr>>) -> Option<Loaded> {
     let file = std::path::PathBuf::from(tenta_test_models::path(
         "qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
     ));
@@ -80,6 +83,7 @@ fn load() -> Option<Loaded> {
         .expect("the side rows' reader")
         .expect("a qwen4exp step reads side rows");
     let mut host = Host::open();
+    host.plan = plan;
     let text = host.load_spanning(
         produced.manifest(),
         &snapshot,
@@ -229,7 +233,7 @@ impl Loaded {
 fn qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
     let _lock = executor::plugin_lock();
     executor::reset();
-    let Some(mut loaded) = load() else {
+    let Some(mut loaded) = load(None) else {
         return;
     };
     let lengths: Vec<usize> = loaded.prompts.iter().map(Vec::len).collect();
@@ -304,4 +308,186 @@ fn qwen4_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
     }
     drop(loaded);
     executor::reset();
+}
+
+/// Greedy picks a prompt makes on the card before the oracle checks them.
+const ORACLE_PICKS: usize = 16;
+
+/// Prompts of [`QUESTIONS`] the oracle check runs.
+const ORACLE_PROMPTS: usize = 2;
+
+/// `log softmax` of a row, in `f64`.
+fn log_softmax(row: &[f32]) -> Vec<f64> {
+    let peak = row
+        .iter()
+        .fold(f64::NEG_INFINITY, |peak, value| peak.max(f64::from(*value)));
+    let sum: f64 = row
+        .iter()
+        .map(|value| (f64::from(*value) - peak).exp())
+        .sum();
+    row.iter()
+        .map(|value| f64::from(*value) - peak - sum.ln())
+        .collect()
+}
+
+/// **Every greedy pick Qwen4-35B-A3B makes on the card is the CPU oracle's, or a near tie of it** (the AMD twin of the
+/// Apple GPU's `qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program`).
+///
+/// [`ORACLE_PROMPTS`] chat prompts are prefilled alone and stepped [`ORACLE_PICKS`] greedy picks on the card, every row
+/// kept, on both of the prompt's delta rules: the exact one and the split `bf16` one of plan role 25 (ADR-0050 amendment
+/// of 2026-12-10), each held to the rule on its own tokens. The card is then let go and `tenta_reference::qwen4_exp::teacher_forced` runs over the same file
+/// (`tenta_reference::qwen4_exp_gguf::Qwen4ExpGgufStore`: every weight the card reads, dequantized exactly, the activations
+/// `f32`), teacher-forced on the card's own tokens. **The rule**: each pick is the oracle's argmax at its position, or a
+/// near tie of it: the oracle's margin of its own pick over the card's is within twice that row's largest logit
+/// difference (a routed model's rows move by a router's near tie, an expert of the eight swapped where the oracle's two
+/// candidates lie within the rounding); at most one pick in eight is a near tie, each prompt's first pick is the
+/// oracle's, and the mean KL divergence of the card's rows from the oracle's is under 0.05. Every pick's KL, margin and
+/// largest difference are printed, then the agreement count and the mean KL.
+///
+/// **Mutation caught:** a kernel that answers another number than the definition (a value head read in the wrong
+/// order, a norm's gain taken as `w` where it is `1 + w`, a router's top-k not renormalised, a side row of the wrong
+/// n-gram), which a bits-alone-and-in-a-batch test cannot see.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock; the f32 oracle runs \
+            on the host for about ten minutes"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_greedy_picks_are_the_oracles() {
+    let _lock = executor::plugin_lock();
+    // ---- the card: the exact delta rule, then the split one (role 25, ADR-0050 amendment of 2026-12-10) ----------
+    let split = PrecisionRoleRepr::request(
+        precision_role::DELTA_RULE_PRODUCT,
+        PrecisionRoleRepr::REQUIRED,
+        PrecisionRoleRepr::NATIVE,
+        [0; 4],
+    );
+    let mut roads = Vec::with_capacity(2 * ORACLE_PROMPTS);
+    let mut prompts = Vec::with_capacity(2 * ORACLE_PROMPTS);
+    let mut card_rows: Vec<Vec<Vec<f32>>> = Vec::with_capacity(2 * ORACLE_PROMPTS);
+    let mut picks: Vec<Vec<u32>> = Vec::with_capacity(2 * ORACLE_PROMPTS);
+    for (road, plan) in [("exact", None), ("split", Some(vec![split]))] {
+        executor::reset();
+        let Some(mut loaded) = load(plan) else {
+            return;
+        };
+        for slot in 0..ORACLE_PROMPTS {
+            let prompt = loaded.prompts[slot].clone();
+            let mut rows = Vec::with_capacity(ORACLE_PICKS);
+            let mut tokens = Vec::with_capacity(ORACLE_PICKS);
+            let row = loaded
+                .prompts_packed(&[slot])
+                .into_iter()
+                .next()
+                .expect("a row");
+            tokens.push(argmax(&row));
+            rows.push(row);
+            for step in 1..ORACLE_PICKS {
+                let token = tokens[step - 1];
+                let row = loaded
+                    .steps(&[(slot, token, (prompt.len() + step - 1) as u64)])
+                    .into_iter()
+                    .next()
+                    .expect("a row");
+                tokens.push(argmax(&row));
+                rows.push(row);
+            }
+            assert!(
+                rows.iter().flatten().all(|value| value.is_finite()),
+                "rows of numbers"
+            );
+            println!(
+                "qwen4 oracle check: {road} prompt {slot} of {} tokens, card picks {tokens:?}",
+                prompt.len()
+            );
+            roads.push(road);
+            prompts.push(prompt);
+            card_rows.push(rows);
+            picks.push(tokens);
+        }
+        drop(loaded);
+        executor::reset();
+    }
+    // ---- the oracle, teacher-forced on the card's tokens -----------------------------------------
+    let store = tenta_reference::qwen4_exp_gguf::Qwen4ExpGgufStore::open(tenta_test_models::path(
+        "qwen4-35b-a3b-gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
+    ))
+    .expect("the oracle's store");
+    let sequences: Vec<Vec<u32>> = prompts
+        .iter()
+        .zip(&picks)
+        .map(|(prompt, tokens)| {
+            let mut sequence = prompt.clone();
+            sequence.extend_from_slice(&tokens[..ORACLE_PICKS - 1]);
+            sequence
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let oracle = tenta_reference::qwen4_exp::teacher_forced(
+        store.config(),
+        &store,
+        &sequences,
+        &mut |layer| {
+            println!(
+                "oracle layer {layer} at {:.0} s",
+                started.elapsed().as_secs_f64()
+            );
+        },
+    )
+    .expect("the oracle");
+    // ---- the rule ------------------------------------------------------------------------------
+    for road in ["exact", "split"] {
+        let (mut agree, mut kl_sum, mut total) = (0_usize, 0.0_f64, 0_usize);
+        for (slot, ((prompt, rows), tokens)) in
+            prompts.iter().zip(&card_rows).zip(&picks).enumerate()
+        {
+            if roads[slot] != road {
+                continue;
+            }
+            for (step, (row, picked)) in rows.iter().zip(tokens).enumerate() {
+                let want = &oracle[slot][prompt.len() - 1 + step];
+                let peak = want
+                    .iter()
+                    .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+                let worst = row
+                    .iter()
+                    .zip(want)
+                    .fold(0.0_f32, |worst, (got, want)| worst.max((got - want).abs()));
+                let oracle_pick = argmax(want);
+                let margin = want[oracle_pick as usize] - want[*picked as usize];
+                let (own, theirs) = (log_softmax(row), log_softmax(want));
+                let kl: f64 = theirs
+                    .iter()
+                    .zip(&own)
+                    .map(|(o, c)| o.exp() * (o - c))
+                    .sum();
+                kl_sum += kl;
+                total += 1;
+                println!(
+                    "{road} prompt {slot} step {step}: card {picked} oracle {oracle_pick} (the oracle's margin over the card's \
+                 pick {margin:.4}), worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
+                );
+                if oracle_pick == *picked {
+                    agree += 1;
+                } else {
+                    assert!(
+                        step > 0,
+                        "prompt {slot}: the first pick {picked} is not the oracle's {oracle_pick}"
+                    );
+                    assert!(
+                        margin <= 2.0 * worst,
+                        "prompt {slot} step {step}: the card's pick {picked} is no near tie of the oracle's {oracle_pick}"
+                    );
+                }
+            }
+        }
+        let mean_kl = kl_sum / total as f64;
+        println!(
+            "qwen4 oracle check: {road} {agree} of {total} picks the oracle's, mean KL {mean_kl:.5}"
+        );
+        assert!(
+            8 * agree >= 7 * total,
+            "{} near ties in {total} picks",
+            total - agree
+        );
+        assert!(mean_kl < 0.05, "{road}: mean KL {mean_kl}");
+    }
 }

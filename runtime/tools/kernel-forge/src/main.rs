@@ -617,6 +617,7 @@ fn source(kernel: &str) -> Option<(String, &'static str)> {
             "delta_chunked_gfx1201_v1.s",
         ),
         "delta-wmma" => (kernels::delta_wmma::write(), "delta_wmma_gfx1201_v1.s"),
+        "delta-split" => (kernels::delta_split::write(), "delta_split_gfx1201_v1.s"),
         "argmax" => (kernels::argmax::write(), "f32_argmax_gfx1201_v1.s"),
         "argmax-pick" => (
             kernels::argmax::write_pick(),
@@ -1575,6 +1576,7 @@ const EVERY: &[(&str, &str)] = &[
     ("embed-gather-q6", "embed_gather_q6"),
     ("delta-chunked", "delta_chunked"),
     ("delta-wmma", "delta_wmma"),
+    ("delta-split", "delta_split"),
     ("argmax", "argmax"),
     ("argmax-pick", "argmax_pick"),
     ("chain-ids", "chain_ids"),
@@ -4806,6 +4808,11 @@ fn host_constants() -> Vec<HostConstant> {
             generated: kernels::delta_wmma::SLICES as u64,
             host: "backends/amd/src/kernels/qwen.rs",
             constant: "DELTA_WMMA_SLICES",
+        },
+        HostConstant {
+            generated: kernels::delta_split::SLICES as u64,
+            host: "backends/amd/src/kernels/qwen.rs",
+            constant: "DELTA_SPLIT_SLICES",
         },
         HostConstant {
             generated: kernels::recurrence::TILE as u64,

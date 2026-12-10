@@ -700,6 +700,7 @@ fn decode_row(
         | ReferenceQuantization::Bf16
         | ReferenceQuantization::Mxfp4
         | ReferenceQuantization::Q4_0
+        | ReferenceQuantization::Iq4Nl
         | ReferenceQuantization::I8
         | ReferenceQuantization::I64 => {
             return Err(ReferenceError::InvalidQuantizedRowElements(row.len()));
@@ -748,6 +749,7 @@ fn decode_row(
         | ReferenceQuantization::Bf16
         | ReferenceQuantization::Mxfp4
         | ReferenceQuantization::Q4_0
+        | ReferenceQuantization::Iq4Nl
         | ReferenceQuantization::I8
         | ReferenceQuantization::I64 => {}
         ReferenceQuantization::Q6K => {

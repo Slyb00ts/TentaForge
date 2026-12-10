@@ -34598,6 +34598,49 @@ fn the_lone_decode_row_role_is_one_spelling() {
     }
 }
 
+/// **`delta-rule-product` is role 25, spelled one way** (ADR-0050 amendment of 2026-12-10): `NATIVE` with no parameter,
+/// asked preferred or required; another encoding or any parameter is refused on both sides (`admit_precision_plan`), and
+/// the role is named and listed last.
+///
+/// **Mutation.** Admit another encoding or a parameter, or drop the role from the known list or its name: this fails.
+#[test]
+fn the_delta_rule_product_role_is_one_spelling() {
+    use crate::plugin::repr::{PrecisionRoleRepr, admit_precision_plan, precision_role};
+    let entry = |requirement, encoding, parameters: [u64; 4]| PrecisionRoleRepr {
+        struct_size: std::mem::size_of::<PrecisionRoleRepr>(),
+        role: precision_role::DELTA_RULE_PRODUCT,
+        requirement,
+        encoding,
+        reason: 0,
+        parameters,
+    };
+    assert_eq!(precision_role::DELTA_RULE_PRODUCT, 25);
+    assert_eq!(precision_role::name(25), Some("delta-rule-product"));
+    assert_eq!(precision_role::KNOWN.last(), Some(&25));
+    assert_eq!(precision_role::KNOWN.len(), 25);
+    assert_eq!(precision_role::meaningful_parameters(25), Some(0));
+    for function in [
+        GroupFunction::SetPrecisionPlan,
+        GroupFunction::PlanWorkingSetBytes,
+    ] {
+        for requirement in [PrecisionRoleRepr::PREFERRED, PrecisionRoleRepr::REQUIRED] {
+            assert!(
+                admit_precision_plan(
+                    &[entry(requirement, PrecisionRoleRepr::NATIVE, [0; 4])],
+                    function
+                )
+                .is_ok()
+            );
+            for refused in [
+                entry(requirement, 0, [0; 4]),
+                entry(requirement, PrecisionRoleRepr::NATIVE, [1, 0, 0, 0]),
+            ] {
+                assert!(admit_precision_plan(&[refused], function).is_err());
+            }
+        }
+    }
+}
+
 /// **`drafter-lane` is role 24, spelled one way** (ADR-0050 amendment of 2026-12-08): `NATIVE` with the drafter's
 /// layers in `parameters[0]`, never zero, asked preferred or required; another encoding, a zero count or a stray second
 /// parameter is refused on both sides (`admit_precision_plan`), and the role is named and listed last.
@@ -34617,8 +34660,7 @@ fn the_drafter_lane_role_is_one_spelling() {
     };
     assert_eq!(precision_role::DRAFTER_LANE, 24);
     assert_eq!(precision_role::name(24), Some("drafter-lane"));
-    assert_eq!(precision_role::KNOWN.last(), Some(&24));
-    assert_eq!(precision_role::KNOWN.len(), 24);
+    assert!(precision_role::KNOWN.contains(&24));
     assert_eq!(precision_role::meaningful_parameters(24), Some(1));
     for function in [
         GroupFunction::SetPrecisionPlan,

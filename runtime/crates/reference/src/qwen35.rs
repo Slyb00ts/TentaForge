@@ -879,7 +879,9 @@ impl Decoder<'_, '_> {
                 format.decode_row(source, row)?;
                 return Ok(());
             }
-            ReferenceQuantization::I8 | ReferenceQuantization::I64 => {
+            ReferenceQuantization::Iq4Nl
+            | ReferenceQuantization::I8
+            | ReferenceQuantization::I64 => {
                 return Err(ReferenceGgufError::NotDecodableByLayout(format).into());
             }
         };

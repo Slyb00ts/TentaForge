@@ -746,6 +746,22 @@ impl Backend {
         }
     }
 
+    /// **Whether the host's plan asks this backend's recurrent decoders to walk a prompt's delta rule over split bfloat16
+    /// halves by default** (`delta-rule-product`, role 25; ADR-0050 amendment of 2026-12-10): AMD, whose mixed engine
+    /// runs it on the matrix unit as llama.cpp does, past llama.cpp's prompt rate at 8K where the exact form trailed it.
+    /// The plan carries it (`precision::delta_split_entry`), and `--delta-precision exact`, `--prompt-precision exact`
+    /// or `--precision exact` writes none.
+    pub(crate) const fn splits_the_delta_rule_by_default(self) -> bool {
+        match self {
+            Self::Amd => true,
+            Self::Cpu => false,
+            #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+            Self::AppleGpu => false,
+            #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+            Self::Nvidia => false,
+        }
+    }
+
     /// Whether `--precision exact` asks this backend's encoders for the `f32` attention kernels (the NVIDIA encoders'
     /// attention runs in half precision on the matrix unit by default, ADR-0050 amendment of 2026-11-04).
     pub(crate) const fn exact_means_f32_encoder_attention(self) -> bool {
@@ -2926,6 +2942,17 @@ pub(crate) const fn layout(hex: &str) -> [u8; 32] {
         at += 1;
     }
     digest
+}
+
+/// **Whether every served model is of a family whose split delta rule was measured** (ADR-0050 amendment of 2026-12-10): the
+/// bars of the default (oracle picks, 8K/32K/128K texts, the needle, prefill against llama.cpp) were held on Qwen4 alone;
+/// another hybrid keeps its exact walk until it is measured.
+#[must_use]
+pub(crate) fn delta_split_family(classes: &[tenta_serving::ModelClass]) -> bool {
+    !classes.is_empty()
+        && classes
+            .iter()
+            .all(|class| class.family == tenta_serving::ModelFamily::Qwen4Exp)
 }
 
 /// **Whether the wide exact pass is safe for one NVIDIA card of this process** (the second

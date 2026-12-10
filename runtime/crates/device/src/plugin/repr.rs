@@ -7017,6 +7017,17 @@ pub mod precision_role {
     /// cache encoding) answers it not honoured, cuts no lane, and its drafter refuses the attach by name, so the host
     /// serves without it. A backend that does not list the role answers it unknown.
     pub const DRAFTER_LANE: u32 = 24;
+    /// `delta-rule-product` (ADR-0050 amendment of 2026-12-10, the owner's decision of the same day): **a prompt pass's
+    /// gated delta rule computes its matrix products on the matrix unit near single precision**, the way llama.cpp's
+    /// `gated_delta_net_cm` does: chunks of sixteen tokens, each `f32` operand split into two bfloat16 halves (`hi =
+    /// bf16(x)`, `lo = bf16(x - hi)`, both rounded to nearest even) and every product the three products `lo·hi`, `hi·lo`
+    /// and `hi·hi` accumulated in `f32`; the chunk's triangular solve stays `f32`. Lossy against the exact chunked form,
+    /// within the oracle's bound; a function of the prompt's own rows, so a seat's bits are the same alone and in any
+    /// batch. The encoding is `NATIVE`, no parameter. The host writes it REQUIRED where the operator wrote
+    /// `--delta-precision bf16x3`, and PREFERRED by default where its backend splits the rule by default and every model is
+    /// of a measured family under an exact prompt (AMD, Qwen4); a backend asked none runs the exact form. A backend that does not
+    /// list the role answers it unknown, and a required entry is refused by name.
+    pub const DELTA_RULE_PRODUCT: u32 = 25;
     /// `kv-disk-store`'s `parameters[1]`: the tier's blocks are in the file as the device holds them.
     pub const KV_DISK_SEAL_NONE: u64 = 0;
     /// `kv-disk-store`'s `parameters[1]`: every block of the tier is sealed with AES-256-GCM under a key held only in the
@@ -7038,7 +7049,7 @@ pub mod precision_role {
     pub const E4M3_BLOCK16_FEATURES: u64 = 16;
 
     /// Every role version 1 names, in increasing order.
-    pub const KNOWN: [u32; 24] = [
+    pub const KNOWN: [u32; 25] = [
         WEIGHT_STORAGE,
         PROMPT_ACTIVATION,
         DECODE_ACTIVATION,
@@ -7063,6 +7074,7 @@ pub mod precision_role {
         HOST_REGISTRATIONS,
         LONE_DECODE_ROW,
         DRAFTER_LANE,
+        DELTA_RULE_PRODUCT,
     ];
 
     /// The role's name in the ADR's table, or `None` for an id version 1 does not name.
@@ -7093,6 +7105,7 @@ pub mod precision_role {
             HOST_REGISTRATIONS => "host-registrations",
             LONE_DECODE_ROW => "lone-decode-row",
             DRAFTER_LANE => "drafter-lane",
+            DELTA_RULE_PRODUCT => "delta-rule-product",
             _ => return None,
         })
     }
@@ -7122,7 +7135,7 @@ pub mod precision_role {
             POOL_ACCOUNTING => 3,
             EXPERT_PRODUCT | EXPERT_SKIP => 2,
             WEIGHT_STORAGE | ATTENTION_QK | ATTENTION_PV | KV_CACHE_KEY | KV_CACHE_VALUE
-            | RECURRENT_STATE | LONE_DECODE_ROW => 0,
+            | RECURRENT_STATE | LONE_DECODE_ROW | DELTA_RULE_PRODUCT => 0,
             _ => return None,
         })
     }
@@ -7369,6 +7382,7 @@ pub fn admit_precision_plan(
                 precision_role::WEIGHT_STORAGE
                     | precision_role::LONE_DECODE_ROW
                     | precision_role::DRAFTER_LANE
+                    | precision_role::DELTA_RULE_PRODUCT
             ) && entry.encoding != PrecisionRoleRepr::NATIVE)
             || (entry.role == precision_role::DRAFTER_LANE && entry.parameters[0] == 0)
         {

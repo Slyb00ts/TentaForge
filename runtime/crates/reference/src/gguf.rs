@@ -67,6 +67,10 @@ pub enum ReferenceQuantization {
     /// ggml `block_q4_0` (type 2): one half-precision scale `d` and sixteen bytes of four-bit codes;
     /// element `j` the low nibble and `j + 16` the high nibble of byte `j`; a value is `d · (q − 8)`.
     Q4_0,
+    /// ggml `block_iq4_nl` (type 20): one half-precision scale and sixteen bytes of four-bit codes into ggml's
+    /// non-linear codebook, 18 bytes a block of 32; its values are the `tenta-quant` registry's to define
+    /// (`gguf-iq4-nl`), so it is not decoded here.
+    Iq4Nl,
     /// Raw signed bytes (type 24): a container for bytes another layout defines (Flash-Next's expert
     /// units); not decoded here.
     I8,
@@ -85,6 +89,7 @@ impl ReferenceQuantization {
             12 => Ok(Self::Q4K),
             13 => Ok(Self::Q5K),
             14 => Ok(Self::Q6K),
+            20 => Ok(Self::Iq4Nl),
             24 => Ok(Self::I8),
             27 => Ok(Self::I64),
             30 => Ok(Self::Bf16),
@@ -112,7 +117,7 @@ impl ReferenceQuantization {
                     .checked_mul(8)
                     .ok_or(ReferenceGgufError::SizeOverflow);
             }
-            Self::Q4_0 => (Q8_0_ELEMENTS, 18),
+            Self::Q4_0 | Self::Iq4Nl => (Q8_0_ELEMENTS, 18),
             Self::Q8_0 => (Q8_0_ELEMENTS, Q8_0_BLOCK_BYTES),
             Self::Mxfp4 => (
                 crate::mxfp4::MXFP4_BLOCK_ELEMENTS,
@@ -133,7 +138,7 @@ impl ReferenceQuantization {
     /// **Decodes one row stored in a format whose layout alone defines its values**, exactly: F32 as
     /// stored, F16 and BF16 widened (every value of either is an `f32`), `Q8_0` as `d·q` — the
     /// half-precision scale times the signed code, a product of an 11-bit and an 8-bit significand,
-    /// so exact in `f32`. The K-quants are refused here: their values are the `tenta-quant`
+    /// so exact in `f32`. The K-quants and `IQ4_NL` are refused here: their values are the `tenta-quant`
     /// registry's to define, and the references that read them decode through it.
     pub fn decode_row(self, source: &[u8], row: &mut [f32]) -> Result<(), ReferenceGgufError> {
         let expected = self.row_bytes(row.len())?;
@@ -191,7 +196,7 @@ impl ReferenceQuantization {
                     }
                 }
             }
-            Self::Q4K | Self::Q5K | Self::Q6K | Self::I8 | Self::I64 => {
+            Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq4Nl | Self::I8 | Self::I64 => {
                 return Err(ReferenceGgufError::NotDecodableByLayout(self));
             }
         }

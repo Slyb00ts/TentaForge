@@ -99,6 +99,7 @@ mod delta_chunked;
 mod delta_rule;
 mod delta_rule_f16;
 mod delta_rule_sigmoid;
+mod delta_split;
 mod delta_wmma;
 mod dflash_conv;
 mod dspine_finish;
@@ -500,6 +501,7 @@ pub enum Instruction {
     PrefillQuantizeProgram,
     DeltaChunkedProgram,
     DeltaWmmaProgram,
+    DeltaSplitProgram,
     Q8GemmF16T1Program,
     Q6GemmF16T1Program,
     Q6GemmF16T1cProgram,
@@ -2663,6 +2665,12 @@ pub struct DeltaChunkedKernelIr {
 /// off).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaWmmaKernelIr {
+    pub workgroup_size: u16,
+    pub kernarg_bytes: u16,
+}
+/// The gated delta rule of a prompt on the matrix unit near single precision (ADR-0050 amendment of 2026-12-10, plan role delta-rule-product, lossy): every product three bfloat16 products of its operands split in two halves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaSplitKernelIr {
     pub workgroup_size: u16,
     pub kernarg_bytes: u16,
 }
@@ -6521,6 +6529,20 @@ impl DeltaWmmaKernelIr {
         bytes
     }
 }
+impl DeltaSplitKernelIr {
+    pub const V1: Self = Self {
+        workgroup_size: 256,
+        kernarg_bytes: 88,
+    };
+
+    fn canonical_bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[0..16].copy_from_slice(b"gfx1201-deltaspl");
+        bytes[16..18].copy_from_slice(&self.workgroup_size.to_le_bytes());
+        bytes[18..20].copy_from_slice(&self.kernarg_bytes.to_le_bytes());
+        bytes
+    }
+}
 
 impl DeltaChunkedKernelIr {
     pub const V1: Self = Self {
@@ -8364,6 +8386,10 @@ impl Emitter {
                 output.extend_from_slice(&delta_wmma::program());
                 return Ok(());
             }
+            Instruction::DeltaSplitProgram => {
+                output.extend_from_slice(&delta_split::program());
+                return Ok(());
+            }
             Instruction::DeltaChunkedProgram => {
                 output.extend_from_slice(&delta_chunked::program());
                 return Ok(());
@@ -10089,6 +10115,9 @@ impl Emitter {
     pub fn emit_delta_wmma(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_wmma(self)
     }
+    pub fn emit_delta_split(self) -> Result<NativeModule, EmitterError> {
+        object::build_delta_split(self)
+    }
 
     pub fn emit_delta_chunked(self) -> Result<NativeModule, EmitterError> {
         object::build_delta_chunked(self)
@@ -11593,6 +11622,9 @@ fn q8_gemm_f16_t1_program() -> [Instruction; 1] {
 
 fn delta_wmma_program() -> [Instruction; 1] {
     [Instruction::DeltaWmmaProgram]
+}
+fn delta_split_program() -> [Instruction; 1] {
+    [Instruction::DeltaSplitProgram]
 }
 
 fn delta_chunked_program() -> [Instruction; 1] {

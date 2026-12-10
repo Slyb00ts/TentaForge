@@ -10498,6 +10498,17 @@ impl PendingLoad {
             &mut self.precision,
         )
         .map_err(|why| load_refusal(&io::Error::new(io::ErrorKind::InvalidInput, why)))?;
+        // **a prompt's delta rule over split bfloat16 halves is answered only where a recurrence is walked** (role 25,
+        // ADR-0050 amendment of 2026-12-10)
+        super::precision::answer_delta_split(
+            self.plan.as_deref().unwrap_or(&[]),
+            super::precision::delta_split_runs(
+                metadata.schedule_class,
+                metadata.shape.recurrence.is_some(),
+            ),
+            &mut self.precision,
+        )
+        .map_err(|why| load_refusal(&io::Error::new(io::ErrorKind::InvalidInput, why)))?;
         self.weights = match metadata.schedule_class {
             0 => {
                 let plan = plan::dense_plan(&metadata, &self.constants.bytes)

@@ -272,6 +272,11 @@ tenta --model <m> <command> ... [--backend <amd|apple-gpu>] [--diagnostics <name
                      softmax, probabilities rounded to f16 for the value product, the arithmetic AMD calls exact
                      (`f16` refuses a load that cannot run it); `f32` keeps the f32-probability CUDA-core attention
                      (a diagnostic, 3x to 9x slower at long context, answers differently)
+  --delta-precision <d>  `bf16x3` (AMD's default) or `exact`: a prompt's gated delta rule (the hybrid models' recurrence).
+                     `bf16x3` runs its products on the matrix unit as llama.cpp does, each f32 operand split into two
+                     bfloat16 halves and three products, the chunk's solve in f32 (lossy, near f32); written, a backend or a
+                     load that does not compute it refuses it by name. `exact` (and `--prompt-precision exact`) keeps the
+                     f32 chunked form
   --drafter-split <s>  `group` (the default where it applies) or `one-card`: where the speculative drafter of a tensor group
                      computes (the AMD backend's DSpine drafter over a group of two or four cards: each card its key heads,
                      its rings and its share of the MLP, the layer's two sums on the device under the group's exchange
@@ -3953,6 +3958,7 @@ where
             | "--attention-precision"
             | "--attention-accumulate"
             | "--drafter-split"
+            | "--delta-precision"
             | "--exchange-precision"
             | "--decode-activation-precision"
             | "--activation-storage" => {
@@ -21572,6 +21578,19 @@ fn precision_of(
         {
             precision::insert_in_role_order(&mut plan, entry);
         }
+        // a recurrent decoder's prompt walks its delta rule over split bfloat16 halves where the backend runs it so by
+        // default (AMD's mixed engine; ADR-0050 amendment of 2026-12-10), and a written delta rule or exact prompt keeps
+        // the operator's; a load that walks no recurrence drops the PREFERRED entry. The default is the family its bars
+        // were held on (Qwen4) under an exact prompt: an FP8 prompt keeps its own `DeltaWmma`, and another hybrid keeps
+        // `DeltaChunked` until it is measured
+        if arguments.backend.splits_the_delta_rule_by_default()
+            && backend::delta_split_family(&classes)
+            && resolved.prompt.0 != precision::Prompt::Fp8
+            && !all_encoders
+            && let Some(entry) = precision::delta_split_entry(&resolved)
+        {
+            precision::insert_in_role_order(&mut plan, entry);
+        }
         let (prompt, decode, kv_cache) = (
             resolved.prompt.0.as_str(),
             resolved.decode.0.as_str(),
@@ -21579,7 +21598,7 @@ fn precision_of(
         );
         let line = format!(
             "precision={} prompt={}/{} decode={}/{} kv_cache={}/{} exchange={} auto={}{} prefill_chunk={chunk} \
-         pass_rule={pass_rule} quality_profile={} decode_activation={} lone_decode_row={} plan=abi22-group24",
+         pass_rule={pass_rule} quality_profile={} decode_activation={} lone_decode_row={} delta_rule={} plan=abi22-group24",
             resolved.summary(),
             resolved.prompt.0.as_str(),
             resolved.prompt.1.as_str(),
@@ -21597,6 +21616,7 @@ fn precision_of(
             precision::quality_profile(prompt, decode, kv_cache, &classes),
             precision::decode_activation_word(&resolved, &plan),
             precision::lone_decode_row_word(&plan),
+            precision::delta_rule_word(&plan),
         );
         (
             line,
