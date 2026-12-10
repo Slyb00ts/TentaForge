@@ -33,10 +33,15 @@ pub(crate) const EXPERT_SIMD_GROUPS: usize = 4;
 pub(crate) const EXPERT_AFFINE_SPLIT: usize = 8;
 /// The rows of an MLX affine expert plane's group (its interleave, `shift` 5): a threadgroup answers one.
 pub(crate) const EXPERT_AFFINE_ROWS: usize = 32;
-/// **The output rows of a prompt chunk's MLX affine expert product's threadgroup** (`PROMPT_EXPERT_ROWS`, on the matrix
-/// units), and its threads (`PROMPT_EXPERT_THREADS`).
-pub(crate) const PROMPT_EXPERT_ROWS: usize = 64;
+/// **A prompt chunk's MLX affine expert products on the matrix units** (`nax_expert_*_affine_prompt_*`, `NAXE_BM`): a
+/// tile holds at most this many sorted positions of one expert, and answers this many output rows of the down product
+/// (32 gate rows and their 32 up rows of the gate and up product); its threads ([`PROMPT_EXPERT_THREADS`]).
+pub(crate) const PROMPT_EXPERT_TILE: usize = 64;
 pub(crate) const PROMPT_EXPERT_THREADS: usize = 128;
+/// **A prompt chunk's router logits tile** (`ROUTE_TILE` of `stream_route_logits_prompt_f32`): rows by logits, and its
+/// threads.
+pub(crate) const ROUTE_TILE: usize = 32;
+pub(crate) const ROUTE_TILE_THREADS: usize = 128;
 /// Threads of an element-wise threadgroup.
 pub(crate) const STREAM_ELEMENT_THREADS: usize = 256;
 
@@ -364,6 +369,15 @@ impl RoutedShape {
         ]
     }
 
+    /// Threadgroups of a prompt chunk's router logits ([`ROUTE_TILE`] logits by [`ROUTE_TILE`] rows).
+    pub(crate) const fn route_logit_tiles(self) -> [usize; 3] {
+        [
+            (self.experts() + 1).div_ceil(ROUTE_TILE),
+            self.rows().div_ceil(ROUTE_TILE),
+            1,
+        ]
+    }
+
     /// Bytes of the router (`experts · hidden` values).
     pub(crate) const fn router_bytes(self) -> usize {
         self.experts() * self.hidden() * 4
@@ -415,14 +429,27 @@ impl RoutedShape {
     }
 
     /// Threadgroups of an expert product of `rows` output rows over `stack`: a block format's four rows a threadgroup,
-    /// an MLX affine plane's 32-row group, a prompt chunk's MLX affine product's [`PROMPT_EXPERT_ROWS`].
-    pub(crate) fn expert_groups(self, stack: ExpertStack, rows: usize, prompt: bool) -> [usize; 3] {
-        let per_group = match (stack.is_affine(), prompt) {
-            (true, true) => PROMPT_EXPERT_ROWS,
-            (true, false) => EXPERT_AFFINE_ROWS,
-            (false, _) => EXPERT_SIMD_GROUPS,
+    /// an MLX affine plane's 32-row group.
+    pub(crate) fn expert_groups(self, stack: ExpertStack, rows: usize) -> [usize; 3] {
+        let per_group = if stack.is_affine() {
+            EXPERT_AFFINE_ROWS
+        } else {
+            EXPERT_SIMD_GROUPS
         };
         [self.work_items(), rows.div_ceil(per_group), 1]
+    }
+
+    /// **The most tiles of a prompt chunk's expert product** (`nax_expert_*_affine_prompt_*`): each expert's sorted
+    /// positions cut in runs of [`PROMPT_EXPERT_TILE`], so at most the slots' runs and one more an expert that holds
+    /// any; those past the pass's own runs leave at once. A function of the pass's rows and the shape alone.
+    pub(crate) const fn prompt_expert_tiles(self) -> usize {
+        let slots = self.slots();
+        let held = if self.experts() < slots {
+            self.experts()
+        } else {
+            slots
+        };
+        slots.div_ceil(PROMPT_EXPERT_TILE) + held
     }
 }
 
@@ -566,11 +593,11 @@ impl ExpertStack {
                 format!("an affine stack of {bits} bits in groups of {group}"),
             ));
         }
-        // an affine product's lane is a weight row of a 32-row group, a prompt chunk's threadgroup 64 rows: whole
-        // blocks of 64, in the interleave of five
+        // an affine product's lane is a weight row of a 32-row group, a prompt chunk's tile 64 rows: whole blocks of
+        // 64, in the interleave of five
         if self.is_affine()
             && (self.shift != EXPERT_AFFINE_ROWS.trailing_zeros()
-                || !rows.is_multiple_of(PROMPT_EXPERT_ROWS))
+                || !rows.is_multiple_of(PROMPT_EXPERT_TILE))
         {
             return Err(refused(
                 k,
@@ -591,6 +618,34 @@ impl ExpertStack {
             group,
             narrow(k, top_k, "top k")?,
         ]))
+    }
+
+    /// `ExpertPromptParams` of a prompt chunk's product on the matrix units: [`Self::words`] and the layer's experts.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::words`]' refusals, and a stack that is not MLX affine (no other runs on the matrix units).
+    pub(crate) fn prompt_words(
+        self,
+        rows: usize,
+        columns: usize,
+        second: Self,
+        top_k: usize,
+        experts: usize,
+    ) -> Result<Vec<u8>, MetalError> {
+        if !self.is_affine() {
+            return Err(refused(
+                "nax_expert_gate_up_affine_prompt",
+                format!("a prompt chunk's expert product of {:?}", self.format),
+            ));
+        }
+        let mut block = self.words(rows, columns, second, top_k)?;
+        block.extend(words(&[narrow(
+            "nax_expert_gate_up_affine_prompt",
+            experts,
+            "experts",
+        )?]));
+        Ok(block)
     }
 
     /// Bytes the stack holds for `experts` experts.
@@ -640,10 +695,7 @@ mod tests {
             BlockFormat::Q4K,
         )
         .expect("a Q4_K stack");
-        assert_eq!(
-            block.expert_groups(q4, 512, false),
-            [block.work_items(), 128, 1]
-        );
+        assert_eq!(block.expert_groups(q4, 512), [block.work_items(), 128, 1]);
         assert_eq!(block.order_words().len(), 12);
         for refused in [
             RoutedShape::new(5, 2048, 1024, 8, 512),
@@ -689,7 +741,11 @@ mod tests {
         assert_eq!(ExpertStack::affine_split(2048), 8);
         assert_eq!(ExpertStack::affine_split(512), 4);
         let block = RoutedShape::new(1, 2048, 256, 8, 512).expect("one row");
-        assert_eq!(block.expert_groups(grouped, 2048, false), [8, 64, 1]);
-        assert_eq!(block.expert_groups(grouped, 2048, true), [8, 32, 1]);
+        assert_eq!(block.expert_groups(grouped, 2048), [8, 64, 1]);
+        // a prompt chunk's tiles: the slots' runs of 64 and one an expert that holds any, the logits 32 by 32
+        assert_eq!(block.prompt_expert_tiles(), 1 + 8);
+        let chunk = RoutedShape::new(512, 2048, 256, 8, 512).expect("a prompt chunk");
+        assert_eq!(chunk.prompt_expert_tiles(), 64 + 256);
+        assert_eq!(chunk.route_logit_tiles(), [9, 16, 1]);
     }
 }

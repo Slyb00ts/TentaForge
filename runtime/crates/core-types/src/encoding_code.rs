@@ -179,6 +179,9 @@ pub fn is_weight_encoding_code(code: u32) -> bool {
 /// **`fp16` as a precision-plan format**: fixed code 2 (the fixed code is canonical over the
 /// registry's 68).
 pub const PLAN_FP16: u32 = 2;
+/// **`bf16` as a precision-plan format**: fixed code 1. The Apple GPU Stream program's prompt expert operands
+/// (ADR-0050 amendment of 2026-12-10).
+pub const PLAN_BF16: u32 = 1;
 /// **`fp8-e4m3` as a precision-plan format**: ordinal 4, row-major (ADR-0012 amendment of
 /// 2026-10-19).
 pub const PLAN_FP8_E4M3: u32 = 72;

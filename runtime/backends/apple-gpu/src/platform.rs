@@ -989,12 +989,41 @@ mod imp {
             }
         }
 
+        /// **The operands of the Stream program's prompt expert products** from the load's plan: `f32` where the operator
+        /// asked the exact prompt (`--prompt-precision exact`), bf16 otherwise; every other engine runs no such product.
+        pub(crate) fn set_prompt_exact(&mut self, exact: bool) {
+            if let Self::Hybrid(engine) = self {
+                engine.set_expert_operands(if exact {
+                    crate::kernels::ExpertOperands::Exact
+                } else {
+                    crate::kernels::ExpertOperands::Bf16
+                });
+            }
+        }
+
         /// Whether the engine runs the W8A8 prompt product.
         pub(crate) fn prompt_int8_runs(&self) -> bool {
             match self {
                 Self::Dense(engine) => engine.prompt_int8_runs(),
                 Self::Hybrid(engine) => engine.prompt_int8_runs(),
                 _ => false,
+            }
+        }
+
+        /// **The prompt product the engine runs**, as its effective plan answers it.
+        pub(crate) fn prompt_product(&self) -> crate::precision::PromptProduct {
+            if self.prompt_int8_runs() {
+                crate::precision::PromptProduct::Int8
+            } else {
+                match self {
+                    Self::Hybrid(engine) => match engine.prompt_expert_operands() {
+                        Some(crate::kernels::ExpertOperands::Bf16) => {
+                            crate::precision::PromptProduct::Bf16
+                        }
+                        _ => crate::precision::PromptProduct::Native,
+                    },
+                    _ => crate::precision::PromptProduct::Native,
+                }
             }
         }
 
@@ -2795,6 +2824,19 @@ mod imp {
             }
         }
 
+        /// **Binds the arena's buffers once at the load** so the first prompt does not pay their mapping
+        /// ([`crate::hybrid::HybridEngine::touch_arena`]): the hybrid engine's (the Stream program's among them).
+        pub(crate) fn touch_arena(
+            &self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.touch_arena(device.metal(), &view_of(arena)?),
+                _ => Ok(()),
+            }
+        }
+
         /// **Whether the model's seats are laid out by ring lanes** (Gemma 4, ADR-0069 amendment of 2026-12-05): a handle
         /// attaches only at its own end and a seat's image is read lane by lane.
         pub(crate) fn rings_laid_out(&self) -> bool {
@@ -3583,6 +3625,10 @@ mod imp {
             match *self {}
         }
 
+        pub(crate) fn set_prompt_exact(&mut self, _exact: bool) {
+            match *self {}
+        }
+
         pub(crate) fn stage_side_rows(
             &mut self,
             _rows: tenta_device::plugin::repr::StepSideRows,
@@ -3594,7 +3640,7 @@ mod imp {
             match *self {}
         }
 
-        pub(crate) fn prompt_int8_runs(&self) -> bool {
+        pub(crate) fn prompt_product(&self) -> crate::precision::PromptProduct {
             match *self {}
         }
 
@@ -3652,6 +3698,14 @@ mod imp {
         }
 
         pub(crate) fn set_ring_word(&mut self, _word: usize) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn touch_arena(
+            &self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+        ) -> crate::refusal::AppleResult<()> {
             match *self {}
         }
 

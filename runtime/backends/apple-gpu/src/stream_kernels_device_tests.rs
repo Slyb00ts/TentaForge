@@ -20,6 +20,7 @@ use tenta_schedule::routed::{combine, routed_order};
 use super::StreamKernels;
 use crate::device::{MetalBuffer, MetalDevice};
 use crate::device_tests::{Opened, open};
+use crate::kernels::ExpertOperands;
 use crate::shape::{BlockFormat, DeltaShape, GateShape, RmsNormShape, ValueHeadOrder};
 use crate::stream_shape::{EXPERT_TOKENS, ExpertStack, RoutedShape, StreamReadShape};
 use tenta_execution_artifact::{AffineResident, INTERLEAVE_ROWS};
@@ -86,6 +87,17 @@ pub(super) fn floats(buffer: &MetalBuffer, count: usize) -> Vec<f32> {
         .0
         .iter()
         .map(|word| f32::from_le_bytes(*word))
+        .collect()
+}
+
+/// `count` half values of `buffer`, widened.
+/// `count` bf16 values of `buffer` as `f32` (exact: a bf16 is the top half of an `f32`).
+pub(super) fn bf16s(buffer: &MetalBuffer, count: usize) -> Vec<f32> {
+    buffer.as_bytes()[..count * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from_bits(u32::from(u16::from_le_bytes(*pair)) << 16))
         .collect()
 }
 
@@ -598,7 +610,7 @@ fn routed_on_device(
     config: &Qwen4ExpConfig,
     weights: &RoutedWeights,
     input: &[f32],
-    prompt: bool,
+    prompt: Option<ExpertOperands>,
 ) -> RoutedAnswer {
     let device = &opened.device;
     let (hidden, experts, top_k, width) = (
@@ -625,7 +637,14 @@ fn routed_on_device(
     let mut logits = zeroed(device, shape.logits_bytes());
     device
         .run(&[stream_kernels
-            .route_logits(shape, &x, &router, &shared_gate, &mut logits)
+            .route_logits(
+                shape,
+                prompt.is_some(),
+                &x,
+                &router,
+                &shared_gate,
+                &mut logits,
+            )
             .expect("the router's logits")])
         .expect("ran");
     device
@@ -655,38 +674,68 @@ fn routed_on_device(
     let up_planes = upload(device, &weights.up.0);
     let down_planes = upload(device, &weights.down.0);
     let mut activated = zeroed(device, shape.activated_bytes());
-    device
-        .run(&[stream_kernels
-            .gate_up(
-                shape,
-                prompt,
-                stacks[0],
-                stacks[1],
-                &gate_planes,
-                &up_planes,
-                &x,
-                &order,
-                &work,
-                &items,
-                &mut activated,
-            )
-            .expect("the gate and up products")])
-        .expect("ran");
     let mut outputs = zeroed(device, shape.output_bytes());
-    device
-        .run(&[stream_kernels
-            .down(
-                shape,
-                prompt,
-                stacks[2],
-                &down_planes,
-                &activated,
-                &work,
-                &items,
-                &mut outputs,
-            )
-            .expect("the down product")])
-        .expect("ran");
+    // a prompt chunk's MLX affine products run the prompt tiles, their activated rows in the road's operands
+    if let Some(operands) = prompt {
+        device
+            .run(&[opened
+                .kernels
+                .expert_gate_up_prompt(
+                    shape,
+                    (stacks[0], stacks[1]),
+                    (&gate_planes, &up_planes),
+                    &x,
+                    (&order, &offsets),
+                    &mut activated,
+                    operands,
+                )
+                .expect("the gate and up products")])
+            .expect("ran");
+        device
+            .run(&[opened
+                .kernels
+                .expert_down_prompt(
+                    shape,
+                    stacks[2],
+                    &down_planes,
+                    &activated,
+                    &offsets,
+                    &mut outputs,
+                    operands,
+                )
+                .expect("the down product")])
+            .expect("ran");
+    } else {
+        device
+            .run(&[stream_kernels
+                .gate_up(
+                    shape,
+                    stacks[0],
+                    stacks[1],
+                    &gate_planes,
+                    &up_planes,
+                    &x,
+                    &order,
+                    &work,
+                    &items,
+                    &mut activated,
+                )
+                .expect("the gate and up products")])
+            .expect("ran");
+        device
+            .run(&[stream_kernels
+                .down(
+                    shape,
+                    stacks[2],
+                    &down_planes,
+                    &activated,
+                    &work,
+                    &items,
+                    &mut outputs,
+                )
+                .expect("the down product")])
+            .expect("ran");
+    }
     let shared = upload(device, &bytes(&weights.shared_output(config, input)));
     let mut combined = zeroed(device, shape.hidden_bytes());
     device
@@ -711,7 +760,10 @@ fn routed_on_device(
         slot_of: words(&slot_of, shape.slots()),
         offsets: words(&offsets, experts + 1),
         work: words(&work, 3 * item_count),
-        activated: floats(&activated, shape.slots() * width),
+        activated: match prompt {
+            Some(ExpertOperands::Bf16) => bf16s(&activated, shape.slots() * width),
+            _ => floats(&activated, shape.slots() * width),
+        },
         outputs: floats(&outputs, shape.slots() * hidden),
         combined: floats(&combined, rows * hidden),
     }
@@ -736,14 +788,25 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
         crate::kernels::LONE_AFFINE_SPLIT as usize,
         "an affine expert product's sums meet as a lone decode row's do"
     );
-    // a decode pass's products, and a prompt chunk's (an MLX affine stack's on the matrix units), the last over forty
-    // rows: ten positions an expert, so a threadgroup answers two items of one expert
+    // a decode pass's products, and a prompt chunk's on either road (its router logits' tile and an MLX affine stack's
+    // prompt tiles: bf16 operands on the matrix units, held to bf16's bound (4.7e-3 of the scale measured), or `f32` ones,
+    // held to the decode road's), over forty rows (ten positions an expert, one tile each) and over 300 (about 75 an expert: a whole tile
+    // of 64 and a short one)
+    let (bf16, exact) = (Some(ExpertOperands::Bf16), Some(ExpertOperands::Exact));
     for (seed, format, prompt, rows) in [
-        (11_u64, BlockFormat::Q4K, false, FIXTURE_ROWS),
-        (12, BlockFormat::Affine(setting), false, FIXTURE_ROWS),
-        (12, BlockFormat::Affine(setting), true, FIXTURE_ROWS),
-        (13, BlockFormat::Affine(setting), true, 40),
+        (11_u64, BlockFormat::Q4K, None, FIXTURE_ROWS),
+        (12, BlockFormat::Affine(setting), None, FIXTURE_ROWS),
+        (12, BlockFormat::Affine(setting), bf16, FIXTURE_ROWS),
+        (12, BlockFormat::Affine(setting), exact, FIXTURE_ROWS),
+        (13, BlockFormat::Affine(setting), bf16, 40),
+        (13, BlockFormat::Affine(setting), exact, 40),
+        (14, BlockFormat::Affine(setting), bf16, 300),
+        (14, BlockFormat::Affine(setting), exact, 300),
     ] {
+        let bound = match prompt {
+            Some(ExpertOperands::Bf16) => 1e-2,
+            _ => 2e-4,
+        };
         let mut numbers = Numbers(0x5eed_0100 + seed);
         let weights = RoutedWeights::new(&mut numbers, &config, format);
         let gate_up = weights.gate_up(&config);
@@ -782,7 +845,7 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
         );
         // an MLX affine slot's down product is a lone decode row's affine product of its expert's plane over its own
         // activated row, bit for bit, whatever item carries it
-        if let (BlockFormat::Affine(setting), false) = (format, prompt) {
+        if let (BlockFormat::Affine(setting), None) = (format, prompt) {
             let width = config.expert_width;
             let plane = weights.down.0.len() / config.experts;
             for item in &order.work {
@@ -824,7 +887,7 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
                 &format!("{format:?}: row {row}'s block output"),
                 &batch.combined[row * hidden..(row + 1) * hidden],
                 &want,
-                2e-4,
+                bound,
             );
             let alone = routed_on_device(&opened, &stream_kernels, &config, &weights, x, prompt);
             assert_eq!(
@@ -849,6 +912,194 @@ fn the_routed_block_answers_the_oracle_and_a_row_its_own_bits() {
             );
         }
     }
+}
+
+/// **The prompt expert tiles at large activations** (the input 300 times the routed test's, so a slot's SwiGLU passes
+/// f16's 65,504, which a removed f16 road overflowed to infinity on): the exact road and the bf16 road answer the oracle
+/// within their bounds with every value finite, as MLX's bf16 keeps its range. What each road answers is printed
+/// (`EXPERTRANGE`).
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_prompt_expert_roads_at_large_activations() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream_kernels = compile(&opened);
+    let config = fixture();
+    let hidden = config.hidden;
+    let setting = AffineResident::new(4, 64).expect("affine 4/64");
+    let mut numbers = Numbers(0x5eed_0100 + 15);
+    let weights = RoutedWeights::new(&mut numbers, &config, BlockFormat::Affine(setting));
+    let gate_up = weights.gate_up(&config);
+    let rows = 64;
+    let input: Vec<f32> = numbers
+        .values(rows * hidden, 1.0)
+        .iter()
+        .map(|value| value * 300.0)
+        .collect();
+    let want: Vec<f32> = input
+        .chunks(hidden)
+        .flat_map(|x| {
+            routed_block(
+                &config,
+                &weights.router,
+                &gate_up,
+                &weights.down.1,
+                [&weights.shared[0], &weights.shared[1], &weights.shared[2]],
+                &weights.shared_scale,
+                x,
+            )
+            .expect("the oracle's block")
+            .0
+        })
+        .collect();
+    for operands in [ExpertOperands::Exact, ExpertOperands::Bf16] {
+        let batch = routed_on_device(
+            &opened,
+            &stream_kernels,
+            &config,
+            &weights,
+            &input,
+            Some(operands),
+        );
+        let largest = batch
+            .activated
+            .iter()
+            .fold(0.0_f32, |held, value| held.max(value.abs()));
+        let infinite = batch
+            .activated
+            .iter()
+            .filter(|value| !value.is_finite())
+            .count();
+        let unfinished = batch
+            .combined
+            .iter()
+            .filter(|value| !value.is_finite())
+            .count();
+        eprintln!(
+            "EXPERTRANGE {operands:?}: largest activated |value| {largest:e}, {infinite} activated values and \
+             {unfinished} of {} block outputs not finite",
+            batch.combined.len()
+        );
+        // the exact road and the bf16 one keep the range: finite, within their bounds
+        let bound = match operands {
+            ExpertOperands::Exact => 2e-4,
+            // bf16's eight bits of mantissa at activations past 1e5: 1.9e-2 of the scale measured
+            ExpertOperands::Bf16 => 3e-2,
+        };
+        assert_eq!(
+            unfinished, 0,
+            "the {operands:?} road's block outputs are finite"
+        );
+        assert_eq!(
+            infinite, 0,
+            "the {operands:?} road's activated values are finite"
+        );
+        for (row, want) in want.chunks(hidden).enumerate() {
+            near(
+                &format!("the {operands:?} road at large activations: row {row}'s block output"),
+                &batch.combined[row * hidden..(row + 1) * hidden],
+                want,
+                bound,
+            );
+        }
+    }
+}
+
+/// **A prompt chunk's router logits on the matrix units** at Qwen4-35B-A3B's router (256 experts and the shared gate over
+/// 2,048): each logit within `f32` rounding of the `f64` oracle, every row's route (its experts) the oracle's, and one
+/// order of sums for a row whatever the pass: a row alone, and the rows cut into passes off the 32-row tile at 37 and 263,
+/// answer the 300-row pass's bits.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_prompt_router_logits_answer_the_oracle_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let stream_kernels = compile(&opened);
+    let device = &opened.device;
+    let (hidden, experts, top_k, rows) = (2048_usize, 256_usize, 8_usize, 300_usize);
+    let mut numbers = Numbers(0x5eed_0300);
+    let router = numbers.values(experts * hidden, 0.05);
+    let shared_gate = numbers.values(hidden, 0.05);
+    let input = numbers.values(rows * hidden, 1.0);
+    let logits_of = |x: &[f32], prompt: bool| -> (Vec<f32>, Vec<u32>) {
+        let count = x.len() / hidden;
+        let shape = RoutedShape::new(count, hidden, experts, top_k, 512).expect("a router");
+        let x = upload(device, &bytes(x));
+        let router = upload(device, &bytes(&router));
+        let gate = upload(device, &bytes(&shared_gate));
+        let mut logits = zeroed(device, shape.logits_bytes());
+        device
+            .run(&[stream_kernels
+                .route_logits(shape, prompt, &x, &router, &gate, &mut logits)
+                .expect("the logits")])
+            .expect("ran");
+        let (mut ids, mut weights, mut gates) = (
+            zeroed(device, shape.slot_bytes()),
+            zeroed(device, shape.slot_bytes()),
+            zeroed(device, shape.gate_bytes()),
+        );
+        device
+            .run(&[stream_kernels
+                .route(shape, &logits, &mut ids, &mut weights, &mut gates)
+                .expect("the route")])
+            .expect("ran");
+        (
+            floats(&logits, count * (experts + 1)),
+            words(&ids, shape.slots()),
+        )
+    };
+    let (batch, ids) = logits_of(&input, true);
+    let mut worst = 0.0_f64;
+    for (row, x) in input.chunks(hidden).enumerate() {
+        let exact: Vec<f64> = (0..=experts)
+            .map(|e| {
+                let w = if e < experts {
+                    &router[e * hidden..(e + 1) * hidden]
+                } else {
+                    &shared_gate[..]
+                };
+                w.iter()
+                    .zip(x)
+                    .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                    .sum()
+            })
+            .collect();
+        let magnitude: f64 = x.iter().map(|v| f64::from(v.abs())).sum::<f64>() * 0.05;
+        for (e, want) in exact.iter().enumerate() {
+            let got = f64::from(batch[row * (experts + 1) + e]);
+            let distance = (got - want).abs() / magnitude;
+            worst = worst.max(distance);
+            assert!(distance < 1e-5, "row {row} logit {e}: {got} against {want}");
+        }
+        // the route's experts are the oracle's top k (ascending)
+        let mut ranked: Vec<usize> = (0..experts).collect();
+        ranked.sort_by(|a, b| exact[*b].total_cmp(&exact[*a]).then(a.cmp(b)));
+        let mut chosen: Vec<u32> = ranked[..top_k].iter().map(|e| *e as u32).collect();
+        chosen.sort_unstable();
+        assert_eq!(
+            &ids[row * top_k..(row + 1) * top_k],
+            chosen.as_slice(),
+            "row {row}'s experts"
+        );
+    }
+    eprintln!(
+        "the prompt router logits' worst distance to the oracle: {worst:.3e} of the row's magnitude"
+    );
+    let row_bits =
+        |logits: &[f32], row: usize| bits(&logits[row * (experts + 1)..(row + 1) * (experts + 1)]);
+    for row in [0_usize, 1, 31, 32, 150, 299] {
+        let (alone, _) = logits_of(&input[row * hidden..(row + 1) * hidden], true);
+        assert_eq!(bits(&alone), row_bits(&batch, row), "row {row} alone");
+    }
+    let mut cut = Vec::with_capacity(batch.len());
+    for (from, to) in [(0_usize, 37_usize), (37, 263), (263, rows)] {
+        cut.extend(logits_of(&input[from * hidden..to * hidden], true).0);
+    }
+    assert_eq!(bits(&cut), bits(&batch), "the rows cut at 37 and 263");
 }
 
 // ---- the Gated DeltaNet ----

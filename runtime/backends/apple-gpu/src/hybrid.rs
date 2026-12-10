@@ -487,6 +487,8 @@ pub(crate) struct HybridEngine {
     /// decode row runs its MLX affine products as `vec_decode_affine_lone_row` (`stream::MetalStream`'s
     /// `lone_row_pass`). Every other pass of this engine runs no product it would change.
     lone_decode_row: bool,
+    /// **The operands of the Stream program's prompt expert products** (`prompt-precision`, ADR-0050).
+    expert_operands: crate::kernels::ExpertOperands,
     /// Whether the half copy of the current group's shared input has been made: the products of
     /// a group share one conversion, but only if an earlier product of the group made it.
     half_ready: std::cell::Cell<bool>,
@@ -1370,6 +1372,7 @@ impl HybridEngine {
             rows_mode: false,
             prompt_rows: false,
             lone_decode_row: false,
+            expert_operands: crate::kernels::ExpertOperands::Bf16,
             half_ready: std::cell::Cell::new(false),
             half_given: std::cell::Cell::new(false),
             qdq_pending: std::cell::Cell::new(false),
@@ -2619,6 +2622,44 @@ impl HybridEngine {
     /// Sets [`Self::lone_decode_row`] from the load's plan.
     pub(crate) fn set_lone_decode_row(&mut self, on: bool) {
         self.lone_decode_row = on;
+    }
+
+    /// **The operands of the engine's prompt expert products**: a Stream program's; `None` for every other program.
+    pub(crate) fn prompt_expert_operands(&self) -> Option<crate::kernels::ExpertOperands> {
+        self.program.as_ref().map(|_| self.expert_operands)
+    }
+
+    /// Sets [`Self::expert_operands`] from the load's plan.
+    pub(crate) fn set_expert_operands(&mut self, operands: crate::kernels::ExpertOperands) {
+        self.expert_operands = operands;
+    }
+
+    /// **Binds the arena's buffers once at the load** (one copy of four values out of each): the first command buffer
+    /// that binds a buffer of many GB pays its mapping (153 ms for Qwen4-35B-A3B's 23 GB on an M5 Max), which the
+    /// first prompt paid before. No bit of any step moves.
+    pub(crate) fn touch_arena(
+        &self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+    ) -> AppleResult<()> {
+        // a buffer of fewer than four values is read by nothing (a streamed run's 1-byte stand-in below it): not touched
+        let touched = touched_buffers(
+            arena.resident.byte_len(),
+            arena.tail.map(|(tail, start)| (tail.byte_len(), start)),
+        );
+        let mut outs = Vec::with_capacity(touched.len());
+        for _ in &touched {
+            outs.push(device.allocate(16)?);
+        }
+        let mut dispatches = Vec::with_capacity(touched.len());
+        for (at, out) in touched.iter().zip(&mut outs) {
+            dispatches.push(self.kernels.copy_f32(4, arena.view(*at, 16)?, out)?);
+        }
+        if dispatches.is_empty() {
+            return Ok(());
+        }
+        device.run(&dispatches)?;
+        Ok(())
     }
 
     /// **Runs `tokens` from position `first` in passes of at most `chunk` tokens and answers the
@@ -5214,5 +5255,33 @@ impl crate::pool_view::ArenaHost for HybridEngine {
 
     fn pending_verify(&self) -> bool {
         self.pending.iter().any(Option::is_some)
+    }
+}
+
+/// **The arena offsets [`HybridEngine::touch_arena`] reads four values at**: the resident buffer's start and the tail's,
+/// each only where its buffer holds 16 bytes (`resident` and `tail` its lengths, `tail` with its arena offset).
+fn touched_buffers(resident: usize, tail: Option<(usize, usize)>) -> Vec<usize> {
+    let mut at = Vec::new();
+    if resident >= 16 {
+        at.push(0);
+    }
+    if let Some((length, start)) = tail
+        && length >= 16
+    {
+        at.push(start);
+    }
+    at
+}
+
+#[cfg(test)]
+mod touched_buffers_tests {
+    use super::touched_buffers;
+
+    #[test]
+    fn a_streamed_runs_stand_in_and_an_empty_tail_are_not_touched() {
+        assert_eq!(touched_buffers(1, Some((4096, 1 << 20))), vec![1 << 20]);
+        assert_eq!(touched_buffers(23 << 30, None), vec![0]);
+        assert_eq!(touched_buffers(4096, Some((0, 4096))), vec![0]);
+        assert_eq!(touched_buffers(15, Some((15, 15))), Vec::<usize>::new());
     }
 }

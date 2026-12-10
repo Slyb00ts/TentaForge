@@ -1219,7 +1219,7 @@ impl AppleBackend {
             .get(&model)
             .ok_or(AppleRefusal::UnknownHandle(AppleHandleKind::Model))?
             .precision;
-        Ok(precision.effective(record.chunk as u64, record.engine.prompt_int8_runs()))
+        Ok(precision.effective(record.chunk as u64, record.engine.prompt_product()))
     }
 
     // ---- weight streaming (ADR-0040, ABI 15 group 19) -----------------------------------------
@@ -3419,6 +3419,7 @@ fn with_prompt_int8(
         other => other?,
     }
     engine.set_lone_decode_row(model.precision.lone_decode_row);
+    engine.set_prompt_exact(model.precision.prompt_exact);
     Ok(engine)
 }
 
@@ -3600,6 +3601,7 @@ fn cut_engine(
     // the pass's kept scratch is cut with the engine, at the plan's pass (the memory contract's C1.3 and C6)
     engine.cut_pass_scratch(device, &placement::shape_repr(&model.metadata.shape), pass)?;
     engine.set_ring_word(ring_word)?;
+    engine.touch_arena(device, &model.arena)?;
     let mut engine = with_prompt_int8(engine, model)?;
     // **The key/value disk tier at pool set-up** (role 21, ADR-0069 B3): where the plan names it, the pool's store and
     // the tier's file in the directory group 46 set, before any seat maps a block; a plan that names the tier on a load

@@ -244,7 +244,7 @@ pub mod cpu_settings {
 /// over it. Nothing is defined here: every name belongs to the ABI crate that owns the contract.
 pub mod plugin {
     pub use tenta_core_types::encoding_code::{
-        PLAN_FP8_E4M3, PLAN_FP16, PLAN_INT8, PLAN_MXFP4, PLAN_Q8_BLOCKS,
+        PLAN_BF16, PLAN_FP8_E4M3, PLAN_FP16, PLAN_INT8, PLAN_MXFP4, PLAN_Q8_BLOCKS,
     };
     pub use tenta_device::plugin::api::{BackendCreateInfo, BindInfoRepr};
     pub use tenta_device::plugin::error::{PluginRefusal, PluginResult};

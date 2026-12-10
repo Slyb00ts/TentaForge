@@ -240,6 +240,78 @@ kernel void stream_route_logits_f32(device const float *input [[buffer(0)]],
     }
 }
 
+// **A prompt chunk's router logits on the matrix units** (the delta rule: a prompt token's bits are its own; owner's
+// approval through the coordinator, 2026-12-10). A threadgroup of four SIMD groups answers 32 rows by 32 logits (the
+// experts', then the shared expert's gate logit past the last expert), SIMD group g rows 8g to 8g + 7; K is staged 32
+// columns at a time, rows and logits past the pass's zero. Each logit is one `simdgroup_float8x8` accumulator from +0 over
+// the 8 x 8 x 8 `f32` products in increasing k: it reads its own row of the input and its expert's row alone, so a row's
+// logits are the same in any pass, whatever rows share its tile.
+constant uint ROUTE_TILE = 32;
+constant uint ROUTE_TILE_THREADS = 128;
+
+kernel void stream_route_logits_prompt_f32(device const float *input [[buffer(0)]],
+                                           device const float *router [[buffer(1)]],
+                                           device const float *shared_gate [[buffer(2)]],
+                                           device float *logits [[buffer(3)]],
+                                           constant RouteParams &params [[buffer(4)]],
+                                           constant uint &rows [[buffer(5)]],
+                                           uint2 group [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float x_tile[ROUTE_TILE * ROUTE_TILE];
+    threadgroup float w_tile[ROUTE_TILE * ROUTE_TILE];
+    const uint hidden = params.hidden;
+    const uint logit_count = params.experts + 1;
+    const uint first_logit = group.x * ROUTE_TILE;
+    const uint first_row = group.y * ROUTE_TILE;
+    // thread t stages row (and logit) t / 4's columns 8 (t % 4) .. + 8 of the stage
+    const uint line = tid / 4;
+    const uint part = 8 * (tid % 4);
+    const uint row = first_row + line;
+    const uint logit = first_logit + line;
+    device const float *x_row = row < rows ? input + ulong(row) * hidden : nullptr;
+    device const float *w_row = logit < params.experts ? router + ulong(logit) * hidden
+                                : logit == params.experts ? shared_gate
+                                                          : nullptr;
+    simdgroup_float8x8 acc[ROUTE_TILE / 8];
+    for (uint c = 0; c < ROUTE_TILE / 8; ++c) {
+        acc[c] = simdgroup_float8x8(0.0f);
+    }
+    for (uint k = 0; k < hidden; k += ROUTE_TILE) {
+        const float4 zero = float4(0.0f);
+        *(threadgroup float4 *)(x_tile + line * ROUTE_TILE + part) =
+            x_row != nullptr ? *(device const float4 *)(x_row + k + part) : zero;
+        *(threadgroup float4 *)(x_tile + line * ROUTE_TILE + part + 4) =
+            x_row != nullptr ? *(device const float4 *)(x_row + k + part + 4) : zero;
+        *(threadgroup float4 *)(w_tile + line * ROUTE_TILE + part) =
+            w_row != nullptr ? *(device const float4 *)(w_row + k + part) : zero;
+        *(threadgroup float4 *)(w_tile + line * ROUTE_TILE + part + 4) =
+            w_row != nullptr ? *(device const float4 *)(w_row + k + part + 4) : zero;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < ROUTE_TILE; kk += 8) {
+            simdgroup_float8x8 a;
+            simdgroup_load(a, x_tile + 8 * simd_group * ROUTE_TILE + kk, ROUTE_TILE);
+            for (uint c = 0; c < ROUTE_TILE / 8; ++c) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, w_tile + 8 * c * ROUTE_TILE + kk, ROUTE_TILE, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[c], a, b, acc[c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint c = 0; c < ROUTE_TILE / 8; ++c) {
+        simdgroup_store(acc[c], x_tile + 8 * simd_group * ROUTE_TILE + 8 * c, ROUTE_TILE);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint at = tid; at < ROUTE_TILE * ROUTE_TILE; at += ROUTE_TILE_THREADS) {
+        const uint r = first_row + at / ROUTE_TILE;
+        const uint e = first_logit + at % ROUTE_TILE;
+        if (r < rows && e < logit_count) {
+            logits[ulong(r) * logit_count + e] = x_tile[at];
+        }
+    }
+}
+
 // **One row's route** (threadgroup a row, 256 threads) from its logits (`stream_route_logits_f32`):
 // - the largest logit `mx` (a NaN is never larger; exact in any order);
 // - `e_i = exp(l_i - mx)`, `Z` thread t's e_t, e_{t+256}, ... from +0, then `stream_block_total`, `p_i = e_i / Z`;
@@ -337,6 +409,10 @@ struct OrderParams {
 // each expert counted, the offsets and each expert's first item a prefix in ascending expert order, then each expert's
 // slots placed in ascending slot order (so by row inside an expert) and its items cut by the token tile. `work` holds
 // `(expert, first position, count)` an item, `items[0]` the list's length. An id at or past `experts` is not placed.
+//
+// The slots are placed 256 at a time, a slot a thread: a slot's place inside its expert is the expert's slots placed
+// before the block, those of its expert in the SIMD groups before its own, then those on the lanes before its own. Every
+// figure is a count, so the order is the definition's whatever the threads' timing.
 kernel void stream_route_order(device const uint *ids [[buffer(0)]],
                                device uint *order [[buffer(1)]],
                                device uint *slot_of [[buffer(2)]],
@@ -344,42 +420,87 @@ kernel void stream_route_order(device const uint *ids [[buffer(0)]],
                                device uint *work [[buffer(4)]],
                                device uint *items [[buffer(5)]],
                                constant OrderParams &params [[buffer(6)]],
-                               uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup uint counts[ROUTE_MOST_EXPERTS];
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint GROUPS = ROUTE_THREADS / 32;
+    threadgroup atomic_uint counts[ROUTE_MOST_EXPERTS];
     threadgroup uint firsts[ROUTE_MOST_EXPERTS];
     threadgroup uint first_items[ROUTE_MOST_EXPERTS];
-    for (uint e = tid; e < params.experts; e += ROUTE_THREADS) {
-        uint count = 0;
-        for (uint s = 0; s < params.slots; ++s) {
-            count += ids[s] == e ? 1u : 0u;
+    threadgroup uint placed[ROUTE_MOST_EXPERTS];
+    threadgroup uint group_counts[GROUPS][ROUTE_MOST_EXPERTS];
+    const uint experts = params.experts;
+    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+        atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+        placed[e] = 0;
+        for (uint g = 0; g < GROUPS; ++g) {
+            group_counts[g][e] = 0;
         }
-        counts[e] = count;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = tid; s < params.slots; s += ROUTE_THREADS) {
+        const uint e = ids[s];
+        if (e < experts) {
+            atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
         uint running = 0;
         uint running_items = 0;
-        for (uint e = 0; e < params.experts; ++e) {
+        for (uint e = 0; e < experts; ++e) {
+            const uint count = atomic_load_explicit(&counts[e], memory_order_relaxed);
             firsts[e] = running;
             first_items[e] = running_items;
             offsets[e] = running;
-            running += counts[e];
-            running_items += (counts[e] + params.tokens - 1) / params.tokens;
+            running += count;
+            running_items += (count + params.tokens - 1) / params.tokens;
         }
-        offsets[params.experts] = running;
+        offsets[experts] = running;
         items[0] = running_items;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < params.experts; e += ROUTE_THREADS) {
-        uint position = firsts[e];
-        for (uint s = 0; s < params.slots; ++s) {
-            if (ids[s] == e) {
-                order[position] = s;
-                slot_of[s] = position;
-                ++position;
-            }
+    for (uint base = 0; base < params.slots; base += ROUTE_THREADS) {
+        const uint s = base + tid;
+        const uint e = s < params.slots ? ids[s] : experts;
+        uint before = 0;
+        uint same = 0;
+        for (uint l = 0; l < 32; ++l) {
+            const bool match = simd_shuffle(e, l) == e;
+            same += match ? 1u : 0u;
+            before += match && l < lane ? 1u : 0u;
         }
-        uint count = counts[e];
+        // the last lane of its expert in the SIMD group writes the group's count of it
+        const bool counter = e < experts && before + 1 == same;
+        if (counter) {
+            group_counts[simd_group][e] = same;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (e < experts) {
+            uint rank = placed[e] + before;
+            for (uint g = 0; g < simd_group; ++g) {
+                rank += group_counts[g][e];
+            }
+            const uint position = firsts[e] + rank;
+            order[position] = s;
+            slot_of[s] = position;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint x = tid; x < experts; x += ROUTE_THREADS) {
+            uint block = 0;
+            for (uint g = 0; g < GROUPS; ++g) {
+                block += group_counts[g][x];
+            }
+            placed[x] += block;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (counter) {
+            group_counts[simd_group][e] = 0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint e = tid; e < experts; e += ROUTE_THREADS) {
+        const uint count = placed[e];
         uint item = first_items[e];
         for (uint done = 0; done < count; done += params.tokens) {
             work[3 * item] = e;
@@ -769,240 +890,6 @@ kernel void stream_expert_down_affine_t(device const uchar *planes [[buffer(0)]]
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// **A prompt chunk's grouped MLX affine expert products** (the delta rule: a prompt token's bits are its own, never a
-// decode token's; `RoutedShape`'s prompt road) on the matrix units. A threadgroup answers up to PROMPT_EXPERT_ITEMS
-// consecutive work items of one expert (the run's items `0, 2, 4, ...` lead; the others leave), their sorted positions
-// consecutive (PROMPT_EXPERT_POSITIONS, 16, at most; zero rows past them), against a 64-row block of the expert's plane(s). Each 32-column chunk of
-// K in increasing order: the positions' rows of the chunk into threadgroup memory, the block's weights decoded as
-// `fma(scale, code, bias)` (the layout's definition), then four 8-wide products of `simdgroup_multiply_accumulate` in
-// increasing K, each SIMD group 16 output rows of every 8-position tile. A slot's output is a function of its own row
-// and its expert alone: a product's output element reads one row of A, and no sum reads another row, whichever tile or
-// threadgroup carries the position.
-constant uint PROMPT_EXPERT_ROWS = 64;
-constant uint PROMPT_EXPERT_CHUNK = 32;
-constant uint PROMPT_EXPERT_THREADS = 128;
-constant uint PROMPT_EXPERT_ITEMS = 2;
-constant uint PROMPT_EXPERT_POSITIONS = PROMPT_EXPERT_ITEMS * EXPERT_TOKENS;
-
-// The 16 decoded weights `row` holds in columns [k + 16h, k + 16h + 16) of one plane (k a multiple of 32).
-template <uint BITS, uint GROUP>
-inline void prompt_expert_decode(device const uchar *plane, uint steps, uint row, uint k, uint h,
-                                 threadgroup float *tile_row) {
-    constexpr uint STEP = 8 * (128 / GROUP) + 16 * BITS;
-    device const uchar *step = plane + block_offset(row, k / 128, steps, STEP, 5);
-    device const float *header = (device const float *)step;
-    const uint within = k % 128 + 16 * h;
-    const float scale = header[2 * (within / GROUP)];
-    const float bias = header[2 * (within / GROUP) + 1];
-    _Pragma("unroll") for (uint half_chunk = 0; half_chunk < 2; ++half_chunk) {
-        const uint c = within / 8 + half_chunk;
-        const uint stored = (c % 2) * 8 + c / 2;
-        device const uchar *codes = step + 8 * (128 / GROUP) + stored * BITS;
-        ulong packed = 0;
-        _Pragma("unroll") for (uint byte = 0; byte < BITS; ++byte) {
-            packed |= ulong(codes[byte]) << (8 * byte);
-        }
-        _Pragma("unroll") for (uint j = 0; j < 8; ++j) {
-            tile_row[16 * h + 8 * half_chunk + j] = fma(scale, float(expert_affine_code<BITS>(packed, j)), bias);
-        }
-    }
-}
-
-// The positions a leading item's threadgroup answers (zero where it does not lead): its item and the next items of its
-// expert, PROMPT_EXPERT_ITEMS at most.
-inline uint prompt_expert_positions(device const uint *work, uint item, uint item_count) {
-    const uint expert = work[3 * item];
-    uint run_start = item;
-    while (run_start > 0 && work[3 * (run_start - 1)] == expert) {
-        --run_start;
-    }
-    if ((item - run_start) % PROMPT_EXPERT_ITEMS != 0) {
-        return 0;
-    }
-    uint positions = 0;
-    for (uint j = item; j < min(item + PROMPT_EXPERT_ITEMS, item_count) && work[3 * j] == expert; ++j) {
-        positions += min(work[3 * j + 2], EXPERT_TOKENS);
-    }
-    return positions;
-}
-
-template <uint BITS, uint GROUP>
-kernel void stream_expert_gate_up_affine_prompt_t(device const uchar *gate_planes [[buffer(0)]],
-                                                  device const uchar *up_planes [[buffer(1)]],
-                                                  device const float *input [[buffer(2)]],
-                                                  device const uint *order [[buffer(3)]],
-                                                  device const uint *work [[buffer(4)]],
-                                                  device const uint *items [[buffer(5)]],
-                                                  device float *activated [[buffer(6)]],
-                                                  constant ExpertParams &params [[buffer(7)]],
-                                                  uint2 group [[threadgroup_position_in_grid]],
-                                                  uint tid [[thread_index_in_threadgroup]],
-                                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    #pragma clang fp contract(off)
-    threadgroup float x_tile[PROMPT_EXPERT_POSITIONS * PROMPT_EXPERT_CHUNK];
-    // the decoded weights of a chunk, `[row][k]`; after the last chunk each plane's outputs, `[position][row]`
-    threadgroup float gate_tile[PROMPT_EXPERT_ROWS * PROMPT_EXPERT_CHUNK];
-    threadgroup float up_tile[PROMPT_EXPERT_ROWS * PROMPT_EXPERT_CHUNK];
-    const uint item_count = items[0];
-    if (group.x >= item_count) {
-        return;
-    }
-    const uint count = prompt_expert_positions(work, group.x, item_count);
-    if (count == 0) {
-        return;
-    }
-    const uint expert = work[3 * group.x];
-    const uint first = work[3 * group.x + 1];
-    const uint row0 = group.y * PROMPT_EXPERT_ROWS;
-    const uint tiles = (count + 7) / 8;
-    device const uchar *gate = gate_planes + ulong(expert) * params.plane_bytes;
-    device const uchar *up = up_planes + ulong(expert) * params.second_plane_bytes;
-    // thread t loads position t / 4's columns 8 (t % 4) .. + 8 and decodes row t / 2's half t % 2
-    const uint x_position = tid / (PROMPT_EXPERT_THREADS / PROMPT_EXPERT_POSITIONS);
-    const uint x_column = (PROMPT_EXPERT_CHUNK * PROMPT_EXPERT_POSITIONS / PROMPT_EXPERT_THREADS)
-                          * (tid % (PROMPT_EXPERT_THREADS / PROMPT_EXPERT_POSITIONS));
-    device const float *x_row =
-        input + ulong(order[first + (x_position < count ? x_position : 0)] / params.top_k) * params.columns;
-    const uint decode_row = tid / 2;
-    const uint decode_half = tid % 2;
-    simdgroup_float8x8 gate_acc[PROMPT_EXPERT_ITEMS][2];
-    simdgroup_float8x8 up_acc[PROMPT_EXPERT_ITEMS][2];
-    for (uint t = 0; t < PROMPT_EXPERT_ITEMS; ++t) {
-        for (uint r = 0; r < 2; ++r) {
-            gate_acc[t][r] = simdgroup_float8x8(0.0f);
-            up_acc[t][r] = simdgroup_float8x8(0.0f);
-        }
-    }
-    for (uint k = 0; k < params.columns; k += PROMPT_EXPERT_CHUNK) {
-        for (uint j = 0; j < PROMPT_EXPERT_CHUNK * PROMPT_EXPERT_POSITIONS / PROMPT_EXPERT_THREADS; ++j) {
-            x_tile[x_position * PROMPT_EXPERT_CHUNK + x_column + j] =
-                x_position < count ? x_row[k + x_column + j] : 0.0f;
-        }
-        prompt_expert_decode<BITS, GROUP>(gate, params.steps, row0 + decode_row, k, decode_half,
-                                          gate_tile + decode_row * PROMPT_EXPERT_CHUNK);
-        prompt_expert_decode<BITS, GROUP>(up, params.steps, row0 + decode_row, k, decode_half,
-                                          up_tile + decode_row * PROMPT_EXPERT_CHUNK);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k8 = 0; k8 < PROMPT_EXPERT_CHUNK; k8 += 8) {
-            simdgroup_float8x8 bg[2];
-            simdgroup_float8x8 bu[2];
-            for (uint r = 0; r < 2; ++r) {
-                const uint at = (16 * simd_group + 8 * r) * PROMPT_EXPERT_CHUNK + k8;
-                simdgroup_load(bg[r], gate_tile + at, PROMPT_EXPERT_CHUNK, ulong2(0, 0), true);
-                simdgroup_load(bu[r], up_tile + at, PROMPT_EXPERT_CHUNK, ulong2(0, 0), true);
-            }
-            _Pragma("unroll") for (uint t = 0; t < PROMPT_EXPERT_ITEMS; ++t) {
-                if (t < tiles) {
-                    simdgroup_float8x8 a;
-                    simdgroup_load(a, x_tile + 8 * t * PROMPT_EXPERT_CHUNK + k8, PROMPT_EXPERT_CHUNK);
-                    _Pragma("unroll") for (uint r = 0; r < 2; ++r) {
-                        simdgroup_multiply_accumulate(gate_acc[t][r], a, bg[r], gate_acc[t][r]);
-                        simdgroup_multiply_accumulate(up_acc[t][r], a, bu[r], up_acc[t][r]);
-                    }
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    _Pragma("unroll") for (uint t = 0; t < PROMPT_EXPERT_ITEMS; ++t) {
-        if (t < tiles) {
-            _Pragma("unroll") for (uint r = 0; r < 2; ++r) {
-                const uint at = 8 * t * PROMPT_EXPERT_ROWS + 16 * simd_group + 8 * r;
-                simdgroup_store(gate_acc[t][r], gate_tile + at, PROMPT_EXPERT_ROWS);
-                simdgroup_store(up_acc[t][r], up_tile + at, PROMPT_EXPERT_ROWS);
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint at = tid; at < count * PROMPT_EXPERT_ROWS; at += PROMPT_EXPERT_THREADS) {
-        const uint t = at / PROMPT_EXPERT_ROWS;
-        const float g = gate_tile[at];
-        activated[ulong(first + t) * params.rows + row0 + at % PROMPT_EXPERT_ROWS] =
-            (g * stream_sigmoid(g)) * up_tile[at];
-    }
-}
-
-template <uint BITS, uint GROUP>
-kernel void stream_expert_down_affine_prompt_t(device const uchar *planes [[buffer(0)]],
-                                               device const float *activated [[buffer(1)]],
-                                               device const uint *work [[buffer(2)]],
-                                               device const uint *items [[buffer(3)]],
-                                               device float *outputs [[buffer(4)]],
-                                               constant ExpertParams &params [[buffer(5)]],
-                                               uint2 group [[threadgroup_position_in_grid]],
-                                               uint tid [[thread_index_in_threadgroup]],
-                                               uint simd_group [[simdgroup_index_in_threadgroup]]) {
-    #pragma clang fp contract(off)
-    threadgroup float x_tile[PROMPT_EXPERT_POSITIONS * PROMPT_EXPERT_CHUNK];
-    // the decoded weights of a chunk, `[row][k]`; after the last chunk the outputs, `[position][row]`
-    threadgroup float w_tile[PROMPT_EXPERT_ROWS * PROMPT_EXPERT_CHUNK];
-    const uint item_count = items[0];
-    if (group.x >= item_count) {
-        return;
-    }
-    const uint count = prompt_expert_positions(work, group.x, item_count);
-    if (count == 0) {
-        return;
-    }
-    const uint expert = work[3 * group.x];
-    const uint first = work[3 * group.x + 1];
-    const uint row0 = group.y * PROMPT_EXPERT_ROWS;
-    const uint tiles = (count + 7) / 8;
-    device const uchar *down = planes + ulong(expert) * params.plane_bytes;
-    const uint x_position = tid / (PROMPT_EXPERT_THREADS / PROMPT_EXPERT_POSITIONS);
-    const uint x_column = (PROMPT_EXPERT_CHUNK * PROMPT_EXPERT_POSITIONS / PROMPT_EXPERT_THREADS)
-                          * (tid % (PROMPT_EXPERT_THREADS / PROMPT_EXPERT_POSITIONS));
-    device const float *x_row =
-        activated + ulong(first + (x_position < count ? x_position : 0)) * params.columns;
-    const uint decode_row = tid / 2;
-    const uint decode_half = tid % 2;
-    simdgroup_float8x8 acc[PROMPT_EXPERT_ITEMS][2];
-    for (uint t = 0; t < PROMPT_EXPERT_ITEMS; ++t) {
-        for (uint r = 0; r < 2; ++r) {
-            acc[t][r] = simdgroup_float8x8(0.0f);
-        }
-    }
-    for (uint k = 0; k < params.columns; k += PROMPT_EXPERT_CHUNK) {
-        for (uint j = 0; j < PROMPT_EXPERT_CHUNK * PROMPT_EXPERT_POSITIONS / PROMPT_EXPERT_THREADS; ++j) {
-            x_tile[x_position * PROMPT_EXPERT_CHUNK + x_column + j] =
-                x_position < count ? x_row[k + x_column + j] : 0.0f;
-        }
-        prompt_expert_decode<BITS, GROUP>(down, params.steps, row0 + decode_row, k, decode_half,
-                                          w_tile + decode_row * PROMPT_EXPERT_CHUNK);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint k8 = 0; k8 < PROMPT_EXPERT_CHUNK; k8 += 8) {
-            simdgroup_float8x8 b[2];
-            for (uint r = 0; r < 2; ++r) {
-                simdgroup_load(b[r], w_tile + (16 * simd_group + 8 * r) * PROMPT_EXPERT_CHUNK + k8,
-                               PROMPT_EXPERT_CHUNK, ulong2(0, 0), true);
-            }
-            _Pragma("unroll") for (uint t = 0; t < PROMPT_EXPERT_ITEMS; ++t) {
-                if (t < tiles) {
-                    simdgroup_float8x8 a;
-                    simdgroup_load(a, x_tile + 8 * t * PROMPT_EXPERT_CHUNK + k8, PROMPT_EXPERT_CHUNK);
-                    _Pragma("unroll") for (uint r = 0; r < 2; ++r) {
-                        simdgroup_multiply_accumulate(acc[t][r], a, b[r], acc[t][r]);
-                    }
-                }
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    _Pragma("unroll") for (uint t = 0; t < PROMPT_EXPERT_ITEMS; ++t) {
-        if (t < tiles) {
-            _Pragma("unroll") for (uint r = 0; r < 2; ++r) {
-                simdgroup_store(acc[t][r], w_tile + 8 * t * PROMPT_EXPERT_ROWS + 16 * simd_group + 8 * r,
-                                PROMPT_EXPERT_ROWS);
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint at = tid; at < count * PROMPT_EXPERT_ROWS; at += PROMPT_EXPERT_THREADS) {
-        outputs[ulong(first + at / PROMPT_EXPERT_ROWS) * params.rows + row0 + at % PROMPT_EXPERT_ROWS] = w_tile[at];
-    }
-}
-
 #define STREAM_EXPERT_AFFINE_INSTANCE(BITS_, GROUP_)                                                                    \
     template [[host_name("stream_expert_gate_up_affine_b" #BITS_ "_g" #GROUP_)]] kernel void                           \
     stream_expert_gate_up_affine_t<BITS_, GROUP_>(                                                                      \
@@ -1018,21 +905,6 @@ kernel void stream_expert_down_affine_prompt_t(device const uchar *planes [[buff
         device const uint *work [[buffer(2)]], device const uint *items [[buffer(3)]],                               \
         device float *outputs [[buffer(4)]], constant ExpertParams &params [[buffer(5)]],                            \
         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],                       \
-        uint simd_group [[simdgroup_index_in_threadgroup]]);                                                          \
-    template [[host_name("stream_expert_gate_up_affine_prompt_b" #BITS_ "_g" #GROUP_)]] kernel void                  \
-    stream_expert_gate_up_affine_prompt_t<BITS_, GROUP_>(                                                             \
-        device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],                  \
-        device const float *input [[buffer(2)]], device const uint *order [[buffer(3)]],                             \
-        device const uint *work [[buffer(4)]], device const uint *items [[buffer(5)]],                               \
-        device float *activated [[buffer(6)]], constant ExpertParams &params [[buffer(7)]],                          \
-        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
-        uint simd_group [[simdgroup_index_in_threadgroup]]);                                                          \
-    template [[host_name("stream_expert_down_affine_prompt_b" #BITS_ "_g" #GROUP_)]] kernel void                     \
-    stream_expert_down_affine_prompt_t<BITS_, GROUP_>(                                                                \
-        device const uchar *planes [[buffer(0)]], device const float *activated [[buffer(1)]],                       \
-        device const uint *work [[buffer(2)]], device const uint *items [[buffer(3)]],                               \
-        device float *outputs [[buffer(4)]], constant ExpertParams &params [[buffer(5)]],                            \
-        uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                     \
         uint simd_group [[simdgroup_index_in_threadgroup]]);
 #define STREAM_EXPERT_AFFINE_WIDTH(bits)                                                                              \
     STREAM_EXPERT_AFFINE_INSTANCE(bits, 32)                                                                           \

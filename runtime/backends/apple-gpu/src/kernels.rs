@@ -88,6 +88,11 @@ const MPP_NARROW_GAIN_PERCENT: usize = 5;
 /// Fewer tokens than this run the simdgroup kernel: a tile of 128 tokens would be mostly padding.
 pub const MPP_MIN_TOKENS: u32 = 32;
 
+/// **The tokens of one channel a causal convolution thread answers** (`CONV_TOKEN_BLOCK`): at least the widest kernel's
+/// `MAX_CONV_KERNEL - 1` rows of history, so only a channel's first block reaches before the pass.
+const CONV_TOKEN_BLOCK: usize = 8;
+const _: () = assert!(CONV_TOKEN_BLOCK + 1 >= crate::shape::MAX_CONV_KERNEL as usize);
+
 /// The head width the prompt's selected-blocks attention is compiled for (`attention_prompt_selected_paged_f16_*`): the
 /// QSA layers' heads of Qwen4-35B-A3B.
 pub const SELECTED_ATTENTION_WIDTH: u32 = 256;
@@ -570,6 +575,47 @@ fn token_tile_for(
     }
 }
 
+/// **The operands of a prompt chunk's expert products** (the Stream program's routed block): bf16 on the matrix units,
+/// as MLX (`nax_expert_*_affine_prompt_bf16`, the activated rows in bf16; the default, ADR-0050 amendment of
+/// 2026-12-10) or `f32` on the SIMD groups' 8 × 8 products
+/// (`simd_expert_*_affine_prompt`, the activated rows in `f32`; `--prompt-precision exact`). Both run the same tiles in
+/// the same schedule, one accumulator over K a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpertOperands {
+    Bf16,
+    Exact,
+}
+
+impl ExpertOperands {
+    /// The bytes of one activated value between the gate and up product and the down product.
+    pub(crate) const fn activated_bytes(self) -> usize {
+        match self {
+            Self::Bf16 => 2,
+            Self::Exact => 4,
+        }
+    }
+}
+
+/// **The pipeline of a prompt chunk's expert product over `stack`**: an MLX affine width and group's, refused for any
+/// other encoding.
+fn expert_prompt_pipeline<'a>(
+    pipelines: &'a [MetalPipeline],
+    stack: crate::stream_shape::ExpertStack,
+    kernel: &'static str,
+) -> Result<&'a MetalPipeline, MetalError> {
+    match stack.format {
+        BlockFormat::Affine(setting) => {
+            crate::stream_shape::affine_expert_index(setting.bits(), setting.group())
+                .and_then(|index| pipelines.get(index))
+        }
+        _ => None,
+    }
+    .ok_or_else(|| MetalError::InvalidShape {
+        kernel,
+        reason: format!("no prompt expert product reads {:?}", stack.format),
+    })
+}
+
 /// The matrix-unit pipelines of [`MPP_SOURCE`].
 struct MppKernels {
     chunk: Vec<ChunkPipelines>,
@@ -655,6 +701,12 @@ struct MppKernels {
     nax_affine_gemm: Vec<MetalPipeline>,
     /// The one-accumulator affine prompt product, laid out as [`Self::nax_decode_affine_one`].
     nax_affine_gemm_one: Vec<MetalPipeline>,
+    /// A prompt chunk's grouped MLX affine expert products of the Stream program (`nax_expert_*_affine_prompt_*`), one
+    /// pipeline a width and group in `crate::stream_shape::affine_expert_index`'s order.
+    nax_expert_gate_up_prompt: Vec<MetalPipeline>,
+    nax_expert_down_prompt: Vec<MetalPipeline>,
+    simd_expert_gate_up_prompt: Vec<MetalPipeline>,
+    simd_expert_down_prompt: Vec<MetalPipeline>,
     nax_decode_bf16: MetalPipeline,
     nax_decode_bf16_s16: MetalPipeline,
     nax_decode_mxfp4: MetalPipeline,
@@ -1214,6 +1266,56 @@ impl KernelSet {
                         })
                         .map(|(bits, group)| {
                             pipeline(&format!("nax_affine_gemm_one_b{bits}_g{group}"))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    nax_expert_gate_up_prompt: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| (bits, group))
+                        })
+                        .map(|(bits, group)| {
+                            pipeline(&format!(
+                                "nax_expert_gate_up_affine_prompt_bf16_b{bits}_g{group}"
+                            ))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    nax_expert_down_prompt: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| (bits, group))
+                        })
+                        .map(|(bits, group)| {
+                            pipeline(&format!(
+                                "nax_expert_down_affine_prompt_bf16_b{bits}_g{group}"
+                            ))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    simd_expert_gate_up_prompt: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| (bits, group))
+                        })
+                        .map(|(bits, group)| {
+                            pipeline(&format!(
+                                "simd_expert_gate_up_affine_prompt_b{bits}_g{group}"
+                            ))
+                        })
+                        .collect::<Result<_, _>>()?,
+                    simd_expert_down_prompt: tenta_execution_artifact::AFFINE_BITS
+                        .iter()
+                        .flat_map(|bits| {
+                            tenta_execution_artifact::AFFINE_GROUPS
+                                .iter()
+                                .map(move |group| (bits, group))
+                        })
+                        .map(|(bits, group)| {
+                            pipeline(&format!("simd_expert_down_affine_prompt_b{bits}_g{group}"))
                         })
                         .collect::<Result<_, _>>()?,
                     nax_decode_affine_one: AFFINE_ONE_BITS
@@ -4338,6 +4440,154 @@ impl KernelSet {
         ))
     }
 
+    /// **A prompt chunk's grouped MLX affine gate and up products with their activation** (the Stream program's routed
+    /// block, the delta rule): each sorted position's `width` activated values `(g · sigmoid(g)) · u`, in the road's operands, from its
+    /// slot's row of the `f32` `input` (`order`) and its expert's planes, the positions of an expert cut in runs of
+    /// [`crate::stream_shape::PROMPT_EXPERT_TILE`] by `offsets` (`stream_route_order`'s). One accumulator a value over K
+    /// in increasing order on either road ([`ExpertOperands`]): a slot's values are a function of its row and its expert
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::InvalidShape`] for a stack that is not MLX affine, a gate stack another than the up stack, a width
+    /// that is not whole 64-row blocks, or a device whose matrix units did not compile; [`MetalError::BufferTooSmall`]
+    /// for a short buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expert_gate_up_prompt<'a>(
+        &'a self,
+        shape: crate::stream_shape::RoutedShape,
+        (gate, up): (
+            crate::stream_shape::ExpertStack,
+            crate::stream_shape::ExpertStack,
+        ),
+        (gate_planes, up_planes): (impl KernelInput<'a>, impl KernelInput<'a>),
+        input: impl KernelInput<'a>,
+        (order, offsets): (impl KernelInput<'a>, impl KernelInput<'a>),
+        activated: impl KernelOutput<'a>,
+        operands: ExpertOperands,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let kernel = "nax_expert_gate_up_affine_prompt";
+        let mpp = self.mpp_or_refuse(kernel)?;
+        if !gate.pairs_with(up) {
+            return Err(MetalError::InvalidShape {
+                kernel,
+                reason: format!(
+                    "a gate stack of {:?} beside an up stack of {:?}: one product reads them together",
+                    gate.format, up.format
+                ),
+            });
+        }
+        let pipelines = match operands {
+            ExpertOperands::Bf16 => &mpp.nax_expert_gate_up_prompt,
+            ExpertOperands::Exact => &mpp.simd_expert_gate_up_prompt,
+        };
+        let pipeline = expert_prompt_pipeline(pipelines, gate, kernel)?;
+        let block = gate.prompt_words(
+            shape.width(),
+            shape.hidden(),
+            up,
+            shape.top_k(),
+            shape.experts(),
+        )?;
+        at_least(
+            "gate_planes",
+            gate_planes.byte_len(),
+            gate.stack_bytes(shape.experts()),
+        )?;
+        at_least(
+            "up_planes",
+            up_planes.byte_len(),
+            up.stack_bytes(shape.experts()),
+        )?;
+        at_least("input", input.byte_len(), shape.hidden_bytes())?;
+        at_least("order", order.byte_len(), shape.slot_bytes())?;
+        at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
+        at_least(
+            "activated",
+            activated.byte_len(),
+            shape.slots() * shape.width() * operands.activated_bytes(),
+        )?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                gate_planes.bind(),
+                up_planes.bind(),
+                input.bind(),
+                order.bind(),
+                offsets.bind(),
+                activated.bind(),
+                MetalBinding::Inline(block),
+            ],
+            [
+                shape.width() / (crate::stream_shape::PROMPT_EXPERT_TILE / 2),
+                shape.prompt_expert_tiles(),
+                1,
+            ],
+            [crate::stream_shape::PROMPT_EXPERT_THREADS, 1, 1],
+        ))
+    }
+
+    /// **A prompt chunk's grouped MLX affine down product** ([`Self::expert_gate_up_prompt`]'s order): each sorted
+    /// position's `hidden` `f32` outputs from its activated row and its expert's plane.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::expert_gate_up_prompt`]'s.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expert_down_prompt<'a>(
+        &'a self,
+        shape: crate::stream_shape::RoutedShape,
+        down: crate::stream_shape::ExpertStack,
+        planes: impl KernelInput<'a>,
+        activated: impl KernelInput<'a>,
+        offsets: impl KernelInput<'a>,
+        outputs: impl KernelOutput<'a>,
+        operands: ExpertOperands,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let kernel = "nax_expert_down_affine_prompt";
+        let mpp = self.mpp_or_refuse(kernel)?;
+        let pipelines = match operands {
+            ExpertOperands::Bf16 => &mpp.nax_expert_down_prompt,
+            ExpertOperands::Exact => &mpp.simd_expert_down_prompt,
+        };
+        let pipeline = expert_prompt_pipeline(pipelines, down, kernel)?;
+        let block = down.prompt_words(
+            shape.hidden(),
+            shape.width(),
+            down,
+            shape.top_k(),
+            shape.experts(),
+        )?;
+        at_least(
+            "planes",
+            planes.byte_len(),
+            down.stack_bytes(shape.experts()),
+        )?;
+        at_least(
+            "activated",
+            activated.byte_len(),
+            shape.slots() * shape.width() * operands.activated_bytes(),
+        )?;
+        at_least("offsets", offsets.byte_len(), shape.offset_bytes())?;
+        at_least("outputs", outputs.byte_len(), shape.output_bytes())?;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                planes.bind(),
+                activated.bind(),
+                offsets.bind(),
+                outputs.bind(),
+                MetalBinding::Inline(block),
+            ],
+            [
+                shape.hidden() / crate::stream_shape::PROMPT_EXPERT_TILE,
+                shape.prompt_expert_tiles(),
+                1,
+            ],
+            [crate::stream_shape::PROMPT_EXPERT_THREADS, 1, 1],
+        ))
+    }
+
     /// **The prompt's attention over each row's selected blocks** (QSA, TF-P02-140; the oracle's `attend` before the
     /// output gate): `shape`'s rows are one seat's prompt rows from position `history`, row `t`'s mask the `mask_stride`
     /// words from word `t * mask_stride` of `mask` (`stream_qsa_select_u32`'s, a bit a block of four positions). The
@@ -5456,7 +5706,7 @@ impl KernelSet {
     }
 
     /// Causal convolution of `input`'s rows through SiLU into `output`, carrying the window in
-    /// `history` across calls.
+    /// `history` across calls; a thread answers one channel's [`CONV_TOKEN_BLOCK`] tokens.
     pub fn causal_conv_silu_f32<'a>(
         &'a self,
         shape: ConvShape,
@@ -5480,7 +5730,11 @@ impl KernelSet {
                 output.bind(),
                 MetalBinding::Inline(words(&[shape.tokens(), shape.channels(), shape.kernel()])),
             ],
-            [(shape.channels() as usize).div_ceil(threads), 1, 1],
+            [
+                (shape.channels() as usize).div_ceil(threads),
+                (shape.tokens() as usize).div_ceil(CONV_TOKEN_BLOCK),
+                1,
+            ],
             [threads, 1, 1],
         ))
     }

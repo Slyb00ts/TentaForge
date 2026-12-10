@@ -4606,6 +4606,566 @@ NAXA_ONE_INSTANCE(8, 32)
 NAXA_ONE_INSTANCE(8, 64)
 NAXA_ONE_INSTANCE(8, 128)
 
+// ---------------------------------------------------------------------------------------------
+// **A prompt chunk's grouped MLX affine expert products on the matrix units** (the Stream program's routed block; the
+// delta rule: a prompt token's bits are its own, never a decode token's). The loop is MLX's `affine_gather_qmm_rhs_nax`
+// (mlx/backend/metal/kernels/quantized_nax.h, and `schedule_row_tile` of its utils.h; Copyright (c) 2023-2025 Apple Inc.,
+// MIT License, the notice quoted at `nax_affine_gemm_t`) over the pass's slots sorted by expert
+// (`stream_route_order`'s offsets): tile `y` of the grid is the y-th run of up to NAXE_BM consecutive sorted positions of
+// one expert (experts ascending, each expert's positions cut from its first), and the tile reads that expert's plane(s)
+// through the affine prompt product's staging (`NaxaLoader`, 64 k a stage in two buffers, the weight `affine_weight` in
+// half). The activations are rounded to half as they are read; the sums are kept in `f32`.
+//
+// **One order for a row**: an output element is one accumulator from +0.0 over every 16 x 32 x 16 operation in
+// increasing k (the product's K walked from its first column to its last), as `nax_affine_gemm_one_*`'s; it reads its
+// own row of the activations and its expert's weight row alone. Which tile, which threadgroup and which rows share the
+// tile move no bit, so a slot's output is a function of its own input row and its expert, alone or in any pass.
+//
+// The gate and up product answers 32 gate rows and the same 32 up rows a tile (its staged rows 0-31 the gate's, 32-63
+// the up's) and writes `(g * sigmoid(g)) * u` of each in half, the down product's input; the down product answers 64 of
+// its rows a tile from that half row and writes `f32`.
+struct ExpertPromptParams {
+    // The product's output rows (the width for the gate and up product, the hidden size for the down product), its
+    // input columns, its 128-wide steps and its interleave shift.
+    uint rows;
+    uint columns;
+    uint steps;
+    uint shift;
+    // An expert's plane bytes of the first and the second stack (the down product reads the first).
+    uint plane_bytes;
+    uint second_plane_bytes;
+    uint bits;
+    uint group;
+    // The pass's experts a row (a slot's input row is its index over it) and the layer's experts.
+    uint top_k;
+    uint experts;
+};
+
+constant uint NAXE_BM = 64;
+
+// One 16 x 32 x 16 operation over `T` operands (bfloat), as `naxa_mma` lays them out.
+template <typename T>
+inline void naxe_mma(thread float (&c0)[8], thread float (&c1)[8], thread const T (&a)[8], thread const T (&b0)[8],
+                     thread const T (&b1)[8]) {
+    constexpr auto descriptor = matmul2d_descriptor(
+        16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto ct_a = op.get_left_input_cooperative_tensor<T, T, float>();
+    auto ct_b = op.get_right_input_cooperative_tensor<T, T, float>();
+    auto ct_c = op.get_destination_cooperative_tensor<decltype(ct_a), decltype(ct_b), float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        ct_a[i] = a[i];
+        ct_b[i] = b0[i];
+        ct_b[8 + i] = b1[i];
+        ct_c[i] = c0[i];
+        ct_c[8 + i] = c1[i];
+    }
+    op.run(ct_a, ct_b, ct_c);
+    _Pragma("clang loop unroll(full)")
+    for (uint i = 0; i < 8; ++i) {
+        c0[i] = ct_c[i];
+        c1[i] = ct_c[8 + i];
+    }
+}
+
+// A loader's stage as `T` weights (`NaxaLoader::store`'s places): the `f32` weight `fma(code, scale, bias)` rounded once,
+// as MLX dequantises to bf16.
+template <typename T, uint BITS, uint GROUP>
+inline void naxe_store(thread const NaxaLoader<BITS, GROUP> &loader, threadgroup T *destination) {
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; ++j) {
+        const int from = j * BITS;
+        const ulong low = loader.run[from / 4];
+        const ulong high = from / 4 + 1 < int(BITS) ? ulong(loader.run[from / 4 + 1]) : 0ul;
+        const ulong packed = ((high << 32) | low) >> (8 * (from % 4));
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 8; ++e) {
+            destination[16 * j + e] = T(fma(float(affine_code<BITS>(packed, e)), loader.scale[j / 2], loader.bias[j / 2]));
+        }
+    }
+}
+
+// **Tile `tile`'s run** (MLX's `schedule_row_tile`): its expert, its first sorted position and its positions; false past
+// the pass's last run. Every lane of a SIMD group answers the same.
+inline bool naxe_run(device const uint *offsets, uint experts, uint tile, uint lane, thread uint &expert,
+                     thread uint &first, thread uint &count) {
+    uint before = 0;
+    for (uint e = 0; e < experts; e += 32) {
+        const uint g = e + lane;
+        uint start = 0;
+        uint end = 0;
+        if (g < experts) {
+            start = offsets[g];
+            end = offsets[g + 1];
+        }
+        const uint runs = (end - start + NAXE_BM - 1) / NAXE_BM;
+        const uint through = before + simd_prefix_inclusive_sum(runs);
+        const uint owner = simd_sum(through <= tile ? 1u : 0u);
+        if (owner < 32) {
+            expert = e + owner;
+            first = simd_shuffle(start, owner) + (tile - simd_shuffle(through - runs, owner)) * NAXE_BM;
+            count = min(NAXE_BM, simd_shuffle(end, owner) - first);
+            return true;
+        }
+        before = simd_shuffle(through, 31);
+    }
+    return false;
+}
+
+// The `f32` row of the block's input a gate and up tile's position reads (its slot's row), or the `T` activated row a
+// down tile's position reads (the position's own).
+template <bool GATE_UP, typename T>
+struct NaxeRows {
+    device const float *input;
+    device const T *activated;
+    device const uint *order;
+    uint first;
+    uint top_k;
+    uint columns;
+
+    inline ulong row(uint position) const thread {
+        return GATE_UP ? ulong(order[first + position] / top_k) * columns : ulong(first + position) * columns;
+    }
+    inline vec<T, 4> four(ulong at) const thread {
+        if (GATE_UP) {
+            return vec<T, 4>(*(device const float4 *)(input + at));
+        }
+        return *(device const vec<T, 4> *)(activated + at);
+    }
+    inline T one(ulong at) const thread {
+        return GATE_UP ? T(input[at]) : activated[at];
+    }
+};
+
+inline float naxe_swiglu(float g, float u) {
+    #pragma clang fp contract(off)
+    return (g * (1.0f / (1.0f + exp(-g)))) * u;
+}
+
+template <typename T, uint BITS, uint GROUP, bool GATE_UP>
+inline void naxe_product(threadgroup T *staged, device const uchar *first_planes, device const uchar *second_planes,
+                         thread const NaxeRows<GATE_UP, T> &rows, uint expert, uint first, uint count,
+                         device T *activated, device float *outputs, constant ExpertPromptParams &params,
+                         uint2 tile, uint thread_index, uint simd_gid, uint lane) {
+    const int columns = int(params.columns);
+    const int out_rows = int(params.rows);
+    const int steps = columns / 128;
+    const int first_row = int(tile.x) * (GATE_UP ? 32 : 64);
+    const int tile_tokens = int(count);
+    const int sm = 16 * int(simd_gid);
+    const bool busy = sm < tile_tokens;
+    const int r = int(thread_index / 2);
+    device const uchar *plane = first_planes + ulong(expert) * params.plane_bytes;
+    int plane_row = first_row + r;
+    if (GATE_UP) {
+        plane = r < 32 ? plane : second_planes + ulong(expert) * params.second_plane_bytes;
+        plane_row = first_row + r % 32;
+    }
+    NaxaLoader<BITS, GROUP> loader(plane, plane_row, out_rows, int(thread_index % 2), steps);
+    threadgroup T *own = staged + r * NAXA_LD + 8 * (thread_index % 2);
+#if MATRIX_HAND_LAYOUT
+    const int fm = (lane >> 2 & 4) | ((lane >> 1) & 3);
+    const int fn = ((lane >> 2 & 2) | (lane & 1)) * 4;
+    const ulong x0 = rows.row(uint(min(sm + fm, tile_tokens - 1))) + ulong(fn);
+    const ulong x1 = rows.row(uint(min(sm + fm + 8, tile_tokens - 1))) + ulong(fn);
+    vec<T, 4> a_now[4][2];
+    vec<T, 4> a_next[4][2];
+#else
+    const NaxaMap map = naxa_map();
+    ulong a_rows[8];
+    _Pragma("clang loop unroll(full)")
+    for (int e = 0; e < 8; ++e) {
+        a_rows[e] = rows.row(uint(min(sm + int(map.a_row[e]), tile_tokens - 1)));
+    }
+#endif
+    float acc[4][8];
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < 4; ++j) {
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 8; ++e) {
+            acc[j][e] = 0.0f;
+        }
+    }
+    const int shift = int(params.shift);
+    loader.fetch(0, shift);
+    naxe_store<T>(loader, own);
+#if MATRIX_HAND_LAYOUT
+    if (busy) {
+        _Pragma("clang loop unroll(full)")
+        for (int s = 0; s < 4; ++s) {
+            a_now[s][0] = rows.four(x0 + 16 * s);
+            a_now[s][1] = rows.four(x1 + 16 * s);
+        }
+    }
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int stages = 2 * steps;
+    for (int stage = 0; stage < stages; ++stage) {
+        const bool more = stage + 1 < stages;
+        const int k = 64 * stage;
+        const int k_next = more ? k + 64 : k;
+        if (more) {
+            loader.fetch(k_next, shift);
+        }
+        if (busy) {
+            threadgroup const T *tile_now = staged + (stage & 1) * NAXA_TILE;
+#if MATRIX_HAND_LAYOUT
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                a_next[s][0] = rows.four(x0 + ulong(k_next + 16 * s));
+                a_next[s][1] = rows.four(x1 + ulong(k_next + 16 * s));
+            }
+            threadgroup const T *ws = tile_now + fm * NAXA_LD + fn;
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                T a[8];
+                _Pragma("clang loop unroll(full)")
+                for (int c = 0; c < 4; ++c) {
+                    a[c] = a_now[s][0][c];
+                    a[4 + c] = a_now[s][1][c];
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j += 2) {
+                    threadgroup const T *p0 = ws + (j * 16) * NAXA_LD + 16 * s;
+                    threadgroup const T *p1 = p0 + 16 * NAXA_LD;
+                    T b0[8];
+                    T b1[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < 2; ++q) {
+                        const vec<T, 4> u0 = *(threadgroup const vec<T, 4> *)(p0 + q * 8 * NAXA_LD);
+                        const vec<T, 4> u1 = *(threadgroup const vec<T, 4> *)(p1 + q * 8 * NAXA_LD);
+                        _Pragma("clang loop unroll(full)")
+                        for (int c = 0; c < 4; ++c) {
+                            b0[4 * q + c] = u0[c];
+                            b1[4 * q + c] = u1[c];
+                        }
+                    }
+                    naxe_mma<T>(acc[j], acc[j + 1], a, b0, b1);
+                }
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                a_now[s][0] = a_next[s][0];
+                a_now[s][1] = a_next[s][1];
+            }
+#else
+            _Pragma("clang loop unroll(full)")
+            for (int s = 0; s < 4; ++s) {
+                T a[8];
+                _Pragma("clang loop unroll(full)")
+                for (int e = 0; e < 8; ++e) {
+                    a[e] = map.a_valid[e] ? rows.one(a_rows[e] + ulong(k + 16 * s + map.a_k[e])) : T(0);
+                }
+                _Pragma("clang loop unroll(full)")
+                for (int j = 0; j < 4; j += 2) {
+                    T b0[8];
+                    T b1[8];
+                    _Pragma("clang loop unroll(full)")
+                    for (int e = 0; e < 8; ++e) {
+                        b0[e] = map.b_valid[e] ? tile_now[(j * 16 + map.b_row[e]) * NAXA_LD + 16 * s + map.b_k[e]]
+                                               : T(0);
+                        b1[e] = map.b_valid[8 + e]
+                            ? tile_now[(j * 16 + map.b_row[8 + e]) * NAXA_LD + 16 * s + map.b_k[8 + e]]
+                            : T(0);
+                    }
+                    naxe_mma<T>(acc[j], acc[j + 1], a, b0, b1);
+                }
+            }
+#endif
+        }
+        if (more) {
+            naxe_store<T>(loader, own + ((stage + 1) & 1) * NAXA_TILE);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (!busy) {
+        return;
+    }
+#if MATRIX_HAND_LAYOUT
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < (GATE_UP ? 2 : 4); ++j) {
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < 2; ++q) {
+            const int token = sm + fm + 8 * q;
+            const int column = first_row + 16 * j + fn;
+            if (token < tile_tokens) {
+                const ulong at = ulong(int(first) + token) * ulong(out_rows) + ulong(column);
+                if (GATE_UP) {
+                    *(device vec<T, 4> *)(activated + at) =
+                        vec<T, 4>(float4(naxe_swiglu(acc[j][4 * q + 0], acc[j + 2][4 * q + 0]),
+                                         naxe_swiglu(acc[j][4 * q + 1], acc[j + 2][4 * q + 1]),
+                                         naxe_swiglu(acc[j][4 * q + 2], acc[j + 2][4 * q + 2]),
+                                         naxe_swiglu(acc[j][4 * q + 3], acc[j + 2][4 * q + 3])));
+                } else {
+                    *(device float4 *)(outputs + at) = float4(acc[j][4 * q + 0], acc[j][4 * q + 1],
+                                                              acc[j][4 * q + 2], acc[j][4 * q + 3]);
+                }
+            }
+        }
+    }
+#else
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < (GATE_UP ? 1 : 4); j += 2) {
+        _Pragma("clang loop unroll(full)")
+        for (int e = 0; e < 16; ++e) {
+            const int token = sm + map.c_row[e];
+            const int column = first_row + 16 * j + map.c_col[e];
+            if (map.c_valid[e] && token < tile_tokens) {
+                const ulong at = ulong(int(first) + token) * ulong(out_rows) + ulong(column);
+                const float value = e < 8 ? acc[j][e] : acc[j + 1][e - 8];
+                if (GATE_UP) {
+                    activated[at] = T(naxe_swiglu(value, e < 8 ? acc[j + 2][e] : acc[j + 3][e - 8]));
+                } else {
+                    outputs[at] = value;
+                }
+            }
+        }
+    }
+#endif
+}
+
+template <typename T, uint BITS, uint GROUP>
+kernel void nax_expert_gate_up_affine_prompt_t(device const uchar *gate_planes [[buffer(0)]],
+                                               device const uchar *up_planes [[buffer(1)]],
+                                               device const float *input [[buffer(2)]],
+                                               device const uint *order [[buffer(3)]],
+                                               device const uint *offsets [[buffer(4)]],
+                                               device T *activated [[buffer(5)]],
+                                               constant ExpertPromptParams &params [[buffer(6)]],
+                                               uint2 tile [[threadgroup_position_in_grid]],
+                                               uint thread_index [[thread_index_in_threadgroup]],
+                                               uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup T staged[2 * NAXA_TILE];
+    uint expert = 0;
+    uint first = 0;
+    uint count = 0;
+    if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
+        return;
+    }
+    const NaxeRows<true, T> rows{input, nullptr, order, first, params.top_k, params.columns};
+    naxe_product<T, BITS, GROUP, true>(staged, gate_planes, up_planes, rows, expert, first, count, activated, nullptr,
+                                    params, tile, thread_index, simd_gid, lane);
+}
+
+template <typename T, uint BITS, uint GROUP>
+kernel void nax_expert_down_affine_prompt_t(device const uchar *planes [[buffer(0)]],
+                                            device const T *activated [[buffer(1)]],
+                                            device const uint *offsets [[buffer(2)]],
+                                            device float *outputs [[buffer(3)]],
+                                            constant ExpertPromptParams &params [[buffer(4)]],
+                                            uint2 tile [[threadgroup_position_in_grid]],
+                                            uint thread_index [[thread_index_in_threadgroup]],
+                                            uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup T staged[2 * NAXA_TILE];
+    uint expert = 0;
+    uint first = 0;
+    uint count = 0;
+    if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
+        return;
+    }
+    const NaxeRows<false, T> rows{nullptr, activated, nullptr, first, params.top_k, params.columns};
+    naxe_product<T, BITS, GROUP, false>(staged, planes, planes, rows, expert, first, count, nullptr, outputs, params,
+                                     tile, thread_index, simd_gid, lane);
+}
+
+#define NAXE_INSTANCE(type, suffix, bits, group)                                                                                    \
+    template [[host_name("nax_expert_gate_up_affine_prompt_" #suffix "_b" #bits "_g" #group)]] kernel void                        \
+    nax_expert_gate_up_affine_prompt_t<type, bits, group>(                                                                    \
+        device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],                  \
+        device const float *input [[buffer(2)]], device const uint *order [[buffer(3)]],                             \
+        device const uint *offsets [[buffer(4)]], device type *activated [[buffer(5)]],                              \
+        constant ExpertPromptParams &params [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],              \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
+        uint lane [[thread_index_in_simdgroup]]);                                                                     \
+    template [[host_name("nax_expert_down_affine_prompt_" #suffix "_b" #bits "_g" #group)]] kernel void                           \
+    nax_expert_down_affine_prompt_t<type, bits, group>(                                                                       \
+        device const uchar *planes [[buffer(0)]], device const type *activated [[buffer(1)]],                        \
+        device const uint *offsets [[buffer(2)]], device float *outputs [[buffer(3)]],                               \
+        constant ExpertPromptParams &params [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],              \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
+        uint lane [[thread_index_in_simdgroup]]);
+#define NAXE_WIDTH(bits)                                                                                                \
+    NAXE_INSTANCE(bfloat, bf16, bits, 32)                                                                               \
+    NAXE_INSTANCE(bfloat, bf16, bits, 64)                                                                               \
+    NAXE_INSTANCE(bfloat, bf16, bits, 128)
+NAXE_WIDTH(2)
+NAXE_WIDTH(3)
+NAXE_WIDTH(4)
+NAXE_WIDTH(5)
+NAXE_WIDTH(6)
+NAXE_WIDTH(8)
+
+// **The exact road of the expert prompt tiles** (`--prompt-precision exact`): the same tiles in the same schedule
+// (`naxe_run`), every operand `f32`: the slot's `f32` row, the weight `fma(code, scale, bias)` in `f32`, products on the
+// SIMD groups' `simdgroup_float8x8` (the matrix units round a float operand: measured 2.2e-3 of the scale against the half
+// road's 5.3e-4 on the routed test's 300 rows, TF-P02-140). A stage is 64 k: the tile's 64 rows of activations and its 64 weight
+// rows, each 64 floats (32 KiB in all); each output is one accumulator over K in increasing stages, eight k a product.
+template <uint BITS, uint GROUP, bool GATE_UP>
+inline void naxf_product(threadgroup float *a_tile, threadgroup float *w_tile, device const float *rows_in,
+                         device const uint *order, uint expert, uint first, uint count,
+                         device const uchar *first_planes, device const uchar *second_planes,
+                         device float *activated, device float *outputs, constant ExpertPromptParams &params,
+                         uint2 tile, uint thread_index, uint simd_gid) {
+    const int columns = int(params.columns);
+    const int out_rows = int(params.rows);
+    const int steps = columns / 128;
+    const int first_row = int(tile.x) * (GATE_UP ? 32 : 64);
+    const int r = int(thread_index / 2);
+    const int odd = int(thread_index % 2);
+    device const uchar *plane = first_planes + ulong(expert) * params.plane_bytes;
+    int plane_row = first_row + r;
+    if (GATE_UP) {
+        plane = r < 32 ? plane : second_planes + ulong(expert) * params.second_plane_bytes;
+        plane_row = first_row + r % 32;
+    }
+    NaxaLoader<BITS, GROUP> loader(plane, plane_row, out_rows, odd, steps);
+    threadgroup float *w_own = w_tile + r * 64 + 8 * odd;
+    // thread t stages position t / 2's k 32 (t % 2) .. + 32 of the stage (a position past the run its last one's)
+    const uint p = min(uint(r), count - 1);
+    const ulong source = GATE_UP ? ulong(order[first + p] / params.top_k) : ulong(first + p);
+    device const float *x = rows_in + source * ulong(columns) + 32 * odd;
+    threadgroup float *a_own = a_tile + r * 64 + 32 * odd;
+    const bool busy = 16 * simd_gid < count;
+    simdgroup_float8x8 acc[2][8];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint c = 0; c < 8; ++c) {
+            acc[i][c] = simdgroup_float8x8(0.0f);
+        }
+    }
+    const int shift = int(params.shift);
+    for (int k = 0; k < columns; k += 64) {
+        loader.fetch(k, shift);
+        _Pragma("clang loop unroll(full)")
+        for (int j = 0; j < 4; ++j) {
+            const int from = j * BITS;
+            const ulong low = loader.run[from / 4];
+            const ulong high = from / 4 + 1 < int(BITS) ? ulong(loader.run[from / 4 + 1]) : 0ul;
+            const ulong packed = ((high << 32) | low) >> (8 * (from % 4));
+            const float scale = loader.scale[j / 2];
+            const float bias = loader.bias[j / 2];
+            _Pragma("clang loop unroll(full)")
+            for (int e = 0; e < 8; ++e) {
+                w_own[16 * j + e] = fma(float(affine_code<BITS>(packed, e)), scale, bias);
+            }
+        }
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < 8; ++q) {
+            *(threadgroup float4 *)(a_own + 4 * q) = *(device const float4 *)(x + k + 4 * q);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (busy) {
+            for (uint kk = 0; kk < 64; kk += 8) {
+                simdgroup_float8x8 a0;
+                simdgroup_float8x8 a1;
+                simdgroup_load(a0, a_tile + (16 * simd_gid) * 64 + kk, 64);
+                simdgroup_load(a1, a_tile + (16 * simd_gid + 8) * 64 + kk, 64);
+                for (uint c = 0; c < 8; ++c) {
+                    simdgroup_float8x8 b;
+                    simdgroup_load(b, w_tile + (8 * c) * 64 + kk, 64, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(acc[0][c], a0, b, acc[0][c]);
+                    simdgroup_multiply_accumulate(acc[1][c], a1, b, acc[1][c]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 2; ++i) {
+        for (uint c = 0; c < 8; ++c) {
+            simdgroup_store(acc[i][c], a_tile + (16 * simd_gid + 8 * i) * 64 + 8 * c, 64);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint width = GATE_UP ? 32 : 64;
+    for (uint at = thread_index; at < 64 * width; at += 128) {
+        const uint position = at / width;
+        const uint column = at % width;
+        if (position < count) {
+            const ulong to = ulong(first + position) * ulong(out_rows) + ulong(first_row + int(column));
+            if (GATE_UP) {
+                activated[to] = naxe_swiglu(a_tile[position * 64 + column], a_tile[position * 64 + 32 + column]);
+            } else {
+                outputs[to] = a_tile[position * 64 + column];
+            }
+        }
+    }
+}
+
+template <uint BITS, uint GROUP>
+kernel void simd_expert_gate_up_affine_prompt_t(device const uchar *gate_planes [[buffer(0)]],
+                                                device const uchar *up_planes [[buffer(1)]],
+                                                device const float *input [[buffer(2)]],
+                                                device const uint *order [[buffer(3)]],
+                                                device const uint *offsets [[buffer(4)]],
+                                                device float *activated [[buffer(5)]],
+                                                constant ExpertPromptParams &params [[buffer(6)]],
+                                                uint2 tile [[threadgroup_position_in_grid]],
+                                                uint thread_index [[thread_index_in_threadgroup]],
+                                                uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                                uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float a_tile[64 * 64];
+    threadgroup float w_tile[64 * 64];
+    uint expert = 0;
+    uint first = 0;
+    uint count = 0;
+    if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
+        return;
+    }
+    naxf_product<BITS, GROUP, true>(a_tile, w_tile, input, order, expert, first, count, gate_planes, up_planes,
+                                    activated, nullptr, params, tile, thread_index, simd_gid);
+}
+
+template <uint BITS, uint GROUP>
+kernel void simd_expert_down_affine_prompt_t(device const uchar *planes [[buffer(0)]],
+                                             device const float *activated [[buffer(1)]],
+                                             device const uint *offsets [[buffer(2)]],
+                                             device float *outputs [[buffer(3)]],
+                                             constant ExpertPromptParams &params [[buffer(4)]],
+                                             uint2 tile [[threadgroup_position_in_grid]],
+                                             uint thread_index [[thread_index_in_threadgroup]],
+                                             uint simd_gid [[simdgroup_index_in_threadgroup]],
+                                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float a_tile[64 * 64];
+    threadgroup float w_tile[64 * 64];
+    uint expert = 0;
+    uint first = 0;
+    uint count = 0;
+    if (!naxe_run(offsets, params.experts, tile.y, lane, expert, first, count)) {
+        return;
+    }
+    naxf_product<BITS, GROUP, false>(a_tile, w_tile, activated, nullptr, expert, first, count, planes, planes,
+                                     nullptr, outputs, params, tile, thread_index, simd_gid);
+}
+
+#define NAXF_INSTANCE(bits, group)                                                                                      \
+    template [[host_name("simd_expert_gate_up_affine_prompt_b" #bits "_g" #group)]] kernel void                       \
+    simd_expert_gate_up_affine_prompt_t<bits, group>(                                                                   \
+        device const uchar *gate_planes [[buffer(0)]], device const uchar *up_planes [[buffer(1)]],                  \
+        device const float *input [[buffer(2)]], device const uint *order [[buffer(3)]],                             \
+        device const uint *offsets [[buffer(4)]], device float *activated [[buffer(5)]],                             \
+        constant ExpertPromptParams &params [[buffer(6)]], uint2 tile [[threadgroup_position_in_grid]],              \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
+        uint lane [[thread_index_in_simdgroup]]);                                                                     \
+    template [[host_name("simd_expert_down_affine_prompt_b" #bits "_g" #group)]] kernel void                          \
+    simd_expert_down_affine_prompt_t<bits, group>(                                                                      \
+        device const uchar *planes [[buffer(0)]], device const float *activated [[buffer(1)]],                       \
+        device const uint *offsets [[buffer(2)]], device float *outputs [[buffer(3)]],                               \
+        constant ExpertPromptParams &params [[buffer(4)]], uint2 tile [[threadgroup_position_in_grid]],              \
+        uint thread_index [[thread_index_in_threadgroup]], uint simd_gid [[simdgroup_index_in_threadgroup]],         \
+        uint lane [[thread_index_in_simdgroup]]);
+#define NAXF_WIDTH(bits)                                                                                                \
+    NAXF_INSTANCE(bits, 32)                                                                                             \
+    NAXF_INSTANCE(bits, 64)                                                                                             \
+    NAXF_INSTANCE(bits, 128)
+NAXF_WIDTH(2)
+NAXF_WIDTH(3)
+NAXF_WIDTH(4)
+NAXF_WIDTH(5)
+NAXF_WIDTH(6)
+NAXF_WIDTH(8)
+
 // The step order's group count (TF-P02-077, owner decisions of 2026-11-14 and 2026-11-15): on a device whose matrix
 // unit adds a step's products one after another (the M4 class), a Q4_K or Q6_K row's K is four groups, group g two
 // 32-wide steps of every 256-wide block (`q4k_order_step`, `q6k_order_step`), each one chain, the groups added in

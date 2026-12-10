@@ -363,8 +363,8 @@ impl HybridEngine {
             && runs.len() == 1
             && runs.iter().all(|run| run.tokens.len() == 1);
         // **A prompt chunk's pass** (the delta rule, as the products choose the prefill product): one seat's chunk
-        // marked a prompt's, or of the prefill product's rows at least; its MLX affine expert products run on the
-        // matrix units, every other pass's in a decode row's own order
+        // marked a prompt's, or of the prefill product's rows at least; its router logits, its MLX affine expert products
+        // and its attention run on the matrix units, every other pass's in a decode row's own order
         let prompt_pass = !verify
             && runs.len() == 1
             && (self.prompt_rows
@@ -552,6 +552,7 @@ impl HybridEngine {
             let parts = &program.parts;
             let sk = &program.kernels;
             let kernels = &this.kernels;
+            let expert_operands = this.expert_operands;
             let vectors = &this.vectors;
             let paging = this.pool.paging();
             let tables: Vec<MetalView<'_>> = infos
@@ -1274,6 +1275,7 @@ impl HybridEngine {
                     let ([input], [logits]) = set.slots([x], [route_logits])?;
                     sk.route_logits(
                         routed_shape,
+                        prompt_pass,
                         input,
                         vector_view(vectors, router, experts * hidden)?,
                         vector_view(vectors, shared_gate, hidden)?,
@@ -1306,37 +1308,67 @@ impl HybridEngine {
                         set.slots([ids], [order_slot, slot_of, offsets, work, items])?;
                     sk.order(routed_shape, ids, order, slot_of, offsets, work, items)
                 })?;
-                batch.encode(move |set| {
-                    let ([input, order, work, items], [activated]) =
-                        set.slots([x, order_slot, work, items], [activated])?;
-                    sk.gate_up(
-                        routed_shape,
-                        prompt_pass,
-                        gate_stack,
-                        up_stack,
-                        gate_view,
-                        up_view,
-                        input,
-                        order,
-                        work,
-                        items,
-                        activated,
-                    )
-                })?;
-                batch.encode(move |set| {
-                    let ([activated, work, items], [outputs]) =
-                        set.slots([activated, work, items], [outputs])?;
-                    sk.down(
-                        routed_shape,
-                        prompt_pass,
-                        down_stack,
-                        down_view,
-                        activated,
-                        work,
-                        items,
-                        outputs,
-                    )
-                })?;
+                // **A prompt chunk's MLX affine expert products** (the delta rule) run over the pass's slots sorted by
+                // expert, as MLX's `gather_qmm`: bf16 operands on the matrix units by default, `f32` ones under
+                // `--prompt-precision exact`; every other pass's in a decode row's own order
+                if prompt_pass && gate_stack.is_affine() && down_stack.is_affine() {
+                    batch.encode(move |set| {
+                        let ([input, order, offsets], [activated]) =
+                            set.slots([x, order_slot, offsets], [activated])?;
+                        kernels.expert_gate_up_prompt(
+                            routed_shape,
+                            (gate_stack, up_stack),
+                            (gate_view, up_view),
+                            input,
+                            (order, offsets),
+                            activated,
+                            expert_operands,
+                        )
+                    })?;
+                    batch.encode(move |set| {
+                        let ([activated, offsets], [outputs]) =
+                            set.slots([activated, offsets], [outputs])?;
+                        kernels.expert_down_prompt(
+                            routed_shape,
+                            down_stack,
+                            down_view,
+                            activated,
+                            offsets,
+                            outputs,
+                            expert_operands,
+                        )
+                    })?;
+                } else {
+                    batch.encode(move |set| {
+                        let ([input, order, work, items], [activated]) =
+                            set.slots([x, order_slot, work, items], [activated])?;
+                        sk.gate_up(
+                            routed_shape,
+                            gate_stack,
+                            up_stack,
+                            gate_view,
+                            up_view,
+                            input,
+                            order,
+                            work,
+                            items,
+                            activated,
+                        )
+                    })?;
+                    batch.encode(move |set| {
+                        let ([activated, work, items], [outputs]) =
+                            set.slots([activated, work, items], [outputs])?;
+                        sk.down(
+                            routed_shape,
+                            down_stack,
+                            down_view,
+                            activated,
+                            work,
+                            items,
+                            outputs,
+                        )
+                    })?;
+                }
                 let y = slot(Y);
                 batch.encode(move |set| {
                     let ([outputs, slot_of, weights, shared, gates], [combined]) =

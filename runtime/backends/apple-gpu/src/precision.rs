@@ -91,6 +91,18 @@ pub(crate) fn capability_rows() -> Vec<Row> {
     ]
 }
 
+/// **The prompt product a cut engine runs**, as its effective plan answers `prompt-activation`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(all(target_os = "macos", feature = "apple-gpu")), allow(dead_code))]
+pub(crate) enum PromptProduct {
+    /// The engine's native product (exact for every engine but the Stream program's bf16 default).
+    Native,
+    /// The W8A8 product (`--prompt-precision w8a8`, or a Gemma 4 decoder's default).
+    Int8,
+    /// The Stream program's prompt expert tiles on bf16 operands (its default; `--prompt-precision exact` is `Native`).
+    Bf16,
+}
+
 /// **What a plan chose for one model**: the cache its engine is cut in and the rows of a prompt
 /// pass, and the answer to each entry the host named, in the host's order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -121,6 +133,10 @@ pub(crate) struct LoadPrecision {
     /// **Whether a pass of one decode row runs its own order** (`lone-decode-row`, role 23): handed to the engine when it
     /// is cut.
     pub(crate) lone_decode_row: bool,
+    /// **Whether the operator asked the exact prompt** (`--prompt-precision exact`, `--precision exact`: a required native
+    /// `prompt-activation` entry): the Stream program's prompt expert products then take `f32` operands, where its default
+    /// is bf16 (`kernels::ExpertOperands`, ADR-0050 amendment of 2026-12-10). Handed to the engine.
+    pub(crate) prompt_exact: bool,
     /// The answers to the plan's entries, in the plan's order; empty for a load with no plan.
     pub(crate) answers: Vec<Role>,
 }
@@ -140,10 +156,12 @@ impl LoadPrecision {
     /// **The effective plan** (`get_precision_plan`): one entry for each row of
     /// [`capability_rows`] (`pool-accounting` and `kv-disk-store` only where the plan named them), in increasing role order, with the requirement the plan asked (zero for
     /// a role it did not name) and the format that runs. `policy_pass` is the workspace policy's cut,
-    /// the pass of a load that named none; `int8_runs` whether the cut engine runs the W8A8 prompt product (a preferred
-    /// ask its engine could not compute runs the half product, answered `not-computed`).
+    /// the pass of a load that named none; `prompt` the prompt product the cut engine runs (a preferred W8A8 ask its
+    /// engine could not compute runs the half product, answered `not-computed`; the Stream program's bf16 expert operands
+    /// answered `BF16`, ADR-0050 amendment of 2026-12-10, so the start line names them).
     #[must_use]
-    pub(crate) fn effective(&self, policy_pass: u64, int8_runs: bool) -> Vec<Role> {
+    pub(crate) fn effective(&self, policy_pass: u64, prompt: PromptProduct) -> Vec<Role> {
+        let int8_runs = prompt == PromptProduct::Int8;
         capability_rows()
             .iter()
             // `pool-accounting` has no zero (absent is the other accounting): a plan that did not
@@ -162,7 +180,11 @@ impl LoadPrecision {
                 entry.reason = asked.map_or(Role::REASON_HONOURED, |answer| answer.reason);
                 match row.role {
                     role::PROMPT_ACTIVATION => {
-                        entry.encoding = if int8_runs { INT8 } else { Role::NATIVE };
+                        entry.encoding = match prompt {
+                            PromptProduct::Int8 => INT8,
+                            PromptProduct::Bf16 => tenta_core_types::encoding_code::PLAN_BF16,
+                            PromptProduct::Native => Role::NATIVE,
+                        };
                         if self.prompt_int8 && !int8_runs {
                             entry.reason = Role::REASON_NOT_COMPUTED;
                         }
@@ -561,6 +583,11 @@ pub(crate) fn resolve_plan_of(
     // **A lone decode row's order** (`lone-decode-row`): its one spelling, `NATIVE` with no parameter, is the crate's
     // admission rule, so naming it is asking it.
     let lone_decode_row = named(role::LONE_DECODE_ROW).is_some();
+    let prompt_exact = named(role::PROMPT_ACTIVATION).is_some_and(|entry| {
+        entry.encoding == Role::NATIVE
+            && entry.requirement == Role::REQUIRED
+            && entry.parameters == [0; 4]
+    });
     // **The answer to each entry.**
     let rows = capability_rows();
     let mut answers = Vec::with_capacity(plan.len());
@@ -595,6 +622,7 @@ pub(crate) fn resolve_plan_of(
         kv_disk_bytes,
         kv_disk_seal,
         lone_decode_row,
+        prompt_exact,
         answers,
     })
 }

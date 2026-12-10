@@ -1281,6 +1281,10 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
     } else if prompt_entry.is_some_and(|entry| entry.encoding == INT8) {
         // the Apple GPU's W8A8 prompt product (activations quantised to int8 under a scale a token)
         "w8a8"
+    } else if prompt_entry.is_some_and(|entry| entry.encoding == tenta_serving::plugin::PLAN_BF16) {
+        // bf16 operands in the prompt products (the Apple GPU Stream program's expert tiles by default, as MLX; ADR-0050
+        // amendment of 2026-12-10): not the exact path, and the line says so
+        "bf16"
     } else {
         "exact"
     };
@@ -4760,6 +4764,30 @@ mod tests {
         )];
         assert_eq!(effective_of(&plan).prompt.0, "q8");
         assert!(!served_mixed_plan(Some(&plan)).exact_compute);
+    }
+
+    /// **The Apple GPU Stream program's prompt roads on the start line** (ADR-0050 amendment of 2026-12-10): its default
+    /// answers the prompt entry `BF16` (bf16 operands in the expert tiles) and the line says `bf16`, lossy;
+    /// `--prompt-precision exact` answers native and the line says `exact`.
+    ///
+    /// **Mutation caught:** a bf16 answer folded into `exact` on the start line.
+    #[test]
+    fn a_bf16_prompt_is_reported_as_bf16_and_an_exact_one_as_exact() {
+        let bf16 = [Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::PREFERRED,
+            tenta_serving::plugin::PLAN_BF16,
+            [0; 4],
+        )];
+        assert_eq!(effective_of(&bf16).prompt.0, "bf16");
+        assert!(!served_mixed_plan(Some(&bf16)).exact_compute);
+        let exact = [Role::request(
+            role::PROMPT_ACTIVATION,
+            Role::REQUIRED,
+            Role::NATIVE,
+            [0; 4],
+        )];
+        assert_eq!(effective_of(&exact).prompt.0, "exact");
     }
 
     /// **A CPU decoder's integer decode** (owner decision of 2026-11-25, ADR-0050 amendment of 2026-11-26).

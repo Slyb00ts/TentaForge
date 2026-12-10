@@ -2346,8 +2346,17 @@ fn causal_convolution_matches_the_reference_and_carries_its_window() {
         device, kernels, ..
     } = &open!();
     let mut numbers = Numbers(0x5eed_000c);
-    for (tokens, channels, kernel) in [(1u32, 64u32, 4u32), (7, 100, 4), (3, 10_240, 4), (5, 33, 2)]
-    {
+    // past one thread's block of tokens too (several blocks, a short last one; fewer tokens than the history; the
+    // widest kernel)
+    for (tokens, channels, kernel) in [
+        (1u32, 64u32, 4u32),
+        (7, 100, 4),
+        (3, 10_240, 4),
+        (5, 33, 2),
+        (2, 64, 4),
+        (20, 100, 4),
+        (17, 33, 8),
+    ] {
         let shape = ConvShape::new(tokens, channels, kernel).expect("a shape");
         let (tokens, channels, kernel) = (tokens as usize, channels as usize, kernel as usize);
         let input: Vec<f32> = (0..tokens * channels)
@@ -2417,6 +2426,61 @@ fn causal_convolution_matches_the_reference_and_carries_its_window() {
             "the history ends holding the last kernel - 1 rows, bit for bit"
         );
     }
+    // a token's bits are its own window's: 37 tokens in one pass, and cut in passes of 2, 9 and 26 carrying the history,
+    // answer the same outputs and the same history
+    let (channels, kernel) = (96_usize, 4_usize);
+    let input: Vec<f32> = (0..37 * channels)
+        .map(|_| numbers.signed_unit() * 3.0)
+        .collect();
+    let weight: Vec<f32> = (0..channels * kernel)
+        .map(|_| numbers.signed_unit())
+        .collect();
+    let history: Vec<f32> = (0..(kernel - 1) * channels)
+        .map(|_| numbers.signed_unit() * 3.0)
+        .collect();
+    let weight_buffer = filled(device, &f32_bytes(&weight));
+    let run = |cuts: &[usize]| -> (Vec<f32>, Vec<f32>) {
+        let mut history_buffer = filled(device, &f32_bytes(&history));
+        let mut outputs = Vec::new();
+        let mut from = 0;
+        for cut in cuts {
+            let rows = &input[from * channels..(from + cut) * channels];
+            let input_buffer = filled(device, &f32_bytes(rows));
+            let mut output = filled(device, &f32_bytes(&vec![0.0; rows.len()]));
+            let shape =
+                ConvShape::new(*cut as u32, channels as u32, kernel as u32).expect("a shape");
+            device
+                .run(&[kernels
+                    .causal_conv_silu_f32(
+                        shape,
+                        &input_buffer,
+                        &weight_buffer,
+                        &mut history_buffer,
+                        &mut output,
+                    )
+                    .expect("a dispatch")])
+                .expect("it runs");
+            outputs.extend(read_f32s(&output)[..rows.len()].to_vec());
+            from += cut;
+        }
+        (
+            outputs,
+            read_f32s(&history_buffer)[..(kernel - 1) * channels].to_vec(),
+        )
+    };
+    let whole = run(&[37]);
+    let cut = run(&[2, 9, 26]);
+    let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(
+        bits(&whole.0),
+        bits(&cut.0),
+        "the outputs cut in three passes"
+    );
+    assert_eq!(
+        bits(&whole.1),
+        bits(&cut.1),
+        "the history cut in three passes"
+    );
 }
 
 /// One recurrence case: the reference's loop over tokens and heads, and beside it the same
@@ -5484,4 +5548,79 @@ fn q40_exact_rows(
             (value, magnitude)
         })
         .collect()
+}
+
+/// **Diagnostic: Qwen4-35B-A3B's 8-bit affine products at a prompt pass of 512 rows** (ignored; prints `Q4PRODUCT`):
+/// each matrix the Stream program runs per layer (the stream's `[down | inject]` and `up`, the Gated DeltaNet's and the
+/// attention's projections, the shared expert's), the best of nine runs after a warm-up. FLOPs: `2 M N K`.
+#[test]
+#[ignore = "a timing diagnostic"]
+fn diagnostic_qwen4_affine_products_at_512_rows() {
+    let Opened {
+        device, kernels, ..
+    } = &open!();
+    let mut numbers = Numbers(0x5eed_4a4b);
+    let tokens = 512_u32;
+    for (label, rows, columns, group) in [
+        ("warm", 8_192_u32, 2_048_u32, 64_usize),
+        ("warm", 8_192, 2_048, 64),
+        ("down|inject", 260, 8_192, 64),
+        ("up", 8_192, 256, 64),
+        ("qkv", 8_192, 2_048, 64),
+        ("z", 4_096, 2_048, 64),
+        ("alpha", 32, 2_048, 64),
+        ("delta out", 2_048, 4_096, 64),
+        ("k", 512, 2_048, 64),
+        ("index", 640, 2_048, 64),
+        ("shared gate", 512, 2_048, 128),
+        ("shared down", 2_048, 512, 128),
+    ] {
+        let setting = tenta_execution_artifact::AffineResident::new(8, group).expect("a setting");
+        let format = BlockFormat::Affine(setting);
+        let gemv = GemvShape::new(format, rows, columns)
+            .and_then(|shape| shape.with_group_shift(5))
+            .expect("a shape");
+        let mut matrix = vec![0_u8; gemv.weight_bytes()];
+        numbers.bytes(&mut matrix);
+        let step = setting.step_bytes();
+        for at in (0..matrix.len()).step_by(step) {
+            for pair in 0..128 / group {
+                let scale = numbers.signed_unit() * 0.05;
+                let bias = numbers.signed_unit() * 0.5;
+                matrix[at + 8 * pair..at + 8 * pair + 4].copy_from_slice(&scale.to_le_bytes());
+                matrix[at + 8 * pair + 4..at + 8 * pair + 8].copy_from_slice(&bias.to_le_bytes());
+            }
+        }
+        let weights = filled(device, &matrix);
+        let input: Vec<f32> = (0..tokens * columns)
+            .map(|_| numbers.signed_unit())
+            .collect();
+        let source = filled(device, &f32_bytes(&input));
+        let mut half = filled(device, &vec![0_u8; (tokens * columns) as usize * 2]);
+        device
+            .run(&[kernels
+                .convert_f16(tokens * columns, &source, &mut half)
+                .expect("c")])
+            .expect("c");
+        let mut output = filled(device, &f32_bytes(&vec![0.0; (tokens * rows) as usize]));
+        let shape = GemmShape::new(format, tokens, rows, columns)
+            .and_then(|shape| shape.with_group_shift(5))
+            .expect("s");
+        let mut best = f64::MAX;
+        for _ in 0..9 {
+            let report = device
+                .run(&[kernels
+                    .gemm_mpp_f16(shape, &weights, &half, &mut output)
+                    .expect("d")])
+                .expect("r");
+            best = best.min(report.gpu_seconds);
+        }
+        let flops = 2.0 * f64::from(tokens) * f64::from(rows) * f64::from(columns);
+        eprintln!(
+            "Q4PRODUCT {label} {tokens}x{rows}x{columns} g{group}: {:.1} us, {:.1} TFLOPS, split {}",
+            best * 1e6,
+            flops / best / 1e12,
+            kernels.product_split_of(gemv)
+        );
+    }
 }

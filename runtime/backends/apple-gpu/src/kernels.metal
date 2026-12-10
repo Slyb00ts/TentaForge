@@ -3133,10 +3133,15 @@ kernel void l2_norm_f32(device float *values [[buffer(0)]],
 // causal_conv_silu_f32: for each of `tokens` rows of `channels`, the window of the last `kernel`
 // rows (oldest first, the current one last) is convolved per channel with weight[channel][tap]
 // and passed through SiLU. `history` holds the kernel - 1 rows before the first token and is left
-// holding the kernel - 1 rows after the last. One thread per channel, walking the tokens in order.
+// holding the kernel - 1 rows after the last. A thread answers one channel's CONV_TOKEN_BLOCK
+// consecutive tokens, each sum over the taps in order from +0 (a token's bits are its own window's,
+// whichever thread answers it); the thread of a channel's first block alone reads the history (no
+// other block reaches before the first token: a block is at least kernel - 1 tokens) and, after its
+// reads, writes the new one from the input's last rows.
 // ---------------------------------------------------------------------------------------------
 
 constant uint CONV_MAX_KERNEL = 8;
+constant uint CONV_TOKEN_BLOCK = 8;
 
 struct ConvParams {
     uint tokens;
@@ -3149,29 +3154,43 @@ kernel void causal_conv_silu_f32(device const float *input [[buffer(0)]],
                                  device float *history [[buffer(2)]],
                                  device float *output [[buffer(3)]],
                                  constant ConvParams &params [[buffer(4)]],
-                                 uint channel [[thread_position_in_grid]]) {
-    if (channel >= params.channels) {
+                                 uint2 at [[thread_position_in_grid]]) {
+    const uint channel = at.x;
+    const uint first = at.y * CONV_TOKEN_BLOCK;
+    if (channel >= params.channels || first >= params.tokens) {
         return;
     }
-    uint taps = params.kernel_size;
+    const uint taps = params.kernel_size;
+    const uint channels = params.channels;
     float window[CONV_MAX_KERNEL];
     for (uint tap = 0; tap + 1 < taps; ++tap) {
-        window[tap] = history[ulong(tap) * params.channels + channel];
+        // the window's row `first - (taps - 1) + tap`: the input's where it is a token, the history's before
+        const uint behind = taps - 1 - tap;
+        window[tap] = first >= behind ? input[ulong(first - behind) * channels + channel]
+                                      : history[ulong(tap + first) * channels + channel];
     }
-    for (uint token = 0; token < params.tokens; ++token) {
-        window[taps - 1] = input[ulong(token) * params.channels + channel];
+    const uint last = min(first + CONV_TOKEN_BLOCK, params.tokens);
+    for (uint token = first; token < last; ++token) {
+        window[taps - 1] = input[ulong(token) * channels + channel];
         float sum = 0.0f;
         for (uint tap = 0; tap < taps; ++tap) {
             sum += window[tap] * weight[ulong(channel) * taps + tap];
         }
         // SiLU as the reference writes it: x times sigmoid(x).
-        output[ulong(token) * params.channels + channel] = sum * (1.0f / (1.0f + exp(-sum)));
+        output[ulong(token) * channels + channel] = sum * (1.0f / (1.0f + exp(-sum)));
         for (uint tap = 0; tap + 1 < taps; ++tap) {
             window[tap] = window[tap + 1];
         }
     }
+    if (first != 0) {
+        return;
+    }
+    // the first block's thread: the window after the last token, the input's last rows where there are enough, else
+    // the window it holds (the whole pass was its block)
     for (uint tap = 0; tap + 1 < taps; ++tap) {
-        history[ulong(tap) * params.channels + channel] = window[tap];
+        const uint behind = taps - 1 - tap;
+        history[ulong(tap) * channels + channel] =
+            params.tokens >= behind ? input[ulong(params.tokens - behind) * channels + channel] : window[tap];
     }
 }
 

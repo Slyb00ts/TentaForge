@@ -856,6 +856,9 @@ fn qwen4_35b_a3b_stream_follows_the_oracle_layer_by_layer() {
     }
 }
 
+/// The prompt expert products' operands a rate or a profile runs (the served default).
+const RATE_OPERANDS: crate::kernels::ExpertOperands = crate::kernels::ExpertOperands::Bf16;
+
 /// The decode steps a rate or a profile reads, after its prompt.
 const RATE_DECODES: usize = 64;
 
@@ -869,6 +872,20 @@ fn rate_seat(
     side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
     prompt: &[u32],
     window: usize,
+) -> (HybridEngine, usize, usize, u32) {
+    road_seat(device, landed, arena, side, prompt, window, RATE_OPERANDS)
+}
+
+/// [`rate_seat`] with the prompt expert products' operands named (`--prompt-precision exact` is
+/// [`crate::kernels::ExpertOperands::Exact`]).
+fn road_seat(
+    device: &MetalDevice,
+    landed: &Landed,
+    arena: &ArenaView<'_>,
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    prompt: &[u32],
+    window: usize,
+    operands: crate::kernels::ExpertOperands,
 ) -> (HybridEngine, usize, usize, u32) {
     let mut engine = HybridEngine::new(
         device,
@@ -889,9 +906,12 @@ fn rate_seat(
     .expect("the engine");
     // the served default: a lone decode row in its own order (`lone-decode-row`, role 23)
     engine.set_lone_decode_row(true);
+    engine.set_expert_operands(operands);
     engine
         .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
         .expect("the cut");
+    // the load's touch of the arena, as the executor's cut runs it
+    engine.touch_arena(device, arena).expect("the arena bound");
     let chunk = crate::placement::METAL_PROMPT_PASS as usize;
     let seat = engine
         .acquire(device)
@@ -903,25 +923,30 @@ fn rate_seat(
     let started = std::time::Instant::now();
     let mut held = 0_usize;
     let mut answers = None;
+    let (mut staging, mut spans) = (0.0_f64, 0.0_f64);
     for pass in prompt.chunks(chunk) {
         let keys: Vec<_> = pass
             .iter()
             .enumerate()
             .map(|(offset, token)| key(seat, *token, held + offset))
             .collect();
+        let staged_at = std::time::Instant::now();
         let histories = staged(side, &mut engine, &keys);
+        staging += staged_at.elapsed().as_secs_f64();
         answers = Some(
             engine
                 .step_from(device, arena, seat, held, pass, pass.len(), Pick::Greedy)
                 .expect("a prompt pass"),
         );
+        spans += crate::pool_view::ArenaHost::pool(&engine).occupancy(seat) as f64 / 1e9;
         side.commit(histories);
         held += pass.len();
     }
     let seconds = started.elapsed().as_secs_f64();
     let first = answers.expect("answers").picks[0].token;
     eprintln!(
-        "STREAMRATE prompt of {} tokens: {seconds:.3} s, {:.1} tokens/s (rested, diagnostic, not HTTP)",
+        "STREAMRATE prompt of {} tokens: {seconds:.3} s, {:.1} tokens/s (rested, diagnostic, not HTTP); device spans \
+         {spans:.3} s, side rows staged {staging:.3} s",
         prompt.len(),
         prompt.len() as f64 / seconds
     );
@@ -954,6 +979,89 @@ fn rate_decode(
     }
     (walls, devices, tokens)
 }
+
+/// **Qwen4-35B-A3B's texts on the two prompt roads** (diagnostic, never a gate, not HTTP): the half operands of the
+/// prompt expert products (the default) against `f32` ones (`--prompt-precision exact`), the text repeated to 8,192,
+/// 32,768 and 131,072 tokens, and a needle (a number said once 20 % in, asked at the end) past 64K, each answered by
+/// [`ROAD_DECODES`] greedy tokens on both roads. Prints `ROADTEXT` lines and how many leading tokens the roads share.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_prompt_roads_texts -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_prompt_roads_texts() {
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let prompt = tokenizer.encode(TEXT);
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let repeated =
+        |length: usize| -> Vec<u32> { prompt.iter().copied().cycle().take(length).collect() };
+    // the needle: a number said once a fifth of the way in, the sentence begun again at the end
+    let needle = tokenizer.encode(" The number written on the blue door is 48213.");
+    let ask = tokenizer.encode(" The number written on the blue door is");
+    let mut haystack = repeated(14_000);
+    haystack.extend(&needle);
+    haystack.extend(repeated(56_000));
+    haystack.extend(&ask);
+    let cases: [(&str, Vec<u32>); 4] = [
+        ("8K", repeated(8_192)),
+        ("32K", repeated(32_768)),
+        ("128K", repeated(131_072)),
+        ("needle", haystack),
+    ];
+    for (label, tokens) in &cases {
+        let window = (tokens.len() + 1_024).next_multiple_of(1_024);
+        let mut answers = Vec::new();
+        for operands in [
+            crate::kernels::ExpertOperands::Bf16,
+            crate::kernels::ExpertOperands::Exact,
+        ] {
+            let (mut engine, seat, mut held, mut token) =
+                road_seat(device, &landed, &arena, &mut side, tokens, window, operands);
+            let first = token;
+            let (_, _, decoded) = rate_decode(
+                device,
+                &mut engine,
+                &arena,
+                &mut side,
+                (seat, &mut held, &mut token),
+                ROAD_DECODES - 1,
+            );
+            drop(engine);
+            let mut text = vec![first];
+            text.extend(&decoded);
+            eprintln!(
+                "ROADTEXT {label} ({} tokens) {operands:?}: {:?}",
+                tokens.len(),
+                tokenizer.decode(&text)
+            );
+            answers.push(text);
+        }
+        let shared = answers[0]
+            .iter()
+            .zip(&answers[1])
+            .take_while(|(half, exact)| half == exact)
+            .count();
+        eprintln!("ROADTEXT {label}: the roads share {shared} of {ROAD_DECODES} tokens");
+    }
+}
+
+/// The greedy tokens [`qwen4_35b_a3b_prompt_roads_texts`] reads after each prompt.
+const ROAD_DECODES: usize = 32;
 
 fn median(values: &[f64]) -> f64 {
     let mut sorted = values.to_vec();
@@ -998,6 +1106,9 @@ fn qwen4_35b_a3b_stream_rates() {
     // past the indexer's budget of 512 blocks: each row attends a selection of its blocks, not all of them
     let longer: Vec<u32> = prompt.iter().copied().cycle().take(8_192).collect();
     let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &longer, 10_240);
+    drop(engine);
+    let longest: Vec<u32> = prompt.iter().copied().cycle().take(32_768).collect();
+    let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &longest, 33_792);
     drop(engine);
     let (mut engine, seat, mut held, mut token) =
         rate_seat(device, &landed, &arena, &mut side, &prompt, 2_048);

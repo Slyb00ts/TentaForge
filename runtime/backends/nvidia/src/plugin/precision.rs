@@ -39,9 +39,9 @@ use tenta_device::plugin::repr::{
     PrecisionCapabilityRepr as Row, PrecisionRoleRepr as Role, precision_role as role,
 };
 
-/// Fixed code 0: `f32`; fixed code 1: BF16.
+/// Fixed code 0: `f32`; fixed code 1: BF16 (the shared plan code).
 pub(crate) const PLAN_F32: u32 = 0;
-pub(crate) const PLAN_BF16: u32 = 1;
+pub(crate) use tenta_core_types::encoding_code::PLAN_BF16;
 /// `gguf-q8-0`, row-major (fixed code 9): activation blocks of 32 elements, `s8` codes under an `f32` scale.
 pub(crate) use tenta_core_types::encoding_code::PLAN_Q8_BLOCKS;
 
