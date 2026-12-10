@@ -5562,6 +5562,11 @@ impl StatePageTake {
 mod routed;
 mod sparse_index;
 mod stream_layer;
+
+/// **The most blocks this engine's sparse attention selects among** (ADR-0068 §9): a row's mask words fill one
+/// `qsa_index_select` workgroup and no more, so a load whose window's last row attends more is refused by name; the host
+/// serves an unwritten `--positions` no longer than these blocks reach (`tenta`'s `backend::longest_selected_window`).
+pub const SPARSE_ATTENTION_MOST_BLOCKS: usize = stream_layer::IndexLayout::MOST_WORDS * 32;
 pub(crate) use routed::{routed_rows, routed_vector_elements, routed_working_bytes};
 pub(crate) use state_pages::SharedRecords;
 pub(crate) use state_records::{ZERO_SEED_BYTES, zero_fill};

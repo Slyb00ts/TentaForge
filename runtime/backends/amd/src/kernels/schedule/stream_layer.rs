@@ -1015,6 +1015,12 @@ pub(super) mod tests {
         assert_eq!(IndexLayout::words(131_072), Some(IndexLayout::MOST_WORDS));
         assert_eq!(IndexLayout::words(131_073), None);
         assert_eq!(IndexLayout::words(1), Some(1));
+        // the longest window the host is told of is the one the load admits
+        let longest =
+            super::super::SPARSE_ATTENTION_MOST_BLOCKS * tenta_schedule::qsa::BLOCK_POSITIONS;
+        assert_eq!(longest, 131_072);
+        assert!(IndexLayout::words(longest).is_some());
+        assert!(IndexLayout::words(longest + 1).is_none());
     }
 
     /// **Qwen4-35B-A3B's shape** as its GGUF states it: 40 layers of 2,048, four branches over a rank of 256.

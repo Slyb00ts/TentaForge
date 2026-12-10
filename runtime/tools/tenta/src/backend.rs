@@ -460,6 +460,26 @@ pub(crate) enum Backend {
     Nvidia,
 }
 
+/// **The longest window `backend` serves a model whose sparse attention pools `sparse_block` positions a block key**
+/// (`None`: no sparse attention, or no bound of the backend's own): AMD's `qsa_index_select` selects among the mask words
+/// of one workgroup ([`tenta_backend_amd::kernels::schedule::SPARSE_ATTENTION_MOST_BLOCKS`], 32,768 blocks: 131,072
+/// positions at blocks of four), and its load refuses a window past them by name. The host serves an unwritten `--positions` no longer
+/// than this (Qwen4-35B-A3B declares 1,048,576 positions, and its default start was refused at the load,
+/// `evidence/TF-P02-140/qwen4-default-window-20261210.md`); a written one keeps the load's refusal. NVIDIA's `Stream`
+/// engine and the Apple GPU's select over any reach, so their rows name none.
+pub(crate) fn longest_selected_window(
+    backend: Backend,
+    sparse_block: Option<usize>,
+) -> Option<usize> {
+    let block = sparse_block?;
+    match backend {
+        Backend::Amd => {
+            Some(tenta_backend_amd::kernels::schedule::SPARSE_ATTENTION_MOST_BLOCKS * block)
+        }
+        _ => None,
+    }
+}
+
 /// **Which of `backend`'s words answer an ordinary `BUSY` that moves nothing a retry would see** for a model on `cards`
 /// cards whose tensor group has `ranks` ranks (one for none), whose seats rewind or not, served as a member across
 /// processes or not (ADR-0023; the audits of 2026-11-18 and the Mac's of 2026-11-21): the step words (a decode step, a

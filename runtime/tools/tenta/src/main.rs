@@ -1710,6 +1710,18 @@ fn cpu_default_window(backend: backend::Backend, native: usize) -> usize {
     }
 }
 
+/// **An unwritten `--positions` held to the backend's sparse attention**: `window`, or the longest window `backend`
+/// selects over for a model whose block keys pool `sparse_block` positions where that is shorter
+/// ([`backend::longest_selected_window`]).
+fn default_window_in_reach(
+    backend: backend::Backend,
+    window: usize,
+    sparse_block: Option<usize>,
+) -> usize {
+    backend::longest_selected_window(backend, sparse_block)
+        .map_or(window, |reach| window.min(reach))
+}
+
 /// **What `--positions` means when nobody named one: everything the model can reach.**
 /// (On the CPU, at most [`CPU_DEFAULT_WINDOW`].)
 ///
@@ -1765,11 +1777,19 @@ fn resolve_declared_window(
             let source = sources.original(index, declared)?;
             *original_refusal = Some(std::rc::Rc::clone(&source));
             let context = declared_context_of(&source, &declared.path)?;
+            let sparse_block = source.borrow_original()?.declared_sparse_block_original();
             *original_refusal = None;
-            let served = cpu_default_window(arguments.backend, context);
-            if served < context && arguments.command == Command::Serve {
+            let cpu = cpu_default_window(arguments.backend, context);
+            if cpu < context && arguments.command == Command::Serve {
                 println!(
-                    "tenta window model={} window={served} native={context} reason=cpu-default-window (a CPU seat is host memory cut at its window: the default is the reference request, `--positions` raises it; a longer request is refused by name)",
+                    "tenta window model={} window={cpu} native={context} reason=cpu-default-window (a CPU seat is host memory cut at its window: the default is the reference request, `--positions` raises it; a longer request is refused by name)",
+                    declared.name
+                );
+            }
+            let served = default_window_in_reach(arguments.backend, cpu, sparse_block);
+            if served < cpu {
+                println!(
+                    "tenta window model={} window={served} native={context} reason=sparse-attention-reach (the backend's sparse attention selects over at most {served} positions: the default is its reach; a written --positions past it is refused by name)",
                     declared.name
                 );
             }
@@ -35919,6 +35939,32 @@ fn one_budget_applies(",
             lines
         );
         assert!(!fit.contains("\"tenta serve slots="));
+    }
+
+    /// **An unwritten `--positions` is held to AMD's sparse attention**: Qwen4-35B-A3B declares 1,048,576 positions over
+    /// block keys of four, and AMD's select reaches 131,072 of them, so its default start serves 131,072 where the load
+    /// refused 1,048,576; a model with no sparse attention, a shorter one, and the other backends keep their window.
+    ///
+    /// **Mutation caught:** the reach dropped (the default start refused at the load), or applied to a model with no
+    /// sparse attention.
+    #[test]
+    fn an_unwritten_window_is_held_to_the_sparse_attentions_reach() {
+        assert_eq!(
+            default_window_in_reach(backend::Backend::Amd, 1_048_576, Some(4)),
+            131_072
+        );
+        assert_eq!(
+            default_window_in_reach(backend::Backend::Amd, 65_536, Some(4)),
+            65_536
+        );
+        assert_eq!(
+            default_window_in_reach(backend::Backend::Amd, 1_048_576, None),
+            1_048_576
+        );
+        assert_eq!(
+            default_window_in_reach(backend::Backend::Cpu, 1_048_576, Some(4)),
+            1_048_576
+        );
     }
 
     /// **The CPU's default window is the reference request** (owner decision of 2026-11-06): a model that reaches 262,144

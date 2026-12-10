@@ -1892,6 +1892,18 @@ impl PreparedModelConstruction {
         })
     }
 
+    /// **The positions one block key of the model's sparse attention pools** (`StreamShape::index_block`), or `None` for
+    /// a model with no sparse attention or one not yet admitted: what [`crate::backend::longest_selected_window`] reads
+    /// to hold an unwritten `--positions` to a backend's reach.
+    pub(crate) fn declared_sparse_block_original(&self) -> Option<usize> {
+        let model = self.production.as_ref()?.model()?;
+        let shape = model.declared_shape().ok()?;
+        shape
+            .stream
+            .map(|stream| stream.index_block)
+            .filter(|block| *block > 0)
+    }
+
     pub(crate) fn admission_refusal(&self) -> Option<tenta_serving::ServingRefusalView<'_>> {
         self.production
             .as_ref()
