@@ -118,6 +118,12 @@
         s_cbranch_scc1 .Ln_fetched14
         global_load_dword v22, v7, s[6:7] offset:14336
 .Ln_fetched14:
+        // the scale's word asked beside the loads, waited on only where it is applied
+        s_cmp_eq_u64 s[10:11], 0
+        s_cselect_b32 s20, 0, 1
+        s_cbranch_scc1 .Ln_no_scale
+        s_load_dword s21, s[10:11], 0x0
+.Ln_no_scale:
         v_lshlrev_b32 v29, 2, v0
         s_cmp_ge_u32 0, s18
         s_cbranch_scc1 .Ln_a_fetched0
@@ -421,13 +427,7 @@
         v_div_fixup_f32 v28, v40, v27, v26
         // v29: the weight's byte offset (the lane's place in the segment)
         v_lshlrev_b32 v29, 2, v0
-        s_cmp_eq_u64 s[10:11], 0
-        s_cselect_b32 s20, 0, 1
-        s_cmp_eq_u64 s[10:11], 0
-        s_cbranch_scc1 .Ln_no_scale
-        s_load_dword s21, s[10:11], 0x0
         s_wait_kmcnt 0x0
-.Ln_no_scale:
         s_cmp_ge_u32 0, s18
         s_cbranch_scc1 .Ln_a_done0
         v_mul_f32 v8, v8, v28

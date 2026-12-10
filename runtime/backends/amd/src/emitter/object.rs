@@ -1439,13 +1439,13 @@ fn gemma4_norm_spec() -> ModuleSpec {
     }
 }
 
-/// The wide norm (the 31B's hidden row): `v0` to `v123`, sixteen granules.
+/// The wide norm (the 31B's hidden row): `v0` to `v144`, nineteen granules.
 fn gemma4_norm_wide_spec() -> ModuleSpec {
     ModuleSpec {
         instruction_set_version: "gfx1201-gemma4-norm-wide-v1",
         kernel_abi_version: 1,
         kernarg_bytes: Gemma4Kernel::NormWide.kernarg_bytes(),
-        compute_pgm_rsrc1: 0xe00f_000f,
+        compute_pgm_rsrc1: 0xe00f_0012,
         source_bytes: Gemma4Kernel::NormWide.source_ir(),
         program: gemma4_norm_wide_program().to_vec(),
     }

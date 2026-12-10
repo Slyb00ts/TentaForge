@@ -31,6 +31,9 @@ struct NormLayout {
     widest: u32,
     values: u32,
     adds: u32,
+    /// The first register of the second norm's weights, fetched with the first norm's loads, or `None` where the
+    /// second norm fetches them into the first's registers once the first is stored.
+    seconds: Option<u32>,
 }
 
 impl NormLayout {
@@ -45,14 +48,17 @@ const NORM_NARROW: NormLayout = NormLayout {
     widest: NORM_WIDEST,
     values: 8,
     adds: 67,
+    seconds: None,
 };
 
 /// The wide norm's: `v[82:102]` the values (above every register another stage takes), `v[52:72]` the weights (the pool's
-/// conversions reach `v60` once the weights are read), `v[103:123]` the added output; sixteen granules.
+/// conversions reach `v60` once the weights are read), `v[103:123]` the added output, `v[124:144]` the second norm's
+/// weights (fetched with the first norm's loads, so the second waits on no memory); nineteen granules.
 const NORM_WIDE: NormLayout = NormLayout {
     widest: NORM_WIDE_WIDEST,
     values: 82,
     adds: 103,
+    seconds: Some(124),
 };
 /// Threads of the GELU gate's workgroup: one value a lane.
 pub const GELU_THREADS: u32 = 256;
@@ -192,24 +198,53 @@ fn norm_program(layout: NormLayout, file: &str) -> String {
         ));
         out.label(&format!(".Ln_fetched{j}"));
     }
-    norm_fetch(&mut out, layout, "a", "s[8:9]", Some("s[4:5]"));
-    out.line("s_wait_loadcnt 0x0");
-    norm_reduce(&mut out, layout, "a", 0);
+    out.comment("the scale's word asked beside the loads, waited on only where it is applied");
     out.line("s_cmp_eq_u64 s[10:11], 0");
     out.line("s_cselect_b32 s20, 0, 1");
-    out.line("s_cmp_eq_u64 s[10:11], 0");
     out.line("s_cbranch_scc1 .Ln_no_scale");
     out.line("s_load_dword s21, s[10:11], 0x0");
-    out.line("s_wait_kmcnt 0x0");
     out.label(".Ln_no_scale");
-    norm_apply(&mut out, layout, "a", "s[8:9]", "s[4:5]", true);
+    norm_fetch(
+        &mut out,
+        layout,
+        "a",
+        "s[8:9]",
+        Some("s[4:5]"),
+        NORM_WEIGHTS,
+    );
+    if let Some(seconds) = layout.seconds {
+        out.comment("the second norm's weights asked beside the first's loads");
+        out.line("s_bitcmp1_b32 s15, 1");
+        out.line("s_cbranch_scc0 .Ln_seconds_asked");
+        norm_fetch(&mut out, layout, "s", "s[32:33]", None, seconds);
+        out.label(".Ln_seconds_asked");
+    }
+    out.line("s_wait_loadcnt 0x0");
+    norm_reduce(&mut out, layout, "a", 0);
+    out.line("s_wait_kmcnt 0x0");
+    norm_apply(
+        &mut out,
+        layout,
+        "a",
+        "s[8:9]",
+        "s[4:5]",
+        true,
+        NORM_WEIGHTS,
+    );
     out.comment("the second norm of the stored segment, its wave sums in their own words");
     out.line("s_bitcmp1_b32 s15, 1");
     out.line("s_cbranch_scc0 .Ln_tile");
-    norm_fetch(&mut out, layout, "b", "s[32:33]", None);
-    out.line("s_wait_loadcnt 0x0");
+    let seconds = if let Some(seconds) = layout.seconds {
+        seconds
+    } else {
+        norm_fetch(&mut out, layout, "b", "s[32:33]", None, NORM_WEIGHTS);
+        out.line("s_wait_loadcnt 0x0");
+        NORM_WEIGHTS
+    };
     norm_reduce(&mut out, layout, "b", NORM_SECOND_SUMS);
-    norm_apply(&mut out, layout, "b", "s[32:33]", "s[34:35]", false);
+    norm_apply(
+        &mut out, layout, "b", "s[32:33]", "s[34:35]", false, seconds,
+    );
     out.label(".Ln_tile");
     norm_rotary(&mut out, layout);
     norm_pool(&mut out, layout);
@@ -961,6 +996,7 @@ fn norm_fetch(
     stage: &str,
     weight_address: &str,
     output: Option<&str>,
+    weights: u32,
 ) {
     out.line("v_lshlrev_b32 v29, 2, v0");
     for j in 0..layout.lanes() {
@@ -970,7 +1006,7 @@ fn norm_fetch(
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_no_weight{j}"));
         out.line(&format!(
             "global_load_dword v{}, v29, {weight_address} offset:{}",
-            NORM_WEIGHTS + j,
+            weights + j,
             1024 * j
         ));
         out.label(&format!(".Ln_{stage}_no_weight{j}"));
@@ -1054,9 +1090,10 @@ fn norm_apply(
     weight_address: &str,
     output: &str,
     full: bool,
+    weights: u32,
 ) {
     for j in 0..layout.lanes() {
-        let (value, weight) = (layout.values + j, NORM_WEIGHTS + j);
+        let (value, weight) = (layout.values + j, weights + j);
         out.line(&format!("s_cmp_ge_u32 {j}, s18"));
         out.line(&format!("s_cbranch_scc1 .Ln_{stage}_done{j}"));
         out.line(&format!("v_mul_f32 v{value}, v{value}, v28"));
