@@ -100,6 +100,12 @@ pub(crate) struct LoneGate {
     /// Plain steps taken since it was judged, and the probes it took.
     held_steps: u32,
     reprobes: u32,
+    /// The position of the last draft a seat proposed in this run (a seat its acceptance holds plain waits from it).
+    last_proposed: Option<u64>,
+    /// Acceptance probes proposed since the seat's own price last drafted.
+    acceptance_probes: u32,
+    /// The position last asked of [`Self::acceptance_probe`] and its answer (a position is asked more than once).
+    asked_probe: Option<(u64, bool)>,
 }
 
 impl LoneGate {
@@ -110,6 +116,43 @@ impl LoneGate {
             floor: self.floor,
             ..Self::default()
         };
+    }
+
+    /// **Whether a lone seat probes its acceptance at `position`** (answered once a position): where its own price
+    /// steps it plain (`own_plain`), a probe is due [`LONE_REPROBE_PLAIN`] positions after the last draft it proposed
+    /// (or after it was first held, where it proposed none), [`LONE_REPROBES`] times at most, so the probe comes on
+    /// the time gate's schedule, before the seat's greedy steps may chain (the const assertion beside
+    /// [`LONE_REPROBE_PLAIN`]). The answer spends nothing: a probe is counted only where its draft is proposed
+    /// ([`Self::proposed`]). A seat its own price lets draft takes its probes back.
+    ///
+    /// Before this, a lone seat held by its acceptance probed on the per-request schedule (8, 24, 56, 120 positions,
+    /// then every 64), whose waits outlast a chained block: a held story on the GB10's Qwen4 35B-A3B drafted again
+    /// only once its chain ended.
+    pub(crate) fn acceptance_probe(&mut self, position: u64, own_plain: bool) -> bool {
+        if let Some((at, due)) = self.asked_probe
+            && at == position
+        {
+            return due;
+        }
+        let due = if own_plain {
+            let since = *self.last_proposed.get_or_insert(position);
+            position >= since + u64::from(LONE_REPROBE_PLAIN)
+                && self.acceptance_probes < LONE_REPROBES
+        } else {
+            self.acceptance_probes = 0;
+            false
+        };
+        self.asked_probe = Some((position, due));
+        due
+    }
+
+    /// **A lone seat proposed a draft at `position`**: the wait for its next acceptance probe starts here, and a draft
+    /// [`Self::acceptance_probe`] asked for at this position spends one probe.
+    pub(crate) fn proposed(&mut self, position: u64) {
+        if self.asked_probe == Some((position, true)) && self.last_proposed != Some(position) {
+            self.acceptance_probes = self.acceptance_probes.saturating_add(1);
+        }
+        self.last_proposed = Some(position);
     }
 
     /// Whether the run was judged plain.
@@ -434,5 +477,94 @@ mod tests {
         run_trace(&mut turned, 2_000, 0.088, 0.134, &tokens);
         assert!(!turned.held_plain());
         assert_eq!(turned.reprobes, 1, "one probe, then drafting");
+    }
+
+    /// **A seat its acceptance holds plain probes on the gate's schedule**: [`LONE_REPROBE_PLAIN`] positions after the
+    /// last draft it proposed, [`LONE_REPROBES`] probes at most; a probe whose draft came back empty (a lookup miss)
+    /// spends nothing and is asked again at the next position; a position asked twice answers once; the seat's own
+    /// price drafting again gives its probes back.
+    ///
+    /// **Mutation caught:** the wait counted from the first ask instead of the last proposal, a probe spent by an answer
+    /// whose draft was never proposed, a probe spent twice by one position's two proposals, no bound, or a bound never
+    /// given back.
+    #[test]
+    fn a_request_its_acceptance_holds_probes_on_the_gates_schedule() {
+        let mut gate = LoneGate::default();
+        let wait = u64::from(LONE_REPROBE_PLAIN);
+        // drafting on its own price to position 20, the last draft proposed there
+        for position in 1..=20 {
+            assert!(!gate.acceptance_probe(position, false));
+            gate.proposed(position);
+        }
+        // held by its acceptance from 21: plain until the wait from its last draft runs out
+        for position in 21..20 + wait {
+            assert!(!gate.acceptance_probe(position, true), "{position}");
+        }
+        let first = 20 + wait;
+        assert!(gate.acceptance_probe(first, true));
+        // asked again at the position: the same answer
+        assert!(gate.acceptance_probe(first, true));
+        // its draft came back empty: nothing spent, asked again at the next position
+        assert!(gate.acceptance_probe(first + 1, true));
+        gate.proposed(first + 1);
+        // (the second asker of the same position spends nothing more)
+        gate.proposed(first + 1);
+        assert_eq!(gate.acceptance_probes, 1);
+        for position in first + 2..first + 1 + wait {
+            assert!(!gate.acceptance_probe(position, true), "{position}");
+        }
+        let second = first + 1 + wait;
+        assert!(gate.acceptance_probe(second, true));
+        gate.proposed(second);
+        assert_eq!(gate.acceptance_probes, LONE_REPROBES);
+        // past its bound: plain to its end
+        for position in second + 1..second + 4 * wait {
+            assert!(!gate.acceptance_probe(position, true), "{position}");
+        }
+        // its own price drafts again: the probes are given back
+        let back = second + 4 * wait;
+        assert!(!gate.acceptance_probe(back, false));
+        gate.proposed(back);
+        assert_eq!(gate.acceptance_probes, 0);
+        assert!(!gate.acceptance_probe(back + wait - 1, true));
+        assert!(gate.acceptance_probe(back + wait, true));
+        // a new run asks afresh
+        gate.reset();
+        assert_eq!(
+            (gate.last_proposed, gate.acceptance_probes, gate.asked_probe),
+            (None, 0, None)
+        );
+    }
+
+    /// **A seat the time gate held, then its acceptance holds, probes from the last draft it proposed**: the positions
+    /// the time gate held plain ask nothing, and they count toward the wait, so the probe comes no later than
+    /// [`LONE_REPROBE_PLAIN`] plain steps after the seat's last draft, before its greedy steps may chain; a seat held by
+    /// its acceptance from its first position waits from its first ask.
+    ///
+    /// **Mutation caught:** the wait counted from the first ask after the hold (a chain could start before the probe).
+    #[test]
+    fn a_hold_behind_the_time_judgement_probes_from_the_last_draft() {
+        let mut gate = LoneGate::default();
+        let wait = u64::from(LONE_REPROBE_PLAIN);
+        for position in 1..=40 {
+            assert!(!gate.acceptance_probe(position, false));
+            gate.proposed(position);
+        }
+        // the time gate holds 41 to 46 plain (nothing asked), then the acceptance holds it
+        let resumed = 47;
+        let mut plain_in_a_row = resumed - 41;
+        let mut position = resumed;
+        while !gate.acceptance_probe(position, true) {
+            plain_in_a_row += 1;
+            position += 1;
+        }
+        assert_eq!(position, 40 + wait);
+        // (under the passes after which its greedy steps may chain: the const assertion beside the wait)
+        assert!(plain_in_a_row <= wait);
+        // never proposed in this run: the wait runs from its first ask
+        let mut fresh = LoneGate::default();
+        assert!(!fresh.acceptance_probe(5, true));
+        assert!(!fresh.acceptance_probe(4 + wait, true));
+        assert!(fresh.acceptance_probe(5 + wait, true));
     }
 }

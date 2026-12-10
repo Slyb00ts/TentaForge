@@ -15631,6 +15631,10 @@ pub fn trace_speculation_gate() {
 /// latency of one step rather than wasted work.
 pub const SPECULATION_MAX_DRAFT: usize = 8;
 
+/// **The most tokens a request drafts before its acceptance is measured** ([`adaptive_draft_length`]): a short draft
+/// until its first verify round reads how much of one is kept (unmeasured on other cards: three, the GB10's own).
+pub(crate) const SPECULATION_OPENING_DRAFT: usize = 3;
+
 /// **Rows one verify pass over every live request is shaped to**, which bounds each request's
 /// draft beside the others (TF-P02-021 phase 2): one request drafts up to
 /// [`SPECULATION_MAX_DRAFT`], two up to seven each, four three, eight one.
@@ -15827,6 +15831,14 @@ pub fn adaptive_draft_length(
     (live, waiting): (usize, usize),
     probe: bool,
 ) -> usize {
+    // **An unmeasured request drafts short** (2026-12-10): a request's first verify rounds measure its acceptance, and a
+    // whole draft before any is measured cost a lone story on the GB10's Qwen4 35B-A3B rounds of 8 rows (36 ms, two plain
+    // steps of routed products) for 1 to 3 tokens. Three rows until the first verify reads its acceptance.
+    let limit = if acceptance.is_none() {
+        limit.min(SPECULATION_OPENING_DRAFT)
+    } else {
+        limit
+    };
     // **Unmeasured beside other requests, a plain step first**: it is what measures the plain
     // price, and a probe then measures the verify price. **One request alone drafts until
     // measured, and steps plainly at a probe**: a drafter answers every position, so without it the
@@ -17694,7 +17706,28 @@ impl ExecutorBackend {
                 _ => {
                     let live = speculation.tally.live.get().max(1) as u64;
                     let probe = speculation.probe.get();
-                    let probe_due = if row_cost.is_some() {
+                    let seats = (
+                        speculation.tally.live.get(),
+                        speculation.tally.prompts_waiting.get(),
+                    );
+                    let probe_due = if row_cost.is_some() && speculation.tally.live.get() == 1 {
+                        // **A lone seat its acceptance holds plain probes on the lone gate's schedule**
+                        // (`crate::lone_gate::LoneGate::acceptance_probe`): the wait counted from the last draft
+                        // it proposed, a bounded number of probes, before its greedy steps may chain.
+                        let own_plain = adaptive_draft_length(
+                            limit,
+                            speculation.acceptance,
+                            row_cost,
+                            fixed_cost,
+                            seats,
+                            false,
+                        ) == 0;
+                        speculation
+                            .tally
+                            .lone
+                            .try_borrow_mut()
+                            .is_ok_and(|mut lone| lone.acceptance_probe(position, own_plain))
+                    } else if row_cost.is_some() {
                         probe.due(position, live)
                     } else {
                         position.is_multiple_of(SPECULATION_FIRST_PROBE_PERIOD * live)
@@ -17704,10 +17737,7 @@ impl ExecutorBackend {
                         speculation.acceptance,
                         row_cost,
                         fixed_cost,
-                        (
-                            speculation.tally.live.get(),
-                            speculation.tally.prompts_waiting.get(),
-                        ),
+                        seats,
                         // One probe a period across all live requests, not one each: a round
                         // that carries any probe pays a verify pass's fixed price. Until the
                         // verify price is measured at all, the period is short.
@@ -17985,6 +18015,12 @@ impl ExecutorBackend {
             let probe = speculation.probe.get();
             if probe.due(position, live) {
                 speculation.probe.set(probe.issued(position, live));
+            }
+            // (a lone seat's wait for its next acceptance probe runs from the last draft it proposed)
+            if live == 1
+                && let Ok(mut lone) = speculation.tally.lone.try_borrow_mut()
+            {
+                lone.proposed(position);
             }
         }
         draft
@@ -31968,8 +32004,8 @@ mod lookup_beats_draft_tests {
 #[cfg(test)]
 mod adaptive_draft_tests {
     use super::{
-        CostFit, ROUND_PROBE_PLAIN_ROUNDS, adaptive_draft_length, plain_rounds_after,
-        round_probe_length,
+        CostFit, ROUND_PROBE_PLAIN_ROUNDS, SPECULATION_OPENING_DRAFT, adaptive_draft_length,
+        plain_rounds_after, round_probe_length,
     };
 
     /// **The plain floor holds the price of plain steps among plain neighbours** and follows a
@@ -32076,8 +32112,13 @@ mod adaptive_draft_tests {
     /// whole draft.
     #[test]
     fn an_unmeasured_or_paying_draft_keeps_its_length() {
+        // (before its acceptance is read, a request drafts its opening length; once read, its whole draft)
         assert_eq!(
             adaptive_draft_length(8, None, Some(0.02), 0.0, (1, 0), false),
+            SPECULATION_OPENING_DRAFT
+        );
+        assert_eq!(
+            adaptive_draft_length(8, Some((3.0, 0.0)), Some(0.02), 0.0, (1, 0), false),
             8
         );
         assert_eq!(
