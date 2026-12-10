@@ -423,6 +423,8 @@ struct Rings {
     high: Vec<usize>,
     /// The extents backed.
     backed: usize,
+    /// **The whole rings a promise backs at least** once any seat is promised ([`DraftContexts::ring_promise_floor`]).
+    floor: usize,
 }
 
 impl Rings {
@@ -481,9 +483,18 @@ impl Rings {
         self.written.get(ring).copied().unwrap_or((0, 0))
     }
 
-    /// **Ring `ring` takes the lowest free backed block for each slot of `wanted` it holds none for**: `false`, taking
-    /// nothing, where the backed pool has too few free.
-    fn take_slots(&mut self, ring: usize, wanted: impl IntoIterator<Item = usize>) -> bool {
+    /// **Ring `ring` takes a free backed block for each slot of `wanted` it holds none for**, the lowest for a seat's ring
+    /// and the highest for a published prefix's window (`high`): `false`, taking nothing, where the backed pool has too
+    /// few free. A seat's blocks pack from the pool's first and a window's from the top of what is backed, so a cached
+    /// window never lies below a seat's growth: the extents past the seats' blocks give back whole, the windows in them
+    /// forgotten with them ([`DraftContexts::ring_shrink_to`]). Taken lowest, a window pinned every extent below the
+    /// seat blocks that grew past it (one R9700 serving Gemma 4 31B, 2026-12-10).
+    fn take_slots(
+        &mut self,
+        ring: usize,
+        wanted: impl IntoIterator<Item = usize>,
+        high: bool,
+    ) -> bool {
         let mut fresh: Vec<usize> = wanted
             .into_iter()
             .filter(|slot| self.slots_of(ring).get(*slot).is_some_and(Option::is_none))
@@ -493,15 +504,22 @@ impl Rings {
         if fresh.len() > self.free_blocks() {
             return false;
         }
-        let mut free = self
+        let backed = self.backed_blocks();
+        let open = self
             .used
             .iter()
             .enumerate()
+            .take(backed)
             .filter(|(_, used)| !**used)
-            .map(|(block, _)| block)
-            .take(fresh.len())
-            .collect::<Vec<_>>()
-            .into_iter();
+            .map(|(block, _)| block);
+        let mut free = if high {
+            let mut top: Vec<usize> = open.rev().take(fresh.len()).collect();
+            top.reverse();
+            top
+        } else {
+            open.take(fresh.len()).collect()
+        }
+        .into_iter();
         for slot in fresh {
             let Some(block) = free.next() else {
                 return false;
@@ -674,7 +692,20 @@ impl DraftContexts {
             from: vec![0; seats],
             high: vec![0; seats],
             backed: 0,
+            floor: 0,
         });
+    }
+
+    /// **A promise backs at least `rings` whole rings once any seat is promised** (a backend's measured row; zero, the
+    /// default, backs the promised seats' reach alone). A backend whose key/value pool takes the card's room behind the
+    /// warm-up, and gives a drafter extent back only from its top, backs a burst's rings at the first promise: one R9700
+    /// serving Gemma 4 31B lost 24 % of its 8-client decode at 2K and refused its 64K and 120K turns after the 2K cells,
+    /// its promises short of the rings a burst took past the warm-up (2026-12-10,
+    /// `evidence/TF-P02-104/gemma4-31b-amd-drafter-ring-growth-20261210.md`). Never past the rings.
+    pub fn ring_promise_floor(&mut self, rings: usize) {
+        if let Some(held) = self.rings.as_mut() {
+            held.floor = rings.min(RINGS);
+        }
     }
 
     /// Whether the sliding layers keep their windows in rings.
@@ -788,7 +819,7 @@ impl DraftContexts {
         } else {
             (low..high).map(|block| block % RING_BLOCKS).collect()
         };
-        if !rings.take_slots(ring, wanted) {
+        if !rings.take_slots(ring, wanted, false) {
             return false;
         }
         let row = rings.at + ring * rings.row_bytes;
@@ -1015,7 +1046,8 @@ impl DraftContexts {
     /// ring through its promise and the draft's two blocks past it, at most [`RING_BLOCKS`] (2026-12-10: a ring grows with
     /// its context's reach, so a short promise backs its blocks and a long one a whole window), never fewer blocks than
     /// its ring holds, and the blocks every other seat's ring holds; at most the pool, never fewer than the seats' rings
-    /// reach. Zero without rings. Every promised seat is counted at once, so a burst's rings are backed at its promises,
+    /// reach, and never fewer than the backend's floor of whole rings once any seat is promised ([`Self::ring_promise_floor`]).
+    /// Zero without rings. Every promised seat is counted at once, so a burst's rings are backed at its promises,
     /// not one seat at a time in its passes (on one R9700 the first 32-client cell ran 1.2 % slower backed so, 2026-12-09).
     #[must_use]
     pub fn ring_promised_extents(&self, promised: impl IntoIterator<Item = usize>) -> usize {
@@ -1044,6 +1076,9 @@ impl DraftContexts {
                 .filter(|seat| !counted.get(*seat).copied().unwrap_or(false))
                 .map(holds)
                 .sum::<usize>();
+            if counted.contains(&true) {
+                blocks = blocks.max(rings.floor * RING_BLOCKS);
+            }
             rings.extents_of(blocks)
         })
     }
@@ -1491,7 +1526,7 @@ impl DraftContexts {
                     .is_some()
             })
             .collect();
-        if !rings.take_slots(ring, held.iter().copied()) {
+        if !rings.take_slots(ring, held.iter().copied(), true) {
             rings.give_blocks(ring);
             return None;
         }
@@ -2127,6 +2162,14 @@ mod tests {
         assert_eq!(contexts.ring_blocks_for_drafts(), 0);
         assert_eq!(contexts.ring_extents_for(3), 0);
         assert_eq!(contexts.ring_spare_extents(0), 0);
+        // a backend's floor: a first promise backs a burst's whole rings; without one, what the rings hold
+        contexts.ring_promise_floor(DRAFT_REQUESTS);
+        assert_eq!(
+            contexts.ring_promised_extents([40]),
+            (DRAFT_REQUESTS * RING_BLOCKS).div_ceil(CONTEXT_EXTENT_BLOCKS)
+        );
+        assert_eq!(contexts.ring_promised_extents([0, 0]), 1);
+        assert_eq!(contexts.ring_promised_extents([100; 32]), 17);
     }
 
     /// **A growing ring keeps its entries** (2026-12-10): a ring that takes blocks as its context's reach grows, beside
@@ -2218,7 +2261,8 @@ mod tests {
     /// prefix rings past them.
     ///
     /// **Mutation caught:** a window kept where the ring wrote over it, an attach short of the end answered a copy, a
-    /// seat's ring taken for a prefix, a prefix's ring counted as a seat's for the spare extents, a dropped handle that
+    /// seat's ring taken for a prefix, a window taken from the lowest free blocks (it stays below the seats' growth and
+    /// survives the shrink), a prefix's ring counted as a seat's for the spare extents, a dropped handle that
     /// keeps its ring, or an attach past the kept verdict that holds a context.
     #[test]
     fn a_published_prefix_keeps_its_window_for_the_seats_that_attach_it() {
@@ -2238,8 +2282,9 @@ mod tests {
         contexts.ring_grow_to(extents);
         let runs = contexts.plan_append(&[(0, 0, 4096, 0)], &mut write);
         contexts.appended(&runs);
-        // the seat's ring (blocks 0 to 135) into the prefix's (the next 136)
-        assert_eq!(contexts.publish(0, 7, 4096), Some(whole(0, RING_BLOCKS)));
+        // the seat's ring (blocks 0 to 135) into the prefix's, the top 136 of the 448 backed
+        let top = 7 * CONTEXT_EXTENT_BLOCKS - RING_BLOCKS;
+        assert_eq!(contexts.publish(0, 7, 4096), Some(whole(0, top)));
         assert!(contexts.keeps_window(7));
         assert_eq!(contexts.window_blocks(7), RING_BLOCKS);
         // a prefix the seat wrote far past: its full layers, no window
@@ -2247,13 +2292,10 @@ mod tests {
         assert!(!contexts.keeps_window(8));
         contexts.release(0);
         // two seats attach the handle at its end, each into a ring of its own, and draft at once
-        assert_eq!(
-            contexts.attach(2, 7, 4096, &mut write),
-            Some(whole(RING_BLOCKS, 0))
-        );
+        assert_eq!(contexts.attach(2, 7, 4096, &mut write), Some(whole(top, 0)));
         assert_eq!(
             contexts.attach(3, 7, 4096, &mut write),
-            Some(whole(RING_BLOCKS, 2 * RING_BLOCKS))
+            Some(whole(top, RING_BLOCKS))
         );
         assert!(contexts.window_ready(2, 4096) && contexts.can_draft(3, 4096, &mut write));
         // short of the end: no copy, a radius to write
@@ -2266,16 +2308,18 @@ mod tests {
         // a publication short of free blocks keeps no window
         assert_eq!(contexts.publish(2, 9, 4096), None);
         contexts.release(3);
-        // seat 1's ring took the blocks 136 to 199 the window gave back, the new window takes the next 136
-        assert_eq!(contexts.publish(2, 10, 4096), Some(whole(0, 200)));
-        // the seats' rings reach 200 blocks (four extents), the prefix's window past them goes with the rest
-        assert_eq!(contexts.ring_spare_extents(0), extents - 4);
-        contexts.ring_shrink_to(4).unwrap();
+        // seat 1's ring took the blocks 272 to 335, the lowest free once the window went; the new window takes the
+        // highest free, past the seats' blocks
+        assert!(contexts.publish(2, 10, 4096).is_some());
+        assert!(contexts.keeps_window(10));
+        // the seats' rings reach 336 blocks (six extents), the prefix's window past them goes with the rest
+        assert_eq!(contexts.ring_spare_extents(0), extents - 6);
+        contexts.ring_shrink_to(6).unwrap();
         assert!(!contexts.keeps_window(10));
         // a dropped handle gives its ring back
         contexts.ring_grow_to(extents);
         contexts.release(1);
-        assert_eq!(contexts.publish(2, 11, 4096), Some(whole(0, RING_BLOCKS)));
+        assert_eq!(contexts.publish(2, 11, 4096), Some(whole(0, top)));
         contexts.drop_prefix(11);
         assert_eq!(contexts.ring_blocks_for([(1, 0, 16)]), 1);
         let runs = contexts.plan_append(&[(1, 0, 16, 0)], &mut write);

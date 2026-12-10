@@ -65,6 +65,12 @@ const CHAINED_CAPTURE_ROWS: usize = crate::kernels::schedule::CHAIN_ROWS;
 /// **Positions the drafter's context pool holds over every seat** (the shared plan's,
 /// `tenta_pool_runtime::draft_contexts`).
 pub(crate) const GEMMA4_DRAFT_POSITIONS: usize = draft_contexts::GEMMA4_DRAFT_POSITIONS;
+/// **The whole rings a promise backs at least once any seat is promised** (AMD's row of the shared
+/// `DraftContexts::ring_promise_floor`): a draft pass's seats. The key/value pool backs the card's room behind the warm-up
+/// and gives a drafter extent back only from its free top, so rings backed by reach alone left a burst's promises short:
+/// one R9700 serving Gemma 4 31B decoded 89.6 against 117.7 tok/s at 8 clients and 2K and refused its 64K and 120K turns
+/// after the 2K cells (2026-12-10, `evidence/TF-P02-104/gemma4-31b-amd-drafter-ring-growth-20261210.md`).
+const RING_PROMISE_FLOOR: usize = DRAFT_REQUESTS;
 /// Workgroups one seat of the all-seats attention takes, as a shift (kernel-forge's `GEMMA4_DFLASH_SEAT_SHIFT`).
 const SEAT_SHIFT: u32 = 9;
 /// Key splits a head's walk is cut into (kernel-forge's `GEMMA4_DFLASH_KEY_SPLITS`).
@@ -372,6 +378,7 @@ impl Gemma4Drafter {
         contexts.size_by_need()?;
         contexts.back_in_extents(CONTEXT_EXTENT_BLOCKS)?;
         contexts.ring_windows();
+        contexts.ring_promise_floor(RING_PROMISE_FLOOR);
         let table_bytes = contexts.table_bytes();
         let mut table_buffer = device(context, table_bytes.len())?;
         table_buffer.write(0, &table_bytes)?;
