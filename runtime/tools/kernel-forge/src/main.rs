@@ -5531,6 +5531,75 @@ fn assemble(source: &Path) -> io::Result<Vec<u8>> {
     std::fs::read(&binary)
 }
 
+/// **Whether a carried program is the one its source assembles to**, judged by its instructions and not their
+/// encoding: equal bytes are the same program; otherwise both are disassembled at their addresses and must read as the
+/// same instruction text at the same lengths. An assembler's version may fill a field the instruction ignores (LLVM 24
+/// writes `src2` of a two-operand VOP3 compare where LLVM 23 wrote zero), so a check of the bytes alone would flip with
+/// the toolchain; a check of the instructions does not. A word the disassembler cannot name is judged by its bytes.
+fn same_program(carried: &[u8], assembled: &[u8]) -> io::Result<bool> {
+    if carried == assembled {
+        return Ok(true);
+    }
+    if carried.len() != assembled.len() {
+        return Ok(false);
+    }
+    let (carried, assembled) = (disassemble(carried)?, disassemble(assembled)?);
+    Ok(carried
+        .iter()
+        .chain(&assembled)
+        .all(|line| !line.contains("<unknown>") && !line.starts_with('.'))
+        && carried == assembled)
+}
+
+/// **A program's instructions as text**, one line an instruction led by its address, its raw words left out.
+fn disassemble(program: &[u8]) -> io::Result<Vec<String>> {
+    use std::fmt::Write as _;
+    let scratch = Scratch::new()?;
+    let (source, object) = (
+        scratch.0.join("kernel-forge-bytes.s"),
+        scratch.0.join("kernel-forge-bytes.o"),
+    );
+    let mut text = String::from(".text\n");
+    for chunk in program.chunks(16) {
+        let bytes: Vec<String> = chunk.iter().map(u8::to_string).collect();
+        let _ = writeln!(text, ".byte {}", bytes.join(","));
+    }
+    std::fs::write(&source, text)?;
+    let assembler = llvm_tool("llvm-mc");
+    let status = std::process::Command::new(&assembler)
+        .args([
+            "-triple=amdgcn-amd-amdhsa",
+            "-mcpu=gfx1201",
+            "-filetype=obj",
+        ])
+        .arg(&source)
+        .arg("-o")
+        .arg(&object)
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "{assembler:?} rejected a program's bytes"
+        )));
+    }
+    let output = std::process::Command::new(llvm_tool("llvm-objdump"))
+        .args(["-d", "--mcpu=gfx1201", "--no-show-raw-insn"])
+        .arg(&object)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other("the program could not be disassembled"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.starts_with([' ', '\t']) && !line.trim().is_empty())
+        .map(|line| {
+            // `instruction  // address: raw words`: the instruction and its address, never its words
+            let (instruction, comment) = line.split_once("//").unwrap_or((line, ""));
+            let address = comment.split(':').next().unwrap_or("").trim();
+            format!("{address} {}", instruction.trim())
+        })
+        .collect())
+}
+
 /// **The highest vector register a source names, ranges included.**
 ///
 /// `v[196:203]` names `v203` and matches no bare `vN`, so a walk that only reads the bare form
@@ -5788,7 +5857,7 @@ fn run() -> io::Result<()> {
                 let module_path = Path::new(emitter_directory).join(format!("{module}.rs"));
                 let carried =
                     carried_program(&std::fs::read_to_string(&module_path)?, "PROGRAM_HEX")?;
-                if carried != assemble(&path)? {
+                if !same_program(&carried, &assemble(&path)?)? {
                     stale.push(*module);
                 }
             }
@@ -5826,7 +5895,7 @@ fn run() -> io::Result<()> {
             for (name, module, constant) in VERBATIM {
                 let module_path = Path::new(emitter_directory).join(format!("{module}.rs"));
                 let carried = carried_program(&std::fs::read_to_string(&module_path)?, constant)?;
-                if carried != assemble(&Path::new(directory).join(name))? {
+                if !same_program(&carried, &assemble(&Path::new(directory).join(name))?)? {
                     stale.push(*module);
                 }
             }
