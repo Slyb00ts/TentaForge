@@ -678,6 +678,53 @@ fn a_drafting_seat_never_chains_and_an_adopted_seat_is_not_offered_to_a_verify_r
     fixture.shutdown();
 }
 
+/// **A seat the break-even held undrafted settles its chained step before it drafts again** (the review of cda89ea68,
+/// Medium 1): a plain seat that cannot rewind rides the chain, its next step in flight; told it drafts again
+/// (`resume_drafting`), the executor collects the chain and adopts the step, so nothing stays in flight, the seat stands
+/// one step ahead, its verify from the step's position is its ordinary steps (no row, no device word), and that step is
+/// answered from the adopted pick: no position is stepped twice.
+///
+/// **Mutation caught.** Turning the seat to drafting without the settle: the chained step is still in flight after the
+/// resume and this fails.
+#[test]
+fn a_resumed_seat_settles_its_chained_step_before_it_drafts() {
+    let seat = RequestSlotId::new(0);
+    let (mut fixture, mut executor) = non_rewinding(2, Behaviour::conforming(), true);
+    open_plain(&mut executor, seat);
+    let first = greedy(&mut executor, seat, 3, 5);
+    assert_eq!(
+        executor.chain_in_flight(),
+        Some(6),
+        "the next step rides the chain"
+    );
+    executor.resume_drafting(seat);
+    assert_eq!(
+        executor.chain_in_flight(),
+        None,
+        "the resume left the chained step in flight"
+    );
+    assert!(executor.stands_ahead(seat), "the step was adopted");
+    let before = fixture::batched_steps().len();
+    let run = DraftRun {
+        slot: seat,
+        position: 6,
+        tokens: vec![first.token, 2, 3],
+    };
+    assert!(
+        executor.verify_run(&run).expect("an answer").is_empty(),
+        "a verify ran over the adopted step"
+    );
+    let _second = greedy(&mut executor, seat, first.token, 6);
+    assert_eq!(
+        fixture::batched_steps().len(),
+        before,
+        "the adopted step ran again"
+    );
+    assert_each_position_once(0);
+    executor.release_seat(seat).expect("released");
+    fixture.shutdown();
+}
+
 /// **An open without a release never hands the last request's held pick to the next request on the
 /// seat** (requirement a): the open's drop is the one request boundary a held pick is keyed against.
 /// A batch holds a pick for seat 0's next step; the request ends without taking it and keeps its

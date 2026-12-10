@@ -291,7 +291,8 @@ entry_points! {
     func_set_attribute: "cuFuncSetAttribute" => fn(CuFunction, c_int, c_int);
     tensor_map_encode_tiled: "cuTensorMapEncodeTiled" => fn(*mut c_void, c_int, c_uint, CuDevicePtr, *const u64, *const u64, *const c_uint, *const c_uint, c_int, c_int, c_int, c_int);
     launch_kernel: "cuLaunchKernel" => fn(CuFunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CuStream, *mut *mut c_void, *mut *mut c_void);
-    stream_create: "cuStreamCreate" => fn(*mut CuStream, c_uint);
+    stream_create_with_priority: "cuStreamCreateWithPriority" => fn(*mut CuStream, c_uint, c_int);
+    ctx_get_stream_priority_range: "cuCtxGetStreamPriorityRange" => fn(*mut c_int, *mut c_int);
     stream_destroy: "cuStreamDestroy_v2" => fn(CuStream);
     stream_synchronize: "cuStreamSynchronize" => fn(CuStream);
     event_create: "cuEventCreate" => fn(*mut CuEvent, c_uint);
@@ -1691,13 +1692,24 @@ impl Card {
         self.driver.check("cuCtxEnablePeerAccess", code)
     }
 
-    /// Creates a stream of `kind` on the card (the one creator of streams: nothing else calls `cuStreamCreate`).
+    /// Creates a stream of `kind` on the card (the one creator of streams: nothing else calls
+    /// `cuStreamCreateWithPriority`).
     pub fn create_stream(self: &Arc<Self>, kind: StreamKind) -> Result<Stream, DriverError> {
         self.bind()?;
+        let priority = if kind.urgent {
+            let (mut least, mut greatest) = (0, 0);
+            // SAFETY: valid out-pointers, current context.
+            self.driver.check("cuCtxGetStreamPriorityRange", unsafe {
+                (self.driver.entries.ctx_get_stream_priority_range)(&mut least, &mut greatest)
+            })?;
+            greatest
+        } else {
+            0
+        };
         let mut handle = std::ptr::null_mut();
-        // SAFETY: valid out-pointer; the flags are the kind's.
-        self.driver.check("cuStreamCreate", unsafe {
-            (self.driver.entries.stream_create)(&mut handle, kind.flags())
+        // SAFETY: valid out-pointer; the flags and the priority are the kind's.
+        self.driver.check("cuStreamCreateWithPriority", unsafe {
+            (self.driver.entries.stream_create_with_priority)(&mut handle, kind.flags(), priority)
         })?;
         self.streams
             .lock()
@@ -2680,7 +2692,7 @@ impl Function {
     }
 }
 
-/// **How a stream stands to the card's legacy default stream** (`cuStreamCreate`'s flags; the documentation's
+/// **How a stream stands to the card's legacy default stream** (`cuStreamCreateWithPriority`'s flags; the documentation's
 /// words, Driver API reference 13.5).
 ///
 /// **The rule: every stream a step, a pass or a load queues work on is [`Self::blocking`]; only a transfer stream
@@ -2706,6 +2718,8 @@ impl Function {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamKind {
     non_blocking: bool,
+    /// The card's greatest stream priority (`cuCtxGetStreamPriorityRange`) where set, else the default priority.
+    urgent: bool,
 }
 
 impl StreamKind {
@@ -2716,6 +2730,7 @@ impl StreamKind {
     pub const fn blocking() -> Self {
         Self {
             non_blocking: false,
+            urgent: false,
         }
     }
 
@@ -2724,7 +2739,22 @@ impl StreamKind {
     /// transfer stream's kind, and a test's; see the rule above.
     #[must_use]
     pub(crate) const fn non_blocking() -> Self {
-        Self { non_blocking: true }
+        Self {
+            non_blocking: true,
+            urgent: false,
+        }
+    }
+
+    /// **The kind at the card's greatest priority**: the block scheduler starts a pending block of the stream's work
+    /// before a pending block of a lower one's, so a short kernel queued beside a long one runs as soon as a
+    /// multiprocessor frees, not after the long one's last block has started (a tensor pair's exchange beside the next
+    /// rows' product).
+    #[must_use]
+    pub const fn urgent(self) -> Self {
+        Self {
+            urgent: true,
+            ..self
+        }
     }
 
     /// Whether the kind is the blocking one.
@@ -2733,7 +2763,7 @@ impl StreamKind {
         !self.non_blocking
     }
 
-    /// `cuStreamCreate`'s flags for the kind.
+    /// `cuStreamCreateWithPriority`'s flags for the kind.
     fn flags(self) -> c_uint {
         c_uint::from(self.non_blocking)
     }
@@ -4675,7 +4705,7 @@ mod stream_kind_tests {
         assert!(files.len() > 50, "the backend's sources were read");
         // the names are put together here so that this file's own census lines are not what it finds
         let kind = ["StreamKind::", "non_blocking"].concat();
-        let creator = ["stream", "_create)("].concat();
+        let creator = ["stream", "_create_with_priority)("].concat();
         let driver = root.join("driver").join("ffi.rs");
         let transfer = root.join("engine").join("copy_queue.rs");
         for (path, text) in &files {

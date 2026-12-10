@@ -12523,6 +12523,17 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
     }
 
     fn resume_drafting(&mut self, slot: RequestSlotId) {
+        // the seat's chained step in flight is settled first (the review of cda89ea68, Medium 1): on a seat that cannot
+        // rewind it is adopted, so the seat's next word takes its pick as the step it ran, and a verify the seat now
+        // drafts for never runs over a step the device has already folded
+        if !self.rewinds
+            && self
+                .chained
+                .as_ref()
+                .is_some_and(|live| live.entries.iter().any(|entry| entry.slot == slot))
+        {
+            self.settle_chain(RewindingSettle::CutBack);
+        }
         if let Some(plain) = self.plain_seats.get_mut(slot.get() as usize) {
             *plain = false;
         }
@@ -31190,16 +31201,16 @@ impl ExecutorFlowRuntime {
     ) -> Option<Vec<(RequestSlotId, usize)>> {
         // **the load fell** ([`load_fell`]): the executor probes the new load at its next round over several seats; a
         // round whose every seat the break-even holds undrafted has nothing to probe, and the probe would only hold
-        // its steps off the chain ([`ROUND_PROBE_PLAIN_ROUNDS`] rounds); a round of no seat holds none, and a
+        // its steps off the chain ([`ROUND_PROBE_PLAIN_ROUNDS`] rounds), so the probe stays due for the first round
+        // with a seat that may draft (the review of cda89ea68, Medium 2: the fall had already moved the load's
+        // reference down to the held load, so a later fall to the break-even, 12 to 8, is no fall of its own, and the
+        // seats it releases would be priced at the probe the heavier load left); a round of no seat holds none, and a
         // backend with no break-even row holds none
-        if tally.reprobe_due.get()
-            && tally.break_even.get().is_some()
+        let held_round = tally.break_even.get().is_some()
             && !seats.is_empty()
-            && seats.iter().all(|slot| tally.undrafted(*slot))
-        {
-            tally.reprobe_due.set(false);
-        }
+            && seats.iter().all(|slot| tally.undrafted(*slot));
         if tally.reprobe_due.get()
+            && !held_round
             && let Ok(mut executor) = self.executor.try_borrow_mut()
         {
             tally.reprobe_due.set(false);

@@ -1619,6 +1619,22 @@ const PAIR_PROMPT: usize = 144;
 /// The decode batches a pair's test holds to their rows alone, 2 to 32 rows.
 const PAIR_BATCHES: [usize; 6] = [2, 3, 5, 8, 16, 32];
 
+/// **The seats, the blocks a seat's lane holds and the longest pass of a pair's test**: [`PAIR_SEATS`],
+/// [`PAIR_BLOCKS`] and [`PAIR_PROMPT`].
+const PAIR_SHAPE: (usize, usize, usize) = (PAIR_SEATS, PAIR_BLOCKS, PAIR_PROMPT);
+
+/// **The prompt of a pair's long pass**: past the 512 rows from which a pair runs a pass's exchanges beside its products
+/// (`tp::OVERLAP_FROM_ROWS`), cut into four uneven spans after each layer's attention (258, 258, 258 and 256 rows).
+const PAIR_LONG_PROMPT: usize = 1_030;
+
+/// **The cuts of the long prompt**: passes of 100 rows (no pass runs its exchanges beside its products), and of 700 (the
+/// first does, in spans of 175; the last 330 do not).
+const PAIR_LONG_CUTS: [usize; 2] = [100, 700];
+
+/// **One seat holding the long prompt and two decode steps after it**, in blocks of 16 positions, and its longest pass.
+const PAIR_LONG_SHAPE: (usize, usize, usize) =
+    (1, (PAIR_LONG_PROMPT + 2).div_ceil(16), PAIR_LONG_PROMPT);
+
 /// The cards of a pair: the first two the driver lists.
 fn pair_cards() -> Vec<Arc<Card>> {
     let driver = Driver::load().expect("driver");
@@ -1631,20 +1647,26 @@ fn pair_cards() -> Vec<Arc<Card>> {
         .collect()
 }
 
-/// **`image`'s model as a tensor group over `cards`** exchanging `wire`: [`PAIR_SEATS`] seats, each region (a seat's
-/// lane of the ranks' own lanes, fewer than the model's on the 12B) its own run of [`PAIR_BLOCKS`] blocks from entry 0
-/// at origin 0, as [`Image::engine_with`] lays one card's; the pool sized by the model's lanes, never fewer than a rank's.
-fn pair_of(image: &Image, cards: &[Arc<Card>], wire: ExchangeWire) -> TensorGroup<DenseEngine> {
+/// **`image`'s model as a tensor group over `cards`** exchanging `wire`: `seats` seats, each region (a seat's lane of the
+/// ranks' own lanes, fewer than the model's on the 12B) its own run of `blocks` blocks from entry 0 at origin 0, as
+/// [`Image::engine_with`] lays one card's, passes of up to `rows` rows; the pool sized by the model's lanes, never fewer
+/// than a rank's.
+fn pair_of(
+    image: &Image,
+    cards: &[Arc<Card>],
+    wire: ExchangeWire,
+    (seats, blocks, rows): (usize, usize, usize),
+) -> TensorGroup<DenseEngine> {
     let model_lanes = image.lanes();
     let mut group = TensorGroup::<DenseEngine>::from_gemma4_image(
         cards,
         &image.metadata,
         &(&image.weights[..], &image.constants[..]),
         EngineLimits {
-            seats: PAIR_SEATS,
-            pool_blocks: PAIR_SEATS * model_lanes * PAIR_BLOCKS,
-            max_blocks: PAIR_BLOCKS,
-            max_rows: PAIR_PROMPT,
+            seats,
+            pool_blocks: seats * model_lanes * blocks,
+            max_blocks: blocks,
+            max_rows: rows,
             verify_lanes: 0,
             state_pages: 0,
             attention_accumulate: None,
@@ -1654,11 +1676,11 @@ fn pair_of(image: &Image, cards: &[Arc<Card>], wire: ExchangeWire) -> TensorGrou
     .expect("the pair");
     let lanes = group.kv_lanes().map_or(1, |of| of.lanes().len());
     assert!(lanes <= model_lanes, "a rank's lanes past the model's");
-    for region in 0..PAIR_SEATS * lanes {
-        let blocks: Vec<u32> = (0..PAIR_BLOCKS)
-            .map(|block| (region * PAIR_BLOCKS + block) as u32)
+    for region in 0..seats * lanes {
+        let row: Vec<u32> = (0..blocks)
+            .map(|block| (region * blocks + block) as u32)
             .collect();
-        group.set_table_row(region, &blocks).expect("the table row");
+        group.set_table_row(region, &row).expect("the table row");
     }
     group
 }
@@ -1711,7 +1733,7 @@ fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
         let image = Image::of(model);
         for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
             let label = format!("{} pair {}", tag(model), wire.name());
-            let mut group = pair_of(&image, &cards, wire);
+            let mut group = pair_of(&image, &cards, wire, PAIR_SHAPE);
             let sequences: Vec<Vec<u32>> = (0..PAIR_SEATS as u32)
                 .map(|seat| prompt(100 + seat, 3 + seat as usize % 8 + 6))
                 .collect();
@@ -1840,6 +1862,63 @@ fn a_pairs_rows_do_not_depend_on_their_batch_or_their_cuts() {
     }
 }
 
+/// **A pair's long pass answers its rows' bits with its exchanges beside its products** (ignored: two cards and the E2B
+/// file; the 12B and the 31B where present): under the BF16 and the `f32` wire, a prompt of [`PAIR_LONG_PROMPT`] tokens in
+/// one pass (its rows after each layer's attention in spans, each span's all-reduce on the exchange's stream beside the
+/// next span's products), then in passes of each of [`PAIR_LONG_CUTS`]: the same last row and the same two decode steps
+/// after it, which read every row's keys and values of every layer the long pass wrote.
+#[test]
+#[ignore = "two cards and the E2B file; the 12B and the 31B where present"]
+fn a_pairs_long_pass_answers_its_rows_bits_with_its_exchanges_beside_its_products() {
+    let cards = pair_cards();
+    for model in present(&PAIR_MODELS) {
+        let image = Image::of(model);
+        for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
+            let label = format!("{} pair {}", tag(model), wire.name());
+            let mut group = pair_of(&image, &cards, wire, PAIR_LONG_SHAPE);
+            let long = prompt(81, PAIR_LONG_PROMPT);
+            let next = [2_345_u32, 6_789];
+            let after = |group: &mut TensorGroup<DenseEngine>| -> Vec<Vec<u32>> {
+                next.iter()
+                    .enumerate()
+                    .map(|(step, &token)| {
+                        group
+                            .step(&rows_of(0, &[token], PAIR_LONG_PROMPT + step), 1)
+                            .expect("a decode after the prompt");
+                        pair_bits(group, 0)
+                    })
+                    .collect()
+            };
+            group
+                .step_prompt(&rows_of(0, &long, 0), PAIR_LONG_PROMPT, false)
+                .expect("the long pass");
+            let whole = pair_bits(&group, PAIR_LONG_PROMPT - 1);
+            let whole_after = after(&mut group);
+            for chunk in PAIR_LONG_CUTS {
+                for (at, tokens) in long.chunks(chunk).enumerate() {
+                    let last = (at + 1) * chunk >= PAIR_LONG_PROMPT;
+                    group
+                        .step_prompt(&rows_of(0, tokens, at * chunk), tokens.len(), !last)
+                        .expect("a pass of the cut");
+                }
+                assert_eq!(
+                    pair_bits(&group, (PAIR_LONG_PROMPT - 1) % chunk),
+                    whole,
+                    "{label}: the last row in passes of {chunk}"
+                );
+                assert_eq!(
+                    after(&mut group),
+                    whole_after,
+                    "{label}: the decodes after passes of {chunk}"
+                );
+            }
+            println!(
+                "{label}: a prompt of {PAIR_LONG_PROMPT} in one pass and in passes of {PAIR_LONG_CUTS:?}: the same rows"
+            );
+        }
+    }
+}
+
 /// **A pair's chained picks are its unchained picks** (ABI 44 group 41 on a pair, AMD's design; ignored: two cards and the
 /// E2B file, the 12B and the 31B where present): eight seats' prompts, then 40 greedy rounds of every seat, once with the host reading
 /// each round's picks before it steps the next and once with round `r + 1` queued behind round `r` before round `r` is
@@ -1857,7 +1936,7 @@ fn a_pairs_chained_picks_are_its_unchained_picks() {
         let image = Image::of(model);
         for wire in [ExchangeWire::Bf16, ExchangeWire::F32] {
             let label = format!("{} pair {}", tag(model), wire.name());
-            let mut group = pair_of(&image, &cards, wire);
+            let mut group = pair_of(&image, &cards, wire, PAIR_SHAPE);
             let order = |round: usize| -> Vec<u32> {
                 let seats: Vec<u32> = (0..SEATS).collect();
                 if round % 2 == 1 {
@@ -1992,7 +2071,7 @@ fn a_pairs_solo_digests_match_the_golden() {
                 );
                 continue;
             }
-            let mut group = pair_of(&image, &cards, wire);
+            let mut group = pair_of(&image, &cards, wire, PAIR_SHAPE);
             let (rows, fed) = pair_run(&mut group, &prompt(51, 32), 24);
             drop(group);
             let lines: Vec<String> = rows
@@ -2075,7 +2154,7 @@ fn a_pairs_logits_answer_the_cpu_oracle_within_the_bound() {
         let image = Image::of(model);
         let cards = pair_cards();
         let (bound, _) = bound_of(target(&cards[0]), &image.metadata);
-        let mut group = pair_of(&image, &cards, ExchangeWire::F32);
+        let mut group = pair_of(&image, &cards, ExchangeWire::F32, PAIR_SHAPE);
         let (rows, fed) = pair_run(&mut group, &tokens, 24);
         drop(group);
         drop(cards);

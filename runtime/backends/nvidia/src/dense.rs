@@ -1029,6 +1029,83 @@ struct DenseRank {
     /// three sandwiches; empty past a pair. A step of [`crate::tp::FUSED_ROWS`] rows takes them.
     fused: Vec<Function>,
     _fused_modules: Vec<Arc<LoadedModule>>,
+    /// **The exchange's own stream beside the step's** (a pair's Gemma 4 rank, [`ExchangeOverlap`]); `None` where every
+    /// exchange runs on the step's stream.
+    overlap: Option<ExchangeOverlap>,
+}
+
+/// **A pass's exchanges run beside its products** (a pair's Gemma 4 rank; vLLM's dual batch overlap, its two micro-batches
+/// on a compute and a communication stream, applied to the dense all-reduce): a pass of
+/// [`crate::tp::OVERLAP_FROM_ROWS`] rows or more runs the rows after each layer's attention in
+/// [`crate::tp::OVERLAP_SPANS`] spans, and the all-reduce of a span's partial is queued on this stream behind that span's
+/// product while the step's stream goes on to the next span's. Every exchange of the rank runs on this stream in the
+/// order the step queues them, the same on both ranks, so the epochs of the flag block stay in step; the step's stream
+/// waits for a span's sum before its norm reads it. A span is whole rows: every row's products, sums and norms are the
+/// bits of the whole pass's.
+struct ExchangeOverlap {
+    stream: Stream,
+    /// One a span: recorded on the step's stream behind the span's partial, waited for by [`Self::stream`].
+    partials: Vec<crate::driver::Event>,
+    /// One a span: recorded on [`Self::stream`] behind the span's sum, waited for by the step's stream.
+    sums: Vec<crate::driver::Event>,
+}
+
+impl ExchangeOverlap {
+    /// The stream (the card's greatest priority, so a span's exchange starts beside the next span's product rather than
+    /// after its last block) and the events of a rank on `card`.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn on(card: &Arc<Card>) -> R<Self> {
+        let events = || {
+            (0..crate::tp::OVERLAP_SPANS)
+                .map(|_| card.create_event().map_err(fail))
+                .collect::<R<Vec<_>>>()
+        };
+        Ok(Self {
+            stream: card
+                .create_stream(crate::driver::StreamKind::blocking().urgent())
+                .map_err(fail)?,
+            partials: events()?,
+            sums: events()?,
+        })
+    }
+
+    /// Queues span `span`'s all-reduce of `elements` values of `partial` on the exchange's stream behind the work queued
+    /// on `step` so far.
+    ///
+    /// # Errors
+    /// A span past the events, or what the exchange or the driver refuses.
+    fn sum_behind(
+        &self,
+        exchange: &mut dyn crate::engine::Exchange,
+        span: usize,
+        (partial, elements): (&DeviceBuffer, u32),
+        step: &Stream,
+    ) -> R<()> {
+        let (Some(partial_done), Some(sum_done)) = (self.partials.get(span), self.sums.get(span))
+        else {
+            return Err(EngineError(format!(
+                "an exchange of span {span} past the overlap's"
+            )));
+        };
+        partial_done.record(Some(step)).map_err(fail)?;
+        self.stream.wait_event(partial_done).map_err(fail)?;
+        exchange.all_reduce(partial, elements, Some(&self.stream))?;
+        sum_done.record(Some(&self.stream)).map_err(fail)
+    }
+
+    /// Makes later work on `step` wait for span `span`'s last sum.
+    ///
+    /// # Errors
+    /// A span past the events, or a driver refusal.
+    fn wait_sum(&self, span: usize, step: &Stream) -> R<()> {
+        let sum_done = self
+            .sums
+            .get(span)
+            .ok_or_else(|| EngineError(format!("a wait on span {span} past the overlap's")))?;
+        step.wait_event(sum_done).map_err(fail)
+    }
 }
 
 /// The resident dense model, the shared KV pool and the step buffers on one card.
@@ -1204,6 +1281,7 @@ impl DenseRank {
             ],
             fused: fused_kernels,
             _fused_modules: fused_modules,
+            overlap: None,
         })
     }
 }

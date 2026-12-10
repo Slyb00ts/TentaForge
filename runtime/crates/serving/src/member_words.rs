@@ -913,6 +913,13 @@ impl<E: ModelStepExecutor> ModelStepExecutor for MirroredExecutor<E> {
         self.inner.verify_lanes()
     }
 
+    // **the drafter's break-even is read through** (the review of cda89ea68, Medium 3): the gate holds a seat undrafted
+    // past it on a group across processes as on every other road; holding a seat is the leader's alone (its drafts and
+    // verifies are stated words), and `stop_drafting` and `resume_drafting` are not forwarded, as `open_request` is not
+    fn draft_break_even(&self) -> Option<tenta_schedule::planner::DraftBreakEven> {
+        self.inner.draft_break_even()
+    }
+
     fn verify_run(&mut self, run: &DraftRun) -> ServingResult<Vec<Vec<f32>>> {
         self.run(
             &MirroredWord::Verify {
@@ -1265,6 +1272,8 @@ mod tests {
         prepared: Option<BatchedStep>,
         /// The slots a request was opened on.
         opened: Vec<(u32, bool)>,
+        /// Where the drafter's drafts stop paying, where the test set one.
+        break_even: Option<tenta_schedule::planner::DraftBreakEven>,
     }
 
     impl Recording {
@@ -1276,6 +1285,7 @@ mod tests {
                     ran: Rc::clone(&ran),
                     prepared: None,
                     opened: Vec::new(),
+                    break_even: None,
                 },
                 ran,
             )
@@ -1303,6 +1313,9 @@ mod tests {
         }
         fn take_ahead(&mut self, slot: RequestSlotId) -> Option<BatchedStep> {
             self.prepared.take_if(|step| step.slot == slot)
+        }
+        fn draft_break_even(&self) -> Option<tenta_schedule::planner::DraftBreakEven> {
+            self.break_even
         }
         fn reserve_seat(
             &mut self,
@@ -1589,6 +1602,24 @@ mod tests {
             stated.borrow().is_empty(),
             "none of them is a word of the group"
         );
+    }
+
+    /// **A member's wrapper answers the inner executor's break-even** (the review of cda89ea68, Medium 3): the gate reads
+    /// it to hold a seat undrafted past it, so a group across processes holds seats as one process does; reading it
+    /// states no word.
+    ///
+    /// **Mutation.** The trait's default (`None`) in the wrapper: no seat of a member is ever held, and this fails.
+    #[test]
+    fn a_members_wrapper_answers_the_drafters_break_even() {
+        let (mut leading, _ran) = Recording::new();
+        let row = tenta_schedule::planner::DraftBreakEven {
+            points: &[(8, 0.70), (12, 0.95)],
+        };
+        leading.break_even = Some(row);
+        let (sink, stated, _broken) = Listed::new(false);
+        let member = MirroredExecutor::new(leading, Box::new(sink));
+        assert_eq!(member.draft_break_even(), Some(row));
+        assert!(stated.borrow().is_empty(), "a read stated a word");
     }
 
     /// **A word that cannot be stated whole breaks the group and is not run; a word past the bounds

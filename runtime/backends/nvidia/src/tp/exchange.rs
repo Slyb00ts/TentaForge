@@ -1126,6 +1126,19 @@ fn push_end(ptx: &mut String, rank: usize, ranks: usize) {
 /// are the same either way, `a_fused_norm_is_the_all_reduce_then_the_norm`).
 pub(crate) const FUSED_ROWS: std::ops::RangeInclusive<u32> = 2..=PUSH_BLOCKS;
 
+/// **The rows from which a pair's Gemma 4 pass runs its exchanges beside its products** (`DenseEngine`'s
+/// `ExchangeOverlap`): vLLM 0.34 splits a step into two micro-batches from 512 prefill tokens
+/// (`dbo_prefill_token_threshold`). Below it a span's product re-reads the weights for too few rows; a decode pass (at
+/// most 128 rows, 32 fused) never takes it.
+pub(crate) const OVERLAP_FROM_ROWS: u32 = 512;
+
+/// **The spans of rows such a pass is cut into** after each layer's attention: span `s`'s all-reduce runs beside span
+/// `s + 1`'s product, and only the last span's feed-forward exchange stands alone. Two, as vLLM's two micro-batches:
+/// on a 3090 pair four spans of a 1,024-row pass ran its 2K prompt 3 % slower than two (traced, a diagnostic), each
+/// span's products re-reading the weights for a quarter of the rows while the all-reduce's blocks take the SMs beside
+/// them.
+pub(crate) const OVERLAP_SPANS: usize = 2;
+
 /// **The one-shot all-reduce of a pair's rank `rank`, run by a row kernel ahead of its own work** (a [`KernelPrelude`]:
 /// `crate::emitter::kernels::rms_norm::add_rms_quantize_after_f32`, the Gemma 4 sandwiches): the kernel's block `b`
 /// (256 threads, at most [`FUSED_ROWS`] blocks) exchanges row `b` of the outer kernel's parameter `partial` (`w` f32 a

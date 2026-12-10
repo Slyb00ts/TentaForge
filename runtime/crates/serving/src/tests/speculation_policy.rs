@@ -960,3 +960,68 @@ fn a_fallen_load_is_probed_after_a_round_of_no_decode_seat() {
     world.runtime.gate_round(Some(&[]));
     assert_eq!(world.steps.borrow().reprobes, 1, "the probe was lost");
 }
+
+/// **A fallen load's probe waits through the rounds the break-even holds undrafted and is asked at the first round with
+/// a seat that drafts** (the review of cda89ea68, Medium 2): four requests past a break-even of two that is never met
+/// are held undrafted; the load is marked fallen and the held rounds ask no probe; once the two short requests end (the
+/// load at the break-even) the two left drafting again, and the probe is asked then, exactly once. The fall that marked
+/// it had moved the load's reference down already, so nothing else would ask it.
+///
+/// **Mutation caught.** Clearing the pending probe on a held round: the probe is lost and this fails.
+#[test]
+fn a_fallen_loads_probe_waits_for_a_round_that_drafts() {
+    use crate::ports::FlowRuntime;
+    let scripts: Vec<Vec<u32>> = (0..4)
+        .map(|seat| script(seat, if seat < 2 { 8 } else { 40 }))
+        .collect();
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![99; 4])
+        .pricing_rows(ROW_COST)
+        .pricing_rounds(0.2)
+        .cutting_rounds(1)
+        .breaking_even(&[(2, 1.5)]);
+    let mut world = speculating_world(steps, 4, 32, true);
+    let request =
+        || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+    for _ in 0..4 {
+        world.seat(&request()).expect("a request is seated");
+    }
+    let held = |world: &ConcurrentWorld| {
+        world
+            .runtime
+            .speculation_counts()
+            .map_or(0, |counts| counts.gate_undrafted)
+    };
+    while held(&world) < 4 {
+        assert_ne!(world.advance().expect("a round"), Turn::Idle);
+    }
+    world.runtime.ask_a_probe_for_test();
+    let seats: Vec<tenta_executor::slot::RequestSlotId> = world
+        .steps
+        .borrow()
+        .opened
+        .iter()
+        .map(|(slot, _)| tenta_executor::slot::RequestSlotId::new(*slot))
+        .collect();
+    world.runtime.gate_round(Some(&seats));
+    assert_eq!(
+        world.steps.borrow().reprobes,
+        0,
+        "a held round asked the probe"
+    );
+    loop {
+        let turn = world.advance().expect("a round");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let told = world.steps.borrow().drafting_told.clone();
+    assert!(
+        told.iter().any(|(_, resumed)| *resumed),
+        "no seat drafted again at the break-even: {told:?}"
+    );
+    assert_eq!(world.steps.borrow().reprobes, 1, "the probe was lost");
+}

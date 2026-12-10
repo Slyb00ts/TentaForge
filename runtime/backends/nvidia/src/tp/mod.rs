@@ -313,7 +313,7 @@ impl GroupSnapshotCopy {
 
 pub use exchange::ExchangeWire;
 pub use exchange::StopRecord;
-pub(crate) use exchange::{FUSED_ROWS, STOP_RECORD_BYTES};
+pub(crate) use exchange::{FUSED_ROWS, OVERLAP_FROM_ROWS, OVERLAP_SPANS, STOP_RECORD_BYTES};
 
 /// **`apply` on every item, or on none**: where an item's `apply` fails, `undo` is called on each item before it (with
 /// its index), in reverse order, and the failure is answered; the failed item is left as its own `apply` left it.

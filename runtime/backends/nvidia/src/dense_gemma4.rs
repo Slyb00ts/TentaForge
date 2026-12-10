@@ -642,7 +642,7 @@ impl Gemma4Part {
                     ],
                     stream,
                 )?;
-                return self.product(matrix, logits, m, stream);
+                return self.product(matrix, logits, Span::whole(m), stream);
             }
             WordTable::Bf16(table) => {
                 // the output norm's `f32` rows (into the update's rows, free past the last layer), then the table's
@@ -719,17 +719,24 @@ impl Gemma4Part {
         Ok(())
     }
 
-    /// The product of `matrix` by the quantised rows of the step's codes into `out`, `m` tokens. An MXFP4 matrix's is
-    /// [`Self::mxfp4_product`]. A `Q4_0` or affine matrix's is the matrix-vector build of up to eight tokens, or the dense
-    /// engine's tile product at the tiling [`super::q40_decode_tiling`] or past eight tokens [`super::q40_tiling`] picks,
-    /// the same bits either way.
-    fn product(&self, matrix: &Gemma4Matrix, out: &DeviceBuffer, m: u32, stream: &Stream) -> R<()> {
+    /// The product of `matrix` by the quantised rows `span` of the step's codes into the same rows of `out`. An MXFP4
+    /// matrix's is [`Self::mxfp4_product`], of a whole pass. A `Q4_0` or affine matrix's is the matrix-vector build of up
+    /// to eight tokens, or the dense engine's tile product at the tiling [`super::q40_decode_tiling`] or past eight tokens
+    /// [`super::q40_tiling`] picks, the same bits either way: a row's products are the same bits in any span.
+    fn product(
+        &self,
+        matrix: &Gemma4Matrix,
+        out: &DeviceBuffer,
+        span: Span,
+        stream: &Stream,
+    ) -> R<()> {
         let b = &self.buffers;
+        let m = span.m;
         // a `Q4_0` matrix's nibbles and scales, or an affine one's codes and group words, and the builds' code width
         let (weights, scales, bits) = match &matrix.weights {
             MatrixWeights::Q4_0 { nibbles, scales } => (nibbles, scales, 0),
             MatrixWeights::Affine { codes, pairs, bits } => (codes, pairs, *bits),
-            MatrixWeights::Mxfp4 { .. } => {
+            MatrixWeights::Mxfp4 { .. } if span.from == 0 => {
                 return self.mxfp4_product(
                     matrix,
                     [Arg::Ptr(&b.codes), Arg::Ptr(&b.records)],
@@ -738,12 +745,15 @@ impl Gemma4Part {
                     stream,
                 );
             }
+            MatrixWeights::Mxfp4 { .. } => {
+                return Err("an MXFP4 product of a span of a pass's rows".into());
+            }
         };
         let target = self.kernels.target;
         let tiling = if m <= q4_0_gemm::GEMV_MOST_TOKENS {
             super::q40_decode_tiling(target, matrix.k, matrix.n, m)
         } else {
-            Some(super::q40_tiling(target, matrix.n, m))
+            Some(super::q40_tiling(target, matrix.n, span.pass))
         };
         let (function, config) = if let Some(tiling) = tiling {
             (
@@ -773,9 +783,9 @@ impl Gemma4Part {
             &[
                 Arg::Ptr(weights),
                 Arg::Ptr(scales),
-                Arg::Ptr(&b.codes),
-                Arg::Ptr(&b.records),
-                Arg::Ptr(out),
+                Arg::View(&rows_view(&b.codes, matrix.k, span.from, m)?),
+                Arg::View(&rows_view(&b.records, matrix.k / 4, span.from, m)?),
+                Arg::View(&rows_view(out, matrix.n * 4, span.from, m)?),
                 Arg::U32(matrix.k),
                 Arg::U32(matrix.n),
                 Arg::U32(m),
@@ -1054,6 +1064,41 @@ fn view(buffer: &DeviceBuffer, at: usize, len: usize) -> R<DeviceView<'_>> {
 /// The bytes of `buffer` from byte `at` to its end.
 fn view_from(buffer: &DeviceBuffer, at: usize) -> R<DeviceView<'_>> {
     view(buffer, at, buffer.len().saturating_sub(at))
+}
+
+/// **The rows `[from, from + m)` of a pass**: a whole pass's, or a span of them whose exchange runs beside the next
+/// span's product (`super::ExchangeOverlap`).
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    from: u32,
+    m: u32,
+    /// The rows of the whole pass, whose count picks a product's tiling (every tiling answers the same bits).
+    pass: u32,
+}
+
+impl Span {
+    /// Every row of a pass of `m`.
+    const fn whole(m: u32) -> Self {
+        Self {
+            from: 0,
+            m,
+            pass: m,
+        }
+    }
+
+    /// **The spans a pass of `m` rows is cut into**: [`crate::tp::OVERLAP_SPANS`] runs of whole rows, every one but the
+    /// last of `m / spans` rows rounded up.
+    fn cut(m: u32) -> Vec<Self> {
+        let each = m.div_ceil(crate::tp::OVERLAP_SPANS as u32);
+        (0..m)
+            .step_by(each as usize)
+            .map(|from| Self {
+                from,
+                m: each.min(m - from),
+                pass: m,
+            })
+            .collect()
+    }
 }
 
 /// The rows `[from, from + count)` of `buffer`, `row_bytes` bytes a row.
@@ -1918,8 +1963,8 @@ impl DenseEngine {
         };
         let target = target_of(card)?;
         let group = place
-            .map(|place| {
-                super::DenseRank::of(
+            .map(|place| -> R<super::DenseRank> {
+                let mut rank = super::DenseRank::of(
                     card,
                     place,
                     (0, &part.buffers.gate, limits.max_rows),
@@ -1942,7 +1987,14 @@ impl DenseEngine {
                         })
                         .collect()
                     }),
-                )
+                )?;
+                // a pair's prompt passes run their exchanges beside their products where the activations are `Q8`
+                // blocks of whole rows (`Span`)
+                if rank.exchange.borrow().ranks() == 2 && activation_blocks == ActivationBlocks::Q8
+                {
+                    rank.overlap = Some(super::ExchangeOverlap::on(card)?);
+                }
+                Ok(rank)
             })
             .transpose()?;
         let buffers = DenseBuffers::new(card, &limits, vocabulary, stride(0)?, &mut tails)?;
@@ -2011,7 +2063,7 @@ impl DenseEngine {
             // `Q8` blocks (the program's one product of an affine matrix); the first layer's attention norm's blocks
             // written again after, the entry norm's bits (the state it read is the one it wrote)
             gemma.quantize(&b.x, hidden, m, stream)?;
-            gemma.product(matrix, &b.projected, m, stream)?;
+            gemma.product(matrix, &b.projected, Span::whole(m), stream)?;
             launch(
                 &k.norm,
                 gemma4_kernels::row_launch_config(hidden, m).ok_or("the first norm's launch")?,
@@ -2253,11 +2305,11 @@ impl DenseEngine {
         let (q_heads, head, kv_heads) = (gemma.query_heads, layer.head, layer.kv_heads);
         let width = gemma.layers.len() as u32 * gemma.per_layer;
         let table_blocks = gemma.table_blocks(layer.lane, &self.limits)?;
-        gemma.product(&layer.query, &b.query, m, stream)?;
+        gemma.product(&layer.query, &b.query, Span::whole(m), stream)?;
         if let Some((key, value, _)) = &layer.key_value {
-            gemma.product(key, &b.key, m, stream)?;
+            gemma.product(key, &b.key, Span::whole(m), stream)?;
             if let Some(value) = value {
-                gemma.product(value, &b.value, m, stream)?;
+                gemma.product(value, &b.value, Span::whole(m), stream)?;
             }
         }
         // a layer whose values are its keys (`GEMMA4_VALUES_FROM_KEYS`) prepares them from the key product, before its
@@ -2378,116 +2430,227 @@ impl DenseEngine {
         if !quantised {
             gemma.quantize(&b.attention, q_heads * head, m, stream)?;
         }
-        gemma.product(&layer.output, &b.update, m, stream)?;
-        // a sandwich's arguments handed to `run`
-        let with_args = |gain: &DeviceBuffer,
+        // a sandwich's arguments over the rows `span` handed to `run`
+        let with_args = |span: Span,
+                         gain: &DeviceBuffer,
                          next: &DeviceBuffer,
                          scale: f32,
                          run: &mut dyn FnMut(&[Arg<'_>]) -> R<bool>|
          -> R<bool> {
             run(&[
-                Arg::Ptr(rows.x),
-                Arg::Ptr(&b.update),
+                Arg::View(&rows_view(rows.x, hidden * 4, span.from, span.m)?),
+                Arg::View(&rows_view(&b.update, hidden * 4, span.from, span.m)?),
                 Arg::Ptr(gain),
                 Arg::Ptr(next),
-                Arg::Ptr(&b.codes),
-                Arg::Ptr(&b.records),
+                Arg::View(&rows_view(&b.codes, hidden, span.from, span.m)?),
+                Arg::View(&rows_view(&b.records, hidden / 4, span.from, span.m)?),
                 Arg::U32(hidden),
                 f(eps),
                 f(scale),
             ])
         };
-        let sandwich =
-            |function: &Function, gain: &DeviceBuffer, next: &DeviceBuffer, scale: f32| {
-                with_args(gain, next, scale, &mut |args| {
-                    launch(
-                        function,
-                        gemma4_kernels::row_launch_config(hidden, m)
-                            .ok_or("a sandwich's launch")?,
-                        args,
-                        stream,
-                    )
-                    .map(|()| true)
-                })
-                .map(drop)
-            };
-        // the group's sum of the update's partials, then the sandwich: a pair's fused sandwich (`kind`, the rank's
-        // `DenseRank::fused` order), else the all-reduce and the sandwich one after another (the same bits)
-        let summed_sandwich = |kind: usize,
+        let sandwich = |span: Span,
+                        function: &Function,
+                        gain: &DeviceBuffer,
+                        next: &DeviceBuffer,
+                        scale: f32| {
+            with_args(span, gain, next, scale, &mut |args| {
+                launch(
+                    function,
+                    gemma4_kernels::row_launch_config(hidden, span.m)
+                        .ok_or("a sandwich's launch")?,
+                    args,
+                    stream,
+                )
+                .map(|()| true)
+            })
+            .map(drop)
+        };
+        // the group's sum of the update's partials, then the sandwich, over a whole pass: a pair's fused sandwich (`kind`,
+        // the rank's `DenseRank::fused` order), else the all-reduce and the sandwich one after another (the same bits)
+        let summed_sandwich = |whole: Span,
+                               kind: usize,
                                function: &Function,
                                (gain, next): (&DeviceBuffer, &DeviceBuffer),
                                scale: f32|
          -> R<()> {
-            if with_args(gain, next, scale, &mut |args| {
-                self.fused_norm(kind, m, args)
+            if with_args(whole, gain, next, scale, &mut |args| {
+                self.fused_norm(kind, whole.m, args)
             })? {
                 return Ok(());
             }
-            self.gemma4_group_sum(&b.update, m * hidden)?;
-            sandwich(function, gain, next, scale)
+            self.gemma4_group_sum(&b.update, whole.m * hidden)?;
+            sandwich(whole, function, gain, next, scale)
         };
-        summed_sandwich(
-            0,
-            &k.sandwich,
-            (&layer.post_attention_norm, &layer.feed_forward_norm),
-            1.0,
-        )?;
-        let fused = gemma.fused_feed_forward(layer, m, stream)?;
-        if !fused {
-            gemma.product(&layer.gate, &b.gate, m, stream)?;
-            gemma.product(&layer.up, &b.up, m, stream)?;
-        }
-        let geglu = |a: &DeviceBuffer, b_rows: &DeviceView<'_>, w: u32, b_row: u32| {
+        // the GeGLU of `w` columns over the rows `span` of `a` (`w` a row) and of the rows from byte `b_from` of
+        // `b_rows` (`b_row` a row)
+        let geglu = |span: Span,
+                     a: &DeviceBuffer,
+                     (b_rows, b_from): (&DeviceBuffer, usize),
+                     w: u32,
+                     b_row: u32| {
+            let b_at = b_from + span.from as usize * b_row as usize * 4;
             launch(
                 &k.geglu,
-                gemma4_kernels::geglu_launch_config(w, m, w, b_row).ok_or("a GeGLU's launch")?,
+                gemma4_kernels::geglu_launch_config(w, span.m, w, b_row)
+                    .ok_or("a GeGLU's launch")?,
                 &[
-                    Arg::Ptr(a),
-                    Arg::View(b_rows),
-                    Arg::Ptr(&b.codes),
-                    Arg::Ptr(&b.records),
+                    Arg::View(&rows_view(a, w * 4, span.from, span.m)?),
+                    Arg::View(&view_from(b_rows, b_at)?),
+                    Arg::View(&rows_view(&b.codes, w, span.from, span.m)?),
+                    Arg::View(&rows_view(&b.records, w / 4, span.from, span.m)?),
                     Arg::U32(w),
                     Arg::U32(w),
                     Arg::U32(b_row),
-                    Arg::U32(m),
+                    Arg::U32(span.m),
                 ],
                 stream,
             )
         };
         let ffn = layer.feed_forward;
-        if !fused {
-            geglu(&b.gate, &view(&b.up, 0, b.up.len())?, ffn, ffn)?;
-            gemma.product(&layer.down, &b.update, m, stream)?;
-        }
+        // the feed-forward of the rows `span` into the update's: an MXFP4 layer's fused product over a whole pass, else
+        // the gate and up products, the GeGLU and the down product
+        let feed_forward = |span: Span| -> R<()> {
+            if span.from == 0 && span.m == m && gemma.fused_feed_forward(layer, m, stream)? {
+                return Ok(());
+            }
+            gemma.product(&layer.gate, &b.gate, span, stream)?;
+            gemma.product(&layer.up, &b.up, span, stream)?;
+            geglu(span, &b.gate, (&b.up, 0), ffn, ffn)?;
+            gemma.product(&layer.down, &b.update, span, stream)
+        };
         let next = gemma
             .layers
             .get(index + 1)
             .map_or(&gemma.output_norm, |next| &next.attention_norm);
-        let Some((input_gate, projection, post_norm)) = &layer.per_layer_input else {
-            // no per-layer input: the feed-forward's sandwich ends the layer, scaled
-            return summed_sandwich(
-                1,
+        // a per-layer input's products over the rows `span` (`input_gate`, `projection`), from the codes of the plain
+        // sandwich into the update's rows, which the scaled sandwich ends the layer with (no exchange: the per-layer
+        // weights are whole on every rank)
+        let per_layer =
+            |span: Span, input_gate: &Gemma4Matrix, projection: &Gemma4Matrix| -> R<()> {
+                gemma.product(input_gate, &b.gated, span, stream)?;
+                let at = index * gemma.per_layer as usize * 4;
+                geglu(span, &b.gated, (rows.inputs, at), gemma.per_layer, width)?;
+                gemma.product(projection, &b.update, span, stream)
+            };
+        let overlap = self
+            .group
+            .as_ref()
+            .and_then(|rank| rank.overlap.as_ref())
+            .filter(|_| m >= crate::tp::OVERLAP_FROM_ROWS);
+        let (Some(overlap), Some(rank)) = (overlap, self.group.as_ref()) else {
+            let whole = Span::whole(m);
+            gemma.product(&layer.output, &b.update, whole, stream)?;
+            summed_sandwich(
+                whole,
+                0,
+                &k.sandwich,
+                (&layer.post_attention_norm, &layer.feed_forward_norm),
+                1.0,
+            )?;
+            feed_forward(whole)?;
+            let Some((input_gate, projection, post_norm)) = &layer.per_layer_input else {
+                // no per-layer input: the feed-forward's sandwich ends the layer, scaled
+                return summed_sandwich(
+                    whole,
+                    1,
+                    &k.sandwich_scaled,
+                    (&layer.post_feed_forward_norm, next),
+                    layer.output_scale,
+                );
+            };
+            summed_sandwich(
+                whole,
+                2,
+                &k.sandwich_plain,
+                (&layer.post_feed_forward_norm, &layer.post_feed_forward_norm),
+                1.0,
+            )?;
+            per_layer(whole, input_gate, projection)?;
+            return sandwich(
+                whole,
                 &k.sandwich_scaled,
-                (&layer.post_feed_forward_norm, next),
+                post_norm,
+                next,
                 layer.output_scale,
             );
         };
-        summed_sandwich(
-            2,
-            &k.sandwich_plain,
-            (&layer.post_feed_forward_norm, &layer.post_feed_forward_norm),
-            1.0,
-        )?;
-        gemma.product(input_gate, &b.gated, m, stream)?;
-        let at = index * gemma.per_layer as usize * 4;
-        geglu(
-            &b.gated,
-            &view(rows.inputs, at, rows.inputs.len() - at)?,
-            gemma.per_layer,
-            width,
-        )?;
-        gemma.product(projection, &b.update, m, stream)?;
-        sandwich(&k.sandwich_scaled, post_norm, next, layer.output_scale)
+        // the rows in spans, each span's sums on the exchange's stream beside the next span's work: every span's output
+        // product (each sum behind its own), then each span's sandwich and feed-forward (its sum behind it), then each
+        // span's feed-forward sandwich. A span's codes are written at their rows of the width the next kernel reads, so
+        // a later span's writes of another width may cover an earlier span's rows: every span reads its codes before
+        // the next span writes, and the codes of the next layer's attention norm are written last, every span's after
+        // every span's per-layer products
+        let spans = Span::cut(m);
+        let mut exchange = rank.exchange.borrow_mut();
+        let partial = |span: Span| {
+            b.update
+                .alias(
+                    span.from as usize * hidden as usize * 4,
+                    span.m as usize * hidden as usize * 4,
+                )
+                .map_err(fail)
+        };
+        for (at, &span) in spans.iter().enumerate() {
+            gemma.product(&layer.output, &b.update, span, stream)?;
+            overlap.sum_behind(
+                &mut **exchange,
+                at,
+                (&partial(span)?, span.m * hidden),
+                stream,
+            )?;
+        }
+        for (at, &span) in spans.iter().enumerate() {
+            overlap.wait_sum(at, stream)?;
+            sandwich(
+                span,
+                &k.sandwich,
+                &layer.post_attention_norm,
+                &layer.feed_forward_norm,
+                1.0,
+            )?;
+            feed_forward(span)?;
+            overlap.sum_behind(
+                &mut **exchange,
+                at,
+                (&partial(span)?, span.m * hidden),
+                stream,
+            )?;
+        }
+        for (at, &span) in spans.iter().enumerate() {
+            overlap.wait_sum(at, stream)?;
+            match &layer.per_layer_input {
+                None => sandwich(
+                    span,
+                    &k.sandwich_scaled,
+                    &layer.post_feed_forward_norm,
+                    next,
+                    layer.output_scale,
+                )?,
+                Some((input_gate, projection, _)) => {
+                    sandwich(
+                        span,
+                        &k.sandwich_plain,
+                        &layer.post_feed_forward_norm,
+                        &layer.post_feed_forward_norm,
+                        1.0,
+                    )?;
+                    per_layer(span, input_gate, projection)?;
+                }
+            }
+        }
+        if let Some((_, _, post_norm)) = &layer.per_layer_input {
+            for &span in &spans {
+                sandwich(
+                    span,
+                    &k.sandwich_scaled,
+                    post_norm,
+                    next,
+                    layer.output_scale,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
