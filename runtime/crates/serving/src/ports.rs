@@ -767,6 +767,20 @@ pub trait FlowRuntime {
         Ok(0)
     }
 
+    /// **[`Self::prepare_batched_prefill`] whose pass the backend may cut after about `cut_ms` milliseconds** (ABI 80,
+    /// ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers): a decode round may then run before the
+    /// same chunks are offered again, which go on with the pass where it stopped, every row bit for bit the uncut
+    /// pass's. The default runs the pass whole.
+    fn prepare_cut_prefill(
+        &self,
+        chunks: &[crate::execute::PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<crate::execute::PrefillCut> {
+        let _ = cut_ms;
+        self.prepare_batched_prefill(chunks)
+            .map(crate::execute::PrefillCut::Held)
+    }
+
     /// **Runs one seat's next prompt chunks in one word** (ABI 72, group 48 `PromptChunkRun`): `chunks` are one seat's
     /// consecutive pinned chunks in order ([`crate::entry::InFlightGeneration::pending_prefill_run`]); what comes back is
     /// how many were run and held, each then taken by the seat's own prefill in order. As advisory as

@@ -42,6 +42,23 @@ pub(crate) struct Gemma4Part {
     /// **The pass scratch record of a whole card's wide wave** (ADR-0067 amendment of 2026-12-08), opened once the
     /// program is made; `None` where its scratch holds its widest wave whole.
     pub(super) scratch: Option<super::gemma4_pass_scratch::Gemma4PassScratch>,
+    /// **The cut budget of the `prefill_rows` being run** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut
+    /// by its layers), set by the resident model around a lone chunk's call; `None` otherwise.
+    pub(super) prompt_cut: Option<std::time::Duration>,
+    /// **The seat whose prompt pass a cut left**, its run, the ring marks its pass took and the blocks its lanes held:
+    /// the same run on the same blocks goes on with it; anything else on that seat gives it up.
+    pub(super) cut: Option<SeatCut>,
+}
+
+/// **A seat's prompt pass a cut left** (ABI 80): the pass's run, the ring marks it took (committed at its end) and the
+/// blocks each of its lanes held when it stopped (a pass goes on only over the blocks it wrote).
+pub(crate) struct SeatCut {
+    seat: usize,
+    first: usize,
+    tokens: Vec<u32>,
+    read: RowsRead,
+    marks: Vec<tenta_pool_runtime::LaneMark>,
+    blocks: Vec<Vec<u32>>,
 }
 
 /// **How Gemma 4's programs address a pool block** (2026-12-06): its tiled attention (`attention_flash_wide`'s `far`
@@ -333,6 +350,8 @@ impl NativePrefillEngine {
                 share,
                 fp8_prompt,
                 scratch: None,
+                prompt_cut: None,
+                cut: None,
             })),
             stage: None,
             tensor: None,
@@ -493,6 +512,13 @@ impl NativePrefillEngine {
         runs: &[(Seat, &[u32], usize, RowsRead)],
         draws: &[RowDraw],
     ) -> io::Result<StepAnswers> {
+        // **a cut pass goes on, or is given up** (ABI 80): the same lone run on the same blocks takes the marks its pass
+        // took and the layers it left; any other step naming its seat, or a cut step of another seat, gives it up
+        let budget = match &self.program {
+            ProgramPart::Gemma4(part) => part.prompt_cut.filter(|_| runs.len() == 1),
+            _ => None,
+        };
+        let held = self.gemma4_take_cut(runs, budget.is_some());
         let stepped = self.gemma4_prepare(runs)?;
         // **a rank's step reads no staged pass** (the program's own refusal, made before a mark is taken; the planned
         // pass is forgotten, so a later step that stages nothing is not refused by it)
@@ -507,19 +533,22 @@ impl NativePrefillEngine {
         }
         // **the pass's marks, taken before it runs** (decision 3: a mark is its request's; one the pass does not commit
         // is dropped with it)
-        let marks = tenta_pool_runtime::RingMarks::take(
-            &mut self.pool.lanes,
-            runs.iter().map(|&(seat, tokens, first, read)| {
-                (
-                    seat.index(),
-                    tenta_pool_runtime::next_pass_first(
-                        first,
-                        tokens.len(),
-                        matches!(read, RowsRead::Every),
-                    ),
-                )
-            }),
-        );
+        let marks = match held {
+            Some(marks) => marks,
+            None => tenta_pool_runtime::RingMarks::take(
+                &mut self.pool.lanes,
+                runs.iter().map(|&(seat, tokens, first, read)| {
+                    (
+                        seat.index(),
+                        tenta_pool_runtime::next_pass_first(
+                            first,
+                            tokens.len(),
+                            matches!(read, RowsRead::Every),
+                        ),
+                    )
+                }),
+            ),
+        };
         let view = self.gemma4_view();
         // the staged seat's blocks on the tier, where its row was written through the window: the step's waves read them
         let mut staged = match self
@@ -553,8 +582,29 @@ impl NativePrefillEngine {
         engine.group = self.tensor.take();
         // the drafter's append reads each run's seat (ADR-0016 amendment of 2026-12-07)
         engine.name_run_seats(runs.iter().map(|(seat, ..)| seat.index()).collect());
+        engine.prompt_cut = budget;
         let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws);
+        engine.prompt_cut = None;
         self.tensor = engine.group.take();
+        // **a pass cut at a layer's end committed nothing** (ABI 80): its seat stands where it stood, its marks wait with
+        // the cut for the pass's end
+        if let Err(error) = &answered
+            && crate::kernels::gemma4::is_prompt_pass_cut(error)
+            && let [(seat, tokens, first, read)] = runs
+        {
+            let blocks = self.gemma4_seat_blocks(seat.index());
+            if let ProgramPart::Gemma4(part) = &mut self.program {
+                part.cut = Some(SeatCut {
+                    seat: seat.index(),
+                    first: *first,
+                    tokens: tokens.to_vec(),
+                    read: *read,
+                    marks,
+                    blocks,
+                });
+            }
+            return Err(crate::kernels::gemma4::prompt_pass_cut());
+        }
         let answered = answered?;
         // the pass ran: a rise of its seats is owed no more step
         let seats: Vec<usize> = runs
@@ -566,6 +616,77 @@ impl NativePrefillEngine {
         // a chained pass is on the card (`Gemma4Engine::step_drawn`), so no pass in flight reads a row a drop moves
         self.drop_after_effect(marks);
         Ok(answered)
+    }
+
+    /// **The marks of the cut pass `runs` goes on with** (ABI 80), taken out of the cut: where a cut budget is carried
+    /// (`cutting`) and `runs` is the cut's own lone run over the blocks it left. Otherwise the cut is given up where
+    /// `runs` names its seat or is a cut step itself (one kept set of rows), its marks dropped with it (a mark the pass
+    /// does not commit is dropped with it), and the engine runs from the first layer.
+    fn gemma4_take_cut(
+        &mut self,
+        runs: &[(Seat, &[u32], usize, RowsRead)],
+        cutting: bool,
+    ) -> Option<Vec<tenta_pool_runtime::LaneMark>> {
+        let ProgramPart::Gemma4(part) = &self.program else {
+            return None;
+        };
+        let cut = part.cut.as_ref()?;
+        let continues = cutting
+            && matches!(runs, [(seat, tokens, first, read)]
+                if seat.index() == cut.seat && *tokens == cut.tokens.as_slice() && *first == cut.first
+                    && *read == cut.read);
+        let names = runs.iter().any(|(seat, ..)| seat.index() == cut.seat);
+        let same_blocks = continues && self.gemma4_seat_blocks(cut.seat) == cut.blocks;
+        if continues && same_blocks {
+            let ProgramPart::Gemma4(part) = &mut self.program else {
+                return None;
+            };
+            return part.cut.take().map(|cut| cut.marks);
+        }
+        if names || cutting {
+            self.gemma4_drop_cut();
+        }
+        None
+    }
+
+    /// **Gives up the cut pass this program holds** (ABI 80): its marks are dropped and its seat's next prompt step runs
+    /// from the first layer. Called wherever a word moves the seat (its release, a new request on it).
+    pub(crate) fn gemma4_drop_cut(&mut self) {
+        if let ProgramPart::Gemma4(part) = &mut self.program {
+            part.cut = None;
+            if let Some(engine) = part.engine.as_mut() {
+                engine.drop_cut();
+            }
+        }
+    }
+
+    /// **Gives up the cut pass of `seat`** (ABI 80), where the cut is that seat's: a word moved the seat.
+    pub(crate) fn gemma4_drop_cut_of(&mut self, seat: usize) {
+        if matches!(&self.program, ProgramPart::Gemma4(part) if part.cut.as_ref().is_some_and(|cut| cut.seat == seat))
+        {
+            self.gemma4_drop_cut();
+        }
+    }
+
+    /// **Sets the cut budget of the `prefill_rows` about to run** (ABI 80), `None` after it.
+    pub(crate) fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
+        if let ProgramPart::Gemma4(part) = &mut self.program {
+            part.prompt_cut = budget;
+        }
+    }
+
+    /// **The blocks each of `seat`'s lanes holds**, in lane order: what a cut pass wrote its first layers' rows into.
+    fn gemma4_seat_blocks(&self, seat: usize) -> Vec<Vec<u32>> {
+        (0..self.pool.lanes.lanes())
+            .map(|lane| {
+                let region = self.pool.lanes.region(seat, lane);
+                self.pool
+                    .table
+                    .held(region)
+                    .and_then(|held| self.pool.table.region_blocks(region, held))
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     /// **The regions of `seat`'s lanes**, in lane order (the seat itself on a pool of one lane).

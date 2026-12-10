@@ -95,6 +95,8 @@ pub(crate) struct SeatPrefillChunk {
     pub first: u64,
     pub tokens: Vec<u32>,
     pub prompt_end: u64,
+    /// The call's cut budget in milliseconds (ABI 80), zero for a pass run whole.
+    pub cut_ms: u16,
 }
 
 /// **The rows up to which a packed pass may be padded** (TF-P02-100): the width from which a
@@ -2691,6 +2693,7 @@ impl LoadedModel {
     /// **A recurrent seat is truncated to zero or to what it holds, and to nothing between.** See
     /// [`admit_truncation`]; the refusal comes before the block table moves.
     pub fn truncate_seat(&mut self, slot: u32, positions: u64) -> AmdPluginResult<u64> {
+        self.drop_prompt_cut(slot);
         // the pool ledger trace reads a truncation to nothing, the idle seat's cut
         let before = (positions == 0)
             .then(|| self.pool_ledger_reading(slot))
@@ -2985,6 +2988,7 @@ impl LoadedModel {
     /// rather than at the model's next release (the two-model cell of 2026-11-19, where the 27B's
     /// retired seats kept their records on its account).
     pub fn retire_seat(&mut self, slot: u32) -> AmdPluginResult<()> {
+        self.drop_prompt_cut(slot);
         let before = self.pool_ledger_reading(slot);
         // between an export chain's windows a retirement ends the chain once it succeeds (ABI 55)
         // between an import chain's windows (ABI 60) its own refusals first, of the empty seat the
@@ -3080,6 +3084,7 @@ impl LoadedModel {
 
     /// [`Self::spill_seat`] without its pool ledger line.
     fn spill_seat_untraced(&mut self, slot: u32, blocks: u64) -> AmdPluginResult<u64> {
+        self.drop_prompt_cut(slot);
         let seat = self.seat_of(slot)?;
         if !self.seat_ids.get(seat.index()).copied().unwrap_or(false) {
             return Err(AmdPluginRefusal::MalformedStepPayload(
@@ -3368,6 +3373,7 @@ impl LoadedModel {
     /// between every other seat and the pool. So the release is both — and the promise goes even
     /// when the give-back refused, because nothing else releases it for an idle seat.
     pub fn release_seat(&mut self, slot: u32) -> AmdPluginResult<()> {
+        self.drop_prompt_cut(slot);
         let before = self.pool_ledger_reading(slot);
         // between an export chain's windows a release ends the chain once it succeeds (ABI 55);
         // with a window of it in flight it waits for the collect
@@ -4180,6 +4186,7 @@ impl LoadedModel {
         share: &tenta_device::plugin::repr::PrefixShareRepr,
     ) -> AmdPluginResult<(u64, Option<AmdPluginRefusal>)> {
         use super::import_miss;
+        self.drop_prompt_cut(share.slot);
         self.rename_shared_blocks()?;
         let seat = self.seat_of(share.slot)?;
         self.admit_not_pending(share.slot)?;
@@ -4855,6 +4862,7 @@ impl LoadedModel {
         transfer: &tenta_device::plugin::repr::PrefixTransferRepr,
         source: &[u8],
     ) -> AmdPluginResult<(u64, Option<AmdPluginRefusal>)> {
+        self.drop_prompt_cut(transfer.share.slot);
         let answered = self.import_window(transfer, source);
         // **A refused window ends the import** (review L6): its copies waited and the seat it
         // mapped given back, so no later word finds a pending import naming a seat that is another
@@ -5287,6 +5295,7 @@ impl LoadedModel {
     /// engine captures "the selected seat", and without this it captured whichever seat the last
     /// step happened to leave selected.
     pub fn park_prefix(&mut self, slot: u32, positions: u64, handle: u64) -> AmdPluginResult<bool> {
+        self.drop_prompt_cut(slot);
         self.admit_not_pending(slot)?;
         self.seat_of(slot)?;
         let Ok(positions) = usize::try_from(positions) else {
@@ -7142,9 +7151,38 @@ impl LoadedModel {
             })
             .collect();
         self.set_prompt_ends(&ends);
+        // **a lone chunk's cut budget** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers):
+        // its pass may stop at a layer's end on a whole card's Gemma 4 program, answering the ordinary `BUSY` recorded
+        // `a step is in flight: a-prompt-pass-cut` with nothing committed; every other road runs it whole
+        let cut = match chunks {
+            [chunk] if chunk.cut_ms > 0 && !self.tensor && !self.spanned() && !self.piped() => {
+                Some(std::time::Duration::from_millis(u64::from(chunk.cut_ms)))
+            }
+            _ => None,
+        };
+        if let ResidentEngine::Dense(engine) = &mut self.engine {
+            engine.set_prompt_cut(cut);
+        }
         let answered = self.prefill_admitted(chunks, &seats, rows);
+        if let ResidentEngine::Dense(engine) = &mut self.engine {
+            engine.set_prompt_cut(None);
+        }
         self.set_prompt_ends(&[]);
         answered
+    }
+
+    /// **A word that moves `slot`'s seat gives up the prompt pass a cut left on it** (ABI 80): the pass's next call
+    /// runs from its first layer.
+    fn drop_prompt_cut(&mut self, slot: u32) {
+        let Ok(seat) = self.seat_of(slot) else {
+            return;
+        };
+        let seat = seat.index();
+        for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
+            if let ResidentEngine::Dense(engine) = card {
+                engine.gemma4_drop_cut_of(seat);
+            }
+        }
     }
 
     /// **The prompt ends of a call on every card that runs its passes** (ABI 48): one card, or

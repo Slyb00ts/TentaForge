@@ -672,7 +672,15 @@ use std::fmt;
 /// the host stages them behind it, keyed by the picks it collected. `StepSideRowsApi` grows 16 -> 24 and its wrapper
 /// 24 -> 32, so `PluginTables` grows 2440 -> 2448; conformance check 65 `side-rows-behind-follow-declaration` (65 checks);
 /// the worker bridge declares the predicate absent (137 opcodes); ABI 78 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 79;
+///
+/// Version 80 (ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers, the owner's group 45 of 2026-11-21 as
+/// flags of the word that runs the pass) gives bits 16 to 31 of `PrefillChunkRepr::decides` to the call's cut budget in
+/// milliseconds: a `prefill_rows` carrying one *permits* the backend to stop its pass at a layer's end after about that
+/// long, answering the ordinary `BUSY` recorded `OTHER` `a step is in flight: a-prompt-pass-cut` with nothing committed,
+/// and the same call goes on with the pass where it stopped, every row bit for bit the uncut pass's. One budget a call,
+/// none on a decode row or a `prefill_chunk_run`. No layout, group, predicate, check or opcode changes (the worker bridge
+/// sends no budget); ABI 79 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 80;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -2338,3 +2338,133 @@ fn gemma4_31b_prompt_by_family_on_the_second_card() {
     }
     ABLATED.with(|ablated| ablated.borrow_mut().clear());
 }
+
+/// **A prompt pass cut at its layers' ends answers the bits of the pass run whole** (ABI 80, ADR-0013 amendment of
+/// 2026-12-10 on a prompt pass cut by its layers): a seat's second prompt chunk run with a cut budget too short for one
+/// layer stops after every segment, another seat's decode step runs between every two segments (its waves write the
+/// residual scratch the cut kept its rows out of), and the same chunk asked again goes on from the layer it left; the
+/// prompt's logits row and the decoder's rows are each the bits of the uncut road. A step of the cut seat's own that is
+/// not the cut run gives the cut up, and the run asked again starts from its first layer with the same bits. E2B (its
+/// per-layer inputs kept across the cut too) and the 31B, on card 1.
+///
+/// **Mutation caught.** A continuation that skips restoring the residual rows reads the decoder's last residual; a
+/// cut whose last layer chains into the next layer's norm leaves the tile stale for the next segment.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 E2B and 31B files"]
+fn a_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    let context = NativeContext::open(crate::discovery::Device::Second).expect("card 1");
+    for model in [E2B, THIRTY_ONE] {
+        prompt_pass_cut_bits(&context, model);
+    }
+}
+
+/// [`a_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`] on `model`'s image.
+fn prompt_pass_cut_bits(context: &NativeContext, model: &str) {
+    let image = Image::read(model);
+    let mut engine = image.engine(context, POOL);
+    let (prefix, chunk) = (tokens(200, 41), tokens(200, 43));
+    let (decoder_prompt, decodes) = (tokens(60, 47), tokens(64, 53));
+    // the cut seat's prompt and a decoder beside it, (cut) the chunk run in segments with a decode step between each
+    let run = |engine: &mut Rig, cut: bool, abandon: bool| -> (Vec<u32>, Vec<Vec<u32>>, usize) {
+        let (seat, decoder) = (
+            engine.open_seat().expect("a seat"),
+            engine.open_seat().expect("a seat"),
+        );
+        engine
+            .step(&[Ask {
+                seat,
+                tokens: &prefix,
+                first: 0,
+                logits: false,
+            }])
+            .expect("the prefix");
+        engine
+            .step(&[Ask {
+                seat: decoder,
+                tokens: &decoder_prompt,
+                first: 0,
+                logits: false,
+            }])
+            .expect("the decoder's prompt");
+        let (mut rows, mut segments, mut next) = (Vec::new(), 0, 0);
+        let decode = |engine: &mut Rig, rows: &mut Vec<Vec<u32>>, next: &mut usize| {
+            engine.engine.prompt_cut = None;
+            let answers = engine
+                .step(&[Ask {
+                    seat: decoder,
+                    tokens: std::slice::from_ref(&decodes[*next]),
+                    first: decoder_prompt.len() + *next,
+                    logits: true,
+                }])
+                .expect("a decode step");
+            rows.push(bits(&answers[0].clone().expect("the decode's row")));
+            *next += 1;
+        };
+        let answered = loop {
+            engine.engine.prompt_cut = cut.then_some(std::time::Duration::from_nanos(1));
+            match engine.step(&[Ask {
+                seat,
+                tokens: &chunk,
+                first: prefix.len(),
+                logits: true,
+            }]) {
+                Ok(answers) => break bits(&answers[0].clone().expect("the prompt's row")),
+                Err(error) if crate::kernels::gemma4::is_prompt_pass_cut(&error) => {
+                    segments += 1;
+                    if abandon && segments == 3 {
+                        // the cut seat's own other step: an empty run of no tokens is refused, so the cut is given
+                        // up by a cut step of the decoder's (one kept set of rows), which runs whole
+                        engine.engine.prompt_cut = Some(std::time::Duration::from_secs(1));
+                        let answers = engine
+                            .step(&[Ask {
+                                seat: decoder,
+                                tokens: std::slice::from_ref(&decodes[next]),
+                                first: decoder_prompt.len() + next,
+                                logits: true,
+                            }])
+                            .expect("a decode step");
+                        rows.push(bits(&answers[0].clone().expect("the decode's row")));
+                        next += 1;
+                    } else {
+                        decode(engine, &mut rows, &mut next);
+                    }
+                }
+                Err(error) => panic!("the cut prompt step: {error}"),
+            }
+        };
+        engine.engine.prompt_cut = None;
+        while next < decodes.len() {
+            decode(engine, &mut rows, &mut next);
+        }
+        engine.close_seat(seat);
+        engine.close_seat(decoder);
+        (answered, rows, segments)
+    };
+    let (whole, whole_rows, none) = run(&mut engine, false, false);
+    let (cut, cut_rows, segments) = run(&mut engine, true, false);
+    let (abandoned, abandoned_rows, again) = run(&mut engine, true, true);
+    let differing = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+    let rows_differing = |a: &[Vec<u32>], b: &[Vec<u32>]| -> usize {
+        a.iter().zip(b).map(|(x, y)| differing(x, y)).sum()
+    };
+    println!(
+        "gemma4_prompt_cut model={model} segments={segments} abandoned_segments={again} prompt_cut={} prompt_abandoned={} decode_cut={} decode_abandoned={}",
+        differing(&whole, &cut),
+        differing(&whole, &abandoned),
+        rows_differing(&whole_rows, &cut_rows),
+        rows_differing(&whole_rows, &abandoned_rows),
+    );
+    assert_eq!(none, 0);
+    // (a segment a layer up to the skip's layer, the layers past it in the last)
+    assert!(segments >= 8, "{segments}");
+    assert!(again > segments, "{again} against {segments}");
+    assert_eq!(
+        (
+            differing(&whole, &cut),
+            differing(&whole, &abandoned),
+            rows_differing(&whole_rows, &cut_rows),
+            rows_differing(&whole_rows, &abandoned_rows),
+        ),
+        (0, 0, 0, 0)
+    );
+}

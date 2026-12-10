@@ -939,6 +939,7 @@ pub(crate) fn gemma4_working_set_of(
     ));
     scratch.push(allocated(records_bytes(block.layers.len())));
     scratch.push(allocated(gemma4_spread_region_bytes(block.query_heads)));
+    scratch.push(allocated(cut_rows_bytes(&figures, width, wave_rows) as u64));
     scratch.extend(fp8_prompt.iter().map(|bytes| allocated(*bytes as u64)));
     // the program's logits and the dense engine's transfer banks (a model whose seats rewind moves prefix and seat
     // images, ABI 28 group 30 and group 43) in host memory
@@ -1075,9 +1076,61 @@ pub(crate) struct Gemma4Engine {
     /// **Whether the step being queued is a prompt word** (set by the dense engine's prompt road around its step): only
     /// a prompt row reads the FP8 prompt products, so a token is a prompt token or a decode token, never both.
     pub(crate) prompt_word: bool,
+    /// **The cut budget of the prompt step being run** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut
+    /// by its layers): set by the program for a `prefill_rows` that carries one, `None` otherwise. A lone prompt wave
+    /// then runs the layers that fit about that long and stops at a layer's end ([`PROMPT_PASS_CUT`]).
+    pub(crate) prompt_cut: Option<std::time::Duration>,
+    /// **The lone prompt wave a cut left**: its run and the layer it goes on from; given up by any other prompt wave.
+    cut: Option<CutWave>,
+    /// **The layers the next wave runs** (`from`, `to`), read once by [`Self::wave`]; `None` for every layer.
+    segment: Option<(usize, usize)>,
+    /// Whether the last wave stopped at its segment's end ([`Self::wave`]).
+    segment_cut: bool,
+    /// **One layer's time on the last cut wave**: how many layers the next segment runs within its budget.
+    layer_time: Option<std::time::Duration>,
+    /// **The rows a cut wave keeps across the waves between its segments** (its residual rows, then its per-layer
+    /// inputs), [`Self::cut_capacity`] rows of each, priced beside the scratch ([`cut_rows_bytes`]).
+    cut_rows: MemoryBuffer,
+    /// The rows [`Self::cut_rows`] holds.
+    cut_capacity: usize,
     /// The test fault: the wave after this many more fails once its dispatches are queued.
     #[cfg(test)]
     pub(crate) fail_after_waves: Option<usize>,
+}
+
+/// **The name of a prompt pass cut at a layer's end** (ABI 80): the ordinary `BUSY` it answers is recorded
+/// `a step is in flight: a-prompt-pass-cut` (`tenta_device::plugin::repr::PROMPT_PASS_CUT`).
+pub(crate) const PROMPT_PASS_CUT: &str = "a-prompt-pass-cut";
+
+/// **The refusal a cut prompt wave answers** (ABI 80): nothing committed, the same step goes on with it.
+pub(crate) fn prompt_pass_cut() -> io::Error {
+    io::Error::other(crate::plugin::AmdPluginRefusal::StepInFlight(
+        PROMPT_PASS_CUT,
+    ))
+}
+
+/// **Whether `error` is a cut prompt wave's** ([`prompt_pass_cut`]).
+pub(crate) fn is_prompt_pass_cut(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::plugin::AmdPluginRefusal>())
+        .is_some_and(|refusal| {
+            matches!(refusal, crate::plugin::AmdPluginRefusal::StepInFlight(name) if *name == PROMPT_PASS_CUT)
+        })
+}
+
+/// **A lone prompt wave cut at a layer's end** (ABI 80): the run it computes and the layer it goes on from.
+struct CutWave {
+    first: usize,
+    tokens: Vec<u32>,
+    reads_last: bool,
+    next: usize,
+}
+
+/// **The bytes a cut wave keeps across the waves between its segments** (ABI 80): `rows` rows of the residual and of
+/// the per-layer inputs (`width`, zero for a model that has none).
+fn cut_rows_bytes(figures: &Figures, width: usize, rows: usize) -> usize {
+    (rows * (figures.hidden + width) * 4).max(4)
 }
 
 /// **The rows of a prompt wave that read the FP8 prompt products**: a wave whose products run the 256-token tile
@@ -2617,6 +2670,10 @@ impl Gemma4Engine {
             all * per_layer,
             (priced_lanes, wave_rows),
         )?;
+        let cut_rows = device(
+            context,
+            cut_rows_bytes(&figures, all * per_layer, wave_rows),
+        )?;
         let positions = angle_positions(window)?;
         let angles = angle_tables(context, positions, &sliding_frequencies, &full_frequencies)?;
         let mut records = MemoryBuffer::allocate(
@@ -2706,6 +2763,13 @@ impl Gemma4Engine {
             scratch_width: all * per_layer,
             key_bound,
             prompt_word: false,
+            prompt_cut: None,
+            cut: None,
+            segment: None,
+            segment_cut: false,
+            layer_time: None,
+            cut_rows,
+            cut_capacity: wave_rows,
             #[cfg(test)]
             fail_after_waves: None,
         })
@@ -3394,10 +3458,16 @@ impl Gemma4Engine {
             && self.prompt_word
             && staged.is_none()
             && matches!(runs, [run] if !matches!(run.logits, RowsRead::Every));
+        let ends = wave_ends(runs, &rows, wide);
+        // **a lone prompt wave cut at a layer's end** (ABI 80): the layers from where its cut left it, as many as fit the
+        // budget; any other wave gives a cut up
+        let cut = self.cut_segment(runs, rows.len(), ends.len(), wide, staged.is_some(), draws);
         let mut begin = 0;
-        for end in wave_ends(runs, &rows, wide) {
+        for end in ends {
             let wave = &rows[begin..end];
             begin = end;
+            let segment_began = std::time::Instant::now();
+            self.segment = cut;
             // the wave's segments: each run's rows in it, read where they end the run and it asks for logits
             let mut segments: Vec<(usize, usize)> = Vec::new();
             for (run, ..) in wave {
@@ -3449,9 +3519,25 @@ impl Gemma4Engine {
                     // a wave that failed part way leaves no queued dispatch for the next step's flush, nor a frame
                     self.runner.discard();
                     self.frame = None;
+                    self.segment = None;
+                    self.segment_cut = false;
                     return Err(error);
                 }
             };
+            if let Some((from, to)) = cut {
+                let layer = segment_began.elapsed() / u32::try_from(to - from).unwrap_or(1).max(1);
+                self.layer_time = Some(layer);
+                if std::mem::take(&mut self.segment_cut) {
+                    let run = &runs[0];
+                    self.cut = Some(CutWave {
+                        first: run.first,
+                        tokens: run.tokens.to_vec(),
+                        reads_last: matches!(run.logits, RowsRead::Last),
+                        next: to,
+                    });
+                    return Err(prompt_pass_cut());
+                }
+            }
             // the drafter's context after the wave's rows, on its own queue behind the wave's completion
             self.append_wave(wave, seats, 0)?;
             // (a verify run's rows, wave after wave, in its positions' order)
@@ -3462,6 +3548,66 @@ impl Gemma4Engine {
             }
         }
         Ok((answers, picked))
+    }
+
+    /// **The layers a lone prompt wave runs before its cut** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut
+    /// by its layers): where the step carries a cut budget ([`Self::prompt_cut`]) and is one prompt run (no row read but
+    /// its last, no draw) of one wave of at most [`Self::cut_capacity`] rows, on a whole card with no drafter, tier read
+    /// or layer instrument, the layers from where a cut of the same run left it (else the first) that fit the budget by
+    /// the last cut's layer time (an eighth of them before one was seen), at least one; past the skip's layer (or at
+    /// the last) the wave runs to its end. `None` runs every layer, as before. Any wave but the cut one's continuation
+    /// gives the cut up. A cut moves no bit: the segments run the same layers over the same rows in the same order, the
+    /// residual rows (and per-layer inputs) kept exactly across the waves between ([`Self::wave`]).
+    fn cut_segment(
+        &mut self,
+        runs: &[Gemma4Run<'_>],
+        rows: usize,
+        waves: usize,
+        wide: bool,
+        staged: bool,
+        draws: &[RowDraw],
+    ) -> Option<(usize, usize)> {
+        // (a step with no budget, another seat's decode between a cut's segments, keeps the cut)
+        let budget = self.prompt_cut?;
+        let held = self.cut.take();
+        let [run] = runs else {
+            return None;
+        };
+        if waves != 1
+            || wide
+            || staged
+            || !draws.is_empty()
+            || self.ranks > 1
+            || self.dflash.is_some()
+            || self.layer_rows.is_some()
+            || rows > self.cut_capacity
+            || matches!(run.logits, RowsRead::Every)
+        {
+            return None;
+        }
+        let layers = self.layers.len();
+        let from = held
+            .filter(|cut| {
+                cut.first == run.first
+                    && cut.tokens == run.tokens
+                    && cut.reads_last == matches!(run.logits, RowsRead::Last)
+            })
+            .map_or(0, |cut| cut.next);
+        let fit = self.layer_time.map_or(layers / 8, |layer| {
+            usize::try_from(budget.as_nanos() / layer.as_nanos().max(1)).unwrap_or(layers)
+        });
+        let limit = match self.skip_from {
+            Some(skip) if self.skip && skip > from => skip,
+            _ => layers,
+        };
+        let to = from.saturating_add(fit.max(1));
+        let to = if to >= limit { layers } else { to };
+        (from > 0 || to < layers).then_some((from, to))
+    }
+
+    /// **Gives up the cut wave this engine holds** (ABI 80): its seat's next prompt step runs from the first layer.
+    pub(crate) fn drop_cut(&mut self) {
+        self.cut = None;
     }
 
     /// The entries (the seat's table row of each pool lane, the position) of `rows` (each row's run and position),
@@ -4174,6 +4320,8 @@ impl Gemma4Engine {
         let figures = self.figures.clone();
         let (hidden, per_layer) = (figures.hidden, figures.per_layer);
         let width = self.layers.len() * per_layer;
+        // **the layers this wave runs** (ABI 80): every one, or a cut wave's segment
+        let (from, to) = self.segment.take().unwrap_or((0, self.layers.len()));
         let tokens: Vec<u32> = wave.iter().map(|(.., token)| *token).collect();
         // **a chained pass's ids are its lane's** (ABI 44 group 41): the host's given ids and every row's source,
         // and `ChainIds` in front of the pass writes the rows that read the pass before it, from that pass's page, and
@@ -4217,9 +4365,24 @@ impl Gemma4Engine {
         self.segments = [wave_segments, kept_segments];
         let s = |buffer: &MemoryBuffer| buffer.va();
         let (state, normed) = (s(&self.scratch.state), s(&self.scratch.normed));
+        let inputs = s(&self.scratch.inputs);
+        if from > 0 {
+            // **a cut wave goes on** (ABI 80): its residual rows and per-layer inputs as its last segment kept them, the
+            // tile written again by the layer's own norm (no layer before it chained into it)
+            let kept = self.cut_rows.va();
+            self.scale_add(state, kept, None, count * hidden, 1.0)?;
+            if width > 0 {
+                let at = kept + (self.cut_capacity * hidden * 4) as u64;
+                self.scale_add(inputs, at, None, count * width, 1.0)?;
+            }
+            self.tile_at = self.scratch.tile.va();
+            self.tile_quantized = false;
+            self.fp8_codes_written = false;
+            self.fp8_codes_current = false;
+        }
         // the word table times the embedding scale: a `BF16` table (AMD's Quark release) widened by the dense engine's
         // gather, then scaled in place
-        if self.embedding.kind == Kind::Bf16 {
+        if from == 0 && self.embedding.kind == Kind::Bf16 {
             if tokens
                 .iter()
                 .any(|token| *token as usize >= figures.vocabulary)
@@ -4245,7 +4408,7 @@ impl Gemma4Engine {
                 tokens.len() * hidden,
                 figures.embedding_scale,
             )?;
-        } else {
+        } else if from == 0 {
             let args = GatherArguments::new(
                 state,
                 self.weights.card + self.embedding.offset,
@@ -4266,9 +4429,8 @@ impl Gemma4Engine {
             self.state_plain(&[self.weights.card, token_ids], &[state]);
             self.push(Gemma4Kernel::Gather, args.workgroups(), &args.kernarg())?;
         }
-        // the per-layer inputs, where the model has them
-        let inputs = s(&self.scratch.inputs);
-        if let Some(per_layer_input) = self.per_layer_input {
+        // the per-layer inputs, where the model has them (a cut wave's own, kept)
+        if let Some(per_layer_input) = self.per_layer_input.filter(|_| from == 0) {
             let scales = PerLayerScales::of(hidden, per_layer);
             let (first, second) = (s(&self.scratch.first), s(&self.scratch.second));
             self.tile(state, count, hidden)?;
@@ -4328,7 +4490,7 @@ impl Gemma4Engine {
         let mut stopped = false;
         let mut cut = false;
         let mut chained_in = false;
-        for ordinal in 0..self.layers.len() {
+        for ordinal in from..to {
             if Some(ordinal) == self.skip_from && self.skip {
                 if deciding.is_empty() {
                     stopped = true;
@@ -4349,12 +4511,25 @@ impl Gemma4Engine {
             // the next layer's attention norm chained into this layer's end, where the next layer runs on the
             // same rows (not across the skip's cut)
             let next = ordinal + 1;
-            let chained = next < self.layers.len() && !(Some(next) == self.skip_from && self.skip);
+            let chained = next < to && !(Some(next) == self.skip_from && self.skip);
             let chain =
                 chained.then(|| (self.layers[next].attention_norm, self.layers[next].query));
             self.layer(pool, ordinal, state, inputs, rows, half, chained_in, chain)?;
             self.capture_layer(ordinal, state, rows)?;
             chained_in = chained;
+        }
+        // **a cut at this segment's end** (ABI 80): the residual rows and per-layer inputs kept for the next segment, the
+        // segment published and waited for; nothing of the wave is answered
+        if to < self.layers.len() && !stopped {
+            let kept = self.cut_rows.va();
+            self.scale_add(kept, state, None, count * hidden, 1.0)?;
+            if width > 0 {
+                let at = kept + (self.cut_capacity * hidden * 4) as u64;
+                self.scale_add(at, inputs, None, count * width, 1.0)?;
+            }
+            self.end_wave(staged)?;
+            self.segment_cut = true;
+            return Ok(Vec::new());
         }
         #[cfg(test)]
         match self.fail_after_waves {

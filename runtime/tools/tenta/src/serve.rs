@@ -5759,6 +5759,15 @@ impl ModelHost {
             .unwrap_or_default()
     }
 
+    /// **The prompt passes cut for a decode round on this model** (ABI 80).
+    #[must_use]
+    pub fn prompt_cuts(&self) -> u64 {
+        self.serving
+            .try_borrow()
+            .map(|serving| serving.prompt_cuts())
+            .unwrap_or_default()
+    }
+
     /// **What mixed rounds did on this model** (TF-P02-128), or `None` where its rounds do not mix.
     #[must_use]
     pub fn mixed_round_counts(&self) -> Option<tenta_serving::concurrent::MixedRoundCounts> {

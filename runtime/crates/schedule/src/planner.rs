@@ -127,6 +127,44 @@ pub fn decode_round_due(
         && prompt_since_round >= round_cost.saturating_mul(PROMPT_SHARE)
 }
 
+/// **The share of the last decode round's cost a cut prompt pass runs before the next round, in percent** (ABI 80,
+/// ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers): with decoders waiting, a pass whose call alone
+/// would hold them past the gap runs at most this much of a round's time between two rounds, so a decoder beside a
+/// long prompt keeps more than half its unloaded rate (vLLM's decode-first order holds every decoder a row of each
+/// step, and its token budget a step; a pass of ours is never cut by rows, which would move its bits, only by layers).
+/// Below the even share because a cut costs its own wait and submission: at 80 % the Gemma 4 31B decoders beside
+/// 64K prompts kept 50.1 % (`evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`).
+pub const CUT_SHARE_PERCENT: u32 = 60;
+
+/// **The least and the most a cut segment runs** (ABI 80): a round cost not yet seen (or a round of microseconds)
+/// asks no segment shorter than the floor, where a cut's own submission and wait would weigh; none longer than the gap.
+pub const CUT_FLOOR: Duration = Duration::from_millis(8);
+
+/// **The longest prompt whose passes are never cut for the decoders beside it** (ABI 80), in tokens: such a prompt is
+/// written in a few seconds and its passes run whole under the decode gap as before. Cutting it too moved the decoders'
+/// rounds between its segments, many rounds of a few rows each: Gemma 4 31B, eight 2K prompts at once on one R9700,
+/// 76 against 101 tokens a second in aggregate and 28 against 21 s of wall in three of four runs
+/// (`evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`). vLLM's `long_prefill_token_threshold` is the same
+/// kind of line, drawn there to cap a chunk.
+pub const CUT_PROMPT_PAST: usize = 8192;
+
+/// **Whether a prompt of `tokens` has its passes cut while decoders wait** (ABI 80): longer than [`CUT_PROMPT_PAST`].
+#[must_use]
+pub const fn prompt_is_cut(tokens: usize) -> bool {
+    tokens > CUT_PROMPT_PAST
+}
+
+/// **The cut budget the driver offers a prompt call while decoders wait** (ABI 80): [`CUT_SHARE_PERCENT`] of the last
+/// decode round's cost (`round_cost`), at least [`CUT_FLOOR`] and at most `gap`, in whole milliseconds (the word's
+/// unit). A backend may run the pass whole; where it cuts, the call is offered again after the round.
+#[must_use]
+pub fn cut_budget(gap: Duration, round_cost: Duration) -> u16 {
+    let budget = (round_cost * CUT_SHARE_PERCENT / 100)
+        .max(CUT_FLOOR)
+        .min(gap.max(CUT_FLOOR));
+    u16::try_from(budget.as_millis().max(1)).unwrap_or(u16::MAX)
+}
+
 /// **What the chunks a slice has run so far say a prompt costs** (moved from the serving driver's `SlicePrice`, ADR-0069
 /// step 6's slice S6-0, unchanged; the cost a backend states replaces it as the planner's first answer in S6-1 and it
 /// stays beside that as the check, the coordinator's D4): the longest chunk, and the
@@ -878,6 +916,10 @@ pub struct BackendRules {
     /// 2026-12-05, [`decode_round_due`]): a slice pauses for a round before a call that would end past it, and goes on
     /// after the round with what is left of its hold. `None` runs every slice whole, as before.
     pub decode_gap: Option<Duration>,
+    /// **Whether the driver offers a prompt call's pass a cut budget while decoders wait** (ABI 80, ADR-0013 amendment
+    /// of 2026-12-10 on a prompt pass cut by its layers, [`cut_budget`]): set by the composition root for a backend
+    /// whose engines cut a pass at a layer's end; elsewhere every pass runs whole, as before.
+    pub prompt_cut: bool,
 }
 
 /// **The most chunks one prompt chunk run carries** (ABI 72; group 31's chunk bound).
@@ -974,6 +1016,7 @@ impl BackendRules {
         pass_cost: None,
         chunk_run: false,
         decode_gap: None,
+        prompt_cut: false,
     };
 }
 

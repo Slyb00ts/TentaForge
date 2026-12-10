@@ -333,6 +333,16 @@ pub struct BatchedStep {
     pub position: u64,
 }
 
+/// **What a batched prefill call whose pass may be cut answered** (ABI 80, [`ModelStepExecutor::prepare_prefill_cut`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillCut {
+    /// The pass ran to its end: this many chunks are held for their seats' own prefill, as a batched call holds them.
+    Held(usize),
+    /// The backend stopped the pass at a layer's end with nothing committed: nothing is held, and the same chunks
+    /// offered again go on with it.
+    Cut,
+}
+
 /// **One seat's next prompt chunk, as a batched prefill carries it** (TF-P02-100, ADR-0058).
 ///
 /// See [`ModelStepExecutor::prepare_prefill_batch`]. The fields are what the device needs and what
@@ -2717,6 +2727,20 @@ pub trait ModelStepExecutor: fmt::Debug {
         Ok(0)
     }
 
+    /// **[`Self::prepare_prefill_batch`] whose pass the backend may cut after about `cut_ms` milliseconds** (ABI 80,
+    /// ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers): [`PrefillCut::Cut`] where it stopped the
+    /// pass at a layer's end with nothing committed (the same chunks offered again go on with it, and nothing is held),
+    /// [`PrefillCut::Held`] with what the batched call holds otherwise. Every row is bit for bit the uncut pass's. The
+    /// default runs the pass whole.
+    fn prepare_prefill_cut(
+        &mut self,
+        chunks: &[PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<PrefillCut> {
+        let _ = cut_ms;
+        self.prepare_prefill_batch(chunks).map(PrefillCut::Held)
+    }
+
     /// **Runs one seat's consecutive prompt chunks in one word, and holds each result for that seat's own
     /// [`Self::prefill`]** (ABI 72, group 48 `PromptChunkRun`), answering how many chunks it holds, in order.
     ///
@@ -3529,6 +3553,9 @@ pub struct AdapterModelStepExecutor {
     /// **Whether the backend declares ABI 72 group 48 `PromptChunkRun`**, read once at construction beside
     /// [`Self::prefill_rows_offered`].
     chunk_run_offered: bool,
+    /// **The cut budget of the batched prefill call being made** (ABI 80), zero for a pass run whole, and whether the
+    /// last call's pass was cut ([`ModelStepExecutor::prepare_prefill_cut`]).
+    prompt_cut: (u16, bool),
     /// **The chunks a batched prefill or a prompt chunk run ran and the rows of those that decide**, held until each
     /// seat's own [`ModelStepExecutor::prefill`] takes its own, in position order. One a slot from a batched call; a
     /// run's several, the first the one its prompt cuts next (the device has already written them all).
@@ -4131,6 +4158,7 @@ impl AdapterModelStepExecutor {
             commit_owed: Vec::new(),
             committed_ahead: Vec::new(),
             prefill_rows_offered: false,
+            prompt_cut: (0, false),
             chunk_run_offered: false,
             prepared_prefill: Vec::new(),
             poisoned: RefCell::new(Vec::new()),
@@ -12247,6 +12275,25 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.prefill_rows_call("a batched prefill", chunks, &[])
     }
 
+    fn prepare_prefill_cut(
+        &mut self,
+        chunks: &[PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<PrefillCut> {
+        if !self.prefill_rows_offered || chunks.is_empty() {
+            return Ok(PrefillCut::Held(0));
+        }
+        self.prompt_cut = (cut_ms, false);
+        let held = self.prefill_rows_call("a batched prefill", chunks, &[]);
+        let (_, cut) = std::mem::take(&mut self.prompt_cut);
+        let held = held?;
+        Ok(if cut {
+            PrefillCut::Cut
+        } else {
+            PrefillCut::Held(held)
+        })
+    }
+
     fn runs_chunk_runs(&self) -> bool {
         self.chunk_run_offered
     }
@@ -13011,7 +13058,15 @@ impl AdapterModelStepExecutor {
         let span = hot_trace::Span::start();
         let answer = {
             let mut rows: Vec<&mut [f32]> = buffers.iter_mut().map(Vec::as_mut_slice).collect();
-            if flagged == 0 {
+            if flagged == 0 && self.prompt_cut.0 > 0 && steps.is_empty() {
+                self.resources.execution().prefill_rows_cut(
+                    self.resources.executable(),
+                    &seat,
+                    &inputs,
+                    &mut rows,
+                    self.prompt_cut.0,
+                )
+            } else if flagged == 0 {
                 self.resources.execution().prefill_rows(
                     self.resources.executable(),
                     &seat,
@@ -13140,6 +13195,29 @@ impl AdapterModelStepExecutor {
                     buffers,
                     "the backend answered another number of rows than it was asked",
                 ));
+            }
+            // **a pass the backend cut** (ABI 80): its ordinary `BUSY` recorded by the whole sentence, nothing committed;
+            // nothing is held, and the same chunks offered again go on with the pass
+            Err(tenta_device::plugin::PluginRefusal::PluginRefused {
+                function: tenta_device::plugin::groups::GroupFunction::PrefillRows,
+                status: tenta_device::plugin::Status::BUSY,
+            }) if self.prompt_cut.0 > 0
+                && self
+                    .resources
+                    .execution()
+                    .refusal_reason(self.resources.device())
+                    .ok()
+                    .is_some_and(|record| {
+                        record.code == tenta_device::plugin::repr::RefusalReasonRepr::OTHER
+                            && record.text().unwrap_or_default()
+                                == tenta_device::plugin::repr::PROMPT_PASS_CUT
+                    }) =>
+            {
+                for row in buffers {
+                    self.prepared.give_back(row);
+                }
+                self.prompt_cut.1 = true;
+                return Ok(0);
             }
             Err(refusal) => {
                 for row in buffers {
@@ -30669,6 +30747,25 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 reason: "was running a step when a batched prefill was prepared".to_owned(),
             })?
             .prepare_prefill_batch(chunks)
+    }
+
+    /// Offers the chunks to the executor as [`Self::prepare_batched_prefill`] does, its pass cut where the backend cuts
+    /// it (ABI 80).
+    fn prepare_cut_prefill(
+        &self,
+        chunks: &[PrefillChunk],
+        cut_ms: u16,
+    ) -> ServingResult<PrefillCut> {
+        if chunks.is_empty() {
+            return Ok(PrefillCut::Held(0));
+        }
+        self.executor
+            .try_borrow_mut()
+            .map_err(|_| ServingRefusal::ExecutorRefused {
+                subject: "the executor",
+                reason: "was running a step when a cut prefill was prepared".to_owned(),
+            })?
+            .prepare_prefill_cut(chunks, cut_ms)
     }
 
     /// Offers one seat's consecutive chunks to the executor (ABI 72), which runs them in one word and holds each

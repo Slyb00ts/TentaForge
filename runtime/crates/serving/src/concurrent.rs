@@ -623,8 +623,8 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     /// round whose turns ran more than two was walked seat by seat ([`round_was_walked`]), and its time is not taken
     /// into [`Self::round_cost`].
     round_passes: u64,
-    /// The slices opened and the pauses taken so far ([`Self::decode_gap_counts`]).
-    gap_counts: (u64, u64),
+    /// The slices opened, the pauses taken and the prompt passes cut so far ([`Self::decode_gap_counts`]).
+    gap_counts: (u64, u64, u64),
     /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
     /// form the round that follows, so the next round boundary — where a seat may be swapped out —
     /// comes only once each has taken the row its device already computed.
@@ -741,7 +741,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             round_cost: None,
             round_spent: None,
             round_passes: 0,
-            gap_counts: (0, 0),
+            gap_counts: (0, 0, 0),
             finished: Vec::new(),
             failures: Vec::new(),
             isolation: declarations.isolation.mode,
@@ -861,6 +861,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     #[must_use]
     pub const fn decode_gap_counts(&self) -> (u64, u64, Option<std::time::Duration>) {
         (self.gap_counts.0, self.gap_counts.1, self.round_cost)
+    }
+
+    /// **The prompt passes the backend cut for a decode round so far** (ABI 80, [`BackendRules::prompt_cut`]).
+    #[must_use]
+    pub const fn prompt_cuts(&self) -> u64 {
+        self.gap_counts.2
     }
 
     /// **What mixed rounds did so far** (TF-P02-128), for the per-round report line.
@@ -2853,9 +2859,46 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             let offered = tenta_device::hot_trace::Span::start();
             let chunks: Vec<crate::execute::PrefillChunk> =
                 call.iter().map(|(_, chunk)| chunk.clone()).collect();
-            // A refused offer is not a refused slice: each seat below runs its own chunk.
-            let _ = runtime.prepare_batched_prefill(&chunks);
+            // **A pass cut by its layers while decoders wait** (ABI 80, ADR-0013 amendment of 2026-12-10): a long
+            // prompt's call ([`tenta_schedule::planner::prompt_is_cut`]) is offered a budget of the last round's cost;
+            // a pass the backend stopped at a layer's end committed nothing, so the slice pauses for the decode round and
+            // offers the same call again after it, which goes on with the pass. A pass run whole is held as the batched
+            // road holds it.
+            let head_prompt = call.first().and_then(|(slot, _)| {
+                self.seated
+                    .iter()
+                    .find(|seat| seat.flight.slot() == *slot)
+                    .map(|seat| seat.prompt.len())
+            });
+            let cut = match gap.filter(|_| {
+                self.rules.prompt_cut
+                    && head_prompt.is_some_and(tenta_schedule::planner::prompt_is_cut)
+            }) {
+                Some(gap) => runtime.prepare_cut_prefill(
+                    &chunks,
+                    tenta_schedule::planner::cut_budget(gap.gap, gap.round_cost),
+                ),
+                // A refused offer is not a refused slice: each seat below runs its own chunk.
+                None => runtime
+                    .prepare_batched_prefill(&chunks)
+                    .map(crate::execute::PrefillCut::Held),
+            };
             offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
+            if matches!(cut, Ok(crate::execute::PrefillCut::Cut)) {
+                self.open_prefill_spans(&call, call_started);
+                self.gap_counts.2 = self.gap_counts.2.saturating_add(1);
+                let head = call.first().map(|(slot, _)| *slot);
+                let turn = slice.last.or_else(|| {
+                    self.seated
+                        .iter()
+                        .find(|seat| Some(seat.flight.slot()) == head)
+                        .map(|seat| Turn::Prefilled {
+                            request: seat.flight.request(),
+                            slot: seat.flight.slot(),
+                        })
+                });
+                return Ok((turn, Some(head)));
+            }
             // The call ran the chunks: each seat's prefill span opens where the call began, not at
             // the take below (a take of a held chunk costs microseconds).
             self.open_prefill_spans(&call, call_started);

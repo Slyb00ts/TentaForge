@@ -2315,6 +2315,7 @@ extern "C" fn prefill_rows(
                 first: chunk.first_position,
                 tokens,
                 prompt_end: chunk.prompt_end,
+                cut_ms: chunk.cut_ms(),
             });
         }
         // Checked before the effect, as `verify_rows` checks it.
@@ -2392,6 +2393,7 @@ extern "C" fn prefill_chunk_run(
                 first: chunk.first_position,
                 tokens,
                 prompt_end: chunk.prompt_end,
+                cut_ms: chunk.cut_ms(),
             });
         }
         if !ffi::can_write(out) {
@@ -3026,6 +3028,7 @@ extern "C" fn prefill_greedy(
                 first: chunk.first_position,
                 tokens,
                 prompt_end: chunk.prompt_end,
+                cut_ms: chunk.cut_ms(),
             });
         }
         if !ffi::can_write(out) {

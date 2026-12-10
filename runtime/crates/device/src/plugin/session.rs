@@ -3005,6 +3005,36 @@ impl ExecutionFront {
                 seat,
                 chunks,
                 rows,
+                cut_ms: 0,
+            })
+    }
+
+    /// **[`Self::prefill_rows`] carrying a cut budget of `cut_ms` milliseconds** (ABI 80, ADR-0013 amendment of
+    /// 2026-12-10 on a prompt pass cut by its layers): the backend may stop the call's pass at a layer's end after about
+    /// that long, answering the ordinary `BUSY` recorded [`crate::plugin::repr::PROMPT_PASS_CUT`] with nothing committed;
+    /// the same call, made again, goes on with the pass where it stopped, every row bit for bit the uncut pass's. A
+    /// backend may run the pass whole and answer as [`Self::prefill_rows`] does. Zero is [`Self::prefill_rows`].
+    pub fn prefill_rows_cut(
+        &self,
+        executable: &ExecutableFront,
+        seat: &crate::plugin::repr::SeatContextRepr,
+        chunks: &[crate::plugin::repr::PrefillChunkInput<'_>],
+        rows: &mut [&mut [f32]],
+        cut_ms: u16,
+    ) -> PluginResult<u64> {
+        same_session(
+            &self.session,
+            &executable.session,
+            GroupFunction::PrefillRows,
+        )?;
+        executable.check(GroupFunction::PrefillRows)?;
+        self.session
+            .call_crossing(crate::plugin::overlap::StepWord::PrefillRows {
+                executable: executable.handle,
+                seat,
+                chunks,
+                rows,
+                cut_ms,
             })
     }
 

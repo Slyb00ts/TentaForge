@@ -205,6 +205,8 @@ pub enum StepWord<'a, 'b> {
         seat: &'a SeatContextRepr,
         chunks: &'a [PrefillChunkInput<'a>],
         rows: &'a mut [&'b mut [f32]],
+        /// The call's cut budget in milliseconds (ABI 80), zero for a pass run whole.
+        cut_ms: u16,
     },
     /// One seat's consecutive prompt chunks (ABI 72 group 48): `completed` is the run's out parameter, the chunks
     /// written whole, which the backend writes on every answer past admission, a refusal included.
@@ -344,7 +346,15 @@ impl StepWord<'_, '_> {
                 seat,
                 chunks,
                 rows,
+                cut_ms: 0,
             } => adapter.prefill_rows(executable, seat, chunks, rows),
+            Self::PrefillRows {
+                executable,
+                seat,
+                chunks,
+                rows,
+                cut_ms,
+            } => adapter.prefill_rows_cut(executable, seat, chunks, rows, cut_ms),
             Self::PrefillChunkRun {
                 executable,
                 seat,

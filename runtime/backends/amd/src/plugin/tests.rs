@@ -6223,6 +6223,7 @@ fn the_greedy_rows_group_is_declared_and_refuses_a_seat_with_no_workspace() {
             first: 0,
             tokens: vec![1, 2, 3],
             prompt_end: 3,
+            cut_ms: 0,
         }],
         &[1],
         &mut [],

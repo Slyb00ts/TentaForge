@@ -2538,8 +2538,18 @@ pub(crate) fn compose_pass_rules(
         // ADR-0013 amendments of 2026-12-08 and 2026-12-09: a recurrent seat runs too)
         chunk_run: facts.chunk_run && (!facts.drafter_attached || chunk_run_feeds_drafter(backend)),
         decode_gap: decode_gap(backend),
+        prompt_cut: prompt_cut(backend),
     };
     (rules, line)
+}
+
+/// **Whether the driver offers `backend`'s prompt calls a cut budget while decoders wait** (ABI 80, ADR-0013 amendment
+/// of 2026-12-10 on a prompt pass cut by its layers; [`tenta_serving::concurrent::BackendRules::prompt_cut`]): AMD, whose
+/// Gemma 4 engine cuts a lone seat's pass at a layer's end for a decode round and runs every other pass whole (Gemma 4
+/// 31B on one R9700, eight own 64K prompts: `evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`). Elsewhere
+/// every pass runs whole, as before.
+pub(crate) const fn prompt_cut(backend: Backend) -> bool {
+    matches!(backend, Backend::Amd)
 }
 
 /// **The longest a decode round waits behind prompt calls while decoders wait, by backend** (ADR-0062 amendment of
@@ -7344,6 +7354,7 @@ mod pass_rules_tests {
             rules,
             BackendRules {
                 decode_gap: decode_gap(Backend::Amd),
+                prompt_cut: true,
                 ..BackendRules::UNBATCHED
             }
         );
@@ -7643,6 +7654,7 @@ mod pass_rules_tests {
                 pass_cost: None,
                 chunk_run: false,
                 decode_gap: decode_gap(Backend::Nvidia),
+                prompt_cut: false,
             }
         );
         assert_eq!(

@@ -3390,6 +3390,17 @@ const _: () = assert!(
 /// mark, never from its width. The mark is admitted only on a deciding chunk of one token (whose
 /// `prompt_end` is then its end); any other bit is refused on both sides.
 ///
+/// **Bits 16 to 31 are the call's cut budget in milliseconds** (ABI 80,
+/// [`PREFILL_CHUNK_CUT_SHIFT`], ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its
+/// layers): zero runs the pass whole, as before. Any other figure *permits* the backend to stop the
+/// call's pass after about that long, at a layer's end, with nothing committed: it answers the
+/// ordinary `BUSY` recorded `OTHER` with the whole sentence [`PROMPT_PASS_CUT`], every seat
+/// standing where it stood, and the next `prefill_rows` naming exactly the same chunks goes on with
+/// the pass from that layer. Every row of a pass so cut, and every seat's cache, is bit for bit the
+/// uncut pass's: the cut only lets other words (another seat's decode step) run between two of its
+/// layers. A backend may ignore the budget and run the pass whole. Every chunk of a call carries the
+/// same budget, never on a chunk marked a decode row; `prefill_chunk_run` carries none.
+///
 /// **`prompt_end` is where the chunk's prompt ends** (ABI 48): the absolute position one past the
 /// prompt's last token, so `first_position + len` for the deciding chunk and at least that for
 /// every other. It moves no bit of any row or of the seat's cache and recurrent state; it lets a
@@ -3402,7 +3413,7 @@ const _: () = assert!(
 /// offset  width  field
 /// 0       8      struct_size
 /// 8       4      slot
-/// 12      4      decides (flags: bit 0 deciding, bit 1 decode row)
+/// 12      4      decides (flags: bit 0 deciding, bit 1 decode row; bits 16..32 cut budget, ms)
 /// 16      8      first_position
 /// 24      16     tokens: SliceRepr<u32>
 /// 40      8      prompt_end
@@ -3430,8 +3441,27 @@ pub const PREFILL_CHUNK_DECIDES: u32 = 1;
 /// a prompt's last token. Admitted only beside [`PREFILL_CHUNK_DECIDES`] on a chunk of one token.
 pub const PREFILL_CHUNK_DECODE_ROW: u32 = 1 << 1;
 
+/// **Where [`PrefillChunkRepr::decides`] carries the call's cut budget** (ABI 80): bits 16 to 31,
+/// milliseconds, zero for a pass run whole ([`PrefillChunkRepr::cut_ms`]).
+pub const PREFILL_CHUNK_CUT_SHIFT: u32 = 16;
+
+/// **The record of a prompt pass a backend cut** (ABI 80): the whole sentence an ordinary `BUSY`
+/// of a `prefill_rows` carrying a cut budget is recorded with (`OTHER`), where the pass ran part of
+/// its layers and committed nothing; the same call goes on with it.
+pub const PROMPT_PASS_CUT: &str = "a step is in flight: a-prompt-pass-cut";
+
 /// Every bit [`PrefillChunkRepr::decides`] may carry.
-const PREFILL_CHUNK_FLAGS: u32 = PREFILL_CHUNK_DECIDES | PREFILL_CHUNK_DECODE_ROW;
+const PREFILL_CHUNK_FLAGS: u32 =
+    PREFILL_CHUNK_DECIDES | PREFILL_CHUNK_DECODE_ROW | (0xFFFF << PREFILL_CHUNK_CUT_SHIFT);
+
+/// **The flags word of a chunk** (ABI 65, ABI 80): its deciding and decode-row bits and the call's
+/// cut budget in milliseconds (zero for none).
+#[must_use]
+pub const fn prefill_chunk_flags(decides: bool, decode_row: bool, cut_ms: u16) -> u32 {
+    (decides as u32 * PREFILL_CHUNK_DECIDES)
+        | (decode_row as u32 * PREFILL_CHUNK_DECODE_ROW)
+        | ((cut_ms as u32) << PREFILL_CHUNK_CUT_SHIFT)
+}
 
 /// **The decode-row mark against its chunk** (ABI 65): unmarked, or marked on a deciding chunk of
 /// one token. `None` otherwise. (A deciding chunk's `prompt_end` is its end, [`admit_prompt_end`].)
@@ -3454,6 +3484,13 @@ impl PrefillChunkRepr {
     #[must_use]
     pub const fn decode_row(&self) -> bool {
         self.decides & PREFILL_CHUNK_DECODE_ROW != 0
+    }
+
+    /// The call's cut budget in milliseconds (bits 16 to 31 of the flags, ABI 80), zero for a pass
+    /// run whole.
+    #[must_use]
+    pub const fn cut_ms(&self) -> u16 {
+        (self.decides >> PREFILL_CHUNK_CUT_SHIFT) as u16
     }
 
     /// Admits what can be read without following a pointer: the size, flags of no bit past
@@ -3482,6 +3519,9 @@ impl PrefillChunkRepr {
         }
         admit_decode_row(self.deciding(), self.decode_row(), self.tokens.len as u64)
             .ok_or_else(malformed)?;
+        if self.decode_row() && self.cut_ms() != 0 {
+            return Err(malformed());
+        }
         admit_prompt_end(
             self.first_position,
             self.tokens.len as u64,
@@ -3533,8 +3573,7 @@ impl PrefillChunkInput<'_> {
         PrefillChunkRepr {
             struct_size: std::mem::size_of::<PrefillChunkRepr>(),
             slot: self.slot,
-            decides: (u32::from(self.decides) * PREFILL_CHUNK_DECIDES)
-                | (u32::from(self.decode_row) * PREFILL_CHUNK_DECODE_ROW),
+            decides: prefill_chunk_flags(self.decides, self.decode_row, 0),
             first_position: self.first_position,
             tokens: SliceRepr::of(self.tokens),
             prompt_end: self.prompt_end,
@@ -3596,6 +3635,7 @@ pub fn admit_prefill_chunk_run(
             || chunk.first_position != next
             || chunk.prompt_end != first.prompt_end
             || chunk.decode_row()
+            || chunk.cut_ms() != 0
             || (chunk.deciding() && !is_last)
         {
             return Err(malformed());
@@ -3653,6 +3693,15 @@ fn admit_prefill_chunk_reprs(
         if chunks
             .get(..index)
             .is_some_and(|earlier| earlier.iter().any(|other| other.slot == chunk.slot))
+        {
+            return Err(malformed());
+        }
+        // (ABI 80) one cut budget a call, on its prompt chunks: a decode row carries none
+        if !chunk.decode_row()
+            && chunks
+                .iter()
+                .find(|other| !other.decode_row())
+                .is_some_and(|other| other.cut_ms() != chunk.cut_ms())
         {
             return Err(malformed());
         }
