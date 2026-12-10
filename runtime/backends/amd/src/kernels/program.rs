@@ -3135,7 +3135,7 @@ mod tests {
             ),
         ];
         /// The mixed builder's own, and why.
-        const MIXED_ONLY: [(&str, &str); 95] = [
+        const MIXED_ONLY: [(&str, &str); 97] = [
             (
                 "MoeRoutePartialsE256",
                 "the qwen4exp router's partial logits over 256 experts (ADR-0068), dispatched only by the mixed engine's routed-stream step",
@@ -3183,6 +3183,14 @@ mod tests {
             (
                 "Q6GemmF16T32",
                 "a tiled product a packed encode pass splits into the token tiles that hold its inputs' rows (TF-P02-104); the plan builders reach it through the product table",
+            ),
+            (
+                "Bf16GemmF16T1",
+                "the one-row decode product of the routed stream's BF16 shared expert, whose last waves fold its activation and gate (amd-qwen4-decode-folds-20261210)",
+            ),
+            (
+                "Q8GemmF16T1",
+                "the one-row decode product of the routed stream's Q8_0 shared expert, whose last waves fold its activation and gate (amd-qwen4-decode-folds-20261210)",
             ),
             (
                 "Q8GemmF16T32",
