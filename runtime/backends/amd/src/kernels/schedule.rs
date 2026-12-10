@@ -7718,6 +7718,52 @@ struct ChainedPass {
     picks: Vec<(usize, usize)>,
     folds: Vec<(usize, usize)>,
     failed: Option<(io::ErrorKind, String)>,
+    /// **A pass that waits on the card for its side rows** (ABI 79): its rows' count while its turn to the host is
+    /// still held, `None` once [`ScheduleEngine::stage_side_rows_behind`] released it or for any other pass.
+    behind: Option<usize>,
+}
+
+/// **Where a lane's turn signals stand in [`ScheduleEngine`]'s turn page** (ABI 79): each signal a 64-byte
+/// `amd_signal_t` (its kind at word zero, its value at byte eight), the posted signal then the done signal a lane.
+const TURN_SIGNAL_STRIDE: u64 = 64;
+
+/// **The posted and done signals of lane `page`'s turn**, as offsets in the turn page.
+const fn turn_signals_at(page: usize) -> (u64, u64) {
+    let posted = page as u64 * 2 * TURN_SIGNAL_STRIDE;
+    (posted, posted + TURN_SIGNAL_STRIDE)
+}
+
+/// **The side rows of a pass's rows decoded from `IQ4_NL`**, row by row as `keys` names them (`width` values a head):
+/// a key's row from `staged`, zeros for a row that takes none (`None`). The one decode a staged and a staged-behind
+/// pass share.
+fn decode_side_rows(
+    staged: &tenta_device::plugin::repr::StepSideRows,
+    keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+    width: usize,
+) -> io::Result<Vec<f32>> {
+    let values = staged.heads() as usize * width;
+    let mut decoded = vec![0.0_f32; keys.len() * values];
+    for (row, key) in keys.iter().enumerate() {
+        let Some(key) = key else {
+            continue;
+        };
+        let bytes = staged.row_of(*key).ok_or_else(|| {
+            refused(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "no side rows staged for seat {}, token {}, position {}",
+                    key.slot, key.token, key.position
+                ),
+            )
+        })?;
+        let out = &mut decoded[row * values..(row + 1) * values];
+        for (head, part) in bytes.chunks_exact(staged.row_bytes() as usize).enumerate() {
+            tenta_ngram::RowEncoding::Iq4Nl
+                .decode(part, &mut out[head * width..(head + 1) * width])
+                .map_err(|error| refused(io::ErrorKind::InvalidData, error.to_string()))?;
+        }
+    }
+    Ok(decoded)
 }
 
 /// **Why a chained greedy step was not accepted** (ABI 44 group 41): refused before anything of it
@@ -7778,6 +7824,16 @@ fn submit_segment_chained(
     lane: usize,
     flat_rows: usize,
 ) -> io::Result<crate::kernels::qwen::SubmittedPlan> {
+    shape_chained(plan, chain, flat_rows);
+    weights.submitting();
+    runner.submit_chained(plan, lane)
+}
+
+/// **The shaping of a chained greedy pass** ([`submit_segment_chained`]): the plan's folds, then
+/// `chain` in front of its first dispatch, which keeps its barrier. A prebuilt step
+/// ([`ScheduleEngine::prebuild_chained`]) is shaped by the same function, so it publishes the plan the
+/// step planned at its submission would.
+fn shape_chained(plan: &mut Vec<Dispatch>, chain: Dispatch, flat_rows: usize) {
     fold_half_quantization(plan);
     fold_norm_quantization(plan);
     fold_norm_rows(plan);
@@ -7790,8 +7846,21 @@ fn submit_segment_chained(
     if let Some(first) = plan.get_mut(1) {
         first.barrier = true;
     }
-    weights.submitting();
-    runner.submit_chained(plan, lane)
+}
+
+/// **A chained step of one row planned ahead** ([`ScheduleEngine::prebuild_chained`]): the shaped plan
+/// of `seat`'s step at `position` on selection page `page`, the folds it records at its submission, the
+/// rows its mapping answered and the state slot its recurrence reads, which its submission holds to the
+/// engine's own before it publishes the plan. Nothing in it depends on the step's token: the id and the
+/// n-gram rows are written at the submission.
+struct PrebuiltStep {
+    seat: usize,
+    position: usize,
+    page: usize,
+    plan: Vec<Dispatch>,
+    folds: Vec<(usize, usize)>,
+    rows: (RowVa, RowVa),
+    slot: Option<usize>,
 }
 
 /// **A step pass left in flight** (ADR-0064, group 35), from
@@ -9598,6 +9667,23 @@ pub struct ScheduleEngine {
     /// **Whether the chained pass being planned reached its submission**, so a refusal after it is
     /// the ticket's failure and one before it has no effect ([`Self::decode_chained_submit`]).
     chain_reached: bool,
+    /// **The next chained step of one row, planned while the card ran the one before it** (ABI 44
+    /// group 41, a side-reading model's chain): built by [`Self::prebuild_chained`] for the seat's next
+    /// position on the selection page the pass in flight leaves free, and published by
+    /// [`Self::submit_prebuilt`] once that pass is collected and its token known. Dropped by any other
+    /// pass planned meanwhile.
+    prebuilt: Option<PrebuiltStep>,
+    /// **Whether the pass being planned is a prebuilt chained step**: planned whole and kept, its
+    /// token's writes left to its submission. Set only for the length of [`Self::prebuild_chained`].
+    prebuilding: bool,
+    /// **Whether the chained pass being planned takes its side rows behind it** (ABI 79, `side-rows-behind`): its
+    /// tokens are read on the card from the previous picks, its n-gram rows are not written at its submission, and a
+    /// turn to the host holds it before the first layer that reads them until [`Self::stage_side_rows_behind`]. Set
+    /// only for the length of [`Self::decode_chained_submit`].
+    behind_next: bool,
+    /// **The turn signals of the passes that wait for their side rows** (ABI 79): registered user pages mapped into the
+    /// card, a posted and a done signal a lane ([`turn_signals_at`]), allocated at the first such pass.
+    turn_signals: Option<MemoryBuffer>,
     /// **The halves of a drafter's feed-forwards the first card of a pair holds** (TF-P02-095
     /// S12), and on the second card whether its drafter splits them with the first.
     drafter_mlp: Option<crate::kernels::dflash::DrafterMlpShard>,
@@ -11673,6 +11759,10 @@ impl ScheduleEngine {
             chain_page: 0,
             fold_at: 0,
             chain_reached: false,
+            prebuilt: None,
+            prebuilding: false,
+            behind_next: false,
+            turn_signals: None,
             drafter_mlp: None,
             drafter_mlp_peer: false,
             kept_rank: None,
@@ -13026,15 +13116,177 @@ impl ScheduleEngine {
         Ok(())
     }
 
+    /// **Whether this engine's steps read side rows** (ABI 78): a routed stream's n-gram rows.
+    #[must_use]
+    pub(crate) fn reads_side_rows(&self) -> bool {
+        self.stream.is_some()
+    }
+
+    /// **The side rows of the chained pass that waits for them** (ABI 79, group 50 `stage_side_rows_behind`): the
+    /// oldest pass on the card, enqueued with its rows to land behind it, `keys[i]` its row `i`'s key (`None` a row
+    /// whose source pick was no token, which takes zeros). The rows are decoded into the stream's n-gram rows, which no
+    /// pass on the card reads before that pass's turn (the pass before it has completed), and the turn is released.
+    ///
+    /// # Errors
+    ///
+    /// No pass waiting for its side rows at the front of the chain, another count of keys than its rows, rows of
+    /// another shape than the table's or missing a key: refused before anything is written.
+    pub(crate) fn stage_side_rows_behind(
+        &mut self,
+        keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> io::Result<()> {
+        let Some(stream) = self.stream.as_deref() else {
+            return Err(refused(
+                io::ErrorKind::Unsupported,
+                "side rows staged on a model whose step reads none",
+            ));
+        };
+        let width = stream.figures.table_width as usize;
+        let expected = tenta_ngram::RowEncoding::Iq4Nl
+            .row_bytes(width)
+            .unwrap_or(0);
+        if u64::from(rows.heads()) != stream.figures.table_heads
+            || rows.row_bytes() as usize != expected
+        {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                "side rows behind a pass of another shape than the n-gram table's",
+            ));
+        }
+        let page = match self.chained.front() {
+            Some(pass) if pass.behind == Some(keys.len()) && pass.failed.is_none() => pass.page,
+            _ => {
+                return Err(refused(
+                    io::ErrorKind::InvalidInput,
+                    "no chained pass of this many rows waits for its side rows",
+                ));
+            }
+        };
+        let decoded = decode_side_rows(rows, keys, width)?;
+        self.working
+            .stream
+            .as_mut()
+            .ok_or_else(|| {
+                refused(
+                    io::ErrorKind::InvalidInput,
+                    "a routed-stream pass on an engine cut without the stream's buffers",
+                )
+            })?
+            .write_ngram_rows(&decoded)?;
+        self.release_turn(page)?;
+        if let Some(pass) = self.chained.front_mut() {
+            pass.behind = None;
+        }
+        Ok(())
+    }
+
+    /// **Arms lane `page`'s turn to the host** (ABI 79): both signals raised to one, the page allocated at the first
+    /// turn; answers the posted and done signals' card addresses.
+    fn arm_turn(&mut self, page: usize) -> io::Result<(u64, u64)> {
+        use std::sync::atomic::Ordering;
+        /// `AMD_SIGNAL_KIND_USER`, word 0 of a signal.
+        const SIGNAL_KIND_USER: u64 = 1;
+        if self.turn_signals.is_none() {
+            let (pages, _) = MemoryBuffer::allocate_user_pages(
+                self.runner.context(),
+                4096,
+                MemoryKind::UserPagesCoherent,
+            )?;
+            let shared = pages.shared_pages()?;
+            for lane in 0..SELECTION_PAGES {
+                let (posted, done) = turn_signals_at(lane);
+                for signal in [posted, done] {
+                    shared.store_u64(signal as usize, SIGNAL_KIND_USER, Ordering::Relaxed)?;
+                    shared.store_u64(signal as usize + 8, 0, Ordering::Release)?;
+                }
+            }
+            self.turn_signals = Some(pages);
+        }
+        let pages = self
+            .turn_signals
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the turn page"))?;
+        let shared = pages.shared_pages()?;
+        let (posted, done) = turn_signals_at(page);
+        shared.store_u64(posted as usize + 8, 1, Ordering::Relaxed)?;
+        shared.store_u64(done as usize + 8, 1, Ordering::Release)?;
+        Ok((pages.va() + posted, pages.va() + done))
+    }
+
+    /// **Releases lane `page`'s turn** (ABI 79): every host write before it (the n-gram rows, through the card's
+    /// write-combined aperture) is fenced first, then the done signal lowered; the card's barrier-AND acquires at system
+    /// scope.
+    fn release_turn(&mut self, page: usize) -> io::Result<()> {
+        use std::sync::atomic::{Ordering, fence};
+        let Some(pages) = self.turn_signals.as_ref() else {
+            return Ok(());
+        };
+        fence(Ordering::SeqCst);
+        let (_, done) = turn_signals_at(page);
+        pages
+            .shared_pages()?
+            .store_u64(done as usize + 8, 0, Ordering::Release)
+    }
+
+    /// **Submits a chained pass whose side rows land behind it** (ABI 79): shaped as every chained pass is
+    /// ([`shape_chained`]), with a turn to the host before the first dispatch that reads the stream's n-gram rows; the
+    /// turn is armed here and released by [`Self::stage_side_rows_behind`] (or by the pass's collect).
+    fn submit_behind(
+        &mut self,
+        plan: &mut Vec<Dispatch>,
+        opening: Dispatch,
+        page: usize,
+        flat_rows: usize,
+    ) -> io::Result<crate::kernels::qwen::SubmittedPlan> {
+        shape_chained(plan, opening, flat_rows);
+        let ngram_in = self
+            .working
+            .stream
+            .as_ref()
+            .map(|scratch| scratch.at(scratch.layout.ngram_in))
+            .ok_or_else(|| {
+                refused(
+                    io::ErrorKind::InvalidInput,
+                    "a routed-stream pass on an engine cut without the stream's buffers",
+                )
+            })?;
+        let first = plan
+            .iter()
+            .position(|dispatch| {
+                dispatch
+                    .arguments
+                    .iter()
+                    .any(|(_, value)| *value == ngram_in)
+            })
+            .filter(|first| *first > 0)
+            .ok_or_else(|| {
+                refused(
+                    io::ErrorKind::InvalidInput,
+                    "a pass whose side rows land behind it reads no n-gram rows after its first dispatch",
+                )
+            })?;
+        let (posted, done) = self.arm_turn(page)?;
+        self.runner.turn_to_host_after(first - 1, posted, done)?;
+        self.weights.submitting();
+        let submitted = self.runner.submit_chained(plan, page);
+        if submitted.is_err() {
+            self.runner.unlink();
+            self.release_turn(page)?;
+        }
+        submitted
+    }
+
     /// **The n-gram rows of a pass, decoded into the stream's buffers, and the pass's seat runs** (a routed stream
     /// only; nothing for any other model): each real row's staged side rows looked up by its seat, token and position
     /// and decoded from `IQ4_NL`, every row before the pass's first upload; a row the host staged nothing for is
-    /// refused by name.
+    /// refused by name. With `write` false only the runs are answered, and nothing is looked up or written.
     fn stage_ngram_rows(
         &mut self,
         tokens: &[usize],
         pass: Pass<'_>,
         real: usize,
+        write: bool,
     ) -> io::Result<Vec<stream_layer::NgramRun>> {
         let Some(stream) = self.stream.as_deref() else {
             return Ok(Vec::new());
@@ -13049,46 +13301,6 @@ impl ScheduleEngine {
             (None, Some(steps)) => (0..steps).map(|row| (row, 1, pass.seat(row))).collect(),
             (None, None) => vec![(0, real, pass.seat(0))],
         };
-        let rows: usize = spans
-            .iter()
-            .map(|(first, rows, _)| first + rows)
-            .max()
-            .unwrap_or(0);
-        let Some(staged) = self.side_rows.as_ref() else {
-            return Err(refused(
-                io::ErrorKind::InvalidInput,
-                "a routed-stream pass with no side rows staged",
-            ));
-        };
-        let heads = staged.heads() as usize;
-        let values = heads * width;
-        let mut decoded = vec![0.0_f32; rows * values];
-        for &(first, count, seat) in &spans {
-            for row in first..first + count {
-                let key = tenta_device::plugin::repr::SideRowKey {
-                    slot: seat as u32,
-                    token: *tokens.get(row).ok_or_else(|| {
-                        refused(io::ErrorKind::InvalidInput, "a pass row past its tokens")
-                    })? as u32,
-                    position: pass.position(row) as u64,
-                };
-                let bytes = staged.row_of(key).ok_or_else(|| {
-                    refused(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "no side rows staged for seat {}, token {}, position {}",
-                            key.slot, key.token, key.position
-                        ),
-                    )
-                })?;
-                let out = &mut decoded[row * values..(row + 1) * values];
-                for (head, part) in bytes.chunks_exact(staged.row_bytes() as usize).enumerate() {
-                    tenta_ngram::RowEncoding::Iq4Nl
-                        .decode(part, &mut out[head * width..(head + 1) * width])
-                        .map_err(|error| refused(io::ErrorKind::InvalidData, error.to_string()))?;
-                }
-            }
-        }
         let base = self.working.state_records.va();
         let runs = spans
             .iter()
@@ -13101,6 +13313,34 @@ impl ScheduleEngine {
                         .history(self.recurrence_slot(seat, false)),
             })
             .collect();
+        // a step planned ahead names its runs only: its token's rows are written at its submission
+        if !write {
+            return Ok(runs);
+        }
+        let rows: usize = spans
+            .iter()
+            .map(|(first, rows, _)| first + rows)
+            .max()
+            .unwrap_or(0);
+        let Some(staged) = self.side_rows.as_ref() else {
+            return Err(refused(
+                io::ErrorKind::InvalidInput,
+                "a routed-stream pass with no side rows staged",
+            ));
+        };
+        let mut keys = vec![None; rows];
+        for &(first, count, seat) in &spans {
+            for (row, key) in keys.iter_mut().enumerate().skip(first).take(count) {
+                *key = Some(tenta_device::plugin::repr::SideRowKey {
+                    slot: seat as u32,
+                    token: *tokens.get(row).ok_or_else(|| {
+                        refused(io::ErrorKind::InvalidInput, "a pass row past its tokens")
+                    })? as u32,
+                    position: pass.position(row) as u64,
+                });
+            }
+        }
+        let decoded = decode_side_rows(staged, &keys, width)?;
         self.working
             .stream
             .as_mut()
@@ -16281,11 +16521,15 @@ impl ScheduleEngine {
     /// the single step's pass, several the batched step's — with `ChainIds` in front of it. The
     /// seats' folds move at the submission, so a step behind it is admitted where this one leaves
     /// its seat; the records are read by [`Self::complete_chained`].
+    ///
+    /// **`behind`** (ABI 79): a side-reading model's pass whose side rows the host stages behind it
+    /// ([`Self::stage_side_rows_behind`]); its pass waits on the card before the first layer that reads them.
     pub(crate) fn decode_chained_submit(
         &mut self,
         tokens: &[u32],
         streams: &[BatchStream],
         sources: &[u32],
+        behind: bool,
     ) -> Result<(), ChainRefused> {
         let busy = |reason: &'static str| {
             ChainRefused::Refused(refused(io::ErrorKind::ResourceBusy, reason))
@@ -16333,7 +16577,9 @@ impl ScheduleEngine {
             Vec::new()
         };
         self.leaves_rows = !answers && tokens.len() > 1;
+        self.behind_next = behind;
         let ran = self.chained_pass(tokens, streams);
+        self.behind_next = false;
         self.chain_next = None;
         self.pick_streams.clear();
         self.sampled_streams.clear();
@@ -16350,6 +16596,12 @@ impl ScheduleEngine {
     /// admission and pass, which admit a chained pass behind another ([`Self::admit_pass_room`]).
     fn chained_pass(&mut self, tokens: &[u32], streams: &[BatchStream]) -> io::Result<()> {
         if let ([token], [stream]) = (tokens, streams) {
+            // a step planned ahead was given its token; one whose rows land behind it is planned here
+            if !self.behind_next
+                && let Some(published) = self.submit_prebuilt(*token, *stream)
+            {
+                return published;
+            }
             self.select_seat(crate::kernels::chunk::Seat::admitted(
                 stream.region as usize,
             ))?;
@@ -16358,6 +16610,169 @@ impl ScheduleEngine {
         }
         self.decode_batch_dispatch(tokens, streams)?;
         Ok(())
+    }
+
+    /// **Plans the next chained step of the one-row pass on the card while it runs** ([`PrebuiltStep`]):
+    /// a routed stream's chain is given each step's token by the host once the pass before it is collected
+    /// (its n-gram rows are read by token), so that step's plan was built while the card idled. Only the
+    /// one-row pass of one card on the card, about to be waited for, and the seat's next position on the
+    /// page that pass leaves free: the plan is the one [`Self::decode_chained_submit`] would build, its
+    /// mapping taken as a chained step behind a pass in flight takes it, and nothing the pass in flight
+    /// reads is written. A step that cannot be planned so is not kept, and its submission plans it.
+    fn prebuild_chained(&mut self) {
+        let Some(front) = self.chained.front() else {
+            return;
+        };
+        let (&[(seat, position)], true, None) =
+            (front.picks.as_slice(), front.answers, &front.failed)
+        else {
+            return;
+        };
+        if self.stream.is_none()
+            || self.chained.len() != 1
+            || self.tensor.is_some()
+            || self.stage.is_some()
+            || !self.chained_done(0).is_ok_and(|done| !done)
+        {
+            return;
+        }
+        let page = (front.page + 1) % SELECTION_PAGES;
+        let previous = front.page;
+        let Ok(position) = u32::try_from(position + 1) else {
+            return;
+        };
+        let Ok(region) = u32::try_from(seat) else {
+            return;
+        };
+        let next = BatchStream { position, region };
+        if self.chain_refusal(&[next]).is_some() {
+            return;
+        }
+        let selected = self.seat;
+        self.chain_next = Some(ChainNext {
+            page,
+            previous,
+            sources: vec![CHAIN_SOURCE_NONE],
+        });
+        self.pick_streams = vec![true];
+        self.prebuilding = true;
+        let planned = self
+            .select_seat(crate::kernels::chunk::Seat::admitted(seat))
+            .and_then(|()| self.decode_logits_dispatch(0, position as usize));
+        self.prebuilding = false;
+        self.chain_next = None;
+        self.pick_streams.clear();
+        self.seat = selected;
+        if planned.is_err() {
+            self.prebuilt = None;
+        }
+    }
+
+    /// **Publishes the step [`Self::prebuild_chained`] planned, given its token** (ABI 44 group 41):
+    /// `None` where no step was planned for this seat and position, or the engine moved under it (another
+    /// pass planned, the seat's state slot or mapping changed, a chained pass still on the card), and the
+    /// step is planned at its submission as always. Otherwise the step's own admissions, its token's id
+    /// and n-gram rows written to its page, and the kept plan published on its lane: the plan, the folds
+    /// and the records of the step planned now, bit for bit.
+    fn submit_prebuilt(&mut self, token: u32, stream: BatchStream) -> Option<io::Result<()>> {
+        let built = self.prebuilt.take()?;
+        let seat = stream.region as usize;
+        let position = stream.position as usize;
+        let next = self.chain_next.as_ref()?;
+        if built.seat != seat
+            || built.position != position
+            || next.sources.as_slice() != [CHAIN_SOURCE_NONE]
+            || !self.chained.is_empty()
+            || self.tensor.is_some()
+            || self.timing.is_some()
+            || !self.answers_rows()
+            || self.state_pages.own(seat) != built.slot
+        {
+            return None;
+        }
+        // the single step's own admissions (`decode_logits_dispatch`), each refusal the planned road's
+        let admitted = self
+            .attention
+            .require_vocabulary_head()
+            .and_then(|()| self.admit_pass_room())
+            .and_then(|()| {
+                self.geometry
+                    .span(position, 1)
+                    .map(|_| ())
+                    .map_err(|refusal| {
+                        io::Error::new(io::ErrorKind::InvalidInput, refusal.to_string())
+                    })
+            })
+            .and_then(|()| self.admit_not_pending(seat))
+            .and_then(|()| self.admit_base(seat, position));
+        if admitted.is_err() || position == 0 {
+            return None;
+        }
+        let pass = Pass::Sequence {
+            first: position,
+            seat,
+        };
+        // the mapping the plan was built over, still the seat's (a lookup: the plan mapped it)
+        match self.block_row_va(pass_base(pass, STEP), &[]) {
+            Ok(rows) if (rows.attend, rows.append) == built.rows => {}
+            _ => return None,
+        }
+        if let Err(error) = self.select_seat(crate::kernels::chunk::Seat::admitted(seat)) {
+            return Some(Err(error));
+        }
+        self.chain_next = None;
+        self.fold_at = 0;
+        if let Some(stage) = self.kv_stage.as_mut() {
+            stage.forget();
+        }
+        super::pass_hist::pass("step", STEP, 1);
+        let page = built.page;
+        let ids_at = self.chain_ids_at(page);
+        let written = self
+            .working
+            .core
+            .selection
+            .set_page(page)
+            .and_then(|()| {
+                self.stage_ngram_rows(&[token as usize; STEP], pass, 1, true)
+                    .map(|_| ())
+            })
+            .and_then(|()| {
+                let ids: Vec<u8> = std::iter::repeat_n(token, STEP)
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                self.working.token_ids.write(ids_at, &ids)
+            })
+            .and_then(|()| {
+                self.working
+                    .token_ids
+                    .write(ids_at + CHAIN_ROWS * 4, &CHAIN_SOURCE_NONE.to_le_bytes())
+            });
+        if let Err(error) = written {
+            return Some(Err(error));
+        }
+        self.chain_reached = true;
+        self.weights.submitting();
+        let submitted = self.runner.submit_chained(&built.plan, page);
+        settle_folds(&mut self.state_positions, &built.folds, submitted.is_ok());
+        let submitted = match submitted {
+            Ok(submitted) => submitted,
+            Err(error) => return Some(Err(error)),
+        };
+        self.pool.note_stepped(&[seat]);
+        self.chained.push_back(ChainedPass {
+            submitted,
+            plan: built.plan,
+            answers: true,
+            slot_cuts: 0,
+            page,
+            picks: vec![(seat, position)],
+            folds: built.folds,
+            failed: None,
+            behind: None,
+        });
+        self.chain_page = (page + 1) % SELECTION_PAGES;
+        Some(Ok(()))
     }
 
     /// **How many chained greedy passes are on the card** (ABI 44 group 41).
@@ -16394,10 +16809,18 @@ impl ScheduleEngine {
     /// and fails the pass behind it with it; the page stays as the scan left it until the next
     /// chained pass's `ChainIds` has read it.
     pub(crate) fn complete_chained(&mut self) -> io::Result<ChainedAnswer> {
+        // the card's time on the pass is the next step's planning time
+        self.prebuild_chained();
         let pass = self
             .chained
             .pop_front()
             .ok_or_else(|| io::Error::other("no chained step is on this engine"))?;
+        // **a pass whose side rows never landed** (ABI 79) is let go on the card, its n-gram rows whatever the buffer
+        // held, and fails: its seats' states are unknown
+        let unstaged = pass.behind.is_some();
+        if unstaged {
+            self.release_turn(pass.page)?;
+        }
         let waited = self
             .runner
             .wait_chained(&pass.submitted, &pass.plan, pass.page);
@@ -16407,6 +16830,10 @@ impl ScheduleEngine {
         let failure = match (pass.failed, waited) {
             (Some((kind, message)), _) => Some(io::Error::new(kind, message)),
             (None, Err(error)) => Some(error),
+            (None, Ok(_)) if unstaged => Some(refused(
+                io::ErrorKind::InvalidInput,
+                "a chained pass whose side rows were never staged behind it",
+            )),
             (None, Ok(_)) => None,
         };
         if let Some(error) = failure {
@@ -18464,6 +18891,26 @@ impl ScheduleEngine {
         // nothing else; it is one card's whole pass ending in its picks, refused here, before
         // anything of it is planned, as anything else.
         let chain = self.chain_next.take();
+        // **A step planned ahead is kept only while no other pass is planned** ([`PrebuiltStep`]): this
+        // pass may write the page, the rows and the tables it was planned over
+        let prebuilding = std::mem::take(&mut self.prebuilding);
+        if !prebuilding {
+            self.prebuilt = None;
+        }
+        // **A pass whose side rows land behind it** (ABI 79): one card's chained pass of a routed stream
+        let behind = std::mem::take(&mut self.behind_next);
+        if behind && (chain.is_none() || self.tensor.is_some() || self.stream.is_none()) {
+            return Err(refused(
+                io::ErrorKind::ResourceBusy,
+                "only one card's chained pass of a side-reading model takes its side rows behind it",
+            ));
+        }
+        if prebuilding && (chain.is_none() || self.tensor.is_some()) {
+            return Err(refused(
+                io::ErrorKind::ResourceBusy,
+                "only one card's chained step is planned ahead",
+            ));
+        }
         self.fold_at = 0;
         // a staged row an earlier pass mapped and never submitted is no row of this pass
         if let Some(stage) = self.kv_stage.as_mut() {
@@ -18549,8 +18996,11 @@ impl ScheduleEngine {
                 ),
             ));
         }
+        // (a step planned ahead is counted at its submission)
         super::pass_hist::pass(
-            if rehearsal {
+            if prebuilding {
+                "prebuilt"
+            } else if rehearsal {
                 "rehearsal"
             } else if verify.is_some() {
                 "verify"
@@ -18726,7 +19176,9 @@ impl ScheduleEngine {
             ));
         }
         // the routed stream's n-gram rows, before any of the pass reaches the card
-        let ngram_runs = self.stage_ngram_rows(tokens, pass, real)?;
+        // (a step planned ahead writes its token's rows, as its id, at its submission)
+        // (a pass whose side rows land behind it has them written by `stage_side_rows_behind`, its turn holding it)
+        let ngram_runs = self.stage_ngram_rows(tokens, pass, real, !prebuilding && !behind)?;
         let mut ids = Vec::with_capacity(count * 4);
         for token in tokens.iter().take(count) {
             ids.extend_from_slice(&(*token as u32).to_le_bytes());
@@ -18736,16 +19188,20 @@ impl ScheduleEngine {
         let ids_at = chain
             .as_ref()
             .map_or(0, |next| self.chain_ids_at(next.page));
-        self.working.token_ids.write(ids_at, &ids)?;
+        if !prebuilding {
+            self.working.token_ids.write(ids_at, &ids)?;
+        }
         if let Some(next) = &chain {
             let sources: Vec<u8> = next
                 .sources
                 .iter()
                 .flat_map(|source| source.to_le_bytes())
                 .collect();
-            self.working
-                .token_ids
-                .write(ids_at + CHAIN_ROWS * 4, &sources)?;
+            if !prebuilding {
+                self.working
+                    .token_ids
+                    .write(ids_at + CHAIN_ROWS * 4, &sources)?;
+            }
             self.fold_at =
                 self.working.chain_tables_at + next.page * chain_tables_bytes(self.fold_rows);
         }
@@ -22103,6 +22559,48 @@ impl ScheduleEngine {
             && stream.is_none()
             // and so is a staged one
             && staged.is_none();
+        // **A step planned ahead stops here** ([`Self::prebuild_chained`]): shaped as its submission
+        // shapes it and kept, its folds unrecorded; nothing of it reached the card
+        if prebuilding {
+            let next = chain.as_ref().expect("a step planned ahead is chained");
+            if tensor.is_some()
+                || staged.is_some()
+                || stream.is_some()
+                || !trailing_copies.is_empty()
+                || reached_card
+                || pass.steps().is_some()
+                || !appended.is_empty()
+            {
+                if reached_card {
+                    settle_folds(&mut self.state_positions, &folds, false);
+                }
+                return Err(refused(
+                    io::ErrorKind::ResourceBusy,
+                    "a step planned ahead is one card's whole chained pass of one row",
+                ));
+            }
+            let opening = chain_ids_dispatch(
+                self.working.token_ids.va() + ids_at as u64,
+                self.working.token_ids.va() + (ids_at + CHAIN_ROWS * 4) as u64,
+                self.working.core.selection.page_va(next.previous),
+                self.working.core.selection.page_va(next.page),
+                real,
+                count,
+                self.vocabulary,
+            );
+            shape_chained(&mut plan, opening, flat.unwrap_or(0));
+            let seat = pass.seat(0);
+            self.prebuilt = Some(PrebuiltStep {
+                seat,
+                position: pass.position(0),
+                page: next.page,
+                plan,
+                folds,
+                rows: (block_row, append_block_row),
+                slot: self.state_pages.own(seat),
+            });
+            return Ok(Vec::new());
+        }
         let mut deferred_plan = None;
         let mut chained_plan = None;
         if chain.is_some() {
@@ -22120,6 +22618,20 @@ impl ScheduleEngine {
                     .map(|submitted| chained_plan = Some(submitted))
             }
             Some(step) => step.finish(&mut self.runner, &plan, self.tensor.as_mut()),
+            None if chain.is_some() && behind => {
+                let next = chain.as_ref().expect("a chained pass");
+                let opening = chain_ids_dispatch(
+                    self.working.token_ids.va() + ids_at as u64,
+                    self.working.token_ids.va() + (ids_at + CHAIN_ROWS * 4) as u64,
+                    self.working.core.selection.page_va(next.previous),
+                    self.working.core.selection.page_va(next.page),
+                    real,
+                    count,
+                    self.vocabulary,
+                );
+                self.submit_behind(&mut plan, opening, next.page, flat.unwrap_or(0))
+                    .map(|submitted| chained_plan = Some(submitted))
+            }
             None if chain.is_some() => {
                 let next = chain.as_ref().expect("a chained pass");
                 let opening = chain_ids_dispatch(
@@ -22219,6 +22731,7 @@ impl ScheduleEngine {
                     .collect(),
                 folds,
                 failed: None,
+                behind: behind.then_some(real),
             });
             self.chain_page = (next.page + 1) % SELECTION_PAGES;
             return Ok(Vec::new());
@@ -24889,9 +25402,11 @@ pub(crate) mod tests {
             ),
             (
                 "Pass::Sequence {",
-                5,
+                6,
                 "the passes this engine legitimately builds — the fifth is a packed encode's, from \
-                 position zero of the selected seat (TF-P02-079 step 5). A critic shadowed `pass` with \
+                 position zero of the selected seat (TF-P02-079 step 5), the sixth the single step a \
+                 chained step planned ahead is submitted as (`submit_prebuilt`), at the seat and \
+                 position it was planned for. A critic shadowed `pass` with \
                  `Pass::Sequence { first: 0, seat: 0 }` at the hoist, feeding the projection a lie \
                  rather than bypassing it — every count and every wire intact, the whole gate green. \
                  `Pass` is a plain enum with no constructor discipline, so what is counted is how \
@@ -24919,14 +25434,16 @@ pub(crate) mod tests {
             ),
             (
                 "block_row_va(",
-                9,
+                10,
                 "the definition, the hoist in `run_chunk` and its packed-encode arm (TF-P02-079 \
                  step 5, reaching its inputs' keys), the fold's per-row closure, the FP8 cache \
                  prototype's runs (TF-P02-095 S14), one row a run, a packed prompt pass's runs \
                  (TF-P02-100), a routed model's per-row records (ADR-0066), a streamed half-cache \
                  pass's rows (the KV ring, `kv_stream::wide_stream_dispatches`), and the sparse \
                  attention's runs (`index_pass`, ADR-0068 §9), each its own seat's row from the \
-                 pass's own rows. A tenth is a dispatch taking a row by a route no rule here names",
+                 pass's own rows, and a step planned ahead's check at its submission that its seat's \
+                 row is the one it was planned over (`submit_prebuilt`). An eleventh is a dispatch \
+                 taking a row by a route no rule here names",
             ),
         ] {
             let found = source.matches(road).count();
@@ -26567,14 +27084,15 @@ pub(crate) mod tests {
         // amendment of 2026-11-23, decision 8), and a routed group's layer with no routed share (ADR-0049
         // amendment of 2026-12-07), and a routed stream's three guarded refusals above (ADR-0068), and the
         // sparse attention's four (no indexer buffers, masks off the whole card's readers, an image's packed
-        // inputs under masks, a staged seat past the dense rows; ADR-0068 §9)
-        assert_eq!(squeezed.matches(settle).count(), 43);
+        // inputs under masks, a staged seat past the dense rows; ADR-0068 §9), and a step planned ahead on a
+        // road it cannot be kept for (`prebuild_chained`)
+        assert_eq!(squeezed.matches(settle).count(), 44);
         // And the flag the guarded refusals read is raised before the flush is handed to the queue.
         assert!(
             squeezed.contains("ifself.weights.needs_flush(index){reached_card=true;"),
             "a flush reaches the card without raising `reached_card`"
         );
-        assert_eq!(squeezed.matches("returnErr(").count(), 43);
+        assert_eq!(squeezed.matches("returnErr(").count(), 44);
     }
 
     /// **The folded figures move at the submission and nowhere before it.**
@@ -33531,6 +34049,9 @@ mod chained_greedy_census_tests {
             "fn chained_pass(",
             "pub(crate) fn chain_refusal(",
             "fn submit_segment_chained(",
+            "fn shape_chained(",
+            "fn prebuild_chained(",
+            "fn submit_prebuilt(",
             "fn chain_ids_dispatch(",
         ] {
             let text = body(road);
@@ -33542,7 +34063,7 @@ mod chained_greedy_census_tests {
             }
         }
         // the card's arm opens the chained pass, ahead of the embedding gather it keeps a barrier on
-        let submit = body("fn submit_segment_chained(");
+        let submit = body("fn shape_chained(");
         let opened = submit
             .find("plan.insert(0,chain);")
             .expect("ChainIds opens the pass");

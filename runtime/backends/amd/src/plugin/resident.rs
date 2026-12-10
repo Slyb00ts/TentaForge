@@ -1632,6 +1632,16 @@ impl LoadedModel {
             streams.push(crate::kernels::chunk::BatchStream { position, region });
             sources.push(source);
         }
+        // **a side-reading model's round that reads a pick on the card takes its side rows behind it** (ABI 79): its
+        // tokens are not the host's yet, so its rows are staged by `stage_side_rows_behind` once the round before is
+        // collected; one card's engine only (a group's round runs the given-token road)
+        let behind = matches!(&self.engine, ResidentEngine::Mixed(engine) if engine.reads_side_rows())
+            && asks.iter().any(|ask| ask.previous);
+        if behind && self.chains_on_the_group() {
+            return Err(AmdPluginRefusal::StepInFlight(
+                "a tensor group's side-reading round is given its tokens",
+            ));
+        }
         if self.chains_on_the_group() {
             self.tensor_enqueue_chained(&tokens, &streams, &sources)?;
             self.chained.start(key, word, planned, Ok(()));
@@ -1639,7 +1649,7 @@ impl LoadedModel {
         }
         let submitted = match &mut self.engine {
             ResidentEngine::Mixed(engine) => {
-                engine.decode_chained_submit(&tokens, &streams, &sources)
+                engine.decode_chained_submit(&tokens, &streams, &sources, behind)
             }
             ResidentEngine::Dense(engine) if !engine.runs_gemma4() => {
                 engine.bielik_chained_submit(&tokens, &streams, &sources)
@@ -1658,7 +1668,13 @@ impl LoadedModel {
             }
         };
         match submitted {
-            Ok(()) => self.chained.start(key, word, planned, Ok(())),
+            Ok(()) => {
+                self.chained.start(key, word, planned, Ok(()));
+                if behind {
+                    // a settle leaves it on the card until its rows are staged
+                    self.chained.await_side_rows(key);
+                }
+            }
             Err(ChainRefused::Refused(error)) => return Err(chained_refusal(&error)),
             Err(ChainRefused::Failed(error)) => {
                 self.chained
@@ -2639,6 +2655,33 @@ impl LoadedModel {
         engine
             .stage_side_rows(rows)
             .map_err(|error| device_refusal(&error))
+    }
+
+    /// **`stage_side_rows_behind`** (ABI 79, group 50): the side rows of the chained call of ticket `ticket`, the oldest
+    /// live call of this model, keyed as the shared rule keys them (`ChainedRounds::side_rows_behind`: each step's seat
+    /// pick collected by the host) and admitted whole (`rows_are_the_keys`) before the engine writes them and lets its
+    /// pass on. Refused with no effect otherwise.
+    pub fn stage_side_rows_behind(
+        &mut self,
+        ticket: u64,
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> AmdPluginResult<()> {
+        let keys = self.chained.side_rows_behind(ticket)?;
+        if !tenta_pool_runtime::side_rows::rows_are_the_keys(&keys, rows) {
+            return Err(AmdPluginRefusal::MalformedStepPayload(
+                "side rows behind a chained call that are not its rows",
+            ));
+        }
+        let ResidentEngine::Mixed(engine) = &mut self.engine else {
+            return Err(AmdPluginRefusal::StepRefused(
+                "side rows staged on a model whose step reads none".to_owned(),
+            ));
+        };
+        engine
+            .stage_side_rows_behind(&keys, rows)
+            .map_err(|error| device_refusal(&error))?;
+        self.chained.mark_staged_behind(ticket);
+        Ok(())
     }
 
     /// Gives back what `slot` holds above `positions`, answering the blocks recovered.

@@ -3386,6 +3386,10 @@ pub struct AdapterModelStepExecutor {
     /// as [`Self::chained_offered`] is at the first round with a sampled seat, or `false` from a `BUSY` that carries
     /// the record `CHAINED_PICKS_ABSENT` (a model whose engine draws no chained sampled pick).
     chained_sampled_offered: Option<bool>,
+    /// **Whether a side-reading model's next round is enqueued before its tokens are known** (ABI 79,
+    /// `side-rows-behind`): read from the declaration; its side rows are staged behind it once the round before it is
+    /// collected ([`Self::side_chain_round`]).
+    side_rows_behind: bool,
     /// **Whether the backend's picks apply a model's soft-cap** (ABI 71, `sampled-soft-cap`): read from its declaration.
     /// Where it does not, a draw under a cap is never handed to the device: its seat takes the row and the host draws
     /// by the one definition, which caps the row ([`ModelStepExecutor::select_sampled_picks`]).
@@ -4072,6 +4076,7 @@ impl AdapterModelStepExecutor {
             chained_offered: None,
             side_rows: None,
             chained_sampled_offered: None,
+            side_rows_behind: false,
             soft_cap_offered: false,
             chained_greedy: true,
             next_call: tenta_schedule::planner::NextCall::Decode,
@@ -4365,6 +4370,12 @@ impl AdapterModelStepExecutor {
             // commits each seat's record through the chunks it wrote (`stage_run_side_rows`)
             built.chained_sampled_offered = Some(false);
             built.verify_offered = false;
+            // **ABI 79**: where the device declares it, the round after is enqueued reading the picks on the device and
+            // its side rows land behind it
+            built.side_rows_behind = declares_predicate(
+                predicates,
+                tenta_device::plugin::groups::CapabilityPredicate::SideRowsBehind,
+            );
         }
         built.tell(&ExecutorEvent::RecyclesBlocks {
             recycles: built.pool_blocks().is_some(),
@@ -5666,6 +5677,55 @@ impl AdapterModelStepExecutor {
             };
             taken.push(source);
         }
+        // **ABI 79: the round after is enqueued before this one is collected** where every step is the live round's:
+        // each seat at its next position, reading its pick on the device, its pass waiting before the first layer that
+        // reads side rows until they are staged behind it ([`Self::side_chain_behind`])
+        if self.side_rows_behind
+            && let Some(live_round) = live.as_ref()
+            && taken.iter().all(|source| matches!(source, Source::Live(_)))
+        {
+            let calls: Vec<ChainedStepRepr> = steps
+                .iter()
+                .map(|step| chained_step(step, CHAINED_TOKEN_PREVIOUS_PICK, 0, 1))
+                .collect();
+            let no_draws = vec![false; calls.len()];
+            match self.enqueue_chained_call(&seat, &calls, &no_draws) {
+                Ok(Some(next)) => {
+                    let indices: Vec<usize> = taken
+                        .iter()
+                        .filter_map(|source| match source {
+                            Source::Live(index) => Some(*index),
+                            _ => None,
+                        })
+                        .collect();
+                    let live = live_round.clone();
+                    return self
+                        .side_chain_behind(steps, &indices, &live, next, started)
+                        .map(Some);
+                }
+                // declined with no effect: the round is answered given its tokens below
+                Ok(None) => {}
+                Err(refused) => {
+                    let _ = self.collect_chained(
+                        live_round.ticket,
+                        &Self::entry_draws(&live_round.entries),
+                        &|index: usize| {
+                            live_round
+                                .entries
+                                .get(index)
+                                .map_or((u32::MAX, u64::MAX), |entry| {
+                                    (entry.slot.get(), entry.position)
+                                })
+                        },
+                    );
+                    self.poison_entries(
+                        steps.iter().map(|step| step.slot),
+                        "a chained round the backend refused part-way",
+                    );
+                    return Err(refused);
+                }
+            }
+        }
         let subject = "dispatching a batched decode";
         // the live round: this round's steps, in flight since the word before
         let live_picks = match &live {
@@ -5861,6 +5921,166 @@ impl AdapterModelStepExecutor {
             self.forget_slot(step.slot);
         }
         Ok(Some(picks))
+    }
+
+    /// **The rest of a side-reading model's round once the round after was enqueued behind it** (ABI 79,
+    /// `side-rows-behind`): `next` reads each seat's pick on the device and waits there, before the first layer that
+    /// reads side rows, for its rows. The live round is collected (`indices[i]` its entry of `steps[i]`), the round
+    /// after's rows read given those picks and staged behind `next`, the seats' n-gram records committed with that
+    /// stage, and `next` left in flight as the live round of the word after: the card runs its embedding and the
+    /// layers before its first side-reading layer while the host collects and reads, and the rest while the host emits
+    /// and commits this round. A live seat this round does not offer is adopted (or cut back), as the ordinary chain
+    /// does; a pick that is no token takes no row (its step after answers no token). A refused collect or stage fails
+    /// `next` too: it is collected and discarded and every seat of the round is poisoned.
+    fn side_chain_behind(
+        &mut self,
+        steps: &[BatchedStep],
+        indices: &[usize],
+        live: &ChainLive,
+        next: u64,
+        started: std::time::Instant,
+    ) -> ServingResult<Vec<ChainPick>> {
+        let subject = "dispatching a batched decode";
+        let no_draws = vec![false; steps.len()];
+        let next_entry = |index: usize| {
+            steps.get(index).map_or((u32::MAX, u64::MAX), |step| {
+                (step.slot.get(), step.position + 1)
+            })
+        };
+        let collected = self.collect_chained(
+            live.ticket,
+            &Self::entry_draws(&live.entries),
+            &|index: usize| {
+                live.entries
+                    .get(index)
+                    .map_or((u32::MAX, u64::MAX), |entry| {
+                        (entry.slot.get(), entry.position)
+                    })
+            },
+        );
+        let live_picks = match collected {
+            Ok(picks) if picks.len() == live.entries.len() => picks,
+            answered => {
+                let refused = match answered {
+                    Err(refusal) => self.plugin_step_refusal(subject, &refusal),
+                    Ok(_) => self.step_refusal(
+                        subject,
+                        "answered no pick for a step it was given".to_owned(),
+                    ),
+                };
+                // the round after read picks that were never written: collected and discarded
+                let _ = self.collect_chained(next, &no_draws, &next_entry);
+                let seats: Vec<RequestSlotId> = steps
+                    .iter()
+                    .map(|step| step.slot)
+                    .chain(live.entries.iter().map(|entry| entry.slot))
+                    .collect();
+                self.poison_entries(
+                    seats.iter().copied(),
+                    "a chained round the backend refused part-way",
+                );
+                for slot in &seats {
+                    self.forget_slot(*slot);
+                }
+                self.give_up_a_cut_words_seats(seats, &refused);
+                return Err(refused);
+            }
+        };
+        let picks: Option<Vec<ChainPick>> = indices
+            .iter()
+            .map(|index| live_picks.get(*index).copied())
+            .collect();
+        let Some(picks) = picks.filter(|picks| picks.len() == steps.len()) else {
+            let _ = self.collect_chained(next, &no_draws, &next_entry);
+            self.poison_entries(
+                steps.iter().map(|step| step.slot),
+                "a chained round the backend refused part-way",
+            );
+            return Err(self.step_refusal(
+                subject,
+                "answered no pick for a step it was given".to_owned(),
+            ));
+        };
+        // the live round's seats this round does not offer: adopted where they cannot rewind, cut back otherwise
+        let (orphans, orphan_picks): (Vec<ChainEntry>, Vec<RowPick>) = live
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !indices.contains(index))
+            .map(|(index, entry)| {
+                (
+                    *entry,
+                    live_picks.get(index).map_or(
+                        RowPick {
+                            token: GreedyPickRepr::NONE_TOKEN,
+                            candidates: 0,
+                            value: f32::NAN,
+                        },
+                        adopted_pick,
+                    ),
+                )
+            })
+            .unzip();
+        if self.rewinds {
+            self.rewind_entries(&orphans);
+        } else {
+            self.adopt_entries(&orphans, &orphan_picks);
+        }
+        // the round after's side rows, given the picks just collected; a pick that is no token takes none
+        let keys: Vec<tenta_device::plugin::repr::SideRowKey> = steps
+            .iter()
+            .zip(&picks)
+            .filter(|(_, pick)| pick.token() != GreedyPickRepr::NONE_TOKEN)
+            .map(|(step, pick)| tenta_device::plugin::repr::SideRowKey {
+                slot: step.slot.get(),
+                token: pick.token(),
+                position: step.position + 1,
+            })
+            .collect();
+        let staged = if keys.is_empty() {
+            // no row of the round after has a token: it answers none, and is collected and discarded now
+            let _ = self.collect_chained(next, &no_draws, &next_entry);
+            None
+        } else {
+            match self.stage_side_keys_on(&keys, Some(next)) {
+                Ok(side) => {
+                    self.commit_side_rows(side);
+                    Some(next)
+                }
+                Err(refused) => {
+                    let _ = self.collect_chained(next, &no_draws, &next_entry);
+                    self.poison_entries(
+                        steps.iter().map(|step| step.slot),
+                        "a chained round the backend refused part-way",
+                    );
+                    for step in steps {
+                        self.forget_slot(step.slot);
+                    }
+                    self.give_up_a_cut_words_seats(steps.iter().map(|step| step.slot), &refused);
+                    return Err(refused);
+                }
+            }
+        };
+        if let Some(ticket) = staged {
+            self.chained = Some(ChainLive {
+                ticket,
+                entries: steps
+                    .iter()
+                    .zip(&picks)
+                    .map(|(step, pick)| ChainEntry {
+                        slot: step.slot,
+                        position: step.position + 1,
+                        token: pick.token(),
+                        sampled: false,
+                    })
+                    .collect(),
+            });
+        }
+        self.record_cost(false, steps.len(), steps.len(), started);
+        for step in steps {
+            self.forget_slot(step.slot);
+        }
+        Ok(picks)
     }
 
     /// **One greedy round through the chain** (ABI 44): the seats the live round already runs for
@@ -6663,6 +6883,12 @@ impl AdapterModelStepExecutor {
             .map(|entry| entry.position)
     }
 
+    /// The ticket of the chained call in flight, for a test.
+    #[cfg(test)]
+    pub(crate) fn chain_ticket_for_test(&self) -> Option<u64> {
+        self.chained.as_ref().map(|live| live.ticket)
+    }
+
     /// Whether `slot` holds a step a settled chain adopted ([`PreparedRows::holds_adopted`]).
     #[cfg(test)]
     pub(crate) fn holds_adopted(&self, slot: RequestSlotId) -> bool {
@@ -6733,6 +6959,12 @@ impl AdapterModelStepExecutor {
         self.side_rows = Some(Ok(side));
         self.chained_sampled_offered = Some(false);
         self.verify_offered = false;
+    }
+
+    /// Whether a side-reading model's round after is enqueued before its tokens are known (ABI 79), for a test.
+    #[cfg(test)]
+    pub(crate) fn set_side_rows_behind_for_test(&mut self, behind: bool) {
+        self.side_rows_behind = behind;
     }
 
     /// The model handle of the workspace the executor stages side rows on.
@@ -8040,6 +8272,16 @@ impl AdapterModelStepExecutor {
         &mut self,
         keys: &[tenta_device::plugin::repr::SideRowKey],
     ) -> ServingResult<Option<tenta_pool_runtime::side_rows::PendingHistories>> {
+        self.stage_side_keys_on(keys, None)
+    }
+
+    /// [`Self::stage_side_keys`] before the next word (`behind` `None`), or behind the chained call `behind` already
+    /// enqueued (ABI 79, `stage_side_rows_behind`).
+    fn stage_side_keys_on(
+        &mut self,
+        keys: &[tenta_device::plugin::repr::SideRowKey],
+        behind: Option<u64>,
+    ) -> ServingResult<Option<tenta_pool_runtime::side_rows::PendingHistories>> {
         const SUBJECT: &str = "staging a step's side rows";
         let staged = match self.side_rows.as_mut() {
             None => return Ok(None),
@@ -8058,10 +8300,12 @@ impl AdapterModelStepExecutor {
             }
         };
         let workspace = self.workspace_seat_context()?;
-        self.resources
-            .execution()
-            .stage_side_rows(&workspace, &staged.rows)
-            .map_err(|refusal| plugin_refused(SUBJECT, &refusal))?;
+        let execution = self.resources.execution();
+        match behind {
+            None => execution.stage_side_rows(&workspace, &staged.rows),
+            Some(ticket) => execution.stage_side_rows_behind(&workspace, ticket, &staged.rows),
+        }
+        .map_err(|refusal| plugin_refused(SUBJECT, &refusal))?;
         Ok(Some(staged.histories))
     }
 

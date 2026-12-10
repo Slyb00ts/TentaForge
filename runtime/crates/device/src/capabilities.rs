@@ -290,6 +290,10 @@ pub struct DeviceCapabilities {
     /// **ABI 78: the host's side rows of a step** (`stage_side_rows`, group 50, ADR-0013 amendment of 2026-12-08 on step
     /// side rows). Declared only beside `model_step_rows`, by a backend that serves schedule class 5.
     pub step_side_rows: bool,
+    /// **ABI 79: a side-reading model's chained step enqueued before its token is known** (`stage_side_rows_behind`,
+    /// group 50, ADR-0013 amendment of 2026-12-10 on side rows behind a step in flight). Declared only beside
+    /// `step_side_rows` and `chained_greedy`; a worker-hosted plugin declares it absent.
+    pub side_rows_behind: bool,
     /// **ABI 73: a prefix handle attaches only at its own end** (ADR-0013 amendment of 2026-12-05 on handles at their
     /// own end): the device holds a windowed lane as a ring, and a handle keeps of it the blocks its end reads. Declared
     /// only beside `cache_sharing`.
@@ -410,6 +414,7 @@ impl DeviceCapabilities {
             prompt_chunk_run: false,
             region_lending: false,
             step_side_rows: false,
+            side_rows_behind: false,
             prefix_at_own_end: false,
             sampled_rows: false,
             speculative_sampling: false,

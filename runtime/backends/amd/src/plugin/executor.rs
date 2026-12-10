@@ -4215,6 +4215,19 @@ impl AmdBackend {
         })
     }
 
+    /// **`stage_side_rows_behind`** (ABI 79, group 50) on the workspace's model.
+    pub fn stage_side_rows_behind(
+        &mut self,
+        seat: &SeatContextRepr,
+        ticket: u64,
+        rows: &tenta_device::plugin::repr::StepSideRows,
+    ) -> AmdPluginResult<()> {
+        let raw = self.admit_seat(seat, GroupFunction::StageSideRowsBehind)?;
+        // the call it lets on is on the card waiting for these rows: nothing in flight is settled first
+        self.observed_model(raw)?
+            .stage_side_rows_behind(ticket, rows)
+    }
+
     /// **`stage_side_rows`** (ABI 78, group 50) on the workspace's model.
     pub fn stage_side_rows(
         &mut self,

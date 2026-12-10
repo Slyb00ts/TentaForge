@@ -40,8 +40,13 @@ fn side_rows() -> NgramSideRows {
     NgramSideRows::new(gather, Box::new(ZeroTable))
 }
 
-/// A bound executor over a fixture whose seats cannot rewind and whose steps read side rows, chaining or not.
-fn side_reading(seats: u32, chained: bool) -> (ConformingFixture, AdapterModelStepExecutor) {
+/// A bound executor over a fixture whose seats cannot rewind and whose steps read side rows, chaining or not, and
+/// chaining given its tokens or (ABI 79) reading them on the device with the side rows staged behind.
+fn side_reading(
+    seats: u32,
+    chained: bool,
+    behind: bool,
+) -> (ConformingFixture, AdapterModelStepExecutor) {
     let mut behaviour = Behaviour::conforming();
     behaviour.seats_never_rewind = true;
     let (fixture, mut executor, _binding, port, workspace) =
@@ -50,6 +55,7 @@ fn side_reading(seats: u32, chained: bool) -> (ConformingFixture, AdapterModelSt
     executor.set_rewinds(false);
     executor.set_chained_greedy(chained);
     executor.set_side_rows_for_test(side_rows());
+    executor.set_side_rows_behind_for_test(behind);
     (fixture, executor)
 }
 
@@ -80,16 +86,22 @@ fn staged_holds(executor: &AdapterModelStepExecutor, key: SideRowKey) -> bool {
 /// position, its side rows were the last staged (the seat at that position, given the word's pick), and the seat's
 /// n-gram record stands past it, committed with its enqueue; no position is stepped twice.
 ///
+/// **ABI 79**: the same thirty steps with the round after enqueued before the round is collected, reading its tokens on
+/// the device, and its side rows staged behind its ticket once the round before it is collected: the picks are the
+/// unchained road's, every round after a chained word was staged behind the ticket left in flight, and the records
+/// stand as on the given road.
+///
 /// **Mutation caught.** The round after enqueued reading the device's pick (`CHAINED_TOKEN_PREVIOUS_PICK`) with no
 /// stage: the staged keys are the word's own step, not the next one; the records committed only at collect: the
-/// record stands one position short of the step in flight.
+/// record stands one position short of the step in flight; the behind stage keyed by the round's own picks instead of
+/// the round after's positions: the staged keys miss the next position.
 #[test]
 fn a_side_reading_model_chains_given_its_picks_and_answers_the_unchained_picks() {
     let slot = RequestSlotId::new(0);
     let other = RequestSlotId::new(1);
     let mut runs = Vec::new();
-    for chained in [false, true] {
-        let (fixture, mut executor) = side_reading(2, chained);
+    for (chained, behind) in [(false, false), (true, false), (true, true)] {
+        let (fixture, mut executor) = side_reading(2, chained, behind);
         executor.open_request(slot, false);
         executor.select_row_argmax(slot, true);
         executor.open_request(other, false);
@@ -133,6 +145,20 @@ fn a_side_reading_model_chains_given_its_picks_and_answers_the_unchained_picks()
                     "the last stage is the round after's alone"
                 );
                 assert_eq!(executor.side_record_next(slot), Some(position + 2));
+                let staged_behind = fixture::staged_behind(executor.workspace_model_for_test());
+                // the first word after a settle runs its step alone, given its token; every word after it stages behind
+                if behind && position % 7 != 0 {
+                    assert_eq!(
+                        staged_behind.last().copied(),
+                        executor.chain_ticket_for_test(),
+                        "the round after was staged behind the ticket in flight"
+                    );
+                } else if !behind {
+                    assert!(
+                        staged_behind.is_empty(),
+                        "nothing is staged behind on the given road"
+                    );
+                }
             } else {
                 assert_eq!(executor.chain_in_flight(), None);
                 assert_eq!(executor.side_record_next(slot), Some(position + 1));
@@ -159,5 +185,9 @@ fn a_side_reading_model_chains_given_its_picks_and_answers_the_unchained_picks()
     assert_eq!(
         runs[0], runs[1],
         "the chained picks are the unchained picks"
+    );
+    assert_eq!(
+        runs[0], runs[2],
+        "the picks chained behind are the unchained picks"
     );
 }

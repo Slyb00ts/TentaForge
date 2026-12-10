@@ -955,3 +955,74 @@ fn each_collect_word_takes_only_the_rounds_its_own_enqueue_word_queued() {
         assert!(!book.is_live());
     }
 }
+
+/// **The keys of side rows staged behind a chained call** (ABI 79): only the oldest live call, still on the device and
+/// not staged before, after the call its steps read was collected; a previous-pick step keyed by the pick collected for
+/// its seat at its own position, a no-token pick keyed by nothing, a given step by its own token; marked once.
+///
+/// A call that waits for its rows is left on the device by a settle until they are staged.
+///
+/// **Mutation caught:** keying a previous-pick step by the step's zero token, admitting the newest call while the
+/// call before it is still live, or a settle that completes a call still waiting for its rows.
+#[test]
+fn side_rows_behind_a_call_are_keyed_by_the_picks_collected_for_its_seats() {
+    use tenta_device::plugin::repr::SideRowKey;
+    let mut book = first_round(&[GreedyPickRepr::NONE_TOKEN, 22]);
+    let steps = book
+        .plan(&[previous(0, 5), previous(1, 10), given(2, 33, 7)], seat)
+        .expect("a round behind");
+    book.start((5, 2), ChainedWord::Greedy, steps, Ok(round(&[41, 42, 43])));
+    assert!(
+        book.side_rows_behind(2).is_err(),
+        "the call before it is still live"
+    );
+    book.await_side_rows((5, 2));
+    let mut two = [GreedyPickRepr::default(); 2];
+    book.collect(
+        (5, 1),
+        ChainedWord::Greedy,
+        &mut two,
+        &mut [],
+        finish,
+        |error| Refused::Device(error.to_string()),
+    )
+    .expect("the first round");
+    assert!(book.side_rows_behind(1).is_err(), "a ticket no longer live");
+    let key = |slot: u32, token: u32, position: u64| {
+        Some(SideRowKey {
+            slot,
+            token,
+            position,
+        })
+    };
+    assert_eq!(
+        book.side_rows_behind(2).expect("the keys"),
+        vec![None, key(1, 22, 10), key(2, 33, 7)]
+    );
+    let mut completed = 0;
+    book.settle(
+        |pass| {
+            completed += 1;
+            finish(pass)
+        },
+        |error| Refused::Device(error.to_string()),
+    );
+    assert_eq!(
+        completed, 0,
+        "a call waiting for its rows stays on the device"
+    );
+    assert!(
+        book.side_rows_behind(2).is_ok(),
+        "still waiting after a settle"
+    );
+    book.mark_staged_behind(2);
+    assert!(book.side_rows_behind(2).is_err(), "staged once");
+    book.settle(
+        |pass| {
+            completed += 1;
+            finish(pass)
+        },
+        |error| Refused::Device(error.to_string()),
+    );
+    assert_eq!(completed, 1, "a staged call settles");
+}

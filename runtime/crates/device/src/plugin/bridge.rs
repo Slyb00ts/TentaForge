@@ -7362,6 +7362,9 @@ impl<S: Read + Write> BackendAdapter for BridgeClient<S> {
         // and chained sampled picks: the bridge carries the chained greedy words only (ABI 70)
         blob.predicates &=
             !(1_u64 << crate::plugin::groups::CapabilityPredicate::ChainedSampled.bit());
+        // and side rows behind a chained call: the bridge carries no step that waits on the host (ABI 79)
+        blob.predicates &=
+            !(1_u64 << crate::plugin::groups::CapabilityPredicate::SideRowsBehind.bit());
         // and prompt chunk runs: a run's count crosses on a refusal, which a reply frame does not carry (ABI 72)
         blob.predicates &=
             !(1_u64 << crate::plugin::groups::CapabilityPredicate::PromptChunkRun.bit());
@@ -11217,6 +11220,21 @@ impl<S: Read + Write> TrustedModelTransport for BridgeClient<S> {
             self.call(Opcode::GetSeatSupply, encoder)?;
         answer.admit().map_err(|error| self.lost(error))?;
         Ok(answer)
+    }
+
+    fn stage_side_rows_behind(
+        &mut self,
+        _workspace: &SeatContextRepr,
+        _ticket: u64,
+        _rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()> {
+        // a lost worker answers as itself, an alive one that the word is absent
+        self.admit_local(GroupFunction::StageSideRowsBehind)?;
+        Err(PluginRefusal::CapabilityWithoutFunction {
+            group: crate::plugin::groups::FunctionGroup::StepSideRows,
+            function: GroupFunction::StageSideRowsBehind,
+            capability: "side-rows-behind (never over the worker bridge)",
+        })
     }
 
     fn stage_side_rows(

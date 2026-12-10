@@ -387,7 +387,7 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("OptionalApiTable<ModelArtifactLoadApi>", 96, 8),
     pinned("OptionalApiTable<OpenedDeviceIdentityApi>", 24, 8),
     pinned("NegotiationOfferRepr", 272, 8),
-    pinned("PluginTables", 2440, 8),
+    pinned("PluginTables", 2448, 8),
     pinned("BackendApi", 80, 8),
     pinned("MemoryApi", 64, 8),
     pinned("QueuesEventsApi", 72, 8),
@@ -538,8 +538,8 @@ pub const PINNED_LAYOUT: [AbiTypeLayout; 212] = [
     pinned("OptionalApiTable<RegionLendingApi>", 24, 8),
     pinned("RegionLendingApi", 16, 8),
     pinned("LentRegionRepr", 32, 8),
-    pinned("OptionalApiTable<StepSideRowsApi>", 24, 8),
-    pinned("StepSideRowsApi", 16, 8),
+    pinned("OptionalApiTable<StepSideRowsApi>", 32, 8),
+    pinned("StepSideRowsApi", 24, 8),
     pinned("StepSideRowsRepr", 48, 8),
 ];
 
@@ -853,7 +853,7 @@ mod tests {
             8
         );
 
-        assert_eq!(std::mem::size_of::<PluginTables>(), 2440);
+        assert_eq!(std::mem::size_of::<PluginTables>(), 2448);
         assert_eq!(std::mem::align_of::<PluginTables>(), 8);
         assert_eq!(std::mem::offset_of!(PluginTables, model_artifact_load), 920);
         assert_eq!(
@@ -988,7 +988,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PluginTables, prompt_chunk_run), 2368);
         // ABI 76 appends group 49's wrapper at the old end, 2392; the structure grows by its 24 bytes to 2416.
         assert_eq!(std::mem::offset_of!(PluginTables, region_lending), 2392);
-        // ABI 78 appends group 50's wrapper at the old end, 2416; the structure grows by its 24 bytes to 2440.
+        // ABI 78 appends group 50's wrapper at the old end, 2416; the structure grows by its 24 bytes to 2440, and by
+        // ABI 79's word in that wrapper to 2448.
         assert_eq!(std::mem::offset_of!(PluginTables, step_side_rows), 2416);
     }
 
@@ -1363,10 +1364,12 @@ mod tests {
     #[test]
     fn step_side_rows_representations_are_laid_out_as_the_contract_states() {
         use std::mem::{align_of, offset_of, size_of};
-        assert_eq!(size_of::<StepSideRowsApi>(), 16);
+        assert_eq!(size_of::<StepSideRowsApi>(), 24);
         assert_eq!(align_of::<StepSideRowsApi>(), 8);
         assert_eq!(offset_of!(StepSideRowsApi, stage_side_rows), 8);
-        assert_eq!(size_of::<OptionalApiTable<StepSideRowsApi>>(), 24);
+        // ABI 79 appends `stage_side_rows_behind`; the table and its wrapper grow by its 8 bytes
+        assert_eq!(offset_of!(StepSideRowsApi, stage_side_rows_behind), 16);
+        assert_eq!(size_of::<OptionalApiTable<StepSideRowsApi>>(), 32);
         assert_eq!(offset_of!(OptionalApiTable<StepSideRowsApi>, table), 8);
         assert_eq!(size_of::<StepSideRowsRepr>(), 48);
         assert_eq!(align_of::<StepSideRowsRepr>(), 8);

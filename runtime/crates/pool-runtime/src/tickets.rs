@@ -512,6 +512,8 @@ pub struct ChainedStep {
     /// The row of the previous ticket whose pick the step reads (`PREVIOUS_PICK`), or `None` for a step whose token the
     /// host gave.
     pub source: Option<usize>,
+    /// The token the host gave a step whose source is `None` (zero for a step that reads the previous pick).
+    pub token: u32,
     /// Whether the step answers its sampled pick (ABI 70, kind `2`) rather than its greedy pick.
     pub sampled: bool,
 }
@@ -580,6 +582,8 @@ struct ChainedFlight<F, R> {
     word: ChainedWord,
     steps: Vec<ChainedStep>,
     state: ChainedState<F, R>,
+    /// Whether this call waits on the device for side rows the host stages behind it (ABI 79), until it does, once.
+    waits_behind: bool,
 }
 
 /// **A model's chained tickets** (ABI 44 group 41, of either word since ABI 70), oldest first, at most the book's
@@ -754,6 +758,7 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
                 position: ask.position,
                 reach: ask.position.saturating_add(1),
                 source,
+                token: if ask.previous { 0 } else { ask.token },
                 sampled: ask.sampled,
             });
         }
@@ -773,6 +778,7 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
             key,
             word,
             steps,
+            waits_behind: false,
             state: match submitted {
                 Ok(flight) => ChainedState::Device(flight),
                 Err(refusal) => ChainedState::Failed(refusal),
@@ -790,6 +796,11 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
     ) {
         let mut failed = false;
         for flight in &mut self.flights {
+            // a call that waits on the device for its side rows (ABI 79) stays there, and so does every call behind it:
+            // its rows are staged once the call before it is collected, and only that lets it complete
+            if flight.waits_behind && matches!(flight.state, ChainedState::Device(_)) {
+                break;
+            }
             let state = std::mem::replace(
                 &mut flight.state,
                 ChainedState::Failed(E::refusal(TicketRefusal::InFlight("settling"))),
@@ -936,6 +947,82 @@ impl<F, E: TicketErrors> ChainedRounds<F, E> {
             steps: flight.steps,
             elapsed,
         })
+    }
+
+    /// **The keys of the side rows the host stages behind the call of ticket `ticket`** (ABI 79, group 50 `stage_side_rows_behind`), one
+    /// a step in step order, admitted before any effect: `key` is the oldest live call (the call its steps read the picks
+    /// of was collected), still on the device, and not staged before. A step that reads the previous pick is keyed by the
+    /// pick collected for its seat, and takes no row (`None`) where that pick was no token; a step the host gave its
+    /// token is keyed by it. Each key's slot is the step's slot, its position the step's position.
+    ///
+    /// # Errors
+    /// `INVALID` for a ticket that is not the oldest live one, one completed, failed or staged already, or a step whose
+    /// seat's pick was not collected.
+    pub fn side_rows_behind(
+        &self,
+        ticket: u64,
+    ) -> Result<Vec<Option<tenta_device::plugin::repr::SideRowKey>>, E::Refusal> {
+        let malformed = |why: &'static str| E::refusal(TicketRefusal::Malformed(why));
+        // the word names its call by the host's ticket (the key's second word): the workspace names the model
+        let Some(front) = self.flights.front().filter(|front| front.key.1 == ticket) else {
+            return Err(malformed(
+                "side rows are staged behind the oldest live chained call only",
+            ));
+        };
+        if !front.waits_behind || !matches!(front.state, ChainedState::Device(_)) {
+            return Err(malformed(
+                "side rows behind a chained call that is no longer waiting for them",
+            ));
+        }
+        front
+            .steps
+            .iter()
+            .map(|step| {
+                let token = match step.source {
+                    None => step.token,
+                    Some(_) => self
+                        .collected
+                        .iter()
+                        .find(|(seat, _)| *seat == step.seat)
+                        .map(|(_, token)| *token)
+                        .ok_or_else(|| {
+                            malformed("side rows behind a step whose seat's pick was not collected")
+                        })?,
+                };
+                Ok((token != GreedyPickRepr::NONE_TOKEN).then_some(
+                    tenta_device::plugin::repr::SideRowKey {
+                        slot: step.slot,
+                        token,
+                        position: step.position,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// **Marks the call of `key` as one that waits on the device for its side rows** (ABI 79), right after its
+    /// [`Self::start`]: [`Self::settle`] leaves it and every call behind it on the device until
+    /// [`Self::mark_staged_behind`].
+    pub fn await_side_rows(&mut self, key: TicketKey) {
+        if let Some(flight) = self
+            .flights
+            .iter_mut()
+            .rev()
+            .find(|flight| flight.key == key)
+        {
+            flight.waits_behind = true;
+        }
+    }
+
+    /// **Marks the side rows of ticket `ticket`'s call staged behind it** (ABI 79), once the backend took them.
+    pub fn mark_staged_behind(&mut self, ticket: u64) {
+        if let Some(flight) = self
+            .flights
+            .iter_mut()
+            .find(|flight| flight.key.1 == ticket)
+        {
+            flight.waits_behind = false;
+        }
     }
 
     /// Fails every ticket behind a failed one, and answers the failure.

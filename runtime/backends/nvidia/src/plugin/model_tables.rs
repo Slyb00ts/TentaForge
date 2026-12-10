@@ -1295,6 +1295,8 @@ pub(crate) fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsA
     tenta_device::plugin::api::StepSideRowsApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
         stage_side_rows: Some(stage_side_rows),
+        // ABI 79: the Stream engine enqueues no step before its token is known yet (`side-rows-behind` undeclared)
+        stage_side_rows_behind: None,
     }
 }
 

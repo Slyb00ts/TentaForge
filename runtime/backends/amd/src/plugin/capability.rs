@@ -598,6 +598,8 @@ pub fn amd_capabilities() -> DeviceCapabilities {
     // ABI 78 group 50 (ADR-0013 amendment of 2026-12-08): the host's n-gram rows of a routed-stream model's next steps,
     // read by the mixed engine's n-gram layer. Offered together with `step_side_rows_table`.
     capabilities.step_side_rows = true;
+    // ABI 79: and a chained round of such a model reads its picks on the card, its side rows staged behind it
+    capabilities.side_rows_behind = true;
     // ABI 32/33 group 33 (ADR-0063): a decode step, a deciding prompt chunk or a verify run flagged
     // greedy answers the pick of its row (`GreedyPickRepr::of_row`) in place of the row. The
     // mixed engine on one card makes it on the card (`Program::F32ArgmaxPick`) and copies no row

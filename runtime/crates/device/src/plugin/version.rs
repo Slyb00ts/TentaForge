@@ -664,7 +664,15 @@ use std::fmt;
 /// model's n-gram table rows, `heads · row_bytes` a row, at most 64 MiB). The worker bridge carries it (opcode 137).
 /// `PluginTables` grows 2416 -> 2440; conformance check 64 `step-side-rows-follow-declaration` (64 checks), 137 opcodes;
 /// ABI 77 is refused by exact equality.
-pub const PLUGIN_ABI_VERSION: u32 = 78;
+///
+/// Version 79 (ADR-0013 amendment of 2026-12-10 on side rows behind a step in flight) appends to group 50 the word
+/// `stage_side_rows_behind` (id 661) under the predicate `side-rows-behind` (bit 63, declared only beside
+/// `step-side-rows` and `chained-greedy`): a chained call of a model whose steps read side rows may read its tokens from
+/// the previous picks (`PREVIOUS_PICK`), its pass waiting on the device before the first layer that reads side rows until
+/// the host stages them behind it, keyed by the picks it collected. `StepSideRowsApi` grows 16 -> 24 and its wrapper
+/// 24 -> 32, so `PluginTables` grows 2440 -> 2448; conformance check 65 `side-rows-behind-follow-declaration` (65 checks);
+/// the worker bridge declares the predicate absent (137 opcodes); ABI 78 is refused by exact equality.
+pub const PLUGIN_ABI_VERSION: u32 = 79;
 
 /// A version of the plugin ABI, as a value both sides compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -2352,7 +2352,7 @@ impl LoadedModel {
                 std::iter::once(&mut self.engine).chain(self.stages.iter_mut()),
                 &rows,
                 &[],
-                |_, engine| match engine.decode_chained_submit(tokens, streams, sources) {
+                |_, engine| match engine.decode_chained_submit(tokens, streams, sources, false) {
                     Ok(()) => Ok(()),
                     Err(ChainRefused::Refused(error) | ChainRefused::Failed(error)) => Err(error),
                 },
@@ -2365,7 +2365,7 @@ impl LoadedModel {
         let word = |engine: &mut ResidentEngine| -> io::Result<()> {
             match engine {
                 ResidentEngine::Mixed(engine) => {
-                    match engine.decode_chained_submit(tokens, streams, sources) {
+                    match engine.decode_chained_submit(tokens, streams, sources, false) {
                         Ok(()) => Ok(()),
                         Err(ChainRefused::Refused(error)) => Err(io::Error::new(
                             io::ErrorKind::ResourceBusy,

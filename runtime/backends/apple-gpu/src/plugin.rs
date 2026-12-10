@@ -3126,6 +3126,7 @@ fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsApi {
     tenta_device::plugin::api::StepSideRowsApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
         stage_side_rows: Some(stage_side_rows),
+        stage_side_rows_behind: None,
     }
 }
 

@@ -70,10 +70,11 @@ fn declared() -> PredicateSet {
         ModelEncode, ModelEncodeMean, ModelExecutionState, ModelStepRows, PersistentTier,
         PlacementCapabilities, PrefixTransfer, PrefixTransferAsync, PromptChunkRun,
         RecurrentSnapshots, RefusalReason, RegionLending, SampledRows, SampledSoftCap, SeatImage,
-        SeatLifecycle, ServingSupport, SharedGraphWeights, SpeculativeDraft, SpeculativeSampling,
-        SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow, StageWorkingSet,
-        StateBinding, StateTiering, StepSideRows, TensorComposition, TensorExchange, TensorGraph,
-        TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers, WeightStreaming,
+        SeatLifecycle, ServingSupport, SharedGraphWeights, SideRowsBehind, SpeculativeDraft,
+        SpeculativeSampling, SpeculativeVerify, SpeechBatch, SpeechSynthesis, SpeechWindow,
+        StageWorkingSet, StateBinding, StateTiering, StepSideRows, TensorComposition,
+        TensorExchange, TensorGraph, TensorGraphAsync, TensorSpan, TowerAttachment, UnitTiers,
+        WeightStreaming,
     };
     let set = PredicateSet::empty()
         .with(MemoryAndCopy)
@@ -127,10 +128,11 @@ fn declared() -> PredicateSet {
         .with(TensorGraphAsync)
         .with(PromptChunkRun)
         .with(RegionLending)
-        .with(StepSideRows);
+        .with(StepSideRows)
+        .with(SideRowsBehind);
     // The bits and the world's expectation are the same number, read from the same list.
     assert_eq!(set.bits(), ConformanceWorld::fixed().expected_predicates);
-    assert_eq!(CAPABILITY_PREDICATES.len(), 63);
+    assert_eq!(CAPABILITY_PREDICATES.len(), 64);
     set
 }
 

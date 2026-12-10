@@ -1522,6 +1522,19 @@ pub trait TrustedModelTransport {
         rows: &crate::plugin::repr::StepSideRows,
     ) -> PluginResult<()>;
 
+    /// **Stages the side rows of the chained call `ticket` already enqueued on the workspace** (ABI 79, group 50
+    /// `stage_side_rows_behind`, under `side-rows-behind`): its steps read their tokens from the previous picks, and its
+    /// pass waits on the device before the first layer that reads side rows until these land. Keyed as
+    /// [`Self::stage_side_rows`], each row's token the pick the host collected for that row's source. Refused before any
+    /// effect: a payload past [`crate::plugin::repr::StepSideRowsRepr::admit`]'s bounds (`MalformedBuffer`), a plugin
+    /// without the word, and (the backend's `INVALID`) a ticket that waits for no rows or a payload that is not its rows.
+    fn stage_side_rows_behind(
+        &mut self,
+        workspace: &SeatContextRepr,
+        ticket: u64,
+        rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()>;
+
     /// **A region's bytes, to write**, refused `BUSY` while a transfer in flight names it (the host writes no export
     /// segment, and rewrites no import segment, between enqueue and collect) or a reader holds it.
     fn transfer_region(
@@ -9839,6 +9852,31 @@ impl TrustedModelTransport for InProcessAdapter {
             .stage_side_rows
             .ok_or(PluginRefusal::MissingOutput { function })?;
         match ffi::call(function, || stage(workspace, &repr)) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.fenced_if_uncertain(error)),
+        }
+    }
+
+    fn stage_side_rows_behind(
+        &mut self,
+        workspace: &SeatContextRepr,
+        ticket: u64,
+        rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()> {
+        let function = GroupFunction::StageSideRowsBehind;
+        self.admit_workspace_call(workspace, function)?;
+        let steps = rows.steps();
+        // every pointer borrows `steps` and `rows`, which outlive the call
+        let repr = rows.repr(&steps);
+        repr.admit()?;
+        let stage = self.step_side_rows_table()?.stage_side_rows_behind.ok_or(
+            PluginRefusal::CapabilityWithoutFunction {
+                group: crate::plugin::groups::FunctionGroup::StepSideRows,
+                function,
+                capability: "side-rows-behind",
+            },
+        )?;
+        match ffi::call(function, || stage(workspace, ticket, &repr)) {
             Ok(()) => Ok(()),
             Err(error) => Err(self.fenced_if_uncertain(error)),
         }

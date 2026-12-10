@@ -165,7 +165,7 @@ fn probe_reports_no_false_support() {
     let derived = capability::declared_predicates();
     /// One predicate, whether this backend holds it, and why.
     type PredicateCase = (CapabilityPredicate, bool, &'static str);
-    let expectations: [PredicateCase; 63] = [
+    let expectations: [PredicateCase; 64] = [
         (
             CapabilityPredicate::ModelEncodeFirst,
             true,
@@ -508,6 +508,12 @@ fn probe_reports_no_false_support() {
             CapabilityPredicate::StepSideRows,
             false,
             "the CPU serves no routed-stream model (schedule class 5), whose step alone reads side rows (ABI 78,              ADR-0013 amendment of 2026-12-08 on step side rows)",
+        ),
+        (
+            CapabilityPredicate::SideRowsBehind,
+            false,
+            "the CPU reads no side rows, so no chained step of it waits for rows staged behind it (ABI 79, ADR-0013 \
+             amendment of 2026-12-10 on side rows behind a step in flight)",
         ),
     ];
     for (predicate, expected, why) in expectations {

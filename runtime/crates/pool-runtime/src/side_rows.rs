@@ -379,3 +379,15 @@ impl NgramSideRows {
 #[cfg(test)]
 #[path = "side_rows_tests.rs"]
 mod tests;
+
+/// **Whether `rows` are exactly the side rows of `keys`** (ABI 79, group 50 `stage_side_rows_behind`): a row for every
+/// key that takes one ([`crate::tickets::ChainedRounds::side_rows_behind`]) and no other row. The one rule every backend
+/// admits a payload staged behind a chained call by.
+#[must_use]
+pub fn rows_are_the_keys(
+    keys: &[Option<tenta_device::plugin::repr::SideRowKey>],
+    rows: &tenta_device::plugin::repr::StepSideRows,
+) -> bool {
+    let wanted: Vec<_> = keys.iter().flatten().collect();
+    wanted.len() == rows.keys().len() && wanted.iter().all(|key| rows.row_of(**key).is_some())
+}

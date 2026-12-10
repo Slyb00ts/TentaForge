@@ -45,12 +45,52 @@ pub fn side_rows_of(model: &crate::model::AdmittedModel) -> ServingResult<Option
         .iter()
         .map(|(offset, bytes)| (*offset, *bytes as u64 * rows))
         .collect();
-    let warm = descriptor()?;
-    // a thread the system will not start leaves the table cold: its rows are read as they are asked for, nothing else
-    let _ = std::thread::Builder::new()
-        .name("side-rows-warm".to_owned())
-        .spawn(move || warm_spans(&warm, &spans));
+    // **only what the host holds beside the model's own bytes** (the weights are read through the system's file cache
+    // and are never pushed out of it for the table): what `MemAvailable` leaves past the file's other bytes and a margin
+    let table: u64 = spans.iter().map(|(_, bytes)| bytes).sum();
+    let kept = model.source().file_len().saturating_sub(table);
+    let available = crate::placement::SystemMemory::read().available();
+    let limit = warm_budget(available, table, kept);
+    eprintln!(
+        "tenta side-rows warm={limit} table={table} kept={kept} mem_available={}",
+        available.map_or_else(|| "unread".to_owned(), |bytes| bytes.to_string())
+    );
+    if limit > 0 {
+        let warm = descriptor()?;
+        // a thread the system will not start leaves the table cold: its rows are read as they are asked for, nothing
+        // else
+        let _ = std::thread::Builder::new()
+            .name("side-rows-warm".to_owned())
+            .spawn(move || warm_spans(&warm, &spans, limit));
+    }
     Ok(Some(side))
+}
+
+/// **The host memory a table warm-up leaves free**: the operating system's reserve and what the serving process still
+/// takes while it serves (its requests' buffers, records and the side rows' own reads).
+pub const WARM_MARGIN_BYTES: u64 = 4 << 30;
+
+/// **The least warm-up worth its reads**: a budget below it warms nothing, and every row is read as it is asked for.
+pub const WARM_FLOOR_BYTES: u64 = 256 << 20;
+
+/// **How many bytes of a `table`-byte n-gram table to warm**, front to back, where `available` is `MemAvailable` at the
+/// bind and `kept` the model file's other bytes: what the host has beside those bytes and [`WARM_MARGIN_BYTES`], at most
+/// the table; nothing where that is under [`WARM_FLOOR_BYTES`] or `MemAvailable` could not be read. The file's other
+/// bytes are held whether or not the file cache holds them now: a warm-up never takes their room, so it never evicts the
+/// weights, which are read through the same cache.
+#[must_use]
+pub fn warm_budget(available: Option<u64>, table: u64, kept: u64) -> u64 {
+    let Some(available) = available else {
+        return 0;
+    };
+    let room = available
+        .saturating_sub(kept)
+        .saturating_sub(WARM_MARGIN_BYTES);
+    if room < WARM_FLOOR_BYTES {
+        0
+    } else {
+        room.min(table)
+    }
 }
 
 /// **The bytes a table warm-up reads at once**: large enough for the device's own read-ahead, small enough that a step's
@@ -61,14 +101,15 @@ pub const WARM_READ_BYTES: usize = 8 << 20;
 /// before steps ask for its rows (ADR-0013 amendment of 2026-12-09, a side-reading model's chain): a step's rows are a
 /// hash of its tokens, spread over the whole table, and each one the cache does not hold is a read of the disk on the
 /// step's critical path (Qwen4-35B-A3B on one AMD card, eight clients: 332 against 421 tokens a second in aggregate
-/// with the table evicted). Stops at the first read that fails; answers the bytes read.
-pub fn warm_spans(bytes: &dyn PositionalRead, spans: &[(u64, u64)]) -> u64 {
+/// with the table evicted). Reads at most `limit` bytes ([`warm_budget`]), the spans' front; stops at the first read that
+/// fails; answers the bytes read.
+pub fn warm_spans(bytes: &dyn PositionalRead, spans: &[(u64, u64)], limit: u64) -> u64 {
     let mut buffer = vec![0_u8; WARM_READ_BYTES];
     let mut read = 0_u64;
     for &(offset, length) in spans {
         let mut at = 0_u64;
-        while at < length {
-            let take = (length - at).min(WARM_READ_BYTES as u64) as usize;
+        while at < length && read < limit {
+            let take = (length - at).min(WARM_READ_BYTES as u64).min(limit - read) as usize;
             let Some(window) = buffer.get_mut(..take) else {
                 return read;
             };
@@ -159,7 +200,10 @@ mod tests {
         let recorded = Recorded(Mutex::new(Vec::new()));
         let chunk = super::WARM_READ_BYTES as u64;
         let spans = [(100, 2 * chunk + 7), (10 * chunk, 5)];
-        assert_eq!(super::warm_spans(&recorded, &spans), 2 * chunk + 12);
+        assert_eq!(
+            super::warm_spans(&recorded, &spans, u64::MAX),
+            2 * chunk + 12
+        );
         let reads = recorded.0.into_inner().expect("the record");
         let chunk = chunk as usize;
         assert_eq!(
@@ -171,6 +215,44 @@ mod tests {
                 (10 * chunk as u64, 5)
             ]
         );
+    }
+
+    /// **A warm-up takes only the room the host has beside the model's own bytes** ([`super::warm_budget`]): the whole
+    /// table where it fits beside the file's other bytes and the margin, a prefix where part of it does, nothing where
+    /// less than the floor does or `MemAvailable` was not read; and [`super::warm_spans`] stops at its limit, inside a
+    /// span and before the next one.
+    ///
+    /// **Mutation caught.** The kept bytes or the margin not taken off; the floor dropped; a limit read past.
+    #[test]
+    fn a_warm_up_takes_only_the_room_beside_the_weights() {
+        use super::{WARM_FLOOR_BYTES, WARM_MARGIN_BYTES, warm_budget};
+        let gib = 1_u64 << 30;
+        let (table, kept) = (11 * gib, 21 * gib);
+        // room for all of it: the table
+        assert_eq!(warm_budget(Some(40 * gib), table, kept), table);
+        // room for part of it: the part, never the weights' room
+        let part = 30 * gib - kept - WARM_MARGIN_BYTES;
+        assert_eq!(warm_budget(Some(30 * gib), table, kept), part);
+        // under the floor, or the weights alone past the host: nothing
+        let short = kept + WARM_MARGIN_BYTES + WARM_FLOOR_BYTES - 1;
+        assert_eq!(warm_budget(Some(short), table, kept), 0);
+        assert_eq!(warm_budget(Some(kept + WARM_FLOOR_BYTES), table, kept), 0);
+        assert_eq!(warm_budget(Some(gib), table, kept), 0);
+        assert_eq!(warm_budget(None, table, kept), 0);
+        // a prefix: front to back, cut inside the first span, the second never read
+        struct Counted(std::sync::Mutex<Vec<(u64, usize)>>);
+        impl tenta_ngram::PositionalRead for Counted {
+            fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+                self.0.lock().expect("the record").push((at, into.len()));
+                Ok(())
+            }
+        }
+        let counted = Counted(std::sync::Mutex::new(Vec::new()));
+        let chunk = super::WARM_READ_BYTES as u64;
+        let spans = [(0, 3 * chunk), (100 * chunk, chunk)];
+        assert_eq!(super::warm_spans(&counted, &spans, chunk + 9), chunk + 9);
+        let reads = counted.0.into_inner().expect("the record");
+        assert_eq!(reads, vec![(0, chunk as usize), (chunk, 9)]);
     }
 
     /// **A model whose device does not declare `step-side-rows` gets no payload** (ABI 78): no predicate, no bound

@@ -3804,6 +3804,20 @@ impl ExecutionFront {
         })
     }
 
+    /// **Stages the side rows of the chained call `ticket` in flight on the workspace** (ABI 79, group 50): see
+    /// [`crate::plugin::hosting::TrustedModelTransport::stage_side_rows_behind`].
+    pub fn stage_side_rows_behind(
+        &self,
+        workspace: &crate::plugin::repr::SeatContextRepr,
+        ticket: u64,
+        rows: &crate::plugin::repr::StepSideRows,
+    ) -> PluginResult<()> {
+        self.session
+            .call(GroupFunction::StageSideRowsBehind, |adapter| {
+                adapter.stage_side_rows_behind(workspace, ticket, rows)
+            })
+    }
+
     /// **Runs `use_bytes` over a region's bytes** (ABI 54): `BUSY` while a move in flight names the region.
     pub fn with_transfer_region<T>(
         &self,

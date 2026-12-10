@@ -551,6 +551,12 @@ capability_predicates! {
     /// (profile kind 14). The host stages a payload before every row-carrying step word of a model whose step reads side
     /// rows, and only there; the worker bridge carries the word.
     StepSideRows = 62 => "step-side-rows",
+    /// A side-reading model's chained step enqueued before its token is known (ABI 79, ADR-0013 amendment of 2026-12-10
+    /// on side rows behind a step in flight): `stage_side_rows_behind` in group 50, mandatory under it and declared only
+    /// beside `step-side-rows` and `chained-greedy`. A chained call of a model whose steps read side rows may read its
+    /// tokens from the previous picks (`PREVIOUS_PICK`); its pass waits on the device before the first layer that reads
+    /// side rows until the host stages them behind it. A worker-hosted plugin declares it absent.
+    SideRowsBehind = 63 => "side-rows-behind",
 }
 
 impl fmt::Display for CapabilityPredicate {
@@ -916,6 +922,8 @@ pub enum GroupFunction {
     LendRegion = 650,
     // The step side rows decade (ABI 78).
     StageSideRows = 660,
+    // ABI 79 appends the rows staged behind a chained call in flight.
+    StageSideRowsBehind = 661,
 }
 
 impl GroupFunction {
@@ -1144,6 +1152,7 @@ impl GroupFunction {
             Self::PrefillChunkRun => "prefill_chunk_run",
             Self::LendRegion => "lend_region",
             Self::StageSideRows => "stage_side_rows",
+            Self::StageSideRowsBehind => "stage_side_rows_behind",
         }
     }
 
@@ -1501,6 +1510,9 @@ impl GroupFunction {
             Self::LendRegion => DrainingAdmission::NewWork,
             // Side rows are the input of the step they precede: new work, as the step is.
             Self::StageSideRows => DrainingAdmission::NewWork,
+            // The input of a step, as `stage_side_rows` is; refused while draining, the call it would have released
+            // fails at its collect, which the drain admits (ABI 79).
+            Self::StageSideRowsBehind => DrainingAdmission::NewWork,
         }
     }
 
@@ -1537,6 +1549,9 @@ impl GroupFunction {
             Self::EnqueueStepPicks | Self::CollectStepPicks => {
                 Some(CapabilityPredicate::ChainedSampled)
             }
+            // A backend that reads side rows but enqueues no side-reading step before its token is known leaves it null
+            // (ABI 79).
+            Self::StageSideRowsBehind => Some(CapabilityPredicate::SideRowsBehind),
             // A backend that hands seats out but orders their moves itself leaves the pin null (ABI 53).
             Self::PinSeat => Some(CapabilityPredicate::SeatPin),
             // A backend that hands seats out but spills none on the host's word leaves it null (ABI 56).
@@ -2518,7 +2533,7 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
     GroupEntry {
         group: FunctionGroup::StepSideRows,
         name: "step-side-rows",
-        scope: "stage_side_rows: for every row of the next row-carrying step word on the workspace, keyed by its slot, token and position, the bytes the host gathered for it (a routed-stream model's n-gram table rows); the step consumes them (ADR-0013 amendment of 2026-12-08 on step side rows)",
+        scope: "stage_side_rows: for every row of the next row-carrying step word on the workspace, keyed by its slot, token and position, the bytes the host gathered for it (a routed-stream model's n-gram table rows); the step consumes them (ADR-0013 amendment of 2026-12-08 on step side rows); since ABI 79, under side-rows-behind, stage_side_rows_behind: the side rows of a chained call already enqueued whose tokens were read from the previous picks, keyed by the picks the host collected, landing while its pass waits before the first layer that reads them (ADR-0013 amendment of 2026-12-10 on side rows behind a step in flight)",
         // **Group 17's predicates and its own**: side rows are a step's input.
         presence: GroupPresence::WhenAllDeclared {
             predicates: &[
@@ -2529,6 +2544,9 @@ pub const PLUGIN_FUNCTION_GROUPS: [GroupEntry; 50] = [
             ],
             label: "model-artifact-load, model-execution-state, model-step-rows and step-side-rows",
         },
-        functions: &[GroupFunction::StageSideRows],
+        functions: &[
+            GroupFunction::StageSideRows,
+            GroupFunction::StageSideRowsBehind,
+        ],
     },
 ];

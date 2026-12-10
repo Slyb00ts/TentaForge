@@ -226,6 +226,13 @@ fn declares(
         CapabilityPredicate::StepSideRows => {
             capabilities.step_side_rows && capabilities.model_step_rows
         }
+        // Side rows behind a chained call are both words' (ABI 79).
+        CapabilityPredicate::SideRowsBehind => {
+            capabilities.side_rows_behind
+                && capabilities.step_side_rows
+                && capabilities.model_step_rows
+                && capabilities.chained_greedy
+        }
         // The greedy verify word answers what the verify word checks, in the group that answers
         // picks: declared only with both (ABI 33).
         CapabilityPredicate::GreedyVerify => {

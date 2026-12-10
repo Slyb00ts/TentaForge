@@ -361,11 +361,17 @@ pub enum ConformanceCheck {
     /// carries the word), `stage_side_rows` of a well-formed payload refuses a seat context naming no workspace, never
     /// fencing; with any undeclared the host refuses it as an undeclared capability.
     StepSideRowsFollowDeclaration,
+    /// **Check 65 (ABI 79): side rows behind a chained call follow their declaration.** With `model-artifact-load`,
+    /// `model-execution-state`, `model-step-rows`, `step-side-rows`, `async-step`, `greedy-rows`, `chained-greedy` and
+    /// `side-rows-behind` declared (in process; the bridge declares the predicate absent), `stage_side_rows_behind` of a
+    /// well-formed payload behind a ticket nobody enqueued refuses a seat context naming no workspace, never fencing;
+    /// with any undeclared the host refuses it as an undeclared capability.
+    SideRowsBehindFollowDeclaration,
 }
 
 impl ConformanceCheck {
     /// Every check, in report order.
-    pub const ALL: [Self; 64] = [
+    pub const ALL: [Self; 65] = [
         Self::CreateAndOpen,
         // Directly after create-and-open, before any call a misbehaving plugin can turn into a
         // fence, so this check never observes a fence an earlier check caused.
@@ -475,6 +481,8 @@ impl ConformanceCheck {
         Self::RegionLendingFollowsDeclaration,
         // Check 64, appended in its turn (ABI 78).
         Self::StepSideRowsFollowDeclaration,
+        // Check 65, appended in its turn (ABI 79).
+        Self::SideRowsBehindFollowDeclaration,
     ];
 
     #[must_use]
@@ -560,6 +568,7 @@ impl ConformanceCheck {
             Self::ShapeLayerKindsAreAdmitted => "shape-layer-kinds-are-admitted",
             Self::RegionLendingFollowsDeclaration => "region-lending-follows-declaration",
             Self::StepSideRowsFollowDeclaration => "step-side-rows-follow-declaration",
+            Self::SideRowsBehindFollowDeclaration => "side-rows-behind-follow-declaration",
         }
     }
 
@@ -919,6 +928,14 @@ impl ConformanceCheck {
             ),
             Self::StepSideRowsFollowDeclaration => Some(
                 "that a device reads the staged rows of a step and refuses a step whose rows were not staged. The suite                  loads no model, so the word is refused for its seat before the backend is reached. What IS checked: that it                  follows the declaration, that the bridge carries it, and that nothing fences. The device crate's own tests                  stage a payload through both hosting modes and read it back from the fixture, and refuse one past the                  frame (ADR-0013 amendment of 2026-12-08 on step side rows).",
+            ),
+            Self::SideRowsBehindFollowDeclaration => Some(
+                "that a device's pass waits for the rows staged behind it, and that the rows it reads are the ones staged. \
+                 The suite loads no model and enqueues no chained call, so the word is refused for its seat before the \
+                 backend is reached. What IS checked: that it follows the declaration and that nothing fences. The serving \
+                 crate's fixture test enqueues a side-reading model's rounds behind the round in flight and stages their \
+                 rows behind them, and each backend that declares the predicate holds its served texts to the given-token \
+                 chain's (ADR-0013 amendment of 2026-12-10 on side rows behind a step in flight).",
             ),
             Self::ShapeLayerKindsAreAdmitted => Some(
                 "that a backend cuts or prices a layer by its own kind. The suite loads no model; what IS checked is the \
@@ -1295,7 +1312,7 @@ impl ConformanceWorld {
             // bits twelve and fourteen because group 31's presence is `WhenAllDeclared` over the
             // three: the fixture runs the chunks of several seats in one call.
             expected_predicates:
-                0b110_1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
+                0b1110_1110_1101_0100_1111_1111_1111_1111_1111_1111_1111_1111_1101_1100_0110_1111,
             // Bit thirty-three is ABI 31's speech window, declared beside bits twelve and fourteen
             // because group 32's presence is `WhenAllDeclared` over the three: the fixture runs a
             // deterministic encoder and cross-attends to its product.
@@ -1341,6 +1358,8 @@ impl ConformanceWorld {
             // its own and frees them at their unregister.
             // Bit sixty-two is ABI 78's step side rows, declared beside bit sixteen: the fixture keeps the payload a
             // workspace staged last, whole, and reads no side rows of its own.
+            // Bit sixty-three is ABI 79's side rows behind a chained call, declared beside bits sixty-two and forty-four:
+            // the fixture runs a chained call at its enqueue and keeps the payload staged behind a live ticket.
             // Discovery, memory-and-copy and some core-inference profile: bits zero, one and three
             // of `ComplianceScopeFlags`.
             expected_scopes: 0b0000_1011,
@@ -7861,6 +7880,7 @@ fn run_held<B>(
                 & !(1 << CapabilityPredicate::ChainedSampled.bit())
                 & !(1 << CapabilityPredicate::PromptChunkRun.bit())
                 & !(1 << CapabilityPredicate::RegionLending.bit())
+                & !(1 << CapabilityPredicate::SideRowsBehind.bit())
         }
     };
     record(
@@ -9818,6 +9838,51 @@ fn run_held<B>(
     results.push(CheckResult {
         check: ConformanceCheck::StepSideRowsFollowDeclaration,
         outcome: side_rows_outcome,
+        not_applicable: None,
+    });
+    // **Check 65 (ABI 79)**: a well-formed stage behind a ticket nobody enqueued, on a seat context naming no workspace;
+    // absent over the bridge whatever the plugin declares.
+    let behind_outcome = {
+        let seat = SeatContextRepr {
+            struct_size: std::mem::size_of::<SeatContextRepr>(),
+            security: world.security,
+            device_incarnation: device.generation().max(1),
+            model: ModelHandle::NULL,
+            workspace: WorkspaceHandle::NULL,
+            slot: 0,
+            reserved: 0,
+        };
+        let rows = crate::plugin::repr::StepSideRows::new(
+            vec![crate::plugin::repr::SideRowKey {
+                slot: 0,
+                token: 1,
+                position: 1,
+            }],
+            2,
+            4,
+            vec![0; 8],
+        );
+        let answer = match rows {
+            Ok(rows) => adapter.stage_side_rows_behind(&seat, 7, &rows).map(|()| 0),
+            Err(refusal) => Err(refusal),
+        };
+        let mask = (1 << CapabilityPredicate::ModelArtifactLoad.bit())
+            | (1 << CapabilityPredicate::ModelExecutionState.bit())
+            | (1 << CapabilityPredicate::ModelStepRows.bit())
+            | (1 << CapabilityPredicate::StepSideRows.bit())
+            | (1 << CapabilityPredicate::AsyncStep.bit())
+            | (1 << CapabilityPredicate::GreedyRows.bit())
+            | (1 << CapabilityPredicate::ChainedGreedy.bit())
+            | (1 << CapabilityPredicate::SideRowsBehind.bit());
+        serving_support_follows_declaration(
+            expected_predicates & mask == mask,
+            &answer,
+            adapter.terminally_fenced(),
+        )
+    };
+    results.push(CheckResult {
+        check: ConformanceCheck::SideRowsBehindFollowDeclaration,
+        outcome: behind_outcome,
         not_applicable: None,
     });
     // **A report the host refused fences the adapter, and the report is complete.** Check 24 is

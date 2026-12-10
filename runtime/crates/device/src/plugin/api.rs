@@ -1916,8 +1916,18 @@ api_table! {
     /// model's file. A stage replaces the one before it. A step row whose key was not staged is refused (`INVALID`, no
     /// effect), and a staged row is consumed by the pass that reads it. A model whose step reads no side rows, or rows of
     /// another shape than its own, refuses the word with no effect.
+    ///
+    /// **ABI 79: `stage_side_rows_behind`**, present under `side-rows-behind` and null otherwise: the side rows of the
+    /// chained call `ticket` (group 41) already enqueued on the workspace, whose steps read their tokens from the previous
+    /// picks (`PREVIOUS_PICK`) of a model whose step reads side rows. Such a call's pass waits on the device, before the
+    /// first layer that reads side rows, until this word lands them. Keyed as `stage_side_rows`, each row's token the
+    /// pick the host collected for that row's source (a given step's own token); a row whose source pick was no token
+    /// takes none. Admitted whole before any effect: a ticket that is not the oldest live call of the model, one already
+    /// staged or one that waits for none, and a payload that misses or adds a row, are refused (`INVALID`). A call whose
+    /// rows never land fails at its collect.
     StepSideRowsApi, "StepSideRowsApi", FunctionGroup::StepSideRows, {
         stage_side_rows: extern "C" fn(*const SeatContextRepr, *const StepSideRowsRepr) -> Status => GroupFunction::StageSideRows,
+        stage_side_rows_behind: extern "C" fn(*const SeatContextRepr, u64, *const StepSideRowsRepr) -> Status => GroupFunction::StageSideRowsBehind,
     }
 }
 

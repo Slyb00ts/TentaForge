@@ -877,6 +877,9 @@ struct FixtureState {
     lent_regions: BTreeMap<(u64, u64, u64), std::alloc::Layout>,
     /// The side rows each model's workspace staged last (ABI 78), by (model raw, generation).
     staged_side_rows: BTreeMap<(u64, u64), crate::plugin::repr::StepSideRows>,
+    /// The chained tickets a model's side rows were staged behind (ABI 79), in order, so a test reads which call each
+    /// payload landed behind.
+    staged_behind: BTreeMap<(u64, u64), Vec<u64>>,
     /// The last region id handed out.
     next_transfer_region: u64,
     /// The moves not yet collected, by (model raw, generation, ticket).
@@ -1312,6 +1315,7 @@ impl FixtureState {
             transfer_regions: BTreeMap::new(),
             lent_regions: BTreeMap::new(),
             staged_side_rows: BTreeMap::new(),
+            staged_behind: BTreeMap::new(),
             next_transfer_region: 0,
             transfers: BTreeMap::new(),
             import_chains: BTreeMap::new(),
@@ -8923,6 +8927,59 @@ extern "C" fn stage_side_rows(
     })
 }
 
+/// **ABI 79 `stage_side_rows_behind`**: the fixture runs a chained call at its enqueue, so nothing waits; it refuses a
+/// ticket that is no live chained call of the workspace, or a row of a slot that call does not step, and keeps the
+/// payload as `stage_side_rows` keeps it ([`staged_side_rows`]) with the ticket it landed behind ([`staged_behind`]).
+extern "C" fn stage_side_rows_behind(
+    workspace: *const SeatContextRepr,
+    ticket: u64,
+    rows: *const crate::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    ffi::guard(|| {
+        let function = GroupFunction::StageSideRowsBehind;
+        if let Some(status) = refuses(function) {
+            return status;
+        }
+        let workspace = match transfer_workspace_preamble(workspace, function) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        if workspace.slot != 0 {
+            return Status::INVALID;
+        }
+        let Ok(rows) = ffi::read_step_side_rows_within_call(rows) else {
+            return Status::INVALID;
+        };
+        let mut state = state();
+        let live = (workspace.workspace.0.raw, workspace.workspace.0.generation);
+        let call = state
+            .async_tickets
+            .iter()
+            .find(|(key, held)| key.2 == ticket && held.chained && held.workspace == live)
+            .map(|(_, held)| held.slots.clone());
+        let Some(slots) = call else {
+            return Status::INVALID;
+        };
+        if rows.keys().iter().any(|key| !slots.contains(&key.slot)) {
+            return Status::INVALID;
+        }
+        let model = (workspace.model.0.raw, workspace.model.0.generation);
+        state.staged_side_rows.insert(model, rows);
+        state.staged_behind.entry(model).or_default().push(ticket);
+        Status::OK
+    })
+}
+
+/// **The tickets model `model`'s side rows were staged behind on the fixture** (ABI 79), in order.
+#[must_use]
+pub fn staged_behind(model: ModelHandle) -> Vec<u64> {
+    state()
+        .staged_behind
+        .get(&(model.0.raw, model.0.generation))
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// **The side rows model `model` staged last on the fixture** (ABI 78), `None` before any.
 #[must_use]
 pub fn staged_side_rows(model: ModelHandle) -> Option<crate::plugin::repr::StepSideRows> {
@@ -8938,6 +8995,7 @@ pub fn step_side_rows_table() -> crate::plugin::api::StepSideRowsApi {
     crate::plugin::api::StepSideRowsApi {
         struct_size: std::mem::size_of::<crate::plugin::api::StepSideRowsApi>(),
         stage_side_rows: Some(stage_side_rows),
+        stage_side_rows_behind: Some(stage_side_rows_behind),
     }
 }
 

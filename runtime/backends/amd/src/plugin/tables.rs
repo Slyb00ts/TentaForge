@@ -1645,6 +1645,27 @@ extern "C" fn stage_side_rows(
     })
 }
 
+extern "C" fn stage_side_rows_behind(
+    seat: *const SeatContextRepr,
+    ticket: u64,
+    rows: *const tenta_device::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    core_ffi::guard(|| {
+        let seat = match model_in(seat) {
+            Ok(value) => value,
+            Err(status) => return status,
+        };
+        // SAFETY: reachable only inside the `stage_side_rows_behind` call the pointer arrived in; the reader checks the
+        // pointer, the word's own admission and every slice before it reads one
+        let Ok(rows) = (unsafe { tenta_device::plugin::ffi::read_step_side_rows(rows) }) else {
+            return Status::INVALID;
+        };
+        finish_unit(on_model(seat.model.0.raw, |backend| {
+            backend.stage_side_rows_behind(&seat, ticket, &rows)
+        }))
+    })
+}
+
 /// The step side rows group (ABI 78 group 50): a routed-stream model's n-gram rows of the next steps, read by the mixed
 /// engine's n-gram layer.
 #[must_use]
@@ -1652,6 +1673,8 @@ pub fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsApi {
     tenta_device::plugin::api::StepSideRowsApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
         stage_side_rows: Some(stage_side_rows),
+        // ABI 79: a side-reading model's chained pass waits on the card for the rows staged behind it
+        stage_side_rows_behind: Some(stage_side_rows_behind),
     }
 }
 
