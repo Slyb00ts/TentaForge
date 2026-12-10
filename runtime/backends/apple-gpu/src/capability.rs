@@ -388,6 +388,10 @@ pub fn apple_capabilities(facts: Option<&DeviceFacts>) -> DeviceCapabilities {
     // one call of the engine's prompt passes where the chunks are whole passes (Gemma 4's passes then run behind one
     // another on the device), else one chunk after another; bit for bit the chunks one a word either way.
     capabilities.prompt_chunk_run = capabilities.batched_prefill;
+    // ABI 78 group 50 (ADR-0013 amendment of 2026-12-08): the host's side rows of a step, the n-gram table's rows of a
+    // routed-stream model's next step word (schedule class 5, the Metal Stream program, TF-P02-140); every other model's
+    // engine refuses them, and the host stages them only for a model that reads them.
+    capabilities.step_side_rows = facts.unified_memory;
     // ABI 32/33 group 33 (ADR-0063): a flagged step, chunk or verify run answers the pick of its row
     // (`GreedyPickRepr::of_row`), computed on the device by `pick_rows_f32` in the pass's command
     // buffer on the dense and the hybrid engine, so the row never reaches the host (the Whisper

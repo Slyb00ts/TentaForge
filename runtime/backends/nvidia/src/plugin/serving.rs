@@ -3167,6 +3167,57 @@ impl<E: StepEngine> ServedModel<E> {
         Ok((self.seats.shared().landing_blocks() > 0).then_some("a-transfer-in-flight"))
     }
 
+    /// **Pushes the idle seats out for the blocks that keep `map` bytes of records off the top extents** (the shared
+    /// `SeatPool::push_out_idle_seats`, its job waited for): where the `kept` card blocks reach past the extents the budget
+    /// keeps once `map` is given back, every seat that holds no promise gives every block of a lane but its last, least
+    /// recently mapped first, for the seats of `writes` and those still staging their prompts, so the compaction that
+    /// follows gives the extents back. Nothing for a pool without extents or a store, or where the budget already holds
+    /// `map`; the reason where work on the card holds the blocks ([`Self::blocks_held_still`], nothing moved), and
+    /// `a-transfer-in-flight` where the job still lands.
+    ///
+    /// # Errors
+    /// A spill the device or the table refuses, or its landing's commit.
+    fn push_out_for_records(
+        &mut self,
+        map: u64,
+        kept: usize,
+        writes: &[(usize, usize)],
+    ) -> NvidiaResult<Option<&'static str>> {
+        let Some(extents) = self.seats.shared().extents else {
+            return Ok(None);
+        };
+        if self.seats.store_base().is_none()
+            || tenta_pool_runtime::budget_free(self.account()) >= map
+        {
+            return Ok(None);
+        }
+        tenta_pool_runtime::SeatPool::advance_spill_jobs(self)?;
+        let floor = {
+            let (pool, mut device) = tenta_pool_runtime::SpillHost::spill_parts(self);
+            let (arena, _, _) = tenta_pool_runtime::SpillDevice::split_mut(&mut device);
+            pool.give_floor(&*arena, map)
+        };
+        let Some(floor) = floor else {
+            return Ok(None);
+        };
+        let count = kept.saturating_sub(extents.limit(floor));
+        if count == 0 {
+            return Ok(None);
+        }
+        // a push-out moves nothing while work on the card holds the blocks: the reason is the answer, as the spill's
+        if let Some(why) = self.blocks_held_still() {
+            return Ok(Some(why));
+        }
+        let askers: Vec<usize> = writes
+            .iter()
+            .map(|&(seat, _)| seat)
+            .chain(self.staging_prompts.iter().copied())
+            .collect();
+        tenta_pool_runtime::SeatPool::push_out_idle_seats(self, &askers, count, true)?;
+        self.rename_spilled_blocks();
+        Ok((self.seats.shared().landing_blocks() > 0).then_some("a-transfer-in-flight"))
+    }
+
     /// [`Self::record_room`] keeping at least the extents `in_use` blocks need (the blocks that must stay on the card).
     fn record_room_beside(
         &mut self,
@@ -3347,7 +3398,8 @@ impl<E: StepEngine> ServedModel<E> {
             && (positions as usize).saturating_sub(self.seats.held(seat)) >= STAGED_PROMPT_ROWS
         {
             self.staging_prompts.insert(seat);
-            self.take_staging_windows(true)?;
+            let writes = [(seat, self.seats.held(seat))];
+            self.take_staging_windows(true, &writes, 0)?;
         }
         // streaming key/value rings a promise taken back (refused, or the warm-up's whole window given back) no longer needs go back to `P`
         let _ = self.drop_unused_rings();
@@ -10747,6 +10799,94 @@ mod tests {
         served.release_seat(0).expect("released");
         assert_eq!(served.reserve_seat(0, 2000).expect("asked").granted, 1);
         assert_eq!(windows(&served), (true, 2), "a new promise maps them again");
+    }
+
+    /// **A refused prompt word takes no staging windows; an admitted one takes those its reservation could not** (the
+    /// review of 164b75071, its Medium 1): seat 0 is promised past the card and its windows are given back as a reservation
+    /// that found no room leaves them. A batched prefill naming the seat twice, and a chunk run whose first chunk begins
+    /// away from where the seat stands, are refused with the windows still unmapped; the seat's next chunk maps them.
+    ///
+    /// **Mutation caught:** the windows taken before the word's admissions (a refused word mapped them).
+    #[test]
+    fn a_refused_prompt_word_takes_no_staging_windows() {
+        let (mut served, _ledger) = ring_served_with_store(2, 128, 256, 128, 1);
+        assert_eq!(served.reserve_seat(0, 2000).expect("asked").granted, 1);
+        assert_eq!(served.engine.staging_maps, 1);
+        served.engine.staging_mapped = false;
+        let twice = [chunk_of(0, true, 0, 32, 1), chunk_of(0, true, 32, 32, 2)];
+        let mut first = vec![0.0_f32; served.vocabulary];
+        let mut second = vec![0.0_f32; served.vocabulary];
+        assert!(
+            served
+                .prefill_rows(&twice, &mut [first.as_mut_slice(), second.as_mut_slice()])
+                .is_err(),
+            "a word naming the seat twice"
+        );
+        assert_eq!(
+            (served.engine.staging_mapped, served.engine.staging_maps),
+            (false, 1),
+            "a refused batched prefill took the windows"
+        );
+        let away = [chunk_of(0, false, 64, 32, 1), chunk_of(0, true, 96, 32, 2)];
+        let (completed, stopped) = served.prefill_chunk_run(&away, &mut [first.as_mut_slice()]);
+        assert_eq!(completed, 0);
+        assert!(stopped.is_some(), "a run away from the seat's position");
+        assert_eq!(
+            (served.engine.staging_mapped, served.engine.staging_maps),
+            (false, 1),
+            "a refused word took the windows"
+        );
+        served
+            .prefill_rows(&[chunk_of(0, true, 0, 32, 1)], &mut [first.as_mut_slice()])
+            .expect("seat 0's first chunk");
+        assert_eq!(
+            (served.engine.staging_mapped, served.engine.staging_maps),
+            (true, 2),
+            "the admitted chunk takes them"
+        );
+    }
+
+    /// **The staging windows' spill keeps the blocks a word writes from on the card** (the review of 164b75071, its Medium
+    /// 2): seat 0 holds eight blocks of a card of 16 beside a `P` of 12, and the windows' room is eight blocks the budget
+    /// does not hold: the road spills four of the seat's blocks below its keep tail and maps them. Asked for a word that
+    /// writes from block 2, the spill takes nothing from there on: blocks 0 and 1 cannot make the room, so nothing moves
+    /// and the windows wait.
+    ///
+    /// **Mutation caught:** the word's write position not passed to the spill (blocks 2 and 3 spilled from under it).
+    #[test]
+    fn the_staging_windows_spill_keeps_the_blocks_a_word_writes_from() {
+        let ledger = tenta_cache::device_ledger::DeviceLedger::new();
+        let block = served_with_blocks(2, 16, 16, 32).seats().block_bytes();
+        let rule = crate::plugin::seats::SpillRule {
+            keep: 2,
+            quantum: 1,
+        };
+        for (from, spilled) in [(128, vec![0, 1, 2, 3]), (32, Vec::new())] {
+            let mut served =
+                served_with_store_on_one_budget(&ledger, (2, 16, 32), 12 * block, (32, rule));
+            served.engine.ring_bytes = 0;
+            let row = served.row_bytes();
+            assert_eq!(served.reserve_seat(0, 8 * 16).expect("asked").granted, 1);
+            served
+                .execute_payload(true, &payload(0, 0, &tokens(128)), row)
+                .expect("seat 0's prompt");
+            served.engine.staging_bytes = 8 * block;
+            let base = served.seats().store_base().expect("a store");
+            served
+                .take_staging_windows(false, &[(0, from)], 0)
+                .expect("the windows' road");
+            let stored: Vec<usize> = served
+                .seats()
+                .blocks_of(0, 8)
+                .expect("blocks")
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| **block >= base)
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(stored, spilled, "a word writing from {from}");
+            assert_eq!(served.engine.staging_mapped, from == 128);
+        }
     }
 
     /// **A seat promised past the card after an attached prefix maps the staging windows, and a short turn maps none**

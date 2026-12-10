@@ -3347,6 +3347,8 @@ mod gemma4_block;
 mod gemma4_engine;
 #[path = "gemma4_product_tests.rs"]
 mod gemma4_product;
+#[path = "stream_engine_tests.rs"]
+mod stream_engine;
 
 #[path = "interleave_tests.rs"]
 mod interleave;

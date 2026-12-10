@@ -938,7 +938,7 @@ impl SeatPool {
         seats: &[(usize, usize)],
         count: usize,
     ) -> Result<(), H::Error> {
-        let stored_first = {
+        let stored_first = 'stored: {
             let (pool, mut device) = host.spill_parts();
             let count = count.min(pool.store_room());
             if count == 0 {
@@ -951,7 +951,7 @@ impl SeatPool {
             // a card whose transfer queue was lost uncertainly moves no block (A1 review M1)
             device.queue_mut().order_before_block_moves(&[])?;
             // the blocks a write-through copied go first, with no copy
-            let written = pool.commit_landed_copies(&mut device, seats, count)?;
+            let (written, written_first) = pool.commit_landed_copies(&mut device, seats, count)?;
             let spilled = if written < count {
                 pool.table
                     .spill_in_order(seats, count - written)
@@ -959,8 +959,9 @@ impl SeatPool {
             } else {
                 Vec::new()
             };
+            // every block from a landed copy: the store's first blocks are named all the same
             if spilled.is_empty() {
-                return Ok(());
+                break 'stored written_first.filter(|_| first);
             }
             let moves: Vec<(u32, u32)> = spilled
                 .iter()
@@ -1003,7 +1004,7 @@ impl SeatPool {
             }
             pool.kv_use.spilled += moves.len() as u64;
             first
-                .then(|| spilled.first().map(|(row, _)| row.region()))
+                .then(|| written_first.or_else(|| spilled.first().map(|(row, _)| row.region())))
                 .flatten()
         };
         if let Some(region) = stored_first {

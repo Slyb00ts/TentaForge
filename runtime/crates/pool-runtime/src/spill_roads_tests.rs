@@ -1890,3 +1890,300 @@ fn spill_roads_a_fill_takes_the_room_of_written_through_handles() {
     assert_eq!(whole(&mut host).take_renamed().len(), 4);
     assert_eq!(host.pool.spill_jobs.get(0).map(SpillJob::blocks), Some(4));
 }
+
+/// **A promised seat's fill short of card blocks pushes the idle seats out** (the 3090's 120K after a burst of 32
+/// clients, 2026-12-10: every idle lane below its keep tail, so no spill order's class held a block): seat 0 is promised
+/// with two blocks in the store and two card blocks free, below the high mark of four, and seats 1 to 3 are idle, four
+/// blocks each. The fill asks the four it lacks of the idle seats, least recently mapped first, each down to its last
+/// block (seat 1's three, then one of seat 2's), as one push-out job; once it lands, the next fill brings seat 0's two
+/// blocks back.
+///
+/// **Mutation caught:** no push-out (nothing fills: seat 0's two blocks stay in the store), the idle seats' keep tail
+/// kept (their two blocks below it give two, not four), or a seat's last block pushed out.
+#[test]
+fn spill_roads_a_fill_short_of_room_pushes_the_idle_seats_out() {
+    let mut host = host([4, 4, 4, 4], Some(SpillRoad::CopyQueueJobs));
+    assert_eq!(start(&mut host, &[(0, 2)], 2), Ok(2));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(host.pool.table.free_blocks(), 2);
+    host.pool.granted[0] = 64;
+    host.pool.kv_use.stamp(0);
+    SeatPool::fill_ahead(&mut host).expect("pushed out");
+    assert_eq!(
+        host.pool
+            .spill_jobs
+            .get(0)
+            .map(|job| (job.cause(), job.blocks())),
+        Some((SpillCause::PushOut, 4))
+    );
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        (1..4)
+            .map(|seat| store_blocks(&host, seat))
+            .collect::<Vec<_>>(),
+        [3, 1, 0],
+        "each idle seat keeps its last block, the least recently mapped first"
+    );
+    SeatPool::fill_ahead(&mut host).expect("filled");
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(store_blocks(&host, 0), 0, "seat 0's blocks came back");
+}
+
+/// **A seat pushed out for a promised seat is not filled back while that seat stands** (the push-out's guard): seat 1
+/// gives three blocks for seat 0's fill, then a request comes back to it (promised, the most recently mapped). The fill
+/// takes seat 0's two blocks and none of seat 1's, and no push-out takes a promised seat's blocks: the two do not take
+/// the room from each other in turn. Once seat 0's promise ends, seat 1 fills as any promised seat (seat 0, idle now,
+/// pushed out for it).
+///
+/// **Mutation caught:** the guard left out (seat 1, the most recently mapped, takes the two free blocks and seat 0's
+/// stay in the store), or the ledger never forgotten (seat 1's three blocks stay in the store).
+#[test]
+fn spill_roads_a_pushed_out_seat_waits_for_the_seat_it_gave_way_to() {
+    let mut host = host([4, 4, 4, 4], Some(SpillRoad::CopyQueueJobs));
+    assert_eq!(start(&mut host, &[(0, 2)], 2), Ok(2));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    host.pool.granted[0] = 64;
+    host.pool.kv_use.stamp(0);
+    SeatPool::fill_ahead(&mut host).expect("pushed out");
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(store_blocks(&host, 1), 3);
+    host.pool.granted[1] = 64;
+    host.pool.kv_use.stamp(1);
+    SeatPool::fill_ahead(&mut host).expect("filled");
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        (
+            store_blocks(&host, 0),
+            store_blocks(&host, 1),
+            host.pool.table.card_blocks_in_tail(0, 4).expect("seat 0"),
+        ),
+        (0, 3, 4),
+        "seat 0 filled, seat 1 kept below the card, seat 0's blocks never pushed out"
+    );
+    // seat 0's request ends: it is idle, and gives way to seat 1's fill in turn
+    host.pool.granted[0] = 0;
+    for _ in 0..2 {
+        SeatPool::fill_ahead(&mut host).expect("pushed out, then filled");
+        land(&mut host);
+        SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    }
+    assert!(!host.pool.pushed_for_a_standing_seat(1));
+    assert_eq!(
+        store_blocks(&host, 1),
+        0,
+        "seat 1 fills once seat 0's promise ended"
+    );
+}
+
+/// **A push-out asks no more than the fill could take once it landed** (the review of 44aab14f8, its Medium 3): seat 0 is
+/// promised and decodes with two blocks in the store, seat 2 is promised four blocks it does not map yet (the card's side
+/// of the promises, which every fill leaves), seats 1 and 3 are idle with four card blocks each. Two blocks are free:
+/// with the six the idle seats could give, past the high mark (4) and seat 2's four, the fill could take none, so nothing
+/// is pushed out. With seat 2's promise ended the same ask pushes the idle seats out, and the fill waits for the push-out
+/// to land (its Medium 4): no fill job starts beside it, although two free blocks past the high mark would take two of
+/// seat 0's four stored blocks at once.
+///
+/// **Mutation caught:** the ask left uncapped (the idle seats pushed out for room no fill takes), or the fill started in
+/// the call that started the push-out.
+#[test]
+fn spill_roads_a_push_out_asks_only_the_room_a_fill_takes() {
+    let mut host = host([4, 4, 4, 4], Some(SpillRoad::CopyQueueJobs));
+    assert_eq!(start(&mut host, &[(0, 2)], 2), Ok(2));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(host.pool.table.free_blocks(), 2);
+    whole(&mut host)
+        .reserve(2, 8 * 16)
+        .expect("seat 2's promise");
+    host.pool.granted[0] = 64;
+    host.pool.granted[2] = 8 * 16;
+    host.pool.kv_use.stamp(0);
+    SeatPool::fill_ahead(&mut host).expect("nothing to push out");
+    assert!(
+        host.pool.spill_jobs.is_empty(),
+        "no push-out for room the fill leaves seat 2"
+    );
+    assert_eq!(
+        host.pool.table.card_blocks_in_tail(1, 4).expect("seat 1"),
+        4
+    );
+    // seat 2's promise ends: the fill could take seat 0's two blocks once the idle seats gave way, so they are pushed out
+    whole(&mut host)
+        .reserve(2, 4 * 16)
+        .expect("seat 2's promise ended");
+    host.pool.granted[2] = 0;
+    SeatPool::fill_ahead(&mut host).expect("pushed out");
+    assert_eq!(
+        host.pool.spill_jobs.get(0).map(SpillJob::cause),
+        Some(SpillCause::PushOut)
+    );
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    SeatPool::fill_ahead(&mut host).expect("filled");
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(store_blocks(&host, 0), 0, "seat 0 filled back");
+
+    // six blocks free, seat 0's four in the store: the push-out's job starts alone, the fill at the next settle
+    let mut host = self::host([4, 4, 4, 4], Some(SpillRoad::CopyQueueJobs));
+    assert_eq!(start(&mut host, &[(0, 4), (3, 2)], 6), Ok(6));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    host.pool.granted[0] = 64;
+    host.pool.kv_use.stamp(0);
+    SeatPool::fill_ahead(&mut host).expect("pushed out");
+    assert_eq!(
+        host.pool
+            .spill_jobs
+            .iter()
+            .map(SpillJob::cause)
+            .collect::<Vec<_>>(),
+        vec![SpillCause::PushOut],
+        "the fill waits for the push-out"
+    );
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    SeatPool::fill_ahead(&mut host).expect("filled");
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(store_blocks(&host, 0), 0, "seat 0 filled back");
+}
+
+/// **A push-out marks the seats that gave blocks, no other** (the review of 44aab14f8, its Medium 2), and the ledger
+/// forgets a seat's entries where its promise changes or it is released, and its settled askers before any early return
+/// of the fill (its Medium 1): seat 1's blocks are all a cached prefix's too, so it gives nothing and is not marked, seat
+/// 2 gives and is.
+///
+/// **Mutation caught:** every seat the plan reaches marked (seat 1 waits for seat 0 though it gave nothing), an asker's or
+/// a released seat's entry kept, or the settled askers forgotten only past the fill's early returns.
+#[test]
+fn spill_roads_a_push_out_marks_the_seats_that_gave() {
+    let mut host = host([4, 4, 4, 0], Some(SpillRoad::CopyQueueJobs));
+    let _handle = whole(&mut host).share(1, 4).expect("a handle over seat 1");
+    for seat in [2, 1, 0] {
+        host.pool.kv_use.stamp(seat);
+    }
+    host.pool.granted[0] = 64;
+    assert_eq!(
+        SeatPool::push_out_idle_seats(&mut host, &[0], 4, false),
+        Ok(3)
+    );
+    assert_eq!(host.pool.pushed_out[1], None, "seat 1 gave nothing");
+    assert_eq!(host.pool.pushed_out[2], Some(0), "seat 2 gave three blocks");
+    // an asker's entries go where its promise changes, a released seat's own entries with it
+    host.pool.pushed_out[3] = Some(1);
+    host.pool.forget_push_outs_of(0, false);
+    assert_eq!(host.pool.pushed_out, vec![None, None, None, Some(1)]);
+    host.pool.forget_push_outs_of(3, true);
+    assert_eq!(host.pool.pushed_out, vec![None; 4]);
+    // the fill forgets a settled asker even where it returns at once (a job in flight)
+    host.pool.pushed_out[2] = Some(0);
+    host.pool.granted[0] = 0;
+    assert!(!host.pool.spill_jobs.is_empty());
+    SeatPool::fill_ahead(&mut host).expect("nothing beside the job");
+    assert_eq!(host.pool.pushed_out[2], None);
+}
+
+/// **An ask splits no more copies off a write-through than it asks** (the review of d578e0aa9, its Medium 2): a handle's
+/// four blocks are written through, and the room road asks two of them. Two copies leave at the landing, the other two
+/// land as copies beside their card blocks.
+///
+/// **Mutation caught:** every asked copy split (four leaving and four card blocks freed for an ask of two).
+#[test]
+fn spill_roads_an_ask_splits_no_more_copies_than_it_asks() {
+    let mut host = host_over(256, 16, 48, [4, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    let handle = {
+        let table = whole(&mut host);
+        table.spill_frozen_blocks();
+        let handle = table.share(0, 4).expect("a handle");
+        assert!(table.release(0).expect("released"));
+        handle
+    };
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_write_through(&mut device, &handle, 0), Ok(4));
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_prefix_spill(&mut device, &handle, 2), Ok(2));
+    assert_eq!(host.pool.leaving_blocks(), 2);
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        (
+            host.pool.table.free_blocks(),
+            host.pool.table.store_held(),
+            host.pool.table.mirrored_slots()
+        ),
+        (14, 2, 2)
+    );
+}
+
+/// **A second handle's ask takes its copies off a write-through an earlier ask made a prefix spill** (the review of
+/// 164b75071, its Medium 4): one write-through copies two cached handles' blocks; the first handle's ask makes its four
+/// copies the job's spill, the second's rides it as copies. The second's ask then splits its four off the riding copies
+/// as well, leaving at the landing, and the commit frees all eight card blocks.
+///
+/// **Mutation caught:** a job made a prefix spill passed over (the second's ask answers nothing: its blocks are copies in
+/// flight, which its own plan passes over, and they stay on the card).
+#[test]
+fn spill_roads_a_second_ask_takes_its_copies_off_a_converted_write_through() {
+    let mut host = host_over(256, 16, 48, [4, 4, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    let (first, second) = {
+        let table = whole(&mut host);
+        table.spill_frozen_blocks();
+        let first = table.share(0, 4).expect("a handle");
+        let second = table.share(1, 4).expect("a handle");
+        assert!(table.release(0).expect("released"));
+        assert!(table.release(1).expect("released"));
+        (first, second)
+    };
+    let both: Vec<u32> = first.iter().chain(&second).copied().collect();
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_write_through(&mut device, &both, 0), Ok(8));
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_prefix_spill(&mut device, &first, 4), Ok(4));
+    assert_eq!(host.pool.leaving_blocks(), 4);
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_prefix_spill(&mut device, &second, 4), Ok(4));
+    assert_eq!(host.pool.leaving_blocks(), 8);
+    assert_eq!(host.pool.spill_jobs.len(), 1, "no second job");
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("committed");
+    assert_eq!(
+        (
+            host.pool.leaving_blocks(),
+            host.pool.table.free_blocks(),
+            host.pool.table.store_held(),
+            host.pool.table.mirrored_slots()
+        ),
+        (0, 16, 8, 0)
+    );
+}
+
+/// **A seat's spill whose every block comes from landed copies names the store's first blocks** (the review of
+/// 164b75071, its Medium 5: the `streaming=on` line was lost): seat 0's four blocks written through, an empty store, and
+/// a synchronous spill of the seat that commits the four copies and copies nothing names seat 0 once.
+///
+/// **Mutation caught:** the spill returning before it names the seat where nothing was copied.
+#[test]
+fn spill_roads_a_spill_of_landed_copies_names_the_first_stored_seat() {
+    let mut host = host_over(256, 16, 48, [4, 0, 0, 0], Some(SpillRoad::CopyQueueJobs));
+    let handle = {
+        let table = whole(&mut host);
+        table.spill_frozen_blocks();
+        table.share(0, 4).expect("a handle")
+    };
+    let (pool, mut device) = host.spill_parts();
+    assert_eq!(pool.start_write_through(&mut device, &handle, 0), Ok(4));
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("landed");
+    assert_eq!(host.pool.table.store_held(), 0, "an empty store");
+    SeatPool::spill_seats(&mut host, &[(0, 4)], 4).expect("spilled");
+    assert!(host.compute.copies.is_empty(), "no copy");
+    assert_eq!(store_blocks(&host, 0), 4);
+    assert_eq!(host.stored, [0], "the first stored seat named");
+}

@@ -1,10 +1,11 @@
 // =============================================================================
 // File: stream.metal
 // Description: The Metal Stream program's own kernels for schedule class 5 (profile `qwen4-exp`, Qwen4-35B-A3B;
-//              TF-P02-140 phase 3, slice 3): the gated residual (the stream's grouped norm, its write fused into the
-//              next read's norm, the low-rank mix's scalars and the mixed read) and the routed block (the router rule
+//              TF-P02-140 phase 3, slices 3 and 4): the gated residual (the stream's grouped norm, its write fused into
+//              the next read's norm, the low-rank mix's scalars and the mixed read), the routed block (the router rule
 //              with the shared expert's gate, the slot order and work list, the grouped gate/up and down expert
-//              products over each expert's own plane, and the combine).
+//              products over each expert's own plane, and the combine), the QSA indexer (prep, ring, scores, the
+//              selection), the attention over the selected blocks, and the n-gram layer (gate, convolution, history).
 // Example: compiled at run time after kernels.metal by StreamKernels::compile (its block decoders are read here)
 // =============================================================================
 // Every kernel assumes 32-lane SIMD groups. Each body opens with `#pragma clang fp contract(off)`: every product and
@@ -557,4 +558,655 @@ kernel void stream_combine_f32(device const float *outputs [[buffer(0)]],
     }
     float shared_term = gates[row] * shared[index];
     combined[index] = sum + shared_term;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A pass's rows, as the indexer, the masked attention and the n-gram layer read them (slice 4): five words a row,
+// `[position, first row, last row, record, table]`. A seat's rows in a pass are consecutive rows at consecutive
+// positions; `first row` and `last row` are the pass rows of its first and last, `record` its seat's record (the
+// indexer's ring and the n-gram history are records `record`) and `table` the word of its block table's first entry.
+// ---------------------------------------------------------------------------------------------
+
+constant uint STREAM_ROW_WORDS = 5;
+// Positions of a pool block (the host's `METAL_BLOCK_POSITIONS`).
+constant uint STREAM_POOL_POSITIONS = 16;
+
+struct StreamRow {
+    uint position;
+    uint first_row;
+    uint last_row;
+    uint record;
+    uint table;
+};
+
+inline StreamRow stream_row(device const uint *rows, uint row) {
+    device const uint *w = rows + ulong(row) * STREAM_ROW_WORDS;
+    StreamRow r;
+    r.position = w[0];
+    r.first_row = w[1];
+    r.last_row = w[2];
+    r.record = w[3];
+    r.table = w[4];
+    return r;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The QSA indexer (ADR-0068 §9; `tenta_schedule::qsa`, the oracle's `SparseAttention::select`): four index heads of 128
+// and a raw key of 128 a token, blocks of four positions, a budget of 512 blocks.
+//
+// - `stream_qsa_prep_f32` (a row a threadgroup of 128, an element a thread): each query head normed
+//   (`(x * inverse) * gain`, the squares' sum each SIMD group's `simd_sum`, the four added in ascending order from +0)
+//   and turned by the host's angles at the row's position (`low c - high s`, `high c + low s`, each product rounded
+//   apart); where the row closes its block (`(p + 1) % 4 == 0`) the block's four raw keys added from +0 in position
+//   order (from the pass where they are its rows, else from the seat's ring), times 0.25, normed, turned by the angles
+//   of the block's first position and stored in half: the block key of block `b` is slot `b % 4` of pool block
+//   `table[p / 16]` of the index lane (`half[pool blocks][4][128]`).
+// - `stream_qsa_ring_f32`: the raw keys of the rows in a seat's open block at the pass's end, into its ring
+//   (`f32[records][ring_stride]`, slot `q % 4`), after the prep (which reads the ring the pass found).
+// - `stream_qsa_scores_f32`: `tenta_schedule::qsa::score` bit for bit, every complete block of every row: four fused
+//   multiply-add chains over the 128 elements ascending from +0 (the key's half widened exactly), then `max(d, 0)`
+//   added in head order from +0; unscaled, as AMD's (a positive scale moves no rank but by rounding).
+// - `stream_qsa_select_u32`: `tenta_schedule::qsa::select_words` bit for bit, in integers: the 512th largest
+//   `ordered` score found eight bits at a time (a histogram a byte, counted by integer atomics), every block above it
+//   taken, the ties at it taken from the lowest block, and the open block; a row with no more complete blocks than the
+//   budget takes every block it sees.
+//
+// A row's outputs are functions of its own position, its own inputs and its seat's keys alone.
+// ---------------------------------------------------------------------------------------------
+
+constant uint QSA_HEADS = 4;
+constant uint QSA_WIDTH = 128;
+constant uint QSA_PAIRS = 32;
+constant uint QSA_BLOCK = 4;
+constant uint QSA_BUDGET = 512;
+constant uint QSA_KEYS_PER_POOL_BLOCK = STREAM_POOL_POSITIONS / QSA_BLOCK;
+constant uint QSA_SCORE_THREADS = 256;
+constant uint QSA_SELECT_THREADS = 256;
+
+struct QsaPrepParams {
+    uint rows;
+    // Values between two rows of the index product's output (its query heads, then its raw key).
+    uint projected_stride;
+    float epsilon;
+    // Values between two records' rings.
+    uint ring_stride;
+};
+
+// The sum of every thread's `partial` over the prep's 128 threads: each SIMD group's `simd_sum`, the four added in
+// ascending order from +0. Waits for every reader of `sums` first, so it may be called again.
+inline float qsa_total(float partial, threadgroup float *sums, uint lane, uint simd_group) {
+    #pragma clang fp contract(off)
+    float group_total = simd_sum(partial);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        sums[simd_group] = group_total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint g = 0; g < QSA_WIDTH / 32; ++g) {
+        total += sums[g];
+    }
+    return total;
+}
+
+inline float qsa_norm(float x, float gain, float epsilon, threadgroup float *sums, uint lane, uint simd_group) {
+    #pragma clang fp contract(off)
+    float square = x * x;
+    float total = qsa_total(square, sums, lane, simd_group);
+    float inverse = 1.0f / sqrt(total / float(QSA_WIDTH) + epsilon);
+    return (x * inverse) * gain;
+}
+
+// Element `t` of a head turned by `angles` (32 cosines, then 32 sines): pair `i < 32` is `i` with `i + 32`, the
+// elements from 64 on pass unturned.
+inline float qsa_rotate(float value, uint t, device const float *angles, threadgroup float *slab) {
+    #pragma clang fp contract(off)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    slab[t] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < QSA_PAIRS) {
+        float c = angles[t];
+        float s = angles[QSA_PAIRS + t];
+        float a = slab[t] * c;
+        float b = slab[t + QSA_PAIRS] * s;
+        return a - b;
+    }
+    if (t < 2 * QSA_PAIRS) {
+        uint i = t - QSA_PAIRS;
+        float c = angles[i];
+        float s = angles[QSA_PAIRS + i];
+        float a = slab[t] * c;
+        float b = slab[i] * s;
+        return a + b;
+    }
+    return value;
+}
+
+// `turns`: four times 32 values a row, the cosines and sines at the row's position, then at its block's first.
+kernel void stream_qsa_prep_f32(device const float *projected [[buffer(0)]],
+                                device const uint *rows [[buffer(1)]],
+                                device const float *turns [[buffer(2)]],
+                                device const float *query_gain [[buffer(3)]],
+                                device const float *key_gain [[buffer(4)]],
+                                device const float *ring [[buffer(5)]],
+                                device const uint *table [[buffer(6)]],
+                                device float *queries [[buffer(7)]],
+                                device half *index_keys [[buffer(8)]],
+                                constant QsaPrepParams &params [[buffer(9)]],
+                                uint row [[threadgroup_position_in_grid]],
+                                uint t [[thread_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float sums[QSA_WIDTH / 32];
+    threadgroup float slab[QSA_WIDTH];
+    StreamRow r = stream_row(rows, row);
+    device const float *angles = turns + ulong(row) * 4 * QSA_PAIRS;
+    device const float *input = projected + ulong(row) * params.projected_stride;
+    for (uint h = 0; h < QSA_HEADS; ++h) {
+        float n = qsa_norm(input[h * QSA_WIDTH + t], query_gain[t], params.epsilon, sums, lane, simd_group);
+        queries[(ulong(row) * QSA_HEADS + h) * QSA_WIDTH + t] = qsa_rotate(n, t, angles, slab);
+    }
+    if ((r.position + 1) % QSA_BLOCK != 0) {
+        return;
+    }
+    uint block_first = r.position + 1 - QSA_BLOCK;
+    uint seat_first = r.position - (row - r.first_row);
+    float sum = 0.0f;
+    for (uint i = 0; i < QSA_BLOCK; ++i) {
+        uint q = block_first + i;
+        float value = q >= seat_first
+            ? projected[ulong(r.first_row + (q - seat_first)) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t]
+            : ring[ulong(r.record) * params.ring_stride + (q % QSA_BLOCK) * QSA_WIDTH + t];
+        sum = sum + value;
+    }
+    float pooled = sum * 0.25f;
+    float n = qsa_norm(pooled, key_gain[t], params.epsilon, sums, lane, simd_group);
+    float key = qsa_rotate(n, t, angles + 2 * QSA_PAIRS, slab);
+    uint block = r.position / QSA_BLOCK;
+    uint entry = table[r.table + r.position / STREAM_POOL_POSITIONS];
+    index_keys[(ulong(entry) * QSA_KEYS_PER_POOL_BLOCK + block % QSA_KEYS_PER_POOL_BLOCK) * QSA_WIDTH + t] = half(key);
+}
+
+struct QsaRingParams {
+    uint rows;
+    uint projected_stride;
+    uint ring_stride;
+};
+
+// A thread an element of a row: the raw key of a row whose block is still open at its seat's last row of the pass.
+kernel void stream_qsa_ring_f32(device const float *projected [[buffer(0)]],
+                                device const uint *rows [[buffer(1)]],
+                                device float *ring [[buffer(2)]],
+                                constant QsaRingParams &params [[buffer(3)]],
+                                uint index [[thread_position_in_grid]]) {
+    if (index >= params.rows * QSA_WIDTH) {
+        return;
+    }
+    uint row = index / QSA_WIDTH;
+    uint t = index % QSA_WIDTH;
+    StreamRow r = stream_row(rows, row);
+    uint last = r.position + (r.last_row - row);
+    if ((last + 1) % QSA_BLOCK == 0 || r.position / QSA_BLOCK != last / QSA_BLOCK) {
+        return;
+    }
+    ring[ulong(r.record) * params.ring_stride + (r.position % QSA_BLOCK) * QSA_WIDTH + t] =
+        projected[ulong(row) * params.projected_stride + QSA_HEADS * QSA_WIDTH + t];
+}
+
+struct QsaScoreParams {
+    uint rows;
+    // Scores between two rows.
+    uint score_stride;
+};
+
+// Threadgroup (blocks of 256, row): the row's turned queries in threadgroup memory, a complete block a thread.
+kernel void stream_qsa_scores_f32(device const float *queries [[buffer(0)]],
+                                  device const half *index_keys [[buffer(1)]],
+                                  device const uint *table [[buffer(2)]],
+                                  device const uint *rows [[buffer(3)]],
+                                  device float *scores [[buffer(4)]],
+                                  constant QsaScoreParams &params [[buffer(5)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint t [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float q[QSA_HEADS * QSA_WIDTH];
+    uint row = group.y;
+    StreamRow r = stream_row(rows, row);
+    uint visible = (r.position + 1) / QSA_BLOCK;
+    for (uint i = t; i < QSA_HEADS * QSA_WIDTH; i += QSA_SCORE_THREADS) {
+        q[i] = queries[ulong(row) * QSA_HEADS * QSA_WIDTH + i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint block = group.x * QSA_SCORE_THREADS + t;
+    if (block >= visible || block >= params.score_stride) {
+        return;
+    }
+    uint entry = table[r.table + block / QSA_KEYS_PER_POOL_BLOCK];
+    device const half *key = index_keys
+        + (ulong(entry) * QSA_KEYS_PER_POOL_BLOCK + block % QSA_KEYS_PER_POOL_BLOCK) * QSA_WIDTH;
+    float d[QSA_HEADS] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint k = 0; k < QSA_WIDTH; ++k) {
+        float value = float(key[k]);
+        for (uint h = 0; h < QSA_HEADS; ++h) {
+            d[h] = fma(q[h * QSA_WIDTH + k], value, d[h]);
+        }
+    }
+    float score = 0.0f;
+    for (uint h = 0; h < QSA_HEADS; ++h) {
+        score = score + max(d[h], 0.0f);
+    }
+    scores[ulong(row) * params.score_stride + block] = score;
+}
+
+// `tenta_schedule::qsa::ordered`: a larger key first, every NaN zero (below -inf).
+inline uint qsa_ordered(float score) {
+    if (isnan(score)) {
+        return 0u;
+    }
+    uint bits = as_type<uint>(score);
+    return (bits & 0x80000000u) == 0u ? (bits | 0x80000000u) : ~bits;
+}
+
+// The bits of word `w` below block `blocks`.
+inline uint qsa_word_below(uint w, uint blocks) {
+    if ((w + 1) * 32 <= blocks) {
+        return 0xFFFFFFFFu;
+    }
+    if (w * 32 < blocks) {
+        return (1u << (blocks - w * 32)) - 1u;
+    }
+    return 0u;
+}
+
+struct QsaSelectParams {
+    uint rows;
+    uint score_stride;
+    // Mask words between two rows (at least `mask_words(attended_blocks(p))` for every row's `p`).
+    uint mask_stride;
+};
+
+// A row a threadgroup of 256.
+kernel void stream_qsa_select_u32(device const float *scores [[buffer(0)]],
+                                  device const uint *rows [[buffer(1)]],
+                                  device uint *mask [[buffer(2)]],
+                                  constant QsaSelectParams &params [[buffer(3)]],
+                                  uint row [[threadgroup_position_in_grid]],
+                                  uint t [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint histogram[256];
+    threadgroup uint counts[QSA_SELECT_THREADS];
+    threadgroup uint chosen[2];
+    StreamRow r = stream_row(rows, row);
+    uint visible = (r.position + 1) / QSA_BLOCK;
+    uint attended = r.position / QSA_BLOCK + 1;
+    uint words = (attended + 31) / 32;
+    device const float *row_scores = scores + ulong(row) * params.score_stride;
+    device uint *out = mask + ulong(row) * params.mask_stride;
+    if (visible <= QSA_BUDGET) {
+        for (uint w = t; w < params.mask_stride; w += QSA_SELECT_THREADS) {
+            out[w] = qsa_word_below(w, attended);
+        }
+        return;
+    }
+    // the threshold: the largest key with at least the budget's keys at or above it, a byte at a time from the top
+    uint prefix = 0u;
+    uint prefix_mask = 0u;
+    uint remaining = QSA_BUDGET;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint i = t; i < 256; i += QSA_SELECT_THREADS) {
+            atomic_store_explicit(&histogram[i], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = t; j < visible; j += QSA_SELECT_THREADS) {
+            uint key = qsa_ordered(row_scores[j]);
+            if ((key & prefix_mask) == prefix) {
+                atomic_fetch_add_explicit(&histogram[(key >> uint(shift)) & 255u], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            uint above = 0u;
+            for (int digit = 255; digit >= 0; --digit) {
+                uint count = atomic_load_explicit(&histogram[digit], memory_order_relaxed);
+                if (above + count >= remaining) {
+                    chosen[0] = uint(digit);
+                    chosen[1] = remaining - above;
+                    break;
+                }
+                above += count;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= chosen[0] << uint(shift);
+        prefix_mask |= 255u << uint(shift);
+        remaining = chosen[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // every key above the threshold, the `remaining` ties at it from the lowest block, the open block
+    uint carry = 0u;
+    for (uint base = 0; base < words; base += QSA_SELECT_THREADS) {
+        uint w = base + t;
+        uint bits = 0u;
+        uint ties = 0u;
+        if (w < words) {
+            for (uint i = 0; i < 32; ++i) {
+                uint j = w * 32 + i;
+                if (j < visible) {
+                    uint key = qsa_ordered(row_scores[j]);
+                    if (key > prefix) {
+                        bits |= 1u << i;
+                    } else if (key == prefix) {
+                        ties |= 1u << i;
+                    }
+                } else if (j < attended) {
+                    bits |= 1u << i;
+                }
+            }
+        }
+        counts[t] = popcount(ties);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t == 0) {
+            uint running = carry;
+            for (uint i = 0; i < QSA_SELECT_THREADS; ++i) {
+                uint count = counts[i];
+                counts[i] = running;
+                running += count;
+            }
+            chosen[0] = running;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint before = counts[t];
+        carry = chosen[0];
+        if (w < words) {
+            uint take = remaining > before ? min(remaining - before, uint(popcount(ties))) : 0u;
+            for (uint i = 0; i < take; ++i) {
+                uint lowest = ties & (~ties + 1u);
+                bits |= lowest;
+                ties ^= lowest;
+            }
+            out[w] = bits;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint w = words + t; w < params.mask_stride; w += QSA_SELECT_THREADS) {
+        out[w] = 0u;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The attention over the selected blocks (the oracle's `attend`, before the output gate, which `sigmoid_gate_f32` of
+// the kernel set multiplies after): threadgroup (query head, row) of eight SIMD groups; SIMD group `g` walks the
+// blocks `g, g + 8, ...` up to the row's open block whose bit of the row's mask is set, each block's positions up to
+// the row's own in ascending order, with a running maximum and sum; the eight are combined in ascending group order.
+// The keys and values are the paged half cache of `kv_append_paged_f16` (position `q` at row `table[q / 16] * 16 +
+// q % 16` of `kv_heads * width` halves). A row's order is a function of its position and its mask alone; an
+// every-ones mask is the dense attention.
+// ---------------------------------------------------------------------------------------------
+
+constant uint MASKED_SIMD_GROUPS = 8;
+constant uint MASKED_MOST_WIDTH = 256;
+
+struct MaskedAttentionParams {
+    uint rows;
+    uint query_heads;
+    uint kv_heads;
+    uint width;
+    float scale;
+    uint mask_stride;
+};
+
+kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
+                                        device const half *keys [[buffer(1)]],
+                                        device const half *values [[buffer(2)]],
+                                        device float *output [[buffer(3)]],
+                                        device const uint *table [[buffer(4)]],
+                                        device const uint *rows [[buffer(5)]],
+                                        device const uint *mask [[buffer(6)]],
+                                        constant MaskedAttentionParams &params [[buffer(7)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float partial_sums[MASKED_SIMD_GROUPS * MASKED_MOST_WIDTH];
+    threadgroup float partial_maxima[MASKED_SIMD_GROUPS];
+    threadgroup float partial_denominators[MASKED_SIMD_GROUPS];
+    uint head = group.x;
+    uint row = group.y;
+    StreamRow r = stream_row(rows, row);
+    uint width = params.width;
+    uint per_lane = (width + 31) / 32;
+    uint kv_head = head / (params.query_heads / params.kv_heads);
+    ulong row_elements = ulong(params.kv_heads) * width;
+    device const float *q = query + (ulong(row) * params.query_heads + head) * width;
+    device const uint *row_mask = mask + ulong(row) * params.mask_stride;
+    float q_lane[MASKED_MOST_WIDTH / 32];
+    float accumulated[MASKED_MOST_WIDTH / 32];
+    for (uint e = 0; e < MASKED_MOST_WIDTH / 32; ++e) {
+        uint column = lane + 32 * e;
+        q_lane[e] = (e < per_lane && column < width) ? q[column] : 0.0f;
+        accumulated[e] = 0.0f;
+    }
+    float maximum = -INFINITY;
+    float denominator = 0.0f;
+    uint attended = r.position / QSA_BLOCK + 1;
+    for (uint block = simd_group; block < attended; block += MASKED_SIMD_GROUPS) {
+        if (((row_mask[block / 32] >> (block % 32)) & 1u) == 0u) {
+            continue;
+        }
+        uint end = min(block * QSA_BLOCK + QSA_BLOCK, r.position + 1);
+        for (uint position = block * QSA_BLOCK; position < end; ++position) {
+            ulong at = (ulong(table[r.table + position / STREAM_POOL_POSITIONS]) * STREAM_POOL_POSITIONS
+                        + position % STREAM_POOL_POSITIONS) * row_elements + ulong(kv_head) * width;
+            float dot = 0.0f;
+            for (uint e = 0; e < per_lane; ++e) {
+                uint column = lane + 32 * e;
+                if (column < width) {
+                    float term = q_lane[e] * float(keys[at + column]);
+                    dot += term;
+                }
+            }
+            float score = simd_sum(dot) * params.scale;
+            float next_maximum = max(maximum, score);
+            float rescale = exp(maximum - next_maximum);
+            float weight = exp(score - next_maximum);
+            denominator = denominator * rescale + weight;
+            for (uint e = 0; e < per_lane; ++e) {
+                uint column = lane + 32 * e;
+                float value = column < width ? float(values[at + column]) : 0.0f;
+                float kept = accumulated[e] * rescale;
+                float term = weight * value;
+                accumulated[e] = kept + term;
+            }
+            maximum = next_maximum;
+        }
+    }
+    for (uint e = 0; e < per_lane; ++e) {
+        uint column = lane + 32 * e;
+        if (column < width) {
+            partial_sums[simd_group * MASKED_MOST_WIDTH + column] = accumulated[e];
+        }
+    }
+    if (lane == 0) {
+        partial_maxima[simd_group] = maximum;
+        partial_denominators[simd_group] = denominator;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_group != 0) {
+        return;
+    }
+    float overall = -INFINITY;
+    for (uint s = 0; s < MASKED_SIMD_GROUPS; ++s) {
+        overall = max(overall, partial_maxima[s]);
+    }
+    float factors[MASKED_SIMD_GROUPS];
+    float total = 0.0f;
+    for (uint s = 0; s < MASKED_SIMD_GROUPS; ++s) {
+        // a SIMD group that saw no position has maximum -inf, and exp(-inf) is zero
+        factors[s] = exp(partial_maxima[s] - overall);
+        float term = partial_denominators[s] * factors[s];
+        total += term;
+    }
+    device float *destination = output + (ulong(row) * params.query_heads + head) * width;
+    for (uint e = 0; e < per_lane; ++e) {
+        uint column = lane + 32 * e;
+        if (column < width) {
+            float sum = 0.0f;
+            for (uint s = 0; s < MASKED_SIMD_GROUPS; ++s) {
+                float term = partial_sums[s * MASKED_MOST_WIDTH + column] * factors[s];
+                sum += term;
+            }
+            destination[column] = sum / total;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The n-gram layer (the oracle's `Ple::mix`, after the host's gather: `embedded` is the staged side rows decoded to
+// `f32`, and the key `W_k e` and value `W_v e` are the kernel set's products):
+//   K_b = norm_k(k_b), Q_b = norm_q(R_b)            grouped zero-centred norms over `hidden`, the gains landed `1 + w`
+//   g_b = (K_b . Q_b) / sqrt(hidden);  g_b = sqrt(max(|g_b|, 1e-6)) * sign(g_b)
+//   u_b = sigmoid(g_b) * v;  n_b = norm_c(u_b)
+//   R += u + silu(sum_tap conv[c][tap] * n[p - (taps - 1 - tap) * dilation][c])     zero before the sequence
+// `stream_ngram_gate_f32` (a branch of a row a threadgroup of 256, each sum `stream_block_total`'s) writes `u` and `n`;
+// `stream_ngram_conv_f32` (a thread a value) adds to the stream, the earlier rows' `n` from the pass where they are its
+// rows, else from the seat's history (`f32[records][history_stride]`, position `q` at row `q % history_rows`);
+// `stream_ngram_keep_f32` then writes the pass's last `history_rows` rows of each seat into its history.
+// ---------------------------------------------------------------------------------------------
+
+constant float NGRAM_GATE_FLOOR = 1e-6f;
+
+struct NgramGateParams {
+    uint hidden;
+    uint branches;
+    // Values between two rows of the key product's output and of the value product's.
+    uint key_stride;
+    uint value_stride;
+    float epsilon;
+    // `sqrt(hidden)` as the host rounds it.
+    float root;
+};
+
+kernel void stream_ngram_gate_f32(device const float *stream [[buffer(0)]],
+                                  device const float *keys [[buffer(1)]],
+                                  device const float *values [[buffer(2)]],
+                                  device const float *key_gain [[buffer(3)]],
+                                  device const float *query_gain [[buffer(4)]],
+                                  device const float *conv_gain [[buffer(5)]],
+                                  device float *gated [[buffer(6)]],
+                                  device float *normed [[buffer(7)]],
+                                  constant NgramGateParams &params [[buffer(8)]],
+                                  uint2 group [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    threadgroup float sums[STREAM_NORM_THREADS / 32];
+    uint hidden = params.hidden;
+    uint branch = group.x;
+    uint row = group.y;
+    ulong at = (ulong(row) * params.branches + branch) * hidden;
+    ulong gain_at = ulong(branch) * hidden;
+    device const float *x = stream + at;
+    device const float *k = keys + ulong(row) * params.key_stride + gain_at;
+    device const float *v = values + ulong(row) * params.value_stride;
+    float partial = 0.0f;
+    for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+        partial += k[i] * k[i];
+    }
+    float key_inverse = 1.0f / sqrt(stream_block_total(partial, sums, lane, simd_group) / float(hidden)
+                                    + params.epsilon);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    partial = 0.0f;
+    for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+        partial += x[i] * x[i];
+    }
+    float query_inverse = 1.0f / sqrt(stream_block_total(partial, sums, lane, simd_group) / float(hidden)
+                                      + params.epsilon);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    partial = 0.0f;
+    for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+        float key = (k[i] * key_inverse) * key_gain[gain_at + i];
+        float query = (x[i] * query_inverse) * query_gain[gain_at + i];
+        partial += key * query;
+    }
+    float gate = stream_block_total(partial, sums, lane, simd_group) / params.root;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    gate = sqrt(max(fabs(gate), NGRAM_GATE_FLOOR)) * sign(gate);
+    float scale = stream_sigmoid(gate);
+    partial = 0.0f;
+    for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+        float u = scale * v[i];
+        partial += u * u;
+    }
+    float conv_inverse = 1.0f / sqrt(stream_block_total(partial, sums, lane, simd_group) / float(hidden)
+                                     + params.epsilon);
+    for (uint i = tid; i < hidden; i += STREAM_NORM_THREADS) {
+        float u = scale * v[i];
+        gated[at + i] = u;
+        normed[at + i] = (u * conv_inverse) * conv_gain[gain_at + i];
+    }
+}
+
+struct NgramConvParams {
+    uint rows;
+    // The stream's values a row.
+    uint width;
+    uint taps;
+    uint dilation;
+    uint history_rows;
+    // Values between two records' histories.
+    uint history_stride;
+};
+
+kernel void stream_ngram_conv_f32(device const float *normed [[buffer(0)]],
+                                  device const float *gated [[buffer(1)]],
+                                  device const float *history [[buffer(2)]],
+                                  device const float *conv [[buffer(3)]],
+                                  device const uint *rows [[buffer(4)]],
+                                  device float *stream [[buffer(5)]],
+                                  constant NgramConvParams &params [[buffer(6)]],
+                                  uint index [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    if (index >= params.rows * params.width) {
+        return;
+    }
+    uint row = index / params.width;
+    uint c = index % params.width;
+    StreamRow r = stream_row(rows, row);
+    uint seat_first = r.position - (row - r.first_row);
+    float sum = 0.0f;
+    for (uint tap = 0; tap < params.taps; ++tap) {
+        uint back = (params.taps - 1 - tap) * params.dilation;
+        float value = 0.0f;
+        if (back <= r.position) {
+            uint q = r.position - back;
+            value = q >= seat_first
+                ? normed[ulong(r.first_row + (q - seat_first)) * params.width + c]
+                : history[ulong(r.record) * params.history_stride + ulong(q % params.history_rows) * params.width + c];
+        }
+        float term = conv[ulong(c) * params.taps + tap] * value;
+        sum += term;
+    }
+    float activated = sum * stream_sigmoid(sum);
+    float added = gated[index] + activated;
+    stream[index] = stream[index] + added;
+}
+
+// A thread a value of a row among its seat's last `history_rows` of the pass.
+kernel void stream_ngram_keep_f32(device const float *normed [[buffer(0)]],
+                                  device const uint *rows [[buffer(1)]],
+                                  device float *history [[buffer(2)]],
+                                  constant NgramConvParams &params [[buffer(3)]],
+                                  uint index [[thread_position_in_grid]]) {
+    if (index >= params.rows * params.width) {
+        return;
+    }
+    uint row = index / params.width;
+    uint c = index % params.width;
+    StreamRow r = stream_row(rows, row);
+    if (r.last_row - row >= params.history_rows) {
+        return;
+    }
+    history[ulong(r.record) * params.history_stride + ulong(r.position % params.history_rows) * params.width + c] =
+        normed[index];
 }

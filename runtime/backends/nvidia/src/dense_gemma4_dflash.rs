@@ -32,6 +32,12 @@
 //! (`Gemma4Part::head_rows`) and the greedy pick. The target's bits never read a draft; a draft's rows differ between
 //! encodings as the tables do. The drafter's soft-cap changes no greedy proposal, so none is applied.
 //!
+//! **The sliding layers keep only their window** (the shared `DraftContexts::ring_windows`, 2026-12-09, as vLLM's sliding
+//! cache groups): the four sliding layers' keys and values are reserved at the rings' size and backed by the rings' own
+//! extents; a seat that holds a context writes and reads them through its ring's row of the table, which names its ring's
+//! blocks round and round, and the full layer keeps every position through the seat's own row. The attention walks a
+//! sliding row's keys from `q - 2047` on, position by position, so it never reads a ring block a later position took.
+//!
 //! Nothing here is exact against another engine: the target's verify decides every token, so a wrong or stale draft only
 //! costs speed. Every kernel still has one fixed order, so a draft is a function of its inputs.
 
@@ -41,7 +47,7 @@ use std::sync::Arc;
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
 use tenta_pool_runtime::draft_contexts::{
     self, CONTEXT_EXTENT_BLOCKS, ContextAppend, DRAFT_BLOCK, DRAFT_REQUESTS, DraftContexts,
-    DrafterBuffers,
+    DrafterBuffers, RINGS, ring_arena_bytes,
 };
 
 use super::{Gemma4Part, R, view};
@@ -72,22 +78,39 @@ const DEFERRED_PROMPT_PASSES: usize = 8;
 const ITEMS_BYTES: usize = 256 << 10;
 /// Bytes of one pick record.
 const PICK_RECORD_BYTES: usize = std::mem::size_of::<tenta_device::plugin::repr::GreedyPickRepr>();
+/// **A layer's append items** ([`Gemma4Drafter::items`]): its first key item and its count (its value items follow).
+type LayerItems = (usize, usize);
+/// **The draft pass's record sets**: the full layers' (each seat's row of the table) and the sliding layers' (each seat's
+/// ring row), one after the other.
+const RECORD_GROUPS: usize = 2;
 
 fn refused(message: impl Into<String>) -> EngineError {
     EngineError(message.into())
 }
 
-/// **What the drafter's attach allocates on its card besides its image**, for a target of passes of `rows` rows over a
-/// served window of `window` positions: the shared table's buffers (`DrafterBuffers`), the normed keys and queries, both rotary tables, the block table, the seats' records, the append
-/// items, the positions, the ids and the picks, and the half staging of the products on the matrix unit. The pool's two
-/// arenas a layer are in it only where `contexts_in_p` is not: under the one byte budget every extent of them is a record
-/// of the card's `P`, mapped as a promised seat's context takes it ([`Gemma4Drafter::draw_contexts_on`]).
+/// The refusal of a drafter whose heads or feed-forward do not divide over a group of `ranks`.
+fn undivided(shape: &DFlashShape, ranks: usize) -> String {
+    format!(
+        "the drafter's {} query heads, {} key heads and {}-wide feed-forward do not divide over {ranks} cards",
+        shape.heads, shape.kv_heads, shape.hidden_dim
+    )
+}
+
+/// **What the drafter's attach allocates on its card besides its image**, for the card's share of the drafter (`shape`:
+/// the whole drafter on one card, a rank's heads and feed-forward on a tensor group, `DrafterShare`) and a target of
+/// passes of `rows` rows over a served window of `window` positions: the shared table's buffers (`DrafterBuffers`), the
+/// normed keys and queries, both rotary tables, the block table, the seats' records, the append items, the positions, the
+/// ids and the half staging of the products on the matrix unit, and on the card that runs the head (`head`: one card,
+/// a group's rank zero) the logits and the picks. The pool's two
+/// arenas a layer (a full layer's over the pool, a sliding layer's over the rings, [`arena_reserved`]) are in it only where
+/// `contexts_in_p` is not: under the one byte budget every extent of them is a record of the card's `P`, mapped as a
+/// promised seat's context or ring takes it ([`Gemma4Drafter::draw_contexts_on`]).
 #[must_use]
 pub fn gemma4_drafter_buffer_sizes(
     shape: &DFlashShape,
     rows: usize,
     window: usize,
-    contexts_in_p: bool,
+    (contexts_in_p, head): (bool, bool),
 ) -> Vec<u64> {
     let b = DrafterBuffers::of(shape, rows, narrow_rows(rows));
     let draft_rows = DRAFT_REQUESTS * DRAFT_BLOCK;
@@ -95,8 +118,13 @@ pub fn gemma4_drafter_buffer_sizes(
     let positions = window + 2 * DRAFT_BLOCK;
     let rotary = (positions * shape.head_dim / 2 * 4) as u64;
     let seats_table = draft_contexts::geometry_blocks(window, 1) * 4;
-    let arenas = if contexts_in_p { 0 } else { 2 * shape.layers };
-    let mut sizes = vec![context_arena_reserved(b.arena, shape.kv_width()) as u64; arenas];
+    let mut sizes = Vec::new();
+    if !contexts_in_p {
+        for window in &shape.windows {
+            let arena = arena_reserved(shape, b.arena, window.is_some()) as u64;
+            sizes.extend([arena, arena]);
+        }
+    }
     // the prompt slots: the six taps in half, the positions, the items
     for _ in 0..DEFERRED_PROMPT_PASSES {
         sizes.extend([
@@ -119,60 +147,77 @@ pub fn gemma4_drafter_buffer_sizes(
             b.projected,
             b.gate,
             b.up,
-            b.logits,
             // the normed keys, the normed queries, the gated product's rows
             appended * shape.kv_width() * 4,
             draft_rows * shape.query_width() * 4,
             draft_rows * shape.hidden_dim * 4,
-            // the proposal rows, the ids, the positions, the records, the items, the picks
+            // the proposal rows, the ids, the positions, the records, the items
             DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * shape.model_dim * 4,
             draft_rows * 4,
             appended * 4,
-            DRAFT_REQUESTS * dk::DFLASH_PAGED_RECORD_WORDS as usize * 4,
+            RECORD_GROUPS * DRAFT_REQUESTS * dk::DFLASH_PAGED_RECORD_WORDS as usize * 4,
             ITEMS_BYTES,
-            DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * PICK_RECORD_BYTES,
         ]
         .into_iter()
         .map(|bytes| bytes as u64),
     );
+    // the head's logits and picks
+    if head {
+        sizes.extend([
+            b.logits as u64,
+            (DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * PICK_RECORD_BYTES) as u64,
+        ]);
+    }
     sizes.push(rotary);
     sizes.push(rotary);
     // the half rows of the products on the matrix unit (which read the image's own steps)
     sizes.push(b.tile as u64);
-    // the block table: a row of every seat's entries (priced at the seats' rows the table holds: at most the pool's
-    // blocks over the seats, `seats_table` a seat; the attach charges what it cuts)
+    // the block table: a row of every seat's entries and one of every ring's (priced a row here: at most the pool's
+    // blocks over the seats, `seats_table` a row; [`gemma4_drafter_device_bytes`] counts the rows)
     sizes.push(seats_table as u64);
     sizes
 }
 
-/// **The device bytes Gemma 4's drafter takes on an NVIDIA card**: its image's card part and every buffer its attach cuts
-/// ([`gemma4_drafter_buffer_sizes`]) at what the card's allocations take (`held::held_bytes`), for a target of `seats` seats
-/// and passes of `rows` rows over a window of `window` positions on an `integrated` card or not, its context pool left out
-/// where `contexts_in_p` (the one byte budget).
+/// **The device bytes Gemma 4's drafter takes on an NVIDIA card**: rank `rank`'s share of a group of `ranks` (one card:
+/// rank 0 of 1, the whole drafter; `DrafterShare`), its image's card part and every buffer its attach cuts
+/// ([`gemma4_drafter_buffer_sizes`], the head's on rank zero) at what the card's allocations take (`held::held_bytes`),
+/// for a target of `seats` seats and passes of `rows` rows over a window of `window` positions on an `integrated` card or
+/// not, its context pool left out where `contexts_in_p` (the one byte budget).
 ///
 /// # Errors
-/// A shape whose layout the image refuses.
+/// A shape whose layout the image refuses, or a drafter that does not divide over the group.
 pub fn gemma4_drafter_device_bytes(
     shape: &DFlashShape,
     (seats, rows, window): (usize, usize, usize),
+    (rank, ranks): (usize, usize),
     integrated: bool,
     contexts_in_p: bool,
 ) -> R<u64> {
+    let share = crate::engine::DrafterShare::of(shape, rank, ranks)
+        .ok_or_else(|| refused(undivided(shape, ranks)))?;
+    let shape = share.shape();
     let layout = DFlashLayout::of(shape).map_err(fail)?;
-    let mut sizes = gemma4_drafter_buffer_sizes(shape, rows, window, contexts_in_p);
-    // the table holds every seat's row
+    let mut sizes = gemma4_drafter_buffer_sizes(shape, rows, window, (contexts_in_p, rank == 0));
+    // the table holds every seat's row, then every ring's
     if let Some(table) = sizes.last_mut() {
-        *table = (*table).saturating_mul(seats.max(1) as u64);
+        *table = (*table).saturating_mul((seats.max(1) + RINGS) as u64);
     }
     sizes.push(layout.device_bytes() as u64);
     Ok(held::held_bytes(sizes, integrated))
 }
 
-/// **An arena's reservation**: `arena` bytes in whole extents of [`CONTEXT_EXTENT_BLOCKS`] blocks of a key row of
-/// `kv_width` (the attach's own extent).
-const fn context_arena_reserved(arena: usize, kv_width: usize) -> usize {
+/// **An arena's reservation**: a full layer's keys (or values) over the pool (`arena` bytes), a sliding layer's over the
+/// rings ([`ring_arena_bytes`]: the sliding layers keep only their window), in whole extents of [`CONTEXT_EXTENT_BLOCKS`]
+/// blocks of the shape's key row (the attach's own extent).
+fn arena_reserved(shape: &DFlashShape, arena: usize, sliding: bool) -> usize {
+    let kv_width = shape.kv_width();
+    let bytes = if sliding {
+        ring_arena_bytes(kv_width)
+    } else {
+        arena
+    };
     let extent = context_extent_bytes(kv_width);
-    arena.div_ceil(extent) * extent
+    bytes.div_ceil(extent) * extent
 }
 
 /// The bytes of one extent of one arena at a key row of `kv_width`, half precision.
@@ -244,12 +289,12 @@ enum CaptureTo {
     Slot { slot: usize, waits: bool },
 }
 
-/// **An append that waits for the drafter's next use**: its slot (whose positions and items are on the card), its rows, its
-/// segments and the seats it writes.
+/// **An append that waits for the drafter's next use**: its slot (whose positions and items are on the card), its rows, each
+/// layer's items ([`Gemma4Drafter::items`]) and the seats it writes.
 struct WaitingAppend {
     slot: usize,
     rows: usize,
-    segments: usize,
+    spans: Vec<LayerItems>,
     seats: Vec<usize>,
 }
 
@@ -274,16 +319,26 @@ struct Work {
     up: DeviceBuffer,
     activated: DeviceBuffer,
     compact: DeviceBuffer,
-    logits: DeviceBuffer,
     ids: DeviceBuffer,
     positions: DeviceBuffer,
     records: DeviceBuffer,
     items: DeviceBuffer,
+    /// The head's logits and picks, on the card that runs the head (one card, a group's rank zero).
+    head: Option<HeadWork>,
+}
+
+/// **The buffers of the head of a draft**: its logits and its pick records.
+struct HeadWork {
+    logits: DeviceBuffer,
     picks: DeviceBuffer,
 }
 
-/// **Gemma 4's drafter on one NVIDIA card**: its image, its kernels, its context pool and its pass buffers.
+/// **Gemma 4's drafter on one NVIDIA card**: its image, its kernels, its context pool and its pass buffers; on a rank of
+/// a tensor group, the rank's share of them (`DrafterShare`, vLLM's layout: its query heads and the key heads they read,
+/// its steps of the feed-forward, its key heads' contexts and rings), every layer's output and down products partial sums
+/// the group's exchange adds.
 pub(crate) struct Gemma4Drafter {
+    /// The card's share of the drafter's shape (the whole shape on one card).
     shape: DFlashShape,
     layout: DFlashLayout,
     image: DeviceBuffer,
@@ -292,12 +347,17 @@ pub(crate) struct Gemma4Drafter {
     sin: DeviceBuffer,
     /// The positions the rotary tables reach.
     table_positions: usize,
-    /// Each layer's keys and values, `[blocks + 1][16][kv_width]` half precision: views of [`Self::arenas`].
+    /// Each layer's keys and values, `[blocks + 1][16][kv_width]` half precision (a sliding layer's `[ring blocks][16]
+    /// [kv_width]`): views of [`Self::arenas`].
     keys: Vec<DeviceBuffer>,
     values: Vec<DeviceBuffer>,
-    /// **Every layer's keys then its values, reserved whole and mapped an extent at a time** ([`CONTEXT_EXTENT_BLOCKS`]):
-    /// each extent a record of the card's `P` where the target is under the one byte budget ([`Self::draw_contexts_on`]),
-    /// the extent of the block past the pool mapped there at once; the whole pool mapped beside a target with no budget.
+    /// **Whether each layer is a sliding one**: its keys and values are rings (`DraftContexts::ring_windows`), backed by
+    /// the rings' extents and read through a seat's ring row.
+    windowed: Vec<bool>,
+    /// **Every layer's keys then its values, reserved whole and mapped an extent at a time** ([`CONTEXT_EXTENT_BLOCKS`]), in
+    /// two groups: the full layers' over the pool and the sliding layers' over the rings. Each extent a record of the
+    /// card's `P` where the target is under the one byte budget ([`Self::draw_contexts_on`]), the extent of the block past
+    /// the pool mapped there with the pool's last; the whole pool and every ring mapped beside a target with no budget.
     arenas: Vec<GrowableBuffer>,
     /// The bytes of one extent of one arena.
     extent_bytes: usize,
@@ -350,13 +410,16 @@ fn write_row(
 }
 
 impl Gemma4Drafter {
-    /// **Cuts the drafter on `card`** for a target of `seats` seats, passes of `rows` rows and a window of `window`
-    /// positions, from its image (its card part uploaded here) laid out for `shape`.
+    /// **Cuts rank `rank`'s share of the drafter of a group of `ranks` on `card`** (one card: rank 0 of 1, the whole
+    /// drafter) for a target of `seats` seats, passes of `rows` rows and a window of `window` positions, from the whole
+    /// drafter's image laid out for `shape` (the share's matrices and vectors copied out of it here, `DrafterShare`).
+    /// Rank zero holds the head's logits and picks.
     pub(crate) fn new(
         card: &Arc<Card>,
         shape: &DFlashShape,
         image: &[u8],
         (seats, rows, window): (usize, usize, usize),
+        (rank, ranks): (usize, usize),
     ) -> R<Self> {
         if !draft_contexts::gemma4_drafter_shape(shape) {
             return Err(refused(
@@ -364,13 +427,27 @@ impl Gemma4Drafter {
                  2047 or no mask, no convolution",
             ));
         }
+        let whole = DFlashLayout::of(shape).map_err(fail)?;
+        if image.len() < whole.device_bytes() {
+            return Err(refused("the drafter's image is shorter than its layout"));
+        }
+        let share = crate::engine::DrafterShare::of(shape, rank, ranks)
+            .ok_or_else(|| refused(undivided(shape, ranks)))?;
+        let shape = share.shape();
         let layout = DFlashLayout::of(shape).map_err(fail)?;
-        let device_bytes = layout.device_bytes();
-        let card_part = image
-            .get(..device_bytes)
-            .ok_or_else(|| refused("the drafter's image is shorter than its layout"))?;
+        let copies = share.copies(&whole, &layout)?;
         let count = held::Held::open(card, held::HeldKind::Drafter);
-        let image_buffer = held::drafter_upload(card, card_part)?;
+        let image_buffer = held::drafter_alloc(card, layout.device_bytes())?;
+        for &(to, from, bytes) in &copies {
+            let source = image
+                .get(from..from + bytes)
+                .ok_or_else(|| refused("a drafter share outside the image"))?;
+            image_buffer
+                .view(to, bytes)
+                .map_err(fail)?
+                .write(source)
+                .map_err(fail)?;
+        }
         let weights = count.taken();
         let kernels = DrafterKernels::load(card)?;
         let table_positions = window + 2 * DRAFT_BLOCK;
@@ -381,15 +458,19 @@ impl Gemma4Drafter {
         let draft_rows = DRAFT_REQUESTS * DRAFT_BLOCK;
         let appended = rows.max(draft_rows);
         let alloc = |bytes: usize| held::drafter_alloc(card, bytes);
-        // (each arena reserved whole and backed by none: [`Self::draw_contexts_on`] maps it)
+        // (each arena reserved whole and backed by none: [`Self::draw_contexts_on`] maps it; a sliding layer's at the
+        // rings' size)
         let extent_bytes = context_extent_bytes(kv);
-        let reserved = context_arena_reserved(shared.arena, kv);
+        let windowed: Vec<bool> = shape.windows.iter().map(Option::is_some).collect();
         let mut arenas = Vec::with_capacity(2 * shape.layers);
-        for _ in 0..2 * shape.layers {
-            arenas.push(
-                card.reserve_growable(reserved, extent_bytes)
-                    .map_err(fail)?,
-            );
+        for _ in 0..2 {
+            for &sliding in &windowed {
+                let reserved = arena_reserved(shape, shared.arena, sliding);
+                arenas.push(
+                    card.reserve_growable(reserved, extent_bytes)
+                        .map_err(fail)?,
+                );
+            }
         }
         let keys: Vec<DeviceBuffer> = arenas[..shape.layers]
             .iter()
@@ -417,12 +498,20 @@ impl Gemma4Drafter {
             up: alloc(shared.up)?,
             activated: alloc(draft_rows * shape.hidden_dim * 4)?,
             compact: alloc(DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * d * 4)?,
-            logits: alloc(shared.logits)?,
             ids: alloc(draft_rows * 4)?,
             positions: alloc(appended * 4)?,
-            records: alloc(DRAFT_REQUESTS * dk::DFLASH_PAGED_RECORD_WORDS as usize * 4)?,
+            records: alloc(
+                RECORD_GROUPS * DRAFT_REQUESTS * dk::DFLASH_PAGED_RECORD_WORDS as usize * 4,
+            )?,
             items: alloc(ITEMS_BYTES)?,
-            picks: alloc(DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * PICK_RECORD_BYTES)?,
+            head: if rank == 0 {
+                Some(HeadWork {
+                    logits: alloc(shared.logits)?,
+                    picks: alloc(DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * PICK_RECORD_BYTES)?,
+                })
+            } else {
+                None
+            },
         };
         let mut slots = Vec::with_capacity(DEFERRED_PROMPT_PASSES);
         for _ in 0..DEFERRED_PROMPT_PASSES {
@@ -434,7 +523,9 @@ impl Gemma4Drafter {
         }
         let cos = held::drafter_upload(card, &words(&cos))?;
         let sin = held::drafter_upload(card, &words(&sin))?;
-        let contexts = DraftContexts::new(seats, window, kv).map_err(fail)?;
+        let mut contexts = DraftContexts::new(seats, window, kv).map_err(fail)?;
+        // the sliding layers keep their window in rings, whose rows follow the seats' in the table
+        contexts.ring_windows();
         let mirror = contexts.table_bytes();
         let table = held::drafter_upload(card, &mirror)?;
         let (bytes, small) = count.close();
@@ -448,6 +539,7 @@ impl Gemma4Drafter {
             table_positions,
             keys,
             values,
+            windowed,
             arenas,
             extent_bytes,
             whole_pool: Vec::new(),
@@ -467,11 +559,12 @@ impl Gemma4Drafter {
     }
 
     /// **The context pool draws on `account` from now on** (the target card's one byte budget: AMD's `draw_contexts_on`, the
-    /// coordinator's design of 2026-12-08): nothing is mapped now, every extent is mapped as a promised seat's context takes
-    /// it, and the extent of the block past the pool with the pool's last ([`Self::map_pool_extent`]), so a budget never
-    /// refuses the drafter at its attach. Beside a target with no budget the pool and the block past it are mapped now
-    /// ([`DraftContexts::arena_extents`]) and counted with the drafter's buffers. What was mapped before goes back first (a
-    /// drafter attached before its target joined the ledger); a context held refuses before anything changes.
+    /// coordinator's design of 2026-12-08): nothing is mapped now, every extent is mapped as a promised seat's context or
+    /// ring takes it, and the extent of the block past the pool with the pool's last ([`Self::map_pool_extent`]; a ring row
+    /// names no block past its ring), so a budget never refuses the drafter at its attach. Beside a target with no budget
+    /// the pool and the block past it ([`DraftContexts::arena_extents`]) and every ring are mapped now and counted with the
+    /// drafter's buffers. What was mapped before goes back first (a drafter attached before its target joined the ledger);
+    /// a context held refuses before anything changes.
     ///
     /// # Errors
     /// A context held (nothing changed), or with no budget an extent the card refuses (nothing of the pool left mapped).
@@ -484,21 +577,26 @@ impl Gemma4Drafter {
             self.contexts
                 .back_in_extents(CONTEXT_EXTENT_BLOCKS)
                 .map_err(fail)?;
+            self.contexts.ring_shrink_to(0).map_err(fail)?;
         }
-        let slots = self.slots();
-        self.unmap_extents(0..slots);
+        self.unmap_extents(0..self.slots(false), false);
+        self.unmap_extents(0..self.slots(true), true);
         self.whole_pool.clear();
         let Some(account) = account else {
             let whole = self
                 .contexts
                 .arena_extents(CONTEXT_EXTENT_BLOCKS)
-                .min(slots);
-            for extent in 0..whole {
-                if let Err(error) = self.map_extent(extent) {
-                    self.unmap_extents(0..slots);
-                    return Err(error);
+                .min(self.slots(false));
+            for (ring, extents) in [(false, whole), (true, self.slots(true))] {
+                for extent in 0..extents {
+                    if let Err(error) = self.map_extent(extent, ring) {
+                        self.unmap_extents(0..self.slots(false), false);
+                        self.unmap_extents(0..self.slots(true), true);
+                        return Err(error);
+                    }
                 }
             }
+            self.contexts.ring_grow_to(self.slots(true));
             let mapped: usize = self.arenas.iter().map(GrowableBuffer::mapped_bytes).sum();
             self.whole_pool = held::class_accounts(card, 0, mapped as u64);
             return Ok(());
@@ -516,7 +614,7 @@ impl Gemma4Drafter {
         let past = self
             .contexts
             .arena_extents(CONTEXT_EXTENT_BLOCKS)
-            .min(self.slots());
+            .min(self.slots(false));
         if extent + 1 == self.contexts.pool_extents() {
             extent..past.max(extent + 1)
         } else {
@@ -528,64 +626,93 @@ impl Gemma4Drafter {
     fn map_pool_extent(&mut self, extent: usize) -> R<()> {
         let span = self.extent_span(extent);
         for at in span.clone() {
-            if let Err(error) = self.map_extent(at) {
-                self.unmap_extents(span.start..at);
+            if let Err(error) = self.map_extent(at, false) {
+                self.unmap_extents(span.start..at, false);
                 return Err(error);
             }
         }
         Ok(())
     }
 
-    /// The extents every arena is reserved in.
-    fn slots(&self) -> usize {
-        self.arenas
-            .first()
-            .map_or(0, |arena| arena.reserved() / self.extent_bytes)
+    /// **The first table entry a seat's sliding layers are read and written through**: its ring row's where the sliding
+    /// layers keep rings (a seat that holds a context holds a ring there, `DraftContexts::plan_append`), else `entry_at`,
+    /// its own row's.
+    fn ring_entry(&self, seat: usize, entry_at: usize) -> R<usize> {
+        if !self.contexts.rings() {
+            return Ok(entry_at);
+        }
+        self.contexts
+            .window_row(seat)
+            .map(|window| window.at() / 4)
+            .ok_or_else(|| refused("a drafter seat that holds no ring"))
     }
 
-    /// Maps extent `extent` of every arena, zeroed (a masked row's value must be finite); none where one refuses.
-    fn map_extent(&mut self, extent: usize) -> R<()> {
+    /// Whether layer `layer`'s keys and values are rings.
+    fn ringed(&self, layer: usize) -> bool {
+        self.contexts.rings() && self.windowed.get(layer).copied().unwrap_or(false)
+    }
+
+    /// **The arenas of one group** (`ring`: the sliding layers' rings, else the table's layers), by index: each layer's
+    /// keys and its values.
+    fn group(&self, ring: bool) -> Vec<usize> {
+        let layers = self.keys.len();
+        (0..layers)
+            .filter(|&layer| self.ringed(layer) == ring)
+            .flat_map(|layer| [layer, layers + layer])
+            .collect()
+    }
+
+    /// The extents the arenas of one group are reserved in.
+    fn slots(&self, ring: bool) -> usize {
+        self.group(ring).first().map_or(0, |&index| {
+            self.arenas[index].reserved() / self.extent_bytes
+        })
+    }
+
+    /// Maps extent `extent` of every arena of one group, zeroed (a masked row's value must be finite); none where one
+    /// refuses.
+    fn map_extent(&mut self, extent: usize, ring: bool) -> R<()> {
         let at = extent * self.extent_bytes;
-        for index in 0..self.arenas.len() {
+        for index in self.group(ring) {
             if let Err(error) = self.arenas[index].map(at, self.extent_bytes) {
-                self.unmap_extents(extent..extent + 1);
+                self.unmap_extents(extent..extent + 1, ring);
                 return Err(fail(error));
             }
         }
         Ok(())
     }
 
-    /// Unmaps `extents` of every arena (an extent with no memory is passed over).
-    fn unmap_extents(&mut self, extents: std::ops::Range<usize>) {
+    /// Unmaps `extents` of every arena of one group (an extent with no memory is passed over).
+    fn unmap_extents(&mut self, extents: std::ops::Range<usize>, ring: bool) {
         let (at, len) = (
             extents.start * self.extent_bytes,
             extents.len() * self.extent_bytes,
         );
-        for arena in &mut self.arenas {
-            let _ = arena.unmap(at, len);
+        for index in self.group(ring) {
+            let _ = self.arenas[index].unmap(at, len);
         }
     }
 
-    /// **Backs the extents `wanted` more blocks take past the free ones** (the shared `DraftContexts::extents_for`), as far
-    /// as the budget maps them: a refused extent leaves the pool where it stood, and a context that finds no block drafts
-    /// nothing (the target's blocks come first).
-    fn back_blocks(&mut self, wanted: usize) {
-        let extents = self.contexts.extents_for(wanted);
-        if extents == 0 {
-            return;
-        }
-        let from = self.contexts.backed_extents();
+    /// **Maps one group's extents `from..to`** (a pool extent with what goes with it), as far as the budget maps them: the
+    /// extents backed after. A refusal is told on stderr once a shortage where `tell`.
+    fn back_extents(&mut self, (from, to): (usize, usize), ring: bool, tell: bool) -> usize {
         let mut backed = from;
-        for extent in from..from + extents {
-            match self.map_pool_extent(extent) {
+        for extent in from..to {
+            let mapped = if ring {
+                self.map_extent(extent, true)
+            } else {
+                self.map_pool_extent(extent)
+            };
+            match mapped {
                 Ok(()) => {
                     backed = extent + 1;
                     self.told_short = false;
                 }
                 Err(error) => {
-                    if !self.told_short {
+                    if tell && !self.told_short {
                         eprintln!(
-                            "tenta-backend-nvidia gemma4_drafter_extent_short backed={from} wanted={extents} {}",
+                            "tenta-backend-nvidia gemma4_drafter_extent_short ring={ring} backed={from} wanted={} {}",
+                            to - from,
                             error.0
                         );
                         self.told_short = true;
@@ -594,93 +721,139 @@ impl Gemma4Drafter {
                 }
             }
         }
-        let _ = self.contexts.grow_to(backed);
+        backed
     }
 
-    /// **Backs the extents the promised seats' contexts take** (`promised`, each seat's promised positions; the shared
-    /// `DraftContexts::promised_extents`), at the promise and not in a pass. `false` where an extent the budget refused
-    /// stopped it (the extents mapped before it stay).
+    /// **Backs the extents `wanted` more blocks and `rings` more rings take past the free ones** (the shared
+    /// `DraftContexts::extents_for` and `DraftContexts::ring_extents_for`), as far as the budget maps them: a refused
+    /// extent leaves the pool where it stood, and a context that finds no block or ring drafts nothing (the target's blocks
+    /// come first).
+    fn back_blocks(&mut self, wanted: usize, rings: usize) {
+        let extents = self.contexts.extents_for(wanted);
+        if extents > 0 {
+            let from = self.contexts.backed_extents();
+            let backed = self.back_extents((from, from + extents), false, true);
+            let _ = self.contexts.grow_to(backed);
+        }
+        let extents = self.contexts.ring_extents_for(rings);
+        if extents > 0 {
+            let from = self.contexts.ring_backed_extents();
+            let backed = self.back_extents((from, from + extents), true, true);
+            self.contexts.ring_grow_to(backed);
+        }
+    }
+
+    /// **Backs the extents the promised seats' contexts and rings take** (`promised`, each seat's promised positions; the
+    /// shared `DraftContexts::promised_extents` and `DraftContexts::ring_promised_extents`), at the promise and not in a
+    /// pass. `false` where an extent the budget refused stopped it (the extents mapped before it stay).
     pub(crate) fn back_promised(&mut self, promised: &[usize]) -> bool {
         let wanted = self.contexts.promised_extents(promised.iter().copied());
         let from = self.contexts.backed_extents();
-        let mut backed = from;
-        let mut whole = true;
-        for extent in from..wanted {
-            if self.map_pool_extent(extent).is_err() {
-                whole = false;
-                break;
-            }
-            backed = extent + 1;
-        }
+        let backed = self.back_extents((from, wanted.max(from)), false, false);
         let _ = self.contexts.grow_to(backed);
+        let mut whole = backed >= wanted;
+        let wanted = self
+            .contexts
+            .ring_promised_extents(promised.iter().copied());
+        let from = self.contexts.ring_backed_extents();
+        let backed = self.back_extents((from, wanted.max(from)), true, false);
+        self.contexts.ring_grow_to(backed);
+        whole &= backed >= wanted;
         whole
     }
 
-    /// **Gives back the backed extents no block holds**, from the top, each unmapped before the pool shrinks past it: an
-    /// extent whose unmap the card refused stays backed, and the extents given are the ones unmapped. An extent left part
-    /// mapped (one arena refused after another gave) is out of reach too, and its next map maps what it lacks.
+    /// **Gives back the backed extents no block or ring holds**, from the top of each group, each unmapped before the group
+    /// shrinks past it: an extent whose unmap the card refused stays backed, and the extents given are the ones unmapped.
+    /// An extent left part mapped (one arena refused after another gave) is out of reach too, and its next map maps what it
+    /// lacks.
     pub(crate) fn give_back_spare_extents(&mut self) -> usize {
-        let spare = self.contexts.spare_extents(0);
-        if spare == 0 {
-            return 0;
-        }
-        let backed = self.contexts.backed_extents();
-        let mut kept = backed;
         let mut given = 0;
-        for extent in (backed - spare..backed).rev() {
-            let span = self.extent_span(extent);
-            let (at, len) = (
-                span.start * self.extent_bytes,
-                span.len() * self.extent_bytes,
-            );
-            let mut refused = None;
-            for (index, arena) in self.arenas.iter_mut().enumerate() {
-                if arena.unmap(at, len).is_err() {
-                    refused = Some(index);
-                    break;
+        for ring in [false, true] {
+            let (spare, backed) = if ring {
+                (
+                    self.contexts.ring_spare_extents(0),
+                    self.contexts.ring_backed_extents(),
+                )
+            } else {
+                (
+                    self.contexts.spare_extents(0),
+                    self.contexts.backed_extents(),
+                )
+            };
+            if spare == 0 {
+                continue;
+            }
+            let mut kept = backed;
+            let mut gone = 0;
+            for extent in (backed - spare..backed).rev() {
+                let span = if ring {
+                    extent..extent + 1
+                } else {
+                    self.extent_span(extent)
+                };
+                let (at, len) = (
+                    span.start * self.extent_bytes,
+                    span.len() * self.extent_bytes,
+                );
+                let mut refused = None;
+                for (place, index) in self.group(ring).into_iter().enumerate() {
+                    if self.arenas[index].unmap(at, len).is_err() {
+                        refused = Some(place);
+                        break;
+                    }
+                }
+                match refused {
+                    None => {
+                        kept = extent;
+                        gone += 1;
+                    }
+                    Some(0) => break,
+                    Some(_) => {
+                        kept = extent;
+                        break;
+                    }
                 }
             }
-            match refused {
-                None => {
-                    kept = extent;
-                    given += 1;
-                }
-                Some(0) => break,
-                Some(_) => {
-                    kept = extent;
-                    break;
-                }
+            let shrunk = if ring {
+                self.contexts.ring_shrink_to(kept)
+            } else {
+                self.contexts.shrink_to(kept)
+            };
+            if shrunk.is_ok() {
+                given += gone;
             }
-        }
-        if self.contexts.shrink_to(kept).is_err() {
-            return 0;
         }
         given
     }
 
-    /// The bytes of `P` one extent of every arena takes (in the card's granules).
-    fn extent_charge(&self) -> u64 {
-        self.arenas.len() as u64
-            * self
-                .arenas
+    /// The bytes of `P` one extent of every arena of one group takes (in the card's granules).
+    fn extent_charge(&self, ring: bool) -> u64 {
+        let group = self.group(ring);
+        group.len() as u64
+            * group
                 .first()
-                .map_or(0, |arena| arena.extent_bytes() as u64)
+                .map_or(0, |&index| self.arenas[index].extent_bytes() as u64)
     }
 
-    /// **The bytes of `P` the promised seats' contexts still want mapped** (`promised`, each seat's promised positions): the
-    /// extents they need past those backed, the block past the pool's with the last ([`Self::extent_span`]). Zero for a
-    /// pool mapped whole.
+    /// **The bytes of `P` the promised seats' contexts and rings still want mapped** (`promised`, each seat's promised
+    /// positions): the extents they need past those backed in each group, the block past the pool's with the pool's last
+    /// ([`Self::extent_span`]). Zero for a pool mapped whole.
     pub(crate) fn record_bytes_wanted(&self, promised: &[usize]) -> u64 {
         let wanted = self.contexts.promised_extents(promised.iter().copied());
         let extents: usize = (self.contexts.backed_extents()..wanted)
             .map(|extent| self.extent_span(extent).len())
             .sum();
-        extents as u64 * self.extent_charge()
+        let rings = self
+            .contexts
+            .ring_promised_extents(promised.iter().copied())
+            .saturating_sub(self.contexts.ring_backed_extents());
+        extents as u64 * self.extent_charge(false) + rings as u64 * self.extent_charge(true)
     }
 
-    /// The bytes of `P` the backed extents no block holds take (a room road's to give back).
+    /// The bytes of `P` the backed extents no block or ring holds take (a room road's to give back).
     pub(crate) fn spare_context_bytes(&self) -> u64 {
-        self.contexts.spare_extents(0) as u64 * self.extent_charge()
+        self.contexts.spare_extents(0) as u64 * self.extent_charge(false)
+            + self.contexts.ring_spare_extents(0) as u64 * self.extent_charge(true)
     }
 
     /// The drafter's shape.
@@ -949,12 +1122,23 @@ impl Gemma4Drafter {
         Ok(())
     }
 
-    /// **The append items of `segments`** (`(row of the source, rows, seat, first position)`, each inside one block of its
-    /// seat), for every layer's keys then values: one item a segment, its arena, its source row, its rows and its physical
-    /// position through the seat's table row (`at`, the row's first entry).
-    fn items(&self, segments: &[(usize, usize, usize, usize)]) -> R<Vec<u8>> {
-        let mut table = Vec::with_capacity(self.shape.layers * 2 * segments.len() * 32);
+    /// **The append items of each layer's segments** (`(row of the source, rows, table row's first entry, first position)`,
+    /// each inside one block of its seat): `full` for a full layer, `ring` for a sliding one whose keys and values are
+    /// rings. One item a segment, every layer's keys then values: its arena, its source row, its rows and its physical
+    /// position through the row (`at`, the row's first entry). Answers the items and each layer's first key item and
+    /// count (its value items follow its key items).
+    fn items(
+        &self,
+        full: &[(usize, usize, usize, usize)],
+        ring: &[(usize, usize, usize, usize)],
+    ) -> R<(Vec<u8>, Vec<LayerItems>)> {
+        let mut table = Vec::with_capacity(self.shape.layers * 2 * full.len().max(ring.len()) * 32);
+        let mut spans = Vec::with_capacity(self.shape.layers);
+        let mut first = 0;
         for layer in 0..self.shape.layers {
+            let segments = if self.ringed(layer) { ring } else { full };
+            spans.push((first, segments.len()));
+            first += 2 * segments.len();
             for arena in [&self.keys[layer], &self.values[layer]] {
                 let address = arena.address();
                 for &(row, rows, entry_at, position) in segments {
@@ -985,7 +1169,7 @@ impl Gemma4Drafter {
                 "a drafter append of more segments than its items hold",
             ));
         }
-        Ok(table)
+        Ok((table, spans))
     }
 
     /// The segments of runs `(row of the source, rows, table row's first entry, first position)`, cut at the pool's blocks.
@@ -1060,7 +1244,7 @@ impl Gemma4Drafter {
                 append.rows as u32,
             ),
             (&slot.positions, &slot.items),
-            append.segments,
+            &append.spans,
         );
         if queued.is_err() {
             for append in std::iter::once(append).chain(std::mem::take(&mut self.waiting)) {
@@ -1107,12 +1291,13 @@ impl Gemma4Drafter {
                 self.drop_waiting(seat);
             }
         }
-        // the extents the runs may take, backed first
+        // the extents the runs' blocks and rings may take, backed first
         let wanted = self.contexts.blocks_for(
             runs.iter()
                 .map(|&(seat, first, rows, _)| (seat, first + rows + DRAFT_BLOCK, first == 0)),
         );
-        self.back_blocks(wanted);
+        let rings = self.contexts.rings_for(runs.iter().map(|run| run.0));
+        self.back_blocks(wanted, rings);
         staging.begin(stream).map_err(fail)?;
         let planned: Vec<ContextAppend> = {
             let Self {
@@ -1129,6 +1314,32 @@ impl Gemma4Drafter {
             staging.seal(stream).map_err(fail)?;
             return Ok(());
         }
+        // a sliding layer's rows go to the seat's ring: a long run's last rows only (`window_skip`), through its ring row.
+        // Asked before the append's positions and items are put: a seat with no ring row leaves every planned seat
+        // drafting nothing until it starts again, and the staging sealed with the table rows `plan_append` put. Those rows
+        // are the mirror's own and harmless: a forgotten seat's row is read by no pass until its next start writes it again
+        let ring_runs = match planned
+            .iter()
+            .map(|run| {
+                let at = self.ring_entry(run.seat, run.mapped.at() / 4)?;
+                let skip = if self.contexts.rings() {
+                    run.window_skip
+                } else {
+                    0
+                };
+                Ok((run.row + skip, run.rows - skip, at, run.first + skip))
+            })
+            .collect::<R<Vec<_>>>()
+        {
+            Ok(runs) => runs,
+            Err(error) => {
+                for run in &planned {
+                    self.contexts.forget(run.seat);
+                }
+                staging.seal(stream).map_err(fail)?;
+                return Err(error);
+            }
+        };
         let capture = self.capture_to;
         let (positions_buffer, items_buffer) = match capture {
             CaptureTo::Slot { slot, waits: true } => {
@@ -1152,7 +1363,8 @@ impl Gemma4Drafter {
                 .iter()
                 .map(|run| (run.row, run.rows, run.mapped.at() / 4, run.first)),
         );
-        let items = self.items(&segments)?;
+        let ring_segments = Self::segments(ring_runs);
+        let (items, spans) = self.items(&segments, &ring_segments)?;
         staging
             .put(&view(items_buffer, 0, items.len())?, &items, stream)
             .map_err(fail)?;
@@ -1163,7 +1375,7 @@ impl Gemma4Drafter {
             self.waiting.push_back(WaitingAppend {
                 slot,
                 rows: m,
-                segments: segments.len(),
+                spans,
                 seats,
             });
         } else {
@@ -1171,23 +1383,23 @@ impl Gemma4Drafter {
                 stream,
                 (capture, m as u32),
                 (&self.work.positions, &self.work.items),
-                segments.len(),
+                &spans,
             )?;
         }
         self.contexts.appended(&planned);
         Ok(())
     }
 
-    /// **The launches of an append** of `m` rows captured at `capture`, its positions and its `segments` items in
-    /// `positions` and `items`: `fc` over the six taps (on the matrix unit over a slot's half taps, as over the narrow
-    /// capture's `f32` rows by their count), `hidden_norm`, and each layer's context key and value products, key norm,
-    /// rotary and writes.
+    /// **The launches of an append** of `m` rows captured at `capture`, its positions and its items in `positions` and
+    /// `items` (`spans`, each layer's, [`Self::items`]): `fc` over the six taps (on the matrix unit over a slot's half taps,
+    /// as over the narrow capture's `f32` rows by their count), `hidden_norm`, and each layer's context key and value
+    /// products, key norm, rotary and writes.
     fn queue_append(
         &self,
         stream: &Stream,
         (capture, m): (CaptureTo, u32),
         (positions, items): (&DeviceBuffer, &DeviceBuffer),
-        segments: usize,
+        spans: &[LayerItems],
     ) -> R<()> {
         let d = self.shape.model_dim;
         let w = &self.work;
@@ -1241,13 +1453,18 @@ impl Gemma4Drafter {
                 m * kv_heads,
             )?;
             self.rotate(stream, (&w.key_normed, positions), kv_heads, m)?;
-            self.append_layer(stream, layer, (&w.key_normed, &w.value), (items, segments))?;
+            let span = spans
+                .get(layer)
+                .copied()
+                .ok_or_else(|| refused("a drafter append with no items for a layer"))?;
+            self.append_layer(stream, (&w.key_normed, &w.value), (items, span))?;
         }
         Ok(())
     }
 
     /// **Seat `seat`'s context over its first `positions`** as the card holds it (a test's read, after the card was waited):
-    /// every layer's half keys then values, position by position through the seat's table row.
+    /// every layer's half keys then values, position by position through the seat's table row, a sliding layer's through
+    /// its ring row and only over the window behind `positions` (what a ring keeps).
     #[cfg(test)]
     pub(crate) fn context_rows(&mut self, seat: usize, positions: usize) -> R<Vec<u8>> {
         let mapped = {
@@ -1263,12 +1480,18 @@ impl Gemma4Drafter {
                 })
                 .map_err(fail)?
         };
-        let entry_at = mapped.at() / 4;
         let row = self.shape.kv_width() * 2;
         let mut out = Vec::with_capacity(self.shape.layers * 2 * positions * row);
         for layer in 0..self.shape.layers {
+            let (entry_at, from) = match self.contexts.window_row(seat) {
+                Some(window) if self.ringed(layer) => (
+                    window.at() / 4,
+                    positions.saturating_sub(draft_contexts::DRAFT_RADIUS + 1),
+                ),
+                _ => (mapped.at() / 4, 0),
+            };
             for arena in [&self.keys[layer], &self.values[layer]] {
-                for position in 0..positions {
+                for position in from..positions {
                     let at = 4 * (entry_at + position / DRAFT_BLOCK);
                     let entry = u32::from_le_bytes(
                         self.mirror[at..at + 4]
@@ -1287,15 +1510,17 @@ impl Gemma4Drafter {
         Ok(out)
     }
 
-    /// Layer `layer`'s appends of `segments` items (in `items`, every layer's keys then values): its keys from `keys` and its
-    /// values from `values`.
+    /// A layer's appends of its items (in `items`, `(first, segments)`: its key items from `first`, its value items after
+    /// them, [`Self::items`]): its keys from `keys` and its values from `values`.
     fn append_layer(
         &self,
         stream: &Stream,
-        layer: usize,
         (keys, values): (&DeviceBuffer, &DeviceBuffer),
-        (items, segments): (&DeviceBuffer, usize),
+        (items, (first, segments)): (&DeviceBuffer, LayerItems),
     ) -> R<()> {
+        if segments == 0 {
+            return Ok(());
+        }
         let kv = self.shape.kv_width() as u32;
         let c = dk::dflash_append_launch_config(DRAFT_BLOCK as u32, kv)
             .ok_or("the drafter's append launch")?;
@@ -1308,7 +1533,7 @@ impl Gemma4Drafter {
                     Arg::Ptr(source),
                     Arg::Ptr(items),
                     Arg::U32(kv),
-                    Arg::U32(((layer * 2 + kind) * segments) as u32),
+                    Arg::U32((first + kind * segments) as u32),
                 ],
                 Some(stream),
             )?;
@@ -1319,17 +1544,19 @@ impl Gemma4Drafter {
 
 impl super::super::DenseEngine {
     /// **Attaches Gemma 4's drafter** to this engine's Gemma 4 program: every later pass captures its layers and appends its
-    /// rows. Refused by name for any other program, a model whose prefill skips layers, a tensor group's rank, and figures that are not the model's. A graph recorded before has no capture in it: the set is
-    /// cleared.
+    /// rows. A tensor group's rank attaches its share (`DrafterShare` of its rank in its group, vLLM's layout): the
+    /// residual it captures is the group's whole one, so its appends need no exchange, and its draft pass meets its peers
+    /// at the group's exchange ([`TensorGroup::gemma4_draft`](crate::tp::TensorGroup)). Refused by name for any other
+    /// program, a model whose prefill skips layers, and figures that are not the model's. A graph recorded before has no
+    /// capture in it: the set is cleared.
     ///
     /// # Errors
     /// The refusals above, or a driver refusal.
     pub(crate) fn attach_gemma4_drafter(&mut self, shape: &DFlashShape, image: &[u8]) -> R<()> {
-        if self.group.is_some() {
-            return Err(refused(
-                "a tensor group of the dense engine carries no drafter",
-            ));
-        }
+        let share = self
+            .group
+            .as_ref()
+            .map_or((0, 1), |rank| (rank.rank, rank.exchange.borrow().ranks()));
         let (seats, rows, window) = (
             self.limits.seats,
             self.limits.max_rows,
@@ -1358,7 +1585,7 @@ impl super::super::DenseEngine {
             ));
         }
         gemma.drafter = None;
-        let mut drafter = Gemma4Drafter::new(&card, shape, image, (seats, rows, window))?;
+        let mut drafter = Gemma4Drafter::new(&card, shape, image, (seats, rows, window), share)?;
         drafter.draw_contexts_on(&card, self.ledger.as_ref())?;
         gemma.drafter = Some(Box::new(drafter));
         self.graph_set.clear();
@@ -1400,7 +1627,9 @@ impl super::super::DenseEngine {
         }
         self.gemma4_drafter_queue_waiting()?;
         Ok(self.gemma4_drafter_mut().map_or(0, |drafter| {
-            drafter.give_back_spare_extents() as u64 * drafter.extent_charge()
+            let before = drafter.spare_context_bytes();
+            drafter.give_back_spare_extents();
+            before.saturating_sub(drafter.spare_context_bytes())
         }))
     }
 
@@ -1527,49 +1756,99 @@ impl super::super::DenseEngine {
         want: usize,
     ) -> R<Vec<u32>> {
         let want = want.clamp(1, DRAFT_BLOCK - 1);
-        // the prompt passes' appends are queued before the draft reads their contexts
-        self.gemma4_drafter_queue_waiting()?;
         let requests = [(seat, position, anchor)];
-        let mut plan = {
-            let drafter = self
-                .gemma4_drafter_mut()
-                .ok_or_else(|| refused("no drafter is attached to this Gemma 4 program"))?;
-            // the extents a draft's blocks may take, backed first
-            drafter.back_blocks(drafter.contexts.blocks_for_drafts());
-            let Gemma4Drafter {
-                contexts,
-                table,
-                mirror,
-                ..
-            } = drafter;
-            contexts.plan_draft(&requests, want, &mut |at, bytes| {
-                write_row((table, mirror), None, at, bytes)
-            })
-        };
+        let mut plan = self.gemma4_draft_plan(&requests, want)?;
         let drafting = std::mem::take(&mut plan.drafting);
-        let most = DRAFT_REQUESTS
-            .min(self.limits.max_rows / (DRAFT_BLOCK - 1))
-            .max(1);
-        for pass in drafting.chunks(most) {
+        for pass in drafting.chunks(self.gemma4_draft_pass_requests()) {
             let picked = self.gemma4_draft_pass(pass, want)?;
-            self.gemma4_drafter_mut()
-                .ok_or_else(|| refused("the drafter left its program"))?
-                .contexts
-                .drafted(&requests, pass, picked, &mut plan.answers);
+            self.gemma4_drafted(&requests, pass, picked, &mut plan.answers)?;
         }
         Ok(plan.answers.into_iter().next().unwrap_or_default())
     }
 
+    /// **The plan of a draft** of `want` proposals for `requests` (`(seat, position, anchor)`): the prompt passes' appends
+    /// queued first (the draft reads their contexts), the extents a draft's blocks may take backed, then the shared plan
+    /// (`DraftContexts::plan_draft`): the answers already drafted and the seats to draft now.
+    ///
+    /// # Errors
+    /// No drafter, or a driver refusal.
+    pub(crate) fn gemma4_draft_plan(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        want: usize,
+    ) -> R<draft_contexts::DraftPlan> {
+        self.gemma4_drafter_queue_waiting()?;
+        let drafter = self
+            .gemma4_drafter_mut()
+            .ok_or_else(|| refused("no drafter is attached to this Gemma 4 program"))?;
+        // the extents a draft's blocks may take, backed first (a drafting seat holds its ring)
+        drafter.back_blocks(drafter.contexts.blocks_for_drafts(), 0);
+        let Gemma4Drafter {
+            contexts,
+            table,
+            mirror,
+            ..
+        } = drafter;
+        Ok(contexts.plan_draft(requests, want, &mut |at, bytes| {
+            write_row((table, mirror), None, at, bytes)
+        }))
+    }
+
+    /// The requests one draft pass carries at most: [`DRAFT_REQUESTS`], as the engine's rows hold their blocks.
+    pub(crate) fn gemma4_draft_pass_requests(&self) -> usize {
+        DRAFT_REQUESTS
+            .min(self.limits.max_rows / (DRAFT_BLOCK - 1))
+            .max(1)
+    }
+
+    /// **The proposals one pass picked**, noted in the shared bookkeeping (`DraftContexts::drafted`) and the asking
+    /// requests' `answers` written.
+    ///
+    /// # Errors
+    /// No drafter.
+    pub(crate) fn gemma4_drafted(
+        &mut self,
+        requests: &[(usize, usize, u32)],
+        pass: &[(usize, usize, u32)],
+        picked: Vec<Vec<u32>>,
+        answers: &mut [Vec<u32>],
+    ) -> R<()> {
+        self.gemma4_drafter_mut()
+            .ok_or_else(|| refused("the drafter left its program"))?
+            .contexts
+            .drafted(requests, pass, picked, answers);
+        Ok(())
+    }
+
     /// **One draft pass** over `drafting` (`(seat, position, anchor)`, each seat's context standing at its position and its
-    /// block mapped): `want` proposals each, in order.
-    fn gemma4_draft_pass(
+    /// block mapped): `want` proposals each, in order. On a tensor group's rank the pass is the rank's share: each layer's
+    /// output and down products are partial sums, added over the ranks at the group's exchange before their residual add
+    /// (vLLM's row-parallel products), so every rank holds the same proposal rows; rank zero runs the head and the pick
+    /// and answers the proposals, every other rank answers none, once its card has passed the pass and its exchange stood
+    /// whole.
+    pub(crate) fn gemma4_draft_pass(
         &mut self,
         drafting: &[(usize, usize, u32)],
         want: usize,
     ) -> R<Vec<Vec<u32>>> {
         let Self {
-            program, stream, ..
+            program,
+            stream,
+            group,
+            ..
         } = self;
+        let group: Option<&super::super::DenseRank> = group.as_ref();
+        // a share's partial sum of `elements` values, the group's sum in place behind the launches before it
+        let group_sum = |partial: &DeviceBuffer, elements: u32, stream: &Stream| -> R<()> {
+            match group {
+                Some(rank) => {
+                    rank.exchange
+                        .borrow_mut()
+                        .all_reduce(partial, elements, Some(stream))
+                }
+                None => Ok(()),
+            }
+        };
         let super::super::DenseProgram::Gemma4(gemma) = program else {
             return Err(refused("no Gemma 4 program"));
         };
@@ -1583,9 +1862,13 @@ impl super::super::DenseEngine {
         let requests = drafting.len();
         let rows = requests * DRAFT_BLOCK;
         let rows32 = rows as u32;
-        // each seat's table row (mapped by the plan), its record and its block's segments
-        let mut records = Vec::with_capacity(requests * 16);
+        // each seat's table row (mapped by the plan), its records and its block's segments: the full layers' through the
+        // row, the sliding layers' through the seat's ring row (a seat drafts only where it holds a ring,
+        // `DraftContexts::can_draft`), each record set after the other
+        let record_bytes = dk::DFLASH_PAGED_RECORD_WORDS as usize * 4;
+        let mut records = vec![0_u8; RECORD_GROUPS * DRAFT_REQUESTS * record_bytes];
         let mut runs = Vec::with_capacity(requests);
+        let mut ring_runs = Vec::with_capacity(requests);
         for (slot, &(seat, position, _)) in drafting.iter().enumerate() {
             if position + DRAFT_BLOCK > drafter.table_positions {
                 return Err(refused("a draft past the drafter's rotary tables"));
@@ -1604,18 +1887,23 @@ impl super::super::DenseEngine {
                     .map_err(fail)?
             };
             let entry_at = mapped.at() / 4;
-            for word in [
-                entry_at as u32,
-                position as u32,
-                drafter.contexts.base(seat) as u32,
-                0,
-            ] {
-                records.extend_from_slice(&word.to_le_bytes());
+            let ring_at = drafter.ring_entry(seat, entry_at)?;
+            let base = drafter.contexts.base(seat) as u32;
+            for (group, row_entry) in [(0, entry_at), (1, ring_at)] {
+                let at = (group * DRAFT_REQUESTS + slot) * record_bytes;
+                for (word, value) in [row_entry as u32, position as u32, base, 0]
+                    .into_iter()
+                    .enumerate()
+                {
+                    records[at + 4 * word..at + 4 * word + 4].copy_from_slice(&value.to_le_bytes());
+                }
             }
             runs.push((slot * DRAFT_BLOCK, DRAFT_BLOCK, entry_at, position));
+            ring_runs.push((slot * DRAFT_BLOCK, DRAFT_BLOCK, ring_at, position));
         }
         let segments = Gemma4Drafter::segments(runs);
-        let items = drafter.items(&segments)?;
+        let ring_segments = Gemma4Drafter::segments(ring_runs);
+        let (items, spans) = drafter.items(&segments, &ring_segments)?;
         // the rest of the pass reads the program (its word table's gather and head) beside the drafter
         let gemma: &Gemma4Part = gemma;
         let drafter = gemma
@@ -1697,11 +1985,15 @@ impl super::super::DenseEngine {
                 shape.kv_heads as u32,
                 rows32,
             )?;
-            drafter.append_layer(
-                stream,
-                layer,
-                (&w.key_normed, &w.value),
-                (&w.items, segments.len()),
+            let span = spans
+                .get(layer)
+                .copied()
+                .ok_or_else(|| refused("a draft with no items for a layer"))?;
+            drafter.append_layer(stream, (&w.key_normed, &w.value), (&w.items, span))?;
+            let records = view(
+                &w.records,
+                usize::from(drafter.ringed(layer)) * DRAFT_REQUESTS * record_bytes,
+                DRAFT_REQUESTS * record_bytes,
             )?;
             let c = dk::dflash_paged_attention_launch_config(
                 shape.heads as u32,
@@ -1722,7 +2014,7 @@ impl super::super::DenseEngine {
                     Arg::Ptr(&drafter.values[layer]),
                     Arg::Ptr(&w.attended),
                     Arg::Ptr(&drafter.table),
-                    Arg::Ptr(&w.records),
+                    Arg::View(&records),
                     Arg::U32(shape.heads as u32),
                     Arg::U32(shape.kv_heads as u32),
                     Arg::U32(DRAFT_BLOCK as u32),
@@ -1739,6 +2031,7 @@ impl super::super::DenseEngine {
                 Arg::Ptr(&w.projected),
                 rows32,
             )?;
+            group_sum(&w.projected, rows32 * d as u32, stream)?;
             drafter.add(stream, &w.hidden, &w.projected, rows32 * d as u32)?;
             drafter.rms(stream, (&w.hidden, &w.normed), &post_norm, d, rows32)?;
             drafter.product(
@@ -1775,9 +2068,18 @@ impl super::super::DenseEngine {
                 Arg::Ptr(&w.projected),
                 rows32,
             )?;
+            group_sum(&w.projected, rows32 * d as u32, stream)?;
             drafter.add(stream, &w.hidden, &w.projected, rows32 * d as u32)?;
         }
         let _ = qw;
+        // a rank that runs no head answers no proposal, once its card passed the pass and its exchange stood whole
+        let Some(head) = &w.head else {
+            stream.synchronize().map_err(fail)?;
+            if let Some(rank) = group {
+                rank.exchange.borrow().check()?;
+            }
+            return Ok(vec![Vec::new(); requests]);
+        };
         // the proposal rows of every block side by side, then the drafter's final norm through Gemma's head norm (its
         // quantised rows for the tied head) and the head in launches of at most eight rows
         for slot in 0..requests {
@@ -1796,7 +2098,7 @@ impl super::super::DenseEngine {
         let output_norm = drafter.vector(DFlashVector::OutputNorm, 0)?;
         gemma.head_rows(
             (Arg::Ptr(&w.compact), Arg::View(&output_norm), shape.epsilon),
-            &w.logits,
+            &head.logits,
             read,
             stream,
         )?;
@@ -1807,15 +2109,18 @@ impl super::super::DenseEngine {
             pick.block,
             0,
             &[
-                Arg::Ptr(&w.logits),
-                Arg::Ptr(&w.picks),
+                Arg::Ptr(&head.logits),
+                Arg::Ptr(&head.picks),
                 Arg::U32(vocabulary),
             ],
             Some(stream),
         )?;
         stream.synchronize().map_err(fail)?;
+        if let Some(rank) = group {
+            rank.exchange.borrow().check()?;
+        }
         let mut bytes = vec![0_u8; read as usize * PICK_RECORD_BYTES];
-        view(&w.picks, 0, bytes.len())?
+        view(&head.picks, 0, bytes.len())?
             .read(&mut bytes)
             .map_err(fail)?;
         let picked: Vec<u32> = bytes
@@ -1934,6 +2239,53 @@ mod tests {
             }
         }
         Ok((q8_gemm::q8_tile_major_repack(&codes, rows, columns), scales))
+    }
+
+    /// **A pair's ranks are priced their shares of Gemma 4 31B's drafter** (vLLM's layout, `DrafterShare`): 32 query heads
+    /// over 4 key heads and 21 of the 42 feed-forward steps a rank, the context projection and the vectors whole, the
+    /// head's logits and picks on rank zero alone. Each share is under the whole drafter, rank zero over rank one by the
+    /// head's buffers, the two together over the whole by what both hold whole; a group of three does not divide it.
+    ///
+    /// **Mutation caught:** the whole drafter priced on each rank, the head's buffers on every rank or none, a share that
+    /// does not divide answered.
+    #[test]
+    fn a_pairs_ranks_are_priced_their_shares_of_the_drafter() {
+        let (mut shape, _) = test_drafter(5_376, 262_144);
+        shape.hidden_dim = 10_752;
+        let price = |rank, ranks| {
+            gemma4_drafter_device_bytes(&shape, (39, 256, 262_144), (rank, ranks), false, false)
+        };
+        let whole = price(0, 1).expect("the whole drafter");
+        let (first, second) = (
+            price(0, 2).expect("rank zero"),
+            price(1, 2).expect("rank one"),
+        );
+        assert!(first < whole && second < whole, "{first} {second} {whole}");
+        let head = gemma4_drafter_buffer_sizes(
+            crate::engine::DrafterShare::of(&shape, 0, 2)
+                .expect("a share")
+                .shape(),
+            256,
+            262_144,
+            (false, true),
+        )
+        .len()
+            - gemma4_drafter_buffer_sizes(
+                crate::engine::DrafterShare::of(&shape, 1, 2)
+                    .expect("a share")
+                    .shape(),
+                256,
+                262_144,
+                (false, false),
+            )
+            .len();
+        assert_eq!(head, 2, "the logits and the picks");
+        assert!(first > second, "rank zero holds the head's buffers");
+        assert!(
+            first + second > whole,
+            "the context projection and the vectors are whole on both"
+        );
+        assert!(price(0, 3).is_err() && price(2, 3).is_err());
     }
 
     /// **A plane's tile-major copy holds the image's own codes and scales**: an interleaved `Q8_0` matrix of 32 rows by 512
@@ -2129,6 +2481,161 @@ mod tests {
                 "a row's bits beside other rows"
             );
         }
+    }
+
+    /// **A sliding row read through a ring row sees its radius and nothing behind it** (`dflash_paged_attention_f16` over
+    /// the shared `DraftContexts::ring_windows` layout, 2026-12-09): a ring of [`draft_contexts::RING_BLOCKS`] blocks written
+    /// position by position from zero through a draft block at 5,000 (so each slot holds the last position written to it,
+    /// and the ring still holds 128 positions behind the first row's radius), read by one seat whose record names the
+    /// ring's row (`ring[b mod RING_BLOCKS]` at block `b`). The keys behind each row's radius are four times larger than the
+    /// window's, so one read there would dominate its softmax. Every output is within `2e-5` of an `f64` softmax over the
+    /// row's own `q - 2047 ..= q`.
+    ///
+    /// **Mutation caught:** a walk from the block of `q - 2047` (it reads up to fifteen positions behind the radius).
+    #[test]
+    #[ignore = "a GPU process: opens card 0"]
+    fn a_sliding_row_through_a_ring_row_reads_its_radius_alone() {
+        use draft_contexts::{DRAFT_RADIUS, RING_BLOCKS};
+        let card = Driver::load().unwrap().open(0).unwrap();
+        let t = target_of(&card).unwrap();
+        let mut keep = Vec::new();
+        let kernel = load_kernel(
+            &card,
+            e(dk::dflash_paged_attention_f16(t)).unwrap(),
+            &mut keep,
+        )
+        .unwrap();
+        let (heads, kv_heads, head, block) = (64usize, 8usize, 128usize, DRAFT_BLOCK);
+        let kv = kv_heads * head;
+        let position = 5_000_usize;
+        // the ring's row over every block a draft at `position` reaches
+        let entries = (position + 2 * block).div_ceil(block) + 1;
+        let table: Vec<u32> = (0..entries).map(|b| (b % RING_BLOCKS) as u32).collect();
+        let slots = RING_BLOCKS * block;
+        let logical = |p: usize, c: usize, seed: u64| -> f32 {
+            let v = value(seed, p * kv + c);
+            if p + DRAFT_RADIUS < position {
+                half(v * 4.0)
+            } else {
+                half(v)
+            }
+        };
+        // positions 0 ..= position + 15 written in order: a slot holds the last position written to it
+        let mut keys = vec![0.0_f32; slots * kv];
+        let mut values = vec![0.0_f32; slots * kv];
+        let mut holds = vec![usize::MAX; slots];
+        for p in 0..position + block {
+            let slot = table[p / block] as usize * block + p % block;
+            holds[slot] = p;
+            for c in 0..kv {
+                keys[slot * kv + c] = logical(p, c, 1);
+                values[slot * kv + c] = logical(p, c, 2);
+            }
+        }
+        assert!(
+            holds.iter().any(|&p| p + DRAFT_RADIUS < position),
+            "the ring still holds positions behind the radius"
+        );
+        let to_half = |v: &[f32]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|x| f32_to_half_bits(*x).to_le_bytes())
+                .collect()
+        };
+        let words = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let upload = |bytes: &[u8]| {
+            let buffer = card.alloc(bytes.len().max(16)).unwrap();
+            buffer.write(bytes).unwrap();
+            buffer
+        };
+        let (k_buffer, v_buffer) = (upload(&to_half(&keys)), upload(&to_half(&values)));
+        let table_buffer = upload(
+            &table
+                .iter()
+                .flat_map(|e| e.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let query: Vec<f32> = (0..block * heads * head)
+            .map(|i| value(3, i) * 2.0)
+            .collect();
+        let query_buffer = upload(&words(&query));
+        let out_buffer = card.alloc(block * heads * head * 4).unwrap();
+        let records = upload(
+            &[0_u32, position as u32, 0, 0]
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        let scale = 1.0 / (head as f32).sqrt();
+        let c = dk::dflash_paged_attention_launch_config(heads as u32, block as u32, 1);
+        kernel
+            .launch(
+                c.grid,
+                c.block,
+                0,
+                &[
+                    Arg::Ptr(&query_buffer),
+                    Arg::Ptr(&k_buffer),
+                    Arg::Ptr(&v_buffer),
+                    Arg::Ptr(&out_buffer),
+                    Arg::Ptr(&table_buffer),
+                    Arg::Ptr(&records),
+                    Arg::U32(heads as u32),
+                    Arg::U32(kv_heads as u32),
+                    Arg::U32(block as u32),
+                    Arg::U32(1),
+                    Arg::U32(DRAFT_RADIUS as u32),
+                    Arg::U32(scale.to_bits()),
+                ],
+                None,
+            )
+            .unwrap();
+        card.synchronize().unwrap();
+        let mut bytes = vec![0_u8; block * heads * head * 4];
+        out_buffer
+            .view(0, bytes.len())
+            .unwrap()
+            .read(&mut bytes)
+            .unwrap();
+        let got: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| f32::from_le_bytes(*w))
+            .collect();
+        let mut checked = 0;
+        for row in 0..block {
+            let q_at = position + row;
+            let low = q_at - DRAFT_RADIUS;
+            for h in 0..heads {
+                let kv_head = h / (heads / kv_heads);
+                let q = &query[(row * heads + h) * head..][..head];
+                let scores: Vec<f64> = (low..=q_at)
+                    .map(|p| {
+                        (0..head)
+                            .map(|c| f64::from(q[c]) * f64::from(logical(p, kv_head * head + c, 1)))
+                            .sum::<f64>()
+                            * f64::from(scale)
+                    })
+                    .collect();
+                let most = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let weights: Vec<f64> = scores.iter().map(|s| (s - most).exp()).collect();
+                let total: f64 = weights.iter().sum();
+                for c in 0..head {
+                    let expected: f64 = (low..=q_at)
+                        .zip(&weights)
+                        .map(|(p, w)| w * f64::from(logical(p, kv_head * head + c, 2)))
+                        .sum::<f64>()
+                        / total;
+                    let out = got[(row * heads + h) * head + c];
+                    assert!(
+                        (f64::from(out) - expected).abs() <= 2e-5 + 1e-4 * expected.abs(),
+                        "row {row} head {h} column {c}: {out} against {expected}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        println!("ring row: {checked} outputs within the bound of the radius alone");
     }
 
     /// **The paged drafter attention answers the host's definition** (`dflash_paged_attention_f16`, ADR-0016 amendment of

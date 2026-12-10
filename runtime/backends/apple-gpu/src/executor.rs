@@ -1106,6 +1106,48 @@ impl AppleBackend {
             positions,
             chunk,
         )?;
+        // **A routed-stream model's weights are the Metal Stream program's own arena** (schedule class 5,
+        // `crate::stream_program`): the buffer its load reserves at the first weights write, the plan's arena and its
+        // vector arena (ABI 57 `device_weight_bytes`), not the manifest's arena of the file's tensors as stored. **Its
+        // working set is the program's**: the landed vector arena and the pass scratch at the widest pass over the window
+        // (`stream_program::stream_pass_scratch_buffers`) in place of the hybrid engine's.
+        if let Some((manifest, metadata)) = model
+            && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
+            && manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+        {
+            let page = self
+                .figures(self.record(device)?)
+                .page
+                .ok_or(AppleRefusal::PlacementUnanswered("no page size"))?;
+            let priced =
+                tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
+                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
+                    .and_then(|metadata| crate::stream_program::stream_program_plan(&metadata))
+                    .and_then(|program| {
+                        let held = crate::stream_program::stream_held(
+                            &program,
+                            usize::try_from(shape.rotary_dim)
+                                .map_err(|_| AppleRefusal::OutOfRange)?,
+                            chunk,
+                            positions,
+                        )?;
+                        let mut priced = placement::stream_working_set(
+                            precision.pool_mode(),
+                            shape,
+                            seats,
+                            positions,
+                            chunk,
+                            page,
+                            &held,
+                        )?;
+                        priced.device_weight_bytes = program.weights_bytes()?;
+                        Ok(priced)
+                    });
+            match priced {
+                Ok(priced) => working = priced,
+                Err(refusal) => return Ok(Err(refusal.to_string())),
+            }
+        }
         // **A post-norm encoder's working set is its own** (kind 15, `crate::post_norm`): the vectors and one pass's
         // rows (`tenta_execution_artifact::post_norm_pass_rows` of the window), the same for any number of seats. Read off the manifest's profile the word is asked
         // beside; asked from the shape alone the shape's engine is priced.
@@ -1157,23 +1199,6 @@ impl AppleBackend {
                 .pass_scratch_bytes
                 .checked_add(window)
                 .ok_or(AppleRefusal::OutOfRange)?;
-        }
-        // **A routed-stream model's weights are the Metal Stream program's own arena** (schedule class 5,
-        // `crate::stream_program`): the buffer its load reserves at the first weights write, the plan's arena and its
-        // vector arena (ABI 57 `device_weight_bytes`), not the manifest's arena of the file's tensors as stored
-        if let Some((manifest, metadata)) = model
-            && let Ok(manifest) = tenta_execution_artifact::ExecutionManifest::decode(manifest)
-            && manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
-        {
-            let program =
-                tenta_execution_artifact::ResidentMetadata::decode_named(metadata, &manifest)
-                    .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
-                    .and_then(|metadata| crate::stream_program::stream_program_plan(&metadata))
-                    .and_then(|program| program.weights_bytes());
-            match program {
-                Ok(bytes) => working.device_weight_bytes = bytes,
-                Err(refusal) => return Ok(Err(refusal.to_string())),
-            }
         }
         Ok(Ok(working))
     }

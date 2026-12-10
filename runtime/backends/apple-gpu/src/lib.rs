@@ -56,10 +56,15 @@ pub mod shape;
 // the Stream program's host half is read by the Metal platform's cut, which a non-Apple build does not compile
 #[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
 mod stream_program;
-// the Stream program's kernel shapes are host code, read by its Metal dispatches (`stream_kernels`) and, from slice 5, its
-// engine: until then by the tests alone
-#[allow(dead_code)]
+// the Stream program's kernel shapes, the shapes of its indexer, its attention over the selected blocks and its n-gram
+// layer, and the host's decode of the staged side rows: host code read by its Metal dispatches (`stream_kernels`) and its
+// engine (`hybrid::stream`), which a non-Apple build does not compile
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+mod stream_pass_shape;
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
 mod stream_shape;
+#[cfg_attr(not(all(feature = "apple-gpu", target_os = "macos")), allow(dead_code))]
+mod stream_side_rows;
 mod tiers;
 mod transfer_image;
 

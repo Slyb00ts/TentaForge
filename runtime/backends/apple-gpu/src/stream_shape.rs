@@ -123,6 +123,7 @@ impl StreamReadShape {
     /// # Errors
     ///
     /// [`MetalError::InvalidShape`] for a stride shorter than the row it holds.
+    #[cfg(test)]
     pub(crate) fn with_strides(
         self,
         di_stride: usize,

@@ -282,16 +282,12 @@ fn the_gemma4_text_profile_is_computed() {
 #[test]
 fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
     // A registered profile Metal has no engine for yet is listed here and refused by name.
-    const NOT_YET_ON_METAL: [(&str, &str); 3] = [
+    const NOT_YET_ON_METAL: [(&str, &str); 2] = [
         (
             "routed-experts",
             "no Metal engine for the routed-experts schedule class",
         ),
         ("qwen3-asr", "no Metal engine for the Qwen3-ASR audio tower"),
-        (
-            "qwen4-exp",
-            "the Metal Stream program's plan is admitted, its pass not written (TF-P02-140 phase 3)",
-        ),
     ];
     for profile in resident_profiles().expect("the registry") {
         let run = model_load::RUN_PROFILES
@@ -313,15 +309,14 @@ fn the_profiles_this_backend_does_not_run_are_refused_by_name() {
             );
         }
     }
-    // the routed-stream profile is refused by the Stream program's own sentence
+    // the routed-stream profile is computed on the Stream program's class, its row listing the profile's own codes
     let stream = capability_row(&reference(
         tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME,
-    ));
-    assert!(
-        matches!(&stream, Err(AppleRefusal::NotComputed(reason))
-            if reason == crate::stream_program::STREAM_PROGRAM_NOT_RUN),
-        "{:?}",
-        stream.err()
+    ))
+    .expect("the routed-stream row");
+    assert_eq!(
+        stream.supported_schedule_classes,
+        1 << tenta_execution_artifact::STREAM_SCHEDULE_CLASS
     );
     let mut unknown = reference("amd-qwen38-mixed");
     unknown.name = ProfileRefRepr::new(

@@ -40,6 +40,11 @@ impl HybridEngine {
 
     /// What one block of one attention layer's keys (or values) is, and how many such layers.
     pub(crate) fn transfer_shape(&self) -> AppleResult<TransferShape> {
+        if self.runs_stream_program() {
+            return Err(AppleRefusal::NotComputed(
+                super::stream::STREAM_IMAGES_NOT_CARRIED.to_owned(),
+            ));
+        }
         let paging = self.pool.paging();
         Ok(TransferShape {
             layers: u32::try_from(self.attention_places()?.len() / 2)
@@ -93,6 +98,14 @@ impl HybridEngine {
         positions: usize,
     ) -> AppleResult<Option<(ImageBytes, ImageBytes)>> {
         self.pool.admit(seat)?;
+        // a Stream program's seat gives no image (`stream::STREAM_IMAGES_NOT_CARRIED`): a park is a miss
+        if self.runs_stream_program() {
+            crate::reason::note(
+                tenta_device::plugin::repr::RefusalReasonRepr::OTHER,
+                super::stream::STREAM_IMAGES_NOT_CARRIED,
+            );
+            return Ok(None);
+        }
         if positions == 0
             || self.pool.held(seat) != positions
             || self.pending.get(seat).is_some_and(Option::is_some)

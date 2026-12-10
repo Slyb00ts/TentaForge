@@ -23,6 +23,22 @@ fn refused(name: &str, why: &str) -> AppleRefusal {
 }
 
 impl AppleBackend {
+    /// **`stage_side_rows`** (ABI 78 group 50): a workspace word, its rows kept by the model's Metal Stream program for
+    /// the next step word; a model whose step reads none, or rows of another shape, is refused with nothing kept.
+    pub fn stage_side_rows(
+        &mut self,
+        seat: &SeatContextRepr,
+        rows: tenta_device::plugin::repr::StepSideRows,
+    ) -> AppleResult<()> {
+        if seat.slot != 0 {
+            return Err(AppleRefusal::MalformedStepPayload(
+                "stage_side_rows names the workspace, slot zero",
+            ));
+        }
+        let model = self.admit_seat(seat, GroupFunction::StageSideRows)?;
+        self.engine_of_mut(model)?.stage_side_rows(rows)
+    }
+
     /// **`attach_tower`** (ABI 38 group 36): slot `s` of the hybrid text model the first context
     /// names takes image rows from slot `s` of the vision tower the second names; a second context
     /// whose model is null detaches. Both name slot zero. Refused by name, with no effect, in the

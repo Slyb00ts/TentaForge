@@ -1002,5 +1002,119 @@ fn the_small_image_lands_into_a_metal_buffer() {
             .bytes(0, program.weights_bytes().expect("bytes"))
             .expect("the buffer, read in place");
         assert_holds(whole, &program, &reference(&image));
+        // **the cut admits the form that has run alone**: a llama.cpp GGUF's form is refused by name before any buffer
+        if form == StreamForm::LlamaCpp {
+            let cut = crate::platform::PlatformEngine::cut(
+                &device,
+                &image.metadata,
+                &[],
+                0,
+                0,
+                crate::placement::SeatPlan {
+                    seats: 1,
+                    window: 64,
+                    pool_blocks: 4,
+                    cache: crate::placement::CacheKind::Half,
+                    budget: None,
+                    account_cap: 0,
+                    owner: 0,
+                },
+                None,
+            );
+            assert!(
+                matches!(&cut, Err(AppleRefusal::NotComputed(reason)) if reason == STREAM_LLAMA_CPP_FORM_NOT_RUN),
+                "{:?}",
+                cut.err()
+            );
+        }
     }
+}
+
+/// **The pass scratch is priced at the widest pass, and no pass within the cut needs more** (the memory contract's C1.3
+/// and C6 for class 5): the working set's pass part is every role [`stream_pass_scratch`] sizes at
+/// [`StreamPassNeed::widest`], charged in whole pages; a prompt chunk, a lone decode row and a batched step of every
+/// answered seat, near the start and at the window's last position, each need no role past it (so the engine, cut at
+/// that figure, allocates nothing in a pass); and the class-5 working set differs from the shape's hybrid list only by
+/// the program's pass scratch and vector arena in place of the hybrid engine's.
+///
+/// **Mutation.** Size a role of the pass past its priced figure (the scores at a row's own position past the window, the
+/// logits of every row of a prompt chunk), or price the hybrid's scratch for class 5: this fails.
+#[test]
+fn the_pass_scratch_is_priced_at_the_widest_pass_and_no_pass_needs_more() {
+    let f = StreamFigures::of(&qwen4_35b_a3b_shape()).expect("the figures");
+    let (chunk, window, rotary) = (crate::placement::METAL_PROMPT_PASS, 4_096_u64, 64);
+    let widest = StreamPassNeed::widest(chunk, window).expect("the widest pass");
+    let priced = stream_pass_scratch(&f, rotary, widest).expect("the priced scratch");
+    let rows = crate::placement::pass_rows(chunk) as usize;
+    let answers = crate::placement::PASS_ANSWER_ROWS as usize;
+    assert_eq!((widest.rows, widest.answer_rows), (rows, answers));
+    // a run of `rows` rows whose last row stands at `last`, `answered` of them answered, as the pass sizes it
+    let need = |rows: usize, last: usize, answered: usize| StreamPassNeed {
+        rows,
+        answer_rows: answered,
+        score_bytes: rows * tenta_schedule::qsa::visible_blocks(last).max(1) * 4,
+        mask_bytes: rows
+            * tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(last))
+            * 4,
+    };
+    let last = window as usize - 1;
+    for (what, asked) in [
+        ("a lone decode row at the start", need(1, 0, 1)),
+        ("a lone decode row at the window's end", need(1, last, 1)),
+        ("a prompt chunk at the window's end", need(rows, last, 1)),
+        ("a prompt chunk at the start", need(rows, rows - 1, 1)),
+        (
+            "a batched step of every answered seat",
+            need(answers, last, answers),
+        ),
+    ] {
+        let sizes = stream_pass_scratch(&f, rotary, asked).expect("a pass's scratch");
+        for (role, (asked, priced)) in sizes.iter().zip(&priced).enumerate() {
+            assert!(
+                asked <= priced,
+                "{what}: role {role} needs {asked} of {priced} priced"
+            );
+        }
+    }
+    // the widest pass's own sizing is the price
+    assert_eq!(
+        stream_pass_scratch(&f, rotary, need(rows, last, answers)).expect("the widest"),
+        priced
+    );
+    // the working set of the small image: the program's parts in place of the hybrid list's
+    let image = image_of(small_shape());
+    let program = stream_program_plan(&image).expect("the plan");
+    let shape = crate::placement::shape_repr(&small_shape());
+    let page = 16_384;
+    let held = stream_held(&program, shape.rotary_dim as usize, chunk, window).expect("held");
+    assert_eq!(
+        held.vector_bytes,
+        program.plan.vector_values.len() as u64 * 4
+    );
+    let mode = crate::placement::PoolMode::OneBudget;
+    let stream = crate::placement::stream_working_set(mode, &shape, 2, window, chunk, page, &held)
+        .expect("the class-5 working set");
+    let hybrid = crate::placement::working_set(mode, &shape, 2, window, chunk, page)
+        .expect("the shape's hybrid working set");
+    let charged: u64 = held
+        .pass_scratch
+        .iter()
+        .map(|bytes| crate::placement::charged(*bytes, page))
+        .sum();
+    assert_eq!(stream.pass_scratch_bytes, charged);
+    assert_ne!(stream.pass_scratch_bytes, hybrid.pass_scratch_bytes);
+    // everything but the pass scratch and the vector arena (code) is the hybrid list's
+    let rest = |working: &tenta_device::plugin::repr::WorkingSetRepr| {
+        working.budgeted - working.pass_scratch_bytes - working.code_bytes
+    };
+    assert_eq!(rest(&stream), rest(&hybrid));
+    // under a pool of seats the resident states and the seats' slope stand beside the parts, the same in both
+    let seats = crate::placement::PoolMode::Seats;
+    let stream = crate::placement::stream_working_set(seats, &shape, 2, window, chunk, page, &held)
+        .expect("the class-5 working set");
+    let hybrid = crate::placement::working_set(seats, &shape, 2, window, chunk, page)
+        .expect("the shape's hybrid working set");
+    assert!(rest(&hybrid) > 0, "the states are charged beside the parts");
+    assert_eq!(rest(&stream), rest(&hybrid));
+    assert_eq!(stream.pass_scratch_bytes, charged);
 }

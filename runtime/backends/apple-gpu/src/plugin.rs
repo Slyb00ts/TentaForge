@@ -3105,6 +3105,30 @@ extern "C" fn share_graph_weights(
     })
 }
 
+/// **ABI 78 group 50 `stage_side_rows`**: the host's n-gram table rows of the next step word, read through the device
+/// crate's one reader and kept by the Metal Stream program; every other model refuses them with nothing kept.
+extern "C" fn stage_side_rows(
+    seat: *const SeatContextRepr,
+    rows: *const tenta_device::plugin::repr::StepSideRowsRepr,
+) -> Status {
+    guard(|| {
+        let Ok(seat) = read(seat) else {
+            return Status::INVALID;
+        };
+        let Some(rows) = ffi::read_step_side_rows(rows) else {
+            return Status::INVALID;
+        };
+        finish_unit(executor::backend().stage_side_rows(&seat, rows))
+    })
+}
+
+fn step_side_rows_table() -> tenta_device::plugin::api::StepSideRowsApi {
+    tenta_device::plugin::api::StepSideRowsApi {
+        struct_size: std::mem::size_of::<tenta_device::plugin::api::StepSideRowsApi>(),
+        stage_side_rows: Some(stage_side_rows),
+    }
+}
+
 fn tower_attachment_table() -> tenta_device::plugin::api::TowerAttachmentApi {
     tenta_device::plugin::api::TowerAttachmentApi {
         struct_size: std::mem::size_of::<tenta_device::plugin::api::TowerAttachmentApi>(),
@@ -3627,6 +3651,7 @@ pub fn tables() -> PluginTables {
         seat_image: OptionalApiTable::present(seat_image_table()),
         prefix_transfer_async: OptionalApiTable::present(prefix_transfer_async_table()),
         disk_directory: OptionalApiTable::present(disk_directory_table()),
+        step_side_rows: OptionalApiTable::present(step_side_rows_table()),
         ..PluginTables::minimal(core_table(), telemetry_table())
     }
 }

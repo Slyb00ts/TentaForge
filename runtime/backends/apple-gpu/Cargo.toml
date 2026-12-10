@@ -37,6 +37,9 @@ tenta-cache = { path = "../../crates/cache", default-features = false }
 # The rule every backend's import roads answer "never fits" by (`ImportFit`, 2026-11-20): this backend's own seat
 # pool supplies the figures and reads the one rule and the one sentence.
 tenta-pool-runtime = { path = "../../crates/pool-runtime" }
+# The n-gram table's row encodings: the Stream program decodes a step's staged side rows on the host (ABI 78, group 50),
+# and its tests build the table's small images. Already in the graph through `tenta-pool-runtime`.
+tenta-ngram = { path = "../../crates/ngram" }
 # The binding schema digest of an executable (ABI group 4), as the AMD backend forms it. Already
 # in the graph through `tenta-execution-artifact`.
 sha2 = { workspace = true }
@@ -67,8 +70,6 @@ tenta-model-runtime = { path = "../../crates/model-runtime" }
 tenta-backend-cpu = { path = "../cpu", features = ["matrix", "drift-control"] }
 # its `fixture` feature: the small `qwen4exp` member's n-gram table, which the Stream program's landing tests place
 tenta-model-formats = { path = "../../crates/model-formats", features = ["fixture"] }
-# the n-gram table's hash and row encodings, for the Stream program's small images
-tenta-ngram = { path = "../../crates/ngram" }
 tenta-plan = { path = "../../crates/plan" }
 # The model's own tokenizer, for the example's real prompt and its answer's text.
 tenta-tokenizer = { path = "../../crates/tokenizer" }

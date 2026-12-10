@@ -592,6 +592,10 @@ pub(crate) struct HybridEngine {
     /// commit 3; the dense engine's road, `crate::kv_stream`), cut only where the pool has a disk store
     /// ([`Self::cut_stream_window`]). The recurrent layers' state is not in the pool's blocks and never streams.
     stream_window: Option<crate::kv_stream::StreamWindow>,
+    /// **The Metal Stream program of a routed-stream model** (schedule class 5, TF-P02-140 phase 3, `stream`): its own
+    /// kernels, the plan's stream part, the places of its index lanes, rings and n-gram history among the seat's buffers
+    /// and the side rows the host staged; `None` for every Qwen3.5-style model, whose pass is [`Self::pass`]'s own.
+    program: Option<Box<stream::MetalStream>>,
 }
 
 use crate::placement::VERIFY_MAX_ROWS;
@@ -629,6 +633,7 @@ pub(crate) mod i8;
 mod mtp;
 mod seat_image;
 mod share;
+pub(crate) mod stream;
 mod transfer;
 use crate::dspine::DSPINE_STASH_ROWS;
 pub(crate) use dflash::DFLASH_STASH_ROWS;
@@ -949,8 +954,32 @@ impl HybridEngine {
         seats: crate::placement::SeatPlan,
         streaming: Option<&tenta_pool_runtime::weights::WeightPlan>,
     ) -> AppleResult<Self> {
-        let mut plan = mixed_plan(metadata, constants, kernel_block_bytes)
-            .map_err(|error| malformed(error.to_string()))?;
+        // **A routed-stream image is the Metal Stream program's** (schedule class 5, `crate::stream_program`): its plan the
+        // shared routed-stream plan at this backend's recipes, every plane already held to a product there, and its
+        // vector arena the landed values in `constants` (the plan reserves them as zeros)
+        let (mut plan, stream_plan) =
+            if metadata.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS {
+                let program = crate::stream_program::stream_program_plan(metadata)?;
+                let form = program.form();
+                if form != tenta_execution_artifact::StreamForm::Checkpoint {
+                    return Err(AppleRefusal::NotComputed(
+                        crate::stream_program::STREAM_LLAMA_CPP_FORM_NOT_RUN.to_owned(),
+                    ));
+                }
+                let crate::stream_program::StreamProgramPlan {
+                    plan,
+                    figures,
+                    seat: seat_bytes,
+                    ..
+                } = program;
+                (plan, Some((figures, seat_bytes, form)))
+            } else {
+                (
+                    mixed_plan(metadata, constants, kernel_block_bytes)
+                        .map_err(|error| malformed(error.to_string()))?,
+                    None,
+                )
+            };
         let shape = plan.shape;
         let full_attention = |layer: usize| {
             plan.layers
@@ -995,6 +1024,10 @@ impl HybridEngine {
             Ok(())
         };
         for (index, layer) in plan.layers.iter().enumerate() {
+            if stream_plan.is_some() {
+                // the routed-stream plan's planes were held to the program's products by `stream_program_plan`
+                break;
+            }
             if full_attention(index) {
                 admit(layer.query, widths.query_rows(), widths.hidden, "query")?;
                 admit(layer.key, widths.kv(), widths.hidden, "key")?;
@@ -1048,14 +1081,28 @@ impl HybridEngine {
                 "ffn down",
             )?;
         }
-        admit(Some(plan.head), widths.vocabulary, widths.hidden, "head")?;
+        if stream_plan.is_none() {
+            admit(Some(plan.head), widths.vocabulary, widths.hidden, "head")?;
+        }
         // **The vector arena is the length the shape implies** (the AMD engine's
         // `admit_vector_table`): every vector is read at its plan offset for the length its role
         // has, so an arena of another length would put a norm where a convolution is read.
         let attention_layers = (0..plan.layers.len())
             .filter(|layer| full_attention(*layer))
             .count();
-        let expected = vector_elements(&widths, plan.layers.len(), attention_layers);
+        let expected = if stream_plan.is_some() {
+            // the program's vector arena is the plan's, landed: one value a reserved place
+            if constants.len() != plan.vector_values.len() * 4 {
+                return Err(malformed(format!(
+                    "the Stream program's vector arena holds {} bytes and its plan reserves {} values",
+                    constants.len(),
+                    plan.vector_values.len()
+                )));
+            }
+            plan.vector_values.len()
+        } else {
+            vector_elements(&widths, plan.layers.len(), attention_layers)
+        };
         if plan.vector_values.len() != expected {
             return Err(malformed(format!(
                 "the manifest's vectors hold {} values and this shape's hold {expected}",
@@ -1066,11 +1113,18 @@ impl HybridEngine {
             .sources
             .get(metadata.embedding_source_index as usize)
             .ok_or_else(|| malformed("the embedding source is not in the manifest".to_owned()))?;
-        let embedding_group_shift = embedding_source.destination_group_shift;
+        // the Stream program re-lays its planes as they land, the embedding's groups the plan's
+        let embedding_group_shift = if stream_plan.is_some() {
+            plan.embedding_group_shift
+        } else {
+            embedding_source.destination_group_shift
+        };
         if !matches!(
             (plan.embedding_kind, embedding_group_shift),
             (Kind::Q4, 0 | 5) | (Kind::Q6 | Kind::Q8 | Kind::Bf16, 5)
-        ) {
+        ) && !(stream_plan.is_some()
+            && matches!(plan.embedding_kind, Kind::Affine(_) | Kind::Bf16))
+        {
             return Err(AppleRefusal::NotComputed(format!(
                 "no Metal gather reads a {:?} embedding at group shift {embedding_group_shift}",
                 plan.embedding_kind
@@ -1084,10 +1138,13 @@ impl HybridEngine {
             seats,
         )?;
         // **Under `OneBudget(P)`** the caches start no larger than the budget holds.
+        // (a routed-stream pool's index lanes, a kilobyte a block a layer, are charged as one more cache buffer: ten
+        // lanes of Qwen4-35B-A3B are 10 KiB a block against a key buffer's 16 KiB)
         let cache_buffers = 2
             * (0..plan.layers.len())
                 .filter(|layer| full_attention(*layer))
-                .count() as u64;
+                .count() as u64
+            + u64::from(stream_plan.is_some());
         let budget = match seats.budget {
             Some(bytes) => Some((
                 bytes,
@@ -1103,10 +1160,14 @@ impl HybridEngine {
         };
         // the caches start within what the budget leaves beside the resident set of recurrent buffers, its record
         let recurrent_layers = plan.layers.len() - attention_layers;
+        let stream_extras = stream_plan.as_ref().map_or(0, |(_, seat_bytes, _)| {
+            seat_bytes.history.saturating_add(seat_bytes.rings)
+        });
         let resident_record = |page: u64| {
             (crate::seats::paged(widths.state_elements() * state_element_bytes, page)
                 + crate::seats::paged(widths.window_elements() * 4, page))
                 * recurrent_layers as u64
+                + stream_extras.next_multiple_of(page.max(1))
         };
         let start = budget.map_or(crate::seats::INITIAL_COMMIT_BLOCKS, |(bytes, page)| {
             let room = pool
@@ -1128,6 +1189,10 @@ impl HybridEngine {
         let mut seat = Vec::with_capacity(2 * plan.layers.len());
         let mut kinds = Vec::with_capacity(plan.layers.len());
         let mut recurrent = Vec::new();
+        // a routed-stream program's own places: each attention layer's index lane (over the pool's blocks) and ring (a
+        // recurrent place of the seat), and the n-gram layer's history (a recurrent place)
+        let mut stream_places = stream::StreamPlaces::default();
+        let ngram_layer = plan.stream.as_deref().map(|parts| parts.ngram.layer);
         for index in 0..plan.layers.len() {
             let (first, second) = (seat.len(), seat.len() + 1);
             if full_attention(index) {
@@ -1137,6 +1202,13 @@ impl HybridEngine {
                     keys: first,
                     values: second,
                 });
+                if stream_plan.is_some() {
+                    stream_places.lanes.push(seat.len());
+                    seat.push(device.allocate_as(held, stream::lane_bytes(paging))?);
+                    stream_places.rings.push(seat.len());
+                    recurrent.push(seat.len());
+                    seat.push(zeroed(device, held, stream::RING_BYTES)?);
+                }
             } else {
                 seat.push(zeroed(
                     device,
@@ -1149,6 +1221,16 @@ impl HybridEngine {
                     state: first,
                     window: second,
                 });
+            }
+            if let (Some((_, seat_bytes, _)), Some(true)) = (
+                stream_plan.as_ref(),
+                ngram_layer.map(|layer| layer == index),
+            ) {
+                let bytes =
+                    usize::try_from(seat_bytes.history).map_err(|_| AppleRefusal::OutOfRange)?;
+                stream_places.history = Some(seat.len());
+                recurrent.push(seat.len());
+                seat.push(zeroed(device, held, bytes)?);
             }
         }
         // **Two staging slots after the layers' buffers, when layers stream** (ADR-0040): a pass reads a
@@ -1198,7 +1280,22 @@ impl HybridEngine {
         let states: Vec<Vec<Option<MetalBuffer>>> = (0..seat_count)
             .map(|_| (0..recurrent.len()).map(|_| None).collect())
             .collect();
-        let vectors = uploaded(device, &floats(&plan.vector_values))?;
+        let vectors = if stream_plan.is_some() {
+            uploaded(device, constants)?
+        } else {
+            uploaded(device, &floats(&plan.vector_values))?
+        };
+        let program = match stream_plan {
+            Some((figures, _, form)) => Some(Box::new(stream::MetalStream::new(
+                device,
+                metadata,
+                &plan,
+                figures,
+                form,
+                stream_places,
+            )?)),
+            None => None,
+        };
         // the device holds them now; the host keeps no second copy (the memory contract's C5)
         plan.vector_values = Vec::new();
         let picks = PickBuffers::new(device, pool.seats())?;
@@ -1263,6 +1360,7 @@ impl HybridEngine {
             verify_rows_at: vec![None; seat_count],
             call_saves: None,
             stream_window: None,
+            program,
             keep_spare_states: 0,
             rows_mode: false,
             prompt_rows: false,
@@ -1428,6 +1526,20 @@ impl HybridEngine {
                     crate::seats::copy_moved_blocks(old, &mut new, moves, block)?;
                     regrown.push((place, new));
                 }
+            }
+        }
+        // a routed-stream pool's index lanes are cut with its caches, block for block
+        if let Some(program) = self.program.as_deref() {
+            for &place in &program.places.lanes {
+                let old = self.seat.get(place).ok_or(AppleRefusal::OutOfRange)?;
+                let mut new = crate::seats::regrown(
+                    device,
+                    self.pool.holding(),
+                    old,
+                    stream::lane_bytes(paging),
+                )?;
+                crate::seats::copy_moved_blocks(old, &mut new, moves, stream::LANE_BLOCK_BYTES)?;
+                regrown.push((place, new));
             }
         }
         Ok(regrown)
@@ -1899,7 +2011,8 @@ impl HybridEngine {
             })
     }
 
-    /// What the pool's attention caches and every seat's recurrent states and windows occupy.
+    /// What the pool's attention caches (a routed-stream pool's index lanes among them) and every seat's recurrent states
+    /// and windows occupy.
     pub(crate) fn cache_bytes(&self) -> u64 {
         let attention = self
             .seats
@@ -1911,8 +2024,13 @@ impl HybridEngine {
             .iter()
             .map(|place| self.seat.get(*place).map_or(0, MetalBuffer::byte_len))
             .sum();
+        // a routed-stream pool's index lanes are its caches too, cut with them block for block
+        let lanes = self.program.as_deref().map_or(0, |program| {
+            program.places.lanes.len() * stream::lane_bytes(self.pool.paging())
+        });
         (attention
             * (self.pool.paging().key_cache_bytes() + self.pool.paging().value_cache_bytes())
+            + lanes
             + recurrent * self.resident_state_sets()) as u64
     }
 
@@ -3500,6 +3618,17 @@ impl HybridEngine {
     /// working set the plan priced from the cut, and no pass allocates a kept role): the row roles through the half copy,
     /// then the post-norm rows the MTP head follows.
     pub(crate) fn cut_pass_scratch(&mut self, device: &MetalDevice, chunk: u64) -> AppleResult<()> {
+        // **the Stream program's pass reads its own scratch alone** (`stream::MetalStream::cut_scratch`, what the working
+        // set prices for class 5): the hybrid's roles are never cut beside it
+        if let Some(program) = self.program.as_deref_mut() {
+            self.pass_chunk = chunk;
+            return program.cut_scratch(
+                device,
+                self.widths.rotary_dim,
+                chunk,
+                self.pool.window() as u64,
+            );
+        }
         let priced = crate::placement::hybrid_pass_scratch_buffers(&self.widths, chunk)
             .ok_or(AppleRefusal::OutOfRange)?;
         self.pass_chunk = chunk;
@@ -3580,6 +3709,10 @@ impl HybridEngine {
     #[cfg(test)]
     pub(crate) fn pass_scratch_bytes(&self) -> usize {
         self.scratch.kept_bytes()
+            + self
+                .program
+                .as_deref()
+                .map_or(0, stream::MetalStream::scratch_bytes)
     }
 
     /// **One pass over `runs`**, one command buffer: each run is a seat and the tokens it takes at
@@ -3602,6 +3735,9 @@ impl HybridEngine {
         all_rows: bool,
         picked: &[Pick],
     ) -> AppleResult<(PassAnswers, f64)> {
+        if self.program.is_some() {
+            return self.stream_pass(device, arena, runs, verify, all_rows, picked);
+        }
         let all_rows = all_rows || verify || runs.len() > 1;
         self.pass_encoded = false;
         if let Some(stream) = self.stream.as_mut() {

@@ -333,14 +333,16 @@ impl BlockTable {
         Ok(picks)
     }
 
-    /// **Splits off the live copies of `plan` whose card blocks are among `blocks`** (the room road asks one handle's
-    /// blocks while a write-through of several is in flight): those moves leave `plan` for a plan of their own, the same
-    /// copies under a new id, which lands with them. A voided move, or one whose card block another copy names now,
-    /// stays. `None` where no move is asked.
+    /// **Splits off the live copies of `plan` whose card blocks are among `blocks`, at most `most` of them** (the room
+    /// road asks one handle's blocks while a write-through of several is in flight, and only as many as it still lacks):
+    /// those moves leave `plan` for a plan of their own, the same copies under a new id, which lands with them; the asked
+    /// copies past `most` ride `plan` as copies. A voided move, or one whose card block another copy names now, stays.
+    /// `None` where no move is asked or `most` is zero.
     pub fn split_mirror(
         &mut self,
         plan: &mut PlannedSpill,
         blocks: &[u32],
+        most: usize,
     ) -> Option<PlannedSpill> {
         if plan.region != Self::MIRROR_REGION {
             return None;
@@ -349,11 +351,15 @@ impl BlockTable {
         let mirrors = self.mirrors.as_mut()?;
         let at = mirrors.plans.iter().position(|record| record.id == id)?;
         let record = mirrors.plans.get(at)?;
+        let mut asked = 0_usize;
         let (taken, kept): (Vec<_>, Vec<_>) =
             record.moves.iter().copied().partition(|(moved, void)| {
-                !void
+                let takes = asked < most
+                    && !void
                     && blocks.contains(&moved.card)
-                    && mirrors.of_card.get(&moved.card) == Some(&id)
+                    && mirrors.of_card.get(&moved.card) == Some(&id);
+                asked += usize::from(takes);
+                takes
             });
         if taken.is_empty() {
             return None;
@@ -696,7 +702,7 @@ mod tests {
         table.release(1).expect("the second seat is gone");
         table.unshare(&second).expect("dropped");
         table.map_through(1, 16).expect("a block again");
-        let asked = table.split_mirror(&mut plan, &both).expect("a split");
+        let asked = table.split_mirror(&mut plan, &both, 8).expect("a split");
         assert_eq!(asked.moves().len(), 4);
         assert!(
             asked
@@ -706,7 +712,7 @@ mod tests {
         );
         assert_eq!(table.held_by_spill(&asked), 4);
         assert_eq!(table.held_by_spill(&plan), 0);
-        assert!(table.split_mirror(&mut plan, &both).is_none());
+        assert!(table.split_mirror(&mut plan, &both, 8).is_none());
         assert_eq!(table.land_mirror(asked), 4);
         assert_eq!(table.land_mirror(plan), 0);
         assert_eq!(table.mirrored_slots(), 4);

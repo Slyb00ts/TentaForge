@@ -22,8 +22,14 @@
 //! bits alone and in any batch; they are the group's own, not one card's (the down projection's sum crosses the
 //! wire), and are held to goldens of their own per architecture, group size and wire.
 //!
-//! **What the group does not carry.** No drafter, no E4M3 cache, no one-byte-budget pool (the pools are whole at the
-//! cut, the counted road of the hybrid group) and no seat image. A decode step may be left on the cards and greedy steps
+//! **Gemma 4's DFlash drafter is split over the ranks** as vLLM 0.34 shards a drafter under tensor parallelism (the
+//! target's group, `DFlashQwen3Attention` over `QKVParallelLinear` and `RowParallelLinear`, its context keys and values
+//! the rank's own key heads): each rank holds its query heads, the key heads they read and their contexts and rings, its
+//! steps of the feed-forward, and the context projection whole; a draft pass's output and down products are added over
+//! the ranks by the group's exchange, and rank zero runs the head ([`TensorGroup::gemma4_draft`]).
+//!
+//! **What the group does not carry.** No E4M3 cache, no one-byte-budget pool (the pools, and the drafter's contexts, are
+//! whole at the cut, the counted road of the hybrid group) and no seat image. A decode step may be left on the cards and greedy steps
 //! chained (ABI 44 group 41): the ranks meet at their exchanges on the cards, with no host turn between two steps.
 
 use std::path::Path;
@@ -491,6 +497,135 @@ impl TensorGroup<DenseEngine> {
         picks: &[(u32, tenta_device::plugin::repr::SamplingParamsRepr)],
     ) -> R<Vec<[u32; 4]>> {
         self.head()?.sampled_picks(picks)
+    }
+
+    /// **Attaches Gemma 4's DFlash drafter split over the ranks**: every rank its share
+    /// ([`DenseEngine::attach_gemma4_drafter`], `DrafterShare` of its rank), each checked to divide before any rank's
+    /// drafter is given up; a rank that refuses leaves the group with no drafter.
+    ///
+    /// # Errors
+    /// A fenced group, a drafter that does not divide over the group, or a rank's refusal.
+    pub fn attach_gemma4_drafter(
+        &mut self,
+        shape: &tenta_execution_artifact::DFlashShape,
+        image: &[u8],
+    ) -> R<()> {
+        self.live()?;
+        let ranks = self.ranks.len();
+        if (0..ranks).any(|rank| crate::engine::DrafterShare::of(shape, rank, ranks).is_none()) {
+            return Err(EngineError(format!(
+                "the drafter's {} query heads, {} key heads and {}-wide feed-forward do not divide over {ranks} cards",
+                shape.heads, shape.kv_heads, shape.hidden_dim
+            )));
+        }
+        self.detach_gemma4_drafter();
+        let attached = self
+            .ranks
+            .iter_mut()
+            .try_for_each(|rank| rank.attach_gemma4_drafter(shape, image));
+        if attached.is_err() {
+            self.detach_gemma4_drafter();
+        }
+        attached
+    }
+
+    /// Takes Gemma 4's drafter away from every rank.
+    pub fn detach_gemma4_drafter(&mut self) {
+        for rank in &mut self.ranks {
+            rank.detach_gemma4_drafter();
+        }
+    }
+
+    /// **One bookkeeping word of the drafter on every rank** (no launch: a context's start, release or expectation, a
+    /// verify's commit or cancel), so every rank's shared bookkeeping stands alike.
+    pub(crate) fn every_drafter(&mut self, mut word: impl FnMut(&mut DenseEngine)) {
+        for rank in &mut self.ranks {
+            word(rank);
+        }
+    }
+
+    /// **Whether every rank answers `ask` of its drafter** (a seat's context standing where a draft needs it).
+    pub(crate) fn all_drafters(&self, ask: impl Fn(&DenseEngine) -> bool) -> bool {
+        !self.ranks.is_empty() && self.ranks.iter().all(ask)
+    }
+
+    /// Rank zero, for a figure every rank answers alike (a drafter's block, a chain's refusal).
+    pub(crate) fn head_rank(&self) -> Option<&DenseEngine> {
+        self.ranks.first()
+    }
+
+    /// **A verify pass over `runs` on every rank** (`StepEngine::verify_step` of each: the decode step over the proposed
+    /// rows, the drafter noting where each run began).
+    ///
+    /// # Errors
+    /// As [`Self::step`].
+    pub fn verify_step(&mut self, runs: &[crate::engine::SpeculativeRun]) -> R<()> {
+        let runs: Arc<[crate::engine::SpeculativeRun]> = runs.into();
+        self.together(move |rank| crate::plugin::StepEngine::verify_step(rank, &runs))
+            .map(drop)
+    }
+
+    /// **One draft of up to `want` proposals for `seat` at `position` after `anchor`, the drafter split over the ranks**
+    /// (vLLM 0.34's layout: the target's group, each rank its heads and feed-forward rows, the row-parallel products
+    /// all-reduced). Every rank plans the draft from its own bookkeeping on its worker; **the ranks must plan alike before
+    /// any of them launches**, since a pass waits in the exchange for every rank: where their plans differ every rank lets
+    /// the seats go (they draft nothing until they start again), never a fence. Each pass then runs on every rank at once
+    /// ([`DenseEngine::gemma4_draft_pass`]), rank zero's proposals noted on every rank. A rank that fails once every rank
+    /// planned alike fences the group ([`Self::together`]).
+    ///
+    /// # Errors
+    /// A fenced group, or a rank's failure.
+    pub fn gemma4_draft(
+        &mut self,
+        seat: usize,
+        position: usize,
+        anchor: u32,
+        want: usize,
+    ) -> R<Vec<u32>> {
+        let want = want.clamp(1, tenta_pool_runtime::draft_contexts::DRAFT_BLOCK - 1);
+        let requests = [(seat, position, anchor)];
+        let plans =
+            self.together(move |rank| rank.gemma4_draft_plan(&[(seat, position, anchor)], want))?;
+        let Some((first, rest)) = plans.split_first() else {
+            return Err(EngineError("a tensor group of no rank".into()));
+        };
+        if rest
+            .iter()
+            .any(|plan| plan.drafting != first.drafting || plan.answers != first.answers)
+        {
+            let seats: Vec<usize> = std::iter::once(seat)
+                .chain(
+                    plans
+                        .iter()
+                        .flat_map(|plan| plan.drafting.iter().map(|run| run.0)),
+                )
+                .collect();
+            self.every_drafter(|rank| {
+                for &held in &seats {
+                    crate::plugin::StepEngine::dflash_release(rank, held);
+                }
+            });
+            return Ok(Vec::new());
+        }
+        let drafting = first.drafting.clone();
+        let mut answers: Vec<Vec<Vec<u32>>> = plans.into_iter().map(|plan| plan.answers).collect();
+        let most = self
+            .ranks
+            .first()
+            .map_or(1, DenseEngine::gemma4_draft_pass_requests);
+        for pass in drafting.chunks(most) {
+            let run: Arc<[(usize, usize, u32)]> = pass.into();
+            let picked = self.together(move |rank| rank.gemma4_draft_pass(&run, want))?;
+            let head = picked.into_iter().next().unwrap_or_default();
+            for (rank, answers) in self.ranks.iter_mut().zip(&mut answers) {
+                rank.gemma4_drafted(&requests, pass, head.clone(), answers)?;
+            }
+        }
+        Ok(answers
+            .into_iter()
+            .next()
+            .and_then(|answers| answers.into_iter().next())
+            .unwrap_or_default())
     }
 
     /// Whether the half-probability prompt attention is on (every rank alike).

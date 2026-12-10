@@ -1264,16 +1264,16 @@ serving path (`DeviceExecutor`, `session.rs`, `qwen.rs`, `ExecutorChoice`, `Subs
 - `tenta-ir-verifier` — 6
 - `tenta-kernels` — 69
 - `tenta-memory` — 60
-- `tenta-model-formats` — 76 (77 until `qwen4-exp` version 3, 2026-12-09: the serving crate maps `Qwen4ExpForm` to the stream block's form; 75 until TF-P02-140's MLX release door, 2026-12-09: `Qwen4ExpForm` and `AdmittedBytes`, read through a field and a method; 76 until its producer road, 2026-12-08: `recognise` hands a `qwen4exp` file to `read_qwen4exp`, whose types the serving crate now names)
+- `tenta-model-formats` — 75 (76 until TF-P02-140's Apple GPU slice 5, 2026-12-10: the Metal Stream program's real-model test reads the MLX release through `ReleaseFiles`; 77 until `qwen4-exp` version 3, 2026-12-09: the serving crate maps `Qwen4ExpForm` to the stream block's form; 75 until TF-P02-140's MLX release door, 2026-12-09: `Qwen4ExpForm` and `AdmittedBytes`, read through a field and a method; 76 until its producer road, 2026-12-08: `recognise` hands a `qwen4exp` file to `read_qwen4exp`, whose types the serving crate now names)
 - `tenta-model-runtime` — 147
 - `tenta-ngram` — 1 (2 until TF-P02-140's producer road, 2026-12-08: the execution artifact's table tensor record names its row encoding)
 - `tenta-placement` — 1
 - `tenta-placement-host` — 0
 - `tenta-plan` — 10
-- `tenta-pool-runtime` — 30 (29 until TF-P02-104's staged pass, 2026-12-09: `staged_pass::StagedPassRefusal` is named on stderr by its words, never by its type outside the crate)
+- `tenta-pool-runtime` — 29 (30 until TF-P02-104's pair drafter split, 2026-12-10: NVIDIA's group plans its draft on every rank through `draft_contexts::DraftPlan`; 29 until TF-P02-104's staged pass, 2026-12-09: `staged_pass::StagedPassRefusal` is named on stderr by its words, never by its type outside the crate)
 - `tenta-processors` — 25
 - `tenta-quant` — 37
-- `tenta-reference` — 62 (63 until TF-P02-140's Apple GPU slice 3, 2026-12-09: the Metal Stream program's kernel tests build the oracle's `qwen4_exp::Qwen4ExpConfig` for its block functions; 64 until TF-P02-104, 2026-12-07: NVIDIA's dense tensor group names, inside its own crate, a name one of these types also carries, and the scan compares names)
+- `tenta-reference` — 58 (62 until TF-P02-140's Apple GPU slice 5, 2026-12-10: the Metal Stream program's real-model test answers the oracle's store over the MLX release, naming `Qwen4ExpStore`, `Experts`, `RowFetch` and `TableValues`; 63 until TF-P02-140's Apple GPU slice 3, 2026-12-09: the Metal Stream program's kernel tests build the oracle's `qwen4_exp::Qwen4ExpConfig` for its block functions; 64 until TF-P02-104, 2026-12-07: NVIDIA's dense tensor group names, inside its own crate, a name one of these types also carries, and the scan compares names)
 - `tenta-request-runtime` — 56
 - `tenta-rng` — 1
 - `tenta-schedule` — 11 (12 until TF-P02-140's Apple GPU slice 2, 2026-12-09: the Metal Stream program lands the shared plan's destinations and its tests read their `stream::StreamTarget`; 11 until `qwen4-exp` version 3, 2026-12-09: `stream::StreamParameters`, an affine destination's scales and biases, read through its fields; 10 until 2026-12-09's sparse attention, whose `stream::StreamIndex` AMD's Mixed engine is to name; 12 until 2026-12-09's n-gram layer and feed-forward naming `stream::StreamNgram` and `stream::StreamLayerParts`; 13 until 2026-12-09's stream layer naming `stream::StreamRead`; 14 until 2026-12-09's Mixed engine naming `stream::StreamParts`; 8 until 2026-12-09: the routed-stream part of a mixed plan, `stream::StreamParts` and its records, which AMD's Mixed engine will name; 6 until TF-P02-140's F1, 2026-12-08: the class-5 routed record's types, which the NVIDIA `Stream` engine and AMD's class-5 engine are to name)

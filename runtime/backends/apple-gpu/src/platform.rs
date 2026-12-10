@@ -932,8 +932,8 @@ mod imp {
                     streaming,
                 )
                 .map(|engine| Self::Hybrid(Box::new(engine))),
-                // **the routed-stream image's plan is admitted, its weights landed and its kernels written, its pass not
-                // yet** (TF-P02-140 phase 3, slices 1 to 3): what the program refuses is refused by name, then the cut
+                // **the routed-stream image runs the Metal Stream program** (TF-P02-140 phase 3, slice 5) over the hybrid
+                // engine's seats, pool and records: what the program refuses is refused by name, then the cut
                 tenta_execution_artifact::STREAM_SCHEDULE_CLASS => {
                     if streaming.is_some_and(tenta_pool_runtime::weights::WeightPlan::streams) {
                         return Err(crate::refusal::AppleRefusal::StreamedEngine(
@@ -945,16 +945,35 @@ mod imp {
                             crate::stream_program::STREAM_FP8_CACHE_REFUSED.to_owned(),
                         ));
                     }
-                    // the sealed arena is the program's (its planes, then its vector arena as `constants`)
-                    // both forms reach the cut: the Gated DeltaNet kernels read the form's value-head order (slice 3)
-                    crate::stream_program::stream_program_plan(metadata)?;
-                    Err(crate::refusal::AppleRefusal::NotComputed(
-                        crate::stream_program::STREAM_PASS_NOT_WRITTEN.to_owned(),
-                    ))
+                    // the sealed arena is the program's (its planes, then its vector arena as `constants`); both forms
+                    // reach the cut: the Gated DeltaNet kernels read the form's value-head order (slice 3)
+                    crate::hybrid::HybridEngine::new(
+                        device.metal(),
+                        metadata,
+                        constants,
+                        weights_base,
+                        seats,
+                        streaming,
+                    )
+                    .map(|engine| Self::Hybrid(Box::new(engine)))
                 }
                 other => Err(crate::refusal::AppleRefusal::NotComputed(format!(
                     "no Metal engine runs schedule class {other}"
                 ))),
+            }
+        }
+
+        /// **Keeps the host's side rows for the next step word** (ABI 78 group 50): the Metal Stream program's; every
+        /// other engine reads none and refuses them.
+        pub(crate) fn stage_side_rows(
+            &mut self,
+            rows: tenta_device::plugin::repr::StepSideRows,
+        ) -> crate::refusal::AppleResult<()> {
+            match self {
+                Self::Hybrid(engine) => engine.stage_side_rows(rows),
+                _ => Err(crate::refusal::AppleRefusal::NotComputed(
+                    "side rows staged for a model whose steps read none".to_owned(),
+                )),
             }
         }
 
@@ -1352,6 +1371,7 @@ mod imp {
                     engine.cut_stream_window(device.metal(), rows)
                 }
                 Self::Hybrid(engine) => {
+                    engine.refuse_for_stream("the key/value disk tier")?;
                     crate::pool_spill::attach_disk_store(
                         &mut **engine,
                         directory,
@@ -2558,6 +2578,9 @@ mod imp {
             image: &[u8],
             declared: &crate::model_load::DrafterShape,
         ) -> crate::refusal::AppleResult<()> {
+            if let Self::Hybrid(engine) = &*self {
+                engine.refuse_for_stream("a drafter")?;
+            }
             let attached = match &mut *self {
                 Self::Hybrid(engine) => match declared {
                     crate::model_load::DrafterShape::Mtp(shape) => engine.attach_mtp_image(
@@ -2652,6 +2675,9 @@ mod imp {
             image: (usize, usize),
             declared: &crate::model_load::DrafterShape,
         ) -> crate::refusal::AppleResult<()> {
+            if let Self::Hybrid(engine) = &*self {
+                engine.refuse_for_stream("a drafter")?;
+            }
             let attached = match (&mut *self, declared) {
                 (Self::Hybrid(engine), crate::model_load::DrafterShape::DSpine(shape)) => {
                     let view = view_of(target)?;
@@ -2887,6 +2913,9 @@ mod imp {
             ring: usize,
             kept: usize,
         ) -> crate::refusal::AppleResult<()> {
+            if let Self::Hybrid(engine) = &*self {
+                engine.refuse_for_stream("a drafter")?;
+            }
             match self {
                 Self::Hybrid(engine) => {
                     engine.detach_mtp();
@@ -2910,6 +2939,9 @@ mod imp {
             ring: (usize, usize),
             rings: usize,
         ) -> crate::refusal::AppleResult<()> {
+            if let Self::Hybrid(engine) = &*self {
+                engine.refuse_for_stream("a drafter")?;
+            }
             match self {
                 Self::Hybrid(engine) => {
                     engine.detach_mtp();
@@ -3545,6 +3577,13 @@ mod imp {
 
     impl PlatformEngine {
         pub(crate) fn set_lone_decode_row(&mut self, _on: bool) {
+            match *self {}
+        }
+
+        pub(crate) fn stage_side_rows(
+            &mut self,
+            _rows: tenta_device::plugin::repr::StepSideRows,
+        ) -> crate::refusal::AppleResult<()> {
             match *self {}
         }
 

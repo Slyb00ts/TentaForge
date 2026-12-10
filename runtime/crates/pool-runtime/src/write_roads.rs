@@ -205,12 +205,17 @@ impl SeatPool {
         let in_flight = pool.spill_jobs.moving();
         if pool.table.free_blocks() == 0 {
             // a job in flight may free a card block at its commit; otherwise one block of the
-            // seat's own below the base leaves for the store
-            if in_flight
-                || pool.start_spill_job(&mut device, &[(seat, block)], 1, SpillCause::Write)? > 0
-            {
+            // seat's own below the base leaves for the store: by a job the step waits for, or by
+            // a landed write-through copy committed now, whose card block the fill below takes
+            if in_flight {
                 return Ok(StepWrite::InFlight);
             }
+            pool.start_spill_job(&mut device, &[(seat, block)], 1, SpillCause::Write)?;
+            if pool.spill_jobs.moving() {
+                return Ok(StepWrite::InFlight);
+            }
+        }
+        if pool.table.free_blocks() == 0 {
             let short = pool
                 .bytes_for_blocks(1, device.arena().account())
                 .unwrap_or(0);

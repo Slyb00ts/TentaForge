@@ -47,16 +47,16 @@ const FIXTURE: &str = r#"{
 /// Rows of a batch.
 const FIXTURE_ROWS: usize = 5;
 
-fn fixture() -> Qwen4ExpConfig {
+pub(super) fn fixture() -> Qwen4ExpConfig {
     Qwen4ExpConfig::from_json(&Json::parse(FIXTURE).expect("the fixture parses"))
         .expect("the oracle admits the fixture")
 }
 
 /// xorshift64*: deterministic values with no dependency.
-struct Numbers(u64);
+pub(super) struct Numbers(pub(super) u64);
 
 impl Numbers {
-    fn next(&mut self) -> u64 {
+    pub(super) fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -64,23 +64,23 @@ impl Numbers {
     }
 
     /// A value in `(-scale, scale)`.
-    fn value(&mut self, scale: f32) -> f32 {
+    pub(super) fn value(&mut self, scale: f32) -> f32 {
         ((self.next() >> 40) as f32 / (1_u64 << 24) as f32 * 2.0 - 1.0) * scale
     }
 
-    fn values(&mut self, count: usize, scale: f32) -> Vec<f32> {
+    pub(super) fn values(&mut self, count: usize, scale: f32) -> Vec<f32> {
         (0..count).map(|_| self.value(scale)).collect()
     }
 }
 
-fn bytes(values: &[f32]) -> Vec<u8> {
+pub(super) fn bytes(values: &[f32]) -> Vec<u8> {
     values
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect()
 }
 
-fn floats(buffer: &MetalBuffer, count: usize) -> Vec<f32> {
+pub(super) fn floats(buffer: &MetalBuffer, count: usize) -> Vec<f32> {
     buffer.as_bytes()[..count * 4]
         .as_chunks::<4>()
         .0
@@ -89,7 +89,7 @@ fn floats(buffer: &MetalBuffer, count: usize) -> Vec<f32> {
         .collect()
 }
 
-fn words(buffer: &MetalBuffer, count: usize) -> Vec<u32> {
+pub(super) fn words(buffer: &MetalBuffer, count: usize) -> Vec<u32> {
     buffer.as_bytes()[..count * 4]
         .as_chunks::<4>()
         .0
@@ -98,22 +98,22 @@ fn words(buffer: &MetalBuffer, count: usize) -> Vec<u32> {
         .collect()
 }
 
-fn upload(device: &MetalDevice, data: &[u8]) -> MetalBuffer {
+pub(super) fn upload(device: &MetalDevice, data: &[u8]) -> MetalBuffer {
     let mut buffer = device.allocate(data.len().max(4)).expect("a buffer");
     buffer.write(data).expect("written");
     buffer
 }
 
-fn zeroed(device: &MetalDevice, bytes: usize) -> MetalBuffer {
+pub(super) fn zeroed(device: &MetalDevice, bytes: usize) -> MetalBuffer {
     upload(device, &vec![0_u8; bytes.max(4)])
 }
 
-fn bits(values: &[f32]) -> Vec<u32> {
+pub(super) fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|value| value.to_bits()).collect()
 }
 
 /// `|got - want| <= bound · (1 + max |want|)` element by element.
-fn near(what: &str, got: &[f32], want: &[f32], bound: f32) {
+pub(super) fn near(what: &str, got: &[f32], want: &[f32], bound: f32) {
     assert_eq!(got.len(), want.len(), "{what}: lengths");
     let scale = 1.0
         + want
@@ -130,7 +130,7 @@ fn near(what: &str, got: &[f32], want: &[f32], bound: f32) {
 
 /// `rows × columns` row-major times `input` (`columns` a row), each sum ascending from +0: the host's products between
 /// the kernels (the engine runs the kernel set's there).
-fn product(matrix: &[f32], columns: usize, input: &[f32]) -> Vec<f32> {
+pub(super) fn product(matrix: &[f32], columns: usize, input: &[f32]) -> Vec<f32> {
     input
         .chunks(columns)
         .flat_map(|x| {
@@ -142,7 +142,7 @@ fn product(matrix: &[f32], columns: usize, input: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-fn compile(opened: &Opened) -> StreamKernels {
+pub(super) fn compile(opened: &Opened) -> StreamKernels {
     StreamKernels::compile(&opened.device).expect("the Stream program's source compiles")
 }
 

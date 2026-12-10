@@ -345,7 +345,7 @@ pub(crate) enum NvidiaResidentEngine {
     /// The Qwen3-VL vision tower (`qwen3vl-vision-tower`): image windows into a seat's region of rows, no decoder.
     Vision(Box<crate::vision::NvidiaVisionEngine>),
     Group(Box<NvidiaTensorGroup>),
-    /// A tensor group of the dense engine: no drafter, no image, its pools whole at the cut; its decode steps left on the
+    /// A tensor group of the dense engine: Gemma 4's drafter split over its ranks, no image, its pools whole at the cut; its decode steps left on the
     /// cards and its greedy steps chained.
     DenseGroup(Box<NvidiaTensorGroup<DenseEngine>>),
 }
@@ -2452,19 +2452,8 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Vision(engine) => StepEngine::verify_step(&mut **engine, runs),
             Self::Group(group) => group.told(|engine| engine.verify_step(runs)),
-            Self::DenseGroup(group) => {
-                let rows: Vec<StepRow> = runs
-                    .iter()
-                    .flat_map(|run| {
-                        run.tokens.iter().enumerate().map(|(i, &token)| StepRow {
-                            slot: run.slot,
-                            token,
-                            position: run.first + i as u32,
-                        })
-                    })
-                    .collect();
-                group.told(|engine| engine.step(&rows, 1))
-            }
+            // each rank's verify: the decode step over the proposed rows, its drafter share noting the runs
+            Self::DenseGroup(group) => group.told(|engine| engine.verify_step(runs)),
         }
     }
 
@@ -2478,9 +2467,16 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Vision(engine) => StepEngine::commit_verified(&mut **engine, commits),
             Self::Group(group) => group.told(|engine| engine.commit_verified(commits)),
-            Self::DenseGroup(group) => commits
-                .iter()
-                .try_for_each(|&(slot, _)| group.engine.reset_slot(slot as usize)),
+            Self::DenseGroup(group) => {
+                commits
+                    .iter()
+                    .try_for_each(|&(slot, _)| group.engine.reset_slot(slot as usize))?;
+                // every seat was checked on every rank above, so a rank's commit refuses nothing
+                group.engine.every_drafter(|rank| {
+                    let _ = StepEngine::commit_verified(rank, commits);
+                });
+                Ok(())
+            }
         }
     }
 
@@ -2494,7 +2490,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Vision(engine) => StepEngine::cancel_verify(&mut **engine, slot),
             Self::Group(group) => group.engine.cancel_verify(slot),
-            Self::DenseGroup(_) => {}
+            Self::DenseGroup(group) => group
+                .engine
+                .every_drafter(|rank| StepEngine::cancel_verify(rank, slot)),
         }
     }
 
@@ -2508,9 +2506,15 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Vision(engine) => StepEngine::attach_dflash(&mut **engine, shape, image),
             Self::Group(group) => group.engine.attach_dflash(shape, image),
-            Self::DenseGroup(_) => Err(EngineError(
-                "a tensor group of the dense engine carries no drafter".into(),
-            )),
+            // Gemma 4's drafter split over the ranks; any other is refused by name
+            Self::DenseGroup(group) => {
+                if !shape.has_layer_windows() {
+                    return Err(EngineError(
+                        "the DFlash drafter is not built for the dense engine".into(),
+                    ));
+                }
+                group.told(|engine| engine.attach_gemma4_drafter(shape, image))
+            }
         }
     }
 
@@ -2519,6 +2523,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::Dense(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::Group(group) => group.engine.detach_dflash(),
+            Self::DenseGroup(group) => group.engine.detach_gemma4_drafter(),
             _ => {}
         }
     }
@@ -2533,7 +2538,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Vision(engine) => StepEngine::dflash_can_draft(&**engine, slot, positions),
             Self::Group(group) => group.engine.dflash_can_draft(slot, positions),
-            Self::DenseGroup(_) => false,
+            Self::DenseGroup(group) => group
+                .engine
+                .all_drafters(|rank| StepEngine::dflash_can_draft(rank, slot, positions)),
         }
     }
 
@@ -2547,7 +2554,7 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Stream(engine) => StepEngine::dflash_block(&**engine),
             Self::Vision(engine) => StepEngine::dflash_block(&**engine),
             Self::Group(group) => group.engine.dflash_block(),
-            Self::DenseGroup(_) => 0,
+            Self::DenseGroup(group) => group.engine.head_rank().map_or(0, StepEngine::dflash_block),
         }
     }
 
@@ -2556,6 +2563,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::Dense(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::Group(group) => group.engine.dflash_start_at(slot, position),
+            Self::DenseGroup(group) => group
+                .engine
+                .every_drafter(|rank| StepEngine::dflash_start_at(rank, slot, position)),
             _ => {}
         }
     }
@@ -2571,6 +2581,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Card(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::Dense(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::Group(group) => group.engine.dflash_release(slot),
+            Self::DenseGroup(group) => group
+                .engine
+                .every_drafter(|rank| StepEngine::dflash_release(rank, slot)),
             _ => {}
         }
     }
@@ -2578,25 +2591,42 @@ impl StepEngine for NvidiaResidentEngine {
     fn dflash_chain_refusal(&self, slot: usize, position: usize) -> Option<&'static str> {
         match self {
             Self::Dense(engine) => StepEngine::dflash_chain_refusal(&**engine, slot, position),
+            Self::DenseGroup(group) => group
+                .engine
+                .head_rank()
+                .and_then(|rank| StepEngine::dflash_chain_refusal(rank, slot, position)),
             _ => None,
         }
     }
 
     fn dflash_expect(&mut self, slot: usize, first: usize, tokens: &[u32], greedy: Option<&[u32]>) {
-        if let Self::Dense(engine) = self {
-            StepEngine::dflash_expect(&mut **engine, slot, first, tokens, greedy);
+        match self {
+            Self::Dense(engine) => {
+                StepEngine::dflash_expect(&mut **engine, slot, first, tokens, greedy);
+            }
+            Self::DenseGroup(group) => group.engine.every_drafter(|rank| {
+                StepEngine::dflash_expect(rank, slot, first, tokens, greedy);
+            }),
+            _ => {}
         }
     }
 
     fn dflash_expect_after(&mut self, slot: usize, position: usize, pick: u32) {
-        if let Self::Dense(engine) = self {
-            StepEngine::dflash_expect_after(&mut **engine, slot, position, pick);
+        match self {
+            Self::Dense(engine) => {
+                StepEngine::dflash_expect_after(&mut **engine, slot, position, pick);
+            }
+            Self::DenseGroup(group) => group.engine.every_drafter(|rank| {
+                StepEngine::dflash_expect_after(rank, slot, position, pick);
+            }),
+            _ => {}
         }
     }
 
     fn dflash_drafts_one_seat_a_pass(&self) -> bool {
         match self {
             Self::Dense(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
+            Self::DenseGroup(_) => false,
             _ => true,
         }
     }
@@ -2723,9 +2753,12 @@ impl StepEngine for NvidiaResidentEngine {
                 StepEngine::dflash_draft(&mut **engine, seat, anchor, want, held)
             }
             Self::Group(group) => group.engine.dflash_draft_one(seat, anchor, want),
-            Self::DenseGroup(_) => Err(EngineError(
-                "a tensor group of the dense engine carries no drafter".into(),
-            )),
+            Self::DenseGroup(group) => {
+                let position = held.get(seat as usize).copied().ok_or_else(|| {
+                    EngineError(format!("seat {seat} is outside the drafter's seats"))
+                })?;
+                group.told(|engine| engine.gemma4_draft(seat as usize, position, anchor, want))
+            }
         }
     }
 

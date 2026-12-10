@@ -329,7 +329,10 @@ impl AppleBackend {
             ))
     }
 
-    fn engine_of_mut(&mut self, model: u64) -> AppleResult<&mut crate::platform::PlatformEngine> {
+    pub(super) fn engine_of_mut(
+        &mut self,
+        model: u64,
+    ) -> AppleResult<&mut crate::platform::PlatformEngine> {
         self.engines
             .get_mut(&model)
             .map(|record| &mut record.engine)

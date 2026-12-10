@@ -1,0 +1,912 @@
+// =============================================================================
+// File: stream_attention_device_tests.rs
+// Description: The Metal Stream program's slice-4 kernels on the device (TF-P02-140 phase 3): the QSA indexer's
+//              selection against the CPU oracle (`tenta_reference::qwen4_exp`) block for block and against the shared
+//              rule (`tenta_schedule::qsa`) bit for bit, the attention over the selected blocks and the n-gram layer
+//              against the oracle within their bounds, and each row's bits alone equal to its bits in a batch.
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu attention_device_tests -- --ignored --test-threads=1
+// =============================================================================
+//! Every card test is `#[ignore]`d (one GPU process a card at a time). The indexer's selection is integers: its scores
+//! are the shared host definition's bits over the device's own turned queries and block keys, its masks the shared
+//! rule's over those scores, and on a fixture whose block keys fall in separated levels (one level tied across sixteen
+//! blocks, straddling the budget's cut) its masks are the oracle's, ties to the lower block. The oracle sums in its own
+//! order and uses the correctly rounded `exp`, so the attention and the n-gram layer are held to it within a bound taken
+//! against the operands' magnitudes.
+
+use tenta_ngram::RowEncoding;
+use tenta_reference::qwen4_exp::{
+    Qwen4ExpConfig, ngram_layer, sparse_attention_attend, sparse_attention_selection,
+};
+use tenta_schedule::qsa;
+
+use super::StreamKernels;
+use super::device_tests::{
+    Numbers, bits, bytes, compile, fixture, floats, near, product, upload, words, zeroed,
+};
+use crate::device::{MetalBuffer, MetalDevice};
+use crate::device_tests::{Opened, open};
+use crate::shape::GateShape;
+use crate::stream_pass_shape::{
+    MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES,
+    QsaShape, StreamRows, StreamSeatRun, qsa_turns,
+};
+use crate::stream_shape::words as word_bytes;
+
+/// The fixture's rotary base (its `rope_theta`).
+const THETA: f32 = 1.0e7;
+/// Scores and mask words a row of the indexer's passes (past every position the tests step).
+const SCORE_STRIDE: usize = 640;
+const MASK_STRIDE: usize = 24;
+/// Positions of a pool block.
+const POOL: usize = 16;
+
+fn run(first_position: usize, rows: usize, record: u32, table: u32) -> StreamSeatRun {
+    StreamSeatRun {
+        first_position: first_position as u32,
+        rows: rows as u32,
+        record,
+        table,
+    }
+}
+
+/// The fixture's indexer at the shared rule's figures: four heads of 128 over blocks of four, a budget of 512 blocks,
+/// its input the index product's output itself (an identity product, so the oracle and the device read the same bits).
+fn qsa_config() -> Qwen4ExpConfig {
+    let mut config = fixture();
+    config.hidden = QSA_PROJECTED;
+    config.indexer_heads = qsa::INDEX_HEADS;
+    config.indexer_dim = qsa::INDEX_WIDTH;
+    config.token_budget = qsa::BUDGET_BLOCKS * qsa::BLOCK_POSITIONS;
+    config.block_tokens = qsa::BLOCK_POSITIONS;
+    assert_eq!(config.rotary_dim, 2 * qsa::INDEX_ROTARY_HALF);
+    assert_eq!(config.rope_theta, f64::from(THETA));
+    config
+}
+
+fn identity(size: usize) -> Vec<f32> {
+    (0..size * size)
+        .map(|at| if at / size == at % size { 1.0 } else { 0.0 })
+        .collect()
+}
+
+/// The words of the mask of the positions a row attends.
+fn mask_of(positions: &[usize], position: usize) -> Vec<u32> {
+    let mut mask = vec![0_u32; qsa::mask_words(qsa::attended_blocks(position))];
+    for q in positions {
+        let block = q / qsa::BLOCK_POSITIONS;
+        mask[block / 32] |= 1 << (block % 32);
+    }
+    mask
+}
+
+/// What a pass of the indexer keeps on the device between its passes: the index lane, the seats' rings, the tables.
+struct IndexState {
+    lane: MetalBuffer,
+    ring: MetalBuffer,
+    table: MetalBuffer,
+    table_words: Vec<u32>,
+}
+
+impl IndexState {
+    fn new(device: &MetalDevice, pool_blocks: usize, records: usize, table: &[u32]) -> Self {
+        Self {
+            lane: zeroed(device, pool_blocks * QSA_LANE_BLOCK_BYTES),
+            ring: zeroed(device, records * QSA_RING_VALUES * 4),
+            table: upload(device, &word_bytes(table)),
+            table_words: table.to_vec(),
+        }
+    }
+
+    /// Block `block`'s key of the seat whose table starts at word `table`, widened from its halves.
+    fn key(&self, table: usize, block: usize) -> Vec<f32> {
+        let entry = self.table_words[table + block / 4] as usize;
+        let at = (entry * 4 + block % 4) * qsa::INDEX_WIDTH * 2;
+        let mut key = vec![0.0_f32; qsa::INDEX_WIDTH];
+        RowEncoding::F16
+            .decode(
+                &self.lane.as_bytes()[at..at + qsa::INDEX_WIDTH * 2],
+                &mut key,
+            )
+            .expect("halves");
+        key
+    }
+}
+
+/// What one pass answers: every row's turned queries, and where it selects, its scores and mask words.
+struct IndexAnswer {
+    queries: Vec<f32>,
+    scores: Vec<f32>,
+    masks: Vec<u32>,
+}
+
+/// One pass of the indexer over `runs` (`projected` their rows of the index product, in pass order): the prep, the
+/// rings, and with `select` the scores and the selection.
+fn index_pass(
+    opened: &Opened,
+    kernels: &StreamKernels,
+    state: &mut IndexState,
+    runs: &[StreamSeatRun],
+    projected: &[f32],
+    gains: &[Vec<f32>; 2],
+    select: bool,
+) -> IndexAnswer {
+    let device = &opened.device;
+    let rows = StreamRows::new(runs).expect("a pass");
+    let count = rows.rows();
+    assert_eq!(projected.len(), count * QSA_PROJECTED);
+    let shape = QsaShape::new(
+        QSA_PROJECTED,
+        fixture().epsilon,
+        QSA_RING_VALUES,
+        SCORE_STRIDE,
+        MASK_STRIDE,
+    )
+    .expect("strides");
+    let rows_buffer = upload(device, &rows.bytes());
+    let projected_buffer = upload(device, &bytes(projected));
+    let turns = upload(device, &bytes(&qsa_turns(&rows, THETA)));
+    let query_gain = upload(device, &bytes(&gains[0]));
+    let key_gain = upload(device, &bytes(&gains[1]));
+    let query_values = count * qsa::INDEX_HEADS * qsa::INDEX_WIDTH;
+    let mut queries = zeroed(device, query_values * 4);
+    device
+        .run(&[kernels
+            .qsa_prep(
+                shape,
+                &rows,
+                &rows_buffer,
+                &projected_buffer,
+                &turns,
+                [&query_gain, &key_gain],
+                &state.ring,
+                &state.table,
+                &mut queries,
+                &mut state.lane,
+            )
+            .expect("a prep")])
+        .expect("ran");
+    device
+        .run(&[kernels
+            .qsa_ring(
+                shape,
+                &rows,
+                &rows_buffer,
+                &projected_buffer,
+                &mut state.ring,
+            )
+            .expect("the rings")])
+        .expect("ran");
+    let query_answer = floats(&queries, query_values);
+    if !select {
+        return IndexAnswer {
+            queries: query_answer,
+            scores: Vec::new(),
+            masks: Vec::new(),
+        };
+    }
+    let mut scores = zeroed(device, count * SCORE_STRIDE * 4);
+    device
+        .run(&[kernels
+            .qsa_scores(
+                shape,
+                &rows,
+                &rows_buffer,
+                &queries,
+                &state.lane,
+                &state.table,
+                &mut scores,
+            )
+            .expect("the scores")])
+        .expect("ran");
+    let mut mask = zeroed(device, count * MASK_STRIDE * 4);
+    device
+        .run(&[kernels
+            .qsa_select(shape, &rows, &rows_buffer, &scores, &mut mask)
+            .expect("a selection")])
+        .expect("ran");
+    IndexAnswer {
+        queries: query_answer,
+        scores: floats(&scores, count * SCORE_STRIDE),
+        masks: words(&mask, count * MASK_STRIDE),
+    }
+}
+
+/// Rows `from .. to` of seat `seat`'s index product.
+fn seat_rows(inputs: &[Vec<f32>], seat: usize, from: usize, to: usize) -> &[f32] {
+    &inputs[seat][from * QSA_PROJECTED..to * QSA_PROJECTED]
+}
+
+/// The host reference of a row's turned queries.
+fn host_queries(row: &[f32], gain: &[f32], position: usize, epsilon: f32) -> Vec<f32> {
+    row[..qsa::INDEX_HEADS * qsa::INDEX_WIDTH]
+        .chunks(qsa::INDEX_WIDTH)
+        .flat_map(|head| {
+            let mut head = qsa::norm(head, gain, epsilon);
+            qsa::rotate(&mut head, position, THETA);
+            head
+        })
+        .collect()
+}
+
+/// **The selection is the oracle's, block for block, ties to the lower block**: queries whose only scored element is
+/// unturned, and block keys at separated levels (503 above, sixteen tied at one level across the budget's cut, five
+/// below, two of them scoring zero), so every row's top 512 is the oracle's whatever the rounding; every row's mask is
+/// also the shared rule's over the device's own scores.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_indexer_selects_the_oracles_blocks_ties_to_the_lower_block() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let kernels = compile(&opened);
+    let config = qsa_config();
+    let last = 2_097_usize;
+    let positions = last + 1;
+    let mut numbers = Numbers(0x5eed_0400);
+    let query_w = numbers.values(qsa::INDEX_WIDTH, 0.1);
+    let key_w = numbers.values(qsa::INDEX_WIDTH, 0.1);
+    let gains = [
+        query_w.iter().map(|w| 1.0 + w).collect::<Vec<f32>>(),
+        key_w.iter().map(|w| 1.0 + w).collect::<Vec<f32>>(),
+    ];
+    let tied = |block: usize| block % 33 == 7;
+    let level = |block: usize| -> f32 {
+        if tied(block) {
+            0.2
+        } else if [3, 299, 520].contains(&block) {
+            0.05
+        } else if [150, 450].contains(&block) {
+            -0.5
+        } else {
+            0.3 + 0.6 * ((block * 37) % 503) as f32 / 503.0
+        }
+    };
+    let mut inputs = vec![0.0_f32; positions * QSA_PROJECTED];
+    for (position, row) in inputs.chunks_mut(QSA_PROJECTED).enumerate() {
+        let (queries, key) = row.split_at_mut(qsa::INDEX_HEADS * qsa::INDEX_WIDTH);
+        for head in queries.chunks_mut(qsa::INDEX_WIDTH) {
+            for value in head.iter_mut() {
+                *value = numbers.value(1.0);
+            }
+            head[64] = 3.0;
+            head[65] = 0.0;
+        }
+        let cosine = level(position / qsa::BLOCK_POSITIONS);
+        key[64] = cosine;
+        key[65] = (1.0 - cosine * cosine).sqrt();
+    }
+    let want =
+        sparse_attention_selection(&config, &identity(QSA_PROJECTED), &query_w, &key_w, &inputs);
+    // the fixture's cut: the last row keeps the 503 blocks above and the nine lowest of the sixteen tied
+    let tied_blocks: Vec<usize> = (0..qsa::visible_blocks(last))
+        .filter(|block| tied(*block))
+        .collect();
+    assert_eq!(tied_blocks.len(), 16);
+    let final_mask = mask_of(&want[last], last);
+    let bit = |mask: &[u32], block: usize| mask[block / 32] >> (block % 32) & 1 == 1;
+    assert!(
+        tied_blocks[..9]
+            .iter()
+            .all(|block| bit(&final_mask, *block))
+    );
+    assert!(
+        !tied_blocks[9..]
+            .iter()
+            .any(|block| bit(&final_mask, *block))
+    );
+    // one seat, its table the pool blocks in reverse
+    let entries = positions.div_ceil(POOL);
+    let table: Vec<u32> = (0..entries as u32).rev().collect();
+    let mut state = IndexState::new(&opened.device, entries, 1, &table);
+    let answer = index_pass(
+        &opened,
+        &kernels,
+        &mut state,
+        &[run(0, positions, 0, 0)],
+        &inputs,
+        &gains,
+        true,
+    );
+    for (position, selected) in want.iter().enumerate() {
+        let used = qsa::mask_words(qsa::attended_blocks(position));
+        let got = &answer.masks[position * MASK_STRIDE..(position + 1) * MASK_STRIDE];
+        assert_eq!(
+            &got[..used],
+            &mask_of(selected, position)[..],
+            "the row at {position} against the oracle"
+        );
+        assert!(
+            got[used..].iter().all(|word| *word == 0),
+            "row {position}'s unused words"
+        );
+        let visible = qsa::visible_blocks(position);
+        let scores = &answer.scores[position * SCORE_STRIDE..position * SCORE_STRIDE + visible];
+        assert_eq!(
+            &got[..used],
+            &qsa::select_words(scores, position)[..],
+            "the row at {position} against the shared rule"
+        );
+    }
+}
+
+/// **Two seats in one batch**: every block key within half precision of the shared host reference and every query
+/// within a bound of it; every score the shared definition's bits over the device's own queries and keys, every mask the
+/// shared rule's; and every row stepped alone (a pass of one row, its block's earlier keys read from the ring) answers
+/// the batch's queries, scores, masks and index lane bit for bit.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_indexer_answers_the_shared_rule_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let kernels = compile(&opened);
+    let epsilon = fixture().epsilon;
+    let lengths = [2_100_usize, 2_061];
+    let firsts = [2_048_usize, 2_040];
+    let tables = [0_usize, 256];
+    let mut numbers = Numbers(0x5eed_0401);
+    let inputs: Vec<Vec<f32>> = lengths
+        .iter()
+        .map(|length| numbers.values(length * QSA_PROJECTED, 1.0))
+        .collect();
+    let gains = [
+        numbers
+            .values(qsa::INDEX_WIDTH, 0.1)
+            .iter()
+            .map(|w| 1.0 + w)
+            .collect::<Vec<f32>>(),
+        numbers
+            .values(qsa::INDEX_WIDTH, 0.1)
+            .iter()
+            .map(|w| 1.0 + w)
+            .collect::<Vec<f32>>(),
+    ];
+    // seat 0's pool blocks are the even ones, seat 1's the odd
+    let mut table = vec![0_u32; tables[1] + lengths[1].div_ceil(POOL)];
+    for (seat, length) in lengths.iter().enumerate() {
+        for entry in 0..length.div_ceil(POOL) {
+            table[tables[seat] + entry] = (2 * entry + seat) as u32;
+        }
+    }
+    let pool_blocks = 2 * lengths[0].div_ceil(POOL);
+    let rows_of = |seat: usize, from: usize, to: usize| seat_rows(&inputs, seat, from, to);
+    let seat_run = |seat: usize, from: usize, to: usize| {
+        run(from, to - from, seat as u32, tables[seat] as u32)
+    };
+    // the batch: both seats' heads in one pass, both tails in the next
+    let mut batch = IndexState::new(&opened.device, pool_blocks, 2, &table);
+    let head: Vec<f32> = [rows_of(0, 0, firsts[0]), rows_of(1, 0, firsts[1])].concat();
+    index_pass(
+        &opened,
+        &kernels,
+        &mut batch,
+        &[seat_run(0, 0, firsts[0]), seat_run(1, 0, firsts[1])],
+        &head,
+        &gains,
+        false,
+    );
+    let tail: Vec<f32> = [
+        rows_of(0, firsts[0], lengths[0]),
+        rows_of(1, firsts[1], lengths[1]),
+    ]
+    .concat();
+    let tails = index_pass(
+        &opened,
+        &kernels,
+        &mut batch,
+        &[
+            seat_run(0, firsts[0], lengths[0]),
+            seat_run(1, firsts[1], lengths[1]),
+        ],
+        &tail,
+        &gains,
+        true,
+    );
+    // every row of the tails: its keys, scores and mask by the shared definitions
+    let tail_rows: Vec<(usize, usize)> = (0..2)
+        .flat_map(|seat| (firsts[seat]..lengths[seat]).map(move |position| (seat, position)))
+        .collect();
+    let query_values = qsa::INDEX_HEADS * qsa::INDEX_WIDTH;
+    for (row, &(seat, position)) in tail_rows.iter().enumerate() {
+        let queries = &tails.queries[row * query_values..(row + 1) * query_values];
+        near(
+            &format!("seat {seat}'s queries at {position}"),
+            queries,
+            &host_queries(
+                rows_of(seat, position, position + 1),
+                &gains[0],
+                position,
+                epsilon,
+            ),
+            1e-5,
+        );
+        let visible = qsa::visible_blocks(position);
+        let scores = &tails.scores[row * SCORE_STRIDE..row * SCORE_STRIDE + visible];
+        for (block, score) in scores.iter().enumerate() {
+            let key = batch.key(tables[seat], block);
+            assert_eq!(
+                score.to_bits(),
+                qsa::score(queries, &key).to_bits(),
+                "seat {seat}, row at {position}, block {block}"
+            );
+        }
+        let used = qsa::mask_words(qsa::attended_blocks(position));
+        assert_eq!(
+            &tails.masks[row * MASK_STRIDE..row * MASK_STRIDE + used],
+            &qsa::select_words(scores, position)[..],
+            "seat {seat}'s mask at {position}"
+        );
+    }
+    // every closed block's key against the host reference
+    for (seat, length) in lengths.iter().enumerate() {
+        for block in 0..qsa::visible_blocks(length - 1) {
+            let raw: Vec<&[f32]> = (0..qsa::BLOCK_POSITIONS)
+                .map(|i| {
+                    let row = rows_of(seat, 4 * block + i, 4 * block + i + 1);
+                    &row[query_values..]
+                })
+                .collect();
+            let want = qsa::block_key(
+                [raw[0], raw[1], raw[2], raw[3]],
+                &gains[1],
+                epsilon,
+                block,
+                THETA,
+            );
+            near(
+                &format!("seat {seat}'s block key {block}"),
+                &batch.key(tables[seat], block),
+                &want,
+                1e-3,
+            );
+        }
+    }
+    // each row alone: the heads seat by seat, then the tails a row a pass
+    let mut alone = IndexState::new(&opened.device, pool_blocks, 2, &table);
+    for (seat, first) in firsts.iter().enumerate() {
+        index_pass(
+            &opened,
+            &kernels,
+            &mut alone,
+            &[seat_run(seat, 0, *first)],
+            rows_of(seat, 0, *first),
+            &gains,
+            false,
+        );
+    }
+    let mut answers = std::collections::BTreeMap::new();
+    for seat in 0..2 {
+        for position in firsts[seat]..lengths[seat] {
+            let answer = index_pass(
+                &opened,
+                &kernels,
+                &mut alone,
+                &[seat_run(seat, position, position + 1)],
+                rows_of(seat, position, position + 1),
+                &gains,
+                true,
+            );
+            answers.insert((seat, position), answer);
+        }
+    }
+    for (row, key) in tail_rows.iter().enumerate() {
+        let (seat, position) = *key;
+        let answer = &answers[key];
+        assert_eq!(
+            bits(&answer.queries),
+            bits(&tails.queries[row * query_values..(row + 1) * query_values]),
+            "seat {seat}'s queries at {position} alone"
+        );
+        let visible = qsa::visible_blocks(position);
+        assert_eq!(
+            bits(&answer.scores[..visible]),
+            bits(&tails.scores[row * SCORE_STRIDE..row * SCORE_STRIDE + visible]),
+            "seat {seat}'s scores at {position} alone"
+        );
+        assert_eq!(
+            answer.masks,
+            tails.masks[row * MASK_STRIDE..(row + 1) * MASK_STRIDE].to_vec(),
+            "seat {seat}'s mask at {position} alone"
+        );
+    }
+    assert!(
+        alone.lane.as_bytes() == batch.lane.as_bytes(),
+        "the index lane of rows stepped alone"
+    );
+}
+
+// ---- the attention over the selected blocks ----
+
+/// `value`, an exact normal half (or zero), as its bits.
+fn half_of(value: f32) -> u16 {
+    if value == 0.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    assert!(
+        (1..31).contains(&exponent) && mantissa & 0x1fff == 0,
+        "{value} is no exact normal half"
+    );
+    sign | ((exponent as u16) << 10) | (mantissa >> 13) as u16
+}
+
+/// **The attention over a row's selected blocks** (then the kernel set's `sigmoid_gate_f32`) against the oracle's
+/// `attend` over the positions of the same blocks, for rows of two seats under random masks and one every-ones mask
+/// (the dense attention); and every row alone its bits in the batch.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let stream_kernels = compile(&opened);
+    let config = fixture();
+    let (heads, width) = (config.query_heads, config.head_dim);
+    let kv_width = config.kv_heads * width;
+    let row_values = heads * width;
+    let lengths = [300_usize, 150];
+    let tables = [0_usize, 32];
+    let mut numbers = Numbers(0x5eed_0402);
+    // the pool blocks dealt by a stride coprime to their count
+    let entries: Vec<usize> = lengths.iter().map(|length| length.div_ceil(POOL)).collect();
+    let pool_blocks = entries[0] + entries[1];
+    let mut table = vec![0_u32; tables[1] + entries[1]];
+    let mut dealt = (0..pool_blocks).map(|i| (i * 7 % pool_blocks) as u32);
+    for seat in 0..2 {
+        for entry in 0..entries[seat] {
+            table[tables[seat] + entry] = dealt.next().expect("a block");
+        }
+    }
+    // every position's key and value, exact halves
+    let mut cache = [
+        vec![0_u16; pool_blocks * POOL * kv_width],
+        vec![0_u16; pool_blocks * POOL * kv_width],
+    ];
+    let mut host: Vec<[Vec<f32>; 2]> = Vec::new();
+    for seat in 0..2 {
+        let mut seat_host = [Vec::new(), Vec::new()];
+        for (part, values) in seat_host.iter_mut().enumerate() {
+            for position in 0..lengths[seat] {
+                let row = (table[tables[seat] + position / POOL] as usize) * POOL + position % POOL;
+                for element in 0..kv_width {
+                    let value = ((numbers.next() % 1025) as f32 - 512.0) / 256.0;
+                    cache[part][row * kv_width + element] = half_of(value);
+                    values.push(value);
+                }
+            }
+        }
+        host.push(seat_host);
+    }
+    let cache_bytes =
+        |part: &[u16]| -> Vec<u8> { part.iter().flat_map(|half| half.to_le_bytes()).collect() };
+    let keys = upload(device, &cache_bytes(&cache[0]));
+    let values = upload(device, &cache_bytes(&cache[1]));
+    let table_buffer = upload(device, &word_bytes(&table));
+    let mask_stride = 3;
+    let shape =
+        MaskedAttentionShape::new(heads, config.kv_heads, width, mask_stride).expect("a shape");
+    // ten rows of each seat at its end, the first under an every-ones mask
+    let rows: Vec<(usize, usize)> = (0..2)
+        .flat_map(|seat| (lengths[seat] - 10..lengths[seat]).map(move |position| (seat, position)))
+        .collect();
+    let queries = numbers.values(rows.len() * row_values, 1.0);
+    let gates = numbers.values(rows.len() * row_values, 3.0);
+    let mut masks = vec![0_u32; rows.len() * mask_stride];
+    for (row, &(_, position)) in rows.iter().enumerate() {
+        let attended = qsa::attended_blocks(position);
+        for block in 0..attended {
+            let set = row == 0 || block + 1 == attended || numbers.next() & 1 == 1;
+            if set {
+                masks[row * mask_stride + block / 32] |= 1 << (block % 32);
+            }
+        }
+    }
+    let attend = |runs: &[StreamSeatRun], span: std::ops::Range<usize>| -> Vec<f32> {
+        let passed = StreamRows::new(runs).expect("a pass");
+        let count = span.len();
+        let rows_buffer = upload(device, &passed.bytes());
+        let query = upload(
+            device,
+            &bytes(&queries[span.start * row_values..span.end * row_values]),
+        );
+        let gate = upload(
+            device,
+            &bytes(&gates[span.start * row_values..span.end * row_values]),
+        );
+        let mask = upload(
+            device,
+            &word_bytes(&masks[span.start * mask_stride..span.end * mask_stride]),
+        );
+        let mut output = zeroed(device, count * row_values * 4);
+        device
+            .run(&[stream_kernels
+                .masked_attention(
+                    shape,
+                    &passed,
+                    &rows_buffer,
+                    &query,
+                    [&keys, &values],
+                    &table_buffer,
+                    &mask,
+                    &mut output,
+                )
+                .expect("an attention")])
+            .expect("ran");
+        let gate_shape =
+            GateShape::new(count as u32, row_values as u32, row_values as u32).expect("a gate");
+        device
+            .run(&[opened
+                .kernels
+                .sigmoid_gate_f32(gate_shape, &gate, &mut output)
+                .expect("a gate")])
+            .expect("ran");
+        floats(&output, count * row_values)
+    };
+    let batch = attend(
+        &[
+            run(lengths[0] - 10, 10, 0, tables[0] as u32),
+            run(lengths[1] - 10, 10, 1, tables[1] as u32),
+        ],
+        0..rows.len(),
+    );
+    for (row, &(seat, position)) in rows.iter().enumerate() {
+        let mask = &masks[row * mask_stride..(row + 1) * mask_stride];
+        let selected: Vec<usize> = (0..=position)
+            .filter(|q| mask[q / 4 / 32] >> (q / 4 % 32) & 1 == 1)
+            .collect();
+        let want = sparse_attention_attend(
+            &config,
+            &queries[row * row_values..(row + 1) * row_values],
+            &gates[row * row_values..(row + 1) * row_values],
+            &host[seat][0],
+            &host[seat][1],
+            &selected,
+        );
+        near(
+            &format!("seat {seat}'s attention at {position}"),
+            &batch[row * row_values..(row + 1) * row_values],
+            &want,
+            1e-5,
+        );
+        let alone = attend(
+            &[run(position, 1, seat as u32, tables[seat] as u32)],
+            row..row + 1,
+        );
+        assert_eq!(
+            bits(&alone),
+            bits(&batch[row * row_values..(row + 1) * row_values]),
+            "seat {seat}'s row at {position} alone"
+        );
+    }
+}
+
+// ---- the n-gram layer ----
+
+/// The n-gram layer's weights at the fixture's shape.
+struct NgramWeights {
+    key: Vec<f32>,
+    value: Vec<f32>,
+    /// The stored gains `w` of `norm_key`, `norm_query` and `norm_conv`.
+    norms: [Vec<f32>; 3],
+    conv: Vec<f32>,
+}
+
+/// One pass of the n-gram layer over `runs`: the host's products of `embedded`, then the gate, the convolution into
+/// `streams` and the histories. Answers the streams after.
+#[allow(clippy::too_many_arguments)]
+fn ngram_pass(
+    opened: &Opened,
+    kernels: &StreamKernels,
+    config: &Qwen4ExpConfig,
+    weights: &NgramWeights,
+    history: &mut MetalBuffer,
+    runs: &[StreamSeatRun],
+    streams: &[f32],
+    embedded: &[f32],
+) -> Vec<f32> {
+    let device = &opened.device;
+    let rows = StreamRows::new(runs).expect("a pass");
+    let count = rows.rows();
+    let shape = NgramShape::new(
+        config.hidden,
+        config.branches,
+        config.ple_conv_kernel,
+        config.ngram_size,
+        config.epsilon,
+    )
+    .expect("a layer");
+    let width = shape.width();
+    let rows_buffer = upload(device, &rows.bytes());
+    let keys = upload(
+        device,
+        &bytes(&product(&weights.key, config.ple_dim, embedded)),
+    );
+    let values = upload(
+        device,
+        &bytes(&product(&weights.value, config.ple_dim, embedded)),
+    );
+    let gains: Vec<MetalBuffer> = weights
+        .norms
+        .iter()
+        .map(|norm| {
+            upload(
+                device,
+                &bytes(&norm.iter().map(|w| 1.0 + w).collect::<Vec<f32>>()),
+            )
+        })
+        .collect();
+    let conv = upload(device, &bytes(&weights.conv));
+    let mut stream = upload(device, &bytes(streams));
+    let mut gated = zeroed(device, count * width * 4);
+    let mut normed = zeroed(device, count * width * 4);
+    device
+        .run(&[kernels
+            .ngram_gate(
+                shape,
+                &rows,
+                &stream,
+                &keys,
+                &values,
+                [&gains[0], &gains[1], &gains[2]],
+                &mut gated,
+                &mut normed,
+            )
+            .expect("a gate")])
+        .expect("ran");
+    device
+        .run(&[kernels
+            .ngram_conv(
+                shape,
+                &rows,
+                &rows_buffer,
+                &normed,
+                &gated,
+                &*history,
+                &conv,
+                &mut stream,
+            )
+            .expect("a convolution")])
+        .expect("ran");
+    device
+        .run(&[kernels
+            .ngram_keep(shape, &rows, &rows_buffer, &normed, history)
+            .expect("the histories")])
+        .expect("ran");
+    floats(&stream, count * width)
+}
+
+/// **The n-gram layer** (gate, convolution over the dilated history, the stream's addition) against the oracle's
+/// `Ple::mix` row after row for two seats cut in two passes (the second reading the first's rows from the histories),
+/// and every row stepped alone its bits in the batch.
+#[test]
+#[ignore = "runs on the Metal device"]
+fn the_ngram_layer_answers_the_oracle_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let kernels = compile(&opened);
+    let config = fixture();
+    let width = config.stream_width();
+    let ple = config.ple_dim;
+    let taps = config.ple_conv_kernel;
+    let mut numbers = Numbers(0x5eed_0403);
+    let weights = NgramWeights {
+        key: numbers.values(width * ple, 0.1),
+        value: numbers.values(config.hidden * ple, 0.1),
+        norms: [
+            numbers.values(width, 0.2),
+            numbers.values(width, 0.2),
+            numbers.values(width, 0.2),
+        ],
+        conv: numbers.values(width * taps, 0.5),
+    };
+    let lengths = [14_usize, 7];
+    let cuts = [6_usize, 3];
+    let streams: Vec<Vec<f32>> = lengths
+        .iter()
+        .map(|length| numbers.values(length * width, 1.5))
+        .collect();
+    let embedded: Vec<Vec<f32>> = lengths
+        .iter()
+        .map(|length| numbers.values(length * ple, 1.0))
+        .collect();
+    // the oracle, a row at a time
+    let want: Vec<Vec<f32>> = (0..2)
+        .map(|seat| {
+            let mut history = Vec::new();
+            (0..lengths[seat])
+                .flat_map(|position| {
+                    let stream = &streams[seat][position * width..(position + 1) * width];
+                    let added = ngram_layer(
+                        &config,
+                        &weights.key,
+                        &weights.value,
+                        [&weights.norms[0], &weights.norms[1], &weights.norms[2]],
+                        &weights.conv,
+                        &mut history,
+                        &embedded[seat][position * ple..(position + 1) * ple],
+                        stream,
+                    );
+                    stream
+                        .iter()
+                        .zip(added)
+                        .map(|(value, added)| value + added)
+                        .collect::<Vec<f32>>()
+                })
+                .collect()
+        })
+        .collect();
+    let shape = NgramShape::new(
+        config.hidden,
+        config.branches,
+        taps,
+        config.ngram_size,
+        1e-6,
+    )
+    .expect("a layer");
+    let span =
+        |values: &[f32], per: usize, from: usize, to: usize| values[from * per..to * per].to_vec();
+    // the batch: both seats' heads, then both tails
+    let mut history = zeroed(device, 2 * shape.history_stride() * 4);
+    let mut batch: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    for (from, to) in [([0, 0], cuts), (cuts, lengths)] {
+        let runs: Vec<StreamSeatRun> = (0..2)
+            .map(|seat| run(from[seat], to[seat] - from[seat], seat as u32, 0))
+            .collect();
+        let stream_rows: Vec<f32> = (0..2)
+            .flat_map(|seat| span(&streams[seat], width, from[seat], to[seat]))
+            .collect();
+        let embedded_rows: Vec<f32> = (0..2)
+            .flat_map(|seat| span(&embedded[seat], ple, from[seat], to[seat]))
+            .collect();
+        let out = ngram_pass(
+            &opened,
+            &kernels,
+            &config,
+            &weights,
+            &mut history,
+            &runs,
+            &stream_rows,
+            &embedded_rows,
+        );
+        let first = (to[0] - from[0]) * width;
+        batch[0].extend_from_slice(&out[..first]);
+        batch[1].extend_from_slice(&out[first..]);
+    }
+    // each row alone, seat by seat
+    let mut history = zeroed(device, 2 * shape.history_stride() * 4);
+    for seat in 0..2 {
+        near(
+            &format!("seat {seat}'s streams"),
+            &batch[seat],
+            &want[seat],
+            1e-5,
+        );
+        for position in 0..lengths[seat] {
+            let alone = ngram_pass(
+                &opened,
+                &kernels,
+                &config,
+                &weights,
+                &mut history,
+                &[run(position, 1, seat as u32, 0)],
+                &span(&streams[seat], width, position, position + 1),
+                &span(&embedded[seat], ple, position, position + 1),
+            );
+            assert_eq!(
+                bits(&alone),
+                bits(&batch[seat][position * width..(position + 1) * width]),
+                "seat {seat}'s row at {position} alone"
+            );
+        }
+    }
+}

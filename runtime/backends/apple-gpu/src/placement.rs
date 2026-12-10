@@ -1693,6 +1693,34 @@ pub fn post_norm_working_set(
     Ok(priced)
 }
 
+/// **What the Metal Stream program holds in place of the hybrid list's vector arena and pass scratch** (schedule class 5,
+/// `crate::hybrid::stream`): its landed vector arena (the plan's values, `f32`) and its pass's kept scratch, each role a
+/// buffer ([`crate::stream_program::stream_pass_scratch_buffers`]). The engine cuts no hybrid pass scratch beside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StreamHeld {
+    pub(crate) vector_bytes: u64,
+    pub(crate) pass_scratch: Vec<u64>,
+}
+
+/// **The working set of a routed-stream image** (schedule class 5): [`working_set`]'s hybrid list for its shape with
+/// `held`'s vector arena and pass scratch in place of the hybrid engine's, priced into the same parts.
+///
+/// # Errors
+///
+/// What [`working_set`] refuses, and a shape that is not a recurrent one.
+pub(crate) fn stream_working_set(
+    mode: PoolMode,
+    shape: &ModelShapeRepr,
+    seats: u64,
+    positions: u64,
+    chunk: u64,
+    page: u64,
+    held: &StreamHeld,
+) -> AppleResult<WorkingSetRepr> {
+    working_set_and_parts_of(mode, shape, seats, positions, chunk, page, Some(held))
+        .map(|(priced, _)| priced)
+}
+
 /// [`working_set`] and the parts the shared model priced it from (the whole charge under [`PoolMode::OneBudget`]).
 fn working_set_and_parts(
     mode: PoolMode,
@@ -1702,9 +1730,23 @@ fn working_set_and_parts(
     chunk: u64,
     page: u64,
 ) -> AppleResult<(WorkingSetRepr, tenta_pool_runtime::WorkingParts)> {
+    working_set_and_parts_of(mode, shape, seats, positions, chunk, page, None)
+}
+
+/// [`working_set_and_parts`], a routed-stream image's [`StreamHeld`] in place of the hybrid list's vector arena and pass
+/// scratch where one is given.
+fn working_set_and_parts_of(
+    mode: PoolMode,
+    shape: &ModelShapeRepr,
+    seats: u64,
+    positions: u64,
+    chunk: u64,
+    page: u64,
+    stream: Option<&StreamHeld>,
+) -> AppleResult<(WorkingSetRepr, tenta_pool_runtime::WorkingParts)> {
     let past_sixty_four =
         || AppleRefusal::PlacementUnanswered("a working set past sixty-four bits");
-    let buffers = engine_buffers(shape, seats, positions, chunk)?;
+    let mut buffers = engine_buffers(shape, seats, positions, chunk)?;
     let cache_layers = kv_block_bytes(
         shape,
         KvBlockBytesRepr::ENCODING_FP16,
@@ -1731,6 +1773,30 @@ fn working_set_and_parts(
     let resident = hybrid_widths.as_ref().map_or(0, |(_, attention_layers)| {
         2 * shape.layers.saturating_sub(*attention_layers)
     });
+    // **a routed-stream image's own vector arena and pass scratch** in place of the hybrid list's (its vector arena right
+    // after the resident set, its pass scratch closing the list)
+    let hybrid_scratch_len = |widths: &HybridWidths| {
+        hybrid_pass_scratch_buffers(widths, chunk)
+            .map(|scratch| scratch.len())
+            .ok_or_else(past_sixty_four)
+    };
+    if let Some(held) = stream {
+        let (widths, _) = hybrid_widths
+            .as_ref()
+            .ok_or(AppleRefusal::PlacementUnanswered(
+                "a routed-stream image of no recurrence",
+            ))?;
+        let vector_at =
+            usize::try_from(cache_layers * 2 + resident).map_err(|_| past_sixty_four())?;
+        let scratch_at = buffers
+            .len()
+            .checked_sub(hybrid_scratch_len(widths)?)
+            .filter(|at| *at > vector_at)
+            .ok_or_else(past_sixty_four)?;
+        buffers.truncate(scratch_at);
+        buffers[vector_at] = held.vector_bytes;
+        buffers.extend(held.pass_scratch.iter().copied());
+    }
     let working: Vec<u64> = buffers
         .into_iter()
         .enumerate()
@@ -1765,9 +1831,8 @@ fn working_set_and_parts(
     };
     // the pass's kept scratch closes every engine's list
     let pass_len = match (&hybrid_widths, encoder) {
-        (Some((widths, _)), _) => hybrid_pass_scratch_buffers(widths, chunk)
-            .ok_or_else(past_sixty_four)?
-            .len(),
+        (Some(_), _) if stream.is_some() => stream.map_or(0, |held| held.pass_scratch.len()),
+        (Some((widths, _)), _) => hybrid_scratch_len(widths)?,
         (None, Some(family)) => family
             .pass_bytes(
                 usize::try_from(positions.min(crate::encoder_layout::MAX_ENCODER_POSITIONS as u64))

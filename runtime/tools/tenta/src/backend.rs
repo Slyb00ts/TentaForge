@@ -2358,16 +2358,16 @@ pub(crate) fn dflash_verify_rows(
     }
 }
 
-/// **Whether `backend` is NVIDIA and the model is whole on one card**: NVIDIA's dense engine hosts Gemma 4's DFlash drafter
-/// (ADR-0016 amendment of 2026-12-07) on one card alone; a tensor group of it refuses the attach ("a tensor group of the
-/// dense engine carries no drafter"), so a composition across cards is offered none and plans no room for it
-/// (`evidence/TF-P02-104/nvidia-gemma4-dflash-sm86-20261209.md`, section 3).
-const fn nvidia_hosts_gemma4_drafter(backend: Backend, one_card: bool) -> bool {
+/// **Whether `backend` is NVIDIA and the model is whole on one card or a tensor group of them** (`hosted`): NVIDIA's dense
+/// engine hosts Gemma 4's DFlash drafter (ADR-0016 amendment of 2026-12-07) on one card and, split over the ranks as
+/// vLLM shards a drafter, on a tensor group (`evidence/TF-P02-104/nvidia-gemma4-pair-drafter-split-sm86-20261210.md`); a
+/// span by layers or a member attaches none, so such a composition is offered none and plans no room for it.
+const fn nvidia_hosts_gemma4_drafter(backend: Backend, hosted: bool) -> bool {
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
-        Backend::Nvidia => one_card,
+        Backend::Nvidia => hosted,
         _ => {
-            let _ = one_card;
+            let _ = hosted;
             false
         }
     }
@@ -2678,8 +2678,9 @@ pub(crate) const fn wide_exact_pass(
 }
 
 /// **Whether a tensor group's ranks keep the snapshots inside a wide prompt pass** (`Engine`'s interior staging, one share a rank), so a
-/// 1,024-row chunk keeps the prefix cache's 256 grid: the NVIDIA backend, and no drafter that would attach
-/// (a group with a drafter answers a miss for a boundary inside a pass).
+/// 1,024-row chunk keeps the prefix cache's 256 grid: the NVIDIA backend, and no drafter that would attach whose context a
+/// snapshot carries (`drafter`; a hybrid group with a drafter answers a miss for a boundary inside a pass). Gemma 4's
+/// drafter is not one: a dense model keeps no snapshot, and its drafter's context starts where a hit leaves its seat.
 pub(crate) fn group_interior_snapshots(backend: Backend, drafter: bool) -> bool {
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     if matches!(backend, Backend::Nvidia) {
@@ -3102,6 +3103,7 @@ fn nvidia_dflash_device_bytes(
         return tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
             shape,
             (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
+            (0, 1),
             unified,
             !rings_charged,
         )
@@ -3327,12 +3329,12 @@ pub(crate) fn drafter_device_bytes(
 /// it (none: a command of several models or a file whose header does not read): where the backend's DSpine drafter
 /// cannot draft for it
 /// ([`drafts_for_target`], AMD and the frozen Q4_K_M's `Q6_K` head) the list is DFlash 2 alone, so the plan, the slot count
-/// and the start line count the drafter that attaches. `one_card` says the model is whole on one card (no span by layers
-/// and no tensor group): NVIDIA lists Gemma 4's drafter only there ([`nvidia_hosts_gemma4_drafter`]).
+/// and the start line count the drafter that attaches. `hosted` says the model is whole on one card or a tensor group of
+/// cards (no span by layers, no member): NVIDIA lists Gemma 4's drafter only there ([`nvidia_hosts_gemma4_drafter`]).
 pub(crate) fn serving_drafters(
     backend: Backend,
     targets: &[tenta_serving::dflash::DraftTarget],
-    one_card: bool,
+    hosted: bool,
 ) -> &'static [&'static str] {
     use tenta_serving::dflash::{DrafterKind, SERVING_DEFAULT, SERVING_DSPINE};
     #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
@@ -3367,8 +3369,9 @@ pub(crate) fn serving_drafters(
             .all(|target| drafts_for_target(backend, DrafterKind::DSpine, target.class.kind))
     {
         &[SERVING_DSPINE, SERVING_DEFAULT]
-    } else if nvidia_hosts_gemma4_drafter(backend, one_card) {
-        // **Gemma 4 31B drafts by default on AMD (above) and on one NVIDIA card** (ADR-0016 amendment of 2026-12-07): its DFlash
+    } else if nvidia_hosts_gemma4_drafter(backend, hosted) {
+        // **Gemma 4 31B drafts by default on AMD (above), on one NVIDIA card and on an NVIDIA tensor group** (ADR-0016
+        // amendment of 2026-12-07): its DFlash
         // drafter inside Gemma's program of the dense engine; the catalogue matches it to the 31B's classes alone, and the
         // serving default stays last, where its stock twin is found
         &[
@@ -3447,6 +3450,25 @@ pub(crate) fn drafter_group_device_bytes(
                 .ok()
             }
         }
+        // **Gemma 4's drafter split over an NVIDIA group** (vLLM's layout): each rank's share, the head's buffers on rank
+        // zero; a group's ranks are never one budget, so each share holds its contexts and rings whole at the attach
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, DrafterSizing::DFlash(shape)) if shape.has_layer_windows() => (0..ranks)
+            .map(|rank| {
+                tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+                    shape,
+                    (
+                        seats,
+                        nvidia_drafter_rows(target, ranks as u64),
+                        usize::try_from(target.window).unwrap_or(usize::MAX),
+                    ),
+                    (rank, ranks),
+                    target.unified,
+                    false,
+                )
+                .ok()
+            })
+            .collect(),
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, DrafterSizing::DFlash(shape)) => {
             tenta_backend_nvidia::engine::dflash_group_device_bytes(
@@ -6235,6 +6257,57 @@ pub(crate) mod drafter_sizing_tests {
         }
     }
 
+    /// **An NVIDIA pair is charged each rank's share of Gemma 4 31B's drafter**: a drafter whose layers name windows is the
+    /// dense engine's, split by the group's ranks (`tenta_backend_nvidia::dense::gemma4_drafter_device_bytes` of each
+    /// rank), the head's buffers on rank zero; a group the drafter does not divide is charged nothing (no plan).
+    ///
+    /// **Mutation caught:** the hybrid group's equal shares charged to Gemma 4's drafter, or a share of a group it does not
+    /// divide answered.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn an_nvidia_pair_charges_every_rank_its_share_of_the_gemma4_drafter() {
+        let shape = tenta_serving::dflash::DFlashShape {
+            model_dim: 5376,
+            hidden_dim: 10_752,
+            block_size: 16,
+            mask_token: 4,
+            target_layers: vec![1, 12, 23, 35, 46, 57],
+            layers: 5,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e6,
+            epsilon: 1e-6,
+            conv_group: 0,
+            radius: 0,
+            windows: vec![Some(2_047), Some(2_047), Some(2_047), Some(2_047), None],
+            vocabulary: 262_144,
+            selector: None,
+        };
+        let sizing = DrafterSizing::DFlash(&shape);
+        let target = qwen38_27b();
+        let at = DrafterTarget {
+            window: 262_144,
+            shape: &target,
+            unified: false,
+        };
+        let shares =
+            drafter_group_device_bytes(Backend::Nvidia, &sizing, 39, 2, at).expect("shares");
+        let rank = |rank| {
+            tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+                &shape,
+                (39, nvidia_drafter_rows(at, 2), 262_144),
+                (rank, 2),
+                false,
+                false,
+            )
+            .expect("a rank's share")
+        };
+        assert_eq!(shares, vec![rank(0), rank(1)]);
+        assert!(shares[0] > shares[1], "the head's buffers on rank zero");
+        assert!(drafter_group_device_bytes(Backend::Nvidia, &sizing, 39, 3, at).is_none());
+    }
+
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
     fn the_nvidia_group_charges_every_rank_its_share_of_the_drafter() {
@@ -7652,7 +7725,7 @@ mod pass_rules_tests {
                 .first()
                 .is_some_and(|id| *id == tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
         );
-        // a tensor group of the dense engine refuses the attach, so a model across cards is offered none
+        // a span by layers or a member attaches none (one card and a tensor group are `true` above)
         assert!(
             !serving_drafters(Backend::Nvidia, &[], false)
                 .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)

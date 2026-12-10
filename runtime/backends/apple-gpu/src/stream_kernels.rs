@@ -1,8 +1,10 @@
 // =============================================================================
 // File: stream_kernels.rs
-// Description: The Metal Stream program's own kernels (`stream.metal`, TF-P02-140 phase 3, slice 3), compiled after the
-//              kernel set's source and dispatched through one checked constructor each: the gated residual's norm, write
-//              and mix, and the routed block's route, order, grouped expert products and combine.
+// Description: The Metal Stream program's own kernels (`stream.metal`, TF-P02-140 phase 3, slices 3 and 4), compiled
+//              after the kernel set's source and dispatched through one checked constructor each: the gated residual's
+//              norm, write and mix, the routed block's route, order, grouped expert products and combine, the QSA
+//              indexer's prep, ring, scores and selection, the attention over the selected blocks, and the n-gram
+//              layer's gate, convolution and history.
 // Example: let stream = StreamKernels::compile(&device)?; device.run(&[stream.route(shape, x, router, gate, ids, w, g)?])?
 // =============================================================================
 
@@ -11,7 +13,10 @@
 //! (`causal_conv_silu_f32`, `l2_norm_f32`, `gated_delta_*` with the plan's [`crate::shape::ValueHeadOrder`]) and its
 //! sigmoid output gate (`rms_norm_f32` over each value head, then `sigmoid_gate_f32` of `z`, the same operations the
 //! attention's gate runs). What no Metal kernel computed before is here: the stream's grouped norm and its write, the
-//! low-rank mix, the router rule, the slot order, the expert products over a work list and the combine.
+//! low-rank mix, the router rule, the slot order, the expert products over a work list and the combine (slice 3); the
+//! indexer, the attention over the blocks it selects and the n-gram layer (slice 4). Around those the pass reuses the
+//! kernel set's: the index, key/value, query and n-gram products, the attention's head norms and rotary,
+//! `kv_append_paged_f16` into the hybrid's paged half pool, and `sigmoid_gate_f32` after the attention.
 //!
 //! **A row's bits are its own** (`stream.metal`'s header): every constructor sizes its grid by the pass's rows and the
 //! model's shape alone, and each kernel's sums run in an order no other row of the pass can move.
@@ -20,10 +25,15 @@ use crate::device::{
     KernelInput, KernelOutput, MetalBinding, MetalDevice, MetalDispatch, MetalPipeline,
 };
 use crate::error::MetalError;
+use crate::stream_pass_shape::{
+    MASKED_ATTENTION_THREADS, MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES,
+    QSA_PREP_THREADS, QSA_SCORE_THREADS, QSA_SELECT_THREADS, QSA_TURNS, QsaShape, StreamRows,
+};
 use crate::stream_shape::{
     EXPERT_FORMATS, EXPERT_SIMD_GROUPS, ExpertStack, ROUTE_THREADS, RoutedShape,
     STREAM_ELEMENT_THREADS, STREAM_NORM_THREADS, StreamReadShape, expert_format_index,
 };
+use tenta_schedule::qsa::{INDEX_HEADS, INDEX_WIDTH};
 
 /// The Stream program's own kernels, compiled after [`crate::kernels::KERNEL_SOURCE`] (whose block decoders they read).
 pub(crate) const STREAM_SOURCE: &str = include_str!("stream.metal");
@@ -42,6 +52,14 @@ pub(crate) struct StreamKernels {
     /// One a format of [`EXPERT_FORMATS`], in its order.
     gate_up: Vec<MetalPipeline>,
     down: Vec<MetalPipeline>,
+    qsa_prep: MetalPipeline,
+    qsa_ring: MetalPipeline,
+    qsa_scores: MetalPipeline,
+    qsa_select: MetalPipeline,
+    masked_attention: MetalPipeline,
+    ngram_gate: MetalPipeline,
+    ngram_conv: MetalPipeline,
+    ngram_keep: MetalPipeline,
 }
 
 fn at_least(argument: &'static str, actual: usize, needed: usize) -> Result<(), MetalError> {
@@ -65,6 +83,24 @@ fn fixed_threads(pipeline: &MetalPipeline, threads: usize) -> Result<usize, Meta
         });
     }
     Ok(threads)
+}
+
+/// **The rows buffer holds `rows`' words**: the kernels read the rows the host checked, never others.
+fn held_rows(kernel: &'static str, rows: &StreamRows, bytes: &[u8]) -> Result<(), MetalError> {
+    let words = rows.bytes();
+    if bytes.get(..words.len()) != Some(&words[..]) {
+        return Err(MetalError::InvalidShape {
+            kernel,
+            reason: "the rows buffer does not hold the pass's rows".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// One element a thread, `STREAM_ELEMENT_THREADS` a threadgroup.
+fn element_groups(pipeline: &MetalPipeline, elements: usize) -> ([usize; 3], [usize; 3]) {
+    let threads = STREAM_ELEMENT_THREADS.min(pipeline.max_threads_per_threadgroup());
+    ([elements.div_ceil(threads).max(1), 1, 1], [threads, 1, 1])
 }
 
 fn stack_pipeline(
@@ -107,6 +143,14 @@ impl StreamKernels {
             combine: pipeline("stream_combine_f32")?,
             gate_up,
             down,
+            qsa_prep: pipeline("stream_qsa_prep_f32")?,
+            qsa_ring: pipeline("stream_qsa_ring_f32")?,
+            qsa_scores: pipeline("stream_qsa_scores_f32")?,
+            qsa_select: pipeline("stream_qsa_select_u32")?,
+            masked_attention: pipeline("stream_masked_attention_f16")?,
+            ngram_gate: pipeline("stream_ngram_gate_f32")?,
+            ngram_conv: pipeline("stream_ngram_conv_f32")?,
+            ngram_keep: pipeline("stream_ngram_keep_f32")?,
         })
     }
 
@@ -425,8 +469,354 @@ impl StreamKernels {
             [threads, 1, 1],
         ))
     }
+
+    /// **The indexer's prep**: every row's four query heads normed and turned at its position into `queries`, and the
+    /// key of every block a row closes pooled from the pass's raw keys and its seat's ring into the index lane.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_prep<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        projected: impl KernelInput<'a>,
+        turns: impl KernelInput<'a>,
+        gains: [impl KernelInput<'a>; 2],
+        ring: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        queries: impl KernelOutput<'a>,
+        index_keys: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_qsa_prep_f32";
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        let count = rows.rows();
+        at_least(
+            "projected",
+            projected.byte_len(),
+            count * shape.projected_stride() * 4,
+        )?;
+        at_least("turns", turns.byte_len(), count * QSA_TURNS * 4)?;
+        let [query_gain, key_gain] = gains;
+        at_least("query_gain", query_gain.byte_len(), INDEX_WIDTH * 4)?;
+        at_least("key_gain", key_gain.byte_len(), INDEX_WIDTH * 4)?;
+        at_least(
+            "ring",
+            ring.byte_len(),
+            rows.records() * shape.ring_stride() * 4,
+        )?;
+        at_least(
+            "queries",
+            queries.byte_len(),
+            count * INDEX_HEADS * INDEX_WIDTH * 4,
+        )?;
+        rows.hold_table(
+            k,
+            table.host_bytes(),
+            index_keys.byte_len() / QSA_LANE_BLOCK_BYTES,
+        )?;
+        let threads = fixed_threads(&self.qsa_prep, QSA_PREP_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.qsa_prep,
+            vec![
+                projected.bind(),
+                rows_buffer.bind(),
+                turns.bind(),
+                query_gain.bind(),
+                key_gain.bind(),
+                ring.bind(),
+                table.bind(),
+                queries.bind(),
+                index_keys.bind(),
+                MetalBinding::Inline(shape.prep_words(rows)),
+            ],
+            [count, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The rings after the pass**: the raw keys of each seat's open block at its last row, run after the prep.
+    pub(crate) fn qsa_ring<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        projected: impl KernelInput<'a>,
+        ring: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        held_rows("stream_qsa_ring_f32", rows, rows_buffer.host_bytes())?;
+        at_least(
+            "projected",
+            projected.byte_len(),
+            rows.rows() * shape.projected_stride() * 4,
+        )?;
+        at_least(
+            "ring",
+            ring.byte_len(),
+            rows.records() * shape.ring_stride() * 4,
+        )?;
+        let (groups, threads) = element_groups(&self.qsa_ring, rows.rows() * INDEX_WIDTH);
+        Ok(MetalDispatch::checked(
+            &self.qsa_ring,
+            vec![
+                projected.bind(),
+                rows_buffer.bind(),
+                ring.bind(),
+                MetalBinding::Inline(shape.ring_words(rows)),
+            ],
+            groups,
+            threads,
+        ))
+    }
+
+    /// **Every complete block's score** of every row, `tenta_schedule::qsa::score` bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_scores<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        queries: impl KernelInput<'a>,
+        index_keys: impl KernelInput<'a>,
+        table: impl KernelInput<'a>,
+        scores: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_qsa_scores_f32";
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        shape.hold(rows)?;
+        let count = rows.rows();
+        at_least(
+            "queries",
+            queries.byte_len(),
+            count * INDEX_HEADS * INDEX_WIDTH * 4,
+        )?;
+        at_least(
+            "scores",
+            scores.byte_len(),
+            count * shape.score_stride() * 4,
+        )?;
+        rows.hold_table(
+            k,
+            table.host_bytes(),
+            index_keys.byte_len() / QSA_LANE_BLOCK_BYTES,
+        )?;
+        let threads = fixed_threads(&self.qsa_scores, QSA_SCORE_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.qsa_scores,
+            vec![
+                queries.bind(),
+                index_keys.bind(),
+                table.bind(),
+                rows_buffer.bind(),
+                scores.bind(),
+                MetalBinding::Inline(shape.score_words(rows)),
+            ],
+            shape.score_groups(rows),
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **Every row's mask of attended blocks** from its scores, `tenta_schedule::qsa::select_words` bit for bit.
+    pub(crate) fn qsa_select<'a>(
+        &'a self,
+        shape: QsaShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        scores: impl KernelInput<'a>,
+        mask: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        held_rows("stream_qsa_select_u32", rows, rows_buffer.host_bytes())?;
+        shape.hold(rows)?;
+        let count = rows.rows();
+        at_least(
+            "scores",
+            scores.byte_len(),
+            count * shape.score_stride() * 4,
+        )?;
+        at_least("mask", mask.byte_len(), count * shape.mask_stride() * 4)?;
+        let threads = fixed_threads(&self.qsa_select, QSA_SELECT_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.qsa_select,
+            vec![
+                scores.bind(),
+                rows_buffer.bind(),
+                mask.bind(),
+                MetalBinding::Inline(shape.select_words(rows)),
+            ],
+            [count, 1, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The attention over each row's selected blocks** (ungated) from the paged half cache.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn masked_attention<'a>(
+        &'a self,
+        shape: MaskedAttentionShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        query: impl KernelInput<'a>,
+        cache: [impl KernelInput<'a>; 2],
+        table: impl KernelInput<'a>,
+        mask: impl KernelInput<'a>,
+        output: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let k = "stream_masked_attention_f16";
+        held_rows(k, rows, rows_buffer.host_bytes())?;
+        shape.hold(rows)?;
+        let count = rows.rows();
+        let [keys, values] = cache;
+        at_least("query", query.byte_len(), count * shape.row_values() * 4)?;
+        at_least("mask", mask.byte_len(), count * shape.mask_stride() * 4)?;
+        at_least("output", output.byte_len(), count * shape.row_values() * 4)?;
+        let pool_blocks = keys.byte_len().min(values.byte_len()) / shape.pool_block_bytes();
+        rows.hold_table(k, table.host_bytes(), pool_blocks)?;
+        let threads = fixed_threads(&self.masked_attention, MASKED_ATTENTION_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.masked_attention,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                output.bind(),
+                table.bind(),
+                rows_buffer.bind(),
+                mask.bind(),
+                MetalBinding::Inline(shape.words(rows)),
+            ],
+            [shape.query_heads(), count, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The n-gram layer's gate**: each row's branches' gated values `u` and their norm `n` from its stream, its key
+    /// product's rows and its value product's row (`gains`: the key's, the query's and the convolution's).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ngram_gate<'a>(
+        &'a self,
+        shape: NgramShape,
+        rows: &StreamRows,
+        stream: impl KernelInput<'a>,
+        keys: impl KernelInput<'a>,
+        values: impl KernelInput<'a>,
+        gains: [impl KernelInput<'a>; 3],
+        gated: impl KernelOutput<'a>,
+        normed: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let count = rows.rows();
+        let width = shape.width();
+        at_least("stream", stream.byte_len(), count * width * 4)?;
+        at_least("keys", keys.byte_len(), count * shape.key_stride() * 4)?;
+        at_least(
+            "values",
+            values.byte_len(),
+            count * shape.value_stride() * 4,
+        )?;
+        let [key_gain, query_gain, conv_gain] = gains;
+        for (argument, gain) in [
+            ("key_gain", key_gain.byte_len()),
+            ("query_gain", query_gain.byte_len()),
+            ("conv_gain", conv_gain.byte_len()),
+        ] {
+            at_least(argument, gain, width * 4)?;
+        }
+        at_least("gated", gated.byte_len(), count * width * 4)?;
+        at_least("normed", normed.byte_len(), count * width * 4)?;
+        let threads = fixed_threads(&self.ngram_gate, STREAM_NORM_THREADS)?;
+        Ok(MetalDispatch::checked(
+            &self.ngram_gate,
+            vec![
+                stream.bind(),
+                keys.bind(),
+                values.bind(),
+                key_gain.bind(),
+                query_gain.bind(),
+                conv_gain.bind(),
+                gated.bind(),
+                normed.bind(),
+                MetalBinding::Inline(shape.gate_words()),
+            ],
+            [shape.branches(), count, 1],
+            [threads, 1, 1],
+        ))
+    }
+
+    /// **The n-gram layer's convolution and its addition to the stream**: `R += u + silu(conv(n))`, the earlier rows'
+    /// `n` from the pass or from each seat's history.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ngram_conv<'a>(
+        &'a self,
+        shape: NgramShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        normed: impl KernelInput<'a>,
+        gated: impl KernelInput<'a>,
+        history: impl KernelInput<'a>,
+        conv: impl KernelInput<'a>,
+        stream: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        held_rows("stream_ngram_conv_f32", rows, rows_buffer.host_bytes())?;
+        let (count, width) = (rows.rows(), shape.width());
+        at_least("normed", normed.byte_len(), count * width * 4)?;
+        at_least("gated", gated.byte_len(), count * width * 4)?;
+        at_least(
+            "history",
+            history.byte_len(),
+            rows.records() * shape.history_stride() * 4,
+        )?;
+        at_least("conv", conv.byte_len(), width * shape.taps() * 4)?;
+        at_least("stream", stream.byte_len(), count * width * 4)?;
+        let (groups, threads) = element_groups(&self.ngram_conv, count * width);
+        Ok(MetalDispatch::checked(
+            &self.ngram_conv,
+            vec![
+                normed.bind(),
+                gated.bind(),
+                history.bind(),
+                conv.bind(),
+                rows_buffer.bind(),
+                stream.bind(),
+                MetalBinding::Inline(shape.conv_words(rows)),
+            ],
+            groups,
+            threads,
+        ))
+    }
+
+    /// **The histories after the pass**: each seat's last rows' `n`, run after the convolution.
+    pub(crate) fn ngram_keep<'a>(
+        &'a self,
+        shape: NgramShape,
+        rows: &StreamRows,
+        rows_buffer: impl KernelInput<'a>,
+        normed: impl KernelInput<'a>,
+        history: impl KernelOutput<'a>,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        held_rows("stream_ngram_keep_f32", rows, rows_buffer.host_bytes())?;
+        let (count, width) = (rows.rows(), shape.width());
+        at_least("normed", normed.byte_len(), count * width * 4)?;
+        at_least(
+            "history",
+            history.byte_len(),
+            rows.records() * shape.history_stride() * 4,
+        )?;
+        let (groups, threads) = element_groups(&self.ngram_keep, count * width);
+        Ok(MetalDispatch::checked(
+            &self.ngram_keep,
+            vec![
+                normed.bind(),
+                rows_buffer.bind(),
+                history.bind(),
+                MetalBinding::Inline(shape.conv_words(rows)),
+            ],
+            groups,
+            threads,
+        ))
+    }
 }
 
 #[cfg(test)]
 #[path = "stream_kernels_device_tests.rs"]
 mod device_tests;
+
+#[cfg(test)]
+#[path = "stream_attention_device_tests.rs"]
+mod attention_device_tests;

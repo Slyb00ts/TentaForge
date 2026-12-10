@@ -396,6 +396,9 @@ struct Rings {
     /// The ring each seat holds, and the first position its ring was written from (zero for a context from zero).
     of_seat: Vec<Option<usize>>,
     from: Vec<usize>,
+    /// **The furthest context end each seat's ring was written to** since it was written from `from`: a rewind behind it
+    /// by more than the ring's spare blocks finds the window's oldest blocks written over ([`DraftContexts::plan_append`]).
+    high: Vec<usize>,
     /// The extents backed.
     backed: usize,
 }
@@ -561,6 +564,7 @@ impl DraftContexts {
             holder: vec![None; RINGS],
             of_seat: vec![None; seats],
             from: vec![0; seats],
+            high: vec![0; seats],
             backed: 0,
         });
     }
@@ -623,7 +627,28 @@ impl DraftContexts {
         put(&mut rings.holder, ring, Some(RingHolder::Seat(seat)));
         put(&mut rings.of_seat, seat, Some(ring));
         put(&mut rings.from, seat, from);
+        put(&mut rings.high, seat, from);
         true
+    }
+
+    /// **A run of `seat` from `first` behind its ring's furthest write** (a verify's rejected rows, a turn cut back): where
+    /// the rewind passes the ring's spare blocks (the furthest end and a draft's two blocks past it reach round to the
+    /// window behind `first`), the ring's window holds keys of the positions written after `first`, so the ring is read as
+    /// written from `first`: the seat drafts once it has written a radius again ([`Self::window_ready`]).
+    fn rewind_ring(&mut self, seat: usize, first: usize) {
+        let Some(rings) = self.rings.as_mut() else {
+            return;
+        };
+        if rings.of_seat.get(seat).copied().flatten().is_none() {
+            return;
+        }
+        let high = rings.high.get(seat).copied().unwrap_or(0);
+        if first < high
+            && high + 2 * DRAFT_BLOCK > first + (RING_BLOCKS - WINDOW_BLOCKS) * DRAFT_BLOCK
+        {
+            put(&mut rings.from, seat, first);
+            put(&mut rings.high, seat, first);
+        }
     }
 
     /// **The oldest published prefix keeping its window in one of the first `usable` rings**, never `keep`: its handle and
@@ -649,6 +674,7 @@ impl DraftContexts {
             put(&mut rings.holder, ring, None);
             put(&mut rings.of_seat, seat, None);
             put(&mut rings.from, seat, 0);
+            put(&mut rings.high, seat, 0);
         }
     }
 
@@ -1251,6 +1277,9 @@ impl DraftContexts {
         if !self.take_ring(seat, from, Some(handle)) {
             return None;
         }
+        if let Some(rings) = self.rings.as_mut() {
+            put(&mut rings.high, seat, positions);
+        }
         let to = self.rings.as_ref()?.of_seat.get(seat).copied().flatten()?;
         Some(RingCopy {
             from: from_ring,
@@ -1385,6 +1414,7 @@ impl DraftContexts {
                     continue;
                 }
             }
+            self.rewind_ring(seat, first);
             match self.row(seat, first + rows + DRAFT_BLOCK, write) {
                 // a seat holding a context holds a ring where the sliding layers keep rings, written from its first row
                 Ok(mapped) if self.take_ring(seat, first, None) => kept.push(ContextAppend {
@@ -1408,6 +1438,11 @@ impl DraftContexts {
         for run in runs {
             if let Some(held) = self.held.get_mut(run.seat) {
                 *held = Some(run.first + run.rows);
+            }
+            if let Some(rings) = self.rings.as_mut()
+                && let Some(high) = rings.high.get_mut(run.seat)
+            {
+                *high = (*high).max(run.first + run.rows);
             }
         }
     }
@@ -1776,6 +1811,35 @@ mod tests {
         assert!(contexts.ring_shrink_to(2).is_err());
         assert!(contexts.ring_shrink_to(3).is_ok());
         assert_eq!(contexts.ring_backed_extents(), 3);
+    }
+
+    /// **A rewind deeper than the ring's spare blocks drops the ring's window** (the review of d578e0aa9, its Medium 4): a
+    /// seat written from zero to 4,096 drafts there; a verify's rewind of one block stays within the ring's eight spare
+    /// blocks and drafts at once, but a rewind of 512 positions finds the window behind it written over, so the seat
+    /// drafts only once it has written a radius from the rewind again.
+    ///
+    /// **Mutation caught:** readiness read from the ring's first write alone (the seat drafts over stale keys after the
+    /// deep rewind), or every rewind dropping the window (the one-block rewind cannot draft).
+    #[test]
+    fn a_rewind_past_the_rings_spare_blocks_drops_its_window() {
+        let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
+        let mut write = no_write();
+        contexts.ring_windows();
+        contexts.ring_grow_to(5);
+        let runs = contexts.plan_append(&[(0, 0, 4096, 0)], &mut write);
+        contexts.appended(&runs);
+        assert!(contexts.can_draft(0, 4096, &mut write));
+        let runs = contexts.plan_append(&[(0, 4096 - DRAFT_BLOCK, 1, 0)], &mut write);
+        contexts.appended(&runs);
+        assert!(contexts.window_ready(0, 4096 - DRAFT_BLOCK + 1));
+        let runs = contexts.plan_append(&[(0, 3584, 1, 0)], &mut write);
+        assert_eq!(runs.len(), 1);
+        contexts.appended(&runs);
+        assert!(!contexts.window_ready(0, 3585));
+        assert!(!contexts.can_draft(0, 3585, &mut write));
+        let runs = contexts.plan_append(&[(0, 3585, DRAFT_RADIUS, 0)], &mut write);
+        contexts.appended(&runs);
+        assert!(contexts.window_ready(0, 3585 + DRAFT_RADIUS));
     }
 
     /// **A published prefix keeps the window behind its end in a ring of its own, and a seat that attaches it there drafts

@@ -135,6 +135,10 @@ pub struct SeatPool {
     /// **The seats of the passes that ran since the word's settle** ([`SeatPool::note_stepped`]):
     /// the next settle takes them off [`Self::rising_seats`].
     pub(crate) stepped_seats: Vec<usize>,
+    /// **Each region's push-out**: the seat whose promise an idle seat's blocks were pushed out for
+    /// ([`SeatPool::push_out_idle_seats`]), `None` for none; the fill-back leaves the region's store blocks while that
+    /// seat still holds a promise.
+    pub(crate) pushed_out: Vec<Option<usize>>,
     /// **The group's rule of one map** (slice 2b-6, decided change b): the most extents each kind
     /// of backing may reach on this rank while its group runs one word ([`crate::GroupCaps`]),
     /// `None` for a pool that is no rank of a group, or between a group's words.
@@ -270,6 +274,7 @@ impl SeatPool {
             step_seats: Vec::new(),
             rising_seats: Vec::new(),
             stepped_seats: Vec::new(),
+            pushed_out: vec![None; seats],
             group_caps: None,
         }
     }

@@ -249,7 +249,11 @@ impl DrafterShare {
     ///
     /// # Errors
     /// A share whose matrices or vectors are not the whole drafter's cut (a share of another shape).
-    fn copies(&self, whole: &DFlashLayout, local: &DFlashLayout) -> R<Vec<(usize, usize, usize)>> {
+    pub(crate) fn copies(
+        &self,
+        whole: &DFlashLayout,
+        local: &DFlashLayout,
+    ) -> R<Vec<(usize, usize, usize)>> {
         if self.ranks == 1 {
             return Ok(vec![(0, 0, whole.device_bytes())]);
         }

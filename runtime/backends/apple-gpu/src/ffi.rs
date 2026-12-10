@@ -2104,3 +2104,13 @@ mod host_pages {
         }
     }
 }
+
+/// **The side rows `stage_side_rows` names** (ABI 78 group 50), read through the device crate's one reader: `None` for a
+/// pointer or a payload it refuses. Everything is copied out, so nothing borrowed from the caller survives the call.
+pub(crate) fn read_step_side_rows(
+    pointer: *const tenta_device::plugin::repr::StepSideRowsRepr,
+) -> Option<tenta_device::plugin::repr::StepSideRows> {
+    // SAFETY: reachable only from inside the `stage_side_rows` call the pointer arrived in; the reader checks the pointer
+    // and admits the representation before it reads either slice, and copies both.
+    unsafe { tenta_device::plugin::ffi::read_step_side_rows(pointer) }.ok()
+}

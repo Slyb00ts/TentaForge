@@ -13082,15 +13082,17 @@ mod tests {
 ))]
 mod metal_lifecycle_tests;
 
-/// **Whether a catalogue entry drafts for the model file `target` describes** under the operator's `choice` and the
-/// command's `preference` ([`drafter_candidates`]): where none does, no pinned drafter loads
+/// **The catalogue entry that drafts for the model file `target` describes**, the first under the operator's `choice` and
+/// the command's `preference` ([`drafter_candidates`]): where none does, no pinned drafter loads
 /// ("no pinned drafter is catalogued for this model file").
-pub(crate) fn a_drafter_is_catalogued(
+pub(crate) fn catalogued_drafter(
     target: &tenta_serving::dflash::DraftTarget,
     choice: Option<&'static str>,
     preference: Option<&'static [&'static str]>,
-) -> bool {
-    !drafter_candidates(Some(target), choice, preference).is_empty()
+) -> Option<&'static str> {
+    drafter_candidates(Some(target), choice, preference)
+        .first()
+        .map(|entry| entry.id)
 }
 
 /// **The catalogue entries that may draft for the model file `target` describes, best first** (ADR-0070, the entry's
@@ -13485,16 +13487,17 @@ mod drafter_candidate_tests {
         assert_eq!(super::executor_output_bytes(248_320), 248_320 * 4);
     }
 
-    /// **Gemma 4 31B is catalogued a drafter on one NVIDIA card and none on an NVIDIA tensor group**, whose dense engine
-    /// refuses the attach: the group's start then plans as `--drafter off` does (its wide prompt pass, no drafter room;
-    /// `evidence/TF-P02-104/nvidia-gemma4-dflash-sm86-20261209.md`, section 3). AMD's list keeps it either way.
+    /// **Gemma 4 31B is catalogued its DFlash drafter on one NVIDIA card and on an NVIDIA tensor group** (split over the
+    /// ranks, `evidence/TF-P02-104/nvidia-gemma4-pair-drafter-split-sm86-20261210.md`), and none on a span by layers or a
+    /// member, which attach none: such a start plans as `--drafter off` does. AMD's list keeps it either way.
     ///
-    /// **Mutation caught:** NVIDIA's list naming the drafter across cards, or the catalogue word answering a list's
+    /// **Mutation caught:** NVIDIA's list naming the drafter on a span by layers, or the catalogue word answering a list's
     /// presence instead of an entry that drafts for the file.
     #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
     #[test]
-    fn an_nvidia_group_is_catalogued_no_gemma4_drafter() {
+    fn an_nvidia_group_is_catalogued_the_gemma4_drafter() {
         use crate::backend::{Backend, release_classes::GEMMA4_31B_Q40, serving_drafters};
+        use tenta_serving::dflash::SERVING_GEMMA4_DFLASH;
         // the 31B's header: its vocabulary's digest and its base named by its card
         let gemma = DraftTarget {
             vocabulary: crate::backend::layout(
@@ -13506,31 +13509,37 @@ mod drafter_candidate_tests {
             },
             ..draft_target(GEMMA4_31B_Q40, &[])
         };
-        let catalogued = |backend: Backend, one_card: bool| {
-            super::a_drafter_is_catalogued(
+        let catalogued = |backend: Backend, hosted: bool| {
+            super::catalogued_drafter(
                 &gemma,
                 None,
                 Some(serving_drafters(
                     backend,
                     std::slice::from_ref(&gemma),
-                    one_card,
+                    hosted,
                 )),
             )
         };
-        assert!(catalogued(Backend::Nvidia, true));
-        assert!(!catalogued(Backend::Nvidia, false));
-        assert!(catalogued(Backend::Amd, false));
+        assert_eq!(
+            catalogued(Backend::Nvidia, true),
+            Some(SERVING_GEMMA4_DFLASH)
+        );
+        assert_eq!(catalogued(Backend::Nvidia, false), None);
+        assert_eq!(catalogued(Backend::Amd, false), Some(SERVING_GEMMA4_DFLASH));
         // a file no entry drafts for is catalogued none under any list
         let bielik = bielik_7b_target();
-        assert!(!super::a_drafter_is_catalogued(
-            &bielik,
-            None,
-            Some(serving_drafters(
-                Backend::Nvidia,
-                std::slice::from_ref(&bielik),
-                true
-            )),
-        ));
+        assert_eq!(
+            super::catalogued_drafter(
+                &bielik,
+                None,
+                Some(serving_drafters(
+                    Backend::Nvidia,
+                    std::slice::from_ref(&bielik),
+                    true
+                )),
+            ),
+            None
+        );
     }
 }
 

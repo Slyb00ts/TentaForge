@@ -415,8 +415,10 @@ impl StepEngine for DenseEngine {
     }
 
     fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
-        self.gemma4_drafter()
-            .is_some_and(|drafter| drafter.contexts().held(slot) == Some(positions))
+        self.gemma4_drafter().is_some_and(|drafter| {
+            let contexts = drafter.contexts();
+            contexts.held(slot) == Some(positions) && contexts.window_ready(slot, positions)
+        })
     }
 
     /// A block less its anchor.

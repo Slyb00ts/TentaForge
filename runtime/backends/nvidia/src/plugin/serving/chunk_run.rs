@@ -80,13 +80,6 @@ impl<E: StepEngine> ServedModel<E> {
         chunks: &[PrefillChunkIn],
         rows: &mut [&mut [f32]],
     ) -> RunWritten {
-        let prompts: Vec<usize> = chunks
-            .iter()
-            .filter_map(|chunk| index(chunk.slot).ok())
-            .collect();
-        if let Err(refusal) = self.retake_staging_windows(&prompts) {
-            return (0, Some(refusal));
-        }
         let floor = self.prompt_pass_rows();
         let total: usize = chunks.iter().map(|chunk| chunk.tokens.len()).sum();
         let joins = chunks.len() > 1
@@ -97,6 +90,20 @@ impl<E: StepEngine> ServedModel<E> {
         if joins {
             // the run is admitted whole before the scratch is taken: a refusal has no effect and counts nothing
             if let Err(refusal) = self.admit_chunk_run(chunks, rows) {
+                return (0, Some(refusal));
+            }
+            // a staged prompt whose reservation found no room for its windows takes them now, once the run is admitted
+            // (its chunks' own calls retake them after their own admissions); its blocks from the run's first stay
+            let writes: Vec<(usize, usize)> = index(chunks[0].slot)
+                .ok()
+                .zip(usize::try_from(chunks[0].first).ok())
+                .into_iter()
+                .collect();
+            let reaches: Vec<(usize, usize)> = writes
+                .iter()
+                .map(|&(seat, first)| (seat, first + total))
+                .collect();
+            if let Err(refusal) = self.retake_staging_windows(&writes, &reaches) {
                 return (0, Some(refusal));
             }
             match self.take_run_scratch(total) {

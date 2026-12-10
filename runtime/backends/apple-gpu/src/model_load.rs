@@ -209,7 +209,11 @@ fn fp_profile_bits(
 /// through group 4 or group 20 (TF-P02-077 review L-4). A profile whose layouts the kernels read and whose
 /// schedule class an engine is cut for, but which no Metal run has checked — the 27B's
 /// a profile of that kind is refused by name until a run of it is recorded here.
-pub(crate) const RUN_PROFILES: [(&str, &str); 13] = [
+pub(crate) const RUN_PROFILES: [(&str, &str); 14] = [
+    (
+        tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME,
+        "device_tests::stream_engine::qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program",
+    ),
     (
         "amd-dense-native",
         "real_model_tests::bielik_7b_gives_its_frozen_tokens_through_group_4",
@@ -353,11 +357,12 @@ pub(crate) fn computed_profile(
             )
         })?;
     // **the routed-stream profile lays its file out by the Stream program's own recipes** (`crate::stream_program`),
-    // not by its body's kept rows, and has no Metal run yet: refused by its own sentence before its rows are read
-    if profile.name == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME {
-        return Err(AppleRefusal::NotComputed(
-            crate::stream_program::STREAM_PROGRAM_NOT_RUN.to_owned(),
-        ));
+    // not by its body's kept rows: each image's planes are admitted, or refused by tensor and format, by the program's
+    // plan at the cut (`stream_program_plan`), and the profile is computed where its run is recorded
+    if profile.name == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME
+        && RUN_PROFILES.iter().any(|(name, _)| *name == profile.name)
+    {
+        return Ok(profile);
     }
     let body = profile
         .decode_body()
@@ -427,6 +432,9 @@ pub(crate) fn capability_row(
     let post_norm = profile.name == tenta_execution_artifact::POST_NORM_PROFILE_NAME;
     // Gemma 4's text decoder (kind 16, class 1) stores each tensor in its file's encoding: its row names exactly those
     let gemma4 = profile.name == tenta_execution_artifact::GEMMA4_TEXT_PROFILE_NAME;
+    // the routed stream (kind 14, class 5) lists every code its releases store; the Stream program's plan refuses by
+    // tensor what it does not read
+    let stream = profile.name == tenta_execution_artifact::ROUTED_STREAM_PROFILE_NAME;
     Ok(ModelArtifactLoadCapabilityRepr {
         struct_size: std::mem::size_of::<ModelArtifactLoadCapabilityRepr>(),
         profile: *reference,
@@ -443,7 +451,7 @@ pub(crate) fn capability_row(
             } else {
                 (1 << 0) | (1 << 6)
             }
-        } else if fp4_profile || gemma4 {
+        } else if fp4_profile || gemma4 || stream {
             fp_profile_bits(profile)?.0
         } else if qwen3 {
             (1 << 0) | (1 << 6) | (1 << 8)
@@ -458,6 +466,8 @@ pub(crate) fn capability_row(
             1 << tenta_schedule::mixed::SCHEDULE_MIXED
         } else if gemma4 {
             1 << tenta_execution_artifact::GEMMA4_SCHEDULE_CLASS
+        } else if stream {
+            1 << tenta_execution_artifact::STREAM_SCHEDULE_CLASS
         } else {
             COMPUTED_SCHEDULE_CLASSES
         },
@@ -470,7 +480,7 @@ pub(crate) fn capability_row(
             words
         } else if encoder || speech || voice || post_norm {
             [0; tenta_core_types::encoding_code::REGISTRY_ENCODING_WORDS]
-        } else if fp4_profile || gemma4 {
+        } else if fp4_profile || gemma4 || stream {
             fp_profile_bits(profile)?.1
         } else if qwen3 {
             // the dense `qwen3` encoder reads a release kept as released: BF16 resident planes

@@ -831,6 +831,21 @@ impl NvidiaSeatPool {
         match promised {
             Ok(()) => {
                 self.promised[seat] = blocks;
+                // a promise that begins or ends is a request's: the push-outs it asked before are settled
+                let was = self
+                    .pool
+                    .lanes
+                    .lane_regions(seat)
+                    .iter()
+                    .any(|&(region, _)| {
+                        self.pool
+                            .granted
+                            .get(region)
+                            .is_some_and(|granted| *granted > 0)
+                    });
+                if was != (positions > 0) {
+                    self.pool.forget_push_outs_of(seat, false);
+                }
                 // the shared pool reads a live seat by its granted promise (the spill order's classes), each lane's region
                 for (region, _) in self.pool.lanes.lane_regions(seat) {
                     if let Some(granted) = self.pool.granted.get_mut(region) {
@@ -1615,6 +1630,8 @@ impl NvidiaSeatPool {
                 *granted = 0;
             }
         }
+        // its blocks went back: no push-out it asked or gave stands
+        self.pool.forget_push_outs_of(seat, true);
         self.set_held(seat, 0);
         if let Some(slot) = self.occupancy.get_mut(seat) {
             *slot = u64::MAX;

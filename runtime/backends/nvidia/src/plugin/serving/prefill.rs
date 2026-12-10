@@ -146,13 +146,6 @@ impl<E: StepEngine> ServedModel<E> {
                 "a flag a chunk, a row an unflagged deciding chunk, a record a flagged one",
             ));
         }
-        // a staged prompt whose reservation found no room for its windows takes them before its pass, where it can now
-        let prompts: Vec<usize> = chunks
-            .iter()
-            .filter(|chunk| !chunk.decode_row)
-            .filter_map(|chunk| index(chunk.slot).ok())
-            .collect();
-        self.retake_staging_windows(&prompts)?;
         let mut seats = Vec::with_capacity(chunks.len());
         let mut reaches = Vec::with_capacity(chunks.len());
         let mut runs = Vec::with_capacity(chunks.len());
@@ -217,15 +210,28 @@ impl<E: StepEngine> ServedModel<E> {
             seats.iter().copied(),
             chunks.iter().flat_map(|chunk| chunk.tokens.iter()),
         );
-        if lengths_differ
+        let mixed = lengths_differ
             && total_rows <= self.prompt_pass_rows()
             && self.engine.mixed_pass()
-            && !images_involved
-        {
+            && !images_involved;
+        if mixed {
             // refused before any effect: a seat with a verify run pending takes no other word
             for &seat in &seats {
                 self.not_pending(seat)?;
             }
+        }
+        // a staged prompt whose reservation found no room for its windows takes them before its pass, where it can now:
+        // once every admission holds, so a refused word moved nothing (each prompt seat's blocks from where its chunk
+        // writes stay on the card)
+        let prompts: Vec<(usize, usize)> = chunks
+            .iter()
+            .filter(|chunk| !chunk.decode_row)
+            .filter_map(|chunk| Some((index(chunk.slot).ok()?, usize::try_from(chunk.first).ok()?)))
+            .collect();
+        let reaches: Vec<(usize, usize)> =
+            runs.iter().map(|&(seat, _, reach)| (seat, reach)).collect();
+        self.retake_staging_windows(&prompts, &reaches)?;
+        if mixed {
             return self.prefill_mixed(chunks, &seats, &destination, rows, answers);
         }
         let mut groups: Vec<Group> = Vec::new();

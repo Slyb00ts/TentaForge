@@ -1,0 +1,1402 @@
+// =============================================================================
+// File: hybrid/stream.rs
+// Description: The Metal Stream program's pass (schedule class 5, TF-P02-140 phase 3, slice 5): a routed-stream model's
+//              layers over the hybrid engine's seats, pool and records, its gated residual, routed block, Gated DeltaNet,
+//              sparse attention and n-gram layer dispatched through the kernel set and the program's own kernels.
+// Example: engine.step_batch(device, arena, runs, picks) runs `stream_pass` for a routed-stream image.
+// =============================================================================
+
+//! **One pass, one command buffer** (flushed as the hybrid's is): the embedding gathered into every branch of the
+//! stream, then each layer's n-gram injection (its own layer), the mixer's read, its Gated DeltaNet or its sparse
+//! attention, the write and the next read's norm, the feed-forward's read, the routed block and its write, and at the
+//! end the final mixer's read and the head. The products are the hybrid's (`encode_product`: the matrix-unit decode
+//! kernel for a decode row or a pass of several seats, the prefill product for a prompt chunk), every other dispatch is
+//! sized by the pass's rows and the model's shape alone, so a row's bits are the same alone and in a batch of seats.
+//!
+//! **A seat's state is the hybrid's** (`Seat::Recurrence` a recurrent layer, `Seat::Attention` the paged half pool)
+//! with three more places: each attention layer's index lane (a kilobyte a pool block, cut with the caches), its ring
+//! (the raw index keys of the seat's open block, a recurrent place) and the n-gram layer's history (the last
+//! `(taps - 1) · dilation` rows of the convolution's input, a recurrent place). Rings and history are places of
+//! `recurrent`, so a seat's record, its clear and its swap carry them as they carry the delta rule's state.
+
+use super::{FLUSH_LAYERS, FLUSH_MAX_ROWS, HybridEngine, Seat, malformed, vector_view};
+use crate::device::{MetalBuffer, MetalDevice, MetalView, MetalViewMut};
+use crate::engine::{
+    ArenaView, LayerSource, PassAnswers, PickBuffers, encode_picks, format_of, narrow,
+    read_answers, stage_picks,
+};
+use crate::platform::Pick;
+use crate::refusal::{AppleRefusal, AppleResult};
+use crate::shape::{
+    ConvShape, DeltaShape, ElementwiseShape, GateShape, GatherShape, KvPaging, KvPlane,
+    L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
+};
+use crate::stream_kernels::StreamKernels;
+use crate::stream_pass_shape::{
+    MaskedAttentionShape, NgramShape, QSA_LANE_BLOCK_BYTES, QSA_PROJECTED, QSA_RING_VALUES,
+    QSA_TURNS, QsaShape, STREAM_ROW_WORDS, StreamRows, StreamSeatRun, qsa_turns,
+};
+use crate::stream_shape::{ExpertStack, RoutedShape, StreamReadShape};
+use crate::stream_side_rows::StreamSideRows;
+use tenta_device::plugin::repr::{SideRowKey, StepSideRows};
+use tenta_execution_artifact::{ResidentMetadata, StreamFigures, StreamForm};
+use tenta_schedule::mixed::MixedPlan;
+use tenta_schedule::plane::Plane;
+use tenta_schedule::qsa::{INDEX_HEADS, INDEX_WIDTH};
+use tenta_schedule::stream::{StreamParts, StreamRead};
+
+/// Bytes of one pool block of an index lane.
+pub(crate) const LANE_BLOCK_BYTES: usize = QSA_LANE_BLOCK_BYTES;
+
+/// Bytes of one seat's ring of one attention layer.
+pub(crate) const RING_BYTES: usize = QSA_RING_VALUES * 4;
+
+/// **Bytes of an index lane over `paging`'s blocks** (a word at the least, the allocator's floor).
+pub(crate) fn lane_bytes(paging: KvPaging) -> usize {
+    (paging.blocks() as usize * LANE_BLOCK_BYTES).max(4)
+}
+
+/// **Why the program's seats and prefixes give no image** (groups 16's park, 30, 43 and 44): an image carries a seat's
+/// key/value blocks and recurrent page, not the pool's QSA index lanes, so an imported seat would read stale lanes. Each
+/// road answers its miss (no image, nothing moved); the prefix cache keeps its handles on the device.
+pub(crate) const STREAM_IMAGES_NOT_CARRIED: &str = "the Metal Stream program's seat and prefix images do not carry its \
+     QSA index lanes yet";
+
+/// **The refusal of a road the Stream program does not run yet**, by name.
+fn not_run(what: &str) -> AppleRefusal {
+    AppleRefusal::NotComputed(format!("the Metal Stream program does not run {what} yet"))
+}
+
+/// **Where the program's places stand among the seat's buffers.**
+#[derive(Debug, Default)]
+pub(crate) struct StreamPlaces {
+    /// Each attention layer's index lane, in layer order (pool-wide buffers).
+    pub(crate) lanes: Vec<usize>,
+    /// Each attention layer's ring, in layer order (recurrent places).
+    pub(crate) rings: Vec<usize>,
+    /// The n-gram layer's history (a recurrent place).
+    pub(crate) history: Option<usize>,
+}
+
+/// **The Metal Stream program**: its kernels, the plan's stream part, its places, the host's staged side rows, each
+/// attention layer's index plane (its query heads' and its raw key's planes read as one product) and its own scratch.
+pub(crate) struct MetalStream {
+    kernels: StreamKernels,
+    parts: StreamParts,
+    figures: StreamFigures,
+    form: StreamForm,
+    pub(super) places: StreamPlaces,
+    side: StreamSideRows,
+    index_planes: Vec<Option<Plane>>,
+    scratch: crate::pass_scratch::PassScratch,
+    /// Tests: the layer a pass stops before, its stream left in the scratch's `STREAM` role (a layer-by-layer check).
+    #[cfg(test)]
+    pub(crate) cut_before: Option<usize>,
+}
+
+/// **The index product of one layer**: the query plane and the key plane read as one plane of
+/// `(heads + 1) · width` rows, which they are where the key's rows follow the query's in the arena in one layout.
+fn index_plane(query: Plane, key: Plane, columns: usize) -> AppleResult<Plane> {
+    let query_rows = INDEX_HEADS * INDEX_WIDTH;
+    let follows = key.offset == query.offset + query.bytes as u64
+        && key.kind == query.kind
+        && key.columns == columns
+        && query.columns == columns
+        && key.block_bytes == query.block_bytes
+        && key.group_shift == query.group_shift
+        && query.rows == query_rows
+        && key.rows == INDEX_WIDTH
+        && query_rows.is_multiple_of(1 << query.group_shift)
+        && query.tensor_scale.to_bits() == 1.0_f32.to_bits()
+        && key.tensor_scale.to_bits() == 1.0_f32.to_bits();
+    if !follows {
+        return Err(not_run(
+            "an indexer whose key plane does not follow its query plane in one layout",
+        ));
+    }
+    Ok(Plane {
+        rows: QSA_PROJECTED,
+        groups: QSA_PROJECTED.div_ceil(32),
+        bytes: query.bytes + key.bytes,
+        ..query
+    })
+}
+
+impl MetalStream {
+    pub(super) fn new(
+        device: &MetalDevice,
+        metadata: &ResidentMetadata,
+        plan: &MixedPlan,
+        figures: StreamFigures,
+        form: StreamForm,
+        places: StreamPlaces,
+    ) -> AppleResult<Self> {
+        let parts =
+            plan.stream.as_deref().cloned().ok_or_else(|| {
+                malformed("the routed-stream plan carries no stream part".to_owned())
+            })?;
+        let table = metadata
+            .routed_stream
+            .as_ref()
+            .and_then(tenta_execution_artifact::StreamMetadata::table_tensor)
+            .ok_or_else(|| not_run("an n-gram table that is not one stored tensor"))?;
+        let side = StreamSideRows::new(
+            table.encoding,
+            narrow(figures.table_heads as usize, "n-gram heads")?,
+            usize::try_from(figures.table_width).map_err(|_| AppleRefusal::OutOfRange)?,
+        )?;
+        let hidden = usize::try_from(figures.hidden).map_err(|_| AppleRefusal::OutOfRange)?;
+        let index_planes = parts
+            .layers
+            .iter()
+            .map(|layer| {
+                layer
+                    .index
+                    .map(|index| index_plane(index.query, index.key, hidden))
+                    .transpose()
+            })
+            .collect::<AppleResult<Vec<_>>>()?;
+        for layer in &plan.layers {
+            let routed = layer.routed.ok_or_else(|| {
+                malformed("a routed-stream layer with no routed block".to_owned())
+            })?;
+            if !routed.normalise || routed.scale.to_bits() != 1.0_f32.to_bits() {
+                return Err(not_run(
+                    "a router whose weights are not renormalised or are scaled",
+                ));
+            }
+        }
+        if figures.index_heads as usize != INDEX_HEADS
+            || figures.index_width as usize != INDEX_WIDTH
+        {
+            return Err(not_run(
+                "an indexer of another shape than four heads of 128",
+            ));
+        }
+        if places.lanes.len() != parts.layers.iter().filter(|l| l.index.is_some()).count()
+            || places.history.is_none()
+        {
+            return Err(malformed(
+                "the Stream program's places disagree with its plan".to_owned(),
+            ));
+        }
+        Ok(Self {
+            kernels: StreamKernels::compile(device)?,
+            parts,
+            figures,
+            form,
+            places,
+            side,
+            index_planes,
+            scratch: crate::pass_scratch::PassScratch::new(ROLES),
+            #[cfg(test)]
+            cut_before: None,
+        })
+    }
+
+    /// **Cuts the pass's kept scratch** at the widest pass an engine of prompt passes of at most `chunk` rows over a
+    /// window of `window` positions runs (`stream_program::stream_pass_scratch_buffers`, what the working set prices),
+    /// so a pass within it allocates nothing.
+    pub(crate) fn cut_scratch(
+        &mut self,
+        device: &MetalDevice,
+        rotary_dim: usize,
+        chunk: u64,
+        window: u64,
+    ) -> AppleResult<()> {
+        let sizes = crate::stream_program::stream_pass_scratch(
+            &self.figures,
+            rotary_dim,
+            crate::stream_program::StreamPassNeed::widest(chunk, window)?,
+        )?;
+        self.scratch.cut(
+            device,
+            sizes
+                .iter()
+                .enumerate()
+                .map(|(role, bytes)| (role, *bytes as u64)),
+        )
+    }
+
+    /// Tests: the bytes the pass's kept scratch holds, in whole pages as Metal allocates them.
+    #[cfg(test)]
+    pub(crate) fn scratch_bytes(&self) -> usize {
+        self.scratch.kept_bytes()
+    }
+
+    /// **Keeps `rows` for the next step word** (group 50 `StepSideRows`).
+    pub(crate) fn stage_side_rows(&mut self, rows: StepSideRows) -> AppleResult<()> {
+        self.side.stage(rows)
+    }
+}
+
+use crate::stream_program::pass_role::*;
+
+/// What each run of the pass is.
+struct RunInfo {
+    seat: usize,
+    first: usize,
+    count: usize,
+    offset: usize,
+    extra_at: Option<usize>,
+    /// The run alone, as the program's per-seat kernels read it (its record and table word zero: the seat's own ring,
+    /// history and table row are bound to it).
+    rows: StreamRows,
+    /// Where its score and mask rows start (bytes) and its indexer's strides.
+    scores_at: usize,
+    mask_at: usize,
+    qsa: QsaShape,
+}
+
+fn words_of(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+fn floats_of(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+#[cfg(test)]
+impl HybridEngine {
+    /// Tests: the layer the next passes stop before ([`MetalStream::cut_before`]).
+    pub(crate) fn cut_stream_before(&mut self, layer: Option<usize>) {
+        if let Some(program) = self.program.as_deref_mut() {
+            program.cut_before = layer;
+        }
+    }
+
+    /// Tests: the last pass's stream (`[rows][branches · hidden]`), as the scratch kept it.
+    pub(crate) fn last_stream(&self, rows: usize, width: usize) -> Vec<f32> {
+        self.kept_floats(STREAM, rows * width)
+    }
+
+    /// Tests: the last pass's last routed layer's expert choices (`[rows][top_k]`).
+    pub(crate) fn last_routes(&self, values: usize) -> Vec<u32> {
+        self.kept_floats(IDS, values)
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    fn kept_floats(&self, role: usize, values: usize) -> Vec<f32> {
+        self.program
+            .as_deref()
+            .and_then(|program| program.scratch.kept(role))
+            .map(|buffer| {
+                buffer.as_bytes()[..values * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| f32::from_le_bytes(*word))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl HybridEngine {
+    /// **Keeps the host's side rows for the next step word** (group 50), refused for an engine with no Stream program.
+    pub(crate) fn stage_side_rows(&mut self, rows: StepSideRows) -> AppleResult<()> {
+        self.program
+            .as_deref_mut()
+            .ok_or_else(|| {
+                AppleRefusal::NotComputed(
+                    "side rows staged for a model whose steps read none".to_owned(),
+                )
+            })?
+            .stage_side_rows(rows)
+    }
+
+    /// Whether this engine runs the Metal Stream program.
+    pub(crate) fn runs_stream_program(&self) -> bool {
+        self.program.is_some()
+    }
+
+    /// **The refusal of `what` for a Stream program engine**, by name, before anything changes; `Ok` for any other.
+    pub(crate) fn refuse_for_stream(&self, what: &str) -> AppleResult<()> {
+        if self.runs_stream_program() {
+            return Err(not_run(what));
+        }
+        Ok(())
+    }
+
+    /// **One pass of the Stream program over `runs`** ([`super::HybridEngine::pass`]'s contract: rows in run order,
+    /// `all_rows` every row answered, else the last row of the single run).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn stream_pass(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[super::PassRun<'_>],
+        verify: bool,
+        all_rows: bool,
+        picked: &[Pick],
+    ) -> AppleResult<(PassAnswers, f64)> {
+        // before any refusal: a refused pass encoded nothing, and the callers read the flag to keep the seats' positions
+        self.pass_encoded = false;
+        if verify {
+            return Err(not_run("a verify pass"));
+        }
+        if runs.iter().any(|run| run.images.is_some()) {
+            return Err(not_run("image rows"));
+        }
+        if self.stream.is_some() || arena.stream.is_some() {
+            return Err(AppleRefusal::StreamedEngine(
+                crate::stream_program::STREAMED_STREAM_PROGRAM,
+            ));
+        }
+        if self.stream_window.is_some() {
+            return Err(not_run("a seat whose blocks stand on the disk tier"));
+        }
+        let all_rows = all_rows || runs.len() > 1;
+        let active = self.active;
+        let program = self
+            .program
+            .as_deref()
+            .ok_or_else(|| malformed("a Stream pass with no program".to_owned()))?;
+        let f = program.figures;
+        let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+        let (hidden, branches, rank) = (size(f.hidden)?, size(f.branches)?, size(f.rank)?);
+        let width = hidden * branches;
+        let (heads, kv_heads, head_dim) =
+            (size(f.query_heads)?, size(f.kv_heads)?, size(f.head_dim)?);
+        let (key_heads, value_heads, state) =
+            (size(f.key_heads)?, size(f.value_heads)?, size(f.state)?);
+        let channels = (2 * key_heads + value_heads) * state;
+        let inner = value_heads * state;
+        let attended_width = heads * head_dim;
+        let kv = kv_heads * head_dim;
+        let (experts, top_k, expert_width, shared_width) = (
+            size(f.experts)?,
+            size(f.top_k)?,
+            size(f.expert_width)?,
+            size(f.shared_width)?,
+        );
+        let ple = program.side.values();
+        let vocabulary = self.widths.vocabulary;
+        let epsilon = self.epsilon;
+        // what each run is, and its rows' place among the pass's
+        let mut infos: Vec<RunInfo> = Vec::with_capacity(runs.len());
+        let mut count = 0_usize;
+        let (mut scores_end, mut mask_end) = (0_usize, 0_usize);
+        for run in runs {
+            if run.tokens.is_empty() || infos.iter().any(|info| info.seat == run.seat) {
+                return Err(AppleRefusal::NotComputed(
+                    "a pass with an empty run, or two runs of one seat".to_owned(),
+                ));
+            }
+            let first = self.pool.held(run.seat);
+            let rows = StreamRows::new(&[StreamSeatRun {
+                first_position: narrow(first, "position")?,
+                rows: narrow(run.tokens.len(), "tokens")?,
+                record: 0,
+                table: 0,
+            }])?;
+            let qsa = QsaShape::for_rows(&rows, QSA_PROJECTED, epsilon)?;
+            infos.push(RunInfo {
+                seat: run.seat,
+                first,
+                count: run.tokens.len(),
+                offset: count,
+                extra_at: None,
+                scores_at: scores_end,
+                mask_at: mask_end,
+                qsa,
+                rows,
+            });
+            scores_end += run.tokens.len() * qsa.score_stride() * 4;
+            mask_end += run.tokens.len() * qsa.mask_stride() * 4;
+            count += run.tokens.len();
+        }
+        let rows = narrow(count, "tokens")?;
+        // the host's side rows of every row, in the pass's order (keyed by seat, token and position)
+        let mut keys = Vec::with_capacity(count);
+        let mut tokens = Vec::with_capacity(count * branches);
+        let mut positions = Vec::with_capacity(count);
+        for (run, info) in runs.iter().zip(&infos) {
+            for (offset, token) in run.tokens.iter().enumerate() {
+                let position = info.first + offset;
+                keys.push(SideRowKey {
+                    slot: narrow(info.seat, "seat")?,
+                    token: *token,
+                    position: position as u64,
+                });
+                tokens.extend(std::iter::repeat_n(*token, branches));
+                positions.push(narrow(position, "position")?);
+            }
+        }
+        let mut embedded = vec![0.0_f32; count * ple];
+        program.side.decode(&keys, &mut embedded)?;
+        let all_runs: Vec<StreamSeatRun> = infos
+            .iter()
+            .enumerate()
+            .map(|(record, info)| StreamSeatRun {
+                record: record as u32,
+                ..info.rows.runs()[0]
+            })
+            .collect();
+        let pass_rows = StreamRows::new(&all_runs)?;
+        let mut run_rows_bytes = Vec::with_capacity(count * STREAM_ROW_WORDS * 4);
+        let mut turns = Vec::with_capacity(count * QSA_TURNS);
+        for info in &infos {
+            run_rows_bytes.extend(info.rows.bytes());
+            turns.extend(qsa_turns(&info.rows, self.rope_base));
+        }
+        let rotary_dim = narrow(self.widths.rotary_dim, "rotary width")?;
+        let query_rotary = RotaryShape::new(
+            rows,
+            narrow(heads, "heads")?,
+            narrow(head_dim, "head width")?,
+            rotary_dim,
+            RotaryPairing::Split,
+        )?;
+        let key_rotary = RotaryShape::new(
+            rows,
+            narrow(kv_heads, "key heads")?,
+            narrow(head_dim, "head width")?,
+            rotary_dim,
+            RotaryPairing::Split,
+        )?;
+        let rotary_table = query_rotary.table(self.rope_base, &positions)?;
+        let routed_shape = RoutedShape::new(count, hidden, experts, top_k, expert_width)?;
+        let answer_rows = if all_rows { count } else { 1 };
+        let picked = picked.get(..answer_rows.min(picked.len())).unwrap_or(&[]);
+        let headless = !all_rows && Pick::none_answered(picked);
+        crate::platform::count_headless(headless);
+        let pick_list = stage_picks(picked)?;
+        let sizes = crate::stream_program::stream_pass_scratch(
+            &f,
+            self.widths.rotary_dim,
+            crate::stream_program::StreamPassNeed {
+                rows: count,
+                answer_rows,
+                score_bytes: scores_end,
+                mask_bytes: mask_end,
+            },
+        )?;
+        let uploads: [(usize, Vec<u8>); 5] = [
+            (RUN_ROWS, run_rows_bytes),
+            (TURNS, floats_of(&turns)),
+            (ROTARY, floats_of(&rotary_table)),
+            (EMBEDDED, floats_of(&embedded)),
+            (TOKENS, words_of(&tokens)),
+        ];
+        let picks = PickBuffers::staged(self.picks.take(), device, self.pool.seats(), &pick_list)?;
+        let pick_params = picks.params_offset();
+        self.fresh_product_group();
+        self.i8_ready.set(false);
+        self.rows_mode = runs.len() > 1;
+        let mut set = std::mem::take(&mut self.seat);
+        let pick_capacity = picks.lend(&mut set);
+        let base = set.len();
+        let (pick_indices, pick_records) = (base - 2, base - 1);
+        let slot = |role: usize| base + role;
+        let places = self.recurrent.len();
+        let encoded = std::cell::Cell::new(false);
+        let outcome = (|| -> AppleResult<(PassAnswers, f64)> {
+            {
+                let program = self
+                    .program
+                    .as_deref_mut()
+                    .ok_or_else(|| malformed("a Stream pass with no program".to_owned()))?;
+                for (role, bytes) in sizes.iter().enumerate() {
+                    let buffer = match uploads.iter().find(|(at, _)| *at == role) {
+                        Some((_, data)) => program.scratch.upload(device, role, data)?,
+                        None => program.scratch.take(device, role, *bytes)?,
+                    };
+                    set.push(buffer);
+                }
+            }
+            for info in &mut infos {
+                if info.seat == active {
+                    continue;
+                }
+                info.extra_at = Some(set.len());
+                for index in 0..places {
+                    let buffer = self
+                        .states
+                        .get_mut(info.seat)
+                        .and_then(|own| own.get_mut(index))
+                        .and_then(Option::take)
+                        .ok_or(AppleRefusal::OutOfRange)?;
+                    set.push(buffer);
+                }
+            }
+            let this: &Self = self;
+            let program = this
+                .program
+                .as_deref()
+                .ok_or_else(|| malformed("a Stream pass with no program".to_owned()))?;
+            let parts = &program.parts;
+            let sk = &program.kernels;
+            let kernels = &this.kernels;
+            let vectors = &this.vectors;
+            let paging = this.pool.paging();
+            let tables: Vec<MetalView<'_>> = infos
+                .iter()
+                .map(|info| this.pool.row(info.seat))
+                .collect::<AppleResult<_>>()?;
+            let place_slot = |run: usize, place: usize| -> AppleResult<usize> {
+                match infos[run].extra_at {
+                    None => Ok(place),
+                    Some(at) => this
+                        .recurrent
+                        .iter()
+                        .position(|candidate| *candidate == place)
+                        .map(|index| at + index)
+                        .ok_or_else(|| {
+                            malformed("a program place that is not a recurrent place".to_owned())
+                        }),
+                }
+            };
+            let order = crate::stream_program::value_head_order(program.form);
+            let read_shape =
+                StreamReadShape::new(count, hidden, branches, rank, branches, epsilon)?;
+            let final_shape = StreamReadShape::new(count, hidden, branches, rank, 0, epsilon)?;
+            let ngram_shape = NgramShape::new(
+                hidden,
+                branches,
+                size(f.table_conv_kernel)?,
+                size(f.table_conv_dilation)?,
+                epsilon,
+            )?;
+            let query_norm = RmsNormShape::new(rows * heads as u32, head_dim as u32, epsilon)?
+                .with_input_stride(2 * head_dim as u32)?;
+            let key_norm = RmsNormShape::new(rows * kv_heads as u32, head_dim as u32, epsilon)?;
+            let attention_gate =
+                GateShape::new(rows * heads as u32, head_dim as u32, 2 * head_dim as u32)?;
+            let delta_norm = RmsNormShape::new(rows * value_heads as u32, state as u32, epsilon)?;
+            let delta_gate = GateShape::new(rows, inner as u32, inner as u32)?;
+            let shared_activation = ElementwiseShape::new(narrow(count * shared_width, "shared")?)?;
+            let gather = GatherShape::new(
+                format_of(this.plan.embedding_kind)?,
+                narrow(vocabulary, "vocabulary")?,
+                narrow(hidden, "hidden")?,
+                narrow(count * branches, "stream rows")?,
+            )?
+            .with_group_shift(this.embedding_group_shift)?;
+            let embedding = arena.view(
+                this.weights_base
+                    + usize::try_from(this.plan.embedding_offset)
+                        .map_err(|_| AppleRefusal::OutOfRange)?,
+                gather.table_bytes(),
+            )?;
+            encoded.set(true);
+            let mut batch = device.batch_with(&mut set, true)?;
+            let (token_slot, stream_slot) = (slot(TOKENS), slot(STREAM));
+            batch.encode(move |set| {
+                let ([tokens], [output]) = set.slots([token_slot], [stream_slot])?;
+                kernels.gather_rows_f32(gather, embedding, tokens, output)
+            })?;
+            let gain = |offset: u64| vector_view(vectors, offset, width);
+            // the first layer's read norm
+            let first_gain = parts
+                .layers
+                .first()
+                .ok_or_else(|| malformed("a routed-stream plan of no layers".to_owned()))?
+                .attn
+                .norm;
+            let normed_slot = slot(NORMED);
+            batch.encode(move |set| {
+                let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
+                sk.stream_norm(read_shape, stream, gain(first_gain)?, normed)
+            })?;
+            // **A read**: the `[down | inject]` product of the normed stream, the mix's activations and scalars, the
+            // `up` product and the block input `BLOCK_INPUT`.
+            macro_rules! read {
+                ($read:expr, $shape:expr, $injects:expr) => {{
+                    let read: StreamRead = $read;
+                    let shape: StreamReadShape = $shape;
+                    this.encode_product(
+                        &mut batch,
+                        (arena, LayerSource::Arena),
+                        read.down_inject,
+                        rank + $injects,
+                        rows,
+                        slot(NORMED),
+                        slot(DI),
+                        slot(HALF),
+                        true,
+                    )?;
+                    let (di, low, scalars) = (slot(DI), slot(LOW), slot(SCALARS));
+                    batch.encode(move |set| {
+                        let ([di], [low, scalars]) = set.slots([di], [low, scalars])?;
+                        sk.stream_mix_scalars(shape, di, low, scalars)
+                    })?;
+                    this.encode_product(
+                        &mut batch,
+                        (arena, LayerSource::Arena),
+                        read.up,
+                        width,
+                        rows,
+                        slot(LOW),
+                        slot(UP),
+                        slot(HALF),
+                        true,
+                    )?;
+                    let (up, normed, mixed) = (slot(UP), slot(NORMED), slot(BLOCK_INPUT));
+                    batch.encode(move |set| {
+                        let ([up, normed], [mixed]) = set.slots([up, normed], [mixed])?;
+                        sk.stream_mix_read(shape, up, normed, mixed)
+                    })?;
+                }};
+            }
+            // **A write and the next read's norm**: `R_b += s_b · Y`, then the stream normed under `next`.
+            macro_rules! write_stream {
+                ($next:expr) => {{
+                    let next: u64 = $next;
+                    let (stream, output, scalars, normed) =
+                        (slot(STREAM), slot(Y), slot(SCALARS), slot(NORMED));
+                    batch.encode(move |set| {
+                        let ([output, scalars], [stream, normed]) =
+                            set.slots([output, scalars], [stream, normed])?;
+                        sk.stream_write_norm(
+                            read_shape,
+                            stream,
+                            output,
+                            scalars,
+                            gain(next)?,
+                            normed,
+                        )
+                    })?;
+                }};
+            }
+            let mut attention_ordinal = 0_usize;
+            let mut recurrent_ordinal = 0_usize;
+            for (layer_index, (layer, kind)) in this.plan.layers.iter().zip(&this.seats).enumerate()
+            {
+                let stream_layer = parts
+                    .layers
+                    .get(layer_index)
+                    .ok_or_else(|| malformed("a layer with no stream part".to_owned()))?;
+                #[cfg(test)]
+                if program.cut_before == Some(layer_index) {
+                    break;
+                }
+                if count <= FLUSH_MAX_ROWS
+                    && layer_index > 0
+                    && (layer_index == 2 || layer_index % FLUSH_LAYERS == 0)
+                {
+                    batch.flush()?;
+                }
+                // **The n-gram layer** adds its rows to the stream before the mixer's read, which norms it again.
+                if layer_index == parts.ngram.layer {
+                    let ngram = parts.ngram;
+                    let history = program
+                        .places
+                        .history
+                        .ok_or_else(|| malformed("no n-gram history place".to_owned()))?;
+                    this.encode_product(
+                        &mut batch,
+                        (arena, LayerSource::Arena),
+                        ngram.key,
+                        width,
+                        rows,
+                        slot(EMBEDDED),
+                        slot(NGRAM_KEYS),
+                        slot(HALF),
+                        true,
+                    )?;
+                    this.encode_product(
+                        &mut batch,
+                        (arena, LayerSource::Arena),
+                        ngram.value,
+                        hidden,
+                        rows,
+                        slot(EMBEDDED),
+                        slot(NGRAM_VALUES),
+                        slot(HALF),
+                        false,
+                    )?;
+                    let (keys_slot, values_slot, gated_slot, nnormed_slot) = (
+                        slot(NGRAM_KEYS),
+                        slot(NGRAM_VALUES),
+                        slot(NGRAM_GATED),
+                        slot(NGRAM_NORMED),
+                    );
+                    let gated_rows = pass_rows.clone();
+                    batch.encode(move |set| {
+                        let ([stream, keys, values], [gated, normed]) = set.slots(
+                            [stream_slot, keys_slot, values_slot],
+                            [gated_slot, nnormed_slot],
+                        )?;
+                        sk.ngram_gate(
+                            ngram_shape,
+                            &gated_rows,
+                            stream,
+                            keys,
+                            values,
+                            [
+                                gain(ngram.norm_key)?,
+                                gain(ngram.norm_query)?,
+                                gain(ngram.norm_conv)?,
+                            ],
+                            gated,
+                            normed,
+                        )
+                    })?;
+                    let taps = ngram_shape.taps();
+                    for (run, info) in infos.iter().enumerate() {
+                        let history_slot = place_slot(run, history)?;
+                        let run_rows = info.rows.clone();
+                        let (at, length) = (info.offset * width * 4, info.count * width * 4);
+                        let rows_at = info.offset * STREAM_ROW_WORDS * 4;
+                        let rows_length = info.count * STREAM_ROW_WORDS * 4;
+                        let rows_slot = slot(RUN_ROWS);
+                        batch.encode(move |set| {
+                            let ([rows_buffer, normed, gated, history], [stream]) = set.slots(
+                                [rows_slot, nnormed_slot, gated_slot, history_slot],
+                                [stream_slot],
+                            )?;
+                            sk.ngram_conv(
+                                ngram_shape,
+                                &run_rows,
+                                MetalView::new(rows_buffer, rows_at, rows_length)?,
+                                MetalView::new(normed, at, length)?,
+                                MetalView::new(gated, at, length)?,
+                                history,
+                                vector_view(vectors, ngram.conv, width * taps)?,
+                                MetalViewMut::new(stream, at, length)?,
+                            )
+                        })?;
+                        let run_rows = info.rows.clone();
+                        batch.encode(move |set| {
+                            let ([rows_buffer, normed], [history]) =
+                                set.slots([rows_slot, nnormed_slot], [history_slot])?;
+                            sk.ngram_keep(
+                                ngram_shape,
+                                &run_rows,
+                                MetalView::new(rows_buffer, rows_at, rows_length)?,
+                                MetalView::new(normed, at, length)?,
+                                history,
+                            )
+                        })?;
+                    }
+                    let norm = stream_layer.attn.norm;
+                    batch.encode(move |set| {
+                        let ([stream], [normed]) = set.slots([stream_slot], [normed_slot])?;
+                        sk.stream_norm(read_shape, stream, gain(norm)?, normed)
+                    })?;
+                }
+                read!(stream_layer.attn, read_shape, branches);
+                match (*kind, layer.qkv, layer.query) {
+                    (
+                        Seat::Recurrence {
+                            state: state_place,
+                            window,
+                        },
+                        Some(qkv_plane),
+                        None,
+                    ) => {
+                        let (Some(z_plane), Some(alpha_plane), Some(beta_plane), Some(out_plane)) =
+                            (layer.gate, layer.alpha, layer.beta, layer.ssm_out)
+                        else {
+                            return Err(malformed(
+                                "a recurrent layer lost one of its planes".to_owned(),
+                            ));
+                        };
+                        for (index, (plane, rows_read, output)) in [
+                            (qkv_plane, channels, slot(MIXED)),
+                            (z_plane, inner, slot(Z)),
+                            (alpha_plane, value_heads, slot(ALPHA)),
+                            (beta_plane, value_heads, slot(BETA)),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            this.encode_product(
+                                &mut batch,
+                                (arena, LayerSource::Arena),
+                                plane,
+                                rows_read,
+                                rows,
+                                slot(BLOCK_INPUT),
+                                output,
+                                slot(HALF),
+                                index == 0,
+                            )?;
+                        }
+                        let (mixed, convolved, z) = (slot(MIXED), slot(CONVOLVED), slot(Z));
+                        let (alpha, beta, delta_out) = (slot(ALPHA), slot(BETA), slot(DELTA));
+                        let (conv_weight, ssm_a, dt_bias, ssm_norm) =
+                            (layer.conv, layer.ssm_a, layer.dt_bias, layer.ssm_norm);
+                        let taps = size(f.conv_kernel)?;
+                        let (channel_row, gate_row, inner_row) =
+                            (channels * 4, value_heads * 4, inner * 4);
+                        let mut first_dispatch = true;
+                        for (run, info) in infos.iter().enumerate() {
+                            let run_rows = narrow(info.count, "tokens")?;
+                            let conv_shape = ConvShape::new(
+                                run_rows,
+                                narrow(channels, "channels")?,
+                                narrow(taps, "taps")?,
+                            )?;
+                            let window_slot = place_slot(run, window)?;
+                            let (at, length) =
+                                (info.offset * channel_row, info.count * channel_row);
+                            encode_grouped!(batch, first_dispatch, |set| {
+                                let ([input], [history, output]) =
+                                    set.slots([mixed], [window_slot, convolved])?;
+                                kernels.causal_conv_silu_f32(
+                                    conv_shape,
+                                    MetalView::new(input, at, length)?,
+                                    vector_view(vectors, conv_weight, channels * taps)?,
+                                    history,
+                                    MetalViewMut::new(output, at, length)?,
+                                )
+                            });
+                        }
+                        let mut first_dispatch = true;
+                        for info in &infos {
+                            let l2 = L2NormShape::new(
+                                narrow(info.count * 2 * key_heads, "l2 rows")?,
+                                narrow(state, "state")?,
+                                epsilon,
+                            )?
+                            .grouped(
+                                narrow(2 * key_heads, "key heads")?,
+                                narrow(channels, "channels")?,
+                            )?;
+                            let (at, length) =
+                                (info.offset * channel_row, info.count * channel_row);
+                            encode_grouped!(batch, first_dispatch, |set| {
+                                let ([], [values]) = set.slots([], [convolved])?;
+                                kernels.l2_norm_f32(l2, MetalViewMut::new(values, at, length)?)
+                            });
+                        }
+                        let mut first_dispatch = true;
+                        for (run, info) in infos.iter().enumerate() {
+                            let delta = DeltaShape::new(
+                                narrow(info.count, "tokens")?,
+                                narrow(key_heads, "key heads")?,
+                                narrow(value_heads, "value heads")?,
+                                narrow(state, "state")?,
+                                (state as f32).sqrt().recip(),
+                            )?
+                            .with_order(order)?;
+                            let state_slot = place_slot(run, state_place)?;
+                            let (at, length) =
+                                (info.offset * channel_row, info.count * channel_row);
+                            let (gate_at, gate_length) =
+                                (info.offset * gate_row, info.count * gate_row);
+                            let (out_at, out_length) =
+                                (info.offset * inner_row, info.count * inner_row);
+                            encode_grouped!(batch, first_dispatch, |set| {
+                                let ([input, alpha, beta], [state, output]) =
+                                    set.slots([convolved, alpha, beta], [state_slot, delta_out])?;
+                                kernels.gated_delta_f32(
+                                    delta,
+                                    MetalView::new(input, at, length)?,
+                                    MetalView::new(alpha, gate_at, gate_length)?,
+                                    MetalView::new(beta, gate_at, gate_length)?,
+                                    vector_view(vectors, dt_bias, value_heads)?,
+                                    vector_view(vectors, ssm_a, value_heads)?,
+                                    state,
+                                    MetalViewMut::new(output, out_at, out_length)?,
+                                )
+                            });
+                        }
+                        recurrent_ordinal += 1;
+                        let attended = slot(ATTENDED);
+                        batch.encode(move |set| {
+                            let ([input], [output]) = set.slots([delta_out], [attended])?;
+                            kernels.rms_norm_f32(
+                                delta_norm,
+                                input,
+                                vector_view(vectors, ssm_norm, state)?,
+                                output,
+                            )
+                        })?;
+                        batch.encode(move |set| {
+                            let ([gate], [values]) = set.slots([z], [attended])?;
+                            kernels.sigmoid_gate_f32(delta_gate, gate, values)
+                        })?;
+                        this.encode_product(
+                            &mut batch,
+                            (arena, LayerSource::Arena),
+                            out_plane,
+                            hidden,
+                            rows,
+                            attended,
+                            slot(Y),
+                            slot(HALF),
+                            true,
+                        )?;
+                    }
+                    (Seat::Attention { keys, values }, None, Some(query_plane)) => {
+                        let (Some(key_plane), Some(value_plane), Some(output_plane)) =
+                            (layer.key, layer.value, layer.output)
+                        else {
+                            return Err(malformed(
+                                "an attention layer lost one of its planes".to_owned(),
+                            ));
+                        };
+                        let (Some(index), Some(index_plane)) = (
+                            stream_layer.index,
+                            program.index_planes.get(layer_index).copied().flatten(),
+                        ) else {
+                            return Err(malformed(
+                                "an attention layer of the Stream program with no indexer"
+                                    .to_owned(),
+                            ));
+                        };
+                        let lane = *program
+                            .places
+                            .lanes
+                            .get(attention_ordinal)
+                            .ok_or(AppleRefusal::OutOfRange)?;
+                        let ring = *program
+                            .places
+                            .rings
+                            .get(attention_ordinal)
+                            .ok_or(AppleRefusal::OutOfRange)?;
+                        attention_ordinal += 1;
+                        for (index, (plane, rows_read, output)) in [
+                            (query_plane, 2 * attended_width, slot(QPROJ)),
+                            (key_plane, kv, slot(KEY)),
+                            (value_plane, kv, slot(VALUE)),
+                            (index_plane, QSA_PROJECTED, slot(INDEX)),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            this.encode_product(
+                                &mut batch,
+                                (arena, LayerSource::Arena),
+                                plane,
+                                rows_read,
+                                rows,
+                                slot(BLOCK_INPUT),
+                                output,
+                                slot(HALF),
+                                index == 0,
+                            )?;
+                        }
+                        let (projection, key, value) = (slot(QPROJ), slot(KEY), slot(VALUE));
+                        let (query, key_normed, attended) =
+                            (slot(QUERY), slot(KEY_NORMED), slot(ATTENDED));
+                        let (q_norm, k_norm) = (layer.q_norm, layer.k_norm);
+                        batch.encode(move |set| {
+                            let ([input], [output]) = set.slots([projection], [query])?;
+                            let weight = vector_view(vectors, q_norm, head_dim)?;
+                            kernels.rms_norm_f32(query_norm, input, weight, output)
+                        })?;
+                        batch.encode_unordered(move |set| {
+                            let ([input], [output]) = set.slots([key], [key_normed])?;
+                            let weight = vector_view(vectors, k_norm, head_dim)?;
+                            kernels.rms_norm_f32(key_norm, input, weight, output)
+                        })?;
+                        let rotary = slot(ROTARY);
+                        batch.encode(move |set| {
+                            let ([table], [values]) = set.slots([rotary], [query])?;
+                            kernels.rotary_f32(query_rotary, values, table)
+                        })?;
+                        batch.encode_unordered(move |set| {
+                            let ([table], [values]) = set.slots([rotary], [key_normed])?;
+                            kernels.rotary_f32(key_rotary, values, table)
+                        })?;
+                        let kv_row_bytes = kv * 4;
+                        let mut first_dispatch = true;
+                        for (source_slot, cache, plane) in [
+                            (key_normed, keys, KvPlane::Key),
+                            (value, values, KvPlane::Value),
+                        ] {
+                            for (run, info) in infos.iter().enumerate() {
+                                let table = tables[run];
+                                let append = PagedAppendShape::new(
+                                    paging,
+                                    narrow(info.first, "position")?,
+                                    narrow(info.count, "tokens")?,
+                                )?;
+                                let (at, length) =
+                                    (info.offset * kv_row_bytes, info.count * kv_row_bytes);
+                                encode_grouped!(batch, first_dispatch, |set| {
+                                    let ([source], [cache]) = set.slots([source_slot], [cache])?;
+                                    kernels.kv_append_paged(
+                                        append,
+                                        plane,
+                                        MetalView::new(source, at, length)?,
+                                        table,
+                                        cache,
+                                    )
+                                });
+                            }
+                        }
+                        let (index_slot, queries_slot, scores_slot, mask_slot) =
+                            (slot(INDEX), slot(INDEX_QUERIES), slot(SCORES), slot(MASK));
+                        let (rows_slot, turns_slot) = (slot(RUN_ROWS), slot(TURNS));
+                        let (query_gain, key_gain) = (index.query_norm, index.key_norm);
+                        for (run, info) in infos.iter().enumerate() {
+                            let table = tables[run];
+                            let ring_slot = place_slot(run, ring)?;
+                            let qsa = info.qsa;
+                            let attention = MaskedAttentionShape::new(
+                                heads,
+                                kv_heads,
+                                head_dim,
+                                qsa.mask_stride(),
+                            )?;
+                            let n = info.count;
+                            let rows_view =
+                                (info.offset * STREAM_ROW_WORDS * 4, n * STREAM_ROW_WORDS * 4);
+                            let projected =
+                                (info.offset * QSA_PROJECTED * 4, n * QSA_PROJECTED * 4);
+                            let turns_view = (info.offset * QSA_TURNS * 4, n * QSA_TURNS * 4);
+                            let index_queries = (
+                                info.offset * INDEX_HEADS * INDEX_WIDTH * 4,
+                                n * INDEX_HEADS * INDEX_WIDTH * 4,
+                            );
+                            let scores = (info.scores_at, n * qsa.score_stride() * 4);
+                            let mask = (info.mask_at, n * qsa.mask_stride() * 4);
+                            let main = (info.offset * attended_width * 4, n * attended_width * 4);
+                            let run_rows = info.rows.clone();
+                            batch.encode(move |set| {
+                                let ([rows_buffer, projected_buffer, turns, ring], [queries, lane]) =
+                                    set.slots(
+                                        [rows_slot, index_slot, turns_slot, ring_slot],
+                                        [queries_slot, lane],
+                                    )?;
+                                sk.qsa_prep(
+                                    qsa,
+                                    &run_rows,
+                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                    MetalView::new(projected_buffer, projected.0, projected.1)?,
+                                    MetalView::new(turns, turns_view.0, turns_view.1)?,
+                                    [
+                                        vector_view(vectors, query_gain, INDEX_WIDTH)?,
+                                        vector_view(vectors, key_gain, INDEX_WIDTH)?,
+                                    ],
+                                    ring,
+                                    table,
+                                    MetalViewMut::new(queries, index_queries.0, index_queries.1)?,
+                                    lane,
+                                )
+                            })?;
+                            let run_rows = info.rows.clone();
+                            batch.encode(move |set| {
+                                let ([rows_buffer, projected_buffer], [ring]) =
+                                    set.slots([rows_slot, index_slot], [ring_slot])?;
+                                sk.qsa_ring(
+                                    qsa,
+                                    &run_rows,
+                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                    MetalView::new(projected_buffer, projected.0, projected.1)?,
+                                    ring,
+                                )
+                            })?;
+                            let run_rows = info.rows.clone();
+                            batch.encode(move |set| {
+                                let ([rows_buffer, queries, lane], [scores_buffer]) =
+                                    set.slots([rows_slot, queries_slot, lane], [scores_slot])?;
+                                sk.qsa_scores(
+                                    qsa,
+                                    &run_rows,
+                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                    MetalView::new(queries, index_queries.0, index_queries.1)?,
+                                    lane,
+                                    table,
+                                    MetalViewMut::new(scores_buffer, scores.0, scores.1)?,
+                                )
+                            })?;
+                            let run_rows = info.rows.clone();
+                            batch.encode(move |set| {
+                                let ([rows_buffer, scores_buffer], [mask_buffer]) =
+                                    set.slots([rows_slot, scores_slot], [mask_slot])?;
+                                sk.qsa_select(
+                                    qsa,
+                                    &run_rows,
+                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                    MetalView::new(scores_buffer, scores.0, scores.1)?,
+                                    MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
+                                )
+                            })?;
+                            let run_rows = info.rows.clone();
+                            batch.encode(move |set| {
+                                let (
+                                    [rows_buffer, query_buffer, keys, values, mask_buffer],
+                                    [output],
+                                ) = set.slots(
+                                    [rows_slot, query, keys, values, mask_slot],
+                                    [attended],
+                                )?;
+                                sk.masked_attention(
+                                    attention,
+                                    &run_rows,
+                                    MetalView::new(rows_buffer, rows_view.0, rows_view.1)?,
+                                    MetalView::new(query_buffer, main.0, main.1)?,
+                                    [keys, values],
+                                    table,
+                                    MetalView::new(mask_buffer, mask.0, mask.1)?,
+                                    MetalViewMut::new(output, main.0, main.1)?,
+                                )
+                            })?;
+                        }
+                        let gate_offset = head_dim * 4;
+                        batch.encode(move |set| {
+                            let ([projection], [values]) = set.slots([projection], [attended])?;
+                            let gates = MetalView::new(
+                                projection,
+                                gate_offset,
+                                attention_gate.gate_bytes(),
+                            )?;
+                            kernels.sigmoid_gate_f32(attention_gate, gates, values)
+                        })?;
+                        this.encode_product(
+                            &mut batch,
+                            (arena, LayerSource::Arena),
+                            output_plane,
+                            hidden,
+                            rows,
+                            attended,
+                            slot(Y),
+                            slot(HALF),
+                            true,
+                        )?;
+                    }
+                    _ => {
+                        return Err(malformed(
+                            "a layer's planes disagree with its seat's kind".to_owned(),
+                        ));
+                    }
+                }
+                write_stream!(stream_layer.ffn.norm);
+                read!(stream_layer.ffn, read_shape, branches);
+                // **The routed block**: the route, the slot order, the grouped expert products, the shared expert and
+                // the combine.
+                let routed = layer
+                    .routed
+                    .ok_or_else(|| malformed("a routed-stream layer with no router".to_owned()))?;
+                let (x, ids, weights, gates) =
+                    (slot(BLOCK_INPUT), slot(IDS), slot(WEIGHTS), slot(GATES));
+                let (order_slot, slot_of, offsets, work, items) = (
+                    slot(ORDER),
+                    slot(SLOT_OF),
+                    slot(OFFSETS),
+                    slot(WORK),
+                    slot(ITEMS),
+                );
+                let (activated, outputs) = (slot(ACTIVATED), slot(OUTPUTS));
+                let (router, shared_gate) = (routed.router, stream_layer.shared_gate);
+                batch.encode(move |set| {
+                    let ([input], [ids, weights, gates]) = set.slots([x], [ids, weights, gates])?;
+                    sk.route(
+                        routed_shape,
+                        input,
+                        vector_view(vectors, router, experts * hidden)?,
+                        vector_view(vectors, shared_gate, hidden)?,
+                        ids,
+                        weights,
+                        gates,
+                    )
+                })?;
+                batch.encode(move |set| {
+                    let ([ids], [order, slot_of, offsets, work, items]) =
+                        set.slots([ids], [order_slot, slot_of, offsets, work, items])?;
+                    sk.order(routed_shape, ids, order, slot_of, offsets, work, items)
+                })?;
+                let (gate_stack, gate_view) = this.expert_stack(arena, layer.ffn_gate, experts)?;
+                let (up_stack, up_view) = this.expert_stack(arena, layer.ffn_up, experts)?;
+                let (down_stack, down_view) = this.expert_stack(arena, layer.ffn_down, experts)?;
+                batch.encode(move |set| {
+                    let ([input, order, work, items], [activated]) =
+                        set.slots([x, order_slot, work, items], [activated])?;
+                    sk.gate_up(
+                        routed_shape,
+                        gate_stack,
+                        up_stack,
+                        gate_view,
+                        up_view,
+                        input,
+                        order,
+                        work,
+                        items,
+                        activated,
+                    )
+                })?;
+                batch.encode(move |set| {
+                    let ([activated, work, items], [outputs]) =
+                        set.slots([activated, work, items], [outputs])?;
+                    sk.down(
+                        routed_shape,
+                        down_stack,
+                        down_view,
+                        activated,
+                        work,
+                        items,
+                        outputs,
+                    )
+                })?;
+                let [shared_gate_plane, shared_up_plane, shared_down_plane] = stream_layer.shared;
+                let (sgate, sup, sact, shared) = (
+                    slot(SHARED_GATE),
+                    slot(SHARED_UP),
+                    slot(SHARED_ACT),
+                    slot(SHARED),
+                );
+                for (index, (plane, output)) in [(shared_gate_plane, sgate), (shared_up_plane, sup)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    this.encode_product(
+                        &mut batch,
+                        (arena, LayerSource::Arena),
+                        plane,
+                        shared_width,
+                        rows,
+                        x,
+                        output,
+                        slot(HALF),
+                        index == 0,
+                    )?;
+                }
+                batch.encode(move |set| {
+                    let ([gate, up], [output]) = set.slots([sgate, sup], [sact])?;
+                    kernels.gated_silu_f32(shared_activation, gate, up, output)
+                })?;
+                this.encode_product(
+                    &mut batch,
+                    (arena, LayerSource::Arena),
+                    shared_down_plane,
+                    hidden,
+                    rows,
+                    sact,
+                    shared,
+                    slot(HALF),
+                    true,
+                )?;
+                let y = slot(Y);
+                batch.encode(move |set| {
+                    let ([outputs, slot_of, weights, shared, gates], [combined]) =
+                        set.slots([outputs, slot_of, weights, shared, gates], [y])?;
+                    sk.combine(
+                        routed_shape,
+                        outputs,
+                        slot_of,
+                        weights,
+                        shared,
+                        gates,
+                        combined,
+                    )
+                })?;
+                let next = parts
+                    .layers
+                    .get(layer_index + 1)
+                    .map_or(parts.final_mix.norm, |next| next.attn.norm);
+                write_stream!(next);
+            }
+            let _ = (attention_ordinal, recurrent_ordinal);
+            // the final mixer's read: the model's last norm (there is no other), then the head
+            read!(parts.final_mix, final_shape, 0);
+            let (x, last, logits) = (slot(BLOCK_INPUT), slot(LAST), slot(LOGITS));
+            if !headless {
+                let input = if all_rows {
+                    x
+                } else {
+                    let (at, length) = ((count - 1) * hidden * 4, hidden * 4);
+                    let words = narrow(hidden, "hidden")?;
+                    batch.encode(move |set| {
+                        let ([source], [target]) = set.slots([x], [last])?;
+                        kernels.copy_f32(words, MetalView::new(source, at, length)?, target)
+                    })?;
+                    last
+                };
+                this.encode_product(
+                    &mut batch,
+                    (arena, LayerSource::Arena),
+                    this.plan.head,
+                    vocabulary,
+                    narrow(answer_rows, "answered rows")?,
+                    input,
+                    logits,
+                    slot(HALF),
+                    true,
+                )?;
+                encode_picks(
+                    &mut batch,
+                    kernels,
+                    &pick_list,
+                    vocabulary,
+                    pick_params,
+                    (logits, pick_indices, pick_records),
+                )?;
+            }
+            let report = batch.finish()?;
+            let answers = if headless {
+                PassAnswers {
+                    vocabulary,
+                    ..PassAnswers::default()
+                }
+            } else {
+                read_answers(
+                    &set[logits],
+                    &set[pick_records],
+                    vocabulary,
+                    answer_rows,
+                    picked,
+                )?
+            };
+            Ok((answers, report.gpu_seconds))
+        })();
+        self.pass_encoded = encoded.get();
+        // the working buffers go back to the program's scratch, the other seats' places to their seats
+        let mut working: Vec<MetalBuffer> = if set.len() > base {
+            set.split_off(base)
+        } else {
+            Vec::new()
+        };
+        let mut tail = if working.len() > ROLES {
+            working.split_off(ROLES).into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
+        if let Some(program) = self.program.as_deref_mut() {
+            for (role, buffer) in working.into_iter().enumerate() {
+                program.scratch.keep(role, buffer);
+            }
+        }
+        self.picks = PickBuffers::take_back(&mut set, pick_capacity);
+        self.seat = set;
+        for info in &infos {
+            if info.extra_at.is_none() {
+                continue;
+            }
+            for index in 0..places {
+                if let (Some(buffer), Some(parked)) = (
+                    tail.next(),
+                    self.states
+                        .get_mut(info.seat)
+                        .and_then(|own| own.get_mut(index)),
+                ) {
+                    *parked = Some(buffer);
+                }
+            }
+        }
+        self.rows_mode = false;
+        let answer = outcome?;
+        for info in &infos {
+            self.pool.set_held(info.seat, info.first + info.count);
+        }
+        Ok(answer)
+    }
+
+    /// **An expert tensor's stack and its planes in the arena**: every expert's plane of the tensor, from its offset.
+    fn expert_stack<'a>(
+        &self,
+        arena: &ArenaView<'a>,
+        plane: Plane,
+        experts: usize,
+    ) -> AppleResult<(ExpertStack, MetalView<'a>)> {
+        let stack = ExpertStack::of(&plane, format_of(plane.kind)?)?;
+        let offset = usize::try_from(plane.offset)
+            .ok()
+            .and_then(|offset| offset.checked_add(self.weights_base))
+            .ok_or(AppleRefusal::OutOfRange)?;
+        Ok((stack, arena.view(offset, stack.stack_bytes(experts))?))
+    }
+}

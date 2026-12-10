@@ -33,8 +33,9 @@
 //! ([`StreamWeights`]). A refusal there is by name and poisons the load; the pricing word answers the same figure
 //! (`device_weight_bytes`), so the one budget charges what the load reserves.
 //!
-//! **What it does not run yet.** The pass is the next slices', so the profile stays refused by name
-//! ([`STREAM_PROGRAM_NOT_RUN`]) and a cut is refused by name after the plan is admitted ([`STREAM_PASS_NOT_WRITTEN`]).
+//! **The pass** is the hybrid engine's (`hybrid::stream`, slice 5): the cut of an admitted plan builds the program over
+//! the hybrid engine's seats, pool and records, and the profile is computed where its real-model run is recorded
+//! (`model_load::RUN_PROFILES`). A streamed program, a verify pass and image rows are refused by name.
 
 use crate::placement::{HybridWidths, METAL_BLOCK_POSITIONS, hybrid_seat_state_buffers};
 use crate::refusal::{AppleRefusal, AppleResult};
@@ -48,13 +49,10 @@ use tenta_schedule::mixed::MixedPlan;
 use tenta_schedule::plane::{Kind, Plane};
 use tenta_schedule::stream::{StreamLanded, StreamLanding};
 
-/// The profile is admitted by no capability row until the program has run a real model on Metal (`RUN_PROFILES`).
-pub(crate) const STREAM_PROGRAM_NOT_RUN: &str = "profile qwen4-exp runs schedule class 5 on the Metal Stream program, \
-     whose plan is admitted but whose pass is not written yet (TF-P02-140 phase 3): no real model of it has run on this \
-     backend";
-/// A class-5 image whose plan is admitted, cut before the pass exists.
-pub(crate) const STREAM_PASS_NOT_WRITTEN: &str = "the Metal Stream program admits this routed-stream image's plan, \
-     and its pass (the routed block, the gated residual, the n-gram layer and the indexer's selection) is not written yet";
+/// **A llama.cpp `qwen4exp` GGUF's form is refused by name at the cut** until one has run on this backend: the profile's
+/// recorded run (`model_load::RUN_PROFILES`) is the checkpoint form's, an MLX release's.
+pub(crate) const STREAM_LLAMA_CPP_FORM_NOT_RUN: &str = "the Metal Stream program has run the checkpoint form (an MLX \
+     release) only: a llama.cpp qwen4exp GGUF's form has no recorded run on this backend";
 /// The program holds every layer in memory: no part of its pass reads a staging slot ([`AppleRefusal::StreamedEngine`]).
 pub(crate) const STREAMED_STREAM_PROGRAM: &str =
     "the Metal Stream program holds every layer in memory";
@@ -71,7 +69,6 @@ pub(crate) const STREAM_FORMS: [StreamForm; 2] = [StreamForm::LlamaCpp, StreamFo
 
 /// **The Gated DeltaNet's value-head order of a form**: tiled where llama.cpp's converter reordered the heads, grouped
 /// by key head where the checkpoint's are kept as stored. Read by the engine of slice 5, by the tests until then.
-#[allow(dead_code)]
 #[must_use]
 pub(crate) const fn value_head_order(form: StreamForm) -> ValueHeadOrder {
     match form {
@@ -130,27 +127,26 @@ pub(crate) struct StreamSeatBytes {
 }
 
 impl StreamSeatBytes {
-    /// The page's bytes (the State record the engine of slice 2 charges to `P`).
-    #[allow(dead_code)]
+    /// The page's bytes: the seat's recurrent places, its n-gram history and its rings (the engine's State record
+    /// prices the same places as it cuts them).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn total(&self) -> u64 {
         self.recurrent.iter().sum::<u64>() + self.history + self.rings
     }
 }
 
-/// **An admitted routed-stream image, as the program reads it.** The load reserves and lands it; the cut admits it and
-/// refuses until the engine reads it (slice 5), so the seat and position figures are read by the tests alone until then.
+/// **An admitted routed-stream image, as the program reads it.** The load reserves and lands it; the cut builds the
+/// hybrid engine's Stream program from it (`hybrid::stream`).
 #[derive(Debug)]
 pub(crate) struct StreamProgramPlan {
     /// The shared plan at this backend's strides, its stream part included.
     pub(crate) plan: MixedPlan,
-    #[allow(dead_code)]
     pub(crate) figures: StreamFigures,
-    #[allow(dead_code)]
     pub(crate) seat: StreamSeatBytes,
     /// The pool's bytes a position: every sparse-attention layer's key and value in `f16` and its share of the
     /// indexer's pooled key (one `f16` key of the indexer's width a block of `index_block` positions).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) position_bytes: u64,
 }
 
@@ -176,7 +172,6 @@ impl StreamProgramPlan {
 
     /// The form the image's tensors are stored in, which the program's kernels read ([`STREAM_FORMS`]); the engine of
     /// slice 5 hands its [`value_head_order`] to the Gated DeltaNet kernels.
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn form(&self) -> StreamForm {
         self.plan
@@ -234,6 +229,7 @@ pub(crate) fn stream_program_plan(metadata: &ResidentMetadata) -> AppleResult<St
     admit_figures(&figures)?;
     Ok(StreamProgramPlan {
         seat: stream_seat_bytes(&figures)?,
+        #[cfg(test)]
         position_bytes: stream_position_bytes(&figures)?,
         figures,
         plan,
@@ -379,6 +375,7 @@ pub(crate) fn stream_seat_bytes(f: &StreamFigures) -> AppleResult<StreamSeatByte
     })
 }
 
+#[cfg(test)]
 /// **The pool's bytes a position** of a shape of these figures ([`StreamProgramPlan::position_bytes`]).
 ///
 /// # Errors
@@ -526,3 +523,216 @@ impl<A: ArenaBuffer> StreamWeights<A> {
 #[cfg(test)]
 #[path = "stream_program_tests.rs"]
 mod tests;
+
+/// **The Stream program's pass buffers, one role each** (`hybrid::stream`'s scratch): what [`stream_pass_scratch`] sizes.
+pub(crate) mod pass_role {
+    pub(crate) const STREAM: usize = 0;
+    pub(crate) const NORMED: usize = 1;
+    pub(crate) const DI: usize = 2;
+    pub(crate) const LOW: usize = 3;
+    pub(crate) const SCALARS: usize = 4;
+    pub(crate) const UP: usize = 5;
+    pub(crate) const BLOCK_INPUT: usize = 6;
+    pub(crate) const Y: usize = 7;
+    pub(crate) const HALF: usize = 8;
+    pub(crate) const MIXED: usize = 9;
+    pub(crate) const CONVOLVED: usize = 10;
+    pub(crate) const Z: usize = 11;
+    pub(crate) const ALPHA: usize = 12;
+    pub(crate) const BETA: usize = 13;
+    pub(crate) const DELTA: usize = 14;
+    pub(crate) const QPROJ: usize = 15;
+    pub(crate) const KEY: usize = 16;
+    pub(crate) const VALUE: usize = 17;
+    pub(crate) const QUERY: usize = 18;
+    pub(crate) const KEY_NORMED: usize = 19;
+    pub(crate) const ATTENDED: usize = 20;
+    pub(crate) const INDEX: usize = 21;
+    pub(crate) const INDEX_QUERIES: usize = 22;
+    pub(crate) const SCORES: usize = 23;
+    pub(crate) const MASK: usize = 24;
+    pub(crate) const RUN_ROWS: usize = 25;
+    pub(crate) const TURNS: usize = 26;
+    pub(crate) const ROTARY: usize = 27;
+    pub(crate) const IDS: usize = 28;
+    pub(crate) const WEIGHTS: usize = 29;
+    pub(crate) const GATES: usize = 30;
+    pub(crate) const ORDER: usize = 31;
+    pub(crate) const SLOT_OF: usize = 32;
+    pub(crate) const OFFSETS: usize = 33;
+    pub(crate) const WORK: usize = 34;
+    pub(crate) const ITEMS: usize = 35;
+    pub(crate) const ACTIVATED: usize = 36;
+    pub(crate) const OUTPUTS: usize = 37;
+    pub(crate) const SHARED_GATE: usize = 38;
+    pub(crate) const SHARED_UP: usize = 39;
+    pub(crate) const SHARED_ACT: usize = 40;
+    pub(crate) const SHARED: usize = 41;
+    pub(crate) const EMBEDDED: usize = 42;
+    pub(crate) const NGRAM_KEYS: usize = 43;
+    pub(crate) const NGRAM_VALUES: usize = 44;
+    pub(crate) const NGRAM_GATED: usize = 45;
+    pub(crate) const NGRAM_NORMED: usize = 46;
+    pub(crate) const TOKENS: usize = 47;
+    pub(crate) const LAST: usize = 48;
+    pub(crate) const LOGITS: usize = 49;
+    pub(crate) const ROLES: usize = 50;
+}
+
+/// **What one pass asks of the program's scratch**: its rows, the rows it answers, and its runs' QSA score and mask
+/// rows (each run's rows at its own strides, which grow with the run's last position).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamPassNeed {
+    pub(crate) rows: usize,
+    pub(crate) answer_rows: usize,
+    pub(crate) score_bytes: usize,
+    pub(crate) mask_bytes: usize,
+}
+
+impl StreamPassNeed {
+    /// **The widest pass of an engine whose prompt passes are at most `chunk` rows over a window of `window`
+    /// positions**: [`crate::placement::pass_rows`] rows, every one at the window's last position (its scores and
+    /// mask at their widest strides), answering [`crate::placement::PASS_ANSWER_ROWS`] rows (a batched step's, the
+    /// widest answer; a prompt chunk answers one).
+    pub(crate) fn widest(chunk: u64, window: u64) -> AppleResult<Self> {
+        let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+        let rows = size(crate::placement::pass_rows(chunk))?;
+        let last = size(window.max(1) - 1)?;
+        let scores = tenta_schedule::qsa::visible_blocks(last).max(1);
+        let mask = tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(last));
+        let bytes = |stride: usize| {
+            rows.checked_mul(stride)
+                .and_then(|values| values.checked_mul(4))
+                .ok_or(AppleRefusal::OutOfRange)
+        };
+        Ok(Self {
+            rows,
+            answer_rows: size(crate::placement::PASS_ANSWER_ROWS)?.min(rows),
+            score_bytes: bytes(scores)?,
+            mask_bytes: bytes(mask)?,
+        })
+    }
+}
+
+/// **Every role's bytes for a pass of `need`** ([`pass_role`]), the one sizing the pass takes its buffers by and the
+/// working set prices at [`StreamPassNeed::widest`]: the stream's rows, the reads' and writes' rows, the Gated DeltaNet's
+/// and the sparse attention's rows, the indexer's rows, scores and mask, the runs' row words, turns and rotary table, the
+/// routed block's ids, weights, order and expert work, the shared expert's rows, the n-gram layer's side rows and its
+/// products, the tokens, and the head's input and logits of the rows answered.
+pub(crate) fn stream_pass_scratch(
+    f: &StreamFigures,
+    rotary_dim: usize,
+    need: StreamPassNeed,
+) -> AppleResult<[usize; pass_role::ROLES]> {
+    use crate::stream_pass_shape::{QSA_PROJECTED, QSA_TURNS, STREAM_ROW_WORDS};
+    use pass_role::*;
+    use tenta_schedule::qsa::{INDEX_HEADS, INDEX_WIDTH};
+    let size = |value: u64| usize::try_from(value).map_err(|_| AppleRefusal::OutOfRange);
+    let (hidden, branches, rank) = (size(f.hidden)?, size(f.branches)?, size(f.rank)?);
+    let width = hidden * branches;
+    let (heads, kv_heads, head_dim) = (size(f.query_heads)?, size(f.kv_heads)?, size(f.head_dim)?);
+    let (key_heads, value_heads, state) =
+        (size(f.key_heads)?, size(f.value_heads)?, size(f.state)?);
+    let channels = (2 * key_heads + value_heads) * state;
+    let inner = value_heads * state;
+    let attended_width = heads * head_dim;
+    let kv = kv_heads * head_dim;
+    let shared_width = size(f.shared_width)?;
+    let ple = size(f.table_heads)? * size(f.table_width)?;
+    let vocabulary = size(f.vocabulary)?;
+    let count = need.rows;
+    let routed = crate::stream_shape::RoutedShape::new(
+        count,
+        hidden,
+        size(f.experts)?,
+        size(f.top_k)?,
+        size(f.expert_width)?,
+    )?;
+    let slots = routed.slots();
+    let rotary = crate::shape::RotaryShape::new(
+        u32::try_from(count).map_err(|_| AppleRefusal::OutOfRange)?,
+        u32::try_from(heads).map_err(|_| AppleRefusal::OutOfRange)?,
+        u32::try_from(head_dim).map_err(|_| AppleRefusal::OutOfRange)?,
+        u32::try_from(rotary_dim).map_err(|_| AppleRefusal::OutOfRange)?,
+        crate::shape::RotaryPairing::Split,
+    )?;
+    let widest = width.max(inner).max(attended_width).max(ple).max(hidden);
+    let mut sizes = [0_usize; ROLES];
+    for (role, bytes) in [
+        (STREAM, count * width * 4),
+        (NORMED, count * width * 4),
+        (DI, count * (rank + branches) * 4),
+        (LOW, count * rank * 4),
+        (SCALARS, count * branches * 4),
+        (UP, count * width * 4),
+        (BLOCK_INPUT, count * hidden * 4),
+        (Y, count * hidden * 4),
+        (HALF, count * widest * 2),
+        (MIXED, count * channels * 4),
+        (CONVOLVED, count * channels * 4),
+        (Z, count * inner * 4),
+        (ALPHA, count * value_heads * 4),
+        (BETA, count * value_heads * 4),
+        (DELTA, count * inner * 4),
+        (QPROJ, count * 2 * attended_width * 4),
+        (KEY, count * kv * 4),
+        (VALUE, count * kv * 4),
+        (QUERY, count * attended_width * 4),
+        (KEY_NORMED, count * kv * 4),
+        (ATTENDED, count * attended_width.max(inner) * 4),
+        (INDEX, count * QSA_PROJECTED * 4),
+        (INDEX_QUERIES, count * INDEX_HEADS * INDEX_WIDTH * 4),
+        (SCORES, need.score_bytes),
+        (MASK, need.mask_bytes),
+        (RUN_ROWS, count * STREAM_ROW_WORDS * 4),
+        (TURNS, count * QSA_TURNS * 4),
+        (ROTARY, rotary.table_bytes()),
+        (IDS, slots * 4),
+        (WEIGHTS, slots * 4),
+        (GATES, count * 4),
+        (ORDER, slots * 4),
+        (SLOT_OF, slots * 4),
+        (OFFSETS, routed.offset_bytes()),
+        (WORK, routed.work_bytes()),
+        (ITEMS, 4),
+        (ACTIVATED, routed.activated_bytes()),
+        (OUTPUTS, routed.output_bytes()),
+        (SHARED_GATE, count * shared_width * 4),
+        (SHARED_UP, count * shared_width * 4),
+        (SHARED_ACT, count * shared_width * 4),
+        (SHARED, count * hidden * 4),
+        (EMBEDDED, count * ple * 4),
+        (NGRAM_KEYS, count * width * 4),
+        (NGRAM_VALUES, count * hidden * 4),
+        (NGRAM_GATED, count * width * 4),
+        (NGRAM_NORMED, count * width * 4),
+        (TOKENS, count * branches * 4),
+        (LAST, need.answer_rows * hidden * 4),
+        (LOGITS, need.answer_rows * vocabulary * 4),
+    ] {
+        sizes[role] = bytes.max(4);
+    }
+    Ok(sizes)
+}
+
+/// **What the working set prices for an admitted program** (passes of at most `chunk` rows over a window of `window`
+/// positions): its landed vector arena, and its pass scratch, [`stream_pass_scratch`] at [`StreamPassNeed::widest`], each
+/// role a buffer, in bytes before page rounding.
+pub(crate) fn stream_held(
+    program: &StreamProgramPlan,
+    rotary_dim: usize,
+    chunk: u64,
+    window: u64,
+) -> AppleResult<crate::placement::StreamHeld> {
+    let sizes = stream_pass_scratch(
+        &program.figures,
+        rotary_dim,
+        StreamPassNeed::widest(chunk, window)?,
+    )?;
+    Ok(crate::placement::StreamHeld {
+        vector_bytes: (program.plan.vector_values.len() as u64)
+            .checked_mul(4)
+            .ok_or(AppleRefusal::OutOfRange)?,
+        pass_scratch: sizes.iter().map(|bytes| *bytes as u64).collect(),
+    })
+}

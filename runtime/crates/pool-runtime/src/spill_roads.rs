@@ -341,7 +341,7 @@ impl SeatPool {
         // every pass that wrote the blocks has finished (an idle seat's last pass is long done; the
         // asking seat's tail, which its pass writes, is never planned)
         device.compute_mut().quiesce()?;
-        let written = self.commit_landed_copies(device, seats, count)?;
+        let (written, _) = self.commit_landed_copies(device, seats, count)?;
         if written == count {
             return Ok(written);
         }
@@ -358,7 +358,7 @@ impl SeatPool {
     /// landed copies): each block the spill would pick whose landed copy stands is committed to the copy's slot now, the
     /// rows sent and the handles renamed in the table's `take_renamed` ([`BlockTable::commit_row_mirrors`]), after every
     /// copy job that reads the freed blocks. **The caller has drained the compute order.** Answers the blocks moved, up to
-    /// `count`; the rest is the spill's own.
+    /// `count` (the rest is the spill's own), and the region of the first row moved.
     ///
     /// # Errors
     /// An ordering behind a copy or a row the device refuses (torn where the table moved), or a table refusal.
@@ -367,13 +367,13 @@ impl SeatPool {
         device: &mut D,
         seats: &[(usize, usize)],
         count: usize,
-    ) -> Result<usize, D::Error> {
+    ) -> Result<(usize, Option<usize>), D::Error> {
         let cards = self
             .table
             .row_mirrors(seats, count)
             .map_err(table_error::<D>)?;
         if cards.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
         let touched = card_pieces(&*device, &cards);
         device.queue_mut().order_before_block_moves(&touched)?;
@@ -398,7 +398,7 @@ impl SeatPool {
             self.table.free_blocks(),
             self.table.store_held(),
         );
-        Ok(moved)
+        Ok((moved, spilled.first().map(|(row, _)| row.region())))
     }
 
     /// **Starts a spill of up to `count` of a cached prefix's `blocks` that only prefix handles hold**
@@ -456,7 +456,11 @@ impl SeatPool {
                 self.table.store_held(),
             );
         }
-        let coming = self.spill_jobs.spill_the_writes_of(&mut self.table, blocks);
+        let coming = self.spill_jobs.spill_the_writes_of(
+            &mut self.table,
+            blocks,
+            count.saturating_sub(committed),
+        );
         let rest = count.saturating_sub(committed + coming);
         if rest == 0 {
             return Ok(committed + coming);
@@ -1257,9 +1261,11 @@ impl SeatPool {
     /// # Errors
     /// A drain refused, a queue refused, a plan the table refuses, or the backing's refusal.
     pub fn fill_ahead<H: SpillHost>(host: &mut H) -> Result<(), H::Error> {
-        // read without the device first: a pool with no store or a job in flight asks nothing more
+        // read without the device first: a pool with no store or a job in flight asks nothing more (the push-out ledger
+        // forgets its settled askers first, whatever the fill does)
         {
             let pool = host.pool_mut();
+            pool.forget_settled_push_outs();
             if !pool.table.has_store() || pool.spill_jobs.moving() || pool.table.store_held() == 0 {
                 return Ok(());
             }
@@ -1305,9 +1311,13 @@ impl SeatPool {
             seats.sort_by_key(|&seat| Some(seat) == tiered);
             (base, seats)
         };
+        // **a seat pushed out for another promised seat fills back only once that seat's promise ends**
+        // ([`SeatPool::push_out_idle_seats`]): its fill would take the room the push-out made
         let seats: Vec<usize> = promised
             .into_iter()
-            .filter(|&region| !holds_region(host, region))
+            .filter(|&region| {
+                !holds_region(host, region) && !host.pool_mut().pushed_for_a_standing_seat(region)
+            })
             .collect();
         // **the fill backs the extents its promised seats' store blocks need, from the budget's free
         // bytes past every record the promised seats still want, their rings too** (whole extents
@@ -1366,6 +1376,85 @@ impl SeatPool {
         };
         if let Some(short) = short {
             let _ = back_kv_past_records(host, short, true)?;
+            // **what the backing leaves short, idle seats give** (vLLM 0.34 hands a cached block no request holds to a
+            // live request before it is degraded): pushed out by one job for the promised seats whose stored blocks are
+            // all they lack, each writing no more than a keep tail (a decode's quantum: a prompt still to write supplies
+            // its own floor, and a block its fill took is one its next pass spills again), filled at a later settle.
+            // **Each asks no more than its fill could take once the push-out landed** (the review of 44aab14f8, its
+            // Medium 3): the card's free blocks and those the push-out frees, past the high mark (`base`), the card side
+            // of the promises (`fill_keeps`) and what the seats asked before it, the fill's own rule; asked whole, every
+            // settle pushed every idle seat down to its last block for room the fill never takes
+            let candidates: Vec<usize> = {
+                let pool = host.pool_mut();
+                let mut candidates = Vec::new();
+                for &region in &seats {
+                    let seat = pool.lanes.seat_of(region);
+                    if !candidates.contains(&seat) {
+                        candidates.push(seat);
+                    }
+                }
+                candidates
+            };
+            let reach = Self::pushable_blocks(host, &candidates)?;
+            let (askers, asking) = {
+                let (pool, device) = host.spill_parts();
+                let keep = device.constants().keep_tail_blocks();
+                let store_from = pool.table.store_base();
+                let reach = pool
+                    .table
+                    .free_blocks()
+                    .saturating_add(pool.landing_blocks())
+                    .saturating_add(reach)
+                    .saturating_sub(base);
+                let mut askers = Vec::new();
+                let mut asking = 0_usize;
+                for &region in &seats {
+                    let held = pool.table.held(region).map_err(table_error::<H>)?;
+                    let writes = pool
+                        .table
+                        .promised(region)
+                        .unwrap_or(0)
+                        .saturating_sub(held);
+                    if writes > keep {
+                        continue;
+                    }
+                    let stored = pool
+                        .table
+                        .region_blocks(region, held)
+                        .map_err(table_error::<H>)?
+                        .iter()
+                        .filter(|&&block| block as usize >= store_from)
+                        .count();
+                    let room = reach
+                        .saturating_sub(pool.table.fill_keeps(region))
+                        .saturating_sub(asking);
+                    let stored = stored.min(room);
+                    let seat = pool.lanes.seat_of(region);
+                    if stored > 0 && !askers.contains(&seat) {
+                        askers.push(seat);
+                    }
+                    asking += stored;
+                }
+                (askers, asking)
+            };
+            let still = {
+                let pool = host.pool_mut();
+                base.saturating_add(pool.table.promised_card_unmapped())
+                    .saturating_add(asking)
+                    .saturating_sub(pool.table.free_blocks())
+            };
+            // (not over a store with deep slots behind it: its free slots are the rises' and the exchange's, which
+            // already take an idle seat's blocks for a promised seat's, `exchange_for_rise`)
+            let deep = host.pool_mut().table.deep_slots() > 0;
+            // **the fill starts at a later settle, once the push-out landed** (the review of 44aab14f8, its Medium 4): a
+            // job in flight asks nothing more, and the push-out's room is what the fill takes
+            if asking > 0
+                && still > 0
+                && !deep
+                && Self::push_out_idle_seats(host, &askers, still, false)? > 0
+            {
+                return Ok(());
+            }
         }
         let (pool, mut device) = host.spill_parts();
         let free = pool.table.free_blocks().saturating_sub(base);

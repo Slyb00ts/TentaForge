@@ -62,6 +62,9 @@ pub enum SpillCause {
     /// (`start_write_through`): it lands as copies beside the card blocks and frees nothing; the room
     /// road commits a landed copy with no copy of its own (`start_prefix_spill`).
     WriteThrough,
+    /// **Idle seats' blocks pushed out for a promised seat's room** (`push_out_idle_seats`): a fill-back short of card
+    /// blocks, or a record a device maps for the promised seat.
+    PushOut,
 }
 
 impl SpillCause {
@@ -80,6 +83,7 @@ impl SpillCause {
             Self::Exchange => "exchange",
             Self::Write => "write",
             Self::WriteThrough => "write-through",
+            Self::PushOut => "push-out",
         }
     }
 
@@ -376,19 +380,38 @@ impl SpillJobs {
     /// while their copies are on their way; the review of 2f32b6b5a, its Medium 1): of each write-through job, only the
     /// moves whose card block is among `blocks` and still has that copy live are split off
     /// ([`tenta_cache::BlockTable::split_mirror`]) and made the job's plans, which commit at its landing as a spill and are
-    /// ABI 62's `leaving` until then; its other copies ride the job and land as copies. Answers the card blocks the asked
-    /// plans' commits would free (the table's [`tenta_cache::BlockTable::held_by_spill`]).
-    pub fn spill_the_writes_of(&mut self, table: &mut KvTable, blocks: &[u32]) -> usize {
+    /// ABI 62's `leaving` until then; its other copies ride the job and land as copies. **A job made a prefix spill by an
+    /// earlier ask** splits the asked copies off those riding it the same way, so another handle's spill takes its share
+    /// of them (they are copies in flight, which [`tenta_cache::BlockTable::plan_handle_spill`] passes over). Answers the
+    /// card blocks the asked plans' commits would free (the table's [`tenta_cache::BlockTable::held_by_spill`]), **at
+    /// most `count` copies split** (the room asked): the asked copies past it ride their jobs and land as copies.
+    pub fn spill_the_writes_of(
+        &mut self,
+        table: &mut KvTable,
+        blocks: &[u32],
+        count: usize,
+    ) -> usize {
         let mut leaving = 0;
+        let mut split = 0_usize;
         for job in &mut self.jobs {
-            if job.cause != SpillCause::WriteThrough {
-                continue;
+            if split >= count {
+                break;
             }
-            let asked: Vec<PlannedSpill> = job
-                .plans
-                .iter_mut()
-                .filter_map(|plan| table.split_mirror(plan, blocks))
-                .collect();
+            let riding = match job.cause {
+                SpillCause::WriteThrough => &mut job.plans,
+                SpillCause::Prefix => &mut job.mirrors,
+                _ => continue,
+            };
+            let mut asked: Vec<PlannedSpill> = Vec::new();
+            for plan in riding.iter_mut() {
+                if split >= count {
+                    break;
+                }
+                if let Some(one) = table.split_mirror(plan, blocks, count - split) {
+                    split += one.moves().len();
+                    asked.push(one);
+                }
+            }
             if asked.is_empty() {
                 continue;
             }
@@ -396,9 +419,13 @@ impl SpillJobs {
                 .iter()
                 .map(|plan| table.held_by_spill(plan))
                 .sum::<usize>();
-            let rest = std::mem::replace(&mut job.plans, asked);
-            job.mirrors.extend(rest);
-            job.cause = SpillCause::Prefix;
+            if job.cause == SpillCause::WriteThrough {
+                let rest = std::mem::replace(&mut job.plans, asked);
+                job.mirrors.extend(rest);
+                job.cause = SpillCause::Prefix;
+            } else {
+                job.plans.extend(asked);
+            }
         }
         leaving
     }

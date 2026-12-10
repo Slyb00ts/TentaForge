@@ -11735,22 +11735,30 @@ fn served_file_targets(arguments: &Arguments) -> Vec<tenta_serving::dflash::Draf
     }
 }
 
-/// **Whether a pinned drafter may attach to the served model**: speculation and the drafter on, and, for one served file
-/// whose header reads, a catalogue entry that drafts for it under this composition's preference
-/// ([`serving_preference`]); a server of several models or a file whose header does not read is answered yes. A start
-/// whose drafter can never attach (Gemma 4 on an NVIDIA tensor group) then plans as `--drafter off` does.
+/// **Whether a pinned drafter whose context a snapshot carries may attach to the served model**: speculation and the
+/// drafter on, and, for one served file whose header reads, a catalogue entry that drafts for it under this composition's
+/// preference ([`serving_preference`]) other than Gemma 4's DFlash drafter (a dense model keeps no snapshot, and that
+/// drafter's context starts where a hit leaves its seat); a server of several models or a file whose header does not
+/// read is answered yes. A start whose drafter can never attach then plans as `--drafter off` does, and a start of Gemma
+/// 4's drafter keeps a group's wide prompt pass.
 fn a_drafter_may_attach(arguments: &Arguments) -> bool {
     if !(arguments.speculation && arguments.drafter) {
         return false;
     }
     match served_file_targets(arguments).as_slice() {
-        [target] => plugin_session::a_drafter_is_catalogued(
+        [target] => plugin_session::catalogued_drafter(
             target,
             arguments.drafter_id,
             serving_preference(arguments),
-        ),
+        )
+        .is_some_and(|id| id != tenta_serving::dflash::SERVING_GEMMA4_DFLASH),
         _ => true,
     }
+}
+
+/// **Whether the served model is an in-process tensor group** (`--span tensor` over several cards, no member).
+fn in_process_tensor_group(arguments: &Arguments) -> bool {
+    arguments.tensor_span && arguments.member.is_none() && arguments.devices.len() > 1
 }
 
 /// **The drafters a request-answering command prefers for its served file**, best first; `None` for a command that
@@ -11761,7 +11769,7 @@ fn serving_preference(arguments: &Arguments) -> Option<&'static [&'static str]> 
         backend::serving_drafters(
             arguments.backend,
             &served_file_targets(arguments),
-            !spans_cards(arguments),
+            !spans_cards(arguments) || in_process_tensor_group(arguments),
         )
     })
 }
@@ -21496,8 +21504,7 @@ fn precision_of(
         // **The plan every load of this process asks for** (ABI 22 group 24, ADR-0050): what the
         // backend computes is its own answer, printed at each load (`tenta precision_plan`) and after
         // it (`tenta precision_effective`), never read from its state.
-        let tensor_group =
-            arguments.tensor_span && arguments.member.is_none() && arguments.devices.len() > 1;
+        let tensor_group = in_process_tensor_group(arguments);
         // **The wider exact pass a composition names, and the rule that named it** (printed as `pass_rule=`):
         // the first rule that answers wins, in this order.
         let (wide_pass, pass_rule) = if let Some(rows) = backend::wide_exact_pass(

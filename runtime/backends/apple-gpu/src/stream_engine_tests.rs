@@ -1,0 +1,858 @@
+// =============================================================================
+// File: stream_engine_tests.rs
+// Description: Qwen4-35B-A3B's MLX release on the Metal Stream program (TF-P02-140 phase 3, slice 5): the release landed
+//              as a load lands it, its greedy tokens against the CPU oracle's teacher-forced logits, a decode row's bits
+//              alone and in a batch of seats, and a short continuation decoded to text.
+// Example: cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib stream_engine -- --ignored
+// =============================================================================
+
+//! **What is held.** The release is read through the release door (`tenta_model_formats::read_release`), its resident
+//! metadata is the serving crate's (`qwen4exp_resident`), and its sources land through the program's own landing
+//! (`StreamWeights`, the bytes a load's weights writes carry) into the arena the engine reads; the vector arena is the
+//! landed constants. The host's side rows are the serving crate's (`side_rows_of_document` over the release's bytes),
+//! staged before each pass as group 50 stages them. The oracle is `tenta_reference::qwen4_exp::teacher_forced` over the
+//! release's safetensors (its n-gram table read a row at a time from the same bytes), teacher-forced on the engine's
+//! own tokens: each greedy pick is the oracle's argmax at that position.
+
+use super::*;
+use crate::engine::ArenaView;
+use crate::hybrid::HybridEngine;
+use crate::placement::{CacheKind, SeatPlan};
+use crate::platform::Pick;
+use std::sync::Arc;
+use tenta_execution_artifact::BindingSchemaExpectation;
+use tenta_reference::qwen4_exp::{
+    Experts, Qwen4ExpConfig, Qwen4ExpError, Qwen4ExpStore, RowFetch, TableValues, teacher_forced,
+};
+use tenta_reference::safetensors::ReferenceSafetensors;
+
+/// The MLX release under the test-models directory.
+const RELEASE: &str = "mlx/Qwen4-35B-A3B-oQ4e-mtp";
+
+/// The window each seat is cut for.
+const SEAT_WINDOW: usize = 1_024;
+
+/// The decode steps after each prompt.
+const DECODES: usize = 8;
+
+/// The prompt pass's width: the prompt runs as a pass of 32 rows (the prefill product) and a shorter one.
+const PROMPT_PASS: usize = 32;
+
+/// The prompt: a sentence to continue.
+const TEXT: &str = "The three primary colours of light are red, green and blue. A screen makes every colour it shows \
+                    from small dots of these three, each lit at its own strength. When all three are mixed at full \
+                    strength, the light the eye sees is";
+
+/// **The release's bytes, shared** by the engine's side rows and the oracle's table reads.
+#[derive(Clone)]
+struct Shared(Arc<tenta_model_formats::ReleaseFiles>);
+
+impl tenta_ngram::PositionalRead for Shared {
+    fn read_exact_at(&self, into: &mut [u8], at: u64) -> std::io::Result<()> {
+        self.0.read_exact_at(into, at)
+    }
+}
+
+/// **The oracle's n-gram rows read one at a time** from the release's table tensor (its parts laid back to back, then
+/// decoded by the table's row encoding).
+struct TableRowsOf {
+    files: Shared,
+    parts: Vec<(u64, usize)>,
+    encoding: tenta_ngram::RowEncoding,
+    width: usize,
+}
+
+impl RowFetch for TableRowsOf {
+    fn row(&self, row: u64) -> Result<Vec<f32>, Qwen4ExpError> {
+        let mut bytes = Vec::new();
+        for &(zero, stride) in &self.parts {
+            let mut part = vec![0_u8; stride];
+            tenta_ngram::PositionalRead::read_exact_at(
+                &self.files,
+                &mut part,
+                zero + row * stride as u64,
+            )
+            .map_err(|error| Qwen4ExpError::Config(format!("a table row: {error}")))?;
+            bytes.extend(part);
+        }
+        let mut values = vec![0.0_f32; self.width];
+        self.encoding
+            .decode(&bytes, &mut values)
+            .map_err(|error| Qwen4ExpError::Config(format!("a table row: {error}")))?;
+        Ok(values)
+    }
+}
+
+/// **The release as the oracle's store**: every tensor the reader's, the n-gram table fetched a row at a time.
+struct ReleaseStore {
+    file: ReferenceSafetensors,
+    table: Arc<TableRowsOf>,
+}
+
+impl ReleaseStore {
+    /// The release's name of an oracle's tensor: the MLX release keeps the text model under `language_model.`.
+    fn named(&self, name: &str) -> String {
+        let own = format!("language_model.{name}");
+        if Qwen4ExpStore::has(&self.file, &own) {
+            own
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// **A stack of experts' MLX affine weights `[experts, rows, columns]`** as `f32`: the stack's rows dequantized as
+    /// one matrix of `experts · rows` rows (the codes, scales and biases are row-major either way).
+    fn stack(&self, name: &str, rows: usize, columns: usize) -> Result<Vec<f32>, Qwen4ExpError> {
+        let failed = |error: String| Qwen4ExpError::Config(format!("`{name}`: {error}"));
+        let base = name.strip_suffix(".weight").unwrap_or(name);
+        let words = self.file.tensor(name).map_err(|e| failed(e.to_string()))?;
+        let [experts, stored_rows, word_columns] = words.shape[..] else {
+            return Err(failed(format!("a stack of shape {:?}", words.shape)));
+        };
+        assert_eq!(stored_rows, rows, "{name}'s rows");
+        let scales_name = format!("{base}.scales");
+        let scale_columns = self
+            .file
+            .tensor(&scales_name)
+            .map_err(|e| failed(e.to_string()))?
+            .shape[2];
+        let affine = tenta_reference::mlx::Affine::of_shapes(columns, word_columns, scale_columns)
+            .map_err(|e| failed(e.to_string()))?;
+        let codes: Vec<u32> = self
+            .file
+            .bytes(name)
+            .map_err(|e| failed(e.to_string()))?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        let shape = [experts, rows, scale_columns];
+        let scales = self
+            .file
+            .read(&scales_name, &shape)
+            .map_err(|e| failed(e.to_string()))?;
+        let biases = self
+            .file
+            .read(&format!("{base}.biases"), &shape)
+            .map_err(|e| failed(e.to_string()))?;
+        tenta_reference::mlx::dequantize(&codes, &scales, &biases, affine, experts * rows, columns)
+            .map_err(|e| failed(e.to_string()))
+    }
+}
+
+impl Qwen4ExpStore for ReleaseStore {
+    fn read(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>, Qwen4ExpError> {
+        let named = self.named(name);
+        // A convolution the oracle reads as `[channels, 1, kernel]` is stored `[channels, kernel, 1]`: the same order.
+        if let ([channels, 1, kernel], true) = (shape, name.ends_with("conv1d.weight")) {
+            return Qwen4ExpStore::read(&self.file, &named, &[*channels, *kernel, 1]);
+        }
+        Qwen4ExpStore::read(&self.file, &named, shape)
+    }
+
+    fn experts(
+        &self,
+        prefix: &str,
+        experts: usize,
+        width: usize,
+        hidden: usize,
+    ) -> Result<Experts, Qwen4ExpError> {
+        let stack = self.named(&format!("{prefix}.switch_mlp.gate_proj.weight"));
+        let at = stack.trim_end_matches(".gate_proj.weight").to_owned();
+        let gate = self.stack(&format!("{at}.gate_proj.weight"), width, hidden)?;
+        let up = self.stack(&format!("{at}.up_proj.weight"), width, hidden)?;
+        let down = self.stack(&format!("{at}.down_proj.weight"), hidden, width)?;
+        let one = width * hidden;
+        let mut gate_up = Vec::with_capacity(2 * experts * one);
+        for expert in 0..experts {
+            gate_up.extend_from_slice(&gate[expert * one..(expert + 1) * one]);
+            gate_up.extend_from_slice(&up[expert * one..(expert + 1) * one]);
+        }
+        Ok(Experts::Whole { gate_up, down })
+    }
+
+    fn has(&self, name: &str) -> bool {
+        Qwen4ExpStore::has(&self.file, &self.named(name))
+    }
+
+    fn integers(&self, name: &str, length: usize) -> Result<Vec<i64>, Qwen4ExpError> {
+        Qwen4ExpStore::integers(&self.file, &self.named(name), length)
+    }
+
+    fn table(
+        &self,
+        _prefix: &str,
+        _rows: usize,
+        per_head: usize,
+        _parts: usize,
+    ) -> Result<TableValues, Qwen4ExpError> {
+        assert_eq!(per_head, self.table.width, "the table's row width");
+        Ok(TableValues::Fetched(self.table.clone()))
+    }
+}
+
+/// **The release's tokens as text** (`tiktoken.model`: a base64 token and its rank a line): a crude encoder (the
+/// lowest-ranked pair merged first over each word with its leading space) and the exact decoder.
+struct Tiktoken {
+    ranks: std::collections::HashMap<Vec<u8>, u32>,
+    tokens: std::collections::HashMap<u32, Vec<u8>>,
+}
+
+fn base64(text: &str) -> Vec<u8> {
+    let value = |c: u8| -> u32 {
+        match c {
+            b'A'..=b'Z' => u32::from(c - b'A'),
+            b'a'..=b'z' => u32::from(c - b'a') + 26,
+            b'0'..=b'9' => u32::from(c - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    let digits: Vec<u8> = text.bytes().filter(|c| *c != b'=').collect();
+    let mut out = Vec::new();
+    for chunk in digits.chunks(4) {
+        let mut word = 0_u32;
+        for (i, c) in chunk.iter().enumerate() {
+            word |= value(*c) << (18 - 6 * i);
+        }
+        let bytes = word.to_be_bytes();
+        out.extend_from_slice(&bytes[1..chunk.len()]);
+    }
+    out
+}
+
+impl Tiktoken {
+    fn read(directory: &std::path::Path) -> Option<Self> {
+        let text = std::fs::read_to_string(directory.join("tiktoken.model")).ok()?;
+        let mut ranks = std::collections::HashMap::new();
+        let mut tokens = std::collections::HashMap::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(token), Some(rank)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let (bytes, rank) = (base64(token), rank.parse::<u32>().ok()?);
+            ranks.insert(bytes.clone(), rank);
+            tokens.insert(rank, bytes);
+        }
+        Some(Self { ranks, tokens })
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        let mut words: Vec<Vec<u8>> = Vec::new();
+        for (index, word) in text.split(' ').enumerate() {
+            let mut bytes = if index == 0 { Vec::new() } else { vec![b' '] };
+            bytes.extend_from_slice(word.as_bytes());
+            if !bytes.is_empty() {
+                words.push(bytes);
+            }
+        }
+        let mut ids = Vec::new();
+        for word in words {
+            let mut parts: Vec<Vec<u8>> = word.iter().map(|byte| vec![*byte]).collect();
+            loop {
+                let best = parts
+                    .windows(2)
+                    .enumerate()
+                    .filter_map(|(at, pair)| {
+                        let joined = [pair[0].as_slice(), pair[1].as_slice()].concat();
+                        self.ranks.get(&joined).map(|rank| (*rank, at))
+                    })
+                    .min();
+                let Some((_, at)) = best else { break };
+                let next = parts.remove(at + 1);
+                parts[at].extend(next);
+            }
+            ids.extend(parts.iter().map(|part| self.ranks[part]));
+        }
+        ids
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        let bytes: Vec<u8> = ids
+            .iter()
+            .flat_map(|id| self.tokens.get(id).cloned().unwrap_or_default())
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// The index of the largest value, the lowest among equals, never a NaN.
+fn argmax(row: &[f32]) -> usize {
+    let mut best = 0;
+    for (index, value) in row.iter().enumerate() {
+        if *value > row[best] {
+            best = index;
+        }
+    }
+    best
+}
+
+/// **The landed release**: its metadata, the engine's arena and constants, the side rows' document and the bytes.
+struct Landed {
+    metadata: tenta_execution_artifact::ResidentMetadata,
+    arena: MetalBuffer,
+    constants: Vec<u8>,
+    document: tenta_model_formats::GgufDocument,
+    files: Shared,
+}
+
+fn land(device: &MetalDevice, directory: &std::path::Path) -> Landed {
+    let started = std::time::Instant::now();
+    let (document, files) = tenta_model_formats::read_release(directory).expect("the release");
+    let files = Shared(Arc::new(files));
+    let schema = tenta_serving::ManifestProducer::stream_decoder_binding_schema().expect("schema");
+    let binding = BindingSchemaExpectation {
+        id: schema.id().as_str().to_owned(),
+        version: schema.version().get(),
+        hash: schema.canonical_hash().clone(),
+    };
+    let metadata = tenta_serving::qwen4exp_artifact::qwen4exp_resident(&document, &binding)
+        .expect("the resident metadata")
+        .metadata;
+    let program = crate::stream_program::stream_program_plan(&metadata).expect("the plan");
+    let bytes = usize::try_from(program.weights_bytes().expect("bytes")).expect("a usize");
+    let vectors_at = usize::try_from(program.vectors_at()).expect("a usize");
+    let mut weights =
+        crate::stream_program::StreamWeights::new(&program, &metadata, vec![0_u8; bytes])
+            .expect("the program's arena");
+    const PIECE: u64 = 64 << 20;
+    let mut sources: Vec<_> = metadata
+        .sources
+        .iter()
+        .filter(|source| source.destination_span == 0 && source.destination_length > 0)
+        .collect();
+    sources.sort_by_key(|source| source.destination_offset);
+    for source in sources {
+        let mut first = 0_u64;
+        while first < source.source_byte_length {
+            let length = PIECE.min(source.source_byte_length - first);
+            let mut piece = vec![0_u8; length as usize];
+            files
+                .0
+                .read_exact_at(&mut piece, source.source_byte_offset + first)
+                .expect("the release's bytes");
+            weights
+                .land(source.destination_offset + first, &piece)
+                .unwrap_or_else(|refusal| panic!("{}: {refusal:?}", source.name));
+            first += length;
+        }
+    }
+    assert!(weights.whole(), "every destination landed");
+    let host = weights.into_arena().expect("the arena");
+    let arena = filled(device, &host[..vectors_at]);
+    let constants = host[vectors_at..].to_vec();
+    drop(host);
+    eprintln!(
+        "landed {} bytes of planes and {} of vectors in {:.1} s",
+        vectors_at,
+        constants.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Landed {
+        metadata,
+        arena,
+        constants,
+        document,
+        files,
+    }
+}
+
+/// **One pass's side rows staged** on the engine from the host's records (group 50's road), committed after the pass.
+fn staged(
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    engine: &mut HybridEngine,
+    keys: &[tenta_device::plugin::repr::SideRowKey],
+) -> tenta_pool_runtime::side_rows::PendingHistories {
+    let staged = side.stage(keys).expect("the side rows");
+    engine.stage_side_rows(staged.rows).expect("staged");
+    staged.histories
+}
+
+fn key(seat: usize, token: u32, position: usize) -> tenta_device::plugin::repr::SideRowKey {
+    tenta_device::plugin::repr::SideRowKey {
+        slot: seat as u32,
+        token,
+        position: position as u64,
+    }
+}
+
+/// **Qwen4-35B-A3B on the Metal Stream program answers the oracle's greedy tokens, a decode row's bits alone and in a
+/// batch of seats, and a coherent continuation.**
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+#[allow(clippy::too_many_lines)]
+fn qwen4_35b_a3b_answers_the_oracles_tokens_on_the_stream_program() {
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let prompt = tokenizer.encode(TEXT);
+    assert!(prompt.len() > PROMPT_PASS, "{} prompt tokens", prompt.len());
+    let landed = land(device, &directory);
+    let vocabulary = landed.metadata.shape.vocabulary;
+    let before_the_engine = device.device_allocated_bytes();
+    let mut engine = HybridEngine::new(
+        device,
+        &landed.metadata,
+        &landed.constants,
+        0,
+        SeatPlan {
+            seats: 3,
+            window: SEAT_WINDOW,
+            pool_blocks: 3 * SEAT_WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            cache: CacheKind::Half,
+            budget: None,
+            account_cap: 0,
+            owner: 0,
+        },
+        None,
+    )
+    .expect("the engine");
+    // **the pass scratch as a load cuts it, against the working set's price** (passes of the load's prompt pass over
+    // the window): the engine's kept scratch is the priced part, page for page, and no pass grows it
+    let chunk = crate::placement::METAL_PROMPT_PASS;
+    engine.cut_pass_scratch(device, chunk).expect("the cut");
+    let program = crate::stream_program::stream_program_plan(&landed.metadata).expect("the plan");
+    let shape = crate::placement::shape_repr(&landed.metadata.shape);
+    let page = crate::ffi::page_bytes() as u64;
+    let held = crate::stream_program::stream_held(
+        &program,
+        shape.rotary_dim as usize,
+        chunk,
+        SEAT_WINDOW as u64,
+    )
+    .expect("the held figures");
+    let priced = crate::placement::stream_working_set(
+        crate::placement::PoolMode::OneBudget,
+        &shape,
+        3,
+        SEAT_WINDOW as u64,
+        chunk,
+        page,
+        &held,
+    )
+    .expect("the priced working set");
+    assert_eq!(
+        engine.pass_scratch_bytes() as u64,
+        priced.pass_scratch_bytes,
+        "the cut is the price"
+    );
+    // what the engine holds outside its pool's caches and seats' states (records of `P` under one budget), against the
+    // priced parts: the pass scratch, and the code (the vector arena, the block table, the pick buffers)
+    let held_without_the_pool =
+        (device.device_allocated_bytes() - before_the_engine) as u64 - engine.cache_bytes();
+    let parts = priced.pass_scratch_bytes + priced.code_bytes;
+    eprintln!(
+        "stream vram_parts (engine test, not served): pass_scratch={} code={} parts={parts} \
+         held_without_the_pool={held_without_the_pool} gap={}",
+        priced.pass_scratch_bytes,
+        priced.code_bytes,
+        i128::from(held_without_the_pool) - i128::from(parts)
+    );
+    let gap = i128::from(held_without_the_pool) - i128::from(parts);
+    assert!(
+        gap.unsigned_abs() <= u128::from(priced.allocations * page),
+        "a gap of {gap} bytes past a page a part"
+    );
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let mut seats = Vec::new();
+    for _ in 0..3 {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, prompt.len() + DECODES + 4)
+            .expect("the promise");
+        seats.push(seat);
+    }
+    let (a, b, c) = (seats[0], seats[1], seats[2]);
+    // seat a: the prompt in passes of PROMPT_PASS, then DECODES greedy steps, each its own pass
+    let started = std::time::Instant::now();
+    let mut held = 0_usize;
+    let mut answers = None;
+    for pass in prompt.chunks(PROMPT_PASS) {
+        let keys: Vec<_> = pass
+            .iter()
+            .enumerate()
+            .map(|(offset, token)| key(a, *token, held + offset))
+            .collect();
+        let histories = staged(&mut side, &mut engine, &keys);
+        answers = Some(
+            engine
+                .step_from(device, &arena, a, held, pass, pass.len(), Pick::Logits)
+                .expect("a prompt pass"),
+        );
+        side.commit(histories);
+        held += pass.len();
+    }
+    let prompt_seconds = started.elapsed().as_secs_f64();
+    let first_row = answers.expect("answers").rows;
+    assert_eq!(first_row.len(), vocabulary);
+    assert!(
+        first_row.iter().all(|value| value.is_finite()),
+        "finite logits"
+    );
+    let mut generated = vec![argmax(&first_row) as u32];
+    let mut engine_rows = vec![first_row];
+    let started = std::time::Instant::now();
+    for _ in 1..DECODES {
+        let token = *generated.last().expect("a token");
+        let histories = staged(&mut side, &mut engine, &[key(a, token, held)]);
+        let answer = engine
+            .step_batch(device, &arena, &[(a, held, token)], &[Pick::Logits])
+            .expect("a decode step");
+        side.commit(histories);
+        held += 1;
+        generated.push(argmax(&answer.rows) as u32);
+        engine_rows.push(answer.rows);
+    }
+    let decode_seconds = started.elapsed().as_secs_f64();
+    // **the roads the program does not run answer their misses, and a refused pass moves no seat**: no seat or prefix
+    // image (its QSA index lanes are not carried), a park that gives nothing, and a verify refused before it encodes
+    // leaves seat a where it stood (the next steps below read it there)
+    assert!(
+        matches!(engine.transfer_shape(), Err(crate::refusal::AppleRefusal::NotComputed(reason))
+            if reason == crate::hybrid::stream::STREAM_IMAGES_NOT_CARRIED),
+        "no transfer shape"
+    );
+    assert!(
+        engine.park_state(a, held).expect("a park").is_none(),
+        "a park is a miss"
+    );
+    let last = *generated.last().expect("a token");
+    assert!(
+        engine
+            .verify_batch(
+                device,
+                &arena,
+                &[(a, held, &[last, last][..])],
+                &[Pick::Logits, Pick::Logits]
+            )
+            .is_err(),
+        "a verify is refused"
+    );
+    assert_eq!(
+        engine.seat_figures(a).expect("figures").held_positions,
+        held as u64
+    );
+    assert!(!engine.verify_pending(a));
+    let text = tokenizer.decode(&generated);
+    eprintln!(
+        "prompt {} tokens in {prompt_seconds:.2} s ({:.1} tokens/s, diagnostic), {} decode steps in {decode_seconds:.2} \
+         s ({:.1} tokens/s, diagnostic)\nprompt: {TEXT:?}\ngreedy: {generated:?}\ntext: {text:?}",
+        prompt.len(),
+        prompt.len() as f64 / prompt_seconds,
+        DECODES - 1,
+        (DECODES - 1) as f64 / decode_seconds,
+    );
+    // **A decode row alone and in a batch**: seats b and c take the prompt alone (the same passes as a), then c's
+    // first decode row runs alone and b's beside another seat's row; the two rows' bits are equal.
+    for &seat in &[b, c] {
+        let mut at = 0_usize;
+        for pass in prompt.chunks(PROMPT_PASS) {
+            let keys: Vec<_> = pass
+                .iter()
+                .enumerate()
+                .map(|(offset, token)| key(seat, *token, at + offset))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            engine
+                .step_from(device, &arena, seat, at, pass, pass.len(), Pick::Logits)
+                .expect("a prompt pass");
+            side.commit(histories);
+            at += pass.len();
+        }
+    }
+    let token = generated[0];
+    let at = prompt.len();
+    let histories = staged(&mut side, &mut engine, &[key(c, token, at)]);
+    let alone = engine
+        .step_batch(device, &arena, &[(c, at, token)], &[Pick::Logits])
+        .expect("c alone")
+        .rows;
+    side.commit(histories);
+    let histories = staged(
+        &mut side,
+        &mut engine,
+        &[key(a, generated[DECODES - 1], held), key(b, token, at)],
+    );
+    let batch = engine
+        .step_batch(
+            device,
+            &arena,
+            &[(a, held, generated[DECODES - 1]), (b, at, token)],
+            &[Pick::Logits, Pick::Logits],
+        )
+        .expect("a and b in one pass")
+        .rows;
+    side.commit(histories);
+    assert_eq!(
+        engine.pass_scratch_bytes() as u64,
+        priced.pass_scratch_bytes,
+        "no pass grew the scratch"
+    );
+    let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    assert_eq!(batch.len(), 2 * vocabulary);
+    assert_eq!(
+        bits(&alone),
+        bits(&batch[vocabulary..]),
+        "a decode row's bits alone and in a batch"
+    );
+    assert_eq!(
+        bits(&alone),
+        bits(&engine_rows[1]),
+        "seat c's first decode row and seat a's"
+    );
+    // **The oracle**, teacher-forced on the engine's own tokens
+    let store = release_store(&landed, &directory);
+    let config = Qwen4ExpConfig::from_json(store.file.config()).expect("the configuration");
+    let mut sequence = prompt.clone();
+    sequence.extend_from_slice(&generated[..DECODES - 1]);
+    let started = std::time::Instant::now();
+    let oracle = teacher_forced(&config, &store, &[sequence], &mut |layer| {
+        eprintln!(
+            "oracle layer {layer} at {:.0} s",
+            started.elapsed().as_secs_f64()
+        );
+    })
+    .expect("the oracle")
+    .remove(0);
+    // **The rule**: every pick is the oracle's argmax, or a near tie of it: the oracle's own margin between its pick
+    // and the engine's is within twice the row's largest logit difference. A routed model's rows move by a router's near
+    // tie (an expert of the eight swapped where the oracle's two candidates are within the rounding: layer 2 of the
+    // 49-token prompt's row 36, `qwen4_35b_a3b_stream_follows_the_oracle_layer_by_layer`), so its logits are held to a
+    // bound and its picks to the margin, as AMD's teacher-forced check holds its card (KL and top-1).
+    let log_softmax = |row: &[f32]| -> Vec<f64> {
+        let peak = row
+            .iter()
+            .fold(f64::NEG_INFINITY, |peak, value| peak.max(f64::from(*value)));
+        let sum: f64 = row
+            .iter()
+            .map(|value| (f64::from(*value) - peak).exp())
+            .sum();
+        row.iter()
+            .map(|value| f64::from(*value) - peak - sum.ln())
+            .collect()
+    };
+    let (mut agree, mut kl_sum) = (0, 0.0_f64);
+    for (step, (row, picked)) in engine_rows.iter().zip(&generated).enumerate() {
+        let want = &oracle[prompt.len() - 1 + step];
+        let peak = want
+            .iter()
+            .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+        let worst = row
+            .iter()
+            .zip(want)
+            .fold(0.0_f32, |worst, (got, want)| worst.max((got - want).abs()));
+        let oracle_pick = argmax(want);
+        let margin = want[oracle_pick] - want[*picked as usize];
+        let (own, theirs) = (log_softmax(row), log_softmax(want));
+        let kl: f64 = theirs
+            .iter()
+            .zip(&own)
+            .map(|(o, c)| o.exp() * (o - c))
+            .sum();
+        kl_sum += kl;
+        eprintln!(
+            "step {step}: engine {picked} oracle {oracle_pick} (the oracle's margin over the engine's pick {margin:.4}), \
+             worst |d| {worst:.4} of peak {peak:.2}, KL {kl:.5}"
+        );
+        if oracle_pick as u32 == *picked {
+            agree += 1;
+        } else {
+            assert!(
+                margin <= 2.0 * worst,
+                "step {step}: the engine's pick {picked} is no near tie of the oracle's {oracle_pick}"
+            );
+        }
+    }
+    let mean_kl = kl_sum / DECODES as f64;
+    eprintln!("{agree} of {DECODES} picks the oracle's, mean KL {mean_kl:.5}");
+    assert_eq!(
+        generated[0],
+        argmax(&oracle[prompt.len() - 1]) as u32,
+        "the first token is the oracle's"
+    );
+    assert!(
+        agree + 1 >= DECODES,
+        "at most one near tie in {DECODES} picks"
+    );
+    assert!(mean_kl < 0.05, "mean KL {mean_kl}");
+}
+
+/// **The oracle's store over the landed release** (the test's two checks share it).
+fn release_store(landed: &Landed, directory: &std::path::Path) -> ReleaseStore {
+    let block = landed.metadata.routed_stream.as_ref().expect("the block");
+    let table = block.table_tensor().expect("the table tensor").clone();
+    let width = block.stream.table_width;
+    ReleaseStore {
+        file: ReferenceSafetensors::open(directory).expect("the safetensors"),
+        table: Arc::new(TableRowsOf {
+            files: landed.files.clone(),
+            parts: table.parts(width).expect("the table's parts"),
+            encoding: table.encoding,
+            width,
+        }),
+    }
+}
+
+/// **The engine's stream against the oracle's, layer by layer and pass by pass** (a diagnostic for a pass that answers
+/// other tokens): the prompt run on a fresh seat in passes of each width, the last pass stopped before layer `L`, its
+/// rows' stream against `teacher_forced_streams` after `L` layers.
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_stream_follows_the_oracle_layer_by_layer() {
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let prompt = tokenizer.encode(TEXT);
+    let landed = land(device, &directory);
+    let runs: [(usize, usize); 3] = [(3, prompt.len()), (40, prompt.len()), (40, PROMPT_PASS)];
+    let mut engine = HybridEngine::new(
+        device,
+        &landed.metadata,
+        &landed.constants,
+        0,
+        SeatPlan {
+            seats: runs.len(),
+            window: 256,
+            pool_blocks: runs.len() * 256 / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            cache: CacheKind::Half,
+            budget: None,
+            account_cap: 0,
+            owner: 0,
+        },
+        None,
+    )
+    .expect("the engine");
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let store = release_store(&landed, &directory);
+    let config = Qwen4ExpConfig::from_json(store.file.config()).expect("the configuration");
+    let width = config.stream_width();
+    let mut oracle: std::collections::HashMap<usize, Vec<Vec<f32>>> =
+        std::collections::HashMap::new();
+    let routes = tenta_reference::qwen4_exp::teacher_forced_runs(
+        &config,
+        &store,
+        std::slice::from_ref(&prompt),
+        &[config.expert_activations],
+        &mut |_| {},
+    )
+    .expect("the oracle's routes")
+    .remove(0)
+    .routes;
+    let top_k = config.top_k;
+    for &(cut, chunk) in &runs {
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, prompt.len() + 4)
+            .expect("the promise");
+        let mut held = 0;
+        let mut last = 0;
+        for pass in prompt.chunks(chunk) {
+            let final_pass = held + pass.len() == prompt.len();
+            engine.cut_stream_before(final_pass.then_some(cut));
+            let keys: Vec<_> = pass
+                .iter()
+                .enumerate()
+                .map(|(at, token)| key(seat, *token, held + at))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            engine
+                .step_from(device, &arena, seat, held, pass, pass.len(), Pick::Logits)
+                .expect("a pass");
+            side.commit(histories);
+            last = held;
+            held += pass.len();
+        }
+        engine.cut_stream_before(None);
+        let rows = prompt.len() - last;
+        let got = engine.last_stream(rows, width);
+        let want = oracle.entry(cut).or_insert_with(|| {
+            tenta_reference::qwen4_exp::teacher_forced_streams(
+                &config,
+                &store,
+                std::slice::from_ref(&prompt),
+                cut,
+                &mut |_| {},
+            )
+            .expect("the oracle")
+            .remove(0)
+        });
+        let chosen = engine.last_routes(rows * top_k);
+        for row in 0..rows {
+            let mut own: Vec<u32> = chosen[row * top_k..(row + 1) * top_k].to_vec();
+            own.sort_unstable();
+            let want = &routes[cut - 1][last + row];
+            if &own != want {
+                eprintln!(
+                    "  layer {} row {}: engine routes {own:?}, the oracle's {want:?}",
+                    cut - 1,
+                    last + row
+                );
+            }
+        }
+        let mut worst_row = (0.0_f32, 0, 0.0_f32);
+        for row in 0..rows {
+            let want = &want[last + row];
+            let got = &got[row * width..(row + 1) * width];
+            let peak = want
+                .iter()
+                .fold(0.0_f32, |peak, value| peak.max(value.abs()));
+            let worst = got
+                .iter()
+                .zip(want)
+                .fold(0.0_f32, |worst, (got, want)| worst.max((got - want).abs()));
+            if worst > 0.01 * peak.max(1.0) {
+                eprintln!(
+                    "  before layer {cut}, row {}: worst |d| {worst:.5} of peak {peak:.3}",
+                    last + row
+                );
+            }
+            if worst > worst_row.0 || worst.is_nan() {
+                worst_row = (worst, last + row, peak);
+            }
+        }
+        eprintln!(
+            "passes of {chunk}, before layer {cut}: the last pass's rows {last}..{}: worst |d| {:.5} at row {} of peak {:.3}",
+            prompt.len(),
+            worst_row.0,
+            worst_row.1,
+            worst_row.2
+        );
+    }
+}

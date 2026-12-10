@@ -298,16 +298,26 @@ impl<E: StepEngine> ServedModel<E> {
     /// beside the blocks, taken in the room beside the promises' hold. **Where the budget lacks it the record's room comes
     /// by the pool's own road** (the 3090's 120K first turn after two cached 64K turns, 1,952 s in place against 161 s
     /// with the cache off: the windows found the card held by the seat's own attached prefix): the top extents given back,
-    /// the blocks held in them moved below ([`Self::record_room_beside`]); what that leaves short, the seats' blocks
-    /// spilled below their keep tails, the asker's attached prefix among them, whose written-through blocks are committed
-    /// to their copies with no copy ([`Self::spill_for_records`], `SeatPool::commit_landed_copies`); then the cut again.
-    /// As vLLM 0.34 hands a cached block out before a live request waits, a cached prefix gives way first. Nothing taken
-    /// where it still lacks it or work on the card holds the blocks: the seat's passes read the store in place until a
-    /// later pass of its prompt takes them ([`Self::retake_staging_windows`]), and the line says so once (`name`).
+    /// the blocks held in them moved below ([`Self::record_room_beside`]); what that leaves short, **the idle seats pushed
+    /// out first** (`SeatPool::push_out_idle_seats`, waited for: the 120K after a burst of 32 clients found 1,331 card
+    /// blocks held by eleven idle seats, every lane below its keep tail, 2,763.9 s in place against 161.5 s), then the
+    /// seats' blocks spilled below their keep tails, the asker's attached prefix among them, whose written-through blocks
+    /// are committed to their copies with no copy ([`Self::spill_for_records`], `SeatPool::commit_landed_copies`), each
+    /// followed by the cut again. As vLLM 0.34 hands a cached block out before a live request waits, an idle context and a
+    /// cached prefix give way first. Nothing taken where it still lacks it or work on the card holds the blocks: the seat's
+    /// passes read the store in place until a later pass of its prompt takes them ([`Self::retake_staging_windows`]), and
+    /// the line says so once (`name`). `writes` are the seats of the word asking and the positions they write from, kept
+    /// on the card as the step records' road keeps them; `growth` the card blocks the word's admission promised them past
+    /// what they hold (a run of several chunks passes the keep tails), which no cut gives back.
     ///
     /// # Errors
     /// A device refusal that is not for room, or the road's (a cut refused once the table moved is torn).
-    pub(crate) fn take_staging_windows(&mut self, name: bool) -> NvidiaResult<()> {
+    pub(crate) fn take_staging_windows(
+        &mut self,
+        name: bool,
+        writes: &[(usize, usize)],
+        growth: usize,
+    ) -> NvidiaResult<()> {
         let bytes = self.engine.staging_windows_bytes();
         if bytes == 0 || self.engine.staging_windows_mapped() > 0 {
             return Ok(());
@@ -322,12 +332,25 @@ impl<E: StepEngine> ServedModel<E> {
             let asked = crate::engine::ring_room_asked(bytes, held_ahead, slack);
             // (a table that promises from the card keeps the card blocks its promises still take below any cut: the
             // seat's own rings beside its attached prefix. The spills count them kept, so the cut that follows reaches
-            // the floor the windows need)
+            // the floor the windows need; and the word's admitted growth stays, whatever the keep tails count of it)
             let taken = self.seats.card_taken();
-            let kept = |served: &Self| served.blocks_kept_on_card() + taken;
+            let kept = |served: &Self| {
+                served
+                    .blocks_kept_on_card()
+                    .max(served.seats.held_anywhere().saturating_add(growth))
+                    + taken
+            };
+            let short = |served: &Self| tenta_pool_runtime::budget_free(served.account()) < asked;
             held_back = self.record_room_beside(asked, kept(self))?;
-            if held_back.is_none() && tenta_pool_runtime::budget_free(self.account()) < asked {
-                held_back = self.spill_for_records(asked, &[], taken)?;
+            if held_back.is_none() && short(self) {
+                held_back = self.push_out_for_records(asked, kept(self), writes)?;
+                if held_back.is_none() {
+                    held_back = self.record_room_beside(asked, kept(self))?;
+                }
+            }
+            if held_back.is_none() && short(self) {
+                let beside = kept(self).saturating_sub(self.blocks_kept_on_card());
+                held_back = self.spill_for_records(asked, writes, beside)?;
                 if held_back.is_none() {
                     held_back = self.record_room_beside(asked, kept(self))?;
                 }
@@ -374,17 +397,27 @@ impl<E: StepEngine> ServedModel<E> {
     }
 
     /// **A later pass of a staged prompt takes the windows its reservation could not** (work on the card held the blocks
-    /// then, or the room was short): asked before a prompt pass of a seat still writing a prompt promised past the card.
+    /// then, or the room was short): asked once a prompt word's admissions hold and before its pass, `writes` the word's
+    /// prompt seats and the positions their chunks write from (no spill moves those blocks off the card), `reaches` every
+    /// seat of the word and the position it was admitted through (the blocks it grows by stay below any cut, so no
+    /// mapping of the word is refused after the windows' road moved: a run's admission backed them all).
     ///
     /// # Errors
     /// As [`Self::take_staging_windows`].
-    pub(crate) fn retake_staging_windows(&mut self, seats: &[usize]) -> NvidiaResult<()> {
+    pub(crate) fn retake_staging_windows(
+        &mut self,
+        writes: &[(usize, usize)],
+        reaches: &[(usize, usize)],
+    ) -> NvidiaResult<()> {
         if self.engine.staging_windows_mapped() > 0
-            || !seats.iter().any(|seat| self.staging_prompts.contains(seat))
+            || !writes
+                .iter()
+                .any(|(seat, _)| self.staging_prompts.contains(seat))
         {
             return Ok(());
         }
-        self.take_staging_windows(false)
+        let growth = self.seats.batch_growth(reaches)?;
+        self.take_staging_windows(false, writes, growth)
     }
 
     /// **The staging windows go back to `P` where no seat promised past the card still writes its prompt** (asked at a

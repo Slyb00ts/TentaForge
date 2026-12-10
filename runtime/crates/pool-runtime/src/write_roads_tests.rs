@@ -533,3 +533,70 @@ fn write_roads_a_refused_enqueue_leaves_no_plan_and_a_chain_starts_nothing() {
     );
     assert_eq!(host.pool.spill_jobs.len(), 1);
 }
+
+/// **A full card whose seat's block below the base has a landed write-through copy fills in the same
+/// word** (the review of 164b75071, its Medium 3): seat 0's blocks 0 and 1 are on the card with their
+/// copies landed and block 2, where its step begins, is in the store; the card has no free block.
+/// The spill for the fill's card block commits a landed copy, starting no job, and the word plans the
+/// fill on the block it freed at once: one job toward the card, cause `write`.
+///
+/// **Mutation caught:** the step answered in flight for a commit that left nothing in flight (no job
+/// started, the fill only at the next word).
+#[test]
+fn write_roads_a_landed_copy_frees_the_fills_block_in_the_word() {
+    let mut host = crate::spill_roads_tests::host_over(
+        256,
+        16,
+        48,
+        [3, 0, 0, 0],
+        Some(SpillRoad::CopyQueueJobs),
+    );
+    spill(&mut host, 0, 3, 3);
+    for block in 0..2 {
+        let fill = table(&mut host)
+            .plan_fill_for_write(0, block)
+            .expect("planned back");
+        table(&mut host)
+            .commit_fill(fill)
+            .expect("back on the card");
+    }
+    assert!(on_card(&mut host, 0, 0) && on_card(&mut host, 0, 1) && !on_card(&mut host, 0, 2));
+    let handle = {
+        let table = table(&mut host);
+        table.spill_frozen_blocks();
+        table.share(0, 2).expect("a handle")
+    };
+    {
+        let (pool, mut device) = host.spill_parts();
+        assert_eq!(pool.start_write_through(&mut device, &handle, 0), Ok(2));
+    }
+    land(&mut host);
+    SeatPool::advance_spill_jobs(&mut host).expect("landed");
+    let free = host.pool.table.free_blocks();
+    table(&mut host)
+        .map_through(1, free * 16)
+        .expect("the card's free blocks");
+    assert_eq!(host.pool.table.free_blocks(), 0);
+    assert_eq!(
+        SeatPool::write_ready_before_step(&mut host, 0, 40),
+        Ok(StepWrite::InFlight)
+    );
+    assert_eq!(
+        host.pool
+            .spill_jobs
+            .get(0)
+            .map(|job| (job.cause(), job.blocks())),
+        Some((SpillCause::Write, 1)),
+        "the fill planned in the word"
+    );
+    assert_eq!(
+        host.queue.jobs.iter().last().map(CardJob::way),
+        Some(JobWay::Card(Some(CopyDirection::In)))
+    );
+    land(&mut host);
+    assert_eq!(
+        SeatPool::write_ready_before_step(&mut host, 0, 40),
+        Ok(StepWrite::Ready)
+    );
+    assert!(on_card(&mut host, 0, 2));
+}

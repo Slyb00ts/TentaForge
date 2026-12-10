@@ -130,6 +130,12 @@ impl PassScratch {
     }
 
     /// Keeps `buffer` as `role`'s working buffer, the wider of it and the one kept.
+    /// Tests: the buffer kept as `role`'s, where one is.
+    #[cfg(test)]
+    pub(crate) fn kept(&self, role: usize) -> Option<&MetalBuffer> {
+        self.kept.get(role).and_then(Option::as_ref)
+    }
+
     pub(crate) fn keep(&mut self, role: usize, buffer: MetalBuffer) {
         let Some(slot) = self.kept.get_mut(role) else {
             self.retire(buffer);

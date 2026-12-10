@@ -885,7 +885,6 @@ impl SparseAttention {
         position: usize,
     ) -> Vec<f32> {
         let (heads, width) = (config.query_heads, config.head_dim);
-        let kv_width = config.kv_heads * width;
         let selected = self.select(config, cache, input, position);
         let mixed = self.query.apply(input);
         let mut keys = self.key.apply(input);
@@ -905,33 +904,13 @@ impl SparseAttention {
         }
         cache.keys.extend_from_slice(&keys);
         cache.values.extend_from_slice(&values);
-        let group = heads / config.kv_heads;
-        let scale = 1.0 / (width as f32).sqrt();
-        let mut attended = vec![0.0_f32; heads * width];
-        for head in 0..heads {
-            let kv = head / group;
-            let query = &queries[head * width..(head + 1) * width];
-            let scores: Vec<f32> = selected
-                .iter()
-                .map(|&other| {
-                    let at = other * kv_width + kv * width;
-                    dot(query, &cache.keys[at..at + width]) * scale
-                })
-                .collect();
-            let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let weights: Vec<f32> = scores.iter().map(|score| exp_f32(score - peak)).collect();
-            let total = weights.iter().fold(0.0_f32, |sum, weight| sum + weight);
-            let out = &mut attended[head * width..(head + 1) * width];
-            for (&other, weight) in selected.iter().zip(&weights) {
-                let at = other * kv_width + kv * width;
-                for (slot, value) in out.iter_mut().zip(&cache.values[at..at + width]) {
-                    *slot += weight * value;
-                }
-            }
-            for (slot, gate) in out.iter_mut().zip(&gates[head * width..(head + 1) * width]) {
-                *slot = *slot / total * sigmoid(*gate);
-            }
-        }
+        let attended = attend(
+            config,
+            &queries,
+            &gates,
+            (&cache.keys, &cache.values),
+            &selected,
+        );
         self.output.apply(&attended)
     }
 
@@ -1007,6 +986,48 @@ impl SparseAttention {
         tokens.extend(complete * ratio..visible);
         tokens
     }
+}
+
+/// **The attention of one row over the positions it attends** (`selected`, ascending): each query head's scores
+/// `q · k_j / sqrt(d)` against its key head, softmax from the peak with the weights summed in order, the values weighted
+/// in order, then `/ total · sigmoid(gate)`. `keys` and `values` hold every position's `kv_heads · head_dim` values.
+fn attend(
+    config: &Qwen4ExpConfig,
+    queries: &[f32],
+    gates: &[f32],
+    (keys, values): (&[f32], &[f32]),
+    selected: &[usize],
+) -> Vec<f32> {
+    let (heads, width) = (config.query_heads, config.head_dim);
+    let kv_width = config.kv_heads * width;
+    let group = heads / config.kv_heads;
+    let scale = 1.0 / (width as f32).sqrt();
+    let mut attended = vec![0.0_f32; heads * width];
+    for head in 0..heads {
+        let kv = head / group;
+        let query = &queries[head * width..(head + 1) * width];
+        let scores: Vec<f32> = selected
+            .iter()
+            .map(|&other| {
+                let at = other * kv_width + kv * width;
+                dot(query, &keys[at..at + width]) * scale
+            })
+            .collect();
+        let peak = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = scores.iter().map(|score| exp_f32(score - peak)).collect();
+        let total = weights.iter().fold(0.0_f32, |sum, weight| sum + weight);
+        let out = &mut attended[head * width..(head + 1) * width];
+        for (&other, weight) in selected.iter().zip(&weights) {
+            let at = other * kv_width + kv * width;
+            for (slot, value) in out.iter_mut().zip(&values[at..at + width]) {
+                *slot += weight * value;
+            }
+        }
+        for (slot, gate) in out.iter_mut().zip(&gates[head * width..(head + 1) * width]) {
+            *slot = *slot / total * sigmoid(*gate);
+        }
+    }
+    attended
 }
 
 /// **The blocks a query attends**: the first `min(budget_blocks, scores.len())` of [`rank`] (score
@@ -1142,8 +1163,6 @@ impl Ple {
         history: &[u32],
         stream: &[f32],
     ) -> Result<Vec<f32>, Qwen4ExpError> {
-        let hidden = config.hidden;
-        let width = config.stream_width();
         let per_head = config.ple_dim / config.ngram_heads();
         let mut embedded = Vec::with_capacity(config.ple_dim);
         for row in self.table.rows_of(config, history) {
@@ -1155,13 +1174,27 @@ impl Ple {
                 TableValues::Fetched(fetch) => embedded.extend(fetch.row(row)?),
             }
         }
+        Ok(self.mix(config, conv_history, &embedded, stream))
+    }
+
+    /// **What the layer adds for the gathered rows `embedded`** (`ple_dim` values, the heads' rows in order): the
+    /// second half of [`Self::step`], from the products to the convolution.
+    fn mix(
+        &self,
+        config: &Qwen4ExpConfig,
+        conv_history: &mut Vec<f32>,
+        embedded: &[f32],
+        stream: &[f32],
+    ) -> Vec<f32> {
+        let hidden = config.hidden;
+        let width = config.stream_width();
         let keys = centred_rms(
-            &self.key.apply(&embedded),
+            &self.key.apply(embedded),
             &self.norm_key,
             hidden,
             config.epsilon,
         );
-        let value = self.value.apply(&embedded);
+        let value = self.value.apply(embedded);
         let queries = centred_rms(stream, &self.norm_query, hidden, config.epsilon);
         let root = (hidden as f32).sqrt();
         let mut gated = Vec::with_capacity(width);
@@ -1192,7 +1225,7 @@ impl Ple {
         }
         let keep = Self::history_rows(config).min(rows);
         conv_history.drain(..(rows - keep) * width);
-        Ok(out)
+        out
     }
 }
 
@@ -1385,6 +1418,102 @@ pub fn delta_gated_output(config: &Qwen4ExpConfig, norm: &[f32], z: &[f32], atte
     for (output, gates) in attended.chunks_mut(width).zip(z.chunks(width)) {
         gate_head(config, norm, gates, output);
     }
+}
+
+/// **The indexer's selection of every row of one sequence** (`SparseAttention::select`, the oracle's own code): `index`
+/// `[(indexer_heads + 1) · indexer_dim][hidden]` row-major (the query heads' rows, then the raw key's), the stored
+/// `q_layernorm` and `k_layernorm` gains `w` (the norm multiplies by `1 + w`), and `inputs` the layer input of positions
+/// `0, 1, …` (`hidden` values each). Answers each row's attended positions, ascending.
+#[must_use]
+pub fn sparse_attention_selection(
+    config: &Qwen4ExpConfig,
+    index: &[f32],
+    query_norm: &[f32],
+    key_norm: &[f32],
+    inputs: &[f32],
+) -> Vec<Vec<usize>> {
+    let unread = || Linear {
+        columns: config.hidden,
+        values: Vec::new(),
+    };
+    let attention = SparseAttention {
+        query: unread(),
+        key: unread(),
+        value: unread(),
+        output: unread(),
+        query_norm: Vec::new(),
+        key_norm: Vec::new(),
+        index: Linear {
+            columns: config.hidden,
+            values: index.to_vec(),
+        },
+        index_query_norm: query_norm.to_vec(),
+        index_key_norm: key_norm.to_vec(),
+    };
+    let mut cache = AttentionCache::default();
+    inputs
+        .chunks(config.hidden)
+        .enumerate()
+        .map(|(position, input)| attention.select(config, &mut cache, input, position))
+        .collect()
+}
+
+/// **One row's attention over the positions it attends** (`attend`, the oracle's own code): `queries` its normed and
+/// rotated query heads, `gates` their output gates (`query_heads · head_dim` each), `keys` and `values` every
+/// position's normed and rotated keys and its values (`kv_heads · head_dim` a position), `selected` ascending. Answers
+/// the gated attention, before the output product.
+#[must_use]
+pub fn sparse_attention_attend(
+    config: &Qwen4ExpConfig,
+    queries: &[f32],
+    gates: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    selected: &[usize],
+) -> Vec<f32> {
+    attend(config, queries, gates, (keys, values), selected)
+}
+
+/// **One row through the n-gram layer after its gather** (`Ple::mix`, the oracle's own code): `key` `[stream width]
+/// [ple_dim]` and `value` `[hidden][ple_dim]` row-major, the stored gains `w` of `norm_key`, `norm_query` and
+/// `norm_conv` (`stream width` each), `conv` `[stream width][ple_conv_kernel]`, `history` the convolution's inputs of
+/// the rows before (advanced in place), `embedded` the row's gathered table rows (`ple_dim`) and `stream` the row's
+/// stream. Answers what the layer adds to the stream.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn ngram_layer(
+    config: &Qwen4ExpConfig,
+    key: &[f32],
+    value: &[f32],
+    norms: [&[f32]; 3],
+    conv: &[f32],
+    history: &mut Vec<f32>,
+    embedded: &[f32],
+    stream: &[f32],
+) -> Vec<f32> {
+    let table = NgramTable {
+        sizes: Vec::new(),
+        offsets: Vec::new(),
+        multipliers: Vec::new(),
+        rows: 0,
+    };
+    Ple {
+        table,
+        embedding: std::sync::Arc::new(TableValues::Whole(Vec::new())),
+        key: Linear {
+            columns: config.ple_dim,
+            values: key.to_vec(),
+        },
+        value: Linear {
+            columns: config.ple_dim,
+            values: value.to_vec(),
+        },
+        norm_key: norms[0].to_vec(),
+        norm_query: norms[1].to_vec(),
+        norm_conv: norms[2].to_vec(),
+        conv: conv.to_vec(),
+    }
+    .mix(config, history, embedded, stream)
 }
 
 /// **The model**: every weight as `f32`.

@@ -366,15 +366,16 @@ impl KvTable {
         }
     }
 
-    /// [`BlockTable::split_mirror`]: the asked live copies of a write-through as a plan of their own; none on a grid
-    /// card.
+    /// [`BlockTable::split_mirror`]: the asked live copies of a write-through, at most `most`, as a plan of their own;
+    /// none on a grid card.
     pub fn split_mirror(
         &mut self,
         plan: &mut crate::PlannedSpill,
         blocks: &[u32],
+        most: usize,
     ) -> Option<crate::PlannedSpill> {
         match self {
-            Self::Whole(table) => table.split_mirror(plan, blocks),
+            Self::Whole(table) => table.split_mirror(plan, blocks, most),
             Self::Sliced { .. } => None,
         }
     }
