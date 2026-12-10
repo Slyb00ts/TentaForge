@@ -101,13 +101,43 @@ impl ModelDeclaredTemplate {
         };
         let eos = model.token_spelling(contract.special_tokens.eos)?;
 
+        // a release whose encoder is a program declares its format by name and no template (`tokenizer.chat_format`)
+        if !contract.chat_format.is_empty() {
+            let format = TemplateFormat::require(&contract.chat_format).map_err(not_renderable)?;
+            return Self::of_format(format, "", &bos, &eos, model.model_version());
+        }
         Self::from_source(&contract.chat_template, &bos, &eos, model.model_version())
+    }
+
+    /// **The reasoning markers and default effort of a declared format** (`tokenizer.chat_format`), what a Jinja
+    /// template's source says of itself: Qwen4's `<think>`/`</think>` and `high`; `None` for a name no format of this
+    /// build carries.
+    #[must_use]
+    pub fn format_reasoning(chat_format: &str) -> Option<(&'static str, &'static str)> {
+        match TemplateFormat::parse(chat_format)? {
+            TemplateFormat::Qwen4Chat => Some((
+                "<think>,</think>",
+                tenta_templates::qwen4_chat::DEFAULT_EFFORT,
+            )),
+            _ => None,
+        }
     }
 
     /// The same, over a template source, the two token spellings and the bundle version it is
     /// covered by: what [`Self::of`] does once it has read them off a model file. Separate so a
     /// test can render a real model's template text without the model.
     pub fn from_source(
+        source: &str,
+        bos: &str,
+        eos: &str,
+        bundle: ContentHash,
+    ) -> ServingResult<Self> {
+        Self::of_format(TemplateFormat::Jinja, source, bos, eos, bundle)
+    }
+
+    /// The same, in a format: Jinja over its source, or a declared format, which has none.
+    pub fn of_format(
+        format: TemplateFormat,
         source: &str,
         bos: &str,
         eos: &str,
@@ -131,8 +161,9 @@ impl ModelDeclaredTemplate {
             // A GGUF chat template is always Jinja. ChatML is a *declared* format in
             // `tenta-templates` — a rendering with no body — and reading this file's body as if it
             // were that declaration would be this module choosing the prompt's shape, which is the
-            // one thing it must not do.
-            TemplateFormat::Jinja,
+            // one thing it must not do. A declared format is the file's own word
+            // (`tokenizer.chat_format`), never this module's choice.
+            format,
             source,
             policy,
             // The generation prompt is written by the body: `add_generation_prompt` is a name in
@@ -251,6 +282,14 @@ impl ModelDeclaredTemplate {
     /// The test for "this template has a place for that", used to refuse a request field the
     /// template would silently ignore.
     fn reads(&self, name: &str) -> bool {
+        match self.template.format() {
+            TemplateFormat::Jinja => {}
+            TemplateFormat::Qwen4Chat => {
+                return tenta_templates::qwen4_chat::READS.contains(&name);
+            }
+            // a declared format with no name of its own to read
+            _ => return false,
+        }
         let source = self.template.source();
         source.match_indices(name).any(|(at, _)| {
             let before = source[..at].chars().next_back();
@@ -365,10 +404,41 @@ impl ModelDeclaredTemplate {
             .render(&self.coverage, &conversation, options, &sandbox)
             .map_err(refused_the_conversation)?;
         let mut prompt = PromptText::new();
+        // the format's cuts, each where its encoder starts a piece (none for a Jinja template)
+        let mut cuts = rendered.cuts.iter().copied().peekable();
+        let mut at = 0_usize;
         for (origin, part) in rendered.segments().map_err(refused_the_conversation)? {
-            match origin {
-                PromptOrigin::Template => prompt.push_markup(part),
-                PromptOrigin::Content => prompt.push_content(part),
+            let mut rest = part;
+            loop {
+                let cut = cuts.peek().copied().filter(|cut| *cut < at + rest.len());
+                let (piece, after) = match cut {
+                    Some(cut) => {
+                        cuts.next();
+                        let split = cut
+                            .checked_sub(at)
+                            .filter(|split| rest.is_char_boundary(*split));
+                        let split =
+                            split.ok_or(ServingRefusal::ChatTemplateRefusedTheConversation(
+                                Box::new(TemplateRefusal::ContentProvenanceLost {
+                                    reason: "a cut lies outside the text or inside a character",
+                                }),
+                            ))?;
+                        (&rest[..split], Some(&rest[split..]))
+                    }
+                    None => (rest, None),
+                };
+                match origin {
+                    PromptOrigin::Template => prompt.push_markup(piece),
+                    PromptOrigin::Content => prompt.push_content(piece),
+                }
+                at += piece.len();
+                match after {
+                    Some(after) => {
+                        prompt.push_cut();
+                        rest = after;
+                    }
+                    None => break,
+                }
             }
         }
         Ok(prompt)

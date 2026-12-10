@@ -1025,7 +1025,11 @@ fn an_unknown_template_format_spelling_is_refused() {
             spelling: "mustache".to_owned()
         }
     );
-    assert_eq!(TemplateFormat::from_code(2), None);
+    assert_eq!(TemplateFormat::from_code(3), None);
+    assert_eq!(
+        TemplateFormat::from_code(2),
+        Some(TemplateFormat::Qwen4Chat)
+    );
     assert_eq!(TemplateFormat::from_code(1), Some(TemplateFormat::ChatMl));
 }
 
@@ -2376,6 +2380,7 @@ fn a_rendering_whose_split_is_lost_is_refused() {
     let prompt = RenderedPrompt {
         text: "aé".to_owned(),
         content: std::iter::once(0..2).collect(),
+        cuts: Vec::new(),
         placeholders: Vec::new(),
         usage: render(
             &jinja_template(BODY, BosEosPolicy::none()),

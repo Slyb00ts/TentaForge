@@ -134,6 +134,11 @@ pub struct TokenizerContract {
     /// parses them.
     pub chat_template: String,
     pub chat_template_sha256: [u8; 32],
+    /// **The chat format a release declares in place of a template** (`tokenizer.chat_format`, the release door's key):
+    /// the name of a format `tenta-templates` renders in its own code because the release's encoder is a program and
+    /// no Jinja (Qwen4's `Qwen4ChatEncoder`, `qwen4-chat`). Empty where the file declares a template; a file that
+    /// declares a format declares no template, and its [`Self::chat_template`] is empty.
+    pub chat_format: String,
 }
 
 impl TokenizerContract {
@@ -219,19 +224,25 @@ impl TokenizerContract {
             } else {
                 Some(required_string(metadata, "tokenizer.ggml.pre")?)
             };
-            let template = if template_may_be_absent
-                && !metadata
-                    .iter()
-                    .any(|entry| entry.key == "tokenizer.chat_template")
-            {
-                ""
-            } else {
-                let template = required_string(metadata, "tokenizer.chat_template")?;
-                if template.is_empty() {
-                    return Err(TokenizerError::EmptyRequiredString);
-                }
-                template
-            };
+            let chat_format = optional_string(metadata, "tokenizer.chat_format")?.unwrap_or("");
+            let template_declared = metadata
+                .iter()
+                .any(|entry| entry.key == "tokenizer.chat_template");
+            if !chat_format.is_empty() && template_declared {
+                return Err(TokenizerError::MalformedSource(
+                    "a file declares both a chat template and a chat format",
+                ));
+            }
+            let template =
+                if (template_may_be_absent || !chat_format.is_empty()) && !template_declared {
+                    ""
+                } else {
+                    let template = required_string(metadata, "tokenizer.chat_template")?;
+                    if template.is_empty() {
+                        return Err(TokenizerError::EmptyRequiredString);
+                    }
+                    template
+                };
             // A declared pre-tokenizer must say something; only an absent one may be empty, and
             // only for `gemma4`.
             if model.is_empty() || pre_tokenizer.is_some_and(str::is_empty) {
@@ -372,6 +383,7 @@ impl TokenizerContract {
                 add_eos,
                 chat_template,
                 chat_template_sha256,
+                chat_format: chat_format.to_owned(),
             })
         })();
         match reply {

@@ -68,6 +68,7 @@ pub mod template;
 mod chatml;
 mod jinja;
 mod provenance;
+pub mod qwen4_chat;
 
 #[cfg(test)]
 mod tests;

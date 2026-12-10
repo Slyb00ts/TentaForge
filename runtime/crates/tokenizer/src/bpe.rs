@@ -1,7 +1,7 @@
 // =============================================================================
 // File: bpe.rs
 // Description: Byte-level byte-pair encoding with the pre-tokenizer Qwen's own metadata names.
-// Example: bpe::encode(&vocabulary, "Zażółć", QwenPreTokenizer::Qwen35, WholeWords::Merged, &mut tokens)
+// Example: bpe::encode(&vocabulary, "Zażółć", QwenPreTokenizer::Qwen35, MergeRule::Listed, &mut tokens)
 // =============================================================================
 
 //! Byte-level BPE in three steps, in this order and no other: split the text where the model's
@@ -90,16 +90,18 @@ pub(crate) enum QwenPreTokenizer {
     Gpt2,
 }
 
-/// **Whether a pre-tokenized word the vocabulary holds whole is taken before merging** (llama.cpp's
-/// `ignore_merges`): `qwen4` says so, and every other byte-level pre-tokenizer this crate reads merges
-/// every word by rank.
+/// **How a pre-tokenized word's symbols are joined.**
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WholeWords {
-    /// Every word is merged by rank (`qwen35`, `qwen2`, `llama-bpe`, `olmo`).
-    Merged,
-    /// A word whose whole spelling is a token is that token; any other word is merged by rank
-    /// (`qwen4`, as `llm_tokenizer_bpe_session::tokenize` checks `ignore_merges` and `text_to_token(word)`).
-    TakenFirst,
+pub(crate) enum MergeRule {
+    /// By the model's merge list, every word merged by rank (`qwen35`, `qwen2`, `llama-bpe`, `olmo`).
+    Listed,
+    /// **tiktoken's rule** (`qwen4`: Qwen4-35B-A3B's `tiktoken.model` ranks, whether a release's rank file or
+    /// llama.cpp's GGUF of it, whose tokens are the ranks in order): a word whose whole spelling is an ordinary token is
+    /// that token; any other word joins, again and again, the adjacent pair whose joined spelling is the ordinary token
+    /// of the lowest id (a token's id is its rank), the leftmost on a tie (`tiktoken`'s `byte_pair_merge`). The merge
+    /// list is not read: a list of one split a token is not the rule (the release's ranks reach 29 of 1,356,033 pieces
+    /// differently through it, `evidence/TF-P02-140/qwen4-tiktoken-door-20261210.md`).
+    Joined,
 }
 
 /// Encodes one raw-text fragment, appending its tokens.
@@ -107,7 +109,7 @@ pub(crate) fn encode(
     vocabulary: &Vocabulary,
     text: &str,
     pre_tokenizer: QwenPreTokenizer,
-    words: WholeWords,
+    rule: MergeRule,
     output: &mut Vec<u32>,
 ) -> Result<(), TokenizerError> {
     let codepoints: Vec<char> = text.chars().collect();
@@ -122,7 +124,7 @@ pub(crate) fn encode(
     for length in lengths {
         let word = &codepoints[start..start + length];
         start += length;
-        encode_word(vocabulary, word, words, &mut merge, &mut spelled, output)?;
+        encode_word(vocabulary, word, rule, &mut merge, &mut spelled, output)?;
     }
     Ok(())
 }
@@ -131,7 +133,7 @@ pub(crate) fn encode(
 fn encode_word(
     vocabulary: &Vocabulary,
     word: &[char],
-    words: WholeWords,
+    rule: MergeRule,
     merge: &mut RankMerge,
     spelled: &mut String,
     output: &mut Vec<u32>,
@@ -143,13 +145,16 @@ fn encode_word(
             spelled.push(byte_to_alphabet(*byte));
         }
     }
-    if words == WholeWords::TakenFirst
-        && let Some(token) = vocabulary.token_for(spelled.as_bytes())
-    {
-        output.push(token);
-        return Ok(());
+    match rule {
+        MergeRule::Listed => merge.merge(vocabulary, spelled),
+        MergeRule::Joined => {
+            if let Some(token) = ordinary_token(vocabulary, spelled.as_bytes()) {
+                output.push(token);
+                return Ok(());
+            }
+            merge.join(vocabulary, spelled);
+        }
     }
-    merge.merge(vocabulary, spelled);
 
     for (range, spelling) in merge.pieces() {
         if let Some(token) = spelling.filter(|spelling| vocabulary.is_token(*spelling)) {
@@ -237,6 +242,53 @@ impl RankMerge {
         }
     }
 
+    /// Joins `word` by tiktoken's rule ([`MergeRule::Joined`]), one symbol per character to begin with.
+    ///
+    /// The same queue as [`Self::merge`], ranked by the id of the ordinary token a pair's joined spelling is: a pair
+    /// whose symbol has since grown is stale (its lengths no longer add up) and is skipped; ties go to the leftmost.
+    pub(crate) fn join(&mut self, vocabulary: &Vocabulary, word: &str) {
+        self.symbols.refill_over_characters(word);
+        self.spellings.clear();
+        self.spellings.extend(
+            word.chars()
+                .map(|character| vocabulary.char_spelling(character)),
+        );
+        self.queue.clear();
+        for index in 1..self.symbols.len() {
+            self.push_joined(vocabulary, word, index - 1, index);
+        }
+        while let Some(bigram) = self.queue.pop() {
+            let left = self.symbols.length(bigram.left);
+            let right = self.symbols.length(bigram.right);
+            if left == 0 || right == 0 || left + right != bigram.size {
+                continue;
+            }
+            self.symbols.merge(bigram.left, bigram.right);
+            self.spellings[bigram.left] = Some(bigram.merged);
+            if let Some(previous) = self.symbols.previous(bigram.left) {
+                self.push_joined(vocabulary, word, previous, bigram.left);
+            }
+            if let Some(next) = self.symbols.next(bigram.left) {
+                self.push_joined(vocabulary, word, bigram.left, next);
+            }
+        }
+    }
+
+    fn push_joined(&mut self, vocabulary: &Vocabulary, word: &str, left: usize, right: usize) {
+        let start = self.symbols.span(left).start;
+        let end = self.symbols.span(right).end;
+        let Some(token) = ordinary_token(vocabulary, &word.as_bytes()[start..end]) else {
+            return;
+        };
+        self.queue.push(Bigram {
+            rank: token,
+            left,
+            right,
+            size: end - start,
+            merged: token,
+        });
+    }
+
     /// The surviving symbols in text order: each one's byte range in the word and its spelling.
     ///
     /// Index order is text order: a merge folds a symbol into the one on its left and moves none.
@@ -263,6 +315,17 @@ impl RankMerge {
             merged: merge.merged,
         });
     }
+}
+
+/// The ordinary token spelling exactly these bytes: tiktoken's ranks hold the ordinary tokens alone, so a special
+/// token's spelling is never joined or taken whole out of text.
+fn ordinary_token(vocabulary: &Vocabulary, spelling: &[u8]) -> Option<u32> {
+    vocabulary.token_for(spelling).filter(|token| {
+        matches!(
+            vocabulary.kind(*token),
+            Ok(crate::vocabulary::TokenKind::Normal)
+        )
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

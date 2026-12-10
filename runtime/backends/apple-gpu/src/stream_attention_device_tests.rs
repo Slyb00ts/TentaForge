@@ -687,6 +687,194 @@ fn the_masked_attention_answers_the_oracle_and_a_row_its_own_bits() {
     }
 }
 
+/// **The prompt's attention over each row's selected blocks on the matrix units** (`attention_prompt_selected`, then
+/// `sigmoid_gate_f32`): one seat's last 40 prompt rows over a 700-position cache, under masks of three kinds in turn
+/// (every block, about half the blocks, about one block in sixteen and the open block), so the sixteen rows of a fragment
+/// select different chunks and every fragment skips some. Each row against the oracle's `attend` and against the bitmap
+/// form (`stream_masked_attention_f16`) within a bound (half queries and half weights against `f32`); each row alone, and
+/// the rows cut in two passes off the fragments' grid, their bits in the one pass.
+#[test]
+#[ignore = "runs on the Metal device"]
+#[allow(clippy::too_many_lines)]
+fn the_selected_prompt_attention_answers_the_oracle_the_bitmap_and_a_row_its_own_bits() {
+    let opened = match open() {
+        Some(opened) => opened,
+        None => return,
+    };
+    let device = &opened.device;
+    let stream_kernels = compile(&opened);
+    let config = fixture();
+    let (heads, kv_heads, width) = (config.query_heads, config.kv_heads, config.head_dim);
+    let kv_width = kv_heads * width;
+    let row_values = heads * width;
+    let length = 700_usize;
+    let prompt = 40_usize;
+    let history = length - prompt;
+    let mut numbers = Numbers(0x5eed_0403);
+    let pool_blocks = length.div_ceil(POOL);
+    let table: Vec<u32> = (0..pool_blocks)
+        .map(|i| (i * 7 % pool_blocks) as u32)
+        .collect();
+    let mut cache = [
+        vec![0_u16; pool_blocks * POOL * kv_width],
+        vec![0_u16; pool_blocks * POOL * kv_width],
+    ];
+    let mut host = [Vec::new(), Vec::new()];
+    for (part, values) in host.iter_mut().enumerate() {
+        for position in 0..length {
+            let row = (table[position / POOL] as usize) * POOL + position % POOL;
+            for element in 0..kv_width {
+                let value = ((numbers.next() % 1025) as f32 - 512.0) / 256.0;
+                cache[part][row * kv_width + element] = half_of(value);
+                values.push(value);
+            }
+        }
+    }
+    let cache_bytes =
+        |part: &[u16]| -> Vec<u8> { part.iter().flat_map(|half| half.to_le_bytes()).collect() };
+    let keys = upload(device, &cache_bytes(&cache[0]));
+    let values = upload(device, &cache_bytes(&cache[1]));
+    let table_buffer = upload(device, &word_bytes(&table));
+    let paging = crate::shape::KvPaging::new(kv_width as u32, POOL as u32, pool_blocks as u32)
+        .expect("a paging");
+    let mask_stride = qsa::mask_words(qsa::attended_blocks(length - 1));
+    let queries = numbers.values(prompt * row_values, 1.0);
+    let gates = numbers.values(prompt * row_values, 3.0);
+    let mut masks = vec![0_u32; prompt * mask_stride];
+    for row in 0..prompt {
+        let attended = qsa::attended_blocks(history + row);
+        for block in 0..attended {
+            let set = block + 1 == attended
+                || match row % 3 {
+                    0 => true,
+                    1 => numbers.next() & 1 == 1,
+                    _ => numbers.next().is_multiple_of(16),
+                };
+            if set {
+                masks[row * mask_stride + block / 32] |= 1 << (block % 32);
+            }
+        }
+    }
+    let gated = |output: &mut MetalBuffer, span: std::ops::Range<usize>| -> Vec<f32> {
+        let count = span.len();
+        let gate = upload(
+            device,
+            &bytes(&gates[span.start * row_values..span.end * row_values]),
+        );
+        let gate_shape =
+            GateShape::new(count as u32, row_values as u32, row_values as u32).expect("a gate");
+        device
+            .run(&[opened
+                .kernels
+                .sigmoid_gate_f32(gate_shape, &gate, &mut *output)
+                .expect("a gate")])
+            .expect("ran");
+        floats(output, count * row_values)
+    };
+    let selected = |span: std::ops::Range<usize>| -> Vec<f32> {
+        let count = span.len();
+        let shape = crate::shape::AttentionShape::new(
+            heads as u32,
+            kv_heads as u32,
+            width as u32,
+            count as u32,
+            (history + span.start) as u32,
+            1.0 / (width as f32).sqrt(),
+        )
+        .expect("a shape");
+        let query = upload(
+            device,
+            &bytes(&queries[span.start * row_values..span.end * row_values]),
+        );
+        let mask = upload(
+            device,
+            &word_bytes(&masks[span.start * mask_stride..span.end * mask_stride]),
+        );
+        let mut output = zeroed(device, count * row_values * 4);
+        device
+            .run(&[opened
+                .kernels
+                .attention_prompt_selected(
+                    shape,
+                    paging,
+                    (&query, &table_buffer, &mask),
+                    (&keys, &values),
+                    &mut output,
+                    mask_stride,
+                )
+                .expect("an attention")])
+            .expect("ran");
+        gated(&mut output, span)
+    };
+    let bitmap = {
+        let shape =
+            MaskedAttentionShape::new(heads, kv_heads, width, mask_stride).expect("a shape");
+        let passed = StreamRows::new(&[run(history, prompt, 0, 0)]).expect("a pass");
+        let rows_buffer = upload(device, &passed.bytes());
+        let query = upload(device, &bytes(&queries));
+        let mask = upload(device, &word_bytes(&masks));
+        let mut output = zeroed(device, prompt * row_values * 4);
+        device
+            .run(&[stream_kernels
+                .masked_attention(
+                    shape,
+                    &passed,
+                    &rows_buffer,
+                    &query,
+                    [&keys, &values],
+                    &table_buffer,
+                    &mask,
+                    &mut output,
+                )
+                .expect("an attention")])
+            .expect("ran");
+        gated(&mut output, 0..prompt)
+    };
+    let batch = selected(0..prompt);
+    let cut = 13;
+    let mut in_two = selected(0..cut);
+    in_two.extend(selected(cut..prompt));
+    assert_eq!(
+        bits(&in_two),
+        bits(&batch),
+        "the rows cut in two passes at {cut}"
+    );
+    let (mut worst_oracle, mut worst_bitmap) = (0.0_f32, 0.0_f32);
+    for row in 0..prompt {
+        let position = history + row;
+        let mask = &masks[row * mask_stride..(row + 1) * mask_stride];
+        let chosen: Vec<usize> = (0..=position)
+            .filter(|q| mask[q / 4 / 32] >> (q / 4 % 32) & 1 == 1)
+            .collect();
+        let want = sparse_attention_attend(
+            &config,
+            &queries[row * row_values..(row + 1) * row_values],
+            &gates[row * row_values..(row + 1) * row_values],
+            &host[0],
+            &host[1],
+            &chosen,
+        );
+        let got = &batch[row * row_values..(row + 1) * row_values];
+        let against_bitmap = &bitmap[row * row_values..(row + 1) * row_values];
+        for ((g, w), b) in got.iter().zip(&want).zip(against_bitmap) {
+            worst_oracle = worst_oracle.max((g - w).abs());
+            worst_bitmap = worst_bitmap.max((g - b).abs());
+        }
+        near(&format!("the row at {position}"), got, &want, 1e-3);
+        near(
+            &format!("the row at {position} against the bitmap"),
+            got,
+            against_bitmap,
+            1e-3,
+        );
+        let alone = selected(row..row + 1);
+        assert_eq!(bits(&alone), bits(got), "the row at {position} alone");
+    }
+    eprintln!(
+        "the selected prompt attention: the worst distance {worst_oracle:e} to the oracle, {worst_bitmap:e} to the bitmap"
+    );
+}
+
 // ---- the n-gram layer ----
 
 /// The n-gram layer's weights at the fixture's shape.

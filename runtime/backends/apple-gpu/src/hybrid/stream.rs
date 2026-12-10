@@ -28,8 +28,9 @@ use crate::engine::{
 use crate::platform::Pick;
 use crate::refusal::{AppleRefusal, AppleResult};
 use crate::shape::{
-    BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape, GatherShape, GemvShape,
-    KvPaging, KvPlane, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing, RotaryShape,
+    AttentionShape, BlockFormat, ConvShape, DeltaShape, ElementwiseShape, GateShape, GatherShape,
+    GemvShape, KvPaging, KvPlane, L2NormShape, PagedAppendShape, RmsNormShape, RotaryPairing,
+    RotaryShape,
 };
 use crate::stream_kernels::StreamKernels;
 use crate::stream_pass_shape::{
@@ -1138,6 +1139,37 @@ impl HybridEngine {
                                     MetalViewMut::new(mask_buffer, mask.0, mask.1)?,
                                 )
                             })?;
+                            // **A prompt chunk's rows** (the delta rule) attend on the matrix units over the chunks
+                            // their masks select (`attention_prompt_selected`); every other pass's rows walk the bitmap
+                            // in a decode row's own order
+                            if prompt_pass {
+                                let selected = AttentionShape::new(
+                                    narrow(heads, "query heads")?,
+                                    narrow(kv_heads, "key heads")?,
+                                    narrow(head_dim, "a head")?,
+                                    narrow(n, "tokens")?,
+                                    narrow(info.first, "position")?,
+                                    1.0 / (head_dim as f32).sqrt(),
+                                )?;
+                                let mask_stride = qsa.mask_stride();
+                                batch.encode(move |set| {
+                                    let ([query_buffer, keys, values, mask_buffer], [output]) =
+                                        set.slots([query, keys, values, mask_slot], [attended])?;
+                                    kernels.attention_prompt_selected(
+                                        selected,
+                                        paging,
+                                        (
+                                            MetalView::new(query_buffer, main.0, main.1)?,
+                                            table,
+                                            MetalView::new(mask_buffer, mask.0, mask.1)?,
+                                        ),
+                                        (keys, values),
+                                        MetalViewMut::new(output, main.0, main.1)?,
+                                        mask_stride,
+                                    )
+                                })?;
+                                continue;
+                            }
                             let run_rows = info.rows.clone();
                             batch.encode(move |set| {
                                 let (

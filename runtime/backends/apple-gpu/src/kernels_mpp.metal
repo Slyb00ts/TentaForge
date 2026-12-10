@@ -2234,6 +2234,178 @@ CHUNK_INSTANCES("fp8_128", 1, 128)
 CHUNK_INSTANCES("fp8_256", 1, 256)
 
 // ---------------------------------------------------------------------------------------------
+// **The prompt's attention over each row's selected blocks** (QSA, TF-P02-140; the oracle's `attend` before the output
+// gate, which `sigmoid_gate_f32` multiplies after): `attention_prompt_rows`' walk over chunks of 64 positions in
+// ascending order on the matrix units, a SIMD group's sixteen fragment rows sixteen prompt rows of one query head, with
+// each row's mask: a position of a block its mask leaves out scores `CHUNK_NEG` (weight zero) before the chunk's maximum
+// and sum. The mask is `stream_qsa_select_u32`'s, `mask_stride` words a row, bit `b % 32` of word `b / 32` block `b`
+// (positions `4b .. 4b + 3`); a chunk is sixteen blocks, half a word.
+//
+// **Only the chunks a fragment selects are read.** The sixteen rows walk the chunks of which one of them selects a
+// block (`simd_any`) and skip the others whole. A chunk a row selects nothing of merges as nothing (its maximum
+// `CHUNK_NEG`, its sum zero, its values zero products: keep and take leave the running state as it was), so a row's bits
+// are a function of its own position, its own mask and the cache alone, whichever rows share its fragment: a row alone
+// has the bits it has in any prompt chunk, cut anywhere. Past the indexer's budget a row's selected blocks are read
+// once a fragment instead of the whole span.
+// ---------------------------------------------------------------------------------------------
+constant uint SELECTED_BLOCK_POSITIONS = 4;
+constant uint SELECTED_CHUNK_BLOCKS = CHUNK_POSITIONS / SELECTED_BLOCK_POSITIONS;
+
+template <uint D>
+inline void attention_prompt_selected_rows(device const float *query, device const uchar *keys,
+                                           device const uchar *values, device float *output,
+                                           device const uint *table, constant PagedAttentionParams &params,
+                                           device const uint *mask, uint mask_stride, uint head,
+                                           uint first_token, Exchange exchange, uint lane) {
+    const uint qid = lane >> 2;
+    const uint fm = (qid & 4) | ((lane >> 1) & 3);
+    const uint fn = ((qid & 2) | (lane & 1)) * 4;
+    const uint query_heads = params.query_heads;
+    const uint kv_head = head / (query_heads / params.kv_heads);
+    auto rows = PagedRows<0>::make(keys, values, table, params.block_positions, params.kv_heads, D);
+    const uint total_positions = params.history + params.tokens;
+    const uint own_limit = params.history + min(first_token + 16, params.tokens);
+    const uint unbounded[2] = {0u, 0u};
+
+    uint row_token[2];
+    uint visible[2];
+    device const float *row_pointer[2];
+    device const uint *row_mask[2];
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        row_token[ri] = first_token + fm + 8 * ri;
+        const uint clamped = min(row_token[ri], params.tokens - 1);
+        visible[ri] = params.history + row_token[ri] + 1;
+        row_pointer[ri] = query + (ulong(clamped) * query_heads + head) * D;
+        row_mask[ri] = mask + ulong(clamped) * mask_stride;
+    }
+    half q_frag[D / 16][8];
+    chunk_query<D>(row_pointer, fn, q_frag);
+
+    float accumulated[D / 32][16];
+    #pragma unroll
+    for (uint c = 0; c < D / 32; ++c) {
+        #pragma unroll
+        for (uint e = 0; e < 16; ++e) {
+            accumulated[c][e] = 0.0f;
+        }
+    }
+    float row_max[2] = {CHUNK_NEG, CHUNK_NEG};
+    float row_sum[2] = {0.0f, 0.0f};
+    const float scale2 = params.scale * 1.44269504089f;
+
+    for (uint chunk_first = 0; chunk_first < own_limit; chunk_first += CHUNK_POSITIONS) {
+        const uint block = chunk_first / SELECTED_BLOCK_POSITIONS;
+        uint selected[2];
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            selected[ri] = (row_mask[ri][block / 32] >> (block % 32)) & ((1u << SELECTED_CHUNK_BLOCKS) - 1u);
+        }
+        if (!simd_any((selected[0] | selected[1]) != 0u)) {
+            continue;
+        }
+        float s[2][16];
+        #pragma unroll
+        for (uint sb = 0; sb < 2; ++sb) {
+            chunk_score_block<D, decltype(rows), false>(q_frag, rows, kv_head, chunk_first + 32 * sb,
+                                                        total_positions, unbounded, visible, scale2, fm, fn,
+                                                        exchange, s[sb]);
+        }
+        // this lane's positions 32 sb + 16 nn + fn + j of the chunk lie in its block 8 sb + 4 nn + fn / 4
+        #pragma unroll
+        for (uint sb = 0; sb < 2; ++sb) {
+            #pragma unroll
+            for (uint nn = 0; nn < 2; ++nn) {
+                #pragma unroll
+                for (uint ri = 0; ri < 2; ++ri) {
+                    const bool taken = ((selected[ri] >> (8 * sb + 4 * nn + fn / 4)) & 1u) != 0u;
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) {
+                        const uint e = nn * 8 + ri * 4 + j;
+                        s[sb][e] = taken ? s[sb][e] : CHUNK_NEG;
+                    }
+                }
+            }
+        }
+        half p[2][16];
+        float m[2];
+        float l[2];
+        chunk_probabilities(s, p, m, l);
+        float keep[2];
+        float take[2];
+        #pragma unroll
+        for (uint ri = 0; ri < 2; ++ri) {
+            merge_chunk(row_max[ri], row_sum[ri], m[ri], l[ri], keep[ri], take[ri]);
+        }
+        typename decltype(rows)::ValueRef value_refs[2][2][2];
+        chunk_value_refs(rows, kv_head, chunk_first, total_positions, fm, value_refs);
+        #pragma unroll
+        for (uint c = 0; c < D / 32; ++c) {
+            float o[16];
+            chunk_values_at<D>(p, value_refs, fm, fn, c, exchange, o);
+            #pragma unroll
+            for (uint nn = 0; nn < 2; ++nn) {
+                #pragma unroll
+                for (uint ri = 0; ri < 2; ++ri) {
+                    #pragma unroll
+                    for (uint j = 0; j < 4; ++j) {
+                        const uint e = nn * 8 + ri * 4 + j;
+                        accumulated[c][e] = fma(o[e], take[ri], accumulated[c][e] * keep[ri]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint ri = 0; ri < 2; ++ri) {
+        if (row_token[ri] < params.tokens) {
+            const float inverse = row_sum[ri] > 0.0f ? 1.0f / row_sum[ri] : 0.0f;
+            device float *destination = output + (ulong(row_token[ri]) * query_heads + head) * D;
+            #pragma unroll
+            for (uint c = 0; c < D / 32; ++c) {
+                #pragma unroll
+                for (uint nn = 0; nn < 2; ++nn) {
+                    float4 v = float4(accumulated[c][nn * 8 + ri * 4 + 0],
+                                      accumulated[c][nn * 8 + ri * 4 + 1],
+                                      accumulated[c][nn * 8 + ri * 4 + 2],
+                                      accumulated[c][nn * 8 + ri * 4 + 3]);
+                    *(device float4 *)(destination + c * 32 + nn * 16 + fn) = v * inverse;
+                }
+            }
+        }
+    }
+}
+
+// Threadgroup (query head, 64 prompt rows): four SIMD groups of sixteen rows, as `attention_prefill_paged`.
+template <uint D>
+kernel void attention_prompt_selected_paged(device const float *query [[buffer(0)]],
+                                            device const uchar *keys [[buffer(1)]],
+                                            device const uchar *values [[buffer(2)]],
+                                            device float *output [[buffer(3)]],
+                                            device const uint *table [[buffer(4)]],
+                                            constant PagedAttentionParams &params [[buffer(5)]],
+                                            device const uint *mask [[buffer(6)]],
+                                            constant uint &mask_stride [[buffer(7)]],
+                                            uint2 group [[threadgroup_position_in_grid]],
+                                            uint lane [[thread_index_in_simdgroup]],
+                                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
+    EXCHANGE_DECLARE(NAX_SIMD_GROUPS)
+    const uint first_token = (group.y * NAX_SIMD_GROUPS + simd_group) * 16;
+    if (first_token >= params.tokens) {
+        return;
+    }
+    attention_prompt_selected_rows<D>(query, keys, values, output, table, params, mask, mask_stride, group.x,
+                                      first_token, EXCHANGE_FOR(simd_group), lane);
+}
+
+template [[host_name("attention_prompt_selected_paged_f16_256")]] kernel void attention_prompt_selected_paged<256>(
+    device const float *query [[buffer(0)]], device const uchar *keys [[buffer(1)]],
+    device const uchar *values [[buffer(2)]], device float *output [[buffer(3)]], device const uint *table [[buffer(4)]],
+    constant PagedAttentionParams &params [[buffer(5)]], device const uint *mask [[buffer(6)]],
+    constant uint &mask_stride [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]);
+
+// ---------------------------------------------------------------------------------------------
 // **Gemma 4's attention** (ADR-0016 amendment of 2026-12-02, slice 7): the dense engine's chunk walk over a pool laid
 // out by `tenta_pool_runtime::KvRows`, its instances Gemma's own.
 // - **The layer's place in a row.** A pool row is `row_elements` halves; a layer reads its keys and values at `offset`

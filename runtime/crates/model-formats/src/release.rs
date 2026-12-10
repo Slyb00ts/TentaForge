@@ -1171,6 +1171,49 @@ pub fn read_release(directory: &Path) -> Result<(GgufDocument, ReleaseFiles), Re
     Ok((document, files))
 }
 
+/// **A release directory's tokenizer alone**, as the document [`read_release`] gives it holds it: the keys the
+/// tiktoken road reads from `tiktoken.model`, `tokenizer_config.json` and `config.json`'s `vocab_size`, no tensor and
+/// no shard read; the digest is SHA-256 over the files it read. For a check of the vocabulary that needs no weight
+/// (the tokenizer's differential tests against the release's own encoder).
+///
+/// # Errors
+///
+/// A directory with no rank file, and every refusal of the tiktoken road.
+pub fn read_release_tokenizer(directory: &Path) -> Result<GgufDocument, ReleaseError> {
+    let config_bytes = read_file(directory, "config.json")?;
+    let config = json_of(&config_bytes, "config.json")?;
+    let config = object(&config, "config.json")?;
+    let text = match member(config, "text_config") {
+        Some(text) => object(text, "config.json's `text_config`")?,
+        None => config,
+    };
+    if !directory.join(tiktoken::RANK_FILE).is_file() {
+        return Err(refused(format!(
+            "the release ships no {}; only the tiktoken road is read alone",
+            tiktoken::RANK_FILE
+        )));
+    }
+    let mut metadata = Metadata::default();
+    let sources = tiktoken::tiktoken_tokenizer(
+        directory,
+        required_unsigned(text, "vocab_size")?,
+        &mut metadata,
+    )?;
+    let mut content = Sha256::new();
+    for (name, bytes) in &sources {
+        content.update(name.as_bytes());
+        content.update(Sha256::digest(bytes));
+    }
+    Ok(GgufDocument::of_release(
+        0,
+        content.finalize().into(),
+        Vec::new(),
+        metadata.entries,
+        metadata.arrays,
+        Vec::new(),
+    ))
+}
+
 /// **A release directory's header**: its metadata and tensor directory as [`read_release`] gives them, no tensor's
 /// bytes read, for the decisions taken before admission (a model's class, its drafter, its prompt pass).
 ///
@@ -1674,6 +1717,8 @@ fn hash_tensors(
 
 #[path = "release_qwen4.rs"]
 mod qwen4;
+#[path = "release_tiktoken.rs"]
+mod tiktoken;
 
 #[cfg(test)]
 mod quark_tests {

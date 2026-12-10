@@ -19023,6 +19023,8 @@ mod mixed_rounds;
 mod prefill_slices;
 mod prefix_leaders;
 mod prompt_chunk_runs;
+/// Qwen4's chat format against the release's own encoder.
+mod qwen4_chat;
 mod reasoning;
 mod round_host_cost;
 mod speculation_gate;

@@ -3529,15 +3529,17 @@ impl ServingPorts {
         let chat_template = match chat_template {
             DeclaredChatTemplate::Detected => {
                 detected.requested = true;
-                let source = model
-                    .tokenizer()
-                    .map_err(refusal_as_io)?
-                    .contract()
-                    .chat_template
-                    .clone();
-                if encoder == EncoderDeclaration::None && !source.trim().is_empty() {
+                let contract = model.tokenizer().map_err(refusal_as_io)?.contract();
+                let source = contract.chat_template.clone();
+                // a declared format (`tokenizer.chat_format`) says its markers itself, as a Jinja source spells them
+                let format = ModelDeclaredTemplate::format_reasoning(&contract.chat_format);
+                if encoder == EncoderDeclaration::None
+                    && (!source.trim().is_empty() || format.is_some())
+                {
                     detected.chat_template = true;
-                    detected.reasoning = reasoning_markers_of(&source);
+                    detected.reasoning = format
+                        .map(|(markers, _)| markers)
+                        .or_else(|| reasoning_markers_of(&source));
                     DeclaredChatTemplate::AsModelDeclares
                 } else {
                     DeclaredChatTemplate::None
@@ -3556,8 +3558,12 @@ impl ServingPorts {
                 sampling = model.declared_sampling();
                 detected.sampling = sampling;
                 if let Ok(tokenizer) = model.tokenizer() {
-                    detected.reasoning_effort =
-                        template_effort_default(&tokenizer.contract().chat_template);
+                    let contract = tokenizer.contract();
+                    detected.reasoning_effort = template_effort_default(&contract.chat_template)
+                        .or_else(|| {
+                            ModelDeclaredTemplate::format_reasoning(&contract.chat_format)
+                                .map(|(_, effort)| effort)
+                        });
                 }
             }
             let name = |token: u32| {

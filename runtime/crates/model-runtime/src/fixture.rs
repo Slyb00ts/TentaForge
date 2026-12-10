@@ -590,6 +590,7 @@ impl BundleFixture {
             add_eos: false,
             chat_template: "{{bos_token}}".to_owned(),
             chat_template_sha256: [7_u8; 32],
+            chat_format: String::new(),
         }
     }
 }

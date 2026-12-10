@@ -46,10 +46,12 @@ pub enum TokenizerAlgorithm {
     LlamaSentencePiece,
     /// `gpt2` + `qwen35`: byte-level byte-pair encoding behind the Qwen 3.5 pre-tokenizer.
     QwenByteLevel,
-    /// `gpt2` + `qwen4` (Qwen4-35B-A3B, ADR-0068 amendment of 2026-12-08): the Qwen 3.5 pre-tokenizer, and a
-    /// pre-tokenized word the vocabulary holds whole is that one token before any merge runs. llama.cpp
-    /// (`src/llama-vocab.cpp`, `tokenizer_pre == "qwen4"`) maps the name to `LLAMA_VOCAB_PRE_TYPE_QWEN35`, the same
-    /// expression, with `ignore_merges = true` (and `clean_spaces = false`, which only its detokenizer reads).
+    /// `gpt2` + `qwen4` (Qwen4-35B-A3B, ADR-0068 amendment of 2026-12-08; its MLX release's `tiktoken.model` through
+    /// the release door): the Qwen 3.5 pre-tokenizer and tiktoken's join ([`crate::bpe::MergeRule::Joined`]): a word
+    /// the vocabulary holds whole is that one token, any other joins the pair whose joined spelling is the lowest
+    /// ordinary token. llama.cpp (`src/llama-vocab.cpp`, `tokenizer_pre == "qwen4"`) maps the name to
+    /// `LLAMA_VOCAB_PRE_TYPE_QWEN35` with `ignore_merges = true` and then merges by its list; the release's own
+    /// tokenizer (`tokenization_qwen4.py`, tiktoken) joins by rank, and that is the rule here.
     Qwen4ByteLevel,
     /// `gpt2` + `qwen2`: byte-level byte-pair encoding behind the Qwen 2 pre-tokenizer, which
     /// Qwen3 models declare (TF-P02-079). It differs from [`Self::QwenByteLevel`] only in that a
@@ -290,11 +292,17 @@ impl EncodeOptions {
 ///
 /// The ranges are recorded by construction, so they always lie on character boundaries of the text
 /// and in order.
+///
+/// **A cut** ([`Self::push_cut`]) is the one exception to the single pass: a renderer whose model's own encoder
+/// tokenizes its prompt piece by piece (Qwen4's `Qwen4ChatEncoder`, each `EncodeSegment` on its own) cuts the text
+/// where a piece ends, and nothing is joined or split across it. A prompt with no cut is read as one pass.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptText {
     text: String,
     /// The client's byte ranges, in order, disjoint, non-empty and never adjacent.
     content: Vec<std::ops::Range<usize>>,
+    /// The byte offsets the text is cut at, strictly increasing, each inside the text (never 0 or its end).
+    cuts: Vec<usize>,
 }
 
 impl PromptText {
@@ -304,6 +312,7 @@ impl PromptText {
         Self {
             text: String::new(),
             content: Vec::new(),
+            cuts: Vec::new(),
         }
     }
 
@@ -358,6 +367,21 @@ impl PromptText {
     #[must_use]
     pub fn content_ranges(&self) -> &[std::ops::Range<usize>] {
         &self.content
+    }
+
+    /// Cuts the text where it ends now: what follows is tokenized as a piece of its own. A cut at the start, at the
+    /// place of the last cut or of an empty text cuts nothing.
+    pub fn push_cut(&mut self) {
+        let at = self.text.len();
+        if at > 0 && self.cuts.last() != Some(&at) {
+            self.cuts.push(at);
+        }
+    }
+
+    /// The byte offsets the text is cut at, in order.
+    #[must_use]
+    pub fn cuts(&self) -> &[usize] {
+        &self.cuts
     }
 }
 
@@ -1017,15 +1041,18 @@ impl Tokenizer {
     /// so a client cannot write a turn or a tool response a model reads as its own (Gemma 4's
     /// `<|turn>` and `<|tool_response>` are user-defined). For a prompt with no marker spelling in
     /// its client part the tokens are exactly `encode(prompt.as_str(), AsMarkers)`'s.
+    ///
+    /// A prompt's cuts ([`PromptText::push_cut`]) end a piece: no marker is found across one and no word runs over it.
     pub fn encode_prompt(
         &self,
         prompt: &PromptText,
         added: AddedTokens,
     ) -> Result<Vec<u32>, TokenizerError> {
-        self.encode_gated(
+        self.encode_cut(
             prompt.as_str().as_bytes(),
             MarkerGate::OutsideOf(prompt.content_ranges()),
             added,
+            prompt.cuts(),
         )
     }
 
@@ -1034,6 +1061,16 @@ impl Tokenizer {
         text: &[u8],
         gate: MarkerGate<'_>,
         added: AddedTokens,
+    ) -> Result<Vec<u32>, TokenizerError> {
+        self.encode_cut(text, gate, added, &[])
+    }
+
+    fn encode_cut(
+        &self,
+        text: &[u8],
+        gate: MarkerGate<'_>,
+        added: AddedTokens,
+        cuts: &[usize],
     ) -> Result<Vec<u32>, TokenizerError> {
         let options = EncodeOptions {
             special_tokens: match gate {
@@ -1059,7 +1096,7 @@ impl Tokenizer {
                 return Err(TokenizerError::MissingKey("tokenizer.ggml.bos_token_id"));
             }
         };
-        let fragments = self.partition(text, gate)?;
+        let fragments = self.partition(text, gate, cuts)?;
 
         let mut output = Vec::new();
         if let Some(token) = beginning {
@@ -1092,10 +1129,10 @@ impl Tokenizer {
             | TokenizerAlgorithm::Qwen2ByteLevel
             | TokenizerAlgorithm::Llama3ByteLevel
             | TokenizerAlgorithm::Gpt2ByteLevel => {
-                let words = if self.algorithm == TokenizerAlgorithm::Qwen4ByteLevel {
-                    bpe::WholeWords::TakenFirst
+                let rule = if self.algorithm == TokenizerAlgorithm::Qwen4ByteLevel {
+                    bpe::MergeRule::Joined
                 } else {
-                    bpe::WholeWords::Merged
+                    bpe::MergeRule::Listed
                 };
                 let pre_tokenizer = match self.algorithm {
                     TokenizerAlgorithm::Qwen2ByteLevel => bpe::QwenPreTokenizer::Qwen2,
@@ -1116,13 +1153,7 @@ impl Tokenizer {
                                     offset: start + error.valid_up_to(),
                                 }
                             })?;
-                            bpe::encode(
-                                &self.vocabulary,
-                                piece,
-                                pre_tokenizer,
-                                words,
-                                &mut output,
-                            )?;
+                            bpe::encode(&self.vocabulary, piece, pre_tokenizer, rule, &mut output)?;
                         }
                     }
                 }
@@ -1241,14 +1272,29 @@ impl Tokenizer {
         &self,
         text: &[u8],
         gate: MarkerGate<'_>,
+        cuts: &[usize],
     ) -> Result<Vec<Fragment>, TokenizerError> {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let mut fragments = vec![Fragment::Text {
-            start: 0,
-            length: text.len(),
-        }];
+        // the pieces a prompt's cuts make, each searched for markers and encoded on its own
+        let mut fragments = Vec::with_capacity(cuts.len() + 1);
+        let mut start = 0_usize;
+        for cut in cuts.iter().copied().chain(std::iter::once(text.len())) {
+            if cut <= start || cut > text.len() {
+                if cut == text.len() && start == text.len() {
+                    break;
+                }
+                return Err(TokenizerError::MalformedSource(
+                    "a prompt's cuts are not increasing offsets inside its text",
+                ));
+            }
+            fragments.push(Fragment::Text {
+                start,
+                length: cut - start,
+            });
+            start = cut;
+        }
         for special in self.vocabulary.specials_longest_first() {
             let gated = self.vocabulary.is_parse_special_gated(*special);
             if gated && matches!(gate, MarkerGate::Nowhere) {

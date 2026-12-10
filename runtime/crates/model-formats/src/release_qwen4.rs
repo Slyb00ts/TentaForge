@@ -40,8 +40,9 @@
 //! (the reader matches a convolution's `[channels, kernel, 1]` and the shared expert gate's `[1, hidden]` to its rules
 //! with their extents of one set aside).
 //!
-//! **Not read here.** The tokenizer: the bar release ships `tiktoken.model` and remote code, no `tokenizer.json`, so the
-//! document carries no `tokenizer.*` key; a served release waits for a tokenizer door of its own.
+//! **The tokenizer**, by the release's files: the bar release ships `tiktoken.model` and remote code, no
+//! `tokenizer.json`, so its tokenizer is read by the tiktoken road (`release_tiktoken.rs`); a release with no rank file
+//! carries no `tokenizer.*` key.
 
 use std::fs::File;
 use std::path::Path;
@@ -50,6 +51,7 @@ use crate::gguf::{MetadataArray, QuantizationType, ValueType};
 use crate::json::{JsonValue, member};
 use crate::safetensors::{SafetensorsDtype, SafetensorsLimits, read_safetensors_directory};
 
+use super::tiktoken;
 use super::{
     Backing, Metadata, Placed, ReleaseError, ReleaseParts, Shard, card_base_models, float_of,
     lay_out, narrow, object, refused, required_float, required_unsigned, shard_names, text_of,
@@ -837,9 +839,19 @@ pub(super) fn release_parts(
             "the release holds no text tensor ({towers} tower tensors)"
         )));
     }
+    let mut sources = vec![("config.json", config_bytes)];
+    // the tokenizer, by the release's files: a rank file is read by the tiktoken road
+    if directory.join(tiktoken::RANK_FILE).is_file() {
+        let vocabulary = required_unsigned(text, "vocab_size")?;
+        sources.extend(tiktoken::tiktoken_tokenizer(
+            directory,
+            vocabulary,
+            &mut metadata,
+        )?);
+    }
     let (tensors, files) = lay_out(placed, shards);
     Ok(ReleaseParts {
-        sources: vec![("config.json", config_bytes)],
+        sources,
         metadata,
         tensors,
         files,

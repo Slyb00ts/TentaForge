@@ -42,7 +42,7 @@ use crate::error::{TemplateRefusal, TemplateResult};
 use crate::jinja::Value;
 use crate::policy::{BosEosPolicy, GenerationPrompt};
 use crate::provenance::Provenance;
-use crate::{chatml, jinja};
+use crate::{chatml, jinja, qwen4_chat};
 use std::fmt;
 use tenta_core_types::{ContentHash, SchemaId};
 use tenta_processors::{AssertedBundleCoverage, Sandbox, SandboxUsage, SignedComponentRole};
@@ -66,16 +66,21 @@ pub enum TemplateFormat {
     Jinja,
     /// The ChatML rendering of [`crate::chatml`]. A declared format, so it carries no body.
     ChatMl,
+    /// Qwen4's chat format, [`crate::qwen4_chat`]: the release's own Python encoder (`Qwen4ChatEncoder`) in Rust, a
+    /// declared format named by a release's `tokenizer.chat_format`. It carries no body, writes its own generation
+    /// prompt and answers the cuts its encoder tokenizes at ([`RenderedPrompt::cuts`]).
+    Qwen4Chat,
 }
 
 impl TemplateFormat {
-    pub const ALL: &'static [Self] = &[Self::Jinja, Self::ChatMl];
+    pub const ALL: &'static [Self] = &[Self::Jinja, Self::ChatMl, Self::Qwen4Chat];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Jinja => "jinja",
             Self::ChatMl => "chatml",
+            Self::Qwen4Chat => "qwen4-chat",
         }
     }
 
@@ -84,6 +89,7 @@ impl TemplateFormat {
         match self {
             Self::Jinja => 0,
             Self::ChatMl => 1,
+            Self::Qwen4Chat => 2,
         }
     }
 
@@ -114,7 +120,7 @@ impl TemplateFormat {
     pub const fn carries_body(self) -> bool {
         match self {
             Self::Jinja => true,
-            Self::ChatMl => false,
+            Self::ChatMl | Self::Qwen4Chat => false,
         }
     }
 
@@ -133,7 +139,7 @@ impl TemplateFormat {
     #[must_use]
     pub const fn writes_its_own_generation_prompt(self) -> bool {
         match self {
-            Self::Jinja => true,
+            Self::Jinja | Self::Qwen4Chat => true,
             Self::ChatMl => false,
         }
     }
@@ -250,6 +256,9 @@ pub struct RenderedPrompt {
     /// boundaries — checked by [`ConversationTemplate::render`] before it returns. Everything
     /// outside them is [`PromptOrigin::Template`].
     pub content: Vec<std::ops::Range<usize>>,
+    /// The offsets of [`Self::text`] where the format's encoder starts a new piece, increasing, each inside the text;
+    /// empty for a format whose rendering is encoded in one pass (Jinja, ChatML). [`TemplateFormat::Qwen4Chat`]'s.
+    pub cuts: Vec<usize>,
     /// Every placeholder, paired with the input that fills it.
     pub placeholders: Vec<ResolvedPlaceholder>,
     /// What the evaluation spent, so an operator can see how close a template ran to its budget.
@@ -266,6 +275,13 @@ impl RenderedPrompt {
         segments_of(&self.text, &self.content)
     }
 }
+
+/// What a rendering's body answers beside its output: the placeholders, the content ranges, the cuts.
+type RenderedBody = (
+    Vec<ResolvedPlaceholder>,
+    Vec<std::ops::Range<usize>>,
+    Vec<usize>,
+);
 
 /// The parts of `text` split at the content ranges, refusing ranges that do not describe it.
 fn segments_of<'a>(
@@ -450,13 +466,14 @@ impl ConversationTemplate {
         // template refusal into a sandbox one would lose which of the two happened.
         let outcome =
             sandbox.run(|session| Ok(self.render_body(conversation, &options, session)))?;
-        let (placeholders, content) = outcome.value?;
+        let (placeholders, content, cuts) = outcome.value?;
         // Checked once here, so a prompt handed out always splits: see `RenderedPrompt::segments`.
         segments_of(&outcome.output, &content)?;
 
         Ok(RenderedPrompt {
             text: outcome.output,
             content,
+            cuts,
             placeholders,
             usage: outcome.usage,
         })
@@ -471,8 +488,9 @@ impl ConversationTemplate {
         conversation: &Conversation,
         options: &RenderOptions,
         session: &mut tenta_processors::SandboxSession,
-    ) -> TemplateResult<(Vec<ResolvedPlaceholder>, Vec<std::ops::Range<usize>>)> {
+    ) -> TemplateResult<RenderedBody> {
         let resolved = resolve_placeholders(conversation, &options.modality_inputs, session)?;
+        let mut cuts = Vec::new();
 
         if self.bos_eos.add_bos() {
             session.emit(self.bos_eos.bos())?;
@@ -487,6 +505,12 @@ impl ConversationTemplate {
             }
             TemplateFormat::ChatMl => {
                 chatml::evaluate(conversation, &self.permitted_roles, session)?
+            }
+            TemplateFormat::Qwen4Chat => {
+                let rendered =
+                    qwen4_chat::evaluate(conversation, &self.permitted_roles, options, session)?;
+                cuts = rendered.cuts;
+                rendered.content
             }
         };
 
@@ -512,7 +536,7 @@ impl ConversationTemplate {
         } else if self.bos_eos.add_eos() {
             session.emit(self.bos_eos.eos())?;
         }
-        Ok((resolved, content))
+        Ok((resolved, content, cuts))
     }
 
     /// The Jinja render environment.

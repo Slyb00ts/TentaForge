@@ -962,7 +962,7 @@ fn median(values: &[f64]) -> f64 {
 }
 
 /// **Qwen4-35B-A3B's rates on the Stream program, and a decode step's families in place** (diagnostic, never a gate,
-/// not HTTP): the 49-token prompt and a 1,024-token prompt (the text repeated) at the load's prompt pass, then
+/// not HTTP): the 49-token prompt, a 1,024-token and an 8,192-token prompt (the text repeated) at the load's prompt pass, then
 /// [`RATE_DECODES`] greedy decode steps (wall and device time a step, the tokens printed so two builds' texts compare),
 /// then the same steps with each family of kernels left out ([`crate::device::ABLATED`]), every family twice in
 /// alternation: the difference from the whole step's device time is what the family costs in place.
@@ -994,6 +994,10 @@ fn qwen4_35b_a3b_stream_rates() {
     // the long prompt first (a warm-up of every pipeline), then the short one whose decode is read
     let long: Vec<u32> = prompt.iter().copied().cycle().take(1_024).collect();
     let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &long, 2_048);
+    drop(engine);
+    // past the indexer's budget of 512 blocks: each row attends a selection of its blocks, not all of them
+    let longer: Vec<u32> = prompt.iter().copied().cycle().take(8_192).collect();
+    let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &longer, 10_240);
     drop(engine);
     let (mut engine, seat, mut held, mut token) =
         rate_seat(device, &landed, &arena, &mut side, &prompt, 2_048);
@@ -1133,6 +1137,10 @@ fn qwen4_35b_a3b_stream_profile_by_kernel() {
     let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &long, 2_048);
     drop(engine);
     crate::device::profile_report("Qwen4-35B-A3B prompt of 1,024 tokens in passes of 512");
+    let longer: Vec<u32> = prompt.iter().copied().cycle().take(8_192).collect();
+    let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &longer, 10_240);
+    drop(engine);
+    crate::device::profile_report("Qwen4-35B-A3B prompt of 8,192 tokens in passes of 512");
     let (mut engine, seat, mut held, mut token) =
         rate_seat(device, &landed, &arena, &mut side, &prompt, 2_048);
     crate::device::profile_report("Qwen4-35B-A3B prompt of 49 tokens");

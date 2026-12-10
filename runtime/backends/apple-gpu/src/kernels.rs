@@ -88,6 +88,10 @@ const MPP_NARROW_GAIN_PERCENT: usize = 5;
 /// Fewer tokens than this run the simdgroup kernel: a tile of 128 tokens would be mostly padding.
 pub const MPP_MIN_TOKENS: u32 = 32;
 
+/// The head width the prompt's selected-blocks attention is compiled for (`attention_prompt_selected_paged_f16_*`): the
+/// QSA layers' heads of Qwen4-35B-A3B.
+pub const SELECTED_ATTENTION_WIDTH: u32 = 256;
+
 /// The most query heads a key/value head serves in the DFlash drafter's attention (`dflash_attention_f16`).
 pub const DFLASH_GROUP_MOST: u32 = 8;
 /// The widest head the DFlash drafter's attention reads.
@@ -570,6 +574,9 @@ fn token_tile_for(
 struct MppKernels {
     chunk: Vec<ChunkPipelines>,
     chunk_combine: MetalPipeline,
+    /// The prompt's attention over each row's selected blocks (QSA), heads of [`SELECTED_ATTENTION_WIDTH`] over a half
+    /// cache ([`KernelSet::attention_prompt_selected`]).
+    attention_prompt_selected: MetalPipeline,
     gemma4_attention: Vec<Gemma4AttentionPipelines>,
     gemma4_attention_combine: MetalPipeline,
     /// Whether the cooperative tensors have the layout the hand-mapped kernels (the decode tile,
@@ -1044,6 +1051,9 @@ impl KernelSet {
                 Ok(MppKernels {
                     chunk,
                     chunk_combine: pipeline("attention_chunk_combine_f32")?,
+                    attention_prompt_selected: pipeline(&format!(
+                        "attention_prompt_selected_paged_f16_{SELECTED_ATTENTION_WIDTH}"
+                    ))?,
                     gemma4_attention: GEMMA4_ATTENTION_WIDTHS
                         .iter()
                         .map(|&width| {
@@ -4325,6 +4335,98 @@ impl KernelSet {
             ],
             grid,
             [fixed_threads(pipeline, threads)?, 1, 1],
+        ))
+    }
+
+    /// **The prompt's attention over each row's selected blocks** (QSA, TF-P02-140; the oracle's `attend` before the
+    /// output gate): `shape`'s rows are one seat's prompt rows from position `history`, row `t`'s mask the `mask_stride`
+    /// words from word `t * mask_stride` of `mask` (`stream_qsa_select_u32`'s, a bit a block of four positions). The
+    /// matrix units walk a fragment's selected chunks of 64 positions in ascending order (`kernels_mpp.metal`); a row's
+    /// bits are a function of its position, its mask and the cache alone, whatever rows share its pass. A half cache of
+    /// heads of [`SELECTED_ATTENTION_WIDTH`].
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::InvalidShape`] for another cache or head width, a mask row short of the last row's blocks, or a
+    /// table short of the positions; [`MetalError::BufferTooSmall`] for a short buffer.
+    pub(crate) fn attention_prompt_selected<'a>(
+        &'a self,
+        shape: AttentionShape,
+        paging: KvPaging,
+        (query, table, mask): (
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+            impl KernelInput<'a>,
+        ),
+        (keys, values): (impl KernelInput<'a>, impl KernelInput<'a>),
+        output: impl KernelOutput<'a>,
+        mask_stride: usize,
+    ) -> Result<MetalDispatch<'a>, MetalError> {
+        let kernel = "attention_prompt_selected_paged";
+        let mpp = self.mpp_or_refuse(kernel)?;
+        let refuse = |reason: String| MetalError::InvalidShape { kernel, reason };
+        if paging.format() != KvCacheFormat::Half || shape.width() != SELECTED_ATTENTION_WIDTH {
+            return Err(refuse(format!(
+                "a {:?} cache of heads of {}: only a half cache of heads of {SELECTED_ATTENTION_WIDTH}",
+                paging.format(),
+                shape.width()
+            )));
+        }
+        if paging.row_elements() != shape.kv_heads() * shape.width() {
+            return Err(refuse(format!(
+                "a cache row of {} elements is not {} heads of {}",
+                paging.row_elements(),
+                shape.kv_heads(),
+                shape.width()
+            )));
+        }
+        let last = (shape.history() + shape.tokens() - 1) as usize;
+        let words_needed =
+            tenta_schedule::qsa::mask_words(tenta_schedule::qsa::attended_blocks(last));
+        if mask_stride < words_needed {
+            return Err(refuse(format!(
+                "a row at position {last} attends {words_needed} mask words, past the {mask_stride} a row"
+            )));
+        }
+        let stride =
+            u32::try_from(mask_stride).map_err(|_| refuse("a mask row past a word".to_owned()))?;
+        paging.admit_table(table.host_bytes(), shape.history() + shape.tokens())?;
+        at_least("query", query.byte_len(), shape.query_bytes())?;
+        at_least("keys", keys.byte_len(), paging.key_cache_bytes())?;
+        at_least("values", values.byte_len(), paging.value_cache_bytes())?;
+        at_least("output", output.byte_len(), shape.query_bytes())?;
+        at_least(
+            "mask",
+            mask.byte_len(),
+            shape.tokens() as usize * mask_stride * 4,
+        )?;
+        let pipeline = &mpp.attention_prompt_selected;
+        Ok(MetalDispatch::checked(
+            pipeline,
+            vec![
+                query.bind(),
+                keys.bind(),
+                values.bind(),
+                output.bind(),
+                table.bind(),
+                MetalBinding::Inline(words(&[
+                    shape.query_heads(),
+                    shape.kv_heads(),
+                    shape.width(),
+                    shape.history(),
+                    shape.scale().to_bits(),
+                    shape.tokens(),
+                    paging.block_positions(),
+                ])),
+                mask.bind(),
+                MetalBinding::Inline(words(&[stride])),
+            ],
+            [
+                shape.query_heads() as usize,
+                (shape.tokens() as usize).div_ceil(64),
+                1,
+            ],
+            [fixed_threads(pipeline, 4 * SIMD_WIDTH)?, 1, 1],
         ))
     }
 

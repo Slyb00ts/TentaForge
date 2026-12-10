@@ -536,15 +536,16 @@ fn the_earliest_of_two_rules_for_one_pair_wins() {
     );
 }
 
-/// **`qwen4` takes a word the vocabulary holds whole before it merges** (llama.cpp's `ignore_merges`, which
-/// `src/llama-vocab.cpp` sets for `tokenizer_pre == "qwen4"` beside `LLAMA_VOCAB_PRE_TYPE_QWEN35`): `abc` is a token
-/// no rule reaches (`a b` gives `ab`, and nothing joins `ab` and `c`), so `qwen35` spells `ab` + `c` and `qwen4` the one
-/// token; a word that is no token (`abd`) is merged by rank under both; the split itself is Qwen 3.5's under both.
+/// **`qwen4` takes a word the vocabulary holds whole before it joins**, as tiktoken does (`encode_ordinary` looks a
+/// piece up whole first): `abc` is a token, so `qwen35`, which merges by its list (`a b` gives `ab`, and no rule joins
+/// `ab` and `c`), spells `ab` + `c` and `qwen4` the one token; a word that is no token (`abd`) joins `ab` and stops;
+/// ` abc` is no token, and under tiktoken's join `ab` then `abc` are tokens, so it is the space and `abc`. The split
+/// itself is Qwen 3.5's under both.
 ///
-/// **Mutation caught.** `qwen4` read as `qwen35` (no whole-word lookup): `abc` became two tokens; the lookup applied to
-/// every algorithm: `qwen35`'s `abc` became one.
+/// **Mutation caught.** `qwen4` read as `qwen35` (no whole-word lookup, the list's merge): `abc` became two tokens; the
+/// lookup applied to every algorithm: `qwen35`'s `abc` became one; `qwen4` merging by the list: ` abc` became three.
 #[test]
-fn qwen4_takes_a_whole_word_token_before_it_merges() {
+fn qwen4_takes_a_whole_word_token_before_it_joins() {
     let build = |pre_tokenizer: &str| {
         let mut builder = Builder::byte_level()
             .byte_alphabet()
@@ -569,9 +570,83 @@ fn qwen4_takes_a_whole_word_token_before_it_merges() {
     assert_eq!(ids(qwen35, b"abc"), vec![256, u32::from(b'c')]);
     assert_eq!(ids(qwen4, b"abc"), vec![257]);
     assert_eq!(ids(qwen4, b"abd"), vec![256, u32::from(b'd')]);
-    // the space joins the word as Qwen 3.5's pattern joins it; " abc" is no token, so it is merged
+    assert_eq!(ids(qwen4, b"abc abc"), vec![257, u32::from(b' '), 257]);
+}
+
+/// **`qwen4` joins by the joined spelling's rank, never by the merge list** (tiktoken's `byte_pair_merge`): the
+/// list holds one rule nothing here uses, yet `xyzw` joins `yz` (id 256, the lowest) before `xy` (257), then `yzw`
+/// (258), and is `x` + `yzw`; `xyz` stops at `x` + `yz`. A special token's spelling is no rank: the control token `zw`
+/// is never joined out of text, so `zw` is two bytes.
+///
+/// **Mutation caught.** Joined leftmost first instead of lowest rank: `xyzw` became `xy` + `z` + `w`; a control
+/// spelling joined: `zw` became one token.
+#[test]
+fn qwen4_joins_by_the_lowest_ranked_joined_spelling() {
+    let mut builder = Builder::byte_level()
+        .byte_alphabet()
+        .text("yz", 0.0)
+        .text("xy", 0.0)
+        .text("yzw", 0.0)
+        .token(b"zw", CONTROL, 0.0)
+        .merge("q", "q");
+    builder.pre_tokenizer = "qwen4".to_owned();
+    let original = builder.build();
+    let tokenizer = original.tokenizer().expect("a qwen4 vocabulary");
+    let ids = |text: &[u8]| {
+        tokenizer
+            .encode(
+                text,
+                EncodeOptions {
+                    special_tokens: SpecialTokenParsing::AsText,
+                    added: AddedTokens::None,
+                },
+            )
+            .expect("an encode")
+    };
+    assert_eq!(ids(b"xyzw"), vec![u32::from(b'x'), 258]);
+    assert_eq!(ids(b"xyz"), vec![u32::from(b'x'), 256]);
+    assert_eq!(ids(b"zw"), vec![u32::from(b'z'), u32::from(b'w')]);
+}
+
+/// **A prompt's cut ends a piece** ([`PromptText::push_cut`]): `ab` written as one piece is the token `ab`, cut
+/// between `a` and `b` it is two bytes; a marker spelled across a cut is not the marker; a prompt with no cut is the
+/// one-pass encoding.
+#[test]
+fn a_prompts_cut_ends_a_piece() {
+    let mut builder = Builder::byte_level()
+        .byte_alphabet()
+        .text("ab", 0.0)
+        .token(b"<m>", CONTROL, 0.0)
+        .merge("a", "b");
+    builder.pre_tokenizer = "qwen4".to_owned();
+    let original = builder.build();
+    let tokenizer = original.tokenizer().expect("a qwen4 vocabulary");
+    let encode = |prompt: &PromptText| {
+        tokenizer
+            .encode_prompt(prompt, AddedTokens::None)
+            .expect("an encode")
+    };
+    let whole = PromptText::markup("ab<m>");
+    assert_eq!(encode(&whole), vec![256, 257]);
+    let mut cut = PromptText::new();
+    cut.push_markup("a");
+    cut.push_cut();
+    cut.push_markup("b<");
+    cut.push_cut();
+    cut.push_markup("m>");
+    assert_eq!(cut.cuts(), &[1, 3]);
     assert_eq!(
-        ids(qwen4, b"abc abc"),
-        vec![257, u32::from(b' '), 256, u32::from(b'c')]
+        encode(&cut),
+        vec![
+            u32::from(b'a'),
+            u32::from(b'b'),
+            u32::from(b'<'),
+            u32::from(b'm'),
+            u32::from(b'>')
+        ]
     );
+    let mut trailing = PromptText::markup("ab");
+    trailing.push_cut();
+    trailing.push_cut();
+    assert_eq!(encode(&trailing), vec![256]);
 }

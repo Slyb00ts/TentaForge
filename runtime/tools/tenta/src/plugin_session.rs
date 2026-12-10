@@ -13166,7 +13166,12 @@ fn drafter_choice_reason(
     choice: Option<&'static str>,
     preference: Option<&'static [&'static str]>,
 ) -> &'static str {
-    let named = |id: &str| entry.id == id || entry.id.strip_suffix("-stock") == Some(id);
+    // a drafter and its stock twin are one choice, whichever of the two a backend's list names first
+    let named = |id: &str| {
+        entry.id == id
+            || entry.id.strip_suffix("-stock") == Some(id)
+            || id.strip_suffix("-stock") == Some(entry.id)
+    };
     if choice.is_some() {
         return "operator-named";
     }

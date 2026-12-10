@@ -12,6 +12,7 @@
 
 mod fail_closed;
 mod gemma4;
+mod qwen4;
 mod streaming;
 mod synthetic;
 mod vocabulary_source;
@@ -206,6 +207,7 @@ impl Builder {
             add_eos: self.add_eos.unwrap_or(false),
             chat_template: "{{bos_token}}".to_owned(),
             chat_template_sha256: [0; 32],
+            chat_format: String::new(),
         };
         let raw = RawVocabulary {
             tokens: self.tokens,
