@@ -639,6 +639,12 @@ pub const STREAM_FOLD_ARGUMENT: usize = 136;
 pub const STREAM_FOLD_SILU: u64 = 1;
 /// The fold that writes the branches' gated mean of the `up` product (`OP_MIX`'s bits).
 pub const STREAM_FOLD_MIX: u64 = 2;
+/// The fold that writes the shared expert's `half(silu(gate) · up)` once its gate and up products both stored a key
+/// (`OP_SILU_MUL`'s bits, the down product's flat half).
+pub const STREAM_FOLD_SILU_MUL: u64 = 3;
+/// The fold that gates the shared expert's down product in place by the shared gate's logit, folded from the router's
+/// partials (`OP_SIGMOID_GATE`'s bits over `MoeRouteE256Shared`'s logit).
+pub const STREAM_FOLD_GATE: u64 = 4;
 
 /// The most slices a contraction is cut into, as a shift: sixteen.
 pub const MOST_SLICES_SHIFT: u32 = 4;

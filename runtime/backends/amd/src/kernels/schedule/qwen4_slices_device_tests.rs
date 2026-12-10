@@ -905,3 +905,189 @@ fn qwen4_the_stream_read_folds_answer_the_unfolded_bits() {
         println!("qwen4-stream-folds {kind:?} slices={slices} silu_equal=true mean_equal=true");
     }
 }
+
+/// **The shared expert's folds answer the launches they replace** (`stream_feed_plan`'s one-row chain): the gate and up
+/// products meeting on one key and writing `half(silu(Σ gate) · Σ up)` against both products then `OP_SILU_MUL`'s flat
+/// half, and the down product gating its rows in place by the logit it folds from sixteen partials against the product
+/// then `OP_SIGMOID_GATE` over the logit `route_for`'s halving tree makes of the same partials; for the `Q8_0` and the
+/// BF16 planes, each fold twice, and its counters back at zero.
+#[test]
+#[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
+fn qwen4_the_shared_expert_folds_answer_the_unfolded_bits() {
+    use super::stream_layer::{FOLD_GROUP_ROWS, fold};
+    use crate::kernels::product::{STREAM_FOLD_GATE, STREAM_FOLD_SILU_MUL};
+    use crate::kernels::stream::{STREAM_OP_SIGMOID_GATE, STREAM_OP_SILU_MUL};
+    const FEED: usize = 512;
+    let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
+    let allocate = |runner: &DispatchRunner, bytes: usize| {
+        runner
+            .allocate_device(bytes.max(256) as u64)
+            .expect("a buffer")
+    };
+    let halves = |buffer: &MemoryBuffer, count: usize| {
+        let mut bytes = vec![0_u8; 2 * count];
+        buffer.read(0, &mut bytes).expect("the halves read");
+        bytes
+    };
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+    let x: Vec<f32> = (0..HIDDEN).map(|index| unit(41, index) * 2.0).collect();
+    let x = device(&mut runner, &floats(&x));
+    let x_half = allocate(&runner, 16 * HIDDEN * 2);
+    let feed: Vec<f32> = (0..FEED).map(|index| unit(43, index)).collect();
+    let feed = device(&mut runner, &floats(&feed));
+    let feed_half = allocate(&runner, 16 * FEED * 2);
+    runner
+        .submit(&[
+            half(x_half.va(), x.va(), HIDDEN, 1),
+            half(feed_half.va(), feed.va(), FEED, 1),
+        ])
+        .expect("the half rows");
+    // the router's partials of 257 rows, the shared gate's last, and its logit by the halving tree
+    let partials: Vec<f32> = (0..257 * 16).map(|index| unit(47, index) * 4.0).collect();
+    let shared = &partials[256 * 16..];
+    let eight: Vec<f32> = (0..8).map(|k| shared[k] + shared[k + 8]).collect();
+    let four: Vec<f32> = (0..4).map(|k| eight[k] + eight[k + 4]).collect();
+    let logit = (four[0] + four[2]) + (four[1] + four[3]);
+    let partials = device(&mut runner, &floats(&partials));
+    let logit = device(&mut runner, &floats(&[logit]));
+    let counters = allocate(&runner, 4_096);
+    let zeroed = |counters: &MemoryBuffer| {
+        counters
+            .read_f32(0, 1_024)
+            .expect("the counters")
+            .iter()
+            .all(|word| word.to_bits() == 0)
+    };
+    for (kind, seed) in [(Kind::Q8, 51), (Kind::Bf16, 53)] {
+        let gate = shaped(kind, seed, FEED, FEED, HIDDEN);
+        let up = shaped(kind, seed + 1, FEED, FEED, HIDDEN);
+        let shift = contraction_slices(&gate.plane);
+        let slices = 1_usize << shift;
+        let (gate_bytes, up_bytes) = (
+            device(&mut runner, &gate.bytes),
+            device(&mut runner, &up.bytes),
+        );
+        let (gate_at, up_at) = (
+            allocate(&runner, slices * FEED * 4),
+            allocate(&runner, slices * FEED * 4),
+        );
+        let products = || {
+            [(&gate, &gate_bytes, &gate_at), (&up, &up_bytes, &up_at)].map(
+                |(weights, bytes, at)| {
+                    let mut product = gemm(&weights.plane, at.va(), x_half.va(), bytes.va(), 1);
+                    slice_contraction(&mut product, shift, (FEED * 4) as u32);
+                    product
+                },
+            )
+        };
+        let unfolded = allocate(&runner, FEED * 4);
+        let unfolded_half = allocate(&runner, FEED * 2);
+        let activation = ops(
+            STREAM_OP_SILU_MUL,
+            FEED,
+            1,
+            Operand::new(unfolded.va(), FEED),
+            Operand::new(gate_at.va(), FEED),
+            Operand::default(),
+            Operand::new(up_at.va(), FEED),
+            [0; 3],
+        )
+        .map(|dispatch| {
+            dispatch
+                .with_slices(slices as u32, FEED as u32)
+                .with_flat_half(unfolded_half.va())
+        })
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("the activation");
+        let [g, u] = products();
+        runner
+            .submit(&[g, u, activation])
+            .expect("unfolded activation");
+        let expected = halves(&unfolded_half, FEED);
+        for round in 0..2 {
+            let folded_half = allocate(&runner, FEED * 2);
+            let [mut g, mut u] = products();
+            for product in [&mut g, &mut u] {
+                fold(
+                    product,
+                    counters.va(),
+                    gate_at.va(),
+                    Some(folded_half.va()),
+                    up_at.va(),
+                    STREAM_FOLD_SILU_MUL,
+                    2 * slices,
+                    FEED,
+                    FEED / FOLD_GROUP_ROWS,
+                );
+            }
+            runner.submit(&[g, u]).expect("folded activation");
+            assert_eq!(
+                expected,
+                halves(&folded_half, FEED),
+                "{kind:?} round {round}: the folded activation is not OP_SILU_MUL's"
+            );
+            assert!(
+                zeroed(&counters),
+                "{kind:?} round {round}: an activation key's counter stayed"
+            );
+        }
+        // the down product gated by the shared gate's logit
+        let down = shaped(kind, seed + 2, HIDDEN, HIDDEN, FEED);
+        assert_eq!(
+            contraction_slices(&down.plane),
+            0,
+            "{kind:?}: the down plane is whole"
+        );
+        let down_bytes = device(&mut runner, &down.bytes);
+        let projected = allocate(&runner, HIDDEN * 4);
+        let product = || {
+            gemm(
+                &down.plane,
+                projected.va(),
+                feed_half.va(),
+                down_bytes.va(),
+                1,
+            )
+        };
+        let gated = ops(
+            STREAM_OP_SIGMOID_GATE,
+            HIDDEN,
+            1,
+            Operand::new(projected.va(), HIDDEN),
+            Operand::new(projected.va(), HIDDEN),
+            Operand::new(logit.va(), 1),
+            Operand::default(),
+            [1, 0, 0],
+        )
+        .and_then(|dispatch| dispatch.mixed())
+        .expect("the gate");
+        runner.submit(&[product(), gated]).expect("unfolded gate");
+        let expected = projected.read_f32(0, HIDDEN).expect("read");
+        for round in 0..2 {
+            let mut folded = product();
+            fold(
+                &mut folded,
+                counters.va(),
+                projected.va(),
+                None,
+                partials.va() + (256 * 16 * 4) as u64,
+                STREAM_FOLD_GATE,
+                1,
+                HIDDEN,
+                HIDDEN / FOLD_GROUP_ROWS,
+            );
+            runner.submit(&[folded]).expect("folded gate");
+            assert!(
+                same(&expected, &projected.read_f32(0, HIDDEN).expect("read")),
+                "{kind:?} round {round}: the folded gate is not OP_SIGMOID_GATE's"
+            );
+            assert!(
+                zeroed(&counters),
+                "{kind:?} round {round}: a gate key's counter stayed"
+            );
+        }
+        println!(
+            "qwen4-shared-folds {kind:?} slices={slices} activation_equal=true gate_equal=true"
+        );
+    }
+}

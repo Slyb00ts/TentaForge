@@ -560,6 +560,10 @@
         s_denorm_mode 0xf
         s_cmp_eq_u32 s56, 2
         s_cbranch_scc1 .Lfold_mix
+        s_cmp_eq_u32 s56, 3
+        s_cbranch_scc1 .Lfold_silu_mul
+        s_cmp_eq_u32 s56, 4
+        s_cbranch_scc1 .Lfold_gate
         // SiLU: the slices' planes (s38 their count as a shift, s39 the bytes between two), all issued, then
         // added in ascending order
         s_lshl_b32 s65, 1, s38
@@ -763,6 +767,205 @@
         v_lshlrev_b32 v27, 1, v27
         global_store_short v27, v24, s[52:53]
 .Lfold_mix_half:
+        s_branch .Lfolded
+.Lfold_silu_mul:
+        // the gate's slices from s[50:51] and the up's from s[54:55] (s38 their count as a shift, s39 the bytes
+        // between two), all issued, each added in ascending order; then silu(gate) * up as its half
+        s_lshl_b32 s65, 1, s38
+        v_mov_b32 v6, v9
+        global_load_dword v10, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v28, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 1
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v11, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v29, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 2
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v12, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v30, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 3
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v13, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v31, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 4
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v14, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v32, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 5
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v15, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v33, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 6
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v16, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v34, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 7
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v17, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v35, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 8
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v18, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v36, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 9
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v19, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v37, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 10
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v20, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v38, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 11
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v21, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v39, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 12
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v22, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v40, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 13
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v23, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v41, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 14
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v24, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v42, v6, s[54:55] scope:SCOPE_DEV
+        s_cmp_gt_u32 s65, 15
+        s_cbranch_scc0 .Lfold_silu_mul_loaded
+        v_add_u32 v6, s39, v6
+        global_load_dword v25, v6, s[50:51] scope:SCOPE_DEV
+        global_load_dword v43, v6, s[54:55] scope:SCOPE_DEV
+.Lfold_silu_mul_loaded:
+        s_wait_loadcnt 0x0
+        s_cmp_gt_u32 s65, 1
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v11
+        v_add_f32 v28, v28, v29
+        s_cmp_gt_u32 s65, 2
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v12
+        v_add_f32 v28, v28, v30
+        s_cmp_gt_u32 s65, 3
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v13
+        v_add_f32 v28, v28, v31
+        s_cmp_gt_u32 s65, 4
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v14
+        v_add_f32 v28, v28, v32
+        s_cmp_gt_u32 s65, 5
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v15
+        v_add_f32 v28, v28, v33
+        s_cmp_gt_u32 s65, 6
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v16
+        v_add_f32 v28, v28, v34
+        s_cmp_gt_u32 s65, 7
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v17
+        v_add_f32 v28, v28, v35
+        s_cmp_gt_u32 s65, 8
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v18
+        v_add_f32 v28, v28, v36
+        s_cmp_gt_u32 s65, 9
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v19
+        v_add_f32 v28, v28, v37
+        s_cmp_gt_u32 s65, 10
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v20
+        v_add_f32 v28, v28, v38
+        s_cmp_gt_u32 s65, 11
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v21
+        v_add_f32 v28, v28, v39
+        s_cmp_gt_u32 s65, 12
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v22
+        v_add_f32 v28, v28, v40
+        s_cmp_gt_u32 s65, 13
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v23
+        v_add_f32 v28, v28, v41
+        s_cmp_gt_u32 s65, 14
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v24
+        v_add_f32 v28, v28, v42
+        s_cmp_gt_u32 s65, 15
+        s_cbranch_scc0 .Lfold_silu_mul_summed
+        v_add_f32 v10, v10, v25
+        v_add_f32 v28, v28, v43
+.Lfold_silu_mul_summed:
+        v_mul_f32 v5, 0xbfb8aa3b, v10
+        v_exp_f32 v5, v5
+        s_nop 1
+        v_add_f32 v5, 1.0, v5
+        v_rcp_f32 v6, v5
+        s_nop 1
+        v_mul_f32 v4, v10, v6
+        v_mul_f32 v4, v4, v28
+        s_cmp_eq_u64 s[52:53], 0
+        s_cbranch_scc1 .Lfold_silu_mul_half
+        v_cvt_f16_f32 v24, v4
+        v_and_b32 v25, 1, v8
+        v_lshlrev_b32 v25, 1, v25
+        v_bfe_u32 v26, v8, 1, 1
+        v_and_b32 v27, -4, v8
+        v_or3_b32 v27, v27, v25, v26
+        v_lshlrev_b32 v27, 1, v27
+        global_store_short v27, v24, s[52:53]
+.Lfold_silu_mul_half:
+        s_branch .Lfolded
+.Lfold_gate:
+        // the shared gate's logit from its sixteen partials at s[54:55]: eight[k] = a[k] + a[k + 8],
+        // four[k] = eight[k] + eight[k + 4], two = (four[0] + four[2], four[1] + four[3]), two[0] + two[1]
+        v_mov_b32 v6, 0
+        global_load_dwordx4 v[28:31], v6, s[54:55] offset:0 scope:SCOPE_DEV
+        global_load_dwordx4 v[32:35], v6, s[54:55] offset:16 scope:SCOPE_DEV
+        global_load_dwordx4 v[36:39], v6, s[54:55] offset:32 scope:SCOPE_DEV
+        global_load_dwordx4 v[40:43], v6, s[54:55] offset:48 scope:SCOPE_DEV
+        global_load_dword v4, v9, s[60:61] scope:SCOPE_DEV
+        s_wait_loadcnt 0x0
+        v_add_f32 v10, v28, v36
+        v_add_f32 v11, v29, v37
+        v_add_f32 v12, v30, v38
+        v_add_f32 v13, v31, v39
+        v_add_f32 v14, v32, v40
+        v_add_f32 v15, v33, v41
+        v_add_f32 v16, v34, v42
+        v_add_f32 v17, v35, v43
+        v_add_f32 v18, v10, v14
+        v_add_f32 v19, v11, v15
+        v_add_f32 v20, v12, v16
+        v_add_f32 v21, v13, v17
+        v_add_f32 v22, v18, v20
+        v_add_f32 v23, v19, v21
+        v_add_f32 v3, v22, v23
+        v_mul_f32 v6, 0xbfb8aa3b, v3
+        v_exp_f32 v6, v6
+        s_nop 1
+        v_add_f32 v6, 1.0, v6
+        v_rcp_f32 v5, v6
+        s_nop 1
+        v_mul_f32 v4, v4, v5
+        global_store_dword v9, v4, s[50:51]
 .Lfolded:
         s_wait_loadcnt 0x0
         s_wait_storecnt 0x0

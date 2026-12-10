@@ -240,7 +240,9 @@ pub(crate) const fn route_partials_workgroups(rows: usize) -> u32 {
 }
 /// Bytes of one row's router partials: 257 scored rows of sixteen `f32` (`kernel-forge`'s
 /// `QWEN4_ROUTE_PARTIAL_BYTES`).
-pub(crate) const ROUTE_E256_PARTIAL_BYTES: usize = 257 * 16 * 4;
+pub(crate) const ROUTE_E256_PARTIAL_BYTES: usize = 257 * ROUTE_E256_PARTIALS * 4;
+/// Partials of one scored row of `MoeRoutePartialsE256` (`kernel-forge`'s `PARTIALS`): sixteen interleaved sums.
+pub(crate) const ROUTE_E256_PARTIALS: usize = 16;
 
 /// **Where a routed-stream model's router writes beside its routes** (ADR-0068): row zero of the shared gate's logit
 /// and of the router's partials.

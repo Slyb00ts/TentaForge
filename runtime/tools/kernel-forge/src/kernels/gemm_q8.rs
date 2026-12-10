@@ -45,6 +45,12 @@ pub const STREAM_FOLD_ARGUMENT: usize = 0x88;
 pub const STREAM_FOLD_SILU: u32 = 1;
 /// `x = (Σ_b sigmoid(a_b) · c_b) · 1/4` of the `up` product's four branches, as `OP_MIX` rounds it.
 pub const STREAM_FOLD_MIX: u32 = 2;
+/// `half(silu(Σ gate slices) · Σ up slices)` of the shared expert's gate and up products (two dispatches meeting on one
+/// key), as `OP_SILU_MUL` rounds it into the down product's flat half.
+pub const STREAM_FOLD_SILU_MUL: u32 = 3;
+/// `y · sigmoid(logit)` of the shared expert's down product in place, the logit folded from the router's sixteen
+/// partials of the shared gate's row by `route_for`'s halving tree, as `OP_SIGMOID_GATE` rounds it.
+pub const STREAM_FOLD_GATE: u32 = 4;
 
 /// **The stream read's elementwise step, by the last wave to store a key's rows** (one row): a key is the product's row
 /// group modulo the groups it stands for (the `down` product's slices of a group meet on one key, the `up` product's
@@ -104,6 +110,10 @@ pub(crate) fn stream_fold(out: &mut Source, group_rows: usize) {
     out.line("s_denorm_mode 0xf");
     out.line(&format!("s_cmp_eq_u32 s56, {STREAM_FOLD_MIX}"));
     out.line("s_cbranch_scc1 .Lfold_mix");
+    out.line(&format!("s_cmp_eq_u32 s56, {STREAM_FOLD_SILU_MUL}"));
+    out.line("s_cbranch_scc1 .Lfold_silu_mul");
+    out.line(&format!("s_cmp_eq_u32 s56, {STREAM_FOLD_GATE}"));
+    out.line("s_cbranch_scc1 .Lfold_gate");
     out.comment("SiLU: the slices' planes (s38 their count as a shift, s39 the bytes between two), all issued, then");
     out.comment("added in ascending order");
     out.line("s_lshl_b32 s65, 1, s38");
@@ -151,6 +161,68 @@ pub(crate) fn stream_fold(out: &mut Source, group_rows: usize) {
     out.line("v_mul_f32 v7, 0x3e800000, v7");
     out.line("global_store_dword v9, v7, s[50:51]");
     super::stream::store_half_flat(out, 7, 8, 52, ".Lfold_mix_half");
+    out.line("s_branch .Lfolded");
+    out.label(".Lfold_silu_mul");
+    out.comment("the gate's slices from s[50:51] and the up's from s[54:55] (s38 their count as a shift, s39 the bytes");
+    out.comment(
+        "between two), all issued, each added in ascending order; then silu(gate) * up as its half",
+    );
+    out.line("s_lshl_b32 s65, 1, s38");
+    out.line("v_mov_b32 v6, v9");
+    for slice in 0..16 {
+        if slice > 0 {
+            out.line(&format!("s_cmp_gt_u32 s65, {slice}"));
+            out.line("s_cbranch_scc0 .Lfold_silu_mul_loaded");
+            out.line("v_add_u32 v6, s39, v6");
+        }
+        out.line(&format!(
+            "global_load_dword v{}, v6, s[50:51] scope:SCOPE_DEV",
+            10 + slice
+        ));
+        out.line(&format!(
+            "global_load_dword v{}, v6, s[54:55] scope:SCOPE_DEV",
+            28 + slice
+        ));
+    }
+    out.label(".Lfold_silu_mul_loaded");
+    out.line("s_wait_loadcnt 0x0");
+    for slice in 1..16 {
+        out.line(&format!("s_cmp_gt_u32 s65, {slice}"));
+        out.line("s_cbranch_scc0 .Lfold_silu_mul_summed");
+        out.line(&format!("v_add_f32 v10, v10, v{}", 10 + slice));
+        out.line(&format!("v_add_f32 v28, v28, v{}", 28 + slice));
+    }
+    out.label(".Lfold_silu_mul_summed");
+    super::stream::silu(out, 4, 10, 5);
+    out.line("v_mul_f32 v4, v4, v28");
+    super::stream::store_half_flat(out, 4, 8, 52, ".Lfold_silu_mul_half");
+    out.line("s_branch .Lfolded");
+    out.label(".Lfold_gate");
+    out.comment("the shared gate's logit from its sixteen partials at s[54:55]: eight[k] = a[k] + a[k + 8],");
+    out.comment("four[k] = eight[k] + eight[k + 4], two = (four[0] + four[2], four[1] + four[3]), two[0] + two[1]");
+    out.line("v_mov_b32 v6, 0");
+    for quad in 0..4 {
+        out.line(&format!(
+            "global_load_dwordx4 v[{}:{}], v6, s[54:55] offset:{} scope:SCOPE_DEV",
+            28 + 4 * quad,
+            31 + 4 * quad,
+            16 * quad
+        ));
+    }
+    out.line("global_load_dword v4, v9, s[60:61] scope:SCOPE_DEV");
+    out.line("s_wait_loadcnt 0x0");
+    for k in 0..8 {
+        out.line(&format!("v_add_f32 v{}, v{}, v{}", 10 + k, 28 + k, 36 + k));
+    }
+    for k in 0..4 {
+        out.line(&format!("v_add_f32 v{}, v{}, v{}", 18 + k, 10 + k, 14 + k));
+    }
+    out.line("v_add_f32 v22, v18, v20");
+    out.line("v_add_f32 v23, v19, v21");
+    out.line("v_add_f32 v3, v22, v23");
+    super::stream::sigmoid(out, 5, 3, 6);
+    out.line("v_mul_f32 v4, v4, v5");
+    out.line("global_store_dword v9, v4, s[50:51]");
     out.label(".Lfolded");
 }
 

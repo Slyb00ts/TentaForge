@@ -6554,7 +6554,10 @@ fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispat
             .all(|dispatch| dispatch.program != Program::MoeRoutePartialsE256);
     // the activation's conversion into the down product's tile, where several rows have one
     let converts = shared.len() == 6 && shared[3].program == Program::PrefillHalf;
-    let steps = (shared.len() == 5 || converts) && shared[0].barrier && !shared[1].barrier;
+    // one row's folded chain (`shared_folds`): the gate and up products, then the down product, the route beside it
+    let folded = shared.len() == 3;
+    let steps =
+        (shared.len() == 5 || converts || folded) && shared[0].barrier && !shared[1].barrier;
     if !(opens && steps) {
         return shared.into_iter().chain(routed).collect();
     }
@@ -6586,6 +6589,26 @@ fn beside_the_router(shared: Vec<Dispatch>, routed: Vec<Dispatch>) -> Vec<Dispat
     }
     plan.extend(routed);
     plan
+}
+
+/// **Whether one row's shared expert can fold its elementwise steps into its products** (`stream_feed_plan`): each of
+/// its three products one dispatch of the one-row `Q8_0` or BF16 product, the gate and up products of one cut, the down
+/// product whole.
+fn shared_folds(gate: &Dispatch, up: &Dispatch, down: &Dispatch) -> bool {
+    let one_row = |product: &Dispatch| {
+        matches!(
+            product.program,
+            Program::Q8GemmF16T1 | Program::Bf16GemmF16T1
+        )
+    };
+    let slices = |product: &Dispatch| {
+        product
+            .arguments
+            .iter()
+            .find(|(word, _)| *word == crate::kernels::product::SLICE_ARGUMENT)
+            .map_or(0, |(_, value)| *value)
+    };
+    [gate, up, down].into_iter().all(one_row) && slices(gate) == slices(up) && slices(down) == 0
 }
 
 /// **The four projections of a recurrent block as two products**, where the query-key-value and
@@ -13499,7 +13522,6 @@ impl ScheduleEngine {
         // **The shared expert and the router are two chains that read the same input and nothing of each other**, so
         // each of the shared expert's three steps runs beside one of the router's (its partials, its route, its sort):
         // the same programs over the same buffers, three waits a layer fewer
-        let mut shared = vec![gate_product];
         let mut up_product = gemm(
             &up,
             up_at,
@@ -13509,29 +13531,79 @@ impl ScheduleEngine {
         );
         crate::kernels::product::slice_contraction(&mut up_product, shift, (slice * 4) as u32);
         up_product.barrier = false;
-        shared.push(up_product);
-        // the half form the down product reads written by the activation itself: one row's flat, several rows' tile
-        shared.push(stream_layer::silu_mul(
-            count,
-            gate.rows,
-            1 << shift,
-            slice,
-            gate_at,
-            up_at,
-            self.working.core.half_feed.va(),
-        )?);
-        shared.push(gemm(
+        let mut down_product = gemm(
             &down,
             self.working.core.projected.va(),
             self.working.core.half_feed.va(),
             bases[2],
             count,
-        ));
-        shared.push(stream_layer::shared_gate(
-            scratch,
-            count,
-            self.working.core.projected.va(),
-        )?);
+        );
+        // **One row's shared expert folds its two elementwise steps into its products** (`gemm_q8::stream_fold`): the
+        // last wave of the gate and up products to store a key writes `half(silu(gate) · up)` (`OP_SILU_MUL`'s bits),
+        // and the down product's last wave of a key gates its rows by the logit it folds from the router's partials
+        // (`OP_SIGMOID_GATE`'s bits over `MoeRouteE256Shared`'s logit), so the down product needs no route before it
+        // and runs beside it: two launches and one wait a layer fewer. The counters are the feed-forward read's, back
+        // at zero once its products ended.
+        let folds = count == 1
+            && shared_folds(&gate_product, &up_product, &down_product)
+            && gate.rows.is_multiple_of(stream_layer::FOLD_GROUP_ROWS)
+            && self
+                .shape
+                .hidden
+                .is_multiple_of(stream_layer::FOLD_GROUP_ROWS)
+            && (gate.rows / stream_layer::FOLD_GROUP_ROWS)
+                .max(self.shape.hidden / stream_layer::FOLD_GROUP_ROWS)
+                <= layout.fold_words;
+        let mut shared = Vec::new();
+        if folds {
+            let counters =
+                scratch.at(layout.fold) + ((2 * index + 1) * layout.fold_words * 4) as u64;
+            for product in [&mut gate_product, &mut up_product] {
+                stream_layer::fold(
+                    product,
+                    counters,
+                    gate_at,
+                    Some(self.working.core.half_feed.va()),
+                    up_at,
+                    crate::kernels::product::STREAM_FOLD_SILU_MUL,
+                    2 << shift,
+                    gate.rows,
+                    gate.rows / stream_layer::FOLD_GROUP_ROWS,
+                );
+            }
+            stream_layer::fold(
+                &mut down_product,
+                counters,
+                self.working.core.projected.va(),
+                None,
+                scratch.at(layout.route_partials)
+                    + (routed.experts * routed::ROUTE_E256_PARTIALS * 4) as u64,
+                crate::kernels::product::STREAM_FOLD_GATE,
+                1,
+                self.shape.hidden,
+                self.shape.hidden / stream_layer::FOLD_GROUP_ROWS,
+            );
+            shared.extend([gate_product, up_product, down_product]);
+        } else {
+            shared.extend([gate_product, up_product]);
+            // the half form the down product reads written by the activation itself: one row's flat, several rows'
+            // tile
+            shared.push(stream_layer::silu_mul(
+                count,
+                gate.rows,
+                1 << shift,
+                slice,
+                gate_at,
+                up_at,
+                self.working.core.half_feed.va(),
+            )?);
+            shared.push(down_product);
+            shared.push(stream_layer::shared_gate(
+                scratch,
+                count,
+                self.working.core.projected.va(),
+            )?);
+        }
         // the routed experts' sum into `hidden` over the gated shared expert, the router scoring the shared gate beside
         // them
         let routed_plan = routed::routed_block(

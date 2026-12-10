@@ -4924,6 +4924,16 @@ fn host_constants() -> Vec<HostConstant> {
             constant: "STREAM_FOLD_MIX",
         },
         HostConstant {
+            generated: u64::from(kernels::gemm_q8::STREAM_FOLD_SILU_MUL),
+            host: "backends/amd/src/kernels/product.rs",
+            constant: "STREAM_FOLD_SILU_MUL",
+        },
+        HostConstant {
+            generated: u64::from(kernels::gemm_q8::STREAM_FOLD_GATE),
+            host: "backends/amd/src/kernels/product.rs",
+            constant: "STREAM_FOLD_GATE",
+        },
+        HostConstant {
             generated: kernels::rerank::SLICE_ARGUMENT as u64,
             host: "backends/amd/src/kernels/rerank.rs",
             constant: "RERANK_SLICE_ARGUMENT",
