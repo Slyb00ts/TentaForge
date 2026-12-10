@@ -820,6 +820,18 @@ fn a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip()
     }
 }
 
+/// **[`a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip`] on the machine's second card**, over
+/// the 12B and the 31B: a decode step alone runs the one-row `Q4_0` product (`Q40GemmF16T1c`) where the batch runs the
+/// sixteen-token tile, so every decode row alone against the batch holds the one-row walk to the tile's bits.
+#[test]
+#[ignore = "opens /dev/kfd on card 1 and reads the Gemma 4 12B and 31B files"]
+fn a_seats_rows_are_the_same_bits_alone_and_in_a_batch_on_the_second_card() {
+    let context = NativeContext::open(crate::discovery::Device::Second).expect("card 1");
+    for model in [TWELVE, THIRTY_ONE] {
+        seat_rows_alone_and_in_a_batch(&context, model);
+    }
+}
+
 /// [`a_seats_rows_are_the_same_bits_alone_in_a_batch_in_chunks_and_past_the_skip`] on `model`'s image.
 fn seat_rows_alone_and_in_a_batch(context: &NativeContext, model: &str) {
     let image = Image::read(model);
