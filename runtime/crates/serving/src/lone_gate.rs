@@ -3,13 +3,20 @@
 //! alone, which knows the request's length only through a fixed row. A 112K request on Gemma 4 31B (R9700) drafted at 2.01
 //! tokens a round where one verify round cost 2.16 plain steps, and decoded 7 % slower than without its drafter.
 //!
-//! This gate reads what the request's own rounds measured, at its own length: a verify round's seconds over the tokens
-//! it committed, against a plain step's seconds. A request alone drafts as before for [`LONE_FIRST_VERIFY_ROUNDS`] warm
+//! This gate reads what the request's own rounds measured, at its own length: its verify rounds' seconds over the tokens
+//! they committed (a ratio of decayed sums, never a mean of each round's ratio: a round that commits one token reads 1.5
+//! plain steps a token and one that commits ten reads a sixth, and the mean of the two is no price of either; the GB10's
+//! Gemma 4 31B opened a code answer at 1, 1, 3, 1, 1, 2, 2, 5 tokens a round of 134 ms, a mean of 89 ms a token against a
+//! plain step's 88 that held it plain from its 35th position at 12 tokens a second, where the sums read 61 ms and the
+//! request decodes at 40), against a plain step's seconds. A request alone drafts as before for [`LONE_FIRST_VERIFY_ROUNDS`] warm
 //! verify rounds, then keeps drafting only while a committed token of a verify round costs less than a plain step: one
 //! measured at its length (within [`LONE_PLAIN_REACH`]'s eighth), or any measured at a shorter length (a plain step costs
-//! no less at a longer one), else [`LONE_PLAIN_ROUNDS`] plain steps taken to measure one. A request judged plain stays plain to its end: its
-//! drafter lets its context go once the request has asked nothing for the shared idle passes, so a probe later in the
-//! request would find no context. A later request is judged afresh; the drafter's side keeps the length where a lone
+//! no less at a longer one), else [`LONE_PLAIN_ROUNDS`] plain steps taken to measure one. A request judged plain probes
+//! again after [`LONE_REPROBE_PLAIN`] plain steps, [`LONE_REPROBES`] times at most, each probe judged afresh on its own
+//! rounds: before a seat that asks no draft may chain its greedy steps (`tenta_pool_runtime::draft_contexts::DRAFT_BLOCK`
+//! passes without an ask; a chained block drafts nothing until it ends, and the block that starts there would end only at
+//! the drafter's idle passes, `DRAFTER_IDLE_PASSES`, where its context is let go), so the probe drafts from a context that
+//! holds every position. Past its last probe it stays plain to its end, its steps chained. A later request is judged afresh; the drafter's side keeps the length where a lone
 //! request stopped drafting (`tenta_pool_runtime::draft_contexts::LongVerdict`) and builds no context for a prompt past
 //! it, but one in `tenta_pool_runtime::draft_contexts::LONG_PROBE_REQUESTS`, which is how long content that drafts
 //! well wins it back.
@@ -42,14 +49,27 @@ pub(crate) const LONE_PLAIN_ROUNDS: u32 = 2;
 /// **A plain price holds while the request is within an eighth of the length it was measured at** (a plain step's
 /// cost grows with the length its attention reads).
 pub(crate) const LONE_PLAIN_REACH: u64 = 8;
-/// **Warm verify rounds a loss is judged on, unless it is clear** ([`LONE_CLEAR_LOSS`]): a draft's acceptance comes in
-/// runs, and a 2K request of Gemma 4 31B whose verify rounds cost 22 ms a token against a plain step of 34 ms read 37 ms
-/// over four rounds of a decay of 0.75, and was held plain to its end (31.8 against 43.5 tokens a second).
+/// **Warm verify rounds a loss is judged on, however clear**: a draft's acceptance comes in runs and settles only after
+/// the answer's opening. A 2K request of Gemma 4 31B whose verify rounds cost 22 ms a token against a plain step of 34 ms
+/// read 37 ms over four rounds of a decay of 0.75, and was held plain to its end (31.8 against 43.5 tokens a second);
+/// the same model's code answer accepted 1 of 15, then 0, 0, 2, 0 drafted tokens over its first five verify rounds on
+/// one 3090 and climbed from its tenth position, and a loss judged at once on three rounds held it plain from its 35th
+/// (2026-12-10, both on the GB10 and sm_86).
 pub(crate) const LONE_JUDGE_ROUNDS: u32 = 8;
-/// **A loss this many times a plain step is judged at once** (from [`LONE_FIRST_VERIFY_ROUNDS`]).
-pub(crate) const LONE_CLEAR_LOSS: f64 = 1.25;
 /// The weight of the older samples against one new: nearly the mean of the run.
 const LONE_DECAY: f64 = 0.98;
+/// **Plain steps a request judged plain takes before it probes again**: with the step that judged it, a plain price's
+/// measure before that and the one pass a chain runs ahead, under the passes after which a seat that asks nothing may
+/// chain its greedy steps ([`tenta_pool_runtime::draft_contexts::DRAFT_BLOCK`]): a probe inside a chained block would
+/// draft only after it, past the drafter's idle passes, from no context (the review of `366c14f56`).
+pub(crate) const LONE_REPROBE_PLAIN: u32 = 8;
+/// **Probes a request judged plain takes at most**: a loss judged again on its own rounds is the content's, and the
+/// request stays plain to its end.
+pub(crate) const LONE_REPROBES: u32 = 2;
+const _: () = assert!(
+    ((1 + LONE_PLAIN_ROUNDS + LONE_REPROBE_PLAIN + 1) as usize)
+        < tenta_pool_runtime::draft_contexts::DRAFT_BLOCK
+);
 
 /// **The time gate of one request alone** (the module's doc). Reset whenever the live requests change, but for the last
 /// sample read and the last plain price measured at its length: a plain step costs no less at a longer length, so a
@@ -64,7 +84,7 @@ pub(crate) struct LoneGate {
     plain: (f64, f64),
     /// The length the measure was asked at.
     plain_at: u64,
-    /// A verify round's seconds a committed token (decayed mean, its weight).
+    /// Warm verify rounds' seconds and the tokens they committed (decayed sums: their ratio is a committed token's price).
     verify: (f64, f64),
     /// Warm verify rounds read in this run.
     verify_rounds: u32,
@@ -77,6 +97,9 @@ pub(crate) struct LoneGate {
     decided: Option<(u64, bool)>,
     /// The request was judged: a committed token of its verify rounds costs more than a plain step.
     held_plain: bool,
+    /// Plain steps taken since it was judged, and the probes it took.
+    held_steps: u32,
+    reprobes: u32,
 }
 
 impl LoneGate {
@@ -97,7 +120,21 @@ impl LoneGate {
 
     /// What the gate read, for the trace: a verify round's seconds a token, a plain step's, the floor, held.
     pub(crate) fn trace(&self) -> (f64, f64, Option<(u64, f64)>, bool) {
-        (self.verify.0, self.plain.0, self.floor, self.held_plain)
+        (
+            self.verify_price(),
+            self.plain.0,
+            self.floor,
+            self.held_plain,
+        )
+    }
+
+    /// **A committed token's seconds over the warm verify rounds** (zero before any).
+    fn verify_price(&self) -> f64 {
+        if self.verify.1 > 0.0 {
+            self.verify.0 / self.verify.1
+        } else {
+            0.0
+        }
     }
 
     /// **Reads one measured round** (each dispatch once).
@@ -115,7 +152,10 @@ impl LoneGate {
         };
         if sample.verify {
             if sample.warm && sample.committed > 0 {
-                self.verify = fold(self.verify, sample.seconds / sample.committed as f64);
+                self.verify = (
+                    self.verify.0 * LONE_DECAY + sample.seconds,
+                    self.verify.1 * LONE_DECAY + sample.committed as f64,
+                );
                 self.verify_rounds = self.verify_rounds.saturating_add(1);
             }
         } else if self.measuring > 0 {
@@ -142,12 +182,23 @@ impl LoneGate {
 
     fn decide(&mut self, length: u64) -> bool {
         if self.held_plain {
-            return true;
+            if self.held_steps < LONE_REPROBE_PLAIN || self.reprobes >= LONE_REPROBES {
+                self.held_steps = self.held_steps.saturating_add(1);
+                return true;
+            }
+            // **a probe**: judged afresh on its own rounds, against the plain price measured
+            self.held_plain = false;
+            self.held_steps = 0;
+            self.reprobes += 1;
+            self.verify = (0.0, 0.0);
+            self.verify_rounds = 0;
+            return false;
         }
         if self.plain_wanted > 0 {
             self.plain_wanted -= 1;
             return true;
         }
+        let verify = self.verify_price();
         if self.verify.1 <= 0.0 || self.verify_rounds < LONE_FIRST_VERIFY_ROUNDS {
             return false;
         }
@@ -155,9 +206,8 @@ impl LoneGate {
             self.plain_fresh > 0 && length < self.plain_at + self.plain_at / LONE_PLAIN_REACH;
         if fresh {
             // **a committed token of a verify round costs more than a plain step**: the request steps plain to its end
-            let judged = self.verify_rounds >= LONE_JUDGE_ROUNDS
-                || self.verify.0 >= self.plain.0 * LONE_CLEAR_LOSS;
-            if self.verify.0 >= self.plain.0 && judged {
+            let judged = self.verify_rounds >= LONE_JUDGE_ROUNDS;
+            if verify >= self.plain.0 && judged {
                 self.held_plain = true;
                 return true;
             }
@@ -166,7 +216,7 @@ impl LoneGate {
         // a verify that pays against a plain step measured at a shorter length pays here
         if let Some((at, seconds)) = self.floor
             && at <= length
-            && self.verify.0 < seconds
+            && verify < seconds
         {
             return false;
         }
@@ -234,13 +284,19 @@ mod tests {
         let mut gate = LoneGate::default();
         let plain = run(&mut gate, 112_274, (0.0408, 0.088, 2), 256);
         assert!(gate.held_plain());
-        // the verify rounds a loss within a quarter is judged on, then plain to the end
-        assert_eq!(plain, 256 - u64::from(LONE_JUDGE_ROUNDS));
-        // a clear loss is judged on the first rounds
+        // the verify rounds a loss within a quarter is judged on, again on each probe, then plain to the end
+        assert_eq!(
+            plain,
+            256 - u64::from(LONE_JUDGE_ROUNDS * (1 + LONE_REPROBES))
+        );
+        // a clear loss is judged on as many rounds: never on the answer's opening alone
         let mut clear = LoneGate::default();
         let plain = run(&mut clear, 112_274, (0.0408, 0.120, 2), 256);
         assert!(clear.held_plain());
-        assert_eq!(plain, 256 - u64::from(LONE_FIRST_VERIFY_ROUNDS));
+        assert_eq!(
+            plain,
+            256 - u64::from(LONE_JUDGE_ROUNDS * (1 + LONE_REPROBES))
+        );
         // a short request whose two tokens a round cost 30 ms against a plain step of 22 ms: one measure, then drafts
         gate.reset();
         assert!(!gate.held_plain());
@@ -273,5 +329,110 @@ mod tests {
                 ..sample(dispatch, true, 1, 1.0)
             });
         }
+    }
+
+    /// Runs the gate over verify rounds of `seconds` committing `tokens[i]` (in order, then plain steps of `plain` where
+    /// it steps plain) until the tokens run out or 512 rounds ran; answers the rounds that stepped plain and the most
+    /// plain steps in a row that a verify round ended (a probe's wait; the run after the last probe is the request's end).
+    fn run_trace(
+        gate: &mut LoneGate,
+        start: u64,
+        plain: f64,
+        seconds: f64,
+        tokens: &[u64],
+    ) -> (u64, u32) {
+        let (mut plain_rounds, mut row, mut most) = (0, 0, 0);
+        let mut length = start;
+        let mut next = tokens.iter();
+        let mut dispatch = gate.seen.map_or(0, |seen| seen + 1);
+        let last = dispatch + 512;
+        while dispatch < last {
+            if gate.plain_now(length) {
+                plain_rounds += 1;
+                row += 1;
+                gate.note(sample(dispatch, false, 1, plain));
+                length += 1;
+            } else {
+                let Some(&committed) = next.next() else {
+                    return (plain_rounds, most);
+                };
+                most = most.max(row);
+                row = 0;
+                gate.note(sample(dispatch, true, committed, seconds));
+                length += committed;
+            }
+            dispatch += 1;
+        }
+        (plain_rounds, most)
+    }
+
+    /// **The GB10's slow start** (Gemma 4 31B Q4_0, one client, a code request of 2026-12-10): verify rounds of 134 ms
+    /// committing 1, 1, 3, 1, 1, 2, 2, 5 tokens before the answer's runs, a plain step of 88 ms. Read as a ratio of sums
+    /// the opening pays (61 ms a token over its first ten rounds) and the request drafts to its end, its plain price
+    /// measured and read again where a run of one-token rounds lifts the price past its floor, never held.
+    ///
+    /// **Mutation caught:** a mean of each round's seconds a token (about 92 ms against 88 at its eighth warm round:
+    /// held plain, as `22ae95569` held it from its 35th position at 12 tokens a second), or a loss judged before
+    /// [`LONE_JUDGE_ROUNDS`] warm rounds (the 3090's opening is held).
+    #[test]
+    fn a_slow_start_that_pays_by_its_sums_drafts_to_its_end() {
+        let tokens = [
+            1, 1, 3, 1, 1, 2, 2, 5, 5, 1, 4, 6, 5, 7, 10, 3, 7, 6, 6, 14, 9, 7, 5, 4, 3, 4, 3, 2,
+            2, 4, 2, 8, 4, 16, 16, 8, 15, 14, 6, 1, 1, 1, 2, 2, 7, 13, 12, 4, 1, 2, 4, 4, 1, 1, 3,
+            1, 3, 3, 6, 3,
+        ];
+        let mut gate = LoneGate::default();
+        let (plain, most) = run_trace(&mut gate, 26, 0.088, 0.134, &tokens);
+        assert!(!gate.held_plain());
+        assert_eq!(gate.reprobes, 0, "never judged plain");
+        assert!(
+            most <= LONE_PLAIN_ROUNDS,
+            "only measures: {most} plain in a row"
+        );
+        assert!(
+            plain <= 4 * u64::from(LONE_PLAIN_ROUNDS),
+            "{plain} plain steps"
+        );
+        // the 3090's opening of the same answer: 1 of 15, then 0, 0, 2, 0 drafted tokens accepted, climbing from its
+        // tenth position (at the GB10's prices: no loss is judged on the opening)
+        let mut weak = LoneGate::default();
+        run_trace(
+            &mut weak,
+            26,
+            0.088,
+            0.134,
+            &[2, 1, 1, 3, 1, 4, 5, 6, 6, 7, 5, 8, 6, 9],
+        );
+        assert!(!weak.held_plain());
+        assert_eq!(weak.reprobes, 0);
+    }
+
+    /// **A request judged plain probes again after [`LONE_REPROBE_PLAIN`] plain steps, at most [`LONE_REPROBES`] times**:
+    /// one whose content still loses (the 112K request's two tokens a round at 88 ms against 40.8) is judged again on each
+    /// probe's own rounds and stays plain to its end; one whose content turned (a slow start, then six tokens a round)
+    /// drafts again from its first probe; the gate's plain answers between two probes are the wait and at most a measure
+    /// of the plain price. That this wait comes before a chain can start is the const assertion beside
+    /// [`LONE_REPROBE_PLAIN`]: the gate does not see the drafter's passes.
+    ///
+    /// **Mutation caught:** a probe judged on the rounds before it (the second request never drafts again), probes
+    /// without a bound (the first never stays plain), or a longer wait between probes.
+    #[test]
+    fn a_request_judged_plain_probes_again_a_bounded_number_of_times() {
+        let mut losing = LoneGate::default();
+        let (plain, most) = run_trace(&mut losing, 112_274, 0.0408, 0.088, &[2; 64]);
+        assert!(losing.held_plain());
+        assert_eq!(losing.reprobes, LONE_REPROBES);
+        assert!(
+            most <= LONE_REPROBE_PLAIN + 1 + LONE_PLAIN_ROUNDS,
+            "{most} plain in a row"
+        );
+        // judged, probed twice (each judged on its own rounds), then plain: the drafts it ran are its rounds and probes'
+        assert!(plain > 0);
+        let mut turned = LoneGate::default();
+        let mut tokens = vec![1; 12];
+        tokens.extend([6; 56]);
+        run_trace(&mut turned, 2_000, 0.088, 0.134, &tokens);
+        assert!(!turned.held_plain());
+        assert_eq!(turned.reprobes, 1, "one probe, then drafting");
     }
 }
