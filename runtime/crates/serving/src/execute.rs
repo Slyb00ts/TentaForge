@@ -1324,6 +1324,20 @@ fn side_steps_of(
         .collect()
 }
 
+/// **Whether a model whose steps read side rows (ABI 78) is verified (group 22)**: only where the model's own plan answers
+/// verify lanes (ADR-0050 amendment of 2026-10-28), the per-model word of a device that verifies this model's runs with
+/// the side rows the host stages before a verify word (ADR-0013 amendment's note of 2026-12-09). Group 22 is declared
+/// for a whole device, so it alone says nothing of a side-reading model: the Apple GPU's Stream program answered a verify
+/// `not computed` mid-stream and AMD's mixed engine answered a speculating T = 0 request other text than speculation off
+/// (`evidence/TF-P02-140/qwen4-default-speculation-20261210.md`); NVIDIA's `Stream` engine plans its lanes and verifies.
+#[must_use]
+pub(crate) const fn side_reading_model_verifies(
+    verify_offered: bool,
+    verify_lanes: Option<usize>,
+) -> bool {
+    verify_offered && matches!(verify_lanes, Some(lanes) if lanes > 0)
+}
+
 pub(crate) const fn declares_predicate(
     predicates: u64,
     predicate: tenta_device::plugin::groups::CapabilityPredicate,
@@ -4421,6 +4435,8 @@ impl AdapterModelStepExecutor {
             // record advances by the rows its commit kept (`stage_verify_side_rows`, ADR-0013 amendment's note of
             // 2026-12-09)
             built.chained_sampled_offered = Some(false);
+            built.verify_offered =
+                side_reading_model_verifies(built.verify_offered, built.verify_lanes);
             // **ABI 79**: where the device declares it, the round after is enqueued reading the picks on the device and
             // its side rows land behind it
             built.side_rows_behind = declares_predicate(
@@ -7001,7 +7017,8 @@ impl AdapterModelStepExecutor {
     }
 
     /// Hands the executor side rows to stage (ABI 78), which an executor built without an admitted model cannot read
-    /// from a file: the rules the bind applies to such a model follow (no sampled chain, no speculation).
+    /// from a file: the rules the bind applies to such a model follow (no sampled chain; a verify only where the plan
+    /// answered verify lanes, [`side_reading_model_verifies`]).
     #[cfg(test)]
     pub(crate) fn set_side_rows_for_test(
         &mut self,
@@ -7009,7 +7026,7 @@ impl AdapterModelStepExecutor {
     ) {
         *self.side_rows.get_mut() = Some(Ok(side));
         self.chained_sampled_offered = Some(false);
-        self.verify_offered = false;
+        self.verify_offered = side_reading_model_verifies(self.verify_offered, self.verify_lanes);
     }
 
     /// Whether a side-reading model's round after is enqueued before its tokens are known (ABI 79), for a test.

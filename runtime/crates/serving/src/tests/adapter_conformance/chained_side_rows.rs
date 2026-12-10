@@ -288,3 +288,33 @@ fn a_chunk_run_reads_the_side_rows_of_the_chunks_after_it_ahead() {
         "the first run's rows before its word, the second's ahead, and nothing again"
     );
 }
+
+/// **A model whose steps read side rows is verified only where its plan answered verify lanes** (group 22 beside ABI 78):
+/// the conforming fixture declares group 22 for its whole device and answers no `verify-lanes` row, so a side-reading
+/// model it serves does not speculate, while a plain model on it still verifies; a plan that answers lanes (NVIDIA's
+/// `Stream` engine) verifies, and zero lanes or no group 22 never do. Qwen4-35B-A3B's default start speculated on the
+/// Apple GPU, whose Stream program refuses a verify, and on AMD, whose verify answered other text than speculation off.
+///
+/// **Mutation caught.** `side_reading_model_verifies` answering `verify_offered` (the rule before this test): the
+/// side-reading fixture verifies and a lane-less plan is offered group 22.
+#[test]
+fn a_side_reading_model_verifies_only_where_its_plan_answers_verify_lanes() {
+    use crate::execute::side_reading_model_verifies;
+    {
+        // (one fixture at a time: the conforming fixture is one process-wide plugin)
+        let (_fixture, plain, _binding) = create_model_bound_executor(8);
+        assert!(
+            plain.verifies_rows(),
+            "the conforming fixture declares group 22"
+        );
+    }
+    let (_fixture, executor) = side_reading(2, false, false);
+    assert!(
+        !executor.verifies_rows(),
+        "a side-reading model whose plan answers no verify lanes is not verified"
+    );
+    assert!(side_reading_model_verifies(true, Some(8)));
+    assert!(!side_reading_model_verifies(true, None));
+    assert!(!side_reading_model_verifies(true, Some(0)));
+    assert!(!side_reading_model_verifies(false, Some(8)));
+}
