@@ -1040,6 +1040,12 @@ pub(crate) const MAX_ATTENTION_SLICES: usize = 32;
 /// walk shrinks; cutting less does not pay because the walk is then long enough that nothing hides
 /// its latency.
 const ATTENTION_WALK: usize = 4_096;
+
+/// **Positions of an indexed row's reach one workgroup walks** (the sparse attention, ADR-0068 §9): a row past the
+/// dense length attends its 512 selected blocks wherever they lie, so a slice's work is the selection's share of its
+/// range, and the walk is cut finer than [`ATTENTION_WALK`]: one slice a head at 8K held a row's 2,052 positions in one
+/// workgroup's chain (82 us a layer, the decode after 8K slower than after 32K).
+const INDEXED_ATTENTION_WALK: usize = 1_024;
 /// **The widest batched step this engine will take.**
 ///
 /// A pass is as wide as its batch — [`batch_width`] rounds the requests up to a power of two, at
@@ -14775,8 +14781,20 @@ impl ScheduleEngine {
     /// places and the two disagreed the moment one of them gained a slack entry.
     /// How many slices a step's attention cuts a head into, for a row of this reach.
     fn slices_for(&self, reach: usize) -> usize {
+        let walk = self.attention_walk();
         self.slices
-            .unwrap_or_else(|| (reach / ATTENTION_WALK).clamp(1, MAX_ATTENTION_SLICES))
+            .unwrap_or_else(|| (reach / walk).clamp(1, MAX_ATTENTION_SLICES))
+    }
+
+    /// **The positions of a row's reach one attention workgroup walks**: [`ATTENTION_WALK`], or
+    /// [`INDEXED_ATTENTION_WALK`] where the cache is indexed (ADR-0068 §9), whose rows past the dense
+    /// length attend a selection of a fixed size spread over their reach.
+    fn attention_walk(&self) -> usize {
+        if indexed_keys(self.stream.as_deref()) {
+            INDEXED_ATTENTION_WALK
+        } else {
+            ATTENTION_WALK
+        }
     }
 
     /// Writes the row tables of a batched step and returns what its folded dispatches carry.
@@ -14828,12 +14846,13 @@ impl ScheduleEngine {
         // `slices_for` reads one field; taken here so the closures below hold no borrow of `self`,
         // which the row mapping needs mutably.
         let slices_knob = self.slices;
+        let walk = self.attention_walk();
         // **A grid card's row reaches its own slice's positions** (ADR-0049 S24-8): the attention
         // walks the slice's compacted cache, so a row's reach, its slices and its positions to a
         // slice are of the positions its slice holds of the row's true reach
         let own = self.pool.table.reach_map();
         let slices_of_own = move |reach: usize| -> usize {
-            slices_knob.unwrap_or_else(|| (reach / ATTENTION_WALK).clamp(1, MAX_ATTENTION_SLICES))
+            slices_knob.unwrap_or_else(|| (reach / walk).clamp(1, MAX_ATTENTION_SLICES))
         };
         let slices_for = move |reach: usize| -> usize { slices_of_own(own.of(reach)) };
         // **Three, not four.** The second element was this row's cache region, folded into the key

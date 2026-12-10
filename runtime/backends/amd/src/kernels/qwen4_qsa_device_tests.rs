@@ -425,14 +425,18 @@ fn qwen4_the_scores_answer_the_host_bit_for_bit() {
     }
 }
 
-/// **Every mask is the host's bit for bit**: rows at the dense length and past it, with ties at the threshold, NaN and
-/// negative scores, over a stride wider than any row's blocks (its tail words zero).
+/// **Every mask is the host's bit for bit**: rows at the dense length and past it up to the longest window's last row,
+/// with ties at the threshold, NaN and negative scores, over a stride wider than any row's blocks (its tail words zero).
 #[test]
 #[ignore = "opens /dev/kfd: the R9700, under the card's lock"]
 fn qwen4_the_selection_answers_the_host_bit_for_bit() {
     let mut runner = DispatchRunner::open_unprobed().expect("the card opens");
-    let positions: Vec<usize> = vec![10, 2_049, 2_050, 2_051, 2_400, 3_003, 7_777, 20_001];
-    let stride = 5_200_usize;
+    // (past 32,768 positions a thread of the selection holds more than one strided key; 131,071 is the last row of the
+    // longest window, every one of its 32 keys)
+    let positions: Vec<usize> = vec![
+        10, 2_049, 2_050, 2_051, 2_400, 3_003, 7_777, 20_001, 40_000, 100_003, 131_071,
+    ];
+    let stride = 32_768_usize;
     let words_per_row = qsa::mask_words(stride);
     let mut scores = vec![0.0_f32; positions.len() * stride];
     for (row, slot) in scores.chunks_mut(stride).enumerate() {

@@ -470,32 +470,55 @@ pub fn index_scores() -> String {
     out.finish()
 }
 
-/// `s{total}` = the workgroup's count of keys `>= s{threshold}` over this thread's 32 (`v[64:95]`): each wave's count
-/// by its lanes' compare masks, the waves' counts through local memory bank `bank`.
-fn count_at_least(out: &mut Source, threshold: u32, total: u32, bank: usize) {
+/// `s{total}` = the workgroup's count of keys `>= s{threshold}` over this thread's strided keys (`v[64:95]`, key `k`
+/// block `t + 1024 k`, the first `s28` of them loaded): each wave's count by its lanes' compare masks, the waves' counts
+/// through the local memory bank at byte `s44` (0 or 128), summed by a tree (integers: any order is the same count). `id`
+/// names its label.
+fn count_at_least(out: &mut Source, threshold: u32, total: u32, id: usize) {
     out.line("s_mov_b32 s40, 0");
     for key in 0..32 {
+        out.line(&format!("s_cmp_le_u32 s28, {key}"));
+        out.line(&format!("s_cbranch_scc1 .Lcounted{id}"));
         out.line(&format!("v_cmp_ge_u32 vcc_lo, v{}, s{threshold}", 64 + key));
         out.line("s_bcnt1_i32_b32 s41, vcc_lo");
         out.line("s_add_u32 s40, s40, s41");
     }
+    out.label(&format!(".Lcounted{id}"));
     out.line("v_mov_b32 v5, s40");
-    out.line(&format!("ds_store_b32 v2, v5 offset:{}", bank * 128));
+    out.line("v_add_u32 v53, s44, v2");
+    out.line("ds_store_b32 v53, v5");
     barrier(out);
-    out.line("v_mov_b32 v5, 0");
+    out.line("v_mov_b32 v5, s44");
     for quad in 0..8 {
         out.line(&format!(
             "ds_load_b128 v[{}:{}], v5 offset:{}",
             8 + quad * 4,
             11 + quad * 4,
-            bank * 128 + quad * 16
+            quad * 16
         ));
     }
     out.line("s_wait_dscnt 0x0");
-    for word in 1..32 {
-        out.line(&format!("v_add_u32 v8, v8, v{}", 8 + word));
+    for step in [16, 8, 4, 2, 1] {
+        for word in 0..step {
+            out.line(&format!(
+                "v_add_u32 v{0}, v{0}, v{1}",
+                8 + word,
+                8 + word + step
+            ));
+        }
     }
     out.line(&format!("v_readfirstlane_b32 s{total}, v8"));
+}
+
+/// **The ordered key of `v{value}`, zero where `s{valid}` is clear**: NaN and a block past the complete ones are zero.
+fn ordered_key(out: &mut Source, value: u32, valid: &str) {
+    out.line(&format!("v_not_b32 v9, v{value}"));
+    out.line(&format!("v_or_b32 v10, 0x80000000, v{value}"));
+    out.line(&format!("v_cmp_gt_i32 vcc_lo, 0, v{value}"));
+    out.line("v_cndmask_b32 v9, v10, v9, vcc_lo");
+    out.line(&format!("v_cmp_u_f32 vcc_lo, v{value}, v{value}"));
+    out.line("v_cndmask_b32 v9, v9, 0, vcc_lo");
+    out.line(&format!("v_cndmask_b32_e64 v{value}, 0, v9, {valid}"));
 }
 
 /// **`qsa_index_select`**: each row's mask of the blocks it attends.
@@ -557,6 +580,59 @@ pub fn index_select() -> String {
     out.line("s_waitcnt vmcnt(0)");
     out.line("s_endpgm");
     out.label(".Lselect");
+    out.comment(
+        "the threshold's keys strided over the workgroup: key k of thread t is block t + 1024 k (s28 keys a thread, v52 \
+         the complete blocks from this thread's first), so every wave counts a share of the row's blocks",
+    );
+    out.line("s_add_u32 s28, s15, 1023");
+    out.line("s_lshr_b32 s28, s28, 10");
+    out.line("v_sub_nc_u32 v52, s15, v0");
+    out.line("s_mul_i32 s18, s12, s10");
+    out.line("s_lshl_b32 s18, s18, 2");
+    out.line("v_lshlrev_b32 v8, 2, v0");
+    out.line("v_add_u32 v8, s18, v8");
+    for key in 0..32 {
+        out.line(&format!("s_cmp_le_u32 s28, {key}"));
+        out.line("s_cbranch_scc1 .Lstrided");
+        out.line(&format!("v_cmp_gt_i32 vcc_lo, v52, {}", key * 1024));
+        out.line("s_and_saveexec_b32 s30, vcc_lo");
+        out.line(&format!(
+            "global_load_dword v{}, v8, s[4:5] offset:{}",
+            64 + key,
+            key * 4096
+        ));
+        out.line("s_mov_b32 exec_lo, s30");
+    }
+    out.label(".Lstrided");
+    out.line("s_waitcnt vmcnt(0)");
+    for key in 0..32 {
+        out.comment(&format!("strided key {key}"));
+        out.line(&format!("s_cmp_le_u32 s28, {key}"));
+        out.line("s_cbranch_scc1 .Lordered");
+        out.line(&format!("v_cmp_gt_i32 s31, v52, {}", key * 1024));
+        ordered_key(&mut out, 64 + key, "s31");
+    }
+    out.label(".Lordered");
+    out.comment("s20 the threshold: the largest T with at least 512 keys at or above it, bit by bit from the top");
+    out.comment("s42 the bit, s43 its mask, s44 its count bank (two banks, so a count is never overwritten while read)");
+    out.line("s_mov_b32 s20, 0");
+    out.line("s_mov_b32 s42, 31");
+    out.label(".Lbit");
+    out.line("s_lshl_b32 s43, 1, s42");
+    out.line("s_and_b32 s44, s42, 1");
+    out.line("s_lshl_b32 s44, s44, 7");
+    out.line("s_or_b32 s21, s20, s43");
+    count_at_least(&mut out, 21, 22, 0);
+    out.line(&format!("s_cmp_ge_u32 s22, {BUDGET_BLOCKS}"));
+    out.line("s_cselect_b32 s20, s21, s20");
+    out.line("s_sub_u32 s42, s42, 1");
+    out.line("s_cmp_lt_i32 s42, 0");
+    out.line("s_cbranch_scc0 .Lbit");
+    out.comment("s23 the keys above T, s24 the ties at T still taken");
+    out.line("s_add_u32 s21, s20, 1");
+    out.line("s_mov_b32 s44, 128");
+    count_at_least(&mut out, 21, 23, 1);
+    out.line(&format!("s_sub_u32 s24, {BUDGET_BLOCKS}, s23"));
     out.comment("the keys: ordered scores of the complete blocks, zero past them (v7 this thread's complete ones)");
     out.line("v_sub_nc_u32 v7, s15, v1");
     out.line("v_cmp_gt_i32 vcc_lo, 0, v7");
@@ -591,18 +667,7 @@ pub fn index_select() -> String {
         out.line("v_cndmask_b32 v9, v9, 0, vcc_lo");
         out.line(&format!("v_cndmask_b32_e64 v{value}, 0, v9, s31"));
     }
-    out.comment("s20 the threshold: the largest T with at least 512 keys at or above it, bit by bit from the top");
-    out.line("s_mov_b32 s20, 0");
-    for bit in (0..32).rev() {
-        out.line(&format!("s_or_b32 s21, s20, 0x{:x}", 1_u32 << bit));
-        count_at_least(&mut out, 21, 22, bit % 2);
-        out.line(&format!("s_cmp_ge_u32 s22, {BUDGET_BLOCKS}"));
-        out.line("s_cselect_b32 s20, s21, s20");
-    }
-    out.comment("s23 the keys above T, s24 the ties at T still taken");
-    out.line("s_add_u32 s21, s20, 1");
-    count_at_least(&mut out, 21, 23, 1);
-    out.line(&format!("s_sub_u32 s24, {BUDGET_BLOCKS}, s23"));
+
     out.comment("this thread's ties at T among its complete blocks (v11), and the ties of the threads before it");
     out.line("v_mov_b32 v11, 0");
     for key in 0..32 {

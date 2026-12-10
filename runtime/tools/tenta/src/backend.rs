@@ -2640,19 +2640,20 @@ fn draft_break_even(
 }
 
 /// **Whether the driver offers `backend`'s prompt calls a cut budget while decoders wait** (ABI 80, ADR-0013 amendment
-/// of 2026-12-10 on a prompt pass cut by its layers; [`tenta_serving::concurrent::BackendRules::prompt_cut`]): AMD, whose
+/// of 2026-12-10 on a prompt pass cut by its layers; [`tenta_serving::concurrent::BackendRules::prompt_cut`], the line past
+/// which a prompt is cut): AMD, whose
 /// Gemma 4 engine and whose mixed engine's routed stream (Qwen4-35B-A3B) cut a lone seat's pass at a layer's end for a
 /// decode round and run every other pass whole (Gemma 4 31B on one R9700, eight own 64K prompts:
 /// `evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`; Qwen4-35B-A3B:
 /// `evidence/TF-P02-140/amd-qwen4-prompt-pass-cut-20261210.md`); and the Apple GPU, whose Stream program (Qwen4-35B-A3B)
 /// cuts a lone prompt pass the same way and whose every other engine runs the pass whole
 /// (`evidence/TF-P02-140/apple-prompt-pass-cut-20261210.md`). Elsewhere every pass runs whole, as before.
-pub(crate) const fn prompt_cut(backend: Backend) -> bool {
+pub(crate) const fn prompt_cut(backend: Backend) -> Option<usize> {
     match backend {
-        Backend::Amd => true,
+        Backend::Amd => Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
         #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
-        Backend::AppleGpu => true,
-        _ => false,
+        Backend::AppleGpu => Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
+        _ => None,
     }
 }
 
@@ -7589,7 +7590,7 @@ mod pass_rules_tests {
             rules,
             BackendRules {
                 decode_gap: decode_gap(Backend::Amd),
-                prompt_cut: true,
+                prompt_cut: Some(tenta_serving::concurrent::CUT_PROMPT_PAST),
                 ..BackendRules::UNBATCHED
             }
         );
@@ -7889,7 +7890,7 @@ mod pass_rules_tests {
                 pass_cost: None,
                 chunk_run: false,
                 decode_gap: decode_gap(Backend::Nvidia),
-                prompt_cut: false,
+                prompt_cut: None,
                 draft_break_even: None,
             }
         );

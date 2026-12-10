@@ -619,3 +619,74 @@ fn a_verify_stage_is_its_rows_words_and_commits_what_it_kept() {
     );
     std::fs::remove_dir_all(directory).expect("clean");
 }
+
+/// **A cut prompt pass's chunk staged again after a decode round reads nothing from the table** (ABI 80, `stage`'s
+/// recent stages): seat 2's chunk is staged, a decode row of seat 5 is staged and committed between, and the chunk
+/// offered again (its word cut, nothing committed) stages the same payload byte for byte, reading no row; a third stage
+/// between pushes the chunk out, and it is read again whole. A chunk at another position (other table rows for the same
+/// tokens) is never taken from a recent stage.
+///
+/// **Mutation.** Take a recent stage by its keys alone (not its table rows), or keep no recent stage: a payload or a
+/// count of rows read differs.
+#[test]
+fn a_cut_chunk_staged_again_reads_no_row() {
+    let (directory, table) = table_file("recent");
+    let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rows_read = || counted.load(std::sync::atomic::Ordering::Relaxed);
+    let mut side = NgramSideRows::new(
+        gather(),
+        Box::new(Counted {
+            table,
+            rows: std::sync::Arc::clone(&counted),
+        }),
+    );
+    let chunk: Vec<SideRowKey> = [1_u32, 7, 2, 9]
+        .iter()
+        .zip(0_u64..)
+        .map(|(token, position)| key(2, *token, position))
+        .collect();
+    let decode = side.stage(&[key(5, 3, 0)]).expect("a decode row");
+    side.commit(decode.histories);
+    let before_chunk = rows_read();
+    let first = side.stage(&chunk).expect("the chunk");
+    let read_once = rows_read() - before_chunk;
+    let decode = side.stage(&[key(5, 6, 1)]).expect("the round between");
+    side.commit(decode.histories);
+    let after_round = rows_read();
+    let again = side.stage(&chunk).expect("the chunk again");
+    assert_eq!(again.rows.bytes(), first.rows.bytes(), "byte for byte");
+    assert_eq!(again.rows.keys(), first.rows.keys());
+    assert_eq!(rows_read(), after_round, "the chunk again reads no row");
+    // a cut pass's every segment: a round between each, the chunk taken again each time
+    for position in 2..5 {
+        let decode = side.stage(&[key(5, 6, position)]).expect("a round");
+        side.commit(decode.histories);
+        let before = rows_read();
+        let again = side.stage(&chunk).expect("the chunk again");
+        assert_eq!(again.rows.bytes(), first.rows.bytes());
+        assert_eq!(rows_read(), before, "the chunk again reads no row");
+    }
+    // two other stages between: the chunk is read again
+    for position in 5..7 {
+        let decode = side.stage(&[key(5, 6, position)]).expect("a round");
+        side.commit(decode.histories);
+    }
+    let before = rows_read();
+    let late = side.stage(&chunk).expect("the chunk late");
+    assert_eq!(late.rows.bytes(), first.rows.bytes());
+    assert_eq!(rows_read() - before, read_once, "read again whole");
+    // the same tokens one position on are other rows
+    side.commit(late.histories);
+    let on: Vec<SideRowKey> = [1_u32, 7, 2, 9]
+        .iter()
+        .zip(4_u64..)
+        .map(|(token, position)| key(2, *token, position))
+        .collect();
+    let before = rows_read();
+    let moved = side.stage(&on).expect("the next chunk");
+    assert!(rows_read() > before, "another chunk reads its rows");
+    let reference = reference_values(&[1, 7, 2, 9, 1, 7, 2, 9]);
+    let values = decoded(&moved.rows);
+    assert_eq!(values, reference[reference.len() - values.len()..].to_vec());
+    std::fs::remove_dir_all(directory).expect("clean");
+}

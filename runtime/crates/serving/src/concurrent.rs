@@ -312,7 +312,7 @@ pub const PREFILL_STARVATION_SLICES: usize = 3;
 /// **Mixed rounds** (TF-P02-128, ADR-0062 slice S2): the planner's ([`tenta_schedule::planner::MixedRounds`]),
 /// one of a backend's [`BackendRules`].
 pub use tenta_schedule::planner::{
-    BackendRules, DRAFTER_VERIFY_TABLE, DraftBreakEven, MixedRounds,
+    BackendRules, CUT_PROMPT_PAST, DRAFTER_VERIFY_TABLE, DraftBreakEven, MixedRounds,
 };
 
 /// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).
@@ -627,6 +627,14 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     round_passes: u64,
     /// The slices opened, the pauses taken and the prompt passes cut so far ([`Self::decode_gap_counts`]).
     gap_counts: (u64, u64, u64),
+    /// **The prompt pass the backend cut and holds** (ABI 80): the seat and the first position of the chunk it answered
+    /// [`crate::execute::PrefillCut::Cut`] for. Until that chunk is written, the seat's next call is that chunk alone
+    /// and always carries a budget ([`tenta_schedule::planner::HELD_CUT_BUDGET_MS`] where no decoder waits), so the
+    /// backend goes on from the layer it left: a call with no budget, a chunk run or another seat's chunk beside it
+    /// would run the pass again from its first layer (six cuts given up so on the Apple GPU's served 4 and 8 x 8.3K
+    /// prompts of 2026-12-10, `evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`). A chunk the seat no longer
+    /// has next (written, its seat released, refused or moved) matches no call, so it lapses by itself.
+    held_cut: Option<(RequestSlotId, u64)>,
     /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
     /// form the round that follows, so the next round boundary — where a seat may be swapped out —
     /// comes only once each has taken the row its device already computed.
@@ -744,6 +752,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             round_spent: None,
             round_passes: 0,
             gap_counts: (0, 0, 0),
+            held_cut: None,
             finished: Vec::new(),
             failures: Vec::new(),
             isolation: declarations.isolation.mode,
@@ -2821,9 +2830,20 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             if call.is_empty() {
                 break;
             }
+            // **a held cut goes on alone** (ABI 80): its chunk is the call, never a run's first nor beside another's
+            let held = call
+                .first()
+                .is_some_and(|(slot, chunk)| self.held_cut == Some((*slot, chunk.first_position)));
+            if held {
+                call.truncate(1);
+            }
             // **One seat's next chunks as one word where the planner runs them so** (ABI 72, group 48): the call's
             // head alone, nothing else live; each chunk is still taken through its flow below, one commit a chunk.
-            let (run, after) = self.chunk_run_of(runtime, &call, slice);
+            let (run, after) = if held {
+                (Vec::new(), Vec::new())
+            } else {
+                self.chunk_run_of(runtime, &call, slice)
+            };
             if run.len() > 1 {
                 let call_started = slice_now(runtime);
                 let offered = tenta_device::hot_trace::Span::start();
@@ -2872,18 +2892,28 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     .find(|seat| seat.flight.slot() == *slot)
                     .map(|seat| seat.prompt.len())
             });
-            let cut = match gap.filter(|_| {
-                self.rules.prompt_cut
-                    && head_prompt.is_some_and(tenta_schedule::planner::prompt_is_cut)
+            let budget = match gap.filter(|_| {
+                head_prompt.is_some_and(|tokens| {
+                    tenta_schedule::planner::prompt_is_cut(&self.rules, tokens)
+                })
             }) {
-                Some(gap) => runtime.prepare_cut_prefill(
-                    &chunks,
-                    tenta_schedule::planner::cut_budget(gap.gap, gap.round_cost),
-                ),
+                Some(gap) => Some(tenta_schedule::planner::cut_budget(gap.gap, gap.round_cost)),
+                // the held cut's chunk with no decoder waiting: the pass goes on from its cut to its end
+                None if held => Some(tenta_schedule::planner::HELD_CUT_BUDGET_MS),
+                None => None,
+            };
+            let cut = match budget {
+                Some(budget) => runtime.prepare_cut_prefill(&chunks, budget),
                 // A refused offer is not a refused slice: each seat below runs its own chunk.
                 None => runtime
                     .prepare_batched_prefill(&chunks)
                     .map(crate::execute::PrefillCut::Held),
+            };
+            self.held_cut = match (&cut, call.first()) {
+                (Ok(crate::execute::PrefillCut::Cut), Some((slot, chunk))) => {
+                    Some((*slot, chunk.first_position))
+                }
+                _ => None,
             };
             offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
             if matches!(cut, Ok(crate::execute::PrefillCut::Cut)) {

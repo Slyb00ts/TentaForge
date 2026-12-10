@@ -136,9 +136,19 @@ pub fn decode_round_due(
 /// 64K prompts kept 50.1 % (`evidence/TF-P02-104/amd-gemma4-prompt-pass-cut-20261210.md`).
 pub const CUT_SHARE_PERCENT: u32 = 60;
 
-/// **The least and the most a cut segment runs** (ABI 80): a round cost not yet seen (or a round of microseconds)
-/// asks no segment shorter than the floor, where a cut's own submission and wait would weigh; none longer than the gap.
-pub const CUT_FLOOR: Duration = Duration::from_millis(8);
+/// **The least and the most a cut segment runs** (ABI 80): a round cost not yet seen (or a fast round) asks no
+/// segment shorter than the floor, where a cut's own submission and wait would weigh; none longer than the gap. 24 ms
+/// (the coordinator, 2026-12-10; 8 ms before): at 8 ms the Apple GPU's Qwen4-35B-A3B cut every 512-row pass into
+/// single layers of 6.7 ms, 2.8 ms of each the segment's own cost, and the decoders beside four and eight 8.3K prompts
+/// decoded one row a round; 24 ms runs four to five layers a segment and took those walls from 25.9 and 62.9 s to
+/// 22.6 and 45.8 s (round trace on). A decoder beside a 64K prompt (a 30 ms round) still keeps more than half its rate
+/// (`evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`).
+pub const CUT_FLOOR: Duration = Duration::from_millis(24);
+
+/// **The budget of a held cut's chunk offered with no decoder waiting** (ABI 80), in milliseconds: the word's most, so
+/// the pass goes on from the layer its cut left to its end. With no budget the backend would run it again from its first
+/// layer (`evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`).
+pub const HELD_CUT_BUDGET_MS: u16 = u16::MAX;
 
 /// **The longest prompt whose passes are never cut for the decoders beside it** (ABI 80), in tokens: such a prompt is
 /// written in a few seconds and its passes run whole under the decode gap as before. Cutting it too moved the decoders'
@@ -148,10 +158,14 @@ pub const CUT_FLOOR: Duration = Duration::from_millis(8);
 /// kind of line, drawn there to cap a chunk.
 pub const CUT_PROMPT_PAST: usize = 8192;
 
-/// **Whether a prompt of `tokens` has its passes cut while decoders wait** (ABI 80): longer than [`CUT_PROMPT_PAST`].
+/// **Whether a prompt of `tokens` has its passes cut while decoders wait** (ABI 80): a backend that cuts
+/// ([`BackendRules::prompt_cut`]) and a prompt longer than its line ([`CUT_PROMPT_PAST`] on every backend that cuts).
 #[must_use]
-pub const fn prompt_is_cut(tokens: usize) -> bool {
-    tokens > CUT_PROMPT_PAST
+pub const fn prompt_is_cut(rules: &BackendRules, tokens: usize) -> bool {
+    match rules.prompt_cut {
+        Some(past) => tokens > past,
+        None => false,
+    }
 }
 
 /// **The cut budget the driver offers a prompt call while decoders wait** (ABI 80): [`CUT_SHARE_PERCENT`] of the last
@@ -953,10 +967,11 @@ pub struct BackendRules {
     /// 2026-12-05, [`decode_round_due`]): a slice pauses for a round before a call that would end past it, and goes on
     /// after the round with what is left of its hold. `None` runs every slice whole, as before.
     pub decode_gap: Option<Duration>,
-    /// **Whether the driver offers a prompt call's pass a cut budget while decoders wait** (ABI 80, ADR-0013 amendment
-    /// of 2026-12-10 on a prompt pass cut by its layers, [`cut_budget`]): set by the composition root for a backend
-    /// whose engines cut a pass at a layer's end; elsewhere every pass runs whole, as before.
-    pub prompt_cut: bool,
+    /// **The longest prompt whose passes are never cut, where the driver offers a prompt call's pass a cut budget while
+    /// decoders wait** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers, [`cut_budget`],
+    /// [`prompt_is_cut`]): [`CUT_PROMPT_PAST`], set by the composition root for a backend whose engines cut a pass at a
+    /// layer's end; `None` elsewhere, where every pass runs whole, as before.
+    pub prompt_cut: Option<usize>,
     /// **Where the attached drafter's drafts stop paying** ([`DraftBreakEven`]): past its break-even a seat that has
     /// not drafted starts undrafted and drafts once the measured acceptance pays at the live seats. `None` where no row
     /// is measured: the gate decides as before.
@@ -1057,7 +1072,7 @@ impl BackendRules {
         pass_cost: None,
         chunk_run: false,
         decode_gap: None,
-        prompt_cut: false,
+        prompt_cut: None,
         draft_break_even: None,
     };
 }

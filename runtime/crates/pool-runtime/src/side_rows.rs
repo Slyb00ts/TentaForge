@@ -163,6 +163,10 @@ impl StagedRun {
 /// whole of it.
 const AHEAD_PIECE_ROWS: usize = 16_384;
 
+/// **The stages [`NgramSideRows::stage`] keeps the rows of**: a cut prompt pass's and the decode round's between two of
+/// its segments.
+const RECENT_STAGES: usize = 2;
+
 /// **The table, its lock taken back from a reader that panicked holding it**: a read writes nothing of the reader that
 /// a later read depends on, so the next read goes on (the panic is named where its thread is joined,
 /// [`NgramSideRows::landed`]).
@@ -210,6 +214,12 @@ pub struct NgramSideRows {
     piece_rows: usize,
     /// Whether a read ahead's thread was found panicked, named on stderr once.
     panic_named: bool,
+    /// **The last [`RECENT_STAGES`] stages' rows** ([`Self::stage`]), the latest last: a stage of exactly the keys and
+    /// table rows of one of them takes its bytes and reads nothing. A prompt pass cut by its layers (ABI 80) is offered
+    /// again after every decode round, each offer staging the same rows; read from the file each time, they cost the
+    /// Apple GPU's Qwen4-35B-A3B 21.4 ms a 512-row chunk on the serving loop, three times the segment they fed
+    /// (`evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`).
+    recent: std::collections::VecDeque<Landed>,
     seats: BTreeMap<u32, SeatHistory>,
     handles: BTreeMap<u64, SeatHistory>,
     /// **Each verified seat's records after each row of its run** (group 22 beside ABI 78), until its commit keeps a
@@ -243,6 +253,7 @@ impl NgramSideRows {
             ahead: None,
             piece_rows: AHEAD_PIECE_ROWS,
             panic_named: false,
+            recent: std::collections::VecDeque::with_capacity(RECENT_STAGES),
             seats: BTreeMap::new(),
             handles: BTreeMap::new(),
             verifying: BTreeMap::new(),
@@ -534,7 +545,37 @@ impl NgramSideRows {
     /// What either refuses.
     pub fn stage(&mut self, keys: &[SideRowKey]) -> Result<StagedRows, SideRowRefusal> {
         let planned = self.plan(keys)?;
-        self.read(planned)
+        // the rows of a stage seen lately: byte for byte what the table answers, read from it once
+        if let Some(seen) = self
+            .recent
+            .iter()
+            .position(|seen| seen.keys == planned.keys && seen.indices == planned.indices)
+        {
+            // the latest again: the stage taken stays kept across the round after it
+            let landed = self
+                .recent
+                .remove(seen)
+                .ok_or_else(|| SideRowRefusal::Payload("a recent stage went missing".to_owned()))?;
+            let bytes = landed.bytes.clone();
+            self.recent.push_back(landed);
+            let rows = StepSideRows::new(planned.keys, self.heads(), self.row_bytes(), bytes)
+                .map_err(|refusal| SideRowRefusal::Payload(refusal.to_string()))?;
+            return Ok(StagedRows {
+                rows,
+                histories: planned.histories,
+            });
+        }
+        let (keys, indices) = (planned.keys.clone(), planned.indices.clone());
+        let staged = self.read(planned)?;
+        if self.recent.len() == RECENT_STAGES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(Landed {
+            keys,
+            indices,
+            bytes: staged.rows.bytes().to_vec(),
+        });
+        Ok(staged)
     }
 
     /// **A prompt chunk run's side rows** (ABI 72 beside ABI 78): every chunk's keys staged as one payload, and the

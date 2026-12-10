@@ -501,3 +501,74 @@ fn a_mixed_rounds_slice_pauses_from_its_call_and_counts_its_own() {
         );
     }
 }
+
+/// **A prompt pass cut while a decoder waits goes on from its cut when the decoder has ended** (ABI 80, the held cut of
+/// the ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers): a long prompt (past
+/// the rule's cut line, drawn under the fixture's 4,096-position window) is written beside a decoder that ends after a few rounds, the backend
+/// cutting every budgeted chunk into ten segments. The served trace of 2026-12-10 (four and eight 8.3K prompts on the
+/// Apple GPU) gave six cuts up this way: the decoders ended between two segments, the same chunk was offered with no
+/// budget, and the backend ran it again from its first layer. Here no held cut is given up, every chunk is written
+/// once, and the cut road was taken.
+///
+/// **Mutation caught.** Offering the held cut's chunk with no budget once no decoder waits (the order before the held
+/// cut) gives it up.
+#[test]
+fn a_held_cut_goes_on_when_its_decoders_have_ended() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 96], vec![1, 0, 1, 0]])
+        .pausing_prefill(Duration::from_millis(20))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill()
+        .cutting_passes(10);
+    let mut world = ConcurrentWorld::over(steps).expect("a two-seat world");
+    world.serving.set_prefill_slice(Duration::from_millis(240));
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(50)),
+        // the fixture's window is 4,096 positions: the line drawn below the prompt, as `CUT_PROMPT_PAST` is below a
+        // served prompt past it
+        prompt_cut: Some(2_048),
+        ..BackendRules::UNBATCHED
+    });
+    world
+        .seat(&generation().overriding(ConfigKey::MaxTokens, 12))
+        .expect("the decoding request, seat 0");
+    for _ in 0..8 {
+        world.advance().expect("seat 0 steps");
+    }
+    let calls_from = world.steps.borrow().prefill_calls.len();
+    world
+        .seat(&prompt_of(600))
+        .expect("the long prompt, seat 1");
+    for _ in 0..100_000 {
+        let turn = world.advance().expect("a turn");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    assert!(steps.cuts_answered > 0, "the long prompt's passes were cut");
+    assert_eq!(
+        steps.cuts_given_up,
+        Vec::new(),
+        "no held cut is given up (seat, first position, segments run)"
+    );
+    let mut written: Vec<u64> = steps.prefill_calls[calls_from..]
+        .iter()
+        .flatten()
+        .filter(|call| call.0 == 1)
+        .map(|call| call.1)
+        .collect();
+    let all = written.len();
+    written.dedup();
+    assert_eq!(
+        written.len(),
+        all,
+        "every chunk of the long prompt is written once"
+    );
+    assert!(
+        written.len() * 128 >= 600 * 6,
+        "the whole prompt is written: {} chunks",
+        written.len()
+    );
+}
