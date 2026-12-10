@@ -831,27 +831,8 @@ impl NvidiaSeatPool {
         match promised {
             Ok(()) => {
                 self.promised[seat] = blocks;
-                // a promise that begins or ends is a request's: the push-outs it asked before are settled
-                let was = self
-                    .pool
-                    .lanes
-                    .lane_regions(seat)
-                    .iter()
-                    .any(|&(region, _)| {
-                        self.pool
-                            .granted
-                            .get(region)
-                            .is_some_and(|granted| *granted > 0)
-                    });
-                if was != (positions > 0) {
-                    self.pool.forget_push_outs_of(seat, false);
-                }
                 // the shared pool reads a live seat by its granted promise (the spill order's classes), each lane's region
-                for (region, _) in self.pool.lanes.lane_regions(seat) {
-                    if let Some(granted) = self.pool.granted.get_mut(region) {
-                        *granted = positions;
-                    }
-                }
+                self.pool.grant(seat, positions);
                 Ok(None)
             }
             Err(CapacityRefusal::PoolExhausted { wanted, free }) => Ok(Some((wanted, free))),

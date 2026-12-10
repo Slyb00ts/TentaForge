@@ -603,6 +603,20 @@ impl<E: GroupRank> TensorGroup<E> {
         &mut self,
         call: impl Fn(&mut E) -> R<T> + Send + Sync + 'static,
     ) -> R<Vec<T>> {
+        let answers = self.on_every_rank(call)?;
+        self.settled(answers)
+    }
+
+    /// **Runs `call` on every rank as [`Self::together`] does, and answers each rank's answer as it came**, settling
+    /// none: for a word whose caller reads one rank's failure itself (a draft's plan, which launches nothing that meets
+    /// at the exchange). A rank worker that stopped fences the group.
+    ///
+    /// # Errors
+    /// A fenced group, or a rank worker that stopped.
+    fn on_every_rank<T: Send + 'static>(
+        &mut self,
+        call: impl Fn(&mut E) -> R<T> + Send + Sync + 'static,
+    ) -> R<Vec<R<T>>> {
         self.live()?;
         let pool = match self.pool.take() {
             Some(pool) => pool,
@@ -618,7 +632,7 @@ impl<E: GroupRank> TensorGroup<E> {
             return Err(EngineError(self.fence.set("a rank worker stopped")));
         }
         self.pool = Some(pool);
-        self.settled(ran.answers)
+        Ok(ran.answers)
     }
 
     /// The ranks' answers of one call, or the group fenced as [`Self::together`] fences it when any failed.

@@ -55,12 +55,29 @@ impl SeatPool {
             .is_some_and(|asker| asker != seat && self.seat_promised(asker))
     }
 
+    /// **`seat` is promised `positions` on every lane** (zero: no promise), the granted figure the spill order and the
+    /// push-out read; a promise that begins or ends is a request's, so the ledger forgets what it asked
+    /// ([`Self::forget_push_outs_of`]), and one that begins forgets its own lanes' entries too: a request seated again
+    /// is filled back even where a seat still promised pushed it out.
+    pub fn grant(&mut self, seat: usize, positions: usize) {
+        let was = self.seat_promised(seat);
+        if was != (positions > 0) {
+            self.forget_push_outs_of(seat, positions > 0);
+        }
+        for (region, _) in self.lanes.lane_regions(seat) {
+            if let Some(granted) = self.granted.get_mut(region) {
+                *granted = positions;
+            }
+        }
+    }
+
     /// **The ledger forgets `seat`'s push-outs**: every entry it asked (its request ended, or a new request took its seat
-    /// and asks afresh), and where it was `released` its own lanes' entries too (its blocks went back with it, so the
-    /// request seated there next gave way to no one). A device calls it where a seat's promise begins or ends and where a
-    /// seat is released.
-    pub fn forget_push_outs_of(&mut self, seat: usize, released: bool) {
-        let own: Vec<usize> = if released {
+    /// and asks afresh), and with `own` its own lanes' entries too: where it was released (its blocks went back with it,
+    /// so the request seated there next gave way to no one) and where its promise begins (a request seated there again
+    /// is filled back as every promised seat is, whatever asker pushed it out). [`Self::grant`] calls it where a seat's
+    /// promise begins (`own`) or ends, a device where a seat is released (`own`).
+    pub fn forget_push_outs_of(&mut self, seat: usize, own: bool) {
+        let own: Vec<usize> = if own {
             self.lanes
                 .lane_regions(seat)
                 .iter()

@@ -2090,6 +2090,40 @@ fn spill_roads_a_push_out_marks_the_seats_that_gave() {
     assert_eq!(host.pool.pushed_out[2], None);
 }
 
+/// **A seat promised again is filled back whoever pushed it out** (the review of 670c54766, its Medium 2): seat 2 was
+/// pushed out for seat 0, whose promise stands; a new request promised on seat 2 forgets that entry, so the fill takes
+/// seat 2's lanes back at once, not when seat 0's promise ends. A promise that ends keeps the seat's own entries (an idle
+/// seat is not filled back anyway) and forgets what it asked.
+///
+/// **Mutation caught:** a promise that begins forgetting only the entries the seat asked.
+#[test]
+fn spill_roads_a_seat_promised_again_forgets_who_pushed_it_out() {
+    let mut host = host([4, 4, 4, 0], Some(SpillRoad::CopyQueueJobs));
+    for seat in [2, 1, 0] {
+        host.pool.kv_use.stamp(seat);
+    }
+    host.pool.grant(0, 64);
+    assert_eq!(
+        SeatPool::push_out_idle_seats(&mut host, &[0], 4, false),
+        Ok(4)
+    );
+    assert_eq!(host.pool.pushed_out[2], Some(0), "seat 2 gave its blocks");
+    assert!(host.pool.pushed_for_a_standing_seat(2));
+    host.pool.pushed_out[3] = Some(2);
+    host.pool.grant(2, 64);
+    assert_eq!(host.pool.granted[2], 64);
+    assert!(
+        !host.pool.pushed_for_a_standing_seat(2),
+        "seat 2's own entry went with its new promise"
+    );
+    assert_eq!(host.pool.pushed_out[3], None, "and what it asked before");
+    // a promise that ends forgets what the seat asked, not its own entries
+    host.pool.pushed_out[1] = Some(0);
+    host.pool.pushed_out[0] = Some(2);
+    host.pool.grant(0, 0);
+    assert_eq!(host.pool.pushed_out, vec![Some(2), None, None, None]);
+}
+
 /// **An ask splits no more copies off a write-through than it asks** (the review of d578e0aa9, its Medium 2): a handle's
 /// four blocks are written through, and the room road asks two of them. Two copies leave at the landing, the other two
 /// land as copies beside their card blocks.

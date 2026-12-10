@@ -85,6 +85,24 @@ pub(crate) const fn dense_facts(shape: &DenseShape) -> ShapeFacts {
     }
 }
 
+/// **Whether the ranks answered one word apart**, named, or `None` where they answered alike: every rank the same answer,
+/// or every rank the same refusal. A rank that refused beside one that answered is apart, as are two answers or two
+/// refusals that differ: the ranks' own copies of shared bookkeeping (a draft's plan, a verify's commits) no longer stand
+/// alike.
+fn ranks_apart<T: PartialEq>(answers: &[R<T>]) -> Option<String> {
+    let first = answers.first()?;
+    let rank = answers.iter().position(|answer| answer != first)?;
+    let said = |answer: &R<T>| match answer {
+        Ok(_) => "answered".to_owned(),
+        Err(error) => format!("refused: {}", error.0),
+    };
+    Some(format!(
+        "rank 0 {}, rank {rank} {}",
+        said(first),
+        said(&answers[rank])
+    ))
+}
+
 impl TensorGroup<DenseEngine> {
     /// **The group of a dense model over `cards`** (rank `r` on `cards[r]`, 2 or 4 of them): each rank in turn cut by
     /// [`DenseCut::of`] over `weights`, its engine cut and filled from its pieces ([`DenseShardSource`] over `inner`, the
@@ -568,13 +586,14 @@ impl TensorGroup<DenseEngine> {
     /// **One draft of up to `want` proposals for `seat` at `position` after `anchor`, the drafter split over the ranks**
     /// (vLLM 0.34's layout: the target's group, each rank its heads and feed-forward rows, the row-parallel products
     /// all-reduced). Every rank plans the draft from its own bookkeeping on its worker; **the ranks must plan alike before
-    /// any of them launches**, since a pass waits in the exchange for every rank: where their plans differ every rank lets
-    /// the seats go (they draft nothing until they start again), never a fence. Each pass then runs on every rank at once
-    /// ([`DenseEngine::gemma4_draft_pass`]), rank zero's proposals noted on every rank. A rank that fails once every rank
-    /// planned alike fences the group ([`Self::together`]).
+    /// any of them launches**, since a pass waits in the exchange for every rank: where their plans differ, or some ranks
+    /// fail to plan and others do not ([`ranks_apart`]), every rank lets the seats go (they draft nothing until they start
+    /// again), never a fence; a failure every rank planned alike is settled as [`Self::together`] settles it. Each pass then
+    /// runs on every rank at once ([`DenseEngine::gemma4_draft_pass`]), rank zero's proposals noted on every rank. A rank
+    /// that fails once every rank planned alike fences the group ([`Self::together`]).
     ///
     /// # Errors
-    /// A fenced group, or a rank's failure.
+    /// A fenced group, a failure every rank planned alike, or a rank's failure in a pass.
     pub fn gemma4_draft(
         &mut self,
         seat: usize,
@@ -584,20 +603,20 @@ impl TensorGroup<DenseEngine> {
     ) -> R<Vec<u32>> {
         let want = want.clamp(1, tenta_pool_runtime::draft_contexts::DRAFT_BLOCK - 1);
         let requests = [(seat, position, anchor)];
-        let plans =
-            self.together(move |rank| rank.gemma4_draft_plan(&[(seat, position, anchor)], want))?;
-        let Some((first, rest)) = plans.split_first() else {
-            return Err(EngineError("a tensor group of no rank".into()));
-        };
-        if rest
-            .iter()
-            .any(|plan| plan.drafting != first.drafting || plan.answers != first.answers)
-        {
+        let plans = self.on_every_rank(move |rank| {
+            rank.gemma4_draft_plan(&[(seat, position, anchor)], want)
+                .map(|plan| (plan.drafting, plan.answers))
+        })?;
+        if plans.iter().all(Result::is_err) {
+            return self.settled(plans).map(|_| Vec::new());
+        }
+        if ranks_apart(&plans).is_some() {
             let seats: Vec<usize> = std::iter::once(seat)
                 .chain(
                     plans
                         .iter()
-                        .flat_map(|plan| plan.drafting.iter().map(|run| run.0)),
+                        .flatten()
+                        .flat_map(|(drafting, _)| drafting.iter().map(|run| run.0)),
                 )
                 .collect();
             self.every_drafter(|rank| {
@@ -607,8 +626,13 @@ impl TensorGroup<DenseEngine> {
             });
             return Ok(Vec::new());
         }
-        let drafting = first.drafting.clone();
-        let mut answers: Vec<Vec<Vec<u32>>> = plans.into_iter().map(|plan| plan.answers).collect();
+        let mut plans = plans.into_iter().flatten();
+        let Some((drafting, first)) = plans.next() else {
+            return Err(EngineError("a tensor group of no rank".into()));
+        };
+        let mut answers: Vec<Vec<Vec<u32>>> = std::iter::once(first)
+            .chain(plans.map(|(_, answers)| answers))
+            .collect();
         let most = self
             .ranks
             .first()
@@ -626,6 +650,28 @@ impl TensorGroup<DenseEngine> {
             .next()
             .and_then(|answers| answers.into_iter().next())
             .unwrap_or_default())
+    }
+
+    /// **A verify's commits on every rank's drafter** (`StepEngine::commit_verified` of each: the seats checked, then each
+    /// drafter's context kept to what its commit kept). Every rank checks every seat before it keeps anything, so a refusal
+    /// every rank answered alike changed nothing and is answered; **ranks that answer apart** ([`ranks_apart`]) hold
+    /// drafter contexts that no longer agree, and every later draft would plan apart, so the group is fenced, named.
+    ///
+    /// # Errors
+    /// A fenced group, a refusal every rank answered alike, or the fence of ranks that answered apart.
+    pub(crate) fn commit_verified(&mut self, commits: &[(u32, usize)]) -> R<()> {
+        self.live()?;
+        let answers: Vec<R<()>> = self
+            .ranks
+            .iter_mut()
+            .map(|rank| crate::plugin::StepEngine::commit_verified(rank, commits))
+            .collect();
+        if let Some(apart) = ranks_apart(&answers) {
+            return Err(EngineError(self.fence.set(&format!(
+                "the ranks' drafters committed a verify apart: {apart}"
+            ))));
+        }
+        answers.into_iter().find(Result::is_err).unwrap_or(Ok(()))
     }
 
     /// Whether the half-probability prompt attention is on (every rank alike).
@@ -771,5 +817,38 @@ impl DenseFile {
         };
         let model = ShardModel::of_manifest(&manifest, &dense_facts(shape)).map_err(fail)?;
         Ok(Self { records, model })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **Ranks answer apart where one refused and another answered, or where their answers or refusals differ** (the
+    /// review of 670c54766, its Mediums 3 and 4): a draft plan one rank failed releases the seats instead of fencing the
+    /// group, and commits the ranks answered apart fence it instead of letting their drafters drift.
+    ///
+    /// **Mutation caught:** a one-sided refusal read as alike (the refusals alone compared), or two different answers read
+    /// as alike.
+    #[test]
+    fn ranks_that_answer_apart_are_named() {
+        let refused = |why: &str| -> R<u32> { Err(EngineError(why.into())) };
+        assert_eq!(ranks_apart::<u32>(&[]), None);
+        assert_eq!(ranks_apart(&[Ok(3), Ok(3)]), None);
+        assert_eq!(ranks_apart(&[refused("short"), refused("short")]), None);
+        assert_eq!(
+            ranks_apart(&[Ok(3), refused("short")]).as_deref(),
+            Some("rank 0 answered, rank 1 refused: short")
+        );
+        assert_eq!(
+            ranks_apart(&[refused("short"), Ok(3)]).as_deref(),
+            Some("rank 0 refused: short, rank 1 answered")
+        );
+        assert!(ranks_apart(&[Ok(3), Ok(4)]).is_some());
+        assert!(ranks_apart(&[refused("short"), refused("gone")]).is_some());
+        assert_eq!(
+            ranks_apart(&[Ok(3), Ok(3), Ok(3), refused("gone")]).as_deref(),
+            Some("rank 0 answered, rank 3 refused: gone")
+        );
     }
 }

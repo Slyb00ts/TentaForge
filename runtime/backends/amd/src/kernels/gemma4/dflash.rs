@@ -572,10 +572,10 @@ impl Gemma4Drafter {
         backed
     }
 
-    /// **Backs the extents `wanted` more blocks and `rings` more rings take past the free ones** (the shared counts,
+    /// **Backs the extents `wanted` more blocks and `rings` more ring blocks take past the free ones** (the shared counts,
     /// `DraftContexts::extents_for` and `DraftContexts::ring_extents_for`), as far as the budget maps them: a refused
-    /// extent leaves the pool where it stood, and a context that finds no block or ring drafts nothing (the target's
-    /// blocks come first).
+    /// extent leaves the pool where it stood, and a context that finds no block drafts nothing (the target's blocks come
+    /// first).
     fn back_blocks(&mut self, wanted: usize, rings: usize) {
         let extents = self.contexts.extents_for(wanted);
         if extents > 0 {
@@ -760,21 +760,33 @@ impl Gemma4Drafter {
         }
     }
 
-    /// **Runs a [`RingCopy`]**: every sliding layer's keys and values of one ring into another, block for block, waited
-    /// for (the drafter's queue runs in order, so the seat's next append writes after it).
+    /// **Runs a [`RingCopy`]**: every sliding layer's keys and values of one ring's blocks into the other's, a copy a run
+    /// of blocks that lie in order in both rings, waited for (the drafter's queue runs in order, so the seat's next append
+    /// writes after it).
     fn copy_ring(&mut self, ring: RingCopy) -> io::Result<()> {
-        let bytes = ring_bytes(CACHE_ROW);
+        let block = ring_bytes(CACHE_ROW) / draft_contexts::RING_BLOCKS;
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for (from, to) in ring.blocks {
+            match runs.last_mut() {
+                Some((first, onto, count)) if *first + *count == from && *onto + *count == to => {
+                    *count += 1;
+                }
+                _ => runs.push((from, to, 1)),
+            }
+        }
         let mut plan = Vec::new();
         for layer in 0..self.windowed.len() {
             if !self.ringed(layer) {
                 continue;
             }
             for arena in [&self.keys[layer], &self.values[layer]] {
-                plan.push(copy(
-                    arena.va() + (ring.to * bytes) as u64,
-                    arena.va() + (ring.from * bytes) as u64,
-                    bytes,
-                ));
+                for &(from, to, count) in &runs {
+                    plan.push(copy(
+                        arena.va() + (to * block) as u64,
+                        arena.va() + (from * block) as u64,
+                        count * block,
+                    ));
+                }
             }
         }
         if plan.is_empty() {
@@ -805,7 +817,7 @@ impl Gemma4Drafter {
     pub(crate) fn attach(&mut self, seat: usize, handle: u64, positions: usize) {
         self.settle();
         if self.contexts.keeps_window(handle) {
-            self.back_blocks(0, 1);
+            self.back_blocks(0, self.contexts.window_blocks(handle));
         }
         let Self {
             contexts,
@@ -891,7 +903,10 @@ impl Gemma4Drafter {
             runs.iter()
                 .map(|&(seat, first, rows, _)| (seat, first + rows + BLOCK, first == 0)),
         );
-        let rings = self.contexts.rings_for(runs.iter().map(|run| run.0));
+        let rings = self.contexts.ring_blocks_for(
+            runs.iter()
+                .map(|&(seat, first, rows, _)| (seat, first, first + rows)),
+        );
         self.back_blocks(wanted, rings);
         // the runs whose rows continue their seats, each mapped through its end (the shared plan)
         let planned = {
@@ -1469,7 +1484,8 @@ impl Gemma4Engine {
         }
         drafter.settle();
         let wanted = drafter.contexts.blocks_for_drafts();
-        drafter.back_blocks(wanted, 0);
+        let rings = drafter.contexts.ring_blocks_for_drafts();
+        drafter.back_blocks(wanted, rings);
         let mut plan = {
             let Gemma4Drafter {
                 contexts,

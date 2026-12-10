@@ -3103,7 +3103,7 @@ impl DenseEngine {
         let (kv_heads, target) = (self.program.kv_heads(), target_of(&self.card)?);
         let one_row_attention = self.one_row_attention().is_some();
         // Gemma 4's drafter: where the pass captures, and its waiting appends queued ahead of a pass that is not a prompt's
-        self.gemma4_drafter_before_pass(rows.len(), prompt)?;
+        self.gemma4_drafter_before_pass(rows, prompt)?;
         self.kv.begin_pass(
             rows,
             (&self.tables, self.limits.max_blocks),

@@ -2471,11 +2471,7 @@ impl StepEngine for NvidiaResidentEngine {
                 commits
                     .iter()
                     .try_for_each(|&(slot, _)| group.engine.reset_slot(slot as usize))?;
-                // every seat was checked on every rank above, so a rank's commit refuses nothing
-                group.engine.every_drafter(|rank| {
-                    let _ = StepEngine::commit_verified(rank, commits);
-                });
-                Ok(())
+                group.engine.commit_verified(commits)
             }
         }
     }

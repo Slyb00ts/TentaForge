@@ -1972,6 +1972,91 @@ mod tests {
         );
     }
 
+    /// **A narrow pass whose seats asked no draft waits, and writes the context's bits of one in line** (Gemma 4 31B's DFlash
+    /// drafter, a drafter image of its geometry): two seats each write a prompt of 80 rows, then step 31 decode passes of
+    /// one row a seat with no draft asked (one short of the idle passes that let a seat's context go), every append packed
+    /// in the prompt slots (28 passes of two rows a slot at the engine's 112-row passes, so two slots); two other seats run
+    /// the same rows with a draft asked before each step, so
+    /// each append runs right behind its pass over the narrow capture. The drafter's keys and values over every position
+    /// are the same bytes on both roads, and not all zero.
+    ///
+    /// **Mutation caught:** a packed pass's rows read from another row of its slot, its positions or items placed past what
+    /// it uploaded, a slot packed past its rows, a packed append run on the half product.
+    #[test]
+    #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 31B file"]
+    fn a_deferred_decode_append_writes_the_contexts_bits_of_one_in_line() {
+        let path = tenta_test_models::path("bench/gemma-4-31B_q4_0-it.gguf");
+        let steps = tenta_pool_runtime::draft_contexts::DRAFTER_IDLE_PASSES as usize - 1;
+        let (seats, chunk, prompt_rows) = (4_usize, 112_usize, 80_usize);
+        let length = prompt_rows + steps;
+        let blocks = 2 * length.div_ceil(CUDA_POOL_BLOCK_POSITIONS as usize) + 2;
+        let Some(mut engine) = gemma4_card_engine(path, seats, blocks, chunk) else {
+            skipped!("{path} is not here");
+            return;
+        };
+        let (model_dim, vocabulary) = (engine.shape().hidden as usize, engine.shape().vocabulary);
+        let (shape, image) = crate::dense::test_drafter(model_dim, vocabulary);
+        engine.attach_gemma4_drafter(&shape, &image).unwrap();
+        let token = |seed: u64, i: usize| 1_000 + token_of(seed, i, vocabulary - 1_000);
+        let contexts = |engine: &mut DenseEngine, pair: [u32; 2], asks: bool| -> Vec<Vec<u8>> {
+            for (n, &slot) in pair.iter().enumerate() {
+                let rows: Vec<StepRow> = (0..prompt_rows)
+                    .map(|i| StepRow {
+                        slot,
+                        token: if i == 0 { 2 } else { token(40 + n as u64, i) },
+                        position: i as u32,
+                    })
+                    .collect();
+                engine.step_prompt(&rows, rows.len()).unwrap();
+            }
+            for step in 0..steps {
+                if asks {
+                    engine
+                        .gemma4_drafter_mut()
+                        .unwrap()
+                        .ask_for_test(&pair.map(|slot| slot as usize));
+                }
+                let rows: Vec<StepRow> = pair
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &slot)| StepRow {
+                        slot,
+                        token: token(80 + n as u64, step),
+                        position: (prompt_rows + step) as u32,
+                    })
+                    .collect();
+                engine.step(&rows, 1).unwrap();
+            }
+            engine.gemma4_drafter_queue_waiting().unwrap();
+            engine.settle().unwrap();
+            let drafter = engine.gemma4_drafter_mut().unwrap();
+            pair.iter()
+                .map(|&slot| {
+                    assert_eq!(
+                        drafter.contexts().held(slot as usize),
+                        Some(length),
+                        "seat {slot}"
+                    );
+                    drafter.context_rows(slot as usize, length).unwrap()
+                })
+                .collect()
+        };
+        let waiting = contexts(&mut engine, [0, 1], false);
+        let in_line = contexts(&mut engine, [2, 3], true);
+        assert!(
+            waiting[0].iter().any(|byte| *byte != 0),
+            "a context of zeros"
+        );
+        assert!(
+            waiting == in_line,
+            "a deferred decode append's context is not the one appended in line"
+        );
+        println!(
+            "gemma4 31b drafter: {} context bytes a seat equal on both roads",
+            waiting[0].len()
+        );
+    }
+
     /// [`gemma4_verify_answers_the_sequential_steps`] on Gemma 4 31B (sliding window 1,024, the DFlash drafter's target).
     #[test]
     #[ignore = "a GPU process: opens card 0 and reads the Gemma 4 31B file"]

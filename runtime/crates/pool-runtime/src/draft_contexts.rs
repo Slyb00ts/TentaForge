@@ -19,8 +19,11 @@
 //!
 //! **The sliding layers keep only their window** where a backend asks for rings ([`DraftContexts::ring_windows`], 2026-12-09,
 //! as vLLM's sliding cache groups): the table then addresses the full layers alone, and each seat that holds a context holds
-//! one of [`RINGS`] rings of [`RING_BLOCKS`] blocks for the sliding layers, read through the ring's own row of the table
-//! (`ring[b mod RING_BLOCKS]` at block `b`). The rings are backed in extents of their own, records of `P` like the table's.
+//! one of [`RINGS`] rings of at most [`RING_BLOCKS`] blocks for the sliding layers, read through the ring's own row of the
+//! table (`ring[b mod RING_BLOCKS]` at block `b`). **A ring holds only the blocks its context reaches** (2026-12-10): its
+//! blocks come one at a time, lowest first, from the rings' one pool as its context's reach grows, so a short context
+//! costs what its blocks cost and a long one the window's [`RING_BLOCKS`]. The rings' pool is backed in extents of its
+//! own, records of `P` like the table's.
 //!
 //! **What moved here** (from AMD's `kernels::gemma4::dflash`, so AMD, NVIDIA and later backends run one definition): the
 //! block table and every seat's figures, the published prefixes' references, the plan of an append and of a draft call (the
@@ -52,11 +55,11 @@ pub const CONTEXT_EXTENT_BLOCKS: usize = 64;
 /// **The radius of the drafter's sliding layers** ([`gemma4_drafter_shape`] admits this one): a query at `q` attends the
 /// positions from `q - 2047` on.
 pub const DRAFT_RADIUS: usize = 2047;
-/// **The blocks of one ring of the sliding layers** (2026-12-09, as vLLM's sliding cache groups keep only the window): the
-/// window's 128 blocks and eight past them, for the draft's two blocks, the block a window starts inside and a verify's
-/// rewind. A seat's row of the ring table names `ring[b mod RING_BLOCKS]` at its block `b`, so a position written
-/// overwrites the one [`RING_BLOCKS`] blocks behind it, which no query of the window reads again (the sliding program
-/// walks from the block of `q - 2047`).
+/// **The most blocks one ring of the sliding layers holds** (2026-12-09, as vLLM's sliding cache groups keep only the
+/// window): the window's 128 blocks and eight past them, for the draft's two blocks, the block a window starts inside and a
+/// verify's rewind. A seat's row of the ring table names the ring's block of slot `b mod RING_BLOCKS` at its block `b`, so a
+/// position written overwrites the one [`RING_BLOCKS`] blocks behind it, which no query of the window reads again (the
+/// sliding program walks from the block of `q - 2047`). A ring takes a slot's block only once its context reaches it.
 pub const RING_BLOCKS: usize = (DRAFT_RADIUS + 1).div_ceil(DRAFT_BLOCK) + 8;
 /// **The rows of an append run a ring takes**: its last ones, so one dispatch never writes a ring block twice; the rows
 /// before them lie behind the window of any draft that follows the run.
@@ -64,15 +67,16 @@ pub const RING_APPEND_ROWS: usize = (RING_BLOCKS - 4) * DRAFT_BLOCK;
 /// **The rings of the pool**: as many as the full pool's positions hold, so the sliding layers never reserve more than
 /// they did when every layer kept every position.
 pub const RINGS: usize = GEMMA4_DRAFT_POSITIONS / DRAFT_BLOCK / RING_BLOCKS;
+/// **The blocks of the rings' one pool**: every ring whole, the most the rings hold together.
+const RING_POOL_BLOCKS: usize = RINGS * RING_BLOCKS;
 
-/// **The bytes of one sliding layer's keys (or values) over every ring**, half precision at a key row of `kv_width`.
+/// **The bytes of one sliding layer's keys (or values) over the rings' pool**, half precision at a key row of `kv_width`.
 #[must_use]
 pub const fn ring_arena_bytes(kv_width: usize) -> usize {
     RINGS * ring_bytes(kv_width)
 }
 
-/// **The bytes of one ring of one sliding layer's keys (or values)**, half precision at a key row of `kv_width`: ring `k`
-/// begins `k` times this past its arena's start.
+/// **The bytes of one whole ring of one sliding layer's keys (or values)**, half precision at a key row of `kv_width`.
 #[must_use]
 pub const fn ring_bytes(kv_width: usize) -> usize {
     RING_BLOCKS * DRAFT_BLOCK * kv_width * 2
@@ -82,16 +86,16 @@ pub const fn ring_bytes(kv_width: usize) -> usize {
 /// `q - DRAFT_RADIUS` on): what a ring must still hold at a published prefix's end for the prefix to keep its window.
 pub const WINDOW_BLOCKS: usize = DRAFT_RADIUS.div_ceil(DRAFT_BLOCK);
 
-/// **A ring the device copies whole, block for block** (2026-12-09, the prefix window): every sliding layer's keys and
-/// values of ring `from` into ring `to` ([`ring_bytes`] each, at `ring * ring_bytes` past the layer's arena). A ring's
-/// block `b` lies at `b mod RING_BLOCKS` in any ring, so the copy holds the same positions where the same rows read them.
-/// [`DraftContexts::publish`] answers one from the publishing seat's ring into the handle's, [`DraftContexts::attach`] one
-/// from the handle's into the attaching seat's; a device that cannot run it calls [`DraftContexts::forget_window`]
-/// (a publication) or [`DraftContexts::forget`] (an attach).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// **A ring the device copies, block for block** (2026-12-09, the prefix window): every sliding layer's keys and values of
+/// each of one ring's blocks into the other ring's block of the same slot, `(from, to)` blocks of the rings' pool (a block
+/// `k` at `k * DRAFT_BLOCK` key rows past the layer's arena). A ring's block `b` lies in its slot `b mod RING_BLOCKS` in any
+/// ring, so the copy holds the same positions where the same rows read them. [`DraftContexts::publish`] answers one from
+/// the publishing seat's ring into the handle's, [`DraftContexts::attach`] one from the handle's into the attaching
+/// seat's; a device that cannot run it calls [`DraftContexts::forget_window`] (a publication) or [`DraftContexts::forget`]
+/// (an attach).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RingCopy {
-    pub from: usize,
-    pub to: usize,
+    pub blocks: Vec<(usize, usize)>,
 }
 
 /// **The steps since a seat's last draft ask, for a seat that never asked one** (a new seat, or one let go): a block, so it
@@ -101,6 +105,14 @@ pub struct RingCopy {
 /// 181 tok/s against about 198 with no drafter,
 /// `evidence/TF-P02-104/gemma4-31b-amd-group-drafter-under-load-20261208.md`).
 pub const NEVER_ASKED: usize = DRAFT_BLOCK;
+
+/// **The blocks of the slots both rings hold**, `(from's, to's)` in slot order: a [`RingCopy`]'s pairs.
+fn ring_pairs(from: &[Option<u32>], to: &[Option<u32>]) -> Vec<(usize, usize)> {
+    from.iter()
+        .zip(to)
+        .filter_map(|(from, to)| Some(((*from)? as usize, (*to)? as usize)))
+        .collect()
+}
 
 /// **Writes a row of the table to the device**: the byte offset of the row in the table, and its bytes.
 pub type RowWrite<'a> = dyn FnMut(usize, &[u8]) -> io::Result<()> + 'a;
@@ -383,16 +395,26 @@ enum RingHolder {
     Prefix(u64),
 }
 
-/// **The rings of the sliding layers** ([`DraftContexts::ring_windows`]): ring `k` is the blocks `k * RING_BLOCKS ..
-/// (k + 1) * RING_BLOCKS` of the sliding layers' arenas and its row of the table never changes; a seat holds one while it
-/// holds a context, and a published prefix one while it keeps its window ([`DraftContexts::publish`]). Backed an extent
-/// of [`CONTEXT_EXTENT_BLOCKS`] blocks at a time, as records of the device's `P`.
+/// **The rings of the sliding layers** ([`DraftContexts::ring_windows`]): ring `k`'s row of the table names, at a block
+/// `b`, the block its slot `b mod RING_BLOCKS` holds in the rings' one pool of [`RING_POOL_BLOCKS`] blocks; a seat holds a
+/// ring while it holds a context, and a published prefix one while it keeps its window ([`DraftContexts::publish`]). **A
+/// ring takes a slot's block when its context first reaches the slot** (2026-12-10), the lowest free block of the backed
+/// pool, writes the row's entries its reach adds, and gives every block back with the ring: so a context costs the blocks
+/// it reaches, never past [`RING_BLOCKS`], and a block a ring holds never moves while it holds it (its entries stay
+/// valid). The pool is backed an extent of [`CONTEXT_EXTENT_BLOCKS`] blocks at a time from its first, as records of the
+/// device's `P`.
 struct Rings {
     /// Where ring zero's row begins in the table's bytes, and the bytes of a row.
     at: usize,
     row_bytes: usize,
     /// The seat or prefix each ring is held by.
     holder: Vec<Option<RingHolder>>,
+    /// **Each ring's block of each slot** (`None` a slot its context has not reached), and **the blocks of the table its row
+    /// names**: entries `written.0 .. written.1` were written over its slots' blocks.
+    slots: Vec<Vec<Option<u32>>>,
+    written: Vec<(usize, usize)>,
+    /// The pool's blocks a ring holds.
+    used: Vec<bool>,
     /// The ring each seat holds, and the first position its ring was written from (zero for a context from zero).
     of_seat: Vec<Option<usize>>,
     from: Vec<usize>,
@@ -404,28 +426,110 @@ struct Rings {
 }
 
 impl Rings {
-    /// The rings whose blocks the backed extents hold whole.
-    const fn usable(&self) -> usize {
-        let rings = self.backed * CONTEXT_EXTENT_BLOCKS / RING_BLOCKS;
-        if rings < RINGS { rings } else { RINGS }
+    /// The pool's blocks the backed extents hold.
+    fn backed_blocks(&self) -> usize {
+        (self.backed * CONTEXT_EXTENT_BLOCKS).min(RING_POOL_BLOCKS)
     }
 
-    /// **One past the highest ring a seat holds**: a prefix's ring is a cached record, given back with the extents past it
-    /// ([`DraftContexts::ring_shrink_to`]).
+    /// The backed blocks no ring holds.
+    fn free_blocks(&self) -> usize {
+        self.used
+            .iter()
+            .take(self.backed_blocks())
+            .filter(|used| !**used)
+            .count()
+    }
+
+    /// **One past the highest block a seat's ring holds**: a prefix's ring is a cached record, given back with the extents
+    /// past it ([`DraftContexts::ring_shrink_to`]).
     fn top(&self) -> usize {
         self.holder
             .iter()
-            .rposition(|holder| matches!(holder, Some(RingHolder::Seat(_))))
-            .map_or(0, |ring| ring + 1)
+            .zip(&self.slots)
+            .filter(|(holder, _)| matches!(holder, Some(RingHolder::Seat(_))))
+            .flat_map(|(_, slots)| slots.iter().flatten())
+            .map(|block| *block as usize + 1)
+            .max()
+            .unwrap_or(0)
     }
 
-    fn held(&self) -> usize {
-        self.holder.iter().filter(|holder| holder.is_some()).count()
+    /// **The slots of the blocks `first .. end` of the table that ring `ring` holds no block for** (all of them past a
+    /// whole ring).
+    fn slots_wanted(&self, ring: usize, first: usize, end: usize) -> usize {
+        let Some(slots) = self.slots.get(ring) else {
+            return 0;
+        };
+        if end.saturating_sub(first) >= RING_BLOCKS {
+            return slots.iter().filter(|slot| slot.is_none()).count();
+        }
+        let mut wanted: Vec<usize> = (first..end)
+            .map(|block| block % RING_BLOCKS)
+            .filter(|slot| slots.get(*slot).is_some_and(Option::is_none))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        wanted.len()
     }
 
-    /// The extents `rings` rings take, lowest first, at least the held ones' and never past the pool.
-    fn extents_of(&self, rings: usize) -> usize {
-        (rings.max(self.top()).min(RINGS) * RING_BLOCKS).div_ceil(CONTEXT_EXTENT_BLOCKS)
+    /// Ring `ring`'s block of each slot (none past the rings).
+    fn slots_of(&self, ring: usize) -> &[Option<u32>] {
+        self.slots.get(ring).map_or(&[], Vec::as_slice)
+    }
+
+    /// The blocks of the table ring `ring`'s row was written over.
+    fn written_of(&self, ring: usize) -> (usize, usize) {
+        self.written.get(ring).copied().unwrap_or((0, 0))
+    }
+
+    /// **Ring `ring` takes the lowest free backed block for each slot of `wanted` it holds none for**: `false`, taking
+    /// nothing, where the backed pool has too few free.
+    fn take_slots(&mut self, ring: usize, wanted: impl IntoIterator<Item = usize>) -> bool {
+        let mut fresh: Vec<usize> = wanted
+            .into_iter()
+            .filter(|slot| self.slots_of(ring).get(*slot).is_some_and(Option::is_none))
+            .collect();
+        fresh.sort_unstable();
+        fresh.dedup();
+        if fresh.len() > self.free_blocks() {
+            return false;
+        }
+        let mut free = self
+            .used
+            .iter()
+            .enumerate()
+            .filter(|(_, used)| !**used)
+            .map(|(block, _)| block)
+            .take(fresh.len())
+            .collect::<Vec<_>>()
+            .into_iter();
+        for slot in fresh {
+            let Some(block) = free.next() else {
+                return false;
+            };
+            put(&mut self.used, block, true);
+            if let Some(slots) = self.slots.get_mut(ring) {
+                put(slots, slot, Some(block as u32));
+            }
+        }
+        true
+    }
+
+    /// Ring `ring`'s blocks back to the pool, its slots and written entries cleared.
+    fn give_blocks(&mut self, ring: usize) {
+        if let Some(slots) = self.slots.get_mut(ring) {
+            for block in slots.iter_mut().filter_map(Option::take) {
+                put(&mut self.used, block as usize, false);
+            }
+        }
+        put(&mut self.written, ring, (0, 0));
+    }
+
+    /// The extents `blocks` blocks take from the pool's first, at least those the seats' rings reach, never past the pool.
+    fn extents_of(&self, blocks: usize) -> usize {
+        blocks
+            .max(self.top())
+            .min(RING_POOL_BLOCKS)
+            .div_ceil(CONTEXT_EXTENT_BLOCKS)
     }
 }
 
@@ -551,17 +655,21 @@ impl DraftContexts {
     }
 
     /// **The sliding layers keep only their window, in rings** (2026-12-09, as vLLM's sliding cache groups): the table keeps
-    /// the full layers' positions, and [`RINGS`] rings of [`RING_BLOCKS`] blocks each hold the sliding layers' last
-    /// window, a ring to a seat that holds a context. The rings' rows follow the table's in [`Self::table_bytes`], written
-    /// once; their extents are backed apart from the table's ([`Self::ring_extents_for`], [`Self::ring_grow_to`]). A
-    /// seat's ring holds what its context wrote since it took the ring: a seat that took it past position zero (an
-    /// attached prefix, a start past zero) drafts nothing until it has written a window ([`Self::window_ready`]).
+    /// the full layers' positions, and [`RINGS`] rings of at most [`RING_BLOCKS`] blocks each hold the sliding layers' last
+    /// window, a ring to a seat that holds a context. The rings' rows follow the table's in [`Self::table_bytes`], their
+    /// entries written as a ring's reach grows; their pool's extents are backed apart from the table's
+    /// ([`Self::ring_extents_for`], [`Self::ring_grow_to`]). A seat's ring holds what its context wrote since it took the
+    /// ring: a seat that took it past position zero (an attached prefix, a start past zero) drafts nothing until it has
+    /// written a window ([`Self::window_ready`]).
     pub fn ring_windows(&mut self) {
         let seats = self.held.len();
         self.rings = Some(Rings {
             at: self.table.to_le_bytes().len(),
             row_bytes: self.table.row_entries() * 4,
             holder: vec![None; RINGS],
+            slots: vec![vec![None; RING_BLOCKS]; RINGS],
+            written: vec![(0, 0); RINGS],
+            used: vec![false; RING_POOL_BLOCKS],
             of_seat: vec![None; seats],
             from: vec![0; seats],
             high: vec![0; seats],
@@ -601,9 +709,9 @@ impl DraftContexts {
         }
     }
 
-    /// **Takes the lowest backed ring free for `seat`, written from `from`**; `false` where none is (a seat keeps the ring
-    /// it holds). With none free, the oldest published prefix's window ring goes first (a cached record), never the one of
-    /// `keep`.
+    /// **Takes the lowest free ring for `seat`, written from `from`**, holding no block yet ([`Self::reach_ring`] takes
+    /// them); `false` where none is (a seat keeps the ring it holds). With none free, the oldest published prefix's window
+    /// ring goes first (a cached record), never the one of `keep`.
     fn take_ring(&mut self, seat: usize, from: usize, keep: Option<u64>) -> bool {
         let Some(rings) = self.rings.as_ref() else {
             return true;
@@ -611,9 +719,8 @@ impl DraftContexts {
         if rings.of_seat.get(seat).copied().flatten().is_some() {
             return true;
         }
-        let usable = rings.usable();
-        if !rings.holder.iter().take(usable).any(Option::is_none) {
-            match self.oldest_window(usable, keep) {
+        if !rings.holder.iter().any(Option::is_none) {
+            match self.oldest_window(keep) {
                 Some((handle, _)) => self.forget_window(handle),
                 None => return false,
             }
@@ -621,13 +728,90 @@ impl DraftContexts {
         let Some(rings) = self.rings.as_mut() else {
             return true;
         };
-        let Some(ring) = rings.holder.iter().take(usable).position(Option::is_none) else {
+        let Some(ring) = rings.holder.iter().position(Option::is_none) else {
             return false;
         };
+        rings.give_blocks(ring);
         put(&mut rings.holder, ring, Some(RingHolder::Seat(seat)));
+        put(
+            &mut rings.written,
+            ring,
+            (from / DRAFT_BLOCK, from / DRAFT_BLOCK),
+        );
         put(&mut rings.of_seat, seat, Some(ring));
         put(&mut rings.from, seat, from);
         put(&mut rings.high, seat, from);
+        true
+    }
+
+    /// **`seat`'s ring reaches the table's blocks of positions `first .. end`** (2026-12-10): a block for each slot of
+    /// them it holds none for, lowest first from the backed pool, and its row's entries over them written (one write past
+    /// what it named, one before where a write lands below it). Short of free blocks, the oldest published prefixes'
+    /// windows go first (cached records), never the one of `keep`. `false` where the backed pool still has too few blocks
+    /// free or a write fails; true for a seat that holds no ring, or without rings.
+    fn reach_ring(
+        &mut self,
+        seat: usize,
+        (first, end): (usize, usize),
+        keep: Option<u64>,
+        write: &mut RowWrite<'_>,
+    ) -> bool {
+        let Some(rings) = self.rings.as_ref() else {
+            return true;
+        };
+        let Some(ring) = rings.of_seat.get(seat).copied().flatten() else {
+            return true;
+        };
+        let entries = rings.row_bytes / 4;
+        let (low, end) = (first / DRAFT_BLOCK, end.div_ceil(DRAFT_BLOCK).min(entries));
+        let (written_from, written_to) = rings.written_of(ring);
+        let (low, high) = (low.min(written_from), end.max(written_to));
+        if low >= written_from && high <= written_to {
+            return true;
+        }
+        let need = rings.slots_wanted(ring, low, high);
+        while self
+            .rings
+            .as_ref()
+            .is_some_and(|rings| rings.free_blocks() < need)
+        {
+            match self.oldest_window(keep) {
+                Some((handle, _)) => self.forget_window(handle),
+                None => return false,
+            }
+        }
+        let Some(rings) = self.rings.as_mut() else {
+            return true;
+        };
+        let wanted: Vec<usize> = if high - low >= RING_BLOCKS {
+            (0..RING_BLOCKS).collect()
+        } else {
+            (low..high).map(|block| block % RING_BLOCKS).collect()
+        };
+        if !rings.take_slots(ring, wanted) {
+            return false;
+        }
+        let row = rings.at + ring * rings.row_bytes;
+        let entry = |block: usize| {
+            rings
+                .slots_of(ring)
+                .get(block % RING_BLOCKS)
+                .copied()
+                .flatten()
+                .unwrap_or(0)
+        };
+        for (from, to) in [(low, written_from), (written_to.max(low), high)] {
+            if from >= to {
+                continue;
+            }
+            let bytes: Vec<u8> = (from..to)
+                .flat_map(|block| entry(block).to_le_bytes())
+                .collect();
+            if write(row + from * 4, &bytes).is_err() {
+                return false;
+            }
+        }
+        put(&mut rings.written, ring, (low, high));
         true
     }
 
@@ -651,26 +835,22 @@ impl DraftContexts {
         }
     }
 
-    /// **The oldest published prefix keeping its window in one of the first `usable` rings**, never `keep`: its handle and
-    /// ring.
-    fn oldest_window(&self, usable: usize, keep: Option<u64>) -> Option<(u64, usize)> {
+    /// **The oldest published prefix keeping its window in a ring**, never `keep`: its handle and ring.
+    fn oldest_window(&self, keep: Option<u64>) -> Option<(u64, usize)> {
         self.prefixes
             .iter()
             .filter(|(handle, _)| Some(**handle) != keep)
-            .filter_map(|(handle, held)| {
-                held.window
-                    .filter(|(ring, _)| *ring < usable)
-                    .map(|(ring, _)| (held.order, *handle, ring))
-            })
+            .filter_map(|(handle, held)| held.window.map(|(ring, _)| (held.order, *handle, ring)))
             .min()
             .map(|(_, handle, ring)| (handle, ring))
     }
 
-    /// `seat`'s ring given back.
+    /// `seat`'s ring given back, and its blocks.
     fn give_ring(&mut self, seat: usize) {
         if let Some(rings) = self.rings.as_mut()
             && let Some(ring) = rings.of_seat.get(seat).copied().flatten()
         {
+            rings.give_blocks(ring);
             put(&mut rings.holder, ring, None);
             put(&mut rings.of_seat, seat, None);
             put(&mut rings.from, seat, 0);
@@ -692,6 +872,7 @@ impl DraftContexts {
         if let Some(rings) = self.rings.as_mut()
             && rings.holder.get(ring).copied().flatten() == Some(RingHolder::Prefix(handle))
         {
+            rings.give_blocks(ring);
             put(&mut rings.holder, ring, None);
         }
     }
@@ -704,35 +885,67 @@ impl DraftContexts {
             .is_some_and(|held| held.window.is_some())
     }
 
-    /// **The rings `seats` would take** (each seat that holds none, once): what a pass may take of the rings, for the device
-    /// to back first ([`Self::ring_extents_for`]).
+    /// **The ring blocks the runs `(seat, first position, end)` would take** (a seat's ring reaching the table's blocks of
+    /// `first .. end`, [`Self::reach_ring`]; a run from position zero, or a seat that holds no ring, from a ring of its
+    /// own): what a pass may take of the rings' pool, for the device to back first ([`Self::ring_extents_for`]).
     #[must_use]
-    pub fn rings_for(&self, seats: impl IntoIterator<Item = usize>) -> usize {
+    pub fn ring_blocks_for(&self, runs: impl IntoIterator<Item = (usize, usize, usize)>) -> usize {
         let Some(rings) = self.rings.as_ref() else {
             return 0;
         };
-        let mut wanting: Vec<usize> = seats
-            .into_iter()
-            .filter(|&seat| rings.of_seat.get(seat).copied().flatten().is_none())
-            .collect();
-        wanting.sort_unstable();
-        wanting.dedup();
-        wanting.len()
+        let mut counted: Vec<usize> = Vec::new();
+        runs.into_iter()
+            .map(|(seat, first, end)| {
+                let (low, high) = (first / DRAFT_BLOCK, end.div_ceil(DRAFT_BLOCK));
+                match rings.of_seat.get(seat).copied().flatten() {
+                    Some(ring) if first > 0 => {
+                        let (from, to) = rings.written_of(ring);
+                        rings.slots_wanted(ring, low.min(from), high.max(to))
+                    }
+                    _ if counted.contains(&seat) => 0,
+                    _ => {
+                        counted.push(seat);
+                        (high - low.min(high)).min(RING_BLOCKS)
+                    }
+                }
+            })
+            .sum()
     }
 
-    /// **The ring extents to back past those backed for `more` rings to be taken**: none without rings, never past the
-    /// rings' pool.
+    /// **The ring blocks a draft call may take**: every seat whose context stands somewhere, through its draft's block and
+    /// the one past it ([`Self::can_draft`]'s reach).
     #[must_use]
-    pub fn ring_extents_for(&self, more: usize) -> usize {
+    pub fn ring_blocks_for_drafts(&self) -> usize {
+        self.ring_blocks_for(self.held.iter().enumerate().filter_map(|(seat, held)| {
+            held.map(|held| (seat, held.max(1), held + 2 * DRAFT_BLOCK))
+        }))
+    }
+
+    /// **The ring extents to back past those backed for `blocks` more ring blocks to be taken**: none where the free
+    /// backed blocks cover them, none without rings, never past the rings' pool.
+    #[must_use]
+    pub fn ring_extents_for(&self, blocks: usize) -> usize {
         let Some(rings) = self.rings.as_ref() else {
             return 0;
         };
-        if more == 0 {
+        let free = rings.free_blocks();
+        if blocks <= free {
             return 0;
         }
-        rings
-            .extents_of(rings.held() + more)
-            .saturating_sub(rings.backed)
+        (blocks - free)
+            .div_ceil(CONTEXT_EXTENT_BLOCKS)
+            .min(self.ring_pool_extents().saturating_sub(rings.backed))
+    }
+
+    /// **The ring blocks the window `handle` keeps** (a seat attaching it at its end takes as many): zero where it keeps
+    /// none.
+    #[must_use]
+    pub fn window_blocks(&self, handle: u64) -> usize {
+        let (Some(rings), Some(held)) = (self.rings.as_ref(), self.prefixes.get(&handle)) else {
+            return 0;
+        };
+        held.window
+            .map_or(0, |(ring, _)| rings.slots_of(ring).iter().flatten().count())
     }
 
     /// The ring extents backed now.
@@ -782,10 +995,12 @@ impl DraftContexts {
                 ));
             }
             rings.backed = rings.backed.min(extents);
-            // a prefix's ring past the extents kept is a cached record given back with them
-            let usable = rings.usable();
-            for holder in rings.holder.iter().skip(usable).flatten() {
-                if let RingHolder::Prefix(handle) = holder {
+            // a prefix's ring holding a block past the extents kept is a cached record given back with them
+            let kept = rings.backed_blocks();
+            for (holder, slots) in rings.holder.iter().zip(&rings.slots) {
+                if let Some(RingHolder::Prefix(handle)) = holder
+                    && slots.iter().flatten().any(|block| *block as usize >= kept)
+                {
                     gone.push(*handle);
                 }
             }
@@ -796,22 +1011,40 @@ impl DraftContexts {
         Ok(())
     }
 
-    /// **The ring extents the promised seats take** (`promised`, positions): a ring for each seat promised any and never
-    /// fewer than one draft pass's [`DRAFT_REQUESTS`] once any is, at most the rings, never fewer than the held rings reach.
-    /// Zero without rings. The floor backs a burst's rings at its first promise: backed one seat at a time, the first
-    /// 32-client cell on one R9700 ran 1.2 % slower than the table that held every layer (2026-12-09).
+    /// **The ring extents the promised seats take** (`promised`, each seat's promised positions): each promised seat's
+    /// ring through its promise and the draft's two blocks past it, at most [`RING_BLOCKS`] (2026-12-10: a ring grows with
+    /// its context's reach, so a short promise backs its blocks and a long one a whole window), never fewer blocks than
+    /// its ring holds, and the blocks every other seat's ring holds; at most the pool, never fewer than the seats' rings
+    /// reach. Zero without rings. Every promised seat is counted at once, so a burst's rings are backed at its promises,
+    /// not one seat at a time in its passes (on one R9700 the first 32-client cell ran 1.2 % slower backed so, 2026-12-09).
     #[must_use]
     pub fn ring_promised_extents(&self, promised: impl IntoIterator<Item = usize>) -> usize {
         self.rings.as_ref().map_or(0, |rings| {
-            let seats = promised
+            let holds = |seat: usize| {
+                rings
+                    .of_seat
+                    .get(seat)
+                    .copied()
+                    .flatten()
+                    .map_or(0, |ring| rings.slots_of(ring).iter().flatten().count())
+            };
+            let mut counted = vec![false; rings.of_seat.len()];
+            let mut blocks: usize = promised
                 .into_iter()
-                .filter(|&positions| positions > 0)
-                .count();
-            rings.extents_of(if seats == 0 {
-                0
-            } else {
-                seats.max(DRAFT_REQUESTS)
-            })
+                .enumerate()
+                .filter(|&(_, positions)| positions > 0)
+                .map(|(seat, positions)| {
+                    put(&mut counted, seat, true);
+                    (positions.div_ceil(DRAFT_BLOCK) + 2)
+                        .min(RING_BLOCKS)
+                        .max(holds(seat))
+                })
+                .sum();
+            blocks += (0..rings.of_seat.len())
+                .filter(|seat| !counted.get(*seat).copied().unwrap_or(false))
+                .map(holds)
+                .sum::<usize>();
+            rings.extents_of(blocks)
         })
     }
 
@@ -1050,7 +1283,8 @@ impl DraftContexts {
     }
 
     /// **The table's bytes, for the device's first copy**: the full layers' rows, then each ring's row where the sliding
-    /// layers keep rings (entry `b` of ring `k` names block `k * RING_BLOCKS + b mod RING_BLOCKS`).
+    /// layers keep rings (entry `b` of ring `k` names the pool's block ring `k` holds for slot `b mod RING_BLOCKS` where its
+    /// row was written over `b`, zero elsewhere: no row reads an entry its ring has not reached).
     #[must_use]
     pub fn table_bytes(&self) -> Vec<u8> {
         let mut bytes = self.table.to_le_bytes();
@@ -1058,8 +1292,18 @@ impl DraftContexts {
             let entries = rings.row_bytes / 4;
             bytes.reserve(RINGS * rings.row_bytes);
             for ring in 0..RINGS {
+                let (from, to) = rings.written_of(ring);
                 for block in 0..entries {
-                    let entry = (ring * RING_BLOCKS + block % RING_BLOCKS) as u32;
+                    let entry = if (from..to).contains(&block) {
+                        rings
+                            .slots_of(ring)
+                            .get(block % RING_BLOCKS)
+                            .copied()
+                            .flatten()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
                     bytes.extend_from_slice(&entry.to_le_bytes());
                 }
             }
@@ -1157,6 +1401,13 @@ impl DraftContexts {
         )
     }
 
+    /// **Whether `seat` asked a draft since its last step** ([`Self::plan_draft`]; [`Self::note_steps`] reads it away): a
+    /// pass none of whose seats asked one feeds no draft before its next step, so a device may let its append wait.
+    #[must_use]
+    pub fn asked(&self, seat: usize) -> bool {
+        self.asking.get(seat).copied().unwrap_or(false)
+    }
+
     /// **`seats` took a step**, chained or not: whether each asked a draft before it is kept, and its chained steps counted
     /// (a chained step) or started again (an ordinary one).
     pub fn note_steps(&mut self, seats: &[usize], chained: bool) {
@@ -1218,25 +1469,38 @@ impl DraftContexts {
         let rings = self.rings.as_ref()?;
         let from_ring = rings.of_seat.get(seat).copied().flatten()?;
         let from = rings.from.get(seat).copied().unwrap_or(0);
-        let usable = rings.usable();
-        let free = rings.holder.iter().take(usable).position(Option::is_none);
+        let free = rings.holder.iter().position(Option::is_none);
         let ring = match free {
             Some(ring) => ring,
             None => {
-                let (owner, ring) = self.oldest_window(usable, Some(handle))?;
+                let (owner, ring) = self.oldest_window(Some(handle))?;
                 self.forget_window(owner);
                 ring
             }
         };
         let rings = self.rings.as_mut()?;
+        rings.give_blocks(ring);
+        // the prefix's ring takes a block for each slot the seat's ring holds, or keeps no window
+        let held: Vec<usize> = (0..RING_BLOCKS)
+            .filter(|slot| {
+                rings
+                    .slots_of(from_ring)
+                    .get(*slot)
+                    .copied()
+                    .flatten()
+                    .is_some()
+            })
+            .collect();
+        if !rings.take_slots(ring, held.iter().copied()) {
+            rings.give_blocks(ring);
+            return None;
+        }
         put(&mut rings.holder, ring, Some(RingHolder::Prefix(handle)));
+        let blocks = ring_pairs(rings.slots_of(from_ring), rings.slots_of(ring));
         if let Some(prefix) = self.prefixes.get_mut(&handle) {
             prefix.window = Some((ring, from));
         }
-        Some(RingCopy {
-            from: from_ring,
-            to: ring,
-        })
+        Some(RingCopy { blocks })
     }
 
     /// **A prefix attached to the empty `seat`**: the handle's first `positions` of the drafter's context adopted where the
@@ -1277,13 +1541,16 @@ impl DraftContexts {
         if !self.take_ring(seat, from, Some(handle)) {
             return None;
         }
-        if let Some(rings) = self.rings.as_mut() {
-            put(&mut rings.high, seat, positions);
+        // the seat's ring reaches what the handle's window was written over, or the seat takes a ring of its own later
+        if !self.reach_ring(seat, (from, positions), Some(handle), write) {
+            self.give_ring(seat);
+            return None;
         }
-        let to = self.rings.as_ref()?.of_seat.get(seat).copied().flatten()?;
+        let rings = self.rings.as_mut()?;
+        put(&mut rings.high, seat, positions);
+        let to = rings.of_seat.get(seat).copied().flatten()?;
         Some(RingCopy {
-            from: from_ring,
-            to,
+            blocks: ring_pairs(rings.slots_of(from_ring), rings.slots_of(to)),
         })
     }
 
@@ -1347,7 +1614,9 @@ impl DraftContexts {
         if self.held(seat) != Some(position) || !self.window_ready(seat, position) {
             return false;
         }
-        if self.row(seat, position + 2 * DRAFT_BLOCK, write).is_err() {
+        if self.row(seat, position + 2 * DRAFT_BLOCK, write).is_err()
+            || !self.reach_ring(seat, (position, position + 2 * DRAFT_BLOCK), None, write)
+        {
             self.forget(seat);
             return false;
         }
@@ -1366,13 +1635,14 @@ impl DraftContexts {
         if self.held(seat) != Some(position) || !self.window_ready(seat, position) {
             return false;
         }
-        match self.table.map_and_row(seat, position + 2 * DRAFT_BLOCK) {
+        let mapped = match self.table.map_and_row(seat, position + 2 * DRAFT_BLOCK) {
             Ok(mapped) => match mapped.to_send() {
                 Some(row) => write(mapped.at(), row).is_ok(),
                 None => true,
             },
             Err(_) => false,
-        }
+        };
+        mapped && self.reach_ring(seat, (position, position + 2 * DRAFT_BLOCK), None, write)
     }
 
     /// **The runs of a pass whose rows continue their seats' contexts**, each mapped through its end and a block past it:
@@ -1416,16 +1686,22 @@ impl DraftContexts {
             }
             self.rewind_ring(seat, first);
             match self.row(seat, first + rows + DRAFT_BLOCK, write) {
-                // a seat holding a context holds a ring where the sliding layers keep rings, written from its first row
-                Ok(mapped) if self.take_ring(seat, first, None) => kept.push(ContextAppend {
-                    seat,
-                    first,
-                    rows,
-                    row,
-                    mapped,
-                    window: self.window_row(seat),
-                    window_skip: rows.saturating_sub(RING_APPEND_ROWS),
-                }),
+                // a seat holding a context holds a ring where the sliding layers keep rings, written from its first row,
+                // and the ring reaches the run's rows
+                Ok(mapped)
+                    if self.take_ring(seat, first, None)
+                        && self.reach_ring(seat, (first, first + rows), None, write) =>
+                {
+                    kept.push(ContextAppend {
+                        seat,
+                        first,
+                        rows,
+                        row,
+                        mapped,
+                        window: self.window_row(seat),
+                        window_skip: rows.saturating_sub(RING_APPEND_ROWS),
+                    });
+                }
                 // the pool or the rings are dry: this seat drafts nothing until it starts again
                 _ => self.forget(seat),
             }
@@ -1757,15 +2033,15 @@ mod tests {
         contexts.ring_windows();
         let table = contexts.table.to_le_bytes().len();
         let entries = contexts.table.row_entries();
-        let bytes = contexts.table_bytes();
-        assert_eq!(bytes.len(), table + RINGS * entries * 4);
-        let entry = |ring: usize, block: usize| {
+        assert_eq!(contexts.table_bytes().len(), table + RINGS * entries * 4);
+        let entry = |contexts: &DraftContexts, ring: usize, block: usize| {
+            let bytes = contexts.table_bytes();
             let at = table + (ring * entries + block) * 4;
             u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
         };
-        assert_eq!(entry(0, RING_BLOCKS - 1), RING_BLOCKS - 1);
-        assert_eq!(entry(0, RING_BLOCKS), 0);
-        assert_eq!(entry(2, RING_BLOCKS + 5), 2 * RING_BLOCKS + 5);
+        // no ring has reached a block: every entry names none
+        assert_eq!(entry(&contexts, 0, 0), 0);
+        assert_eq!(entry(&contexts, 2, RING_BLOCKS + 5), 0);
         // no ring backed: the context is forgotten
         assert!(
             contexts
@@ -1773,10 +2049,13 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(contexts.held(0), None);
-        // two rings want three extents of 64 blocks (272 blocks)
-        assert_eq!(contexts.rings_for([0, 1, 1]), 2);
-        assert_eq!(contexts.ring_extents_for(2), 5);
-        contexts.ring_grow_to(5);
+        // 40 positions reach three blocks, 3000 a whole ring (once a seat): three extents of 64 blocks
+        assert_eq!(
+            contexts.ring_blocks_for([(0, 0, 40), (1, 0, 3000), (1, 0, 3000)]),
+            3 + RING_BLOCKS
+        );
+        assert_eq!(contexts.ring_extents_for(3 + RING_BLOCKS), 3);
+        contexts.ring_grow_to(3);
         let runs = contexts.plan_append(&[(0, 0, 40, 0), (1, 0, 3000, 40)], &mut write);
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].window.map(WindowRow::at), Some(table));
@@ -1784,10 +2063,23 @@ mod tests {
         assert_eq!(runs[1].window.map(WindowRow::at), Some(table + entries * 4));
         assert_eq!(runs[1].window_skip, 3000 - RING_APPEND_ROWS);
         contexts.appended(&runs);
-        // every ring backed is held: a third seat finds none
-        assert_eq!(contexts.rings_for([0, 1]), 0);
-        assert!(contexts.plan_append(&[(2, 0, 8, 0)], &mut write).is_empty());
+        // ring 0 holds the pool's blocks 0 to 2, ring 1 the next 136, block `b` in its slot `b mod RING_BLOCKS`
+        assert_eq!(entry(&contexts, 0, 2), 2);
+        assert_eq!(entry(&contexts, 0, 3), 0);
+        assert_eq!(entry(&contexts, 1, 0), 3);
+        assert_eq!(entry(&contexts, 1, RING_BLOCKS), 3);
+        assert_eq!(entry(&contexts, 1, 187), 3 + 187 % RING_BLOCKS);
+        // the 53 blocks left free hold no third whole ring
+        assert!(
+            contexts
+                .plan_append(&[(2, 0, 3000, 0)], &mut write)
+                .is_empty()
+        );
+        assert_eq!(contexts.held(2), None);
+        // a draft reaches two blocks past the context: the lowest free blocks
         assert!(contexts.can_draft(0, 40, &mut write));
+        assert_eq!(entry(&contexts, 0, 3), 3 + RING_BLOCKS);
+        assert_eq!(entry(&contexts, 0, 4), 4 + RING_BLOCKS);
         // a seat started past zero drafts only a radius on
         contexts.release(0);
         assert_eq!(contexts.window_row(0), None);
@@ -1798,19 +2090,96 @@ mod tests {
         assert!(!contexts.window_ready(3, 5100));
         assert!(!contexts.can_draft(3, 5100, &mut write));
         assert!(contexts.window_ready(3, 5000 + DRAFT_RADIUS));
-        // the ring extents: one per promised seat, never below the held rings' reach
-        // a promise backs a draft pass's rings at least: eight of 136 blocks, 17 extents
-        assert_eq!(contexts.ring_promised_extents([10, 0, 7]), 17);
-        assert_eq!(contexts.ring_promised_extents([1; 12]), 26);
-        // no promise: the two held rings still reach five
-        assert_eq!(contexts.ring_promised_extents([0, 0]), 5);
-        assert_eq!(contexts.ring_spare_extents(0), 0);
+        // the ring extents: each promised seat's reach and the draft's two blocks, at most a ring, beside what the other
+        // seats' rings hold (ring 1's 136 blocks, seat 3's seven); never below where the seats' rings reach
+        assert_eq!(contexts.ring_promised_extents([10, 0, 7]), 3);
+        assert_eq!(contexts.ring_promised_extents([100_000; 4]), 9);
+        assert_eq!(contexts.ring_promised_extents([0, 0]), 3);
+        contexts.ring_grow_to(5);
+        assert_eq!(contexts.ring_spare_extents(0), 2);
         contexts.release(1);
         assert_eq!(contexts.ring_spare_extents(0), 2);
-        // ring 0 (seat 3's) reaches three extents
+        // seat 3's ring holds the pool's block 142: three extents
         assert!(contexts.ring_shrink_to(2).is_err());
         assert!(contexts.ring_shrink_to(3).is_ok());
         assert_eq!(contexts.ring_backed_extents(), 3);
+    }
+
+    /// **A short context's ring costs only the blocks it reaches** (2026-12-10): a promise backs a seat's ring through its
+    /// positions and the draft's two blocks, a whole ring only past the window, so a warm-up's one short request backs one
+    /// extent where every promise backed a draft pass's eight whole rings (17 extents, 289 MB a rank at the 31B's widths).
+    #[test]
+    fn a_short_contexts_ring_costs_only_the_blocks_it_reaches() {
+        let mut contexts = DraftContexts::new(32, 1 << 20, 1024).unwrap();
+        let mut write = no_write();
+        contexts.ring_windows();
+        assert_eq!(contexts.ring_promised_extents([40]), 1);
+        assert_eq!(contexts.ring_promised_extents([1000]), 2);
+        assert_eq!(contexts.ring_promised_extents([123_904]), 3);
+        // 32 short requests: 32 times nine blocks
+        assert_eq!(contexts.ring_promised_extents([100; 32]), 5);
+        contexts.ring_grow_to(1);
+        let runs = contexts.plan_append(&[(0, 0, 40, 0)], &mut write);
+        contexts.appended(&runs);
+        assert!(contexts.can_draft(0, 40, &mut write));
+        assert!(contexts.window_row(0).is_some());
+        assert_eq!(contexts.ring_blocks_for([(1, 0, 40)]), 3);
+        assert_eq!(contexts.ring_blocks_for_drafts(), 0);
+        assert_eq!(contexts.ring_extents_for(3), 0);
+        assert_eq!(contexts.ring_spare_extents(0), 0);
+    }
+
+    /// **A growing ring keeps its entries** (2026-12-10): a ring that takes blocks as its context's reach grows, beside
+    /// another ring taking blocks between its growths, never names another block for an entry it wrote, and the entries
+    /// it sends the device are the ones the table's bytes hold.
+    #[test]
+    fn a_growing_ring_keeps_its_entries() {
+        let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
+        contexts.ring_windows();
+        let mut device = contexts.table_bytes();
+        let mut written: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut write = |at: usize, bytes: &[u8]| -> io::Result<()> {
+            written.push((at, bytes.to_vec()));
+            Ok(())
+        };
+        contexts.ring_grow_to(contexts.ring_pool_extents());
+        let table = contexts.table.to_le_bytes().len();
+        let entries = contexts.table.row_entries();
+        let ring_row = |bytes: &[u8], ring: usize| -> Vec<u32> {
+            bytes[table + ring * entries * 4..table + (ring + 1) * entries * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|entry| u32::from_le_bytes(*entry))
+                .collect()
+        };
+        let mut seen: Vec<u32> = Vec::new();
+        for (step, (first, rows)) in [(0, 40), (40, 200), (240, 1), (241, 1800), (2041, 600)]
+            .into_iter()
+            .enumerate()
+        {
+            let runs = contexts.plan_append(&[(0, first, rows, 0)], &mut write);
+            assert_eq!(runs.len(), 1);
+            contexts.appended(&runs);
+            // another seat's ring takes blocks between the first ring's growths
+            let runs = contexts.plan_append(&[(1, step * 16, 16, 0)], &mut write);
+            contexts.appended(&runs);
+            let now = ring_row(&contexts.table_bytes(), 0);
+            for (block, entry) in seen.iter().enumerate() {
+                assert_eq!(now[block], *entry, "entry {block} moved at step {step}");
+            }
+            let reach = (first + rows).div_ceil(DRAFT_BLOCK);
+            for block in 0..reach {
+                assert_eq!(now[block], now[block % RING_BLOCKS]);
+            }
+            seen = now[..reach].to_vec();
+        }
+        for (at, bytes) in &written {
+            device[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        let table_bytes = contexts.table_bytes();
+        assert_eq!(ring_row(&device, 0), ring_row(&table_bytes, 0));
+        assert_eq!(ring_row(&device, 1), ring_row(&table_bytes, 1));
     }
 
     /// **A rewind deeper than the ring's spare blocks drops the ring's window** (the review of d578e0aa9, its Medium 4): a
@@ -1856,16 +2225,23 @@ mod tests {
         let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
         let mut write = no_write();
         contexts.ring_windows();
-        let extents = contexts.ring_extents_for(3);
+        let whole = |from: usize, to: usize| -> RingCopy {
+            RingCopy {
+                blocks: (0..RING_BLOCKS)
+                    .map(|slot| (from + slot, to + slot))
+                    .collect(),
+            }
+        };
+        // three whole rings' blocks, and 40 past them
+        let extents = contexts.ring_extents_for(3 * RING_BLOCKS);
+        assert_eq!(extents, 7);
         contexts.ring_grow_to(extents);
         let runs = contexts.plan_append(&[(0, 0, 4096, 0)], &mut write);
         contexts.appended(&runs);
-        // the seat's ring 0 into the free ring 1
-        assert_eq!(
-            contexts.publish(0, 7, 4096),
-            Some(RingCopy { from: 0, to: 1 })
-        );
+        // the seat's ring (blocks 0 to 135) into the prefix's (the next 136)
+        assert_eq!(contexts.publish(0, 7, 4096), Some(whole(0, RING_BLOCKS)));
         assert!(contexts.keeps_window(7));
+        assert_eq!(contexts.window_blocks(7), RING_BLOCKS);
         // a prefix the seat wrote far past: its full layers, no window
         assert_eq!(contexts.publish(0, 8, 2048), None);
         assert!(!contexts.keeps_window(8));
@@ -1873,40 +2249,35 @@ mod tests {
         // two seats attach the handle at its end, each into a ring of its own, and draft at once
         assert_eq!(
             contexts.attach(2, 7, 4096, &mut write),
-            Some(RingCopy { from: 1, to: 0 })
+            Some(whole(RING_BLOCKS, 0))
         );
         assert_eq!(
             contexts.attach(3, 7, 4096, &mut write),
-            Some(RingCopy { from: 1, to: 2 })
+            Some(whole(RING_BLOCKS, 2 * RING_BLOCKS))
         );
         assert!(contexts.window_ready(2, 4096) && contexts.can_draft(3, 4096, &mut write));
         // short of the end: no copy, a radius to write
         assert_eq!(contexts.attach(1, 7, 2048, &mut write), None);
         assert!(!contexts.window_ready(1, 2048));
-        // a seat that finds no ring free takes the prefix's
-        let runs = contexts.plan_append(&[(1, 2048, 16, 0)], &mut write);
+        // a seat whose ring finds too few blocks free takes the prefix's window's
+        let runs = contexts.plan_append(&[(1, 2048, 1024, 0)], &mut write);
         assert_eq!(runs.len(), 1);
         assert!(!contexts.keeps_window(7));
-        // a publication with no ring free and no prefix ring to take keeps no window
+        // a publication short of free blocks keeps no window
         assert_eq!(contexts.publish(2, 9, 4096), None);
         contexts.release(3);
-        assert_eq!(
-            contexts.publish(2, 10, 4096),
-            Some(RingCopy { from: 0, to: 2 })
-        );
-        // the seats' rings reach two rings' extents (272 blocks: five), the prefix's ring is spare and goes with them
-        assert_eq!(contexts.ring_spare_extents(0), extents - 5);
-        contexts.ring_shrink_to(5).unwrap();
+        // seat 1's ring took the blocks 136 to 199 the window gave back, the new window takes the next 136
+        assert_eq!(contexts.publish(2, 10, 4096), Some(whole(0, 200)));
+        // the seats' rings reach 200 blocks (four extents), the prefix's window past them goes with the rest
+        assert_eq!(contexts.ring_spare_extents(0), extents - 4);
+        contexts.ring_shrink_to(4).unwrap();
         assert!(!contexts.keeps_window(10));
         // a dropped handle gives its ring back
         contexts.ring_grow_to(extents);
         contexts.release(1);
-        assert_eq!(
-            contexts.publish(2, 11, 4096),
-            Some(RingCopy { from: 0, to: 1 })
-        );
+        assert_eq!(contexts.publish(2, 11, 4096), Some(whole(0, RING_BLOCKS)));
         contexts.drop_prefix(11);
-        assert_eq!(contexts.rings_for([1]), 1);
+        assert_eq!(contexts.ring_blocks_for([(1, 0, 16)]), 1);
         let runs = contexts.plan_append(&[(1, 0, 16, 0)], &mut write);
         assert_eq!(
             runs[0].window.map(WindowRow::at),
