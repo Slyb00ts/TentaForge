@@ -3401,7 +3401,8 @@ fn the_fp8_caches_programs_answer_the_half_programs_bits_over_the_numbers_it_hol
 }
 
 /// **The 31B's full layers' head-rows programs answer the shared walk's bits** (2026-12-07; the spread program
-/// 2026-12-08, the deep walk the same day): the programs a decode or verify wave runs (a tile's sixteen rows a key head's
+/// 2026-12-08, the deep walk the same day; the half-precision cache's two programs against its own shared walk
+/// 2026-12-10): the programs a decode or verify wave runs (a tile's sixteen rows a key head's
 /// eight query heads over two tokens; the spread one's units of the walk each a workgroup whose raw sums the last folds)
 /// against the shared walk over the same FP8 cache, on waves of one-row seats at a range's and a walk cycle's edges
 /// (positions 0 to 8,099), at the deep walk's depth and its later units' first ranges (8,191 to 10,240) and deep in it
@@ -3424,6 +3425,7 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
     let mut pool = Pool::of_arenas(1, 4096, 3100, &[130, 316, 2600], 2600);
     let codes = pool.coded();
     let coded = PoolCards::coded(&context, &pool, (&codes.0, &codes.1));
+    let halves = PoolCards::new(&context, &pool);
     let reading = Reading {
         place: RowPlace {
             row: 0,
@@ -3477,36 +3479,53 @@ fn the_full_layers_head_rows_program_answers_the_shared_walks_bits() {
     ];
     for (name, rows) in waves {
         let queries = attention_queries(rows.len(), width, 71);
-        let by = |program, runner: &mut WhisperRunner<Gemma4Kernel>| {
-            attention_on_card_by(
-                &context,
-                runner,
-                (&pool, &coded),
-                &queries,
-                &rows,
-                reading,
-                Some(program),
-            )
-        };
-        let shared = by(Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8, &mut runner);
-        for program in [
-            Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8,
-            Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8,
+        // (the FP8 cache's programs against its shared walk, the half-precision cache's against its own)
+        for (cards, walk, programs) in [
+            (
+                &coded,
+                Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8,
+                [
+                    Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8,
+                    Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8,
+                ],
+            ),
+            (
+                &halves,
+                Gemma4Kernel::AttentionSharedFullQ32Kv4,
+                [
+                    Gemma4Kernel::AttentionHeadRowsFullQ32Kv4,
+                    Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4,
+                ],
+            ),
         ] {
-            let head_rows = by(program, &mut runner);
-            let finite = head_rows.iter().filter(|value| value.is_finite()).count();
-            let differing = shared
-                .iter()
-                .zip(&head_rows)
-                .filter(|(a, b)| a.to_bits() != b.to_bits())
-                .count();
-            println!(
-                "gemma4_head_rows {name} program={program:?} rows={} finite={finite}/{} against_shared={differing}",
-                rows.len(),
-                head_rows.len()
-            );
-            assert_eq!(finite, head_rows.len(), "{name} {program:?}");
-            assert_eq!(differing, 0, "{name} {program:?}");
+            let by = |program, runner: &mut WhisperRunner<Gemma4Kernel>| {
+                attention_on_card_by(
+                    &context,
+                    runner,
+                    (&pool, cards),
+                    &queries,
+                    &rows,
+                    reading,
+                    Some(program),
+                )
+            };
+            let shared = by(walk, &mut runner);
+            for program in programs {
+                let head_rows = by(program, &mut runner);
+                let finite = head_rows.iter().filter(|value| value.is_finite()).count();
+                let differing = shared
+                    .iter()
+                    .zip(&head_rows)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
+                println!(
+                    "gemma4_head_rows {name} program={program:?} rows={} finite={finite}/{} against_shared={differing}",
+                    rows.len(),
+                    head_rows.len()
+                );
+                assert_eq!(finite, head_rows.len(), "{name} {program:?}");
+                assert_eq!(differing, 0, "{name} {program:?}");
+            }
         }
     }
 }

@@ -1052,6 +1052,40 @@ pub fn write_gemma4_head_rows_spread_attention_fp8(shape: Gemma4Attention) -> St
     )
 }
 
+/// **Gemma 4 31B's full layers' decode attention over its half-precision cache, a tile's rows a key head's query
+/// heads** (2026-12-10): [`write_gemma4_head_rows_attention_fp8`]'s program reading the half-precision cache, as the
+/// shared walk ([`write_gemma4_shared_attention`]) reads it, so a decode or verify wave of the default cache reads each
+/// key and value tile once a key head in a workgroup of the walk's four pairs. Every row answers the shared walk's bits.
+pub fn write_gemma4_head_rows_attention(shape: Gemma4Attention) -> String {
+    emit_body(shape.geometry(), false, true, false, false, true, false)
+}
+
+/// The kernel-forge name and source file of [`write_gemma4_head_rows_attention`].
+pub const GEMMA4_HEAD_ROWS_ATTENTION: (&str, &str) = (
+    "gemma4-attention-head-rows-full-q32-kv4",
+    "gemma4_attention_head_rows_full_q32_kv4_gfx1201_v1.s",
+);
+
+/// **[`write_gemma4_head_rows_attention`] with every unit of the walk a workgroup of its own**: the half-precision
+/// cache's [`write_gemma4_head_rows_spread_attention_fp8`].
+pub fn write_gemma4_head_rows_spread_attention(shape: Gemma4Attention) -> String {
+    emit_body(
+        head_rows_spread(shape.geometry()),
+        false,
+        true,
+        false,
+        false,
+        true,
+        false,
+    )
+}
+
+/// The kernel-forge name and source file of [`write_gemma4_head_rows_spread_attention`].
+pub const GEMMA4_HEAD_ROWS_SPREAD_ATTENTION: (&str, &str) = (
+    "gemma4-attention-head-rows-spread-full-q32-kv4",
+    "gemma4_attention_head_rows_spread_full_q32_kv4_gfx1201_v1.s",
+);
+
 /// A full layers' geometry with its walk's units one a workgroup: [`write_gemma4_head_rows_spread_attention_fp8`]'s.
 const fn head_rows_spread(geometry: Geometry) -> Geometry {
     let Some(walk) = geometry.walk else {
@@ -1433,8 +1467,7 @@ fn emit_body(
     );
     assert!(
         !head_rows
-            || (codes
-                && !shared
+            || (!shared
                 && split_head
                 && radius.is_none()
                 && walk.is_some_and(|walk| walk.units()
@@ -1442,7 +1475,7 @@ fn emit_body(
                     && (walk.groups == 2 || walk.pairs == 1))
                 && GROUP.is_power_of_two()
                 && GROUP < TILE),
-        "a tile of a key head's query heads is the full layers' split-head spread walk over the FP8 cache"
+        "a tile of a key head's query heads is the full layers' split-head spread walk"
     );
     // tokens a query tile holds, as a shift: sixteen, or the tile's share of a key head's query heads
     let row_shift = if head_rows {
@@ -1614,6 +1647,23 @@ fn emit_body(
                     ", a tile's sixteen rows a key head's query heads over two tokens, every unit of the walk a workgroup of one pair whose raw sums the last of a tile's units folds in the per-head program's order"
                 } else if head_rows {
                     ", a tile's sixteen rows a key head's query heads over two tokens (the per-head program's rows, read once a key head)"
+                } else {
+                    ""
+                }
+            ),
+        )
+    } else if head_rows {
+        Source::new(
+            if walk.is_some_and(|walk| walk.pairs == 1) {
+                GEMMA4_HEAD_ROWS_SPREAD_ATTENTION.1
+            } else {
+                GEMMA4_HEAD_ROWS_ATTENTION.1
+            },
+            &format!(
+                "Project-owned gfx1201 decode and verify attention of Gemma 4 31B's full layers over its half-precision cache over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key heads, unscaled scores, a pool row of {KV_ROW} half-precision elements through the seat's block table, on half-precision matrix instructions. A tile's sixteen rows are a key head's query heads over two tokens, so each key and value tile is read once a key head{}; every row's products, softmax and folds are the per-head program's, so a row answers the shared walk's bits.",
+                HEADS / GROUP,
+                if walk.is_some_and(|walk| walk.pairs == 1) {
+                    ", every unit of the walk a workgroup of one pair whose raw sums the last of a tile's units folds in the per-head program's order"
                 } else {
                     ""
                 }

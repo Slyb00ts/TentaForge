@@ -208,7 +208,9 @@ use super::{
 use super::{
     gemma4_attention_head_rows_full_q16_kv2_fp8_program,
     gemma4_attention_head_rows_full_q32_kv4_fp8_program,
+    gemma4_attention_head_rows_full_q32_kv4_program,
     gemma4_attention_head_rows_spread_full_q32_kv4_fp8_program,
+    gemma4_attention_head_rows_spread_full_q32_kv4_program,
     gemma4_attention_shared_full_q16_kv2_fp8_program, gemma4_attention_shared_full_q16_kv2_program,
     gemma4_attention_shared_full_q32_kv4_fp8_products_program,
     gemma4_attention_shared_full_q32_kv4_fp8_program, gemma4_attention_shared_full_q32_kv4_program,
@@ -1407,6 +1409,10 @@ fn gemma4_spec(kernel: Gemma4Kernel) -> ModuleSpec {
         Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => {
             gemma4_attention_head_rows_spread_full_q32_kv4_fp8_spec()
         }
+        Gemma4Kernel::AttentionHeadRowsFullQ32Kv4 => gemma4_attention_head_rows_full_q32_kv4_spec(),
+        Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4 => {
+            gemma4_attention_head_rows_spread_full_q32_kv4_spec()
+        }
         Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8 => {
             gemma4_attention_head_rows_full_q16_kv2_fp8_spec()
         }
@@ -1645,6 +1651,32 @@ fn gemma4_attention_head_rows_spread_full_q32_kv4_fp8_spec() -> ModuleSpec {
         compute_pgm_rsrc1: 0xe00f_001f,
         source_bytes: Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8.source_ir(),
         program: gemma4_attention_head_rows_spread_full_q32_kv4_fp8_program().to_vec(),
+    }
+}
+
+/// The 31B's full layers' decode attention over its half-precision cache, a tile's rows a key head's query heads
+/// (2026-12-10): thirty-two granules, denormals kept.
+fn gemma4_attention_head_rows_full_q32_kv4_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-head-rows-full-q32-kv4-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionHeadRowsFullQ32Kv4.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionHeadRowsFullQ32Kv4.source_ir(),
+        program: gemma4_attention_head_rows_full_q32_kv4_program().to_vec(),
+    }
+}
+
+/// The 31B's full layers' decode attention over its half-precision cache, a tile's rows a key head's query heads
+/// (2026-12-10): thirty-two granules, denormals kept.
+fn gemma4_attention_head_rows_spread_full_q32_kv4_spec() -> ModuleSpec {
+    ModuleSpec {
+        instruction_set_version: "gfx1201-gemma4-attention-head-rows-spread-full-q32-kv4-v1",
+        kernel_abi_version: 1,
+        kernarg_bytes: Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4.kernarg_bytes(),
+        compute_pgm_rsrc1: 0xe00f_001f,
+        source_bytes: Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4.source_ir(),
+        program: gemma4_attention_head_rows_spread_full_q32_kv4_program().to_vec(),
     }
 }
 
@@ -7121,6 +7153,12 @@ fn spec_for_version(version: &str) -> Result<ModuleSpec, EmitterError> {
         "gfx1201-gemma4-attention-head-rows-spread-full-q32-kv4-fp8-v1" => Ok(gemma4_spec(
             Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8,
         )),
+        "gfx1201-gemma4-attention-head-rows-full-q32-kv4-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionHeadRowsFullQ32Kv4))
+        }
+        "gfx1201-gemma4-attention-head-rows-spread-full-q32-kv4-v1" => {
+            Ok(gemma4_spec(Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4))
+        }
         "gfx1201-gemma4-attention-head-rows-full-q16-kv2-fp8-v1" => {
             Ok(gemma4_spec(Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8))
         }

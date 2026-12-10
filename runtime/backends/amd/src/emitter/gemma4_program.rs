@@ -222,10 +222,18 @@ pub(crate) enum Gemma4Kernel {
     /// that moves only past eight binades, two staged tiles and one barrier a tile. Lossy: a prompt wave of the FP8
     /// prompt mode runs it ([`attention_for_wave`]); the exact prompt keeps the shared walk.
     AttentionSharedFullQ32Kv4Fp8Products,
+    /// **The 31B's full layers' decode attention over its half-precision cache, a tile's rows a key head's query heads**
+    /// (2026-12-10): [`Self::AttentionHeadRowsFullQ32Kv4Fp8`]'s program reading the default cache, so a decode or verify
+    /// wave reads each key and value tile once a key head where the shared walk ran sixteen waves for one row. Every row
+    /// the shared walk's bits, which the backend's permanent test holds. A wave runs it by [`attention_for_rows`].
+    AttentionHeadRowsFullQ32Kv4,
+    /// **[`Self::AttentionHeadRowsFullQ32Kv4`] with every unit of the walk a workgroup of its own** (2026-12-10): the
+    /// half-precision cache's [`Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8`]; every row the shared walk's bits.
+    AttentionHeadRowsSpreadFullQ32Kv4,
 }
 
 impl Gemma4Kernel {
-    pub(crate) const ALL: [Self; 62] = [
+    pub(crate) const ALL: [Self; 64] = [
         Self::Half,
         Self::Q40,
         Self::Q40T32,
@@ -288,6 +296,8 @@ impl Gemma4Kernel {
         Self::Mxfp4W4a8Rows,
         Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8,
         Self::AttentionSharedFullQ32Kv4Fp8Products,
+        Self::AttentionHeadRowsFullQ32Kv4,
+        Self::AttentionHeadRowsSpreadFullQ32Kv4,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -368,11 +378,13 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1
             | Self::AttentionHeadRowsFullQ32Kv4Fp8
+            | Self::AttentionHeadRowsFullQ32Kv4
             | Self::AttentionHeadRowsFullQ16Kv2Fp8 => {
                 64 * gemma4_walk_rule(GEMMA4_TARGET).pairs as u16
             }
             // one pair of the walk
-            Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => 64,
+            Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4 => 64,
             // a wave each of a key head's query heads' halves
             Self::AttentionSharedFullQ32Kv4
             | Self::AttentionSharedFullQ32Kv4Fp8
@@ -445,7 +457,9 @@ impl Gemma4Kernel {
             | Self::AttentionSharedFullQ16Kv2Fp8
             | Self::AttentionHeadRowsFullQ16Kv2Fp8
             | Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8
-            | Self::AttentionSharedFullQ32Kv4Fp8Products => TILED_KERNARG_BYTES,
+            | Self::AttentionSharedFullQ32Kv4Fp8Products
+            | Self::AttentionHeadRowsFullQ32Kv4
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4 => TILED_KERNARG_BYTES,
         }
     }
 
@@ -470,9 +484,11 @@ impl Gemma4Kernel {
             | Self::AttentionTiledFullQ8Kv1Row1024
             | Self::AttentionTiledFullQ4Kv1
             | Self::AttentionHeadRowsFullQ32Kv4Fp8
+            | Self::AttentionHeadRowsFullQ32Kv4
             | Self::AttentionHeadRowsFullQ16Kv2Fp8 => GEMMA4_FULL_GROUP_SEGMENT,
             // one pair's exchange of partial scores: its units fold through the spread region
-            Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => GEMMA4_EXCHANGE_SEGMENT,
+            Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4 => GEMMA4_EXCHANGE_SEGMENT,
             // the exchange of partial scores, then one staged tile of keys and values
             Self::AttentionSharedFullQ32Kv4
             | Self::AttentionSharedFullQ32Kv4Fp8
@@ -526,6 +542,8 @@ impl Gemma4Kernel {
             Self::AttentionSharedFullQ16Kv2Fp8 => b"tf.gemma4.asf16k2e4",
             Self::AttentionHeadRowsFullQ16Kv2Fp8 => b"tf.gemma4.ahr16k2e4",
             Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => b"tf.gemma4.ahs32k4e4",
+            Self::AttentionHeadRowsFullQ32Kv4 => b"tf.gemma4.ahr32k4hf",
+            Self::AttentionHeadRowsSpreadFullQ32Kv4 => b"tf.gemma4.ahs32k4hf",
             _ => unreachable!("a dense program's record is its own module's"),
         };
         let mut bytes = [0_u8; 24];
@@ -599,6 +617,12 @@ impl Gemma4Kernel {
             }
             Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => {
                 emitter.emit_gemma4_attention_head_rows_spread_full_q32_kv4_fp8()
+            }
+            Self::AttentionHeadRowsFullQ32Kv4 => {
+                emitter.emit_gemma4_attention_head_rows_full_q32_kv4()
+            }
+            Self::AttentionHeadRowsSpreadFullQ32Kv4 => {
+                emitter.emit_gemma4_attention_head_rows_spread_full_q32_kv4()
             }
             _ => unreachable!("a dense program is built above"),
         }
@@ -1810,7 +1834,9 @@ impl Gemma4Kernel {
             Self::AttentionTiledSlidingQ32Kv16 => (32, 16, Some(1024), 4096),
             Self::AttentionSharedFullQ32Kv4
             | Self::AttentionHeadRowsFullQ32Kv4Fp8
-            | Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => (32, 4, None, 4096),
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4Fp8
+            | Self::AttentionHeadRowsFullQ32Kv4
+            | Self::AttentionHeadRowsSpreadFullQ32Kv4 => (32, 4, None, 4096),
             Self::AttentionSharedFullQ16Kv2 | Self::AttentionHeadRowsFullQ16Kv2Fp8 => {
                 (16, 2, None, 2048)
             }
@@ -1879,6 +1905,14 @@ pub(crate) const fn attention_for_rows(
             Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8
         }
         Gemma4Kernel::AttentionSharedFullQ32Kv4Fp8 => Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8,
+        // (the half-precision cache's: the same choice over its own programs, the same bits)
+        Gemma4Kernel::AttentionSharedFullQ32Kv4
+            if seats <= GEMMA4_HEAD_ROWS_SPREAD_SEATS
+                && deepest >= GEMMA4_HEAD_ROWS_SPREAD_FROM =>
+        {
+            Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4
+        }
+        Gemma4Kernel::AttentionSharedFullQ32Kv4 => Gemma4Kernel::AttentionHeadRowsFullQ32Kv4,
         // (a pair's rank: its head-rows program, the rank's shared walk's bits)
         Gemma4Kernel::AttentionSharedFullQ16Kv2Fp8 => Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8,
         other => other,
@@ -1922,6 +1956,8 @@ const fn head_rows(kernel: Gemma4Kernel) -> bool {
         Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8
             | Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8
             | Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8
+            | Gemma4Kernel::AttentionHeadRowsFullQ32Kv4
+            | Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4
     )
 }
 
@@ -1939,8 +1975,10 @@ const fn tile_workgroups(kernel: Gemma4Kernel) -> u32 {
     if head_rows(kernel) {
         // (the 31B's and a pair's rank's: the deep walk's units, or their workgroups of the walk's pairs)
         let groups = match kernel {
-            Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8 => rule.deep_units,
+            Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4Fp8
+            | Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4 => rule.deep_units,
             Gemma4Kernel::AttentionHeadRowsFullQ32Kv4Fp8
+            | Gemma4Kernel::AttentionHeadRowsFullQ32Kv4
             | Gemma4Kernel::AttentionHeadRowsFullQ16Kv2Fp8 => rule.deep_units / rule.pairs,
             _ => rule.groups,
         };
@@ -2236,6 +2274,17 @@ mod tests {
             rows
         );
         assert_eq!(attention_for_rows(shared, 17, (1, deep)), shared);
+        // the half-precision cache's walk takes the same choice over its own programs, the same grids
+        let half = Gemma4Kernel::AttentionSharedFullQ32Kv4;
+        let half_rows = Gemma4Kernel::AttentionHeadRowsFullQ32Kv4;
+        let half_spread = Gemma4Kernel::AttentionHeadRowsSpreadFullQ32Kv4;
+        assert_eq!(attention_for_rows(half, 1, (18, 2048)), half_rows);
+        assert_eq!(attention_for_rows(half, 1, (1, deep)), half_spread);
+        assert_eq!(attention_for_rows(half, 1, (1, deep - 1)), half_rows);
+        assert_eq!(attention_for_rows(half, 17, (1, deep)), half);
+        assert_eq!(tiled_attention_workgroups(half_spread, 1, 1, 1), 64);
+        assert_eq!(tiled_attention_workgroups(half_rows, 18, 1, 1), 18 * 16);
+        assert_eq!(tiled_slot_tiles(half_rows, 16), 8);
         assert_eq!(tiled_attention_workgroups(spread, 1, 1, 1), 64);
         assert_eq!(tiled_slot_tiles(spread, 16), 8);
         assert_eq!(tiled_slot_tiles(rows, 1), 1);
