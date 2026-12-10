@@ -873,7 +873,15 @@ fn rate_seat(
     prompt: &[u32],
     window: usize,
 ) -> (HybridEngine, usize, usize, u32) {
-    road_seat(device, landed, arena, side, prompt, window, RATE_OPERANDS)
+    road_seat(
+        device,
+        landed,
+        arena,
+        side,
+        (prompt, crate::placement::METAL_PROMPT_PASS),
+        window,
+        RATE_OPERANDS,
+    )
 }
 
 /// [`rate_seat`] with the prompt expert products' operands named (`--prompt-precision exact` is
@@ -883,7 +891,7 @@ fn road_seat(
     landed: &Landed,
     arena: &ArenaView<'_>,
     side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
-    prompt: &[u32],
+    (prompt, pass): (&[u32], u64),
     window: usize,
     operands: crate::kernels::ExpertOperands,
 ) -> (HybridEngine, usize, usize, u32) {
@@ -907,12 +915,10 @@ fn road_seat(
     // the served default: a lone decode row in its own order (`lone-decode-row`, role 23)
     engine.set_lone_decode_row(true);
     engine.set_expert_operands(operands);
-    engine
-        .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
-        .expect("the cut");
+    engine.cut_pass_scratch(device, pass).expect("the cut");
     // the load's touch of the arena, as the executor's cut runs it
     engine.touch_arena(device, arena).expect("the arena bound");
-    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    let chunk = pass as usize;
     let seat = engine
         .acquire(device)
         .expect("acquired")
@@ -1041,8 +1047,15 @@ fn qwen4_35b_a3b_prompt_roads_texts() {
             crate::kernels::ExpertOperands::Bf16,
             crate::kernels::ExpertOperands::Exact,
         ] {
-            let (mut engine, seat, mut held, mut token) =
-                road_seat(device, &landed, &arena, &mut side, tokens, window, operands);
+            let (mut engine, seat, mut held, mut token) = road_seat(
+                device,
+                &landed,
+                &arena,
+                &mut side,
+                (tokens, crate::placement::METAL_PROMPT_PASS),
+                window,
+                operands,
+            );
             let first = token;
             let (_, _, decoded) = rate_decode(
                 device,
@@ -1071,6 +1084,32 @@ fn qwen4_35b_a3b_prompt_roads_texts() {
     }
 }
 
+/// The characters of code [`code_text`] reads for a 32K-token prompt (this file's crude encoder takes about 75,000).
+const CODE_CHARACTERS: usize = 160_000;
+
+/// **This crate's own sources as a prompt's text**: `src/hybrid/*.rs`, then `src/*.rs`, each set in name order, joined
+/// until `characters` are read: a prompt whose routes and side rows are a served code prompt's, not a repeated sentence's.
+fn code_text(characters: usize) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut text = String::new();
+    for directory in [root.join("hybrid"), root] {
+        let mut files: Vec<_> = std::fs::read_dir(&directory)
+            .expect("the sources")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+            .collect();
+        files.sort();
+        for file in files {
+            text.push_str(&std::fs::read_to_string(&file).expect("a source"));
+            if text.len() >= characters {
+                return text;
+            }
+        }
+    }
+    text
+}
+
 /// The greedy tokens [`qwen4_35b_a3b_prompt_roads_texts`] reads after each prompt.
 const ROAD_DECODES: usize = 32;
 
@@ -1081,10 +1120,13 @@ fn median(values: &[f64]) -> f64 {
 }
 
 /// **Qwen4-35B-A3B's rates on the Stream program, and a decode step's families in place** (diagnostic, never a gate,
-/// not HTTP): the 49-token prompt, a 1,024-token and an 8,192-token prompt (the text repeated) at the load's prompt pass, then
-/// [`RATE_DECODES`] greedy decode steps (wall and device time a step, the tokens printed so two builds' texts compare),
-/// then the same steps with each family of kernels left out ([`crate::device::ABLATED`]), every family twice in
-/// alternation: the difference from the whole step's device time is what the family costs in place.
+/// not HTTP): a 1,024-, an 8,192- and a 32,768-token prompt (the text repeated) in passes of 512, the last also in passes
+/// of 256, and 32,768 tokens of code ([`code_text`]) in passes of 512 and of 256, each long prompt followed by
+/// [`RATE_DECODES`] greedy decode steps (a decode past 2,048 positions attends the indexer's selection, as a served turn
+/// does); then the 49-token prompt and its decode steps (wall and device time a step, the tokens printed so two builds'
+/// texts compare). After 32K and after the 49 tokens the same steps run with each family of kernels left out
+/// ([`crate::device::ABLATED`]), every family twice in alternation: the difference from the whole step's device time is
+/// what the family costs in place.
 /// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_stream_rates -- --ignored --nocapture`
 #[test]
 #[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
@@ -1115,12 +1157,103 @@ fn qwen4_35b_a3b_stream_rates() {
     let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &long, 2_048);
     drop(engine);
     // past the indexer's budget of 512 blocks: each row attends a selection of its blocks, not all of them
+    // a decode after a long prompt reads the indexer's selection (2,048 positions past 2,048), as a served turn does
     let longer: Vec<u32> = prompt.iter().copied().cycle().take(8_192).collect();
-    let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &longer, 10_240);
+    let (mut engine, seat, mut held, mut token) =
+        rate_seat(device, &landed, &arena, &mut side, &longer, 10_240);
+    let (walls, devices, _) = rate_decode(
+        device,
+        &mut engine,
+        &arena,
+        &mut side,
+        (seat, &mut held, &mut token),
+        RATE_DECODES,
+    );
+    eprintln!(
+        "STREAMRATE decode after 8,192 of {RATE_DECODES} steps: wall median {:.3} ms ({:.1} tokens/s), device median \
+         {:.3} ms (rested, diagnostic, not HTTP)",
+        median(&walls),
+        1e3 / median(&walls),
+        median(&devices),
+    );
     drop(engine);
     let longest: Vec<u32> = prompt.iter().copied().cycle().take(32_768).collect();
-    let (engine, ..) = rate_seat(device, &landed, &arena, &mut side, &longest, 33_792);
+    let (mut engine, seat, mut held, mut token) =
+        rate_seat(device, &landed, &arena, &mut side, &longest, 33_792);
+    let (walls, devices, _) = rate_decode(
+        device,
+        &mut engine,
+        &arena,
+        &mut side,
+        (seat, &mut held, &mut token),
+        RATE_DECODES,
+    );
+    eprintln!(
+        "STREAMRATE decode after 32,768 of {RATE_DECODES} steps: wall median {:.3} ms ({:.1} tokens/s), device median \
+         {:.3} ms (rested, diagnostic, not HTTP)",
+        median(&walls),
+        1e3 / median(&walls),
+        median(&devices),
+    );
+    ablate(
+        "32K",
+        device,
+        &mut engine,
+        &arena,
+        &mut side,
+        (seat, &mut held, &mut token),
+    );
     drop(engine);
+    // the same prompt in the passes of 256 a served load cuts where its class has no 512 row (`APPLE_512_PASS_TESTED`)
+    let (engine, ..) = road_seat(
+        device,
+        &landed,
+        &arena,
+        &mut side,
+        (&longest, 256),
+        33_792,
+        RATE_OPERANDS,
+    );
+    drop(engine);
+    // a prompt of code (this crate's own sources), not a repeated sentence: its routes and side rows are a served prompt's
+    let code: Vec<u32> = tokenizer
+        .encode(&code_text(CODE_CHARACTERS))
+        .into_iter()
+        .take(32_768)
+        .collect();
+    eprintln!(
+        "STREAMRATE the code prompt: {} tokens, the first {} characters of the sources",
+        code.len(),
+        tokenizer.decode(&code).len()
+    );
+    for pass in [crate::placement::METAL_PROMPT_PASS, 256] {
+        let (mut engine, seat, mut held, mut token) = road_seat(
+            device,
+            &landed,
+            &arena,
+            &mut side,
+            (&code, pass),
+            33_792,
+            RATE_OPERANDS,
+        );
+        let (walls, devices, _) = rate_decode(
+            device,
+            &mut engine,
+            &arena,
+            &mut side,
+            (seat, &mut held, &mut token),
+            RATE_DECODES,
+        );
+        eprintln!(
+            "STREAMRATE decode after {} tokens of code (passes of {pass}) of {RATE_DECODES} steps: wall median {:.3} ms \
+             ({:.1} tokens/s), device median {:.3} ms (rested, diagnostic, not HTTP)",
+            code.len(),
+            median(&walls),
+            1e3 / median(&walls),
+            median(&devices),
+        );
+        drop(engine);
+    }
     let (mut engine, seat, mut held, mut token) =
         rate_seat(device, &landed, &arena, &mut side, &prompt, 2_048);
     let first = token;
@@ -1143,6 +1276,26 @@ fn qwen4_35b_a3b_stream_rates() {
         RATE_DECODES as f64 * 1e3 / walls.iter().sum::<f64>(),
         tokenizer.decode(&text)
     );
+    ablate(
+        "49",
+        device,
+        &mut engine,
+        &arena,
+        &mut side,
+        (seat, &mut held, &mut token),
+    );
+}
+
+/// **Each family of a decode step's kernels left out, in place** ([`crate::device::ABLATED`], every family twice in
+/// alternation): the difference from the whole step's device time is what the family costs (diagnostic).
+fn ablate(
+    label: &str,
+    device: &MetalDevice,
+    engine: &mut HybridEngine,
+    arena: &ArenaView<'_>,
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    (seat, held, token): (usize, &mut usize, &mut u32),
+) {
     // each family left out, in place
     let families: [(&str, &[&str]); 10] = [
         ("whole step", &[]),
@@ -1201,10 +1354,10 @@ fn qwen4_35b_a3b_stream_rates() {
             });
             let (_, devices, _) = rate_decode(
                 device,
-                &mut engine,
-                &arena,
-                &mut side,
-                (seat, &mut held, &mut token),
+                engine,
+                arena,
+                side,
+                (seat, &mut *held, &mut *token),
                 12,
             );
             times[at].extend(devices);
@@ -1215,7 +1368,7 @@ fn qwen4_35b_a3b_stream_rates() {
     for (at, (family, _)) in families.iter().enumerate() {
         let here = median(&times[at]);
         eprintln!(
-            "STREAMABLATION {family}: device median {here:.3} ms, the family in place {:.3} ms",
+            "STREAMABLATION after {label} {family}: device median {here:.3} ms, the family in place {:.3} ms",
             whole - here
         );
     }
@@ -1491,3 +1644,303 @@ fn qwen4_35b_a3b_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
         "the given-up segments never touched the seat's record"
     );
 }
+
+/// **Qwen4-35B-A3B's prompt gives the same rows cut in passes of 256 or 512** (the row of
+/// `tenta::backend::APPLE_512_PASS_TESTED` for the MLX release): a 2,600-token prompt (past the indexer's 2,048-position
+/// budget, so the selection runs) written in passes of 512, of 256, and of 320 then 512, as a served prompt is written
+/// (prompt rows marked); the last prompt row and the next eight decode rows are the same bits on every cut, so the
+/// recurrent records, the n-gram histories and the paged keys each cut leaves are the same.
+/// Mutation: a pass under 512 rows run in a decode row's order (`stream_pass`'s `prompt_pass` asking 512 rows) fails it.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows() {
+    const LENGTH: usize = 2_600;
+    const DECODES: usize = 8;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let prompt: Vec<u32> = tokenizer
+        .encode(TEXT)
+        .into_iter()
+        .cycle()
+        .take(LENGTH)
+        .collect();
+    let landed = land(device, &directory);
+    eprintln!(
+        "the release's layout (its row of APPLE_512_PASS_TESTED): {}",
+        tenta_model_formats::layout_digest(&landed.document)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let bits = |row: &[f32]| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+    // the passes of a cut: `first` rows, then passes of `pass` rows to the prompt's end
+    let cut = |first: usize, pass: usize| -> Vec<usize> {
+        let mut passes = vec![first.min(LENGTH)];
+        let mut at = passes[0];
+        while at < LENGTH {
+            passes.push(pass.min(LENGTH - at));
+            at += passes[passes.len() - 1];
+        }
+        passes
+    };
+    let mut answers: Vec<(String, Vec<Vec<u32>>)> = Vec::new();
+    for (label, passes) in [
+        ("512", cut(512, 512)),
+        ("256", cut(256, 256)),
+        ("320 then 512", cut(320, 512)),
+    ] {
+        let mut engine = HybridEngine::new(
+            device,
+            &landed.metadata,
+            &landed.constants,
+            0,
+            SeatPlan {
+                seats: 1,
+                window: LENGTH + 512,
+                pool_blocks: (LENGTH + 512) / crate::placement::METAL_BLOCK_POSITIONS as usize,
+                cache: CacheKind::Half,
+                budget: None,
+                account_cap: 0,
+                owner: 0,
+            },
+            None,
+        )
+        .expect("the engine");
+        engine.set_lone_decode_row(true);
+        engine.set_expert_operands(RATE_OPERANDS);
+        engine
+            .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+            .expect("the cut");
+        engine.touch_arena(device, &arena).expect("the arena bound");
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, LENGTH + 256)
+            .expect("the promise");
+        let mut held = 0_usize;
+        let mut rows = Vec::new();
+        let mut token = 0_u32;
+        for pass in &passes {
+            let tokens = &prompt[held..held + pass];
+            let keys: Vec<_> = tokens
+                .iter()
+                .enumerate()
+                .map(|(offset, token)| key(seat, *token, held + offset))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            engine.set_prompt_rows(true);
+            let answer = engine
+                .step_from(device, &arena, seat, held, tokens, *pass, Pick::Logits)
+                .expect("a prompt pass");
+            engine.set_prompt_rows(false);
+            side.commit(histories);
+            held += pass;
+            if held == LENGTH {
+                token = argmax(&answer.rows) as u32;
+                rows.push(bits(&answer.rows));
+            }
+        }
+        // the next decode rows, each fed the greedy pick of the row before
+        for _ in 0..DECODES {
+            let histories = staged(&mut side, &mut engine, &[key(seat, token, held)]);
+            let answer = engine
+                .step_batch(device, &arena, &[(seat, held, token)], &[Pick::Logits])
+                .expect("a decode step");
+            side.commit(histories);
+            token = argmax(&answer.rows) as u32;
+            rows.push(bits(&answer.rows));
+            held += 1;
+        }
+        eprintln!(
+            "passes {label}: {} passes, last token {token}",
+            passes.len()
+        );
+        answers.push((label.to_owned(), rows));
+        drop(engine);
+    }
+    let (_, reference) = &answers[0];
+    for (label, rows) in &answers[1..] {
+        for (index, (row, expected)) in rows.iter().zip(reference).enumerate() {
+            assert!(
+                row == expected,
+                "passes of {label}: row {index} (0 the last prompt row) differs from passes of 512"
+            );
+        }
+    }
+}
+
+/// **Qwen4-35B-A3B's decode rows past the indexer's budget are their own bits alone and in batches of 2 and 8**: eight
+/// seats each take a distinct prompt of code ([`code_text`], 2,300 to 2,930 tokens, past the 2,048 positions the
+/// indexer selects, so every decode row attends its selection through `stream_masked_attention_f16`), written in the
+/// load's prompt passes, marked as a served prompt's. Then [`SELECTED_DECODES`] greedy decode steps run three ways, each
+/// on its own engine whose seats took the same prompts: every seat alone (`--decode-precision exact`, no lone-row order),
+/// the seats in pairs, all eight in one pass. Every row is finite and each seat's rows are the same bits on the three.
+/// Mutation: the masked attention walking 16 SIMD groups where the pass holds more than one row (32 where it holds one)
+/// fails it.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_and_eight -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_and_eight() {
+    const SEATS: usize = 8;
+    const WINDOW: usize = 3_584;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    // seat `s`: 2,300 + 90 s tokens from token 3,000 s of the sources, each a distinct text and length
+    let prompts: Vec<&[u32]> = (0..SEATS)
+        .map(|seat| &code[3_000 * seat..3_000 * seat + 2_300 + 90 * seat])
+        .collect();
+    assert!(
+        prompts
+            .iter()
+            .all(|prompt| prompt.len() + SELECTED_DECODES < WINDOW - 256),
+        "every prompt and its decode within the window"
+    );
+    let landed = land(device, &directory);
+    let vocabulary = landed.metadata.shape.vocabulary;
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let chunk = crate::placement::METAL_PROMPT_PASS as usize;
+    // each way's rows: `rows[seat][step]` as bits
+    let mut ways: Vec<(&str, Vec<Vec<Vec<u32>>>)> = Vec::new();
+    for (label, batch) in [("alone", 1_usize), ("pairs", 2), ("eight", SEATS)] {
+        let mut side =
+            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+                .expect("the side rows");
+        let mut engine = HybridEngine::new(
+            device,
+            &landed.metadata,
+            &landed.constants,
+            0,
+            SeatPlan {
+                seats: SEATS,
+                window: WINDOW,
+                pool_blocks: SEATS * WINDOW / crate::placement::METAL_BLOCK_POSITIONS as usize,
+                cache: CacheKind::Half,
+                budget: None,
+                account_cap: 0,
+                owner: 0,
+            },
+            None,
+        )
+        .expect("the engine");
+        // `--decode-precision exact`: a lone decode row runs the batch's order
+        engine.set_lone_decode_row(false);
+        engine.set_expert_operands(RATE_OPERANDS);
+        engine
+            .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+            .expect("the cut");
+        engine.touch_arena(device, &arena).expect("the arena bound");
+        let mut seats = Vec::new();
+        let mut held = Vec::new();
+        let mut tokens = Vec::new();
+        for prompt in &prompts {
+            let seat = engine
+                .acquire(device)
+                .expect("acquired")
+                .expect("a free seat");
+            engine
+                .reserve(device, seat, prompt.len() + 256)
+                .expect("the promise");
+            let mut at = 0_usize;
+            let mut last = Vec::new();
+            for pass in prompt.chunks(chunk) {
+                let keys: Vec<_> = pass
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, token)| key(seat, *token, at + offset))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                engine.set_prompt_rows(true);
+                last = engine
+                    .step_from(device, &arena, seat, at, pass, pass.len(), Pick::Logits)
+                    .expect("a prompt pass")
+                    .rows;
+                engine.set_prompt_rows(false);
+                side.commit(histories);
+                at += pass.len();
+            }
+            seats.push(seat);
+            held.push(at);
+            tokens.push(argmax(&last) as u32);
+        }
+        let mut rows = vec![Vec::new(); SEATS];
+        for group in (0..SEATS).collect::<Vec<_>>().chunks(batch) {
+            for _ in 0..SELECTED_DECODES {
+                let keys: Vec<_> = group
+                    .iter()
+                    .map(|&s| key(seats[s], tokens[s], held[s]))
+                    .collect();
+                let step: Vec<_> = group
+                    .iter()
+                    .map(|&s| (seats[s], held[s], tokens[s]))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                let answer = engine
+                    .step_batch(device, &arena, &step, &vec![Pick::Logits; group.len()])
+                    .expect("a decode step")
+                    .rows;
+                side.commit(histories);
+                assert_eq!(answer.len(), group.len() * vocabulary);
+                for (index, &s) in group.iter().enumerate() {
+                    let row = &answer[index * vocabulary..(index + 1) * vocabulary];
+                    assert!(
+                        row.iter().all(|value| value.is_finite()),
+                        "{label}: seat {s}'s row of numbers"
+                    );
+                    tokens[s] = argmax(row) as u32;
+                    held[s] += 1;
+                    rows[s].push(row.iter().map(|value| value.to_bits()).collect::<Vec<_>>());
+                }
+            }
+        }
+        eprintln!("{label}: the seats' positions {held:?}, their last tokens {tokens:?}");
+        ways.push((label, rows));
+        drop(engine);
+    }
+    let (_, reference) = &ways[0];
+    for (label, rows) in &ways[1..] {
+        for seat in 0..SEATS {
+            for step in 0..SELECTED_DECODES {
+                assert!(
+                    rows[seat][step] == reference[seat][step],
+                    "{label}: seat {seat}'s decode row {step} (at {} positions) differs from its row alone",
+                    prompts[seat].len() + step
+                );
+            }
+        }
+    }
+}
+
+/// The decode steps of [`qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_and_eight`].
+const SELECTED_DECODES: usize = 4;

@@ -2809,6 +2809,9 @@ pub(crate) fn wide_encoder_pass(
 /// 65.045 -> 64.256 s (`evidence/TF-P02-104/apple-gemma4-31b-prefill-20261206.md`). Its MLX 4-bit and 8-bit releases
 /// joined on the same tests over their affine products (`a_31b_4bit_release_rows_bits_do_not_depend_on_the_pass` and
 /// `..._on_where_the_passes_are_cut`, and the 8-bit's; `evidence/TF-P02-104/apple-gemma4-mlx-decode-20261207.md`).
+/// Qwen4-35B-A3B's MLX release joined on its Stream program's test (`qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_*`):
+/// served cold, rested, 2K 1.11 -> 0.95 s, 8K 3.42 -> 2.75 s, 32K 16.58 -> 13.33 s with its decode attention's 32 walkers
+/// (`evidence/TF-P02-140/apple-served-gap-20261210.md`).
 pub(crate) fn apple_tested_pass(
     backend: Backend,
     classes: &[tenta_serving::ModelClass],
@@ -2971,6 +2974,9 @@ const APPLE_512_PASS_TESTED: &[[u8; 32]] = &[
     layout("62a22b83812a42f6893967bf87a1c104c22cd460b1ec6eeb29db0dca4303027c"),
     // Gemma 4 31B, the MLX 8-bit release (affine group 64), through the release door
     layout("cdba25485ee75fa78bfee50c02844538040f282cca13dd19ee47c0aee1de5905"),
+    // Qwen4-35B-A3B, the MLX release `oQ4e-mtp` on the Stream program
+    // (`stream_engine_tests::qwen4_35b_a3b_a_prompt_cut_in_passes_of_256_or_512_gives_the_same_rows`)
+    layout("7718c3496ae14456a78ccf59b42641c28a38b437cb29f31ecb9ad7782564af55"),
 ];
 
 /// **A layout digest written as 64 lowercase hexadecimal digits**, decoded at compile time (a malformed row fails the

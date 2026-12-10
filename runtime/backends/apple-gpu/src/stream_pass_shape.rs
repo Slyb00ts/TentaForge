@@ -39,8 +39,8 @@ pub(crate) const QSA_KEYS_PER_POOL_BLOCK: usize = METAL_BLOCK_POSITIONS as usize
 pub(crate) const QSA_LANE_BLOCK_BYTES: usize = QSA_KEYS_PER_POOL_BLOCK * INDEX_WIDTH * 2;
 /// Values of a seat's ring: its open block's raw keys.
 pub(crate) const QSA_RING_VALUES: usize = BLOCK_POSITIONS * INDEX_WIDTH;
-/// Threads of the attention over the selected blocks: eight SIMD groups (`MASKED_SIMD_GROUPS`).
-pub(crate) const MASKED_ATTENTION_THREADS: usize = 256;
+/// Threads of the attention over the selected blocks: 32 SIMD groups (`MASKED_SIMD_GROUPS`).
+pub(crate) const MASKED_ATTENTION_THREADS: usize = 1_024;
 /// The widest head that attention holds (`MASKED_MOST_WIDTH`).
 pub(crate) const MASKED_MOST_WIDTH: usize = 256;
 

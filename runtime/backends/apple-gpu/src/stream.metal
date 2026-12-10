@@ -1324,15 +1324,17 @@ kernel void stream_qsa_select_u32(device const float *scores [[buffer(0)]],
 
 // ---------------------------------------------------------------------------------------------
 // The attention over the selected blocks (the oracle's `attend`, before the output gate, which `sigmoid_gate_f32` of
-// the kernel set multiplies after): threadgroup (query head, row) of eight SIMD groups; SIMD group `g` walks the
-// blocks `g, g + 8, ...` up to the row's open block whose bit of the row's mask is set, each block's positions up to
-// the row's own in ascending order, with a running maximum and sum; the eight are combined in ascending group order.
+// the kernel set multiplies after): threadgroup (query head, row) of 32 SIMD groups; SIMD group `g` walks the
+// blocks `g, g + 32, ...` up to the row's open block whose bit of the row's mask is set, each block's positions up to
+// the row's own in ascending order, with a running maximum and sum; the 32 are combined by the SIMD reductions
+// (`simd_max`, `simd_sum`), a column's 32 parts in one SIMD group's lanes. A decode row's walk is 2,052 positions at
+// most (the indexer's budget and the open block): 32 walkers each take a sixteenth of what eight took one after another.
 // The keys and values are the paged half cache of `kv_append_paged_f16` (position `q` at row `table[q / 16] * 16 +
 // q % 16` of `kv_heads * width` halves). A row's order is a function of its position and its mask alone; an
 // every-ones mask is the dense attention.
 // ---------------------------------------------------------------------------------------------
 
-constant uint MASKED_SIMD_GROUPS = 8;
+constant uint MASKED_SIMD_GROUPS = 32;
 constant uint MASKED_MOST_WIDTH = 256;
 
 struct MaskedAttentionParams {
@@ -1356,7 +1358,7 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
                                         uint lane [[thread_index_in_simdgroup]],
                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
     #pragma clang fp contract(off)
-    threadgroup float partial_sums[MASKED_SIMD_GROUPS * MASKED_MOST_WIDTH];
+    threadgroup float exchange[MASKED_SIMD_GROUPS * 32];
     threadgroup float partial_maxima[MASKED_SIMD_GROUPS];
     threadgroup float partial_denominators[MASKED_SIMD_GROUPS];
     uint head = group.x;
@@ -1409,43 +1411,28 @@ kernel void stream_masked_attention_f16(device const float *query [[buffer(0)]],
             maximum = next_maximum;
         }
     }
-    for (uint e = 0; e < per_lane; ++e) {
-        uint column = lane + 32 * e;
-        if (column < width) {
-            partial_sums[simd_group * MASKED_MOST_WIDTH + column] = accumulated[e];
-        }
-    }
     if (lane == 0) {
         partial_maxima[simd_group] = maximum;
         partial_denominators[simd_group] = denominator;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_group != 0) {
-        return;
-    }
-    float overall = -INFINITY;
-    for (uint s = 0; s < MASKED_SIMD_GROUPS; ++s) {
-        overall = max(overall, partial_maxima[s]);
-    }
-    float factors[MASKED_SIMD_GROUPS];
-    float total = 0.0f;
-    for (uint s = 0; s < MASKED_SIMD_GROUPS; ++s) {
-        // a SIMD group that saw no position has maximum -inf, and exp(-inf) is zero
-        factors[s] = exp(partial_maxima[s] - overall);
-        float term = partial_denominators[s] * factors[s];
-        total += term;
-    }
+    // lane `s` of every SIMD group holds SIMD group `s`'s maximum and its factor; a SIMD group that saw no position has
+    // maximum -inf, and exp(-inf) is zero
+    float overall = simd_max(partial_maxima[lane]);
+    float factor = exp(partial_maxima[lane] - overall);
+    float total = simd_sum(partial_denominators[lane] * factor);
     device float *destination = output + (ulong(row) * params.query_heads + head) * width;
+    // column `g + 32 e`: SIMD group `g`'s lanes read the 32 groups' parts of it, lane `s` group `s`'s
     for (uint e = 0; e < per_lane; ++e) {
-        uint column = lane + 32 * e;
-        if (column < width) {
-            float sum = 0.0f;
-            for (uint s = 0; s < MASKED_SIMD_GROUPS; ++s) {
-                float term = partial_sums[s * MASKED_MOST_WIDTH + column] * factors[s];
-                sum += term;
-            }
+        exchange[lane * MASKED_SIMD_GROUPS + simd_group] = accumulated[e];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float term = exchange[simd_group * MASKED_SIMD_GROUPS + lane] * factor;
+        float sum = simd_sum(term);
+        uint column = simd_group + 32 * e;
+        if (lane == 0 && column < width) {
             destination[column] = sum / total;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
