@@ -31,7 +31,8 @@
 //! **Verification** (group 22, `verify.rs`): a verify pass is a decode pass of its runs' rows, its recurrences walking
 //! each run into the seat's verify shadow (a page of the same arenas), committed by adopting the shadow or replaying the
 //! kept rows. **The drafter** (`dflash.rs`): the shared DFlash 2 drafter as the program's child, its taps captured inside
-//! every pass and its recorded graphs. **What it does not do yet**: the verify pass's graphs.
+//! every pass and its recorded graphs. A verify pass whose runs are of one length replays a recorded graph too
+//! (`graph::verify_graph_key`).
 
 pub(crate) mod dflash;
 mod graph;
@@ -1217,6 +1218,9 @@ pub struct NvidiaStreamEngine {
     pub(crate) graph_set: crate::engine::graphs::DecodeGraphSet,
     /// The most rows of a decode pass that records a graph ([`graph::decode_graph_rows`]; zero with graphs off).
     pub(crate) graph_rows: u32,
+    /// **The recorded graphs of verify passes** by their key ([`graph::verify_graph_key`]), each at the reach it was
+    /// recorded at.
+    pub(crate) verify_graphs: crate::engine::graphs::DecodeGraphSet,
     pub(crate) weights_held: u64,
     pub(crate) steps_held: u64,
     pub(crate) _class_accounts: Vec<tenta_cache::device_ledger::Account>,
@@ -1568,6 +1572,7 @@ impl NvidiaStreamEngine {
                 sampler,
                 graph_set: graph::decode_graph_set(graph::decode_graph_rows(&limits)),
                 graph_rows: graph::decode_graph_rows(&limits),
+                verify_graphs: graph::verify_graph_set(),
                 weights_held,
                 steps_held,
                 _class_accounts: class_accounts,

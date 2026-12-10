@@ -40,7 +40,7 @@
 //! against one graph's 190 to 230 (`evidence/TF-P02-140/gb10-tenta-qwen4-decode-past-llamacpp-20261209.md`). A recorded graph is
 //! uploaded at its recording (`cuGraphUpload`), so the first step that replays it pays none of that.
 
-use super::step::PassShape;
+use super::step::{PassShape, RunGroup};
 use super::{NvidiaStreamEngine, R, SLICED_DECODE_ROWS, StreamEngineShape};
 use crate::emitter::kernels::{k_slices, stream_qsa};
 use crate::engine::graphs::{
@@ -190,13 +190,26 @@ pub(crate) fn graph_parts(
     let plan_rows =
         crate::engine::flash_decode_plan(counted, e.head_dim, e.q_heads, e.kv_heads, limits)
             .map_or(1, |plan| plan.rows);
-    let nodes = decode_graph_nodes(shape, counted, rows, plan_rows);
-    let bytes = match target {
+    let priced = |nodes: u64| match target {
         Some(Target::Sm86) => sm86_graph_bytes(nodes),
         Some(Target::Sm121a) => sm121a_graph_bytes(nodes, GraphWeights::Stream),
         _ => graph_bytes_of_nodes(nodes),
     };
-    vec![bytes; rows as usize]
+    let mut parts =
+        vec![priced(decode_graph_nodes(shape, counted, rows, plan_rows)); rows as usize];
+    // the verify graphs where the engine verifies, each at the widest verify graph's nodes: a verify pass is a decode
+    // pass of its rows to the products, the attention and the head, its recurrences and the indexer's opening one launch
+    // of each a run group, as a decode pass's of one piece
+    if limits.verify_lanes > 0 {
+        let verify = priced(decode_graph_nodes(
+            shape,
+            counted,
+            VERIFY_GRAPH_ROWS,
+            plan_rows,
+        ));
+        parts.extend(std::iter::repeat_n(verify, VERIFY_GRAPHS));
+    }
+    parts
 }
 
 /// The engine's decode graph set: every recorded count pinned, none spare (`rows` counts, all priced).
@@ -204,6 +217,44 @@ pub(crate) fn decode_graph_set(rows: u32) -> DecodeGraphSet {
     let mut set = DecodeGraphSet::priced(0);
     set.set_budget(&(1..=rows).collect::<Vec<u32>>(), 0);
     set
+}
+
+/// **The most rows of a verify pass that replays a graph**: a lone seat's widest verify (the drafter's block of 16, its
+/// anchor's row among them) and two seats of eight.
+pub(crate) const VERIFY_GRAPH_ROWS: u32 = 16;
+
+/// **The verify graphs the engine holds at once**, the least recently replayed dropped past them: a lone seat's verify
+/// takes a few lengths (its round gate's), each a graph.
+pub(crate) const VERIFY_GRAPHS: usize = 4;
+
+/// **The key of a verify pass's graph**: its saved set and its runs, where every run has one length (a lone seat's run,
+/// or several seats' runs of one length) and the pass holds at most [`VERIFY_GRAPH_ROWS`] rows; `None` otherwise (the pass
+/// launches its kernels directly). A verify pass's launches are a function of its rows, its reach and these alone: the
+/// saved set names the buffers its GDN, n-gram and indexer inputs are kept in, and the runs' length and count are the
+/// recurrences' and the indexer's opening's launches (`RunGroup`); the runs' pages, starts and counts are words of the
+/// run arrays, whose addresses the engine keeps, and no launch reads a row's position from the host.
+#[must_use]
+pub(crate) fn verify_graph_key(set: usize, groups: &[RunGroup]) -> Option<u32> {
+    let [group] = groups else {
+        return None;
+    };
+    let rows = group.per.checked_mul(group.seats)?;
+    (set < 2 && group.per > 0 && group.per < 64 && rows > 0 && rows <= VERIFY_GRAPH_ROWS)
+        .then_some(set as u32 | (group.per << 1) | (group.seats << 7))
+}
+
+/// The engine's verify graph set: nothing pinned, [`VERIFY_GRAPHS`] spare, priced by the working set.
+pub(crate) fn verify_graph_set() -> DecodeGraphSet {
+    let mut set = DecodeGraphSet::priced(VERIFY_GRAPHS);
+    set.set_budget(&[], VERIFY_GRAPHS);
+    set
+}
+
+/// Which of the engine's graph sets a replay reads.
+#[derive(Clone, Copy)]
+enum Graphs {
+    Decode,
+    Verify,
 }
 
 impl NvidiaStreamEngine {
@@ -214,30 +265,74 @@ impl NvidiaStreamEngine {
     /// # Errors
     /// A driver refusal.
     pub(super) fn launch_decode(&mut self, s: &PassShape) -> R<()> {
-        let m = s.m;
-        if !self.graph_set.enabled() || m > self.graph_rows {
+        if !self.graph_set.enabled() || s.m > self.graph_rows {
             return self.launches(s, true);
         }
+        self.replay_graph(Graphs::Decode, s.m, s)
+    }
+
+    /// **Queues a verify pass `s` with its head** (`stream::verify`): the graph of its key ([`verify_graph_key`]) replayed
+    /// as a decode pass's is, retargeted where its reach moved, recorded at its first use while a spare graph is free (else
+    /// after the set's wait, dropping the least recently replayed); its kernels directly where it has no key or none is
+    /// recorded. The same launches either way, so the same bits.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn launch_verify(&mut self, s: &PassShape, key: Option<u32>) -> R<()> {
+        match key {
+            Some(key) if self.verify_graphs.enabled() && s.m <= VERIFY_GRAPH_ROWS => {
+                self.replay_graph(Graphs::Verify, key, s)
+            }
+            _ => self.launches(s, true),
+        }
+    }
+
+    /// The decode or the verify graph set, beside the card and the engine's stream.
+    fn graphs_of(
+        &mut self,
+        which: Graphs,
+    ) -> (
+        &mut DecodeGraphSet,
+        &crate::driver::Card,
+        &crate::driver::Stream,
+    ) {
+        let set = match which {
+            Graphs::Decode => &mut self.graph_set,
+            Graphs::Verify => &mut self.verify_graphs,
+        };
+        (set, &self._card, &self.stream)
+    }
+
+    /// **Replays the graph `key` of `which` for pass `s`**: retargeted first where it was recorded at another reach,
+    /// recorded at this step where it has none; the pass's kernels directly where the capture is skipped or declined.
+    ///
+    /// # Errors
+    /// A driver refusal.
+    fn replay_graph(&mut self, which: Graphs, key: u32, s: &PassShape) -> R<()> {
         let reach = s.table_blocks;
         if self
-            .graph_set
-            .recorded_grid(m)
+            .graphs_of(which)
+            .0
+            .recorded_grid(key)
             .is_some_and(|recorded| recorded != reach)
         {
             let Some(template) = self.capture_decode(s)? else {
                 // the capture was skipped: the graph keeps a reach this step must not replay
-                self.graph_set.note_eager_step();
+                self.graphs_of(which).0.note_eager_step();
                 return self.launches(s, true);
             };
             // no replay is in flight (every pass waits for its card), and the update is not made under one
             self.stream.synchronize().map_err(fail)?;
             // a refused update drops the graph, which records afresh below
-            let _ = self.graph_set.retarget(m, &template, reach);
+            let _ = self.graphs_of(which).0.retarget(key, &template, reach);
         }
-        if !(self.graph_set.contains(m) || self.record_decode_graph(s)?)
-            || !self.graph_set.launch(m, &self.stream)?
+        if !(self.graphs_of(which).0.contains(key) || self.record_graph(which, key, s)?)
+            || !{
+                let (set, _, stream) = self.graphs_of(which);
+                set.launch(key, stream)?
+            }
         {
-            self.graph_set.note_eager_step();
+            self.graphs_of(which).0.note_eager_step();
             self.launches(s, true)?;
         }
         Ok(())
@@ -249,18 +344,28 @@ impl NvidiaStreamEngine {
     /// # Errors
     /// A driver refusal other than the card running out of memory.
     fn record_decode_graph(&mut self, s: &PassShape) -> R<bool> {
-        if !self.graph_set.worth_capturing(&self._card, s.m)? {
+        self.record_graph(Graphs::Decode, s.m, s)
+    }
+
+    /// Records graph `key` of `which`, the launches of pass `s`, where it is worth capturing and the card has room for it
+    /// beside the margin; answers whether it is recorded.
+    ///
+    /// # Errors
+    /// A driver refusal other than the card running out of memory.
+    fn record_graph(&mut self, which: Graphs, key: u32, s: &PassShape) -> R<bool> {
+        let (set, card, _) = self.graphs_of(which);
+        if !set.worth_capturing(card, key)? {
             return Ok(false);
         }
         let Some(template) = self.capture_decode(s)? else {
             return Ok(false);
         };
-        let recorded = self
-            .graph_set
-            .admit(&self._card, s.m, s.table_blocks, template)?;
+        let (set, card, _) = self.graphs_of(which);
+        let recorded = set.admit(card, key, s.table_blocks, template)?;
         if recorded {
             // its first launch then pays no upload (at the seal, every recorded count's first served step)
-            self.graph_set.upload(s.m, &self.stream).map_err(fail)?;
+            let (set, _, stream) = self.graphs_of(which);
+            set.upload(key, stream).map_err(fail)?;
         }
         Ok(recorded)
     }
@@ -393,6 +498,14 @@ impl NvidiaStreamEngine {
         ])
     }
 
+    /// `(recorded verify graphs, verify passes of a key launched directly)`.
+    pub(crate) fn verify_graph_figures(&self) -> (usize, u64) {
+        (
+            self.verify_graphs.recorded(),
+            self.verify_graphs.eager_steps(),
+        )
+    }
+
     /// `(nodes, card bytes)` of every graph instantiated so far.
     pub(crate) const fn decode_graphs_measured(&self) -> (u64, u64) {
         self.graph_set.measured()
@@ -442,6 +555,36 @@ mod tests {
                 reach * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK as usize >= reached.min(2_049) * 4
             );
         }
+    }
+
+    /// **A verify pass has a graph key only where its runs are of one length and it holds at most [`VERIFY_GRAPH_ROWS`]
+    /// rows**, and the key tells apart every saved set, run length and run count it admits.
+    ///
+    /// **Mutation caught:** the saved set left out of the key (a pass of set 1 would replay set 0's buffers), runs of two
+    /// lengths keyed (their indexer opens two groups), or a pass past the priced rows keyed.
+    #[test]
+    fn a_verify_graphs_key_names_its_saved_set_and_runs() {
+        let group = |per, seats| RunGroup {
+            row: 0,
+            run: 0,
+            seats,
+            per,
+        };
+        let mut seen = std::collections::HashSet::new();
+        for set in 0..2 {
+            for per in 1..=VERIFY_GRAPH_ROWS {
+                for seats in 1..=VERIFY_GRAPH_ROWS / per {
+                    let key = verify_graph_key(set, &[group(per, seats)]).expect("keyed");
+                    assert!(seen.insert(key), "{set} {per} {seats}");
+                }
+            }
+        }
+        assert_eq!(verify_graph_key(0, &[group(9, 2)]), None, "past the rows");
+        assert_eq!(verify_graph_key(0, &[group(3, 1), group(5, 1)]), None);
+        assert_eq!(verify_graph_key(2, &[group(3, 1)]), None);
+        let set = verify_graph_set();
+        assert_eq!(set.budget(), VERIFY_GRAPHS);
+        assert!(set.is_priced());
     }
 
     /// **A graph set records every count it pins and nothing past it**, and the working set prices one graph a count.

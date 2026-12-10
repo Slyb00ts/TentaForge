@@ -433,17 +433,20 @@ impl NvidiaStreamEngine {
         self.put_table(&rows, reach)?;
         self.verify_arrays()?.write(&entries)?;
         let lengths: Vec<u32> = runs.iter().map(|run| run.tokens.len() as u32).collect();
+        let groups = RunGroup::of(&lengths);
+        let key = super::graph::verify_graph_key(set, &groups);
         let shape = PassShape::verify(
             rows.iter().map(|row| row.position).collect(),
             reach as u32,
             VerifyPass {
                 set,
                 runs: runs.len() as u32,
-                groups: RunGroup::of(&lengths),
+                groups,
             },
         );
         self.drafter_before_pass(&rows, false)?;
-        self.launches(&shape, true)?;
+        // a verify pass whose runs are of one length replays its recorded graph (`stream::graph`)
+        self.launch_verify(&shape, key)?;
         self.stream.synchronize().map_err(fail)?;
         self.last_per_seat = 1;
         self.last_seats = rows.len();

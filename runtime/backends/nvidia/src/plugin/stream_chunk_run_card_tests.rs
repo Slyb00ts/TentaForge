@@ -757,7 +757,8 @@ fn live_page(mut page: Vec<u8>, positions: usize, (rings, ring_bytes): (usize, u
 /// products) and commit two, one and five. Every word's side rows are staged as the host stages them
 /// (`NgramSideRows::stage_verify`, `commit_kept`).
 ///
-/// **Held bit for bit:** every verify row against the plain step of its position, alone and batched; each committed page
+/// **Held bit for bit:** every verify row against the plain step of its position, alone (each lone run after the first
+/// replaying the verify graph the first recorded) and batched (runs of three lengths: launched directly); each committed page
 /// against the plain page after as many steps (the rings' closed-block slots aside, `live_page`); the step after each
 /// commit against the plain step of its position; each seat's host record where the plain steps leave it.
 ///
@@ -915,6 +916,14 @@ fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
                         bits(&next),
                         bits(&reference[kept]),
                         "seat {slot}: the step after {kept} kept rows"
+                    );
+                }
+                // the lone runs replayed one recorded verify graph (the first recorded it), and launched nothing directly
+                if crate::engine::graphs::graphs_enabled() {
+                    assert_eq!(
+                        model.stream_engine().verify_graph_figures(),
+                        (1, 0),
+                        "one verify graph, every lone run replayed it"
                     );
                 }
                 // seats 10 to 12: one pass of runs of three, one and five rows

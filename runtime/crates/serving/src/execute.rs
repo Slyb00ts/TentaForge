@@ -15631,8 +15631,9 @@ pub fn trace_speculation_gate() {
 /// latency of one step rather than wasted work.
 pub const SPECULATION_MAX_DRAFT: usize = 8;
 
-/// **The most tokens a request drafts before its acceptance is measured** ([`adaptive_draft_length`]): a short draft
-/// until its first verify round reads how much of one is kept (unmeasured on other cards: three, the GB10's own).
+/// **The most tokens a request alone drafts before its acceptance is measured** ([`adaptive_draft_length`]): a short
+/// draft until its first verify round reads how much of one is kept (unmeasured on other cards: three, the GB10's own).
+/// A request beside others keeps its share.
 pub(crate) const SPECULATION_OPENING_DRAFT: usize = 3;
 
 /// **Rows one verify pass over every live request is shaped to**, which bounds each request's
@@ -15833,8 +15834,9 @@ pub fn adaptive_draft_length(
 ) -> usize {
     // **An unmeasured request drafts short** (2026-12-10): a request's first verify rounds measure its acceptance, and a
     // whole draft before any is measured cost a lone story on the GB10's Qwen4 35B-A3B rounds of 8 rows (36 ms, two plain
-    // steps of routed products) for 1 to 3 tokens. Three rows until the first verify reads its acceptance.
-    let limit = if acceptance.is_none() {
+    // steps of routed products) for 1 to 3 tokens. Three rows until the first verify reads its acceptance; a request
+    // beside others keeps its share (its unmeasured round is the gate's or a probe's, unmeasured here).
+    let limit = if acceptance.is_none() && live <= 1 {
         limit.min(SPECULATION_OPENING_DRAFT)
     } else {
         limit
@@ -17710,7 +17712,10 @@ impl ExecutorBackend {
                         speculation.tally.live.get(),
                         speculation.tally.prompts_waiting.get(),
                     );
-                    let probe_due = if row_cost.is_some() && speculation.tally.live.get() == 1 {
+                    let probe_due = if limit == 0 {
+                        // (nothing to draft here, for room or share: no probe is asked, and no wait starts)
+                        false
+                    } else if row_cost.is_some() && speculation.tally.live.get() == 1 {
                         // **A lone seat its acceptance holds plain probes on the lone gate's schedule**
                         // (`crate::lone_gate::LoneGate::acceptance_probe`): the wait counted from the last draft
                         // it proposed, a bounded number of probes, before its greedy steps may chain.
@@ -32106,12 +32111,13 @@ mod adaptive_draft_tests {
         );
     }
 
-    /// **Unmeasured, one request drafts as long as it may except at a probe, where it steps
-    /// plainly (the step that measures the plain price), and a request beside others steps
-    /// plainly except at a probe**; one request with cheap rows and a good acceptance keeps the
-    /// whole draft.
+    /// **Unmeasured, one request drafts its opening length ([`SPECULATION_OPENING_DRAFT`]) until
+    /// its acceptance is read, and as long as it may after, except at a probe, where it steps
+    /// plainly (the step that measures the plain price); a request beside others steps plainly
+    /// except at a probe, which drafts its whole share**; one request with cheap rows and a good
+    /// acceptance keeps the whole draft.
     #[test]
-    fn an_unmeasured_or_paying_draft_keeps_its_length() {
+    fn an_unmeasured_draft_opens_short_and_a_paying_one_keeps_its_length() {
         // (before its acceptance is read, a request drafts its opening length; once read, its whole draft)
         assert_eq!(
             adaptive_draft_length(8, None, Some(0.02), 0.0, (1, 0), false),
@@ -32137,6 +32143,8 @@ mod adaptive_draft_tests {
             adaptive_draft_length(3, Some((9.0, 1.0)), None, 0.0, (8, 0), true),
             3
         );
+        // (beside others the opening length does not apply: a probe drafts its share)
+        assert_eq!(adaptive_draft_length(8, None, None, 0.0, (8, 0), true), 8);
         assert_eq!(
             adaptive_draft_length(8, Some((9.0, 1.0)), Some(0.01), 0.0, (1, 0), false),
             8

@@ -153,6 +153,7 @@ impl NvidiaStreamEngine {
             head_scale: held::drafter_alloc(&card, scales)?,
         }));
         self.graph_set.clear();
+        self.verify_graphs.clear();
         Ok(())
     }
 
@@ -160,6 +161,7 @@ impl NvidiaStreamEngine {
     pub(crate) fn detach_shared_drafter(&mut self) {
         if self.drafter.take().is_some() {
             self.graph_set.clear();
+            self.verify_graphs.clear();
         }
     }
 
