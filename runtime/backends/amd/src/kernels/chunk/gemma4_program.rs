@@ -519,21 +519,34 @@ impl NativePrefillEngine {
             _ => None,
         };
         let held = self.gemma4_take_cut(runs, budget.is_some());
-        let stepped = self.gemma4_prepare(runs)?;
+        // **a refusal before the program ran keeps the cut** (the same call goes on with it later): the program's record
+        // goes back where it was taken from
+        let stepped = match self.gemma4_prepare(runs) {
+            Ok(stepped) => stepped,
+            Err(error) => {
+                self.gemma4_keep_cut(held);
+                return Err(error);
+            }
+        };
         // **a rank's step reads no staged pass** (the program's own refusal, made before a mark is taken; the planned
         // pass is forgotten, so a later step that stages nothing is not refused by it)
         if self.tensor.is_some()
             && let Some(stage) = self.kv_stage.as_mut().filter(|stage| stage.has_pass())
         {
             stage.forget();
+            self.gemma4_keep_cut(held);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 crate::kernels::gemma4::GROUP_STAGED_REFUSED,
             ));
         }
+        // **a budgeted step the program did not hand a cut to runs from the first layer**: the engine's record of a cut
+        // goes on only with the program's (its marks, its seat and blocks), so one the program gave up or lost is
+        // dropped here, never continued over rows no step of this call wrote
+        let continues = held.is_some();
         // **the pass's marks, taken before it runs** (decision 3: a mark is its request's; one the pass does not commit
         // is dropped with it)
-        let marks = match held {
+        let marks = match held.map(|cut| cut.marks) {
             Some(marks) => marks,
             None => tenta_pool_runtime::RingMarks::take(
                 &mut self.pool.lanes,
@@ -582,6 +595,9 @@ impl NativePrefillEngine {
         engine.group = self.tensor.take();
         // the drafter's append reads each run's seat (ADR-0016 amendment of 2026-12-07)
         engine.name_run_seats(runs.iter().map(|(seat, ..)| seat.index()).collect());
+        if budget.is_some() && !continues {
+            engine.drop_cut();
+        }
         engine.prompt_cut = budget;
         let answered = engine.step_drawn(&view, &stepped, staged.as_mut(), draws);
         engine.prompt_cut = None;
@@ -626,7 +642,7 @@ impl NativePrefillEngine {
         &mut self,
         runs: &[(Seat, &[u32], usize, RowsRead)],
         cutting: bool,
-    ) -> Option<Vec<tenta_pool_runtime::LaneMark>> {
+    ) -> Option<SeatCut> {
         let ProgramPart::Gemma4(part) = &self.program else {
             return None;
         };
@@ -641,7 +657,7 @@ impl NativePrefillEngine {
             let ProgramPart::Gemma4(part) = &mut self.program else {
                 return None;
             };
-            return part.cut.take().map(|cut| cut.marks);
+            return part.cut.take();
         }
         if names || cutting {
             self.gemma4_drop_cut();
@@ -660,11 +676,35 @@ impl NativePrefillEngine {
         }
     }
 
-    /// **Gives up the cut pass of `seat`** (ABI 80), where the cut is that seat's: a word moved the seat.
+    /// **Gives up the cut pass of `seat`** (ABI 80), where the cut is that seat's: a word moved the seat. An engine's
+    /// record the program holds no cut for is nobody's, and is dropped too.
     pub(crate) fn gemma4_drop_cut_of(&mut self, seat: usize) {
-        if matches!(&self.program, ProgramPart::Gemma4(part) if part.cut.as_ref().is_some_and(|cut| cut.seat == seat))
+        if matches!(&self.program, ProgramPart::Gemma4(part)
+            if part.cut.as_ref().is_none_or(|cut| cut.seat == seat))
         {
             self.gemma4_drop_cut();
+        }
+    }
+
+    /// **Puts a cut taken for a step back** (ABI 80): the step was refused before the program ran, so the same call
+    /// goes on with it.
+    fn gemma4_keep_cut(&mut self, held: Option<SeatCut>) {
+        if let (Some(cut), ProgramPart::Gemma4(part)) = (held, &mut self.program) {
+            part.cut = Some(cut);
+        }
+    }
+
+    /// **Whether this program or its engine holds a cut pass** (ABI 80), for the card tests.
+    #[cfg(test)]
+    pub(crate) fn gemma4_holds_cut(&self) -> (bool, bool) {
+        match &self.program {
+            ProgramPart::Gemma4(part) => (
+                part.cut.is_some(),
+                part.engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.holds_cut()),
+            ),
+            _ => (false, false),
         }
     }
 
@@ -1792,7 +1832,7 @@ mod tests {
         }
         let step = body("fn gemma4_step_drawn(");
         let at = |needle: &str| step.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        let prepared = at("self.gemma4_prepare(runs)?");
+        let prepared = at("self.gemma4_prepare(runs)");
         let taken = at("KvStage::take_pass");
         let dispatched = at("engine.step_drawn(&view, &stepped, staged.as_mut(), draws)");
         assert!(prepared < taken && taken < dispatched);

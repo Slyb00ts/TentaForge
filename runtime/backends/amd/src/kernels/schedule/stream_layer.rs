@@ -113,8 +113,40 @@ pub(crate) struct StreamLayout {
     pub(crate) ple_gated: u64,
     /// **The sparse attention's indexer** (ADR-0068 §9), `None` for a stream without one.
     pub(crate) index: Option<IndexLayout>,
+    /// **What a prompt pass cut at a layer's end keeps between its segments** (ABI 80, ADR-0013 amendment of 2026-12-10
+    /// on a prompt pass cut by its layers): its stream rows, its `hidden` rows (the pending write's `y`) and the mix rows
+    /// (the write's sigmoid inputs, every plane), which the passes run between the segments write over, and the seat's
+    /// record the cut pass walks in place of the seat's own ([`CutRecord`]).
+    pub(crate) cut_stream: u64,
+    pub(crate) cut_hidden: u64,
+    pub(crate) cut_mix: u64,
+    pub(crate) cut_record: CutRecord,
     /// The allocation's bytes.
     pub(crate) bytes: u64,
+}
+
+/// **The record a cut prompt pass walks** (ABI 80): the seat's states, windows and history copied at its first
+/// segment, walked by every segment and copied back over the seat's record by its last, so every other word on the seat
+/// reads the record its last committed pass left; a cut given up is forgotten, nothing to give back. `bytes` of the
+/// record, then the tail the chunked delta rule reads past its last row
+/// ([`super::record_layout::STATE_TAIL_BYTES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CutRecord {
+    pub(crate) at: u64,
+    pub(crate) bytes: usize,
+}
+
+/// **The bytes of one seat's whole record on a card that walks every head** (`shape`'s recurrent layers' states and
+/// windows, then the stream's history), rounded up to the copy program's granule of 8,192 bytes: what a cut prompt
+/// pass copies ([`CutRecord`]); zero for a shape with no recurrence.
+#[must_use]
+pub(crate) fn cut_record_bytes(shape: &ModelShape) -> usize {
+    shape.recurrence.as_ref().map_or(0, |recurrence| {
+        let recurrent = shape.layers - recurrence.attention_layers(shape.layers);
+        let state = recurrence.value_heads * recurrence.state * recurrence.state;
+        let window = (recurrence.conv_kernel - 1) * recurrence.conv_channels();
+        ((recurrent * (state + window) + shape_history_elements(shape)) * 4).next_multiple_of(8_192)
+    })
 }
 
 /// **The rows the indexer scores at once**: a pass's rows are scored and selected in runs of this many, so the score
@@ -210,6 +242,14 @@ impl StreamLayout {
                 turns: take(8 * tenta_schedule::qsa::INDEX_ROTARY_HALF),
             }
         });
+        let cut_stream = take(rows * width * 4);
+        let cut_hidden = take(rows * hidden * 4);
+        let cut_mix = take(slices * mix_slice * 4);
+        let record = cut_record_bytes(shape);
+        let cut_record = CutRecord {
+            at: take(record + super::record_layout::STATE_TAIL_BYTES as usize),
+            bytes: record,
+        };
         Some(Self {
             rows,
             hidden,
@@ -240,6 +280,10 @@ impl StreamLayout {
             ple_queries,
             ple_gated,
             index,
+            cut_stream,
+            cut_hidden,
+            cut_mix,
+            cut_record,
             bytes: at,
         })
     }

@@ -7160,13 +7160,10 @@ impl LoadedModel {
             }
             _ => None,
         };
-        if let ResidentEngine::Dense(engine) = &mut self.engine {
-            engine.set_prompt_cut(cut);
-        }
+        // (and on the mixed engine's routed stream on one card, `ScheduleEngine::cuts_prompt_passes`)
+        self.set_prompt_cut(cut);
         let answered = self.prefill_admitted(chunks, &seats, rows);
-        if let ResidentEngine::Dense(engine) = &mut self.engine {
-            engine.set_prompt_cut(None);
-        }
+        self.set_prompt_cut(None);
         self.set_prompt_ends(&[]);
         answered
     }
@@ -7179,9 +7176,20 @@ impl LoadedModel {
         };
         let seat = seat.index();
         for card in std::iter::once(&mut self.engine).chain(self.stages.iter_mut()) {
-            if let ResidentEngine::Dense(engine) = card {
-                engine.gemma4_drop_cut_of(seat);
+            match card {
+                ResidentEngine::Dense(engine) => engine.gemma4_drop_cut_of(seat),
+                ResidentEngine::Mixed(engine) => engine.drop_cut_of(seat),
+                _ => {}
             }
+        }
+    }
+
+    /// **The cut budget of the prompt word about to run on this card** (ABI 80), `None` after it.
+    fn set_prompt_cut(&mut self, budget: Option<std::time::Duration>) {
+        match &mut self.engine {
+            ResidentEngine::Dense(engine) => engine.set_prompt_cut(budget),
+            ResidentEngine::Mixed(engine) => engine.set_prompt_cut(budget),
+            _ => {}
         }
     }
 

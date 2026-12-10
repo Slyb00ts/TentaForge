@@ -3610,6 +3610,12 @@ impl Gemma4Engine {
         self.cut = None;
     }
 
+    /// Whether this engine holds a cut wave (ABI 80), for the card tests.
+    #[cfg(test)]
+    pub(crate) const fn holds_cut(&self) -> bool {
+        self.cut.is_some()
+    }
+
     /// The entries (the seat's table row of each pool lane, the position) of `rows` (each row's run and position),
     /// written at the `half`'th half of the row table, one table a pool lane; answers each pool lane's segments.
     fn write_rows(

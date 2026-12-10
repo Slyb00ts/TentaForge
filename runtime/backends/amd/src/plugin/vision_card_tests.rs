@@ -1054,6 +1054,53 @@ impl Host {
         Ok(decides.then_some(row))
     }
 
+    /// **[`Self::prefill`] carrying a cut budget of `cut_ms` milliseconds** (ABI 80): `Ok(None)` where the backend cut
+    /// the pass at a layer's end (its ordinary `BUSY` recorded `a-prompt-pass-cut`, nothing committed), the deciding
+    /// row where it ran to its end; any other refusal panics naming the device's record.
+    pub(super) fn prefill_cut(
+        &mut self,
+        resident: &Resident,
+        slot: u32,
+        first: u64,
+        tokens: &[u32],
+        cut_ms: u16,
+        vocabulary: usize,
+    ) -> Option<Vec<f32>> {
+        let seat = self.seat(resident, 0);
+        let chunk = tenta_device::plugin::repr::PrefillChunkInput {
+            slot,
+            decides: true,
+            decode_row: false,
+            first_position: first,
+            tokens,
+            prompt_end: first + tokens.len() as u64,
+        };
+        let mut row = vec![0.0_f32; vocabulary];
+        match self.adapter.prefill_rows_cut(
+            resident.executable,
+            &seat,
+            &[chunk],
+            &mut [row.as_mut_slice()],
+            cut_ms,
+        ) {
+            Ok(_) => Some(row),
+            Err(refusal) => {
+                let reason = self
+                    .adapter
+                    .refusal_reason(self.device)
+                    .ok()
+                    .and_then(|record| record.text().map(str::to_owned))
+                    .unwrap_or_default();
+                assert!(
+                    refusal.status() == Status::BUSY
+                        && reason == tenta_device::plugin::repr::PROMPT_PASS_CUT,
+                    "a cut prompt call: {refusal:?}: {reason}"
+                );
+                None
+            }
+        }
+    }
+
     /// A whole prompt on `slot` from position zero in calls of at most `chunk` tokens, answering
     /// the last call's row.
     pub(super) fn prompt(

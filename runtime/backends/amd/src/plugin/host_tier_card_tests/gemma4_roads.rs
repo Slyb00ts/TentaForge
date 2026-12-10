@@ -857,3 +857,116 @@ fn a_gemma4_12b_ring_seat_parked_off_the_block_grid_steps_its_twins_bits() {
 fn a_gemma4_31b_ring_seat_parked_off_the_block_grid_steps_its_twins_bits() {
     ring_seat_parks_at_its_own_end(RING_MODELS[3].0, RING_MODELS[3].1);
 }
+
+/// The cut state of the resident Gemma 4 program on the host's card: (the program holds a cut, its engine holds one).
+fn cut_held(text: &Resident) -> (bool, bool) {
+    let mut backend = executor::backend();
+    let model = backend
+        .resident_model(text.model.0.raw)
+        .expect("the model is resident");
+    match &model.engine {
+        crate::plugin::resident::ResidentEngine::Dense(engine) => engine.gemma4_holds_cut(),
+        _ => panic!("Gemma 4 runs on the dense engine"),
+    }
+}
+
+/// **A Gemma 4 prompt pass cut by its layers, then refused before its program ran, keeps its cut; a release gives the
+/// program's and the engine's records up; the seat's next cut call over another prefix answers the uncut bits**
+/// (ABI 80, the program-level road: `NativePrefillEngine::gemma4_step_drawn` and the plugin's `drop_prompt_cut`).
+///
+/// Seat 1 writes prefix B and then the chunk whole: the row to hold. Seat 0 writes prefix A and the chunk under a
+/// budget of one millisecond, which the program cuts. The same call is then rehearsed on the program (the ordinary
+/// `BUSY` contract's road, refused after the program took its cut and before the engine ran): both records stay. Seat
+/// 0's request is released (both records go; the seat stays acquired), and it writes prefix B and the chunk cut by its layers until it answers.
+///
+/// **Mutation caught:** the program's record taken and lost by a refusal while the engine's stayed, and a release that
+/// cleared only a record the program held (review Medium of 2026-12-10): the next cut call of the same seat, first
+/// position and tokens went on from the engine's layer over the residual rows of prefix A.
+#[test]
+#[ignore = "opens /dev/kfd on card 0 and needs gemma-4-E2B_q4_0-it.gguf"]
+fn a_gemma4_cut_refused_before_its_program_ran_is_kept_and_a_release_gives_it_up() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let mut host = Host::open();
+    let (text, vocabulary) = load_gemma4(&mut host, 2, 2_048)
+        .unwrap_or_else(|(refusal, detail)| panic!("sealed: {refusal:?}: {detail}"));
+    let workspace = host.seat(&text, 0);
+    for slot in 0..2 {
+        assert_eq!(
+            host.adapter
+                .acquire_seat(&workspace)
+                .expect("an answer")
+                .seat,
+            slot
+        );
+    }
+    let (prefix_a, prefix_b, chunk) = (tokens(200, 41), tokens(200, 59), tokens(200, 43));
+    let first = prefix_b.len() as u64;
+    host.fresh_seat(&text, 1, 1_024);
+    host.prefill(&text, 1, 0, &prefix_b, false, vocabulary)
+        .expect("prefix B");
+    let whole = host
+        .prefill(&text, 1, first, &chunk, true, vocabulary)
+        .expect("the chunk whole")
+        .expect("its row");
+    host.fresh_seat(&text, 0, 1_024);
+    host.prefill(&text, 0, 0, &prefix_a, false, vocabulary)
+        .expect("prefix A");
+    assert!(
+        host.prefill_cut(&text, 0, first, &chunk, 1, vocabulary)
+            .is_none(),
+        "a budget of a millisecond cuts the pass"
+    );
+    assert_eq!(cut_held(&text), (true, true), "the cut, held");
+    // the same call, rehearsed: the program takes its cut and is refused before the engine runs
+    {
+        let mut backend = executor::backend();
+        let model = backend
+            .resident_model(text.model.0.raw)
+            .expect("the model is resident");
+        let crate::plugin::resident::ResidentEngine::Dense(engine) = &mut model.engine else {
+            panic!("Gemma 4 runs on the dense engine");
+        };
+        engine.set_prompt_cut(Some(std::time::Duration::from_millis(1)));
+        engine
+            .set_sequence(crate::kernels::chunk::Seat::admitted(0))
+            .expect("the seat");
+        engine
+            .rehearse(|engine| engine.prefill_span(&chunk, first as usize, true))
+            .expect("a rehearsal");
+        engine.set_prompt_cut(None);
+    }
+    assert_eq!(
+        cut_held(&text),
+        (true, true),
+        "a refused step keeps the cut"
+    );
+    host.adapter
+        .release_seat(&host.seat(&text, 0))
+        .expect("released");
+    assert_eq!(
+        cut_held(&text),
+        (false, false),
+        "a release gives the cut up"
+    );
+    host.fresh_seat(&text, 0, 1_024);
+    host.prefill(&text, 0, 0, &prefix_b, false, vocabulary)
+        .expect("prefix B");
+    let mut segments = 0;
+    let cut = loop {
+        match host.prefill_cut(&text, 0, first, &chunk, 1, vocabulary) {
+            Some(row) => break row,
+            None => segments += 1,
+        }
+    };
+    let differing = bits(&whole)
+        .iter()
+        .zip(bits(&cut))
+        .filter(|(a, b)| **a != *b)
+        .count();
+    println!("gemma4_program_cut segments={segments} differing={differing}");
+    assert!(segments > 0, "the chunk was cut");
+    assert_eq!(differing, 0, "the cut chunk's row against the whole one's");
+    drop(host);
+    executor::reset();
+}

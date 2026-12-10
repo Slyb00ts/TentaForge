@@ -491,3 +491,174 @@ fn qwen4_greedy_picks_are_the_oracles() {
         assert!(mean_kl < 0.05, "{road}: mean KL {mean_kl}");
     }
 }
+
+impl Loaded {
+    /// One chunk of `tokens` on `slot` from `first` under a cut budget of `cut_ms` milliseconds (ABI 80), its side rows
+    /// staged first and committed only where the call answered: `None` where the pass was cut at a layer's end.
+    fn cut_chunk(
+        &mut self,
+        slot: usize,
+        first: usize,
+        tokens: &[u32],
+        cut_ms: u16,
+    ) -> Option<Vec<f32>> {
+        let keys: Vec<SideRowKey> = tokens
+            .iter()
+            .enumerate()
+            .map(|(at, token)| SideRowKey {
+                slot: slot as u32,
+                token: *token,
+                position: (first + at) as u64,
+            })
+            .collect();
+        let histories = self.stage(&keys);
+        let answered = self.host.prefill_cut(
+            &self.text,
+            slot as u32,
+            first as u64,
+            tokens,
+            cut_ms,
+            self.vocabulary,
+        );
+        if answered.is_some() {
+            self.side.commit(histories);
+        }
+        answered
+    }
+}
+
+/// How a cut run treats its chunk ([`qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CutRun {
+    Whole,
+    Cut,
+    /// Cut, and given up after its third segment by another seat's cut call.
+    Abandoned,
+}
+
+/// **A Qwen4 prompt pass cut at its layers' ends answers the uncut bits, and so do the decode rows run between its
+/// segments** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by its layers; the mixed engine's road,
+/// `ScheduleEngine::cut_segment_of`). Card 0, the served default (the split delta rule, plan role 25).
+///
+/// Seat 0 writes the seventh chat prompt (cut to the delta rule's 16-position grid), then a chunk of [`CUT_CHUNK`] tokens from where it ends; seat 1 writes its own
+/// prompt and decodes [`CUT_DECODES`] teacher-forced tokens. Whole: the chunk in one call, then the decodes. Cut: the
+/// chunk under a budget of one millisecond, a layer or a few a segment, one decode of seat 1 between every two
+/// segments (the passes between overwrite the stream, `hidden` and mix rows the cut keeps), the rest after it. Abandoned:
+/// the same, but after the third segment seat 2 runs its own prompt under the budget, whose first segment gives seat
+/// 0's cut up (one set of kept rows): seat 0's call then runs again from its first layer, over the record its last
+/// committed pass left (the cut pass walked a copy). Every row is compared with the whole run's, bit for bit.
+///
+/// **Mutation caught:** a segment that goes on without the kept stream rows or the pending write (the decoder's rows
+/// read instead), a cut pass that walks the seat's own record (an abandoned cut leaves the recurrence advanced through
+/// its first layers, and the rerun folds them twice), a counter of the attention or recurrent layers not stepped past
+/// the layers a segment skips.
+#[test]
+#[ignore = "opens /dev/kfd and needs the 21 GB Qwen4-35B-A3B Q4_K_M file; card 0 under its lock"]
+fn qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits() {
+    let _lock = executor::plugin_lock();
+    executor::reset();
+    let split = PrecisionRoleRepr::request(
+        precision_role::DELTA_RULE_PRODUCT,
+        PrecisionRoleRepr::REQUIRED,
+        PrecisionRoleRepr::NATIVE,
+        [0; 4],
+    );
+    let Some(mut loaded) = load(Some(vec![split])) else {
+        return;
+    };
+    let chunk: Vec<u32> = loaded.prompts[7]
+        .iter()
+        .chain(loaded.prompts[6].iter())
+        .cycle()
+        .take(CUT_CHUNK)
+        .copied()
+        .collect();
+    let decodes: Vec<u32> = loaded.prompts[2]
+        .iter()
+        .cycle()
+        .take(CUT_DECODES)
+        .copied()
+        .collect();
+    let run = |loaded: &mut Loaded, how: CutRun| -> (Vec<f32>, Vec<Vec<f32>>, usize) {
+        // (a recurrent model's prompt chunk starts on the delta rule's 16-position grid)
+        let prefix = loaded.prompts[6].len() / 16 * 16;
+        let decoder = loaded.prompts[1].len();
+        loaded.side.release(0);
+        loaded.host.fresh_seat(&loaded.text, 0, 1024);
+        let written = loaded.prompts[6][..prefix].to_vec();
+        loaded
+            .cut_chunk(0, 0, &written, 0)
+            .expect("the prefix, whole");
+        loaded.prompts_packed(&[1]);
+        let mut rows = Vec::with_capacity(CUT_DECODES);
+        let mut next = 0;
+        let mut segments = 0;
+        let decode = |loaded: &mut Loaded, rows: &mut Vec<Vec<f32>>, next: &mut usize| {
+            let row = loaded
+                .steps(&[(1, decodes[*next], (decoder + *next) as u64)])
+                .pop()
+                .expect("a row");
+            rows.push(row);
+            *next += 1;
+        };
+        let answered = loop {
+            let budget = if how == CutRun::Whole { 0 } else { 1 };
+            if let Some(row) = loaded.cut_chunk(0, prefix, &chunk, budget) {
+                break row;
+            }
+            segments += 1;
+            if how == CutRun::Abandoned && segments == 3 {
+                loaded.side.release(2);
+                loaded.host.fresh_seat(&loaded.text, 2, 1024);
+                let prompt = loaded.prompts[2].clone();
+                let _ = loaded.cut_chunk(2, 0, &prompt, 1);
+            }
+            decode(loaded, &mut rows, &mut next);
+        };
+        while next < CUT_DECODES {
+            decode(loaded, &mut rows, &mut next);
+        }
+        (answered, rows, segments)
+    };
+    let (whole, whole_rows, none) = run(&mut loaded, CutRun::Whole);
+    let (cut, cut_rows, segments) = run(&mut loaded, CutRun::Cut);
+    let (abandoned, abandoned_rows, again) = run(&mut loaded, CutRun::Abandoned);
+    let rows_differing = |a: &[Vec<f32>], b: &[Vec<f32>]| -> usize {
+        a.iter().zip(b).map(|(x, y)| differing(x, y)).sum()
+    };
+    println!(
+        "qwen4_prompt_cut segments={segments} abandoned_segments={again} prompt_cut={} prompt_abandoned={} \
+         decode_cut={} decode_abandoned={}",
+        differing(&whole, &cut),
+        differing(&whole, &abandoned),
+        rows_differing(&whole_rows, &cut_rows),
+        rows_differing(&whole_rows, &abandoned_rows),
+    );
+    assert_eq!(none, 0, "no budget, no cut");
+    assert!(segments >= 4, "{segments}");
+    assert!(
+        again > 3,
+        "{again}: the abandoned call ran again from its first layer"
+    );
+    assert!(
+        whole.iter().all(|value| value.is_finite()),
+        "a row of numbers"
+    );
+    assert_eq!(
+        (
+            differing(&whole, &cut),
+            differing(&whole, &abandoned),
+            rows_differing(&whole_rows, &cut_rows),
+            rows_differing(&whole_rows, &abandoned_rows),
+        ),
+        (0, 0, 0, 0)
+    );
+    drop(loaded);
+    executor::reset();
+}
+
+/// The chunk [`qwen4_prompt_pass_cut_at_its_layers_answers_the_uncut_bits`] cuts: within one pass of the load's 256.
+const CUT_CHUNK: usize = 200;
+
+/// The decode steps of the seat beside the cut chunk: more than its segments.
+const CUT_DECODES: usize = 64;
