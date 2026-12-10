@@ -2539,8 +2539,44 @@ pub(crate) fn compose_pass_rules(
         chunk_run: facts.chunk_run && (!facts.drafter_attached || chunk_run_feeds_drafter(backend)),
         decode_gap: decode_gap(backend),
         prompt_cut: prompt_cut(backend),
+        draft_break_even: draft_break_even(backend, &facts, compute_capability),
     };
     (rules, line)
+}
+
+/// **Gemma 4 31B's DFlash drafter on a tensor group of two sm_86 cards**: a measured row
+/// ([`tenta_serving::concurrent::DraftBreakEven`]; RTX 3090 pair, HTTP, speculation on against off, T = 0,
+/// `evidence/TF-P02-104/speculation-gate-break-even-sm86-20261210.md`). At 8 clients the drafter's rounds (three tokens
+/// drafted, 3.27 committed a seat-round) served 1.29 to 1.30 times off, so a verify round costs 2.5 plain steps and a
+/// three-token draft ties at a per-token acceptance of 0.70; at 12 clients they (2.94 drafted, 3.15 committed) served
+/// 0.85 times off, a verify round 3.7 plain steps, a tie at 0.95. Past 12 the line through the two passes one: no
+/// acceptance pays (12, 16, 24 and 32 clients lost 1 to 15 % under the gate alone).
+#[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+const NVIDIA_SM86_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(8, 0.70), (12, 0.95)],
+    };
+
+/// **Where `backend`'s attached drafter stops paying, by card, drafter, target and cards**
+/// ([`tenta_serving::concurrent::BackendRules::draft_break_even`], the shared gate's break-even rule of 2026-12-10, as
+/// vLLM 0.34's batch-size schedule of speculative tokens): a measured row where one is measured, `None` elsewhere, where
+/// the gate decides as before. NVIDIA's row is Gemma 4 31B's DFlash drafter (a plain DFlash drafter over a target of
+/// layer kinds) on a pair of sm_86 cards ([`NVIDIA_SM86_PAIR_GEMMA4_DFLASH`]).
+fn draft_break_even(
+    backend: Backend,
+    facts: &PassFacts<'_>,
+    compute_capability: Option<(u32, u32)>,
+) -> Option<tenta_serving::concurrent::DraftBreakEven> {
+    let gemma4_dflash = facts.drafter_table == DrafterTable::DFlashBlock
+        && facts.shape.kv_layout != tenta_serving::plugin::KvLayoutRepr::NONE;
+    match (backend, compute_capability, facts.cards) {
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        (Backend::Nvidia, Some((8, 6)), 2) if gemma4_dflash => Some(NVIDIA_SM86_PAIR_GEMMA4_DFLASH),
+        _ => {
+            let _ = gemma4_dflash;
+            None
+        }
+    }
 }
 
 /// **Whether the driver offers `backend`'s prompt calls a cut budget while decoders wait** (ABI 80, ADR-0013 amendment
@@ -7656,6 +7692,7 @@ mod pass_rules_tests {
                 chunk_run: false,
                 decode_gap: decode_gap(Backend::Nvidia),
                 prompt_cut: false,
+                draft_break_even: None,
             }
         );
         assert_eq!(
@@ -7735,6 +7772,78 @@ mod pass_rules_tests {
             tenta_serving::dflash::GEMMA4_DFLASH_BLOCK_VERIFY_ROWS[0],
             16
         );
+    }
+
+    /// **NVIDIA states Gemma 4's DFlash break-even on a pair of sm_86 cards alone** ([`draft_break_even`]): beside a
+    /// target of layer kinds with a plain DFlash drafter on two sm_86 cards; not on one card, another card, another drafter
+    /// or a target of one width, and on no other backend.
+    ///
+    /// **Mutation caught:** the row stated beside any drafter, any card count or any architecture.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn nvidia_states_gemma4s_break_even_on_the_sm86_pair_alone() {
+        let shape = qwen38_27b();
+        let kinds = tenta_serving::plugin::ModelShapeRepr {
+            kv_layout: tenta_serving::plugin::KvLayoutRepr {
+                layout_present: 1,
+                owning_layers: 1,
+                ..tenta_serving::plugin::KvLayoutRepr::NONE
+            },
+            ..shape
+        };
+        let sm = |major, minor| DeviceFigures {
+            compute_capability: Some((major, minor)),
+            ..fixed()
+        };
+        let row = |backend, shape, table, cards, figures| {
+            compose_pass_rules(
+                backend,
+                PassFacts {
+                    cards,
+                    ..hybrid(shape, table)
+                },
+                figures,
+            )
+            .0
+            .draft_break_even
+        };
+        assert_eq!(
+            row(
+                Backend::Nvidia,
+                &kinds,
+                DrafterTable::DFlashBlock,
+                2,
+                sm(8, 6)
+            ),
+            Some(NVIDIA_SM86_PAIR_GEMMA4_DFLASH)
+        );
+        for (backend, shape, table, cards, figures) in [
+            (
+                Backend::Nvidia,
+                &kinds,
+                DrafterTable::DFlashBlock,
+                1,
+                sm(8, 6),
+            ),
+            (
+                Backend::Nvidia,
+                &kinds,
+                DrafterTable::DFlashBlock,
+                2,
+                sm(12, 1),
+            ),
+            (Backend::Nvidia, &kinds, DrafterTable::None, 2, sm(8, 6)),
+            (
+                Backend::Nvidia,
+                &shape,
+                DrafterTable::DFlashBlock,
+                2,
+                sm(8, 6),
+            ),
+            (Backend::Amd, &kinds, DrafterTable::DFlashBlock, 2, sm(8, 6)),
+        ] {
+            assert_eq!(row(backend, shape, table, cards, figures), None);
+        }
     }
 
     /// **NVIDIA states the same plain DFlash table beside Gemma 4 alone** (its dense engine hosts Gemma 4's drafter) and

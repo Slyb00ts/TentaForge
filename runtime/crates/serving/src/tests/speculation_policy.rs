@@ -690,3 +690,273 @@ fn a_lone_request_with_prompts_waiting_drafts_only_where_its_tokens_pay_their_de
         "beside others the waiting prompts are the gate's"
     );
 }
+
+/// What one run under a drafter's break-even answers: the run, the speculation tally, every `stop_drafting` (`false`)
+/// and `resume_drafting` (`true`) the executor was told, and the seats in the order they were opened.
+struct BreakEvenRun {
+    run: Run,
+    counts: Option<crate::execute::SpeculationCounts>,
+    told: Vec<(u32, bool)>,
+    opened: Vec<u32>,
+}
+
+/// `scripts.len()` greedy requests over a verifying executor whose drafts go wrong at their `wrong`-th token, at the
+/// TF-P02-122 row price, with the drafter's break-even at `points` (none for `None`): the first `early` requests are
+/// seated and run until the runtime has measured `accepted` accepted tokens, then the others join; run to the end.
+fn breaking_even(
+    scripts: &[Vec<u32>],
+    (points, wrong): (Option<&'static [(usize, f64)]>, usize),
+    (early, accepted): (usize, u64),
+    speculating: bool,
+) -> BreakEvenRun {
+    let clients = u32::try_from(scripts.len()).expect("clients");
+    let mut steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts.to_vec())
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![wrong; scripts.len()])
+        .pricing_rows(ROW_COST)
+        .pricing_rounds(0.2)
+        .cutting_rounds(1);
+    if let Some(points) = points {
+        steps = steps.breaking_even(points);
+    }
+    let mut world = speculating_world(steps, clients, 32, speculating);
+    let request =
+        || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+    for _ in 0..early {
+        world.seat(&request()).expect("a request is seated");
+    }
+    if early < scripts.len() {
+        while world
+            .runtime
+            .speculation_counts()
+            .is_some_and(|counts| counts.accepted < accepted)
+        {
+            let turn = world.advance().expect("a round");
+            assert_ne!(
+                turn,
+                Turn::Idle,
+                "the early requests ended before they measured"
+            );
+        }
+        for _ in early..scripts.len() {
+            world.seat(&request()).expect("a request is seated");
+        }
+    }
+    loop {
+        let turn = world.advance().expect("a round");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let mut answers: Vec<(u32, Vec<u32>)> = world
+        .serving
+        .take_answers()
+        .iter()
+        .map(|answer| (answer.slot().get(), answer.committed_tokens().to_vec()))
+        .collect();
+    answers.sort();
+    let steps = world.steps.borrow();
+    let passes = steps
+        .verify_passes
+        .iter()
+        .map(|pass| {
+            pass.iter()
+                .map(|(slot, _, tokens)| (*slot, tokens.len()))
+                .collect()
+        })
+        .collect();
+    BreakEvenRun {
+        run: (answers, passes),
+        counts: world.runtime.speculation_counts(),
+        told: steps.drafting_told.clone(),
+        opened: steps.opened.iter().map(|(slot, _)| *slot).collect(),
+    }
+}
+
+/// Whether `slot` drafted in a verify pass of `passes`.
+fn drafted_in(passes: &[Vec<(u32, usize)>], slot: u32) -> bool {
+    passes
+        .iter()
+        .any(|pass| pass.iter().any(|&(at, length)| at == slot && length > 1))
+}
+
+/// **Past the drafter's break-even a seat that has not drafted starts undrafted** (2026-12-10, vLLM 0.34's batch-size
+/// schedule): eight requests at once over a drafter that breaks even at four seats, every draft of theirs accepted had
+/// it been made. Nothing is measured, so no seat drafts: no verify pass of more than four runs carries a draft, the
+/// executor is told each seat drafts nothing (so their rounds ride the chain), the tally counts eight seats held, and
+/// every answer is speculation off's.
+///
+/// **Mutation.** Take the rule out (`hold_past_break_even` holding nothing): the first round drafts every seat's share
+/// at the unmeasured rate of one, and this fails.
+#[test]
+fn past_the_break_even_a_seat_that_has_not_drafted_starts_undrafted() {
+    let scripts: Vec<Vec<u32>> = (0..8).map(|seat| script(seat, 40)).collect();
+    let plain = breaking_even(&scripts, (Some(&[(4, 0.5)]), 99), (8, 0), false);
+    let held = breaking_even(&scripts, (Some(&[(4, 0.5)]), 99), (8, 0), true);
+    assert_eq!(held.run.0.len(), 8);
+    assert_eq!(held.run.0, plain.run.0, "speculation changed an answer");
+    let wide_drafts = held
+        .run
+        .1
+        .iter()
+        .filter(|pass| pass.len() > 4 && pass.iter().any(|&(_, length)| length > 1))
+        .count();
+    assert_eq!(
+        wide_drafts, 0,
+        "a seat drafted past the break-even: {:?}",
+        held.run.1
+    );
+    let mut stopped: Vec<u32> = held
+        .told
+        .iter()
+        .filter(|(_, resumed)| !resumed)
+        .map(|(slot, _)| *slot)
+        .collect();
+    stopped.sort_unstable();
+    assert_eq!(stopped, (0..8).collect::<Vec<u32>>(), "{:?}", held.told);
+    assert_eq!(held.counts.map(|counts| counts.gate_undrafted), Some(8));
+}
+
+/// **A seat held past the break-even drafts once the measured acceptance pays, and once the load falls to the break-even;
+/// a seat that drafted is the gate's as before.** Two requests run alone (at the break-even of two seats) until their
+/// drafts are measured (three tokens of four accepted), then two more join, four seats past it:
+/// - where the row asks an acceptance the measured one meets (`(2, 0.5)`), the newcomers draft beside the others and
+///   are never held;
+/// - where it asks one never met (`(2, 1.5)`), the newcomers are held while the first two draft on, and drafts are
+///   theirs again once the first two have ended (two live seats): the executor is told so.
+///
+/// Every answer is speculation off's.
+///
+/// **Mutations.** Hold a seat whatever the measured acceptance (`pays` false past the break-even): the newcomers never
+/// draft under the first row. Hold seats that drafted: the first two stop drafting under the second row. Never release
+/// at the break-even: the newcomers never draft under the second row.
+#[test]
+fn a_seat_past_the_break_even_drafts_once_the_measured_acceptance_pays() {
+    let scripts: Vec<Vec<u32>> = (0..4)
+        .map(|seat| script(seat, if seat < 2 { 32 } else { 40 }))
+        .collect();
+    let plain = breaking_even(&scripts, (None, 3), (4, 0), false);
+    for (points, pays) in [(&[(2_usize, 0.5_f64)][..], true), (&[(2, 1.5)][..], false)] {
+        let run = breaking_even(&scripts, (Some(points), 3), (2, 6), true);
+        assert_eq!(
+            run.run.0, plain.run.0,
+            "speculation changed an answer ({points:?})"
+        );
+        let (early, late) = run.opened.split_at(2);
+        let passes = &run.run.1;
+        // the passes after the newcomers joined, while the first two were live
+        let joined = passes
+            .iter()
+            .position(|pass| {
+                late.iter()
+                    .any(|slot| pass.iter().any(|&(at, _)| at == *slot))
+            })
+            .expect("the newcomers verified");
+        let beside: Vec<_> = passes[joined..]
+            .iter()
+            .take_while(|pass| {
+                early
+                    .iter()
+                    .any(|slot| pass.iter().any(|&(at, _)| at == *slot))
+            })
+            .cloned()
+            .collect();
+        let after: Vec<_> = passes[joined + beside.len()..].to_vec();
+        for slot in late {
+            assert_eq!(
+                drafted_in(&beside, *slot),
+                pays,
+                "newcomer {slot} beside the first two ({points:?}): {passes:?}"
+            );
+            assert!(
+                drafted_in(&after, *slot),
+                "newcomer {slot} never drafted after the first two ({points:?}): {passes:?}"
+            );
+        }
+        for slot in early {
+            assert!(
+                drafted_in(&beside, *slot),
+                "seat {slot}, measured, stopped drafting ({points:?}): {passes:?}"
+            );
+        }
+        let told_late = |resumed: bool| {
+            late.iter()
+                .filter(|slot| run.told.contains(&(**slot, resumed)))
+                .count()
+        };
+        if pays {
+            assert!(run.told.is_empty(), "{:?}", run.told);
+        } else {
+            assert_eq!(
+                (told_late(false), told_late(true)),
+                (2, 2),
+                "{:?}",
+                run.told
+            );
+            assert!(
+                early
+                    .iter()
+                    .all(|slot| !run.told.iter().any(|(at, _)| at == slot))
+            );
+        }
+    }
+}
+
+/// **At or below the drafter's break-even the gate drafts as it always did**: four requests over a drafter that breaks
+/// even at four seats run the same verify passes and answers as with no row at all, they do draft, and the executor is
+/// told nothing.
+///
+/// **Mutation.** Hold seats at the break-even (`live <= first` answering a need in `acceptance_beside`): no seat drafts
+/// and this fails.
+#[test]
+fn at_the_break_even_the_gate_drafts_as_before() {
+    let scripts: Vec<Vec<u32>> = (0..4).map(|seat| script(seat, 40)).collect();
+    let before = breaking_even(&scripts, (None, 99), (4, 0), true);
+    let row = breaking_even(&scripts, (Some(&[(4, 0.5), (8, 0.9)]), 99), (4, 0), true);
+    assert_eq!(row.run, before.run);
+    assert!(
+        (0..4).all(|slot| drafted_in(&row.run.1, slot)),
+        "{:?}",
+        row.run.1
+    );
+    assert!(row.told.is_empty(), "{:?}", row.told);
+    assert_eq!(row.counts.map(|counts| counts.gate_undrafted), Some(0));
+}
+
+/// **A load that falls to half is probed again at the next round of several seats, even where the round before it had
+/// no decode seat and no break-even row is set**: four requests finish, the load falls, and the gate is asked about a round
+/// of no seat (a new request still awaits its first token); the executor is then asked for the coordinated probe.
+///
+/// **Mutation.** Clear the pending probe on `seats.iter().all(..)` alone (an empty round and no row hold everything):
+/// the probe is lost and this fails.
+#[test]
+fn a_fallen_load_is_probed_after_a_round_of_no_decode_seat() {
+    use crate::ports::FlowRuntime;
+    let scripts: Vec<Vec<u32>> = (0..5).map(|seat| script(seat, 8)).collect();
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(scripts)
+        .not_rewinding()
+        .verifying()
+        .drafting_per_seat(vec![99; 5])
+        .pricing_rows(ROW_COST)
+        .pricing_rounds(0.2)
+        .cutting_rounds(1);
+    let mut world = speculating_world(steps, 5, 32, true);
+    let request =
+        || ServingRequest::generation(credential(), MODEL, vec![PromptTurn::of("user", "Witaj")]);
+    for _ in 0..4 {
+        world.seat(&request()).expect("a request is seated");
+    }
+    loop {
+        let turn = world.advance().expect("a round");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    world.serving.take_answers();
+    world.runtime.ask_a_probe_for_test();
+    world.runtime.gate_round(Some(&[]));
+    assert_eq!(world.steps.borrow().reprobes, 1, "the probe was lost");
+}

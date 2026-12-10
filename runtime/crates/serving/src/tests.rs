@@ -3048,6 +3048,12 @@ struct ScriptedSteps {
     stages_past: Option<usize>,
     /// Every `open_request`, as the seat and whether it may draft.
     opened: Vec<(u32, bool)>,
+    /// **Where the drafter's drafts stop paying** ([`Self::breaking_even`]), `None` by default.
+    break_even: Option<crate::concurrent::DraftBreakEven>,
+    /// Every `stop_drafting` (`false`) and `resume_drafting` (`true`), as the seat and which.
+    drafting_told: Vec<(u32, bool)>,
+    /// How many times the runtime asked for a coordinated probe ([`ModelStepExecutor::reprobe`]).
+    reprobes: u32,
     /// **Prompt chunks written while the card lacked their room** (the backend's own spill of the live seat inside a
     /// step, which the scripted backend only counts).
     live_spills: usize,
@@ -3585,6 +3591,9 @@ impl ScriptedSteps {
             shares: false,
             stages_past: None,
             opened: Vec::new(),
+            break_even: None,
+            drafting_told: Vec::new(),
+            reprobes: 0,
             misses_publications: false,
             snapshot_pages: None,
             snapshot_grid: PREFILL_CHUNK,
@@ -4220,6 +4229,12 @@ impl ScriptedSteps {
         self
     }
 
+    /// States where the drafter's drafts stop paying (`BackendRules::draft_break_even`).
+    const fn breaking_even(mut self, points: &'static [(usize, f64)]) -> Self {
+        self.break_even = Some(crate::concurrent::DraftBreakEven { points });
+        self
+    }
+
     /// One run's rows, the seat left waiting for its commit.
     fn verify_rows_of(
         &mut self,
@@ -4711,6 +4726,22 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
         self.opened.push((slot.get(), drafts));
         // nothing held for the seat's last request is handed to this one
         self.held_picks.retain(|held| held.0 != slot.get());
+    }
+
+    fn stop_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
+        self.drafting_told.push((slot.get(), false));
+    }
+
+    fn resume_drafting(&mut self, slot: tenta_executor::slot::RequestSlotId) {
+        self.drafting_told.push((slot.get(), true));
+    }
+
+    fn reprobe(&mut self) {
+        self.reprobes += 1;
+    }
+
+    fn draft_break_even(&self) -> Option<crate::concurrent::DraftBreakEven> {
+        self.break_even.filter(|_| self.drafter.is_some())
     }
 
     fn stands_ahead(&self, slot: tenta_executor::slot::RequestSlotId) -> bool {

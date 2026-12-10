@@ -311,7 +311,9 @@ pub const PREFILL_STARVATION_SLICES: usize = 3;
 
 /// **Mixed rounds** (TF-P02-128, ADR-0062 slice S2): the planner's ([`tenta_schedule::planner::MixedRounds`]),
 /// one of a backend's [`BackendRules`].
-pub use tenta_schedule::planner::{BackendRules, DRAFTER_VERIFY_TABLE, MixedRounds};
+pub use tenta_schedule::planner::{
+    BackendRules, DRAFTER_VERIFY_TABLE, DraftBreakEven, MixedRounds,
+};
 
 /// **What mixed rounds did** ([`ConcurrentServing::mixed_round_counts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -870,6 +870,43 @@ pub struct MixedRounds {
     pub pass_rows: usize,
 }
 
+/// **Where an attached drafter's drafts stop paying, by live seats** (2026-12-10, vLLM 0.34's batch-size schedule of
+/// speculative tokens, `num_speculative_tokens_per_batch_size`, whose entry for a batch size is a draft length and zero
+/// drafts nothing): a measured row of a backend, a drafter and a group of cards. Each point is `(seats, acceptance)`:
+/// at `seats` live seats a draft pays only where the seats' measured per-token acceptance is at least `acceptance`,
+/// and an acceptance past one is never met. Between and past the points the acceptance follows the straight line
+/// through the two nearest (a draft of one token pays where `a > fixed + row × live`, the gate's own price, a line in
+/// the live seats); a row of one point asks its acceptance at every load past it. The first point's seats are the
+/// break-even: at that many live seats or fewer the row says nothing and the gate decides as it always did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DraftBreakEven {
+    /// The points, ascending in seats.
+    pub points: &'static [(usize, f64)],
+}
+
+impl DraftBreakEven {
+    /// **The acceptance a draft needs beside `live` seats**, `None` at or below the break-even (the first point's
+    /// seats) and for a row of no point.
+    #[must_use]
+    pub fn acceptance_beside(&self, live: usize) -> Option<f64> {
+        let (&(first, alone), _) = self.points.split_first()?;
+        if live <= first {
+            return None;
+        }
+        // the pair whose span holds `live`, else the last pair
+        let Some(&[(from, low), (to, high)]) = self
+            .points
+            .windows(2)
+            .find(|pair| pair.get(1).is_some_and(|point| live <= point.0))
+            .or_else(|| self.points.windows(2).last())
+        else {
+            return Some(alone);
+        };
+        let span = to.saturating_sub(from).max(1) as f64;
+        Some(low + (high - low) * (live as f64 - from as f64) / span)
+    }
+}
+
 /// **A backend's row of pass-composition facts for one served model and plan** (ADR-0069 step 6, the design note's
 /// `BackendRules`, slice S6-1a, behaviour-neutral): what the host states per backend and no ABI word carries, built in
 /// one place (`tenta`'s `backend::pass_rules`) and read by the serving driver (`ConcurrentServing::set_rules`) and the
@@ -920,6 +957,10 @@ pub struct BackendRules {
     /// of 2026-12-10 on a prompt pass cut by its layers, [`cut_budget`]): set by the composition root for a backend
     /// whose engines cut a pass at a layer's end; elsewhere every pass runs whole, as before.
     pub prompt_cut: bool,
+    /// **Where the attached drafter's drafts stop paying** ([`DraftBreakEven`]): past its break-even a seat that has
+    /// not drafted starts undrafted and drafts once the measured acceptance pays at the live seats. `None` where no row
+    /// is measured: the gate decides as before.
+    pub draft_break_even: Option<DraftBreakEven>,
 }
 
 /// **The most chunks one prompt chunk run carries** (ABI 72; group 31's chunk bound).
@@ -1017,6 +1058,7 @@ impl BackendRules {
         chunk_run: false,
         decode_gap: None,
         prompt_cut: false,
+        draft_break_even: None,
     };
 }
 
@@ -1428,6 +1470,39 @@ mod tests {
         assert_eq!(rules.drafter_verify_rows, None);
         assert_eq!(rules.pass_cost, None);
         assert_eq!(super::DRAFTER_VERIFY_TABLE, 8);
+    }
+
+    /// **A drafter's break-even asks nothing at or below its first point and follows the line through its points past
+    /// it** ([`super::DraftBreakEven::acceptance_beside`]): between two points, and past the last along the last pair's
+    /// line; a row of one point asks its acceptance everywhere past it, a row of none asks nothing.
+    ///
+    /// **Mutations.** Ask at the break-even; hold the last point's acceptance past it.
+    #[test]
+    fn a_break_even_follows_the_line_through_its_points() {
+        let row = super::DraftBreakEven {
+            points: &[(8, 0.70), (12, 0.95)],
+        };
+        assert_eq!(row.acceptance_beside(1), None);
+        assert_eq!(row.acceptance_beside(8), None);
+        let near = |live: usize, want: f64| {
+            let got = row
+                .acceptance_beside(live)
+                .expect("asked past the break-even");
+            assert!((got - want).abs() < 1e-9, "{live}: {got} against {want}");
+        };
+        near(9, 0.7625);
+        near(12, 0.95);
+        near(16, 1.20);
+        let one = super::DraftBreakEven {
+            points: &[(4, 0.5)],
+        };
+        assert_eq!(one.acceptance_beside(4), None);
+        assert_eq!(one.acceptance_beside(32), Some(0.5));
+        assert_eq!(
+            super::DraftBreakEven { points: &[] }.acceptance_beside(32),
+            None
+        );
+        assert_eq!(BackendRules::UNBATCHED.draft_break_even, None);
     }
 
     /// **A prompt's remainder is its own chunks** (S6-1d): cut at its grid from where it stands, the last chunk the

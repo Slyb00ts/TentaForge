@@ -512,6 +512,7 @@ pub struct VerifyRoundSample {
     pub seconds: f64,
 }
 
+use tenta_schedule::planner::DraftBreakEven;
 use tenta_schedule::planner::{
     DraftReady, DraftedRun, VerifyBounds, VerifyCallRun, VerifyDeclined, VerifyTable, Word,
     plan_verify, plan_verify_lanes, round_draft_choice, verify_gate_inputs, verify_width,
@@ -2818,6 +2819,18 @@ pub trait ModelStepExecutor: fmt::Debug {
     /// opened, which only leaves it off the chain.
     fn stop_drafting(&mut self, _slot: RequestSlotId) {}
 
+    /// **Tells the executor that the request on `slot` drafts again** (the gate's break-even rule held it undrafted and
+    /// its measured acceptance now pays, or the load fell to the break-even, 2026-12-10): from here it is the request
+    /// that may draft that [`Self::open_request`] opened, so on a model whose seats cannot rewind it leaves the chained
+    /// greedy step. The default keeps the seat as it was, as [`Self::stop_drafting`]'s does.
+    fn resume_drafting(&mut self, _slot: RequestSlotId) {}
+
+    /// **Where the attached drafter's drafts stop paying** (`BackendRules::draft_break_even`, read by
+    /// [`ExecutorFlowRuntime::speculating`]), `None` with no drafter attached or no row measured.
+    fn draft_break_even(&self) -> Option<DraftBreakEven> {
+        None
+    }
+
     /// **Whether `slot`'s device state stands past what its request knows**: a chained greedy step
     /// of a seat that cannot rewind is in flight or adopted and not yet taken (ABI 44 group 41).
     /// Such a seat is described as resident at the step too when the step is its request's last
@@ -3578,6 +3591,8 @@ pub struct AdapterModelStepExecutor {
     whole_block_drafter: usize,
     /// The attached drafter's verify rows by live requests ([`ModelStepExecutor::set_pass_rules`]).
     drafter_verify_rows: Vec<usize>,
+    /// Where the attached drafter's drafts stop paying ([`ModelStepExecutor::set_pass_rules`]).
+    draft_break_even: Option<DraftBreakEven>,
     /// The card's verify round cost model for that drafter, the verify part of its stated row
     /// ([`ModelStepExecutor::set_pass_rules`], `BackendRules::pass_cost`).
     drafter_verify_cost: Option<PassCost>,
@@ -4157,6 +4172,7 @@ impl AdapterModelStepExecutor {
             drafter_attached: false,
             whole_block_drafter: 0,
             drafter_verify_rows: Vec::new(),
+            draft_break_even: None,
             drafter_verify_cost: None,
             mixed_feeds_drafter: false,
             timing_free_policy: false,
@@ -10263,6 +10279,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             .map_or_else(Vec::new, |rows| rows.to_vec());
         // the verify part of the card's stated row, the one figure (the coordinator's ruling after S6-1d)
         self.drafter_verify_cost = rules.pass_cost.and_then(|row| row.verify);
+        self.draft_break_even = rules.draft_break_even;
     }
 
     /// **[`VERIFY_ROUND_CALLS`] where the backend verifies** (TF-P02-026, 128 clients): a verify
@@ -10287,6 +10304,10 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
 
     fn drafter_verify_cost(&self) -> Option<PassCost> {
         self.drafter_verify_cost.filter(|_| self.drafter_attached)
+    }
+
+    fn draft_break_even(&self) -> Option<DraftBreakEven> {
+        self.draft_break_even.filter(|_| self.drafter_attached)
     }
 
     fn verify_round_calls(&self) -> usize {
@@ -12440,6 +12461,12 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         }
     }
 
+    fn resume_drafting(&mut self, slot: RequestSlotId) {
+        if let Some(plain) = self.plain_seats.get_mut(slot.get() as usize) {
+            *plain = false;
+        }
+    }
+
     fn take_ahead(&mut self, slot: RequestSlotId) -> Option<BatchedStep> {
         if self.rewinds {
             return None;
@@ -14366,6 +14393,9 @@ pub struct SpeculationCounts {
     /// **Loads the gate probed again because they fell** ([`load_fell`]): a request joined a load half the most live
     /// since the last re-probe, or less.
     pub gate_reprobes: u64,
+    /// **Seats the gate held undrafted past the drafter's break-even** ([`SpeculationTally::hold_past_break_even`]):
+    /// each time a seat that had not drafted was held in a round past it.
+    pub gate_undrafted: u64,
     /// Asks the drafter answered with no proposal (its context unknown for the seat, or the AMD ring pool dry:
     /// the seat has no ring). Those requests draft by prompt lookup.
     pub drafter_empty: u64,
@@ -14413,6 +14443,7 @@ impl SpeculationCounts {
                 .saturating_sub(earlier.gate_table_plain),
             gate_let_go: self.gate_let_go.saturating_sub(earlier.gate_let_go),
             gate_reprobes: self.gate_reprobes.saturating_sub(earlier.gate_reprobes),
+            gate_undrafted: self.gate_undrafted.saturating_sub(earlier.gate_undrafted),
             drafter_empty: self.drafter_empty.saturating_sub(earlier.drafter_empty),
             lanes: self.lanes,
             lane_limited_rounds: self
@@ -14553,6 +14584,14 @@ pub(crate) struct SpeculationTally {
     gate_let_go: std::cell::Cell<u64>,
     /// Loads probed again ([`SpeculationCounts::gate_reprobes`]).
     gate_reprobes: std::cell::Cell<u64>,
+    /// **Where the attached drafter's drafts stop paying** ([`ModelStepExecutor::draft_break_even`]), read when
+    /// speculation is turned on: `None` holds no seat ([`Self::hold_past_break_even`]).
+    break_even: std::cell::Cell<Option<DraftBreakEven>>,
+    /// **The seats held undrafted past the break-even** ([`Self::hold_past_break_even`]): they draft nothing, are
+    /// priced as drafting nothing and ride the chain until the measured acceptance pays or the load falls to it.
+    seats_undrafted: RefCell<std::collections::HashSet<RequestSlotId>>,
+    /// Seats held undrafted since the start ([`SpeculationCounts::gate_undrafted`]).
+    gate_undrafted: std::cell::Cell<u64>,
     /// **The seats the table road holds to a plain step in the round being gathered** ([`Self::table_cut`]),
     /// cleared with every new round.
     table_plain_now: RefCell<std::collections::HashSet<RequestSlotId>>,
@@ -14676,6 +14715,9 @@ impl LiveSeat {
         if let Ok(mut seats) = tally.seats_let_go.try_borrow_mut() {
             seats.remove(&slot);
         }
+        if let Ok(mut seats) = tally.seats_undrafted.try_borrow_mut() {
+            seats.remove(&slot);
+        }
         if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
             if speculates {
                 drafting.insert(slot);
@@ -14708,6 +14750,9 @@ impl Drop for LiveSeat {
         if let Ok(mut seats) = self.0.seats_let_go.try_borrow_mut() {
             seats.remove(&self.1);
         }
+        if let Ok(mut seats) = self.0.seats_undrafted.try_borrow_mut() {
+            seats.remove(&self.1);
+        }
         if let Ok(mut drafting) = self.0.drafting_seats.try_borrow_mut() {
             drafting.remove(&self.1);
         }
@@ -14738,6 +14783,7 @@ impl SpeculationTally {
             gate_table_plain: self.gate_table_plain.get(),
             gate_let_go: self.gate_let_go.get(),
             gate_reprobes: self.gate_reprobes.get(),
+            gate_undrafted: self.gate_undrafted.get(),
             lanes: self.lanes.get(),
             lane_limited_rounds: self.lane_limited.get(),
             lane_cuts: self.lane_cuts.get(),
@@ -15049,6 +15095,76 @@ impl SpeculationTally {
             .is_ok_and(|gone| gone.contains(&slot))
     }
 
+    /// **The break-even rule over a round of `seats`** (2026-12-10, vLLM 0.34's batch-size schedule,
+    /// `num_speculative_tokens_per_batch_size`: zero drafts past the batch size the operator measured): past the
+    /// attached drafter's break-even ([`DraftBreakEven`], at the live seats), a seat whose request may draft and has
+    /// not drafted yet (no verify of its own) starts undrafted, unless the measured acceptance it would be priced at
+    /// ([`Self::expected_rate`], with at least [`BREAK_EVEN_TRIALS`] decayed trials of its own and the pool's behind
+    /// it) pays at the live seats. A held seat drafts nothing, is priced as drafting nothing and is told to the
+    /// executor as one that does not draft, so a round of such seats rides the chain; it is released, and drafts
+    /// under the gate as before, once that acceptance pays or the load falls to the break-even. A seat that has drafted
+    /// is the gate's, as before, and so is every seat at or below the break-even. Returns the seats held this round
+    /// and the seats released.
+    ///
+    /// T = 0 texts cannot move (a draft never changes a greedy text); T > 0 under rejection sampling moves as any
+    /// change of who drafts does (the documented exception).
+    fn hold_past_break_even(
+        &self,
+        seats: &[RequestSlotId],
+    ) -> (Vec<RequestSlotId>, Vec<RequestSlotId>) {
+        let (mut held, mut released) = (Vec::new(), Vec::new());
+        let Some(row) = self.break_even.get() else {
+            return (held, released);
+        };
+        let live = self.live.get().max(seats.len());
+        let needed = row.acceptance_beside(live);
+        let (pooled_successes, pooled_failures) = self.pooled_acceptance.get();
+        let pooled_trials = pooled_successes + pooled_failures;
+        let pays = |slot: RequestSlotId| {
+            needed.is_none_or(|needed| {
+                self.own_trials(slot) + pooled_trials >= BREAK_EVEN_TRIALS
+                    && self.expected_rate(slot) >= needed
+            })
+        };
+        let (Ok(mut undrafted), Ok(mut drafting), Ok(gone)) = (
+            self.seats_undrafted.try_borrow_mut(),
+            self.drafting_seats.try_borrow_mut(),
+            self.seats_let_go.try_borrow(),
+        ) else {
+            return (held, released);
+        };
+        for &slot in seats {
+            if undrafted.contains(&slot) {
+                if pays(slot) {
+                    undrafted.remove(&slot);
+                    drafting.insert(slot);
+                    released.push(slot);
+                }
+                continue;
+            }
+            if gone.contains(&slot)
+                || !drafting.contains(&slot)
+                || self.own_trials(slot) > 0.0
+                || pays(slot)
+            {
+                continue;
+            }
+            drafting.remove(&slot);
+            undrafted.insert(slot);
+            held.push(slot);
+        }
+        self.gate_undrafted
+            .set(self.gate_undrafted.get().saturating_add(held.len() as u64));
+        (held, released)
+    }
+
+    /// **Whether `slot` is held undrafted past the break-even** ([`Self::hold_past_break_even`]).
+    fn undrafted(&self, slot: RequestSlotId) -> bool {
+        self.seats_undrafted
+            .try_borrow()
+            .is_ok_and(|held| held.contains(&slot))
+    }
+
     /// Whether the table road holds `slot` to a plain step in the round being gathered ([`Self::table_cut`]).
     fn table_plain(&self, slot: RequestSlotId) -> bool {
         self.table_plain_now
@@ -15251,6 +15367,12 @@ const TABLE_PROBE_ROUNDS: u32 = 16;
 /// of the gate's own rounds at uncalibrated prices (a chained round is not one, so at 32 clients on one R9700 32 of them
 /// were about 75 steps, and the drafter was fed for a third of a 256-token answer before it let the seats go).
 const SEAT_LET_GO_ROUNDS: u32 = 8;
+
+/// **The decayed trials a measured acceptance has behind it before it can release a seat past the break-even**
+/// ([`SpeculationTally::hold_past_break_even`]): a seat's own and the pool's verifies (each accepted token one, each
+/// rejection one). A fresh start has none, so its first load past the break-even drafts nothing until a load at or
+/// below it has measured the drafter; four, as the table road's [`TABLE_CUT_TRIALS`].
+const BREAK_EVEN_TRIALS: f64 = 4.0;
 
 /// **How fast a seat's proposal yield forgets with each allowed draft** ([`SpeculationTally::yield_of`]): ten asks
 /// outweigh what came before them, so a seat whose drafter gets its ring back is priced as drafting again within a
@@ -17488,6 +17610,10 @@ impl ExecutorBackend {
             }
             // **a seat the gate let go drafts nothing more** ([`SpeculationTally::note_budgets`]): no ask feeds its drafter
             if speculation.tally.let_go(self.slot) {
+                break 'draft Vec::new();
+            }
+            // **nor does a seat the break-even holds undrafted** ([`SpeculationTally::hold_past_break_even`])
+            if speculation.tally.undrafted(self.slot) {
                 break 'draft Vec::new();
             }
             // **a request alone drafts only while its verify rounds pay by time** (`crate::lone_gate`)
@@ -24261,16 +24387,17 @@ impl ExecutorFlowRuntime {
     /// Turns prompt-lookup speculation on or off. Off by default; see [`Self::speculation`].
     #[must_use]
     pub fn speculating(mut self, speculating: bool) -> Self {
-        let (calls, lanes, whole_block, verify_rows, verify_cost) = self
+        let (calls, lanes, whole_block, verify_rows, verify_cost, break_even) = self
             .executor
             .try_borrow()
-            .map_or((1, None, 0, Vec::new(), None), |executor| {
+            .map_or((1, None, 0, Vec::new(), None, None), |executor| {
                 (
                     executor.verify_round_calls(),
                     executor.verify_lanes(),
                     executor.whole_block_drafter(),
                     executor.drafter_verify_rows(),
                     executor.drafter_verify_cost(),
+                    executor.draft_break_even(),
                 )
             });
         self.speculation = speculating.then(|| {
@@ -24281,6 +24408,7 @@ impl ExecutorFlowRuntime {
             tally.verify_cost.set(verify_cost);
             tally.calls.set(calls);
             tally.lanes.set(lanes);
+            tally.break_even.set(break_even);
             Rc::new(tally)
         });
         self
@@ -24319,6 +24447,14 @@ impl ExecutorFlowRuntime {
             .ok()?
             .get(&request.get())
             .copied()
+    }
+
+    /// Marks the load as fallen, so the next gate asks the executor for a coordinated probe, for the gate's tests.
+    #[cfg(test)]
+    pub(crate) fn ask_a_probe_for_test(&self) {
+        if let Some(tally) = &self.speculation {
+            tally.reprobe_due.set(true);
+        }
     }
 
     /// What speculation did across every request this runtime opened, or `None` when it is off.
@@ -30760,6 +30896,22 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 plain.clear();
             }
         }
+        // **Past the drafter's break-even a seat that has not drafted starts undrafted** (2026-12-10,
+        // [`SpeculationTally::hold_past_break_even`]), decided before the lanes and the gate, which then price it as
+        // drafting nothing; the executor is told, so a round of such seats rides the chain.
+        if let Some(seats) = seats {
+            let (held, released) = tally.hold_past_break_even(seats);
+            if (!held.is_empty() || !released.is_empty())
+                && let Ok(mut executor) = self.executor.try_borrow_mut()
+            {
+                for slot in held {
+                    executor.stop_drafting(slot);
+                }
+                for slot in released {
+                    executor.resume_drafting(slot);
+                }
+            }
+        }
         // **At most the backend's verify lanes of the round's seats draft** (ADR-0050 amendment
         // of 2026-10-28), decided before the gate prices the round, so it prices the round the
         // lanes allow.
@@ -30975,7 +31127,17 @@ impl ExecutorFlowRuntime {
         tally: &SpeculationTally,
         seats: &[RequestSlotId],
     ) -> Option<Vec<(RequestSlotId, usize)>> {
-        // **the load fell** ([`load_fell`]): the executor probes the new load at its next round over several seats
+        // **the load fell** ([`load_fell`]): the executor probes the new load at its next round over several seats; a
+        // round whose every seat the break-even holds undrafted has nothing to probe, and the probe would only hold
+        // its steps off the chain ([`ROUND_PROBE_PLAIN_ROUNDS`] rounds); a round of no seat holds none, and a
+        // backend with no break-even row holds none
+        if tally.reprobe_due.get()
+            && tally.break_even.get().is_some()
+            && !seats.is_empty()
+            && seats.iter().all(|slot| tally.undrafted(*slot))
+        {
+            tally.reprobe_due.set(false);
+        }
         if tally.reprobe_due.get()
             && let Ok(mut executor) = self.executor.try_borrow_mut()
         {
@@ -31868,6 +32030,68 @@ mod adaptive_draft_tests {
         }
         assert!(tally.let_go(seats[1]));
         assert_eq!(tally.counts().gate_let_go, 2, "a seat let go twice");
+    }
+
+    /// **A seat held past the break-even is released once the measured acceptance pays at the live seats, and only
+    /// then** ([`super::SpeculationTally::hold_past_break_even`]): four seats past a break-even of two, which asks 0.8 at
+    /// four. Nothing measured holds them; a pooled acceptance of one over fewer than [`super::BREAK_EVEN_TRIALS`]
+    /// trials holds them; a measured 0.75 holds them; a measured 0.92 releases every one, which drafts and is priced as
+    /// drafting again; a seat that does not speculate is never held.
+    ///
+    /// **Mutations.** Release on an unmeasured pool (no trials bound); release below the row's acceptance.
+    #[test]
+    fn a_held_seat_is_released_once_the_measured_acceptance_pays() {
+        use tenta_executor::slot::RequestSlotId;
+        let tally = super::SpeculationTally::default();
+        tally.break_even.set(Some(super::DraftBreakEven {
+            points: &[(2, 0.6), (4, 0.8)],
+        }));
+        let seats: Vec<RequestSlotId> = (0..5).map(RequestSlotId::new).collect();
+        if let Ok(mut drafting) = tally.drafting_seats.try_borrow_mut() {
+            drafting.extend(seats[..4].iter().copied());
+        }
+        tally.live.set(4);
+        let held = |tally: &super::SpeculationTally| {
+            seats.iter().filter(|slot| tally.undrafted(**slot)).count()
+        };
+        let (now, released) = tally.hold_past_break_even(&seats[..4]);
+        assert_eq!((now.len(), released.len(), held(&tally)), (4, 0, 4));
+        assert!(
+            !tally.hold_past_break_even(&seats).0.contains(&seats[4]),
+            "a seat that does not speculate"
+        );
+        assert!(
+            tally
+                .draft_ready(&seats[..4])
+                .iter()
+                .all(|seat| !seat.speculates)
+        );
+        // another seat's verifies: every token accepted, but two trials
+        tally.note_acceptance(RequestSlotId::new(9), (2.0, 0.0), 2, 0.0);
+        assert!(
+            tally.hold_past_break_even(&seats[..4]).1.is_empty(),
+            "two trials released"
+        );
+        // 0.75 measured
+        tally.pooled_acceptance.set((3.0, 1.0));
+        assert!(
+            tally.hold_past_break_even(&seats[..4]).1.is_empty(),
+            "0.75 released at 0.8"
+        );
+        assert_eq!(held(&tally), 4);
+        tally.pooled_acceptance.set((11.0, 1.0));
+        let (now, released) = tally.hold_past_break_even(&seats[..4]);
+        assert_eq!(
+            (now.len(), released, held(&tally)),
+            (0, seats[..4].to_vec(), 0)
+        );
+        assert!(
+            tally
+                .draft_ready(&seats[..4])
+                .iter()
+                .all(|seat| seat.speculates)
+        );
+        assert_eq!(tally.counts().gate_undrafted, 4);
     }
 
     /// **A load that falls to half the most live since the last re-probe is probed again** ([`super::load_fell`]): a load
