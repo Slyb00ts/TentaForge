@@ -495,6 +495,13 @@ impl GgufDocument {
         self.data_offset
     }
 
+    /// **Whether this document is a release directory's** (`Self::of_release`: no header, `data_offset` zero) and not
+    /// a GGUF file's, whose tensor data always lies past its header. The release door alone writes keys a GGUF may not
+    /// declare (`tokenizer.chat_format`).
+    pub const fn is_release(&self) -> bool {
+        self.data_offset == 0
+    }
+
     pub const fn sha256(&self) -> [u8; 32] {
         self.sha256
     }

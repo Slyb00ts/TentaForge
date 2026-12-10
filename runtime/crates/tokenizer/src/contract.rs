@@ -141,6 +141,28 @@ pub struct TokenizerContract {
     pub chat_format: String,
 }
 
+/// **A GGUF file declares no chat format** (ADR-0051's amendment of 2026-12-10, ADR-0070): `tokenizer.chat_format` is
+/// written only by the release door for a release whose chat is a program, and a GGUF's chat is its own template. The key
+/// in a GGUF read is ignored, so such a file is served by its template or refused for lacking one, exactly as detection
+/// of its template sees it, and a file that carries both still loads.
+pub(crate) fn without_declared_format(metadata: &[MetadataEntry]) -> Vec<MetadataEntry> {
+    metadata
+        .iter()
+        .filter(|entry| entry.key != "tokenizer.chat_format")
+        .cloned()
+        .collect()
+}
+
+/// The metadata a document declares to the contract: a release directory's whole (`GgufDocument::is_release`), a GGUF
+/// file's without the release door's chat format.
+fn declared_by(document: &tenta_model_formats::GgufDocument) -> Vec<MetadataEntry> {
+    if document.is_release() {
+        document.metadata_entries().to_vec()
+    } else {
+        without_declared_format(document.metadata_entries())
+    }
+}
+
 impl TokenizerContract {
     pub fn from_gguf<S: TokenizerDocumentSource>(original: &mut TokenizerConstruction<S>) -> bool {
         if original.has_cause() {
@@ -157,7 +179,7 @@ impl TokenizerContract {
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Self::from_metadata(
                 &mut original.contract,
-                document.metadata_entries(),
+                &declared_by(document),
                 document.sha256(),
             )
         }));
@@ -790,6 +812,54 @@ mod tests {
         assert_eq!(
             original.refusal.as_ref(),
             Some(&TokenizerError::MissingKey("tokenizer.chat_template"))
+        );
+    }
+
+    /// **A GGUF's `tokenizer.chat_format` is ignored** (ADR-0051 amendment of 2026-12-10): a file that carries both a
+    /// template and the key loads as it did before, by its template, and a file with the key and no template is
+    /// refused for the missing template; only a release directory's document (`GgufDocument::is_release`) keeps the key.
+    #[test]
+    fn a_gguf_read_ignores_a_declared_chat_format() {
+        let format = entry(
+            "tokenizer.chat_format",
+            ValueType::String,
+            MetadataValue::String("qwen4-chat".to_owned()),
+        );
+        let mut both = base(Vocabulary::ByteLevel);
+        both.push(format.clone());
+        let mut original = ContractConstruction::prepare();
+        assert!(TokenizerContract::from_metadata(
+            &mut original,
+            &without_declared_format(&both),
+            [7; 32],
+        ));
+        let contract = original.completed.as_ref().expect("a contract");
+        assert_eq!(contract.chat_format, "");
+        assert_eq!(contract.chat_template, "template");
+
+        let mut format_only = base(Vocabulary::ByteLevel);
+        format_only.retain(|entry| entry.key != "tokenizer.chat_template");
+        format_only.push(format);
+        let mut original = ContractConstruction::prepare();
+        assert!(!TokenizerContract::from_metadata(
+            &mut original,
+            &without_declared_format(&format_only),
+            [7; 32],
+        ));
+        assert_eq!(
+            original.refusal.as_ref(),
+            Some(&TokenizerError::MissingKey("tokenizer.chat_template"))
+        );
+        // the release door's read keeps the key
+        let mut original = ContractConstruction::prepare();
+        assert!(TokenizerContract::from_metadata(
+            &mut original,
+            &format_only,
+            [7; 32],
+        ));
+        assert_eq!(
+            original.completed.as_ref().expect("a contract").chat_format,
+            "qwen4-chat"
         );
     }
 

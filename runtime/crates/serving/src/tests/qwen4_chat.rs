@@ -4,7 +4,7 @@
 //! by `AutoTokenizer.from_pretrained(.., trust_remote_code=True)`. The conversations: one user turn; a system, user,
 //! assistant (its outer whitespace stripped) and user; thinking off; efforts `low` and `xhigh` (the second without a
 //! generation prompt); control-token spellings in a system and a user turn; two tools, a call with its result and an
-//! answer; a tool beside a system turn with two calls (a nested argument) and two results ending in text the flat
+//! answer; two calls answered by two results ending in `}` and a user turn; a call after text, a result ending in `}` and a second call; a tool beside a system turn with two calls (a nested argument) and two results ending in text the flat
 //! string would join (`flat_differs`: re-encoding the rendered text gives other ids).
 //!
 //! The text is held here on every host; the ids by the ignored test, which reads the release's `tiktoken.model`.
@@ -182,7 +182,15 @@ fn render(template: &ModelDeclaredTemplate, conversation: &Conversation) -> Prom
 fn qwen4s_format_renders_the_encoders_text() {
     let template = template();
     let conversations = conversations();
-    assert_eq!(conversations.len(), 8);
+    assert_eq!(conversations.len(), 10);
+    // the tool turns: calls with string and integer arguments, results ending in `}` before a turn's newline
+    let calling = conversations
+        .iter()
+        .filter(|conversation| {
+            conversation.name.starts_with("tool") && conversation.text.contains("<tool_call>")
+        })
+        .count();
+    assert_eq!(calling, 4);
     for conversation in &conversations {
         let prompt = render(&template, conversation);
         assert_eq!(prompt.as_str(), conversation.text, "{}", conversation.name);
