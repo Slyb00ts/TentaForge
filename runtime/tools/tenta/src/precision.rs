@@ -1327,6 +1327,8 @@ pub(crate) fn effective_of(plan: &[Role]) -> Effective {
 pub(crate) struct ServedMixedPlan {
     pub(crate) exact_compute: bool,
     pub(crate) kv_cache: &'static str,
+    /// The widest prompt word the backend took (`prompt-pass` `parameters[2]` of its effective plan), zero for none.
+    pub(crate) offered_word: usize,
 }
 
 #[must_use]
@@ -1335,6 +1337,7 @@ pub(crate) fn served_mixed_plan(plan: Option<&[Role]>) -> ServedMixedPlan {
         ServedMixedPlan {
             exact_compute: true,
             kv_cache: "f16",
+            offered_word: 0,
         },
         |plan| {
             let effective = effective_of(plan);
@@ -1343,6 +1346,10 @@ pub(crate) fn served_mixed_plan(plan: Option<&[Role]>) -> ServedMixedPlan {
                     && effective.decode.0 == "exact"
                     && effective.decode_activation != "q8",
                 kv_cache: effective.kv_cache,
+                offered_word: plan
+                    .iter()
+                    .find(|entry| entry.role == role::PROMPT_PASS)
+                    .map_or(0, |entry| entry.parameters[2] as usize),
             }
         },
     )

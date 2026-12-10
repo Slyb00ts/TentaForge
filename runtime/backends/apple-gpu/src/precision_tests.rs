@@ -893,3 +893,62 @@ fn the_stream_programs_prompt_roads_are_named_in_the_plan() {
         "--prompt-precision exact: the f32 road, answered native"
     );
 }
+
+/// **The widest word a seat is offered** (`prompt-pass` `parameters[2]`, ADR-0050 amendment of 2026-12-08): zero names
+/// none; a word of the Stream program's table (`STREAM_WIDE_PASS_WORDS`) is kept and echoed in the answer and the
+/// effective plan, which the host admits; any other word is refused by name, preferred or required.
+#[test]
+fn a_seats_offered_prompt_word_is_one_of_the_stream_programs_words() {
+    use crate::precision::resolve_plan;
+    use crate::stream_program::STREAM_WIDE_PASS_WORDS;
+    use tenta_device::plugin::GroupFunction;
+    use tenta_device::plugin::repr::{
+        PrecisionRoleRepr as Role, admit_effective_plan, admit_precision_answer,
+        admit_precision_plan, precision_role as role,
+    };
+    let hybrid = crate::plugin_tests::qwen35_shape(24, 1_024, 3_584, 8, 2, 16);
+    let ask = |requirement: u32, offered: u64| {
+        [Role::request(
+            role::PROMPT_PASS,
+            requirement,
+            Role::NATIVE,
+            [512, 0, offered, 0],
+        )]
+    };
+    let none = resolve_plan(&ask(Role::PREFERRED, 0), Some(&hybrid)).expect("no word offered");
+    assert_eq!(none.offered, None);
+    for word in STREAM_WIDE_PASS_WORDS {
+        let plan = ask(Role::PREFERRED, word);
+        admit_precision_plan(&plan, GroupFunction::SetPrecisionPlan).expect("the host's plan");
+        let planned = resolve_plan(&plan, Some(&hybrid)).expect("an offered word");
+        assert_eq!(planned.offered, Some(word));
+        assert_eq!(planned.pass, Some(512));
+        assert_eq!(
+            (planned.answers[0].parameters, planned.answers[0].reason),
+            ([512, 0, word, 0], Role::REASON_HONOURED)
+        );
+        admit_precision_answer(&plan, &planned.answers, GroupFunction::SetPrecisionPlan)
+            .expect("an answer the host admits");
+        let effective = planned.effective(512, crate::precision::PromptProduct::Native);
+        admit_effective_plan(&effective, GroupFunction::GetPrecisionPlan)
+            .expect("an effective plan");
+        let entry = effective
+            .iter()
+            .find(|entry| entry.role == role::PROMPT_PASS)
+            .expect("the prompt pass");
+        assert_eq!(
+            entry.parameters,
+            [512, crate::placement::METAL_REUSE_GRID, word, 0]
+        );
+    }
+    for word in [256, 512, 1_024, 3_072, 16_384] {
+        for requirement in [Role::PREFERRED, Role::REQUIRED] {
+            let refused = resolve_plan(&ask(requirement, word), Some(&hybrid))
+                .expect_err("a word the program does not run");
+            assert!(
+                refused.contains("widest word"),
+                "the refusal names the word: {refused}"
+            );
+        }
+    }
+}

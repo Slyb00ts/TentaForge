@@ -698,13 +698,13 @@ impl HybridEngine {
         let mut scratch = self.take_append_buffers(device, kept, &needs)?;
         scratch[0].as_bytes_mut()[..table.len()].copy_from_slice(&table);
         scratch[1].as_bytes_mut()[..targets.len()].copy_from_slice(&targets);
-        let rows_mode = std::mem::replace(&mut self.rows_mode, true);
+        let rows_mode = self.rows_mode.replace(true);
         self.fresh_product_group();
         let state = self.dspine.as_mut().ok_or(AppleRefusal::OutOfRange)?;
         let mut set = match state.take_rings() {
             Ok(set) => set,
             Err(refusal) => {
-                self.rows_mode = rows_mode;
+                self.rows_mode.set(rows_mode);
                 self.give_back_append(scratch);
                 return Err(refusal);
             }
@@ -816,7 +816,7 @@ impl HybridEngine {
             batch.finish()?;
             Ok(())
         })();
-        self.rows_mode = rows_mode;
+        self.rows_mode.set(rows_mode);
         // The append's buffers back to the state, past the capture; then the rings.
         let scratch = set.split_off(slot(POSITIONS));
         *captured = set.pop();
@@ -1046,7 +1046,7 @@ impl HybridEngine {
                 "the DSpine ring cannot hold the block".to_owned(),
             ));
         };
-        let rows_mode = std::mem::replace(&mut self.rows_mode, true);
+        let rows_mode = self.rows_mode.replace(true);
         self.fresh_product_group();
         let ring_slots = set.len();
         set.extend(work);
@@ -1359,7 +1359,7 @@ impl HybridEngine {
             }
             Ok(batch.finish()?.gpu_seconds)
         })();
-        self.rows_mode = rows_mode;
+        self.rows_mode.set(rows_mode);
         if let Some(state) = self.dspine.as_mut() {
             state.return_set(set);
             state.raw_role = raw_role;

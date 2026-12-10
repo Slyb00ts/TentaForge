@@ -581,6 +581,30 @@ pub(crate) mod pass_role {
     pub(crate) const ROLES: usize = 52;
 }
 
+/// **The wide prompt words the Stream program runs** (`prompt-pass` `parameters[2]`, the widest word a seat is offered,
+/// ADR-0050 amendment of 2026-12-08), widest first: a load offered one cuts its pass scratch at it (a fixed part of the
+/// working set, the coordinator's ruling of 2026-12-10), runs a lone prompt's joined chunk run in passes of it, and packs
+/// several seats' prompt chunks into one pass of at most it. Every row of such a pass is the bits of its seat's own
+/// 512-row passes (`stream_engine_tests::qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`).
+pub const STREAM_WIDE_PASS_WORDS: [u64; 3] = [8_192, 4_096, 2_048];
+
+/// **What a packed prompt pass of several seats carries** (`hybrid::HybridEngine::step_prompts`): at most `rows` rows
+/// and `runs` runs, each a prompt chunk of `least` to `most` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PromptPacking {
+    pub(crate) rows: usize,
+    pub(crate) runs: usize,
+    pub(crate) least: usize,
+    pub(crate) most: usize,
+}
+
+impl PromptPacking {
+    /// Whether a prompt chunk of `tokens` tokens is packed.
+    pub(crate) const fn takes(self, tokens: usize) -> bool {
+        tokens >= self.least && tokens <= self.most
+    }
+}
+
 /// **What one pass asks of the program's scratch**: its rows, the rows it answers, and its runs' QSA score and mask
 /// rows (each run's rows at its own strides, which grow with the run's last position).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

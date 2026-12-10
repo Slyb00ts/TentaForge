@@ -572,3 +572,74 @@ fn a_held_cut_goes_on_when_its_decoders_have_ended() {
         written.len()
     );
 }
+
+/// Two prompts packed on a driver whose calls carry up to 512 rows (four 128-token chunks), each chunk 150 us a token;
+/// with `decoder` a decoding seat is seated first and steps beside them throughout. Answers every packed call's seats.
+fn packed_beside(decoder: bool) -> Vec<Vec<u32>> {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![0; 600], vec![1, 0, 1, 0], vec![0, 1, 0, 1]])
+        .pausing_prefill_per_token(Duration::from_micros(150))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill();
+    let mut world = ConcurrentWorld::over(steps).expect("a three-seat world");
+    world.serving.set_prefill_slice(Duration::from_millis(240));
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(250)),
+        prefill_call_rows: 512,
+        ..BackendRules::UNBATCHED
+    });
+    if decoder {
+        world
+            .seat(&generation().overriding(ConfigKey::MaxTokens, 32))
+            .expect("the decoding request, seat 0");
+        for _ in 0..8 {
+            world.advance().expect("seat 0 steps");
+        }
+    }
+    let calls_from = world.steps.borrow().prefill_calls.len();
+    for seat in 0..2 {
+        world
+            .seat(&prompt_of(60))
+            .unwrap_or_else(|_| panic!("prompt {seat}"));
+    }
+    for _ in 0..100_000 {
+        let turn = world.advance().expect("a turn");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    if decoder {
+        assert_eq!(
+            steps.order.iter().filter(|step| step.0 == 0).count(),
+            32,
+            "the decoder outlived both prompts"
+        );
+    }
+    steps.prefill_calls[calls_from..]
+        .iter()
+        .map(|call| call.iter().map(|chunk| chunk.0).collect())
+        .collect()
+}
+
+/// **While a decoder waits a packed call carries what the cut budget writes, and with none it packs** (the coordinator's
+/// rule of 2026-12-10, `tenta_schedule::planner::packed_rows_while_decoders_wait`): two 360-token prompts on a driver
+/// whose calls carry up to 512 rows. Alone they share calls; beside a decoder (2 ms rounds, so the 24 ms floor's budget,
+/// 160 rows at 150 us a token) every call is one 128-token chunk, so no call holds the decoder past a cut pass's time.
+///
+/// **Mutation caught.** Packing at the backend's call rows while decoders wait puts both prompts' chunks in one call.
+#[test]
+fn a_packed_call_beside_a_decoder_carries_one_chunk_and_alone_packs() {
+    let alone = packed_beside(false);
+    assert!(
+        alone.iter().any(|call| call.len() > 1),
+        "alone, the two prompts share a call: {alone:?}"
+    );
+    let beside = packed_beside(true);
+    assert!(!beside.is_empty(), "the prompts were written");
+    assert!(
+        beside.iter().all(|call| call.len() == 1),
+        "beside a decoder every call is one chunk: {beside:?}"
+    );
+}

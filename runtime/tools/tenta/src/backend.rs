@@ -2517,7 +2517,12 @@ pub(crate) fn pass_rules(
         facts,
         DeviceFigures {
             pass_rows: engine_pass_rows(backend, shape, cards),
-            prefill_call_rows: packed_prefill_rows(backend, seats_rewind, shape, cards),
+            // the Apple GPU packs prompt chunks up to the word it took ([`apple_wide_pass_word`]); NVIDIA's ring words ride
+            // the same parameter (ABI 77) and pack nothing (the review of the packing series, its High)
+            prefill_call_rows: match (backend, facts.plan.offered_word) {
+                (Backend::AppleGpu, word) if word > 0 => word,
+                _ => packed_prefill_rows(backend, seats_rewind, shape, cards),
+            },
             pass_rule: packed_prefill_rule(backend, seats_rewind, shape, cards),
             compute_capability: nvidia_compute_capability(),
         },
@@ -2889,6 +2894,49 @@ pub(crate) fn apple_tested_pass(
     let _ = (backend, classes);
     None
 }
+
+/// **The widest prompt word an Apple GPU process offers a seat of a class whose wide and packed passes are shown not to
+/// change a bit** (`prompt-pass` `parameters[2]`, ADR-0050 amendment of 2026-12-08; the coordinator's series of
+/// 2026-12-10): the Stream program's scratch is cut at the word, a lone prompt's chunk run is walked in passes of it and
+/// several waiting seats' prompt chunks are packed into one pass of up to it, each row the bits of its seat's own
+/// 512-row passes (`stream_engine_tests::qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass` and
+/// `qwen4_35b_a3b_packed_prompt_rows_are_each_seats_own`). One model on one card under the 512-row pass only: the packed
+/// call's rows are the Apple GPU's echo of the word ([`crate::precision::ServedMixedPlan::offered_word`]), so an Apple
+/// engine that does not take it packs nothing, and another backend's word in the same parameter (NVIDIA's ring words)
+/// packs nothing either.
+pub(crate) fn apple_wide_pass_word(
+    backend: Backend,
+    one_card: bool,
+    classes: &[tenta_serving::ModelClass],
+    pass: usize,
+) -> Option<usize> {
+    #[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+    if matches!(backend, Backend::AppleGpu)
+        && one_card
+        && pass == APPLE_WIDE_PASS
+        && let [class] = classes
+    {
+        return APPLE_WIDE_PASS_WORDS
+            .iter()
+            .find(|(layout, _)| *layout == class.layout)
+            .map(|(_, word)| *word);
+    }
+    let _ = (backend, one_card, classes, pass);
+    None
+}
+
+/// **The layouts [`apple_wide_pass_word`] offers a word, and the word**: 2,048 rows, the narrowest of the Stream
+/// program's words (`tenta_backend_apple_gpu::capability::STREAM_WIDE_PASS_WORDS`): its scratch is 1.46 GB at a 13K
+/// window against 5.35 GB at 8,192, and a lone 12,500-token prompt measured no faster wider (diagnostic, the device
+/// test's timing: 4.79 s in passes of 512, 4.54 s at 2,048, 4.66 s at 4,096, 4.81 s at 8,192).
+#[cfg(all(feature = "apple-gpu", target_os = "macos", target_arch = "aarch64"))]
+const APPLE_WIDE_PASS_WORDS: &[([u8; 32], usize)] = &[
+    // Qwen4-35B-A3B, the MLX release `oQ4e-mtp` on the Stream program
+    (
+        layout("7718c3496ae14456a78ccf59b42641c28a38b437cb29f31ecb9ad7782564af55"),
+        2_048,
+    ),
+];
 
 /// **The exact prompt pass of Gemma 4's program on one NVIDIA card** (printed `pass_rule=gemma4-wide-pass`): the
 /// backend's longest pass (1,024 rows) for a model of Gemma 4's text family, served on one card
@@ -7491,6 +7539,7 @@ mod pass_rules_tests {
     const EXACT: crate::precision::ServedMixedPlan = crate::precision::ServedMixedPlan {
         exact_compute: true,
         kv_cache: "f16",
+        offered_word: 0,
     };
 
     /// A hybrid model on one card with nothing attached, its drafter table `drafter_table`.
@@ -7845,6 +7894,7 @@ mod pass_rules_tests {
                 plan: crate::precision::ServedMixedPlan {
                     exact_compute: false,
                     kv_cache: "f16",
+                    offered_word: 0,
                 },
                 ..hybrid(&shape, DrafterTable::None)
             },

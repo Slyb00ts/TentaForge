@@ -545,7 +545,9 @@ impl NgramSideRows {
     /// What either refuses.
     pub fn stage(&mut self, keys: &[SideRowKey]) -> Result<StagedRows, SideRowRefusal> {
         let planned = self.plan(keys)?;
-        // the rows of a stage seen lately: byte for byte what the table answers, read from it once
+        // the rows of a stage seen lately: byte for byte what the table answers, read from it once; a read ahead stays (a
+        // cut chunk staged again is followed by the next chunk it is for), and one for keys no stage asks is stopped by
+        // the next `read`
         if let Some(seen) = self
             .recent
             .iter()

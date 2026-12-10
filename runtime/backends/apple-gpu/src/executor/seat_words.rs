@@ -72,6 +72,19 @@ fn deliver(
     pass: crate::platform::PassAnswers,
     vocabulary: usize,
 ) -> AppleResult<()> {
+    deliver_to(
+        &mut answers.iter_mut().collect::<Vec<_>>(),
+        pass,
+        vocabulary,
+    )
+}
+
+/// [`deliver`] to entries wherever they stand (a packed prompt pass's deciding chunks, in call order).
+fn deliver_to(
+    answers: &mut [&mut SeatAnswer<'_>],
+    pass: crate::platform::PassAnswers,
+    vocabulary: usize,
+) -> AppleResult<()> {
     let width = AppleRefusal::MalformedStepPayload("output row width");
     #[cfg(test)]
     crate::platform::note_read_bytes(pass.read_bytes);
@@ -89,8 +102,8 @@ fn deliver(
     let mut rows = rows.chunks_exact(vocabulary);
     let mut picks = picks.into_iter();
     let mut samples = samples.into_iter();
-    for answer in answers {
-        match answer {
+    for answer in answers.iter_mut() {
+        match &mut **answer {
             SeatAnswer::Row(row) => {
                 row.copy_from_slice(rows.next().ok_or(AppleRefusal::OutOfRange)?)
             }
@@ -101,6 +114,37 @@ fn deliver(
         }
     }
     Ok(())
+}
+
+/// **The packed groups of a batched prefill's chunks** (`executor`'s `prefill_answers`): every chunk not a decode row,
+/// carrying no image rows (`imaged`) and of the packing's lengths, grouped in call order into passes of at most
+/// `packing.rows` rows and `packing.runs` runs; a group of one is no group (its chunk runs alone).
+pub(crate) fn packed_groups(
+    chunks: &[PlannedChunk],
+    imaged: &[bool],
+    packing: crate::stream_program::PromptPacking,
+) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut open_rows = 0_usize;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let length = chunk.tokens.len();
+        if chunk.decode_row
+            || imaged.get(index).is_none_or(|imaged| *imaged)
+            || !packing.takes(length)
+        {
+            continue;
+        }
+        if open_rows + length > packing.rows || open.len() == packing.runs {
+            groups.push(std::mem::take(&mut open));
+            open_rows = 0;
+        }
+        open.push(index);
+        open_rows += length;
+    }
+    groups.push(open);
+    groups.retain(|group| group.len() > 1);
+    groups
 }
 
 /// The answers of a plain rows word: every destination a row.
@@ -1258,7 +1302,13 @@ impl AppleBackend {
             }
             _ => None,
         };
-        self.prefill_answers(executable, seat, chunks, &mut row_answers(rows), cut)
+        self.prefill_answers(
+            executable,
+            seat,
+            chunks,
+            &mut row_answers(rows),
+            (cut, false),
+        )
     }
 
     /// **One seat's consecutive prompt chunks in one word** (ABI 72 group 48 `PromptChunkRun`, the ADR-0013 amendment
@@ -1307,7 +1357,7 @@ impl AppleBackend {
                 seat,
                 std::slice::from_ref(&joined),
                 &mut row_answers(rows),
-                None,
+                (None, true),
             ) {
                 Ok(_) => (chunks.len() as u64, Ok(())),
                 Err(failure) => (0, Err(failure)),
@@ -1328,10 +1378,10 @@ impl AppleBackend {
                     seat,
                     one,
                     &mut row_answers(std::slice::from_mut(row)),
-                    None,
+                    (None, false),
                 )
             } else {
-                self.prefill_answers(executable, seat, one, &mut [], None)
+                self.prefill_answers(executable, seat, one, &mut [], (None, false))
             };
             if let Err(failure) = answer {
                 return (written as u64, Err(failure));
@@ -1398,16 +1448,24 @@ impl AppleBackend {
         }
         let mut answers =
             greedy_answers(&deciding, rows, picks).map_err(PrefillRowsFailure::Refused)?;
-        self.prefill_answers(executable, seat, chunks, &mut answers, None)
+        self.prefill_answers(executable, seat, chunks, &mut answers, (None, false))
     }
 
+    /// **The chunks of a batched prefill run on the engine**, their answers delivered in call order. `cut` is a lone
+    /// prompt chunk's ABI 80 budget; `joined` marks a lone prompt's joined chunk run ([`Self::prefill_chunk_run`]),
+    /// which the Stream program runs in its wide passes where it runs them (`step_wide`).
+    ///
+    /// **Several seats' prompt chunks are packed into one pass** where the engine packs them (the Stream program's
+    /// `prompt_packing`): every chunk not a decode row, carrying no image rows, of the packing's lengths, grouped in call
+    /// order into passes of at most its rows and runs (a group of one runs alone); each row is the bits of its chunk's
+    /// own pass. Every other chunk runs alone, as before.
     fn prefill_answers(
         &mut self,
         executable: ExecutableHandle,
         seat: &SeatContextRepr,
         chunks: &[PlannedChunk],
         rows: &mut [SeatAnswer<'_>],
-        cut: Option<std::time::Duration>,
+        (cut, joined): (Option<std::time::Duration>, bool),
     ) -> Result<u64, PrefillRowsFailure> {
         let refused = PrefillRowsFailure::Refused;
         let model = self
@@ -1532,29 +1590,100 @@ impl AppleBackend {
                 "the engine was released inside this call",
             ))
             .map_err(refused)?;
-        let mut destinations = rows.iter_mut();
+        // each chunk's destination, in call order (a chunk that decides nothing has none)
+        let mut given = rows.iter_mut();
+        let mut destinations: Vec<Option<&mut SeatAnswer<'_>>> = chunks
+            .iter()
+            .map(|chunk| if chunk.decides { given.next() } else { None })
+            .collect();
+        // **the packed groups**, decided before any seat moves: a lone call (a cut, a joined run) packs nothing
+        let packing = engine
+            .engine
+            .prompt_packing()
+            .filter(|_| cut.is_none() && !joined && chunks.len() > 1);
+        let groups = packing.map_or_else(Vec::new, |packing| {
+            let imaged: Vec<bool> = images.iter().map(Option::is_some).collect();
+            packed_groups(chunks, &imaged, packing)
+        });
+        let mut group_of: Vec<Option<usize>> = vec![None; chunks.len()];
+        for (at, group) in groups.iter().enumerate() {
+            for index in group {
+                group_of[*index] = Some(at);
+            }
+        }
         // **a first chunk refused for room moved nothing** (an engine's ordinary `BUSY`: a claim the block table could
         // not give, a budget short): the word is that `BUSY`, the host's pool wait, not a partial batch
         let mut moved = false;
+        let failed = |moved: bool, refusal: AppleRefusal| {
+            if !moved
+                && refusal.refusal_class() == tenta_device::plugin::refusal::RefusalClass::Busy
+            {
+                PrefillRowsFailure::Refused(refusal)
+            } else {
+                PrefillRowsFailure::Partial(refusal)
+            }
+        };
         for (
-            PlannedChunk {
-                slot: chunk_slot,
-                decides,
-                decode_row,
-                first,
-                tokens,
-                prompt_end,
-            },
-            image,
-        ) in chunks.iter().zip(&images)
+            at,
+            (
+                PlannedChunk {
+                    slot: chunk_slot,
+                    decides,
+                    decode_row,
+                    first,
+                    tokens,
+                    prompt_end,
+                },
+                image,
+            ),
+        ) in chunks.iter().zip(&images).enumerate()
         {
+            // **a packed group runs at its first chunk**, one pass of its chunks marked a prompt's, its deciding chunks
+            // answered in call order
+            if let Some(group) = group_of[at] {
+                let members = &groups[group];
+                if members.first() != Some(&at) {
+                    continue;
+                }
+                let mut runs: Vec<(usize, usize, &[u32], crate::platform::Pick)> =
+                    Vec::with_capacity(members.len());
+                for member in members {
+                    let chunk = &chunks[*member];
+                    let pick = match destinations[*member].as_deref() {
+                        Some(SeatAnswer::Pick(_)) => crate::platform::Pick::Greedy,
+                        Some(_) => crate::platform::Pick::Logits,
+                        None => crate::platform::Pick::Nothing,
+                    };
+                    runs.push((
+                        slot(chunk.slot).map_err(PrefillRowsFailure::Partial)?,
+                        usize::try_from(chunk.first)
+                            .map_err(|_| PrefillRowsFailure::Partial(AppleRefusal::OutOfRange))?,
+                        &chunk.tokens,
+                        pick,
+                    ));
+                }
+                engine.engine.set_prompt_rows(true);
+                let answers = engine
+                    .engine
+                    .step_prompts(&device_record.device, arena, &runs);
+                engine.engine.set_prompt_rows(false);
+                let answers = answers.map_err(|refusal| failed(moved, refusal))?;
+                moved = true;
+                let mut targets: Vec<&mut SeatAnswer<'_>> = members
+                    .iter()
+                    .filter_map(|member| destinations[*member].take())
+                    .collect();
+                deliver_to(&mut targets, answers, vocabulary)
+                    .map_err(PrefillRowsFailure::Partial)?;
+                continue;
+            }
             let first = usize::try_from(*first)
                 .map_err(|_| PrefillRowsFailure::Refused(AppleRefusal::OutOfRange))?;
             let index = slot(*chunk_slot).map_err(PrefillRowsFailure::Partial)?;
             let destination = if *decides {
                 Some(
-                    destinations
-                        .next()
+                    destinations[at]
+                        .take()
                         .ok_or(PrefillRowsFailure::Partial(AppleRefusal::OutOfRange))?,
                 )
             } else {
@@ -1592,6 +1721,24 @@ impl AppleBackend {
                     },
                     pick,
                 ),
+                // **a lone prompt's joined chunk run in the Stream program's wide passes**, where it runs them
+                None if joined
+                    && !*decode_row
+                    && engine
+                        .engine
+                        .wide_pass_rows()
+                        .is_some_and(|wide| wide > pass) =>
+                {
+                    engine.engine.step_wide(
+                        &device_record.device,
+                        arena,
+                        index,
+                        first,
+                        tokens,
+                        pass,
+                        pick,
+                    )
+                }
                 None => engine.engine.step_from(
                     &device_record.device,
                     arena,
@@ -1604,15 +1751,7 @@ impl AppleBackend {
             };
             engine.engine.set_prompt_rows(false);
             engine.engine.set_prompt_cut(None);
-            let answers = answers.map_err(|refusal| {
-                if !moved
-                    && refusal.refusal_class() == tenta_device::plugin::refusal::RefusalClass::Busy
-                {
-                    PrefillRowsFailure::Refused(refusal)
-                } else {
-                    PrefillRowsFailure::Partial(refusal)
-                }
-            })?;
+            let answers = answers.map_err(|refusal| failed(moved, refusal))?;
             moved = true;
             if let Some(destination) = destination {
                 deliver(std::slice::from_mut(destination), answers, vocabulary)
@@ -2191,5 +2330,51 @@ mod tests {
                 observed: 6
             })
         ));
+    }
+
+    /// **A batched prefill's chunks pack in call order** (`packed_groups`): a decode row, a chunk with image rows and a
+    /// chunk outside the packing's lengths run alone; the rest fill groups of at most the packing's rows and runs, and
+    /// a group of one is no group.
+    ///
+    /// **Mutation.** Pack a decode row, or let a group pass the packing's rows: this fails.
+    #[test]
+    fn a_batched_prefills_prompt_chunks_pack_in_call_order() {
+        let chunk = |tokens: usize, decode_row: bool| PlannedChunk {
+            slot: 0,
+            decides: true,
+            decode_row,
+            first: 0,
+            tokens: vec![1; tokens],
+            prompt_end: 0,
+        };
+        let packing = crate::stream_program::PromptPacking {
+            rows: 1_400,
+            runs: 3,
+            least: 32,
+            most: 512,
+        };
+        let chunks = [
+            chunk(512, false), // 0
+            chunk(1, true),    // 1: a decode row
+            chunk(300, false), // 2
+            chunk(20, false),  // 3: under the floor
+            chunk(512, false), // 4
+            chunk(512, false), // 5: past 1,400 rows beside 0, 2 and 4: a new group
+            chunk(600, false), // 6: past the pass
+            chunk(512, false), // 7
+            chunk(512, false), // 8: past 1,400 rows beside 5 and 7: a new group
+            chunk(64, false),  // 9: image rows
+            chunk(512, false), // 10
+            chunk(64, false),  // 11
+            chunk(64, false),  // 12: a fourth run beside 8, 10 and 11: a group of one
+        ];
+        let mut imaged = vec![false; chunks.len()];
+        imaged[9] = true;
+        assert_eq!(
+            packed_groups(&chunks, &imaged, packing),
+            [vec![0, 2, 4], vec![5, 7], vec![8, 10, 11]]
+        );
+        // a lone prompt chunk packs nothing
+        assert!(packed_groups(&chunks[..1], &imaged[..1], packing).is_empty());
     }
 }

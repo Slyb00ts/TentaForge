@@ -232,7 +232,7 @@ impl HybridEngine {
         };
         // a prompt chunk's pass takes it at any row count (the per-token scales and the exact int32 sums make a row's
         // bits its own); a decode road's short pass keeps the decode tile
-        if self.rows_mode || (tokens < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows) {
+        if self.rows_mode.get() || (tokens < crate::kernels::MPP_MIN_TOKENS && !self.prompt_rows) {
             return Ok(false);
         }
         if i8.rows_of(plane.offset) != Some(rows) {

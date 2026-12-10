@@ -2364,7 +2364,7 @@ impl DrafterHost for HybridEngine {
     }
 
     fn drafter_set_rows_mode(&mut self, on: bool) {
-        self.rows_mode = on;
+        self.rows_mode.set(on);
     }
 
     fn drafter_blocked(&self) -> Option<&'static str> {

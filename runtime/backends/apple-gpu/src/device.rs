@@ -883,6 +883,15 @@ pub fn profile_report(title: &str) {
     table.clear();
 }
 
+/// Tests: drops the profile table's figures so far (a diagnostic reads only the passes it names).
+#[cfg(test)]
+pub(crate) fn profile_clear() {
+    PROFILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
 /// The bytes of the largest buffer or view a dispatch only reads: the weights of a product, the table of a gather.
 fn largest_read(dispatch: &MetalDispatch<'_>) -> usize {
     dispatch

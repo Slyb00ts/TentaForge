@@ -627,14 +627,15 @@ pub struct ConcurrentServing<R: FlowRuntime> {
     round_passes: u64,
     /// The slices opened, the pauses taken and the prompt passes cut so far ([`Self::decode_gap_counts`]).
     gap_counts: (u64, u64, u64),
-    /// **The prompt pass the backend cut and holds** (ABI 80): the seat and the first position of the chunk it answered
+    /// **The prompt pass the backend cut and holds** (ABI 80): the seat, its request and the first position of the chunk it answered
     /// [`crate::execute::PrefillCut::Cut`] for. Until that chunk is written, the seat's next call is that chunk alone
     /// and always carries a budget ([`tenta_schedule::planner::HELD_CUT_BUDGET_MS`] where no decoder waits), so the
     /// backend goes on from the layer it left: a call with no budget, a chunk run or another seat's chunk beside it
     /// would run the pass again from its first layer (six cuts given up so on the Apple GPU's served 4 and 8 x 8.3K
     /// prompts of 2026-12-10, `evidence/TF-P02-140/apple-qwen4-8k-concurrency-20261210.md`). A chunk the seat no longer
-    /// has next (written, its seat released, refused or moved) matches no call, so it lapses by itself.
-    held_cut: Option<(RequestSlotId, u64)>,
+    /// has next (written, its seat released, refused or moved, its slot taken by a later request) matches no call, so it
+    /// lapses by itself.
+    held_cut: Option<(RequestSlotId, RequestId, u64)>,
     /// **The seats whose decode row rode the last mixed call and has not been claimed yet**: they
     /// form the round that follows, so the next round boundary — where a seat may be swapped out —
     /// comes only once each has taken the row its device already computed.
@@ -2551,7 +2552,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         // the slice packs them; every chunk is still its prompt's own. A seat whose next chunk
         // the flow cannot name takes the lone road, whose own chunk answers for it (the review's
         // M3): a seat is never left seated with its prompt unwritten.
-        if runtime.prefills_rows() && !self.packed_call(None).is_empty() {
+        if runtime.prefills_rows()
+            && !self
+                .packed_call(None, self.rules.prefill_call_rows)
+                .is_empty()
+        {
             return self.prefill_turn_packed(runtime);
         }
         let Some(mut chosen) = self.prefill_choice() else {
@@ -2806,7 +2811,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             // review of 686098155, its M2): a seat now held leaves the call, which is chosen again without it (each pass
             // holds one more seat, so this ends); a want said a chunk early ends the slice after this call
             let mut end_after = false;
-            let mut call = self.packed_call(carrying);
+            // **while decoders wait, a packed call carries what the cut budget writes** (the planner's
+            // `packed_rows_while_decoders_wait`): it is never cut by its layers, so it holds them no longer than a cut
+            let rows = gap.map_or(self.rules.prefill_call_rows, |gap| {
+                tenta_schedule::planner::packed_rows_while_decoders_wait(
+                    &self.rules,
+                    &slice.price,
+                    gap.gap,
+                    gap.round_cost,
+                )
+            });
+            let mut call = self.packed_call(carrying, rows);
             for round in 0..=2 * self.seated.len() {
                 // the holds while the call is chosen; the wants and the slice's end on the call that stands
                 let say = round % 2 == 1;
@@ -2825,15 +2840,17 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 }) {
                     carrying = None;
                 }
-                call = self.packed_call(carrying);
+                call = self.packed_call(carrying, rows);
             }
             if call.is_empty() {
                 break;
             }
             // **a held cut goes on alone** (ABI 80): its chunk is the call, never a run's first nor beside another's
-            let held = call
-                .first()
-                .is_some_and(|(slot, chunk)| self.held_cut == Some((*slot, chunk.first_position)));
+            let held = call.first().is_some_and(|(slot, chunk)| {
+                self.request_of(*slot).is_some_and(|request| {
+                    self.held_cut == Some((*slot, request, chunk.first_position))
+                })
+            });
             if held {
                 call.truncate(1);
             }
@@ -2910,9 +2927,9 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                     .map(crate::execute::PrefillCut::Held),
             };
             self.held_cut = match (&cut, call.first()) {
-                (Ok(crate::execute::PrefillCut::Cut), Some((slot, chunk))) => {
-                    Some((*slot, chunk.first_position))
-                }
+                (Ok(crate::execute::PrefillCut::Cut), Some((slot, chunk))) => self
+                    .request_of(*slot)
+                    .map(|request| (*slot, request, chunk.first_position)),
                 _ => None,
             };
             offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
@@ -2951,6 +2968,15 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
         self.count_passed_over_slots(&slice.written);
         Ok((slice.last, None))
+    }
+
+    /// **The request seated on `slot`**, `None` where none is: a held cut names its request too, so a slot a later
+    /// request took is never taken for it.
+    fn request_of(&self, slot: RequestSlotId) -> Option<RequestId> {
+        self.seated
+            .iter()
+            .find(|seat| seat.flight.slot() == slot)
+            .map(|seat| seat.flight.request())
     }
 
     /// **The chunks of one prompt chunk run** (ABI 72, group 48; [`tenta_schedule::planner::plan_chunk_run`]): where
@@ -3422,6 +3448,7 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     fn packed_call(
         &self,
         carrying: Option<RequestSlotId>,
+        rows: usize,
     ) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
         let mut order = self.prefill_order();
         if let Some(slot) = carrying
@@ -3441,9 +3468,13 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             prompts: &prompts,
             held: &held,
         };
+        let rules = BackendRules {
+            prefill_call_rows: rows,
+            ..self.rules
+        };
         match tenta_schedule::planner::plan_prompt_call(
             &ready,
-            &self.rules,
+            &rules,
             tenta_schedule::planner::Road::Packed,
             crate::execute::PREFILL_CALL_MOST_CHUNKS,
         ) {

@@ -111,6 +111,10 @@ pub(crate) struct LoadPrecision {
     pub(crate) cache: CacheKind,
     /// The rows of a prompt pass the plan named; `None` is the workspace policy's own cut.
     pub(crate) pass: Option<u64>,
+    /// **The widest prompt word a seat is offered** (`prompt-pass` `parameters[2]`, ADR-0050 amendment of 2026-12-08):
+    /// a word of [`crate::stream_program::STREAM_WIDE_PASS_WORDS`] wider than the pass, the Stream program's alone (the
+    /// load refuses it for every other schedule class); `None` where the plan named none.
+    pub(crate) offered: Option<u64>,
     /// **Whether the plan asks for the W8A8 prompt product** (`int8` prompt activations): an operator's required entry
     /// (`--prompt-precision w8a8`) on a decoder, or a model's preferred one on a Gemma 4 decoder (the host's table of
     /// layouts whose default it is, ADR-0050 amendment of 2026-12-07). Handed to the engine when it is cut.
@@ -206,7 +210,7 @@ impl LoadPrecision {
                         entry.parameters = [
                             self.pass(policy_pass),
                             crate::placement::METAL_REUSE_GRID,
-                            0,
+                            self.offered.unwrap_or(0),
                             0,
                         ];
                     }
@@ -538,6 +542,29 @@ pub(crate) fn resolve_plan_of(
         }
         _ => None,
     };
+    // **The widest word a seat is offered** (`prompt-pass` `parameters[2]`): zero none; a word of the Stream program's
+    // table wider than the pass; anything else refused by name, whatever the entry's requirement (the host offers a word
+    // only from the table)
+    let offered = match named(role::PROMPT_PASS) {
+        None => None,
+        Some(entry) if entry.parameters[2] == 0 => None,
+        Some(entry)
+            if crate::stream_program::STREAM_WIDE_PASS_WORDS.contains(&entry.parameters[2])
+                && entry.parameters[2] > pass.unwrap_or(METAL_PROMPT_PASS) =>
+        {
+            Some(entry.parameters[2])
+        }
+        Some(entry) => {
+            return refuse(
+                entry,
+                &format!(
+                    "does not run as a seat's widest word (the Metal Stream program's words are {:?}, each wider \
+                     than the pass)",
+                    crate::stream_program::STREAM_WIDE_PASS_WORDS
+                ),
+            );
+        }
+    };
     // **The accounting** (`pool-accounting`): its one spelling is `NATIVE` with `parameters[0] = 1` and, since ABI 52,
     // `parameters[1]` the cap on the model's own account (zero for none); any other is refused.
     let (one_budget, account_cap) = match named(role::POOL_ACCOUNTING) {
@@ -605,7 +632,14 @@ pub(crate) fn resolve_plan_of(
                 }
                 Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_UNKNOWN_ROLE)
             }
-            Some(row) => planned_answer(entry, row, cache, pass, not_in_model, prompt_int8),
+            Some(row) => planned_answer(
+                entry,
+                row,
+                cache,
+                (pass, offered),
+                not_in_model,
+                prompt_int8,
+            ),
         };
         if entry.requirement == Role::REQUIRED && !answer.honoured() {
             return refuse(entry, "does not compute beside the rest of the plan");
@@ -615,6 +649,7 @@ pub(crate) fn resolve_plan_of(
     Ok(LoadPrecision {
         cache,
         pass,
+        offered,
         prompt_int8,
         prompt_int8_required,
         one_budget,
@@ -632,7 +667,7 @@ fn planned_answer(
     entry: &Role,
     row: &Row,
     cache: CacheKind,
-    pass: Option<u64>,
+    (pass, offered): (Option<u64>, Option<u64>),
     not_in_model: bool,
     prompt_int8: bool,
 ) -> Role {
@@ -662,11 +697,20 @@ fn planned_answer(
             };
             Role::answer(entry, code, [0; 4], reason)
         }
+        // the offered word echoed where it was named ([`resolve_plan_of`] refused any other)
         role::PROMPT_PASS => match (entry.parameters[0], pass) {
-            (0, _) => Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_HONOURED),
-            (asked, Some(rows)) if asked == rows => {
-                Role::answer(entry, Role::NATIVE, [rows, 0, 0, 0], Role::REASON_HONOURED)
-            }
+            (0, _) => Role::answer(
+                entry,
+                Role::NATIVE,
+                [0, 0, offered.unwrap_or(0), 0],
+                Role::REASON_HONOURED,
+            ),
+            (asked, Some(rows)) if asked == rows => Role::answer(
+                entry,
+                Role::NATIVE,
+                [rows, 0, offered.unwrap_or(0), 0],
+                Role::REASON_HONOURED,
+            ),
             _ => Role::answer(entry, Role::NATIVE, [0; 4], Role::REASON_NOT_COMPUTED),
         },
         // [`resolve_plan`] refused every other spelling

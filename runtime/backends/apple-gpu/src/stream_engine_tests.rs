@@ -2020,3 +2020,628 @@ fn qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_
 
 /// The decode steps of [`qwen4_35b_a3b_selected_decode_rows_are_their_own_alone_and_in_batches_of_two_and_eight`].
 const SELECTED_DECODES: usize = 4;
+
+/// **An engine of the program for the wide-pass tests**: `seats` seats of `window` positions, `--decode-precision`'s
+/// default (a lone decode row in its own order) and the bf16 prompt expert operands, offered `wide` (`prompt-pass`
+/// `parameters[2]`) before its scratch is cut at it.
+fn wide_engine(
+    device: &MetalDevice,
+    landed: &Landed,
+    arena: &ArenaView<'_>,
+    seats: usize,
+    window: usize,
+    wide: Option<u64>,
+) -> HybridEngine {
+    let mut engine = HybridEngine::new(
+        device,
+        &landed.metadata,
+        &landed.constants,
+        0,
+        SeatPlan {
+            seats,
+            window,
+            pool_blocks: seats * window / crate::placement::METAL_BLOCK_POSITIONS as usize,
+            cache: CacheKind::Half,
+            budget: None,
+            account_cap: 0,
+            owner: 0,
+        },
+        None,
+    )
+    .expect("the engine");
+    engine.set_lone_decode_row(true);
+    engine.set_expert_operands(RATE_OPERANDS);
+    engine.set_wide_pass(wide).expect("the wide word");
+    engine
+        .cut_pass_scratch(device, crate::placement::METAL_PROMPT_PASS)
+        .expect("the cut");
+    engine.touch_arena(device, arena).expect("the arena bound");
+    engine
+}
+
+/// **The pass scratch the working set prices for `wide`** (`stream_program::stream_held` at the widest pass over
+/// `window` positions, each buffer in whole pages), the figure `plan_working_set_bytes` adds to the plan's parts.
+fn priced_scratch(landed: &Landed, wide: Option<u64>, window: usize) -> u64 {
+    let program = crate::stream_program::stream_program_plan(&landed.metadata).expect("the plan");
+    let shape = crate::placement::shape_repr(&landed.metadata.shape);
+    let chunk = crate::placement::METAL_PROMPT_PASS;
+    let held = crate::stream_program::stream_held(
+        &program,
+        usize::try_from(shape.rotary_dim).expect("a usize"),
+        wide.map_or(chunk, |wide| wide.max(chunk)),
+        window as u64,
+    )
+    .expect("the held parts");
+    let page = crate::ffi::page_bytes() as u64;
+    held.pass_scratch
+        .iter()
+        .map(|bytes| crate::placement::charged(*bytes, page))
+        .sum()
+}
+
+/// **One greedy decode row of `seat` alone** (its side row staged and committed), its bits and its pick.
+fn decode_alone(
+    device: &MetalDevice,
+    arena: &ArenaView<'_>,
+    engine: &mut HybridEngine,
+    side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+    (seat, held, token): (usize, usize, u32),
+) -> (Vec<u32>, u32) {
+    let histories = staged(side, engine, &[key(seat, token, held)]);
+    let answer = engine
+        .step_batch(device, arena, &[(seat, held, token)], &[Pick::Logits])
+        .expect("a decode step");
+    side.commit(histories);
+    assert!(
+        answer.rows.iter().all(|value| value.is_finite()),
+        "seat {seat}'s decode row at {held} is a row of numbers"
+    );
+    (
+        answer.rows.iter().map(|value| value.to_bits()).collect(),
+        argmax(&answer.rows) as u32,
+    )
+}
+
+/// **Qwen4-35B-A3B's rows do not depend on the wide pass** (`prompt-pass` `parameters[2]`,
+/// `stream_program::STREAM_WIDE_PASS_WORDS`): a lone prompt of 12,500 code tokens run in passes of 512 (the reference, no
+/// wide word), joined in the wide passes of 2,048, 4,096 and 8,192 (`step_wide`, the scratch cut at the word), and cut
+/// 320, then 4,096 or 8,192, then the rest (the scratch at 8,192); the last prompt row and the next eight greedy decode
+/// rows of every cut are the reference's bits and every one is finite, so the recurrent state, the key/value writes and
+/// the index lanes are too. Prints the scratch each word holds beside what the working set prices (asserted equal) and
+/// each cut's prompt time (diagnostic). Mutation: the router given `prompt_pass && rows <= 512` (a wide pass's router in
+/// a decode row's order) fails it.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass() {
+    const LENGTH: usize = 12_500;
+    const WINDOW: usize = 13_056;
+    enum Road {
+        Passes(Vec<usize>),
+        Wide,
+    }
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    assert!(
+        code.len() >= LENGTH,
+        "the code prompt holds {LENGTH} tokens"
+    );
+    let prompt = &code[..LENGTH];
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let rest = |first: usize, second: usize| vec![first, second, LENGTH - first - second];
+    let ways: [(&str, Option<u64>, Road); 6] = [
+        (
+            "passes of 512",
+            None,
+            Road::Passes(prompt.chunks(512).map(<[u32]>::len).collect()),
+        ),
+        ("wide 2,048", Some(2_048), Road::Wide),
+        ("wide 4,096", Some(4_096), Road::Wide),
+        ("wide 8,192", Some(8_192), Road::Wide),
+        (
+            "320, 4,096, the rest",
+            Some(8_192),
+            Road::Passes(rest(320, 4_096)),
+        ),
+        (
+            "320, 8,192, the rest",
+            Some(8_192),
+            Road::Passes(rest(320, 8_192)),
+        ),
+    ];
+    let mut answers: Vec<(&str, Vec<Vec<u32>>)> = Vec::new();
+    for (label, wide, road) in ways {
+        let mut side =
+            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+                .expect("the side rows");
+        let mut engine = wide_engine(device, &landed, &arena, 1, WINDOW, wide);
+        let held_bytes = engine.pass_scratch_bytes() as u64;
+        let priced = priced_scratch(&landed, wide, WINDOW);
+        eprintln!(
+            "{label}: the pass scratch holds {held_bytes} bytes, the working set prices {priced} (wide word {wide:?})"
+        );
+        assert_eq!(
+            held_bytes, priced,
+            "{label}: the scratch the engine holds is the scratch the working set prices"
+        );
+        let seat = engine
+            .acquire(device)
+            .expect("acquired")
+            .expect("a free seat");
+        engine
+            .reserve(device, seat, LENGTH + 256)
+            .expect("the promise");
+        let started = std::time::Instant::now();
+        let last = match road {
+            Road::Passes(passes) => {
+                let mut held = 0_usize;
+                let mut last = Vec::new();
+                for pass in passes {
+                    let tokens = &prompt[held..held + pass];
+                    let keys: Vec<_> = tokens
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, token)| key(seat, *token, held + offset))
+                        .collect();
+                    let histories = staged(&mut side, &mut engine, &keys);
+                    let pick = if held + pass == LENGTH {
+                        Pick::Logits
+                    } else {
+                        Pick::Nothing
+                    };
+                    engine.set_prompt_rows(true);
+                    let answer = engine
+                        .step_from(device, &arena, seat, held, tokens, pass, pick)
+                        .expect("a prompt pass");
+                    engine.set_prompt_rows(false);
+                    side.commit(histories);
+                    held += pass;
+                    last = answer.rows;
+                }
+                last
+            }
+            Road::Wide => {
+                let keys: Vec<_> = prompt
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, token)| key(seat, *token, offset))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                engine.set_prompt_rows(true);
+                let answer = engine
+                    .step_wide(
+                        device,
+                        &arena,
+                        seat,
+                        0,
+                        prompt,
+                        crate::placement::METAL_PROMPT_PASS as usize,
+                        Pick::Logits,
+                    )
+                    .expect("a wide prompt");
+                engine.set_prompt_rows(false);
+                side.commit(histories);
+                answer.rows
+            }
+        };
+        let seconds = started.elapsed().as_secs_f64();
+        assert!(
+            !last.is_empty() && last.iter().all(|value| value.is_finite()),
+            "{label}: the last prompt row is a row of numbers"
+        );
+        let mut rows = vec![last.iter().map(|value| value.to_bits()).collect::<Vec<_>>()];
+        let mut token = argmax(&last) as u32;
+        for step in 0..DECODES {
+            let (bits, next) = decode_alone(
+                device,
+                &arena,
+                &mut engine,
+                &mut side,
+                (seat, LENGTH + step, token),
+            );
+            rows.push(bits);
+            token = next;
+        }
+        eprintln!(
+            "{label}: prompt of {LENGTH} tokens in {seconds:.2} s (diagnostic, {:.0} tokens a second), last token \
+             {token}",
+            LENGTH as f64 / seconds
+        );
+        answers.push((label, rows));
+        drop(engine);
+    }
+    let (_, reference) = &answers[0];
+    for (label, rows) in &answers[1..] {
+        for (index, (row, expected)) in rows.iter().zip(reference).enumerate() {
+            assert!(
+                row == expected,
+                "{label}: row {index} (0 the last prompt row) differs from passes of 512"
+            );
+        }
+    }
+}
+
+/// **Several seats' prompt chunks packed in one pass answer each seat's own bits** (`step_prompts`, the executor's road
+/// for a `prefill_rows` call of several prompt chunks): four seats of the wide word 2,048, their chunks of different
+/// lengths at different positions, packed out of seat order so no run starts on a tile edge: C a 300-token tail at
+/// position 1,024 (after its own two passes of 512), A a fresh 512 answered by its device pick, D a fresh 200 that
+/// decides nothing, B a 512 at position 512 (after its own first pass). Against each chunk alone in its own pass
+/// (`step_from` marked a prompt's): every deciding row's bits (A's pick token and value), and then each seat's next
+/// eight greedy decode rows, each alone, bit for bit, so every seat's recurrent state and key/value writes are its own
+/// too. Mutation: the packed pass kept on a decode row's road (`prompt_pass` false for several runs) fails it.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_packed_prompt_rows_are_each_seats_own -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_packed_prompt_rows_are_each_seats_own() {
+    const WINDOW: usize = 2_048;
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code = tokenizer.encode(&code_text(CODE_CHARACTERS));
+    let landed = land(device, &directory);
+    let vocabulary = landed.metadata.shape.vocabulary;
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    // each seat's text, the passes it runs alone before the packed one, the chunk packed, and its pick
+    let (a, b, c, d) = (
+        &code[0..512],
+        &code[3_000..4_024],
+        &code[6_000..7_324],
+        &code[9_000..9_200],
+    );
+    struct Seat<'p> {
+        name: &'static str,
+        before: Vec<&'p [u32]>,
+        chunk: &'p [u32],
+        pick: Pick,
+    }
+    let plans = [
+        Seat {
+            name: "A",
+            before: vec![],
+            chunk: a,
+            pick: Pick::Greedy,
+        },
+        Seat {
+            name: "B",
+            before: vec![&b[..512]],
+            chunk: &b[512..],
+            pick: Pick::Logits,
+        },
+        Seat {
+            name: "C",
+            before: vec![&c[..512], &c[512..1_024]],
+            chunk: &c[1_024..],
+            pick: Pick::Logits,
+        },
+        Seat {
+            name: "D",
+            before: vec![],
+            chunk: d,
+            pick: Pick::Nothing,
+        },
+    ];
+    // the packed pass's order: C, A, D, B
+    let packed_order = [2_usize, 0, 3, 1];
+    // each way's rows of a seat: its chunk's answer (logits bits, or its pick's token and value), then its decode rows
+    let mut ways: Vec<(&str, Vec<Vec<Vec<u32>>>)> = Vec::new();
+    for (label, packed) in [("alone", false), ("packed", true)] {
+        let mut side =
+            tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+                .expect("the side rows");
+        let mut engine = wide_engine(device, &landed, &arena, plans.len(), WINDOW, Some(2_048));
+        let mut seats = Vec::new();
+        for _ in &plans {
+            let seat = engine
+                .acquire(device)
+                .expect("acquired")
+                .expect("a free seat");
+            engine
+                .reserve(device, seat, WINDOW - 256)
+                .expect("the promise");
+            seats.push(seat);
+        }
+        // the passes before, each alone
+        let mut held = vec![0_usize; plans.len()];
+        for (index, plan) in plans.iter().enumerate() {
+            for pass in &plan.before {
+                let keys: Vec<_> = pass
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, token)| key(seats[index], *token, held[index] + offset))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                engine.set_prompt_rows(true);
+                engine
+                    .step_from(
+                        device,
+                        &arena,
+                        seats[index],
+                        held[index],
+                        pass,
+                        pass.len(),
+                        Pick::Nothing,
+                    )
+                    .expect("a prompt pass before");
+                engine.set_prompt_rows(false);
+                side.commit(histories);
+                held[index] += pass.len();
+            }
+        }
+        // each seat's chunk answer: logits bits, or [token, value] of its pick, or nothing
+        let mut chunk_rows: Vec<Vec<u32>> = vec![Vec::new(); plans.len()];
+        let mut next: Vec<u32> = plans
+            .iter()
+            .map(|plan| {
+                // a seat whose chunk decides nothing decodes from its prompt's next code token
+                let at = code
+                    .windows(plan.chunk.len())
+                    .position(|window| window == plan.chunk)
+                    .expect("the chunk's place");
+                code[at + plan.chunk.len()]
+            })
+            .collect();
+        let mut read = |index: usize, answer: &crate::platform::PassAnswers, row: usize| match plans
+            [index]
+            .pick
+        {
+            Pick::Greedy => {
+                let pick = answer.picks[row];
+                chunk_rows[index] = vec![pick.token, pick.value];
+                next[index] = pick.token;
+            }
+            Pick::Logits => {
+                let logits = &answer.rows[row * vocabulary..(row + 1) * vocabulary];
+                assert!(
+                    logits.iter().all(|value| value.is_finite()),
+                    "{label}: seat {}'s chunk row is a row of numbers",
+                    plans[index].name
+                );
+                chunk_rows[index] = logits.iter().map(|value| value.to_bits()).collect();
+                next[index] = argmax(logits) as u32;
+            }
+            _ => {}
+        };
+        if packed {
+            let keys: Vec<_> = packed_order
+                .iter()
+                .flat_map(|&index| {
+                    plans[index]
+                        .chunk
+                        .iter()
+                        .enumerate()
+                        .map(move |(offset, token)| (index, offset, *token))
+                })
+                .map(|(index, offset, token)| key(seats[index], token, held[index] + offset))
+                .collect();
+            let histories = staged(&mut side, &mut engine, &keys);
+            let runs: Vec<(usize, usize, &[u32], Pick)> = packed_order
+                .iter()
+                .map(|&index| {
+                    (
+                        seats[index],
+                        held[index],
+                        plans[index].chunk,
+                        plans[index].pick,
+                    )
+                })
+                .collect();
+            engine.set_prompt_rows(true);
+            let answer = engine
+                .step_prompts(device, &arena, &runs)
+                .expect("the packed prompt pass");
+            engine.set_prompt_rows(false);
+            side.commit(histories);
+            // the deciding runs' answers in run order: the logits rows, then the greedy picks, each its own list
+            let (mut row, mut pick) = (0_usize, 0_usize);
+            for &index in &packed_order {
+                match plans[index].pick {
+                    Pick::Logits => {
+                        read(index, &answer, row);
+                        row += 1;
+                    }
+                    Pick::Greedy => {
+                        read(index, &answer, pick);
+                        pick += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                answer.rows.len(),
+                row * vocabulary,
+                "{label}: the logits rows"
+            );
+            assert_eq!(answer.picks.len(), pick, "{label}: the picks");
+        } else {
+            for &index in &packed_order {
+                let chunk = plans[index].chunk;
+                let keys: Vec<_> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, token)| key(seats[index], *token, held[index] + offset))
+                    .collect();
+                let histories = staged(&mut side, &mut engine, &keys);
+                engine.set_prompt_rows(true);
+                let answer = engine
+                    .step_from(
+                        device,
+                        &arena,
+                        seats[index],
+                        held[index],
+                        chunk,
+                        chunk.len(),
+                        plans[index].pick,
+                    )
+                    .expect("a prompt chunk alone");
+                engine.set_prompt_rows(false);
+                side.commit(histories);
+                read(index, &answer, 0);
+            }
+        }
+        for (index, plan) in plans.iter().enumerate() {
+            held[index] += plan.chunk.len();
+        }
+        let mut rows: Vec<Vec<Vec<u32>>> = chunk_rows.into_iter().map(|row| vec![row]).collect();
+        for index in 0..plans.len() {
+            let mut token = next[index];
+            for _ in 0..DECODES {
+                let (bits, picked) = decode_alone(
+                    device,
+                    &arena,
+                    &mut engine,
+                    &mut side,
+                    (seats[index], held[index], token),
+                );
+                rows[index].push(bits);
+                held[index] += 1;
+                token = picked;
+            }
+        }
+        eprintln!("{label}: the seats' positions {held:?}");
+        ways.push((label, rows));
+        drop(engine);
+    }
+    let (_, reference) = &ways[0];
+    let (_, packed) = &ways[1];
+    for (index, plan) in plans.iter().enumerate() {
+        for (step, (row, expected)) in packed[index].iter().zip(&reference[index]).enumerate() {
+            assert!(
+                row == expected,
+                "seat {}: row {step} (0 its chunk's answer) of the packed pass differs from its chunk alone",
+                plan.name
+            );
+        }
+    }
+}
+
+/// **What one wide pass of 2,048 rows costs against four passes of 512, by position** (diagnostic, never a gate): one
+/// seat of a 126,976-position window, offered the wide word 2,048, advanced in passes of 2,048 to positions 0, 16,384,
+/// 65,536 and 120,832; at each, one pass of 2,048 rows, then four of 512 over the next 2,048 positions, each timed by the
+/// wall clock of its call (`profile` false), or each set's isolated device time by kernel under `--diagnostics
+/// apple-profile` (`profile` true, every dispatch its own command buffer).
+fn wide_cost_by_position(profile: bool) {
+    const WINDOW: usize = 126_976;
+    const POSITIONS: [usize; 4] = [0, 16_384, 65_536, 120_832];
+    if profile
+        && let Err(fixed) = crate::diagnostics::set(crate::diagnostics::AppleDiagnostics {
+            profile: Some(None),
+            ..crate::diagnostics::AppleDiagnostics::default()
+        })
+    {
+        eprintln!("SKIPPED: run alone: the process's diagnostics are fixed ({fixed})");
+        return;
+    }
+    let opened = open!();
+    let device = &opened.device;
+    let directory = std::path::PathBuf::from(tenta_test_models::path(RELEASE));
+    if !directory.is_dir() {
+        eprintln!(
+            "\n!!!!!! SKIPPED, NOT PASSED: {RELEASE} is not under the test-models directory\n"
+        );
+        return;
+    }
+    let tokenizer = Tiktoken::read(&directory).expect("the release's tiktoken.model");
+    let code: Vec<u32> = tokenizer
+        .encode(&code_text(CODE_CHARACTERS))
+        .into_iter()
+        .cycle()
+        .take(WINDOW - 256)
+        .collect();
+    let landed = land(device, &directory);
+    let arena = ArenaView {
+        resident: &landed.arena,
+        tail: None,
+        stream: None,
+    };
+    let mut side =
+        tenta_serving::side_rows::side_rows_of_document(&landed.document, landed.files.clone())
+            .expect("the side rows");
+    let mut engine = wide_engine(device, &landed, &arena, 1, WINDOW, Some(2_048));
+    let seat = engine
+        .acquire(device)
+        .expect("acquired")
+        .expect("a free seat");
+    engine
+        .reserve(device, seat, WINDOW - 256)
+        .expect("the promise");
+    let mut held = 0_usize;
+    let pass = |engine: &mut HybridEngine, side: &mut _, held: &mut usize, rows: usize| {
+        let tokens = &code[*held..*held + rows];
+        let keys: Vec<_> = tokens
+            .iter()
+            .enumerate()
+            .map(|(offset, token)| key(seat, *token, *held + offset))
+            .collect();
+        let histories = staged(side, engine, &keys);
+        engine.set_prompt_rows(true);
+        let started = std::time::Instant::now();
+        engine
+            .step_from(device, &arena, seat, *held, tokens, rows, Pick::Nothing)
+            .expect("a prompt pass");
+        let seconds = started.elapsed().as_secs_f64();
+        engine.set_prompt_rows(false);
+        side.commit(histories);
+        *held += rows;
+        seconds
+    };
+    for position in POSITIONS {
+        while held < position {
+            let rows = 2_048.min(position - held);
+            pass(&mut engine, &mut side, &mut held, rows);
+        }
+        crate::device::profile_clear();
+        let wide = pass(&mut engine, &mut side, &mut held, 2_048);
+        crate::device::profile_report(&format!("one pass of 2,048 rows at {position}"));
+        let narrow: f64 = (0..4)
+            .map(|_| pass(&mut engine, &mut side, &mut held, 512))
+            .sum();
+        crate::device::profile_report(&format!("four passes of 512 rows at {}", position + 2_048));
+        eprintln!(
+            "WIDECOST at {position}: one pass of 2,048 {:.1} ms, four of 512 {:.1} ms (diagnostic, wall of the calls{})",
+            wide * 1e3,
+            narrow * 1e3,
+            if profile { ", under the profile" } else { "" }
+        );
+    }
+}
+
+/// [`wide_cost_by_position`] by the calls' wall clock (diagnostic).
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_wide_pass_cost_by_position -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_wide_pass_cost_by_position() {
+    wide_cost_by_position(false);
+}
+
+/// [`wide_cost_by_position`] by kernel under `--diagnostics apple-profile` (diagnostic). Run it alone.
+/// `cargo test --release -p tenta-backend-apple-gpu --features apple-gpu --lib qwen4_35b_a3b_wide_pass_cost_by_kernel -- --ignored --nocapture`
+#[test]
+#[ignore = "opens the Metal device and lands the 33 GB Qwen4-35B-A3B MLX release"]
+fn qwen4_35b_a3b_wide_pass_cost_by_kernel() {
+    wide_cost_by_position(true);
+}

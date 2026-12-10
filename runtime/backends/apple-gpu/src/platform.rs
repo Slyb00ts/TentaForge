@@ -2910,6 +2910,80 @@ mod imp {
             }
         }
 
+        /// **Sets the Stream program's wide word** (`prompt-pass` `parameters[2]`) before the scratch is cut: the hybrid
+        /// engine's Stream program alone runs one; offered to any other engine it is refused by name.
+        pub(crate) fn set_wide_pass(
+            &mut self,
+            rows: Option<u64>,
+        ) -> crate::refusal::AppleResult<()> {
+            match (self, rows) {
+                (Self::Hybrid(engine), rows) => engine.set_wide_pass(rows),
+                (_, None) => Ok(()),
+                (_, Some(rows)) => Err(crate::refusal::AppleRefusal::PrecisionRefused(format!(
+                    "a seat's widest prompt word of {rows} rows: only the Metal Stream program runs one"
+                ))),
+            }
+        }
+
+        /// **The wide word a lone prompt's joined chunk run runs in passes of**
+        /// ([`crate::hybrid::HybridEngine::wide_pass_rows`]); `None` on every other engine.
+        pub(crate) fn wide_pass_rows(&self) -> Option<usize> {
+            match self {
+                Self::Hybrid(engine) => engine.wide_pass_rows(),
+                _ => None,
+            }
+        }
+
+        /// **What a packed prompt pass of several seats carries**
+        /// ([`crate::hybrid::HybridEngine::prompt_packing`]); `None` where none runs.
+        pub(crate) fn prompt_packing(&self) -> Option<crate::stream_program::PromptPacking> {
+            match self {
+                Self::Hybrid(engine) => engine.prompt_packing(),
+                _ => None,
+            }
+        }
+
+        /// **A lone prompt's joined chunk run in the Stream program's wide passes**
+        /// ([`crate::hybrid::HybridEngine::step_wide`]).
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_wide(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            seat: usize,
+            first: usize,
+            tokens: &[u32],
+            chunk: usize,
+            pick: super::Pick,
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Hybrid(engine) => {
+                    engine.step_wide(device.metal(), &view, seat, first, tokens, chunk, pick)
+                }
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "only the Metal Stream program runs a wide prompt pass",
+                )),
+            }
+        }
+
+        /// **Several seats' prompt chunks in one pass** ([`crate::hybrid::HybridEngine::step_prompts`]):
+        /// `(seat, first, tokens, pick)` a run, the last row of each deciding run answered in run order.
+        pub(crate) fn step_prompts(
+            &mut self,
+            device: &PlatformDevice,
+            arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            runs: &[(usize, usize, &[u32], super::Pick)],
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            let view = view_of(arena)?;
+            match self {
+                Self::Hybrid(engine) => engine.step_prompts(device.metal(), &view, runs),
+                _ => Err(crate::refusal::AppleRefusal::NoEngine(
+                    "only the Metal Stream program packs prompt chunks",
+                )),
+            }
+        }
+
         /// **Where the prompt the seat's next prefill call belongs to ends** (ABI 48, `prompt_end`): a
         /// hybrid engine's drafter passes over the passes its window will not hold by then.
         pub(crate) fn note_prompt_end(&mut self, seat: usize, prompt_end: Option<usize>) {
@@ -4301,6 +4375,44 @@ mod imp {
         }
 
         pub(crate) fn set_prompt_cut(&mut self, _budget: Option<std::time::Duration>) {
+            match *self {}
+        }
+
+        pub(crate) fn set_wide_pass(
+            &mut self,
+            _rows: Option<u64>,
+        ) -> crate::refusal::AppleResult<()> {
+            match *self {}
+        }
+
+        pub(crate) fn wide_pass_rows(&self) -> Option<usize> {
+            match *self {}
+        }
+
+        pub(crate) fn prompt_packing(&self) -> Option<crate::stream_program::PromptPacking> {
+            match *self {}
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn step_wide(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _seat: usize,
+            _first: usize,
+            _tokens: &[u32],
+            _chunk: usize,
+            _pick: super::Pick,
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
+            match *self {}
+        }
+
+        pub(crate) fn step_prompts(
+            &mut self,
+            _device: &PlatformDevice,
+            _arena: &tenta_pool_runtime::weights::StreamArena<PlatformBuffer>,
+            _runs: &[(usize, usize, &[u32], super::Pick)],
+        ) -> crate::refusal::AppleResult<super::PassAnswers> {
             match *self {}
         }
 

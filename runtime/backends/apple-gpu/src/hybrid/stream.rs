@@ -103,6 +103,60 @@ pub(crate) struct CutSegment {
     pub(crate) to: usize,
 }
 
+/// **The rows a Stream pass answers** ([`HybridEngine::stream_pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassAnswered {
+    /// The last row of the single run.
+    Last,
+    /// Every row, in run then token order.
+    All,
+    /// **A packed prompt pass's** ([`HybridEngine::step_prompts`]): the last row of each run whose pick is not
+    /// [`Pick::Nothing`], in run order; a run that decides nothing answers nothing.
+    EachRun,
+}
+
+/// **The query rows one dispatch of a prompt's selected attention takes** (`attention_prompt_selected`): a run of a wide
+/// pass is walked in pieces of this many rows from its first, one after another, as its passes of the prompt pass walk
+/// them. One dispatch of 2,048 rows takes the device longer than four of 512, more the deeper it stands
+/// (`stream_engine_tests::qwen4_35b_a3b_wide_pass_cost_by_kernel`, `--diagnostics apple-profile`, diagnostic, M5 Max,
+/// 2026-12-10: 430 against 309 ms at position 16,384, 1,167 against 740 at 65,536, 1,810 against 1,051 at 120,832); in
+/// pieces a wide pass of 2,048 rows is faster than four of 512 at every depth (`qwen4_35b_a3b_wide_pass_cost_by_position`,
+/// the calls' wall, diagnostic: 587 against 614 ms at 0, 764 against 866 at 16,384, 1,270 against 1,365 at 65,536,
+/// 1,844 against 1,992 at 120,832; whole, 1,948 against 1,423 at 65,536). A row's bits are the same in any piece
+/// (`qwen4_35b_a3b_rows_bits_do_not_depend_on_the_wide_pass`).
+pub(crate) const ATTENTION_PIECE_ROWS: usize = crate::placement::METAL_PROMPT_PASS as usize;
+
+/// **The most runs a packed prompt pass carries** ([`HybridEngine::step_prompts`]): the device picks it can stage at
+/// any seat count (`placement::pick_rows_capacity`'s floor), each run answering at most one row.
+pub(crate) const PACKED_PROMPT_RUNS_MOST: usize =
+    tenta_device::plugin::repr::SPECULATIVE_VERIFY_MAX_ROWS as usize;
+
+/// **The passes a prompt of `tokens` rows is cut in**: passes of `chunk` rows, or (`wide`, a word wider than `chunk`)
+/// passes of the wide word over all but a short tail, the tail of the `chunk` grid under the prompt product's floor
+/// (`kernels::MPP_MIN_TOKENS` rows: such a pass takes the decode tile for its dense products) kept a pass of its own,
+/// so every row takes the products its passes of `chunk` give it. Empty for a `chunk` of zero.
+pub(crate) fn prompt_pass_lengths(tokens: usize, chunk: usize, wide: Option<usize>) -> Vec<usize> {
+    if chunk == 0 {
+        return Vec::new();
+    }
+    let step = wide.filter(|wide| *wide > chunk).unwrap_or(chunk);
+    let tail = tokens % chunk;
+    let short = if step > chunk && tail > 0 && tail < crate::kernels::MPP_MIN_TOKENS as usize {
+        tail
+    } else {
+        0
+    };
+    let body = tokens - short;
+    let mut passes: Vec<usize> = (0..body)
+        .step_by(step)
+        .map(|at| step.min(body - at))
+        .collect();
+    if short > 0 {
+        passes.push(short);
+    }
+    passes
+}
+
 /// **The Metal Stream program**: its kernels, the plan's stream part, its places, the host's staged side rows, each
 /// attention layer's index plane (its query heads' and its raw key's planes read as one product) and its own scratch.
 pub(crate) struct MetalStream {
@@ -524,6 +578,201 @@ impl HybridEngine {
         }
     }
 
+    /// **Sets the Stream program's wide word** (`prompt-pass` `parameters[2]`) before the scratch is cut
+    /// ([`HybridEngine::cut_pass_scratch`] cuts it there): a word of [`crate::stream_program::STREAM_WIDE_PASS_WORDS`] on
+    /// an engine of the program, or `None`; anything else refused by name.
+    pub(crate) fn set_wide_pass(&mut self, rows: Option<u64>) -> AppleResult<()> {
+        if let Some(rows) = rows
+            && (self.program.is_none()
+                || !crate::stream_program::STREAM_WIDE_PASS_WORDS.contains(&rows))
+        {
+            return Err(AppleRefusal::PrecisionRefused(format!(
+                "a seat's widest prompt word of {rows} rows: only the Metal Stream program runs one, of {:?}",
+                crate::stream_program::STREAM_WIDE_PASS_WORDS
+            )));
+        }
+        self.wide_pass = rows;
+        Ok(())
+    }
+
+    /// **Whether the Stream program runs prompt passes past one seat's chunk**: whole on the device (no streamed
+    /// weights, no disk-tier window) and no drafter, MTP head or feature dump following its passes (each follows a pass
+    /// of one seat's chunk).
+    fn runs_wide_prompts(&self) -> bool {
+        self.program.is_some()
+            && self.stream.is_none()
+            && self.stream_window.is_none()
+            && self.mtp.is_none()
+            && self.dspine.is_none()
+            && crate::hybrid::dflash::DrafterHost::dflash_slot(self).is_none()
+            && self.dump.is_none()
+    }
+
+    /// **The wide word a lone prompt's joined chunk run runs in passes of** ([`HybridEngine::step_wide`]): the offered
+    /// word where it is wider than the prompt pass and the program runs wide prompts; `None` otherwise.
+    pub(crate) fn wide_pass_rows(&self) -> Option<usize> {
+        let wide = usize::try_from(self.wide_pass?).ok()?;
+        (self.runs_wide_prompts() && wide as u64 > self.pass_chunk).then_some(wide)
+    }
+
+    /// **What a packed prompt pass carries** ([`HybridEngine::step_prompts`]): the wide word's rows, else the prompt
+    /// pass's, in at most [`PACKED_PROMPT_RUNS_MOST`] runs, each a chunk from the prompt product's floor
+    /// (`kernels::MPP_MIN_TOKENS`: a shorter pass takes the decode tile for its dense products) to the prompt pass;
+    /// `None` where the program runs no packed pass.
+    pub(crate) fn prompt_packing(&self) -> Option<crate::stream_program::PromptPacking> {
+        let most = usize::try_from(self.pass_chunk).ok()?;
+        let rows = usize::try_from(self.wide_pass.unwrap_or(self.pass_chunk)).ok()?;
+        self.runs_wide_prompts()
+            .then_some(crate::stream_program::PromptPacking {
+                rows: rows.max(most),
+                runs: PACKED_PROMPT_RUNS_MOST,
+                least: crate::kernels::MPP_MIN_TOKENS as usize,
+                most,
+            })
+    }
+
+    /// **Several seats' prompt chunks in one Stream pass** (group 31's `prefill_rows` of several prompt chunks, the
+    /// passes marked a prompt's): `(seat, first, tokens, pick)` a run, every run a prompt chunk of at least the prompt
+    /// product's floor and at most the prompt pass, together at most [`Self::packed_prompt_rows`], at most
+    /// [`PACKED_PROMPT_RUNS_MOST`] runs of distinct seats. Router, expert products and dense products run over every row
+    /// on the prompt kernels, attention, the delta rule and the cache writes per run, so each row is the bits of its
+    /// seat's own pass of its chunk. Answers the last row of each run whose pick is not [`Pick::Nothing`], in run order.
+    ///
+    /// Everything a refusal can name is admitted before any seat moves, and every seat's blocks before any maps; a seat
+    /// from zero is cleared. A pass refused before it encoded anything leaves every seat where it stood, past it unmapped
+    /// again; one that failed on the device leaves every seat holding nothing.
+    pub(crate) fn step_prompts(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        runs: &[(usize, usize, &[u32], Pick)],
+    ) -> AppleResult<PassAnswers> {
+        let packing = self.prompt_packing().ok_or_else(|| {
+            not_run("a packed prompt pass beside streamed weights, a disk-tier window, a drafter, an MTP head or a dump")
+        })?;
+        let total: usize = runs.iter().map(|run| run.2.len()).sum();
+        if runs.is_empty() || runs.len() > packing.runs || total > packing.rows || !self.prompt_rows
+        {
+            return Err(AppleRefusal::NotComputed(format!(
+                "a packed prompt pass of {} runs and {total} rows, not marked a prompt's or past its {} rows or {} runs",
+                runs.len(),
+                packing.rows,
+                packing.runs
+            )));
+        }
+        let capacity = self.pool.window();
+        for (index, &(seat, first, tokens, _)) in runs.iter().enumerate() {
+            self.pool.admit(seat)?;
+            if self.pending.get(seat).is_some_and(Option::is_some) {
+                return Err(AppleRefusal::StillHeld(
+                    crate::refusal::AppleHandleKind::Model,
+                ));
+            }
+            let held = self.pool.held(seat);
+            if first != 0 && first != held {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a step from position {first} of a recurrent seat that holds {held}: a recurrent seat continues \
+                     where it stands or starts again at zero"
+                )));
+            }
+            self.admit_unfrozen(seat, first)?;
+            if !packing.takes(tokens.len()) || first + tokens.len() > capacity {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "a packed prompt chunk of {} tokens from position {first}: {} to {} tokens within a seat of \
+                     {capacity} positions",
+                    tokens.len(),
+                    packing.least,
+                    packing.most
+                )));
+            }
+            if let Some(token) = tokens
+                .iter()
+                .find(|token| **token as usize >= self.widths.vocabulary)
+            {
+                return Err(AppleRefusal::NotComputed(format!(
+                    "token {token} is outside a {}-token vocabulary",
+                    self.widths.vocabulary
+                )));
+            }
+            if runs[..index].iter().any(|other| other.0 == seat) {
+                return Err(AppleRefusal::NotComputed(
+                    "a packed prompt pass that names one seat twice".to_owned(),
+                ));
+            }
+        }
+        self.admit_stream(arena)?;
+        for &(seat, ..) in runs {
+            self.own_state(device, seat)?;
+        }
+        // one growth for the whole pass, the whole claim admitted before any seat maps
+        let writes: Vec<(usize, usize, usize)> = runs
+            .iter()
+            .map(|&(seat, first, tokens, _)| (seat, first, first + tokens.len()))
+            .collect();
+        self.back_seats(device, &writes)?;
+        self.room_for_a_restart_on_disk(device, &writes)?;
+        self.restart_lets_the_tier_go(&writes)?;
+        let reaches: Vec<(usize, usize)> = writes
+            .iter()
+            .map(|&(seat, _, reach)| (seat, reach))
+            .collect();
+        self.admit_import(&reaches)?;
+        for &(seat, first, reach) in &writes {
+            if let Err(refusal) = self.map_seat(device, seat, first, reach) {
+                self.pool.unmap_past_held(runs.iter().map(|run| run.0));
+                return Err(refusal);
+            }
+        }
+        for &(seat, first, ..) in runs {
+            if first == 0 {
+                self.bring(seat)?;
+                self.clear(device, seat)?;
+            }
+        }
+        // the note of where a lone call's prompt ends is no packed pass's (no drafter follows one)
+        self.prompt_end = None;
+        self.set_segment_next(None);
+        let pass_runs: Vec<super::PassRun<'_>> = runs
+            .iter()
+            .map(|&(seat, _, tokens, _)| super::PassRun {
+                seat,
+                tokens,
+                images: None,
+            })
+            .collect();
+        let picked: Vec<Pick> = runs.iter().map(|run| run.3).collect();
+        match self.stream_pass(
+            device,
+            arena,
+            &pass_runs,
+            false,
+            PassAnswered::EachRun,
+            &picked,
+        ) {
+            Ok((answers, seconds)) => {
+                for &(seat, _, tokens, _) in runs {
+                    self.pool
+                        .set_occupancy(seat, seconds * tokens.len() as f64 / total as f64);
+                }
+                Ok(answers)
+            }
+            Err(refusal) if !self.pass_encoded => {
+                // nothing ran: every seat stands where it stood (a seat from zero cleared), past it unmapped again
+                self.pool.unmap_past_held(runs.iter().map(|run| run.0));
+                Err(refusal)
+            }
+            Err(refusal) => {
+                // the state of a pass the device did not finish is unknown
+                for &(seat, ..) in runs {
+                    self.pool.set_held(seat, 0);
+                    self.forget_dump(seat);
+                    self.forget_images(seat);
+                }
+                Err(refusal)
+            }
+        }
+    }
+
     /// Whether this engine runs the Metal Stream program.
     pub(crate) fn runs_stream_program(&self) -> bool {
         self.program.is_some()
@@ -538,7 +787,8 @@ impl HybridEngine {
     }
 
     /// **One pass of the Stream program over `runs`** ([`super::HybridEngine::pass`]'s contract: rows in run order,
-    /// `all_rows` every row answered, else the last row of the single run).
+    /// [`PassAnswered::All`] every row answered, [`PassAnswered::Last`] the last row of the single run; [`PassAnswered::EachRun`] a
+    /// packed prompt pass's, the last row of each run `picked` names, `picked` one entry a run).
     #[allow(clippy::too_many_lines)]
     pub(super) fn stream_pass(
         &mut self,
@@ -546,7 +796,7 @@ impl HybridEngine {
         arena: &ArenaView<'_>,
         runs: &[super::PassRun<'_>],
         verify: bool,
-        all_rows: bool,
+        answered: PassAnswered,
         picked: &[Pick],
     ) -> AppleResult<(PassAnswers, f64)> {
         // before any refusal: a refused pass encoded nothing, and the callers read the flag to keep the seats' positions
@@ -592,7 +842,15 @@ impl HybridEngine {
         if self.stream_window.is_some() {
             return Err(not_run("a seat whose blocks stand on the disk tier"));
         }
-        let all_rows = all_rows || runs.len() > 1;
+        // **A packed prompt pass** (`step_prompts`): every run a prompt chunk, the last row of each deciding run answered
+        let each_run = answered == PassAnswered::EachRun;
+        if each_run && (verify || !self.prompt_rows || picked.len() != runs.len()) {
+            return Err(malformed(
+                "a packed prompt pass that is a verify, not marked a prompt's, or of another number of picks than runs"
+                    .to_owned(),
+            ));
+        }
+        let all_rows = answered == PassAnswered::All || (runs.len() > 1 && !each_run);
         // **A lone decode row** (`lone-decode-row`, role 23): a pass of one row in all, not a verify, not a prompt chunk;
         // its MLX affine products run in the row's own order (`stream_product`), every larger pass the tile
         let lone = self.lone_decode_row
@@ -602,12 +860,15 @@ impl HybridEngine {
         // **A prompt chunk's pass** (the delta rule, as the products choose the prefill product): one seat's chunk
         // marked a prompt's, or of the prefill product's rows at least; its router logits, its MLX affine expert products
         // and its attention run on the matrix units, every other pass's in a decode row's own order
+        // (a packed prompt pass of several seats' chunks is a prompt chunk's pass for every run: its rows are the bits of
+        // each run's own pass)
         let prompt_pass = !verify
-            && runs.len() == 1
-            && (self.prompt_rows
-                || runs
-                    .iter()
-                    .all(|run| run.tokens.len() >= crate::kernels::MPP_MIN_TOKENS as usize));
+            && (each_run
+                || (runs.len() == 1
+                    && (self.prompt_rows
+                        || runs.iter().all(|run| {
+                            run.tokens.len() >= crate::kernels::MPP_MIN_TOKENS as usize
+                        }))));
         let active = self.active;
         let program = self
             .program
@@ -718,9 +979,32 @@ impl HybridEngine {
         )?;
         let rotary_table = query_rotary.table(self.rope_base, &positions)?;
         let routed_shape = RoutedShape::new(count, hidden, experts, top_k, expert_width)?;
-        let answer_rows = if all_rows { count } else { 1 };
-        let picked = picked.get(..answer_rows.min(picked.len())).unwrap_or(&[]);
-        let headless = !all_rows && Pick::none_answered(picked);
+        // a packed prompt pass answers the runs that decide, each its last row, in run order
+        let deciding: Vec<usize> = if each_run {
+            (0..runs.len())
+                .filter(|run| !matches!(picked[*run], Pick::Nothing))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let each_picks: Vec<Pick> = deciding.iter().map(|run| picked[*run]).collect();
+        let answer_rows = if all_rows {
+            count
+        } else if each_run {
+            deciding.len()
+        } else {
+            1
+        };
+        let picked = if each_run {
+            each_picks.as_slice()
+        } else {
+            picked.get(..answer_rows.min(picked.len())).unwrap_or(&[])
+        };
+        let headless = if each_run {
+            deciding.is_empty()
+        } else {
+            !all_rows && Pick::none_answered(picked)
+        };
         crate::platform::count_headless(headless);
         let pick_list = stage_picks(picked)?;
         let sizes = crate::stream_program::stream_pass_scratch(
@@ -775,7 +1059,7 @@ impl HybridEngine {
         let mut own_at: Option<usize> = None;
         self.fresh_product_group();
         self.i8_ready.set(false);
-        self.rows_mode = runs.len() > 1;
+        self.rows_mode.set(runs.len() > 1 && !prompt_pass);
         let mut set = std::mem::take(&mut self.seat);
         let pick_capacity = picks.lend(&mut set);
         let base = set.len();
@@ -1467,31 +1751,45 @@ impl HybridEngine {
                             // their masks select (`attention_prompt_selected`); every other pass's rows walk the bitmap
                             // in a decode row's own order
                             if prompt_pass {
-                                let selected = AttentionShape::new(
-                                    narrow(heads, "query heads")?,
-                                    narrow(kv_heads, "key heads")?,
-                                    narrow(head_dim, "a head")?,
-                                    narrow(n, "tokens")?,
-                                    narrow(info.first, "position")?,
-                                    1.0 / (head_dim as f32).sqrt(),
-                                )?;
+                                // in pieces of `ATTENTION_PIECE_ROWS` query rows from the run's first, one after another
+                                // (a row's bits are its own in any piece: its position, its mask and the cache)
                                 let mask_stride = qsa.mask_stride();
-                                batch.encode(move |set| {
-                                    let ([query_buffer, keys, values, mask_buffer], [output]) =
-                                        set.slots([query, keys, values, mask_slot], [attended])?;
-                                    kernels.attention_prompt_selected(
-                                        selected,
-                                        paging,
-                                        (
-                                            MetalView::new(query_buffer, main.0, main.1)?,
-                                            table,
-                                            MetalView::new(mask_buffer, mask.0, mask.1)?,
-                                        ),
-                                        (keys, values),
-                                        MetalViewMut::new(output, main.0, main.1)?,
-                                        mask_stride,
-                                    )
-                                })?;
+                                let scale = 1.0 / (head_dim as f32).sqrt();
+                                for piece in (0..n).step_by(ATTENTION_PIECE_ROWS) {
+                                    let rows_here = ATTENTION_PIECE_ROWS.min(n - piece);
+                                    let selected = AttentionShape::new(
+                                        narrow(heads, "query heads")?,
+                                        narrow(kv_heads, "key heads")?,
+                                        narrow(head_dim, "a head")?,
+                                        narrow(rows_here, "tokens")?,
+                                        narrow(info.first + piece, "position")?,
+                                        scale,
+                                    )?;
+                                    let rows_view = (
+                                        main.0 + piece * attended_width * 4,
+                                        rows_here * attended_width * 4,
+                                    );
+                                    let mask_view = (
+                                        mask.0 + piece * mask_stride * 4,
+                                        rows_here * mask_stride * 4,
+                                    );
+                                    batch.encode(move |set| {
+                                        let ([query_buffer, keys, values, mask_buffer], [output]) =
+                                            set.slots([query, keys, values, mask_slot], [attended])?;
+                                        kernels.attention_prompt_selected(
+                                            selected,
+                                            paging,
+                                            (
+                                                MetalView::new(query_buffer, rows_view.0, rows_view.1)?,
+                                                table,
+                                                MetalView::new(mask_buffer, mask_view.0, mask_view.1)?,
+                                            ),
+                                            (keys, values),
+                                            MetalViewMut::new(output, rows_view.0, rows_view.1)?,
+                                            mask_stride,
+                                        )
+                                    })?;
+                                }
                                 continue;
                             }
                             let run_rows = info.rows.clone();
@@ -1753,6 +2051,25 @@ impl HybridEngine {
             if !headless && !cutting {
                 let input = if all_rows {
                     x
+                } else if each_run {
+                    // each deciding run's last row, in run order; the head then takes the decode tile at any row count,
+                    // as a lone prompt pass's one row does, so each row is the bits of its run's own pass
+                    let words = narrow(hidden, "hidden")?;
+                    for (row, run) in deciding.iter().enumerate() {
+                        let info = &infos[*run];
+                        let at = (info.offset + info.count - 1) * hidden * 4;
+                        let to = row * hidden * 4;
+                        batch.encode(move |set| {
+                            let ([source], [target]) = set.slots([x], [last])?;
+                            kernels.copy_f32(
+                                words,
+                                MetalView::new(source, at, hidden * 4)?,
+                                MetalViewMut::new(target, to, hidden * 4)?,
+                            )
+                        })?;
+                    }
+                    this.rows_mode.set(true);
+                    last
                 } else {
                     let (at, length) = ((count - 1) * hidden * 4, hidden * 4);
                     let words = narrow(hidden, "hidden")?;
@@ -1859,7 +2176,7 @@ impl HybridEngine {
                 }
             }
         }
-        self.rows_mode = false;
+        self.rows_mode.set(false);
         let answer = outcome?;
         // **a cut segment committed nothing** (ABI 80): the call goes on from the layer it reached, its time a layer
         // sizing the next segment; the seat stands where it stood
@@ -1972,5 +2289,32 @@ impl HybridEngine {
             .and_then(|offset| offset.checked_add(self.weights_base))
             .ok_or(AppleRefusal::OutOfRange)?;
         Ok((stack, arena.view(offset, stack.stack_bytes(experts))?))
+    }
+}
+
+#[cfg(test)]
+mod prompt_pass_lengths_tests {
+    use super::prompt_pass_lengths;
+
+    /// **A prompt's passes**: of the chunk alone; in the wide word's passes, a tail of the chunk grid under the prompt
+    /// product's floor kept a pass of its own (it takes the decode tile there as its passes of the chunk give it), any
+    /// other tail joined; nothing for a chunk of zero.
+    #[test]
+    fn a_wide_road_keeps_a_short_tail_of_the_chunk_grid_a_pass_of_its_own() {
+        assert_eq!(prompt_pass_lengths(1_300, 512, None), [512, 512, 276]);
+        assert_eq!(prompt_pass_lengths(1_300, 512, Some(512)), [512, 512, 276]);
+        assert_eq!(prompt_pass_lengths(1_300, 512, Some(2_048)), [1_300]);
+        assert_eq!(
+            prompt_pass_lengths(12_500, 512, Some(4_096)),
+            [4_096, 4_096, 4_096, 212]
+        );
+        assert_eq!(prompt_pass_lengths(1_044, 512, Some(2_048)), [1_024, 20]);
+        assert_eq!(
+            prompt_pass_lengths(4_096 + 31, 512, Some(2_048)),
+            [2_048, 2_048, 31]
+        );
+        assert_eq!(prompt_pass_lengths(20, 512, Some(2_048)), [20]);
+        assert_eq!(prompt_pass_lengths(4_096, 512, Some(8_192)), [4_096]);
+        assert!(prompt_pass_lengths(100, 0, Some(2_048)).is_empty());
     }
 }

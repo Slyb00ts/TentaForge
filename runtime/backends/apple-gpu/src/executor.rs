@@ -1052,6 +1052,17 @@ impl AppleBackend {
                 policy.prefill_chunk_tokens
             )));
         }
+        // **A wide word is the Stream program's** (`prompt-pass` `parameters[2]`): offered to any other schedule class it
+        // is refused by name, nothing changed
+        if let Some(offered) = precision.offered
+            && schedule_class != tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+        {
+            return Err(AppleRefusal::PrecisionRefused(format!(
+                "the plan offers a seat a prompt word of {offered} rows, which only the Metal Stream program (schedule \
+                 class {}) runs; this model's class is {schedule_class}",
+                tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+            )));
+        }
         // **The plan's accounting is the workspace's** (ABI 50): either mismatch is refused with
         // nothing changed.
         placement::accounting_is_the_workspaces(precision.pool_mode(), &policy)?;
@@ -1096,6 +1107,23 @@ impl AppleBackend {
             Err(why) => return Ok(Err(why)),
         };
         let chunk = precision.pass.unwrap_or(placement::METAL_PROMPT_PASS);
+        // **A wide word is the Stream program's** (`prompt-pass` `parameters[2]`): asked beside a manifest of any other
+        // schedule class, or beside none (nothing to price it for), it is refused by name
+        if let Some(offered) = precision.offered
+            && !model.is_some_and(|(manifest, _)| {
+                tenta_execution_artifact::ExecutionManifest::decode(manifest).is_ok_and(
+                    |manifest| {
+                        manifest.schedule_class == tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+                    },
+                )
+            })
+        {
+            return Ok(Err(format!(
+                "the plan offers a seat a prompt word of {offered} rows, which only the Metal Stream program (schedule \
+                 class {}) runs, priced beside its manifest",
+                tenta_execution_artifact::STREAM_SCHEDULE_CLASS
+            )));
+        }
         // **The plan is the accounting's only channel** (ABI 50): no workspace exists yet, so
         // `pool-accounting` alone says one budget, and nothing here is refused for it.
         let mut working = self.working_set_with_controls(
@@ -1124,11 +1152,15 @@ impl AppleBackend {
                     .map_err(|error| AppleRefusal::ModelManifest(error.to_string()))
                     .and_then(|metadata| crate::stream_program::stream_program_plan(&metadata))
                     .and_then(|program| {
+                        // the pass scratch at the widest pass the load runs: the offered word where one is (a fixed
+                        // part of the working set, the coordinator's ruling of 2026-12-10), else the chunk
                         let held = crate::stream_program::stream_held(
                             &program,
                             usize::try_from(shape.rotary_dim)
                                 .map_err(|_| AppleRefusal::OutOfRange)?,
-                            chunk,
+                            precision
+                                .offered
+                                .map_or(chunk, |offered| offered.max(chunk)),
                             positions,
                         )?;
                         let mut priced = placement::stream_working_set(
@@ -3598,6 +3630,8 @@ fn cut_engine(
         seats,
         model.arena.stream().map(|stream| &stream.plan),
     )?;
+    // the Stream program's wide word, set before the scratch is cut at it (`prompt-pass` `parameters[2]`)
+    engine.set_wide_pass(model.precision.offered)?;
     // the pass's kept scratch is cut with the engine, at the plan's pass (the memory contract's C1.3 and C6)
     engine.cut_pass_scratch(device, &placement::shape_repr(&model.metadata.shape), pass)?;
     engine.set_ring_word(ring_word)?;

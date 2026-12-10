@@ -476,7 +476,7 @@ pub(crate) struct HybridEngine {
     pool: crate::seats::SeatPool,
     /// Whether the pass being encoded is a verify pass: products take the multi-row kernels (not
     /// the prefill ones) so that every row is the row a single step answers.
-    rows_mode: bool,
+    rows_mode: std::cell::Cell<bool>,
     /// **Whether the passes being encoded are a prompt chunk's** (a group 31/33 chunk not marked a decode row, ABI 65;
     /// the coordinator's decision of 2026-12-03): under the W8A8 plan such a pass takes the int8 product at any row count,
     /// so a prompt's tail under the prompt product's floor is a prompt token's bits, never the decode tile's. Every other
@@ -530,6 +530,10 @@ pub(crate) struct HybridEngine {
     capture_kept: u64,
     /// The prompt pass's rows the scratch was cut for ([`Self::cut_pass_scratch`]), the DFlash drafter's widest follow.
     pass_chunk: u64,
+    /// **The Stream program's wide word** (`prompt-pass` `parameters[2]`, one of
+    /// [`crate::stream_program::STREAM_WIDE_PASS_WORDS`]): its scratch is cut at it, a lone prompt's joined chunk run
+    /// runs in passes of it and several seats' prompt chunks pack into one pass of at most it; `None` none offered.
+    wide_pass: Option<u64>,
     /// **The DFlash block-diffusion drafter, when attached as a drafter** (TF-P02-096 S4b).
     dflash: Option<Box<DflashState>>,
     /// **The DSpine drafter, when attached** (TF-P02-104 Apple port slice A2): its image and the
@@ -1335,6 +1339,7 @@ impl HybridEngine {
             verifies: false,
             capture_kept: crate::placement::PASS_PLACEHOLDER_BYTES,
             pass_chunk: crate::placement::METAL_PROMPT_PASS,
+            wide_pass: None,
             dflash: None,
             dspine: None,
             capture: None,
@@ -1369,7 +1374,7 @@ impl HybridEngine {
             stream_window: None,
             program,
             keep_spare_states: 0,
-            rows_mode: false,
+            rows_mode: std::cell::Cell::new(false),
             prompt_rows: false,
             lone_decode_row: false,
             expert_operands: crate::kernels::ExpertOperands::Bf16,
@@ -2406,7 +2411,7 @@ impl HybridEngine {
     /// write the half copy itself.
     fn decode_reads_half(&self, plane: Plane, tokens: u32) -> bool {
         plane.kind != Kind::Mxfp4
-            && (self.rows_mode || tokens < crate::kernels::MPP_MIN_TOKENS)
+            && (self.rows_mode.get() || tokens < crate::kernels::MPP_MIN_TOKENS)
             && format_of(plane.kind).is_ok_and(|format| {
                 u32::try_from(plane.columns)
                     .is_ok_and(|columns| self.kernels.nax_decode_serves(format, columns))
@@ -2542,7 +2547,7 @@ impl HybridEngine {
         // verify pass and a batch of seats, so every row is the row that token alone would give;
         // a prefill chunk of 32 tokens or more takes the prefill product instead.
         if kernels.nax_decode_serves(format, columns)
-            && (self.rows_mode || tokens < crate::kernels::MPP_MIN_TOKENS)
+            && (self.rows_mode.get() || tokens < crate::kernels::MPP_MIN_TOKENS)
         {
             let shape = GemvShape::new(format, rows, columns)?.with_group_shift(shift)?;
             // A product that made the conversion waits for it; one that shares it does not wait
@@ -2705,6 +2710,65 @@ impl HybridEngine {
         images: Option<&ImageCall<'_>>,
         pick: Pick,
     ) -> AppleResult<PassAnswers> {
+        self.step_in_passes(
+            device,
+            arena,
+            seat,
+            first,
+            tokens,
+            (chunk, None),
+            images,
+            pick,
+        )
+    }
+
+    /// **[`Self::step_from`] in the Stream program's wide passes** (`prompt-pass` `parameters[2]`): `tokens`, a lone
+    /// prompt's joined chunk run, in passes of the wide word ([`stream::prompt_pass_lengths`], a short tail of the
+    /// `chunk` grid kept a pass of its own), each row the bits of its passes of `chunk`. Refused by name where the engine
+    /// runs no wide pass ([`Self::wide_pass_rows`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_wide(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        first: usize,
+        tokens: &[u32],
+        chunk: usize,
+        pick: Pick,
+    ) -> AppleResult<PassAnswers> {
+        let wide = self.wide_pass_rows().ok_or_else(|| {
+            AppleRefusal::NotComputed(
+                "a wide prompt pass on an engine that runs none (no wide word offered, streamed weights, a disk-tier \
+                 window, or a drafter, MTP head or feature dump following its passes)"
+                    .to_owned(),
+            )
+        })?;
+        self.step_in_passes(
+            device,
+            arena,
+            seat,
+            first,
+            tokens,
+            (chunk, Some(wide)),
+            None,
+            pick,
+        )
+    }
+
+    /// [`Self::step_from_images`] in passes of `chunk` rows, or (`wide`) in the Stream program's wide passes.
+    #[allow(clippy::too_many_arguments)]
+    fn step_in_passes(
+        &mut self,
+        device: &MetalDevice,
+        arena: &ArenaView<'_>,
+        seat: usize,
+        first: usize,
+        tokens: &[u32],
+        (chunk, wide): (usize, Option<usize>),
+        images: Option<&ImageCall<'_>>,
+        pick: Pick,
+    ) -> AppleResult<PassAnswers> {
         // ABI 48: the note of where this call's prompt ends is this call's alone, refused or not.
         let prompt_end = self
             .prompt_end
@@ -2746,7 +2810,7 @@ impl HybridEngine {
         // **A lone prompt pass cut at a layer's end** (ABI 80, ADR-0013 amendment of 2026-12-10 on a prompt pass cut by
         // its layers): the layers it runs within the word's budget, from where a cut of the same call left it, read
         // before anything of the seat moves; a pass that goes on clears nothing (its first segment did)
-        let segment = if images.is_none() {
+        let segment = if images.is_none() && wide.is_none() {
             self.cut_segment_of(seat, first, tokens, chunk, pick)
         } else {
             None
@@ -2777,9 +2841,11 @@ impl HybridEngine {
         let mut gpu_seconds = 0.0_f64;
         let mut chunk_first = first;
         let width_bytes = self.widths.hidden * 2;
-        let passes = tokens.len().div_ceil(chunk);
-        for (index, pass) in tokens.chunks(chunk).enumerate() {
+        let lengths = stream::prompt_pass_lengths(tokens.len(), chunk, wide);
+        let passes = lengths.len();
+        for (index, length) in lengths.into_iter().enumerate() {
             let offset = chunk_first - first;
+            let pass = &tokens[offset..offset + length];
             let taken = images.and_then(|call| pass_images(call, offset, pass.len(), width_bytes));
             // ABI 48: a pass the drafter's window will not hold at the prompt's end is passed over.
             let over = prompt_end
@@ -3695,10 +3761,11 @@ impl HybridEngine {
         // set prices for class 5): the hybrid's roles are never cut beside it
         if let Some(program) = self.program.as_deref_mut() {
             self.pass_chunk = chunk;
+            // at the wide word where one is offered (the working set prices it there, `stream_program::stream_held`)
             program.cut_scratch(
                 device,
                 self.widths.rotary_dim,
-                chunk,
+                self.wide_pass.map_or(chunk, |wide| wide.max(chunk)),
                 self.pool.window() as u64,
             )?;
             // (ABI 80) the record a cut prompt pass walks, one buffer as wide as each of the seat's recurrent places
@@ -3816,7 +3883,12 @@ impl HybridEngine {
         picked: &[Pick],
     ) -> AppleResult<(PassAnswers, f64)> {
         if self.program.is_some() {
-            return self.stream_pass(device, arena, runs, verify, all_rows, picked);
+            let answered = if all_rows {
+                stream::PassAnswered::All
+            } else {
+                stream::PassAnswered::Last
+            };
+            return self.stream_pass(device, arena, runs, verify, answered, picked);
         }
         let all_rows = all_rows || verify || runs.len() > 1;
         self.pass_encoded = false;
@@ -3982,7 +4054,7 @@ impl HybridEngine {
             .iter()
             .flat_map(|run| run.tokens.iter().copied())
             .collect();
-        self.rows_mode = verify || runs.len() > 1;
+        self.rows_mode.set(verify || runs.len() > 1);
         let rows = narrow(count, "tokens")?;
         let widths = self.widths;
         let hidden = narrow(widths.hidden, "width")?;
@@ -5120,7 +5192,7 @@ impl HybridEngine {
                 }
             }
         }
-        self.rows_mode = false;
+        self.rows_mode.set(false);
         let answer = outcome?;
         if !verify {
             for info in &infos {

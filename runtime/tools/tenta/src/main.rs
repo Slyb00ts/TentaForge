@@ -21577,6 +21577,23 @@ fn precision_of(
                 && all_encoders
                 && arguments.precision.umbrella == Some(precision::Umbrella::Exact),
         );
+        // the widest word a seat is offered, where the class's wide and packed passes are tested (the Apple GPU's Stream
+        // program)
+        if pass_rule == "apple-tested-pass"
+            && let Some(word) = backend::apple_wide_pass_word(
+                arguments.backend,
+                arguments.member.is_none() && arguments.devices.len() <= 1,
+                &classes,
+                chunk,
+            )
+        {
+            for entry in plan
+                .iter_mut()
+                .filter(|entry| entry.role == tenta_serving::plugin::precision_role::PROMPT_PASS)
+            {
+                entry.parameters[2] = word as u64;
+            }
+        }
         if arguments.backend.plans_verify_lanes() {
             precision::insert_in_role_order(
                 &mut plan,

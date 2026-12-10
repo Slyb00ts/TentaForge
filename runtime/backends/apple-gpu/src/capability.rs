@@ -34,6 +34,7 @@
 //! Group 20 runs the closed verified Nemotron, EmbeddingGemma 2 and Qwen3/Jina encoder shapes.
 
 pub use crate::placement::{ApplePricing, AppleQuery, one_budget_seat_record_buffers};
+pub use crate::stream_program::STREAM_WIDE_PASS_WORDS;
 use tenta_device::compliance::{ComplianceScope, ConfirmedScopes, OperatorProfileRef};
 use tenta_device::descriptor::AdapterClass;
 use tenta_device::interop::InteropCapability;

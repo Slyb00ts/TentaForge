@@ -224,6 +224,15 @@ impl ObservedCost {
         }
     }
 
+    /// **The prompt tokens the fastest rate seen writes within `budget`**, `None` before a chunk was observed.
+    #[must_use]
+    pub fn tokens_within(&self, budget: Duration) -> Option<usize> {
+        self.fastest.map(|(seen, time)| {
+            let tokens = budget.as_nanos().saturating_mul(seen as u128) / time.as_nanos().max(1);
+            usize::try_from(tokens).unwrap_or(usize::MAX)
+        })
+    }
+
     /// **Whether a prompt with `chunks` chunks and `tokens` tokens left is written in the same
     /// slice** as the one just finished: when the larger of `chunks × longest` and `tokens` at the
     /// fastest rate seen fits the `left` of the budget. A prompt that would only be started is not,
@@ -245,6 +254,25 @@ impl ObservedCost {
         });
         matches!((by_chunk, by_token), (Some(a), Some(b)) if a.max(b) <= left.as_nanos())
     }
+}
+
+/// **The rows one packed prompt call may carry while decoders wait** (ABI 30 group 31, the coordinator's rule of
+/// 2026-12-10): as many as the backend's observed cost writes within the cut budget the host would offer
+/// ([`cut_budget`] of `gap` and `round_cost`), never more than `rules`' own call rows; zero before a chunk was observed.
+/// A call of several chunks is never cut by its layers (a call of one chunk is offered the cut budget), so it holds the
+/// waiting decoders no longer than a cut pass would; the call's first chunk always goes ([`pack_prompts`] takes it whatever the rows), so a prompt is never starved. With no
+/// decoder waiting the call carries [`BackendRules::prefill_call_rows`].
+#[must_use]
+pub fn packed_rows_while_decoders_wait(
+    rules: &BackendRules,
+    cost: &ObservedCost,
+    gap: Duration,
+    round_cost: Duration,
+) -> usize {
+    let budget = Duration::from_millis(u64::from(cut_budget(gap, round_cost)));
+    cost.tokens_within(budget)
+        .unwrap_or(0)
+        .min(rules.prefill_call_rows)
 }
 
 /// **What is left of one prompt, as the hold prices it** (S6-1d): its pinned chunks and tokens still to write, its
@@ -1470,6 +1498,7 @@ mod tests {
         prompt_fits, reads_picks, stated_prompt_cost, verify_calls, verify_gate_inputs,
         verify_width,
     };
+    use super::{CUT_FLOOR, packed_rows_while_decoders_wait};
     use std::time::{Duration, Instant};
 
     /// **The row of a backend that states nothing is today's driver with nothing set** (S6-1a): a chunk's 256-row
@@ -2877,5 +2906,51 @@ mod tests {
             ),
             1
         );
+    }
+
+    /// **While decoders wait a packed call carries what the cut budget writes** (the coordinator's rule of 2026-12-10):
+    /// a 15 ms round offers the 24 ms floor, which at 0.3 ms a token writes 80 rows; a 100 ms round offers 60 ms, 200
+    /// rows; never past the backend's own call rows, and nothing before a chunk was observed (the call's first chunk
+    /// goes whatever the rows).
+    ///
+    /// **Mutation caught.** Answering the call rows while decoders wait, or pricing at the longest chunk instead of the
+    /// fastest rate, moves a figure.
+    #[test]
+    fn a_packed_call_beside_decoders_carries_what_the_cut_budget_writes() {
+        let rules = BackendRules {
+            prefill_call_rows: 2_048,
+            ..BackendRules::UNBATCHED
+        };
+        let gap = Duration::from_millis(250);
+        let mut cost = ObservedCost::default();
+        assert_eq!(
+            packed_rows_while_decoders_wait(&rules, &cost, gap, Duration::from_millis(15)),
+            0
+        );
+        cost.observe(512, Duration::from_micros(153_600));
+        cost.observe(100, Duration::from_millis(60));
+        assert_eq!(CUT_FLOOR, Duration::from_millis(24));
+        assert_eq!(
+            packed_rows_while_decoders_wait(&rules, &cost, gap, Duration::from_millis(15)),
+            80
+        );
+        assert_eq!(
+            packed_rows_while_decoders_wait(&rules, &cost, gap, Duration::from_millis(100)),
+            200
+        );
+        let narrow = BackendRules {
+            prefill_call_rows: 64,
+            ..rules
+        };
+        assert_eq!(
+            packed_rows_while_decoders_wait(&narrow, &cost, gap, Duration::from_millis(100)),
+            64
+        );
+        // the call's first chunk goes whatever the rows: a 512-row chunk under 80 rows is still a call
+        let ready = [Some(ChunkReady {
+            tokens: 512,
+            grid: 512,
+        })];
+        assert_eq!(pack_prompts(ready, 80, 8), vec![0]);
     }
 }

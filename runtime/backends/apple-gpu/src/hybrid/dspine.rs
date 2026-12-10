@@ -470,9 +470,9 @@ impl HybridEngine {
         self.dspine_head_gathers()?;
         let weights = DspineWeights::from_image(device, &self.widths, image, declared)?;
         let started = Instant::now();
-        let rows_mode = std::mem::replace(&mut self.rows_mode, true);
+        let rows_mode = self.rows_mode.replace(true);
         let tables = self.dspine_tables(device, arena, &weights);
-        self.rows_mode = rows_mode;
+        self.rows_mode.set(rows_mode);
         let tables = tables?;
         let table_bytes = ((tables.senders.len() + tables.scores.len()) * 2) as u64;
         let tables_promise = device.promise_fixed(table_bytes).map_err(|room| {
@@ -774,7 +774,7 @@ impl HybridEngine {
         (kind, index, first_row, count): (DSpineMatrix, usize, usize, usize),
         inputs: &[f32],
     ) -> AppleResult<Vec<f32>> {
-        let rows_mode = std::mem::replace(&mut self.rows_mode, true);
+        let rows_mode = self.rows_mode.replace(true);
         let answer = (|| {
             let state = self.dspine.as_deref().ok_or(AppleRefusal::OutOfRange)?;
             let product = state.weights.rows(kind, index, first_row, count)?;
@@ -784,7 +784,7 @@ impl HybridEngine {
             }
             self.table_product(device, product, inputs, inputs.len() / columns)
         })();
-        self.rows_mode = rows_mode;
+        self.rows_mode.set(rows_mode);
         answer
     }
 

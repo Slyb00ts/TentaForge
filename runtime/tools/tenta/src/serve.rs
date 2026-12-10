@@ -2728,6 +2728,7 @@ impl ResidentServing {
             crate::precision::ServedMixedPlan {
                 exact_compute: false,
                 kv_cache: "unread",
+                offered_word: 0,
             },
             |plan| crate::precision::served_mixed_plan(plan.as_deref()),
         );
