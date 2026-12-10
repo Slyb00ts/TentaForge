@@ -2518,6 +2518,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::Dense(engine) => StepEngine::detach_dflash(&mut **engine),
+            Self::Stream(engine) => StepEngine::detach_dflash(&mut **engine),
             Self::Group(group) => group.engine.detach_dflash(),
             Self::DenseGroup(group) => group.engine.detach_gemma4_drafter(),
             _ => {}
@@ -2558,6 +2559,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::Dense(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
+            Self::Stream(engine) => StepEngine::dflash_start_at(&mut **engine, slot, position),
             Self::Group(group) => group.engine.dflash_start_at(slot, position),
             Self::DenseGroup(group) => group
                 .engine
@@ -2576,6 +2578,7 @@ impl StepEngine for NvidiaResidentEngine {
         match self {
             Self::Card(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::Dense(engine) => StepEngine::dflash_release(&mut **engine, slot),
+            Self::Stream(engine) => StepEngine::dflash_release(&mut **engine, slot),
             Self::Group(group) => group.engine.dflash_release(slot),
             Self::DenseGroup(group) => group
                 .engine
@@ -2600,6 +2603,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => {
                 StepEngine::dflash_expect(&mut **engine, slot, first, tokens, greedy);
             }
+            Self::Stream(engine) => {
+                StepEngine::dflash_expect(&mut **engine, slot, first, tokens, greedy);
+            }
             Self::DenseGroup(group) => group.engine.every_drafter(|rank| {
                 StepEngine::dflash_expect(rank, slot, first, tokens, greedy);
             }),
@@ -2612,6 +2618,9 @@ impl StepEngine for NvidiaResidentEngine {
             Self::Dense(engine) => {
                 StepEngine::dflash_expect_after(&mut **engine, slot, position, pick);
             }
+            Self::Stream(engine) => {
+                StepEngine::dflash_expect_after(&mut **engine, slot, position, pick);
+            }
             Self::DenseGroup(group) => group.engine.every_drafter(|rank| {
                 StepEngine::dflash_expect_after(rank, slot, position, pick);
             }),
@@ -2622,6 +2631,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn dflash_drafts_one_seat_a_pass(&self) -> bool {
         match self {
             Self::Dense(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
+            Self::Stream(engine) => StepEngine::dflash_drafts_one_seat_a_pass(&**engine),
             Self::DenseGroup(_) => false,
             _ => true,
         }
@@ -2670,10 +2680,11 @@ impl StepEngine for NvidiaResidentEngine {
         }
     }
 
-    // Gemma 4's drafter's contexts: the dense engine on one card
+    // a shared drafter's contexts: Gemma 4's beside the dense engine on one card, Qwen4's beside the stream engine
     fn drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
         match self {
             Self::Dense(engine) => StepEngine::drafter_contexts_wanted(&**engine, promised),
+            Self::Stream(engine) => StepEngine::drafter_contexts_wanted(&**engine, promised),
             _ => 0,
         }
     }
@@ -2681,6 +2692,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn back_drafter_contexts(&mut self, promised: &[usize]) -> bool {
         match self {
             Self::Dense(engine) => StepEngine::back_drafter_contexts(&mut **engine, promised),
+            Self::Stream(engine) => StepEngine::back_drafter_contexts(&mut **engine, promised),
             _ => true,
         }
     }
@@ -2688,6 +2700,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn drafter_spare_context_bytes(&self) -> u64 {
         match self {
             Self::Dense(engine) => StepEngine::drafter_spare_context_bytes(&**engine),
+            Self::Stream(engine) => StepEngine::drafter_spare_context_bytes(&**engine),
             _ => 0,
         }
     }
@@ -2695,6 +2708,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
         match self {
             Self::Dense(engine) => StepEngine::give_back_drafter_contexts(&mut **engine),
+            Self::Stream(engine) => StepEngine::give_back_drafter_contexts(&mut **engine),
             _ => Ok(0),
         }
     }
@@ -2915,6 +2929,7 @@ impl StepEngine for NvidiaResidentEngine {
     fn one_budget_verify_record(&self) -> u64 {
         match self {
             Self::Card(engine) => StepEngine::one_budget_verify_record(&**engine),
+            Self::Stream(engine) => StepEngine::one_budget_verify_record(&**engine),
             _ => 0,
         }
     }

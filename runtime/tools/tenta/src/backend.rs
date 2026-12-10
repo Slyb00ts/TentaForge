@@ -2176,9 +2176,24 @@ pub(crate) fn mixed_pass_spans_cards(backend: Backend) -> bool {
 /// **Whether `backend`'s prompt chunk run feeds an attached drafter as its words would** (ABI 72, group 48): AMD's run
 /// is its chunks' own `prefill_rows` calls, a joined pair one wave, and its drafter captures and appends every wave on
 /// the card, so a run leaves the drafter's context as the words would (2026-12-08,
-/// `evidence/TF-P02-104/gemma4-31b-amd-drafter-cells-20261208.md`). Elsewhere a drafter keeps a lone prompt off the run.
-pub(crate) const fn chunk_run_feeds_drafter(backend: Backend) -> bool {
-    matches!(backend, Backend::Amd)
+/// `evidence/TF-P02-104/gemma4-31b-amd-drafter-cells-20261208.md`). NVIDIA's `Stream` engine, which serves every routed
+/// stream shape there, captures its drafter's taps inside the pass, its 2,048-row wide passes whole, so a draft after a
+/// run is the draft after the words, bit for bit (`stream_dflash_card_tests`, TF-P02-140; a drafted Qwen4 prompt off the
+/// run fell from 2,578 to 1,354 t/s at 2K, `evidence/TF-P02-140/gb10-tenta-qwen4-dflash2-cells-20261210.md`). Elsewhere a
+/// drafter keeps a lone prompt off the run (NVIDIA's dense engine among them).
+pub(crate) const fn chunk_run_feeds_drafter(
+    backend: Backend,
+    shape: &tenta_serving::plugin::ModelShapeRepr,
+) -> bool {
+    match backend {
+        Backend::Amd => true,
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        Backend::Nvidia => shape.stream.stream_present == 1,
+        _ => {
+            let _ = shape;
+            false
+        }
+    }
 }
 
 /// Whether `backend`'s mixed pass extends an attached drafter's context (the NVIDIA hybrid engine does).
@@ -2377,7 +2392,8 @@ pub(crate) fn dflash_verify_rows(
 /// **Whether `backend` is NVIDIA and the model is whole on one card or a tensor group of them** (`hosted`): NVIDIA's dense
 /// engine hosts Gemma 4's DFlash drafter (ADR-0016 amendment of 2026-12-07) on one card and, split over the ranks as
 /// vLLM shards a drafter, on a tensor group (`evidence/TF-P02-104/nvidia-gemma4-pair-drafter-split-sm86-20261210.md`); a
-/// span by layers or a member attaches none, so such a composition is offered none and plans no room for it.
+/// span by layers or a member attaches none, so such a composition is offered none and plans no room for it. The `Stream` engine hosts
+/// Qwen4 35B-A3B's DFlash 2 drafter (TF-P02-140, ADR-0016 amendment of 2026-12-09); a Stream model is whole on one card.
 const fn nvidia_hosts_gemma4_drafter(backend: Backend, hosted: bool) -> bool {
     match backend {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
@@ -2536,7 +2552,8 @@ pub(crate) fn compose_pass_rules(
         // backend's run feeds it as the words would (`chunk_run_feeds_drafter`); a handle at its own end (a ring's,
         // ABI 73, or a recurrent seat's snapshot) ends the run whose last chunk lands there (`FlowBackend::publishes_at`,
         // ADR-0013 amendments of 2026-12-08 and 2026-12-09: a recurrent seat runs too)
-        chunk_run: facts.chunk_run && (!facts.drafter_attached || chunk_run_feeds_drafter(backend)),
+        chunk_run: facts.chunk_run
+            && (!facts.drafter_attached || chunk_run_feeds_drafter(backend, facts.shape)),
         decode_gap: decode_gap(backend),
         prompt_cut: prompt_cut(backend),
         draft_break_even: draft_break_even(backend, &facts, compute_capability),
@@ -3183,6 +3200,18 @@ fn nvidia_dflash_device_bytes(
     rings_charged: bool,
     unified: bool,
 ) -> u64 {
+    // **Qwen4 35B-A3B's DFlash 2 drafter** (a selector shape whose layers attend under their own windows, TF-P02-140): the
+    // shared plan's tables, its context arenas beside a pool of seats only (under the one byte budget a seat's context is a
+    // record of the card's `P`, [`drafter_seat_record_bytes`])
+    if shape.has_layer_windows() && shape.selector.is_some() {
+        return tenta_backend_nvidia::engine::shared_dflash_device_bytes(
+            shape,
+            (seats, rows, usize::try_from(window).unwrap_or(usize::MAX)),
+            unified,
+            !rings_charged,
+        )
+        .unwrap_or(u64::MAX);
+    }
     // **Gemma 4's drafter** (a shape whose layers attend under their own windows): its image and every buffer its attach
     // cuts; its context pool beside a pool of seats only, since under the one byte budget every extent of it is a record of
     // the card's `P` (the one-pool rule of 2026-12-08, AMD's)
@@ -3459,10 +3488,12 @@ pub(crate) fn serving_drafters(
     } else if nvidia_hosts_gemma4_drafter(backend, hosted) {
         // **Gemma 4 31B drafts by default on AMD (above), on one NVIDIA card and on an NVIDIA tensor group** (ADR-0016
         // amendment of 2026-12-07): its DFlash
-        // drafter inside Gemma's program of the dense engine; the catalogue matches it to the 31B's classes alone, and the
+        // drafter inside Gemma's program of the dense engine; **so does Qwen4 35B-A3B**, its DFlash 2 drafter a child of the
+        // `Stream` program (ADR-0016 amendment of 2026-12-09); the catalogue matches each to its own classes alone, and the
         // serving default stays last, where its stock twin is found
         &[
             tenta_serving::dflash::SERVING_GEMMA4_DFLASH,
+            tenta_serving::dflash::SERVING_QWEN4_DFLASH,
             SERVING_DEFAULT,
         ]
     } else {
@@ -3613,9 +3644,20 @@ pub(crate) fn drafter_seat_record_bytes(
         DrafterRingKind, drafter_ring_record_bytes_by_rank,
     };
     match (backend, drafter) {
+        // a shared drafter whose every layer slides maps a ring a seat (Qwen4's DFlash 2: 11,141,120 B, six granules), every
+        // other DFlash drafter its ring
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, DrafterSizing::DFlash(shape)) => Some(vec![
-            tenta_backend_nvidia::engine::dflash_ring_record_bytes(shape, NVIDIA_MAP_GRANULE_BYTES),
+            tenta_backend_nvidia::engine::shared_dflash_seat_record_bytes(
+                shape,
+                NVIDIA_MAP_GRANULE_BYTES,
+            )
+            .unwrap_or_else(|| {
+                tenta_backend_nvidia::engine::dflash_ring_record_bytes(
+                    shape,
+                    NVIDIA_MAP_GRANULE_BYTES,
+                )
+            }),
         ]),
         (Backend::Amd, DrafterSizing::DFlash(shape)) => drafter_ring_record_bytes_by_rank(
             DrafterRingKind::DFlash {
@@ -6182,6 +6224,71 @@ pub(crate) mod drafter_sizing_tests {
         assert_eq!(price(memory_shared_by(Some(true), sm121a)), 2_296_381_440);
     }
 
+    /// **Qwen4 35B-A3B's DFlash 2 drafter is priced as the stream program's child allocates it** (TF-P02-140): the shared
+    /// drafter's allocations beside the program's head activations, not as the hybrid engine's drafter: on a GB10 (unified) beside 2,048-row passes over a 262,144-position window, its fixed
+    /// part under the one byte budget, the arenas beside a pool of seats only, and a seat's record its row's reach.
+    ///
+    /// **Mutation caught:** the stream head's activations left out, the arenas charged under the one byte budget, or a
+    /// seat's record taken from the hybrid engine's ring.
+    #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+    #[test]
+    fn the_qwen4_drafter_is_priced_from_the_shared_tables() {
+        let shape = tenta_serving::dflash::DFlashShape {
+            model_dim: 2048,
+            hidden_dim: 6144,
+            block_size: 8,
+            mask_token: 248_077,
+            target_layers: vec![19, 23, 27, 31, 35],
+            layers: 5,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_serving::dflash::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: vec![Some(2047); 5],
+        };
+        let fixed = nvidia_dflash_device_bytes(&shape, (32, 262_144), 2048, false, true);
+        let pooled = nvidia_dflash_device_bytes(&shape, (32, 262_144), 2048, true, true);
+        eprintln!("qwen4 drafter: fixed {fixed} B, beside a pool of 32 seats {pooled} B");
+        assert_eq!(
+            Some(fixed),
+            tenta_backend_nvidia::engine::shared_dflash_device_bytes(
+                &shape,
+                (32, 2048, 262_144),
+                true,
+                true
+            )
+        );
+        // the arenas: ten of 32 rings (a seat's each, 136 blocks) at a 256-wide f16 key row
+        assert_eq!(
+            pooled - fixed,
+            10 * ((32 * 136) * 16 * 256 * 2_u64).div_ceil(64 << 10) * (64 << 10)
+        );
+        assert!(fixed < 1_000_000_000, "{fixed}");
+        // the shared drafter's own allocations (the dense program's child's) and the stream head's activations beside them
+        assert!(
+            fixed
+                >= tenta_backend_nvidia::dense::gemma4_drafter_device_bytes(
+                    &shape,
+                    (32, 2048, 262_144),
+                    (0, 1),
+                    true,
+                    true
+                )
+                .unwrap_or(u64::MAX)
+        );
+        let record =
+            drafter_seat_record_bytes(Backend::Nvidia, &DrafterSizing::DFlash(&shape), None);
+        assert_eq!(record, Some(vec![12 << 20]));
+    }
+
     /// **The host charges the NVIDIA drafter exactly as the backend plans it** (TF-P02-104, 2026-11-02): the pinned
     /// DFlash 2 drafter's ring is 83,886,080 bytes, its fixed part (the plan at one ring, less the ring) 2,154,837,504
     /// on every card (the eight-ring plan 2,825,926,144 less eight rings; the sealed image is given back at the attach,
@@ -6197,6 +6304,22 @@ pub(crate) mod drafter_sizing_tests {
         };
         let ring = dflash_ring_bytes(&shape);
         assert_eq!(ring, 83_886_080);
+        // **the seat record the host asks for is that ring**: a shape that names no windows attends over its whole
+        // context, so it is never priced as a shared drafter's one sliding ring a seat (an empty list's `all` is true)
+        assert!(!shape.every_layer_slides());
+        assert_eq!(
+            super::drafter_seat_record_bytes(
+                super::Backend::Nvidia,
+                &DrafterSizing::DFlash(&shape),
+                None
+            ),
+            Some(vec![
+                tenta_backend_nvidia::engine::dflash_ring_record_bytes(
+                    &shape,
+                    super::NVIDIA_MAP_GRANULE_BYTES
+                )
+            ])
+        );
         // no decode graph (TF-P02-104, 2026-11-16): on a card alone the drafter's pass records its widths at their
         // first use in the target's one graph set, which the target's working set prices; the 32 widths once recorded
         // at attach (32 x 12,030,233 bytes) are charged nowhere
@@ -7377,6 +7500,25 @@ mod pass_rules_tests {
                 "{backend:?} {declared} {rewinds} {drafter}"
             );
         }
+        // **NVIDIA's run feeds a drafter on the Stream engine alone**: a routed stream shape's drafted prompt runs; any
+        // other shape's (the dense engine's Gemma 4, the hybrid engine) stays off the run
+        #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
+        {
+            let mut stream = shape;
+            stream.stream.stream_present = 1;
+            for (shape, ruled) in [(&shape, false), (&stream, true)] {
+                let facts = PassFacts {
+                    chunk_run: true,
+                    ..hybrid(shape, DrafterTable::DFlash { devices: 1 })
+                };
+                let (rules, _) = compose_pass_rules(Backend::Nvidia, facts, fixed());
+                assert_eq!(
+                    rules.chunk_run, ruled,
+                    "stream_present {}",
+                    shape.stream.stream_present
+                );
+            }
+        }
     }
 
     /// What a backend other than NVIDIA reads off the device: a chunk's pass, one chunk a call, no rule, no capability.
@@ -7891,6 +8033,15 @@ mod pass_rules_tests {
         assert!(
             !serving_drafters(Backend::Nvidia, &[], false)
                 .contains(&tenta_serving::dflash::SERVING_GEMMA4_DFLASH)
+        );
+        // the `Stream` engine's Qwen4 drafter is listed on one card alone too (TF-P02-140)
+        assert!(
+            serving_drafters(Backend::Nvidia, &[], true)
+                .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
+        );
+        assert!(
+            !serving_drafters(Backend::Nvidia, &[], false)
+                .contains(&tenta_serving::dflash::SERVING_QWEN4_DFLASH)
         );
         // AMD's row stays whatever the composition
         assert_eq!(

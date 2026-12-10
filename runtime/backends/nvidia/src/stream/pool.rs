@@ -234,7 +234,7 @@ impl PageMaps {
 
 /// **The engine's page arenas as the shared page table's memory** (the hybrid engine's `EnginePages`): the frontier map
 /// and the zeroing of a page are the engine's.
-struct StreamPages<'a>(&'a NvidiaStreamEngine);
+pub(super) struct StreamPages<'a>(pub(super) &'a NvidiaStreamEngine);
 
 impl PageMemory for StreamPages<'_> {
     fn map_up_to(&mut self, page: usize) -> R<bool> {
@@ -433,6 +433,11 @@ impl NvidiaStreamEngine {
         // the pass scratch's tails: their maps past the floor are records of `P` too
         self.tails.attach_account(account)?;
         self.ledger = Some(Arc::clone(account));
+        // the drafter's contexts draw on the same account from now on
+        let card = Arc::clone(&self._card);
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter.draw_contexts_on(&card, Some(account))?;
+        }
         Ok(())
     }
 

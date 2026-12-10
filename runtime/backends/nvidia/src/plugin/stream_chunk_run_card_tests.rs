@@ -5,7 +5,9 @@
 //              in-process adapter as the host loads it; one prompt run on one seat as joined wide passes of up to 2,048
 //              rows and on another as one `prefill_rows` word a chunk, every state the prompt leaves and every row it
 //              answers compared bit for bit; one seat decoding through its replayed graph and another through plain
-//              launches, every logits row compared bit for bit. Hardware, run by hand.
+//              launches, every logits row compared bit for bit; verify passes (group 22) against plain decode steps,
+//              alone and batched, their commits' pages against the plain steps' and the next step after each commit.
+//              Hardware, run by hand.
 // Example: cargo test -p tenta-backend-nvidia --lib --features nvidia stream_chunk_run_card_tests -- --ignored --nocapture
 // =============================================================================
 
@@ -66,7 +68,7 @@ fn source_context(row: u64) -> SourceOperationContext {
 }
 
 /// `count` token ids of the fixed request, a function of `seed` alone.
-fn tokens(seed: u64, count: usize, vocabulary: u64) -> Vec<u32> {
+pub(super) fn tokens(seed: u64, count: usize, vocabulary: u64) -> Vec<u32> {
     let mut state = seed;
     (0..count)
         .map(|_| {
@@ -81,7 +83,7 @@ fn tokens(seed: u64, count: usize, vocabulary: u64) -> Vec<u32> {
 /// The chunks of the prompt: run A, eight chunks of the host's 128 rows ending at position 1,024, a snapshot point; run
 /// B, fourteen more, one of 256 (two passes of its own), one of 128 and a deciding tail of 200 (a pass of 128 and one of
 /// 72), so the run's first wide pass is 2,048 rows and its second 328.
-fn chunk_lengths() -> (Vec<usize>, Vec<usize>) {
+pub(super) fn chunk_lengths() -> (Vec<usize>, Vec<usize>) {
     let a = vec![128; 8];
     let mut b = vec![128; 14];
     b.extend([256, 128, 200]);
@@ -89,7 +91,7 @@ fn chunk_lengths() -> (Vec<usize>, Vec<usize>) {
 }
 
 /// `chunks` of `lengths` from position `first` over `text`, the last deciding where `decides`.
-fn chunks_of(
+pub(super) fn chunks_of(
     slot: u32,
     text: &[u32],
     first: usize,
@@ -117,7 +119,7 @@ fn chunks_of(
 }
 
 /// The side-row keys of a chunk.
-fn keys_of(chunk: &PrefillChunkIn) -> Vec<SideRowKey> {
+pub(super) fn keys_of(chunk: &PrefillChunkIn) -> Vec<SideRowKey> {
     chunk
         .tokens
         .iter()
@@ -131,7 +133,7 @@ fn keys_of(chunk: &PrefillChunkIn) -> Vec<SideRowKey> {
 }
 
 /// The count of values two rows differ in.
-fn differing(a: &[u8], b: &[u8]) -> usize {
+pub(super) fn differing(a: &[u8], b: &[u8]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len())
 }
 
@@ -139,7 +141,7 @@ fn differing(a: &[u8], b: &[u8]) -> usize {
 /// produced, uploaded and sealed as the host loads it** under one byte budget of [`P`], `seats` seats and a window of
 /// `positions`; `body` on the served model, the admitted model and the vocabulary, then everything released. `None`
 /// (said) where the file is not here.
-fn with_sealed_qwen4<T>(
+pub(super) fn with_sealed_qwen4<T>(
     positions: u64,
     seats: u64,
     body: impl FnOnce(&crate::plugin::models::SharedServed, &AdmittedModel, usize) -> T,
@@ -717,4 +719,260 @@ fn stream_decode_graph_launch_timing() {
             })
             .expect("the timing runs");
     });
+}
+
+/// The verify test's prompt: seven chunks of 128 and a deciding tail of 106, so its runs start at position 1,002 and a
+/// run of eight crosses two indexer blocks (1,004 and 1,008) and a pool block (1,008).
+const VERIFY_PROMPT: [usize; 8] = [128, 128, 128, 128, 128, 128, 128, 106];
+/// The longest run the verify test proposes.
+const VERIFY_RUN: usize = 8;
+/// The verify test's batched pass: runs of three, one and five rows, each on a seat of its own.
+const VERIFY_BATCH: [(usize, usize); 3] = [(3, 2), (1, 1), (5, 5)];
+
+/// **A seat's page with the dead slots of its indexer rings cleared**: of each QSA layer's ring (the page's tail,
+/// `rings` of `ring_bytes`, four slots of a position each) only the slots of the open block's positions before
+/// `positions` are read again; a closed block's slots hold what the road that wrote them left.
+fn live_page(mut page: Vec<u8>, positions: usize, (rings, ring_bytes): (usize, usize)) -> Vec<u8> {
+    let slot = ring_bytes / 4;
+    let open = positions / 4 * 4;
+    let tail = page.len() - rings * ring_bytes;
+    for ring in page[tail..].chunks_mut(ring_bytes) {
+        for (at, bytes) in ring.chunks_mut(slot).enumerate() {
+            if !(open..positions).any(|q| q % 4 == at) {
+                bytes.fill(0);
+            }
+        }
+    }
+    page
+}
+
+/// **A verify pass answers the plain decode steps' rows bit for bit, and its commit leaves the plain steps' page**
+/// (group 22 on the Stream engine, `stream::verify`).
+///
+/// Qwen4-35B-A3B is loaded as the host loads it. One prompt of 1,002 tokens is written on thirteen seats, one
+/// `prefill_rows` word a chunk. Seat 0 decodes the next eight tokens one plain step at a time: its rows and its page after
+/// each step are the reference. Seats 1 to 9 each verify those eight tokens in one pass alone (a pass of eight rows, the
+/// sliced products) and commit `j = 0..=8` of them (zero keeps the page, eight adopts the shadow, the rest replay), then
+/// step token `j` plainly. Seats 10 to 12 verify runs of three, one and five rows in one pass (nine rows, the tiled
+/// products) and commit two, one and five. Every word's side rows are staged as the host stages them
+/// (`NgramSideRows::stage_verify`, `commit_kept`).
+///
+/// **Held bit for bit:** every verify row against the plain step of its position, alone and batched; each committed page
+/// against the plain page after as many steps (the rings' closed-block slots aside, `live_page`); the step after each
+/// commit against the plain step of its position; each seat's host record where the plain steps leave it.
+///
+/// **Mutations it is written to catch** (reasoned, not run): the run's later rows reading the seat's page instead of what
+/// the run wrote (`slots_in` for every row: the second row onward differs); the replay over the pass's step buffers
+/// instead of the saved set (a second pass overwrote them: the batched seats' pages differ); the indexer's opening by the
+/// whole pass instead of its run groups (the batch's rows past the first run differ); the ring adopted where the open
+/// block began before the run (a later step pools a block from slots the shadow never held).
+#[test]
+#[ignore = "a GPU process: opens card 0 and loads the whole Qwen4-35B-A3B Q4_K_M file (21 GB)"]
+#[allow(clippy::too_many_lines)]
+fn a_stream_verify_answers_the_plain_steps_and_commits_their_page() {
+    let prompt: usize = VERIFY_PROMPT.iter().sum();
+    let seats = 1 + (VERIFY_RUN + 1) + VERIFY_BATCH.len();
+    let window = (prompt + VERIFY_RUN + 2) as u64;
+    let bits = |row: &[f32]| row.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+    let Some(()) = with_sealed_qwen4(4_096, seats as u64, |served, model, vocabulary| {
+        let mut side = tenta_serving::side_rows::side_rows_of(model)
+            .expect("the side rows")
+            .expect("a qwen4exp model reads side rows");
+        let text = tokens(77_001, prompt + VERIFY_RUN + 1, vocabulary as u64);
+        served
+            .with(|model| {
+                let rings = {
+                    let engine = model.stream_engine();
+                    (
+                        engine.shape.engine.attention_layers(),
+                        engine.shape.index_ring_bytes() as usize,
+                    )
+                };
+                for slot in 0..seats as u32 {
+                    let acquired = model.acquire_seat()?;
+                    assert_eq!(acquired.exhausted, 0, "a seat id is free");
+                    model.reserve_seat(acquired.seat, window)?;
+                    let mut deciding = vec![0.0_f32; vocabulary];
+                    for chunk in &chunks_of(slot, &text, 0, &VERIFY_PROMPT, true, prompt) {
+                        let staged = side.stage(&keys_of(chunk)).expect("the word's side rows");
+                        model.stage_side_rows(0, staged.rows)?;
+                        if chunk.decides {
+                            model.prefill_rows(
+                                std::slice::from_ref(chunk),
+                                &mut [deciding.as_mut_slice()],
+                            )?;
+                        } else {
+                            model.prefill_rows(std::slice::from_ref(chunk), &mut [])?;
+                        }
+                        side.commit(staged.histories);
+                    }
+                }
+                // one plain decode step of `slot` at `at` (token `at` of the text), its row
+                let plain = |model: &mut crate::plugin::serving::ServedModel<_>,
+                             side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                             slot: u32,
+                             at: usize|
+                 -> crate::plugin::error::NvidiaResult<Vec<f32>> {
+                    let step = BatchedStepRepr {
+                        struct_size: std::mem::size_of::<BatchedStepRepr>(),
+                        slot,
+                        token: text[at],
+                        position: at as u64,
+                    };
+                    let staged = side
+                        .stage(&[SideRowKey {
+                            slot,
+                            token: step.token,
+                            position: step.position,
+                        }])
+                        .expect("the step's side rows");
+                    model.stage_side_rows(0, staged.rows)?;
+                    let mut row = vec![0.0_f32; vocabulary];
+                    let mut presence = [0_u8];
+                    model.decode_rows(&[step], &mut presence, &mut [row.as_mut_slice()])?;
+                    assert_eq!(presence, [1], "the row answered");
+                    side.commit(staged.histories);
+                    Ok(row)
+                };
+                // the reference: seat 0's plain steps, their rows and the page before each and after the last
+                let mut pages = vec![live_page(
+                    model.stream_seat_state(0, prompt).pop().expect("the page"),
+                    prompt,
+                    rings,
+                )];
+                let mut reference = Vec::with_capacity(VERIFY_RUN + 1);
+                for at in prompt..=prompt + VERIFY_RUN {
+                    reference.push(plain(model, &mut side, 0, at)?);
+                    pages.push(live_page(
+                        model.stream_seat_state(0, at + 1).pop().expect("the page"),
+                        at + 1,
+                        rings,
+                    ));
+                }
+                let history_at = |side: &tenta_pool_runtime::side_rows::NgramSideRows, slot| {
+                    side.history(slot).map(|history| history.next)
+                };
+                // a verify of `runs` (`(slot, rows)`), its rows, the side rows staged as the host stages them
+                let verify = |model: &mut crate::plugin::serving::ServedModel<_>,
+                              side: &mut tenta_pool_runtime::side_rows::NgramSideRows,
+                              runs: &[(u32, usize)]|
+                 -> crate::plugin::error::NvidiaResult<Vec<f32>> {
+                    let inputs: Vec<crate::plugin::serving::RunIn> = runs
+                        .iter()
+                        .map(|&(slot, len)| crate::plugin::serving::RunIn {
+                            slot,
+                            first: prompt as u64,
+                            tokens: text[prompt..prompt + len].to_vec(),
+                        })
+                        .collect();
+                    let keys: Vec<SideRowKey> = inputs
+                        .iter()
+                        .flat_map(|run| {
+                            run.tokens
+                                .iter()
+                                .zip(run.first..)
+                                .map(|(&token, position)| SideRowKey {
+                                    slot: run.slot,
+                                    token,
+                                    position,
+                                })
+                        })
+                        .collect();
+                    let rows = side.stage_verify(&keys).expect("the verify's side rows");
+                    model.stage_side_rows(0, rows)?;
+                    let total: usize = runs.iter().map(|(_, len)| len).sum();
+                    model.verify_rows(&inputs, total * vocabulary * 4)
+                };
+                // seats 1 to 9: a pass of eight rows alone, `j` kept, then the plain step of token `j`
+                for kept in 0..=VERIFY_RUN {
+                    let slot = 1 + kept as u32;
+                    let rows = verify(model, &mut side, &[(slot, VERIFY_RUN)])?;
+                    for (row, (got, want)) in rows.chunks(vocabulary).zip(&reference).enumerate() {
+                        assert!(got.iter().all(|v| v.is_finite()), "a finite verify row");
+                        assert_eq!(
+                            bits(got),
+                            bits(want),
+                            "seat {slot}: verify row {row} (position {}) is not the plain step's",
+                            prompt + row
+                        );
+                    }
+                    model.commit_verified(&[(slot, kept as u64)])?;
+                    side.commit_kept(slot, kept);
+                    assert_eq!(history_at(&side, slot), Some((prompt + kept) as u64));
+                    let page = live_page(
+                        model
+                            .stream_seat_state(slot as usize, prompt + kept)
+                            .pop()
+                            .expect("the page"),
+                        prompt + kept,
+                        rings,
+                    );
+                    let differ = differing(&page, &pages[kept]);
+                    eprintln!("stream verify: seat {slot} kept {kept}: page {differ} bytes differ");
+                    assert_eq!(differ, 0, "seat {slot}: the page after {kept} kept rows");
+                    let next = plain(model, &mut side, slot, prompt + kept)?;
+                    assert_eq!(
+                        bits(&next),
+                        bits(&reference[kept]),
+                        "seat {slot}: the step after {kept} kept rows"
+                    );
+                }
+                // seats 10 to 12: one pass of runs of three, one and five rows
+                let first_seat = 1 + VERIFY_RUN as u32 + 1;
+                let runs: Vec<(u32, usize)> = VERIFY_BATCH
+                    .iter()
+                    .zip(first_seat..)
+                    .map(|(&(len, _), slot)| (slot, len))
+                    .collect();
+                let rows = verify(model, &mut side, &runs)?;
+                let mut at = 0;
+                for &(slot, len) in &runs {
+                    for (row, want) in reference.iter().take(len).enumerate() {
+                        let got = &rows[at * vocabulary..(at + 1) * vocabulary];
+                        assert_eq!(
+                            bits(got),
+                            bits(want),
+                            "seat {slot}: batched verify row {row} is not the plain step's"
+                        );
+                        at += 1;
+                    }
+                }
+                let commits: Vec<(u32, u64)> = VERIFY_BATCH
+                    .iter()
+                    .zip(first_seat..)
+                    .map(|(&(_, kept), slot)| (slot, kept as u64))
+                    .collect();
+                model.commit_verified(&commits)?;
+                for &(slot, kept) in &commits {
+                    let kept = kept as usize;
+                    side.commit_kept(slot, kept);
+                    let page = live_page(
+                        model
+                            .stream_seat_state(slot as usize, prompt + kept)
+                            .pop()
+                            .expect("the page"),
+                        prompt + kept,
+                        rings,
+                    );
+                    let differ = differing(&page, &pages[kept]);
+                    eprintln!(
+                        "stream verify: batched seat {slot} kept {kept}: page {differ} bytes differ"
+                    );
+                    assert_eq!(
+                        differ, 0,
+                        "batched seat {slot}: the page after {kept} kept rows"
+                    );
+                    let next = plain(model, &mut side, slot, prompt + kept)?;
+                    assert_eq!(
+                        bits(&next),
+                        bits(&reference[kept]),
+                        "batched seat {slot}: the step after {kept} kept rows"
+                    );
+                }
+                Ok(())
+            })
+            .expect("the verify runs");
+    }) else {
+        return;
+    };
 }

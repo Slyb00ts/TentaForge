@@ -212,6 +212,9 @@ pub struct NgramSideRows {
     panic_named: bool,
     seats: BTreeMap<u32, SeatHistory>,
     handles: BTreeMap<u64, SeatHistory>,
+    /// **Each verified seat's records after each row of its run** (group 22 beside ABI 78), until its commit keeps a
+    /// prefix of them ([`Self::commit_kept`]).
+    verifying: BTreeMap<u32, Vec<SeatHistory>>,
 }
 
 impl std::fmt::Debug for NgramSideRows {
@@ -225,6 +228,7 @@ impl std::fmt::Debug for NgramSideRows {
                 "reading_ahead",
                 &self.ahead.as_ref().map(|ahead| ahead.keys.len()),
             )
+            .field("verifying", &self.verifying)
             .finish_non_exhaustive()
     }
 }
@@ -241,6 +245,7 @@ impl NgramSideRows {
             panic_named: false,
             seats: BTreeMap::new(),
             handles: BTreeMap::new(),
+            verifying: BTreeMap::new(),
         }
     }
 
@@ -277,19 +282,21 @@ impl NgramSideRows {
     /// A row of a seat that does not stand at its position, or a row past the table.
     pub fn plan(&self, keys: &[SideRowKey]) -> Result<PlannedRows, SideRowRefusal> {
         self.plan_cut(keys, &[], &NO_HISTORIES)
-            .map(|(planned, _)| planned)
+            .map(|(planned, _, _)| planned)
     }
 
     /// [`Self::plan`], with the records as they stand after each of `ends` keys too (ascending counts of `keys`: a
-    /// prompt chunk run's chunk ends), in `ends`' order, each seat's record read from `after` before the committed
-    /// ones (a read ahead plans over the records the word before it will commit).
+    /// prompt chunk run's chunk ends), in `ends`' order, and each key's seat's record after that key; each seat's record
+    /// is read from `pending` before the committed ones (a read ahead plans over the records the word before it will
+    /// commit).
     fn plan_cut(
         &self,
         keys: &[SideRowKey],
         ends: &[usize],
-        after: &PendingHistories,
-    ) -> Result<(PlannedRows, Vec<PendingHistories>), SideRowRefusal> {
+        pending: &PendingHistories,
+    ) -> Result<(PlannedRows, Vec<PendingHistories>, Vec<SeatHistory>), SideRowRefusal> {
         let mut advanced: Vec<(u32, SeatHistory)> = Vec::new();
+        let mut after = Vec::with_capacity(keys.len());
         let mut indices = Vec::with_capacity(keys.len() * self.gather.hash().heads());
         let mut cuts = Vec::with_capacity(ends.len());
         let mut next_end = ends.iter().peekable();
@@ -302,7 +309,7 @@ impl NgramSideRows {
                 .as_ref()
                 .map(|(_, history)| *history)
                 .or_else(|| {
-                    after
+                    pending
                         .0
                         .iter()
                         .find(|(slot, _)| *slot == key.slot)
@@ -326,6 +333,7 @@ impl NgramSideRows {
             self.gather
                 .rows_of(key.token, &mut history.ngram, &mut indices);
             history.next = key.position + 1;
+            after.push(history);
             match at {
                 Some((_, kept)) => *kept = history,
                 None => advanced.push((key.slot, history)),
@@ -345,6 +353,7 @@ impl NgramSideRows {
                 histories: PendingHistories(advanced),
             },
             cuts,
+            after,
         ))
     }
 
@@ -484,7 +493,7 @@ impl NgramSideRows {
         if keys.is_empty() {
             return;
         }
-        let Ok((planned, _)) = self.plan_cut(keys, &[], after) else {
+        let Ok((planned, _, _)) = self.plan_cut(keys, &[], after) else {
             return;
         };
         let table = Arc::clone(&self.table);
@@ -548,7 +557,7 @@ impl NgramSideRows {
                 Some(*end)
             })
             .collect();
-        let (planned, cuts) = self.plan_cut(&keys, &ends, &NO_HISTORIES)?;
+        let (planned, cuts, _) = self.plan_cut(&keys, &ends, &NO_HISTORIES)?;
         let staged = self.read(planned)?;
         Ok(StagedRun {
             rows: staged.rows,
@@ -556,9 +565,41 @@ impl NgramSideRows {
         })
     }
 
-    /// **The step that read a stage answered**: its seats' records advance.
+    /// **A verify word's side rows** (group 22 beside ABI 78): the payload of `keys` (each run's rows, a seat's
+    /// consecutive positions from where its record stands), and each seat's records after each row of its run kept until
+    /// its commit ([`Self::commit_kept`]); no record advances now. A later stage of a seat's verify replaces its kept
+    /// records.
+    ///
+    /// # Errors
+    ///
+    /// What [`Self::stage`] refuses.
+    pub fn stage_verify(&mut self, keys: &[SideRowKey]) -> Result<StepSideRows, SideRowRefusal> {
+        let (planned, _, after) = self.plan_cut(keys, &[], &NO_HISTORIES)?;
+        let staged = self.read(planned)?;
+        let mut runs: BTreeMap<u32, Vec<SeatHistory>> = BTreeMap::new();
+        for (key, history) in keys.iter().zip(after) {
+            runs.entry(key.slot).or_default().push(history);
+        }
+        self.verifying.extend(runs);
+        Ok(staged.rows)
+    }
+
+    /// **Seat `slot`'s verified run kept its first `kept` rows** (its commit answered): its record stands after them
+    /// (where it stood for zero); the run's records go.
+    pub fn commit_kept(&mut self, slot: u32, kept: usize) {
+        if let Some(rows) = self.verifying.remove(&slot)
+            && let Some(history) = kept.checked_sub(1).and_then(|last| rows.get(last))
+        {
+            self.seats.insert(slot, *history);
+        }
+    }
+
+    /// **The step that read a stage answered**: its seats' records advance, and a verify run staged for one of them
+    /// before it (a word answered `BUSY` or refused, whose seat then stepped plainly) is void: a later commit of it would
+    /// move the record back.
     pub fn commit(&mut self, histories: PendingHistories) {
         for (slot, history) in histories.0 {
+            self.verifying.remove(&slot);
             self.seats.insert(slot, history);
         }
     }
@@ -575,6 +616,7 @@ impl NgramSideRows {
         {
             stale.stop();
         }
+        self.verifying.remove(&slot);
     }
 
     /// **Seat `slot`'s state was kept under `handle` at `positions`** (a published prefix, a parked one): the handle

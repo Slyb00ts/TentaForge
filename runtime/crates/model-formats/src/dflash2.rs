@@ -30,6 +30,16 @@
 //! context projection `fc` over the target's five residuals and its `hidden_norm`, and a candidate
 //! selector. Every option that would change what a layer computes must have the value the runtime
 //! computes, or the configuration is refused.
+//!
+//! **A causal export** (`is_causal: true`, SpecForge's SGLang artifact of RadixArk's Qwen4 35B-A3B
+//! drafter, ADR-0016 amendment of 2026-12-09) states every layer `sliding_attention` under
+//! `sliding_window` `w`: a query at `q` sees a key at `k` where `k <= q` and `q - k < w`, over the
+//! context and the block alike ([`DFlashConfig::causal_windows`]). Its other keys are held to the
+//! one computation: a `rope_scaling` that restates `rope_parameters` (default, no partial rotary, no
+//! FoPE), the neox rotary, no Gemma norm, no attention sink, no value scale, no projector, grouped
+//! attention, a draft vocabulary that is the target's and no embedding of its own. Its
+//! `num_target_layers` may be `null`: the ids are then held to the target where the drafter's class
+//! names it (the catalogue's [`DFlashConfig::num_target_layers`] is zero).
 
 use crate::DFlashConfig;
 use crate::dflash::{
@@ -92,6 +102,9 @@ pub struct DFlash2Config {
     pub base: DFlashConfig,
     pub selector_rank: usize,
     pub selector_top_k: usize,
+    /// Whether the export declares block-scaled e4m3 matrices (`quantization_config`); a plain BF16
+    /// export declares none.
+    pub block_fp8: bool,
 }
 
 fn usize_of(members: &[(String, JsonValue)], key: &str) -> Result<usize, DFlashError> {
@@ -114,6 +127,63 @@ fn absent_or(members: &[(String, JsonValue)], key: &str, wanted: f64) -> Result<
     }
 }
 
+/// An optional member that must be absent, `null`, or the one boolean the runtime computes.
+fn absent_or_bool(
+    members: &[(String, JsonValue)],
+    key: &str,
+    wanted: bool,
+) -> Result<(), DFlashError> {
+    match json::member(members, key) {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(JsonValue::Bool(value)) if *value == wanted => Ok(()),
+        Some(_) => Err(config_error(format!(
+            "{key} must be {wanted}; another value is not supported"
+        ))),
+    }
+}
+
+/// An optional member that must be absent, `null`, or the one text the runtime computes.
+fn absent_or_text(
+    members: &[(String, JsonValue)],
+    key: &str,
+    wanted: &str,
+) -> Result<(), DFlashError> {
+    match json::member(members, key) {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(value) if value.as_text() == Some(wanted) => Ok(()),
+        Some(_) => Err(config_error(format!(
+            "{key} must be {wanted}; another value is not supported"
+        ))),
+    }
+}
+
+/// An optional member that must be absent or `null`: an option this runtime does not compute.
+fn unset(members: &[(String, JsonValue)], key: &str) -> Result<(), DFlashError> {
+    match json::member(members, key) {
+        None | Some(JsonValue::Null) => Ok(()),
+        Some(_) => Err(config_error(format!("{key} is set; it is not supported"))),
+    }
+}
+
+/// **A rotary block** (`rope_parameters`, or a `rope_scaling` that restates it): the default rotary
+/// over the whole head at `theta`, no FoPE. Answers its theta.
+fn plain_rotary(members: &[(String, JsonValue)], what: &str) -> Result<f64, DFlashError> {
+    expect_text(members, "rope_type", "default")?;
+    absent_or(members, "partial_rotary_factor", 1.0)?;
+    absent_or_bool(members, "use_fope", false)?;
+    for (key, _) in members {
+        if !matches!(
+            key.as_str(),
+            "rope_type" | "rope_theta" | "partial_rotary_factor" | "use_fope"
+        ) {
+            return Err(config_error(format!(
+                "{what}.{key} is not a key this runtime computes"
+            )));
+        }
+    }
+    float(members, "rope_theta")
+}
+
 /// **Reads a DFlash 2 drafter's `config.json`** and holds it to the architecture the AMD drafter
 /// computes (see the module note).
 pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
@@ -130,15 +200,31 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
     expect_text(root, "model_type", "qwen3")?;
     expect_text(root, "hidden_act", "silu")?;
     expect_bool(root, "attention_bias", false)?;
-    expect_bool(root, "is_causal", false)?;
+    let causal = match field(root, "is_causal")? {
+        JsonValue::Bool(causal) => *causal,
+        _ => return Err(config_error("is_causal is not a boolean")),
+    };
     expect_bool(root, "tie_word_embeddings", false)?;
     expect_bool(root, "use_sliding_window", true)?;
-    if json::member(root, "rope_scaling").is_some_and(|value| *value != JsonValue::Null) {
-        return Err(config_error("rope_scaling is not supported"));
+    let rope_base = plain_rotary(
+        object(field(root, "rope_parameters")?, "rope_parameters")?,
+        "rope_parameters",
+    )?;
+    // a `rope_scaling` restating the rotary (SpecForge's artifact writes one) changes nothing; any other is refused
+    if let Some(scaling) =
+        json::member(root, "rope_scaling").filter(|value| **value != JsonValue::Null)
+        && plain_rotary(object(scaling, "rope_scaling")?, "rope_scaling")? != rope_base
+    {
+        return Err(config_error("rope_scaling names another rotary base"));
     }
-    let rope = object(field(root, "rope_parameters")?, "rope_parameters")?;
-    expect_text(rope, "rope_type", "default")?;
-    let rope_base = float(rope, "rope_theta")?;
+    absent_or(root, "rope_theta", rope_base)?;
+    absent_or(root, "partial_rotary_factor", 1.0)?;
+    for key in ["rope_is_neox_style", "is_neox_style"] {
+        absent_or_bool(root, key, true)?;
+    }
+    for key in ["use_gemma_norm", "has_embed_tokens"] {
+        absent_or_bool(root, key, false)?;
+    }
 
     let layers = usize_of(root, "num_hidden_layers")?;
     let layer_types = field(root, "layer_types")?
@@ -156,6 +242,13 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
     }
 
     let draft = object(field(root, "dflash_config")?, "dflash_config")?;
+    for members in [draft, root] {
+        absent_or_bool(members, "attention_sink_bias", false)?;
+        for key in ["attention_value_scale", "projector_type"] {
+            unset(members, key)?;
+        }
+        absent_or_text(members, "attention_mode", "gqa")?;
+    }
     for key in ["input_embedding_scale", "output_multiplier"] {
         absent_or(draft, key, 1.0)?;
         absent_or(root, key, 1.0)?;
@@ -167,7 +260,21 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
             absent_or(members, "final_logit_softcapping", 0.0)?;
         }
     }
-    let num_target_layers = u32_of(root, "num_target_layers")?;
+    // a count in either place, or `null` in both: the ids are then held to the target where the drafter attaches
+    let named_layers = [root, draft]
+        .into_iter()
+        .filter(|members| {
+            json::member(members, "num_target_layers")
+                .is_some_and(|value| *value != JsonValue::Null)
+        })
+        .map(|members| u32_of(members, "num_target_layers"))
+        .collect::<Result<Vec<u32>, _>>()?;
+    let num_target_layers = match named_layers.as_slice() {
+        [] => None,
+        [count] => Some(*count),
+        [first, second] if first == second => Some(*first),
+        _ => return Err(config_error("num_target_layers names two counts")),
+    };
     let target_layer_ids = field(draft, "target_layer_ids")?
         .as_array()
         .ok_or_else(|| config_error("target_layer_ids is not an array"))?
@@ -178,7 +285,7 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
                 .ok()
                 .flatten()
                 .and_then(|id| u32::try_from(id).ok())
-                .filter(|id| *id < num_target_layers)
+                .filter(|id| num_target_layers.is_none_or(|count| *id < count))
                 .ok_or_else(|| config_error("a target layer id is not a layer of the target"))
         })
         .collect::<Result<Vec<u32>, _>>()?;
@@ -187,9 +294,18 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
             "target_layer_ids is empty or not strictly increasing",
         ));
     }
+    let vocab_size = u32_of(root, "vocab_size")?;
+    if json::member(root, "draft_vocab_size").is_some_and(|value| *value != JsonValue::Null)
+        && u32_of(root, "draft_vocab_size")? != vocab_size
+    {
+        return Err(config_error(
+            "draft_vocab_size is not vocab_size: a drafter of its own vocabulary is not supported",
+        ));
+    }
 
     // An export with block-scaled e4m3 matrices declares it; the reference export is plain BF16
     // and declares nothing, which its weights file then has to bear out tensor by tensor.
+    let block_fp8 = field(root, "quantization_config").is_ok();
     if let Ok(quantization) = field(root, "quantization_config") {
         let quantization = object(quantization, "quantization_config")?;
         expect_text(quantization, "quant_method", "fp8")?;
@@ -217,8 +333,8 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
         block_size: usize_of(draft, "block_size")?,
         mask_token_id: u32_of(draft, "mask_token_id")?,
         target_layer_ids,
-        num_target_layers,
-        vocab_size: u32_of(root, "vocab_size")?,
+        num_target_layers: num_target_layers.unwrap_or(0),
+        vocab_size,
         layers,
         heads: usize_of(root, "num_attention_heads")?,
         kv_heads: usize_of(root, "num_key_value_heads")?,
@@ -232,12 +348,14 @@ pub fn read_dflash2_config(bytes: &[u8]) -> Result<DFlash2Config, DFlashError> {
         sliding_window: sliding_window.saturating_sub(1).saturating_mul(2),
         conv_kernel: usize_of(draft, "conv_kernel_size")?,
         conv_group: usize_of(draft, "conv_group_size")?,
-        causal_windows: vec![None; layers],
+        // a causal export's every layer sees the `w` positions up to its query (the module note)
+        causal_windows: vec![causal.then_some(sliding_window); layers],
         soft_cap: 0.0,
     };
     let config = DFlash2Config {
         selector_rank: usize_of(draft, "selector_rank")?,
         selector_top_k: usize_of(draft, "selector_top_k")?,
+        block_fp8,
         base,
     };
     let b = &config.base;
@@ -577,6 +695,123 @@ mod dflash2_tests {
         assert_eq!(config.base.rope_base, 1.0e7);
     }
 
+    /// RadixArk's Qwen4 35B-A3B drafter's `config.json` as published at `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` (its
+    /// keys and values; the bytes are pinned by the catalogue).
+    pub(crate) const QWEN4_DFLASH2_CONFIG: &str = r#"{"hidden_size":2048,"vocab_size":248320,"draft_vocab_size":248320,
+        "max_position_embeddings":1048576,"initializer_range":0.02,"num_hidden_layers":5,"model_type":"qwen3",
+        "tie_word_embeddings":false,"intermediate_size":6144,"hidden_act":"silu","rms_norm_eps":1e-06,
+        "use_gemma_norm":false,"num_attention_heads":16,"attention_bias":false,"attention_dropout":0.0,"is_causal":true,
+        "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"],
+        "sliding_window":2048,"use_sliding_window":true,"max_window_layers":5,"rope_theta":10000000,
+        "partial_rotary_factor":1.0,
+        "rope_scaling":{"rope_theta":10000000,"partial_rotary_factor":1.0,"rope_type":"default","use_fope":false},
+        "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":1.0,"rope_type":"default","use_fope":false},
+        "rope_is_neox_style":true,"is_neox_style":true,"attention_sink_bias":false,"pad_token_id":null,
+        "bos_token_id":null,"eos_token_id":null,"num_key_value_heads":2,"head_dim":128,"block_size":8,
+        "num_target_layers":null,"has_embed_tokens":false,
+        "dflash_config":{"block_size":8,"target_layer_ids":[19,23,27,31,35],"num_target_layers":null,
+        "mask_token_id":248077,"mask_token":"<|MASK|>","attention_mode":"gqa","conv_kernel_size":2,"conv_group_size":16,
+        "selector_rank":256,"selector_top_k":16,"output_multiplier":1.0,"final_logit_softcapping":null,
+        "projector_type":null,"attention_sink_bias":false,"attention_value_scale":null},
+        "architectures":["DFlash2DraftModel"],"torch_dtype":"bfloat16",
+        "specforge_artifact":{"format":"sglang","version":1,"converter_version":1,
+        "sglang_commit":"c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"},"dtype":"bfloat16"}"#;
+
+    /// **A causal export reads every layer's window, and every option it states is held to the one computation**
+    /// (RadixArk's Qwen4 drafter, ADR-0016 amendment of 2026-12-09): five causal layers of window 2,048, no count of the
+    /// target's layers, a plain BF16 export; a value the runtime does not compute is refused, key by key.
+    ///
+    /// **Mutation caught:** a causal export read as non-causal, a `null` count refused or taken as a bound, or any of the
+    /// options below admitted at another value.
+    #[test]
+    fn a_causal_export_reads_its_windows_and_holds_its_options() {
+        let config = read_dflash2_config(QWEN4_DFLASH2_CONFIG.as_bytes()).expect("supported");
+        let base = &config.base;
+        assert_eq!(base.causal_windows, vec![Some(2048); 5]);
+        assert_eq!(base.sliding_window / 2, 2047);
+        assert_eq!(base.target_layer_ids, [19, 23, 27, 31, 35]);
+        assert_eq!(base.num_target_layers, 0);
+        assert_eq!((base.block_size, base.mask_token_id), (8, 248_077));
+        assert_eq!((base.heads, base.kv_heads, base.head_dim), (16, 2, 128));
+        assert_eq!(
+            (base.model_dim, base.hidden_dim, base.layers),
+            (2048, 6144, 5)
+        );
+        assert_eq!((base.conv_kernel, base.conv_group), (2, 16));
+        assert_eq!(base.rope_base, 1.0e7);
+        assert_eq!((config.selector_rank, config.selector_top_k), (256, 16));
+        assert!(!config.block_fp8);
+        for (from, to) in [
+            ("\"use_gemma_norm\":false", "\"use_gemma_norm\":true"),
+            (
+                "\"attention_sink_bias\":false,\"attention_value_scale\"",
+                "\"attention_sink_bias\":true,\"attention_value_scale\"",
+            ),
+            (
+                "\"attention_value_scale\":null",
+                "\"attention_value_scale\":0.5",
+            ),
+            ("\"projector_type\":null", "\"projector_type\":\"mlp\""),
+            ("\"attention_mode\":\"gqa\"", "\"attention_mode\":\"mla\""),
+            (
+                "\"rope_is_neox_style\":true",
+                "\"rope_is_neox_style\":false",
+            ),
+            (
+                "\"partial_rotary_factor\":1.0,\n        \"rope_scaling\"",
+                "\"partial_rotary_factor\":0.5,\n        \"rope_scaling\"",
+            ),
+            (
+                "\"rope_scaling\":{\"rope_theta\":10000000,",
+                "\"rope_scaling\":{\"rope_theta\":1000000,",
+            ),
+            (
+                "\"rope_type\":\"default\",\"use_fope\":false},\n        \"rope_parameters\"",
+                "\"rope_type\":\"yarn\",\"use_fope\":false},\n        \"rope_parameters\"",
+            ),
+            (
+                "\"use_fope\":false},\n        \"rope_is",
+                "\"use_fope\":true},\n        \"rope_is",
+            ),
+            ("\"draft_vocab_size\":248320", "\"draft_vocab_size\":32000"),
+            ("\"has_embed_tokens\":false", "\"has_embed_tokens\":true"),
+            (
+                "\"num_target_layers\":null,\"has_embed",
+                "\"num_target_layers\":30,\"has_embed",
+            ),
+            ("\"is_causal\":true", "\"is_causal\":\"yes\""),
+        ] {
+            assert!(QWEN4_DFLASH2_CONFIG.contains(from), "{from}");
+            let changed = QWEN4_DFLASH2_CONFIG.replacen(from, to, 1);
+            assert!(
+                read_dflash2_config(changed.as_bytes()).is_err(),
+                "{to} was admitted"
+            );
+        }
+        // a count that holds the ids is admitted, in either place
+        let counted = QWEN4_DFLASH2_CONFIG.replacen(
+            "\"num_target_layers\":null,\"has_embed",
+            "\"num_target_layers\":40,\"has_embed",
+            1,
+        );
+        assert_eq!(
+            read_dflash2_config(counted.as_bytes())
+                .expect("counted")
+                .base
+                .num_target_layers,
+            40
+        );
+        // the non-causal export of the same shape keeps its symmetric window
+        let open = QWEN4_DFLASH2_CONFIG.replacen("\"is_causal\":true", "\"is_causal\":false", 1);
+        assert_eq!(
+            read_dflash2_config(open.as_bytes())
+                .expect("open")
+                .base
+                .causal_windows,
+            vec![None; 5]
+        );
+    }
+
     /// **The configuration is held to the architecture**: a causal or tied variant is refused.
     #[test]
     fn an_architecture_option_the_runtime_does_not_compute_is_refused() {
@@ -594,7 +829,7 @@ mod dflash2_tests {
         assert_eq!(config.base.sliding_window, 2 * 2047);
         assert!((config.base.attention_scale - 0.088_388_35).abs() < 1e-7);
         for (from, to) in [
-            ("\"is_causal\":false", "\"is_causal\":true"),
+            ("\"is_causal\":false", "\"is_causal\":0"),
             (
                 "\"tie_word_embeddings\":false",
                 "\"tie_word_embeddings\":true",

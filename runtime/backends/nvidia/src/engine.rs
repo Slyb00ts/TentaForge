@@ -45,12 +45,13 @@ mod verify;
 pub(crate) use dflash::ring_room_asked;
 pub(crate) use dflash::take_ring_room;
 pub(crate) use dflash::{
-    DFLASH_CONTEXT_POSITIONS, DFLASH_RING_POSITIONS, DrafterShare, dflash_follow_seats,
+    DFLASH_CONTEXT_POSITIONS, DFLASH_RING_POSITIONS, DrafterShare, dflash_follow_seats, walk_paths,
 };
 pub use dflash::{
     DFLASH_MAX_REQUESTS, DraftSeat, dflash_device_bytes, dflash_fixed_device_bytes,
     dflash_group_device_bytes, dflash_host_bytes, dflash_pool_rings, dflash_ring_bytes,
     dflash_ring_record_bytes, dflash_sealed_image_bytes, merge_candidates, pass_graph_bytes,
+    shared_dflash_device_bytes, shared_dflash_seat_record_bytes,
 };
 pub use graphs::{
     DECODE_GRAPH_MARGIN, GRAPH_ATTENTION_LAYER_NODES, GRAPH_BASE_BYTES, GRAPH_DRAFTER_LAYER_NODES,

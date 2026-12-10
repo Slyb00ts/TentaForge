@@ -49,7 +49,8 @@ pub fn device_image_bytes(shape: &DFlashShape) -> ServingResult<u64> {
 pub use tenta_speculative::drafter::{
     CATALOGUE, CurlTransport, DraftClass, DraftTarget, DrafterEntry, DrafterError, DrafterKind,
     LISTED_BY_BACKEND, SERVING_BIELIK_DFLASH, SERVING_DEFAULT, SERVING_DSPINE,
-    SERVING_DSPINE_STOCK, SERVING_GEMMA4_DFLASH, Transport, drafter_by_id, drafters_for, fetch,
+    SERVING_DSPINE_STOCK, SERVING_GEMMA4_DFLASH, SERVING_QWEN4_DFLASH, Transport, drafter_by_id,
+    drafters_for, fetch,
 };
 
 /// **The verify rows a plain DFlash request's run carries beside `n` live requests on Gemma 4** (entry `n - 1`), on every
@@ -68,6 +69,11 @@ pub const DFLASH_TRANSFORMATION: &str = "lalamo-int4-rht32-fold-q8_0/1";
 /// kernel projections and the selector's hidden projection) re-encoded as `Q8_0`, every BF16
 /// vector widened exactly to `f32`, and the selector's codebooks kept as published, BF16.
 pub const DFLASH2_FP8_TRANSFORMATION: &str = "hf-fp8-e4m3-block128-to-q8_0/1";
+
+/// **The conversion of a plain BF16 DFlash 2 export** (z-lab's reference export, RadixArk's Qwen4 35B-A3B drafter,
+/// ADR-0016 amendment of 2026-12-09): every matrix re-encoded as `Q8_0` from its BF16 value, every vector widened exactly
+/// to `f32`, the selector's codebooks kept as published, BF16.
+pub const DFLASH2_BF16_TRANSFORMATION: &str = "hf-bf16-dflash2-to-q8_0/1";
 
 /// **The conversion of a published BF16 DFlash drafter with no convolutions** (the SpeakLeash Bielik
 /// drafters, TF-P02-104): every matrix re-encoded to resident `Q8_0` from its BF16 value, every
@@ -89,7 +95,8 @@ pub struct DFlashImage {
     pub bytes: Vec<u8>,
     /// SHA-256 of the weights file the image was converted from.
     pub source_sha256: [u8; 32],
-    /// The conversion that made it: [`DFLASH_TRANSFORMATION`] or [`DFLASH2_FP8_TRANSFORMATION`].
+    /// The conversion that made it: [`DFLASH_TRANSFORMATION`], [`DFLASH2_FP8_TRANSFORMATION`],
+    /// [`DFLASH2_BF16_TRANSFORMATION`] or [`DFLASH_BF16_TRANSFORMATION`].
     pub transformation: &'static str,
     /// **The largest distance any re-encoded weight moved**, over every weight of every matrix:
     /// the `Q8_0` step's own error, recorded as the image's lineage.
@@ -552,7 +559,12 @@ impl DFlashImage {
             layout,
             bytes,
             source_sha256: source.sha256(),
-            transformation: DFLASH2_FP8_TRANSFORMATION,
+            // a plain BF16 export (z-lab's reference, RadixArk's Qwen4 drafter) is re-encoded from its BF16 values
+            transformation: if config.block_fp8 {
+                DFLASH2_FP8_TRANSFORMATION
+            } else {
+                DFLASH2_BF16_TRANSFORMATION
+            },
             largest_reencode_error,
         })
     }
@@ -1683,6 +1695,40 @@ mod dflash2_real_file_tests {
         assert_eq!(
             &image.bytes[table.offset..table.offset + table.bytes()],
             published.bytes()
+        );
+    }
+}
+
+#[cfg(test)]
+mod qwen4_drafter_file_tests {
+    use super::*;
+
+    /// **RadixArk's Qwen4 35B-A3B drafter converts from its pinned files** (ADR-0016 amendment of 2026-12-09): read and
+    /// verified through the catalogue's pins from the drafter cache, its shape is five causal layers of radius 2,047
+    /// with the convolutions and the selector (`TFDFSH04`, profile version 3), and the image is its layout's length.
+    #[test]
+    #[ignore = "reads the pinned Qwen4 drafter linked under the test models' drafter-cache/ (790 MB)"]
+    fn the_qwen4_drafter_converts_from_its_pinned_files() {
+        let entry = drafter_by_id(CATALOGUE, SERVING_QWEN4_DFLASH).expect("the entry");
+        let directory = tenta_test_models::path(&format!("drafter-cache/{}", entry.id));
+        let image = load_pinned(entry, std::path::Path::new(directory), 8).expect("converted");
+        assert_eq!(image.shape.windows, vec![Some(2047); 5]);
+        assert_eq!(image.shape.target_layers, [19, 23, 27, 31, 35]);
+        assert_eq!(
+            image.shape.selector.map(|s| (s.rank, s.top_k)),
+            Some((256, 16))
+        );
+        assert_eq!(image.transformation, DFLASH2_BF16_TRANSFORMATION);
+        assert_eq!(image.bytes.len(), image.layout.total_bytes());
+        assert_eq!(
+            tenta_execution_artifact::dflash_profile_version_of(&image.shape),
+            tenta_execution_artifact::DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION
+        );
+        eprintln!(
+            "image {} bytes, {} on the card, largest re-encode error {:e}",
+            image.bytes.len(),
+            image.layout.device_bytes(),
+            image.largest_reencode_error
         );
     }
 }

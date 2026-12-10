@@ -21,6 +21,11 @@
 //! [`DFlashLayout::device_bytes`]: the selector's path walk reads them on the host, so the image's
 //! tail never needs to be on the card. Such a shape encodes as metadata version 2 under profile
 //! version 2; a shape without a selector keeps the version-1 bytes exactly.
+//!
+//! **A selector drafter whose layers attend under their own windows** (RadixArk's Qwen4 35B-A3B
+//! drafter, ADR-0016 amendment of 2026-12-09: five causal sliding layers, convolutions and a
+//! selector) lays its image out as version 2 does and encodes as metadata `TFDFSH04` under profile
+//! version 3: version 2's fields, then one word a layer as `TFDFSH03` writes them.
 
 use sha2::{Digest, Sha256};
 use tenta_core_types::{ContentHash, SchemaId};
@@ -108,6 +113,13 @@ impl DFlashShape {
     #[must_use]
     pub fn has_layer_windows(&self) -> bool {
         !self.windows.is_empty()
+    }
+
+    /// **Whether every layer attends under its own window** (a drafter whose every layer slides, as Qwen4 35B-A3B's DFlash
+    /// 2): never a shape that names no windows, which attends over its whole context (an empty list's `all` is true).
+    #[must_use]
+    pub fn every_layer_slides(&self) -> bool {
+        self.has_layer_windows() && self.windows.iter().all(Option::is_some)
     }
 }
 
@@ -225,11 +237,11 @@ impl DFlashLayout {
             && shape.kv_heads > 0
             && shape.heads.is_multiple_of(shape.kv_heads)
             && (shape.conv_group == 0 || d.is_multiple_of(shape.conv_group))
-            // a layer's own window is a plain drafter's: one word a layer, and no selector beside it
+            // a layer's own window: one word a layer, on a plain drafter (no convolution, no selector) or on a
+            // selector drafter (`TFDFSH04`); a convolution drafter without a selector has no encoding of windows
             && (shape.windows.is_empty()
                 || (shape.windows.len() == shape.layers
-                    && shape.conv_group == 0
-                    && shape.selector.is_none()))
+                    && (shape.selector.is_some() || shape.conv_group == 0)))
             && [d, shape.hidden_dim, shape.query_width()]
                 .iter()
                 .all(|columns| columns % DFLASH_Q8_STEP_COLUMNS == 0)
@@ -435,6 +447,12 @@ const SELECTOR_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH02";
 /// The metadata of a shape whose layers attend under their own windows: version 1's fields, then one
 /// word a layer (zero a layer with no mask over the whole context, `r + 1` a causal layer of radius `r`).
 const WINDOWED_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH03";
+/// The profile version of a selector drafter whose layers attend under their own windows (RadixArk's Qwen4 drafter,
+/// ADR-0016 amendment of 2026-12-09): version 2's layout rule, its shape `TFDFSH04`.
+pub const DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION: u32 = 3;
+/// The metadata of a selector shape whose layers attend under their own windows: version 2's fields (version 1's, then
+/// the selector's rank and top k), then one word a layer as [`WINDOWED_SHAPE_MAGIC`] writes them.
+const WINDOWED_SELECTOR_SHAPE_MAGIC: &[u8; 8] = b"TFDFSH04";
 /// The most target layers a shape may name.
 const MAX_TARGET_LAYERS: usize = 64;
 
@@ -464,21 +482,39 @@ pub fn dflash_profile() -> ExecutionArtifactResult<ProfileDescriptor> {
     })
 }
 
-/// **The profile a drafter of `shape` loads under**: version 1 without a selector, version 2 with
-/// one.
-pub fn dflash_profile_of(shape: &DFlashShape) -> ExecutionArtifactResult<ProfileDescriptor> {
-    dflash_profile_version(if shape.selector.is_none() {
-        DFLASH_PROFILE_VERSION
-    } else {
-        DFLASH_SELECTOR_PROFILE_VERSION
-    })
+/// **The profile version a drafter of `shape` loads under**: 1 without a selector, 2 with one, 3 with one and its
+/// layers' own windows.
+#[must_use]
+pub fn dflash_profile_version_of(shape: &DFlashShape) -> u32 {
+    match (shape.selector.is_some(), shape.has_layer_windows()) {
+        (false, _) => DFLASH_PROFILE_VERSION,
+        (true, false) => DFLASH_SELECTOR_PROFILE_VERSION,
+        (true, true) => DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION,
+    }
 }
 
-/// **The drafter profile of one of its two versions**, for a backend that reads the version a load
+/// **The profile a drafter of `shape` loads under** ([`dflash_profile_version_of`]).
+pub fn dflash_profile_of(shape: &DFlashShape) -> ExecutionArtifactResult<ProfileDescriptor> {
+    dflash_profile_version(dflash_profile_version_of(shape))
+}
+
+/// **The drafter profile of one of its versions**, for a backend that reads the version a load
 /// declares before it has the shape.
 pub fn dflash_profile_version(version: u32) -> ExecutionArtifactResult<ProfileDescriptor> {
     if version == DFLASH_PROFILE_VERSION {
         return dflash_profile();
+    }
+    if version == DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION {
+        return Ok(ProfileDescriptor {
+            name: DFLASH_PROFILE_NAME.to_owned(),
+            version: DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION,
+            body_hash: content_hash(
+                "tentaforge-dflash-profile",
+                3,
+                b"amd-dflash-drafter/3: amd-dflash-drafter/2's layout; shape TFDFSH04: TFDFSH02's fields, then one u64 a layer (0 no mask, r + 1 a causal layer of radius r)",
+            )?,
+            schema_ref: content_hash("tentaforge-profile-schema", 1, DFLASH_PROFILE_NAME.as_bytes())?,
+        });
     }
     if version != DFLASH_SELECTOR_PROFILE_VERSION {
         return Err(refused("an unknown drafter profile version"));
@@ -499,18 +535,18 @@ pub fn dflash_profile_version(version: u32) -> ExecutionArtifactResult<ProfileDe
 #[must_use]
 pub fn is_dflash_profile(name: &str, version: u32) -> bool {
     name == DFLASH_PROFILE_NAME
-        && (version == DFLASH_PROFILE_VERSION || version == DFLASH_SELECTOR_PROFILE_VERSION)
+        && matches!(
+            version,
+            DFLASH_PROFILE_VERSION
+                | DFLASH_SELECTOR_PROFILE_VERSION
+                | DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION
+        )
 }
 
 /// Whether a drafter profile `version` is the one a shape of this kind loads under.
 #[must_use]
 pub fn dflash_profile_fits(shape: &DFlashShape, version: u32) -> bool {
-    version
-        == if shape.selector.is_some() {
-            DFLASH_SELECTOR_PROFILE_VERSION
-        } else {
-            DFLASH_PROFILE_VERSION
-        }
+    version == dflash_profile_version_of(shape)
 }
 
 /// **Encodes a drafter shape** as the drafter load's resident metadata: a magic, then every field
@@ -518,7 +554,9 @@ pub fn dflash_profile_fits(shape: &DFlashShape, version: u32) -> bool {
 #[must_use]
 pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
     let mut out = Vec::with_capacity(112 + 4 * shape.target_layers.len());
-    out.extend_from_slice(if shape.selector.is_some() {
+    out.extend_from_slice(if shape.selector.is_some() && shape.has_layer_windows() {
+        WINDOWED_SELECTOR_SHAPE_MAGIC
+    } else if shape.selector.is_some() {
         SELECTOR_SHAPE_MAGIC
     } else if shape.has_layer_windows() {
         WINDOWED_SHAPE_MAGIC
@@ -549,7 +587,8 @@ pub fn encode_dflash_shape(shape: &DFlashShape) -> Vec<u8> {
     if let Some(selector) = shape.selector {
         out.extend_from_slice(&(selector.rank as u64).to_le_bytes());
         out.extend_from_slice(&(selector.top_k as u64).to_le_bytes());
-    } else if shape.has_layer_windows() {
+    }
+    if shape.has_layer_windows() {
         for window in &shape.windows {
             out.extend_from_slice(&window.map_or(0, |radius| radius as u64 + 1).to_le_bytes());
         }
@@ -571,6 +610,7 @@ pub fn decode_dflash_shape(bytes: &[u8]) -> ExecutionArtifactResult<DFlashShape>
         magic if magic == SHAPE_MAGIC => (false, false),
         magic if magic == SELECTOR_SHAPE_MAGIC => (true, false),
         magic if magic == WINDOWED_SHAPE_MAGIC => (false, true),
+        magic if magic == WINDOWED_SELECTOR_SHAPE_MAGIC => (true, true),
         _ => return Err(malformed()),
     };
     let mut wide = [0_usize; 9];
@@ -864,6 +904,99 @@ mod dflash_layout_tests {
             ..shape
         };
         assert!(DFlashLayout::of(&wrong).is_err());
+    }
+
+    /// RadixArk's Qwen4 35B-A3B drafter (ADR-0016 amendment of 2026-12-09): five causal layers of radius 2047, the
+    /// convolutions and a selector.
+    fn qwen4() -> DFlashShape {
+        DFlashShape {
+            model_dim: 2048,
+            hidden_dim: 6144,
+            block_size: 8,
+            mask_token: 248_077,
+            target_layers: vec![19, 23, 27, 31, 35],
+            layers: 5,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: vec![Some(2047); 5],
+        }
+    }
+
+    /// **A selector shape with its layers' windows crosses as `TFDFSH04` under profile version 3**: version 2's bytes,
+    /// then a word a layer; it decodes to the same shape, a cut word or a window list of another length is refused, its
+    /// layout is version 2's (the windows lay nothing out), and the versions do not cross.
+    ///
+    /// **Mutation caught:** the windows written after a selector dropped (the shape decodes as version 2 and loses them),
+    /// the selector dropped beside windows, version 3 not admitted, or a version-2 shape fitting version 3.
+    #[test]
+    fn a_selector_shape_with_layer_windows_round_trips_as_version_four() {
+        let shape = qwen4();
+        let bytes = encode_dflash_shape(&shape);
+        assert_eq!(&bytes[..8], b"TFDFSH04");
+        assert_eq!(bytes.len(), 8 + 9 * 8 + 5 * 4 + 5 * 4 + 2 * 8 + 5 * 8);
+        assert_eq!(decode_dflash_shape(&bytes).expect("decoded"), shape);
+        assert!(decode_dflash_shape(&bytes[..bytes.len() - 8]).is_err());
+        let mut version_two = bytes.clone();
+        version_two[..8].copy_from_slice(b"TFDFSH02");
+        assert!(decode_dflash_shape(&version_two).is_err());
+        let windowless = DFlashShape {
+            windows: Vec::new(),
+            ..shape.clone()
+        };
+        assert_eq!(
+            DFlashLayout::of(&shape).expect("a layout"),
+            DFlashLayout::of(&windowless).expect("a layout")
+        );
+        let wrong = DFlashShape {
+            windows: vec![Some(2047); 4],
+            ..shape.clone()
+        };
+        assert!(DFlashLayout::of(&wrong).is_err());
+        // a convolution drafter without a selector has no encoding of windows
+        let unencoded = DFlashShape {
+            selector: None,
+            ..shape.clone()
+        };
+        assert!(DFlashLayout::of(&unencoded).is_err());
+        assert_eq!(dflash_profile_version_of(&shape), 3);
+        assert!(dflash_profile_fits(
+            &shape,
+            DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION
+        ));
+        assert!(!dflash_profile_fits(
+            &shape,
+            DFLASH_SELECTOR_PROFILE_VERSION
+        ));
+        assert!(!dflash_profile_fits(
+            &windowless,
+            DFLASH_WINDOWED_SELECTOR_PROFILE_VERSION
+        ));
+        let profile = dflash_profile_of(&shape).expect("version 3");
+        assert_eq!(profile.version, 3);
+        assert!(is_dflash_profile(&profile.name, profile.version));
+        assert_ne!(
+            profile.body_hash,
+            dflash_profile_version(DFLASH_SELECTOR_PROFILE_VERSION)
+                .expect("version 2")
+                .body_hash
+        );
+        assert!(dflash_profile_version(4).is_err());
+        // the card's part: about 0.43 GB of `Q8_0` matrices; the two codebooks, 254 MB, stay on the host
+        let layout = DFlashLayout::of(&shape).expect("a layout");
+        assert_eq!(
+            layout.total_bytes() - layout.device_bytes(),
+            2 * 248_320 * 256 * 2
+        );
     }
 
     /// **The version-1 bytes of Mirai's shape are unchanged** (TF-P02-095), byte for byte against

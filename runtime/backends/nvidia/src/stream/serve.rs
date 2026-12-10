@@ -4,13 +4,15 @@
 //              words over its pass, the logits and the picks of each seat's last row, the seats' recurrent pages as
 //              snapshot pages (every GDN layer's state and window, the n-gram layer's convolution history), the
 //              seats' pages taken and given back, the host's staged side rows (ABI 78), and under the one byte budget the
-//              pool device the shared manager backs the pool through and the pages as records of `P`. There is no
-//              key/value image or spill (no host store), no verification (the MTP drafter is F4) and no DFlash drafter.
+//              pool device the shared manager backs the pool through and the pages as records of `P`; verification
+//              (group 22) and the shared DFlash 2 drafter's words (`dflash.rs`). There is no key/value image or spill
+//              (no host store).
 // Example: let served = ServedModel::new(NvidiaResidentEngine::Stream(Box::new(engine)), &shape, &limits)?;
 // =============================================================================
 
 use super::NvidiaStreamEngine;
 use super::step::RoutedStreamPass;
+use crate::dense::Gemma4Drafter;
 use crate::engine::{EngineError, SpeculativeRun, StepRow, fail};
 use crate::plugin::StepEngine;
 use tenta_execution_artifact::DFlashShape;
@@ -93,6 +95,8 @@ impl StepEngine for NvidiaStreamEngine {
     /// The seat's page given back (zeroed when it is next taken).
     fn release_slot(&mut self, slot: usize) -> Result<(), EngineError> {
         self.stream.synchronize().map_err(fail)?;
+        // a run still pending is dropped, its shadow back
+        NvidiaStreamEngine::cancel_verify(self, slot as u32);
         self.release(slot)
     }
 
@@ -183,13 +187,14 @@ impl StepEngine for NvidiaStreamEngine {
         self.fixed_slack()
     }
 
-    /// The seat's page where it holds one (the one budget's records of a seat; zero outside it).
+    /// The seat's page and its verify shadow where it holds them (the one budget's records of a seat; zero outside it).
     fn seat_record_bytes(&self, slot: usize) -> u64 {
-        if self.is_one_budget() && self.page_held(slot).is_some() {
-            self.snapshot_bytes()
-        } else {
-            0
+        if !self.is_one_budget() {
+            return 0;
         }
+        let held = usize::from(self.page_held(slot).is_some())
+            + usize::from(self.shadow_held(slot).is_some());
+        held as u64 * self.snapshot_bytes()
     }
 
     fn next_state_page_map_bytes(&self) -> u64 {
@@ -369,43 +374,151 @@ impl StepEngine for NvidiaStreamEngine {
         Err(stream_refuses("a key/value spill"))
     }
 
-    fn enable_verify(&mut self, _lanes: usize) -> Result<(), EngineError> {
-        Err(stream_refuses("verification (the MTP drafter's road, F4)"))
+    /// The saved sets and run arrays (`verify.rs`); the shadows are pages of the arenas the cut sized.
+    fn enable_verify(&mut self, lanes: usize) -> Result<(), EngineError> {
+        NvidiaStreamEngine::enable_verify(self, lanes)
     }
 
-    fn verify_step(&mut self, _runs: &[SpeculativeRun]) -> Result<(), EngineError> {
-        Err(stream_refuses("verification (the MTP drafter's road, F4)"))
+    /// A decode-class pass over the runs, the longer runs into their seats' shadows (`verify.rs`). The drafter notes where
+    /// each run began, for its commit (a run of one row is committed by the host with no word to the engine).
+    fn verify_step(&mut self, runs: &[SpeculativeRun]) -> Result<(), EngineError> {
+        NvidiaStreamEngine::verify_step(self, runs)?;
+        if let Some(drafter) = self.shared_drafter_mut() {
+            for run in runs {
+                if run.tokens.len() > 1 {
+                    drafter.note_verify(run.slot as usize, run.first as usize);
+                } else {
+                    drafter.commit(run.slot as usize, 1);
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn commit_verified(&mut self, _commits: &[(u32, usize)]) -> Result<(), EngineError> {
-        Err(stream_refuses("verification (the MTP drafter's road, F4)"))
+    /// The shadow adopted or the kept rows replayed (`verify.rs`); the drafter keeps each seat's context to what its
+    /// commit kept.
+    fn commit_verified(&mut self, commits: &[(u32, usize)]) -> Result<(), EngineError> {
+        NvidiaStreamEngine::commit_verified(self, commits)?;
+        if let Some(drafter) = self.shared_drafter_mut() {
+            for &(slot, kept) in commits {
+                drafter.commit(slot as usize, kept);
+            }
+        }
+        Ok(())
     }
 
-    fn cancel_verify(&mut self, _slot: u32) {}
-
-    fn attach_dflash(&mut self, _shape: &DFlashShape, _image: &[u8]) -> Result<(), EngineError> {
-        Err(stream_refuses("the DFlash drafter"))
+    fn cancel_verify(&mut self, slot: u32) {
+        NvidiaStreamEngine::cancel_verify(self, slot);
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter.cancel(slot as usize);
+        }
     }
 
-    fn detach_dflash(&mut self) {}
+    /// A seat's shadow page under the one budget (a record of `P`, taken at a verify and given back at its commit).
+    fn one_budget_verify_record(&self) -> u64 {
+        self.verify_shadow_record()
+    }
 
-    fn dflash_can_draft(&self, _slot: usize, _positions: usize) -> bool {
+    /// **A shared DFlash 2 drafter** (Qwen4's, `stream::dflash`) attaches as the program's child; any other is refused by
+    /// name.
+    fn attach_dflash(&mut self, shape: &DFlashShape, image: &[u8]) -> Result<(), EngineError> {
+        self.attach_shared_drafter(shape, image)
+    }
+
+    fn detach_dflash(&mut self) {
+        self.detach_shared_drafter();
+    }
+
+    fn dflash_can_draft(&self, slot: usize, positions: usize) -> bool {
+        self.shared_drafter().is_some_and(|drafter| {
+            let contexts = drafter.contexts();
+            contexts.held(slot) == Some(positions) && contexts.window_ready(slot, positions)
+        })
+    }
+
+    /// A block less its anchor.
+    fn dflash_block(&self) -> usize {
+        self.shared_drafter()
+            .map_or(0, |drafter| drafter.shape().block_size - 1)
+    }
+
+    /// A seat attached to a prefix the drafter never saw: its context starts where the seat stands.
+    fn dflash_start_at(&mut self, slot: usize, position: usize) {
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter.contexts_mut().start_at(slot, position);
+        }
+    }
+
+    fn dflash_release(&mut self, slot: usize) {
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter.release(slot);
+        }
+    }
+
+    fn dflash_expect(&mut self, slot: usize, first: usize, tokens: &[u32], greedy: Option<&[u32]>) {
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter
+                .contexts_mut()
+                .expect_run(slot, first, tokens, greedy);
+        }
+    }
+
+    fn dflash_expect_after(&mut self, slot: usize, position: usize, pick: u32) {
+        if let Some(drafter) = self.shared_drafter_mut() {
+            drafter
+                .contexts_mut()
+                .expect_after_row(slot, position, pick);
+        }
+    }
+
+    fn drafter_contexts_wanted(&self, promised: &[usize]) -> u64 {
+        self.shared_drafter()
+            .map_or(0, |drafter| drafter.record_bytes_wanted(promised))
+    }
+
+    fn back_drafter_contexts(&mut self, promised: &[usize]) -> bool {
+        self.shared_drafter_mut()
+            .is_none_or(|drafter| drafter.back_promised(promised))
+    }
+
+    fn drafter_spare_context_bytes(&self) -> u64 {
+        self.shared_drafter()
+            .map_or(0, Gemma4Drafter::spare_context_bytes)
+    }
+
+    /// The spare context extents given back, the waiting appends queued first (no extent an append will write is spare).
+    fn give_back_drafter_contexts(&mut self) -> Result<u64, EngineError> {
+        if self.drafter_spare_context_bytes() == 0 {
+            return Ok(0);
+        }
+        let Self {
+            drafter, stream, ..
+        } = self;
+        let Some(child) = drafter.as_deref_mut() else {
+            return Ok(0);
+        };
+        child.drafter.queue_waiting(stream)?;
+        let before = child.drafter.spare_context_bytes();
+        child.drafter.give_back_spare_extents();
+        Ok(before.saturating_sub(child.drafter.spare_context_bytes()))
+    }
+
+    /// The first ask of a round drafts every seat its last verify named, in passes of eight.
+    fn dflash_drafts_one_seat_a_pass(&self) -> bool {
         false
     }
 
-    fn dflash_block(&self) -> usize {
-        0
-    }
-
-    fn dflash_start_at(&mut self, _slot: usize, _position: usize) {}
-
     fn dflash_draft(
         &mut self,
-        _seat: u32,
-        _anchor: u32,
-        _want: usize,
-        _held: &[usize],
+        seat: u32,
+        anchor: u32,
+        want: usize,
+        held: &[usize],
     ) -> Result<Vec<u32>, EngineError> {
-        Err(stream_refuses("the DFlash drafter"))
+        let position = held
+            .get(seat as usize)
+            .copied()
+            .ok_or_else(|| EngineError(format!("seat {seat} is outside the drafter's seats")))?;
+        self.stream_draft(seat as usize, position, anchor, want)
     }
 }

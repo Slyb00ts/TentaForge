@@ -28,21 +28,27 @@
 //! **A decode pass replays a recorded graph** of its launches (`graph.rs`), one a row count of 1 to [`SLICED_DECODE_ROWS`],
 //! retargeted where the pass's reach moves: the same launches as the plain pass, the same bits.
 //!
-//! **What it does not do yet**: the MTP drafter and verification (F4).
+//! **Verification** (group 22, `verify.rs`): a verify pass is a decode pass of its runs' rows, its recurrences walking
+//! each run into the seat's verify shadow (a page of the same arenas), committed by adopting the shadow or replaying the
+//! kept rows. **The drafter** (`dflash.rs`): the shared DFlash 2 drafter as the program's child, its taps captured inside
+//! every pass and its recorded graphs. **What it does not do yet**: the verify pass's graphs.
 
+pub(crate) mod dflash;
 mod graph;
 mod pool;
 mod serve;
 pub(crate) mod step;
 #[cfg(test)]
 mod tests;
+pub(crate) mod verify;
 
 use std::sync::{Arc, Mutex};
 
 use crate::driver::{Card, DeviceBuffer, Function, LoadedModule, Stream};
 use crate::emitter::kernels::{
     attention_prep, bf16_gemm, delta_group, elementwise, greedy_pick, k_slices, kquant_gemm,
-    q8_gemm, recurrence, rotary, stream_ngram, stream_qsa, stream_residual, stream_routed,
+    q8_gemm, recurrence, recurrence_runs, rotary, stream_ngram, stream_qsa, stream_residual,
+    stream_routed,
 };
 use crate::engine::held::{self, HeldKind};
 use crate::engine::{
@@ -505,6 +511,11 @@ pub(crate) struct Kernels {
     pub(crate) conv_commit: Function,
     pub(crate) delta: Function,
     pub(crate) delta_group: DeltaGroup,
+    /// A verify pass's and a commit's recurrences over runs (`conv_silu_runs_f32`, `delta_rule_runs_f32_in` with the
+    /// sigmoid gate): each run from the page it reads to the page it writes, op for op [`Self::conv`]'s and
+    /// [`Self::delta`]'s row by row.
+    pub(crate) conv_runs: Function,
+    pub(crate) delta_runs: Function,
     pub(crate) prep: Function,
     pub(crate) flash: FlashDecode,
     /// The QSA indexer's kernels (`stream_qsa`): its queries and pooled keys, the open blocks' rings, the scores of a
@@ -775,8 +786,12 @@ pub(crate) fn step_sizes(
         ("gated", rows * stream * 4),
         ("normed", rows * stream * 4),
         ("x_last", seats.min(floor) * hidden * 4),
-        ("last_codes", seats.min(floor) * hidden),
-        ("last_scale", seats.min(floor) * hidden / 32 * 4),
+        // the head's rows: a seat's last row, or every row of a verify pass (at most the logit rows)
+        ("last_codes", seats.max(logit_rows).min(floor) * hidden),
+        (
+            "last_scale",
+            seats.max(logit_rows).min(floor) * hidden / 32 * 4,
+        ),
         ("logits", logit_rows * u64::from(e.vocabulary) * 4),
         ("picked", logit_rows * 16),
         // the indexer's: its products, its rotated queries, a row's scores of every block it may see and its selection
@@ -808,7 +823,8 @@ pub(crate) fn page_allocations(
     format: recurrence::StateFormat,
 ) -> Vec<u64> {
     let e = &shape.engine;
-    let pages = limits.pages() as u64;
+    // the seats' pages and the verify shadows past them (group 22, `verify.rs`)
+    let pages = (limits.pages() + limits.verify_lanes) as u64;
     let mut sizes = Vec::new();
     for layer in 0..e.layers {
         if !shape.is_attention(layer) {
@@ -888,6 +904,8 @@ pub(crate) fn working_parts(
     if !one_budget {
         sizes.extend(page_allocations(shape, limits, format));
     }
+    // verification's saved sets and run arrays (fixed: the shadows are pages)
+    sizes.extend(verify::verify_sizes(shape, limits));
     let e = &shape.engine;
     tenta_pool_runtime::WorkingParts {
         pass_scratch: held::held_allocations(sizes, integrated),
@@ -1181,6 +1199,12 @@ pub struct NvidiaStreamEngine {
     pub(crate) transfer: crate::engine::transfer::TransferJobs,
     /// **The card's account the engine's maps are charged to**, once it joined the ledger (`pool::attach_ledger`).
     pub(crate) ledger: Option<Arc<tenta_cache::device_ledger::Account>>,
+    /// **Verification** (group 22, `verify.rs`): the saved sets, the run arrays and the pending runs; `None` until the
+    /// seal enables it.
+    pub(crate) verify: Option<verify::VerifyState>,
+    /// **The DFlash 2 drafter** (`dflash.rs`), a child of the program: its taps captured inside every pass, its appends
+    /// behind it; `None` until one is attached.
+    pub(crate) drafter: Option<Box<dflash::StreamDrafter>>,
     /// The rows a seat of the last step carried, and how many seats.
     pub(crate) last_per_seat: usize,
     pub(crate) last_seats: usize,
@@ -1289,7 +1313,8 @@ impl NvidiaStreamEngine {
             sources: &metadata.sources,
             fill: &mut fill,
         };
-        let pages = limits.pages();
+        // the seats' pages and the verify shadows past them, one arena a part
+        let pages = limits.pages() + limits.verify_lanes;
         let channels = crate::engine::channels(&e);
         let inner = e.value_heads * e.width;
         let coefficients = crate::engine::coefficient_rows(&e);
@@ -1520,9 +1545,10 @@ impl NvidiaStreamEngine {
                 tables: vec![0; limits.seats * limits.max_blocks],
                 side_rows: Mutex::new(None),
                 side_row_bytes,
-                state_pages: Mutex::new(crate::engine::pages::RecurrentPagePool::new(
+                state_pages: Mutex::new(crate::engine::pages::RecurrentPagePool::with_shadows(
                     limits.seats,
                     limits.pages(),
+                    limits.verify_lanes,
                     page_bytes,
                 )),
                 page_maps: Mutex::new(pool::PageMaps {
@@ -1533,6 +1559,8 @@ impl NvidiaStreamEngine {
                 pool_frontier: 0,
                 transfer,
                 ledger: None,
+                verify: None,
+                drafter: None,
                 last_per_seat: 0,
                 last_seats: 0,
                 decode_grid: std::cell::Cell::new(0),
@@ -1684,6 +1712,17 @@ impl NvidiaStreamEngine {
                 &mut keep,
             )?,
             conv: load_kernel(card, e_(recurrence::conv_silu_f32(t))?, &mut keep)?,
+            conv_runs: load_kernel(card, e_(recurrence_runs::conv_silu_runs_f32(t))?, &mut keep)?,
+            delta_runs: load_kernel(
+                card,
+                e_(recurrence_runs::delta_rule_runs_f32_in(
+                    t,
+                    e.width,
+                    state_format,
+                    gate,
+                ))?,
+                &mut keep,
+            )?,
             conv_chunk: load_kernel(card, e_(recurrence::conv_silu_chunk_f32(t))?, &mut keep)?,
             conv_commit: load_kernel(card, e_(recurrence::conv_window_commit_f32(t))?, &mut keep)?,
             delta: load_kernel(

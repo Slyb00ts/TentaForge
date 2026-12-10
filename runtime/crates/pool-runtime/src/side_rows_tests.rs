@@ -538,3 +538,84 @@ fn a_read_ahead_that_panicked_leaves_the_table_readable() {
         std::fs::remove_dir_all(made).expect("clean");
     }
 }
+
+/// **A verify word's stage is its rows' words, and its commit keeps what it kept**: two seats' runs staged in one
+/// payload decode to each seat's tokens fed one by one, nothing advances at the stage, and a commit of `kept` rows leaves
+/// the seat's record where `kept` plain words leave it (where it stood for zero); a released seat's run is forgotten.
+///
+/// **Mutation.** Commit the record after `kept` rows instead of `kept - 1`'s index, or advance at the stage: a record
+/// differs from the plain words'.
+#[test]
+fn a_verify_stage_is_its_rows_words_and_commits_what_it_kept() {
+    let prompt = [5_u32, 6, 7];
+    let run = [2_u32, 9, 3, 4];
+    let (directory, table) = table_file("verify-plain");
+    let mut plain = NgramSideRows::new(gather(), Box::new(table));
+    let staged = plain
+        .stage(&[key(1, 5, 0), key(1, 6, 1), key(1, 7, 2)])
+        .expect("the prompt");
+    plain.commit(staged.histories);
+    let mut after = vec![plain.history(1)];
+    let mut payload = Vec::new();
+    for (token, position) in run.iter().zip(3..) {
+        let staged = plain.stage(&[key(1, *token, position)]).expect("a word");
+        payload.extend(decoded(&staged.rows));
+        plain.commit(staged.histories);
+        after.push(plain.history(1));
+    }
+    for kept in 0..=run.len() {
+        let (directory, table) = table_file(&format!("verify-{kept}"));
+        let mut side = NgramSideRows::new(gather(), Box::new(table));
+        let prompt_keys: Vec<SideRowKey> = prompt
+            .iter()
+            .zip(0..)
+            .map(|(token, position)| key(1, *token, position))
+            .collect();
+        let staged = side.stage(&prompt_keys).expect("the prompt");
+        side.commit(staged.histories);
+        // seat 0 verifies one token from zero beside seat 1's run
+        let mut keys = vec![key(0, 8, 0)];
+        keys.extend(
+            run.iter()
+                .zip(3..)
+                .map(|(token, position)| key(1, *token, position)),
+        );
+        let rows = side.stage_verify(&keys).expect("the verify");
+        assert_eq!(decoded(&rows)[2 * WIDTH..], payload[..], "kept {kept}");
+        assert_eq!(side.history(1), after[0], "nothing advances at the stage");
+        side.commit_kept(1, kept);
+        side.commit_kept(0, 1);
+        assert_eq!(side.history(1), after[kept], "kept {kept}");
+        assert_eq!(side.history(0).map(|history| history.next), Some(1));
+        // the run's records went with its commit
+        side.commit_kept(1, run.len());
+        assert_eq!(side.history(1), after[kept]);
+        std::fs::remove_dir_all(directory).expect("clean");
+    }
+    // a released seat's pending run is forgotten
+    let staged = plain
+        .stage_verify(&[key(1, 1, 7), key(1, 2, 8)])
+        .expect("the verify");
+    drop(staged);
+    plain.release(1);
+    plain.commit_kept(1, 2);
+    assert_eq!(plain.history(1), None);
+    // a verify the word never answered, its seat then stepping plainly: a later commit moves nothing back
+    let staged = plain.stage(&[key(1, 5, 0)]).expect("a word");
+    plain.commit(staged.histories);
+    drop(
+        plain
+            .stage_verify(&[key(1, 6, 1), key(1, 7, 2)])
+            .expect("the verify"),
+    );
+    let staged = plain.stage(&[key(1, 6, 1)]).expect("the plain step");
+    plain.commit(staged.histories);
+    let stepped = plain.history(1);
+    plain.commit_kept(1, 2);
+    assert_eq!(
+        plain.history(1),
+        stepped,
+        "a void verify's records moved the seat"
+    );
+    std::fs::remove_dir_all(directory).expect("clean");
+}

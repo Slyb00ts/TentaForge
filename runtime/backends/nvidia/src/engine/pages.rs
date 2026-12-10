@@ -71,10 +71,13 @@ pub(crate) struct RecurrentPagePool {
     page_bytes: u64,
 }
 
-/// **The page table's device**: [`PageMemory`] behind the shared [`RecordDevice`].
+/// **The page table's device**: [`PageMemory`] behind the shared [`RecordDevice`]. `zero` is whether a dirty page is
+/// zeroed as it is taken: a seat's own page is, a verify shadow (which its pass writes whole before anything reads it) is
+/// not.
 struct PageDevice<'a, M> {
     memory: &'a mut M,
     dirty: &'a [bool],
+    zero: bool,
 }
 
 impl<M> DeviceErrors for PageDevice<'_, M> {
@@ -95,7 +98,7 @@ impl<M> DeviceErrors for PageDevice<'_, M> {
 
 impl<M: PageMemory> PageDevice<'_, M> {
     fn zero_if_dirty(&mut self, page: usize) -> R<()> {
-        if self.dirty.get(page).copied().unwrap_or(false) {
+        if self.zero && self.dirty.get(page).copied().unwrap_or(false) {
             self.memory.zero(page)?;
         }
         Ok(())
@@ -136,10 +139,22 @@ impl<M: PageMemory> RecordDevice for PageDevice<'_, M> {
 impl RecurrentPagePool {
     /// A pool of `pages` pages for `seats` seat ids, a page `page_bytes` over every arena.
     pub(crate) fn new(seats: usize, pages: usize, page_bytes: u64) -> Self {
+        Self::with_shadows(seats, pages, 0, page_bytes)
+    }
+
+    /// **A pool of `pages` pages and `shadows` verify shadows** (the Stream engine's verify lanes, ADR-0069 step 4b's note
+    /// of 2026-12-09): a shadow is a page of the same arenas, the shared table's `Shadow` kind in the states table, at most
+    /// `shadows` held at once; the arenas hold `pages + shadows` pages.
+    pub(crate) fn with_shadows(
+        seats: usize,
+        pages: usize,
+        shadows: usize,
+        page_bytes: u64,
+    ) -> Self {
         Self {
             table: PoolRecords::new(
                 seats,
-                RecordCaps::counted(pages, 0, 0, 0),
+                RecordCaps::counted(pages, shadows, 0, 0),
                 // a page is charged whole (`granule` its own bytes): the shared demand reads the table
                 // (`Self::records_still_wanted`); nothing else reads the granule
                 RecordRule {
@@ -148,7 +163,7 @@ impl RecurrentPagePool {
                     ..RecordRule::default()
                 },
             ),
-            dirty: vec![false; pages],
+            dirty: vec![false; pages + shadows],
             page_bytes,
         }
     }
@@ -164,6 +179,26 @@ impl RecurrentPagePool {
     /// # Errors
     /// A driver refusal (nothing taken; a dirty page stays dirty, so the next taker zeroes it again).
     pub(crate) fn take(&mut self, seat: usize, memory: &mut impl PageMemory) -> R<PageTake> {
+        self.take_kind(RecordKind::State, seat, memory)
+    }
+
+    /// **The seat's verify shadow, taking a free page when it holds none** (the Stream engine's verify lane): backed as
+    /// [`Self::take`] backs a page, never zeroed (the verify pass writes every part of it the commit reads). Past the
+    /// shadows' cap, or with no page free, [`PageTake::NoPage`].
+    ///
+    /// # Errors
+    /// As [`Self::take`].
+    pub(crate) fn take_shadow(&mut self, seat: usize, memory: &mut impl PageMemory) -> R<PageTake> {
+        self.take_kind(RecordKind::Shadow, seat, memory)
+    }
+
+    /// A take of `kind` (a seat's page or its shadow) through `memory`.
+    fn take_kind(
+        &mut self,
+        kind: RecordKind,
+        seat: usize,
+        memory: &mut impl PageMemory,
+    ) -> R<PageTake> {
         let part = [RecordPart {
             place: RecordPlace::Card(0),
             bytes: self.page_bytes,
@@ -172,8 +207,9 @@ impl RecurrentPagePool {
             &mut PageDevice {
                 memory: &mut *memory,
                 dirty: &self.dirty,
+                zero: kind == RecordKind::State,
             },
-            RecordKind::State,
+            kind,
             seat,
             &part,
             (self.page_bytes, self.page_bytes),
@@ -226,10 +262,41 @@ impl RecurrentPagePool {
         let _ = self.table.give(RecordKind::State, seat);
     }
 
-    /// One past the highest page a seat holds (zero when none): the pages a one-budget engine keeps mapped.
+    /// The seat's verify shadow, if it holds one.
+    pub(crate) fn shadow(&self, seat: usize) -> Option<u32> {
+        self.table.slot(RecordKind::Shadow, seat)
+    }
+
+    /// Gives the seat's verify shadow back (a spare: zeroed where a seat takes it as its own page).
+    pub(crate) fn give_back_shadow(&mut self, seat: usize) {
+        let _ = self.table.give(RecordKind::Shadow, seat);
+    }
+
+    /// **The seat's shadow becomes its page** (a verify run kept whole, the shared table's `adopt`): the page it held goes
+    /// back (zeroed when a seat next takes it as its own). Answers the page the seat holds now; `None` where it held no
+    /// shadow (nothing moves).
+    pub(crate) fn adopt_shadow(&mut self, seat: usize) -> Option<u32> {
+        self.shadow(seat)?;
+        let _ = self.table.adopt(seat);
+        self.page(seat)
+    }
+
+    /// The verify shadows held now.
+    pub(crate) fn shadows_held(&self) -> usize {
+        self.table.held(RecordKind::Shadow)
+    }
+
+    /// The verify shadows free by count (the shadows' cap past those held).
+    pub(crate) fn free_shadows(&self) -> usize {
+        self.table.takeable(RecordKind::Shadow)
+    }
+
+    /// One past the highest page a seat holds as its page or its shadow (zero when none): the pages a one-budget engine
+    /// keeps mapped.
     pub(crate) fn top(&self) -> usize {
         (0..self.table.seats())
-            .filter_map(|seat| self.page(seat))
+            .flat_map(|seat| [self.page(seat), self.shadow(seat)])
+            .flatten()
             .map(|page| page as usize + 1)
             .max()
             .unwrap_or(0)
@@ -364,6 +431,57 @@ mod tests {
         assert_eq!(pool.page(3), None);
         assert_eq!(pool.take(0, &mut arenas).unwrap(), PageTake::Taken(0));
         assert_eq!(arenas.zeroed, vec![0], "the reused page is zeroed");
+    }
+
+    /// **A verify shadow is a page of the same arenas** (the Stream engine's verify lanes): taken past the seats' pages'
+    /// cap only up to the shadows' cap, never zeroed when taken, counted by `top`, and adopted whole: the seat holds the
+    /// shadow's page, its old page is free and zeroed at its next take as a seat's page.
+    ///
+    /// **Mutation.** Zero a shadow on its take, leave shadows out of `top`, or keep the old page held at the adoption:
+    /// this fails.
+    #[test]
+    fn a_verify_shadow_is_a_page_taken_unzeroed_and_adopted_whole() {
+        let mut arenas = Arenas::whole();
+        let mut pool = RecurrentPagePool::with_shadows(4, 3, 1, 64);
+        assert_eq!(
+            pool.pages(),
+            4,
+            "the arenas hold the shadows past the pages"
+        );
+        assert_eq!(pool.take(0, &mut arenas).unwrap(), PageTake::Taken(0));
+        assert_eq!(pool.take(1, &mut arenas).unwrap(), PageTake::Taken(1));
+        assert_eq!(pool.free_shadows(), 1);
+        assert_eq!(
+            pool.take_shadow(0, &mut arenas).unwrap(),
+            PageTake::Taken(2)
+        );
+        assert_eq!(
+            pool.take_shadow(1, &mut arenas).unwrap(),
+            PageTake::NoPage,
+            "the shadows' cap"
+        );
+        assert_eq!((pool.shadow(0), pool.top()), (Some(2), 3));
+        // a returned shadow taken again: dirty, and still not zeroed
+        pool.give_back_shadow(0);
+        assert_eq!(
+            pool.take_shadow(1, &mut arenas).unwrap(),
+            PageTake::Taken(2)
+        );
+        assert!(arenas.zeroed.is_empty(), "a shadow is never zeroed");
+        assert_eq!(pool.adopt_shadow(1), Some(2));
+        assert_eq!(
+            (pool.page(1), pool.shadow(1), pool.shadows_held()),
+            (Some(2), None, 0)
+        );
+        assert_eq!(pool.lowest_free(), Some(1), "the old page went back");
+        assert_eq!(pool.take(3, &mut arenas).unwrap(), PageTake::Taken(1));
+        assert_eq!(arenas.zeroed, vec![1], "the old page is zeroed as a seat's");
+        assert_eq!(
+            pool.take(2, &mut arenas).unwrap(),
+            PageTake::NoPage,
+            "the pages' cap"
+        );
+        assert_eq!(pool.adopt_shadow(0), None, "no shadow, nothing moves");
     }
 
     /// `top` is one past the highest page a seat holds, and falls when that seat gives its page back.

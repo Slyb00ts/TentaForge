@@ -39,7 +39,7 @@ use std::io;
 use tenta_execution_artifact::{DFlashLayout, DFlashMatrix, DFlashShape, DFlashVector};
 use tenta_pool_runtime::draft_contexts::{
     self, CONTEXT_EXTENT_BLOCKS, DRAFT_BLOCK as BLOCK, DRAFT_REQUESTS, DraftContexts,
-    DrafterBuffers, RingCopy, ring_arena_bytes, ring_bytes,
+    DrafterBuffers, RINGS, RingCopy, ring_arena_bytes, ring_bytes,
 };
 
 use super::Gemma4Engine;
@@ -298,7 +298,7 @@ impl Gemma4Drafter {
                 .sum();
         // the block table: a word an entry of every seat's row over its served window, and the rings' rows
         let mut contexts = DraftContexts::new(seats, window, CACHE_ROW)?;
-        contexts.ring_windows();
+        contexts.ring_windows(RINGS);
         let table = granule_bytes(contexts.table_bytes().len() as u64);
         Ok(buffers.pass_bytes() + table + runner)
     }
@@ -377,7 +377,7 @@ impl Gemma4Drafter {
         let mut contexts = DraftContexts::new(seats, window, CACHE_ROW)?;
         contexts.size_by_need()?;
         contexts.back_in_extents(CONTEXT_EXTENT_BLOCKS)?;
-        contexts.ring_windows();
+        contexts.ring_windows(RINGS);
         contexts.ring_promise_floor(RING_PROMISE_FLOOR);
         let table_bytes = contexts.table_bytes();
         let mut table_buffer = device(context, table_bytes.len())?;

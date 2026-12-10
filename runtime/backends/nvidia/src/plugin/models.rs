@@ -1066,11 +1066,10 @@ fn engine_limits(
             .unwrap_or(0),
         );
     }
-    // the stream engine's pass is at most its routed group kernel's rows, and it verifies nothing yet (the MTP drafter's
-    // road, F4): no verify lanes, so the seal allocates none and the host plans no verify
+    // the stream engine's pass is at most its routed group kernel's rows; its verify lanes are shadow pages of its arenas
+    // (group 22, `stream::verify`)
     if profile == crate::plugin::model_load::NVIDIA_STREAM_PROFILE {
         limits.max_rows = limits.max_rows.min(crate::stream::STREAM_MAX_ROWS);
-        limits.verify_lanes = 0;
     }
     let floor = placement::pass_scratch_floor(
         (plan.one_budget && tensor.is_none(), card.info().integrated),

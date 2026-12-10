@@ -1,6 +1,7 @@
 // =============================================================================
 // File: draft_contexts.rs
-// Description: The host half of Gemma 4 31B's DFlash drafter (ADR-0016 amendment of 2026-12-07) that every backend shares:
+// Description: The host half of the causal DFlash drafters (Gemma 4 31B's, ADR-0016 amendment of 2026-12-07; Qwen4
+//              35B-A3B's DFlash 2, ADR-0016 amendment of 2026-12-09) that every backend shares:
 //              the context pool's block table over every seat and its bookkeeping (each seat's context end, the drafts a
 //              verify named ahead and kept for their asks, the published prefixes' blocks), the chain rule of a seat that
 //              drafts, the tap plan, and the table of the bytes the drafter's buffers take. A backend supplies the device
@@ -24,6 +25,14 @@
 //! blocks come one at a time, lowest first, from the rings' one pool as its context's reach grows, so a short context
 //! costs what its blocks cost and a long one the window's [`RING_BLOCKS`]. The rings' pool is backed in extents of its
 //! own, records of `P` like the table's.
+//!
+//! **A drafter whose every layer slides keeps every layer in the rings** (RadixArk's Qwen4 35B-A3B DFlash 2 drafter,
+//! 2026-12-09): it has no full layer, so the table's blocks back nothing on the device (they are the seats' bookkeeping),
+//! and its rings are as many as its seats ([`DraftContexts::ring_windows`]'s count), every seat that drafts holding one.
+//!
+//! **The draft block, the heads and the taps are the shape's** ([`DFlashShape::block_size`], `heads`, `kv_heads`,
+//! `target_layers`): the pool's block stays [`DRAFT_BLOCK`], and a draft block of at most one pool block is mapped as a
+//! block of sixteen is. A DFlash 2 drafter's convolutions and selector have their buffers in [`DrafterBuffers`].
 //!
 //! **What moved here** (from AMD's `kernels::gemma4::dflash`, so AMD, NVIDIA and later backends run one definition): the
 //! block table and every seat's figures, the published prefixes' references, the plan of an append and of a draft call (the
@@ -67,8 +76,6 @@ pub const RING_APPEND_ROWS: usize = (RING_BLOCKS - 4) * DRAFT_BLOCK;
 /// **The rings of the pool**: as many as the full pool's positions hold, so the sliding layers never reserve more than
 /// they did when every layer kept every position.
 pub const RINGS: usize = GEMMA4_DRAFT_POSITIONS / DRAFT_BLOCK / RING_BLOCKS;
-/// **The blocks of the rings' one pool**: every ring whole, the most the rings hold together.
-const RING_POOL_BLOCKS: usize = RINGS * RING_BLOCKS;
 
 /// **The bytes of one sliding layer's keys (or values) over the rings' pool**, half precision at a key row of `kv_width`.
 #[must_use]
@@ -228,23 +235,34 @@ pub fn note_asked(notes: &mut Vec<FeedNote>, seats: usize, seat: usize) {
     }
 }
 
-/// **Whether a drafter shape is z-lab's Gemma 4 31B geometry the shared plan is cut for**: sixty-four heads of 128 over
-/// eight, a block of sixteen, sliding layers of radius 2,047 and full layers with no mask, no convolution and no selector.
+/// **Whether a drafter shape is one the shared plan is cut for**: every layer a sliding layer of radius
+/// [`DRAFT_RADIUS`] or a full layer with no mask, grouped heads of 128, a draft block of two to [`DRAFT_BLOCK`] rows and a
+/// width of whole 256-column steps. Its heads, block and taps are read from it.
 #[must_use]
-pub fn gemma4_drafter_shape(shape: &DFlashShape) -> bool {
+pub fn shared_drafter_shape(shape: &DFlashShape) -> bool {
     shape.has_layer_windows()
-        && shape.heads == 64
-        && shape.kv_heads == 8
+        && shape.kv_heads > 0
+        && shape.heads.is_multiple_of(shape.kv_heads)
         && shape.head_dim == 128
-        && shape.block_size == DRAFT_BLOCK
-        && shape.conv_group == 0
-        && shape.selector.is_none()
+        && (2..=DRAFT_BLOCK).contains(&shape.block_size)
         && shape.model_dim.is_multiple_of(256)
         && shape.windows.len() == shape.layers
         && shape
             .windows
             .iter()
-            .all(|window| matches!(window, None | Some(2047)))
+            .all(|window| matches!(window, None | Some(DRAFT_RADIUS)))
+}
+
+/// **Whether a drafter shape is z-lab's Gemma 4 31B geometry**: the shared plan's ([`shared_drafter_shape`]) at
+/// sixty-four heads over eight, a block of sixteen, no convolution and no selector.
+#[must_use]
+pub fn gemma4_drafter_shape(shape: &DFlashShape) -> bool {
+    shared_drafter_shape(shape)
+        && shape.heads == 64
+        && shape.kv_heads == 8
+        && shape.block_size == DRAFT_BLOCK
+        && shape.conv_group == 0
+        && shape.selector.is_none()
 }
 
 /// **The tap plan**: where target layer `ordinal`'s output stands among the drafter's captured layers, `None` a layer it does
@@ -321,9 +339,11 @@ pub const fn context_arena_bytes(kv_width: usize) -> usize {
     (GEMMA4_DRAFT_POSITIONS / DRAFT_BLOCK + 1) * DRAFT_BLOCK * kv_width * 2
 }
 
-/// **The bytes of every buffer Gemma 4's drafter cuts on its card**, one field a buffer: what a backend allocates and prices,
-/// from one table. `append_rows` are the rows one append carries (a target pass), `capture_rows` the rows every capture of
-/// the six taps holds together (a backend with several chained lanes holds one capture a lane).
+/// **The bytes of every buffer a shared drafter cuts on its card**, one field a buffer: what a backend allocates and
+/// prices, from one table. `append_rows` are the rows one append carries (a target pass), `capture_rows` the rows every
+/// capture of the shape's taps holds together (a backend with several chained lanes holds one capture a lane). A draft
+/// pass carries [`DRAFT_REQUESTS`] requests of the shape's block; a DFlash 2 drafter's convolutions and selector take their
+/// own buffers, zero for a drafter without them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrafterBuffers {
     /// One layer's keys (or values) over every block of the pool and the block past them ([`context_arena_bytes`]).
@@ -343,6 +363,14 @@ pub struct DrafterBuffers {
     pub gate: usize,
     pub up: usize,
     pub logits: usize,
+    /// **A convolution's dynamic kernels**: each draft row's coefficient rows (`conv_rows` of them), and the row it
+    /// convolves into (the mixer's or the MLP's input, two taps over the block's rows).
+    pub conv_kernels: usize,
+    pub convolved: usize,
+    /// **The selector's projected rows** (`rank` a proposal row) and **its candidates** (`top_k` ids and scores a proposal
+    /// row).
+    pub selector_hidden: usize,
+    pub candidates: usize,
 }
 
 impl DrafterBuffers {
@@ -350,9 +378,19 @@ impl DrafterBuffers {
     #[must_use]
     pub fn of(shape: &DFlashShape, append_rows: usize, capture_rows: usize) -> Self {
         let d = shape.model_dim;
-        let rows = DRAFT_REQUESTS * DRAFT_BLOCK;
+        let block = shape.block_size;
+        let rows = DRAFT_REQUESTS * block;
+        let proposals = DRAFT_REQUESTS * block.saturating_sub(1);
         let widest = d.max(shape.hidden_dim).max(shape.query_width());
         let kv = shape.kv_width();
+        let convolved = if shape.has_convolutions() {
+            rows * d * 4
+        } else {
+            0
+        };
+        let (rank, top_k) = shape
+            .selector
+            .map_or((0, 0), |selector| (selector.rank, selector.top_k));
         Self {
             arena: context_arena_bytes(kv),
             capture: shape.target_layers.len() * capture_rows * d * 4,
@@ -368,8 +406,24 @@ impl DrafterBuffers {
             projected: rows * d * 4,
             gate: rows * shape.hidden_dim * 4,
             up: rows * shape.hidden_dim * 4,
-            logits: DRAFT_REQUESTS * (DRAFT_BLOCK - 1) * shape.vocabulary as usize * 4,
+            logits: proposals * shape.vocabulary as usize * 4,
+            conv_kernels: rows * shape.conv_rows() * 4,
+            convolved,
+            selector_hidden: proposals * rank * 4,
+            candidates: proposals * top_k * 8,
         }
+    }
+}
+
+/// **The rings a drafter's sliding layers keep** ([`DraftContexts::ring_windows`]): [`RINGS`] beside a full layer (the
+/// sliding layers never reserve more than they did when every layer kept every position, Gemma 4's), one a seat where every
+/// layer slides (Qwen4's: the table then backs nothing on the device, so every seat that drafts holds a ring).
+#[must_use]
+pub fn ring_count(shape: &DFlashShape, seats: usize) -> usize {
+    if shape.every_layer_slides() {
+        seats.max(1)
+    } else {
+        RINGS
     }
 }
 
@@ -396,13 +450,13 @@ enum RingHolder {
 }
 
 /// **The rings of the sliding layers** ([`DraftContexts::ring_windows`]): ring `k`'s row of the table names, at a block
-/// `b`, the block its slot `b mod RING_BLOCKS` holds in the rings' one pool of [`RING_POOL_BLOCKS`] blocks; a seat holds a
-/// ring while it holds a context, and a published prefix one while it keeps its window ([`DraftContexts::publish`]). **A
-/// ring takes a slot's block when its context first reaches the slot** (2026-12-10), the lowest free block of the backed
-/// pool, writes the row's entries its reach adds, and gives every block back with the ring: so a context costs the blocks
-/// it reaches, never past [`RING_BLOCKS`], and a block a ring holds never moves while it holds it (its entries stay
-/// valid). The pool is backed an extent of [`CONTEXT_EXTENT_BLOCKS`] blocks at a time from its first, as records of the
-/// device's `P`.
+/// `b`, the block its slot `b mod RING_BLOCKS` holds in the rings' one pool (every ring whole, the most the rings hold
+/// together, [`ring_count`] rings); a seat holds a ring while it holds a context, and a published prefix one while it
+/// keeps its window ([`DraftContexts::publish`]). **A ring takes a slot's block when its context first reaches the slot**
+/// (2026-12-10), the lowest free block of the backed pool, writes the row's entries its reach adds, and gives every block
+/// back with the ring: so a context costs the blocks it reaches, never past [`RING_BLOCKS`], and a block a ring holds never
+/// moves while it holds it (its entries stay valid). The pool is backed an extent of [`CONTEXT_EXTENT_BLOCKS`] blocks at a
+/// time from its first, as records of the device's `P`.
 struct Rings {
     /// Where ring zero's row begins in the table's bytes, and the bytes of a row.
     at: usize,
@@ -425,12 +479,19 @@ struct Rings {
     backed: usize,
     /// **The whole rings a promise backs at least** once any seat is promised ([`DraftContexts::ring_promise_floor`]).
     floor: usize,
+    /// **The rings** ([`ring_count`]).
+    count: usize,
 }
 
 impl Rings {
+    /// The pool's blocks: a whole ring's for each ring ([`ring_count`]).
+    const fn pool_blocks(&self) -> usize {
+        self.count * RING_BLOCKS
+    }
+
     /// The pool's blocks the backed extents hold.
     fn backed_blocks(&self) -> usize {
-        (self.backed * CONTEXT_EXTENT_BLOCKS).min(RING_POOL_BLOCKS)
+        (self.backed * CONTEXT_EXTENT_BLOCKS).min(self.pool_blocks())
     }
 
     /// The backed blocks no ring holds.
@@ -546,7 +607,7 @@ impl Rings {
     fn extents_of(&self, blocks: usize) -> usize {
         blocks
             .max(self.top())
-            .min(RING_POOL_BLOCKS)
+            .min(self.pool_blocks())
             .div_ceil(CONTEXT_EXTENT_BLOCKS)
     }
 }
@@ -673,21 +734,23 @@ impl DraftContexts {
     }
 
     /// **The sliding layers keep only their window, in rings** (2026-12-09, as vLLM's sliding cache groups): the table keeps
-    /// the full layers' positions, and [`RINGS`] rings of at most [`RING_BLOCKS`] blocks each hold the sliding layers' last
-    /// window, a ring to a seat that holds a context. The rings' rows follow the table's in [`Self::table_bytes`], their
-    /// entries written as a ring's reach grows; their pool's extents are backed apart from the table's
-    /// ([`Self::ring_extents_for`], [`Self::ring_grow_to`]). A seat's ring holds what its context wrote since it took the
-    /// ring: a seat that took it past position zero (an attached prefix, a start past zero) drafts nothing until it has
-    /// written a window ([`Self::window_ready`]).
-    pub fn ring_windows(&mut self) {
+    /// the full layers' positions, and `rings` rings ([`ring_count`]: [`RINGS`] beside a full layer, a seat's each where
+    /// every layer slides) of at most [`RING_BLOCKS`] blocks each hold the sliding layers' last window, a ring to a seat
+    /// that holds a context. The rings' rows follow the table's in [`Self::table_bytes`], their entries written as a
+    /// ring's reach grows; their pool's extents are backed apart from the table's ([`Self::ring_extents_for`],
+    /// [`Self::ring_grow_to`]). A seat's ring holds what its context wrote since it took the ring: a seat that took it past
+    /// position zero (an attached prefix, a start past zero) drafts nothing until it has written a window
+    /// ([`Self::window_ready`]).
+    pub fn ring_windows(&mut self, rings: usize) {
         let seats = self.held.len();
         self.rings = Some(Rings {
             at: self.table.to_le_bytes().len(),
             row_bytes: self.table.row_entries() * 4,
-            holder: vec![None; RINGS],
-            slots: vec![vec![None; RING_BLOCKS]; RINGS],
-            written: vec![(0, 0); RINGS],
-            used: vec![false; RING_POOL_BLOCKS],
+            holder: vec![None; rings],
+            slots: vec![vec![None; RING_BLOCKS]; rings],
+            written: vec![(0, 0); rings],
+            used: vec![false; rings * RING_BLOCKS],
+            count: rings,
             of_seat: vec![None; seats],
             from: vec![0; seats],
             high: vec![0; seats],
@@ -704,7 +767,7 @@ impl DraftContexts {
     /// `evidence/TF-P02-104/gemma4-31b-amd-drafter-ring-growth-20261210.md`). Never past the rings.
     pub fn ring_promise_floor(&mut self, rings: usize) {
         if let Some(held) = self.rings.as_mut() {
-            held.floor = rings.min(RINGS);
+            held.floor = rings.min(held.count);
         }
     }
 
@@ -988,9 +1051,9 @@ impl DraftContexts {
     /// The extents every ring spans (zero without rings).
     #[must_use]
     pub fn ring_pool_extents(&self) -> usize {
-        self.rings
-            .as_ref()
-            .map_or(0, |_| (RINGS * RING_BLOCKS).div_ceil(CONTEXT_EXTENT_BLOCKS))
+        self.rings.as_ref().map_or(0, |rings| {
+            (rings.count * RING_BLOCKS).div_ceil(CONTEXT_EXTENT_BLOCKS)
+        })
     }
 
     /// **The device backed the first `extents` ring extents**: the rings they hold whole may be taken.
@@ -1325,8 +1388,8 @@ impl DraftContexts {
         let mut bytes = self.table.to_le_bytes();
         if let Some(rings) = self.rings.as_ref() {
             let entries = rings.row_bytes / 4;
-            bytes.reserve(RINGS * rings.row_bytes);
-            for ring in 0..RINGS {
+            bytes.reserve(rings.count * rings.row_bytes);
+            for ring in 0..rings.count {
                 let (from, to) = rings.written_of(ring);
                 for block in 0..entries {
                     let entry = if (from..to).contains(&block) {
@@ -2065,7 +2128,7 @@ mod tests {
     fn the_sliding_layers_keep_their_windows_in_rings() {
         let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
         let mut write = no_write();
-        contexts.ring_windows();
+        contexts.ring_windows(RINGS);
         let table = contexts.table.to_le_bytes().len();
         let entries = contexts.table.row_entries();
         assert_eq!(contexts.table_bytes().len(), table + RINGS * entries * 4);
@@ -2147,7 +2210,7 @@ mod tests {
     fn a_short_contexts_ring_costs_only_the_blocks_it_reaches() {
         let mut contexts = DraftContexts::new(32, 1 << 20, 1024).unwrap();
         let mut write = no_write();
-        contexts.ring_windows();
+        contexts.ring_windows(RINGS);
         assert_eq!(contexts.ring_promised_extents([40]), 1);
         assert_eq!(contexts.ring_promised_extents([1000]), 2);
         assert_eq!(contexts.ring_promised_extents([123_904]), 3);
@@ -2178,7 +2241,7 @@ mod tests {
     #[test]
     fn a_growing_ring_keeps_its_entries() {
         let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
-        contexts.ring_windows();
+        contexts.ring_windows(RINGS);
         let mut device = contexts.table_bytes();
         let mut written: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut write = |at: usize, bytes: &[u8]| -> io::Result<()> {
@@ -2236,7 +2299,7 @@ mod tests {
     fn a_rewind_past_the_rings_spare_blocks_drops_its_window() {
         let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
         let mut write = no_write();
-        contexts.ring_windows();
+        contexts.ring_windows(RINGS);
         contexts.ring_grow_to(5);
         let runs = contexts.plan_append(&[(0, 0, 4096, 0)], &mut write);
         contexts.appended(&runs);
@@ -2268,7 +2331,7 @@ mod tests {
     fn a_published_prefix_keeps_its_window_for_the_seats_that_attach_it() {
         let mut contexts = DraftContexts::new(4, 40_960, 1024).unwrap();
         let mut write = no_write();
-        contexts.ring_windows();
+        contexts.ring_windows(RINGS);
         let whole = |from: usize, to: usize| -> RingCopy {
             RingCopy {
                 blocks: (0..RING_BLOCKS)
@@ -2408,6 +2471,129 @@ mod tests {
         assert_eq!(contexts.held(2), Some(8));
         assert_eq!(contexts.let_go(&[2, 3]), 1);
         assert_eq!(contexts.held(2), None);
+    }
+
+    /// RadixArk's Qwen4 35B-A3B drafter: five sliding layers of radius 2,047, sixteen heads over two, a block of eight,
+    /// the convolutions and a selector.
+    fn qwen4_shape() -> DFlashShape {
+        DFlashShape {
+            model_dim: 2048,
+            hidden_dim: 6144,
+            block_size: 8,
+            mask_token: 248_077,
+            target_layers: vec![19, 23, 27, 31, 35],
+            layers: 5,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 128,
+            rope_base: 1.0e7,
+            epsilon: 1e-6,
+            conv_group: 16,
+            radius: 2047,
+            vocabulary: 248_320,
+            selector: Some(tenta_execution_artifact::DFlashSelector {
+                rank: 256,
+                top_k: 16,
+            }),
+            windows: vec![Some(DRAFT_RADIUS); 5],
+        }
+    }
+
+    /// z-lab's Gemma 4 31B drafter: four sliding layers and a full one, sixty-four heads over eight, a block of sixteen.
+    fn gemma4_shape() -> DFlashShape {
+        DFlashShape {
+            model_dim: 5376,
+            hidden_dim: 21_504,
+            block_size: 16,
+            mask_token: 4,
+            target_layers: vec![1, 12, 23, 35, 46, 57],
+            layers: 5,
+            heads: 64,
+            kv_heads: 8,
+            head_dim: 128,
+            rope_base: 1.0e6,
+            epsilon: 1e-6,
+            conv_group: 0,
+            radius: 2047,
+            vocabulary: 262_144,
+            selector: None,
+            windows: vec![Some(2047), Some(2047), Some(2047), Some(2047), None],
+        }
+    }
+
+    /// **The shared plan reads the heads, the block and the taps from the shape**: Gemma 4's table is what it was (a block
+    /// of sixteen, its six taps, no convolution or selector buffer), the Qwen4 drafter's draft pass is eight requests of its
+    /// block of eight with its five taps, its convolutions' and selector's buffers priced; each is the shape its predicate
+    /// names, and only the Qwen4 drafter, whose every layer slides, keeps a ring a seat.
+    ///
+    /// **Mutation caught:** a draft pass cut at sixteen rows for a block of eight, a convolution or selector buffer not
+    /// priced (or priced for Gemma), a predicate that takes one drafter for the other, or Gemma 4's rings counted by seat.
+    #[test]
+    fn the_shared_plan_reads_its_block_heads_and_taps_from_the_shape() {
+        let gemma = gemma4_shape();
+        let b = DrafterBuffers::of(&gemma, 512, 512);
+        assert_eq!(b.hidden, 8 * 16 * 5376 * 4);
+        assert_eq!(b.logits, 8 * 15 * 262_144 * 4);
+        assert_eq!(b.capture, 6 * 512 * 5376 * 4);
+        assert_eq!(b.query, 8 * 16 * 64 * 128 * 4);
+        assert_eq!(
+            (b.conv_kernels, b.convolved, b.selector_hidden, b.candidates),
+            (0, 0, 0, 0)
+        );
+        assert!(gemma4_drafter_shape(&gemma) && shared_drafter_shape(&gemma));
+        assert_eq!(ring_count(&gemma, 32), RINGS);
+        let qwen4 = qwen4_shape();
+        let b = DrafterBuffers::of(&qwen4, 2048, 2048);
+        assert_eq!(b.hidden, 8 * 8 * 2048 * 4);
+        assert_eq!(b.logits, 8 * 7 * 248_320 * 4);
+        assert_eq!(b.capture, 5 * 2048 * 2048 * 4);
+        assert_eq!(b.query, 8 * 8 * 16 * 128 * 4);
+        assert_eq!(b.key, 2048 * 256 * 4);
+        assert_eq!(b.conv_kernels, 8 * 8 * 512 * 4);
+        assert_eq!(b.convolved, 8 * 8 * 2048 * 4);
+        assert_eq!(b.selector_hidden, 8 * 7 * 256 * 4);
+        assert_eq!(b.candidates, 8 * 7 * 16 * 8);
+        assert!(shared_drafter_shape(&qwen4));
+        assert_eq!(ring_count(&qwen4, 32), 32);
+        assert!(!gemma4_drafter_shape(&qwen4));
+        assert!(!shared_drafter_shape(&DFlashShape {
+            windows: vec![Some(1023); 5],
+            ..qwen4.clone()
+        }));
+        // the sliding drafter's table: the seats' rows, then a ring's row a seat
+        let mut contexts = DraftContexts::new(32, 262_144, 256).unwrap();
+        contexts.ring_windows(ring_count(&qwen4, 32));
+        let mut gemma_contexts = DraftContexts::new(32, 262_144, 256).unwrap();
+        gemma_contexts.ring_windows(RINGS);
+        assert_eq!(
+            contexts.table_bytes().len() - gemma_contexts.table_bytes().len(),
+            (32 - RINGS) * (contexts.table_bytes().len() / (32 + 32))
+        );
+    }
+
+    /// **A drafter whose every layer slides keeps a ring a seat**: 32 seats of long prompts each take a ring and draft at
+    /// once (Gemma 4's [`RINGS`] would leave two of them without), every append past the ring writing only its last rows.
+    ///
+    /// **Mutation caught:** the ring count fixed at [`RINGS`] (two seats forgotten), or a long run written whole into a
+    /// ring.
+    #[test]
+    fn a_drafter_whose_every_layer_slides_keeps_a_ring_a_seat() {
+        let seats = 32;
+        let mut contexts = DraftContexts::new(seats, 262_144, 256).unwrap();
+        contexts.ring_windows(ring_count(&qwen4_shape(), seats));
+        contexts.size_by_need().unwrap();
+        contexts.ring_grow_to(contexts.ring_pool_extents());
+        let mut write = no_write();
+        for seat in 0..seats {
+            let runs = contexts.plan_append(&[(seat, 0, 8000, 0)], &mut write);
+            assert_eq!(runs.len(), 1, "{seat}");
+            assert_eq!(runs[0].window_skip, 8000 - RING_APPEND_ROWS);
+            assert!(runs[0].window.is_some());
+            contexts.appended(&runs);
+        }
+        for seat in 0..seats {
+            assert!(contexts.can_draft(seat, 8000, &mut write), "{seat}");
+        }
     }
 
     fn no_write() -> impl FnMut(usize, &[u8]) -> io::Result<()> {

@@ -3390,6 +3390,42 @@ pub fn dflash_device_bytes(
     )
 }
 
+/// **The device bytes a shared causal DFlash 2 drafter takes on the card** (RadixArk's Qwen4 35B-A3B drafter beside the
+/// `Stream` engine, TF-P02-140; the shared plan's shape, `tenta_pool_runtime::draft_contexts::shared_drafter_shape`): what
+/// the stream program's drafter allocates (`stream::dflash`: the shared drafter's own buffers for its widest pass over
+/// `seats` seats and the served `window`, its contexts only where `contexts_in_p` is not, since under the one byte budget
+/// every extent of them is a record of the card's `P`; the image's card part; the head's activations of its proposal
+/// rows), each priced at the card's granule. `rows` is the engine's pass floor. `None` for a shape whose layout the image
+/// refuses.
+#[must_use]
+pub fn shared_dflash_device_bytes(
+    shape: &DFlashShape,
+    (seats, rows, window): (usize, usize, usize),
+    integrated: bool,
+    contexts_in_p: bool,
+) -> Option<u64> {
+    crate::stream::dflash::stream_drafter_device_bytes(
+        shape,
+        (seats, rows, window),
+        integrated,
+        contexts_in_p,
+    )
+}
+
+/// **The bytes of one seat's ring a shared DFlash 2 drafter whose every layer slides maps as a record of `P`** (every
+/// layer's keys and values over one ring, `tenta_pool_runtime::draft_contexts::ring_bytes`: such a drafter keeps a ring a
+/// seat, `ring_count`), in whole map granules of `granule`; `None` for a shape with a full layer.
+#[must_use]
+pub fn shared_dflash_seat_record_bytes(shape: &DFlashShape, granule: u64) -> Option<u64> {
+    use tenta_pool_runtime::draft_contexts::ring_bytes;
+    if !shape.every_layer_slides() {
+        return None;
+    }
+    let bytes = (shape.layers * 2 * ring_bytes(shape.kv_width())) as u64;
+    let granule = granule.max(1);
+    Some(bytes.div_ceil(granule) * granule)
+}
+
 /// **The device bytes an attached drafter holds under the one byte budget** (ABI 50, `POOL_ONE_BUDGET`): its fixed part,
 /// every buffer [`dflash_device_bytes`] counts but the rings, which are records of the card's `P` mapped while seats hold
 /// them ([`dflash_ring_record_bytes`] each), so the host charges this and `P` is larger by the rings. The same at every
@@ -3596,7 +3632,7 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
 /// each proposal row the candidate whose logit plus `sum_r pred[previous][r] * h[r] * succ[candidate][r]` (summed in
 /// `f32` in rank order) is largest, the first among equals, becomes the next token and the next row's predecessor. The
 /// codebooks are `BF16 [vocabulary, rank]` bytes.
-fn walk_paths(
+pub(crate) fn walk_paths(
     anchors: &[u32],
     want: usize,
     rank: usize,

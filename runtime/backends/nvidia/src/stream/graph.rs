@@ -296,6 +296,8 @@ impl NvidiaStreamEngine {
             if self.graph_set.contains(m) {
                 continue;
             }
+            // a graph records the drafter's captures where a decode pass of its rows puts them
+            self.drafter_before_recording(m as usize)?;
             if !self.record_decode_graph(&PassShape::decode(m, reach))? {
                 break;
             }

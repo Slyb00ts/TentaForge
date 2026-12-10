@@ -497,3 +497,40 @@ fn a_decode_graphs_nodes_are_what_its_capture_counted() {
         1_284 + 30
     );
 }
+
+/// **Verification's bytes**: the verify lanes are pages past the seats' in every page arena (outside the one budget,
+/// priced there), and the saved sets are fixed: two sets of a verify pass's 64 rows, each GDN layer's convolution input
+/// and its two coefficients, the n-gram layer's normed rows and each QSA layer's raw indexer keys, then the run arrays.
+/// An engine with no lane prices none of it.
+///
+/// **Mutation.** Leave the shadows out of the arenas, or price one saved set: this fails.
+#[test]
+fn the_verify_lanes_are_pages_and_the_saved_sets_are_fixed() {
+    let s = shape();
+    let none = limits(4, 128);
+    assert!(verify::verify_sizes(&s, &none).is_empty());
+    let lanes = EngineLimits {
+        verify_lanes: 2,
+        ..none
+    };
+    let page = s.page_bytes(recurrence::StateFormat::F32);
+    assert_eq!(
+        page_allocations(&s, &lanes, recurrence::StateFormat::F32)
+            .iter()
+            .sum::<u64>(),
+        6 * page,
+        "four seats' pages and two shadows"
+    );
+    let sizes = verify::verify_sizes(&s, &lanes);
+    // a set: 30 GDN layers of three buffers, the normed rows, 10 QSA layers' keys; then 2 x 4 run arrays and 2 replay
+    assert_eq!(sizes.len(), 2 * (3 * 30 + 1 + 10) + 10);
+    let set = 30 * 64 * (8192 + 2 * 32) * 4 + 64 * 8192 * 4 + 10 * 64 * 128 * 4;
+    let words = 10 * 64 * 4;
+    assert_eq!(sizes.iter().sum::<u64>(), 2 * set + words);
+    let with = working_parts(&s, &lanes, 4, (false, true));
+    let without = working_parts(&s, &none, 4, (false, true));
+    assert!(
+        with.pass_scratch.iter().sum::<u64>() >= without.pass_scratch.iter().sum::<u64>() + 2 * set,
+        "the saved sets are priced"
+    );
+}

@@ -45,7 +45,7 @@ const fn elements(n: u32) -> [u32; 3] {
 }
 
 /// A `Q8_0` product's weights, whole or a run of its rows.
-struct Q8Rows<'a> {
+pub(super) struct Q8Rows<'a> {
     codes: Arg<'a>,
     scales: Arg<'a>,
     k: u32,
@@ -53,7 +53,7 @@ struct Q8Rows<'a> {
 }
 
 impl Q8 {
-    fn whole(&self) -> Q8Rows<'_> {
+    pub(super) fn whole(&self) -> Q8Rows<'_> {
         Q8Rows {
             codes: Arg::Ptr(&self.codes),
             scales: Arg::Ptr(&self.scales),
@@ -238,64 +238,30 @@ impl NvidiaStreamEngine {
         if missing > self.free_pages() {
             return Err(EngineError(crate::engine::NO_STATE_PAGE.into()));
         }
-        // the host's rows: the stream, the n-gram table rows, the ids and the seats' runs
-        let (hidden, branches) = (
-            self.shape.engine.hidden as usize,
-            self.shape.branches as usize,
-        );
-        let stream_width = hidden * branches;
-        // the stream's rows as the card reads them: each row's embedding in every branch
-        let mut stream = Vec::with_capacity(m * stream_width * 4);
-        let mut row_values = vec![0_f32; hidden];
-        let mut row_bytes = Vec::with_capacity(hidden * 4);
-        for row in rows {
-            self.embedding_row(row.token, &mut row_values)?;
-            row_bytes.clear();
-            row_bytes.extend(row_values.iter().flat_map(|v| v.to_le_bytes()));
-            for _ in 0..branches {
-                stream.extend_from_slice(&row_bytes);
-            }
-        }
         // the seats' pages, taken now (admitted above)
         let mut pages = Vec::with_capacity(seats);
         for row in rows.iter().step_by(per_seat) {
             pages.push(self.page_for(row.slot as usize)?);
         }
-        let words = |values: &mut dyn Iterator<Item = u32>| -> Vec<u8> {
-            let mut bytes = Vec::with_capacity(4 * values.size_hint().0);
-            for value in values {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            bytes
-        };
+        // the host's rows: the stream, the n-gram table rows, the ids and the positions
+        self.put_rows(rows, &table_bytes)?;
         let b = &self.buffers;
-        let put = |buffer: &DeviceBuffer, bytes: &[u8]| -> R<()> {
-            buffer
-                .view(0, bytes.len())
-                .and_then(|view| view.write(bytes))
-                .map_err(fail)
-        };
-        put(&b.stream, &stream)?;
-        // the table's rows after the embedding's, before layer 0's kernels (the seam an asynchronous copy would take)
-        put(&b.table_rows, &table_bytes)?;
-        put(&b.ids, &words(&mut rows.iter().map(|r| r.token)))?;
-        put(&b.pos, &words(&mut rows.iter().map(|r| r.position)))?;
-        put(&b.lens, &words(&mut rows.iter().map(|r| r.position + 1)))?;
+        let put = put_words;
         // the seat arrays a piece's launches read from its entry: a pass of whole seats one entry a seat (a seat's rows from
         // `s per`), a wide pass one entry a piece (its seat's page, its rows from the piece's own first)
         match pieces {
             None => {
-                put(&b.pages, &words(&mut pages.iter().copied()))?;
+                put(&b.pages, &le_words(pages.iter().copied()))?;
                 put(
                     &b.starts,
-                    &words(&mut (0..seats).map(|s| (s * per_seat) as u32)),
+                    &le_words((0..seats).map(|s| (s * per_seat) as u32)),
                 )?;
-                put(&b.counts, &words(&mut (0..seats).map(|_| per_seat as u32)))?;
+                put(&b.counts, &le_words((0..seats).map(|_| per_seat as u32)))?;
             }
             Some(pieces) => {
-                put(&b.pages, &words(&mut pieces.iter().map(|_| pages[0])))?;
-                put(&b.starts, &words(&mut pieces.iter().map(|_| 0)))?;
-                put(&b.counts, &words(&mut pieces.iter().map(|&len| len as u32)))?;
+                put(&b.pages, &le_words(pieces.iter().map(|_| pages[0])))?;
+                put(&b.starts, &le_words(pieces.iter().map(|_| 0)))?;
+                put(&b.counts, &le_words(pieces.iter().map(|&len| len as u32)))?;
             }
         }
         // each row's seat table cut to the blocks the pass's furthest row reaches: what every kernel of the pass reads by
@@ -322,14 +288,7 @@ impl NvidiaStreamEngine {
             .map(|piece| (piece.seats * piece.per) as usize)
             .max()
             .unwrap_or(m);
-        let mut table = Vec::with_capacity(table_rows * table_blocks * 4);
-        for row in &rows[..table_rows] {
-            let at = row.slot as usize * max_blocks;
-            for block in &self.tables[at..at + table_blocks] {
-                table.extend_from_slice(&block.to_le_bytes());
-            }
-        }
-        put(&b.table, &table)?;
+        self.put_table(&rows[..table_rows], table_blocks)?;
         let shape = PassShape {
             m: m as u32,
             seats: seats as u32,
@@ -339,7 +298,11 @@ impl NvidiaStreamEngine {
             index_reach: decode
                 .then(|| table_blocks as u32 * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK),
             pieces: cut,
+            verify: None,
         };
+        // the drafter's taps: where the pass captures (a prompt pass into a prompt slot), its waiting appends queued ahead
+        // of a pass that is not a prompt's
+        self.drafter_before_pass(rows, prompt)?;
         // a decode pass with its head replays its recorded graph (`stream::graph`), every other pass launches directly
         if decode && how.head {
             self.launch_decode(&shape)?;
@@ -349,7 +312,56 @@ impl NvidiaStreamEngine {
         self.stream.synchronize().map_err(fail)?;
         self.last_per_seat = if how.head { per_seat } else { 0 };
         self.last_seats = if how.head { seats } else { 0 };
-        Ok(())
+        // the drafter appends the pass's rows behind it, on the same stream (a prompt pass's launches at its next use)
+        self.drafter_follow(rows)
+    }
+
+    /// **A pass's host rows written**: each row's embedding in every branch of the stream, the n-gram table's rows
+    /// (`table_bytes`, after the embedding's: the seam an asynchronous copy would take), the ids, the positions and the
+    /// lengths.
+    ///
+    /// # Errors
+    /// A token past the word table, or a driver refusal.
+    pub(super) fn put_rows(&self, rows: &[StepRow], table_bytes: &[u8]) -> R<()> {
+        let (hidden, branches) = (
+            self.shape.engine.hidden as usize,
+            self.shape.branches as usize,
+        );
+        // the stream's rows as the card reads them: each row's embedding in every branch
+        let mut stream = Vec::with_capacity(rows.len() * hidden * branches * 4);
+        let mut row_values = vec![0_f32; hidden];
+        let mut row_bytes = Vec::with_capacity(hidden * 4);
+        for row in rows {
+            self.embedding_row(row.token, &mut row_values)?;
+            row_bytes.clear();
+            row_bytes.extend(row_values.iter().flat_map(|v| v.to_le_bytes()));
+            for _ in 0..branches {
+                stream.extend_from_slice(&row_bytes);
+            }
+        }
+        let b = &self.buffers;
+        put_words(&b.stream, &stream)?;
+        put_words(&b.table_rows, table_bytes)?;
+        put_words(&b.ids, &le_words(rows.iter().map(|r| r.token)))?;
+        put_words(&b.pos, &le_words(rows.iter().map(|r| r.position)))?;
+        put_words(&b.lens, &le_words(rows.iter().map(|r| r.position + 1)))
+    }
+
+    /// **Each row's seat table cut to `table_blocks` blocks** into `b.table` (a row a seat table: what every kernel of the
+    /// pass reads by the stride it is given, a row reading no block past its own position).
+    ///
+    /// # Errors
+    /// A driver refusal.
+    pub(super) fn put_table(&self, rows: &[StepRow], table_blocks: usize) -> R<()> {
+        let max_blocks = self.limits.max_blocks;
+        let mut table = Vec::with_capacity(rows.len() * table_blocks * 4);
+        for row in rows {
+            let at = row.slot as usize * max_blocks;
+            for block in &self.tables[at..at + table_blocks] {
+                table.extend_from_slice(&block.to_le_bytes());
+            }
+        }
+        put_words(&self.buffers.table, &table)
     }
 
     /// **A pass's launches**: every layer (the n-gram layer at the table's), then the head where `head`. Every argument is
@@ -362,6 +374,8 @@ impl NvidiaStreamEngine {
     /// in turn. Only the write before the n-gram layer (whose gate reads the stream) runs on its own.
     pub(super) fn launches(&self, s: &PassShape, head: bool) -> R<()> {
         let mut written: Option<Planes<'_>> = None;
+        // each mixer's ordinal among its kind: a verify pass's saved inputs are kept a GDN or a QSA layer
+        let (mut gdn_at, mut qsa_at) = (0, 0);
         for (index, layer) in self.layers.iter().enumerate() {
             if index == self.shape.table_layer {
                 if let Some(y) = written.take() {
@@ -370,9 +384,17 @@ impl NvidiaStreamEngine {
                 self.ngram(s)?;
             }
             self.read(&layer.attn, s.m, true, written.take())?;
+            // the drafter's tap of the layer before: this layer's attention read (`stream::dflash`)
+            self.drafter_capture(index, s.m)?;
             let y = match &layer.mixer {
-                StreamMixer::Gdn(gdn) => self.gdn(gdn, s)?,
-                StreamMixer::Qsa(qsa) => self.qsa(qsa, s)?,
+                StreamMixer::Gdn(gdn) => {
+                    gdn_at += 1;
+                    self.gdn(gdn, s, gdn_at - 1)?
+                }
+                StreamMixer::Qsa(qsa) => {
+                    qsa_at += 1;
+                    self.qsa(qsa, s, qsa_at - 1)?
+                }
             };
             self.read(&layer.ffn, s.m, true, Some(y))?;
             written = Some(self.routed(&layer.routed, s.m)?);
@@ -418,7 +440,7 @@ impl NvidiaStreamEngine {
     /// matrix's, never the pass's): a decode pass's rows one slice a block-plane, summed in order by [`Self::sum_slices`]
     /// (`q8_gemm_s8_g1` where the matrix takes one slice); a wider pass's the tiled product, which sums the same slices in
     /// the block. The same bits at every row count (`k_slices`' card tests).
-    fn q8(&self, w: &Q8Rows<'_>, x: [Arg<'_>; 2], out: Arg<'_>, m: u32) -> R<()> {
+    pub(super) fn q8(&self, w: &Q8Rows<'_>, x: [Arg<'_>; 2], out: Arg<'_>, m: u32) -> R<()> {
         let planes = self.q8_planes(w, x, out, 0, m)?;
         self.sum_slices(planes, out, w.n * m)
     }
@@ -610,7 +632,7 @@ impl NvidiaStreamEngine {
     }
 
     /// The `Q8_0` activations of `m` rows of `k` values.
-    fn quantise(
+    pub(super) fn quantise(
         &self,
         x: Arg<'_>,
         codes: &DeviceBuffer,
@@ -897,6 +919,8 @@ impl NvidiaStreamEngine {
     fn ngram(&self, s: &PassShape) -> R<()> {
         let b = &self.buffers;
         let g = &self.ngram;
+        // a verify pass's normed rows are its saved set's (the history a commit replays from)
+        let normed_out = self.saved(s).map_or(&b.normed, |set| &set.normed);
         let (hidden, branches) = (self.shape.engine.hidden, self.shape.branches);
         let values = self.shape.table_values();
         let blocks = s.m * values / 32;
@@ -932,20 +956,47 @@ impl NvidiaStreamEngine {
                 Arg::Ptr(&g.norm_query),
                 Arg::Ptr(&g.norm_conv),
                 Arg::Ptr(&b.gated),
-                Arg::Ptr(&b.normed),
+                Arg::Ptr(normed_out),
                 Arg::U32(hidden),
                 f(self.shape.engine.eps),
             ],
             Some(&self.stream),
         )?;
-        // the convolution over each seat's history, a piece at a time (each piece's history the piece's before it)
         let channels = self.shape.stream_width();
+        if let Some(v) = &s.verify {
+            // a verify pass: every run in one launch, from its seat's history to its own (the seat's page for a run of
+            // one row, its shadow otherwise)
+            let arrays = self.verify_arrays()?;
+            let c =
+                stream_ngram::conv_launch_config(v.runs, channels).ok_or("n-gram conv launch")?;
+            self.kernels.ngram_conv.launch(
+                c.grid,
+                c.block,
+                0,
+                &[
+                    Arg::Ptr(&b.gated),
+                    Arg::Ptr(normed_out),
+                    Arg::Ptr(&b.stream),
+                    Arg::Ptr(&g.history),
+                    Arg::Ptr(&g.history),
+                    Arg::Ptr(&arrays.slots_in),
+                    Arg::Ptr(&arrays.slots_out),
+                    Arg::Ptr(&arrays.starts),
+                    Arg::Ptr(&arrays.counts),
+                    Arg::Ptr(&g.conv),
+                    Arg::U32(channels),
+                ],
+                Some(&self.stream),
+            )?;
+            return Ok(());
+        }
+        // the convolution over each seat's history, a piece at a time (each piece's history the piece's before it)
         let wide = channels as usize * 4;
         for piece in &s.pieces {
             let rows = piece.rows();
             let (gated, normed, stream) = (
                 view(&b.gated, piece.at, rows, wide)?,
-                view(&b.normed, piece.at, rows, wide)?,
+                view(normed_out, piece.at, rows, wide)?,
                 view(&b.stream, piece.at, rows, wide)?,
             );
             let (pages, starts, counts) = (
@@ -985,9 +1036,10 @@ impl NvidiaStreamEngine {
     /// kernels after it read them as before). A decode pass's `[beta | alpha]` is one sliced product of both halves where
     /// the halves' slices are the whole's (each output's chain is its own 16-row tile's, so a half's bits are its own
     /// product's), the two halves summed apart in one launch.
-    fn gdn<'a>(&'a self, gdn: &super::Gdn, s: &PassShape) -> R<Planes<'a>> {
+    fn gdn<'a>(&'a self, gdn: &super::Gdn, s: &PassShape, at: usize) -> R<Planes<'a>> {
         let b = &self.buffers;
         let e = &self.shape.engine;
+        let io = self.gdn_rows(s, at)?;
         let channels = crate::engine::channels(e);
         let inner = e.value_heads * e.width;
         let hidden = e.hidden;
@@ -1005,19 +1057,37 @@ impl NvidiaStreamEngine {
             self.q8_decode(
                 &w.whole(),
                 x(),
-                [Arg::Ptr(&b.mixed), Arg::Ptr(&b.z)],
+                [Arg::Ptr(io.mixed), Arg::Ptr(&b.z)],
                 channels,
                 s.m,
             )?;
         } else {
-            self.qkv_gate_apart(w, s.m)?;
+            self.qkv_gate_apart(w, s.m, io.mixed)?;
         }
-        self.gdn_rest(gdn, s)
+        self.gdn_rest(gdn, s, io)
+    }
+
+    /// **Where a GDN layer's `mixed`, `beta` and `alpha` rows lie**: the step buffers, or a verify pass's saved set (GDN
+    /// layer `at`'s), which a commit replays the kept rows from.
+    fn gdn_rows(&self, s: &PassShape, at: usize) -> R<GdnRows<'_>> {
+        let b = &self.buffers;
+        match self.saved(s) {
+            None => Ok(GdnRows {
+                mixed: &b.mixed,
+                beta: &b.beta,
+                alpha: &b.alpha,
+            }),
+            Some(set) => Ok(GdnRows {
+                mixed: set.mixed.get(at).ok_or("a GDN layer past the saved set")?,
+                beta: set.beta.get(at).ok_or("a GDN layer past the saved set")?,
+                alpha: set.alpha.get(at).ok_or("a GDN layer past the saved set")?,
+            }),
+        }
     }
 
     /// **`[q k v]` and `z` as two products** over the views of the merged matrix (a prompt pass, or a matrix that a
     /// decode pass's slices cut).
-    fn qkv_gate_apart(&self, w: &super::Q8, m: u32) -> R<()> {
+    fn qkv_gate_apart(&self, w: &super::Q8, m: u32, mixed: &DeviceBuffer) -> R<()> {
         let b = &self.buffers;
         let e = &self.shape.engine;
         let channels = crate::engine::channels(e);
@@ -1038,7 +1108,7 @@ impl NvidiaStreamEngine {
                 n: channels,
             },
             x(),
-            Arg::Ptr(&b.mixed),
+            Arg::Ptr(mixed),
             m,
         )?;
         self.q8(
@@ -1055,7 +1125,7 @@ impl NvidiaStreamEngine {
     }
 
     /// A GDN mixer past `[q k v | z]`: `[beta | alpha]`, the pieces' convolution and delta rule, and `ssm_out`.
-    fn gdn_rest<'a>(&'a self, gdn: &super::Gdn, s: &PassShape) -> R<Planes<'a>> {
+    fn gdn_rest<'a>(&'a self, gdn: &super::Gdn, s: &PassShape, io: GdnRows<'_>) -> R<Planes<'a>> {
         let b = &self.buffers;
         let e = &self.shape.engine;
         let inner = e.value_heads * e.width;
@@ -1071,7 +1141,7 @@ impl NvidiaStreamEngine {
                 (hidden, 2 * heads),
                 Arg::Ptr(&b.x),
                 None,
-                Arg::Ptr(&b.beta),
+                Arg::Ptr(io.beta),
                 0,
                 s.m,
             )?;
@@ -1085,8 +1155,8 @@ impl NvidiaStreamEngine {
             };
             self.sum_sets(
                 &[
-                    (both, Arg::Ptr(&b.beta), heads, 2 * heads),
-                    (alpha, Arg::Ptr(&b.alpha), heads, 2 * heads),
+                    (both, Arg::Ptr(io.beta), heads, 2 * heads),
+                    (alpha, Arg::Ptr(io.alpha), heads, 2 * heads),
                 ],
                 s.m,
             )?;
@@ -1099,7 +1169,7 @@ impl NvidiaStreamEngine {
                 (hidden, heads),
                 Arg::Ptr(&b.x),
                 rounded,
-                Arg::Ptr(&b.beta),
+                Arg::Ptr(io.beta),
                 s.m,
             )?;
             self.bf16(
@@ -1107,13 +1177,18 @@ impl NvidiaStreamEngine {
                 (hidden, heads),
                 Arg::Ptr(&b.x),
                 rounded,
-                Arg::Ptr(&b.alpha),
+                Arg::Ptr(io.alpha),
                 s.m,
             )?;
         }
-        // the convolution and the delta rule a piece at a time, each seat's state carried from the piece before
-        for piece in &s.pieces {
-            self.gdn_piece(gdn, piece, s.prompt)?;
+        if let Some(v) = &s.verify {
+            // a verify pass: every run in one launch of each, from its seat's state to its own
+            self.gdn_runs(gdn, io, self.verify_arrays()?, v.runs)?;
+        } else {
+            // the convolution and the delta rule a piece at a time, each seat's state carried from the piece before
+            for piece in &s.pieces {
+                self.gdn_piece(gdn, piece, s.prompt, io)?;
+            }
         }
         self.quantise(Arg::Ptr(&b.attended), &b.a_codes, &b.a_scale, inner, s.m)?;
         self.q8_planes(
@@ -1125,25 +1200,112 @@ impl NvidiaStreamEngine {
         )
     }
 
+    /// **A GDN mixer's convolution and delta rule over a verify pass's runs** (`conv_silu_runs_f32`,
+    /// `delta_rule_runs_f32`): each run reads its seat's window and state at `slots_in` and writes them at `slots_out` (the
+    /// seat's page for a run of one row, its shadow otherwise), every later row of the run reading what the run wrote:
+    /// with one page on both sides each row is the decode step's loop operation for operation, so a row's bits are its
+    /// decode step's. Also a commit's replay of the kept rows onto the seat's page (`arrays` the replay's, `io` the saved
+    /// set's).
+    fn gdn_runs(
+        &self,
+        gdn: &super::Gdn,
+        io: GdnRows<'_>,
+        arrays: &super::verify::RunArrays,
+        runs: u32,
+    ) -> R<()> {
+        let b = &self.buffers;
+        let e = &self.shape.engine;
+        let channels = crate::engine::channels(e);
+        let c = recurrence::conv_launch_config(runs, channels).ok_or("conv launch")?;
+        self.kernels.conv_runs.launch(
+            c.grid,
+            c.block,
+            0,
+            &[
+                Arg::Ptr(io.mixed),
+                Arg::Ptr(&gdn.window),
+                Arg::Ptr(&gdn.window),
+                Arg::Ptr(&arrays.slots_in),
+                Arg::Ptr(&arrays.slots_out),
+                Arg::Ptr(&arrays.starts),
+                Arg::Ptr(&arrays.counts),
+                Arg::Ptr(&gdn.conv),
+                Arg::Ptr(&b.conv_out),
+                Arg::U32(e.taps),
+                Arg::U32(channels),
+                Arg::U32(runs),
+            ],
+            Some(&self.stream),
+        )?;
+        let d =
+            recurrence::delta_launch_config(runs, e.value_heads, e.width).ok_or("delta launch")?;
+        self.kernels.delta_runs.launch(
+            d.grid,
+            d.block,
+            0,
+            &[
+                Arg::Ptr(&b.conv_out),
+                Arg::Ptr(&b.z),
+                Arg::Ptr(io.alpha),
+                Arg::Ptr(io.beta),
+                Arg::Ptr(&gdn.dt_bias),
+                Arg::Ptr(&gdn.a),
+                Arg::Ptr(&gdn.norm),
+                Arg::Ptr(&gdn.state),
+                Arg::Ptr(&gdn.state),
+                Arg::Ptr(&arrays.slots_in),
+                Arg::Ptr(&arrays.slots_out),
+                Arg::Ptr(&arrays.starts),
+                Arg::Ptr(&arrays.counts),
+                Arg::Ptr(&b.attended),
+                Arg::U32(e.value_heads),
+                Arg::U32(e.key_heads),
+                Arg::U32(runs),
+                Arg::U32(crate::engine::coefficient_rows(e)),
+                f(e.eps),
+                f(1.0 / (e.width as f32).sqrt()),
+            ],
+            Some(&self.stream),
+        )?;
+        Ok(())
+    }
+
+    /// **The replay of a commit over GDN layer `at`**: [`Self::gdn_runs`] over the saved set `set`'s rows with `arrays`.
+    pub(super) fn gdn_replay(
+        &self,
+        gdn: &super::Gdn,
+        set: &super::verify::SavedSet,
+        at: usize,
+        arrays: &super::verify::RunArrays,
+        runs: u32,
+    ) -> R<()> {
+        let io = GdnRows {
+            mixed: set.mixed.get(at).ok_or("a GDN layer past the saved set")?,
+            beta: set.beta.get(at).ok_or("a GDN layer past the saved set")?,
+            alpha: set.alpha.get(at).ok_or("a GDN layer past the saved set")?,
+        };
+        self.gdn_runs(gdn, io, arrays, runs)
+    }
+
     /// **A GDN mixer's convolution and delta rule over one piece of a pass** (its seats of `per` rows from row `at`):
     /// the launches the piece's own pass makes, over the piece's rows of the pass's buffers.
     #[allow(clippy::too_many_lines)]
-    fn gdn_piece(&self, gdn: &super::Gdn, piece: &Piece, prompt: bool) -> R<()> {
+    fn gdn_piece(&self, gdn: &super::Gdn, piece: &Piece, prompt: bool, io: GdnRows<'_>) -> R<()> {
         let b = &self.buffers;
         let e = &self.shape.engine;
         let channels = crate::engine::channels(e);
         let inner = (e.value_heads * e.width) as usize * 4;
         let coefficients = crate::engine::coefficient_rows(e) as usize * 4;
         let (seats, per, rows) = (piece.seats, piece.per, piece.rows());
-        let mixed = view(&b.mixed, piece.at, rows, channels as usize * 4)?;
+        let mixed = view(io.mixed, piece.at, rows, channels as usize * 4)?;
         let conv_out = view(&b.conv_out, piece.at, rows, channels as usize * 4)?;
         let (z, attended) = (
             view(&b.z, piece.at, rows, inner)?,
             view(&b.attended, piece.at, rows, inner)?,
         );
         let (alpha, beta) = (
-            view(&b.alpha, piece.at, rows, coefficients)?,
-            view(&b.beta, piece.at, rows, coefficients)?,
+            view(io.alpha, piece.at, rows, coefficients)?,
+            view(io.beta, piece.at, rows, coefficients)?,
         );
         let pages = view(&b.pages, piece.entry, seats, 4)?;
         let conv_args = [
@@ -1244,9 +1406,14 @@ impl NvidiaStreamEngine {
     /// The products run over the whole pass; the write, the indexer and the attention a piece at a time. On the decode
     /// road the key, the value and the indexer's two products leave their slices in four regions, summed in one launch;
     /// `attn_output`'s the next read's write takes.
-    fn qsa<'a>(&'a self, qsa: &super::Qsa, s: &PassShape) -> R<Planes<'a>> {
+    fn qsa<'a>(&'a self, qsa: &super::Qsa, s: &PassShape, at: usize) -> R<Planes<'a>> {
         let b = &self.buffers;
         let e = &self.shape.engine;
+        // a verify pass's raw indexer keys are its saved set's (the ring a commit replays from)
+        let ik = match self.saved(s) {
+            None => &b.index_k,
+            Some(set) => set.ik.get(at).ok_or("a QSA layer past the saved set")?,
+        };
         let x = || [Arg::Ptr(&b.x_codes), Arg::Ptr(&b.x_scale)];
         self.q8(&qsa.q.whole(), x(), Arg::Ptr(&b.qfull), s.m)?;
         let k = self.q8_planes(&qsa.k.whole(), x(), Arg::Ptr(&b.kproj), 0, s.m)?;
@@ -1267,7 +1434,7 @@ impl NvidiaStreamEngine {
             (qsa.index_k.k, qsa.index_k.n),
             Arg::Ptr(&b.x),
             rounded,
-            Arg::Ptr(&b.index_k),
+            Arg::Ptr(ik),
             3,
             s.m,
         )?;
@@ -1278,12 +1445,12 @@ impl NvidiaStreamEngine {
                 (k, Arg::Ptr(&b.kproj), kn, kn),
                 (v, Arg::Ptr(&b.vproj), vn, vn),
                 (index_q, Arg::Ptr(&b.index_q), qn, qn),
-                (index_k, Arg::Ptr(&b.index_k), ikn, ikn),
+                (index_k, Arg::Ptr(ik), ikn, ikn),
             ],
             s.m,
         )?;
         for piece in &s.pieces {
-            self.qsa_piece(qsa, s, piece)?;
+            self.qsa_piece(qsa, s, piece, ik)?;
         }
         let qd = e.q_heads * e.head_dim;
         self.quantise(Arg::Ptr(&b.attn_gated), &b.a_codes, &b.a_scale, qd, s.m)?;
@@ -1300,7 +1467,13 @@ impl NvidiaStreamEngine {
     /// selection of its rows and their attention, each the launch its own pass makes (the seat table's rows from the
     /// table's first, every row of a piece reading its own seat's).
     #[allow(clippy::too_many_lines)]
-    fn qsa_piece(&self, qsa: &super::Qsa, s: &PassShape, piece: &Piece) -> R<()> {
+    fn qsa_piece(
+        &self,
+        qsa: &super::Qsa,
+        s: &PassShape,
+        piece: &Piece,
+        ik: &DeviceBuffer,
+    ) -> R<()> {
         let b = &self.buffers;
         let e = &self.shape.engine;
         let rows = piece.rows();
@@ -1353,7 +1526,7 @@ impl NvidiaStreamEngine {
             ],
             Some(&self.stream),
         )?;
-        let select_words = self.index(qsa, s, piece)?;
+        let select_words = self.index(qsa, s, piece, ik)?;
         PassAttention {
             stream: &self.stream,
             fd: &self.kernels.flash,
@@ -1388,7 +1561,7 @@ impl NvidiaStreamEngine {
     /// and each row's selection in `select`, whose words a row it answers. At every length: below 2,051 positions every
     /// block is selected, so the attention is the dense one's, and a row's selection is its own alone or in a batch.
     #[allow(clippy::too_many_lines)]
-    fn index(&self, qsa: &super::Qsa, s: &PassShape, piece: &Piece) -> R<u32> {
+    fn index(&self, qsa: &super::Qsa, s: &PassShape, piece: &Piece, ik: &DeviceBuffer) -> R<u32> {
         let b = &self.buffers;
         let st = Some(&self.stream);
         let shape = &self.shape;
@@ -1396,7 +1569,7 @@ impl NvidiaStreamEngine {
         let heads = (shape.index_heads * shape.index_width) as usize * 4;
         let (index_q, index_k, rotated) = (
             view(&b.index_q, piece.at, rows, heads)?,
-            view(&b.index_k, piece.at, rows, shape.index_width as usize * 4)?,
+            view(ik, piece.at, rows, shape.index_width as usize * 4)?,
             view(&b.index_q_rotated, piece.at, rows, heads)?,
         );
         let (pos, pages) = (
@@ -1420,45 +1593,57 @@ impl NvidiaStreamEngine {
                 .max()
                 .unwrap_or(0)
         });
-        let c = stream_qsa::prep_launch_config(rows).ok_or("indexer prep launch")?;
-        self.kernels.index_prep.launch(
-            c.grid,
-            c.block,
-            c.dynamic_shared_bytes,
-            &[
-                Arg::View(&index_q),
-                Arg::View(&index_k),
-                Arg::Ptr(&qsa.index_q_norm),
-                Arg::Ptr(&qsa.index_k_norm),
-                Arg::Ptr(&b.cos),
-                Arg::Ptr(&b.sin),
-                Arg::View(&pos),
-                Arg::Ptr(&b.table),
-                Arg::View(&pages),
-                Arg::Ptr(&qsa.index_ring),
-                Arg::View(&rotated),
-                Arg::Ptr(&qsa.index_keys),
-                Arg::U32(per),
-                Arg::U32(max_blocks),
-                f(shape.engine.eps),
-            ],
-            st,
-        )?;
-        // the open blocks' raw keys, after the prep read the ring
-        let c = stream_qsa::ring_launch_config(seats).ok_or("indexer ring launch")?;
-        self.kernels.index_ring.launch(
-            c.grid,
-            c.block,
-            c.dynamic_shared_bytes,
-            &[
-                Arg::View(&index_k),
-                Arg::View(&pos),
-                Arg::View(&pages),
-                Arg::Ptr(&qsa.index_ring),
-                Arg::U32(per),
-            ],
-            st,
-        )?;
+        match &s.verify {
+            None => self.index_open(
+                qsa,
+                OpenRows {
+                    index_q: &index_q,
+                    index_k: &index_k,
+                    rotated: &rotated,
+                    pos: &pos,
+                    table: Arg::Ptr(&b.table),
+                    pages: (&pages, &pages),
+                    per,
+                    seats,
+                },
+                max_blocks,
+            )?,
+            // a verify pass: each group of consecutive runs of one length opens its blocks as its own prompt pass would
+            // (its rows read their seat's ring and its earlier rows), reading the seat's ring and writing the run's own
+            // page's (the seat's for a run of one row, its shadow otherwise)
+            Some(v) => {
+                let arrays = self.verify_arrays()?;
+                let table_row = max_blocks as usize * 4;
+                for group in &v.groups {
+                    let rows = group.seats * group.per;
+                    let (gq, gk, gr, gp) = (
+                        view(&b.index_q, group.row, rows, heads)?,
+                        view(ik, group.row, rows, shape.index_width as usize * 4)?,
+                        view(&b.index_q_rotated, group.row, rows, heads)?,
+                        view(&b.pos, group.row, rows, 4)?,
+                    );
+                    let table = view(&b.table, group.row, rows, table_row)?;
+                    let (pages_in, pages_out) = (
+                        view(&arrays.slots_in, group.run, group.seats, 4)?,
+                        view(&arrays.slots_out, group.run, group.seats, 4)?,
+                    );
+                    self.index_open(
+                        qsa,
+                        OpenRows {
+                            index_q: &gq,
+                            index_k: &gk,
+                            rotated: &gr,
+                            pos: &gp,
+                            table: Arg::View(&table),
+                            pages: (&pages_in, &pages_out),
+                            per: group.per,
+                            seats: group.seats,
+                        },
+                        max_blocks,
+                    )?;
+                }
+            }
+        }
         // a seat's tile of rows streams its keys once (a prompt chunk); a pass of one row a seat scores a row a block
         // (both answer the same bits, held by `stream_qsa`'s card tests)
         if per > 1 {
@@ -1514,6 +1699,53 @@ impl NvidiaStreamEngine {
             st,
         )?;
         Ok(select_words)
+    }
+
+    /// **The indexer's queries, the blocks its rows close and its seats' open blocks** (`qsa_index_prep`, then
+    /// `qsa_index_ring` once the prep read the ring): `seats` seats of `per` consecutive rows, each seat's ring read at
+    /// `pages.0` and written at `pages.1` (the same page for a committed step).
+    fn index_open(&self, qsa: &super::Qsa, o: OpenRows<'_, '_>, max_blocks: u32) -> R<()> {
+        let b = &self.buffers;
+        let st = Some(&self.stream);
+        let c = stream_qsa::prep_launch_config(o.seats * o.per).ok_or("indexer prep launch")?;
+        self.kernels.index_prep.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::View(o.index_q),
+                Arg::View(o.index_k),
+                Arg::Ptr(&qsa.index_q_norm),
+                Arg::Ptr(&qsa.index_k_norm),
+                Arg::Ptr(&b.cos),
+                Arg::Ptr(&b.sin),
+                Arg::View(o.pos),
+                o.table,
+                Arg::View(o.pages.0),
+                Arg::Ptr(&qsa.index_ring),
+                Arg::View(o.rotated),
+                Arg::Ptr(&qsa.index_keys),
+                Arg::U32(o.per),
+                Arg::U32(max_blocks),
+                f(self.shape.engine.eps),
+            ],
+            st,
+        )?;
+        let c = stream_qsa::ring_launch_config(o.seats).ok_or("indexer ring launch")?;
+        self.kernels.index_ring.launch(
+            c.grid,
+            c.block,
+            c.dynamic_shared_bytes,
+            &[
+                Arg::View(o.index_k),
+                Arg::View(o.pos),
+                Arg::View(o.pages.1),
+                Arg::Ptr(&qsa.index_ring),
+                Arg::U32(o.per),
+            ],
+            st,
+        )?;
+        Ok(())
     }
 
     /// **The routed feed-forward and the shared expert** over `m` rows, into `y` (answered for the next read's write).
@@ -1930,6 +2162,10 @@ pub(super) struct PassShape {
     /// The pieces the per-seat stages run a launch each over: the whole pass for a pass of whole seats, a wide pass's
     /// cut otherwise.
     pieces: Vec<Piece>,
+    /// **A verify pass's runs** (`stream::verify`): its rows are decode rows, each its own seat of one row to the
+    /// products, the attention, the indexer's scores and the head; the n-gram and GDN recurrences walk its runs, and the
+    /// indexer opens its blocks by its groups. `None` for every other pass.
+    pub(super) verify: Option<VerifyPass>,
 }
 
 impl PassShape {
@@ -1951,6 +2187,29 @@ impl PassShape {
                 entry: 0,
                 firsts: vec![0; m as usize],
             }],
+            verify: None,
+        }
+    }
+
+    /// **A verify pass of `positions.len()` rows** (each its own seat of one row, at its own position) at reach `reach`,
+    /// over `verify`'s runs.
+    pub(super) fn verify(positions: Vec<u32>, reach: u32, verify: VerifyPass) -> Self {
+        let m = positions.len() as u32;
+        Self {
+            m,
+            seats: m,
+            per: 1,
+            prompt: false,
+            table_blocks: reach,
+            index_reach: Some(reach * stream_qsa::INDEX_KEYS_PER_POOL_BLOCK),
+            pieces: vec![Piece {
+                at: 0,
+                seats: m,
+                per: 1,
+                entry: 0,
+                firsts: positions,
+            }],
+            verify: Some(verify),
         }
     }
 }
@@ -1969,5 +2228,82 @@ struct Piece {
 impl Piece {
     const fn rows(&self) -> u32 {
         self.seats * self.per
+    }
+}
+
+/// `values` as little-endian words.
+pub(super) fn le_words(values: impl Iterator<Item = u32>) -> Vec<u8> {
+    values.flat_map(u32::to_le_bytes).collect()
+}
+
+/// `bytes` written at the start of `buffer`.
+pub(super) fn put_words(buffer: &DeviceBuffer, bytes: &[u8]) -> R<()> {
+    buffer
+        .view(0, bytes.len())
+        .and_then(|view| view.write(bytes))
+        .map_err(fail)
+}
+
+/// **What one opening of the indexer's blocks reads** ([`NvidiaStreamEngine::index_open`]): its rows' views, the seat
+/// table's rows from its first, its seats' pages (the ring read, the ring written), its rows a seat and its seats.
+struct OpenRows<'v, 'b> {
+    index_q: &'v crate::driver::DeviceView<'b>,
+    index_k: &'v crate::driver::DeviceView<'b>,
+    rotated: &'v crate::driver::DeviceView<'b>,
+    pos: &'v crate::driver::DeviceView<'b>,
+    table: Arg<'v>,
+    pages: (
+        &'v crate::driver::DeviceView<'b>,
+        &'v crate::driver::DeviceView<'b>,
+    ),
+    per: u32,
+    seats: u32,
+}
+
+/// **Where a GDN layer's `mixed`, `beta` and `alpha` rows lie** for its products and its recurrence: the step buffers, or
+/// a verify pass's saved set.
+#[derive(Clone, Copy)]
+struct GdnRows<'a> {
+    mixed: &'a DeviceBuffer,
+    beta: &'a DeviceBuffer,
+    alpha: &'a DeviceBuffer,
+}
+
+/// **A verify pass's runs** (group 22): its saved set, its runs' count (the run arrays' entries) and the groups of
+/// consecutive runs of one length the indexer opens its blocks by.
+#[derive(Clone, Debug)]
+pub(super) struct VerifyPass {
+    pub(super) set: usize,
+    pub(super) runs: u32,
+    pub(super) groups: Vec<RunGroup>,
+}
+
+/// **Consecutive runs of one length**: from pass row `row` and run entry `run`, `seats` runs of `per` rows each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunGroup {
+    pub(super) row: u32,
+    pub(super) run: u32,
+    pub(super) seats: u32,
+    pub(super) per: u32,
+}
+
+impl RunGroup {
+    /// **The groups of runs of `lengths`** (in pass order): each maximal stretch of runs of one length.
+    pub(super) fn of(lengths: &[u32]) -> Vec<Self> {
+        let mut groups: Vec<Self> = Vec::new();
+        let mut row = 0;
+        for (run, &len) in lengths.iter().enumerate() {
+            match groups.last_mut() {
+                Some(group) if group.per == len => group.seats += 1,
+                _ => groups.push(Self {
+                    row,
+                    run: run as u32,
+                    seats: 1,
+                    per: len,
+                }),
+            }
+            row += len;
+        }
+        groups
     }
 }

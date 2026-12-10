@@ -199,6 +199,11 @@ pub struct DrafterEntry {
 ///   Apple port slice A0, as the DFlash entries' `-stock` twins). Last, so no default moves: a
 ///   serving command takes it first only on a backend that has measured it ([`SERVING_DSPINE_STOCK`]: the
 ///   Apple GPU); the stock file keeps its own default, DFlash 2 and its head, elsewhere.
+/// - `radixark-qwen4-35b-a3b-dflash2`: RadixArk's DFlash 2 drafter for Qwen4 35B-A3B
+///   (`RadixArk/Qwen4-35B-A3B-Dflash2`, Apache-2.0, BF16), resolved 2026-12-09 (TF-P02-140, ADR-0016 amendment of
+///   2026-12-09): five causal sliding layers of 2,048 (window 2,048) with the convolutions and a top-16 selector, a block
+///   of eight, conditioned on the attention reads of the target's layers 20, 24, 28, 32 and 36 (its ids 19 to 35, each
+///   the next layer's read), the target's embedding and head. Taken only where a backend lists it ([`LISTED_BY_BACKEND`]).
 pub const CATALOGUE: &[DrafterEntry] = &[
     MIRAI_QWEN38_27B,
     INCOAI_QWEN38_27B_FP8,
@@ -211,6 +216,7 @@ pub const CATALOGUE: &[DrafterEntry] = &[
     SPEAKLEASH_BIELIK_MINITRON_7B,
     SPEAKLEASH_BIELIK_11B,
     ZLAB_GEMMA4_31B,
+    RADIXARK_QWEN4_35B_A3B,
 ];
 
 /// **The entry `tenta serve` drafts with when the operator names none and it drafts for the
@@ -247,13 +253,19 @@ pub const SERVING_BIELIK_DFLASH: [&str; 2] =
 /// backend's drafter computes its causal sliding layers, ADR-0016 amendment of 2026-12-07).
 pub const SERVING_GEMMA4_DFLASH: &str = ZLAB_GEMMA4_31B.id;
 
+/// **RadixArk's Qwen4 35B-A3B drafter**, which a serving command takes only where its backend lists it (NVIDIA's
+/// `Stream` engine on one card, TF-P02-140; ADR-0016 amendment of 2026-12-09).
+pub const SERVING_QWEN4_DFLASH: &str = RADIXARK_QWEN4_35B_A3B.id;
+
 /// **The entries a command takes only where its backend's serving preference lists them, or the operator names them**:
-/// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter on no
-/// backend yet), so a start on a backend that does not run one fetches nothing for it.
-pub const LISTED_BY_BACKEND: [&str; 3] = [
+/// never a file's catalogue default elsewhere (the Bielik drafters run on the Apple GPU alone; the Gemma 4 drafter where a
+/// dense engine hosts it; the Qwen4 drafter on NVIDIA's `Stream` engine), so a start on a backend that does not run one
+/// fetches nothing for it.
+pub const LISTED_BY_BACKEND: [&str; 4] = [
     SPEAKLEASH_BIELIK_MINITRON_7B.id,
     SPEAKLEASH_BIELIK_11B.id,
     SERVING_GEMMA4_DFLASH,
+    SERVING_QWEN4_DFLASH,
 ];
 
 /// The resident kinds and encodings the catalogue's classes name.
@@ -347,6 +359,43 @@ const ZLAB_GEMMA4_31B: DrafterEntry = DrafterEntry {
             path: "model.safetensors",
             bytes: 3_071_941_240,
             sha256: "b3f28580103d6e8a0a1d9389646957b9309df5982558afd754b9810357f425b7",
+        },
+    ],
+};
+
+/// The `Q4_K_M` GGUF of Qwen4 35B-A3B (`qwen4exp`, the routed stream profile, 40 layers of 2,048).
+const QWEN4_35B_A3B_Q4K: DraftClass = DraftClass {
+    kind: Kind::RoutedStream,
+    bulk: Encoding::Q4K,
+    decoder_layers: 40,
+    hidden: 2048,
+};
+
+/// **RadixArk's DFlash 2 drafter for Qwen4 35B-A3B**: its target ids name layers 19 to 35, each tap the attention read of
+/// the layer after it (the last, 36, inside the class's 40). The GGUF names itself `Qwen4-35B-A3B` and declares no base;
+/// a fine-tune names the hub repository as its base. Its vocabulary is the Qwen 3.5 one.
+const RADIXARK_QWEN4_35B_A3B: DrafterEntry = DrafterEntry {
+    id: "radixark-qwen4-35b-a3b-dflash2",
+    kind: DrafterKind::DFlash,
+    target: TargetMatch {
+        architecture: "qwen4exp",
+        vocabulary: QWEN35_VOCABULARY,
+        classes: &[QWEN4_35B_A3B_Q4K],
+        lineages: &["Qwen/Qwen4-35B-A3B", "Qwen4-35B-A3B"],
+    },
+    repository: "RadixArk/Qwen4-35B-A3B-Dflash2",
+    revision: "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+    license: "Apache-2.0",
+    files: &[
+        PinnedFile {
+            path: "config.json",
+            bytes: 2_072,
+            sha256: "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+        },
+        PinnedFile {
+            path: "model.safetensors",
+            bytes: 790_326_352,
+            sha256: "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
         },
     ],
 };
@@ -1358,6 +1407,47 @@ mod drafter_tests {
         // a 31B-shaped file of another lineage, or one naming none, is offered nothing
         assert!(ids(&gemma(GEMMA4_31B_Q4_0, "someone/other-31B")).is_empty());
         ZLAB_GEMMA4_31B.admit().expect("a well-formed entry");
+    }
+
+    /// **RadixArk's drafter drafts for the Qwen4 35B-A3B `Q4_K_M` file and for nothing else** (its header as it reads on
+    /// 2026-12-09: `qwen4exp`, `general.name` `Qwen4-35B-A3B`, no base, the Qwen 3.5 vocabulary, 40 layers of 2,048); its
+    /// last tap, the attention read of layer 36, is a layer of every class it names.
+    ///
+    /// **Mutation caught:** another architecture, class or lineage matched, or the entry left out of the listed ones.
+    #[test]
+    fn the_qwen4_drafter_drafts_for_the_qwen4_file_alone() {
+        let qwen4 = |class: DraftClass, names: &[&str]| DraftTarget {
+            architecture: "qwen4exp".to_owned(),
+            vocabulary: qwen_vocabulary(),
+            class,
+            predicts: false,
+            lineage: tenta_model_formats::Lineage {
+                base_models: Vec::new(),
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+            },
+        };
+        assert_eq!(
+            ids(&qwen4(QWEN4_35B_A3B_Q4K, &["Qwen4-35B-A3B"])),
+            [SERVING_QWEN4_DFLASH]
+        );
+        let wider = DraftClass {
+            decoder_layers: 48,
+            ..QWEN4_35B_A3B_Q4K
+        };
+        assert!(ids(&qwen4(wider, &["Qwen4-35B-A3B"])).is_empty());
+        assert!(ids(&qwen4(QWEN4_35B_A3B_Q4K, &["Other-35B"])).is_empty());
+        let mut other = qwen4(QWEN4_35B_A3B_Q4K, &["Qwen4-35B-A3B"]);
+        other.architecture = "qwen35".to_owned();
+        assert!(ids(&other).is_empty());
+        assert!(LISTED_BY_BACKEND.contains(&SERVING_QWEN4_DFLASH));
+        assert!(
+            RADIXARK_QWEN4_35B_A3B
+                .target
+                .classes
+                .iter()
+                .all(|class| class.decoder_layers > 35 + 1)
+        );
+        RADIXARK_QWEN4_35B_A3B.admit().expect("a well-formed entry");
     }
 
     /// The frozen mixed conversion as its header reads (`general.name` alone).

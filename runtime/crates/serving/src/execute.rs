@@ -3424,7 +3424,7 @@ pub struct AdapterModelStepExecutor {
     /// the model reads none): each seat's n-gram record and the table's reader, staged before every row-carrying step
     /// word and committed once it answered. `Err` names why a model that reads them could not be read (every step of
     /// it refused by that name).
-    side_rows: Option<Result<tenta_pool_runtime::side_rows::NgramSideRows, String>>,
+    side_rows: RefCell<Option<Result<tenta_pool_runtime::side_rows::NgramSideRows, String>>>,
     /// Whether the backend offers group 41's chained sampled picks (ABI 70, `chained-sampled`) for this model, discovered
     /// as [`Self::chained_offered`] is at the first round with a sampled seat, or `false` from a `BUSY` that carries
     /// the record `CHAINED_PICKS_ABSENT` (a model whose engine draws no chained sampled pick).
@@ -3816,7 +3816,7 @@ impl AdapterModelStepExecutor {
             if self.async_steps
                 && self.async_offered != Some(false)
                 && !self.timing_free_policy
-                && self.side_rows.is_none()
+                && self.side_rows.borrow().is_none()
             {
                 let ticket = self.next_ticket;
                 self.next_ticket = self.next_ticket.wrapping_add(1);
@@ -4122,7 +4122,7 @@ impl AdapterModelStepExecutor {
             chained: None,
             landed: None,
             chained_offered: None,
-            side_rows: None,
+            side_rows: RefCell::new(None),
             chained_sampled_offered: None,
             side_rows_behind: false,
             soft_cap_offered: false,
@@ -4396,7 +4396,7 @@ impl AdapterModelStepExecutor {
             );
         // **Group 50 the same way** (ABI 78): asked only of a device that declares it, for a model whose step reads side
         // rows; every other model's steps carry none.
-        built.side_rows = side_rows_offered(
+        *built.side_rows.get_mut() = side_rows_offered(
             predicates,
             built.model_binding.is_some(),
             built.model.as_deref(),
@@ -4413,13 +4413,14 @@ impl AdapterModelStepExecutor {
                 }
             })
         });
-        if built.side_rows.is_some() {
+        if built.side_rows.get_mut().is_some() {
             // **The host knows every token it stages**: a chained round is given its tokens, each the pick the host has
             // just collected ([`Self::side_chain_round`]), never one the device reads from the pass before; no sampled
-            // chain and no speculation for such a model; a chunk run stages its chunks' rows as one payload and
-            // commits each seat's record through the chunks it wrote (`stage_run_side_rows`)
+            // chain for such a model; a chunk run stages its chunks' rows as one payload and commits each seat's record
+            // through the chunks it wrote (`stage_run_side_rows`); a verify word stages its runs' rows and each seat's
+            // record advances by the rows its commit kept (`stage_verify_side_rows`, ADR-0013 amendment's note of
+            // 2026-12-09)
             built.chained_sampled_offered = Some(false);
-            built.verify_offered = false;
             // **ABI 79**: where the device declares it, the round after is enqueued reading the picks on the device and
             // its side rows land behind it
             built.side_rows_behind = declares_predicate(
@@ -6157,7 +6158,7 @@ impl AdapterModelStepExecutor {
             /// A ticket of its own, given the step's token.
             Fresh,
         }
-        if self.side_rows.is_some() {
+        if self.side_rows.get_mut().is_some() {
             return self.side_chain_round(steps);
         }
         let Some(first) = steps.first() else {
@@ -7006,7 +7007,7 @@ impl AdapterModelStepExecutor {
         &mut self,
         side: tenta_pool_runtime::side_rows::NgramSideRows,
     ) {
-        self.side_rows = Some(Ok(side));
+        *self.side_rows.get_mut() = Some(Ok(side));
         self.chained_sampled_offered = Some(false);
         self.verify_offered = false;
     }
@@ -7026,7 +7027,7 @@ impl AdapterModelStepExecutor {
     /// Where the host's n-gram record of `slot` stands (ABI 78): the next position it stages.
     #[cfg(test)]
     pub(crate) fn side_record_next(&self, slot: RequestSlotId) -> Option<u64> {
-        match self.side_rows.as_ref() {
+        match self.side_rows.borrow().as_ref() {
             Some(Ok(side)) => side.history(slot.get()).map(|history| history.next),
             _ => None,
         }
@@ -7147,6 +7148,7 @@ impl AdapterModelStepExecutor {
                     .to_owned(),
             });
         }
+        self.stage_verify_side_rows(runs)?;
         self.admit_vocabulary_head()?;
         let first = runs.first().ok_or(ServingRefusal::ExecutorRefused {
             subject: "a speculative verify",
@@ -8021,9 +8023,62 @@ impl AdapterModelStepExecutor {
         );
         span.stop(hot_trace::Point::SpecCommit);
         self.forget_slot(slot);
+        if answer.is_ok() {
+            self.commit_verified_side_rows(&[(slot, kept)]);
+        }
         answer
             .map(|_| ())
             .map_err(|refusal| self.plugin_step_refusal("a speculative commit", &refusal))
+    }
+
+    /// **A verify word's side rows, staged on the workspace before the word** (group 22 beside ABI 78): every run's rows
+    /// as one payload; each seat's record advances only by the rows its commit keeps
+    /// ([`Self::commit_verified_side_rows`]). Nothing where the model reads none.
+    fn stage_verify_side_rows(&mut self, runs: &[DraftRun]) -> ServingResult<()> {
+        const SUBJECT: &str = "staging a verify word's side rows";
+        let rows = match self.side_rows.get_mut().as_mut() {
+            None => return Ok(()),
+            Some(Err(why)) => {
+                return Err(ServingRefusal::ExecutorRefused {
+                    subject: SUBJECT,
+                    reason: why.clone(),
+                });
+            }
+            Some(Ok(side)) => {
+                let keys: Vec<tenta_device::plugin::repr::SideRowKey> = runs
+                    .iter()
+                    .flat_map(|run| {
+                        run.tokens
+                            .iter()
+                            .zip(run.position..)
+                            .map(|(token, position)| tenta_device::plugin::repr::SideRowKey {
+                                slot: run.slot.get(),
+                                token: *token,
+                                position,
+                            })
+                    })
+                    .collect();
+                side.stage_verify(&keys)
+                    .map_err(|refusal| ServingRefusal::ExecutorRefused {
+                        subject: SUBJECT,
+                        reason: refusal.to_string(),
+                    })?
+            }
+        };
+        let workspace = self.workspace_seat_context()?;
+        self.resources
+            .execution()
+            .stage_side_rows(&workspace, &rows)
+            .map_err(|refusal| plugin_refused(SUBJECT, &refusal))
+    }
+
+    /// **Verified runs' commits answered**: each seat's n-gram record stands after the rows it kept.
+    fn commit_verified_side_rows(&self, commits: &[(RequestSlotId, u64)]) {
+        if let Some(Ok(side)) = self.side_rows.borrow_mut().as_mut() {
+            for (slot, kept) in commits {
+                side.commit_kept(slot.get(), usize::try_from(*kept).unwrap_or(usize::MAX));
+            }
+        }
     }
 
     /// **Sends every deferred commit in one group 22 call** (see `deferred_commits`). Called before
@@ -8058,6 +8113,9 @@ impl AdapterModelStepExecutor {
         }
         for (slot, _) in &deferred {
             self.forget_slot(*slot);
+        }
+        if answer.is_ok() {
+            self.commit_verified_side_rows(&deferred);
         }
         if answer.is_err() {
             self.poisoned
@@ -8333,7 +8391,9 @@ impl AdapterModelStepExecutor {
         behind: Option<u64>,
     ) -> ServingResult<Option<tenta_pool_runtime::side_rows::PendingHistories>> {
         const SUBJECT: &str = "staging a step's side rows";
-        let staged = match self.side_rows.as_mut() {
+        // a deferred commit moves its seats' records: sent first, so the stage plans from where they stand
+        self.flush_commits();
+        let staged = match self.side_rows.get_mut().as_mut() {
             None => return Ok(None),
             Some(Err(why)) => {
                 return Err(ServingRefusal::ExecutorRefused {
@@ -8368,7 +8428,8 @@ impl AdapterModelStepExecutor {
         inputs: &[tenta_device::plugin::repr::PrefillChunkInput<'_>],
     ) -> ServingResult<Option<tenta_pool_runtime::side_rows::StagedRun>> {
         const SUBJECT: &str = "staging a prompt chunk run's side rows";
-        let staged = match self.side_rows.as_mut() {
+        self.flush_commits();
+        let staged = match self.side_rows.get_mut().as_mut() {
             None => return Ok(None),
             Some(Err(why)) => {
                 return Err(ServingRefusal::ExecutorRefused {
@@ -8415,7 +8476,7 @@ impl AdapterModelStepExecutor {
         ahead: &[PrefillChunk],
         after: &tenta_pool_runtime::side_rows::PendingHistories,
     ) {
-        let Some(Ok(side)) = self.side_rows.as_mut() else {
+        let Some(Ok(side)) = self.side_rows.get_mut().as_mut() else {
             return;
         };
         let keys: Vec<tenta_device::plugin::repr::SideRowKey> = ahead
@@ -8440,7 +8501,7 @@ impl AdapterModelStepExecutor {
         &mut self,
         staged: Option<tenta_pool_runtime::side_rows::PendingHistories>,
     ) {
-        if let (Some(histories), Some(Ok(side))) = (staged, self.side_rows.as_mut()) {
+        if let (Some(histories), Some(Ok(side))) = (staged, self.side_rows.get_mut().as_mut()) {
             side.commit(histories);
         }
     }
@@ -10516,7 +10577,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let retired = self.resources.execution().retire_seat(&seat);
         if retired.is_ok() {
             self.acquired.borrow_mut().remove(&slot.get());
-            if let Some(Ok(side)) = self.side_rows.as_mut() {
+            if let Some(Ok(side)) = self.side_rows.get_mut().as_mut() {
                 side.release(slot.get());
             }
         }
@@ -10693,7 +10754,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         match self.resources.execution().release_seat(&seat) {
             Ok(()) => {
                 self.forget_slot(slot);
-                if let Some(Ok(side)) = self.side_rows.as_mut() {
+                if let Some(Ok(side)) = self.side_rows.get_mut().as_mut() {
                     side.release(slot.get());
                 }
                 Ok(())
@@ -10899,7 +10960,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             scope,
         )?;
         let answer = self.resources.execution().publish_prefix(&share);
-        if let (Ok(1), Some(Ok(side))) = (&answer, self.side_rows.as_mut()) {
+        if let (Ok(1), Some(Ok(side))) = (&answer, self.side_rows.get_mut().as_mut()) {
             side.publish(slot.get(), positions as u64, handle);
         }
         answer.map(|published| published == 1).map_err(|refusal| {
@@ -10930,7 +10991,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         )?;
         let answer = self.resources.execution().attach_prefix(&share);
         self.forget_slot(slot);
-        if let (Ok(attached), Some(Ok(side))) = (&answer, self.side_rows.as_mut())
+        if let (Ok(attached), Some(Ok(side))) = (&answer, self.side_rows.get_mut().as_mut())
             && *attached != 0
         {
             side.attach(slot.get(), handle, *attached);
@@ -11806,7 +11867,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             tenta_device::plugin::repr::PrefixShareRepr::SCOPE_CONTEXT,
         )?;
         let answer = self.resources.execution().drop_prefix(&share);
-        if let Some(Ok(side)) = self.side_rows.as_mut() {
+        if let Some(Ok(side)) = self.side_rows.get_mut().as_mut() {
             side.drop_handle(handle);
         }
         self.capacity.replace(None);
@@ -11855,7 +11916,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let prefix = self.prefix_context(slot, handle, parked, 0, 0)?;
         let answer = self.resources.execution().park_prefix(&prefix);
         // (a parked seat's n-gram record leaves with it, kept under its handle where the seat stands)
-        if let (Ok(1), Some(Ok(side))) = (&answer, self.side_rows.as_mut()) {
+        if let (Ok(1), Some(Ok(side))) = (&answer, self.side_rows.get_mut().as_mut()) {
             side.publish(slot.get(), parked as u64, handle);
         }
         // The store's room moved, or a refusal may have moved it: the next reader asks.
@@ -11883,7 +11944,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         let prefix = self.prefix_context(slot, handle, 0, 0, 0)?;
         let answer = self.resources.execution().unpark_prefix(&prefix);
         self.forget_slot(slot);
-        if let (Ok(positions), Some(Ok(side))) = (&answer, self.side_rows.as_mut())
+        if let (Ok(positions), Some(Ok(side))) = (&answer, self.side_rows.get_mut().as_mut())
             && *positions != 0
         {
             side.attach(slot.get(), handle, *positions);
@@ -11915,7 +11976,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.parked_ahead.retain(|(held, _, _)| *held != handle);
         let prefix = self.prefix_context(RequestSlotId::new(0), handle, 0, 0, 0)?;
         let answer = self.resources.execution().drop_parked_prefix(&prefix);
-        if let Some(Ok(side)) = self.side_rows.as_mut() {
+        if let Some(Ok(side)) = self.side_rows.get_mut().as_mut() {
             side.drop_handle(handle);
         }
         self.capacity.replace(None);
@@ -12362,7 +12423,7 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             return Ok(0);
         }
         // a model that reads side rows stages the run's rows as one payload: the run is the chunks its bounds hold
-        let take = match self.side_rows.as_ref() {
+        let take = match self.side_rows.get_mut().as_ref() {
             Some(Ok(side)) => {
                 let key_bytes = u64::from(side.heads()) * u64::from(side.row_bytes());
                 let mut keys = 0_u64;
