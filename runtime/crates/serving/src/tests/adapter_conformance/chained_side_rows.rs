@@ -2,7 +2,8 @@
 // File: chained_side_rows.rs
 // Description: ABI 44 group 41 (chained greedy steps) beside ABI 78 group 50 (step side rows): a model whose steps
 //              read side rows chains each round given the picks the host has just collected, its side rows staged
-//              before every call. Fixture only, no card.
+//              before every call; a prompt chunk run (ABI 72) reads the side rows of the chunks after it ahead while it
+//              runs. Fixture only, no card.
 // =============================================================================
 
 use super::*;
@@ -29,6 +30,11 @@ impl tenta_ngram::TableRows for ZeroTable {
 }
 
 fn side_rows() -> NgramSideRows {
+    side_rows_over(Box::new(ZeroTable))
+}
+
+/// The release fixture's side rows read from `table`.
+fn side_rows_over(table: Box<dyn tenta_ngram::TableRows>) -> NgramSideRows {
     use tenta_model_formats::qwen4exp_fixture::{EOS, RELEASE_TABLE_WIDTH, release_table_config};
     let hash = tenta_ngram::NgramHash::derive(&release_table_config(), EOS).expect("derive");
     let gather = tenta_ngram::NgramGather::new(
@@ -37,7 +43,7 @@ fn side_rows() -> NgramSideRows {
         RELEASE_TABLE_WIDTH as usize,
     )
     .expect("gather");
-    NgramSideRows::new(gather, Box::new(ZeroTable))
+    NgramSideRows::new(gather, table)
 }
 
 /// A bound executor over a fixture whose seats cannot rewind and whose steps read side rows, chaining or not, and
@@ -189,5 +195,96 @@ fn a_side_reading_model_chains_given_its_picks_and_answers_the_unchained_picks()
     assert_eq!(
         runs[0], runs[2],
         "the picks chained behind are the unchained picks"
+    );
+}
+
+/// **A table that records the thread each read ran on**, its rows zeros: a read ahead runs on its own thread.
+struct ThreadedReads(std::sync::Arc<std::sync::Mutex<Vec<ThreadedRead>>>);
+
+/// One read of [`ThreadedReads`]: the thread's name and the rows read.
+type ThreadedRead = (Option<String>, usize);
+
+impl tenta_ngram::TableRows for ThreadedReads {
+    fn read_rows(
+        &mut self,
+        indices: &[u64],
+        _row_bytes: usize,
+        into: &mut [u8],
+    ) -> std::io::Result<()> {
+        self.0.lock().expect("the record").push((
+            std::thread::current().name().map(str::to_owned),
+            indices.len(),
+        ));
+        into.fill(0);
+        Ok(())
+    }
+}
+
+/// **A prompt chunk run reads the side rows of the chunks after it ahead, and the next run takes them** (ABI 72 beside
+/// ABI 78): the first run's rows are read before its word, the next run's on the read-ahead thread while the first runs,
+/// and the next run's word reads none of its own again; every run's payload is what crossed before (the staged keys
+/// are the run's), and the seat's record stands at the end of each run.
+///
+/// **Mutation caught.** No read ahead (`chunk_run_call` not handed the chunks after it): the second run reads its rows
+/// before its word; a read ahead planned over the committed record instead of the run's end: it is refused (the seat
+/// does not stand there yet) and the second run reads them again.
+#[test]
+fn a_chunk_run_reads_the_side_rows_of_the_chunks_after_it_ahead() {
+    let slot = RequestSlotId::new(0);
+    let (_fixture, mut executor) = side_reading(1, false, false);
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let side = side_rows_over(Box::new(ThreadedReads(std::sync::Arc::clone(&reads))));
+    let heads = side.heads() as usize;
+    executor.set_side_rows_for_test(side);
+    executor.open_request(slot, false);
+    assert_eq!(executor.reserve_seat(slot, 64).expect("an answer"), None);
+    let chunk = |first: u64, length: u64, decides: bool| crate::execute::PrefillChunk {
+        slot,
+        first_position: first,
+        tokens: (first..first + length)
+            .map(|at| (at % 7) as u32 + 1)
+            .collect(),
+        decides,
+        prompt_end: 8,
+    };
+    let first = [chunk(0, 2, false), chunk(2, 2, false)];
+    let second = [chunk(4, 2, false), chunk(6, 2, true)];
+    assert!(executor.runs_chunk_runs(), "the fixture runs chunk runs");
+    assert_eq!(
+        executor
+            .prepare_chunk_run(&first, &second)
+            .expect("the first run"),
+        2
+    );
+    assert_eq!(executor.side_record_next(slot), Some(4));
+    for held in &first {
+        executor
+            .prefill(slot, &held.tokens, held.first_position, false)
+            .expect("the first run's chunk taken");
+    }
+    assert_eq!(
+        executor
+            .prepare_chunk_run(&second, &[])
+            .expect("the second run"),
+        2
+    );
+    assert!(staged_holds(
+        &executor,
+        SideRowKey {
+            slot: slot.get(),
+            token: second[1].tokens[1],
+            position: 7,
+        }
+    ));
+    assert_eq!(executor.side_record_next(slot), Some(8));
+    let reads = reads.lock().expect("the record").clone();
+    let threads: Vec<(bool, usize)> = reads
+        .iter()
+        .map(|(name, rows)| (name.as_deref() == Some("side-rows-ahead"), *rows))
+        .collect();
+    assert_eq!(
+        threads,
+        vec![(false, 4 * heads), (true, 4 * heads)],
+        "the first run's rows before its word, the second's ahead, and nothing again"
     );
 }

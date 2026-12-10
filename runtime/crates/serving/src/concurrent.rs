@@ -2821,14 +2821,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             }
             // **One seat's next chunks as one word where the planner runs them so** (ABI 72, group 48): the call's
             // head alone, nothing else live; each chunk is still taken through its flow below, one commit a chunk.
-            let run = self.chunk_run_of(runtime, &call, slice);
+            let (run, after) = self.chunk_run_of(runtime, &call, slice);
             if run.len() > 1 {
                 let call_started = slice_now(runtime);
                 let offered = tenta_device::hot_trace::Span::start();
                 let chunks: Vec<crate::execute::PrefillChunk> =
                     run.iter().map(|(_, chunk)| chunk.clone()).collect();
                 // A refused run is not a refused slice: the head's chunk then runs on the packed road below.
-                let ran = runtime.prepare_chunk_run(&chunks).unwrap_or(0);
+                let ran = runtime.prepare_chunk_run(&chunks, &after).unwrap_or(0);
                 offered.stop(tenta_device::hot_trace::Point::DriverPrefillOffer);
                 // never more than the run: an executor's count past it holds nothing more to take
                 if let Some(taken) = run
@@ -2925,18 +2925,23 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// `call` carries one seat's chunk alone and no other seat is seated, that seat's next chunks up to the planner's
     /// count, each its prompt's own pinned chunk ([`InFlightGeneration::pending_prefill_run`]), the run cut back to
     /// the chunks the card holds through ([`FlowRuntime::chunk_run_room`]). Empty, or one chunk, where the call runs as
-    /// it is.
+    /// it is. Beside the run, the seat's chunks after it, as many as the run's count at most: the executor reads their
+    /// side rows ahead while the run is on the device ([`FlowRuntime::prepare_chunk_run`]).
+    #[allow(clippy::type_complexity)]
     fn chunk_run_of(
         &self,
         runtime: &R,
         call: &[(RequestSlotId, crate::execute::PrefillChunk)],
         slice: &PromptSlice,
-    ) -> Vec<(RequestSlotId, crate::execute::PrefillChunk)> {
+    ) -> (
+        Vec<(RequestSlotId, crate::execute::PrefillChunk)>,
+        Vec<crate::execute::PrefillChunk>,
+    ) {
         let [(slot, _)] = call else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Some(seat) = self.seated.iter().find(|seat| seat.flight.slot() == *slot) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         // another seat seated, or a request queued for a seat: either would wait behind the run
         let beside = self.seated.len() > 1 || self.queued > 0;
@@ -2949,11 +2954,12 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
             slice.hold.left(slice_now(runtime)),
         );
         if most < 2 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
+        // the run, and as many chunks after it: what the executor may read ahead while the run is on the device
         let mut run: Vec<(RequestSlotId, crate::execute::PrefillChunk)> = seat
             .flight
-            .pending_prefill_run(most)
+            .pending_prefill_run(most.saturating_mul(2))
             .into_iter()
             .map(|pending| {
                 (
@@ -2968,6 +2974,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 )
             })
             .collect();
+        let mut after: std::collections::VecDeque<crate::execute::PrefillChunk> = run
+            .split_off(most.min(run.len()))
+            .into_iter()
+            .map(|(_, chunk)| chunk)
+            .collect();
         // the run's end on the card: cut back to the longest prefix the card holds
         while run.len() > 1
             && run.last().is_some_and(|(_, last)| {
@@ -2977,9 +2988,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
                 !runtime.chunk_run_room(*slot, through)
             })
         {
-            run.pop();
+            if let Some((_, cut)) = run.pop() {
+                after.push_front(cut);
+            }
         }
-        run
+        (run, after.into())
     }
 
     /// **Opens the prefill span of every seat of a call at the instant the call began**

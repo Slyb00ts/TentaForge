@@ -6363,6 +6363,7 @@ impl crate::execute::ModelStepExecutor for ScriptedSteps {
     fn prepare_chunk_run(
         &mut self,
         chunks: &[crate::execute::PrefillChunk],
+        _after: &[crate::execute::PrefillChunk],
     ) -> crate::error::ServingResult<usize> {
         if !self.runs_chunks || chunks.len() < 2 {
             return Ok(0);

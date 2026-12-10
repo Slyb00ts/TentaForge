@@ -3,9 +3,10 @@
 // Description: The host's side rows of a step (ABI 78, group 50): each seat's n-gram token history as the host's own
 //              record (where a seat stands, the ids before it), carried by its prefix and park handles, and the gather
 //              that turns a step word's rows into the payload `stage_side_rows` hands the device, the rows read from the
-//              model's file through the system's file cache. Backend-neutral: every backend that serves schedule class 5
-//              reads the same payload (`tenta_device::plugin::repr::StepSideRows`).
-// Example: let staged = side.stage(&keys)?; execution.stage_side_rows(&workspace, &staged.rows)?; side.commit(staged.histories);
+//              model's file through the system's file cache, a prompt's next word's rows read ahead on a thread while
+//              the device runs the word before. Backend-neutral: every backend that serves schedule class 5 reads the
+//              same payload (`tenta_device::plugin::repr::StepSideRows`).
+// Example: let staged = side.stage(&keys)?; side.read_ahead(&next, &staged.histories); execution.stage_side_rows(&workspace, &staged.rows)?; side.commit(staged.histories);
 // =============================================================================
 
 //! **Who owns what** (ADR-0013 amendment of 2026-12-08 on step side rows). A routed-stream model (profile kind 14) adds
@@ -18,11 +19,19 @@
 //! **The overlap's seam.** [`NgramSideRows::plan`] is the hash alone (no I/O); [`NgramSideRows::read`] reads the planned
 //! rows from the table. A host whose step words return before the device's work may read step N+1's rows while step N
 //! is on the card: the next step's tokens are known once picked (a prompt chunk's up front), so `plan` and `read` of
-//! N+1 run before N is collected, and [`NgramSideRows::commit`] advances the records once N+1's word answered. Today
-//! [`NgramSideRows::stage`] runs the two back to back before each word.
+//! N+1 run before N is collected, and [`NgramSideRows::commit`] advances the records once N+1's word answered.
+//! [`NgramSideRows::stage`] runs the two back to back before a word.
+//!
+//! **A prompt's next word is read ahead** ([`NgramSideRows::read_ahead`]): its tokens are known before the word before it
+//! runs, so its rows are planned over the records that word will commit and read on a thread while the device runs it.
+//! The next [`NgramSideRows::read`] takes a row read ahead only where its key and its table rows are the ones it plans
+//! now, and reads every other row itself: the payload is byte for byte the one a read before the word gives. The cost
+//! it hides is the positional reads alone (Qwen4-35B-A3B's 32,768-token prompt: the hash 1 ms, the reads 1.4 to 1.5 s,
+//! slower on more threads; `evidence/TF-P02-140/apple-stream-side-rows-overlap-20261210.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::sync::{Arc, Mutex};
 
 use tenta_device::plugin::repr::{SideRowKey, StepSideRows};
 use tenta_ngram::{NgramGather, NgramSeat, TableRows};
@@ -105,6 +114,9 @@ impl std::error::Error for SideRowRefusal {}
 #[must_use]
 pub struct PendingHistories(Vec<(u32, SeatHistory)>);
 
+/// The records of a stage that advanced none.
+static NO_HISTORIES: PendingHistories = PendingHistories(Vec::new());
+
 /// **A step's planned side rows** (the overlap's first half): the table rows in key order and the records they advance.
 #[derive(Debug)]
 pub struct PlannedRows {
@@ -128,6 +140,13 @@ pub struct StagedRun {
 }
 
 impl StagedRun {
+    /// The records as they stand at the run's end (the run written whole): what a read ahead of the chunks after it
+    /// plans over ([`NgramSideRows::read_ahead`]).
+    #[must_use]
+    pub fn at_end(&self) -> &PendingHistories {
+        self.cuts.last().unwrap_or(&NO_HISTORIES)
+    }
+
     /// The records to commit where the run wrote its first `completed` chunks whole: none for zero.
     pub fn through(mut self, completed: usize) -> PendingHistories {
         match completed.checked_sub(1) {
@@ -137,11 +156,38 @@ impl StagedRun {
     }
 }
 
+/// **A read ahead in flight**: the rows planned (keys and table rows) and the thread reading them.
+struct ReadAhead {
+    keys: Vec<SideRowKey>,
+    indices: Vec<u64>,
+    reading: std::thread::JoinHandle<io::Result<Vec<u8>>>,
+}
+
+/// **A read ahead landed**: its rows by key, for [`NgramSideRows::read`] to take where they are the ones it plans.
+struct Landed {
+    keys: Vec<SideRowKey>,
+    indices: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+impl ReadAhead {
+    /// Waits for the read; `None` where it failed (every row is then read again, and that read names its error).
+    fn landed(self) -> Option<Landed> {
+        let bytes = self.reading.join().ok()?.ok()?;
+        Some(Landed {
+            keys: self.keys,
+            indices: self.indices,
+            bytes,
+        })
+    }
+}
+
 /// **The host's n-gram side rows of one served model**: the gather (hash, row encoding and width), the table's reader,
-/// each seat's record and each handle's.
+/// each seat's record and each handle's, and the read ahead in flight.
 pub struct NgramSideRows {
     gather: NgramGather,
-    table: Box<dyn TableRows>,
+    table: Arc<Mutex<Box<dyn TableRows>>>,
+    ahead: Option<ReadAhead>,
     seats: BTreeMap<u32, SeatHistory>,
     handles: BTreeMap<u64, SeatHistory>,
 }
@@ -153,6 +199,10 @@ impl std::fmt::Debug for NgramSideRows {
             .field("gather", &self.gather)
             .field("seats", &self.seats)
             .field("handles", &self.handles)
+            .field(
+                "reading_ahead",
+                &self.ahead.as_ref().map(|ahead| ahead.keys.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -163,7 +213,8 @@ impl NgramSideRows {
     pub fn new(gather: NgramGather, table: Box<dyn TableRows>) -> Self {
         Self {
             gather,
-            table,
+            table: Arc::new(Mutex::new(table)),
+            ahead: None,
             seats: BTreeMap::new(),
             handles: BTreeMap::new(),
         }
@@ -201,15 +252,18 @@ impl NgramSideRows {
     ///
     /// A row of a seat that does not stand at its position, or a row past the table.
     pub fn plan(&self, keys: &[SideRowKey]) -> Result<PlannedRows, SideRowRefusal> {
-        self.plan_cut(keys, &[]).map(|(planned, _)| planned)
+        self.plan_cut(keys, &[], &NO_HISTORIES)
+            .map(|(planned, _)| planned)
     }
 
     /// [`Self::plan`], with the records as they stand after each of `ends` keys too (ascending counts of `keys`: a
-    /// prompt chunk run's chunk ends), in `ends`' order.
+    /// prompt chunk run's chunk ends), in `ends`' order, each seat's record read from `after` before the committed
+    /// ones (a read ahead plans over the records the word before it will commit).
     fn plan_cut(
         &self,
         keys: &[SideRowKey],
         ends: &[usize],
+        after: &PendingHistories,
     ) -> Result<(PlannedRows, Vec<PendingHistories>), SideRowRefusal> {
         let mut advanced: Vec<(u32, SeatHistory)> = Vec::new();
         let mut indices = Vec::with_capacity(keys.len() * self.gather.hash().heads());
@@ -223,6 +277,13 @@ impl NgramSideRows {
             let held = at
                 .as_ref()
                 .map(|(_, history)| *history)
+                .or_else(|| {
+                    after
+                        .0
+                        .iter()
+                        .find(|(slot, _)| *slot == key.slot)
+                        .map(|(_, history)| *history)
+                })
                 .or_else(|| self.seats.get(&key.slot).copied());
             let mut history = if key.position == 0 {
                 SeatHistory::default()
@@ -263,23 +324,131 @@ impl NgramSideRows {
         ))
     }
 
-    /// **The planned rows read from the table** (the overlap's second half): the payload and the records to commit.
+    /// **The planned rows read from the table** (the overlap's second half): the payload and the records to commit. A
+    /// read ahead in flight is waited for first, and each of its rows whose key and table rows are the planned ones is
+    /// taken; every other planned row is read here, and the rest of the read ahead goes.
     ///
     /// # Errors
     ///
     /// A failed read, or a payload past the word's bounds.
     pub fn read(&mut self, planned: PlannedRows) -> Result<StagedRows, SideRowRefusal> {
-        let row_bytes = self.gather.row_bytes();
-        let mut bytes = vec![0_u8; planned.indices.len() * row_bytes];
-        self.table
-            .read_rows(&planned.indices, row_bytes, &mut bytes)
-            .map_err(SideRowRefusal::Read)?;
+        let bytes = match self.ahead.take().and_then(ReadAhead::landed) {
+            Some(landed) => self.read_beside(&planned, landed)?,
+            None => {
+                let mut bytes = vec![0_u8; planned.indices.len() * self.gather.row_bytes()];
+                self.read_table(&planned.indices, &mut bytes)?;
+                bytes
+            }
+        };
         let rows = StepSideRows::new(planned.keys, self.heads(), self.row_bytes(), bytes)
             .map_err(|refusal| SideRowRefusal::Payload(refusal.to_string()))?;
         Ok(StagedRows {
             rows,
             histories: planned.histories,
         })
+    }
+
+    /// Rows `indices` from the table, back to back into `into`.
+    fn read_table(&self, indices: &[u64], into: &mut [u8]) -> Result<(), SideRowRefusal> {
+        self.table
+            .lock()
+            .map_err(|_| {
+                SideRowRefusal::Read(io::Error::other(
+                    "a side-row reader panicked holding the table",
+                ))
+            })?
+            .read_rows(indices, self.gather.row_bytes(), into)
+            .map_err(SideRowRefusal::Read)
+    }
+
+    /// **`planned`'s payload beside a landed read ahead**: each key's rows taken from it where the key and its table
+    /// rows are the planned ones (the whole of it where its keys and rows are exactly those), the others read here.
+    fn read_beside(
+        &self,
+        planned: &PlannedRows,
+        landed: Landed,
+    ) -> Result<Vec<u8>, SideRowRefusal> {
+        if landed.keys == planned.keys && landed.indices == planned.indices {
+            return Ok(landed.bytes);
+        }
+        let heads = self.gather.hash().heads().max(1);
+        let key_bytes = heads * self.gather.row_bytes();
+        // each landed key's table rows and bytes, by its key
+        let taken: HashMap<SideRowKey, (&[u64], &[u8])> = landed
+            .keys
+            .iter()
+            .zip(
+                landed
+                    .indices
+                    .chunks_exact(heads)
+                    .zip(landed.bytes.chunks_exact(key_bytes)),
+            )
+            .map(|(key, rows)| (*key, rows))
+            .collect();
+        let mut bytes = vec![0_u8; planned.indices.len() * self.gather.row_bytes()];
+        let mut missed: Vec<(&[u64], &mut [u8])> = Vec::new();
+        for ((key, rows), into) in planned
+            .keys
+            .iter()
+            .zip(planned.indices.chunks_exact(heads))
+            .zip(bytes.chunks_exact_mut(key_bytes))
+        {
+            match taken.get(key) {
+                Some((landed_rows, landed_bytes)) if *landed_rows == rows => {
+                    into.copy_from_slice(landed_bytes);
+                }
+                _ => missed.push((rows, into)),
+            }
+        }
+        if !missed.is_empty() {
+            let indices: Vec<u64> = missed
+                .iter()
+                .flat_map(|(rows, _)| rows.iter().copied())
+                .collect();
+            let mut read = vec![0_u8; missed.len() * key_bytes];
+            self.read_table(&indices, &mut read)?;
+            for ((_, into), part) in missed.into_iter().zip(read.chunks_exact(key_bytes)) {
+                into.copy_from_slice(part);
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// **Reads the rows of `keys` ahead, on a thread** (a prompt's next word, its tokens known before the word before it
+    /// runs): planned over the records as `after` (the stage of the word before, not yet committed) leaves them, read
+    /// while the caller runs that word, and taken by the next [`Self::read`] where they are the rows it plans. A read
+    /// ahead in flight is waited for and dropped first. Keys the records refuse, or a thread the system will not
+    /// start, read nothing ahead: the next stage reads (and refuses) as it would have.
+    pub fn read_ahead(&mut self, keys: &[SideRowKey], after: &PendingHistories) {
+        if let Some(earlier) = self.ahead.take() {
+            let _ = earlier.reading.join();
+        }
+        if keys.is_empty() {
+            return;
+        }
+        let Ok((planned, _)) = self.plan_cut(keys, &[], after) else {
+            return;
+        };
+        let table = Arc::clone(&self.table);
+        let indices = planned.indices.clone();
+        let row_bytes = self.gather.row_bytes();
+        let reading = std::thread::Builder::new()
+            .name("side-rows-ahead".to_owned())
+            .spawn(move || -> io::Result<Vec<u8>> {
+                let mut bytes = vec![0_u8; indices.len() * row_bytes];
+                table
+                    .lock()
+                    .map_err(|_| io::Error::other("a side-row reader panicked holding the table"))?
+                    .read_rows(&indices, row_bytes, &mut bytes)?;
+                Ok(bytes)
+            });
+        if let Ok(reading) = reading {
+            self.ahead = Some(ReadAhead {
+                keys: planned.keys,
+                indices: planned.indices,
+                reading,
+            });
+        }
     }
 
     /// **[`Self::plan`] then [`Self::read`]**: the payload of a step word's rows, before the word.
@@ -312,7 +481,7 @@ impl NgramSideRows {
                 Some(*end)
             })
             .collect();
-        let (planned, cuts) = self.plan_cut(&keys, &ends)?;
+        let (planned, cuts) = self.plan_cut(&keys, &ends, &NO_HISTORIES)?;
         let staged = self.read(planned)?;
         Ok(StagedRun {
             rows: staged.rows,

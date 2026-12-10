@@ -2746,8 +2746,14 @@ pub trait ModelStepExecutor: fmt::Debug {
     ///
     /// Advisory as [`Self::prepare_prefill_batch`] is: zero, or a refusal, holds nothing, and each chunk then runs the
     /// ordinary way. A run the backend stopped short holds the chunks it wrote whole, and the seat stands at their end;
-    /// the next chunk runs on its own. Each chunk is bit for bit its ordinary prefill. The default runs nothing.
-    fn prepare_chunk_run(&mut self, _chunks: &[PrefillChunk]) -> ServingResult<usize> {
+    /// the next chunk runs on its own. Each chunk is bit for bit its ordinary prefill. `after` are the seat's chunks
+    /// after the run: a model that reads side rows reads theirs ahead while the run is on the device
+    /// ([`tenta_pool_runtime::side_rows::NgramSideRows::read_ahead`]); nothing of them runs. The default runs nothing.
+    fn prepare_chunk_run(
+        &mut self,
+        _chunks: &[PrefillChunk],
+        _after: &[PrefillChunk],
+    ) -> ServingResult<usize> {
         Ok(0)
     }
 
@@ -8385,6 +8391,34 @@ impl AdapterModelStepExecutor {
         Ok(Some(staged))
     }
 
+    /// **The side rows of a seat's next prompt chunks, read ahead while the word before them runs** (`ahead`, read over
+    /// the records `after` leaves: the stage of that word, not yet committed); the stage of their own word takes them
+    /// where they are its rows ([`tenta_pool_runtime::side_rows::NgramSideRows::read_ahead`]).
+    fn read_side_rows_ahead(
+        &mut self,
+        ahead: &[PrefillChunk],
+        after: &tenta_pool_runtime::side_rows::PendingHistories,
+    ) {
+        let Some(Ok(side)) = self.side_rows.as_mut() else {
+            return;
+        };
+        let keys: Vec<tenta_device::plugin::repr::SideRowKey> = ahead
+            .iter()
+            .flat_map(|chunk| {
+                chunk
+                    .tokens
+                    .iter()
+                    .zip(chunk.first_position..)
+                    .map(|(token, position)| tenta_device::plugin::repr::SideRowKey {
+                        slot: chunk.slot.get(),
+                        token: *token,
+                        position,
+                    })
+            })
+            .collect();
+        side.read_ahead(&keys, after);
+    }
+
     /// **The word that read a stage answered**: its seats' n-gram records advance.
     fn commit_side_rows(
         &mut self,
@@ -12298,7 +12332,11 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
         self.chunk_run_offered
     }
 
-    fn prepare_chunk_run(&mut self, chunks: &[PrefillChunk]) -> ServingResult<usize> {
+    fn prepare_chunk_run(
+        &mut self,
+        chunks: &[PrefillChunk],
+        after: &[PrefillChunk],
+    ) -> ServingResult<usize> {
         if !self.chunk_run_offered || chunks.len() < 2 {
             return Ok(0);
         }
@@ -12319,8 +12357,26 @@ impl ModelStepExecutor for AdapterModelStepExecutor {
             }
             _ => chunks.len(),
         };
+        // **the chunks after the run, read ahead while it runs** (as many tokens as the run's at most): those the
+        // bounds left out of it, then the driver's
+        let mut ahead_tokens = 0_usize;
+        let run_tokens: usize = chunks
+            .iter()
+            .take(take)
+            .map(|chunk| chunk.tokens.len())
+            .sum();
+        let ahead: Vec<PrefillChunk> = chunks
+            .iter()
+            .skip(take)
+            .chain(after)
+            .take_while(|chunk| {
+                ahead_tokens += chunk.tokens.len();
+                ahead_tokens <= run_tokens
+            })
+            .cloned()
+            .collect();
         match chunks.get(..take) {
-            Some(run) if take >= 2 => self.chunk_run_call(run),
+            Some(run) if take >= 2 => self.chunk_run_call(run, &ahead),
             _ => Ok(0),
         }
     }
@@ -12777,7 +12833,11 @@ impl AdapterModelStepExecutor {
     /// end) and answers their count; the next chunk is the caller's to run on its own. A `PARTIAL` stop leaves the seat
     /// where nothing can say, so it is poisoned as a batched call's `PARTIAL` poisons its seats. A refusal before any
     /// chunk was written holds nothing and is the caller's to fall back from.
-    fn chunk_run_call(&mut self, chunks: &[PrefillChunk]) -> ServingResult<usize> {
+    fn chunk_run_call(
+        &mut self,
+        chunks: &[PrefillChunk],
+        ahead: &[PrefillChunk],
+    ) -> ServingResult<usize> {
         const SUBJECT: &str = "a prompt chunk run";
         let _prompt = PromptTime(Rc::clone(&self.prompt_seconds), std::time::Instant::now());
         self.flush_commits();
@@ -12830,6 +12890,9 @@ impl AdapterModelStepExecutor {
             .collect();
         guard_row_tails(&mut buffers);
         let side = self.stage_run_side_rows(&inputs)?;
+        if let Some(run) = side.as_ref() {
+            self.read_side_rows_ahead(ahead, run.at_end());
+        }
         let started = std::time::Instant::now();
         let span = hot_trace::Span::start();
         let answer = {
@@ -30770,7 +30833,11 @@ impl FlowRuntime for ExecutorFlowRuntime {
 
     /// Offers one seat's consecutive chunks to the executor (ABI 72), which runs them in one word and holds each
     /// result for the seat's own prefill, in order.
-    fn prepare_chunk_run(&self, chunks: &[PrefillChunk]) -> ServingResult<usize> {
+    fn prepare_chunk_run(
+        &self,
+        chunks: &[PrefillChunk],
+        after: &[PrefillChunk],
+    ) -> ServingResult<usize> {
         if chunks.len() < 2 {
             return Ok(0);
         }
@@ -30780,7 +30847,7 @@ impl FlowRuntime for ExecutorFlowRuntime {
                 subject: "the executor",
                 reason: "was running a step when a prompt chunk run was prepared".to_owned(),
             })?
-            .prepare_chunk_run(chunks)
+            .prepare_chunk_run(chunks, after)
     }
 
     /// A run's end on the card (ABI 72): the card holds every position through it, so no block of the run is staged

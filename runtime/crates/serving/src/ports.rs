@@ -784,8 +784,14 @@ pub trait FlowRuntime {
     /// **Runs one seat's next prompt chunks in one word** (ABI 72, group 48 `PromptChunkRun`): `chunks` are one seat's
     /// consecutive pinned chunks in order ([`crate::entry::InFlightGeneration::pending_prefill_run`]); what comes back is
     /// how many were run and held, each then taken by the seat's own prefill in order. As advisory as
-    /// [`Self::prepare_batched_prefill`]: zero, or a refusal, holds nothing. The default runs nothing.
-    fn prepare_chunk_run(&self, _chunks: &[crate::execute::PrefillChunk]) -> ServingResult<usize> {
+    /// [`Self::prepare_batched_prefill`]: zero, or a refusal, holds nothing. `after` are the seat's chunks after the
+    /// run, whose side rows the executor may read ahead while the run is on the device; nothing of them runs. The
+    /// default runs nothing.
+    fn prepare_chunk_run(
+        &self,
+        _chunks: &[crate::execute::PrefillChunk],
+        _after: &[crate::execute::PrefillChunk],
+    ) -> ServingResult<usize> {
         Ok(0)
     }
 

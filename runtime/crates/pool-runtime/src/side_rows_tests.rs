@@ -248,3 +248,127 @@ fn a_runs_stage_is_its_chunks_words_and_commits_what_it_wrote() {
     }
     std::fs::remove_dir_all(directory).expect("clean");
 }
+
+/// **A table that counts the rows it is asked for**, so a test sees which rows a read ahead spared the stage.
+struct Counted {
+    table: TableFile,
+    rows: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl TableRows for Counted {
+    fn read_rows(
+        &mut self,
+        indices: &[u64],
+        row_bytes: usize,
+        into: &mut [u8],
+    ) -> std::io::Result<()> {
+        self.rows
+            .fetch_add(indices.len(), std::sync::atomic::Ordering::Relaxed);
+        self.table.read_rows(indices, row_bytes, into)
+    }
+}
+
+/// **A prompt's next word read ahead is the word's own payload** (`read_ahead`): the next chunk's rows, planned over the
+/// records the chunk before will commit and read while it runs, are the rows a stage after that commit reads, byte for
+/// byte, and the stage reads none of them again. A stage of a longer chunk than the read ahead's takes the rows read
+/// ahead and reads the one past them; a read ahead at a position the seat does not stand at (other table rows for the
+/// same tokens) is read again whole; keys the records refuse read nothing ahead.
+///
+/// **Mutation.** Take a row read ahead by its key alone (not its table rows), plan the read ahead over the committed
+/// records instead of `after`, or read every row again: a payload or a count of rows read differs.
+#[test]
+fn a_read_ahead_is_the_next_words_payload_and_spares_its_reads() {
+    let tokens = [1_u32, 7, 2, 9, 3, 3, 6, 5];
+    let keys: Vec<SideRowKey> = tokens
+        .iter()
+        .zip(0_u64..)
+        .map(|(token, position)| key(2, *token, position))
+        .collect();
+    let (directory, table) = table_file("ahead");
+    let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rows_read = || counted.load(std::sync::atomic::Ordering::Relaxed);
+    let mut side = NgramSideRows::new(
+        gather(),
+        Box::new(Counted {
+            table,
+            rows: std::sync::Arc::clone(&counted),
+        }),
+    );
+    // the first chunk, then the second read ahead over its uncommitted records while the device runs the first
+    let first = side.stage(&keys[..3]).expect("the first chunk");
+    side.read_ahead(&keys[3..6], &first.histories);
+    assert!(
+        side.ahead.is_some(),
+        "planned over the first chunk's records"
+    );
+    side.commit(first.histories);
+    let second = side.stage(&keys[3..6]).expect("the second chunk");
+    assert_eq!(
+        rows_read(),
+        2 * 6,
+        "the first chunk's rows and the read ahead's, nothing again"
+    );
+    side.commit(second.histories);
+    // the third chunk read ahead shorter than its stage: the rows read ahead taken, the key past them read
+    side.read_ahead(&keys[6..7], &PendingHistories::default());
+    let third = side.stage(&keys[6..8]).expect("the third chunk");
+    assert_eq!(
+        rows_read(),
+        2 * 6 + 2 + 2,
+        "the read ahead's key, then only the key past it"
+    );
+    side.commit(third.histories);
+    // every payload is the plain stage's, and the plain stage is the reference
+    let (plain_directory, plain_table) = table_file("ahead-plain");
+    let mut plain = NgramSideRows::new(gather(), Box::new(plain_table));
+    let own_first = plain.stage(&keys[..3]).expect("plain");
+    plain.commit(own_first.histories);
+    for (range, rows) in [(3..6, &second.rows), (6..8, &third.rows)] {
+        let own = plain.stage(&keys[range.clone()]).expect("plain");
+        assert_eq!(own.rows.bytes(), rows.bytes(), "{range:?}");
+        plain.commit(own.histories);
+    }
+    let mut payload = decoded(&second.rows);
+    payload.extend(decoded(&third.rows));
+    assert_eq!(payload, reference_values(&tokens)[3 * 2 * WIDTH..]);
+    // a read ahead whose keys' table rows are not the stage's (the same tokens planned from position zero, the seat's
+    // record taken away) is read again whole
+    let (other_directory, other_table) = table_file("ahead-other");
+    let read_again = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut other = NgramSideRows::new(
+        gather(),
+        Box::new(Counted {
+            table: other_table,
+            rows: std::sync::Arc::clone(&read_again),
+        }),
+    );
+    let fed = other.stage(&keys[..3]).expect("the first chunk");
+    other.commit(fed.histories);
+    // planned over another record than the seat's: the history of seat 2 at position 3 fed other ids
+    let mut elsewhere = NgramSideRows::new(gather(), Box::new(table_file("ahead-elsewhere").1));
+    let wrong = elsewhere
+        .stage(&[key(2, 5, 0), key(2, 5, 1), key(2, 5, 2)])
+        .expect("another history");
+    other.read_ahead(&keys[3..6], &wrong.histories);
+    let before = read_again.load(std::sync::atomic::Ordering::Relaxed);
+    let staged = other.stage(&keys[3..6]).expect("the second chunk");
+    let again = read_again.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert_eq!(staged.rows.bytes(), second.rows.bytes());
+    assert!(again > 0, "rows whose table rows differ are read again");
+    // keys the records refuse (a position the seat does not stand at) read nothing ahead
+    let before = read_again.load(std::sync::atomic::Ordering::Relaxed);
+    other.read_ahead(&[key(2, 1, 40)], &PendingHistories::default());
+    assert!(other.ahead.is_none());
+    assert_eq!(
+        read_again.load(std::sync::atomic::Ordering::Relaxed),
+        before
+    );
+    assert!(other.stage(&[key(2, 1, 40)]).is_err());
+    for made in [plain_directory, other_directory, directory] {
+        std::fs::remove_dir_all(made).expect("clean");
+    }
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!(
+        "tenta-side-rows-{}-ahead-elsewhere",
+        std::process::id()
+    )));
+}

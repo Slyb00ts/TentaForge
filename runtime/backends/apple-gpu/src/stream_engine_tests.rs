@@ -924,14 +924,25 @@ fn road_seat(
     let mut held = 0_usize;
     let mut answers = None;
     let (mut staging, mut spans) = (0.0_f64, 0.0_f64);
-    for pass in prompt.chunks(chunk) {
-        let keys: Vec<_> = pass
-            .iter()
-            .enumerate()
-            .map(|(offset, token)| key(seat, *token, held + offset))
-            .collect();
+    let keyed: Vec<Vec<_>> = prompt
+        .chunks(chunk)
+        .scan(held, |at, pass| {
+            let keys = pass
+                .iter()
+                .enumerate()
+                .map(|(offset, token)| key(seat, *token, *at + offset))
+                .collect();
+            *at += pass.len();
+            Some(keys)
+        })
+        .collect();
+    for (at, pass) in prompt.chunks(chunk).enumerate() {
         let staged_at = std::time::Instant::now();
-        let histories = staged(side, &mut engine, &keys);
+        let histories = staged(side, &mut engine, &keyed[at]);
+        // the next pass's rows read ahead while this one runs, as the served chunk run reads the run after it
+        if let Some(next) = keyed.get(at + 1) {
+            side.read_ahead(next, &histories);
+        }
         staging += staged_at.elapsed().as_secs_f64();
         answers = Some(
             engine
