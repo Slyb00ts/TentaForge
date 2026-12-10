@@ -2261,21 +2261,23 @@ fn the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chu
 /// bound, alone as in a batch** (ADR-0016 amendment of 2026-12-10): the pool and rows of
 /// [`the_full_layers_shared_walk_answers_the_reference_alone_in_a_batch_and_in_chunks`] coded as the 31B's FP8 cache
 /// holds them, the `f64` reference over the numbers the codes hold. Every row finite; each sampled row's largest
-/// distance, over the outputs' scale, within `PRODUCTS_BOUND` (2.0; measured 1.58 on 2026-12-10 against the exact
+/// distance, over the outputs' scale, within `PRODUCTS_BOUND` (1.0; measured 0.84 on 2026-12-10 against the exact
 /// program's 4.6e-3): the softmax weights narrowed to E4M3, three bits of mantissa, move a row this pool's keys make
-/// peaked (one key near all of its weight, values up to 27) by up to a twentieth of its values, which is the rounding
-/// Qwen's FP8 attention's weights carry; the query's two E4M3 terms leave its error near eight bits (one term moved
+/// peaked (one key near all of its weight, values up to 27), which is the rounding Qwen's FP8 attention's weights
+/// carry; the row total sums the same narrowed weights the value product reads (summed from the unrounded weights it
+/// biased a peaked row by up to 6 %, 1.58); the query's two E4M3 terms leave its error near eight bits (one term moved
 /// these rows by 17.8);
 /// each lone row alone the bits it has in the batch (a row's maximum moves by its own scores alone), and the 200 rows
 /// cut into two chunks the bits they have as one wave.
 ///
 /// **Mutation caught.** The running maximum moved by the wave's largest row (a row's weights past 2^8 overflow E4M3 to
 /// NaN or its bits follow its neighbours), a fold reading the base-two maximum as natural (rows past one unit off by a
-/// factor), the next tile's values staged before the barrier (a wave still reading them), or one exchange for every tile.
+/// factor), the next tile's values staged before the barrier (a wave still reading them), one exchange for every tile,
+/// or the row total summed from the weights before they narrow (1.58).
 #[test]
 #[ignore = "opens /dev/kfd"]
 fn the_full_layers_eight_bit_walk_answers_the_reference_within_its_bound() {
-    const PRODUCTS_BOUND: f64 = 2.0;
+    const PRODUCTS_BOUND: f64 = 1.0;
     let context = attention_card();
     let mut runner = WhisperRunner::<Gemma4Kernel>::open(&context).expect("the runner");
     let mut pool = Pool::of_arenas(1, 4096, 3100, &[130, 316, 2600], 2600);

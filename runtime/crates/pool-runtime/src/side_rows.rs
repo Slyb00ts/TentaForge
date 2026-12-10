@@ -142,7 +142,6 @@ pub struct StagedRun {
 impl StagedRun {
     /// The records as they stand at the run's end (the run written whole): what a read ahead of the chunks after it
     /// plans over ([`NgramSideRows::read_ahead`]).
-    #[must_use]
     pub fn at_end(&self) -> &PendingHistories {
         self.cuts.last().unwrap_or(&NO_HISTORIES)
     }

@@ -1512,6 +1512,8 @@ impl ScheduleEngine {
         (kv, state, ring): (usize, usize, usize),
     ) -> io::Result<Vec<u32>> {
         use crate::kernels::transfer::CopyDirection;
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(seat.index());
         self.end_transfer();
         let (pieces, target, phases) =
             self.map_import_pieces(seat, positions, (kv, state, ring))?;
@@ -1748,6 +1750,8 @@ impl ScheduleEngine {
     /// the drafter's carried positions where the part put them. A failure leaves the caller to
     /// give the seat back.
     pub fn settle_import(&mut self, seat: crate::kernels::chunk::Seat) -> io::Result<()> {
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(seat.index());
         let admitted = self
             .admit_import_target()
             .and_then(|()| match &self.importing {

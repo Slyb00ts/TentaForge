@@ -5565,7 +5565,7 @@ mod stream_layer;
 pub(crate) use routed::{routed_rows, routed_vector_elements, routed_working_bytes};
 pub(crate) use state_pages::SharedRecords;
 pub(crate) use state_records::{ZERO_SEED_BYTES, zero_fill};
-pub(crate) use stream_layer::{stream_rows, stream_working_bytes};
+pub(crate) use stream_layer::{CutLoad, cut_working_bytes, stream_rows, stream_working_bytes};
 pub(crate) use tensor::draft_split_fits;
 pub(crate) use tensor::{exchange_device_bytes, exchange_slot_bytes};
 mod export_phases;
@@ -7855,8 +7855,8 @@ fn shape_chained(plan: &mut Vec<Dispatch>, chain: Dispatch, flat_rows: usize) {
 /// by its layers): the call it goes on with (the seat, its record slot, the pass's first position, tokens and whether
 /// it decides), what the seat held when it stopped (its mapped blocks and folded positions: a word that moved either
 /// gives the cut up), the layer it goes on from and the stream write the next layer's read runs first. The stream,
-/// `hidden` and mix rows it kept, and the record it walks, are the stream scratch's cut regions
-/// ([`stream_layer::StreamLayout::cut_record`]): the seat's own record is not written before the pass's last segment.
+/// `hidden` and mix rows it kept, and the record it walks, are the cut regions
+/// ([`stream_layer::CutLayout`]): the seat's own record is not written before the pass's last segment.
 struct PassCut {
     seat: usize,
     slot: usize,
@@ -9637,6 +9637,9 @@ pub struct ScheduleEngine {
     /// **The FP8 cache prototype's partials** (TF-P02-095 S14): accumulators, maxima and totals,
     /// cut once in `finish` for the widest pass over every cache position ([`Fp8PartialsBytes`]).
     fp8_partials: Option<Fp8PartialsHeld>,
+    /// **The regions a prompt pass cut at a layer's end keeps** (ABI 80, [`stream_layer::CutLayout::of`]), cut once in
+    /// `finish` for a load that can cut, `None` for every other: an engine without them cuts no pass.
+    cut_scratch: Option<stream_layer::CutScratch>,
     /// **Whether a prompt over the FP8 cache attends through `AttentionFlashFp8Cache`** (TF-P02-095
     /// S23, [`fp8_flash_prompts`]), so its partials were cut for the stepping passes alone.
     flash_prompts: bool,
@@ -10045,6 +10048,10 @@ pub struct ScheduleCut {
     /// **The key/value disk tier below the host store** (plan role 21 `kv-disk-store`, ADR-0069's
     /// amendment of 2026-11-23): the table's deep slots and the file behind them; `None` cuts none.
     disk_store: Option<tenta_pool_runtime::deep_queue::DiskStoreAsk>,
+    /// **The plan names a key/value disk tier** (role 21), whether or not the load was told a directory for it: a load
+    /// that names one cuts no prompt pass at a layer's end, and prices and cuts no region for it
+    /// ([`stream_layer::CutLoad`]).
+    disk_tier_asked: bool,
     /// **The pool's range is the blocks `P` could back** ([`ScheduleCut::range_from_budget`]), not
     /// the card's fit: a member of a tensor group across plugin instances, whose ranks on other
     /// cards must cut the same table from the same `P`.
@@ -10113,6 +10120,11 @@ impl ScheduleCut {
     /// steps. A pool without a store, a rank of a group and a stage of a span cut none.
     pub(crate) fn disk_store(&mut self, ask: tenta_pool_runtime::deep_queue::DiskStoreAsk) {
         self.disk_store = Some(ask);
+    }
+
+    /// **The plan names a key/value disk tier** (role 21) ([`ScheduleCut::disk_tier_asked`]).
+    pub(crate) const fn ask_disk_tier(&mut self) {
+        self.disk_tier_asked = true;
     }
 
     /// **The host's move pool** (ADR-0050 role 20 `move-pool`): what the store reserved at load keeps
@@ -11090,6 +11102,7 @@ impl ScheduleEngine {
             host_store_bytes: 0,
             move_pool_bytes: kv_budget::RegionsKept::Fallback,
             disk_store: None,
+            disk_tier_asked: false,
             budget_range: false,
             budget_range_layers: None,
             pool,
@@ -11153,6 +11166,7 @@ impl ScheduleEngine {
             host_store_bytes,
             move_pool_bytes,
             disk_store,
+            disk_tier_asked,
             budget_range,
             budget_range_layers,
             pool,
@@ -11237,6 +11251,25 @@ impl ScheduleEngine {
             })
         } else {
             None
+        };
+        // **The regions a cut prompt pass keeps** (ABI 80), cut before the pool is fitted and only for a load that can
+        // cut, by the predicate the placement words price them by (`stream_layer::CutLayout::of`)
+        let cut_scratch = match working.stream.as_ref().and_then(|scratch| {
+            stream_layer::CutLayout::of(
+                &shape,
+                &scratch.layout,
+                stream_layer::CutLoad {
+                    whole_card: stage_port.is_none()
+                        && !sharded
+                        && attention_place.is_none()
+                        && range == (0..shape.layers),
+                    fp8_cache: cache == RecurrentCache::Fp8,
+                    disk_tier: disk_tier_asked,
+                },
+            )
+        }) {
+            Some(layout) => Some(stream_layer::CutScratch::allocate(&runner, layout)?),
+            None => None,
         };
 
         // **Read after the weights are placed, because the pool is fitted to what they left.**
@@ -11785,6 +11818,7 @@ impl ScheduleEngine {
             grid,
             sharded,
             fp8_partials,
+            cut_scratch,
             flash_prompts,
             w4a8,
             w4a8_decode,
@@ -13962,6 +13996,8 @@ impl ScheduleEngine {
             self.seats(),
             "a truncation names a cache region this engine does not hold",
         )?;
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(region);
         // A truncation to nothing releases a seat whatever it was doing, a verify included; any
         // other waits for the verify's commit, which is what says which positions stay.
         if positions == 0 {
@@ -15460,48 +15496,33 @@ impl ScheduleEngine {
         }
     }
 
-    /// **Whether this engine cuts a lone prompt pass of `seat` at a layer's end** (ABI 80): a routed stream's
-    /// recurrent model whole on one card (no group, stage, grid or shard, no streamed layer, weights or cache), no
-    /// drafter, staged tier or priced timing, the seat's rows plain text, and the seat's whole record, the stream's rows
-    /// and the mix rows movable by whole copy granules into the stream scratch's cut regions.
+    /// **Whether this engine cuts a lone prompt pass of `seat` at a layer's end** (ABI 80): a load that can cut, the one
+    /// predicate its regions were priced and cut by ([`stream_layer::CutLayout::of`]: a routed stream's recurrent model
+    /// whole on one card, its cache half precision, no disk tier), and what only the served engine knows: no drafter,
+    /// group or grid joined after the load, no priced timing, the seat's rows plain text, and the seat's whole record
+    /// one run of whole copy granules inside its slot's stride.
     fn cuts_prompt_passes(&self, seat: usize) -> bool {
-        let Some(scratch) = self.working.stream.as_ref() else {
+        let Some(cut) = self.cut_scratch.as_ref() else {
             return false;
         };
         #[cfg(test)]
         if self.layer_cut.is_some() {
             return false;
         }
-        let layout = scratch.layout;
-        let whole = |bytes: usize| bytes.is_multiple_of(COPY_GRANULE);
+        let record = cut.layout.record.bytes as u64;
         // the seat's record is one run from its slot's start (states, windows, history), and the copy of it, whole
         // granules, stays inside the slot's stride: a copy back writes nothing of the next record
         let records = self.record_layout();
         let content =
             records.history(0) + 4 * stream_layer::shape_history_elements(&self.shape) as u64;
         let record_fits = self.state_heads.is_none()
-            && content.next_multiple_of(COPY_GRANULE as u64) == layout.cut_record.bytes as u64
-            && layout.cut_record.bytes as u64 <= records.stride()
-            && whole(layout.cut_record.bytes);
-        self.stream.is_some()
-            && self.recurrent_layers > 0
+            && content.next_multiple_of(COPY_GRANULE as u64) == record
+            && record <= records.stride();
+        self.drafter.is_none()
             && self.tensor.is_none()
-            && self.stage.is_none()
             && self.grid.is_none()
-            && !self.cache_split
-            && !self.sharded
-            && self.state_heads.is_none()
-            && self.range == (0..self.shape.layers)
-            && self.drafter.is_none()
-            && self.kv_stream.is_none()
-            && self.kv_stage.is_none()
             && self.timing.is_none()
-            && self.cache != RecurrentCache::Fp8
-            && !(0..self.shape.layers).any(|layer| self.weights.streams_layer(layer))
             && self.rope_is_plain(seat)
-            && whole(layout.width * 4)
-            && whole(layout.hidden * 4)
-            && whole(layout.slices * layout.mix_slice * 4)
             && record_fits
     }
 
@@ -19071,7 +19092,7 @@ impl ScheduleEngine {
         let defer = std::mem::take(&mut self.defer_next);
         // **The seats this pass starts at position zero, and whether it is a rehearsal**, taken
         // whatever the pass answers: a refused pass forgets both.
-        let clears = std::mem::take(&mut self.clears_next);
+        let mut clears = std::mem::take(&mut self.clears_next);
         let rehearsal = std::mem::take(&mut self.rehearse_next);
         // **A chained greedy pass** (ABI 44 group 41) may stand behind another chained pass and
         // nothing else; it is one card's whole pass ending in its picks, refused here, before
@@ -19183,11 +19204,34 @@ impl ScheduleEngine {
         // **the record a cut pass walks** (ABI 80): the stream scratch's copy of the seat's own, whose address stands in
         // for the seat's record's start in every address of the pass's state, window and history
         let walked = segment.as_ref().and_then(|_| {
-            self.working
-                .stream
+            self.cut_scratch
                 .as_ref()
-                .map(|scratch| scratch.at(scratch.layout.cut_record.at))
+                .map(|cut| cut.at(cut.layout.record.at))
         });
+        // **a cut pass's first segment from position zero clears the copy it walks** (ABI 80), not the seat's record:
+        // the seat's states, windows and folded positions stand as its last committed pass left them until the last
+        // segment copies the walk back over them, so a cut given up has committed nothing. The copy's states and
+        // windows are zeroed behind the record's copy into it, as the seat's clearing zeroes its own.
+        let walk_clearing = match walked {
+            Some(walked)
+                if segment.as_ref().is_some_and(|segment| segment.from == 0)
+                    && clears.contains(&pass.seat(0)) =>
+            {
+                let layout = self.record_layout();
+                state_records::zero_fill(
+                    self.zero_seed.va(),
+                    self.record_address(pass.seat(0), Some(walked), |layout, slot| {
+                        layout.state(slot, 0)
+                    }),
+                    layout.states_bytes() + layout.windows_bytes(),
+                )
+            }
+            _ => None,
+        };
+        if walk_clearing.is_some() {
+            let seat = pass.seat(0);
+            clears.retain(|cleared| *cleared != seat);
+        }
         if encode.is_some() && (!select_rows.is_empty() || !pass.is_sequence()) {
             return Err(refused(
                 io::ErrorKind::InvalidInput,
@@ -20011,26 +20055,29 @@ impl ScheduleEngine {
         // **A cut pass's segment** (ABI 80): its first copies the seat's record into the copy every segment walks; one
         // that goes on starts from the stream, `hidden` and mix rows the segment before it kept, in place of the
         // embedding (the passes between its segments wrote over them)
-        if let (Some(segment), Some(scratch), Some(walked)) =
-            (segment.as_ref(), work.stream.as_ref(), walked)
-        {
-            let layout = scratch.layout;
+        if let (Some(segment), Some(scratch), Some(cut), Some(walked)) = (
+            segment.as_ref(),
+            work.stream.as_ref(),
+            self.cut_scratch.as_ref(),
+            walked,
+        ) {
+            let (layout, kept) = (scratch.layout, cut.layout);
             if segment.from > 0 {
                 plan.clear();
                 for (to, from, bytes) in [
                     (
                         scratch.at(layout.stream),
-                        scratch.at(layout.cut_stream),
+                        cut.at(kept.stream),
                         count * layout.width * 4,
                     ),
                     (
                         work.core.hidden.va(),
-                        scratch.at(layout.cut_hidden),
+                        cut.at(kept.hidden),
                         count * layout.hidden * 4,
                     ),
                     (
                         scratch.at(layout.mix),
-                        scratch.at(layout.cut_mix),
+                        cut.at(kept.mix),
                         layout.slices * layout.mix_slice * 4,
                     ),
                 ] {
@@ -20039,10 +20086,10 @@ impl ScheduleEngine {
             } else {
                 let record =
                     self.record_address(pass.seat(0), None, |layout, slot| layout.slot(slot));
-                plan.insert(
-                    0,
-                    copy_dispatch(walked, record, layout.cut_record.bytes, true),
-                );
+                plan.insert(0, copy_dispatch(walked, record, kept.record.bytes, true));
+                if let Some(fill) = walk_clearing {
+                    plan.splice(1..1, fill);
+                }
             }
         }
         // **A disk tier cuts the pass at its staging slots** (ADR-0040). With no layer streamed
@@ -22502,25 +22549,28 @@ impl ScheduleEngine {
             .as_ref()
             .is_some_and(|segment| segment.to < shape.layers);
         let mut carried = None;
-        if let (Some(_), Some(scratch), Some(walked)) =
-            (segment.as_ref(), self.working.stream.as_ref(), walked)
-        {
-            let layout = scratch.layout;
+        if let (Some(_), Some(scratch), Some(cut), Some(walked)) = (
+            segment.as_ref(),
+            self.working.stream.as_ref(),
+            self.cut_scratch.as_ref(),
+            walked,
+        ) {
+            let (layout, kept) = (scratch.layout, cut.layout);
             if cutting {
                 carried = pending_write.take();
                 for (to, from, bytes) in [
                     (
-                        scratch.at(layout.cut_stream),
+                        cut.at(kept.stream),
                         scratch.at(layout.stream),
                         count * layout.width * 4,
                     ),
                     (
-                        scratch.at(layout.cut_hidden),
+                        cut.at(kept.hidden),
                         self.working.core.hidden.va(),
                         count * layout.hidden * 4,
                     ),
                     (
-                        scratch.at(layout.cut_mix),
+                        cut.at(kept.mix),
                         scratch.at(layout.mix),
                         layout.slices * layout.mix_slice * 4,
                     ),
@@ -22530,7 +22580,7 @@ impl ScheduleEngine {
             } else {
                 let record =
                     self.record_address(pass.seat(0), None, |layout, slot| layout.slot(slot));
-                plan.push(copy_dispatch(record, walked, layout.cut_record.bytes, true));
+                plan.push(copy_dispatch(record, walked, kept.record.bytes, true));
             }
         }
         // **A routed stream's final mixer reads the stream into the rows the head reads** (ADR-0068): no norm after

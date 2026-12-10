@@ -1588,7 +1588,7 @@ fn emit_body(
         Source::new(
             GEMMA4_SHARED_ATTENTION_FP8_PRODUCTS.1,
             &format!(
-                "Project-owned gfx1201 lossy causal prompt attention of Gemma 4 31B's full layers under the model's FP8 prompt mode, over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key heads, a pool row of {KV_ROW} bytes of E4M3 codes through the seat's block table, both products on v_wmma_f32_16x16x16_fp8_fp8. The shared walk's workgroups, units and fold; the query narrowed to E4M3 once with the key codes' scale and log2(e) folded in, as two terms (its codes and its residual's) whose products sum to the score, each key and value tile staged once through local memory as the codes lie (a value run's two operands one permute of its transposed load), two staged tiles and two exchanges of the split head's partial scores so a tile takes one barrier, the running maximum moved only when a row passes it by more than eight binades so the softmax weights narrow to E4M3 below 2^8.",
+                "Project-owned gfx1201 lossy causal prompt attention of Gemma 4 31B's full layers under the model's FP8 prompt mode, over every seat of a wave in one dispatch: {HEADS} heads of {HEAD_DIM} over {} key heads, a pool row of {KV_ROW} bytes of E4M3 codes through the seat's block table, both products on v_wmma_f32_16x16x16_fp8_fp8. The shared walk's workgroups, units and fold; the query narrowed to E4M3 once with the key codes' scale and log2(e) folded in, as two terms (its codes and its residual's) whose products sum to the score, each key and value tile staged once through local memory as the codes lie (a value run's two operands one permute of its transposed load), two staged tiles and two exchanges of the split head's partial scores so a tile takes one barrier, the running maximum moved only when a row passes it by more than eight binades so the softmax weights narrow to E4M3 below 2^8, the row total summed from the narrowed weights the value product reads.",
                 HEADS / GROUP
             ),
         )
@@ -3156,6 +3156,34 @@ fn emit_body(
     for index in 0..8 {
         out.line(&format!("v_exp_f32 v{0}, v{0}", s + index));
     }
+    if products {
+        out.comment("**the row total sums the weights the value product reads**: each weight narrowed to E4M3 (keys");
+        out.comment("8h.. of the lane's query, in order, the codes kept for the product) and widened back, exactly, so");
+        out.comment("the total and the weighted sum see the same rounding of every weight");
+        for pair in 0..2 {
+            let codes = tmp + 1 + pair;
+            out.line(&format!(
+                "v_cvt_pk_fp8_f32 v{codes}, v{}, v{}",
+                s + 4 * pair,
+                s + 4 * pair + 1
+            ));
+            out.line(&format!(
+                "v_cvt_pk_fp8_f32 v{codes}, v{}, v{} op_sel:[0,0,1]",
+                s + 4 * pair + 2,
+                s + 4 * pair + 3
+            ));
+            out.line(&format!(
+                "v_cvt_pk_f32_fp8 v[{}:{}], v{codes}",
+                s + 4 * pair,
+                s + 4 * pair + 1
+            ));
+            out.line(&format!(
+                "v_cvt_pk_f32_fp8 v[{}:{}], v{codes} op_sel:[1,0]",
+                s + 4 * pair + 2,
+                s + 4 * pair + 3
+            ));
+        }
+    }
     out.line(&format!("v_add_f32 v{}, v{s}, v{}", tmp + 4, s + 1));
     for index in 2..8 {
         out.line(&format!("v_add_f32 v{0}, v{0}, v{1}", tmp + 4, s + index));
@@ -3173,22 +3201,9 @@ fn emit_body(
     );
     out.comment("the key staged through is free by now and holds the conversion");
     if products {
-        out.comment(
-            "the weights narrow to E4M3 where they sit: keys 8h.. of the lane's query, in order",
-        );
+        out.comment("the weights' E4M3 codes, narrowed above, become the product's operand");
         for pair in 0..2 {
-            out.line(&format!(
-                "v_cvt_pk_fp8_f32 v{}, v{}, v{}",
-                s + pair,
-                s + 4 * pair,
-                s + 4 * pair + 1
-            ));
-            out.line(&format!(
-                "v_cvt_pk_fp8_f32 v{}, v{}, v{} op_sel:[0,0,1]",
-                s + pair,
-                s + 4 * pair + 2,
-                s + 4 * pair + 3
-            ));
+            out.line(&format!("v_mov_b32 v{}, v{}", s + pair, tmp + 1 + pair));
         }
     } else if narrow {
         out.comment(

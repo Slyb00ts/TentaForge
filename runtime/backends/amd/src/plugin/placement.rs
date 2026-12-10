@@ -1171,7 +1171,7 @@ pub(crate) fn working_set_in_mode(
     group: Option<(usize, Option<usize>)>,
 ) -> AmdPluginResult<WorkingSetRepr> {
     card_working_set(
-        mode, repr, seats, positions, precision, cwsr_size, card_total, group, None,
+        mode, repr, seats, positions, precision, cwsr_size, card_total, group, None, false,
     )
 }
 
@@ -1188,7 +1188,8 @@ pub(crate) struct StageAsk {
 /// **What one card holds beside its weights and its cache** for a whole model (`stage` `None`),
 /// a group's rank (`group`), or one stage of a span by layers (`stage`): its own recurrent layers'
 /// buffers, no transfer banks (a span moves no prefix image), and the peer seam its card receives
-/// counted as exchange.
+/// counted as exchange. `disk_tier` is whether the plan names a key/value disk tier (role 21): a load that names one
+/// cuts no prompt pass at a layer's end and holds no region for it ([`crate::kernels::schedule::cut_working_bytes`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn card_working_set(
     mode: PoolMode,
@@ -1200,6 +1201,7 @@ pub(crate) fn card_working_set(
     card_total: Option<u64>,
     group: Option<(usize, Option<usize>)>,
     stage: Option<&StageAsk>,
+    disk_tier: bool,
 ) -> AmdPluginResult<WorkingSetRepr> {
     use tenta_pool_runtime::Pricing as _;
     AmdPricing.working_set(
@@ -1213,6 +1215,7 @@ pub(crate) fn card_working_set(
             card_total,
             group,
             stage: stage.cloned(),
+            disk_tier,
         },
     )
 }
@@ -1229,6 +1232,7 @@ fn card_working_parts(
     card_total: Option<u64>,
     group: Option<(usize, Option<usize>)>,
     stage: Option<&StageAsk>,
+    disk_tier: bool,
 ) -> AmdPluginResult<tenta_pool_runtime::WorkingParts> {
     // **Under one budget every step buffer is cut for the widest step a host makes**
     // (`ONE_BUDGET_STEP_SEATS`, whatever the id bound: ABI 50 lets only the id-bound tables grow with
@@ -1318,6 +1322,18 @@ fn card_working_parts(
                     &shape,
                     crate::kernels::schedule::stream_rows(pass, row_seats),
                     positions,
+                ));
+                // **the regions a cut prompt pass keeps** (ABI 80), only for a load that can cut, by the predicate the
+                // engine's `finish` cuts them by
+                engine.extend(crate::kernels::schedule::cut_working_bytes(
+                    &shape,
+                    crate::kernels::schedule::stream_rows(pass, row_seats),
+                    positions,
+                    crate::kernels::schedule::CutLoad {
+                        whole_card: group.is_none() && stage.is_none(),
+                        fp8_cache: fp8_cache_selected(&shape, precision.cache),
+                        disk_tier,
+                    },
                 ));
             }
             // **A grid card's records and gate rows** (ADR-0049 S24-8), cut once by the engine's
@@ -1784,6 +1800,8 @@ pub struct CardQuery {
     pub(crate) card_total: Option<u64>,
     pub(crate) group: Option<(usize, Option<usize>)>,
     pub(crate) stage: Option<StageAsk>,
+    /// The plan names a key/value disk tier (role 21).
+    pub(crate) disk_tier: bool,
 }
 
 impl tenta_pool_runtime::Pricing for AmdPricing {
@@ -1810,6 +1828,7 @@ impl tenta_pool_runtime::Pricing for AmdPricing {
             query.card_total,
             query.group,
             query.stage.as_ref(),
+            query.disk_tier,
         )
     }
 

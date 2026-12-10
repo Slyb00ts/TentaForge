@@ -1,6 +1,6 @@
 // =============================================================================
 // File: gemma4_attention_shared_full_q32_kv4_fp8_products_gfx1201_v1.s
-// Description: Project-owned gfx1201 lossy causal prompt attention of Gemma 4 31B's full layers under the model's FP8 prompt mode, over every seat of a wave in one dispatch: 32 heads of 512 over 4 key heads, a pool row of 4096 bytes of E4M3 codes through the seat's block table, both products on v_wmma_f32_16x16x16_fp8_fp8. The shared walk's workgroups, units and fold; the query narrowed to E4M3 once with the key codes' scale and log2(e) folded in, as two terms (its codes and its residual's) whose products sum to the score, each key and value tile staged once through local memory as the codes lie (a value run's two operands one permute of its transposed load), two staged tiles and two exchanges of the split head's partial scores so a tile takes one barrier, the running maximum moved only when a row passes it by more than eight binades so the softmax weights narrow to E4M3 below 2^8.
+// Description: Project-owned gfx1201 lossy causal prompt attention of Gemma 4 31B's full layers under the model's FP8 prompt mode, over every seat of a wave in one dispatch: 32 heads of 512 over 4 key heads, a pool row of 4096 bytes of E4M3 codes through the seat's block table, both products on v_wmma_f32_16x16x16_fp8_fp8. The shared walk's workgroups, units and fold; the query narrowed to E4M3 once with the key codes' scale and log2(e) folded in, as two terms (its codes and its residual's) whose products sum to the score, each key and value tile staged once through local memory as the codes lie (a value run's two operands one permute of its transposed load), two staged tiles and two exchanges of the split head's partial scores so a tile takes one barrier, the running maximum moved only when a row passes it by more than eight binades so the softmax weights narrow to E4M3 below 2^8, the row total summed from the narrowed weights the value product reads.
 // Example: llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj gemma4_attention_shared_full_q32_kv4_fp8_products_gfx1201_v1.s
 // =============================================================================
 
@@ -1254,6 +1254,17 @@
         v_exp_f32 v205, v205
         v_exp_f32 v206, v206
         v_exp_f32 v207, v207
+        // **the row total sums the weights the value product reads**: each weight narrowed to E4M3 (keys
+        // 8h.. of the lane's query, in order, the codes kept for the product) and widened back, exactly, so
+        // the total and the weighted sum see the same rounding of every weight
+        v_cvt_pk_fp8_f32 v233, v200, v201
+        v_cvt_pk_fp8_f32 v233, v202, v203 op_sel:[0,0,1]
+        v_cvt_pk_f32_fp8 v[200:201], v233
+        v_cvt_pk_f32_fp8 v[202:203], v233 op_sel:[1,0]
+        v_cvt_pk_fp8_f32 v234, v204, v205
+        v_cvt_pk_fp8_f32 v234, v206, v207 op_sel:[0,0,1]
+        v_cvt_pk_f32_fp8 v[204:205], v234
+        v_cvt_pk_f32_fp8 v[206:207], v234 op_sel:[1,0]
         v_add_f32 v236, v200, v201
         v_add_f32 v236, v236, v202
         v_add_f32 v236, v236, v203
@@ -1267,11 +1278,9 @@
         v_add_f32 v225, v225, v236
         // the weights become the second product's operand where they already sit; the scratch
         // the key staged through is free by now and holds the conversion
-        // the weights narrow to E4M3 where they sit: keys 8h.. of the lane's query, in order
-        v_cvt_pk_fp8_f32 v200, v200, v201
-        v_cvt_pk_fp8_f32 v200, v202, v203 op_sel:[0,0,1]
-        v_cvt_pk_fp8_f32 v201, v204, v205
-        v_cvt_pk_fp8_f32 v201, v206, v207 op_sel:[0,0,1]
+        // the weights' E4M3 codes, narrowed above, become the product's operand
+        v_mov_b32 v200, v233
+        v_mov_b32 v201, v234
         // **The rescale only when a row's maximum moved**: a factor of one leaves every
         // output as it is, so a tile no row of which rose skips the multiplications
         v_cmp_neq_f32_e32 vcc_lo, 1.0, v235

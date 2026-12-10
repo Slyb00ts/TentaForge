@@ -1201,6 +1201,8 @@ impl ScheduleEngine {
     /// the least of every card's [`Self::prepare_import_room`]), or makes this card's own where no model
     /// decided one (a card mapped alone), refusing [`ImportRoomShort`] where it cannot.
     pub(crate) fn import_card_blocks(&mut self, seat: usize, blocks: usize) -> io::Result<usize> {
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(seat);
         SeatPool::import_card_blocks(&mut super::pool_device::AmdPoolHost(self), seat, blocks)
     }
 
@@ -1213,6 +1215,8 @@ impl ScheduleEngine {
     /// # Errors
     /// A store that cannot take the lead, or a block table that refuses a part.
     pub(crate) fn place_import_lead(&mut self, seat: usize, lead: usize) -> io::Result<()> {
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(seat);
         SeatPool::place_import_lead(&mut super::pool_device::AmdPoolHost(self), seat, lead)
     }
 
@@ -1253,6 +1257,10 @@ impl ScheduleEngine {
     /// then every moved row sent. A full store spills what it holds and the mapping answers the dry
     /// pool.
     fn spill_seats(&mut self, seats: &[(usize, usize)], count: usize) -> io::Result<()> {
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        for &(seat, _) in seats {
+            self.drop_cut_of(seat);
+        }
         SeatPool::spill_seats(&mut super::pool_device::AmdPoolHost(self), seats, count)
     }
 
@@ -1760,7 +1768,13 @@ impl ScheduleEngine {
             &mut device.copies,
             &chain,
         )? {
-            Relocated::Moved(moved) => Ok(moved),
+            // (blocks that moved, whichever seat holds them, give up the prompt pass a cut left, ABI 80)
+            Relocated::Moved(moved) => {
+                if moved > 0 {
+                    self.pass_cut = None;
+                }
+                Ok(moved)
+            }
             Relocated::InFlight => Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "a pass is in flight: blocks move only at a committed safe point",
@@ -1783,14 +1797,19 @@ impl ScheduleEngine {
         let chain = self.import_chain_blocks();
         let reach = (self.pool.spill_jobs.card_reach(), self.whole_on_one_card());
         let (pool, mut device) = self.pool_parts();
-        pool.relocate_and_cut(
+        let cut = pool.relocate_and_cut(
             &mut Paired::new(&mut device.arenas, &mut device.compute),
             &mut device.copies,
             boundary,
             give,
             &chain,
             reach,
-        )
+        )?;
+        // (blocks that moved, whichever seat holds them, give up the prompt pass a cut left, ABI 80)
+        if cut.0 > 0 {
+            self.pass_cut = None;
+        }
+        Ok(cut)
     }
 
     /// **Makes `bytes` of the budget free for a record by moving key/value blocks off the top
@@ -1901,6 +1920,8 @@ impl ScheduleEngine {
     /// # Errors
     /// A card that refuses a wait, a copy, a registration or an unmap.
     pub(crate) fn spill_seat_on_word(&mut self, seat: usize, blocks: usize) -> io::Result<usize> {
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(seat);
         SeatPool::spill_seat_on_word(&mut super::pool_device::AmdPoolHost(self), seat, blocks)
     }
 

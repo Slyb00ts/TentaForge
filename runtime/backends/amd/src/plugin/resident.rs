@@ -7170,7 +7170,7 @@ impl LoadedModel {
 
     /// **A word that moves `slot`'s seat gives up the prompt pass a cut left on it** (ABI 80): the pass's next call
     /// runs from its first layer.
-    fn drop_prompt_cut(&mut self, slot: u32) {
+    pub(super) fn drop_prompt_cut(&mut self, slot: u32) {
         let Ok(seat) = self.seat_of(slot) else {
             return;
         };
@@ -9828,6 +9828,10 @@ impl PendingLoad {
             // directory group 46 named): the cut opens it on one whole card whose pool has a store
             if let Some(ask) = self.disk_store_ask() {
                 cut.disk_store(ask);
+            }
+            // (a load whose plan names the tier cuts no prompt pass at a layer's end, as its placement words priced it)
+            if self.kv_disk_store_asked().is_some() {
+                cut.ask_disk_tier();
             }
             // the host's move pool, kept out of KFD's bound beside the store (ADR-0050 role 20)
             // a member of a group across processes registers no region with this process: nothing

@@ -87,6 +87,10 @@ impl ScheduleEngine {
         count: usize,
         cause: SpillCause,
     ) -> io::Result<usize> {
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        for &(seat, _) in seats {
+            self.drop_cut_of(seat);
+        }
         let (pool, mut device) = self.pool_parts();
         pool.start_spill_job(&mut device, seats, count, cause)
     }

@@ -436,6 +436,8 @@ impl ScheduleEngine {
         positions: usize,
     ) -> io::Result<Result<SeatPart, SeatImageShort>> {
         let index = seat.index();
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(index);
         if positions == 0 || self.recurrent_layers == 0 {
             return Err(SeatImageRefusal::error(
                 false,

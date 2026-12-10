@@ -382,6 +382,8 @@ impl ScheduleEngine {
         seat: crate::kernels::chunk::Seat,
         handle: u64,
     ) -> io::Result<(usize, Vec<u32>)> {
+        // (a seat whose blocks or record move gives up the prompt pass a cut left on it, ABI 80)
+        self.drop_cut_of(seat.index());
         let Some(positions) = self.admit_restore_seat(seat, handle)? else {
             return Err(refused(
                 io::ErrorKind::NotFound,

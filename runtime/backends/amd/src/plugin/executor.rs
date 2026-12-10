@@ -3270,8 +3270,18 @@ impl AmdBackend {
         // **The pool's accounting the plan names** (ABI 50 role `pool-accounting`): the one byte
         // budget's working set is the fixed part, constant in the id bound
         let mode = crate::plugin::precision::pool_mode_of(plan);
-        let mut working = crate::plugin::placement::working_set_in_mode(
-            mode, shape, seats, positions, &precision, cwsr_size, card_total, None,
+        // (a plan naming a key/value disk tier prices no region of a prompt pass cut at a layer's end, ABI 80)
+        let mut working = crate::plugin::placement::card_working_set(
+            mode,
+            shape,
+            seats,
+            positions,
+            &precision,
+            cwsr_size,
+            card_total,
+            None,
+            None,
+            crate::plugin::precision::kv_disk_store_of(plan).is_some(),
         )?;
         // **The host KV store the plan grants** (ABI 50 `kv-host-store`): held in host memory by the
         // one byte budget's pool alone, at most the bytes asked (whole extents of every arena),
@@ -3330,6 +3340,7 @@ impl AmdBackend {
                 context.memory_totals().device_total,
                 None,
                 Some(&ask),
+                false,
             )?);
             start = end;
         }

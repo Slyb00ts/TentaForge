@@ -366,6 +366,8 @@ impl LoadedModel {
     ) -> AmdPluginResult<(SeatImageAnswerRepr, Option<AmdPluginRefusal>)> {
         let seat = self.image_seat(image.seat.slot)?;
         if image.offset == 0 {
+            // (an image written over the seat gives up the prompt pass a cut left on it, ABI 80)
+            self.drop_prompt_cut(image.seat.slot);
             self.give_back_receiving();
             let taken = self.take_for_image(seat, image, source)?;
             let (parts, short) = match taken {

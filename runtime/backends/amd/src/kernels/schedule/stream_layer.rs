@@ -113,16 +113,90 @@ pub(crate) struct StreamLayout {
     pub(crate) ple_gated: u64,
     /// **The sparse attention's indexer** (ADR-0068 §9), `None` for a stream without one.
     pub(crate) index: Option<IndexLayout>,
-    /// **What a prompt pass cut at a layer's end keeps between its segments** (ABI 80, ADR-0013 amendment of 2026-12-10
-    /// on a prompt pass cut by its layers): its stream rows, its `hidden` rows (the pending write's `y`) and the mix rows
-    /// (the write's sigmoid inputs, every plane), which the passes run between the segments write over, and the seat's
-    /// record the cut pass walks in place of the seat's own ([`CutRecord`]).
-    pub(crate) cut_stream: u64,
-    pub(crate) cut_hidden: u64,
-    pub(crate) cut_mix: u64,
-    pub(crate) cut_record: CutRecord,
     /// The allocation's bytes.
     pub(crate) bytes: u64,
+}
+
+/// **What a prompt pass cut at a layer's end keeps between its segments** (ABI 80, ADR-0013 amendment of 2026-12-10 on a
+/// prompt pass cut by its layers), its own allocation beside the stream's, in bytes from its start: the stream rows, the
+/// `hidden` rows (the pending write's `y`) and the mix rows (the write's sigmoid inputs, every plane), which the passes
+/// run between the segments write over, and the seat's record the cut pass walks in place of the seat's own
+/// ([`CutRecord`]). Cut and priced only for a load that can cut ([`CutLayout::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CutLayout {
+    pub(crate) stream: u64,
+    pub(crate) hidden: u64,
+    pub(crate) mix: u64,
+    pub(crate) record: CutRecord,
+    /// The allocation's bytes.
+    pub(crate) bytes: u64,
+}
+
+/// **What a load is, as far as whether it cuts its prompt passes** ([`CutLayout::of`]): known alike to the placement
+/// words that price it and to the engine's `finish` that cuts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CutLoad {
+    /// The model is whole on one card: no rank of a group, no stage of a span.
+    pub(crate) whole_card: bool,
+    /// Its key/value cache is the FP8 one (it reads the store through a ring, `kv_stream`).
+    pub(crate) fp8_cache: bool,
+    /// Its plan names a key/value disk tier (role 21): a staged request's passes read through the stage.
+    pub(crate) disk_tier: bool,
+}
+
+impl CutLayout {
+    /// **The one predicate of a load that cuts a lone prompt pass at a layer's end** (ABI 80), and the regions it keeps,
+    /// `None` for every other load (nothing is cut or priced for it): a routed stream's recurrent model whole on one
+    /// card, its cache half precision and no disk tier below it, whose stream, `hidden` and mix rows (of `stream`'s
+    /// layout) and whole record move by whole copy granules. What only a served engine knows (a
+    /// drafter attached after the load, a priced timing, a seat's rows that are not plain text) is asked again at each
+    /// pass (`ScheduleEngine::cuts_prompt_passes`).
+    #[must_use]
+    pub(crate) fn of(shape: &ModelShape, stream: &StreamLayout, load: CutLoad) -> Option<Self> {
+        let recurrent = shape
+            .recurrence
+            .as_ref()
+            .is_some_and(|recurrence| recurrence.attention_layers(shape.layers) < shape.layers);
+        let record = cut_record_bytes(shape);
+        let (rows_stream, rows_hidden, mix) = (
+            stream.rows * stream.width * 4,
+            stream.rows * stream.hidden * 4,
+            stream.slices * stream.mix_slice * 4,
+        );
+        let whole = |bytes: usize| bytes.is_multiple_of(super::COPY_GRANULE);
+        if !(shape.stream.is_some()
+            && recurrent
+            && load.whole_card
+            && !load.fp8_cache
+            && !load.disk_tier
+            && whole(stream.width * 4)
+            && whole(stream.hidden * 4)
+            && whole(mix)
+            && whole(record))
+        {
+            return None;
+        }
+        let mut at = 0_u64;
+        let mut take = |bytes: usize| {
+            let start = at;
+            at = (at + bytes as u64).next_multiple_of(256);
+            start
+        };
+        let stream_at = take(rows_stream);
+        let hidden = take(rows_hidden);
+        let mix = take(mix);
+        let record = CutRecord {
+            at: take(record + super::record_layout::STATE_TAIL_BYTES as usize),
+            bytes: record,
+        };
+        Some(Self {
+            stream: stream_at,
+            hidden,
+            mix,
+            record,
+            bytes: at,
+        })
+    }
 }
 
 /// **The record a cut prompt pass walks** (ABI 80): the seat's states, windows and history copied at its first
@@ -242,14 +316,6 @@ impl StreamLayout {
                 turns: take(8 * tenta_schedule::qsa::INDEX_ROTARY_HALF),
             }
         });
-        let cut_stream = take(rows * width * 4);
-        let cut_hidden = take(rows * hidden * 4);
-        let cut_mix = take(slices * mix_slice * 4);
-        let record = cut_record_bytes(shape);
-        let cut_record = CutRecord {
-            at: take(record + super::record_layout::STATE_TAIL_BYTES as usize),
-            bytes: record,
-        };
         Some(Self {
             rows,
             hidden,
@@ -280,10 +346,6 @@ impl StreamLayout {
             ple_queries,
             ple_gated,
             index,
-            cut_stream,
-            cut_hidden,
-            cut_mix,
-            cut_record,
             bytes: at,
         })
     }
@@ -358,6 +420,42 @@ pub(crate) fn stream_working_bytes(shape: &ModelShape, rows: usize, window: usiz
     StreamLayout::of(shape, rows, window)
         .map(|layout| vec![allocation_bytes(layout.bytes)])
         .unwrap_or_default()
+}
+
+/// **The regions a cut prompt pass keeps as a working set prices them** ([`CutLayout::of`]): one allocation for a load
+/// that cuts, none for any other.
+#[must_use]
+pub(crate) fn cut_working_bytes(
+    shape: &ModelShape,
+    rows: usize,
+    window: usize,
+    load: CutLoad,
+) -> Vec<u64> {
+    StreamLayout::of(shape, rows, window)
+        .and_then(|stream| CutLayout::of(shape, &stream, load))
+        .map(|cut| vec![allocation_bytes(cut.bytes)])
+        .unwrap_or_default()
+}
+
+/// **The regions a cut prompt pass keeps** ([`CutLayout`]), cut once at the load beside the stream's buffers.
+pub(super) struct CutScratch {
+    pub(super) layout: CutLayout,
+    buffer: MemoryBuffer,
+}
+
+impl CutScratch {
+    /// Cuts `layout`'s one allocation (every region is written before it is read).
+    pub(super) fn allocate(runner: &DispatchRunner, layout: CutLayout) -> io::Result<Self> {
+        Ok(Self {
+            layout,
+            buffer: runner.allocate_device(layout.bytes)?,
+        })
+    }
+
+    /// The device address of a region at `offset` of the allocation.
+    pub(super) fn at(&self, offset: u64) -> u64 {
+        self.buffer.va() + offset
+    }
 }
 
 /// The stream's buffers, cut and cleared.
@@ -1007,5 +1105,58 @@ pub(super) mod tests {
         let mut plain = shape;
         plain.stream = None;
         assert!(stream_working_bytes(&plain, 256, 32_768).is_empty());
+    }
+
+    /// **The regions a cut prompt pass keeps are cut and priced only for a load that can cut** (ABI 80): one whole
+    /// card, a half-precision cache and no disk tier answer them, apart and inside their allocation; a rank or a stage,
+    /// the FP8 cache, a disk tier and a shape without a stream answer none, and the price is the cut's.
+    ///
+    /// **Mutation caught.** The predicate answering a region for a load of any one of those kinds (81.8 MB priced and
+    /// held for a load that never cuts), or the price read off another predicate than the cut's.
+    #[test]
+    fn the_cut_regions_are_a_cutting_loads_alone() {
+        let shape = qwen4_35b();
+        let stream = StreamLayout::of(&shape, 256, 32_768).expect("a stream shape");
+        let cuts = CutLoad {
+            whole_card: true,
+            fp8_cache: false,
+            disk_tier: false,
+        };
+        let cut = CutLayout::of(&shape, &stream, cuts).expect("a load that cuts");
+        let spans = [
+            (cut.stream, 256 * stream.width * 4),
+            (cut.hidden, 256 * stream.hidden * 4),
+            (cut.mix, stream.slices * stream.mix_slice * 4),
+            (cut.record.at, cut.record.bytes),
+        ];
+        for pair in spans.windows(2) {
+            assert!(pair[0].0 + pair[0].1 as u64 <= pair[1].0);
+        }
+        assert!(cut.record.at + cut.record.bytes as u64 <= cut.bytes);
+        assert_eq!(cut.record.bytes, cut_record_bytes(&shape));
+        assert_eq!(
+            cut_working_bytes(&shape, 256, 32_768, cuts),
+            vec![allocation_bytes(cut.bytes)]
+        );
+        for load in [
+            CutLoad {
+                whole_card: false,
+                ..cuts
+            },
+            CutLoad {
+                fp8_cache: true,
+                ..cuts
+            },
+            CutLoad {
+                disk_tier: true,
+                ..cuts
+            },
+        ] {
+            assert_eq!(CutLayout::of(&shape, &stream, load), None, "{load:?}");
+            assert!(cut_working_bytes(&shape, 256, 32_768, load).is_empty());
+        }
+        let mut plain = shape;
+        plain.stream = None;
+        assert!(cut_working_bytes(&plain, 256, 32_768, cuts).is_empty());
     }
 }
