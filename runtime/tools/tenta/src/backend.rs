@@ -2574,11 +2574,35 @@ const NVIDIA_SM86_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven 
         points: &[(8, 0.70), (12, 0.95)],
     };
 
+/// **Gemma 4 31B's DFlash drafter on one R9700**: a measured row ([`tenta_serving::concurrent::DraftBreakEven`]; HTTP,
+/// speculation on against off, T = 0, `evidence/TF-P02-104/amd-speculation-break-even-20261210.md`). MXFP4 release,
+/// drafting at both loads: at 8 clients the drafter's rounds (3.24 drafted, 2.58 committed a seat-round) served 1.39
+/// times off, so a verify round costs 1.86 plain steps and a draft ties at a per-token acceptance of 0.49; at 12
+/// clients (2.41 drafted, 2.25 committed) they served 0.87 times off, a verify round 2.58 plain steps, a tie at 0.78.
+/// The `Q4_0` release ties at 0.41 at 8 clients (1.20 times off, 2.98 drafted, 1.98 committed); past eight seats its
+/// drafter proposes nothing (`gemma4_draft_seats_at_most`), so the row moves little there: its cells past 12 clients
+/// are bound by the drafter's own memory (off with its pool cut to the drafter-planned pool serves the same rates).
+/// Past 12 the line passes one at 16.
+const AMD_ONE_CARD_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(8, 0.49), (12, 0.78)],
+    };
+
+/// **Gemma 4 31B's DFlash drafter on a tensor group of two R9700s** (`Q4_0`): a measured row (the same note). At 8
+/// clients the drafter's rounds (4.35 drafted, 2.15 committed a seat-round) served 1.13 times off, a verify round 1.90
+/// plain steps, a tie at 0.49; at 12 clients (2.44 drafted, 1.97 committed) they served 1.00 times off, a verify round
+/// 1.97 plain steps, a tie at 0.57: the break-even. Past 12 the line passes one at 34.
+const AMD_PAIR_GEMMA4_DFLASH: tenta_serving::concurrent::DraftBreakEven =
+    tenta_serving::concurrent::DraftBreakEven {
+        points: &[(8, 0.49), (12, 0.57)],
+    };
+
 /// **Where `backend`'s attached drafter stops paying, by card, drafter, target and cards**
 /// ([`tenta_serving::concurrent::BackendRules::draft_break_even`], the shared gate's break-even rule of 2026-12-10, as
 /// vLLM 0.34's batch-size schedule of speculative tokens): a measured row where one is measured, `None` elsewhere, where
 /// the gate decides as before. NVIDIA's row is Gemma 4 31B's DFlash drafter (a plain DFlash drafter over a target of
-/// layer kinds) on a pair of sm_86 cards ([`NVIDIA_SM86_PAIR_GEMMA4_DFLASH`]).
+/// layer kinds) on a pair of sm_86 cards ([`NVIDIA_SM86_PAIR_GEMMA4_DFLASH`]); AMD's is the same drafter on one R9700
+/// ([`AMD_ONE_CARD_GEMMA4_DFLASH`]) and on a tensor group of two ([`AMD_PAIR_GEMMA4_DFLASH`]).
 fn draft_break_even(
     backend: Backend,
     facts: &PassFacts<'_>,
@@ -2589,10 +2613,9 @@ fn draft_break_even(
     match (backend, compute_capability, facts.cards) {
         #[cfg(all(feature = "nvidia", any(target_os = "linux", target_os = "windows")))]
         (Backend::Nvidia, Some((8, 6)), 2) if gemma4_dflash => Some(NVIDIA_SM86_PAIR_GEMMA4_DFLASH),
-        _ => {
-            let _ = gemma4_dflash;
-            None
-        }
+        (Backend::Amd, _, 1) if gemma4_dflash => Some(AMD_ONE_CARD_GEMMA4_DFLASH),
+        (Backend::Amd, _, 2) if gemma4_dflash => Some(AMD_PAIR_GEMMA4_DFLASH),
+        _ => None,
     }
 }
 
@@ -7995,9 +8018,53 @@ mod pass_rules_tests {
                 2,
                 sm(8, 6),
             ),
-            (Backend::Amd, &kinds, DrafterTable::DFlashBlock, 2, sm(8, 6)),
         ] {
             assert_eq!(row(backend, shape, table, cards, figures), None);
+        }
+    }
+
+    /// **AMD states Gemma 4's DFlash break-even on one card and on a pair** ([`draft_break_even`]): beside a target of
+    /// layer kinds with a plain DFlash drafter, one row for one card and one for a group of two; none beside another
+    /// drafter, a target of one width or a group of four.
+    ///
+    /// **Mutation caught:** the rows swapped, or stated beside any drafter, target or card count.
+    #[test]
+    fn amd_states_gemma4s_break_even_on_one_card_and_the_pair() {
+        let shape = qwen38_27b();
+        let kinds = tenta_serving::plugin::ModelShapeRepr {
+            kv_layout: tenta_serving::plugin::KvLayoutRepr {
+                layout_present: 1,
+                owning_layers: 1,
+                ..tenta_serving::plugin::KvLayoutRepr::NONE
+            },
+            ..shape
+        };
+        let row = |shape, table, cards| {
+            compose_pass_rules(
+                Backend::Amd,
+                PassFacts {
+                    cards,
+                    ..hybrid(shape, table)
+                },
+                fixed(),
+            )
+            .0
+            .draft_break_even
+        };
+        assert_eq!(
+            row(&kinds, DrafterTable::DFlashBlock, 1),
+            Some(AMD_ONE_CARD_GEMMA4_DFLASH)
+        );
+        assert_eq!(
+            row(&kinds, DrafterTable::DFlashBlock, 2),
+            Some(AMD_PAIR_GEMMA4_DFLASH)
+        );
+        for (shape, table, cards) in [
+            (&kinds, DrafterTable::DFlashBlock, 4),
+            (&kinds, DrafterTable::None, 1),
+            (&shape, DrafterTable::DFlashBlock, 1),
+        ] {
+            assert_eq!(row(shape, table, cards), None);
         }
     }
 
