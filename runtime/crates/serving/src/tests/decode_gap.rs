@@ -643,3 +643,74 @@ fn a_packed_call_beside_a_decoder_carries_one_chunk_and_alone_packs() {
         "beside a decoder every call is one chunk: {beside:?}"
     );
 }
+
+/// **Prompts that arrive while a packed slice runs with no decoder are packed with it** (the first burst after a start,
+/// 2026-12-11: two of eight 1K prompts seated before the others started a slice that ran all its calls in one turn; the
+/// six seated after it were written beside the two as decoders, one chunk a call, their first tokens 0.4 s apart). Two
+/// 360-token prompts are seated and the driver takes one turn; two more are seated (the fixture's quota is four) and it
+/// runs on. With no decoder
+/// waiting the turn ends after one call, so every late prompt's first chunk is written in a call beside an early one's.
+///
+/// **Mutation caught.** Carrying the slice on with no decoder waiting (`after_call`'s `due` from the gap alone) writes
+/// the early prompts whole in the first turn, and the late ones one chunk a call.
+#[test]
+fn prompts_seated_while_a_packed_slice_runs_alone_join_its_next_call() {
+    let steps = ScriptedSteps::new(Vec::new())
+        .holding(vec![vec![1, 0, 1, 0]; 4])
+        .pausing_prefill_per_token(Duration::from_micros(150))
+        .pausing_decode(Duration::from_millis(2))
+        .on_virtual_time()
+        .packing_prefill();
+    let mut world = ConcurrentWorld::over(steps).expect("a four-seat world");
+    world.serving.set_prefill_slice(Duration::from_millis(240));
+    world.serving.set_rules(&BackendRules {
+        decode_gap: Some(Duration::from_millis(250)),
+        prefill_call_rows: 1_024,
+        ..BackendRules::UNBATCHED
+    });
+    for seat in 0..2 {
+        world
+            .seat(&prompt_of(60))
+            .unwrap_or_else(|_| panic!("early prompt {seat}"));
+    }
+    world.advance().expect("the first turn");
+    for seat in 0..2 {
+        world
+            .seat(&prompt_of(60))
+            .unwrap_or_else(|_| panic!("late prompt {seat}"));
+    }
+    for _ in 0..100_000 {
+        let turn = world.advance().expect("a turn");
+        if turn == Turn::Idle || world.serving.in_flight() == 0 {
+            break;
+        }
+    }
+    let steps = world.steps.borrow();
+    let calls: Vec<Vec<(u32, u64)>> = steps
+        .prefill_calls
+        .iter()
+        .map(|call| call.iter().map(|chunk| (chunk.0, chunk.1)).collect())
+        .collect();
+    let slots = |calls: &[Vec<(u32, u64)>]| -> std::collections::BTreeSet<u32> {
+        calls.iter().flatten().map(|chunk| chunk.0).collect()
+    };
+    let all = slots(&calls);
+    assert_eq!(all.len(), 4, "every prompt was written: {calls:?}");
+    // the first call holds the early seats alone
+    let early_slots = slots(&calls[..1]);
+    assert_eq!(
+        early_slots.len(),
+        2,
+        "the first call is the early prompts': {calls:?}"
+    );
+    for slot in all.difference(&early_slots) {
+        let first = calls
+            .iter()
+            .find(|call| call.iter().any(|chunk| chunk.0 == *slot && chunk.1 == 0))
+            .unwrap_or_else(|| panic!("seat {slot}'s first chunk: {calls:?}"));
+        assert!(
+            first.iter().any(|chunk| early_slots.contains(&chunk.0)),
+            "seat {slot}'s first chunk is written beside an early prompt's: {calls:?}"
+        );
+    }
+}

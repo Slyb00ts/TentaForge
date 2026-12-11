@@ -352,7 +352,8 @@ impl MixedRoundCounts {
 /// paused for a decode round** (ADR-0062 amendment of 2026-12-05, [`tenta_schedule::planner::decode_round_due`]) keeps
 /// all of it, the seat it was writing and when it paused, and goes on at the next boundary with its hold moved by the
 /// pause ([`ConcurrentServing::slice_for_turn`]): a slice is closed, and its passed-over seats counted, only where it
-/// ends.
+/// ends. A packed slice with no decoder waiting pauses after each call whose prompt goes on, so the server seats arrivals into
+/// its next.
 struct PromptSlice {
     hold: tenta_schedule::planner::Slice,
     price: tenta_schedule::planner::ObservedCost,
@@ -2699,19 +2700,23 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     /// **The decode gap the slice segment starting at `segment` keeps**: `None`, the slice run whole as before, unless
     /// the backend's rules state a gap ([`BackendRules::decode_gap`]), a decode round's offer has been made, and a seat
     /// waits to decode (its prompt written and its next step pending). **A prompt with no decoder beside it never
-    /// pauses.**
+    /// pauses for a decode round** (a packed call with none hands the turn back, `after_call`).
     fn gap_clock(&self, segment: Instant) -> Option<GapClock> {
         let gap = self.rules.decode_gap?;
         let offer = self.last_offer?;
+        self.a_decoder_waits().then_some(GapClock {
+            gap,
+            offer,
+            segment,
+            round_cost: self.round_cost.unwrap_or_default(),
+        })
+    }
+
+    /// **Whether a seat waits to decode**: its prompt written and its next step pending.
+    fn a_decoder_waits(&self) -> bool {
         self.seated
             .iter()
             .any(|seat| seat.ready() && seat.flight.pending_decode().is_some())
-            .then_some(GapClock {
-                gap,
-                offer,
-                segment,
-                round_cost: self.round_cost.unwrap_or_default(),
-            })
     }
 
     /// **A turn of the open round took `took`** (its offer, its claim's step), the runtime's device passes standing at
@@ -2747,7 +2752,11 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
     ) {
         slice.carrying = carrying;
         slice.paused_at = Some(now);
-        self.gap_counts.1 = self.gap_counts.1.saturating_add(1);
+        // a packed slice that hands the turn back with no decoder waiting (so requests that arrived meanwhile are seated
+        // into its next call) is no pause for a decode round
+        if self.a_decoder_waits() {
+            self.gap_counts.1 = self.gap_counts.1.saturating_add(1);
+        }
         self.open_slice = Some(slice);
     }
 
@@ -3135,9 +3144,14 @@ impl<R: FlowRuntime> ConcurrentServing<R> {
         }
         let head = call.first().map(|(slot, _)| *slot);
         let due = gap.is_some_and(|gap| gap.due(now, took));
+        // **with no decoder waiting, a packed call whose prompt goes on hands the turn back** (the first burst after a
+        // start, 2026-12-11): the server seats only between turns, so requests that arrive while a slice runs would wait
+        // for its every call and then start beside the slice's first finished prompts as decoders, one chunk a call;
+        // handed back, they are seated into the next call and packed with the prompts already running
+        let hand_back = !self.a_decoder_waits();
         match claimed.head_remaining {
             // The head's prompt has chunks left: the slice keeps writing it, after a decode round where one is due.
-            Some(remaining) if remaining > 0 && due => SliceStep::Pause(head),
+            Some(remaining) if remaining > 0 && (due || hand_back) => SliceStep::Pause(head),
             Some(remaining) if remaining > 0 => SliceStep::Carry(head),
             // Written: the slice hands on only to a prompt whose whole remainder fits.
             _ => {
